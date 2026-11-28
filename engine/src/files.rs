@@ -1,5 +1,5 @@
-//! Files: saving attachments to disk (where they go and under which name), and where a
-//! file to send comes from ([`Source`]).
+//! Files: saving attachments (into a folder on disk or as bytes for a browser download:
+//! [`SaveTo`], [`Saved`]), and where a file to send comes from ([`Source`]).
 //!
 //! The names and the rules are here. The folders the user's environment points to
 //! (`HOME`, `user-dirs.dirs`) are found in [`home`]; the files are written in
@@ -68,11 +68,10 @@ use std::sync::Arc;
 pub use home::{display, resolve_dir};
 pub use write::{NewFile, write_new};
 
-#[cfg(any(not(target_family = "wasm"), test))]
 use crate::text::sanitize_line;
 
-/// Asked about once before a download this large starts. Also the most the browser
-/// takes of a file to send: there the whole file sits in memory (docs/WEB-PHASE-2.md §4).
+/// Asked about once before a download this large starts natively. Also the most the
+/// browser takes in memory for a file to send or save (docs/WEB-PHASE-2.md §4).
 pub const LARGE_FILE: u64 = 100 * 1000 * 1000;
 
 /// Where a file to send comes from: a path on this machine's disk (the terminal: typed,
@@ -145,9 +144,57 @@ impl std::fmt::Debug for Picked {
     }
 }
 
-/// A file name that is safe to create inside the download folder. The name comes from
-/// whoever sent the file, so it may carry a path, control characters or a leading dot.
-#[cfg(any(not(target_family = "wasm"), test))]
+/// Where a saved attachment or archive goes: into a folder on this machine's disk (the
+/// terminal), or back as bytes in memory for a browser download (docs/WEB-PHASE-2.md §4).
+#[derive(Clone, PartialEq, Eq)]
+pub enum SaveTo {
+    /// A new file in this folder on disk.
+    Dir(PathBuf),
+    /// Returned as [`Saved::Bytes`] for [`crate::engine::OsRequest::Download`].
+    Download,
+}
+
+/// Hand-written: a folder's path can say a lot about the user.
+impl std::fmt::Debug for SaveTo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Dir(_) => "Dir",
+            Self::Download => "Download",
+        })
+    }
+}
+
+/// What a save or archive produced: a file written on disk, or bytes in memory for the
+/// browser to download (docs/WEB-PHASE-2.md §4).
+#[derive(Clone, PartialEq, Eq)]
+pub enum Saved {
+    /// Written to this path on disk.
+    Path(PathBuf),
+    /// Held in memory, ready for [`crate::engine::OsRequest::Download`].
+    Bytes {
+        /// Cleaned file name (no path, no control characters; see [`safe_name`]).
+        name: String,
+        /// Content type for the browser's `Blob`.
+        mime: String,
+        /// The file's bytes.
+        data: Vec<u8>,
+    },
+}
+
+/// Hand-written: a path or a name can say a lot about the user, and the content is
+/// theirs. The bytes as a length only.
+impl std::fmt::Debug for Saved {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Path(_) => f.write_str("Path"),
+            Self::Bytes { data, .. } => write!(f, "Bytes({} bytes)", data.len()),
+        }
+    }
+}
+
+/// A file name that is safe to create inside the download folder or offer as a browser
+/// download. The name comes from whoever sent the file, so it may carry a path, control
+/// characters or a leading dot.
 pub fn safe_name(name: &str) -> String {
     let cleaned = sanitize_line(name);
     let last = cleaned
@@ -229,6 +276,27 @@ mod tests {
             ("i.png.exe", false),
         ] {
             assert_eq!(opens_safely(Path::new(name)), safe, "{name}");
+        }
+    }
+
+    #[test]
+    fn save_types_debug_hides_paths_names_and_bytes() {
+        let dir = SaveTo::Dir(PathBuf::from("/home/alice/secret-downloads"));
+        assert_eq!(format!("{dir:?}"), "Dir");
+        assert_eq!(format!("{:?}", SaveTo::Download), "Download");
+
+        let path = Saved::Path(PathBuf::from("/home/alice/secret-downloads/plan.pdf"));
+        assert_eq!(format!("{path:?}"), "Path");
+
+        let bytes = Saved::Bytes {
+            name: "secret-plan.pdf".to_owned(),
+            mime: "application/x-secret".to_owned(),
+            data: b"classified payload".to_vec(),
+        };
+        let shown = format!("{bytes:?}");
+        assert_eq!(shown, "Bytes(18 bytes)");
+        for leaked in ["secret-plan", "x-secret", "classified", "payload"] {
+            assert!(!shown.contains(leaked), "{shown}");
         }
     }
 }

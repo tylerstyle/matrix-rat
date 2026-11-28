@@ -144,7 +144,6 @@ impl App {
         };
         let page = picker.page.max(1) as isize;
         match (code, mods) {
-            (KeyCode::Esc, _) => self.modal = None,
             (KeyCode::Up, _) | (KeyCode::Char('p'), KeyModifiers::CONTROL) => picker.step(-1),
             (KeyCode::Down, _) | (KeyCode::Char('n'), KeyModifiers::CONTROL) => picker.step(1),
             (KeyCode::PageUp, _) => picker.step(-page),

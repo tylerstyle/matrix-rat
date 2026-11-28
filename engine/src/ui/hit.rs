@@ -90,9 +90,13 @@ pub enum HitId {
     Button(Button),
     /// A clickable hint that performs an action, like the ones in the status line.
     Do(Action),
-    /// The dimmed area around an overlay; clicking it closes the overlay.
+    /// The dimmed area around an overlay; clicking it steps back or closes the overlay
+    /// (ignored on popups where a stray tap must not act).
     Backdrop,
     Overlay,
+    /// The `Esc` part of a popup's, find-in-room bar's, or help overlay's footer;
+    /// tapping it does what `Esc` does there.
+    PopupEscape,
     /// The picture of the message at this index.
     Image(usize),
     /// The play badge / summary line of an audio, voice, or video message.
@@ -242,6 +246,17 @@ impl HitMap {
             .filter(|(_, entry)| *entry == id)
             .map(|(rect, _)| *rect)
             .reduce(|all, rect| all.union(rect))
+    }
+
+    /// The topmost (last-registered) rectangle for `id`, useful when nested popups
+    /// register the same hit kind twice in one frame.
+    #[cfg(test)]
+    pub fn last_rect_of(&self, id: HitId) -> Option<Rect> {
+        self.entries
+            .iter()
+            .rev()
+            .find(|(_, entry)| *entry == id)
+            .map(|(rect, _)| *rect)
     }
 
     /// The pane under the pointer, looking through whatever lies on top of it.

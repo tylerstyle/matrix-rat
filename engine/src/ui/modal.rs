@@ -62,6 +62,86 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
     app.modal = Some(modal);
 }
 
+/// Picks what to draw in a popup's right-aligned bottom border (`avail` columns between
+/// the corners) and, if `footer` has a `·`-separated part naming `Esc`, returns the
+/// column `(offset, width)` inside the returned `" {shown} "` string for
+/// [`HitId::PopupEscape`].
+///
+/// Where the whole footer fits, it is drawn unchanged. Where it does not fit and an
+/// `Esc` part exists, that part is drawn alone (truncated only if even it exceeds the
+/// available columns), so narrow popups keep a readable, tappable way out.
+pub(super) fn popup_footer(footer: &str, avail: usize) -> (String, Option<(usize, usize)>) {
+    let esc_part = footer.split('·').map(str::trim).find(|part| {
+        part.split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|word| word == "Esc")
+    });
+
+    let max_text = avail.saturating_sub(2);
+    let (shown, esc_range) = if width(footer) <= max_text {
+        let range = esc_part.and_then(|part| {
+            let mut offset = 0usize;
+            for raw in footer.split('·') {
+                let trimmed = raw.trim();
+                let lead = raw.len() - raw.trim_start().len();
+                if trimmed == part {
+                    let start = width(&footer[..offset + lead]);
+                    let len = width(trimmed);
+                    return Some((start, len));
+                }
+                offset += raw.len() + '·'.len_utf8();
+            }
+            None
+        });
+        (footer.to_owned(), range)
+    } else if let Some(part) = esc_part {
+        let shown = truncate(part, max_text);
+        let len = width(&shown);
+        (shown, (len > 0).then_some((0, len)))
+    } else {
+        (footer.to_owned(), None)
+    };
+
+    let title_text = format!(" {shown} ");
+    let hit_span = esc_range.map(|(col, len)| {
+        let shown_w = width(&shown);
+        let left = if col == 0 { 0 } else { 1 + col };
+        let right = if col + len == shown_w {
+            shown_w + 2
+        } else {
+            1 + col + len
+        };
+        (left, right - left)
+    });
+    (title_text, hit_span)
+}
+
+/// Registers [`HitId::PopupEscape`] on the bottom border of `rect` for the span
+/// returned by [`popup_footer`]. Must be called after `HitId::Overlay` so it wins hit
+/// testing on the border row.
+pub(super) fn register_popup_escape(
+    app: &mut App,
+    rect: Rect,
+    footer_text: &str,
+    hit_span: Option<(usize, usize)>,
+) {
+    let Some((offset, len)) = hit_span else {
+        return;
+    };
+    if rect.height < 2 || rect.width < 3 || len == 0 {
+        return;
+    }
+    let avail = rect.width.saturating_sub(2) as usize;
+    let total_w = width(footer_text).min(avail);
+    let title_x = rect.right().saturating_sub(1 + total_w as u16);
+    let x = title_x.saturating_add(offset as u16);
+    let max_w = rect.right().saturating_sub(1).saturating_sub(x);
+    let w = (len as u16).min(max_w);
+    if w > 0 {
+        app.hits
+            .add(Rect::new(x, rect.bottom() - 1, w, 1), HitId::PopupEscape);
+    }
+}
+
 /// Dims the screen, registers the backdrop and draws an empty popup frame.
 /// Returns the area inside the border, with one column of padding.
 pub(super) fn popup(
@@ -72,12 +152,14 @@ pub(super) fn popup(
     title: &str,
     footer: &str,
 ) -> Rect {
-    let theme = &app.theme;
+    let (footer_text, esc_span) = popup_footer(footer, rect.width.saturating_sub(2) as usize);
     frame
         .buffer_mut()
         .set_style(area, Style::new().add_modifier(Modifier::DIM));
     app.hits.add(area, HitId::Backdrop);
     app.hits.add(rect, HitId::Overlay);
+    register_popup_escape(app, rect, &footer_text, esc_span);
+    let theme = &app.theme;
     frame.render_widget(Clear, rect);
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
@@ -88,11 +170,7 @@ pub(super) fn popup(
             theme.style(Role::TitleFocused),
         )))
         .title_bottom(
-            Line::from(Span::styled(
-                format!(" {footer} "),
-                theme.style(Role::Muted),
-            ))
-            .right_aligned(),
+            Line::from(Span::styled(footer_text, theme.style(Role::Muted))).right_aligned(),
         );
     let inner = block.inner(rect);
     frame.render_widget(block, rect);
@@ -1502,5 +1580,69 @@ fn reason_confirm(frame: &mut Frame, app: &mut App, area: Rect, form: &mut Reaso
         );
         app.hits.add(submit_rect, HitId::ReasonConfirmBtn(true));
         app.hits.add(cancel_rect, HitId::ReasonConfirmBtn(false));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn slice_span(text: &str, span: (usize, usize)) -> String {
+        let (start, len) = span;
+        let mut col = 0usize;
+        let mut out = String::new();
+        for ch in text.chars() {
+            let cw = width(&ch.to_string());
+            if col >= start && col < start + len {
+                out.push(ch);
+            }
+            col += cw;
+        }
+        out
+    }
+
+    #[test]
+    fn popup_footer_wide_unchanged_and_spans_only_the_esc_part() {
+        // Esc part at the start.
+        let (text, span) = popup_footer("Esc close · Enter open", 40);
+        assert_eq!(text, " Esc close · Enter open ");
+        assert_eq!(slice_span(&text, span.unwrap()), " Esc close");
+
+        // Esc part in the middle.
+        let (text, span) = popup_footer("↑↓ move · Esc back · Enter ok", 40);
+        assert_eq!(text, " ↑↓ move · Esc back · Enter ok ");
+        assert_eq!(slice_span(&text, span.unwrap()), "Esc back");
+
+        // Esc part at the end.
+        let (text, span) = popup_footer("↑↓ move · Enter pick · Esc close", 40);
+        assert_eq!(text, " ↑↓ move · Enter pick · Esc close ");
+        assert_eq!(slice_span(&text, span.unwrap()), "Esc close ");
+    }
+
+    #[test]
+    fn popup_footer_narrow_draws_esc_part_alone_and_truncates_when_even_it_overflows() {
+        // Whole footer (32 cols + 2 spaces = 34) does not fit in avail=20 -> Esc part alone.
+        let (text, span) = popup_footer("↑↓ move · Enter pick · Esc close", 20);
+        assert_eq!(text, " Esc close ");
+        assert_eq!(span, Some((0, width(&text))));
+
+        // Even the Esc part ("Enter or Esc close", 18 cols) overflows avail=12 (max_text=10).
+        let (text, span) = popup_footer("↑↓ move · Enter or Esc close", 12);
+        assert!(width(&text) <= 12, "{text:?}");
+        assert!(!text.contains('·'), "{text:?}");
+        assert_eq!(span, Some((0, width(&text))));
+    }
+
+    #[test]
+    fn popup_footer_without_esc_part_stays_unchanged_with_no_hit_span() {
+        assert_eq!(
+            popup_footer("Enter close", 40),
+            (" Enter close ".to_owned(), None)
+        );
+        assert_eq!(
+            popup_footer("Enter close", 6),
+            (" Enter close ".to_owned(), None)
+        );
+        assert_eq!(popup_footer("", 40), ("  ".to_owned(), None));
     }
 }

@@ -1,0 +1,1601 @@
+//! Step 5 inventory tests (`docs/WEB-PHASE-2.md` §3 "Two tests keep it so"):
+//!
+//! 1. Every action in `keymap::ACTIONS` has a way on a phone: a default key a phone
+//!    keyboard or the key bar has (no Esc, Ctrl or Alt), the command palette, or an
+//!    entry in one short list naming its tap target (checked wide and at 40 columns) or
+//!    `BROWSER_HIDDEN_ACTIONS` (shared from `crate::platform`, never copied).
+//! 2. Across every `Modal` variant and sub-state named in §3 (plus help and picture
+//!    viewer), Esc and a tap on the footer's `Esc` part leave the same state; a backdrop
+//!    tap leaves that state too except on Login, Recovery, Verify and busy
+//!    UserInfo/OwnProfile (where a stray tap does nothing); and at 40 columns the
+//!    footer's `Esc` part is drawn and tappable, with nothing on the border cut.
+
+use std::collections::BTreeSet;
+use std::path::Path;
+
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
+
+use super::App;
+use super::global_search::GlobalSearch;
+use crate::action::{Action, Dir, Pane};
+use crate::details::DetailsPopup;
+use crate::devices::{
+    ExportForm, ImportForm, KeysPopup, KeysStage, Rename, SessionStage, SessionsPopup, SignOut,
+};
+use crate::input::{
+    InputEvent, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
+use crate::keymap::{ACTIONS, DEFAULT, Editor, EditorStage, Keymap};
+use crate::keywords::KeywordsPopup;
+use crate::lineedit::LineEdit;
+use crate::manage::{
+    BanPrompt, Confirm, InfoPopup, InfoRow, NewPopup, RoleChooser, SettingSubview,
+    Stage as NewStage,
+};
+use crate::matrix::{
+    EmoteCatalog, EmotePack, MatrixHandle, RoomMember, SpaceSummary, StickerItem, SyncStatus,
+    VerifyStage, VerifyUpdate,
+};
+use crate::menu::{self, Run};
+use crate::modal::{
+    EmojiPicker, IgnoredUsersPopup, LoginForm, Modal, PinnedPopup, PollFormPopup, PollVotePopup,
+    ReasonConfirmPopup, RecoveryForm, ReportForm, SettingsMenu, StickerPicker, ThreadsPopup,
+};
+use crate::model::{
+    DEMO_IMAGE, ImageInfo, ImageSource, Message, PollAnswer, PollInfo, Room, RoomKind, ThreadInfo,
+};
+use crate::palette::{Category, ForwardTarget, Palette, Pick as RoomPick, PickItem, Target};
+use crate::people::{OwnProfilePopup, UserInfoPopup};
+use crate::platform::{BROWSER_HIDDEN_ACTIONS, Platform};
+use crate::saved::{RemindForm, SavedPopup};
+use crate::ui;
+use crate::ui::hit::{Button, HitId};
+use crate::verify::VerifyPopup;
+
+fn render(app: &mut App, width: u16, height: u16) -> Terminal<TestBackend> {
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+    terminal.draw(|frame| ui::draw(frame, app)).unwrap();
+    terminal
+}
+
+fn click(app: &mut App, col: u16, row: u16) {
+    app.on_event(InputEvent::Mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: col,
+        row,
+        modifiers: KeyModifiers::NONE,
+    }));
+}
+
+fn esc(app: &mut App) {
+    app.on_event(InputEvent::Key(KeyEvent::new(
+        KeyCode::Esc,
+        KeyModifiers::NONE,
+    )));
+}
+
+fn cells_text(terminal: &Terminal<TestBackend>, rect: ratatui::layout::Rect) -> String {
+    let buf = terminal.backend().buffer();
+    let mut out = String::new();
+    for x in rect.x..rect.right() {
+        out.push_str(buf.cell((x, rect.y)).unwrap().symbol());
+    }
+    out
+}
+
+/// What a popup draws on its bottom border, the row of its footer's `Esc` part: the
+/// cells between the corners of the topmost `HitId::Overlay`, without the border's
+/// dashes in front.
+///
+/// Nothing there may be cut: `popup_footer` pads what it hands the border with a space
+/// on each side and makes it fit, so it starts and ends with a space. A footer too wide
+/// for the row is cut from the left by ratatui instead, which leaves footer text in the
+/// first cell after the corner, or in the last one before the other.
+fn border_footer(label: &str, app: &App, terminal: &Terminal<TestBackend>, row: u16) -> String {
+    let overlay = app
+        .hits
+        .last_rect_of(HitId::Overlay)
+        .unwrap_or_else(|| panic!("{label}: no HitId::Overlay"));
+    let cols = terminal.backend().buffer().area.width;
+    assert!(
+        overlay.width > 2 && overlay.bottom() == row + 1,
+        "{label}: at {cols} cols the Esc part is not on the overlay's bottom border: {overlay:?}"
+    );
+    let inner = ratatui::layout::Rect::new(overlay.x + 1, row, overlay.width - 2, 1);
+    let footer = cells_text(terminal, inner)
+        .trim_start_matches('─')
+        .to_owned();
+    assert!(
+        footer.len() > 2 && footer.starts_with(' ') && footer.ends_with(' '),
+        "{label}: at {cols} cols the footer on the border was cut: {footer:?}"
+    );
+    footer
+}
+
+/// Actions whose default keys all require Esc, Ctrl, Alt, or a non-phone key (F-keys,
+/// PgUp/PgDn, Del, Home/End, Shift-Tab, Shift-Enter) and that the command palette leaves
+/// out, with the tap/gesture way that reaches each (`docs/WEB-PHASE-2.md` §3). Where
+/// that way is a tap target, its `HitId` is checked in rendered demo frames: the first
+/// in a wide one (160 columns), the second on a phone (40 columns: the chat, or the room
+/// list shown in its place).
+const TOUCH_WAYS: &[(Action, Option<HitId>, Option<HitId>, &str)] = &[
+    (
+        Action::OpenPalette,
+        Some(HitId::Button(Button::Palette)),
+        None,
+        "status bar Button::Palette; browser key bar ☰ (ShellCommand::Palette)",
+    ),
+    (
+        Action::Back,
+        None,
+        None,
+        "popup footer HitId::PopupEscape, backdrop, CancelCompose, CloseThread, CloseChat",
+    ),
+    (
+        Action::FocusPrev,
+        Some(HitId::Pane(Pane::Sidebar)),
+        Some(HitId::Do(Action::CloseChat)),
+        "tap on pane (HitId::Pane), on a phone the rooms bar's label; Tab",
+    ),
+    (
+        Action::FocusDir(Dir::Left),
+        Some(HitId::Pane(Pane::Sidebar)),
+        Some(HitId::Do(Action::CloseChat)),
+        "tap on pane (HitId::Pane), on a phone the rooms bar's label",
+    ),
+    (
+        Action::FocusDir(Dir::Right),
+        Some(HitId::Pane(Pane::Timeline)),
+        Some(HitId::Pane(Pane::Timeline)),
+        "tap on pane (HitId::Pane)",
+    ),
+    (
+        Action::FocusDir(Dir::Up),
+        Some(HitId::Pane(Pane::Timeline)),
+        Some(HitId::Pane(Pane::Timeline)),
+        "tap on pane (HitId::Pane)",
+    ),
+    (
+        Action::FocusDir(Dir::Down),
+        Some(HitId::Pane(Pane::Composer)),
+        Some(HitId::Pane(Pane::Composer)),
+        "tap on pane (HitId::Pane)",
+    ),
+    (
+        Action::RoomPrev,
+        Some(HitId::Room(0)),
+        Some(HitId::Room(0)),
+        "tap on room (HitId::Room / HitId::BarRoom)",
+    ),
+    (
+        Action::RoomNext,
+        Some(HitId::Room(0)),
+        Some(HitId::Room(0)),
+        "tap on room (HitId::Room / HitId::BarRoom)",
+    ),
+    (
+        Action::PageUp,
+        None,
+        None,
+        "scroll the messages (swipe or wheel)",
+    ),
+    (
+        Action::PageDown,
+        None,
+        None,
+        "scroll the messages (swipe or wheel)",
+    ),
+    (
+        Action::SpacePrev,
+        Some(HitId::Do(Action::SpacePrev)),
+        Some(HitId::Do(Action::SpacePrev)),
+        "sidebar space header (HitId::Do(Action::SpacePrev)) and palette space entries",
+    ),
+    (
+        Action::Newline,
+        None,
+        None,
+        "\"Line break\" in composer context menu (menu::composer_items)",
+    ),
+];
+
+/// Every action in `keymap::ACTIONS` has a way without Esc, Ctrl, Alt, or desktop-only
+/// keys: a plain phone/key-bar default key, the command palette, an entry in
+/// `TOUCH_WAYS`, or `BROWSER_HIDDEN_ACTIONS`.
+#[test]
+fn every_action_has_a_way_without_esc_ctrl_or_alt() {
+    let mut app = App::demo();
+    let (handle, _commands) = MatrixHandle::for_test();
+    app.matrix = Some(handle);
+    app.sync = Some(SyncStatus::Synced);
+    app.user_id = Some("@you:example.org".into());
+    app.set_platform(Platform::Browser);
+
+    // Collect palette actions across normal, reply, space-selected, invite, and knock
+    // states so contextual palette entries (CancelCompose, SpaceInfo, AcceptInvite,
+    // DeclineInvite, WithdrawKnock) are included.
+    let mut palette_actions = Vec::new();
+    let collect_palette = |app: &App, out: &mut Vec<Action>| {
+        let palette = Palette::open(app.palette_context());
+        for entry in palette.entries {
+            if let Target::Action(action) = entry.target
+                && !out.contains(&action)
+            {
+                out.push(action);
+            }
+        }
+    };
+    collect_palette(&app, &mut palette_actions);
+    app.compose_mode = crate::app::ComposeMode::Reply(0);
+    collect_palette(&app, &mut palette_actions);
+    app.compose_mode = crate::app::ComposeMode::Normal;
+    app.spaces.push(SpaceSummary {
+        id: "!space:example.org".into(),
+        name: "Work".into(),
+        level: 0,
+        rooms: Vec::new(),
+        children: Vec::new(),
+        can_edit: true,
+    });
+    app.space_at = Some(0);
+    collect_palette(&app, &mut palette_actions);
+    // Render once at a wide width with a space present so every wide `HitId` in
+    // `TOUCH_WAYS` (including the status bar's palette button where it fits) is verified
+    // as actually registered on screen.
+    app.space_at = None;
+    let _ = render(&mut app, 160, 35);
+    let wide_hits: Vec<HitId> = TOUCH_WAYS
+        .iter()
+        .filter_map(|&(_, hit, _, _)| hit)
+        .filter(|&hit| app.hits.rect_of(hit).is_some())
+        .collect();
+    // And on a phone, where one pane fills the screen: the chat with the rooms bar
+    // above it, then the room list shown in its place.
+    let focus = app.focus;
+    let mut phone_hits: Vec<HitId> = Vec::new();
+    for list in [false, true] {
+        if list {
+            app.set_focus(Pane::Sidebar);
+        }
+        let _ = render(&mut app, 40, 30);
+        assert_eq!(
+            app.hits.rect_of(HitId::Pane(Pane::Sidebar)).is_some(),
+            list,
+            "40 columns show the chat or the room list, one at a time"
+        );
+        phone_hits.extend(
+            TOUCH_WAYS
+                .iter()
+                .filter_map(|&(_, _, hit, _)| hit)
+                .filter(|&hit| app.hits.rect_of(hit).is_some()),
+        );
+    }
+    app.set_focus(focus);
+    for kind in [RoomKind::Invite, RoomKind::Knock] {
+        let idx = app.rooms.len();
+        app.rooms
+            .push(Room::new("!pending:example.org", "Pending", kind));
+        app.active = idx;
+        collect_palette(&app, &mut palette_actions);
+    }
+
+    // Only keys present on a phone keyboard or the browser's key bar count as plain keys
+    // (no Esc, Ctrl, Alt, Shift-Enter, F-keys, PgUp/PgDn, Del, Home/End, Insert, Menu,
+    // or Shift-Tab).
+    let has_plain_key = |action: Action| -> bool {
+        DEFAULT.iter().any(|b| {
+            b.action == action
+                && b.mods.is_empty()
+                && matches!(
+                    b.code,
+                    KeyCode::Char(_)
+                        | KeyCode::Enter
+                        | KeyCode::Backspace
+                        | KeyCode::Tab
+                        | KeyCode::Left
+                        | KeyCode::Right
+                        | KeyCode::Up
+                        | KeyCode::Down
+                )
+        })
+    };
+    let in_touch_ways =
+        |action: Action| -> bool { TOUCH_WAYS.iter().any(|&(a, _, _, _)| a == action) };
+
+    let mut uncovered = Vec::new();
+    for spec in ACTIONS {
+        let action = spec.action;
+        let reachable = BROWSER_HIDDEN_ACTIONS.contains(&action)
+            || has_plain_key(action)
+            || palette_actions.contains(&action)
+            || in_touch_ways(action);
+        if !reachable {
+            uncovered.push((action, spec.name));
+        }
+    }
+    assert!(
+        uncovered.is_empty(),
+        "actions with no plain phone/key-bar default key, palette entry, touch way or browser-hidden entry: {uncovered:?}"
+    );
+
+    // No stale or redundant entries in `TOUCH_WAYS`, and every declared `HitId` is live.
+    for (i, &(action, wide, phone, way)) in TOUCH_WAYS.iter().enumerate() {
+        assert!(
+            !TOUCH_WAYS[..i].iter().any(|&(a, _, _, _)| a == action),
+            "duplicate TOUCH_WAYS entry: {action:?}"
+        );
+        assert!(
+            !way.is_empty(),
+            "TOUCH_WAYS entry for {action:?} must name its tap target"
+        );
+        if let Some(hit) = wide {
+            assert!(
+                wide_hits.contains(&hit),
+                "TOUCH_WAYS hit target {hit:?} for {action:?} was not registered in a wide demo frame"
+            );
+        }
+        if let Some(hit) = phone {
+            assert!(
+                phone_hits.contains(&hit),
+                "TOUCH_WAYS hit target {hit:?} for {action:?} was not registered in a 40-column demo frame"
+            );
+        }
+        assert!(
+            !BROWSER_HIDDEN_ACTIONS.contains(&action),
+            "TOUCH_WAYS entry {action:?} is already in BROWSER_HIDDEN_ACTIONS"
+        );
+        assert!(
+            !has_plain_key(action),
+            "TOUCH_WAYS entry {action:?} already has a plain phone/key-bar default key"
+        );
+        assert!(
+            !palette_actions.contains(&action),
+            "TOUCH_WAYS entry {action:?} is already in the command palette"
+        );
+    }
+
+    // Verify "Line break" in the composer context menu works on both Terminal and Browser.
+    for platform in [Platform::Terminal, Platform::Browser] {
+        let mut app = App::demo();
+        app.set_platform(platform);
+        app.set_focus(Pane::Composer);
+        app.composer.set_text("ab");
+        app.composer.set_cursor(1);
+        app.open_menu_by_key();
+        let index = match &app.modal {
+            Some(Modal::Menu(menu)) => menu
+                .items
+                .iter()
+                .position(|item| {
+                    item.label == "Line break" && item.run == Some(Run::Do(Action::Newline))
+                })
+                .expect("\"Line break\" entry in composer menu"),
+            other => panic!("expected composer menu, got {other:?}"),
+        };
+        app.run_menu_at(index);
+        assert!(app.modal.is_none());
+        assert_eq!(app.composer.text(), "a\nb", "{platform:?}");
+        assert_eq!(app.composer.cursor(), 2, "{platform:?}");
+    }
+}
+
+/// Exhaustive modal variant name so any new `Modal` variant fails to compile here until
+/// the fixture table below covers it.
+fn modal_variant(modal: &Modal) -> &'static str {
+    match modal {
+        Modal::Login(_) => "Login",
+        Modal::Recovery(_) => "Recovery",
+        Modal::Emoji(_) => "Emoji",
+        Modal::Settings(_) => "Settings",
+        Modal::Verify(_) => "Verify",
+        Modal::Palette(_) => "Palette",
+        Modal::Search(_) => "Search",
+        Modal::GlobalSearch(_) => "GlobalSearch",
+        Modal::New(_) => "New",
+        Modal::RoomInfo(_) => "RoomInfo",
+        Modal::UserInfo(_) => "UserInfo",
+        Modal::OwnProfile(_) => "OwnProfile",
+        Modal::Menu(_) => "Menu",
+        Modal::Keybinds(_) => "Keybinds",
+        Modal::IgnoredUsers(_) => "IgnoredUsers",
+        Modal::Report(_) => "Report",
+        Modal::Pinned(_) => "Pinned",
+        Modal::ReasonConfirm(_) => "ReasonConfirm",
+        Modal::Sessions(_) => "Sessions",
+        Modal::Keys(_) => "Keys",
+        Modal::PollForm(_) => "PollForm",
+        Modal::PollVote(_) => "PollVote",
+        Modal::Stickers(_) => "Stickers",
+        Modal::Details(_) => "Details",
+        Modal::Threads(_) => "Threads",
+        Modal::Keywords(_) => "Keywords",
+        Modal::Doctor(_) => "Doctor",
+        Modal::Saved(_) => "Saved",
+        Modal::Collect(_) => "Collect",
+    }
+}
+
+/// Captures the observable popup state, including sub-states that `Debug` omits or redacts.
+fn popup_state(app: &App) -> String {
+    let detail = match &app.modal {
+        None => "None".to_owned(),
+        Some(modal) => {
+            let tag = modal_variant(modal);
+            let sub = match modal {
+                Modal::Login(f) => format!("busy={}", f.busy.is_some()),
+                Modal::Recovery(f) => format!("busy={}", f.busy),
+                Modal::Settings(m) => format!("editing={}", m.editing.is_some()),
+                Modal::Keybinds(e) => format!(
+                    "stage={}",
+                    match e.stage {
+                        EditorStage::Browse => "Browse",
+                        EditorStage::Capture => "Capture",
+                        EditorStage::Conflict { .. } => "Conflict",
+                    }
+                ),
+                Modal::New(p) => format!("stage={:?},busy={}", p.stage, p.busy.is_some()),
+                Modal::RoomInfo(i) => {
+                    let addr_confirm = matches!(
+                        &i.setting_view,
+                        Some(SettingSubview::Addresses {
+                            confirm_delete: Some(_),
+                            ..
+                        })
+                    );
+                    format!(
+                        "editing={},ban={},role={},setting_view={},addr_confirm={},confirm={},filter_empty={}",
+                        i.editing.is_some(),
+                        i.ban_prompt.is_some(),
+                        i.role_chooser.is_some(),
+                        i.setting_view.is_some(),
+                        addr_confirm,
+                        i.confirm.is_some(),
+                        i.filter.is_empty()
+                    )
+                }
+                Modal::UserInfo(u) => format!(
+                    "busy={},ban={},role={},confirm={}",
+                    u.busy.is_some(),
+                    u.ban_prompt.is_some(),
+                    u.role_chooser.is_some(),
+                    u.confirm.is_some()
+                ),
+                Modal::OwnProfile(p) => format!("busy={}", p.busy.is_some()),
+                Modal::Details(d) => format!("view={:?}", d.view),
+                Modal::Sessions(s) => format!(
+                    "stage={}",
+                    match s.stage {
+                        SessionStage::List => "List",
+                        SessionStage::Rename(_) => "Rename",
+                        SessionStage::SignOut(_) => "SignOut",
+                    }
+                ),
+                Modal::Keys(k) => format!(
+                    "stage={}",
+                    match k.stage {
+                        KeysStage::Status => "Status",
+                        KeysStage::Export(_) => "Export",
+                        KeysStage::Import(_) => "Import",
+                    }
+                ),
+                Modal::Keywords(k) => format!("confirm={}", k.confirm.is_some()),
+                Modal::Saved(s) => format!(
+                    "stage={}",
+                    match s.stage {
+                        crate::saved::Stage::List => "List",
+                        crate::saved::Stage::Remind(_) => "Remind",
+                    }
+                ),
+                Modal::Palette(p) => format!("pick={}", p.pick.is_some()),
+                Modal::Verify(v) => format!("kind={:?}", v.kind),
+                Modal::Emoji(_)
+                | Modal::Search(_)
+                | Modal::GlobalSearch(_)
+                | Modal::Menu(_)
+                | Modal::IgnoredUsers(_)
+                | Modal::Report(_)
+                | Modal::Pinned(_)
+                | Modal::ReasonConfirm(_)
+                | Modal::PollForm(_)
+                | Modal::PollVote(_)
+                | Modal::Stickers(_)
+                | Modal::Threads(_)
+                | Modal::Doctor(_)
+                | Modal::Collect(_) => String::new(),
+            };
+            format!("Some({tag}:{sub})")
+        }
+    };
+    format!(
+        "{detail}|help={}|viewer={}|verify_flow={}",
+        app.help_open,
+        app.images.viewer_open(),
+        app.verify.flow.is_some()
+    )
+}
+
+struct Fixture {
+    name: &'static str,
+    setup: fn(&mut App),
+    /// True when the drawn popup has a `HitId::PopupEscape` footer target naming `Esc`.
+    has_esc_footer: bool,
+    /// True when a stray tap on the backdrop must leave the state unchanged.
+    backdrop_ignored: bool,
+}
+
+fn user_info_base() -> UserInfoPopup {
+    UserInfoPopup::new(
+        "@bob:example.org".into(),
+        Some("!room:example.org".into()),
+        Some("Bob".into()),
+        None,
+        false,
+        0,
+        1,
+        1,
+        true,
+    )
+}
+
+fn room_info_base() -> InfoPopup {
+    InfoPopup::new("!room:example.org", "Room", RoomKind::Room)
+}
+
+fn fixtures() -> Vec<Fixture> {
+    vec![
+        // Login: idle (no Esc footer; Esc and backdrop do nothing) and busy (Esc cancels,
+        // footer Esc cancels, backdrop does nothing).
+        Fixture {
+            name: "login idle",
+            setup: |app| app.modal = Some(Modal::Login(LoginForm::new(None))),
+            has_esc_footer: false,
+            backdrop_ignored: true,
+        },
+        Fixture {
+            name: "login busy",
+            setup: |app| {
+                let mut form = LoginForm::new(None);
+                form.busy = Some("Logging in…".into());
+                app.modal = Some(Modal::Login(form));
+            },
+            has_esc_footer: true,
+            backdrop_ignored: true,
+        },
+        // Recovery: idle and busy (Esc & footer close, backdrop does nothing).
+        Fixture {
+            name: "recovery idle",
+            setup: |app| app.modal = Some(Modal::Recovery(RecoveryForm::default())),
+            has_esc_footer: true,
+            backdrop_ignored: true,
+        },
+        Fixture {
+            name: "recovery busy",
+            setup: |app| {
+                app.modal = Some(Modal::Recovery(RecoveryForm {
+                    busy: true,
+                    ..RecoveryForm::default()
+                }));
+            },
+            has_esc_footer: true,
+            backdrop_ignored: true,
+        },
+        // Verify: status, running set-up (no buttons, only footer Esc), and compare flow
+        // (backdrop does nothing on all).
+        Fixture {
+            name: "verify status",
+            setup: |app| app.modal = Some(Modal::Verify(VerifyPopup::status())),
+            has_esc_footer: true,
+            backdrop_ignored: true,
+        },
+        Fixture {
+            name: "verify set-up running",
+            setup: |app| {
+                app.verify.setting_up = true;
+                app.modal = Some(Modal::Verify(VerifyPopup::set_up()));
+            },
+            has_esc_footer: true,
+            backdrop_ignored: true,
+        },
+        Fixture {
+            name: "verify compare flow",
+            setup: |app| {
+                app.verify.flow = Some(VerifyUpdate {
+                    flow: 1,
+                    peer: "phone".into(),
+                    own: true,
+                    this_device: true,
+                    peer_verified: false,
+                    stage: VerifyStage::Compare {
+                        emoji: Vec::new(),
+                        decimals: (1, 2, 3),
+                    },
+                });
+                app.modal = Some(Modal::Verify(VerifyPopup::flow()));
+            },
+            has_esc_footer: true,
+            backdrop_ignored: true,
+        },
+        // Settings: browsing (closes) and editing a text value (steps back to browse).
+        Fixture {
+            name: "settings browse",
+            setup: |app| app.modal = Some(Modal::Settings(SettingsMenu::default())),
+            has_esc_footer: true,
+            backdrop_ignored: false,
+        },
+        Fixture {
+            name: "settings editing",
+            setup: |app| {
+                app.modal = Some(Modal::Settings(SettingsMenu {
+                    editing: Some(LineEdit::from("~/Downloads")),
+                    ..SettingsMenu::default()
+                }));
+            },
+            has_esc_footer: true,
+            backdrop_ignored: false,
+        },
+        // Keybinds: browse (closes), capture (steps back), conflict (steps back).
+        Fixture {
+            name: "keybinds browse",
+            setup: |app| {
+                app.modal = Some(Modal::Keybinds(Editor::new_on(
+                    &Keymap::default(),
+                    app.platform,
+                )));
+            },
+            has_esc_footer: true,
+            backdrop_ignored: false,
+        },
+        Fixture {
+            name: "keybinds capture",
+            setup: |app| {
+                let mut ed = Editor::new_on(&Keymap::default(), app.platform);
+                ed.stage = EditorStage::Capture;
+                app.modal = Some(Modal::Keybinds(ed));
+            },
+            has_esc_footer: true,
+            backdrop_ignored: false,
+        },
+        Fixture {
+            name: "keybinds conflict",
+            setup: |app| {
+                let mut ed = Editor::new_on(&Keymap::default(), app.platform);
+                ed.stage = EditorStage::Conflict {
+                    code: KeyCode::Char('x'),
+                    mods: KeyModifiers::CONTROL,
+                    displaced: Action::ToggleSidebar,
+                };
+                app.modal = Some(Modal::Keybinds(ed));
+            },
+            has_esc_footer: true,
+            backdrop_ignored: false,
+        },
+        // New: Choose (closes), non-single sub-stage (steps back to Choose), Preview from
+        // Browse (steps back to Browse).
+        Fixture {
+            name: "new choose",
+            setup: |app| app.modal = Some(Modal::New(Box::new(NewPopup::new(NewStage::Choose)))),
+            has_esc_footer: true,
+            backdrop_ignored: false,
+        },
+        Fixture {
+            name: "new sub-stage back to choose",
+            setup: |app| {
+                let mut popup = NewPopup::new(NewStage::Choose);
+                popup.go(NewStage::Join);
+                app.modal = Some(Modal::New(Box::new(popup)));
+            },
+            has_esc_footer: true,
+            backdrop_ignored: false,
+        },
+        Fixture {
+            name: "new preview from browse",
+            setup: |app| {
+                let mut popup = NewPopup::new(NewStage::Browse);
+                popup.go(NewStage::Preview);
+                popup.preview_from_browse = true;
+                app.modal = Some(Modal::New(Box::new(popup)));
+            },
+            has_esc_footer: true,
+            backdrop_ignored: false,
+        },
+        // RoomInfo: main (closes), editing row, ban prompt, role chooser, setting view.
+        Fixture {
+            name: "room info main",
+            setup: |app| app.modal = Some(Modal::RoomInfo(Box::new(room_info_base()))),
+            has_esc_footer: true,
+            backdrop_ignored: false,
+        },
+        Fixture {
+            name: "room info editing",
+            setup: |app| {
+                let mut info = room_info_base();
+                info.editing = Some((InfoRow::Topic, LineEdit::from("hi")));
+                app.modal = Some(Modal::RoomInfo(Box::new(info)));
+            },
+            has_esc_footer: true,
+            backdrop_ignored: false,
+        },
+        Fixture {
+            name: "room info ban prompt",
+            setup: |app| {
+                let mut info = room_info_base();
+                info.ban_prompt = Some(BanPrompt::new("@bob:example.org".into(), "Bob".into()));
+                app.modal = Some(Modal::RoomInfo(Box::new(info)));
+            },
+            has_esc_footer: true,
+            backdrop_ignored: false,
+        },
+        Fixture {
+            name: "room info role chooser",
+            setup: |app| {
+                let mut info = room_info_base();
+                info.role_chooser = Some(RoleChooser::new(&RoomMember::default(), true, 100, 1));
+                app.modal = Some(Modal::RoomInfo(Box::new(info)));
+            },
+            has_esc_footer: true,
+            backdrop_ignored: false,
+        },
+        Fixture {
+            name: "room info setting view",
+            setup: |app| {
+                let mut info = room_info_base();
+                info.setting_view = Some(SettingSubview::EncryptConfirm {
+                    confirm: LineEdit::new(),
+                    focus: 0,
+                    error: None,
+                });
+                app.modal = Some(Modal::RoomInfo(Box::new(info)));
+            },
+            has_esc_footer: true,
+            backdrop_ignored: false,
+        },
+        Fixture {
+            name: "room info confirm",
+            setup: |app| {
+                let mut info = room_info_base();
+                info.confirm = Some(Confirm::Leave);
+                app.modal = Some(Modal::RoomInfo(Box::new(info)));
+            },
+            has_esc_footer: true,
+            backdrop_ignored: false,
+        },
+        Fixture {
+            name: "room info filter",
+            setup: |app| {
+                let mut info = room_info_base();
+                info.filter = LineEdit::from("bob");
+                app.modal = Some(Modal::RoomInfo(Box::new(info)));
+            },
+            has_esc_footer: true,
+            backdrop_ignored: false,
+        },
+        Fixture {
+            name: "room info addresses confirm delete",
+            setup: |app| {
+                let mut info = room_info_base();
+                info.setting_view = Some(SettingSubview::Addresses {
+                    input: LineEdit::new(),
+                    focus: 0,
+                    selected: 0,
+                    confirm_delete: Some("#old:example.org".into()),
+                    error: None,
+                    notice: None,
+                });
+                app.modal = Some(Modal::RoomInfo(Box::new(info)));
+            },
+            has_esc_footer: true,
+            backdrop_ignored: false,
+        },
+        // UserInfo: idle (closes), ban/role/confirm sub-states (step back), busy (Esc &
+        // footer close; backdrop does nothing).
+        Fixture {
+            name: "user info idle",
+            setup: |app| app.modal = Some(Modal::UserInfo(Box::new(user_info_base()))),
+            has_esc_footer: true,
+            backdrop_ignored: false,
+        },
+        Fixture {
+            name: "user info ban prompt",
+            setup: |app| {
+                let mut popup = user_info_base();
+                popup.ban_prompt = Some(BanPrompt::new("@bob:example.org".into(), "Bob".into()));
+                app.modal = Some(Modal::UserInfo(Box::new(popup)));
+            },
+            has_esc_footer: true,
+            backdrop_ignored: false,
+        },
+        Fixture {
+            name: "user info role chooser",
+            setup: |app| {
+                let mut popup = user_info_base();
+                popup.role_chooser = Some(RoleChooser::new(&RoomMember::default(), true, 100, 1));
+                app.modal = Some(Modal::UserInfo(Box::new(popup)));
+            },
+            has_esc_footer: true,
+            backdrop_ignored: false,
+        },
+        Fixture {
+            name: "user info confirm",
+            setup: |app| {
+                let mut popup = user_info_base();
+                popup.confirm = Some(Confirm::Leave);
+                app.modal = Some(Modal::UserInfo(Box::new(popup)));
+            },
+            has_esc_footer: true,
+            backdrop_ignored: false,
+        },
+        Fixture {
+            name: "user info busy",
+            setup: |app| {
+                let mut popup = user_info_base();
+                popup.busy = Some("Working…");
+                app.modal = Some(Modal::UserInfo(Box::new(popup)));
+            },
+            has_esc_footer: true,
+            backdrop_ignored: true,
+        },
+        // OwnProfile: idle (closes) and busy (Esc, footer tap, and backdrop all wait —
+        // leaving the state unchanged, asserted explicitly below).
+        Fixture {
+            name: "own profile idle",
+            setup: |app| {
+                app.modal = Some(Modal::OwnProfile(OwnProfilePopup::new(
+                    Some("@me:example.org".into()),
+                    None,
+                )));
+            },
+            has_esc_footer: true,
+            backdrop_ignored: false,
+        },
+        Fixture {
+            name: "own profile busy",
+            setup: |app| {
+                let mut form = OwnProfilePopup::new(Some("@me:example.org".into()), None);
+                form.busy = Some("Saving…");
+                app.modal = Some(Modal::OwnProfile(form));
+            },
+            has_esc_footer: true,
+            backdrop_ignored: true,
+        },
+        // Details: Facts view (closes) and Source view (flips back to Facts).
+        Fixture {
+            name: "details facts",
+            setup: |app| {
+                let msg = Message {
+                    id: "m".into(),
+                    body: "hello".into(),
+                    ..Message::default()
+                };
+                app.modal = Some(Modal::Details(Box::new(DetailsPopup::new(
+                    &msg, true, true, 1,
+                ))));
+            },
+            has_esc_footer: true,
+            backdrop_ignored: false,
+        },
+        Fixture {
+            name: "details source",
+            setup: |app| {
+                let msg = Message {
+                    id: "m".into(),
+                    body: "hello".into(),
+                    ..Message::default()
+                };
+                let mut details = DetailsPopup::new(&msg, true, true, 1);
+                details.flip();
+                app.modal = Some(Modal::Details(Box::new(details)));
+            },
+            has_esc_footer: true,
+            backdrop_ignored: false,
+        },
+        // Remaining Modal variants.
+        Fixture {
+            name: "emoji picker",
+            setup: |app| {
+                app.modal = Some(Modal::Emoji(EmojiPicker::for_reaction(
+                    0,
+                    "$event:example.org".into(),
+                )));
+            },
+            has_esc_footer: true,
+            backdrop_ignored: false,
+        },
+        Fixture {
+            name: "palette",
+            setup: |app| app.perform(Action::OpenPalette),
+            has_esc_footer: true,
+            backdrop_ignored: false,
+        },
+        Fixture {
+            name: "palette picker",
+            setup: |app| {
+                let items = vec![PickItem {
+                    id: "!r:example.org".into(),
+                    name: "Room".into(),
+                    hint: None,
+                    category: Category::Room,
+                }];
+                let target = ForwardTarget {
+                    from_room_id: "!here:example.org".into(),
+                    event_id: "$e".into(),
+                    preview: "hi".into(),
+                };
+                app.modal = Some(Modal::Palette(Palette::open_pick(
+                    &items,
+                    RoomPick::Forward(target),
+                )));
+            },
+            has_esc_footer: true,
+            backdrop_ignored: false,
+        },
+        Fixture {
+            name: "find in room",
+            setup: |app| {
+                app.screen = ratatui::layout::Rect::new(0, 0, 100, 30);
+                app.perform(Action::Search);
+            },
+            has_esc_footer: true,
+            backdrop_ignored: false,
+        },
+        Fixture {
+            name: "global search",
+            setup: |app| app.modal = Some(Modal::GlobalSearch(GlobalSearch::new(1))),
+            has_esc_footer: true,
+            backdrop_ignored: false,
+        },
+        Fixture {
+            name: "context menu",
+            setup: |app| {
+                app.set_focus(Pane::Composer);
+                app.open_menu_by_key();
+            },
+            has_esc_footer: false,
+            backdrop_ignored: false,
+        },
+        Fixture {
+            name: "ignored users",
+            setup: |app| {
+                app.modal = Some(Modal::IgnoredUsers(IgnoredUsersPopup::new(&[
+                    "@bob:example.org".to_owned(),
+                ])));
+            },
+            has_esc_footer: true,
+            backdrop_ignored: false,
+        },
+        Fixture {
+            name: "report form",
+            setup: |app| {
+                app.modal = Some(Modal::Report(ReportForm::new(
+                    "!room:example.org".into(),
+                    "$e".into(),
+                    Some("@bob:example.org".into()),
+                    "Bob".into(),
+                    false,
+                )));
+            },
+            has_esc_footer: true,
+            backdrop_ignored: false,
+        },
+        Fixture {
+            name: "pinned popup",
+            setup: |app| {
+                app.modal = Some(Modal::Pinned(PinnedPopup::open(
+                    "!room:example.org".into(),
+                    "Room".into(),
+                    true,
+                )));
+            },
+            has_esc_footer: true,
+            backdrop_ignored: false,
+        },
+        Fixture {
+            name: "reason confirm",
+            setup: |app| {
+                app.modal = Some(Modal::ReasonConfirm(ReasonConfirmPopup::ban(
+                    "!room:example.org".into(),
+                    "@bob:example.org".into(),
+                    "Bob".into(),
+                )));
+            },
+            has_esc_footer: true,
+            backdrop_ignored: false,
+        },
+        Fixture {
+            name: "sessions list",
+            setup: |app| app.modal = Some(Modal::Sessions(Box::default())),
+            has_esc_footer: true,
+            backdrop_ignored: false,
+        },
+        Fixture {
+            name: "sessions rename",
+            setup: |app| {
+                app.modal = Some(Modal::Sessions(Box::new(SessionsPopup {
+                    stage: SessionStage::Rename(Rename {
+                        device_id: "DEV".into(),
+                        name: LineEdit::from("laptop"),
+                        request: None,
+                        error: None,
+                    }),
+                    ..SessionsPopup::default()
+                })));
+            },
+            has_esc_footer: true,
+            backdrop_ignored: false,
+        },
+        Fixture {
+            name: "sessions sign out",
+            setup: |app| {
+                app.modal = Some(Modal::Sessions(Box::new(SessionsPopup {
+                    stage: SessionStage::SignOut(SignOut {
+                        device_id: "DEV".into(),
+                        label: "laptop".into(),
+                        request: None,
+                        password: None,
+                        web: None,
+                        error: None,
+                        on_confirm: false,
+                    }),
+                    ..SessionsPopup::default()
+                })));
+            },
+            has_esc_footer: true,
+            backdrop_ignored: false,
+        },
+        Fixture {
+            name: "keys status",
+            setup: |app| {
+                app.modal = Some(Modal::Keys(Box::new(KeysPopup {
+                    stage: KeysStage::Status,
+                    focus: None,
+                })));
+            },
+            has_esc_footer: true,
+            backdrop_ignored: false,
+        },
+        Fixture {
+            name: "keys export",
+            setup: |app| {
+                app.modal = Some(Modal::Keys(Box::new(KeysPopup {
+                    stage: KeysStage::Export(ExportForm::new(Path::new("keys.txt"))),
+                    focus: None,
+                })));
+            },
+            has_esc_footer: true,
+            backdrop_ignored: false,
+        },
+        Fixture {
+            name: "keys import",
+            setup: |app| {
+                app.modal = Some(Modal::Keys(Box::new(KeysPopup {
+                    stage: KeysStage::Import(ImportForm::new()),
+                    focus: None,
+                })));
+            },
+            has_esc_footer: true,
+            backdrop_ignored: false,
+        },
+        Fixture {
+            name: "poll form",
+            setup: |app| {
+                app.modal = Some(Modal::PollForm(PollFormPopup::create(
+                    "!room:example.org".into(),
+                    "Lunch?",
+                )));
+            },
+            has_esc_footer: true,
+            backdrop_ignored: false,
+        },
+        Fixture {
+            name: "poll vote",
+            setup: |app| {
+                let poll = PollInfo {
+                    question: "Lunch?".into(),
+                    max_selections: 1,
+                    answers: vec![PollAnswer {
+                        id: "a".into(),
+                        text: "Pizza".into(),
+                        votes: 0,
+                        own: false,
+                    }],
+                    ..PollInfo::default()
+                };
+                app.modal = Some(Modal::PollVote(PollVotePopup::from_poll(
+                    "!room:example.org".into(),
+                    "$poll".into(),
+                    &poll,
+                )));
+            },
+            has_esc_footer: true,
+            backdrop_ignored: false,
+        },
+        Fixture {
+            name: "stickers",
+            setup: |app| {
+                let catalog = EmoteCatalog {
+                    packs: vec![EmotePack {
+                        id: "!room:example.org".into(),
+                        name: "Pack".into(),
+                        emojis: Vec::new(),
+                        stickers: vec![StickerItem {
+                            shortcode: "cat".into(),
+                            name: "cat".into(),
+                            url: "mxc://example.org/cat".into(),
+                            pack_name: "Pack".into(),
+                            dimensions: None,
+                            size: None,
+                            mime: None,
+                        }],
+                    }],
+                };
+                app.modal = Some(Modal::Stickers(StickerPicker::new(
+                    "!room:example.org".into(),
+                    "",
+                    &catalog,
+                    false,
+                )));
+            },
+            has_esc_footer: true,
+            backdrop_ignored: false,
+        },
+        Fixture {
+            name: "threads",
+            setup: |app| {
+                app.modal = Some(Modal::Threads(ThreadsPopup::new(
+                    "!room:example.org".into(),
+                    "Room".into(),
+                    1,
+                    vec![ThreadInfo {
+                        root: "$a".into(),
+                        sender: "Ann".into(),
+                        text: "hi".into(),
+                        replies: 1,
+                        latest_sender: None,
+                        latest_when: None,
+                        unread: false,
+                        mine: false,
+                    }],
+                    false,
+                )));
+            },
+            has_esc_footer: true,
+            backdrop_ignored: false,
+        },
+        Fixture {
+            name: "keywords",
+            setup: |app| {
+                app.modal = Some(Modal::Keywords(KeywordsPopup::new(Some((
+                    vec!["lunch".into()],
+                    1,
+                )))));
+            },
+            has_esc_footer: true,
+            backdrop_ignored: false,
+        },
+        Fixture {
+            name: "keywords confirm",
+            setup: |app| {
+                let mut popup = KeywordsPopup::new(Some((vec!["lunch".into()], 1)));
+                popup.confirm = Some("lunch".into());
+                app.modal = Some(Modal::Keywords(popup));
+            },
+            has_esc_footer: true,
+            backdrop_ignored: false,
+        },
+        Fixture {
+            name: "doctor",
+            setup: |app| app.perform(Action::Doctor),
+            has_esc_footer: true,
+            backdrop_ignored: false,
+        },
+        Fixture {
+            name: "saved list",
+            setup: |app| app.modal = Some(Modal::Saved(SavedPopup::list())),
+            has_esc_footer: true,
+            backdrop_ignored: false,
+        },
+        Fixture {
+            name: "saved remind form",
+            setup: |app| {
+                app.modal = Some(Modal::Saved(SavedPopup::form(RemindForm::new(
+                    "!room:example.org".into(),
+                    "$e".into(),
+                    true,
+                ))));
+            },
+            has_esc_footer: true,
+            backdrop_ignored: false,
+        },
+        Fixture {
+            name: "saved remind form from list",
+            setup: |app| {
+                let mut popup = SavedPopup::list();
+                popup.stage = crate::saved::Stage::Remind(Box::new(RemindForm::new(
+                    "!room:example.org".into(),
+                    "$e".into(),
+                    true,
+                )));
+                popup.form_only = false;
+                app.modal = Some(Modal::Saved(popup));
+            },
+            has_esc_footer: true,
+            backdrop_ignored: false,
+        },
+        Fixture {
+            name: "collect archive asking",
+            setup: |app| {
+                let (handle, _commands) = MatrixHandle::for_test();
+                app.matrix = Some(handle);
+                app.focus = Pane::Timeline;
+                app.timeline.selected = Some(0);
+                app.perform(Action::ArchiveRoom);
+            },
+            has_esc_footer: true,
+            backdrop_ignored: false,
+        },
+        // Non-modal overlays: Help (has Esc footer + backdrop) and Picture viewer
+        // (backdrop covers the whole area).
+        Fixture {
+            name: "help overlay",
+            setup: |app| app.help_open = true,
+            has_esc_footer: true,
+            backdrop_ignored: false,
+        },
+        Fixture {
+            name: "picture viewer",
+            setup: |app| {
+                app.images.open_viewer(&ImageInfo {
+                    key: DEMO_IMAGE.to_owned(),
+                    source: ImageSource::Demo,
+                    name: "photo.png".to_owned(),
+                    caption: None,
+                    dimensions: Some((10, 10)),
+                    size: Some(10),
+                    sticker: false,
+                });
+            },
+            has_esc_footer: false,
+            backdrop_ignored: false,
+        },
+    ]
+}
+
+fn find_backdrop_cell(app: &App, width: u16, height: u16) -> (u16, u16) {
+    // Check corners first (fast path; Backdrop is always uncovered at (0, 0) for every
+    // centered popup, and everywhere for the picture viewer).
+    for (x, y) in [
+        (0, 0),
+        (width - 1, 0),
+        (0, height - 1),
+        (width - 1, height - 1),
+    ] {
+        if app.hits.at(x, y) == Some(HitId::Backdrop) {
+            return (x, y);
+        }
+    }
+    for y in 0..height {
+        for x in 0..width {
+            if app.hits.at(x, y) == Some(HitId::Backdrop) {
+                return (x, y);
+            }
+        }
+    }
+    panic!("no Backdrop hit cell found");
+}
+
+/// Across every popup state (every `Modal` variant + sub-states, help, viewer) on both
+/// platforms: Esc and a tap on the footer's `Esc` part leave the same state; a backdrop
+/// tap leaves that state too except on Login, Recovery, Verify and busy
+/// UserInfo/OwnProfile (where it does nothing); and at 40 columns the footer's `Esc`
+/// part is drawn and works.
+#[test]
+fn every_popup_escape_footer_tap_and_backdrop_agree_and_fit_narrow() {
+    let mut seen = BTreeSet::new();
+    for platform in [Platform::Terminal, Platform::Browser] {
+        for fixture in fixtures() {
+            let label = format!("{} ({platform:?})", fixture.name);
+            let make = || {
+                let mut app = App::demo();
+                app.set_platform(platform);
+                (fixture.setup)(&mut app);
+                app
+            };
+
+            // 1. Esc
+            let mut app_esc = make();
+            assert!(
+                app_esc.modal.is_some() || app_esc.help_open || app_esc.images.viewer_open(),
+                "{label}: fixture failed to open any modal or overlay"
+            );
+            if let Some(modal) = &app_esc.modal {
+                seen.insert(modal_variant(modal));
+            }
+            let before = popup_state(&app_esc);
+            let _ = render(&mut app_esc, 100, 35);
+            esc(&mut app_esc);
+            let after_esc = popup_state(&app_esc);
+            // Only idle Login and busy OwnProfile intentionally wait on Esc; every other
+            // fixture must change state (step back or close) so no fixture proves nothing.
+            if matches!(fixture.name, "login idle" | "own profile busy") {
+                assert_eq!(
+                    after_esc, before,
+                    "{label}: Esc should leave state unchanged"
+                );
+            } else {
+                assert_ne!(after_esc, before, "{label}: Esc did not change popup state");
+            }
+
+            // 2. Footer Esc tap (wide)
+            let mut wide_footer = String::new();
+            let mut app_footer = make();
+            let term_wide = render(&mut app_footer, 100, 35);
+            if fixture.has_esc_footer {
+                let rect = app_footer
+                    .hits
+                    .last_rect_of(HitId::PopupEscape)
+                    .unwrap_or_else(|| panic!("{label}: missing HitId::PopupEscape at 100 cols"));
+                assert_eq!(
+                    rect.height, 1,
+                    "{label}: PopupEscape rect must be a single border row: {rect:?}"
+                );
+                let text = cells_text(&term_wide, rect);
+                let trimmed = text.trim();
+                assert!(
+                    trimmed.contains("Esc")
+                        && !trimmed.contains('·')
+                        && !trimmed.contains('─')
+                        && !trimmed.contains('╰')
+                        && !trimmed.contains('╯'),
+                    "{label}: PopupEscape rect at 100 cols must cover only the Esc part, got {text:?}"
+                );
+                wide_footer = border_footer(&label, &app_footer, &term_wide, rect.y);
+                let cx = rect.x + rect.width / 2;
+                assert_eq!(
+                    app_footer.hits.at(cx, rect.y),
+                    Some(HitId::PopupEscape),
+                    "{label}: click target ({cx}, {}) at 100 cols did not hit PopupEscape",
+                    rect.y
+                );
+                click(&mut app_footer, cx, rect.y);
+                assert_eq!(
+                    popup_state(&app_footer),
+                    after_esc,
+                    "{label}: footer Esc tap diverged from Esc"
+                );
+            } else {
+                assert!(
+                    app_footer.hits.last_rect_of(HitId::PopupEscape).is_none(),
+                    "{label}: unexpected HitId::PopupEscape"
+                );
+            }
+
+            // 3. Backdrop tap
+            let mut app_bg = make();
+            let _ = render(&mut app_bg, 100, 35);
+            let (bx, by) = if matches!(app_bg.modal, Some(Modal::Menu(_))) {
+                // Context menu closes on any click outside its overlay/items.
+                (99, 34)
+            } else {
+                find_backdrop_cell(&app_bg, 100, 35)
+            };
+            click(&mut app_bg, bx, by);
+            let expected_bg = if fixture.backdrop_ignored {
+                &before
+            } else {
+                &after_esc
+            };
+            assert_eq!(
+                &popup_state(&app_bg),
+                expected_bg,
+                "{label}: backdrop tap mismatch (backdrop_ignored={})",
+                fixture.backdrop_ignored
+            );
+
+            // 4. Narrow 40-column screen: the footer's Esc part is drawn and works.
+            if fixture.has_esc_footer {
+                let mut app_narrow = make();
+                let term_narrow = render(&mut app_narrow, 40, 30);
+                let rect = app_narrow
+                    .hits
+                    .last_rect_of(HitId::PopupEscape)
+                    .unwrap_or_else(|| panic!("{label}: missing HitId::PopupEscape at 40 cols"));
+                assert_eq!(
+                    rect.height, 1,
+                    "{label}: 40-col PopupEscape rect must be a single border row: {rect:?}"
+                );
+                let text = cells_text(&term_narrow, rect);
+                let trimmed = text.trim();
+                assert!(
+                    trimmed.contains("Esc")
+                        && !trimmed.contains('·')
+                        && !trimmed.contains('─')
+                        && !trimmed.contains('╰')
+                        && !trimmed.contains('╯'),
+                    "{label}: at 40 cols PopupEscape rect must cover only the Esc part, got {text:?}"
+                );
+                // The footer is drawn whole, as at 100 cols, or where it does not fit,
+                // its Esc part alone; never cut. (The help's footer names scrolling
+                // only where it scrolls, which may be at 40 cols alone.)
+                let narrow_footer = border_footer(&label, &app_narrow, &term_narrow, rect.y);
+                if narrow_footer.contains('·') {
+                    if wide_footer.contains('·') {
+                        assert_eq!(
+                            narrow_footer, wide_footer,
+                            "{label}: at 40 cols the whole footer differs from the one at 100 cols"
+                        );
+                    }
+                } else {
+                    assert_eq!(
+                        narrow_footer.trim(),
+                        trimmed,
+                        "{label}: at 40 cols the collapsed footer drew extra text: {narrow_footer:?}"
+                    );
+                }
+                let cx = rect.x + rect.width / 2;
+                assert_eq!(
+                    app_narrow.hits.at(cx, rect.y),
+                    Some(HitId::PopupEscape),
+                    "{label}: click target ({cx}, {}) at 40 cols did not hit PopupEscape",
+                    rect.y
+                );
+                click(&mut app_narrow, cx, rect.y);
+                assert_eq!(
+                    popup_state(&app_narrow),
+                    after_esc,
+                    "{label}: 40-col footer Esc tap diverged from Esc"
+                );
+            }
+        }
+    }
+
+    let all: BTreeSet<&str> = [
+        "Login",
+        "Recovery",
+        "Emoji",
+        "Settings",
+        "Verify",
+        "Palette",
+        "Search",
+        "GlobalSearch",
+        "New",
+        "RoomInfo",
+        "UserInfo",
+        "OwnProfile",
+        "Menu",
+        "Keybinds",
+        "IgnoredUsers",
+        "Report",
+        "Pinned",
+        "ReasonConfirm",
+        "Sessions",
+        "Keys",
+        "PollForm",
+        "PollVote",
+        "Stickers",
+        "Details",
+        "Threads",
+        "Keywords",
+        "Doctor",
+        "Saved",
+        "Collect",
+    ]
+    .into();
+    assert_eq!(seen, all, "every Modal variant must have a fixture");
+}
+
+#[test]
+fn composer_menu_has_line_break_next_to_clear_draft() {
+    let items = menu::composer_items(true, false, false, true, &Keymap::default());
+    let labels: Vec<&str> = items.iter().map(|i| i.label.as_str()).collect();
+    let lb = labels.iter().position(|&l| l == "Line break").unwrap();
+    let cd = labels.iter().position(|&l| l == "Clear draft").unwrap();
+    assert_eq!(
+        lb + 1,
+        cd,
+        "Line break should sit next to Clear draft: {labels:?}"
+    );
+}
+
+/// In Keybinds capture, a modified Esc (Alt-Esc, Shift-Esc) is still captured as a
+/// binding (or conflict), while plain Esc steps back to Browse; in Conflict, Esc also
+/// steps back to Browse and clears feedback.
+#[test]
+fn keybinds_capture_takes_modified_esc_and_plain_esc_steps_back() {
+    let mut app = App::demo();
+    let mut ed = Editor::new_on(&app.keymap, app.platform);
+    // Pick the first row in Capture stage and press Alt-Esc.
+    let target = ed.current_row().expect("at least one keybind row");
+    ed.stage = EditorStage::Capture;
+    app.modal = Some(Modal::Keybinds(ed));
+
+    app.on_event(InputEvent::Key(KeyEvent::new(
+        KeyCode::Esc,
+        KeyModifiers::ALT,
+    )));
+    match &app.modal {
+        Some(Modal::Keybinds(ed)) => match &ed.stage {
+            EditorStage::Browse => {
+                assert_eq!(
+                    app.keymap.lookup(
+                        target.context,
+                        KeyEvent::new(KeyCode::Esc, KeyModifiers::ALT)
+                    ),
+                    Some(target.action),
+                    "Alt-Esc in capture should rebind the selected action"
+                );
+            }
+            EditorStage::Conflict { code, mods, .. } => {
+                assert_eq!((*code, *mods), (KeyCode::Esc, KeyModifiers::ALT));
+            }
+            EditorStage::Capture => panic!("Alt-Esc left Keybinds stuck in Capture"),
+        },
+        other => panic!("Alt-Esc in capture unexpectedly closed Keybinds: {other:?}"),
+    }
+
+    // Pressing Shift-Esc in capture is also captured rather than cancelling.
+    if let Some(Modal::Keybinds(ed)) = &mut app.modal {
+        ed.stage = EditorStage::Capture;
+        ed.feedback = None;
+    }
+    app.on_event(InputEvent::Key(KeyEvent::new(
+        KeyCode::Esc,
+        KeyModifiers::SHIFT,
+    )));
+    match &app.modal {
+        Some(Modal::Keybinds(ed)) => match &ed.stage {
+            EditorStage::Browse => {
+                assert_eq!(
+                    app.keymap.lookup(
+                        target.context,
+                        KeyEvent::new(KeyCode::Esc, KeyModifiers::SHIFT)
+                    ),
+                    Some(target.action),
+                    "Shift-Esc in capture should rebind the selected action"
+                );
+            }
+            EditorStage::Conflict { code, mods, .. } => {
+                assert_eq!((*code, *mods), (KeyCode::Esc, KeyModifiers::SHIFT));
+            }
+            EditorStage::Capture => panic!("Shift-Esc left Keybinds stuck in Capture"),
+        },
+        other => panic!("Shift-Esc in capture unexpectedly closed Keybinds: {other:?}"),
+    }
+
+    // Plain Esc in Capture cancels back to Browse without altering bindings: plain Esc
+    // means what it meant before, and nothing else changed either.
+    let plain_esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+    let before_lookup = app.keymap.lookup(target.context, plain_esc);
+    let before_bindings = app.keymap.bindings().to_vec();
+    if let Some(Modal::Keybinds(ed)) = &mut app.modal {
+        ed.stage = EditorStage::Capture;
+        ed.feedback = Some(("press a key".into(), false));
+    }
+    esc(&mut app);
+    match &app.modal {
+        Some(Modal::Keybinds(ed)) => {
+            assert!(matches!(ed.stage, EditorStage::Browse));
+            assert!(ed.feedback.is_none());
+        }
+        other => panic!("plain Esc in capture should step back to Browse, got {other:?}"),
+    }
+    assert_eq!(app.keymap.lookup(target.context, plain_esc), before_lookup);
+    assert_eq!(app.keymap.bindings(), before_bindings.as_slice());
+
+    // Esc in Conflict also steps back to Browse and clears feedback.
+    if let Some(Modal::Keybinds(ed)) = &mut app.modal {
+        ed.stage = EditorStage::Conflict {
+            code: KeyCode::Char('x'),
+            mods: KeyModifiers::CONTROL,
+            displaced: Action::ToggleSidebar,
+        };
+        ed.feedback = Some(("conflict".into(), true));
+    }
+    esc(&mut app);
+    match &app.modal {
+        Some(Modal::Keybinds(ed)) => {
+            assert!(matches!(ed.stage, EditorStage::Browse));
+            assert!(ed.feedback.is_none());
+        }
+        other => panic!("Esc in conflict should step back to Browse, got {other:?}"),
+    }
+}

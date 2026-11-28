@@ -7,6 +7,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear};
 
 use super::hit::{HitId, InputTarget};
+use super::modal::{popup_footer, register_popup_escape};
 use crate::app::App;
 use crate::app::search::SearchBar;
 use crate::text::{truncate, width};
@@ -18,12 +19,14 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, bar: &mut SearchBar) {
         return;
     }
     let rect = Rect::new(area.right() - box_width - 1, area.y + 1, box_width, 3);
+    let footer = "Enter older · ↓ newer · Esc";
+    let (footer_text, esc_span) = popup_footer(footer, box_width.saturating_sub(2) as usize);
     // Clicking anywhere else closes it; the messages stay undimmed.
     app.hits.add(area, HitId::Backdrop);
     app.hits.add(rect, HitId::Overlay);
+    register_popup_escape(app, rect, &footer_text, esc_span);
     let theme = &app.theme;
     frame.render_widget(Clear, rect);
-    let footer = "Enter older · ↓ newer · Esc";
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(theme.style(Role::OverlayBorder))
@@ -33,14 +36,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, bar: &mut SearchBar) {
             theme.style(Role::TitleFocused),
         )))
         .title_bottom(
-            Line::from(Span::styled(
-                format!(
-                    " {} ",
-                    truncate(footer, box_width.saturating_sub(4) as usize)
-                ),
-                theme.style(Role::Muted),
-            ))
-            .right_aligned(),
+            Line::from(Span::styled(footer_text, theme.style(Role::Muted))).right_aligned(),
         );
     let inner = block.inner(rect);
     frame.render_widget(block, rect);

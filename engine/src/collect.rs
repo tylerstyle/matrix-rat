@@ -71,6 +71,9 @@ pub enum Cut {
     Limit,
     /// Older messages could not be loaded (the server did not answer, or refused).
     LoadFailed,
+    /// The text of all of them is more than an archive in the browser holds
+    /// ([`crate::files::LARGE_FILE`]); the newest were kept. Only an archive gets it.
+    Size,
 }
 
 /// What kind of line a message is.

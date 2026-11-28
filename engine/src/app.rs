@@ -13,6 +13,8 @@ mod emotes;
 mod external_editor;
 mod files;
 pub mod global_search;
+#[cfg(test)]
+mod inventory;
 mod keybinds;
 mod keywords;
 #[cfg(test)]
@@ -130,9 +132,20 @@ pub enum OsRequest {
     /// Asked only on [`Platform::Browser`](crate::platform::Platform::Browser): the
     /// terminal takes paths.
     PickFiles { images_only: bool, multiple: bool },
+    /// Save a file through the browser (a downloaded attachment or a room archive): the
+    /// shell builds a `Blob` of `bytes` with `mime` and triggers a download under `name`
+    /// (already cleaned; see `crate::files::safe_name`). Asked only on
+    /// [`Platform::Browser`](crate::platform::Platform::Browser): the terminal writes
+    /// into its download folder.
+    Download {
+        name: String,
+        mime: String,
+        bytes: Vec<u8>,
+    },
 }
 
-/// Hand-written: a link, a file's path and a command line are the user's.
+/// Hand-written: a link, a file's path or name, its bytes and a command line are the
+/// user's.
 impl std::fmt::Debug for OsRequest {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
@@ -151,6 +164,9 @@ impl std::fmt::Debug for OsRequest {
                     .field("images_only", images_only)
                     .field("multiple", multiple)
                     .finish();
+            }
+            Self::Download { bytes, .. } => {
+                return write!(f, "Download({} bytes)", bytes.len());
             }
         })
     }
@@ -1099,6 +1115,12 @@ impl App {
         self.bookmarks.stored = true;
     }
 
+    /// For tests outside `app`: a worker to talk to, as with an account.
+    #[cfg(test)]
+    pub(crate) fn connect_for_test(&mut self, matrix: MatrixHandle) {
+        self.matrix = Some(matrix);
+    }
+
     /// For tests: what was asked to be opened since the last look.
     #[cfg(test)]
     pub(crate) fn take_opened(&mut self) -> Vec<String> {
@@ -1115,7 +1137,8 @@ impl App {
                 | OsRequest::RequestNotificationPermission
                 | OsRequest::Navigate(_)
                 | OsRequest::Reload
-                | OsRequest::PickFiles { .. } => None,
+                | OsRequest::PickFiles { .. }
+                | OsRequest::Download { .. } => None,
             })
             .collect()
     }
@@ -1950,6 +1973,8 @@ impl App {
             popup.clear_user_search();
             popup.clear_dir_search();
         }
+        // Popups that show the session's rooms or messages go with it (an archive or a
+        // catch-up among them: what ran for it was forgotten above).
         if matches!(
             self.modal,
             Some(
@@ -1970,6 +1995,7 @@ impl App {
                     | Modal::Threads(_)
                     | Modal::Keywords(_)
                     | Modal::Saved(_)
+                    | Modal::Collect(_)
             )
         ) {
             self.modal = None;
@@ -3364,16 +3390,19 @@ impl App {
 
             Action::SidebarUp => self.move_sidebar_cursor(-1),
             Action::SidebarDown => self.move_sidebar_cursor(1),
-            Action::SidebarTop => {
-                if !self.visible_rooms().is_empty() {
-                    self.sidebar.cursor = 0;
-                    self.sidebar.reveal_cursor = true;
+            Action::SidebarTop | Action::SidebarBottom => {
+                // From the palette the list may not have the focus: its cursor is
+                // drawn only with it, and a narrow window shows the list only then.
+                if self.focus != Pane::Sidebar {
+                    self.set_focus(Pane::Sidebar);
                 }
-            }
-            Action::SidebarBottom => {
                 let count = self.visible_rooms().len();
                 if count > 0 {
-                    self.sidebar.cursor = count - 1;
+                    self.sidebar.cursor = if action == Action::SidebarTop {
+                        0
+                    } else {
+                        count - 1
+                    };
                     self.sidebar.reveal_cursor = true;
                 }
             }
@@ -3812,7 +3841,11 @@ impl App {
         self.send_matrix(MatrixCmd::Recover { key });
     }
 
-    /// Esc on a popup. The login form cannot be dismissed, only a running login.
+    /// Single step-back/close path for popups, shared by `Esc`, a tap on the footer's
+    /// `Esc` part (`HitId::PopupEscape`), and a backdrop tap (except where a stray tap is
+    /// ignored). Steps back one level where a popup has a sub-state (e.g. Settings value
+    /// editing, Keybinds capture/conflict, room-info/user-info sub-views, details source),
+    /// and closes the popup otherwise; the login form only cancels a running login.
     fn close_modal(&mut self) {
         match &mut self.modal {
             Some(Modal::Login(form)) => {
@@ -3825,6 +3858,15 @@ impl App {
                 self.modal = None;
                 self.show_toast("Encrypted history stays locked until you enter the key");
                 self.maybe_open_startup_target();
+            }
+            Some(Modal::Settings(menu)) if menu.editing.is_some() => {
+                menu.editing = None;
+            }
+            Some(Modal::Keybinds(editor))
+                if !matches!(editor.stage, crate::keymap::EditorStage::Browse) =>
+            {
+                editor.stage = crate::keymap::EditorStage::Browse;
+                editor.feedback = None;
             }
             Some(
                 Modal::Emoji(_)
@@ -3925,13 +3967,17 @@ impl App {
     }
 
     fn on_modal_key(&mut self, key: KeyEvent, code: KeyCode, mods: KeyModifiers) {
+        // Esc goes through the single `close_modal()` path for every popup (capturing
+        // in Keybinds bypasses `on_modal_key` via `on_key`, and calls `close_modal()`
+        // on plain Esc itself).
+        if code == KeyCode::Esc {
+            self.close_modal();
+            return;
+        }
         let plain = !mods.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
         match self.modal.as_mut() {
             Some(Modal::Login(form)) => {
                 if form.busy.is_some() {
-                    if code == KeyCode::Esc {
-                        self.close_modal();
-                    }
                     return;
                 }
                 #[expect(
@@ -3968,7 +4014,6 @@ impl App {
                     reason = "input events stand in for the terminal's (crate::input)"
                 )]
                 match code {
-                    KeyCode::Esc => self.close_modal(),
                     _ if form.busy => {}
                     KeyCode::Enter => self.submit_recovery(),
                     _ => {
@@ -3983,7 +4028,6 @@ impl App {
                     reason = "input events stand in for the terminal's (crate::input)"
                 )]
                 match code {
-                    KeyCode::Esc => self.modal = None,
                     KeyCode::Enter => {
                         let selected = picker.selected;
                         self.pick_emoji(selected);
@@ -4014,7 +4058,6 @@ impl App {
                     reason = "input events stand in for the terminal's (crate::input)"
                 )]
                 match code {
-                    KeyCode::Esc => menu.editing = None,
                     KeyCode::Enter => {
                         let text = menu.editing.take().unwrap_or_default();
                         #[warn(clippy::wildcard_enum_match_arm)]
@@ -4070,7 +4113,7 @@ impl App {
                     reason = "input events stand in for the terminal's (crate::input)"
                 )]
                 match code {
-                    KeyCode::Esc | KeyCode::F(2) => self.modal = None,
+                    KeyCode::F(2) => self.close_modal(),
                     KeyCode::Up | KeyCode::BackTab => menu.step(-1),
                     KeyCode::Down | KeyCode::Tab => menu.step(1),
                     KeyCode::Left => self.change_setting(setting, -1),
@@ -5091,61 +5134,33 @@ impl App {
                 // An open popup covers everything else with its backdrop, so only its
                 // own controls can be hit.
                 match hit {
+                    Some(HitId::PopupEscape) => {
+                        if self.modal.is_some() {
+                            self.close_modal();
+                        } else if self.help_open {
+                            self.help_open = false;
+                        }
+                    }
                     Some(HitId::Backdrop) => {
                         self.images.close_viewer();
                         self.help_open = false;
-                        if matches!(
+                        // A stray tap beside Login, Recovery or Verify must not cancel
+                        // a login, dismiss the recovery key or decline a running
+                        // verification; UserInfo and OwnProfile ignore a stray tap while
+                        // waiting for the server. Every other popup steps back or closes
+                        // through the same `close_modal()` path as Esc.
+                        let stray_ignored = matches!(
                             &self.modal,
-                            Some(
-                                Modal::Emoji(_)
-                                    | Modal::Settings(_)
-                                    | Modal::Keybinds(_)
-                                    | Modal::IgnoredUsers(_)
-                                    | Modal::Report(_)
-                                    | Modal::Pinned(_)
-                                    | Modal::ReasonConfirm(_)
-                                    | Modal::PollForm(_)
-                                    | Modal::PollVote(_)
-                                    | Modal::Stickers(_)
-                                    | Modal::Details(_)
-                                    | Modal::Threads(_)
-                                    | Modal::Doctor(_)
-                            )
+                            Some(Modal::Login(_) | Modal::Recovery(_) | Modal::Verify(_))
                         ) || matches!(
                             &self.modal,
-                            Some(Modal::UserInfo(p)) if p.busy.is_none()
+                            Some(Modal::UserInfo(p)) if p.busy.is_some()
                         ) || matches!(
                             &self.modal,
-                            Some(Modal::OwnProfile(p)) if p.busy.is_none()
-                        ) {
-                            self.modal = None;
-                        }
-                        // Like Esc: what runs for it is given up.
-                        if matches!(self.modal, Some(Modal::Collect(_))) {
-                            self.close_collect();
-                        }
-                        if matches!(self.modal, Some(Modal::Sessions(_) | Modal::Keys(_))) {
-                            // Like Esc: one step back, and out from the first page.
-                            self.devices_click(crate::devices::Click::Cancel);
-                        }
-                        if matches!(self.modal, Some(Modal::Keywords(_))) {
-                            // Like Esc: away from the question, else closed.
-                            self.keywords_escape();
-                        }
-                        if matches!(self.modal, Some(Modal::Saved(_))) {
-                            // Like Esc: from the form back to the list, else closed.
-                            self.saved_escape();
-                        }
-                        if matches!(self.modal, Some(Modal::Search(_))) {
-                            self.close_search();
-                        }
-                        if matches!(self.modal, Some(Modal::GlobalSearch(_))) {
-                            self.close_global_search();
-                        }
-                        self.close_manage();
-                        // Like Esc: a picker goes back to the room info it came from.
-                        if matches!(self.modal, Some(Modal::Palette(_))) {
-                            self.close_palette();
+                            Some(Modal::OwnProfile(p)) if p.busy.is_some()
+                        );
+                        if !stray_ignored {
+                            self.close_modal();
                         }
                     }
                     Some(HitId::Field(slot)) => match &mut self.modal {

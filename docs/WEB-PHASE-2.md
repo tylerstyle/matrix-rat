@@ -451,25 +451,36 @@ keyboard (caught in the field's `beforeinput` and not inserted) or another key o
 goes to the engine with the modifier. ☰ sends `ShellCommand::Palette`, not Ctrl-P, since the
 palette can be bound to another key.
 
-**The inventory: every action without Esc, Ctrl or Alt.** From `keymap.rs`'s `DEFAULT`
-(`keymap.rs:280-874`) and the popups. Of the actions whose default keys all need one of the
-three, the command palette lists all but five (`palette.rs:1233-1255` leaves out movement and
-the palette itself):
+**The inventory: every action without Esc, Ctrl, Alt or a key phones lack.** From
+`keymap.rs`'s `DEFAULT` (`keymap.rs:280-874`) and the popups. A default key counts only if it
+needs none of the three and a phone has it, on its keyboard or the key bar: a letter, Enter,
+Backspace, Tab or an arrow. F1-F4, PgUp, PgDn, Del, End, Menu and Shift-Tab do not count. Of
+the actions with no key that counts, the command palette lists all but those in the first six
+rows (`palette.rs:1283-1299` leaves out movement and the palette itself); the last three rows
+are actions with no default key, only Vim keys or none:
 
-| Action (default keys) | Without Esc, Ctrl or Alt |
+| Action (default keys) | The way on a phone |
 |---|---|
 | OpenPalette (Ctrl-P) | the status bar's palette button where it fits (`status.rs:323-335`); in the browser the key bar's ☰, always |
 | Back (Esc) | depends on the place, below |
-| FocusDir (Alt-arrows) | a tap on the pane; Tab and Shift-Tab |
+| FocusDir (Alt-arrows), FocusPrev (Shift-Tab) | a tap on the pane, or where the room list is out of sight, on the rooms bar's label (`CloseChat`); Tab |
 | RoomPrev, RoomNext (Ctrl-↑/↓) | a tap on the room, in the list or the rooms bar |
+| PageUp, PageDown (PgUp, PgDn) | scrolling the messages (swipe or wheel) |
 | Newline (Shift-Enter, Alt-Enter) | **gap**: no menu has it, and phone keyboards have no Shift-Enter. New: "Line break" in the composer menu (`menu.rs:860-892`) |
+| SpacePrev (unbound by default) | the sidebar's space line (`sidebar.rs:517-520`) and the palette's space entries |
+| SidebarTop, SidebarBottom (Vim `g`/`G`) | the command palette, which also takes the focus to the room list and so shows it on a phone; scrolling the list (swipe or wheel) |
+| JumpToOldest (Vim `g`) | the command palette; scrolling the messages (swipe or wheel) |
 
 The rest are in the palette, most also as taps: Focus 1-3 (Alt-1/2/3), FocusRoomFilter
 (Alt-R, Ctrl-K; also the filter line and the screen without a chat, `nochat.rs:31`),
 OpenEmoji and Attach (the composer's symbols and its menu), RoomActive (Alt-N), Search
 (Ctrl-F), JumpToUnread (Alt-U), SpaceNext (Alt-S; the space line, `sidebar.rs:517-520`),
 FilterUnread and FilterPeople (Alt-O, Alt-D; the chips, `sidebar.rs:448`), ToggleSidebar
-(Ctrl-B; the rooms bar), NewRoom (Ctrl-N). Ctrl-C clears the draft (`app.rs:4622-4624`):
+(Ctrl-B; the rooms bar), NewRoom (Ctrl-N). So are the actions whose only default keys
+phones lack: OpenSettings (F2) and CycleTheme (F3), also the status line's buttons where they
+fit; RoomInfo (F4), also in a room's menu (`menu.rs:749`); Delete (Del), in the message menu;
+JumpToNewest (End), also the jump-to-newest button. ToggleHelp (F1) and ContextMenu (Menu)
+have `?` and `m` as well. Ctrl-C clears the draft (`app.rs:4622-4624`):
 "Clear draft" in the composer menu (`menu.rs:889`). The line editing chords (Ctrl-W/K/U/A/E,
 word moves) edit text and are no actions: Home, End and Backspace do the basics, and on
 phones the native field edits.
@@ -556,12 +567,15 @@ New in step 5, for the terminal and the browser alike:
   jump-to-newest button.
 
 Two tests keep it so, for the terminal and the browser alike. Every action in `keymap`'s
-`ACTIONS` has a way without the three: a plain default key, the palette, or an entry in a
-short list that names its tap target or says "hidden in the browser" (the list above). And
-for each popup state in a list of fixtures (every `Modal` variant, and each sub-state named
-above), Esc and a tap on the footer's Esc part leave the same state; a backdrop tap leaves
-that state too, except on Login, Recovery and Verify (where it does nothing) and on the busy
-UserInfo and OwnProfile (likewise); and at 40 columns the footer's Esc part is drawn.
+`ACTIONS` has a way on a phone: a default key that counts (a phone keyboard's or the key
+bar's, without the three; above), the palette, or an entry in a short list that names its
+way, with its tap target where it has one checked on screen both wide and at 40 columns, or
+says "hidden in the browser" (the list above). And for each popup state in a list of
+fixtures (every `Modal` variant, and each sub-state named above), Esc and a tap on the
+footer's Esc part leave the same state; a backdrop tap leaves that state too, except on
+Login, Recovery and Verify (where it does nothing) and on the busy UserInfo and OwnProfile
+(likewise); and at 40 columns the footer's Esc part is drawn, with nothing on the border
+cut.
 
 **The Send button** sits beside the text field, as in the test build. Its label and action
 come from the text target in focus (Send, Log in, Next, Search, …): it sends
@@ -664,7 +678,7 @@ keyboard is open).
 | `OutgoingFile { path }` (`matrix/upload.rs:85`), attaching | A `files::Source` with `Path` or `Bytes { name, mime, data }`. Attach asks the shell for `PickFiles` (a hidden file input, clicked inside the gesture); the shell reads the chosen files and gives them to `App` (`on_files`), which shows its chips as now. Pasted and dropped files go the same way. Above `files::LARGE_FILE` (100 MB, `files.rs:73`) the browser refuses with a note, since the whole file sits in memory; natively the question stays. |
 | `SaveFile { dir }` (`matrix/mod.rs:308`), answered by `FileSaved { result: PathBuf }` (`:984`) | `SaveTo::{Dir, Download}` and `Saved::{Path, Bytes}`. `App` turns `Bytes` into `OsRequest::Download`; the shell makes a `Blob`, an object URL and a click on an `<a download>`, then revokes the URL. `open: true` downloads too: opening needs a gesture, and the finished download has none. Above `files::LARGE_FILE` the browser refuses with a note, as for sending: the whole file sits in memory, decrypted, and once more in the `Blob`. The attachment's stated size (`Attachment::size`, `model.rs:652`) is checked before the fetch. The SDK fetches media whole (`Media::get_media_content` returns a `Vec<u8>`), so a file without a stated size cannot be bounded while it comes: its result is checked after the fetch and dropped with the note before the `Blob` copy. |
 | `SetOwnAvatar { path }` (`mod.rs:470`), `SetRoomAvatar { path }` (`matrix/manage.rs:187`) | A `Source`. In the browser the avatar fields (`OwnProfileAvatar`, `RoomSettingAvatar`) open the picker for pictures instead of taking a path. `App` checks the bytes as `validate_avatar_path` checks a path (`app.rs:5556-5571`: one file, an `image/` type, a picture that decodes, the server's size limit) before it sends the command; the picker's `accept` is no check. |
-| The archive (`matrix/collect.rs:1182`, a new file in a folder) | Written into memory, then downloaded; bounded by `ARCHIVE_EVENTS` (5 000, `collect.rs:53`). |
+| The archive (`matrix/collect.rs:1182`, a new file in a folder) | Written into memory, then downloaded; bounded by `ARCHIVE_EVENTS` (5 000, `collect.rs:53`) and by `files::LARGE_FILE`: above it the oldest messages go, and the archive and the popup say so (`Cut::Size`). |
 | `FetchAudio`, `FetchSpeech` (`mod.rs:317`, `:329`) | Wait for phase 4 (voice). Audio and voice messages offer Save (a download); their play badge says "Playing comes in a later version; Save downloads it" (§3). |
 | Key export and import (`matrix/devices.rs:165-172`) | Not available: the SDK has them only natively. The two rows stay visible, greyed: "Not available in the browser: use the terminal app or another client". Keys come to the browser through the key backup (the recovery key). |
 
@@ -842,7 +856,7 @@ matrix-agy to code. **Claude**: stays with a Claude helper.
 14. **The visual viewport and the key bar:** the bar's buttons and the Ctrl and Alt latch,
     for the bar's keys and the keyboard's `keydown`; its headless cases. **agy**
 15. **The native text field and the Send button**, with the field's `beforeinput` joined to
-    step 14's latch; its headless cases. **Claude**
+    step 14's latch; its headless cases. **agy**
 16. **Files in the shell:** the picker, reading the files, downloads, paste and drop; its
     headless cases. **agy**
 17. **The service worker and the update prompt.** **Claude**
@@ -855,14 +869,17 @@ matrix-agy to code. **Claude**: stays with a Claude helper.
 *D. Shipping*
 21. **The Pages workflow:** the version check, the post-build step, the icons, `SHA256SUMS`,
     the fetch before the lease, `web/publish-preview.sh`, the README's "In the browser" (with
-    the address rule). **Claude** (it writes to `gh-pages`)
+    the address rule). **agy** (the workflow, the script, the README); the pushes to
+    `gh-pages` stay with matrix-claude, each with the user's OK
 22. **Previews, the checklist, the release:** previews at the user's word after steps 11, 15
     and 20 (decided, §5), so the phone is heard early; 1.2.0 in `[workspace.package]`; then
     the release as usual (GitHub, the NUR, the user's update). **Claude**
 
-13 steps are agy's (1, 3, 4, 5, 6, 9, 12, 13, 14, 16, 18, 19, 20), 9 a Claude helper's (2, 7,
-8, 10, 11, 15, 17, 21, 22), among them the three that must stay with Claude: the move,
-the shell's loop, login.
+15 steps are agy's (1, 3, 4, 5, 6, 9, 12, 13, 14, 15, 16, 18, 19, 20, 21), 7 a Claude helper's
+(2, 7, 8, 10, 11, 17, 22), among them the three that must stay with Claude: the move, the
+shell's loop, login. Steps 15 and 21 moved to agy on 2026-11-28 (the user: agy does more of
+the coding, Claude reviews and orchestrates); fixes to a Claude helper's later steps may go to
+agy too, then reviewed by Claude.
 
 ### 8. Risks
 

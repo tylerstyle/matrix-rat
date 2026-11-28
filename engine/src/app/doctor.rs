@@ -87,7 +87,6 @@ impl App {
             reason = "input events stand in for the terminal's (crate::input)"
         )]
         match code {
-            KeyCode::Esc => self.close_modal(),
             KeyCode::Up => popup.scroll_by(-1),
             KeyCode::Char('k') if plain => popup.scroll_by(-1),
             KeyCode::Down => popup.scroll_by(1),

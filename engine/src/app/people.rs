@@ -374,9 +374,6 @@ impl App {
     }
 
     pub(super) fn on_user_info_key(&mut self, code: KeyCode, mods: KeyModifiers) {
-        if code == KeyCode::Esc {
-            return self.escape_user_info();
-        }
         let plain = !mods.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
         let ctx_uid = match &self.modal {
             Some(Modal::UserInfo(popup)) => {
@@ -1049,9 +1046,6 @@ impl App {
     }
 
     pub(super) fn on_own_profile_key(&mut self, code: KeyCode, mods: KeyModifiers) {
-        if code == KeyCode::Esc {
-            return self.escape_own_profile();
-        }
         let focus = match &self.modal {
             Some(Modal::OwnProfile(form)) => {
                 if form.busy.is_some() {

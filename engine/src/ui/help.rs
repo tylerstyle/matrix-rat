@@ -4,6 +4,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear, Paragraph};
 
 use super::hit::HitId;
+use super::modal::{popup_footer, register_popup_escape};
 use crate::app::App;
 use crate::keymap::{Context, Keymap, Preset};
 use crate::platform::Platform;
@@ -144,10 +145,12 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
     let max_scroll = rows.saturating_sub(visible);
     app.help_scroll = app.help_scroll.min(max_scroll);
     let footer = if max_scroll > 0 {
-        " ↑↓ scroll · Esc to close "
+        "↑↓ scroll · Esc to close"
     } else {
-        " Esc to close "
+        "Esc to close"
     };
+    let (footer_text, esc_span) = popup_footer(footer, popup.width.saturating_sub(2) as usize);
+    register_popup_escape(app, popup, &footer_text, esc_span);
 
     // Dim everything behind the overlay.
     frame.buffer_mut().set_style(
@@ -167,7 +170,9 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
             title,
             theme.style(Role::TitleFocused),
         )))
-        .title_bottom(Line::from(Span::styled(footer, theme.style(Role::Muted))).right_aligned());
+        .title_bottom(
+            Line::from(Span::styled(footer_text, theme.style(Role::Muted))).right_aligned(),
+        );
     let inner = block.inner(popup);
     frame.render_widget(block, popup);
     let inner = Rect::new(

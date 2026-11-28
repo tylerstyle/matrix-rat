@@ -11,12 +11,12 @@ use std::path::PathBuf;
 
 use tokio::sync::oneshot;
 
-use super::App;
+use super::{App, OsRequest};
 #[cfg(any(not(target_family = "wasm"), test))]
 use crate::catchup::Outcome;
 use crate::catchup::{self, NoCommand};
 use crate::collect::{Cut, SUMMARY_MESSAGES, Span};
-use crate::files;
+use crate::files::{self, SaveTo, Saved};
 use crate::input::{KeyCode, KeyModifiers};
 use crate::matrix::{ARCHIVE_EVENTS, Archived, CollectCmd, CollectEvent, MatrixCmd, UnreadText};
 use crate::modal::Modal;
@@ -94,6 +94,14 @@ impl CollectState {
     }
 }
 
+/// Where a finished archive ended up, for the popup to name (the bytes of a browser
+/// download are handed straight to [`OsRequest::Download`] and not kept here).
+#[derive(Clone, PartialEq, Eq)]
+pub enum ArchivePlace {
+    Path(PathBuf),
+    Download(String),
+}
+
 /// How far an archive is.
 #[derive(Clone, PartialEq, Eq)]
 pub enum ArchiveStage {
@@ -104,7 +112,11 @@ pub enum ArchiveStage {
         request: u64,
         loaded: usize,
     },
-    Done(Archived),
+    Done {
+        place: ArchivePlace,
+        messages: usize,
+        cut: Option<Cut>,
+    },
     Failed(String),
 }
 
@@ -232,7 +244,7 @@ impl std::fmt::Debug for Popup {
                 match popup.stage {
                     ArchiveStage::Asking => "Asking",
                     ArchiveStage::Running { .. } => "Running",
-                    ArchiveStage::Done(_) => "Done",
+                    ArchiveStage::Done { .. } => "Done",
                     ArchiveStage::Failed(_) => "Failed",
                 },
             ),
@@ -286,6 +298,10 @@ pub fn cut_note(cut: Option<Cut>) -> Option<String> {
             count(ARCHIVE_EVENTS, "")
         )),
         Cut::LoadFailed => Some("Not complete: older messages could not be loaded.".to_owned()),
+        Cut::Size => Some(format!(
+            "Not complete: an archive in the browser holds at most {}; these are the newest.",
+            crate::images::human_size(files::LARGE_FILE)
+        )),
     }
 }
 
@@ -367,16 +383,22 @@ impl App {
             return;
         }
         let request = self.next_collect_request();
+        let browser = self.platform.is_browser();
         let Some(Modal::Collect(Popup::Archive(popup))) = &mut self.modal else {
             return;
         };
         popup.stage = ArchiveStage::Running { request, loaded: 0 };
+        let to = if browser {
+            SaveTo::Download
+        } else {
+            SaveTo::Dir(popup.dir.clone())
+        };
         let command = CollectCmd::Archive {
             request,
             room_id: popup.room_id.clone(),
             span: popup.span(),
             held: popup.held.unwrap_or(0),
-            dir: popup.dir.clone(),
+            to,
             room_name: popup.room_name.clone(),
         };
         self.collect.archive = Some(request);
@@ -389,25 +411,69 @@ impl App {
         if ours {
             self.collect.archive = None;
         }
-        if let Some(Modal::Collect(Popup::Archive(popup))) = &mut self.modal
-            && matches!(popup.stage, ArchiveStage::Running { request: asked, .. } if asked == request)
-        {
-            popup.stage = match result {
-                Ok(archived) => ArchiveStage::Done(archived),
-                Err(why) => ArchiveStage::Failed(why),
-            };
-            return;
-        }
-        // Its popup is gone. A file that was written is there, given up or not, and
-        // the user is told where; a failure only of an archive that is still wanted.
+        let popup_waiting = ours
+            && matches!(
+                &self.modal,
+                Some(Modal::Collect(Popup::Archive(popup)))
+                    if matches!(popup.stage, ArchiveStage::Running { request: asked, .. } if asked == request)
+            );
         match result {
-            Ok(archived) => self.show_toast(format!(
-                "Archived {} to {}",
-                count(archived.messages, ""),
-                files::display(&archived.path)
-            )),
-            Err(why) if ours => self.show_toast(format!("Could not archive the room: {why}")),
-            Err(_) => {}
+            Ok(archived) => {
+                let place = match archived.saved {
+                    Saved::Path(path) => ArchivePlace::Path(path),
+                    Saved::Bytes { name, mime, data } => {
+                        // An in-memory archive that was given up or belongs to an ended
+                        // session leaves no file on disk: drop it rather than triggering
+                        // an unasked download.
+                        if !ours {
+                            return;
+                        }
+                        let name = files::safe_name(&name);
+                        self.os_requests.push(OsRequest::Download {
+                            name: name.clone(),
+                            mime,
+                            bytes: data,
+                        });
+                        ArchivePlace::Download(name)
+                    }
+                };
+                if popup_waiting
+                    && let Some(Modal::Collect(Popup::Archive(popup))) = &mut self.modal
+                {
+                    popup.stage = ArchiveStage::Done {
+                        place,
+                        messages: archived.messages,
+                        cut: archived.cut,
+                    };
+                    return;
+                }
+                // Its popup is gone. A file that was written is there, given up or not,
+                // and the user is told where; a wanted browser download was started
+                // above and is named.
+                let note = match place {
+                    ArchivePlace::Path(path) => format!(
+                        "Archived {} to {}",
+                        count(archived.messages, ""),
+                        files::display(&path)
+                    ),
+                    ArchivePlace::Download(name) => format!(
+                        "Archived {} — downloading {name}",
+                        count(archived.messages, ""),
+                    ),
+                };
+                self.show_toast(note);
+            }
+            Err(why) => {
+                if popup_waiting
+                    && let Some(Modal::Collect(Popup::Archive(popup))) = &mut self.modal
+                {
+                    popup.stage = ArchiveStage::Failed(why);
+                    return;
+                }
+                if ours {
+                    self.show_toast(format!("Could not archive the room: {why}"));
+                }
+            }
         }
     }
 
@@ -557,7 +623,8 @@ impl App {
                         CatchUpStage::Failed("Could not load the messages.".to_owned())
                     }
                     (Some(_), Some(Cut::Limit)) => CatchUpStage::NothingInNewest,
-                    (Some(_), None) | (None, _) => CatchUpStage::Nothing,
+                    // Only an archive is cut by its size.
+                    (Some(_), None | Some(Cut::Size)) | (None, _) => CatchUpStage::Nothing,
                 }
             }
             Ok(text) => match popup.last {
@@ -750,7 +817,6 @@ impl App {
         };
         match popup {
             Popup::Archive(popup) => match (&popup.stage, code) {
-                (_, KeyCode::Esc) => self.close_collect(),
                 (ArchiveStage::Asking, KeyCode::Up | KeyCode::BackTab) => {
                     popup.selected = popup.selected.saturating_sub(1);
                 }
@@ -758,7 +824,7 @@ impl App {
                     popup.selected = (popup.selected + 1).min(popup.spans().len() - 1);
                 }
                 (ArchiveStage::Asking, KeyCode::Enter) => self.start_archive(),
-                (ArchiveStage::Done(_) | ArchiveStage::Failed(_), KeyCode::Enter) => {
+                (ArchiveStage::Done { .. } | ArchiveStage::Failed(_), KeyCode::Enter) => {
                     self.close_collect();
                 }
                 _ => {}
@@ -770,7 +836,6 @@ impl App {
                     reason = "input events stand in for the terminal's (crate::input)"
                 )]
                 match code {
-                    KeyCode::Esc => self.close_collect(),
                     KeyCode::Enter =>
                     {
                         #[warn(clippy::wildcard_enum_match_arm)]
@@ -814,9 +879,9 @@ impl App {
             (_, CLICK_CLOSE) => self.close_collect(),
             (Popup::Archive(popup), CLICK_GO) => match popup.stage {
                 ArchiveStage::Asking => self.start_archive(),
-                ArchiveStage::Running { .. } | ArchiveStage::Done(_) | ArchiveStage::Failed(_) => {
-                    self.close_collect()
-                }
+                ArchiveStage::Running { .. }
+                | ArchiveStage::Done { .. }
+                | ArchiveStage::Failed(_) => self.close_collect(),
             },
             (Popup::Archive(popup), row)
                 if popup.stage == ArchiveStage::Asking
@@ -957,10 +1022,23 @@ mod tests {
         app.on_event(key(KeyCode::Down));
         app.on_event(key(KeyCode::Up));
         app.on_event(key(KeyCode::Enter));
+        let sent = commands.try_recv().unwrap();
         assert_eq!(
-            asked(&mut commands),
-            ["Collect(Archive(request 1, !a:example.org, Days(7)))"]
+            sent.describe(),
+            "Collect(Archive(request 1, !a:example.org, Days(7)))"
         );
+        assert!(
+            matches!(
+                &sent,
+                MatrixCmd::Collect(CollectCmd::Archive {
+                    to: SaveTo::Dir(dir),
+                    ..
+                }) if dir == &app.download_dir()
+            ),
+            "terminal archive must target download_dir, got {}",
+            sent.describe()
+        );
+        assert!(asked(&mut commands).is_empty());
         // A second Enter starts nothing more.
         app.on_event(key(KeyCode::Enter));
         assert!(asked(&mut commands).is_empty());
@@ -979,7 +1057,9 @@ mod tests {
             CollectEvent::Archived {
                 request: 1,
                 result: Ok(Archived {
-                    path: "/tmp/matrix-rat-never-written/Alpha-Plans-2026-11-20.md".into(),
+                    saved: Saved::Path(
+                        "/tmp/matrix-rat-never-written/Alpha-Plans-2026-11-20.md".into(),
+                    ),
                     messages: 280,
                     cut: Some(Cut::Limit),
                 }),
@@ -1029,7 +1109,7 @@ mod tests {
             CollectEvent::Archived {
                 request: 1,
                 result: Ok(Archived {
-                    path: "/tmp/matrix-rat-never-written/Alpha.md".into(),
+                    saved: Saved::Path("/tmp/matrix-rat-never-written/Alpha.md".into()),
                     messages: 4,
                     cut: None,
                 }),
@@ -1129,7 +1209,7 @@ mod tests {
             CollectEvent::Archived {
                 request: 1,
                 result: Ok(Archived {
-                    path: "/tmp/matrix-rat-never-written/Alpha.md".into(),
+                    saved: Saved::Path("/tmp/matrix-rat-never-written/Alpha.md".into()),
                     messages: 1,
                     cut: None,
                 }),
@@ -1164,6 +1244,160 @@ mod tests {
             asked(&mut commands),
             [format!("Collect(Archive(request 1, {target}, Days(7)))")]
         );
+    }
+
+    #[test]
+    fn browser_archives_into_memory_and_emits_a_download() {
+        let (mut app, mut commands) = app();
+        app.set_platform(crate::platform::Platform::Browser);
+
+        app.perform(Action::ArchiveRoom);
+        let shown = flat(&screen(&mut app));
+        assert!(shown.contains("Downloaded as Markdown"), "{shown}");
+        assert!(shown.contains("Download archive"), "{shown}");
+        assert!(!shown.contains("readable only by you"), "{shown}");
+
+        app.on_event(key(KeyCode::Enter));
+        let sent = commands.try_recv().unwrap();
+        assert!(
+            matches!(
+                sent,
+                MatrixCmd::Collect(CollectCmd::Archive {
+                    request: 1,
+                    to: SaveTo::Download,
+                    ..
+                })
+            ),
+            "{}",
+            sent.describe()
+        );
+        let running = flat(&screen(&mut app));
+        assert!(
+            running.contains("download starts when they are all there"),
+            "{running}"
+        );
+
+        let markdown = b"# Alpha\n\nhello\n".to_vec();
+        app.on_matrix(crate::matrix::MatrixEvent::Collect(
+            CollectEvent::Archived {
+                request: 1,
+                result: Ok(Archived {
+                    saved: Saved::Bytes {
+                        name: "../Alpha-2026-11-28.md".into(),
+                        mime: "text/markdown".into(),
+                        data: markdown.clone(),
+                    },
+                    messages: 2,
+                    cut: Some(Cut::Size),
+                }),
+            },
+        ));
+        assert_eq!(
+            app.take_os_requests(),
+            [OsRequest::Download {
+                name: "Alpha-2026-11-28.md".into(),
+                mime: "text/markdown".into(),
+                bytes: markdown.clone(),
+            }]
+        );
+        let done = flat(&screen(&mut app));
+        assert!(
+            done.contains("Archived 2 messages") && done.contains("Alpha-2026-11-28.md"),
+            "{done}"
+        );
+        // Cut by its size: said so, and not as the limit on events.
+        assert!(
+            done.contains(
+                "Not complete: an archive in the browser holds at most 100 MB; these are the \
+                 newest."
+            ),
+            "{done}"
+        );
+        assert!(!done.contains("One archive takes"), "{done}");
+        app.on_event(key(KeyCode::Enter));
+        assert!(app.modal.is_none());
+
+        // Popup made way while running: still starts the download and shows a toast.
+        app.perform(Action::ArchiveRoom);
+        app.on_event(key(KeyCode::Enter));
+        let _ = commands.try_recv();
+        app.modal = None;
+        app.on_matrix(crate::matrix::MatrixEvent::Collect(
+            CollectEvent::Archived {
+                request: 2,
+                result: Ok(Archived {
+                    saved: Saved::Bytes {
+                        name: "Alpha-2026-11-28.md".into(),
+                        mime: "text/markdown".into(),
+                        data: markdown.clone(),
+                    },
+                    messages: 1,
+                    cut: None,
+                }),
+            },
+        ));
+        assert_eq!(
+            app.take_os_requests(),
+            [OsRequest::Download {
+                name: "Alpha-2026-11-28.md".into(),
+                mime: "text/markdown".into(),
+                bytes: markdown.clone(),
+            }]
+        );
+        assert_eq!(
+            app.toast.clone().unwrap().0,
+            "Archived 1 message — downloading Alpha-2026-11-28.md"
+        );
+
+        // Esc gives up a running archive: late bytes are dropped without starting a download.
+        app.perform(Action::ArchiveRoom);
+        app.on_event(key(KeyCode::Enter));
+        let _ = commands.try_recv();
+        app.on_event(key(KeyCode::Esc));
+        let _ = commands.try_recv();
+        app.toast = None;
+        app.on_matrix(crate::matrix::MatrixEvent::Collect(
+            CollectEvent::Archived {
+                request: 3,
+                result: Ok(Archived {
+                    saved: Saved::Bytes {
+                        name: "Alpha-2026-11-28.md".into(),
+                        mime: "text/markdown".into(),
+                        data: markdown.clone(),
+                    },
+                    messages: 1,
+                    cut: None,
+                }),
+            },
+        ));
+        assert!(app.take_os_requests().is_empty());
+        assert!(app.toast.is_none());
+
+        // Logging out while an archive is running closes its popup and drops its late
+        // bytes too.
+        app.perform(Action::ArchiveRoom);
+        app.on_event(key(KeyCode::Enter));
+        let _ = commands.try_recv();
+        app.reset_session();
+        assert!(app.modal.is_none());
+        let _ = app.take_os_requests();
+        app.toast = None;
+        app.on_matrix(crate::matrix::MatrixEvent::Collect(
+            CollectEvent::Archived {
+                request: 4,
+                result: Ok(Archived {
+                    saved: Saved::Bytes {
+                        name: "Alpha-2026-11-28.md".into(),
+                        mime: "text/markdown".into(),
+                        data: markdown,
+                    },
+                    messages: 1,
+                    cut: None,
+                }),
+            },
+        ));
+        assert!(app.take_os_requests().is_empty());
+        assert!(app.toast.is_none());
     }
 
     #[test]
