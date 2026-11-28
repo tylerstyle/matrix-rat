@@ -289,7 +289,7 @@ which grows into its own files; web-sys becomes a wasm-only dependency of the en
 short feature list. From the test build:
 - Stores: `indexeddb_store(prefix, Some(passphrase))`, the prefix `mr-<random>` per login,
   the passphrase random and kept in `localStorage` (`mr.passphrase`). No unlock prompt
-  (decided); against script on the same origin it guards nothing (§8).
+  (decided); against script on the same origin it guards nothing (the address rule, §5).
 - The session record `mr.session`: a format version, homeserver, store prefix, kind
   (password, or OAuth with issuer and client id), user, device and tokens. Refreshed tokens
   are saved at once (`TokensRefreshed` from `subscribe_to_session_changes`); else the next
@@ -467,7 +467,9 @@ server tests that send from bytes and save into bytes against the dev homeserver
 
 **Pictures:** half-block pictures (PLAN: "half-block pictures first") from the server's
 thumbnails, decoded with `image` (already a shared dependency), as the last feature step.
-They may move to 1.3 if decoding stalls a phone (there are no threads in the browser).
+Decided by the user (2026-11-28): in 1.2 if they are fast enough on the phone, else 1.3;
+the release does not wait for them (there are no threads in the browser, so decoding can
+stall a phone).
 
 ### 5. Shipping
 
@@ -488,14 +490,22 @@ They may move to 1.3 if decoding stalls a phone (there are no threads in the bro
   - Actions pinned to commits, as now. Considered: Pages from Actions (`deploy-pages`, no
     branch, no force push). Not now: it would take two repository settings, and the
     previews below need the branch.
-- **Previews before 1.2.0**, for the phone tests: built on hpfury with
-  `web/publish-preview.sh` (the test build's `publish-pages.sh`), pushed to `gh-pages` by
-  hand, each told to the user first, as the test build was. The first preview replaces the
+- **The address** (decided by the user, 2026-11-28): the current GitHub Pages address, the
+  account's `github.io` with the path `/matrix-rat/`, stays. Every Pages site of an account
+  shares that one origin, and script on any of them could read the tokens, the store
+  passphrase and the stores. So the rule, written here and in the README: **no other Pages
+  site on this account.** matrix-rat is the only one today (checked 2026-11-28). A domain
+  of its own can come later (still GitHub Pages from this repository).
+- **Previews before 1.2.0** (decided by the user, 2026-11-28), for the phone tests: built
+  on hpfury with `web/publish-preview.sh` (the test build's `publish-pages.sh`), pushed to
+  `gh-pages` by hand to the same address, each with the user's OK, after steps 11, 15 and
+  20. The first preview replaces the
   test build at the same address; the test build's source stays on the branch `web-spike`.
   Home-screen icons made from the test build open the new app (same address, same scope);
   its storage goes at the first start (§2).
-- **Fonts:** DejaVu Sans Mono, regular and bold, as woff2 in `web/assets/fonts/` with its
-  licence (permissive, Bitstream Vera's terms), noted in `NOTICE`. It has the box drawing,
+- **Fonts** (the user's choice, 2026-11-28): DejaVu Sans Mono, regular and bold, as woff2
+  in `web/assets/fonts/` with its licence (permissive, Bitstream Vera's terms), noted in
+  `NOTICE`. It has the box drawing,
   blocks, arrows and symbols the UI draws; emoji and CJK come from the system's fonts.
 - **Icons** are rendered once from `assets/icon.svg` and `assets/avatar.svg` and committed
   in `web/assets/`, so CI needs no rsvg.
@@ -605,15 +615,16 @@ matrix-agy to code. **Claude**: stays with a Claude helper.
 17. **The service worker and the update prompt.** **Claude**
 18. **Copy, links, notifications while open.** **agy**
 19. **The test build's leftovers.** **agy**
-20. **Half-block pictures** (may move to 1.3; the release does not wait for it). **agy**
+20. **Half-block pictures** (in 1.2 if fast enough on the phone, else 1.3; the release does
+    not wait for them: the user, 2026-11-28). **agy**
 
 *D. Shipping*
 21. **The Pages workflow:** the post-build step, the icons, `SHA256SUMS`,
     `web/publish-preview.sh`, the README's "In the browser". **Claude** (it writes to
     `gh-pages`)
 22. **Previews, the checklist, the release:** previews at the user's word after steps 11, 15
-    and 20, so the phone is heard early; 1.2.0 in `[workspace.package]`; then the release as
-    usual (GitHub, the NUR, the user's update). **Claude**
+    and 20 (decided, §5), so the phone is heard early; 1.2.0 in `[workspace.package]`; then
+    the release as usual (GitHub, the NUR, the user's update). **Claude**
 
 13 steps are agy's (1, 3, 4, 5, 6, 9, 12, 13, 14, 16, 18, 19, 20), 9 a Claude helper's (2, 7,
 8, 10, 11, 15, 17, 21, 22), among them the three that must stay with Claude: the move,
@@ -655,16 +666,8 @@ the shell's loop, login.
 
 ## Open questions
 
-1. **The origin** (for the user). The site is served from the account's `github.io`
-   address, which every other GitHub Pages site of the same account shares: script on any of
-   them could read the tokens and the store passphrase in `localStorage`. Proposal: keep the
-   address for 1.2, with the rule that no other Pages site lives on that account; a domain
-   of its own later, if wanted (still GitHub Pages from this repository).
-2. **Previews on `gh-pages` before the release** (for the user), replacing the test build:
-   the phone tests need them. Proposal: yes, by hand and each at the user's word, after
-   steps 11, 15 and 20; release builds only by CI.
-3. **The font** (for the user). Proposal: DejaVu Sans Mono, regular and bold, about 0.5 MB,
-   for its box drawing and symbols. The other candidate, JetBrains Mono (OFL), looks more
-   modern and has fewer of the symbols.
-4. **Half-block pictures in 1.2 or 1.3.** Proposal: in 1.2 if step 20 is quick enough on the
-   phone, else 1.3; 1.2.0 does not wait for them.
+None open. The four of the first draft were answered by the user on 2026-11-28, each as
+proposed: the address stays, with the rule of no other Pages site on the account (§5);
+previews by hand at the same address, each at the user's word, after steps 11, 15 and 20
+(§5); the font is DejaVu Sans Mono (§5); half-block pictures in 1.2 if fast enough on the
+phone, and the release does not wait for them (§4).
