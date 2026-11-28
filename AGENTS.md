@@ -3,7 +3,8 @@
 `matrix-rat` is a mouse-friendly, keyboard-first, themeable Matrix terminal client (Ratatui + `matrix-sdk`, Rust 2024 edition, MSRV 1.99, Apache-2.0). It also provides an agent daemon (`matrix-rat serve`) and per-room MCP server (`matrix-rat mcp`).
 
 ## Structure
-- `src/` — Rust TUI, Matrix client, audio/media, and `src/agent/` (`serve`, `mcp`, `send`/`read`/`listen`)
+- `Cargo.toml`, `src/main.rs` — the Cargo workspace and the package `matrix-rat`: the terminal app's command line
+- `engine/` — the package `matrix-rat-engine` (library `matrix_rat_engine`): Rust TUI, Matrix client, audio/media, and `engine/src/agent/` (`serve`, `mcp`, `send`/`read`/`listen`)
 - `docs/` — Design docs (`PLAN.md`, `REVIEW-LOG.md`, `reviews/`, `screenshots/`)
 - `scripts/check.sh` — Milestone gate (`fmt`, `clippy`, `test`, `build`)
 - `default.nix`, `shell.nix` — Nix package & matching Rust toolchain dev shell
@@ -13,10 +14,10 @@ Run inside `nix-shell` so `rustc`, `clippy`, and `rustfmt` match:
 ```bash
 nix-shell --run scripts/check.sh
 # Or individually inside nix-shell:
-cargo fmt --check
-cargo clippy --all-targets -- -D warnings
-cargo test
-RUSTFLAGS="-D warnings" cargo check --lib --target wasm32-unknown-unknown  # the core for the browser (docs/WEB-PHASE-1.md)
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+RUSTFLAGS="-D warnings" cargo check -p matrix-rat-engine --lib --target wasm32-unknown-unknown  # the core for the browser (docs/WEB-PHASE-1.md)
 cargo deny check
 # Server-backed ignored tests (requires local dev homeserver):
 cargo test -- --ignored --test-threads=1
