@@ -3845,13 +3845,17 @@ impl App {
     /// `Esc` part (`HitId::PopupEscape`), and a backdrop tap (except where a stray tap is
     /// ignored). Steps back one level where a popup has a sub-state (e.g. Settings value
     /// editing, Keybinds capture/conflict, room-info/user-info sub-views, details source),
-    /// and closes the popup otherwise; the login form only cancels a running login.
+    /// and closes the popup otherwise. The login screen cannot be dismissed: it cancels a
+    /// running login, and an idle re-authenticate form offers to log out instead (or takes
+    /// the offer back).
     fn close_modal(&mut self) {
         match &mut self.modal {
             Some(Modal::Login(form)) => {
                 if form.busy.take().is_some() {
                     form.browser_url = None;
                     self.send_matrix(MatrixCmd::CancelLogin);
+                } else {
+                    form.escape();
                 }
             }
             Some(Modal::Recovery(_)) => {
@@ -3985,9 +3989,6 @@ impl App {
                     reason = "input events stand in for the terminal's (crate::input)"
                 )]
                 match code {
-                    // The login screen cannot be dismissed; a login again offers to log
-                    // out instead.
-                    KeyCode::Esc => form.escape(),
                     KeyCode::Tab | KeyCode::Down => form.next(),
                     KeyCode::BackTab | KeyCode::Up => form.previous(),
                     KeyCode::Enter => match form.focus {
