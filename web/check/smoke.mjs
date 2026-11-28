@@ -3,8 +3,9 @@
 //
 //   node check/smoke.mjs <page URL> <DevTools port> [screenshot dir] [session page URL]
 //
-// Each part runs in a browser context of its own (its own storage). Prints only steps,
-// results and the page's console lines (which name kinds only).
+// Each part runs in a browser context of its own (its own storage, its own Web Locks); a
+// second page in the same context checks that one page at a time runs the session.
+// Prints only steps, results and the page's console lines (which name kinds only).
 //
 // The session (part 5) runs only with a session page URL: the page served with a proxy
 // to the dev homeserver at its own origin (`trunk serve`, web/Trunk.toml), on whose
@@ -32,9 +33,9 @@ function info(text) {
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 // A step that hangs (a frame that never loads) ends the check.
 setTimeout(() => {
-  console.log("FAIL  the check took more than 4 minutes");
+  console.log("FAIL  the check took more than 6 minutes");
   process.exit(1);
-}, 240000).unref();
+}, 360000).unref();
 
 // --- DevTools protocol -------------------------------------------------------------
 
@@ -88,11 +89,14 @@ const CSP_WATCH = `document.addEventListener("securitypolicyviolation", (e) =>
 const GRID = "document.getElementById('term_ratzilla_grid')";
 
 class Page {
-  static async open(name, url, width = 1280, height = 800, scheme = "dark") {
-    const { browserContextId } = await send("Target.createBrowserContext");
+  // A page in a browser context of its own, or in `context` (another page's).
+  static async open(name, url, width = 1280, height = 800, scheme = "dark", context = null) {
+    const browserContextId = context ?? (await send("Target.createBrowserContext")).browserContextId;
     const { targetId } = await send("Target.createTarget", { url: "about:blank", browserContextId });
     const { sessionId } = await send("Target.attachToTarget", { targetId, flatten: true });
     const page = new Page(name, sessionId);
+    page.context = browserContextId;
+    page.targetId = targetId;
     await page.cmd("Runtime.enable");
     await page.cmd("Log.enable");
     await page.cmd("Network.enable");
@@ -107,6 +111,9 @@ class Page {
   constructor(name, sessionId) {
     this.name = name;
     this.sessionId = sessionId;
+  }
+  close() {
+    return send("Target.closeTarget", { targetId: this.targetId });
   }
   cmd(method, params = {}) {
     return send(method, params, this.sessionId);
@@ -218,8 +225,27 @@ class Page {
   overlay() {
     return this.eval(`(() => { const o = document.getElementById('overlay');
       const a = document.getElementById('overlay-link');
+      const b = document.getElementById('overlay-button');
       return { shown: !o.hidden, text: document.getElementById('overlay-text').textContent,
-        link: a.hidden ? null : a.getAttribute('href'), linkText: a.textContent }; })()`);
+        link: a.hidden ? null : a.getAttribute('href'), linkText: a.textContent,
+        button: b.hidden ? null : b.textContent, grid: !!${GRID} }; })()`);
+  }
+  async waitOverlay(predicate, what, timeout = 20000) {
+    const end = Date.now() + timeout;
+    let overlay = null;
+    while (Date.now() < end) {
+      overlay = await this.overlay().catch(() => null);
+      if (overlay && predicate(overlay)) return overlay;
+      await sleep(100);
+    }
+    info(`[${this.name}] timed out waiting for ${what}; overlay: ${overlay?.shown ? overlay.text : "none"}`);
+    return overlay;
+  }
+  // A real click on the overlay's button.
+  async clickOverlayButton() {
+    const at = await this.eval(`(() => { const r = document.getElementById('overlay-button').getBoundingClientRect();
+      return [r.left + r.width / 2, r.top + r.height / 2]; })()`);
+    await this.click(at[0], at[1]);
   }
   bar() {
     return this.eval("document.getElementById('bar').textContent");
@@ -232,6 +258,8 @@ class Page {
   }
   async screenshot(file) {
     if (!shots) return;
+    // A tab behind another draws no frame to take.
+    await this.cmd("Page.bringToFront");
     const { data } = await this.cmd("Page.captureScreenshot", { format: "png" });
     writeFileSync(`${shots}/${file}`, Buffer.from(data, "base64"));
   }
@@ -284,8 +312,11 @@ const KEPT = `(() => ({ record: localStorage.getItem('mr.session') !== null,
   const pending = (state) => JSON.stringify({
     homeserver: "https://matrix.example.org/", issuer: "https://account.example.org/",
     client_id: "01SMOKECLIENT", token_endpoint: "https://account.example.org/token",
-    redirect_uri: redirect, state, verifier: "v".repeat(43), device_id: "SMOKEDEVICE" });
-  const cache = JSON.stringify({ [`https://account.example.org/ ${redirect}`]: "01SMOKECLIENT" });
+    revocation_endpoint: "https://account.example.org/revoke",
+    redirect_uri: redirect, state, verifier: "v".repeat(43), device_id: "SMOKEDEVICE",
+    iss_required: false, typed_homeserver: "typed.example.net" });
+  const cache = JSON.stringify({
+    [`https://account.example.org/ https://matrix.example.org/ ${redirect}`]: "01SMOKECLIENT" });
   const underWay = async (query) => {
     await page.eval(`(() => { sessionStorage.setItem('mr.oauth.pending', ${JSON.stringify(pending("5tate"))});
       localStorage.setItem('mr.oauth.clients', ${JSON.stringify(cache)}); return true; })()`);
@@ -296,9 +327,15 @@ const KEPT = `(() => ({ record: localStorage.getItem('mr.session') !== null,
   await underWay("?code=c0de&state=0ther");
   ok("an answer whose state is not the login's is refused",
     await page.waitText("is not for the login"));
+  // The answer names another account service (RFC 9207's iss): refused, without a request.
+  await underWay(`?code=c0de&state=5tate&iss=${encodeURIComponent("https://other.example/")}`);
+  ok("an answer from another account service (iss) is refused",
+    await page.waitText("not from the"));
   // The account service said no (error=access_denied, the right state).
   await underWay("?error=access_denied&state=5tate");
   ok("error=access_denied is named", await page.waitText("not completed (access_denied)"));
+  ok("the homeserver typed for it is on the login screen again",
+    (await page.text()).includes("typed.example.net"));
   let after = await page.eval(KEPT);
   ok("the login under way is taken once; the client id stays", !after.pending && after.clients !== null);
   // No answer at all (Back, or a reload on the account service's page): the login did
@@ -541,6 +578,35 @@ if (sessionUrl) {
   await sleep(3000);
   await page.screenshot("9-restored.png");
 
+  // One page runs the session: a second page of the origin (the same browser) says so
+  // and offers "Use here"; taking over stops the first page, which says so.
+  const second = await Page.open("second", sessionUrl, 1280, 800, "dark", page.context);
+  const elsewhere = await second.waitOverlay((o) => o.shown && o.button !== null, "Use here");
+  ok("a second page says matrix-rat is open elsewhere and offers Use here, running nothing",
+    !!elsewhere?.shown && elsewhere.text.includes("open in another tab or window") &&
+    elsewhere.button === "Use here" && !elsewhere.grid, elsewhere?.text ?? "no overlay");
+  await second.screenshot("10-elsewhere.png");
+  await second.clickOverlayButton();
+  const tookOver = await second.waitFor(synced, "the session in the second page", 60000);
+  ok("Use here: the second page runs the session", tookOver && !(await second.overlay()).shown);
+  const stopped = await page.waitOverlay((o) => o.shown, "the first page's stop");
+  ok("the first page stopped and says so, with Reload",
+    !!stopped?.shown && stopped.text.includes("this page stopped") && stopped.linkText === "Reload" &&
+    stopped.button === null, stopped?.text ?? "no overlay");
+  const moved = await second.eval(read);
+  if (moved.r?.tokens) secret(moved.r.tokens.access, moved.r.tokens.refresh);
+  ok("the session went over as it was: the same device, stores and passphrase",
+    moved.r?.device === record?.device && moved.r?.store === record?.store &&
+    moved.p === passphrase && !!moved.r?.tokens?.access && !moved.r?.soft_logout);
+  await sleep(2000);
+  await page.screenshot("10-stopped.png");
+  await second.screenshot("10-taken-over.png");
+  // The second page goes; Reload on the first: the session is its own again.
+  await second.close();
+  await page.navigate(sessionUrl);
+  ok("Reload on the first page, the second gone: the session runs there again",
+    await page.waitFor(synced, "the session back in the first page", 60000));
+
   // A soft logout's mark (as mark_soft_logout writes it): the next start asks to log in
   // again, and the same device and stores are kept.
   await page.eval(`(() => { const r = JSON.parse(localStorage.getItem('mr.session'));
@@ -586,6 +652,56 @@ if (sessionUrl) {
   }
   ok("the next start deleted the stores", left.length === 0, `${left.length} left`);
   await page.screenshot("9-logged-out.png");
+
+  // The re-authenticate form's "Log out" (Esc offers it): a session whose token the
+  // server no longer takes goes, here only. Logged in again first; the server ends that
+  // login (its token logs out), and the soft logout's mark asks for a login again.
+  await page.clearField();
+  await page.type(homeserver);
+  await page.key("Tab", "Tab", 9);
+  await page.type("alice");
+  await page.key("Tab", "Tab", 9);
+  await page.type("alicepass");
+  await page.key("Enter", "Enter", 13);
+  ok("logged in again for the re-authenticate form's Log out",
+    await page.waitFor(synced, "the synced room list", 60000));
+  const last = await page.eval(read);
+  if (last.r?.tokens) secret(last.r.tokens.access, last.r.tokens.refresh, last.r.store);
+  if (last.p) secret(last.p);
+  await page.eval(`(() => { const r = JSON.parse(localStorage.getItem('mr.session'));
+    window.__token = r.tokens.access; r.soft_logout = true; delete r.tokens;
+    localStorage.setItem('mr.session', JSON.stringify(r)); return true; })()`);
+  const token = await page.eval("window.__token");
+  await page.navigate(sessionUrl);
+  ok("the mark asks to log in again; the form offers Log out",
+    (await page.waitText("Re-authenticate session", 60000)) && (await page.text()).includes("Log out"));
+  const ended = await page.eval(`fetch('/_matrix/client/v3/logout', { method: 'POST',
+    headers: { Authorization: 'Bearer ' + ${JSON.stringify(token)}, 'Content-Type': 'application/json' },
+    body: '{}' }).then((r) => r.ok)`);
+  info(`the server ended that login: ${ended}`);
+  await page.key("Escape", "Escape", 27);
+  ok("Esc offers Log out", await page.waitText("Log out here?"));
+  await page.screenshot("11-reauth-logout.png");
+  await page.eval("window.__beforeLogout = 1");
+  await page.key("Enter", "Enter", 13);
+  let reloadedAgain = false;
+  for (let i = 0; i < 300 && !reloadedAgain; i++) {
+    await sleep(100);
+    reloadedAgain = (await page.eval("document.readyState === 'complete' && window.__beforeLogout === undefined").catch(() => false)) === true;
+  }
+  ok("Log out on the re-authenticate form reloads the page", reloadedAgain);
+  ok("the login screen says the session went here only",
+    (await page.waitText("Log in to Matrix", 60000)) && (await page.waitText("session had expired")));
+  const goneToo = await page.eval(KEPT);
+  ok("the record and the passphrase are gone", !goneToo.record && !goneToo.passphrase);
+  left = [];
+  for (let i = 0; i < 100; i++) {
+    left = (await page.eval(dbs)).filter((n) => n.startsWith("mr-"));
+    if (left.length === 0) break;
+    await sleep(100);
+  }
+  ok("and the next start deleted its stores", left.length === 0, `${left.length} left`);
+  await page.screenshot("11-logged-out.png");
 } else {
   info("the session (part 5) needs a session page URL: skipped");
 }
