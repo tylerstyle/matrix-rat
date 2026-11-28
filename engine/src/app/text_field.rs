@@ -305,6 +305,14 @@ impl App {
                 let target = T::NewField(slot);
                 match popup.stage {
                     NewStage::Join => line(target, field, "Address", "Join", Go),
+                    // Enter on a person picked from the search: their profile (a chat
+                    // starts from there), or their ID into the field.
+                    NewStage::Direct if popup.user_selected.is_some() => {
+                        line(target, field, "User ID", "Open profile", Go)
+                    }
+                    NewStage::Invite if popup.user_selected.is_some() => {
+                        line(target, field, "User ID", "Pick", Done)
+                    }
                     NewStage::Direct => line(target, field, "User ID", "Start chat", Go),
                     NewStage::Invite => line(target, field, "User ID", "Invite", Go),
                     NewStage::Browse => {
@@ -977,7 +985,7 @@ mod tests {
     use crate::manage::{BanPrompt, Confirm, InfoPopup, InfoRow, PreviewButton, RoleChooser};
     use crate::matrix::{
         EmoteCatalog, EmotePack, MatrixCmd, MatrixHandle, RoomDetails, RoomSettingsPower,
-        StickerItem,
+        StickerItem, UserMatch,
     };
     use crate::modal::{
         EmojiPicker, IgnoredUsersPopup, LoginForm, Pick, PinnedPopup, PollFormPopup, PollVotePopup,
@@ -1163,6 +1171,17 @@ mod tests {
             hint: None,
             category: Category::Room,
         }]
+    }
+
+    /// A person found by the search for "@bo", and picked with the arrow keys.
+    fn picked_person(popup: &mut NewPopup) {
+        popup.user.set("@bo");
+        popup.user_results.push(UserMatch {
+            user_id: "@bob:example.org".into(),
+            display_name: None,
+            avatar: None,
+        });
+        popup.step_user_search(1);
     }
 
     fn cases() -> Vec<Case> {
@@ -1444,6 +1463,29 @@ mod tests {
                 cursor: 0,
                 submit: "Invite",
                 enter: EnterHint::Go,
+                typed: "@bob",
+                hook: Some(|app| app.user_search_gen > 0),
+            },
+            // With a person picked from the search, Enter takes that person.
+            Case {
+                setup: |app| picked_person(new_popup(app, NewStage::Direct)),
+                kind: LINE,
+                label: "User ID",
+                text: "@bo",
+                cursor: 3,
+                submit: "Open profile",
+                enter: EnterHint::Go,
+                typed: "@bob",
+                hook: Some(|app| app.user_search_gen > 0),
+            },
+            Case {
+                setup: |app| picked_person(new_popup(app, NewStage::Invite)),
+                kind: LINE,
+                label: "User ID",
+                text: "@bo",
+                cursor: 3,
+                submit: "Pick",
+                enter: EnterHint::Done,
                 typed: "@bob",
                 hook: Some(|app| app.user_search_gen > 0),
             },
@@ -2508,6 +2550,26 @@ mod tests {
         }
         // Nothing was created, joined or asked for.
         assert_eq!(asked(&mut commands), 0);
+    }
+
+    /// With a person picked from the search, Submit takes that person as Enter does.
+    #[test]
+    fn submit_on_a_picked_person_takes_them() {
+        // To invite: their ID into the field; the button invites again.
+        let (mut app, mut commands) = demo();
+        picked_person(new_popup(&mut app, NewStage::Invite));
+        shell(&mut app, ShellCommand::Submit);
+        let focus = app.text_focus().unwrap();
+        assert_eq!(
+            (focus.text(), focus.submit_label()),
+            ("@bob:example.org", "Invite")
+        );
+        assert!(matches!(&app.modal, Some(Modal::New(p)) if p.busy.is_none()));
+        assert_eq!(asked(&mut commands), 0);
+        // To start a chat: their profile, where the chat starts.
+        picked_person(new_popup(&mut app, NewStage::Direct));
+        shell(&mut app, ShellCommand::Submit);
+        assert!(matches!(app.modal, Some(Modal::UserInfo(_))));
     }
 
     #[test]
