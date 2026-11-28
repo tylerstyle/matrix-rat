@@ -824,4 +824,64 @@ mod tests {
             other => panic!("unexpected modal: {other:?}"),
         }
     }
+
+    /// "First room" and "Last room" run from the composer take the focus to the room
+    /// list, so its cursor is drawn and a narrow window shows the list instead of the
+    /// chat.
+    #[test]
+    fn first_and_last_room_from_the_palette_show_the_list_with_the_cursor() {
+        use crate::ui::hit::HitId;
+        for width in [100, 50] {
+            for (query, action) in [
+                ("first room", Action::SidebarTop),
+                ("last room", Action::SidebarBottom),
+            ] {
+                let mut app = App::demo();
+                let mut terminal = Terminal::new(TestBackend::new(width, 30)).unwrap();
+                redraw(&mut app, &mut terminal);
+                assert_eq!(app.focus, Pane::Composer, "{width} {query}");
+                assert_eq!(
+                    app.hits.rect_of(HitId::Pane(Pane::Sidebar)).is_some(),
+                    width == 100,
+                    "{width} {query}: the list before"
+                );
+
+                app.on_event(ctrl_p());
+                type_text(&mut app, query);
+                match &app.modal {
+                    Some(Modal::Palette(p)) => assert_eq!(
+                        p.entry_at(0).map(|e| (e.target.clone(), e.enabled)),
+                        Some((Target::Action(action), true)),
+                        "{width} {query}"
+                    ),
+                    other => panic!("{width} {query}: unexpected modal: {other:?}"),
+                }
+                app.on_event(key(KeyCode::Enter));
+                assert!(app.modal.is_none(), "{width} {query}");
+                assert_eq!(app.focus, Pane::Sidebar, "{width} {query}");
+                let count = app.visible_rooms().len();
+                assert!(count > 1, "{width} {query}");
+                let cursor = if action == Action::SidebarTop {
+                    0
+                } else {
+                    count - 1
+                };
+                assert_eq!(app.sidebar.cursor, cursor, "{width} {query}");
+
+                // The list is on screen, at either width, with the room under the
+                // cursor in view; the chat stays open behind it.
+                redraw(&mut app, &mut terminal);
+                assert!(
+                    app.hits.rect_of(HitId::Pane(Pane::Sidebar)).is_some(),
+                    "{width} {query}: the list after"
+                );
+                let room = app.cursor_room().expect("a room under the cursor");
+                assert!(
+                    app.hits.rect_of(HitId::Room(room)).is_some(),
+                    "{width} {query}: the cursor's room is out of view"
+                );
+                assert!(!app.chat_closed(), "{width} {query}");
+            }
+        }
+    }
 }

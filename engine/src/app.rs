@@ -3327,16 +3327,19 @@ impl App {
 
             Action::SidebarUp => self.move_sidebar_cursor(-1),
             Action::SidebarDown => self.move_sidebar_cursor(1),
-            Action::SidebarTop => {
-                if !self.visible_rooms().is_empty() {
-                    self.sidebar.cursor = 0;
-                    self.sidebar.reveal_cursor = true;
+            Action::SidebarTop | Action::SidebarBottom => {
+                // From the palette the list may not have the focus: its cursor is
+                // drawn only with it, and a narrow window shows the list only then.
+                if self.focus != Pane::Sidebar {
+                    self.set_focus(Pane::Sidebar);
                 }
-            }
-            Action::SidebarBottom => {
                 let count = self.visible_rooms().len();
                 if count > 0 {
-                    self.sidebar.cursor = count - 1;
+                    self.sidebar.cursor = if action == Action::SidebarTop {
+                        0
+                    } else {
+                        count - 1
+                    };
                     self.sidebar.reveal_cursor = true;
                 }
             }

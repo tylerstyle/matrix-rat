@@ -2649,6 +2649,36 @@ mod tests {
         assert!(titles.contains(&"Log out"));
     }
 
+    /// The jumps to either end have Vim keys only: listed once without them, and once,
+    /// with the key, under the Vim preset.
+    #[test]
+    fn the_jumps_to_either_end_are_listed_once_with_their_vim_keys() {
+        for (preset, keys) in [
+            (keymap::Preset::Default, [None, None, None]),
+            (keymap::Preset::Vim, [Some("g"), Some("g"), Some("G")]),
+        ] {
+            let mut ctx = sample_context();
+            ctx.keymap = keymap::Keymap::from_preset(preset);
+            let p = Palette::open(ctx);
+            for (action, key) in [
+                Action::JumpToOldest,
+                Action::SidebarTop,
+                Action::SidebarBottom,
+            ]
+            .into_iter()
+            .zip(keys)
+            {
+                let listed: Vec<&Entry> = p
+                    .entries
+                    .iter()
+                    .filter(|e| e.target == Target::Action(action))
+                    .collect();
+                assert_eq!(listed.len(), 1, "{preset:?} {action:?}");
+                assert_eq!(listed[0].hint.as_deref(), key, "{preset:?} {action:?}");
+            }
+        }
+    }
+
     #[test]
     fn empty_query_places_enabled_actions_and_rooms_ahead_of_disabled_entries() {
         let mut ctx = sample_context();

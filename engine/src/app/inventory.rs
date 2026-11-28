@@ -1,13 +1,14 @@
 //! Step 5 inventory tests (`docs/WEB-PHASE-2.md` §3 "Two tests keep it so"):
 //!
-//! 1. Every action in `keymap::ACTIONS` has a way without Esc, Ctrl or Alt: a plain
-//!    default key, the command palette, or an entry in one short list naming its tap
-//!    target or `BROWSER_HIDDEN_ACTIONS` (shared from `crate::platform`, never copied).
+//! 1. Every action in `keymap::ACTIONS` has a way on a phone: a default key a phone
+//!    keyboard or the key bar has (no Esc, Ctrl or Alt), the command palette, or an
+//!    entry in one short list naming its tap target (checked wide and at 40 columns) or
+//!    `BROWSER_HIDDEN_ACTIONS` (shared from `crate::platform`, never copied).
 //! 2. Across every `Modal` variant and sub-state named in §3 (plus help and picture
 //!    viewer), Esc and a tap on the footer's `Esc` part leave the same state; a backdrop
 //!    tap leaves that state too except on Login, Recovery, Verify and busy
 //!    UserInfo/OwnProfile (where a stray tap does nothing); and at 40 columns the
-//!    footer's `Esc` part is drawn and tappable.
+//!    footer's `Esc` part is drawn and tappable, with nothing on the border cut.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -83,73 +84,117 @@ fn cells_text(terminal: &Terminal<TestBackend>, rect: ratatui::layout::Rect) -> 
     out
 }
 
+/// What a popup draws on its bottom border, the row of its footer's `Esc` part: the
+/// cells between the corners of the topmost `HitId::Overlay`, without the border's
+/// dashes in front.
+///
+/// Nothing there may be cut: `popup_footer` pads what it hands the border with a space
+/// on each side and makes it fit, so it starts and ends with a space. A footer too wide
+/// for the row is cut from the left by ratatui instead, which leaves footer text in the
+/// first cell after the corner, or in the last one before the other.
+fn border_footer(label: &str, app: &App, terminal: &Terminal<TestBackend>, row: u16) -> String {
+    let overlay = app
+        .hits
+        .last_rect_of(HitId::Overlay)
+        .unwrap_or_else(|| panic!("{label}: no HitId::Overlay"));
+    let cols = terminal.backend().buffer().area.width;
+    assert!(
+        overlay.width > 2 && overlay.bottom() == row + 1,
+        "{label}: at {cols} cols the Esc part is not on the overlay's bottom border: {overlay:?}"
+    );
+    let inner = ratatui::layout::Rect::new(overlay.x + 1, row, overlay.width - 2, 1);
+    let footer = cells_text(terminal, inner)
+        .trim_start_matches('─')
+        .to_owned();
+    assert!(
+        footer.len() > 2 && footer.starts_with(' ') && footer.ends_with(' '),
+        "{label}: at {cols} cols the footer on the border was cut: {footer:?}"
+    );
+    footer
+}
+
 /// Actions whose default keys all require Esc, Ctrl, Alt, or a non-phone key (F-keys,
 /// PgUp/PgDn, Del, Home/End, Shift-Tab, Shift-Enter) and that the command palette leaves
-/// out, together with an optional live `HitId` checked in a rendered demo frame and the
-/// tap/gesture way that reaches each (`docs/WEB-PHASE-2.md` §3).
-const TOUCH_WAYS: &[(Action, Option<HitId>, &str)] = &[
+/// out, with the tap/gesture way that reaches each (`docs/WEB-PHASE-2.md` §3). Where
+/// that way is a tap target, its `HitId` is checked in rendered demo frames: the first
+/// in a wide one (160 columns), the second on a phone (40 columns: the chat, or the room
+/// list shown in its place).
+const TOUCH_WAYS: &[(Action, Option<HitId>, Option<HitId>, &str)] = &[
     (
         Action::OpenPalette,
         Some(HitId::Button(Button::Palette)),
+        None,
         "status bar Button::Palette; browser key bar ☰ (ShellCommand::Palette)",
     ),
     (
         Action::Back,
+        None,
         None,
         "popup footer HitId::PopupEscape, backdrop, CancelCompose, CloseThread, CloseChat",
     ),
     (
         Action::FocusPrev,
         Some(HitId::Pane(Pane::Sidebar)),
-        "tap on pane (HitId::Pane); Tab",
+        Some(HitId::Do(Action::CloseChat)),
+        "tap on pane (HitId::Pane), on a phone the rooms bar's label; Tab",
     ),
     (
         Action::FocusDir(Dir::Left),
         Some(HitId::Pane(Pane::Sidebar)),
-        "tap on pane (HitId::Pane)",
+        Some(HitId::Do(Action::CloseChat)),
+        "tap on pane (HitId::Pane), on a phone the rooms bar's label",
     ),
     (
         Action::FocusDir(Dir::Right),
+        Some(HitId::Pane(Pane::Timeline)),
         Some(HitId::Pane(Pane::Timeline)),
         "tap on pane (HitId::Pane)",
     ),
     (
         Action::FocusDir(Dir::Up),
         Some(HitId::Pane(Pane::Timeline)),
+        Some(HitId::Pane(Pane::Timeline)),
         "tap on pane (HitId::Pane)",
     ),
     (
         Action::FocusDir(Dir::Down),
+        Some(HitId::Pane(Pane::Composer)),
         Some(HitId::Pane(Pane::Composer)),
         "tap on pane (HitId::Pane)",
     ),
     (
         Action::RoomPrev,
         Some(HitId::Room(0)),
+        Some(HitId::Room(0)),
         "tap on room (HitId::Room / HitId::BarRoom)",
     ),
     (
         Action::RoomNext,
+        Some(HitId::Room(0)),
         Some(HitId::Room(0)),
         "tap on room (HitId::Room / HitId::BarRoom)",
     ),
     (
         Action::PageUp,
         None,
-        "scroll the messages or room list (swipe or wheel)",
+        None,
+        "scroll the messages (swipe or wheel)",
     ),
     (
         Action::PageDown,
         None,
-        "scroll the messages or room list (swipe or wheel)",
+        None,
+        "scroll the messages (swipe or wheel)",
     ),
     (
         Action::SpacePrev,
+        Some(HitId::Do(Action::SpacePrev)),
         Some(HitId::Do(Action::SpacePrev)),
         "sidebar space header (HitId::Do(Action::SpacePrev)) and palette space entries",
     ),
     (
         Action::Newline,
+        None,
         None,
         "\"Line break\" in composer context menu (menu::composer_items)",
     ),
@@ -195,16 +240,38 @@ fn every_action_has_a_way_without_esc_ctrl_or_alt() {
     });
     app.space_at = Some(0);
     collect_palette(&app, &mut palette_actions);
-    // Render once at a wide width with a space present so every `Some(hit_id)` in
+    // Render once at a wide width with a space present so every wide `HitId` in
     // `TOUCH_WAYS` (including the status bar's palette button where it fits) is verified
     // as actually registered on screen.
     app.space_at = None;
     let _ = render(&mut app, 160, 35);
-    let demo_hits: Vec<HitId> = TOUCH_WAYS
+    let wide_hits: Vec<HitId> = TOUCH_WAYS
         .iter()
-        .filter_map(|&(_, hit, _)| hit)
+        .filter_map(|&(_, hit, _, _)| hit)
         .filter(|&hit| app.hits.rect_of(hit).is_some())
         .collect();
+    // And on a phone, where one pane fills the screen: the chat with the rooms bar
+    // above it, then the room list shown in its place.
+    let focus = app.focus;
+    let mut phone_hits: Vec<HitId> = Vec::new();
+    for list in [false, true] {
+        if list {
+            app.set_focus(Pane::Sidebar);
+        }
+        let _ = render(&mut app, 40, 30);
+        assert_eq!(
+            app.hits.rect_of(HitId::Pane(Pane::Sidebar)).is_some(),
+            list,
+            "40 columns show the chat or the room list, one at a time"
+        );
+        phone_hits.extend(
+            TOUCH_WAYS
+                .iter()
+                .filter_map(|&(_, _, hit, _)| hit)
+                .filter(|&hit| app.hits.rect_of(hit).is_some()),
+        );
+    }
+    app.set_focus(focus);
     for kind in [RoomKind::Invite, RoomKind::Knock] {
         let idx = app.rooms.len();
         app.rooms
@@ -234,7 +301,7 @@ fn every_action_has_a_way_without_esc_ctrl_or_alt() {
         })
     };
     let in_touch_ways =
-        |action: Action| -> bool { TOUCH_WAYS.iter().any(|&(a, _, _)| a == action) };
+        |action: Action| -> bool { TOUCH_WAYS.iter().any(|&(a, _, _, _)| a == action) };
 
     let mut uncovered = Vec::new();
     for spec in ACTIONS {
@@ -253,19 +320,25 @@ fn every_action_has_a_way_without_esc_ctrl_or_alt() {
     );
 
     // No stale or redundant entries in `TOUCH_WAYS`, and every declared `HitId` is live.
-    for (i, &(action, hit, way)) in TOUCH_WAYS.iter().enumerate() {
+    for (i, &(action, wide, phone, way)) in TOUCH_WAYS.iter().enumerate() {
         assert!(
-            !TOUCH_WAYS[..i].iter().any(|&(a, _, _)| a == action),
+            !TOUCH_WAYS[..i].iter().any(|&(a, _, _, _)| a == action),
             "duplicate TOUCH_WAYS entry: {action:?}"
         );
         assert!(
             !way.is_empty(),
             "TOUCH_WAYS entry for {action:?} must name its tap target"
         );
-        if let Some(hit) = hit {
+        if let Some(hit) = wide {
             assert!(
-                demo_hits.contains(&hit),
-                "TOUCH_WAYS hit target {hit:?} for {action:?} was not registered in a demo frame"
+                wide_hits.contains(&hit),
+                "TOUCH_WAYS hit target {hit:?} for {action:?} was not registered in a wide demo frame"
+            );
+        }
+        if let Some(hit) = phone {
+            assert!(
+                phone_hits.contains(&hit),
+                "TOUCH_WAYS hit target {hit:?} for {action:?} was not registered in a 40-column demo frame"
             );
         }
         assert!(
@@ -1253,6 +1326,7 @@ fn every_popup_escape_footer_tap_and_backdrop_agree_and_fit_narrow() {
             }
 
             // 2. Footer Esc tap (wide)
+            let mut wide_footer = String::new();
             let mut app_footer = make();
             let term_wide = render(&mut app_footer, 100, 35);
             if fixture.has_esc_footer {
@@ -1274,6 +1348,7 @@ fn every_popup_escape_footer_tap_and_backdrop_agree_and_fit_narrow() {
                         && !trimmed.contains('╯'),
                     "{label}: PopupEscape rect at 100 cols must cover only the Esc part, got {text:?}"
                 );
+                wide_footer = border_footer(&label, &app_footer, &term_wide, rect.y);
                 let cx = rect.x + rect.width / 2;
                 assert_eq!(
                     app_footer.hits.at(cx, rect.y),
@@ -1338,22 +1413,23 @@ fn every_popup_escape_footer_tap_and_backdrop_agree_and_fit_narrow() {
                         && !trimmed.contains('╯'),
                     "{label}: at 40 cols PopupEscape rect must cover only the Esc part, got {text:?}"
                 );
-                // When the whole footer does not fit at 40 cols (no `·` drawn on the
-                // popup's bottom border), no other footer part may be drawn beside Esc.
-                if let Some(overlay) = app_narrow.hits.last_rect_of(HitId::Overlay)
-                    && overlay.width > 2
-                {
-                    let border_inner = cells_text(
-                        &term_narrow,
-                        ratatui::layout::Rect::new(overlay.x + 1, rect.y, overlay.width - 2, 1),
-                    );
-                    if !border_inner.contains('·') {
-                        let non_border = border_inner.trim_matches(['─', ' ']);
+                // The footer is drawn whole, as at 100 cols, or where it does not fit,
+                // its Esc part alone; never cut. (The help's footer names scrolling
+                // only where it scrolls, which may be at 40 cols alone.)
+                let narrow_footer = border_footer(&label, &app_narrow, &term_narrow, rect.y);
+                if narrow_footer.contains('·') {
+                    if wide_footer.contains('·') {
                         assert_eq!(
-                            non_border, trimmed,
-                            "{label}: at 40 cols collapsed footer drew extra text: {border_inner:?}"
+                            narrow_footer, wide_footer,
+                            "{label}: at 40 cols the whole footer differs from the one at 100 cols"
                         );
                     }
+                } else {
+                    assert_eq!(
+                        narrow_footer.trim(),
+                        trimmed,
+                        "{label}: at 40 cols the collapsed footer drew extra text: {narrow_footer:?}"
+                    );
                 }
                 let cx = rect.x + rect.width / 2;
                 assert_eq!(
@@ -1485,11 +1561,11 @@ fn keybinds_capture_takes_modified_esc_and_plain_esc_steps_back() {
         other => panic!("Shift-Esc in capture unexpectedly closed Keybinds: {other:?}"),
     }
 
-    // Plain Esc in Capture cancels back to Browse without altering bindings.
-    let before_lookup = app.keymap.lookup(
-        target.context,
-        KeyEvent::new(KeyCode::Esc, KeyModifiers::SHIFT),
-    );
+    // Plain Esc in Capture cancels back to Browse without altering bindings: plain Esc
+    // means what it meant before, and nothing else changed either.
+    let plain_esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+    let before_lookup = app.keymap.lookup(target.context, plain_esc);
+    let before_bindings = app.keymap.bindings().to_vec();
     if let Some(Modal::Keybinds(ed)) = &mut app.modal {
         ed.stage = EditorStage::Capture;
         ed.feedback = Some(("press a key".into(), false));
@@ -1502,13 +1578,8 @@ fn keybinds_capture_takes_modified_esc_and_plain_esc_steps_back() {
         }
         other => panic!("plain Esc in capture should step back to Browse, got {other:?}"),
     }
-    assert_eq!(
-        app.keymap.lookup(
-            target.context,
-            KeyEvent::new(KeyCode::Esc, KeyModifiers::SHIFT)
-        ),
-        before_lookup
-    );
+    assert_eq!(app.keymap.lookup(target.context, plain_esc), before_lookup);
+    assert_eq!(app.keymap.bindings(), before_bindings.as_slice());
 
     // Esc in Conflict also steps back to Browse and clears feedback.
     if let Some(Modal::Keybinds(ed)) = &mut app.modal {
