@@ -961,9 +961,12 @@ impl App {
         self.found.keyboard_enhanced = Some(enhanced);
     }
 
-    /// Where the app runs (`Platform::Terminal` by default). Set at start by a
-    /// non-terminal shell (`Platform::Browser`): hides actions and settings the browser
-    /// cannot carry out, adjusts wording, and ignores terminal-only config fields.
+    /// Where the app runs (`Platform::Terminal` by default). Call once right after
+    /// [`Self::new_in_scheme`] and before the first event, for every new `App`, in a
+    /// non-terminal shell (`Platform::Browser`). Hides actions and settings the browser
+    /// cannot carry out, adjusts wording, and overrides terminal-only config fields in
+    /// memory; the forced values are never written back to storage and nothing re-applies
+    /// them afterwards.
     pub fn set_platform(&mut self, platform: crate::platform::Platform) {
         self.platform = platform;
         if platform.is_browser() {
@@ -971,6 +974,9 @@ impl App {
             self.mouse = true;
             // Search history is not fetched in the browser (no local search index).
             self.search_history = false;
+            // Both `auto` and `desktop` mean the browser's notifications, with the same
+            // icon resolution.
+            self.notify_auto = crate::notify::NotifyMode::Desktop;
             // `terminal` notifications are not offered in the browser: treat a saved
             // `terminal` mode as `auto` (browser notifications).
             if self.notify_mode == crate::notify::NotifyMode::Terminal {

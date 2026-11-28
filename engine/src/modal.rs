@@ -726,6 +726,9 @@ impl Setting {
     }
 
     pub fn hint_for(self, platform: crate::platform::Platform) -> &'static str {
+        if !platform.has_key_files() && self == Setting::KeyBackup {
+            return "Whether your message keys are backed up; enter your recovery key.";
+        }
         if platform.is_browser() {
             match self {
                 Setting::Notifications => {
@@ -735,7 +738,7 @@ impl Setting {
                     return "The tab's title shows how many messages wait: matrix-rat (3). Off: the tab's title is left alone.";
                 }
                 Setting::Doctor => {
-                    return "Browser size, notifications, storage, keys and config as the app found them, to copy into a bug report.";
+                    return "Grid size, notifications, storage, keys and config as the app found them, to copy into a bug report.";
                 }
                 Setting::Theme
                 | Setting::ThemePairing

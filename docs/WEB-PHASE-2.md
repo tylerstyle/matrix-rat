@@ -298,7 +298,8 @@ stays when ratzilla rebuilds the grid inside it.
 | editor, paste tools, player, recorder, notes, summaries, terminal pictures | never asked: `BrowserProbes` finds no programs (like `NothingHere`), and the browser platform hides those actions (§3) |
 
 New requests, which the terminal shell ignores (they are never made there): `Navigate(url)`
-for the OAuth redirect, `Reload` after logout, `PickFiles { images_only, multiple }` and
+for the OAuth redirect, `Reload` after logout, `RequestNotificationPermission` for browser
+notifications (§3), `PickFiles { images_only, multiple }` and
 `Download { name, mime, bytes }` (§4).
 
 **Notifications while the app is open** (PLAN: "Until then: notifications while the app is

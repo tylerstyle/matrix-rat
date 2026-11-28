@@ -433,7 +433,7 @@ pub fn draw_keys(frame: &mut Frame, app: &mut App, area: Rect, state: &mut KeysP
     match &mut state.stage {
         KeysStage::Status => {
             let security = app.verify.security;
-            let browser = app.platform.is_browser();
+            let key_files = app.platform.has_key_files();
             let mut body: Vec<(String, Role)> =
                 backup_lines(security, &app.devices.backup, app.devices.upload)
                     .into_iter()
@@ -443,10 +443,10 @@ pub fn draw_keys(frame: &mut Frame, app: &mut App, area: Rect, state: &mut KeysP
                         Tone::Plain => (format!("  {text}"), Role::Text),
                     })
                     .collect();
-            if browser {
+            if !key_files {
                 body.push((String::new(), Role::Muted));
                 body.push((
-                    format!("Export / import keys: {BROWSER_KEYS_UNAVAILABLE}."),
+                    format!("Export / import keys — {BROWSER_KEYS_UNAVAILABLE}."),
                     Role::Muted,
                 ));
             }
@@ -471,18 +471,18 @@ pub fn draw_keys(frame: &mut Frame, app: &mut App, area: Rect, state: &mut KeysP
             });
             let dialog = Dialog {
                 title: "Key backup and recovery",
-                footer: if browser {
-                    "k recovery key · Esc close"
-                } else {
+                footer: if key_files {
                     "k recovery key · e export · i import · Esc close"
+                } else {
+                    "k recovery key · Esc close"
                 },
                 body,
                 fields: Vec::new(),
                 buttons,
-                disabled: if browser {
-                    &[Click::Export, Click::Import]
-                } else {
+                disabled: if key_files {
                     &[]
+                } else {
+                    &[Click::Export, Click::Import]
                 },
                 note,
             };

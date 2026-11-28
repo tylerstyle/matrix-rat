@@ -320,9 +320,7 @@ impl SessionsPopup {
 /// The fewest characters a passphrase for a key file may have.
 pub const PASSPHRASE_MIN: usize = 8;
 
-/// Why room key export and import are greyed out in the browser (`docs/WEB-PHASE-2.md` §4).
-pub const BROWSER_KEYS_UNAVAILABLE: &str =
-    "Not available in the browser: use the terminal app or another client";
+pub use crate::platform::BROWSER_KEYS_UNAVAILABLE;
 
 /// Writing the message keys to a file.
 #[derive(Clone)]
@@ -454,7 +452,7 @@ impl KeysPopup {
         for _ in 0..STATUS_BUTTONS.len() {
             at = (at + delta).rem_euclid(count);
             let click = STATUS_BUTTONS[at as usize];
-            if platform.is_browser() && matches!(click, Click::Export | Click::Import) {
+            if !platform.has_key_files() && matches!(click, Click::Export | Click::Import) {
                 continue;
             }
             self.focus = Some(at as usize);

@@ -27,7 +27,18 @@ impl Platform {
     pub fn is_browser(self) -> bool {
         matches!(self, Self::Browser)
     }
+
+    /// Whether room key export/import to and from local files is available on this
+    /// platform (`docs/WEB-PHASE-2.md` §4). False on [`Platform::Browser`], where the
+    /// SDK has no file export/import and keys come from key backup.
+    pub fn has_key_files(self) -> bool {
+        !self.is_browser()
+    }
 }
+
+/// Why room key export and import are greyed out in the browser (`docs/WEB-PHASE-2.md` §4).
+pub const BROWSER_KEYS_UNAVAILABLE: &str =
+    "Not available in the browser: use the terminal app or another client";
 
 /// The 17 actions hidden on [`Platform::Browser`] (`docs/WEB-PHASE-2.md` §3).
 /// Kept in one place so the palette, the help, the menus, the key-bindings editor

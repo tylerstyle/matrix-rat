@@ -248,7 +248,10 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
                     .and_then(|message| {
                         if message.poll.as_ref().is_some_and(|poll| !poll.ended) {
                             Some("vote")
-                        } else if message.is_playable() && !(in_app && message.is_sound()) {
+                        } else if message.is_playable()
+                            && !(in_app && message.is_sound())
+                            && !app.platform.is_browser()
+                        {
                             // Voice and audio: `x` above, where it plays them.
                             Some("play")
                         } else if message.image.is_some() {

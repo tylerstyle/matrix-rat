@@ -2253,22 +2253,18 @@ fn collect_settings(ctx: &PaletteContext, out: &mut Vec<Entry>) {
         SettingItem {
             target: Target::Action(Action::Devices(crate::devices::Click::Export)),
             title: "Export message keys to a file…",
-            hint: ctx
-                .platform
-                .is_browser()
+            hint: (!ctx.platform.has_key_files())
                 .then(|| "not available in the browser".to_owned()),
             aliases: &["export room keys", "e2e keys", "key file", "encryption"],
-            enabled: ctx.connected && !ctx.platform.is_browser(),
+            enabled: ctx.connected && ctx.platform.has_key_files(),
         },
         SettingItem {
             target: Target::Action(Action::Devices(crate::devices::Click::Import)),
             title: "Import message keys from a file…",
-            hint: ctx
-                .platform
-                .is_browser()
+            hint: (!ctx.platform.has_key_files())
                 .then(|| "not available in the browser".to_owned()),
             aliases: &["import room keys", "e2e keys", "key file", "encryption"],
-            enabled: ctx.connected && !ctx.platform.is_browser(),
+            enabled: ctx.connected && ctx.platform.has_key_files(),
         },
         SettingItem {
             target: Target::Action(Action::Setting(Setting::IgnoredUsers)),

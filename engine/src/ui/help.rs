@@ -88,7 +88,7 @@ fn flow(
     out
 }
 
-fn sections(
+pub(crate) fn sections(
     theme: &Theme,
     keymap: &Keymap,
     platform: Platform,
@@ -96,22 +96,6 @@ fn sections(
     Context::ALL
         .into_iter()
         .map(|context| (context, section(theme, keymap, context, platform)))
-        .filter(|(_, lines)| lines.len() > 1)
-        .collect()
-}
-
-/// Every action the help overlay lists for `keymap` on `platform`.
-#[cfg(test)]
-pub(crate) fn visible_actions(keymap: &Keymap, platform: Platform) -> Vec<crate::action::Action> {
-    Context::ALL
-        .into_iter()
-        .flat_map(|context| {
-            keymap
-                .bindings()
-                .iter()
-                .filter(move |b| b.context == context && b.action.available_on(platform))
-                .map(|b| b.action)
-        })
         .collect()
 }
 
