@@ -6,6 +6,7 @@ use std::collections::BTreeSet;
 use crate::action::{Action, Dir, Pane};
 use crate::config::{Config, KeyOverrideEdit, RawKeyConfig, RawKeyValue};
 use crate::input::{KeyCode, KeyEvent, KeyModifiers};
+use crate::platform::Platform;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Context {
@@ -1933,6 +1934,7 @@ pub struct Editor {
     pub stage: EditorStage,
     /// `(message, is_error)` feedback shown inside the modal.
     pub feedback: Option<(String, bool)>,
+    platform: Platform,
     rows: Vec<EditorRow>,
 }
 
@@ -1949,19 +1951,26 @@ impl std::fmt::Debug for Editor {
                 "feedback",
                 &self.feedback.as_ref().map(|(_, is_error)| is_error),
             )
+            .field("platform", &self.platform)
             .field("rows", &self.rows.len())
             .finish()
     }
 }
 
 impl Editor {
+    #[cfg(test)]
     pub fn new(keymap: &Keymap) -> Self {
+        Self::new_on(keymap, Platform::Terminal)
+    }
+
+    pub fn new_on(keymap: &Keymap, platform: Platform) -> Self {
         let mut editor = Self {
             selected: 0,
             scroll: 0,
             follow_selection: true,
             stage: EditorStage::Browse,
             feedback: None,
+            platform,
             rows: Vec::new(),
         };
         editor.rebuild_rows(keymap);
@@ -1974,6 +1983,9 @@ impl Editor {
         for ctx in Context::ALL {
             let mut included: BTreeSet<&'static str> = BTreeSet::new();
             for spec in ACTIONS {
+                if !spec.action.available_on(self.platform) {
+                    continue;
+                }
                 let in_default = spec.default_context == ctx;
                 let in_preset = preset_bindings
                     .iter()

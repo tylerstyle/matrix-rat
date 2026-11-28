@@ -307,6 +307,7 @@ impl App {
             can_mention_room,
             rooms: &room_targets,
             emotes: &self.emotes.catalog,
+            platform: self.platform,
         };
         let prev_selected = self
             .complete

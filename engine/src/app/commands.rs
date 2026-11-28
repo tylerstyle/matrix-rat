@@ -426,6 +426,9 @@ impl App {
                 Ok(false)
             }
             RoomCommand::CatchUp => {
+                if !Action::CatchUp.available_on(self.platform) {
+                    return Err("Catching up is not available in the browser".into());
+                }
                 // A number that is not one is a typo to fix, whatever room is open.
                 let last = last_count(typed.arg)?;
                 self.open_room_or_say()?;

@@ -11,6 +11,7 @@ use crate::keymap;
 use crate::lineedit::LineEdit;
 use crate::modal::Setting;
 use crate::model::SpaceUnread;
+use crate::platform::Platform;
 
 /// Broad grouping shown alongside each command palette entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -405,6 +406,7 @@ impl std::fmt::Debug for SpaceFacts {
 /// Snapshot of application state used to construct palette entries and availability.
 #[derive(Clone)]
 pub struct PaletteContext {
+    pub platform: Platform,
     pub focus: Pane,
     pub compose_mode: ComposeMode,
     pub in_invite: bool,
@@ -491,6 +493,7 @@ pub struct PaletteContext {
 impl std::fmt::Debug for PaletteContext {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PaletteContext")
+            .field("platform", &self.platform)
             .field("focus", &self.focus)
             .field("compose_mode", &self.compose_mode)
             .field("in_invite", &self.in_invite)
@@ -579,6 +582,10 @@ impl Palette {
         collect_spaces(&ctx, &mut entries);
         collect_settings(&ctx, &mut entries);
         collect_themes(&ctx, &mut entries);
+        entries.retain(|entry| match entry.target {
+            Target::Action(action) => action.available_on(ctx.platform),
+            Target::Room(_) | Target::Space(_) | Target::Theme(_) => true,
+        });
 
         let mut palette = Self {
             query: LineEdit::new(),
@@ -1156,13 +1163,16 @@ fn collect_actions(ctx: &PaletteContext, out: &mut Vec<Entry>) {
     );
     // No key by default: it is looked for when something does not work.
     let doctor = keymap::action_spec(Action::Doctor).map_or("", |spec| spec.description);
-    push_entry(
-        out,
-        Target::Action(Action::Doctor),
-        Category::Action,
-        doctor,
-        key_of(Action::Doctor),
-        doctor,
+    let doctor_aliases: &[&str] = if ctx.platform.is_browser() {
+        &[
+            "doctor",
+            "diagnostics",
+            "troubleshooting",
+            "bug report",
+            "browser",
+            "does not work",
+        ]
+    } else {
         &[
             "doctor",
             "diagnostics",
@@ -1170,7 +1180,16 @@ fn collect_actions(ctx: &PaletteContext, out: &mut Vec<Entry>) {
             "bug report",
             "terminal",
             "does not work",
-        ],
+        ]
+    };
+    push_entry(
+        out,
+        Target::Action(Action::Doctor),
+        Category::Action,
+        doctor,
+        key_of(Action::Doctor),
+        doctor,
+        doctor_aliases,
         true,
         1,
     );
@@ -2037,7 +2056,11 @@ fn collect_settings(ctx: &PaletteContext, out: &mut Vec<Entry>) {
             target: Target::Action(Action::Setting(Setting::WindowTitle)),
             title: Setting::WindowTitle.label(),
             hint: Some(switch(ctx.window_title)),
-            aliases: &["window title", "terminal title", "unread count", "setting"],
+            aliases: if ctx.platform.is_browser() {
+                &["tab title", "window title", "unread count", "setting"]
+            } else {
+                &["window title", "terminal title", "unread count", "setting"]
+            },
             enabled: true,
         },
         SettingItem {
@@ -2084,13 +2107,27 @@ fn collect_settings(ctx: &PaletteContext, out: &mut Vec<Entry>) {
         SettingItem {
             target: Target::Action(Action::Setting(Setting::Notifications)),
             title: Setting::Notifications.label(),
-            hint: Some(switch(ctx.notifications)),
-            aliases: &[
-                "toggle notifications",
-                "alerts",
-                "desktop notifications",
-                "setting",
-            ],
+            hint: Some(if ctx.platform.is_browser() && ctx.notifications {
+                "browser".to_owned()
+            } else {
+                switch(ctx.notifications)
+            }),
+            aliases: if ctx.platform.is_browser() {
+                &[
+                    "toggle notifications",
+                    "alerts",
+                    "browser notifications",
+                    "allow notifications",
+                    "setting",
+                ]
+            } else {
+                &[
+                    "toggle notifications",
+                    "alerts",
+                    "desktop notifications",
+                    "setting",
+                ]
+            },
             enabled: true,
         },
         SettingItem {
@@ -2216,16 +2253,18 @@ fn collect_settings(ctx: &PaletteContext, out: &mut Vec<Entry>) {
         SettingItem {
             target: Target::Action(Action::Devices(crate::devices::Click::Export)),
             title: "Export message keys to a file…",
-            hint: None,
+            hint: (!ctx.platform.has_key_files())
+                .then(|| "not available in the browser".to_owned()),
             aliases: &["export room keys", "e2e keys", "key file", "encryption"],
-            enabled: ctx.connected,
+            enabled: ctx.connected && ctx.platform.has_key_files(),
         },
         SettingItem {
             target: Target::Action(Action::Devices(crate::devices::Click::Import)),
             title: "Import message keys from a file…",
-            hint: None,
+            hint: (!ctx.platform.has_key_files())
+                .then(|| "not available in the browser".to_owned()),
             aliases: &["import room keys", "e2e keys", "key file", "encryption"],
-            enabled: ctx.connected,
+            enabled: ctx.connected && ctx.platform.has_key_files(),
         },
         SettingItem {
             target: Target::Action(Action::Setting(Setting::IgnoredUsers)),
@@ -2372,6 +2411,7 @@ mod tests {
 
     fn sample_context() -> PaletteContext {
         PaletteContext {
+            platform: Platform::Terminal,
             focus: Pane::Composer,
             compose_mode: ComposeMode::Normal,
             in_invite: false,

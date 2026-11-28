@@ -41,7 +41,7 @@ pub struct CollectState {
     summary_setting: String,
     /// What that setting comes to here. Looked up when it is set and when a summary
     /// is asked for, not on every draw: it means looking through `PATH`.
-    command: Result<catchup::Command, NoCommand>,
+    pub(super) command: Result<catchup::Command, NoCommand>,
     /// A summary command to start, for the event loop to take.
     start: Option<catchup::Request>,
     /// The way to stop the summary command that runs, and its number.

@@ -320,6 +320,8 @@ impl SessionsPopup {
 /// The fewest characters a passphrase for a key file may have.
 pub const PASSPHRASE_MIN: usize = 8;
 
+pub use crate::platform::BROWSER_KEYS_UNAVAILABLE;
+
 /// Writing the message keys to a file.
 #[derive(Clone)]
 pub struct ExportForm {
@@ -463,10 +465,18 @@ impl KeysPopup {
             .unwrap_or(Click::Cancel)
     }
 
-    pub fn step(&mut self, delta: isize) {
+    pub fn step_for(&mut self, delta: isize, platform: crate::platform::Platform) {
         let count = STATUS_BUTTONS.len() as isize;
-        let at = self.focus.unwrap_or(STATUS_BUTTONS.len() - 1) as isize;
-        self.focus = Some((at + delta).rem_euclid(count) as usize);
+        let mut at = self.focus.unwrap_or(STATUS_BUTTONS.len() - 1) as isize;
+        for _ in 0..STATUS_BUTTONS.len() {
+            at = (at + delta).rem_euclid(count);
+            let click = STATUS_BUTTONS[at as usize];
+            if !platform.has_key_files() && matches!(click, Click::Export | Click::Import) {
+                continue;
+            }
+            self.focus = Some(at as usize);
+            break;
+        }
     }
 }
 

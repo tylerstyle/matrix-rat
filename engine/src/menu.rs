@@ -12,6 +12,7 @@ use crate::action::Action;
 use crate::keymap::{Context, Keymap};
 use crate::manage::Click;
 use crate::model::{FailedChange, ItemRef, Message, MsgKind, ReadBy, Room, RoomKind, SendState};
+use crate::platform::Platform;
 use crate::text::{sanitize_line, truncate, width};
 
 /// What a menu is about. Held by identity, never by position: the thing is looked
@@ -889,6 +890,32 @@ pub fn composer_items(
         items.push(Item::new("Clear draft", "", Run::ClearDraft));
     }
     items
+}
+
+/// Drops entries whose action is hidden on `platform`.
+pub fn filter_for_platform(items: &mut Vec<Item>, platform: Platform) {
+    items.retain(|item| match item.run {
+        Some(Run::Do(action)) => action.available_on(platform),
+        None
+        | Some(
+            Run::CopyPermalink
+            | Run::ReadBy
+            | Run::OpenLink
+            | Run::CopyLink
+            | Run::CopyCode(_)
+            | Run::OpenRoom
+            | Run::MarkRead
+            | Run::MarkUnread
+            | Run::Notifications
+            | Run::ClearDraft
+            | Run::IgnoreUser
+            | Run::UnignoreUser
+            | Run::Report
+            | Run::BanUser
+            | Run::VotePoll
+            | Run::EndPoll,
+        ) => true,
+    });
 }
 
 /// A `matrix.to` link to an event, routed through our own server (which is in the

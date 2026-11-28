@@ -121,6 +121,15 @@ impl VoiceNote {
             waveform: self.waveform.clone(),
         }
     }
+
+    #[cfg(test)]
+    pub(super) fn for_test(file: TempAudio, duration: Duration) -> Self {
+        Self {
+            file: Arc::new(file),
+            duration,
+            waveform: Vec::new(),
+        }
+    }
 }
 
 /// Why there is no recording, in the user's words.
@@ -169,7 +178,9 @@ impl App {
     /// What the microphone button of the composer shows. A recording that runs keeps
     /// its stop button whatever became of the recorder since.
     pub(crate) fn mic_button(&self) -> Mic {
-        if self.audio.take.is_some() {
+        if !Action::RecordVoice.available_on(self.platform) {
+            Mic::Hidden
+        } else if self.audio.take.is_some() {
             Mic::Recording
         } else if self.recording_refused().is_some() {
             Mic::Hidden
@@ -1880,6 +1891,7 @@ mod tests {
                         files,
                         &app.attach,
                         &app.audio,
+                        app.platform,
                         &app.theme,
                         &mut hits,
                         Rect::new(0, 0, w, h),

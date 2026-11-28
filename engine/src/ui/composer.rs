@@ -192,6 +192,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
             files,
             &app.attach,
             &app.audio,
+            app.platform,
             theme,
             &mut app.hits,
             rect,

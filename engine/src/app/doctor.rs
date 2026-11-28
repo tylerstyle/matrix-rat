@@ -35,6 +35,7 @@ impl App {
     /// terminal's answers from the start, the settings in force now, the keymap).
     pub(super) fn doctor_facts(&self) -> Facts {
         Facts {
+            platform: self.platform,
             size: Some((self.screen.width, self.screen.height)),
             truecolor: self.truecolor,
             no_color: self.no_color,
@@ -49,7 +50,7 @@ impl App {
             own_theme: Theme::builtin(&self.wanted_theme).is_none(),
             key_preset: self.keymap.preset_summary(),
             key_problems: self.found.key_problems,
-            unbound: crate::doctor::unbound(&self.keymap),
+            unbound: crate::doctor::unbound_on(&self.keymap, self.platform),
             ignored_settings: self.found.ignored_settings.clone(),
             config_broken: self.found.config_broken,
             audio: self.audio_found(),
