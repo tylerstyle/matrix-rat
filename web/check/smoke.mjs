@@ -199,8 +199,8 @@ class Page {
   cmd(method, params = {}) {
     return send(method, params, this.sessionId);
   }
-  size(width, height) {
-    return this.cmd("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: false });
+  size(width, height, mobile = false) {
+    return this.cmd("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile });
   }
   scheme(value) {
     return this.cmd("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value }] });
@@ -246,12 +246,46 @@ class Page {
   geometry() {
     return this.eval(`(() => { const g = ${GRID}; const t = document.getElementById('term').getBoundingClientRect();
       const bar = document.getElementById('bar').getBoundingClientRect();
+      const kb = document.getElementById('keybar');
+      const kbRect = kb && !kb.hidden ? kb.getBoundingClientRect() : null;
       const row = g?.firstElementChild; const cell = row?.firstElementChild?.getBoundingClientRect();
       const last = g?.lastElementChild?.getBoundingClientRect();
       return { rows: g ? g.children.length : 0, columns: row ? row.children.length : 0,
         cellW: cell?.width ?? 0, cellH: cell?.height ?? 0, lastBottom: last?.bottom ?? 0,
         rowRight: row ? row.lastElementChild.getBoundingClientRect().right : 0,
-        term: { top: t.top, bottom: t.bottom, left: t.left, right: t.right }, barBottom: bar.bottom }; })()`);
+        term: { top: t.top, bottom: t.bottom, left: t.left, right: t.right }, barBottom: bar.bottom,
+        keybar: kbRect ? { top: kbRect.top, bottom: kbRect.bottom, height: kbRect.height } : null }; })()`);
+  }
+  keybarState() {
+    return this.eval(`(() => {
+      const kb = document.getElementById('keybar');
+      const ctrl = document.getElementById('key-ctrl');
+      const alt = document.getElementById('key-alt');
+      return {
+        visible: !!kb && !kb.hidden,
+        height: kb && !kb.hidden ? kb.getBoundingClientRect().height : 0,
+        buttons: kb ? [...kb.querySelectorAll('button[data-key]')].map(b => b.dataset.key) : [],
+        ctrl: ctrl ? { state: ctrl.dataset.state, pressed: ctrl.getAttribute('aria-pressed') } : null,
+        alt: alt ? { state: alt.dataset.state, pressed: alt.getAttribute('aria-pressed') } : null,
+      };
+    })()`);
+  }
+  buttonCenter(dataKey) {
+    return this.eval(`(() => {
+      const b = document.querySelector('#keybar button[data-key=' + ${JSON.stringify(dataKey)} + ']');
+      if (!b) return null;
+      const r = b.getBoundingClientRect();
+      return r.width > 0 && r.height > 0 ? [r.left + r.width / 2, r.top + r.height / 2] : null;
+    })()`);
+  }
+  async pressBar(dataKey, touchId = null) {
+    const pt = await this.buttonCenter(dataKey);
+    if (!pt) throw new Error(`keybar button ${dataKey} not visible`);
+    if (touchId !== null) {
+      await this.tap(pt[0], pt[1], touchId);
+    } else {
+      await this.click(pt[0], pt[1]);
+    }
   }
   async waitGeometry(predicate, timeout = 10000) {
     const end = Date.now() + timeout;
@@ -473,6 +507,8 @@ if (part("demo")) {
   ok("?demo: the top bar names the version", /^matrix-rat \d+\.\d+\.\d+$/.test(bar), bar);
   const overlay = await page.overlay();
   ok("?demo: no overlay", !overlay.shown);
+  const desktopBar = await page.keybarState();
+  ok("?demo (fine pointer): key bar is hidden by default", desktopBar.visible === false);
   const fontOk = await page.eval("document.fonts.check('15px MatrixRatMono') && document.fonts.check('bold 15px MatrixRatMono')");
   ok("the bundled font is loaded, regular and bold", fontOk === true);
   let title = await page.title();
@@ -824,6 +860,197 @@ if (part("touch")) {
   ok("touch swipe scrolls the messages and keeps page scroll offset at 0",
     swiped && offset.x === 0 && offset.y === 0,
     `scroll=(${offset.x},${offset.y})`);
+}
+
+// --- 2c. Key bar and visual viewport -------------------------------------------------
+
+if (part("keybar")) {
+  // Forced key bar on a desktop-sized page (mr.keybar = "always"): test all bar actions,
+  // pointerdown preventDefault (focus preservation), Ctrl/Alt latch & lock cycles.
+  const page = await Page.open("keybar", null, 900, 600);
+  await page.navigate(pageUrl);
+  await page.eval("localStorage.setItem('mr.keybar', 'always')");
+  await page.navigate(demoUrl);
+  await page.waitText("Rooms");
+  const g = await page.waitGeometry((x) => x.rows > 0 && x.keybar !== null && fits(x));
+  const kb = await page.keybarState();
+  const expectedKeys = ["esc", "tab", "ctrl", "alt", "left", "up", "down", "right", "palette"];
+  const barFits = kb.visible && Math.abs(kb.height - 44) < 0.5 &&
+    g.keybar !== null && Math.abs(g.keybar.top - g.term.bottom) < 0.5 &&
+    JSON.stringify(kb.buttons) === JSON.stringify(expectedKeys);
+  ok("key bar (mr.keybar=always): 9 buttons, fixed 44 px height directly below #term",
+    barFits && fits(g), `${sizeNote(g)}, keybar=${kb.height}px`);
+
+  // Record pointerdown defaultPrevented on #keybar and verify bar buttons never steal focus.
+  await page.eval(`(() => {
+    window.__kbDown = [];
+    document.getElementById('keybar').addEventListener('pointerdown', (e) => {
+      window.__kbDown.push(e.defaultPrevented);
+    });
+    return true;
+  })()`);
+
+  // ☰ opens the command palette (ShellCommand::Palette); Esc closes it.
+  await page.pressBar("palette");
+  const openedPalette = await page.waitText("Command palette");
+  const activeAfterBar = await page.eval("document.activeElement?.tagName ?? ''");
+  const preventedPalette = await page.eval("window.__kbDown.at(-1) === true");
+  ok("key bar ☰ opens command palette via pointerdown preventDefault without stealing focus",
+    openedPalette && preventedPalette && activeAfterBar !== "BUTTON",
+    `prevented=${preventedPalette}, active=${activeAfterBar}`);
+  await page.pressBar("esc");
+  ok("key bar Esc closes the command palette", await page.waitGone("Command palette"));
+
+  // Latched Ctrl + physical 'p' opens palette and clears the latch; next 'p' types plain 'p'.
+  await page.pressBar("ctrl");
+  const ctrlLatched = await page.keybarState();
+  await page.screenshot("6c-keybar.png");
+  await page.key("p", "KeyP", 80, 0, "p");
+  const paletteFromLatch = await page.waitText("Command palette");
+  const ctrlAfter = await page.keybarState();
+  for (const [ch, code, keyCode] of [["p", "KeyP", 80], ["x", "KeyX", 88], ["q", "KeyQ", 81]]) {
+    await page.key(ch, code, keyCode, 0, ch);
+  }
+  const plainTyped = await page.waitText("pxq", 5000);
+  ok("latched Ctrl + p opens palette, clears latch, and next p types plainly",
+    ctrlLatched.ctrl?.state === "latched" && ctrlLatched.ctrl?.pressed === "true" &&
+    paletteFromLatch && ctrlAfter.ctrl?.state === "off" && ctrlAfter.ctrl?.pressed === "false" &&
+    plainTyped,
+    `before=${ctrlLatched.ctrl?.state}/${ctrlLatched.ctrl?.pressed}, after=${ctrlAfter.ctrl?.state}/${ctrlAfter.ctrl?.pressed}`);
+  await page.pressBar("esc");
+  await page.waitGone("Command palette");
+
+  // Double-tap Ctrl locks it across bar arrows (Ctrl-Down switches room); 3rd tap releases.
+  const headerBefore = (await page.text()).split("\n")[0];
+  await page.pressBar("ctrl");
+  await page.pressBar("ctrl");
+  const ctrlLocked = await page.keybarState();
+  await page.pressBar("down");
+  const switchedRoom = await page.waitFor((t) => t.split("\n")[0] !== headerBefore, "room switched by locked Ctrl-Down", 5000);
+  const stillLocked = await page.keybarState();
+  await page.pressBar("ctrl");
+  const ctrlReleased = await page.keybarState();
+  ok("double-tap Ctrl locks across bar ↓ (Ctrl-Down) and 3rd tap releases",
+    ctrlLocked.ctrl?.state === "locked" && ctrlLocked.ctrl?.pressed === "true" &&
+    switchedRoom && stillLocked.ctrl?.state === "locked" &&
+    ctrlReleased.ctrl?.state === "off" && ctrlReleased.ctrl?.pressed === "false",
+    `${ctrlLocked.ctrl?.state} -> ${stillLocked.ctrl?.state} -> ${ctrlReleased.ctrl?.state}`);
+
+  // Latched Alt + bar ← sends Alt-Left (focuses Sidebar) and clears the latch.
+  await page.pressBar("alt");
+  const altLatched = await page.keybarState();
+  await page.pressBar("left");
+  const altAfter = await page.keybarState();
+  // With Sidebar focused, typing "rust" filters out "off-topic".
+  for (const [ch, code, keyCode] of [["r", "KeyR", 82], ["u", "KeyU", 85], ["s", "KeyS", 83], ["t", "KeyT", 84]]) {
+    await page.key(ch, code, keyCode, 0, ch);
+  }
+  const sidebarFocused = await page.waitFor((t) => t.includes("rust") && !t.includes("off-topic"), "Alt-Left focused sidebar filter", 5000);
+  ok("latched Alt + bar ← sends Alt-Left (focuses sidebar) and clears latch",
+    altLatched.alt?.state === "latched" && altLatched.alt?.pressed === "true" &&
+    altAfter.alt?.state === "off" && altAfter.alt?.pressed === "false" && sidebarFocused,
+    `before=${altLatched.alt?.state}, after=${altAfter.alt?.state}`);
+  await page.pressBar("esc");
+  await page.waitText("off-topic");
+  // Tab from Sidebar cycles focus cleanly (bar Tab reaches the app).
+  await page.pressBar("tab");
+  await page.pressBar("tab");
+  for (const [ch, code, keyCode] of [
+    ["t", "KeyT", 84], ["a", "KeyA", 65], ["b", "KeyB", 66],
+    ["-", "Minus", 189], ["o", "KeyO", 79], ["k", "KeyK", 75],
+  ]) {
+    await page.key(ch, code, keyCode, 0, ch);
+  }
+  ok("key bar Tab cycles focus back to composer", await page.waitText("tab-ok", 5000));
+}
+
+if (part("viewport")) {
+  // Phone-sized coarse pointer page: key bar appears automatically via matchMedia, and
+  // visualViewport shrinking (iOS soft keyboard without window resize, plus CDP metrics)
+  // gives fewer grid rows while keeping the key bar and composer visible.
+  const page = await Page.open("viewport", null, 390, 844);
+  await page.cmd("Emulation.setTouchEmulationEnabled", { enabled: true, configuration: "mobile", maxTouchPoints: 2 });
+  await page.size(390, 844, true);
+  await page.navigate(demoUrl);
+  // Wait for the demo chat to render (composer icons appear in narrow chat view).
+  await page.waitFor((t) => t.includes("📎") || t.includes("Rooms"), "demo drawn on phone");
+  const full = await page.waitGeometry((x) => x.rows > 25 && x.keybar !== null && fits(x));
+  const coarse = await page.eval("window.matchMedia('(pointer: coarse)').matches");
+  const kbAuto = await page.keybarState();
+  ok("coarse pointer shows key bar automatically without mr.keybar override",
+    coarse === true && kbAuto.visible === true && full.keybar !== null && fits(full),
+    `coarse=${coarse}, ${sizeNote(full)}`);
+
+  // Type a marker in the composer so we can verify the composer stays visible when shrunk.
+  for (const [ch, code, keyCode] of [
+    ["s", "KeyS", 83], ["t", "KeyT", 84], ["a", "KeyA", 65], ["y", "KeyY", 89],
+    ["-", "Minus", 189], ["v", "KeyV", 86], ["i", "KeyI", 73], ["s", "KeyS", 83],
+  ]) {
+    await page.key(ch, code, keyCode, 0, ch);
+  }
+  const hasDraft = await page.waitText("stay-vis", 5000);
+
+  // Simulate iOS soft keyboard: shrink ONLY window.visualViewport (no native window resize)
+  // and dispatch visualViewport 'resize' with an offsetTop shift.
+  await page.eval(`(() => {
+    const vv = window.visualViewport;
+    window.__vv = { width: 390, height: 440, offsetTop: 12, offsetLeft: 0, scale: 1 };
+    for (const prop of ["width", "height", "offsetTop", "offsetLeft", "scale"]) {
+      Object.defineProperty(vv, prop, { configurable: true, get: () => window.__vv[prop] });
+    }
+    vv.dispatchEvent(new Event("resize"));
+    return true;
+  })()`);
+  const vvShrunk = await page.waitGeometry((x) => x.rows > 0 && x.rows < full.rows - 10 && fits(x));
+  const vvProps = await page.eval(`(() => {
+    const s = document.documentElement.style;
+    return { h: s.getPropertyValue('--vv-height'), top: s.getPropertyValue('--vv-top') };
+  })()`);
+  const composerStillVisible = hasDraft && (await page.text()).includes("stay-vis");
+  const barAtBottom = vvShrunk.keybar !== null &&
+    Math.abs(vvShrunk.keybar.top - vvShrunk.term.bottom) < 0.5 &&
+    Math.abs(vvShrunk.keybar.bottom - 452) < 1.5;
+  ok("visualViewport shrink (no window resize) reduces rows and keeps key bar & composer visible",
+    vvShrunk.rows < full.rows && fits(vvShrunk) && barAtBottom && composerStillVisible &&
+    vvProps.h === "440px" && vvProps.top === "12px",
+    `${sizeNote(full)} -> ${sizeNote(vvShrunk)}, vv=${vvProps.h}@${vvProps.top}`);
+
+  // Clean 0-offset shrunk visual viewport screenshot (simulating soft keyboard below y=440).
+  await page.eval(`(() => {
+    window.__vv.offsetTop = 0;
+    window.visualViewport.dispatchEvent(new Event("scroll"));
+    return true;
+  })()`);
+  await sleep(150);
+  await page.screenshot("6d-viewport.png");
+
+  // Pinch-zoom (scale > 1.01) drops --vv-height so body keeps its full layout size.
+  await page.eval(`(() => {
+    window.__vv.scale = 2.0;
+    window.__vv.height = 220;
+    window.visualViewport.dispatchEvent(new Event("resize"));
+    return true;
+  })()`);
+  const zoomed = await page.waitGeometry((x) => x.rows === full.rows && fits(x));
+  const vvZoomed = await page.eval("document.documentElement.style.getPropertyValue('--vv-height')");
+  ok("pinch-zoom drops --vv-height and keeps full grid rows",
+    vvZoomed === "" && zoomed.rows === full.rows && fits(zoomed),
+    `${sizeNote(zoomed)}, --vv-height=${JSON.stringify(vvZoomed)}`);
+
+  // Restore native visualViewport properties and verify real CDP device metrics shrink too.
+  await page.eval(`(() => {
+    for (const prop of ["width", "height", "offsetTop", "offsetLeft", "scale"]) {
+      delete window.visualViewport[prop];
+    }
+    return true;
+  })()`);
+  await page.size(390, 460, true);
+  const cdpShrunk = await page.waitGeometry((x) => x.rows > 0 && x.rows < full.rows - 10 && fits(x));
+  const cdpComposer = (await page.text()).includes("stay-vis");
+  ok("CDP device metrics shrink reduces rows and keeps key bar & composer visible",
+    cdpShrunk.rows < full.rows && fits(cdpShrunk) && cdpComposer && cdpShrunk.keybar !== null &&
+    Math.abs(cdpShrunk.keybar.bottom - 460) < 1.5,
+    `${sizeNote(full)} -> ${sizeNote(cdpShrunk)}`);
 }
 
 // --- 3. In a frame: refused ----------------------------------------------------------

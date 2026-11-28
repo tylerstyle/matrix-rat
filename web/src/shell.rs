@@ -36,6 +36,8 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen::closure::Closure;
 use web_sys::Element;
 
+use crate::keybar::{self, BarKey, KeyBarMode, ModifierLatch};
+use crate::keys::KeyDown;
 use crate::storage::{BrowserStorage, LocalStore, MemoryStore};
 use crate::{dom, files_dom, listen, page, pointer, service_worker};
 
@@ -106,6 +108,10 @@ pub(crate) struct Shell {
     title_on: Cell<bool>,
     /// The search deadline a timer waits for.
     armed: Cell<Option<Instant>>,
+    /// The HTML key bar's `Ctrl` and `Alt` latch state.
+    latch: Cell<ModifierLatch>,
+    /// Visibility setting for the HTML key bar (`auto`, `always`, `never`).
+    keybar_mode: KeyBarMode,
     /// The app quit: the page shows so, and nothing more is done.
     closed: Cell<bool>,
     /// The browser was asked to keep the page's storage (once, at the first login).
@@ -204,6 +210,15 @@ impl Shell {
             // until its notifications and recordings come.
         }
 
+        let keybar_mode = KeyBarMode::parse(dom::local_get(keybar::STORAGE_KEY).as_deref());
+        dom::set_keybar_visible(keybar_mode.visible(dom::coarse_pointer()));
+        dom::sync_keybar(ModifierLatch::default());
+        // Pin `body` to `visualViewport` and install the early `window` `resize` sync
+        // BEFORE `DomBackend::new_by_id("term")`, so ratzilla measures `#term` at the
+        // right visual-viewport and key-bar height on startup and on every resize
+        // (docs/WEB-PHASE-2.md §3).
+        listen::install_viewport().map_err(|kind| failed(kind, worker.as_ref()))?;
+
         let backend = DomBackend::new_by_id("term")
             .map_err(|_| failed("the grid could not be made", worker.as_ref()))?;
         let terminal = Terminal::new(backend)
@@ -219,6 +234,8 @@ impl Shell {
             told: Cell::new(None),
             title_on: Cell::new(false),
             armed: Cell::new(None),
+            latch: Cell::new(ModifierLatch::default()),
+            keybar_mode,
             closed: Cell::new(false),
             storage_kept: Cell::new(false),
             worker,
@@ -284,6 +301,52 @@ impl Shell {
     /// Whether the app handles `key` in its current screen (docs/WEB-PHASE-2.md §2).
     pub(crate) fn binds(&self, key: KeyEvent) -> bool {
         self.app.try_borrow().is_ok_and(|app| app.binds(key))
+    }
+
+    /// Configured visibility mode for the HTML key bar.
+    pub(crate) fn keybar_mode(&self) -> KeyBarMode {
+        self.keybar_mode
+    }
+
+    /// Current `Ctrl`/`Alt` latch state of the key bar.
+    pub(crate) fn latch(&self) -> ModifierLatch {
+        self.latch.get()
+    }
+
+    /// Whether either key-bar modifier is currently latched or locked.
+    pub(crate) fn latch_active(&self) -> bool {
+        self.latch.get().is_active()
+    }
+
+    /// Translates `down` with any active key-bar modifiers and consumes one-shot latches
+    /// when a real key is produced.
+    pub(crate) fn apply_keydown(&self, down: KeyDown<'_>) -> Option<KeyEvent> {
+        let mut latch = self.latch.get();
+        let key = latch.apply_keydown(down);
+        self.latch.set(latch);
+        key
+    }
+
+    /// Clears one-shot latches (`Latched -> Off`) while keeping locked modifiers.
+    pub(crate) fn clear_latched(&self) -> bool {
+        let mut latch = self.latch.get();
+        let changed = latch.clear_latched();
+        self.latch.set(latch);
+        changed
+    }
+
+    /// Handles a tap on one of the HTML key bar's buttons.
+    pub(crate) fn press_bar_key(self: &Rc<Self>, key: BarKey) {
+        if self.stopped() {
+            return;
+        }
+        let mut latch = self.latch.get();
+        let event = latch.press_bar(key);
+        self.latch.set(latch);
+        dom::sync_keybar(latch);
+        if let Some(event) = event {
+            self.run(Work::Input(event));
+        }
     }
 
     /// Does `work` now, or, if other work is under way (a DOM call of its effects fired
@@ -534,6 +597,8 @@ impl Shell {
         if self.closed.replace(true) {
             return;
         }
+        self.latch.set(ModifierLatch::default());
+        dom::sync_keybar(ModifierLatch::default());
         if let Ok(mut app) = self.app.try_borrow_mut() {
             app.shut_down_worker();
         }

@@ -20,9 +20,11 @@ use web_sys::{
 
 use crate::dom;
 use crate::files_dom;
+use crate::keybar::BarKey;
 use crate::keys::{self, KeyDown, ReloadButtonKey};
 use crate::pointer::{self, TouchEffect, TouchGesture, WheelScroll};
 use crate::shell::{Shell, Work};
+use crate::viewport;
 
 /// A mouse press on the grid, while it is held: the pointer, its button and the cell it
 /// was last at.
@@ -70,6 +72,53 @@ fn on_active(
         )
         .map_err(|_| "a listener could not be added")?;
     closure.forget();
+    Ok(())
+}
+
+/// Tracks `window.visualViewport` so `body` (and therefore `#term` and `#keybar`)
+/// follows mobile soft keyboards while keeping full layout size during pinch-zoom
+/// (docs/WEB-PHASE-2.md §3).
+///
+/// Installed BEFORE `DomBackend::new_by_id("term")` so:
+/// 1. the initial `--vv-*` CSS custom properties are in place before ratzilla's first
+///    measurement;
+/// 2. our `window` `resize` sync runs BEFORE ratzilla's own `resize` listener, so
+///    ratzilla measures `#term` at the updated viewport size in one pass;
+/// 3. `visualViewport` `resize`/`scroll` events that change width, height, or zoom state
+///    without a browser `window` `resize` (iOS soft keyboard) dispatch `resize` on
+///    `window` so ratzilla re-measures `#term`.
+pub(crate) fn install_viewport() -> Result<(), &'static str> {
+    let window = dom::window().ok_or("no window")?;
+    let Some(viewport) = window.visual_viewport() else {
+        return Ok(());
+    };
+    let initial = viewport::viewport_pin(dom::visual_viewport_metrics(&viewport));
+    dom::apply_viewport_pin(initial);
+    let last_pin = Rc::new(Cell::new(initial));
+
+    on(&window, "resize", {
+        let (viewport, last_pin) = (viewport.clone(), last_pin.clone());
+        move |_| {
+            let next = viewport::viewport_pin(dom::visual_viewport_metrics(&viewport));
+            dom::apply_viewport_pin(next);
+            last_pin.set(next);
+        }
+    })?;
+
+    for kind in ["resize", "scroll"] {
+        on(&viewport, kind, {
+            let (viewport, last_pin) = (viewport.clone(), last_pin.clone());
+            move |_| {
+                let before = last_pin.get();
+                let next = viewport::viewport_pin(dom::visual_viewport_metrics(&viewport));
+                dom::apply_viewport_pin(next);
+                last_pin.set(next);
+                if viewport::size_changed(before, next) {
+                    dom::dispatch_resize();
+                }
+            }
+        })?;
+    }
     Ok(())
 }
 
@@ -167,6 +216,45 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
         }
     })?;
 
+    // The HTML key bar (Esc, Tab, Ctrl, Alt, arrows, ☰): acts on `pointerdown` with
+    // `preventDefault` so tapping a bar button never steals focus from step 15's text
+    // field or double-fires on click.
+    if let Some(keybar) = dom::element("keybar") {
+        on(&keybar, "pointerdown", {
+            let shell = shell.clone();
+            move |event| {
+                if let Some(event) = event.dyn_ref::<PointerEvent>() {
+                    keybar_down(&shell, event);
+                }
+            }
+        })?;
+        on(&keybar, "contextmenu", {
+            let shell = shell.clone();
+            move |event| {
+                if !shell.stopped() {
+                    event.prevent_default();
+                }
+            }
+        })?;
+    }
+
+    // Show/hide the key bar if the primary pointer changes (e.g. tablet docking a mouse)
+    // and re-measure `#term` when its height enters or leaves the layout.
+    if let Some(query) = dom::coarse_query() {
+        on(&query, "change", {
+            let shell = shell.clone();
+            move |_| {
+                if shell.stopped() {
+                    return;
+                }
+                let visible = shell.keybar_mode().visible(dom::coarse_pointer());
+                if dom::set_keybar_visible(visible) {
+                    dom::dispatch_resize();
+                }
+            }
+        })?;
+    }
+
     // ratzilla measures the grid again on a window resize (its own listener, added
     // before this one) and builds it in its next draw.
     on(&window, "resize", {
@@ -184,6 +272,9 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
         move |_| {
             held.set(None);
             touch.borrow_mut().clear();
+            if shell.clear_latched() {
+                dom::sync_keybar(shell.latch());
+            }
             shell.run(Work::Input(InputEvent::FocusLost));
         }
     })?;
@@ -194,6 +285,9 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
             if document.hidden() {
                 held.set(None);
                 touch.borrow_mut().clear();
+                if shell.clear_latched() {
+                    dom::sync_keybar(shell.latch());
+                }
                 shell.run(Work::Input(InputEvent::FocusLost));
             } else if document.has_focus().unwrap_or(false) {
                 shell.run(Work::Input(InputEvent::FocusGained));
@@ -260,6 +354,32 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// A tap or primary press on a key-bar button.
+fn keybar_down(shell: &Rc<Shell>, event: &PointerEvent) {
+    if shell.stopped() {
+        return;
+    }
+    if !is_touch(event) && event.button() != 0 {
+        return;
+    }
+    let Some(button) = event
+        .target()
+        .and_then(|target| target.dyn_into::<Element>().ok())
+        .and_then(|element| element.closest("button[data-key]").ok().flatten())
+    else {
+        return;
+    };
+    let Some(key) = button
+        .get_attribute("data-key")
+        .as_deref()
+        .and_then(BarKey::from_id)
+    else {
+        return;
+    };
+    event.prevent_default();
+    shell.press_bar_key(key);
+}
+
 /// A key: to the app, with the browser's own action stopped, only when the engine binds
 /// it in the current screen to an action not hidden in the browser.
 fn keydown(shell: &Rc<Shell>, event: &KeyboardEvent) {
@@ -268,9 +388,9 @@ fn keydown(shell: &Rc<Shell>, event: &KeyboardEvent) {
         return;
     }
     // Step 15: keys in the text field are the field's, except those that mean more than
-    // editing.
-    // Step 14: the key bar's latched Ctrl / Alt joins the modifiers here and clears after
-    // one key.
+    // editing; on a phone soft keyboard, `beforeinput` joins the key bar's latch via
+    // `ModifierLatch::apply_text` (cancelling text insertion with `preventDefault` and
+    // calling `dom::sync_keybar(shell.latch())` before delivering the modified key).
     let (key, code) = (event.key(), event.code());
     // The update prompt's Reload button, a real button in the top bar: Enter and Space
     // press it (the browser does, so the key must not be stopped or sent to the app),
@@ -280,7 +400,12 @@ fn keydown(shell: &Rc<Shell>, event: &KeyboardEvent) {
         .and_then(|target| target.dyn_into::<Element>().ok())
         && target.id() == "bar-reload"
     {
-        match keys::reload_button_key(&key, event.ctrl_key(), event.alt_key(), event.meta_key()) {
+        match keys::reload_button_key(
+            &key,
+            event.ctrl_key() || shell.latch().ctrl.is_active(),
+            event.alt_key() || shell.latch().alt.is_active(),
+            event.meta_key(),
+        ) {
             ReloadButtonKey::Activate => return,
             ReloadButtonKey::Blur => {
                 if let Some(button) = target.dyn_ref::<HtmlElement>() {
@@ -304,10 +429,17 @@ fn keydown(shell: &Rc<Shell>, event: &KeyboardEvent) {
         key_code: event.key_code(),
         repeat: event.repeat(),
     };
-    let Some(key) = keys::key_event(&down) else {
+    let had_bar_modifier = shell.latch_active();
+    let Some(key) = shell.apply_keydown(down) else {
         return;
     };
+    if had_bar_modifier {
+        dom::sync_keybar(shell.latch());
+    }
     if !keys::accepts(key, shell.binds(key)) {
+        if had_bar_modifier && !event.ctrl_key() && !event.alt_key() && !event.meta_key() {
+            event.prevent_default();
+        }
         return;
     }
     event.prevent_default();

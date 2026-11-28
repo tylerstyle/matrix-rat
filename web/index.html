@@ -41,6 +41,21 @@
     <div id="bar"><span id="bar-version">matrix-rat</span><span id="bar-note"></span><span id="bar-update" hidden><span id="bar-update-text"></span><button id="bar-reload" type="button" hidden></button></span></div>
     <!-- ratzilla builds the grid in here, one <pre> per row. -->
     <div id="term"></div>
+    <!-- The HTML key bar: shown on coarse pointers or when forced (mr.keybar), above step
+         15's text field. Fixed height, pointerdown with preventDefault keeps focus on the
+         text field (docs/WEB-PHASE-2.md §3). -->
+    <div id="keybar" role="toolbar" aria-label="Key bar" hidden>
+      <button type="button" tabindex="-1" data-key="esc">Esc</button>
+      <button type="button" tabindex="-1" data-key="tab">Tab</button>
+      <button type="button" tabindex="-1" id="key-ctrl" data-key="ctrl" data-state="off" aria-pressed="false">Ctrl</button>
+      <button type="button" tabindex="-1" id="key-alt" data-key="alt" data-state="off" aria-pressed="false">Alt</button>
+      <button type="button" tabindex="-1" data-key="left" aria-label="Left arrow">←</button>
+      <button type="button" tabindex="-1" data-key="up" aria-label="Up arrow">↑</button>
+      <button type="button" tabindex="-1" data-key="down" aria-label="Down arrow">↓</button>
+      <button type="button" tabindex="-1" data-key="right" aria-label="Right arrow">→</button>
+      <button type="button" tabindex="-1" data-key="palette" aria-label="Command palette">☰</button>
+    </div>
+    <!-- Step 15: the native text field and Send button sit right below #keybar. -->
     <!-- Hidden file picker (step 16): clicked inside the user's gesture when the app asks
          to attach files or pick an avatar. Kept attached to the document so iOS Safari
          fires change and cancel reliably. -->

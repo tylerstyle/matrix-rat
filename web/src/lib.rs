@@ -11,14 +11,15 @@
 //! its service worker (`sw.js`), which keeps the build's files for a start without the
 //! network, and the bar offers a new build when one waits (`service_worker`).
 //!
-//! What is pure is built and tested natively too (`cargo test --workspace`): the keys
-//! ([`keys`]), the cell under the pointer ([`pointer`]), the storage over a map
-//! ([`storage`]), the file rules ([`files`]), the page's words ([`page`]) and the update
-//! prompt's state ([`update`]). What touches the page is wasm32's only.
+//! What is pure is built and tested natively too (`cargo test --workspace`): the file
+//! rules ([`files`]), the key bar and its Ctrl/Alt latch ([`keybar`]), the keys
+//! ([`keys`]), the page's words ([`page`]), the cell under the pointer ([`pointer`]),
+//! the storage over a map ([`storage`]), the update prompt's state ([`update`]) and the
+//! visual viewport geometry ([`viewport`]). What touches the page is wasm32's only.
 //!
-//! In this step (10) the page runs the demo (`?demo`) with a desktop's keyboard and
-//! mouse. The session (login, restore) is step 11; touch, paste and the whole key
-//! translation step 13; the key bar step 14; the text field step 15.
+//! The page runs live sessions (or `?demo`) with keyboard, mouse, touch, paste, files,
+//! half-block pictures, the service worker, visual viewport sizing and the HTML key bar.
+//! The native text field is step 15.
 
 // A `RefCell` borrow held across an `.await` would be a panic at the next event (§2).
 #![deny(clippy::await_holding_refcell_ref)]
@@ -27,11 +28,13 @@
 #![cfg_attr(test, allow(clippy::wildcard_enum_match_arm))]
 
 pub mod files;
+pub mod keybar;
 pub mod keys;
 pub mod page;
 pub mod pointer;
 pub mod storage;
 pub mod update;
+pub mod viewport;
 
 #[cfg(all(target_family = "wasm", feature = "bench-pictures"))]
 mod bench;
