@@ -1,5 +1,6 @@
 //! The page's own words and checks, apart from the DOM so they are tested natively: the
-//! top bar, the address's `?demo`, which links may be opened, where a panic happened.
+//! top bar, the address's `?demo`, which links may be opened, where the page may go,
+//! where a panic happened.
 
 /// The tab's title while the `window_title` setting is off (and before the app's first
 /// one): `index.html`'s.
@@ -33,6 +34,15 @@ pub fn openable(url: &str) -> bool {
     ["https", "http", "mailto"]
         .iter()
         .any(|allowed| scheme.eq_ignore_ascii_case(allowed))
+}
+
+/// Whether the page itself may go to an address (`OsRequest::Navigate`: a login by the
+/// browser, to the account service): only `https:`. The engine has checked that the
+/// account service's endpoints are on https; this is the page's own guard.
+pub fn navigable(url: &str) -> bool {
+    url.split_once(':').is_some_and(|(scheme, rest)| {
+        scheme.eq_ignore_ascii_case("https") && rest.starts_with("//")
+    })
 }
 
 /// The file a panic happened in, without the directories before it: the path of a
@@ -90,6 +100,21 @@ mod tests {
         assert!(!openable("/home/someone/Downloads/a.png"));
         assert!(!openable("matrix:r/room:example.org"));
         assert!(!openable(""));
+    }
+
+    #[test]
+    fn the_page_goes_only_to_https_addresses() {
+        assert!(navigable(
+            "https://account.example.org/authorize?client_id=x"
+        ));
+        assert!(navigable("HTTPS://account.example.org/"));
+        assert!(!navigable("http://account.example.org/authorize"));
+        assert!(!navigable("javascript:alert(1)"));
+        assert!(!navigable("https:alert(1)"));
+        assert!(!navigable(" https://account.example.org/"));
+        assert!(!navigable("data:text/html,x"));
+        assert!(!navigable("//account.example.org/"));
+        assert!(!navigable(""));
     }
 
     #[test]

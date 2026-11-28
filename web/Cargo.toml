@@ -36,6 +36,7 @@ wasm-bindgen-futures = "0.4.80"
 js-sys = "0.3.107"
 web-sys = { version = "0.3.107", features = [
   "AddEventListenerOptions",
+  "BeforeUnloadEvent",
   "Clipboard",
   "CssStyleDeclaration",
   "Document",
@@ -44,6 +45,7 @@ web-sys = { version = "0.3.107", features = [
   "Event",
   "EventTarget",
   "FontFaceSet",
+  "History",
   "HtmlElement",
   "KeyboardEvent",
   "Location",
@@ -51,8 +53,10 @@ web-sys = { version = "0.3.107", features = [
   "MouseEvent",
   "Navigator",
   "Node",
+  "PageTransitionEvent",
   "PointerEvent",
   "Storage",
+  "StorageManager",
   "WheelEvent",
   "Window",
   "console",

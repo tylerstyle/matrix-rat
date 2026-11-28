@@ -17,13 +17,15 @@
 
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::VecDeque;
+use std::path::PathBuf;
 use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use matrix_rat_engine::engine::{
-    App, ColorScheme, Config, InputEvent, Instant, MissedTickBehavior, NothingHere, OsRequest,
-    Platform, Storage, draw, interval, sleep_until,
+    App, ColorScheme, Config, InputEvent, Instant, MatrixEvent, MissedTickBehavior, NothingHere,
+    OsRequest, Paths, Platform, SecretStoreMode, Storage, WorkerOptions, browser_login_offered,
+    draw, interval, sleep_until, spawn_with,
 };
 use ratzilla::CellSized;
 use ratzilla::DomBackend;
@@ -49,6 +51,10 @@ pub(crate) enum Work {
     Deadlines,
     /// The system's colour scheme changed.
     Scheme(ColorScheme),
+    /// The Matrix worker said something.
+    Matrix(MatrixEvent),
+    /// The page was shown again from the back-forward cache (`pageshow`, persisted).
+    PageShown,
 }
 
 /// What the app asked for during a piece of work, carried out once it is no longer
@@ -94,12 +100,15 @@ pub(crate) struct Shell {
     armed: Cell<Option<Instant>>,
     /// The app quit: the page shows so, and nothing more is done.
     closed: Cell<bool>,
+    /// The browser was asked to keep the page's storage (once, at the first login).
+    storage_kept: Cell<bool>,
 }
 
 impl Shell {
-    /// Builds the app on the demo's data, the grid in `#term` and the listeners, and
-    /// starts the beat and the first frame.
-    pub(crate) fn start() -> Result<Rc<Self>, &'static str> {
+    /// Builds the app (on the demo's data with `demo`, else with the Matrix worker and
+    /// its session), the grid in `#term` and the listeners, and starts the beat and the
+    /// first frame.
+    pub(crate) fn start(demo: bool) -> Result<Rc<Self>, &'static str> {
         let storage: Box<dyn Storage> = match LocalStore::of_page() {
             Some(local) => Box::new(BrowserStorage::new(local)),
             None => {
@@ -117,6 +126,25 @@ impl Shell {
             );
             Config::default()
         });
+        // The worker and its session (matrix::auth::browser): the stores in IndexedDB,
+        // the session in the storage. The browser has no folders: the paths are empty,
+        // and nothing of the worker's reads them here.
+        let (matrix, events) = if demo {
+            (None, None)
+        } else {
+            let paths = Paths {
+                config_dir: PathBuf::new(),
+                data_dir: PathBuf::new(),
+                log_dir: PathBuf::new(),
+                runtime_dir: PathBuf::new(),
+                profile: "browser".to_owned(),
+            };
+            // As the terminal's: the back-pagination queue always, the search history
+            // as the setting says. The passphrase's place is the browser's own.
+            let options = WorkerOptions::app(SecretStoreMode::default(), config.search_history);
+            let (handle, events) = spawn_with(paths, options);
+            (Some(handle), Some(events))
+        };
         // The browser's probes find nothing to run, as the engine's `NothingHere`: no
         // player, recorder, editor, programs or desktop. A type of the shell's own
         // could not be one: `Probes` names the engine's own types.
@@ -124,7 +152,7 @@ impl Shell {
             &config,
             storage,
             Box::new(NothingHere),
-            None,
+            matrix,
             dom::color_scheme(),
         );
         // The browser: once, before the first event. It hides what the browser cannot
@@ -133,9 +161,20 @@ impl Shell {
         app.set_platform(Platform::Browser);
         // The browser reports Shift-Enter and every modifier.
         app.set_keyboard_enhanced(true);
-        // The demo, as `matrix-rat --demo`: nothing it changes is written (the
-        // configuration and the saved messages are not stored). Step 11: the session.
-        app.add_demo_space();
+        if demo {
+            // The demo, as `matrix-rat --demo`: nothing it changes is written (the
+            // configuration and the saved messages are not stored).
+            app.add_demo_space();
+        } else {
+            app.set_config_stored(true);
+            // Read when a session is up: whose list it is must be known first.
+            app.set_saved_stored(true);
+            // Not on a page on plain http elsewhere than this machine: the login
+            // screen says so.
+            app.set_browser_login_offered(browser_login_offered());
+            // Step 18: notes (`keep_notes_stored`) have nothing to keep in the browser
+            // until its notifications and recordings come.
+        }
 
         let backend = DomBackend::new_by_id("term").map_err(|_| "the grid could not be made")?;
         let terminal = Terminal::new(backend).map_err(|_| "the grid could not be made")?;
@@ -150,6 +189,7 @@ impl Shell {
             title_on: Cell::new(false),
             armed: Cell::new(None),
             closed: Cell::new(false),
+            storage_kept: Cell::new(false),
         });
         let weak = Rc::downgrade(&shell);
         let _ = shell.on_frame.set(Closure::new(move || {
@@ -158,9 +198,26 @@ impl Shell {
             }
         }));
         listen::install(&shell)?;
+        if let Some(mut events) = events {
+            // What the worker says, each handled as it comes.
+            let weak = Rc::downgrade(&shell);
+            wasm_bindgen_futures::spawn_local(async move {
+                while let Some(event) = events.recv().await {
+                    if !run_from(&weak, Work::Matrix(event)) {
+                        return;
+                    }
+                }
+            });
+        }
         shell.beat();
         shell.ask_frame();
         Ok(shell)
+    }
+
+    /// A send was handed to the worker and not answered yet: leaving the page now
+    /// would lose it, so the browser asks first (`beforeunload`).
+    pub(crate) fn sends_out(&self) -> bool {
+        self.app.try_borrow().is_ok_and(|app| app.sends_out())
     }
 
     /// Whether nothing more is to be done: the app quit, or the module stopped.
@@ -194,6 +251,7 @@ impl Shell {
             let Some(work) = next else {
                 return;
             };
+            let logged_in = matches!(work, Work::Matrix(MatrixEvent::LoggedIn { .. }));
             let effects = {
                 let mut app = self.app.borrow_mut();
                 match work {
@@ -206,10 +264,16 @@ impl Shell {
                         app.tick_dir_search();
                     }
                     Work::Scheme(scheme) => app.on_color_scheme(scheme),
+                    Work::Matrix(event) => app.on_matrix(event),
+                    Work::PageShown => app.on_page_shown_again(),
                 }
                 Effects::take(&mut app)
             };
             self.carry_out(effects);
+            if logged_in && !self.storage_kept.replace(true) {
+                // A session is kept from here on: the browser is asked to keep it.
+                wasm_bindgen_futures::spawn_local(dom::keep_storage());
+            }
             // Step 15: the text field follows `App::text_focus()` here.
         }
     }
@@ -321,11 +385,17 @@ impl Shell {
         if on { app.take_window_title() } else { None }
     }
 
-    /// Does what the app asked: links, the clipboard, the title, the end.
+    /// Does what the app asked: links, the page's address, the clipboard, the title,
+    /// the end.
     fn carry_out(&self, effects: Effects) {
         for request in effects.requests {
             match request {
                 OsRequest::Open(target) => dom::open(&target),
+                // A login by the browser: the page goes to the account service, which
+                // sends it back with its answer (to the page's start).
+                OsRequest::Navigate(target) => dom::navigate(&target),
+                // After a logout: the page's start deletes the stores the SDK holds open.
+                OsRequest::Reload => dom::reload(),
                 OsRequest::RaiseWindow(_) => dom::raise(),
                 // There is no cache of icon files in the browser.
                 OsRequest::ClearNoticeIcons => {}

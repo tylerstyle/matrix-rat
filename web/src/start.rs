@@ -3,6 +3,7 @@
 
 use std::sync::atomic::Ordering;
 
+use matrix_rat_engine::engine::{hand_over_oauth_answer, is_oauth_answer};
 use wasm_bindgen::prelude::wasm_bindgen;
 
 use crate::shell::{STOPPED, Shell};
@@ -25,20 +26,20 @@ pub fn start() {
         "bar-version",
         &page::bar_text(version, dom::meta("preview").as_deref()),
     );
-    if !page::wants_demo(&dom::search()) {
-        // Step 11: the session (restore, the login screen) starts here. Until then the
-        // page says what it can do, rather than offer a login that cannot work.
-        dom::show_overlay(
-            "This build of matrix-rat runs only the demo: logging in comes later.",
-            Some(("Open the demo", &dom::demo_address())),
-        );
-        return;
+    let search = dom::search();
+    let demo = page::wants_demo(&search);
+    if !demo && is_oauth_answer(&search) {
+        // An account service's answer (a login by the browser, or what is left of
+        // one): to the worker's start, which checks it against the login under way in
+        // this tab; out of the address bar and the history at once.
+        hand_over_oauth_answer(search);
+        dom::clean_address();
     }
-    wasm_bindgen_futures::spawn_local(async {
+    wasm_bindgen_futures::spawn_local(async move {
         // ratzilla measures a cell when the grid is made: in the bundled font.
         dom::fonts_loaded().await;
         // The page's listeners hold the shell from here on, for the page's whole life.
-        if let Err(kind) = Shell::start() {
+        if let Err(kind) = Shell::start(demo) {
             dom::log_kind(kind);
             dom::show_stopped("matrix-rat could not start.");
         }

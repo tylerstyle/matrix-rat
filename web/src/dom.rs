@@ -50,14 +50,6 @@ pub(crate) fn search() -> String {
         .unwrap_or_default()
 }
 
-/// The page's path with `?demo`: where the demo runs.
-pub(crate) fn demo_address() -> String {
-    let path = window()
-        .and_then(|window| window.location().pathname().ok())
-        .unwrap_or_default();
-    format!("{path}?demo")
-}
-
 /// The content of `<meta name="…">`, if there is one with some.
 pub(crate) fn meta(name: &str) -> Option<String> {
     document()?
@@ -162,6 +154,71 @@ pub(crate) fn open(url: &str) {
     }
     if let Some(window) = window() {
         let _ = window.open_with_url_and_target_and_features(url, "_blank", "noopener,noreferrer");
+    }
+}
+
+/// The page goes to `url` (a login by the browser: the account service), as a link
+/// followed would: Back comes back here. Only `https:` ([`page::navigable`]).
+pub(crate) fn navigate(url: &str) {
+    if !page::navigable(url) {
+        log_kind("the page was not sent to an address that is not https");
+        return;
+    }
+    if let Some(window) = window()
+        && window.location().assign(url).is_err()
+    {
+        log_kind("the page could not go to the login page");
+    }
+}
+
+/// Loads the page anew (after a logout: its start deletes the stores).
+pub(crate) fn reload() {
+    if let Some(window) = window() {
+        let _ = window.location().reload();
+    }
+}
+
+/// Takes the query (an account service's answer) out of the address bar and the
+/// history, without loading the page again: the address keeps only its path.
+pub(crate) fn clean_address() {
+    let Some(window) = window() else {
+        return;
+    };
+    let path = window
+        .location()
+        .pathname()
+        .unwrap_or_else(|_| "/".to_owned());
+    let cleaned = window
+        .history()
+        .and_then(|history| history.replace_state_with_url(&JsValue::NULL, "", Some(&path)));
+    if cleaned.is_err() {
+        log_kind("the address could not be cleaned");
+    }
+}
+
+/// Asks the browser to keep the page's storage (the session, the stores) when it runs
+/// short of space: `navigator.storage.persist()`, unless it is kept already. Browsers
+/// decide themselves (Firefox may ask the user); the answer is only logged.
+pub(crate) async fn keep_storage() {
+    let Some(storage) = window().map(|window| window.navigator().storage()) else {
+        return;
+    };
+    let kept = |promise: Result<Promise, JsValue>| async move {
+        match promise {
+            Ok(promise) => JsFuture::from(promise)
+                .await
+                .ok()
+                .and_then(|kept| kept.as_bool()),
+            Err(_) => None,
+        }
+    };
+    if kept(storage.persisted()).await == Some(true) {
+        return;
+    }
+    match kept(storage.persist()).await {
+        Some(true) => log_kind("the browser keeps this page's storage"),
+        Some(false) => log_kind("the browser may clear this page's storage when short of space"),
+        None => log_kind("the browser was not asked to keep this page's storage"),
     }
 }
 
