@@ -17,6 +17,7 @@ use crate::input::{KeyCode, KeyEvent, KeyModifiers, ShellCommand};
 use crate::lineedit::{EditOutcome, LineEdit};
 use crate::manage::{NewPopup, RoomSetting, SettingSubview, Stage as NewStage};
 use crate::modal::{Modal, PollFormSlot, ReasonConfirmKind, ReportForm};
+use crate::palette::Pick;
 use crate::people::OwnProfilePopup;
 use crate::saved::{RemindForm, Stage as SavedStage};
 use crate::time::Instant;
@@ -265,7 +266,19 @@ impl App {
             }
             Modal::Emoji(picker) => line(T::EmojiQuery, &picker.query, "Find emoji", "Pick", Done),
             Modal::Palette(palette) => {
-                line(T::PaletteQuery, &palette.query, "Find a command", "Run", Go)
+                let query = &palette.query;
+                // As a room or space picker, it is called what its title says and its
+                // button does what its footer's Enter does.
+                let Some(pick) = &palette.pick else {
+                    return line(T::PaletteQuery, query, "Find a command", "Run", Go);
+                };
+                let (title, ..) = pick.texts();
+                match pick {
+                    Pick::Forward(_) => line(T::PaletteQuery, query, title, "Forward", Send),
+                    Pick::IntoSpace { .. } | Pick::ToSpace { .. } => {
+                        line(T::PaletteQuery, query, title, "Add", Done)
+                    }
+                }
             }
             Modal::Search(bar) => line(T::SearchQuery, &bar.query, "Find in room", "Find", Search),
             Modal::GlobalSearch(search) => {
@@ -307,14 +320,16 @@ impl App {
                             line(target, field, label, "Preview", Go)
                         }
                     }
-                    NewStage::Preview => line(target, field, "Reason", "Ask to join", Go),
+                    // Enter in these fields steps to the next slot (the knock's
+                    // reason: to the first button); only a button submits.
+                    NewStage::Preview => line(target, field, "Reason", "Next", Next),
                     NewStage::Create | NewStage::CreateSpace => {
                         let label = match slot {
                             NewPopup::NAME => "Name",
                             NewPopup::TOPIC => "Topic",
                             _ => "Address",
                         };
-                        line(target, field, label, "Create", Go)
+                        line(target, field, label, "Next", Next)
                     }
                     NewStage::Choose => None,
                 }
@@ -959,7 +974,7 @@ mod tests {
     use crate::complete::{Member, MentionKind, MentionMark};
     use crate::devices::{ExportForm, ImportForm, KeysPopup, Rename, SessionsPopup, SignOut};
     use crate::input::InputEvent;
-    use crate::manage::{BanPrompt, Confirm, InfoPopup, InfoRow, RoleChooser};
+    use crate::manage::{BanPrompt, Confirm, InfoPopup, InfoRow, PreviewButton, RoleChooser};
     use crate::matrix::{
         EmoteCatalog, EmotePack, MatrixCmd, MatrixHandle, RoomDetails, RoomSettingsPower,
         StickerItem,
@@ -969,6 +984,7 @@ mod tests {
         ReasonConfirmPopup, RecoveryForm, SettingsMenu, StickerPicker, ThreadsPopup,
     };
     use crate::model::{Message, PollAnswer, PollInfo, RoomKind, ThreadInfo};
+    use crate::palette::{Category, ForwardTarget, Palette, Pick as RoomPick, PickItem};
     use crate::people::UserInfoPopup;
     use crate::saved::SavedPopup;
     use crate::verify::VerifyPopup;
@@ -1053,6 +1069,7 @@ mod tests {
         text: &'static str,
         cursor: usize,
         submit: &'static str,
+        enter: EnterHint,
         typed: &'static str,
         hook: Option<fn(&App) -> bool>,
     }
@@ -1139,6 +1156,15 @@ mod tests {
         }
     }
 
+    fn pick_items() -> Vec<PickItem> {
+        vec![PickItem {
+            id: "!rats:example.org".into(),
+            name: "Rats".into(),
+            hint: None,
+            category: Category::Room,
+        }]
+    }
+
     fn cases() -> Vec<Case> {
         vec![
             // Without a popup.
@@ -1149,6 +1175,7 @@ mod tests {
                 text: "hi",
                 cursor: 2,
                 submit: "Send",
+                enter: EnterHint::Send,
                 typed: "hi there",
                 hook: None,
             },
@@ -1163,6 +1190,7 @@ mod tests {
                 text: "ru",
                 cursor: 2,
                 submit: "Open",
+                enter: EnterHint::Go,
                 typed: "rus",
                 hook: Some(|app| app.sidebar.cursor == 0 && app.sidebar.reveal_cursor),
             },
@@ -1174,6 +1202,7 @@ mod tests {
                 text: "example.org",
                 cursor: 11,
                 submit: "Next",
+                enter: EnterHint::Next,
                 typed: "example.com",
                 hook: None,
             },
@@ -1184,6 +1213,7 @@ mod tests {
                 text: "al",
                 cursor: 2,
                 submit: "Next",
+                enter: EnterHint::Next,
                 typed: "alice",
                 hook: None,
             },
@@ -1194,6 +1224,7 @@ mod tests {
                 text: "pw",
                 cursor: 2,
                 submit: "Log in",
+                enter: EnterHint::Go,
                 typed: " hunter2 ",
                 hook: None,
             },
@@ -1209,6 +1240,7 @@ mod tests {
                 text: "EsTc",
                 cursor: 4,
                 submit: "Unlock",
+                enter: EnterHint::Go,
                 typed: "EsTc 1234",
                 hook: None,
             },
@@ -1224,6 +1256,7 @@ mod tests {
                 text: "~/Down",
                 cursor: 6,
                 submit: "Save",
+                enter: EnterHint::Done,
                 typed: "~/Downloads",
                 hook: None,
             },
@@ -1239,6 +1272,7 @@ mod tests {
                 text: "",
                 cursor: 0,
                 submit: "Pick",
+                enter: EnterHint::Done,
                 typed: "rat",
                 hook: Some(|app| match &app.modal {
                     Some(Modal::Emoji(picker)) => {
@@ -1254,7 +1288,72 @@ mod tests {
                 text: "",
                 cursor: 0,
                 submit: "Run",
+                enter: EnterHint::Go,
                 typed: "no such thing at all",
+                hook: Some(
+                    |app| matches!(&app.modal, Some(Modal::Palette(p)) if p.filtered.is_empty()),
+                ),
+            },
+            // The palette as a room or space picker: called what its title says.
+            Case {
+                setup: |app| {
+                    let target = ForwardTarget {
+                        from_room_id: "!here:example.org".into(),
+                        event_id: "$event".into(),
+                        preview: "lunch?".into(),
+                    };
+                    app.modal = Some(Modal::Palette(Palette::open_pick(
+                        &pick_items(),
+                        RoomPick::Forward(target),
+                    )));
+                },
+                kind: LINE,
+                label: "Forward to room",
+                text: "",
+                cursor: 0,
+                submit: "Forward",
+                enter: EnterHint::Send,
+                typed: "no such room at all",
+                hook: Some(
+                    |app| matches!(&app.modal, Some(Modal::Palette(p)) if p.filtered.is_empty()),
+                ),
+            },
+            Case {
+                setup: |app| {
+                    let pick = RoomPick::IntoSpace {
+                        space_id: "!space:example.org".into(),
+                        space_name: "Space".into(),
+                        back: None,
+                    };
+                    app.modal = Some(Modal::Palette(Palette::open_pick(&pick_items(), pick)));
+                },
+                kind: LINE,
+                label: "Add a room to the space",
+                text: "",
+                cursor: 0,
+                submit: "Add",
+                enter: EnterHint::Done,
+                typed: "no such room at all",
+                hook: Some(
+                    |app| matches!(&app.modal, Some(Modal::Palette(p)) if p.filtered.is_empty()),
+                ),
+            },
+            Case {
+                setup: |app| {
+                    let pick = RoomPick::ToSpace {
+                        room_id: "!room:example.org".into(),
+                        room_name: "Room".into(),
+                        back: None,
+                    };
+                    app.modal = Some(Modal::Palette(Palette::open_pick(&pick_items(), pick)));
+                },
+                kind: LINE,
+                label: "Add to a space",
+                text: "",
+                cursor: 0,
+                submit: "Add",
+                enter: EnterHint::Done,
+                typed: "no such space at all",
                 hook: Some(
                     |app| matches!(&app.modal, Some(Modal::Palette(p)) if p.filtered.is_empty()),
                 ),
@@ -1270,6 +1369,7 @@ mod tests {
                 text: "",
                 cursor: 0,
                 submit: "Find",
+                enter: EnterHint::Search,
                 typed: "event cache",
                 hook: Some(
                     |app| matches!(&app.modal, Some(Modal::Search(bar)) if bar.hit.is_some()),
@@ -1286,6 +1386,7 @@ mod tests {
                 text: "",
                 cursor: 0,
                 submit: "Search",
+                enter: EnterHint::Search,
                 typed: "lunch",
                 hook: Some(|app| app.search_gen > 0),
             },
@@ -1301,6 +1402,7 @@ mod tests {
                 text: "pw",
                 cursor: 2,
                 submit: "Set up",
+                enter: EnterHint::Go,
                 typed: "pw2",
                 hook: None,
             },
@@ -1315,6 +1417,7 @@ mod tests {
                 text: "#ro",
                 cursor: 3,
                 submit: "Join",
+                enter: EnterHint::Go,
                 typed: "#room:example.org",
                 hook: Some(|app| matches!(&app.modal, Some(Modal::New(p)) if p.error.is_none())),
             },
@@ -1327,6 +1430,7 @@ mod tests {
                 text: "",
                 cursor: 0,
                 submit: "Start chat",
+                enter: EnterHint::Go,
                 typed: "@bob",
                 hook: Some(|app| app.user_search_gen > 0),
             },
@@ -1339,6 +1443,7 @@ mod tests {
                 text: "",
                 cursor: 0,
                 submit: "Invite",
+                enter: EnterHint::Go,
                 typed: "@bob",
                 hook: Some(|app| app.user_search_gen > 0),
             },
@@ -1351,6 +1456,7 @@ mod tests {
                 text: "",
                 cursor: 0,
                 submit: "Search",
+                enter: EnterHint::Search,
                 typed: "rust",
                 hook: Some(|app| app.dir_search_gen > 0),
             },
@@ -1363,6 +1469,7 @@ mod tests {
                 text: "",
                 cursor: 0,
                 submit: "Search",
+                enter: EnterHint::Search,
                 typed: "example.org",
                 hook: Some(|app| app.dir_search_gen > 0),
             },
@@ -1376,8 +1483,58 @@ mod tests {
                 label: "Topic",
                 text: "",
                 cursor: 0,
-                submit: "Create",
+                submit: "Next",
+                enter: EnterHint::Next,
                 typed: "Lunch plans",
+                hook: Some(|app| matches!(&app.modal, Some(Modal::New(p)) if p.error.is_none())),
+            },
+            Case {
+                setup: |app| {
+                    // A public room's address, in the slot of a private room's switch.
+                    let popup = new_popup(app, NewStage::Create);
+                    popup.public = true;
+                    popup.focus = NewPopup::EXTRA;
+                    popup.alias.set("lunch");
+                    popup.error = Some("That address is taken.".into());
+                },
+                kind: LINE,
+                label: "Address",
+                text: "lunch",
+                cursor: 5,
+                submit: "Next",
+                enter: EnterHint::Next,
+                typed: "lunch-plans",
+                hook: Some(|app| matches!(&app.modal, Some(Modal::New(p)) if p.error.is_none())),
+            },
+            Case {
+                setup: |app| {
+                    let popup = new_popup(app, NewStage::CreateSpace);
+                    popup.name.set("Rats");
+                    popup.error = Some("Give the space a name.".into());
+                },
+                kind: LINE,
+                label: "Name",
+                text: "Rats",
+                cursor: 4,
+                submit: "Next",
+                enter: EnterHint::Next,
+                typed: "Rat club",
+                hook: Some(|app| matches!(&app.modal, Some(Modal::New(p)) if p.error.is_none())),
+            },
+            Case {
+                setup: |app| {
+                    // No preview to go by: Join, Ask to join and Cancel, after the reason.
+                    let popup = new_popup(app, NewStage::Preview);
+                    assert!(popup.preview_has_reason());
+                    popup.error = Some("Could not ask to join.".into());
+                },
+                kind: LINE,
+                label: "Reason",
+                text: "",
+                cursor: 0,
+                submit: "Next",
+                enter: EnterHint::Next,
+                typed: "Ann sent me",
                 hook: Some(|app| matches!(&app.modal, Some(Modal::New(p)) if p.error.is_none())),
             },
             Case {
@@ -1389,6 +1546,7 @@ mod tests {
                 text: "old",
                 cursor: 3,
                 submit: "Save",
+                enter: EnterHint::Done,
                 typed: "new topic",
                 hook: None,
             },
@@ -1399,6 +1557,7 @@ mod tests {
                 text: "",
                 cursor: 0,
                 submit: "Select",
+                enter: EnterHint::Go,
                 typed: "bob",
                 hook: Some(
                     |app| matches!(&app.modal, Some(Modal::RoomInfo(i)) if i.confirm.is_none()),
@@ -1414,6 +1573,7 @@ mod tests {
                 text: "",
                 cursor: 0,
                 submit: "Ban",
+                enter: EnterHint::Go,
                 typed: "spam",
                 hook: None,
             },
@@ -1439,6 +1599,7 @@ mod tests {
                 text: "",
                 cursor: 0,
                 submit: "Ban",
+                enter: EnterHint::Go,
                 typed: "spam",
                 hook: None,
             },
@@ -1456,6 +1617,7 @@ mod tests {
                 text: "",
                 cursor: 0,
                 submit: "Unignore",
+                enter: EnterHint::Go,
                 typed: "bob",
                 hook: Some(|app| {
                     matches!(&app.modal, Some(Modal::IgnoredUsers(p))
@@ -1479,6 +1641,7 @@ mod tests {
                 text: "",
                 cursor: 0,
                 submit: "Report",
+                enter: EnterHint::Send,
                 typed: "spam",
                 hook: Some(|app| matches!(&app.modal, Some(Modal::Report(f)) if f.error.is_none())),
             },
@@ -1495,6 +1658,7 @@ mod tests {
                 text: "",
                 cursor: 0,
                 submit: "Ban",
+                enter: EnterHint::Go,
                 typed: "spam",
                 hook: None,
             },
@@ -1515,6 +1679,7 @@ mod tests {
                 text: "laptop",
                 cursor: 6,
                 submit: "Rename",
+                enter: EnterHint::Done,
                 typed: "old laptop",
                 hook: Some(|app| {
                     matches!(&app.modal, Some(Modal::Sessions(p))
@@ -1541,6 +1706,7 @@ mod tests {
                 text: "",
                 cursor: 0,
                 submit: "Sign out",
+                enter: EnterHint::Go,
                 typed: "hunter2",
                 hook: Some(|app| {
                     matches!(&app.modal, Some(Modal::Sessions(p))
@@ -1559,6 +1725,7 @@ mod tests {
                 text: "keys.txt",
                 cursor: 8,
                 submit: "Next",
+                enter: EnterHint::Next,
                 typed: "keys-2.txt",
                 hook: Some(|app| {
                     matches!(&app.modal, Some(Modal::Keys(p))
@@ -1577,6 +1744,7 @@ mod tests {
                 text: "pass",
                 cursor: 4,
                 submit: "Next",
+                enter: EnterHint::Next,
                 typed: "passphrase",
                 hook: Some(|app| {
                     matches!(&app.modal, Some(Modal::Keys(p))
@@ -1594,6 +1762,7 @@ mod tests {
                 text: "",
                 cursor: 0,
                 submit: "Export",
+                enter: EnterHint::Go,
                 typed: "passphrase",
                 hook: None,
             },
@@ -1609,6 +1778,7 @@ mod tests {
                 text: "",
                 cursor: 0,
                 submit: "Import",
+                enter: EnterHint::Go,
                 typed: "passphrase",
                 hook: Some(|app| {
                     matches!(&app.modal, Some(Modal::Keys(p))
@@ -1622,6 +1792,7 @@ mod tests {
                 text: "Me",
                 cursor: 2,
                 submit: "Save name",
+                enter: EnterHint::Done,
                 typed: "Me Myself",
                 hook: Some(|app| {
                     matches!(&app.modal, Some(Modal::OwnProfile(f))
@@ -1635,6 +1806,7 @@ mod tests {
                 text: "",
                 cursor: 0,
                 submit: "Set avatar",
+                enter: EnterHint::Done,
                 typed: "me.png",
                 hook: Some(|app| {
                     matches!(&app.modal, Some(Modal::OwnProfile(f))
@@ -1654,6 +1826,7 @@ mod tests {
                 text: "ENC",
                 cursor: 3,
                 submit: "Turn on",
+                enter: EnterHint::Go,
                 typed: "ENCRYPT",
                 hook: Some(|app| {
                     matches!(&app.modal, Some(Modal::RoomInfo(i)) if matches!(
@@ -1676,6 +1849,7 @@ mod tests {
                 text: "",
                 cursor: 0,
                 submit: "Set picture",
+                enter: EnterHint::Done,
                 typed: "room.png",
                 hook: Some(|app| {
                     matches!(&app.modal, Some(Modal::RoomInfo(i)) if matches!(
@@ -1708,6 +1882,7 @@ mod tests {
                 text: "",
                 cursor: 0,
                 submit: "Create local",
+                enter: EnterHint::Done,
                 typed: "lunch",
                 hook: Some(|app| {
                     matches!(&app.modal, Some(Modal::RoomInfo(i)) if matches!(
@@ -1728,6 +1903,7 @@ mod tests {
                 text: "Lunch?",
                 cursor: 6,
                 submit: "Next",
+                enter: EnterHint::Next,
                 typed: "Lunch where?",
                 hook: Some(
                     |app| matches!(&app.modal, Some(Modal::PollForm(f)) if f.error.is_none()),
@@ -1740,6 +1916,7 @@ mod tests {
                 text: "",
                 cursor: 0,
                 submit: "Create poll",
+                enter: EnterHint::Go,
                 typed: "Pizza",
                 hook: Some(
                     |app| matches!(&app.modal, Some(Modal::PollForm(f)) if f.error.is_none()),
@@ -1767,6 +1944,7 @@ mod tests {
                 text: "",
                 cursor: 0,
                 submit: "Send",
+                enter: EnterHint::Send,
                 typed: "dog",
                 hook: Some(
                     |app| matches!(&app.modal, Some(Modal::Stickers(p)) if p.filtered.len() == 1),
@@ -1789,6 +1967,7 @@ mod tests {
                 text: "",
                 cursor: 0,
                 submit: "Open",
+                enter: EnterHint::Go,
                 typed: "alpha",
                 hook: Some(|app| {
                     matches!(&app.modal, Some(Modal::Threads(p))
@@ -1808,6 +1987,7 @@ mod tests {
                 text: "",
                 cursor: 0,
                 submit: "Add",
+                enter: EnterHint::Done,
                 typed: "dinner",
                 hook: Some(|app| {
                     matches!(&app.modal, Some(Modal::Keywords(p))
@@ -1830,6 +2010,7 @@ mod tests {
                 text: "",
                 cursor: 0,
                 submit: "Set",
+                enter: EnterHint::Done,
                 typed: "9:00",
                 hook: Some(|app| {
                     matches!(&app.modal, Some(Modal::Saved(p)) if matches!(
@@ -1858,7 +2039,11 @@ mod tests {
                 (case.kind, case.label, case.text, case.cursor),
                 "{what}"
             );
-            assert_eq!(focus.submit_label(), case.submit, "{what}");
+            assert_eq!(
+                (focus.submit_label(), focus.enter_hint()),
+                (case.submit, case.enter),
+                "{what}"
+            );
             assert!(focus.focused(), "{what}");
             seen.insert(match app.text_target() {
                 Some(Target::Composer { .. }) => "Composer",
@@ -2260,6 +2445,69 @@ mod tests {
         app.modal = Some(Modal::Login(login(0)));
         shell(&mut app, ShellCommand::Submit);
         assert_eq!(app.text_focus().unwrap().label(), "Username");
+    }
+
+    /// What the matrix side was asked for, typing notices aside.
+    fn asked(commands: &mut UnboundedReceiver<MatrixCmd>) -> usize {
+        std::iter::from_fn(|| commands.try_recv().ok())
+            .filter(|command| !matches!(command, MatrixCmd::Typing { .. }))
+            .count()
+    }
+
+    fn new_focus(app: &App) -> usize {
+        match &app.modal {
+            Some(Modal::New(popup)) if popup.busy.is_none() => popup.focus,
+            _ => panic!("the popup is gone or busy"),
+        }
+    }
+
+    /// The fields of the forms to create a room or a space, and the knock's reason, say
+    /// Next: their Enter, and so Submit, steps to the next slot and submits nothing.
+    #[test]
+    fn submit_in_a_field_that_says_next_steps_on_as_enter_does() {
+        let (mut app, mut commands) = demo();
+        new_popup(&mut app, NewStage::Create).name.set("Lunch");
+        shell(&mut app, ShellCommand::Submit);
+        assert_eq!(new_focus(&app), NewPopup::TOPIC);
+        let focus = app.text_focus().unwrap();
+        assert_eq!(
+            (focus.label(), focus.text(), focus.submit_label()),
+            ("Topic", "", "Next")
+        );
+        assert_eq!(focus.enter_hint(), EnterHint::Next);
+        // On from the topic: the access switch, where nothing is typed.
+        shell(&mut app, ShellCommand::Submit);
+        assert_eq!(new_focus(&app), NewPopup::ACCESS);
+        assert!(app.text_focus().is_none());
+        // A public room's address: on to the Create button.
+        let popup = new_popup(&mut app, NewStage::Create);
+        popup.name.set("Lunch");
+        popup.public = true;
+        popup.focus = NewPopup::EXTRA;
+        shell(&mut app, ShellCommand::Submit);
+        assert_eq!(new_focus(&app), NewPopup::BUTTON);
+        assert!(app.text_focus().is_none());
+        // A space's name: on to its topic.
+        new_popup(&mut app, NewStage::CreateSpace).name.set("Rats");
+        shell(&mut app, ShellCommand::Submit);
+        assert_eq!(new_focus(&app), NewPopup::TOPIC);
+        assert_eq!(app.text_focus().unwrap().label(), "Topic");
+        // The knock's reason: on to the first button, without knocking.
+        new_popup(&mut app, NewStage::Preview)
+            .preview_reason
+            .set("Ann sent me");
+        shell(&mut app, ShellCommand::Submit);
+        assert_eq!(new_focus(&app), 1);
+        assert!(app.text_focus().is_none());
+        match &app.modal {
+            Some(Modal::New(popup)) => {
+                assert_eq!(popup.preview_button_at(1), Some(PreviewButton::Join));
+                assert_eq!(popup.preview_reason.as_str(), "Ann sent me");
+            }
+            _ => unreachable!(),
+        }
+        // Nothing was created, joined or asked for.
+        assert_eq!(asked(&mut commands), 0);
     }
 
     #[test]
