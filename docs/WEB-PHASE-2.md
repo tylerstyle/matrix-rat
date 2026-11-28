@@ -338,27 +338,51 @@ a short feature list. From the test build, with what the review added:
   the saved session (`delete_unused_databases`, test build `web.rs:159`; after a logout the
   SDK keeps its connections open, so deleting has to wait for the next page). Then restore,
   ask to log in again (soft logout, below), or show the login screen.
+- One page: the session runs in one page per origin (two tabs or windows, or a tab and the
+  home-screen app, would spend each other's refresh tokens and fork the device's keys). The
+  page that runs it holds the Web Lock `mr.page` for its whole life; another page says
+  "matrix-rat is open in another tab or window" and offers "Use here", which takes the lock
+  (`steal`). The page it was taken from stops its worker, shows the stopped overlay with
+  Reload and runs nothing more; the lock `mr.worker`, held while a worker runs, makes the
+  page that took over wait for that worker to end (its last act saves the tokens) before
+  it opens the stores. The demo takes no lock. Without Web Locks (an old browser, or plain
+  http, not a secure context) the page runs as before and the bar asks for one tab only.
+  Also: a start never opens stores that are gone (`{prefix}::matrix-sdk-crypto` missing
+  from `indexedDB.databases()`): an empty crypto store would give an old device new keys.
 - Password login: the login form, as in the terminal.
-- OAuth by redirect, from "Log in in the browser" (`LoginBrowser`):
+- OAuth by redirect, from "Log in with browser" (`LoginBrowser`; the terminal's wording):
   - Registration as the test build does it (`registration_kind`, its `oauth.rs:67-77`): on
     https as a web client, with the app's address as `client_uri`; on `http://localhost`,
     `127.0.0.1` or `[::1]` (trunk serve) as a native client with a loopback redirect, since
     account services refuse a web client with one; on plain http elsewhere OAuth is not
     offered and the login form says so.
-  - Client ids are kept in `mr.oauth.clients` keyed by issuer and redirect address, so the
-    released app, a local `trunk serve` and a preview at another path never share one. A
-    client id the server no longer knows: the token endpoint's `invalid_client` drops the
-    entry and the login starts again with a new registration, once. An account service
-    shows an unknown client id on its own page and does not come back; so a page start (or
-    a `pageshow` from the back-forward cache) that finds a pending login but no answer drops
-    that client id too, and the login screen says the login did not come back.
+  - Client ids are kept in `mr.oauth.clients` keyed by issuer, homeserver and redirect
+    address, so the released app, a local `trunk serve` and a preview at another path never
+    share one, and a homeserver that names another's account service cannot plant a client
+    id under the other's entry. A client id the server no longer knows: the token
+    endpoint's `invalid_client` drops the entry and the login starts again with a new
+    registration, once. An account service shows an unknown client id on its own page and
+    does not come back; so a page start that finds a pending login but no answer drops that
+    client id too, and the login screen says the login did not come back. A page shown
+    again from the back-forward cache (`pageshow`, persisted) loads anew: another page of
+    the origin may have run meanwhile. Esc on a login under way gives up only that login,
+    if `mr.oauth.pending` still holds its state, and keeps its client id.
   - The worker makes the PKCE verifier (S256), a state and the device id, keeps them in
-    `sessionStorage` (`mr.oauth.pending`), and asks `App` to `Navigate`. Back on the page,
-    the shell gives the answer's address to the worker and cleans the address bar
-    (`history.replaceState`). The worker checks the state, makes the token request itself,
-    asks `whoami`, checks the device, calls `restore_session` with an `OAuthSession` and
-    saves the record. The stable scope names, as the SDK now uses. https for the account
-    service's endpoints (`require_https`, test build `oauth.rs:57`).
+    `sessionStorage` (`mr.oauth.pending`, with the homeserver as typed, for the login
+    screen if the login does not finish; never in an address), and asks `App` to
+    `Navigate` (only while the login is under way: one given up with Esc does not leave the
+    page). Back on the page, the shell gives the answer's address to the worker and cleans
+    the address bar (`history.replaceState`; `<meta name="referrer" content="no-referrer">`
+    for the moment before). The worker checks the state, then the answer's `iss` (RFC
+    9207: if there is one it is the issuer; one is required where the metadata says
+    `authorization_response_iss_parameter_supported`; matrix.org's account service did not
+    say so on 2026-11-28), makes the token request itself, asks `whoami`, whose device the
+    stores are made for (a `whoami` naming no device is refused), calls `restore_session`
+    with an `OAuthSession` and saves the record and the passphrase together. The token
+    request and `whoami` time out after 30 s; tokens of a login that cannot be kept are
+    revoked (RFC 7009; a password login's are logged out). The stable scope names, as the
+    SDK now uses. https for the account service's endpoints (`require_https`, test build
+    `oauth.rs:57`).
   - An answer with no pending login in this tab (started in Safari, answered in the
     home-screen app, or the other way round): the address is cleaned and the login screen
     says "No OAuth login was started here; try again here", as the test build does
@@ -374,9 +398,15 @@ a short feature list. From the test build, with what the review added:
   store. After the answer, a `whoami` naming the same device keeps the store
   (`ReauthOutcome { kept_device: true }`); another device makes it a fresh login (new
   store, the old one deleted at the next start) with the native note ("Server issued a new
-  device ID; started a fresh local store.", `matrix/mod.rs:1865-1867`).
-- Logout: `client.logout()`, remove the record and the passphrase (the stores are unreadable
-  at once), then `Reload`; the next start deletes the stores.
+  device ID; started a fresh local store.", `matrix/mod.rs:1865-1867`). The same device
+  whose stores are gone is refused (its tokens revoked): new stores would give it new
+  keys. The re-authenticate form has "Log out" (Esc offers it; asked once), on both
+  platforms: the session goes here only, and the note says its device stays listed on the
+  account (there is no token left to tell the server with).
+- Logout: remove the record and the passphrase (the stores are unreadable at once; the
+  client holds its token in memory), then `client.logout()`, then `Reload`; the next start
+  deletes the stores. A logout the server did not hear of says so after the reload (a code
+  in `sessionStorage`'s `mr.note`, never text).
 - The test build's leftovers on the same origin, at the first start: its device is logged
   out with its saved token, best effort, and only after its homeserver address passes
   `require_https` (http only on loopback); then `mrw.session`, `mrw.passphrase`,
@@ -860,6 +890,9 @@ the shell's loop, login.
   recommends the home-screen app; the app asks for persistent storage
   (`navigator.storage.persist()`, test build `web.rs:221`) where browsers honour it.
 - **ratzilla by git revision** until a release has #189 and #191 (§2).
+- **No `indexedDB.databases()`** (Firefox before 126): no store is deleted at start, and a
+  start cannot see that a session's stores are gone. What stays is unreadable without its
+  passphrase. Accepted.
 
 ## The review and what changed
 
