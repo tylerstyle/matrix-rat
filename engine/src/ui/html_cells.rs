@@ -10,13 +10,18 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use unicode_segmentation::UnicodeSegmentation;
 
-use crate::action::Action;
+use crate::action::{Action, Pane};
 use crate::app::App;
+use crate::config::LinkPreviews;
 use crate::details::{DetailsView, SourceState};
 use crate::input::{InputEvent, KeyCode, KeyEvent, KeyModifiers};
-use crate::matrix::{EventSource, SearchHit, SourceKind};
+use crate::matrix::{EventSource, MatrixCmd, MatrixHandle, SearchHit, SourceKind};
 use crate::modal::Modal;
-use crate::model::{Attachment, ItemRef, MediaKind, Message, Reaction, SendState, ThreadSummary};
+use crate::model::{
+    Attachment, DeletedBy, Deletion, ItemRef, MediaKind, Message, MsgKind, PollAnswer, PollInfo,
+    Reaction, SendState, ThreadSummary,
+};
+use crate::previews::Raw;
 
 /// Markup of every kind: tags, closing tags, comments and declarations, processing
 /// instructions, entities, and `<` before a combining mark, a joiner and an emoji.
@@ -42,6 +47,16 @@ const HTML: &str = "<p>&lt;script&gt;alert(1)&lt;/script&gt; <b>&lt;b&gt;</b> &#
 const SENDER: &str = "<b>mallory</b>";
 /// The message that starts a thread.
 const THREAD_ROOT: usize = 4;
+/// After the markup's own messages: a topic change, an emote, a deletion with a
+/// reason, someone's poll, an own poll, an own message and a link.
+const SYSTEM: usize = 5 + MARKUP.len();
+const EMOTE: usize = SYSTEM + 1;
+const DELETED: usize = SYSTEM + 2;
+const POLL: usize = SYSTEM + 3;
+const OWN_POLL: usize = SYSTEM + 4;
+const OWN: usize = SYSTEM + 5;
+const LINK: usize = SYSTEM + 6;
+const LINK_ADDRESS: &str = "https://example.org/page";
 
 fn message(index: usize, body: &str) -> Message {
     Message {
@@ -122,10 +137,97 @@ fn markup_app() -> App {
             .enumerate()
             .map(|(index, body)| message(5 + index, body)),
     );
+    let poll = |own: bool| PollInfo {
+        question: "<b>which</b> <!-- tag --> is it?".into(),
+        disclosed: true,
+        max_selections: 1,
+        answers: ["<script>", "</div> &lt;i&gt;", "<?php ?>", "<!x"]
+            .iter()
+            .enumerate()
+            .map(|(index, text)| PollAnswer {
+                id: format!("a{index}"),
+                text: (*text).into(),
+                votes: 1,
+                own: false,
+            })
+            .collect(),
+        total_voters: 4,
+        ended: false,
+        editable: own,
+    };
+    messages.extend([
+        Message {
+            kind: MsgKind::System,
+            ..message(
+                SYSTEM,
+                "<b>mallory</b> changed the topic to <script>alert(1)</script>",
+            )
+        },
+        Message {
+            kind: MsgKind::Emote,
+            ..message(EMOTE, "<i>waves</i> &lt;b&gt;")
+        },
+        Message {
+            kind: MsgKind::Redacted,
+            deleted: Some(Deletion {
+                reason: Some("<script>spam</script> &amp; </p>".into()),
+                by: DeletedBy::Other {
+                    user_id: "@mod:example.org".into(),
+                    name: "<i>mod</i>".into(),
+                },
+            }),
+            ..message(DELETED, "")
+        },
+        Message {
+            poll: Some(poll(false)),
+            ..message(POLL, "<b>which</b> <!-- tag --> is it?")
+        },
+        Message {
+            own: true,
+            poll: Some(poll(true)),
+            ..message(OWN_POLL, "<b>which</b> <!-- tag --> is it?")
+        },
+        Message {
+            own: true,
+            ..message(OWN, "<b>mine</b> </p> <!x <?y")
+        },
+        message(LINK, &format!("<a> link: {LINK_ADDRESS}")),
+    ]);
     let room = &mut app.rooms[0];
-    room.typing = None;
+    room.typing = Some(format!("{SENDER}, <i>eve</i>"));
     room.messages = messages;
     app
+}
+
+/// [`markup_app`] with a worker to talk to (one that never answers): what only an
+/// account offers, reporting and link previews.
+fn connected_app() -> (App, tokio::sync::mpsc::UnboundedReceiver<MatrixCmd>) {
+    let mut app = markup_app();
+    let (handle, commands) = MatrixHandle::for_test();
+    app.connect_for_test(handle);
+    (app, commands)
+}
+
+/// Opens the selected message's menu and runs the entry that starts with `label`.
+fn choose(app: &mut App, label: &str) {
+    app.focus = Pane::Timeline;
+    app.perform(Action::ContextMenu);
+    let Some(Modal::Menu(menu)) = &mut app.modal else {
+        panic!("the message's menu did not open");
+    };
+    let index = menu
+        .items
+        .iter()
+        .position(|item| item.label.starts_with(label))
+        .unwrap_or_else(|| panic!("{label:?} is not in the menu"));
+    menu.select(index);
+    key(app, KeyCode::Enter);
+}
+
+fn type_text(app: &mut App, text: &str) {
+    for c in text.chars() {
+        key(app, KeyCode::Char(c));
+    }
 }
 
 fn key(app: &mut App, code: KeyCode) {
@@ -315,4 +417,101 @@ fn message_details_and_the_source() {
         key(&mut app, KeyCode::PageDown);
         draw_and_check(&mut app, "the message's source, further down");
     }
+}
+
+#[test]
+fn polls_the_menu_deleting_replying_editing_and_forwarding() {
+    let mut app = markup_app();
+    select(&mut app, POLL);
+    choose(&mut app, "Vote in poll");
+    assert!(matches!(app.modal, Some(Modal::PollVote(_))));
+    draw_and_check(&mut app, "voting in a poll");
+
+    let mut app = markup_app();
+    select(&mut app, OWN_POLL);
+    app.perform(Action::Edit);
+    assert!(matches!(app.modal, Some(Modal::PollForm(_))));
+    draw_and_check(&mut app, "editing a poll");
+
+    let mut app = markup_app();
+    select(&mut app, 0);
+    app.focus = Pane::Timeline;
+    app.perform(Action::ContextMenu);
+    assert!(matches!(app.modal, Some(Modal::Menu(_))));
+    draw_and_check(&mut app, "the message's menu");
+
+    let mut app = markup_app();
+    select(&mut app, OWN);
+    app.perform(Action::DeleteWithReason);
+    assert!(matches!(app.modal, Some(Modal::ReasonConfirm(_))));
+    type_text(&mut app, "<b>why</b> &lt;");
+    draw_and_check(&mut app, "deleting with a reason");
+
+    let mut app = markup_app();
+    select(&mut app, 0);
+    app.perform(Action::Reply);
+    draw_and_check(&mut app, "replying");
+
+    let mut app = markup_app();
+    select(&mut app, OWN);
+    app.perform(Action::Edit);
+    assert_eq!(app.composer.text(), "<b>mine</b> </p> <!x <?y");
+    draw_and_check(&mut app, "editing");
+
+    let mut app = markup_app();
+    select(&mut app, 0);
+    app.perform(Action::ForwardMessage);
+    assert!(matches!(app.modal, Some(Modal::Palette(_))));
+    draw_and_check(&mut app, "forwarding");
+}
+
+#[test]
+fn room_info_with_its_topic_and_members() {
+    let mut app = markup_app();
+    app.perform(Action::RoomInfo);
+    let Some(Modal::RoomInfo(info)) = &mut app.modal else {
+        panic!("the room info did not open");
+    };
+    let details = info.details.as_mut().expect("the demo's details");
+    details.topic = format!("{} {}", MARKUP[0], MARKUP[3]);
+    draw_and_check(&mut app, "the room info");
+}
+
+#[test]
+fn reporting_a_link_preview_and_a_toast() {
+    let (mut app, _commands) = connected_app();
+    select(&mut app, 0);
+    choose(&mut app, "Report");
+    assert!(matches!(app.modal, Some(Modal::Report(_))));
+    type_text(&mut app, "<script>spam</script> &lt;");
+    draw_and_check(&mut app, "reporting a message");
+
+    // The link's preview: what the linked page says of itself.
+    let (mut app, _commands) = connected_app();
+    app.link_previews = LinkPreviews::All;
+    select(&mut app, LINK);
+    let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+    terminal.draw(|frame| super::draw(frame, &mut app)).unwrap();
+    let asked = app.previews.take_requests();
+    assert_eq!(asked, vec![LINK_ADDRESS.to_owned()]);
+    app.previews.on_loaded(
+        LINK_ADDRESS,
+        Some(Raw {
+            title: Some("<title>preview-title</title>".into()),
+            site: Some("<b>site</b>".into()),
+            description: Some(MARKUP.join(" ")),
+        }),
+    );
+    terminal.draw(|frame| super::draw(frame, &mut app)).unwrap();
+    assert!(
+        format!("{}", terminal.backend()).contains("preview-title"),
+        "the preview is not drawn"
+    );
+    draw_and_check(&mut app, "a link preview");
+
+    // A toast that names the file being saved.
+    let (mut app, _commands) = connected_app();
+    select(&mut app, 3);
+    app.perform(Action::Save);
+    draw_and_check(&mut app, "saving a file");
 }
