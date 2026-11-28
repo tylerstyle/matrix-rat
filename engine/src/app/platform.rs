@@ -16,26 +16,28 @@ use crate::action::{Action, Dir, Pane};
 use crate::audio;
 use crate::audio::recorder::Tool;
 use crate::config::Config;
-use crate::devices::{BROWSER_KEYS_UNAVAILABLE, Click, KeysStage};
+use crate::devices::{Click, KeysStage};
 use crate::doctor::Report;
 use crate::input::{
     InputEvent, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
-use crate::keymap::{Context, Keymap};
-use crate::matrix::{MatrixHandle, SecretStoreMode, SyncStatus};
+use crate::keymap::{ACTIONS, Context, Keymap};
+use crate::matrix::{MatrixHandle, Notice, SecretStoreMode, SyncStatus};
 use crate::menu::{self, Run};
-use crate::modal::{Modal, Setting};
+use crate::modal::{LoginForm, Modal, Setting};
 use crate::model::{
     Attachment, AudioMeta, ImageInfo, ImageSource, ItemRef, MediaKind, MediaRef, Message, MsgKind,
     Room, RoomKind, SendState,
 };
 use crate::notes::{NoteKind, NoteState};
-use crate::notify::NotifyMode;
+use crate::notify::{NotifyIcon, NotifyMode};
 use crate::palette::{Palette, Target};
-use crate::platform::{BROWSER_HIDDEN_ACTIONS, BROWSER_HIDDEN_SETTINGS, Platform};
+use crate::platform::{
+    BROWSER_HIDDEN_ACTIONS, BROWSER_HIDDEN_SETTINGS, BROWSER_KEYS_UNAVAILABLE, Platform,
+};
 use crate::probes::{NothingHere, Probes};
-use crate::storage::FsStorage;
-use crate::theme::{ColorScheme, Role};
+use crate::storage::MemStorage;
+use crate::theme::{ColorScheme, Role, Theme};
 use crate::ui;
 use crate::ui::Mic;
 use crate::ui::hit::HitId;
@@ -235,7 +237,7 @@ fn hidden_actions_absent_from_palette_help_menus_and_key_list_in_browser() {
     // --- 2. Help overlay ---
     // Bind any hidden action that has no default binding (e.g. TranscribeAgain,
     // TranslateAgain, CatchUp) so the test proves all 17 are present on Terminal
-    // and absent on Browser.
+    // and absent on Browser, derived directly from what `ui::help::sections()` draws.
     let mut all_bound = Keymap::default();
     let extra_keys = [
         (Context::Timeline, Action::TranscribeAgain, KeyCode::F(9)),
@@ -246,18 +248,53 @@ fn hidden_actions_absent_from_palette_help_menus_and_key_list_in_browser() {
         all_bound.apply_rebind(ctx, action, code, KeyModifiers::NONE);
     }
 
-    let term_help_actions = ui::help::visible_actions(&all_bound, Platform::Terminal);
-    let web_help_actions = ui::help::visible_actions(&all_bound, Platform::Browser);
+    let theme = Theme::builtin(crate::theme::DEFAULT_THEME).unwrap();
+    let help_descriptions = |platform: Platform| -> Vec<String> {
+        ui::help::sections(&theme, &all_bound, platform)
+            .into_iter()
+            .flat_map(|(_, lines)| lines.into_iter().skip(1))
+            .map(|line| line.spans[1].content.to_string())
+            .collect()
+    };
+    let term_help_descs = help_descriptions(Platform::Terminal);
+    let web_help_descs = help_descriptions(Platform::Browser);
     for &action in &BROWSER_HIDDEN_ACTIONS {
+        let desc = all_bound
+            .bindings()
+            .iter()
+            .find(|b| b.action == action)
+            .unwrap_or_else(|| panic!("expected binding for {action:?}"))
+            .description;
         assert!(
-            term_help_actions.contains(&action),
-            "expected {action:?} in Terminal help"
+            term_help_descs.iter().any(|d| d == desc),
+            "expected {action:?} ({desc:?}) in Terminal help"
         );
         assert!(
-            !web_help_actions.contains(&action),
-            "hidden action {action:?} leaked into Browser help"
+            !web_help_descs.iter().any(|d| d == desc),
+            "hidden action {action:?} ({desc:?}) leaked into Browser help"
         );
     }
+
+    // L1: empty contexts keep their heading on Terminal (unchanged terminal behaviour).
+    let mut empty_sidebar = Keymap::default();
+    let sidebar_actions: Vec<Action> = empty_sidebar
+        .bindings()
+        .iter()
+        .filter(|b| b.context == Context::Sidebar)
+        .map(|b| b.action)
+        .collect();
+    for action in sidebar_actions {
+        empty_sidebar
+            .unbind_action(Context::Sidebar, action)
+            .unwrap();
+    }
+    let empty_sections = ui::help::sections(&theme, &empty_sidebar, Platform::Terminal);
+    assert!(
+        empty_sections
+            .iter()
+            .any(|(ctx, lines)| *ctx == Context::Sidebar && lines.len() == 1),
+        "empty context heading should stay on Terminal"
+    );
 
     // Also render the actual help overlay and check that Quit ("Ctrl-Q") and
     // SearchEverywhere ("Search all rooms") show on Terminal and vanish on Browser.
@@ -397,16 +434,84 @@ fn hidden_actions_absent_from_palette_help_menus_and_key_list_in_browser() {
         );
     }
 
-    // --- 5. Performing hidden actions on Browser is a no-op ---
+    // --- 5. Pressing a bound key for every hidden action on Browser is a no-op ---
+    for &action in &BROWSER_HIDDEN_ACTIONS {
+        let spec = ACTIONS
+            .iter()
+            .find(|s| s.action == action)
+            .unwrap_or_else(|| panic!("missing ACTIONS spec for {action:?}"));
+        let mut app = rich_app(Platform::Browser);
+        match spec.default_context {
+            Context::Global | Context::Composer => app.set_focus(Pane::Composer),
+            Context::Sidebar => app.set_focus(Pane::Sidebar),
+            Context::Timeline => {
+                app.set_focus(Pane::Timeline);
+                app.timeline.selected = Some(match action {
+                    Action::OpenExternal => 1,
+                    Action::Translate | Action::TranslateAgain => 2,
+                    _ => 0,
+                });
+            }
+        }
+        app.keymap.apply_rebind(
+            spec.default_context,
+            action,
+            KeyCode::F(12),
+            KeyModifiers::NONE,
+        );
+        let _ = app.take_os_requests();
+        app.toast = None;
+
+        key(&mut app, KeyCode::F(12));
+
+        assert!(!app.should_quit(), "{action:?} should not quit");
+        assert!(!app.suspend_requested, "{action:?} should not suspend");
+        assert!(app.modal.is_none(), "{action:?} opened a modal");
+        assert!(
+            app.take_os_requests().is_empty(),
+            "{action:?} emitted an OS request"
+        );
+        assert!(
+            app.toast.is_none(),
+            "{action:?} showed a toast: {:?}",
+            app.toast
+        );
+        assert!(
+            app.take_audio_start().is_none(),
+            "{action:?} started audio playback"
+        );
+        assert!(
+            app.take_record_start().is_none(),
+            "{action:?} started recording"
+        );
+        assert!(
+            app.take_editor_request().is_none(),
+            "{action:?} requested external editor"
+        );
+        assert!(
+            app.take_paste_request().is_none(),
+            "{action:?} requested paste picture"
+        );
+        assert!(
+            app.take_note_starts().is_empty(),
+            "{action:?} started a note command"
+        );
+        assert!(
+            app.take_summary_start().is_none(),
+            "{action:?} started a summary command"
+        );
+    }
+
+    // Direct `perform` for `SeekAudio` also stays a no-op with no side effects.
     let mut app = rich_app(Platform::Browser);
-    app.perform(Action::Quit);
-    assert!(!app.should_quit());
-    app.perform(Action::Suspend);
-    assert!(!app.suspend_requested);
-    app.perform(Action::SearchEverywhere);
-    assert!(app.modal.is_none());
-    app.perform(Action::SeekAudio(Dir::Left));
-    app.perform(Action::SeekAudio(Dir::Right));
+    app.toast = None;
+    for dir in [Dir::Left, Dir::Right] {
+        app.perform(Action::SeekAudio(dir));
+        assert!(app.modal.is_none());
+        assert!(app.toast.is_none());
+        assert!(app.take_os_requests().is_empty());
+        assert!(app.take_audio_start().is_none());
+    }
 }
 
 #[test]
@@ -510,7 +615,27 @@ fn hidden_settings_absent_and_three_rows_reworded_in_browser() {
         vec![OsRequest::RequestNotificationPermission]
     );
 
-    // Three reworded rows' hints.
+    // Phone width (~48 cols, and narrowest 45 cols): the Allow button still renders
+    // with its short label and remains clickable.
+    for phone_width in [48u16, 45u16] {
+        let (_, phone_screen) = render(&mut web_app, phone_width, 45);
+        assert!(
+            phone_screen.contains("Allow"),
+            "Allow button vanished at {phone_width} cols:\n{phone_screen}"
+        );
+        let phone_allow = web_app
+            .hits
+            .rect_of(HitId::Setting(notif_index, 1))
+            .unwrap_or_else(|| panic!("Allow button hit target missing at {phone_width} cols"));
+        click(&mut web_app, phone_allow.x, phone_allow.y);
+        assert_eq!(
+            web_app.take_os_requests(),
+            vec![OsRequest::RequestNotificationPermission],
+            "Allow click at {phone_width} cols"
+        );
+    }
+
+    // Three reworded rows' hints, plus KeyBackup without file wording.
     assert!(
         Setting::Notifications
             .hint_for(Platform::Browser)
@@ -529,12 +654,27 @@ fn hidden_settings_absent_and_three_rows_reworded_in_browser() {
     assert!(
         Setting::Doctor
             .hint_for(Platform::Browser)
-            .contains("Browser")
+            .contains("Grid size")
     );
     assert!(
         !Setting::Doctor
             .hint_for(Platform::Browser)
             .contains("Terminal")
+    );
+    assert!(
+        !Setting::Doctor
+            .hint_for(Platform::Browser)
+            .contains("Browser size")
+    );
+    assert!(
+        !Setting::KeyBackup
+            .hint_for(Platform::Browser)
+            .contains("file")
+    );
+    assert!(
+        Setting::KeyBackup
+            .hint_for(Platform::Terminal)
+            .contains("file")
     );
 
     // Doctor report from NothingHere and from a Browser App uses browser wording
@@ -594,17 +734,36 @@ fn four_config_fields_without_a_row_are_read_and_ignored_in_browser() {
 
     let mut app = App::new_in_scheme(
         &config,
-        Box::new(FsStorage::default()),
+        Box::new(MemStorage::default()),
         Box::new(NothingHere),
         None,
         ColorScheme::Dark,
     );
     app.set_platform(Platform::Browser);
 
-    // Mouse forced on, search history forced off, terminal notifications normalized.
+    // Mouse forced on, search history forced off, terminal notifications normalized,
+    // and `notify_auto` set to Desktop so `auto` resolves icons like `desktop`.
     assert!(app.mouse_on());
     assert!(!app.search_history);
     assert_eq!(app.notify_mode, NotifyMode::Auto);
+    assert_eq!(app.notify_auto, NotifyMode::Desktop);
+
+    // Under `NotifyMode::Auto` on Browser, notices resolve desktop tile/avatar icons
+    // (not `NotifyIcon::Generic`).
+    app.pending_notices.push(Notice {
+        room_id: app.rooms[0].id.clone(),
+        room: app.rooms[0].name.clone(),
+        sender: "alice".into(),
+        body: "hi".into(),
+        highlight: true,
+        thread: None,
+    });
+    let ready = app.take_notices_with_icons();
+    assert_eq!(ready.items.len(), 1);
+    assert!(
+        !matches!(ready.items[0].1, NotifyIcon::Generic),
+        "auto notifications on Browser should resolve desktop icons"
+    );
 
     // Clicking a notification raises the window with an empty command (the shell
     // command from config is ignored in the browser).
@@ -638,6 +797,10 @@ fn keys_popup_greys_export_and_import_with_reason_in_browser() {
         .collect::<Vec<_>>()
         .join(" ");
     assert!(collapsed.contains(BROWSER_KEYS_UNAVAILABLE), "{screen}");
+    assert!(
+        !collapsed.contains("keys: Not available"),
+        "Keys popup body should not have two colons:\n{screen}"
+    );
     assert!(!screen.contains("e export"), "{screen}");
 
     // Export and Import buttons are drawn with muted (greyed) foreground style.
@@ -695,11 +858,17 @@ fn keys_popup_greys_export_and_import_with_reason_in_browser() {
         Some(BROWSER_KEYS_UNAVAILABLE)
     );
 
-    // Tab skips Export and Import in Browser.
+    // Tab skips Export and Import in Browser: 1st Tab -> RecoveryKey, 2nd Tab -> Cancel.
     key(&mut app, KeyCode::Tab);
-    if let Some(Modal::Keys(ref k)) = app.modal {
-        assert!(!matches!(k.focused(), Click::Export | Click::Import));
-    }
+    let Some(Modal::Keys(ref k)) = app.modal else {
+        panic!("Keys modal unexpectedly closed on first Tab");
+    };
+    assert_eq!(k.focused(), Click::RecoveryKey);
+    key(&mut app, KeyCode::Tab);
+    let Some(Modal::Keys(ref k)) = app.modal else {
+        panic!("Keys modal unexpectedly closed on second Tab");
+    };
+    assert_eq!(k.focused(), Click::Cancel);
 
     // In Browser palette, Export and Import are present but disabled with reason.
     let palette = Palette::open(app.palette_context());
@@ -718,9 +887,19 @@ fn keys_popup_greys_export_and_import_with_reason_in_browser() {
         );
     }
 
-    // On Terminal, Export opens ExportForm as before.
+    // On Terminal, Tab reaches Export (2nd Tab) and `e` opens ExportForm as before.
     let mut term_app = rich_app(Platform::Terminal);
     term_app.perform(Action::Setting(Setting::KeyBackup));
+    key(&mut term_app, KeyCode::Tab);
+    let Some(Modal::Keys(ref k)) = term_app.modal else {
+        panic!("Terminal Keys modal unexpectedly closed on first Tab");
+    };
+    assert_eq!(k.focused(), Click::RecoveryKey);
+    key(&mut term_app, KeyCode::Tab);
+    let Some(Modal::Keys(ref k)) = term_app.modal else {
+        panic!("Terminal Keys modal unexpectedly closed on second Tab");
+    };
+    assert_eq!(k.focused(), Click::Export);
     key(&mut term_app, KeyCode::Char('e'));
     assert!(matches!(
         term_app.modal,
@@ -823,4 +1002,89 @@ fn browser_hides_note_and_voice_play_targets_and_shows_play_media_note() {
 
     drop(voice_app);
     let _ = std::fs::remove_dir(&dir);
+}
+
+#[test]
+fn browser_hides_login_quit_catchup_completion_viewer_external_and_status_play() {
+    // --- M1: Login footer omits Quit on Browser (idle and busy) ---
+    for busy in [None, Some("Logging in…")] {
+        let make_login = |platform: Platform| {
+            let mut app = App::demo();
+            app.set_platform(platform);
+            let mut form = LoginForm::new(None);
+            form.busy = busy.map(str::to_owned);
+            app.modal = Some(Modal::Login(form));
+            let (_, screen) = render(&mut app, 90, 25);
+            screen
+        };
+        let term = make_login(Platform::Terminal);
+        let web = make_login(Platform::Browser);
+        assert!(term.contains("quit"), "expected quit on Terminal:\n{term}");
+        assert!(
+            !web.contains("quit"),
+            "Quit should not appear in Browser login footer:\n{web}"
+        );
+        if busy.is_some() {
+            assert!(web.contains("Esc cancel"), "{web}");
+        } else {
+            assert!(web.contains("Tab next · Enter continue"), "{web}");
+        }
+    }
+
+    // --- M2: `/catchup` absent from slash-command completion on Browser ---
+    let has_catchup = |platform: Platform, input: &str| -> bool {
+        let mut app = rich_app(platform);
+        app.set_focus(Pane::Composer);
+        app.composer.set_text(input);
+        app.sync_completion();
+        app.complete
+            .active
+            .as_ref()
+            .is_some_and(|c| c.items.iter().any(|i| i.primary == "/catchup"))
+    };
+    assert!(has_catchup(Platform::Terminal, "/"));
+    assert!(has_catchup(Platform::Terminal, "/catch"));
+    assert!(!has_catchup(Platform::Browser, "/"));
+    assert!(!has_catchup(Platform::Browser, "/catch"));
+    // Backstop refusal still triggers if typed manually in Browser.
+    let mut web = rich_app(Platform::Browser);
+    web.set_focus(Pane::Composer);
+    web.composer.set_text("/catchup");
+    web.perform(Action::Send);
+    assert_eq!(
+        web.toast.as_ref().map(|(t, _)| t.as_str()),
+        Some("Catching up is not available in the browser")
+    );
+
+    // --- L2: Image viewer footer omits "system viewer" on Browser ---
+    let img = picture_message("p2").image.unwrap();
+    let mut term_viewer = rich_app(Platform::Terminal);
+    term_viewer.images.open_viewer(&img);
+    let (_, term_img) = render(&mut term_viewer, 80, 25);
+    assert!(term_img.contains("system viewer"), "{term_img}");
+
+    let mut web_viewer = rich_app(Platform::Browser);
+    web_viewer.images.open_viewer(&img);
+    let (_, web_img) = render(&mut web_viewer, 80, 25);
+    assert!(!web_img.contains("system viewer"), "{web_img}");
+    assert!(web_img.contains("Esc close"), "{web_img}");
+
+    // --- L5: Status bar omits "play" hint on Browser for playable media ---
+    // Without an in-app player, Timeline's Open hint would be "Enter play" on Terminal.
+    let status_bar_for_voice = |platform: Platform| {
+        let mut app = App::demo();
+        let mut room = Room::new("!room:example.org", "general", RoomKind::Room);
+        room.messages = vec![voice_message("v2")];
+        app.rooms = vec![room];
+        app.active = 0;
+        app.set_platform(platform);
+        app.set_focus(Pane::Timeline);
+        app.timeline.selected = Some(0);
+        let (_, screen) = render(&mut app, 120, 30);
+        screen.lines().last().unwrap_or("").to_owned()
+    };
+    let term_last = status_bar_for_voice(Platform::Terminal);
+    assert!(term_last.contains("play"), "{term_last}");
+    let web_last = status_bar_for_voice(Platform::Browser);
+    assert!(!web_last.contains("play"), "{web_last}");
 }
