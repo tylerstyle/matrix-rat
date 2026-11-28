@@ -7,17 +7,19 @@
 //! storage and draws it into ratzilla's DOM grid. Everything runs on the page's one
 //! thread: input is handled in the DOM listener that got it, a tick and the search
 //! timers are tasks of their own, and a frame is drawn on an animation frame when the
-//! app says something changed (`shell`).
+//! app says something changed (`shell`). Once the app has started, the page registers
+//! its service worker (`sw.js`), which keeps the build's files for a start without the
+//! network, and the bar offers a new build when one waits (`service_worker`).
 //!
-//! What is pure is built and tested natively too (`cargo test --workspace`): the keys
-//! ([`keys`]), the key bar and its Ctrl/Alt latch ([`keybar`]), the cell under the
-//! pointer ([`pointer`]), the visual viewport geometry ([`viewport`]), the storage over a
-//! map ([`storage`]) and the page's words ([`page`]). What touches the page is wasm32's
-//! only.
+//! What is pure is built and tested natively too (`cargo test --workspace`): the file
+//! rules ([`files`]), the key bar and its Ctrl/Alt latch ([`keybar`]), the keys
+//! ([`keys`]), the page's words ([`page`]), the cell under the pointer ([`pointer`]),
+//! the storage over a map ([`storage`]), the update prompt's state ([`update`]) and the
+//! visual viewport geometry ([`viewport`]). What touches the page is wasm32's only.
 //!
-//! The page runs the demo (`?demo`) with keyboard, mouse, touch, paste, visual viewport
-//! sizing and the HTML key bar. The session (login, restore) is step 11; the native text
-//! field step 15.
+//! The page runs live sessions (or `?demo`) with keyboard, mouse, touch, paste, files,
+//! half-block pictures, the service worker, visual viewport sizing and the HTML key bar.
+//! The native text field is step 15.
 
 // A `RefCell` borrow held across an `.await` would be a panic at the next event (§2).
 #![deny(clippy::await_holding_refcell_ref)]
@@ -25,17 +27,27 @@
 #![warn(clippy::wildcard_enum_match_arm)]
 #![cfg_attr(test, allow(clippy::wildcard_enum_match_arm))]
 
+pub mod files;
 pub mod keybar;
 pub mod keys;
 pub mod page;
 pub mod pointer;
 pub mod storage;
+pub mod update;
 pub mod viewport;
 
+#[cfg(all(target_family = "wasm", feature = "bench-pictures"))]
+mod bench;
 #[cfg(target_family = "wasm")]
 mod dom;
 #[cfg(target_family = "wasm")]
+mod files_dom;
+#[cfg(target_family = "wasm")]
 mod listen;
+#[cfg(target_family = "wasm")]
+mod lock;
+#[cfg(target_family = "wasm")]
+mod service_worker;
 #[cfg(target_family = "wasm")]
 mod shell;
 #[cfg(target_family = "wasm")]

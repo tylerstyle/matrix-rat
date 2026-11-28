@@ -21,7 +21,10 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::UnboundedSender;
 use url::Url;
 
-pub use super::auth::{ActiveSession, ReauthKind, ReauthOutcome, ReauthTarget, RestoreOutcome};
+pub use super::auth::{
+    ActiveSession, ReauthDecision, ReauthKind, ReauthOutcome, ReauthTarget, RestoreOutcome,
+    verify_reauth_identity,
+};
 use super::keyring::{
     KeyringBackend, KeyringKey, PassphraseFileStore, SecretServiceKeyring,
     prepare_passphrase_for_save, resolve_passphrase,
@@ -32,42 +35,6 @@ use crate::paths::Paths;
 const DEVICE_NAME: &str = "matrix-rat";
 /// Shown to the user by the homeserver during a browser login.
 const CLIENT_URI: &str = "https://github.com/tylerstyle/matrix-rat";
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ReauthDecision {
-    KeepStore,
-    /// `reason` is for the log, so it names no user and no device.
-    ReplaceStore {
-        reason: &'static str,
-    },
-}
-
-/// Pure identity verification for re-authentication: only reuse the existing store when
-/// both `user_id` and `device_id` match exactly and `<data>/store` still exists.
-pub fn verify_reauth_identity(
-    expected_user_id: &str,
-    expected_device_id: &str,
-    actual_user_id: Option<&str>,
-    actual_device_id: Option<&str>,
-    store_exists: bool,
-) -> ReauthDecision {
-    if actual_user_id != Some(expected_user_id) {
-        return ReauthDecision::ReplaceStore {
-            reason: "signed in as a different user",
-        };
-    }
-    if actual_device_id != Some(expected_device_id) {
-        return ReauthDecision::ReplaceStore {
-            reason: "server issued a new device ID",
-        };
-    }
-    if !store_exists {
-        return ReauthDecision::ReplaceStore {
-            reason: "local store no longer exists",
-        };
-    }
-    ReauthDecision::KeepStore
-}
 
 fn is_false(value: &bool) -> bool {
     !*value
@@ -445,6 +412,7 @@ pub async fn restore_with<K: KeyringBackend>(
             target,
             passphrase: resolved.passphrase,
             in_keyring: resolved.in_keyring,
+            reason: None,
         };
     }
 
@@ -983,6 +951,7 @@ mod tests {
                 target: got,
                 passphrase,
                 in_keyring,
+                reason: None,
             } => {
                 assert_eq!(got, target);
                 assert_eq!(passphrase, "pass-123");

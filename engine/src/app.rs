@@ -120,15 +120,32 @@ pub enum OsRequest {
     /// Ask the browser for notification permission (emitted from "Allow notifications"
     /// inside a user gesture; ignored by the terminal shell).
     RequestNotificationPermission,
+    /// The browser's: the page goes to this address (a login by the browser, to the
+    /// account service). The terminal never gets it.
+    Navigate(String),
+    /// The browser's: the page loads anew (after a logout, so that its start deletes the
+    /// stores the SDK still holds open). The terminal never gets it.
+    Reload,
     /// The browser's file picker, inside the user's gesture (Attach, and the avatar
     /// fields): only pictures if `images_only`, several files if `multiple`. What is
     /// chosen comes back through `App::on_files`; nothing, if the picker is cancelled.
     /// Asked only on [`Platform::Browser`](crate::platform::Platform::Browser): the
     /// terminal takes paths.
     PickFiles { images_only: bool, multiple: bool },
+    /// Save a file through the browser (a downloaded attachment or a room archive): the
+    /// shell builds a `Blob` of `bytes` with `mime` and triggers a download under `name`
+    /// (already cleaned; see `crate::files::safe_name`). Asked only on
+    /// [`Platform::Browser`](crate::platform::Platform::Browser): the terminal writes
+    /// into its download folder.
+    Download {
+        name: String,
+        mime: String,
+        bytes: Vec<u8>,
+    },
 }
 
-/// Hand-written: a link, a file's path and a command line are the user's.
+/// Hand-written: a link, a file's path or name, its bytes and a command line are the
+/// user's.
 impl std::fmt::Debug for OsRequest {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
@@ -136,6 +153,8 @@ impl std::fmt::Debug for OsRequest {
             Self::RaiseWindow(_) => "RaiseWindow",
             Self::ClearNoticeIcons => "ClearNoticeIcons",
             Self::RequestNotificationPermission => "RequestNotificationPermission",
+            Self::Navigate(_) => "Navigate",
+            Self::Reload => "Reload",
             Self::PickFiles {
                 images_only,
                 multiple,
@@ -145,6 +164,9 @@ impl std::fmt::Debug for OsRequest {
                     .field("images_only", images_only)
                     .field("multiple", multiple)
                     .finish();
+            }
+            Self::Download { bytes, .. } => {
+                return write!(f, "Download({} bytes)", bytes.len());
             }
         })
     }
@@ -283,6 +305,9 @@ pub struct ReadyNotices {
 
 pub struct App {
     pub(crate) platform: crate::platform::Platform,
+    /// A login by the browser can be offered (not on a page on plain http elsewhere than
+    /// this machine: see [`Self::set_browser_login_offered`]).
+    browser_login: bool,
     pub(crate) rooms: Vec<Room>,
     pub(crate) active: usize,
     pub(crate) focus: Pane,
@@ -356,6 +381,8 @@ pub struct App {
     /// What `auto` notifications are here, as the probes said at start: the desktop's
     /// or the terminal's.
     notify_auto: crate::notify::NotifyMode,
+    /// What the browser said about showing notifications (`Platform::Browser` only).
+    pub(crate) notification_permission: crate::notify::NotificationPermission,
     notification_preview: bool,
     /// Notifications made from a risen unread count, waiting to see whether a
     /// detailed one arrives for the same room; and when each room last got one.
@@ -534,6 +561,7 @@ impl std::fmt::Debug for App {
             .field("platform", &self.platform)
             .field("notify_mode", &self.notify_mode)
             .field("notify_auto", &self.notify_auto)
+            .field("notification_permission", &self.notification_permission)
             .field("pending_notices", &self.pending_notices.len())
             .field("link_previews", &self.link_previews)
             .field("previews", &self.previews)
@@ -713,6 +741,7 @@ impl App {
     fn with_theme(theme: Theme, probes: Box<dyn Probes>, storage: Box<dyn Storage>) -> Self {
         Self {
             platform: crate::platform::Platform::Terminal,
+            browser_login: true,
             rooms: demo_rooms(),
             active: 0,
             focus: Pane::Composer,
@@ -760,6 +789,7 @@ impl App {
             notify_mode: crate::notify::NotifyMode::Off,
             notify_mode_on: crate::notify::NotifyMode::Auto,
             notify_auto: crate::notify::NotifyMode::Terminal,
+            notification_permission: crate::notify::NotificationPermission::Default,
             notification_preview: true,
             count_notices: Vec::new(),
             detailed_notices: Default::default(),
@@ -973,6 +1003,13 @@ impl App {
         self.bookmarks.stored = stored;
     }
 
+    /// Whether the login screen offers a login by the browser (on by default). The
+    /// browser's shell turns it off on a page on plain http elsewhere than this machine,
+    /// where account services take no redirect; the login screen then says so.
+    pub fn set_browser_login_offered(&mut self, offered: bool) {
+        self.browser_login = offered;
+    }
+
     /// A Matrix link or address to open once the rooms are there (the terminal's
     /// comes from the command line).
     pub fn set_startup_target(&mut self, target: Option<String>) {
@@ -1014,7 +1051,19 @@ impl App {
             if let Some(command) = &mut self.notification_click_command {
                 command.clear();
             }
+            // Browser draws pictures as half-block cells only (never terminal graphics
+            // protocols like kitty); bound per-frame encodings so a screen of thumbnails
+            // fills in progressively without stalling the page's single thread.
+            if !matches!(
+                self.images.graphics.protocol,
+                Some(crate::images::Protocol::Halfblocks)
+            ) {
+                self.images = crate::images::ImageStore::new(crate::images::Graphics::halfblocks());
+            }
+            self.images
+                .set_encode_budget(Some(crate::images::BROWSER_ENCODE_PER_FRAME));
         }
+        self.images.set_platform(platform);
     }
 
     /// Where the app runs.
@@ -1054,6 +1103,53 @@ impl App {
         self.pending_copy.take()
     }
 
+    /// The shell could not open a link (the browser opens only web and mail links).
+    pub fn on_open_refused(&mut self) {
+        self.show_toast("This link cannot be opened here");
+        self.dirty = true;
+    }
+
+    /// The shell could not put the text it was given on the clipboard (the browser has
+    /// none on plain http, or refused).
+    pub fn on_copy_failed(&mut self) {
+        if let Some(Modal::UserInfo(popup)) = &mut self.modal
+            && popup.notice.as_deref() == Some("Copied Matrix ID")
+        {
+            popup.notice = None;
+        }
+        self.show_toast("Could not copy");
+        self.dirty = true;
+    }
+
+    /// What the browser says about notifications now (at start, when the window gets
+    /// the focus, and as the answer to the permission it was asked for). Only
+    /// [`Platform::Browser`](crate::platform::Platform::Browser) asks: what waits to be
+    /// shown is dropped once they are not allowed.
+    pub fn on_notification_permission(
+        &mut self,
+        permission: crate::notify::NotificationPermission,
+    ) {
+        if self.notification_permission == permission {
+            return;
+        }
+        self.notification_permission = permission;
+        if self.platform.is_browser()
+            && permission != crate::notify::NotificationPermission::Granted
+        {
+            self.pending_notices.clear();
+            self.count_notices.clear();
+            self.bookmarks.notices.clear();
+        }
+        self.dirty = true;
+    }
+
+    /// Whether notifications may be shown at all: natively always (the mode says), in the
+    /// browser only once it has allowed them.
+    pub(crate) fn notifications_allowed(&self) -> bool {
+        !self.platform.is_browser()
+            || self.notification_permission == crate::notify::NotificationPermission::Granted
+    }
+
     /// The `mouse` setting: whether clicks go to the app.
     pub fn mouse_on(&self) -> bool {
         self.mouse
@@ -1082,6 +1178,12 @@ impl App {
         self.bookmarks.stored = true;
     }
 
+    /// For tests outside `app`: a worker to talk to, as with an account.
+    #[cfg(test)]
+    pub(crate) fn connect_for_test(&mut self, matrix: MatrixHandle) {
+        self.matrix = Some(matrix);
+    }
+
     /// For tests: what was asked to be opened since the last look.
     #[cfg(test)]
     pub(crate) fn take_opened(&mut self) -> Vec<String> {
@@ -1096,7 +1198,10 @@ impl App {
                 OsRequest::RaiseWindow(_)
                 | OsRequest::ClearNoticeIcons
                 | OsRequest::RequestNotificationPermission
-                | OsRequest::PickFiles { .. } => None,
+                | OsRequest::Navigate(_)
+                | OsRequest::Reload
+                | OsRequest::PickFiles { .. }
+                | OsRequest::Download { .. } => None,
             })
             .collect()
     }
@@ -1370,14 +1475,12 @@ impl App {
                 "off"
             }
             .to_owned(),
-            Setting::Notifications => {
-                let on = self.notify_mode != crate::notify::NotifyMode::Off;
-                if self.platform.is_browser() && on {
-                    "browser".to_owned()
-                } else {
-                    switch(on)
-                }
-            }
+            Setting::Notifications => crate::notify::setting_label(
+                self.platform,
+                self.notify_mode != crate::notify::NotifyMode::Off,
+                self.notification_permission,
+            )
+            .to_owned(),
             Setting::DoNotDisturb => switch(self.do_not_disturb),
             Setting::WindowTitle => switch(self.window_title),
             Setting::DownloadDir => crate::files::display(&self.download_dir()),
@@ -1515,8 +1618,13 @@ impl App {
                 self.save_setting("room_previews", self.room_previews);
             }
             Setting::Notifications => {
-                use crate::notify::NotifyMode;
+                use crate::notify::{NotificationPermission, NotifyMode};
                 if self.platform.is_browser() {
+                    if self.notification_permission == NotificationPermission::Unavailable {
+                        self.show_toast("Notifications are not available in this browser");
+                        return;
+                    }
+                    let granted = self.notification_permission == NotificationPermission::Granted;
                     let on_mode = match self.notify_mode_on {
                         NotifyMode::Desktop => NotifyMode::Desktop,
                         NotifyMode::Auto | NotifyMode::Terminal | NotifyMode::Off => {
@@ -1530,8 +1638,10 @@ impl App {
                             self.notify_mode = on_mode;
                             self.save_setting("notifications", self.notify_mode.name());
                         }
-                        self.os_requests
-                            .push(OsRequest::RequestNotificationPermission);
+                        if !granted {
+                            self.os_requests
+                                .push(OsRequest::RequestNotificationPermission);
+                        }
                     } else {
                         self.notify_mode = if self.notify_mode == NotifyMode::Off {
                             on_mode
@@ -1539,7 +1649,7 @@ impl App {
                             NotifyMode::Off
                         };
                         self.save_setting("notifications", self.notify_mode.name());
-                        if self.notify_mode != NotifyMode::Off {
+                        if self.notify_mode != NotifyMode::Off && !granted {
                             self.os_requests
                                 .push(OsRequest::RequestNotificationPermission);
                         }
@@ -1673,6 +1783,7 @@ impl App {
             && self.room().is_some_and(|room| room.id == notice.room_id)
             && self.threads.open_root() == notice.thread.as_deref();
         if self.notify_mode == crate::notify::NotifyMode::Off
+            || !self.notifications_allowed()
             || self.do_not_disturb
             || watching
             || self.logged_out
@@ -1835,6 +1946,16 @@ impl App {
     /// shell writes the icon files).
     pub fn take_notices_with_icons(&mut self) -> ReadyNotices {
         let waiting = std::mem::take(&mut self.pending_notices);
+        if !self.notifications_allowed() {
+            // The browser has not allowed them: nothing waits for later.
+            self.bookmarks.notices.clear();
+            return ReadyNotices {
+                items: Vec::new(),
+                mode: self.notify_mode,
+                preview: self.notification_preview,
+                reminders: Vec::new(),
+            };
+        }
         let mut items = Vec::with_capacity(waiting.len());
         for notice in waiting {
             let icon = self.resolve_notice_icon(&notice);
@@ -1931,6 +2052,8 @@ impl App {
             popup.clear_user_search();
             popup.clear_dir_search();
         }
+        // Popups that show the session's rooms or messages go with it (an archive or a
+        // catch-up among them: what ran for it was forgotten above).
         if matches!(
             self.modal,
             Some(
@@ -1951,6 +2074,7 @@ impl App {
                     | Modal::Threads(_)
                     | Modal::Keywords(_)
                     | Modal::Saved(_)
+                    | Modal::Collect(_)
             )
         ) {
             self.modal = None;
@@ -3586,6 +3710,7 @@ impl App {
             }
             Action::LoginSubmit => self.submit_login(false),
             Action::LoginBrowser => self.submit_login(true),
+            Action::LoginLogout => self.logout_from_login(),
             Action::RecoverySubmit => self.submit_recovery(),
             Action::CloseModal => self.close_modal(),
             Action::OpenSettings => {
@@ -3730,9 +3855,16 @@ impl App {
         }
         form.error = None;
         form.browser_url = None;
+        form.logout_offered = false;
+        // In the browser the page itself goes to the account service.
+        let waiting = if self.platform.is_browser() {
+            "Going to the login page…"
+        } else {
+            "Waiting for your browser…"
+        };
         let command = if form.is_reauth() {
             if browser {
-                form.busy = Some("Waiting for your browser…".to_owned());
+                form.busy = Some(waiting.to_owned());
                 MatrixCmd::ReauthBrowser
             } else {
                 form.busy = Some("Re-authenticating…".to_owned());
@@ -3741,7 +3873,7 @@ impl App {
                 }
             }
         } else if browser {
-            form.busy = Some("Waiting for your browser…".to_owned());
+            form.busy = Some(waiting.to_owned());
             MatrixCmd::LoginBrowser {
                 homeserver: form.homeserver.as_str().to_owned(),
             }
@@ -3754,6 +3886,25 @@ impl App {
             }
         };
         self.send_matrix(command);
+    }
+
+    /// "Log out" on the re-authenticate form: done once its offer (what it loses) is
+    /// shown, and the button pressed (`LoginForm::ask_logout`). The session waiting for a
+    /// login again goes, here only: its token no longer works, so the server cannot be
+    /// told.
+    fn logout_from_login(&mut self) {
+        let Some(Modal::Login(form)) = &mut self.modal else {
+            return;
+        };
+        if form.busy.is_some() || !form.ask_logout() {
+            return;
+        }
+        form.logout_offered = false;
+        form.error = None;
+        form.busy = Some("Logging out…".to_owned());
+        self.send_matrix(MatrixCmd::Logout);
+        // At once: a quit before the worker is done must not leave them.
+        self.forget_what_the_account_kept();
     }
 
     fn submit_recovery(&mut self) {
@@ -3774,13 +3925,17 @@ impl App {
     /// `Esc` part (`HitId::PopupEscape`), and a backdrop tap (except where a stray tap is
     /// ignored). Steps back one level where a popup has a sub-state (e.g. Settings value
     /// editing, Keybinds capture/conflict, room-info/user-info sub-views, details source),
-    /// and closes the popup otherwise; the login form only cancels a running login.
+    /// and closes the popup otherwise. The login screen cannot be dismissed: it cancels a
+    /// running login, and an idle re-authenticate form offers to log out instead (or takes
+    /// the offer back).
     fn close_modal(&mut self) {
         match &mut self.modal {
             Some(Modal::Login(form)) => {
                 if form.busy.take().is_some() {
                     form.browser_url = None;
                     self.send_matrix(MatrixCmd::CancelLogin);
+                } else {
+                    form.escape();
                 }
             }
             Some(Modal::Recovery(_)) => {
@@ -3919,6 +4074,7 @@ impl App {
                     KeyCode::Enter => match form.focus {
                         LoginForm::BROWSER_BUTTON => self.submit_login(true),
                         LoginForm::PASSWORD_BUTTON => self.submit_login(false),
+                        LoginForm::LOGOUT_BUTTON => self.logout_from_login(),
                         focus if !form.is_reauth() && focus + 1 < LoginForm::FIELDS => form.next(),
                         _ => {
                             let browser = !form.allows_password();
@@ -4084,19 +4240,52 @@ impl App {
             MatrixEvent::NeedLogin { reason } => {
                 self.reset_session();
                 self.remove_notes_file();
-                self.open_modal(Modal::Login(LoginForm::new(reason)));
+                let form = LoginForm::new(reason).browser_login(self.browser_login);
+                self.open_modal(Modal::Login(form));
             }
             MatrixEvent::NeedReauth { target, reason } => {
                 // Soft logout: keep notes.json on disk until reauth, as with saved.json.
                 self.reset_session();
-                self.open_modal(Modal::Login(LoginForm::reauth(target, reason)));
+                let form = LoginForm::reauth(target, reason).browser_login(self.browser_login);
+                self.open_modal(Modal::Login(form));
             }
-            MatrixEvent::LoggedOut => self.forget_what_the_account_kept(),
+            MatrixEvent::LoggedOut => {
+                self.forget_what_the_account_kept();
+                // The SDK holds the stores open until the page goes: the next start
+                // deletes them.
+                if self.platform.is_browser() {
+                    self.os_requests.push(OsRequest::Reload);
+                }
+            }
             MatrixEvent::LoginFailed(error) => {
                 if let Some(Modal::Login(form)) = &mut self.modal {
                     form.busy = None;
                     form.browser_url = None;
                     form.error = Some(error);
+                }
+            }
+            // In the browser the page goes there itself, and comes back with the
+            // answer: its address is not shown (it holds the login's state). Only while
+            // the login is under way: one given up (Esc) does not leave the page.
+            MatrixEvent::BrowserLoginUrl(url) if self.platform.is_browser() => {
+                if let Some(Modal::Login(form)) = &self.modal
+                    && form.busy.is_some()
+                {
+                    self.os_requests.push(OsRequest::Navigate(url));
+                }
+            }
+            MatrixEvent::BrowserLoginBack { homeserver, again } => {
+                if let Some(Modal::Login(form)) = &mut self.modal {
+                    if let Some(homeserver) = homeserver
+                        && !form.is_reauth()
+                    {
+                        form.homeserver = LineEdit::from(homeserver);
+                    }
+                    // The login starts again by itself (`invalid_client`): under way, as
+                    // if the user had asked; Esc gives it up.
+                    if again && form.busy.is_none() {
+                        form.busy = Some("Going to the login page…".to_owned());
+                    }
                 }
             }
             MatrixEvent::BrowserLoginUrl(url) => {
@@ -4694,8 +4883,12 @@ impl App {
                 self.note_draft();
             }
             InputEvent::Resize(..) => {
-                // A resized terminal may have dropped the pictures it was sent.
-                self.images.forget_encoded();
+                // A resized terminal may have dropped kitty pictures it was sent.
+                // Half-block grids live in memory and stay valid whenever a picture's
+                // cell dimensions did not change (e.g. a phone keyboard changing height).
+                if self.images.is_kitty() {
+                    self.images.forget_encoded();
+                }
                 self.dirty = true;
             }
             InputEvent::FocusGained => {

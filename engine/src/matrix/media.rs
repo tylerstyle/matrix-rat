@@ -22,10 +22,10 @@ use url::Url;
 
 use super::MatrixEvent;
 use crate::audio::{self, TempAudio};
-use crate::files;
+use crate::files::{self, SaveTo, Saved};
 use crate::images::{
-    self, AVATAR_PIXELS, Decoded, EMOTE_PIXELS, FULL_PIXELS, MAX_DOWNLOAD, THUMBNAIL_PIXELS,
-    human_size,
+    self, AVATAR_PIXELS, BROWSER_FULL_PIXELS, BROWSER_THUMBNAIL_PIXELS, Decoded, EMOTE_PIXELS,
+    FULL_PIXELS, MAX_DOWNLOAD, THUMBNAIL_PIXELS, human_size,
 };
 use crate::model::{Attachment, MediaRef};
 use crate::rt::{self, JoinSet};
@@ -58,6 +58,10 @@ pub struct Media {
     slots: Arc<Semaphore>,
     avatar_slots: Arc<Semaphore>,
     emote_slots: Arc<Semaphore>,
+    /// Serializes CPU-bound image decoding on the browser's single thread so at most one
+    /// picture decodes per event-loop turn.
+    #[cfg(target_family = "wasm")]
+    decode_slot: Arc<Semaphore>,
     /// Saving holds a whole file in memory, so only one runs at a time.
     save_slot: Arc<Semaphore>,
     /// The running picture fetches, and files being saved. They end with the session:
@@ -80,6 +84,8 @@ impl Media {
             slots: Arc::new(Semaphore::new(PARALLEL)),
             avatar_slots: Arc::new(Semaphore::new(2)),
             emote_slots: Arc::new(Semaphore::new(2)),
+            #[cfg(target_family = "wasm")]
+            decode_slot: Arc::new(Semaphore::new(1)),
             save_slot: Arc::new(Semaphore::new(1)),
             fetches: Mutex::default(),
             audio: Mutex::default(),
@@ -98,13 +104,18 @@ impl Media {
         let events = self.events.clone();
         let busy = self.busy.clone();
         let slots = self.slots.clone();
+        #[cfg(target_family = "wasm")]
+        let decode_slot = self.decode_slot.clone();
         let mut fetches = self.fetches.lock().expect("not poisoned");
         // Forget the ones that are done.
         while fetches.try_join_next().is_some() {}
         fetches.spawn(async move {
             let result = async {
                 let _slot = slots.acquire().await.map_err(|_| FAILED.to_owned())?;
+                #[cfg(not(target_family = "wasm"))]
                 let work = load(&client, &media, size, full);
+                #[cfg(target_family = "wasm")]
+                let work = load(&client, &media, size, full, &decode_slot);
                 match rt::timeout(TIMEOUT, work).await {
                     Ok(result) => result,
                     Err(_) => Err("took too long to load".to_owned()),
@@ -132,12 +143,18 @@ impl Media {
         // Their own, smaller budget: slow room pictures must not hold up the pictures
         // in the open chat.
         let slots = self.avatar_slots.clone();
+        #[cfg(target_family = "wasm")]
+        let decode_slot = self.decode_slot.clone();
         let mut fetches = self.fetches.lock().expect("not poisoned");
         while fetches.try_join_next().is_some() {}
         fetches.spawn(async move {
             let result = async {
                 let _slot = slots.acquire().await.map_err(|_| FAILED.to_owned())?;
-                match rt::timeout(AVATAR_TIMEOUT, load_avatar(&client, &url)).await {
+                #[cfg(not(target_family = "wasm"))]
+                let work = load_avatar(&client, &url);
+                #[cfg(target_family = "wasm")]
+                let work = load_avatar(&client, &url, &decode_slot);
+                match rt::timeout(AVATAR_TIMEOUT, work).await {
                     Ok(result) => result,
                     Err(_) => Err(FAILED.to_owned()),
                 }
@@ -169,12 +186,18 @@ impl Media {
         // Their own budget, like room pictures: a screen of new emoji must not hold up
         // the pictures in the chat or the room list.
         let slots = self.emote_slots.clone();
+        #[cfg(target_family = "wasm")]
+        let decode_slot = self.decode_slot.clone();
         let mut fetches = self.fetches.lock().expect("not poisoned");
         while fetches.try_join_next().is_some() {}
         fetches.spawn(async move {
             let result = async {
                 let _slot = slots.acquire().await.map_err(|_| FAILED.to_owned())?;
-                match rt::timeout(AVATAR_TIMEOUT, load_emote(&client, &url)).await {
+                #[cfg(not(target_family = "wasm"))]
+                let work = load_emote(&client, &url);
+                #[cfg(target_family = "wasm")]
+                let work = load_emote(&client, &url, &decode_slot);
+                match rt::timeout(AVATAR_TIMEOUT, work).await {
                     Ok(result) => result,
                     Err(_) => Err(FAILED.to_owned()),
                 }
@@ -185,9 +208,11 @@ impl Media {
         });
     }
 
-    /// Downloads a file (decrypting it if needed) and writes it into `dir` under a
-    /// name that is free there. The outcome arrives as [`MatrixEvent::FileSaved`].
-    pub fn save(&self, file: Attachment, dir: PathBuf, open: bool) {
+    /// Downloads a file (decrypting it if needed) and either writes it into a folder
+    /// under a name that is free there ([`SaveTo::Dir`]) or returns its bytes for a
+    /// browser download ([`SaveTo::Download`]). The outcome arrives as
+    /// [`MatrixEvent::FileSaved`].
+    pub fn save(&self, file: Attachment, to: SaveTo, open: bool) {
         let id = (format!("save {}", file.key), true);
         if !self.busy.lock().expect("not poisoned").insert(id.clone()) {
             return;
@@ -205,7 +230,8 @@ impl Media {
                 format: MediaFormat::File,
             };
             let work = async {
-                // Not kept in the SDK's cache: the copy on disk is the point.
+                // Not kept in the SDK's cache: the copy on disk or the browser's
+                // download is the point.
                 let bytes = client
                     .media()
                     .get_media_content(&request, false)
@@ -215,16 +241,26 @@ impl Media {
                         "the download failed".to_owned()
                     })?;
                 let name = file.name;
-                #[cfg(not(target_family = "wasm"))]
-                let written =
-                    tokio::task::spawn_blocking(move || files::write_new(&dir, &name, &bytes))
+                match to {
+                    SaveTo::Dir(dir) => {
+                        #[cfg(not(target_family = "wasm"))]
+                        let written = tokio::task::spawn_blocking(move || {
+                            files::write_new(&dir, &name, &bytes)
+                        })
                         .await;
-                // The browser has the page's thread only: the work is done in place.
-                #[cfg(target_family = "wasm")]
-                let written = Ok::<_, rt::JoinError>(files::write_new(&dir, &name, &bytes));
-                written
-                    .map_err(|_| "writing the file failed".to_owned())?
-                    .map_err(|err| format!("{err}"))
+                        // The browser has the page's thread only: the work is done in place.
+                        #[cfg(target_family = "wasm")]
+                        let written = Ok::<_, rt::JoinError>(files::write_new(&dir, &name, &bytes));
+                        written
+                            .map_err(|_| "writing the file failed".to_owned())?
+                            .map(Saved::Path)
+                            .map_err(|err| format!("{err}"))
+                    }
+                    SaveTo::Download => {
+                        let hint = file.audio.as_ref().and_then(|audio| audio.mime.as_deref());
+                        downloaded_bytes(&name, hint, bytes)
+                    }
+                }
             };
             let result = match rt::timeout(SAVE_TIMEOUT, work).await {
                 Ok(result) => result,
@@ -238,6 +274,21 @@ impl Media {
             });
         });
     }
+}
+
+/// Checks downloaded bytes against the browser's in-memory limit, cleans the sender's
+/// file name, and chooses a safe content type for [`Saved::Bytes`].
+fn downloaded_bytes(name: &str, hint: Option<&str>, bytes: Vec<u8>) -> Result<Saved, String> {
+    let clean = files::safe_name(name);
+    if let Some(reason) = crate::upload::too_large_in_memory(&clean, bytes.len() as u64) {
+        return Err(reason);
+    }
+    let mime = crate::upload::download_mime(&clean, &bytes, hint);
+    Ok(Saved::Bytes {
+        name: clean,
+        mime,
+        data: bytes,
+    })
 }
 
 impl Media {
@@ -327,28 +378,117 @@ async fn load_audio(client: &Client, file: &Attachment, dir: PathBuf) -> Result<
         })
 }
 
+/// Pixel ceiling for decoded pictures on this platform. In the browser, half-block cells
+/// draw far fewer pixels than kitty graphics, so smaller thumbnails keep single-threaded
+/// decode latency bounded.
+const fn pixel_limit(browser: bool, full: bool) -> (u32, u32) {
+    match (browser, full) {
+        (false, false) => THUMBNAIL_PIXELS,
+        (false, true) => FULL_PIXELS,
+        (true, false) => BROWSER_THUMBNAIL_PIXELS,
+        (true, true) => BROWSER_FULL_PIXELS,
+    }
+}
+
+/// Whether an inline fetch should skip thumbnails and download a declared-small file
+/// directly. Native terminals do so to save server scaling; the browser always prefers a
+/// thumbnail first because even a <=256 kB JPEG can decode to millions of pixels on one
+/// thread.
+fn fetch_small_file_directly(browser: bool, size: Option<u64>, full: bool) -> bool {
+    !browser && !full && size.is_some_and(|size| size <= SMALL_FILE)
+}
+
+/// Which smaller source (if any) [`download`] should try before falling back to the
+/// original `media.full` file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ThumbnailPlan {
+    /// Download the sender's pre-generated thumbnail (`media.thumbnail`).
+    SenderThumbnail,
+    /// Ask the homeserver for a scaled thumbnail of `media.full` (`MediaSource::Plain` only).
+    ServerThumbnail((u32, u32)),
+    /// Skip thumbnails and fetch `media.full`.
+    FullOnly,
+}
+
+/// Decides which thumbnail source to try first for a picture fetch.
+///
+/// - Native inline (`!browser, !full`): sender thumbnail, else server thumbnail for plain media.
+/// - Native viewer (`!browser, full`): always the full original (kitty/native viewer).
+/// - Browser inline (`browser, !full`): sender thumbnail, else small 160×120 server thumbnail.
+/// - Browser viewer (`browser, full`): 480×360 server thumbnail for plain media; sender
+///   thumbnail for encrypted media when present (plenty for half blocks at `BROWSER_FULL_PIXELS`,
+///   avoiding decoding a 12 MP original on the page thread); whole file only when none exists.
+fn thumbnail_plan(
+    browser: bool,
+    full: bool,
+    has_sender_thumb: bool,
+    encrypted: bool,
+) -> ThumbnailPlan {
+    if !full {
+        if has_sender_thumb {
+            ThumbnailPlan::SenderThumbnail
+        } else if !encrypted {
+            ThumbnailPlan::ServerThumbnail(pixel_limit(browser, false))
+        } else {
+            ThumbnailPlan::FullOnly
+        }
+    } else if browser {
+        if !encrypted {
+            ThumbnailPlan::ServerThumbnail(pixel_limit(true, true))
+        } else if has_sender_thumb {
+            ThumbnailPlan::SenderThumbnail
+        } else {
+            ThumbnailPlan::FullOnly
+        }
+    } else {
+        ThumbnailPlan::FullOnly
+    }
+}
+
+#[cfg(target_family = "wasm")]
+async fn decode_on_browser<F>(decode_slot: &Semaphore, f: F) -> Result<Decoded, String>
+where
+    F: FnOnce() -> Result<Decoded, String>,
+{
+    let _permit = decode_slot.acquire().await.map_err(|_| FAILED.to_owned())?;
+    // Yield a macrotask (`setTimeout(0)`) so the browser can paint and process input
+    // between decodes when multiple thumbnails arrive together or from IndexedDB.
+    rt::yield_turn().await;
+    f()
+}
+
 async fn load(
     client: &Client,
     media: &MediaRef,
     size: Option<u64>,
     full: bool,
+    #[cfg(target_family = "wasm")] decode_slot: &Semaphore,
 ) -> Result<Decoded, String> {
+    const IS_BROWSER: bool = cfg!(target_family = "wasm");
     let bytes = download(client, media, size, full).await?;
-    let max = if full { FULL_PIXELS } else { THUMBNAIL_PIXELS };
+    let max = pixel_limit(IS_BROWSER, full);
     // Decoding is CPU work and must not hold up the async threads.
     #[cfg(not(target_family = "wasm"))]
-    let decoded = tokio::task::spawn_blocking(move || images::decode(&bytes, max)).await;
-    // The browser has the page's thread only: the work is done in place.
+    {
+        tokio::task::spawn_blocking(move || images::decode(&bytes, max))
+            .await
+            .map_err(|err| {
+                tracing::warn!(why = %crate::logsafe::kind(&err), "image decoder crashed");
+                FAILED.to_owned()
+            })?
+    }
     #[cfg(target_family = "wasm")]
-    let decoded = Ok::<_, rt::JoinError>(images::decode(&bytes, max));
-    decoded.map_err(|err| {
-        tracing::warn!(why = %crate::logsafe::kind(&err), "image decoder crashed");
-        FAILED.to_owned()
-    })?
+    {
+        decode_on_browser(decode_slot, move || images::decode(&bytes, max)).await
+    }
 }
 
 /// A square thumbnail from the server; the file itself where the server has none.
-async fn load_avatar(client: &Client, url: &str) -> Result<Decoded, String> {
+async fn load_avatar(
+    client: &Client,
+    url: &str,
+    #[cfg(target_family = "wasm")] decode_slot: &Semaphore,
+) -> Result<Decoded, String> {
     let source = MediaSource::Plain(<&MxcUri>::from(url).to_owned());
     let thumb = Some(Thumb::crop(AVATAR_PIXELS));
     let bytes = match get(client, &source, thumb, AVATAR_DOWNLOAD).await {
@@ -360,16 +500,24 @@ async fn load_avatar(client: &Client, url: &str) -> Result<Decoded, String> {
             .map_err(|refused| refused.reason())?,
     };
     #[cfg(not(target_family = "wasm"))]
-    let decoded = tokio::task::spawn_blocking(move || images::decode_avatar(&bytes)).await;
-    // The browser has the page's thread only: the work is done in place.
+    {
+        tokio::task::spawn_blocking(move || images::decode_avatar(&bytes))
+            .await
+            .map_err(|_| FAILED.to_owned())?
+    }
     #[cfg(target_family = "wasm")]
-    let decoded = Ok::<_, rt::JoinError>(images::decode_avatar(&bytes));
-    decoded.map_err(|_| FAILED.to_owned())?
+    {
+        decode_on_browser(decode_slot, move || images::decode_avatar(&bytes)).await
+    }
 }
 
 /// A custom emoji: a thumbnail from the server, scaled rather than cut so a wide one
 /// stays whole; the file itself (under the same limit) where the server has none.
-async fn load_emote(client: &Client, url: &str) -> Result<Decoded, String> {
+async fn load_emote(
+    client: &Client,
+    url: &str,
+    #[cfg(target_family = "wasm")] decode_slot: &Semaphore,
+) -> Result<Decoded, String> {
     let source = MediaSource::Plain(<&MxcUri>::from(url).to_owned());
     let thumb = Some(Thumb::scale(EMOTE_PIXELS));
     let bytes = match get(client, &source, thumb, EMOTE_DOWNLOAD).await {
@@ -380,11 +528,15 @@ async fn load_emote(client: &Client, url: &str) -> Result<Decoded, String> {
             .map_err(|refused| refused.reason())?,
     };
     #[cfg(not(target_family = "wasm"))]
-    let decoded = tokio::task::spawn_blocking(move || images::decode(&bytes, EMOTE_PIXELS)).await;
-    // The browser has the page's thread only: the work is done in place.
+    {
+        tokio::task::spawn_blocking(move || images::decode(&bytes, EMOTE_PIXELS))
+            .await
+            .map_err(|_| FAILED.to_owned())?
+    }
     #[cfg(target_family = "wasm")]
-    let decoded = Ok::<_, rt::JoinError>(images::decode(&bytes, EMOTE_PIXELS));
-    decoded.map_err(|_| FAILED.to_owned())?
+    {
+        decode_on_browser(decode_slot, move || images::decode(&bytes, EMOTE_PIXELS)).await
+    }
 }
 
 /// Why a download was given up.
@@ -632,30 +784,38 @@ async fn download(
     size: Option<u64>,
     full: bool,
 ) -> Result<Vec<u8>, String> {
-    if !full {
-        // A file said to be small is fetched itself: it is needed for the viewer
-        // anyway. If it is not small after all, this ends early and costs little.
-        if size.is_some_and(|size| size <= SMALL_FILE)
-            && let Ok(bytes) = get(client, &media.full, None, SMALL_FILE_LIMIT).await
-        {
-            return Ok(bytes);
-        }
-        match (&media.thumbnail, &media.full) {
-            // The sender's own thumbnail; the only kind there is for encrypted files.
-            (Some((thumbnail, _)), _) => {
-                if let Ok(bytes) = get(client, thumbnail, None, MAX_DOWNLOAD).await {
-                    return Ok(bytes);
-                }
+    const IS_BROWSER: bool = cfg!(target_family = "wasm");
+    download_for(client, media, size, full, IS_BROWSER).await
+}
+
+async fn download_for(
+    client: &Client,
+    media: &MediaRef,
+    size: Option<u64>,
+    full: bool,
+    browser: bool,
+) -> Result<Vec<u8>, String> {
+    if fetch_small_file_directly(browser, size, full)
+        && let Ok(bytes) = get(client, &media.full, None, SMALL_FILE_LIMIT).await
+    {
+        return Ok(bytes);
+    }
+    let encrypted = matches!(media.full, MediaSource::Encrypted(_));
+    match thumbnail_plan(browser, full, media.thumbnail.is_some(), encrypted) {
+        ThumbnailPlan::SenderThumbnail => {
+            if let Some((thumbnail, _)) = &media.thumbnail
+                && let Ok(bytes) = get(client, thumbnail, None, MAX_DOWNLOAD).await
+            {
+                return Ok(bytes);
             }
-            // The server can scale an unencrypted file down for us.
-            (None, MediaSource::Plain(_)) => {
-                let pixels = Some(Thumb::scale(THUMBNAIL_PIXELS));
-                if let Ok(bytes) = get(client, &media.full, pixels, MAX_DOWNLOAD).await {
-                    return Ok(bytes);
-                }
-            }
-            _ => {}
         }
+        ThumbnailPlan::ServerThumbnail(target) => {
+            let pixels = Some(Thumb::scale(target));
+            if let Ok(bytes) = get(client, &media.full, pixels, MAX_DOWNLOAD).await {
+                return Ok(bytes);
+            }
+        }
+        ThumbnailPlan::FullOnly => {}
     }
     // Saves a request when the sender is honest about a large file.
     if let Some(size) = size.filter(|size| *size > MAX_DOWNLOAD) {
@@ -1184,6 +1344,198 @@ mod tests {
         assert_eq!(media_url(&client, bad, None, true), Err(Refused::Failed));
     }
 
+    #[test]
+    fn browser_thumbnail_policy_uses_smaller_bounds_and_prefers_thumbnails() {
+        assert_eq!(pixel_limit(false, false), THUMBNAIL_PIXELS);
+        assert_eq!(pixel_limit(false, true), FULL_PIXELS);
+        assert_eq!(pixel_limit(true, false), BROWSER_THUMBNAIL_PIXELS);
+        assert_eq!(pixel_limit(true, true), BROWSER_FULL_PIXELS);
+        assert!(BROWSER_THUMBNAIL_PIXELS.0 < THUMBNAIL_PIXELS.0);
+        assert!(BROWSER_FULL_PIXELS.0 < FULL_PIXELS.0);
+
+        // Native skips server thumbnails for declared-small inline files; browser never does.
+        assert!(fetch_small_file_directly(false, Some(SMALL_FILE), false));
+        assert!(!fetch_small_file_directly(
+            false,
+            Some(SMALL_FILE + 1),
+            false
+        ));
+        assert!(!fetch_small_file_directly(false, Some(SMALL_FILE), true));
+        assert!(!fetch_small_file_directly(true, Some(1024), false));
+        assert!(!fetch_small_file_directly(true, Some(SMALL_FILE), false));
+
+        // Thumbnail plan across native/browser, inline/viewer, plain/encrypted, and
+        // presence of a sender thumbnail.
+        assert_eq!(
+            thumbnail_plan(false, false, true, true),
+            ThumbnailPlan::SenderThumbnail
+        );
+        assert_eq!(
+            thumbnail_plan(false, false, false, false),
+            ThumbnailPlan::ServerThumbnail(THUMBNAIL_PIXELS)
+        );
+        assert_eq!(
+            thumbnail_plan(false, false, false, true),
+            ThumbnailPlan::FullOnly
+        );
+        // Native viewer always fetches the whole file (even when a sender thumbnail exists).
+        assert_eq!(
+            thumbnail_plan(false, true, true, true),
+            ThumbnailPlan::FullOnly
+        );
+        assert_eq!(
+            thumbnail_plan(false, true, false, false),
+            ThumbnailPlan::FullOnly
+        );
+        // Browser inline prefers sender thumbnail, else small 160x120 server thumbnail.
+        assert_eq!(
+            thumbnail_plan(true, false, true, true),
+            ThumbnailPlan::SenderThumbnail
+        );
+        assert_eq!(
+            thumbnail_plan(true, false, false, false),
+            ThumbnailPlan::ServerThumbnail(BROWSER_THUMBNAIL_PIXELS)
+        );
+        assert_eq!(
+            thumbnail_plan(true, false, false, true),
+            ThumbnailPlan::FullOnly
+        );
+        // Browser viewer: encrypted uses sender thumbnail when present, full only when absent;
+        // unencrypted uses bounded 480x360 server thumbnail.
+        assert_eq!(
+            thumbnail_plan(true, true, true, true),
+            ThumbnailPlan::SenderThumbnail
+        );
+        assert_eq!(
+            thumbnail_plan(true, true, false, true),
+            ThumbnailPlan::FullOnly
+        );
+        assert_eq!(
+            thumbnail_plan(true, true, false, false),
+            ThumbnailPlan::ServerThumbnail(BROWSER_FULL_PIXELS)
+        );
+        assert_eq!(
+            thumbnail_plan(true, true, true, false),
+            ThumbnailPlan::ServerThumbnail(BROWSER_FULL_PIXELS)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn browser_viewer_fetches_encrypted_sender_thumbnail_first_and_falls_back_when_absent() {
+        use matrix_sdk::ruma::events::room::EncryptedFile;
+        use matrix_sdk_base::crypto::AttachmentEncryptor;
+
+        let encrypt = |plain: &[u8]| {
+            let mut input = std::io::Cursor::new(plain);
+            let mut enc = AttachmentEncryptor::new(&mut input);
+            let mut cipher = Vec::new();
+            enc.read_to_end(&mut cipher).unwrap();
+            let keys = enc.finish();
+            (cipher, keys)
+        };
+        let (thumb_cipher, thumb_keys) = encrypt(b"THUMB-BYTES");
+        let (full_cipher, full_keys) = encrypt(b"FULL-ORIGINAL-BYTES");
+        let thumb_len = thumb_cipher.len() as u64;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let thumb_body = Arc::new(thumb_cipher);
+        let full_body = Arc::new(full_cipher);
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let thumb_body = thumb_body.clone();
+                let full_body = full_body.clone();
+                tokio::spawn(async move {
+                    let mut req = Vec::new();
+                    let mut buf = [0u8; 1024];
+                    while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match socket.read(&mut buf).await {
+                            Ok(n) if n > 0 => req.extend_from_slice(&buf[..n]),
+                            _ => return,
+                        }
+                    }
+                    let req = String::from_utf8_lossy(&req);
+                    let path = req.split(' ').nth(1).unwrap_or("");
+                    let body: &[u8] = if path.ends_with("/thumb") {
+                        &thumb_body
+                    } else if path.ends_with("/full") {
+                        &full_body
+                    } else {
+                        let _ = socket
+                            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+                            .await;
+                        return;
+                    };
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = socket.write_all(head.as_bytes()).await;
+                    let _ = socket.write_all(body).await;
+                });
+            }
+        });
+
+        let client = Client::builder()
+            .homeserver_url(format!("http://{address}"))
+            .build()
+            .await
+            .unwrap();
+        let enc_source = |url: &str, info, hashes| {
+            let file = EncryptedFile::new(<&MxcUri>::from(url).to_owned(), info, hashes);
+            MediaSource::Encrypted(Box::new(file))
+        };
+        let with_thumb = MediaRef {
+            full: enc_source(
+                "mxc://example.org/full",
+                full_keys.encryption_info.clone(),
+                full_keys.hashes.clone(),
+            ),
+            thumbnail: Some((
+                enc_source(
+                    "mxc://example.org/thumb",
+                    thumb_keys.encryption_info.clone(),
+                    thumb_keys.hashes.clone(),
+                ),
+                Some(thumb_len),
+            )),
+        };
+        let without_thumb = MediaRef {
+            full: enc_source(
+                "mxc://example.org/full",
+                full_keys.encryption_info.clone(),
+                full_keys.hashes.clone(),
+            ),
+            thumbnail: None,
+        };
+
+        // Browser viewer with sender thumbnail: uses sender thumbnail instead of full original.
+        assert_eq!(
+            download_for(&client, &with_thumb, Some(5_000_000), true, true)
+                .await
+                .unwrap(),
+            b"THUMB-BYTES"
+        );
+        // Native viewer with sender thumbnail: still fetches the full original.
+        assert_eq!(
+            download_for(&client, &with_thumb, Some(5_000_000), true, false)
+                .await
+                .unwrap(),
+            b"FULL-ORIGINAL-BYTES"
+        );
+        // Browser viewer without a sender thumbnail: falls back to full original.
+        assert_eq!(
+            download_for(&client, &without_thumb, Some(5_000_000), true, true)
+                .await
+                .unwrap(),
+            b"FULL-ORIGINAL-BYTES"
+        );
+    }
+
     /// Uploads a PNG into an unencrypted room of the test user, then checks that the
     /// worker presents it as a picture and can fetch and decode both the small version
     /// and the whole file. Setup as for the other end-to-end tests:
@@ -1287,7 +1639,7 @@ mod tests {
                             }
                             handle.send(MatrixCmd::SaveFile {
                                 file: image.attachment().expect("can be saved"),
-                                dir: downloads.clone(),
+                                to: SaveTo::Dir(downloads.clone()),
                                 open: false,
                             });
                         }
@@ -1330,6 +1682,9 @@ mod tests {
         assert!(width <= THUMBNAIL_PIXELS.0 && height <= THUMBNAIL_PIXELS.1);
         assert!((width * 700).abs_diff(height * 1200) <= 1200, "{small:?}");
         // The saved file is the upload, byte for byte, under its own name.
+        let Saved::Path(saved) = saved else {
+            panic!("expected Saved::Path, got {saved:?}");
+        };
         assert_eq!(saved, downloads.join(&name));
         assert_eq!(std::fs::read(&saved).unwrap(), uploaded);
         handle.send(MatrixCmd::Shutdown);
@@ -1559,6 +1914,246 @@ mod tests {
         let (width, height) = (avatar.pixels.width(), avatar.pixels.height());
         assert_eq!(width, height);
         assert!(width > 0 && width <= AVATAR_PIXELS.0, "{width}");
+        handle.send(MatrixCmd::Shutdown);
+        while events.recv().await.is_some() {}
+        let _ = own_room.leave().await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn downloaded_bytes_cleans_name_picks_mime_and_enforces_limit() {
+        let mut png = Vec::new();
+        images::demo_picture(8, 8)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let Saved::Bytes { name, mime, data } =
+            downloaded_bytes("../../.hidden/photo", None, png.clone()).expect("under limit")
+        else {
+            panic!("expected Saved::Bytes");
+        };
+        assert_eq!(name, "photo");
+        assert_eq!(mime, "image/png");
+        assert_eq!(data, png);
+
+        let Saved::Bytes { name, mime, data } =
+            downloaded_bytes("../dir/voice\x1b[31m", Some("audio/ogg"), vec![0, 1, 2, 3])
+                .expect("under limit")
+        else {
+            panic!("expected Saved::Bytes");
+        };
+        assert_eq!(name, "voice[31m");
+        assert_eq!(mime, "audio/ogg");
+        assert_eq!(data, [0, 1, 2, 3]);
+
+        // Active document types are downgraded to application/octet-stream so a download
+        // Blob never holds scriptable HTML/SVG/XML in our origin (M1).
+        for (raw, body) in [
+            (
+                "invoice.html",
+                b"<html><script>alert(1)</script></html>".as_slice(),
+            ),
+            ("x.svg", b"<svg onload=alert(1)/>".as_slice()),
+            ("x.xml", b"<?xml version=\"1.0\"?><root/>".as_slice()),
+        ] {
+            let Saved::Bytes { mime, .. } =
+                downloaded_bytes(raw, None, body.to_vec()).expect("under limit")
+            else {
+                panic!("expected Saved::Bytes");
+            };
+            assert_eq!(mime, "application/octet-stream", "{raw}");
+        }
+        // A non-audio or wildcard hint from the sender is ignored (M1).
+        let Saved::Bytes { mime, .. } =
+            downloaded_bytes("voice", Some("text/html"), vec![0, 1, 2, 3]).expect("under limit")
+        else {
+            panic!("expected Saved::Bytes");
+        };
+        assert_eq!(mime, "application/octet-stream");
+        let Saved::Bytes { mime, .. } =
+            downloaded_bytes("voice", Some("audio/*"), vec![0, 1, 2, 3]).expect("under limit")
+        else {
+            panic!("expected Saved::Bytes");
+        };
+        assert_eq!(mime, "application/octet-stream");
+        // A type that is neither audio nor active: only the audio check keeps it out.
+        let Saved::Bytes { mime, .. } =
+            downloaded_bytes("voice", Some("application/pdf"), vec![0, 1, 2, 3])
+                .expect("under limit")
+        else {
+            panic!("expected Saved::Bytes");
+        };
+        assert_eq!(mime, "application/octet-stream");
+        // An audio type is taken whatever its case, spaces and parameters.
+        let Saved::Bytes { mime, .. } =
+            downloaded_bytes("voice", Some(" AUDIO/OGG; codecs=opus "), vec![0, 1, 2, 3])
+                .expect("under limit")
+        else {
+            panic!("expected Saved::Bytes");
+        };
+        assert_eq!(mime, "audio/ogg");
+
+        // Weak magic-byte prefixes in text files do not win over the extension (L1).
+        for (raw, body) in [
+            ("priorities.txt", b"P1 - fix login\n".as_slice()),
+            ("bmw.txt", b"BMW service log\n".as_slice()),
+        ] {
+            let Saved::Bytes { mime, .. } =
+                downloaded_bytes(raw, None, body.to_vec()).expect("under limit")
+            else {
+                panic!("expected Saved::Bytes");
+            };
+            assert_eq!(mime, "text/plain", "{raw}");
+        }
+
+        let err = downloaded_bytes(
+            "../secret/huge.bin",
+            None,
+            vec![0u8; files::LARGE_FILE as usize + 1],
+        )
+        .expect_err("over browser limit");
+        assert!(err.starts_with("huge.bin is too large"), "{err}");
+        assert!(err.contains("100 MB"), "{err}");
+    }
+
+    /// Uploads a file with a path-bearing name and saves it with [`SaveTo::Download`],
+    /// checking that the worker returns its exact bytes under a cleaned name with its
+    /// content type and writes nothing to disk. Setup as for the other end-to-end tests.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs a local homeserver"]
+    async fn uploaded_file_is_saved_into_bytes() {
+        use matrix_sdk::attachment::AttachmentConfig;
+        use matrix_sdk::config::SyncSettings;
+
+        use super::super::{MatrixCmd, spawn};
+        use crate::paths::Paths;
+
+        let homeserver = std::env::var("MATRIX_RAT_TEST_HOMESERVER")
+            .unwrap_or_else(|_| "http://127.0.0.1:6167".to_owned());
+        let username = std::env::var("MATRIX_RAT_TEST_USER").expect("MATRIX_RAT_TEST_USER");
+        let password = std::env::var("MATRIX_RAT_TEST_PASSWORD").expect("MATRIX_RAT_TEST_PASSWORD");
+
+        let uploader = Client::builder()
+            .homeserver_url(&homeserver)
+            .build()
+            .await
+            .unwrap();
+        uploader
+            .matrix_auth()
+            .login_username(&username, &password)
+            .initial_device_display_name("matrix-rat save-bytes test")
+            .send()
+            .await
+            .unwrap();
+        uploader.sync_once(SyncSettings::default()).await.unwrap();
+        let mut request = matrix_sdk::ruma::api::client::room::create_room::v3::Request::new();
+        request.name = Some(format!("Save bytes test {}", std::process::id()));
+        let own_room = uploader.create_room(request).await.unwrap();
+        let raw_name = format!("../secret/rat-save-{}.txt", std::process::id());
+        let expected_name = format!("rat-save-{}.txt", std::process::id());
+        let payload = format!("saved into bytes {}", std::process::id()).into_bytes();
+        own_room
+            .send_attachment(
+                &raw_name,
+                &mime::TEXT_PLAIN,
+                payload.clone(),
+                AttachmentConfig::new(),
+            )
+            .await
+            .unwrap();
+        let room_id = own_room.room_id().to_string();
+
+        let root =
+            std::env::temp_dir().join(format!("matrix-rat-save-bytes-{}", std::process::id()));
+        let paths = Paths {
+            config_dir: root.join("config"),
+            data_dir: root.join("data"),
+            log_dir: root.join("log"),
+            runtime_dir: root.join("run"),
+            profile: "it".into(),
+        };
+        paths.create_dirs().unwrap();
+        let (handle, mut events) = spawn(paths);
+        handle.send(MatrixCmd::LoginPassword {
+            homeserver,
+            username,
+            password: password.into(),
+        });
+
+        let wait = async {
+            let mut opened = false;
+            let mut requested = false;
+            loop {
+                match events.recv().await.expect("worker stopped") {
+                    MatrixEvent::LoginFailed(err)
+                    | MatrixEvent::Error(err)
+                    | MatrixEvent::ActionFailed(err) => panic!("{err}"),
+                    MatrixEvent::Rooms(rooms) if !opened => {
+                        if rooms.iter().any(|room| room.id == room_id) {
+                            opened = true;
+                            handle.send(MatrixCmd::OpenRoom {
+                                room_id: room_id.clone(),
+                                generation: 1,
+                            });
+                        }
+                    }
+                    MatrixEvent::Timeline { messages, .. } if !requested => {
+                        let found = messages
+                            .iter()
+                            .filter_map(|m| m.file.as_ref())
+                            .find(|file| file.name.contains(&expected_name));
+                        if let Some(file) = found {
+                            // Prove the uncleaned path-bearing name reached the worker, so
+                            // the assertion below tests worker-side cleaning rather than
+                            // SDK/server stripping.
+                            assert_eq!(file.name, raw_name);
+                            requested = true;
+                            handle.send(MatrixCmd::SaveFile {
+                                file: file.clone(),
+                                to: SaveTo::Download,
+                                open: true,
+                            });
+                        }
+                    }
+                    MatrixEvent::FileSaved { open, result, .. } => {
+                        return (open, result.expect("file could not be saved into bytes"));
+                    }
+                    _ => {}
+                }
+            }
+        };
+        let (open, saved) = tokio::time::timeout(Duration::from_secs(60), wait)
+            .await
+            .expect("timed out waiting for Saved::Bytes");
+        assert!(open);
+        let Saved::Bytes { name, mime, data } = saved else {
+            panic!("expected Saved::Bytes, got {saved:?}");
+        };
+        assert_eq!(name, expected_name);
+        assert_eq!(mime, "text/plain");
+        assert_eq!(data, payload);
+
+        // Nothing named after the attachment was written under `root`.
+        fn contains_name(dir: &std::path::Path, needle: &str) -> bool {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return false;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if entry.file_name().to_string_lossy().contains(needle) {
+                    return true;
+                }
+                if path.is_dir() && contains_name(&path, needle) {
+                    return true;
+                }
+            }
+            false
+        }
+        assert!(
+            !contains_name(&root, &expected_name),
+            "SaveTo::Download wrote {expected_name} under {}",
+            root.display()
+        );
+
         handle.send(MatrixCmd::Shutdown);
         while events.recv().await.is_some() {}
         let _ = own_room.leave().await;

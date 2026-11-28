@@ -217,6 +217,12 @@ where
                 self.out,
                 "\nNot complete: older messages could not be loaded when this was written."
             )?,
+            Some(Cut::Size) => writeln!(
+                self.out,
+                "\nNot complete: an archive in the browser holds at most {}; these are the \
+                 newest.",
+                crate::images::human_size(crate::files::LARGE_FILE)
+            )?,
             None => {}
         }
         writeln!(self.out)
@@ -575,6 +581,19 @@ mod tests {
         assert!(text.contains("No messages.\n"), "{text}");
         assert!(
             text.contains("older messages could not be loaded"),
+            "{text}"
+        );
+
+        let mut writer = Writer::new(Vec::new(), Utc);
+        writer
+            .header("Plans", &now, Some(AT), Some(AT), Some(Cut::Size))
+            .unwrap();
+        let text = String::from_utf8(writer.finish().0).unwrap();
+        assert!(
+            text.ends_with(
+                "\n\nNot complete: an archive in the browser holds at most 100 MB; these \
+                 are the newest.\n\n"
+            ),
             "{text}"
         );
     }

@@ -17,13 +17,16 @@
 
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::VecDeque;
+use std::path::PathBuf;
 use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use matrix_rat_engine::engine::{
-    App, ColorScheme, Config, InputEvent, Instant, KeyEvent, MissedTickBehavior, NothingHere,
-    OsRequest, Platform, Storage, draw, interval, sleep_until,
+    App, ColorScheme, Config, InputEvent, Instant, KeyEvent, MatrixEvent, MatrixHandle,
+    MissedTickBehavior, NothingHere, NotificationPermission, OsRequest, Paths, Picked, Platform,
+    SecretStoreMode, Storage, WorkerOptions, browser_login_offered, draw, interval, sleep_until,
+    spawn_with,
 };
 use ratzilla::CellSized;
 use ratzilla::DomBackend;
@@ -36,7 +39,7 @@ use web_sys::Element;
 use crate::keybar::{self, BarKey, KeyBarMode, ModifierLatch};
 use crate::keys::KeyDown;
 use crate::storage::{BrowserStorage, LocalStore, MemoryStore};
-use crate::{dom, listen, page, pointer};
+use crate::{dom, files_dom, listen, page, pointer, service_worker};
 
 /// The module stopped: a panic ran its hook (the module runs no more after it, but a
 /// listener of the page may still call in). Nothing is done after it.
@@ -51,6 +54,16 @@ pub(crate) enum Work {
     Deadlines,
     /// The system's colour scheme changed.
     Scheme(ColorScheme),
+    /// The Matrix worker said something.
+    Matrix(MatrixEvent),
+    /// Files from the picker, a paste or a drop: `App::on_files`.
+    Files(Vec<Picked>),
+    /// A link could not be opened: the app says so.
+    OpenRefused,
+    /// The text could not be put on the clipboard: the app says so.
+    CopyFailed,
+    /// The browser answered the question about notifications.
+    NotificationPermission(NotificationPermission),
 }
 
 /// What the app asked for during a piece of work, carried out once it is no longer
@@ -65,7 +78,8 @@ struct Effects {
 
 impl Effects {
     fn take(app: &mut App) -> Self {
-        // Step 18: notifications while the app is open. Taken all the same, as the
+        // Step 18 (part 2): notifications while the app is open, shown with the service
+        // worker (step 17) once the app has them allowed. Taken all the same, as the
         // terminal's loop does each turn: it also asks for the senders' avatars.
         let _ = app.take_notices_with_icons();
         Self {
@@ -100,12 +114,31 @@ pub(crate) struct Shell {
     keybar_mode: KeyBarMode,
     /// The app quit: the page shows so, and nothing more is done.
     closed: Cell<bool>,
+    /// The browser was asked to keep the page's storage (once, at the first login).
+    storage_kept: Cell<bool>,
+    /// The worker, to wait for its end when another page takes over (`lock`).
+    worker: Option<MatrixHandle>,
+    /// The hidden file picker and the sequential reader for picked/pasted/dropped files.
+    files: files_dom::Files,
+}
+
+/// A start that failed: its kind (for the console), and the handle of the worker it had
+/// started, which is told to end (`lock` waits for that before another page may run the
+/// session).
+pub(crate) type Failed = (&'static str, Option<MatrixHandle>);
+
+fn failed(kind: &'static str, worker: Option<&MatrixHandle>) -> Failed {
+    if let Some(worker) = worker {
+        worker.shut_down();
+    }
+    (kind, worker.cloned())
 }
 
 impl Shell {
-    /// Builds the app on the demo's data, the grid in `#term` and the listeners, and
-    /// starts the beat and the first frame.
-    pub(crate) fn start() -> Result<Rc<Self>, &'static str> {
+    /// Builds the app (on the demo's data with `demo`, else with the Matrix worker and
+    /// its session), the grid in `#term` and the listeners, and starts the beat and the
+    /// first frame.
+    pub(crate) fn start(demo: bool) -> Result<Rc<Self>, Failed> {
         let storage: Box<dyn Storage> = match LocalStore::of_page() {
             Some(local) => Box::new(BrowserStorage::new(local)),
             None => {
@@ -123,25 +156,59 @@ impl Shell {
             );
             Config::default()
         });
+        // The worker and its session (matrix::auth::browser): the stores in IndexedDB,
+        // the session in the storage. The browser has no folders: the paths are empty,
+        // and nothing of the worker's reads them here.
+        let (matrix, events) = if demo {
+            (None, None)
+        } else {
+            let paths = Paths {
+                config_dir: PathBuf::new(),
+                data_dir: PathBuf::new(),
+                log_dir: PathBuf::new(),
+                runtime_dir: PathBuf::new(),
+                profile: "browser".to_owned(),
+            };
+            // As the terminal's: the back-pagination queue always, the search history
+            // as the setting says. The passphrase's place is the browser's own.
+            let options = WorkerOptions::app(SecretStoreMode::default(), config.search_history);
+            let (handle, events) = spawn_with(paths, options);
+            (Some(handle), Some(events))
+        };
         // The browser's probes find nothing to run, as the engine's `NothingHere`: no
         // player, recorder, editor, programs or desktop. A type of the shell's own
         // could not be one: `Probes` names the engine's own types.
+        let worker = matrix.clone();
         let mut app = App::new_in_scheme(
             &config,
             storage,
             Box::new(NothingHere),
-            None,
+            matrix,
             dom::color_scheme(),
         );
         // The browser: once, before the first event. It hides what the browser cannot
         // do (Quit, Suspend, the editor, the players, search everywhere, …) and the
         // settings that mean nothing here, and words the rest for it.
         app.set_platform(Platform::Browser);
+        // What the browser says about notifications, asked of nobody: only a tap on
+        // "Allow notifications" asks.
+        app.on_notification_permission(dom::notification_permission());
         // The browser reports Shift-Enter and every modifier.
         app.set_keyboard_enhanced(true);
-        // The demo, as `matrix-rat --demo`: nothing it changes is written (the
-        // configuration and the saved messages are not stored). Step 11: the session.
-        app.add_demo_space();
+        if demo {
+            // The demo, as `matrix-rat --demo`: nothing it changes is written (the
+            // configuration and the saved messages are not stored).
+            app.add_demo_space();
+        } else {
+            app.set_config_stored(true);
+            // Read when a session is up: whose list it is must be known first.
+            app.set_saved_stored(true);
+            // Not on a page on plain http elsewhere than this machine: the login
+            // screen says so.
+            app.set_browser_login_offered(browser_login_offered());
+            // Step 18: notes (`keep_notes_stored`) have nothing to keep in the browser
+            // until its notifications and recordings come.
+        }
 
         let keybar_mode = KeyBarMode::parse(dom::local_get(keybar::STORAGE_KEY).as_deref());
         dom::set_keybar_visible(keybar_mode.visible(dom::coarse_pointer()));
@@ -150,10 +217,13 @@ impl Shell {
         // BEFORE `DomBackend::new_by_id("term")`, so ratzilla measures `#term` at the
         // right visual-viewport and key-bar height on startup and on every resize
         // (docs/WEB-PHASE-2.md §3).
-        listen::install_viewport()?;
+        listen::install_viewport().map_err(|kind| failed(kind, worker.as_ref()))?;
 
-        let backend = DomBackend::new_by_id("term").map_err(|_| "the grid could not be made")?;
-        let terminal = Terminal::new(backend).map_err(|_| "the grid could not be made")?;
+        let backend = DomBackend::new_by_id("term")
+            .map_err(|_| failed("the grid could not be made", worker.as_ref()))?;
+        let terminal = Terminal::new(backend)
+            .map_err(|_| failed("the grid could not be made", worker.as_ref()))?;
+        let files = files_dom::Files::new().map_err(|kind| failed(kind, worker.as_ref()))?;
         let shell = Rc::new(Self {
             app: RefCell::new(app),
             terminal: RefCell::new(terminal),
@@ -167,22 +237,65 @@ impl Shell {
             latch: Cell::new(ModifierLatch::default()),
             keybar_mode,
             closed: Cell::new(false),
+            storage_kept: Cell::new(false),
+            worker,
+            files,
         });
         let weak = Rc::downgrade(&shell);
+        #[cfg(feature = "smoke-download")]
+        SMOKE_SHELL.with(|slot| *slot.borrow_mut() = Some(weak.clone()));
         let _ = shell.on_frame.set(Closure::new(move || {
             if let Some(shell) = weak.upgrade() {
                 shell.frame();
             }
         }));
-        listen::install(&shell)?;
+        if let Err(kind) = listen::install(&shell) {
+            // The listeners installed already hold it, and do nothing more.
+            shell.closed.set(true);
+            return Err(failed(kind, shell.worker.as_ref()));
+        }
+        if let Some(mut events) = events {
+            // What the worker says, each handled as it comes.
+            let weak = Rc::downgrade(&shell);
+            wasm_bindgen_futures::spawn_local(async move {
+                while let Some(event) = events.recv().await {
+                    if !run_from(&weak, Work::Matrix(event)) {
+                        return;
+                    }
+                }
+            });
+        }
         shell.beat();
         shell.ask_frame();
+        #[cfg(feature = "bench-pictures")]
+        crate::bench::register(&shell);
         Ok(shell)
+    }
+
+    #[cfg(feature = "bench-pictures")]
+    pub(crate) fn with_app_mut<R>(&self, f: impl FnOnce(&mut App) -> R) -> R {
+        let mut app = self.app.borrow_mut();
+        f(&mut app)
+    }
+
+    #[cfg(feature = "bench-pictures")]
+    pub(crate) fn kick_frame(self: &Rc<Self>) {
+        self.settle();
+    }
+
+    /// A send was handed to the worker and not answered yet: leaving the page now
+    /// would lose it, so the browser asks first (`beforeunload`).
+    pub(crate) fn sends_out(&self) -> bool {
+        self.app.try_borrow().is_ok_and(|app| app.sends_out())
     }
 
     /// Whether nothing more is to be done: the app quit, or the module stopped.
     pub(crate) fn stopped(&self) -> bool {
         self.closed.get() || STOPPED.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn files(&self) -> &files_dom::Files {
+        &self.files
     }
 
     /// Whether the app handles `key` in its current screen (docs/WEB-PHASE-2.md §2).
@@ -262,10 +375,19 @@ impl Shell {
             let Some(work) = next else {
                 return;
             };
+            let logged_in = matches!(work, Work::Matrix(MatrixEvent::LoggedIn { .. }));
             let effects = {
                 let mut app = self.app.borrow_mut();
                 match work {
-                    Work::Input(event) => app.on_event(event),
+                    Work::Input(event) => {
+                        // The permission may have been changed in the browser's own
+                        // settings while another window had the focus.
+                        let gained = matches!(event, InputEvent::FocusGained);
+                        app.on_event(event);
+                        if gained {
+                            app.on_notification_permission(dom::notification_permission());
+                        }
+                    }
                     Work::Tick => app.on_tick(),
                     // Each does its search only if its deadline has come.
                     Work::Deadlines => {
@@ -274,21 +396,32 @@ impl Shell {
                         app.tick_dir_search();
                     }
                     Work::Scheme(scheme) => app.on_color_scheme(scheme),
+                    Work::Matrix(event) => app.on_matrix(event),
+                    Work::Files(files) => app.on_files(files),
+                    Work::OpenRefused => app.on_open_refused(),
+                    Work::CopyFailed => app.on_copy_failed(),
+                    Work::NotificationPermission(permission) => {
+                        app.on_notification_permission(permission);
+                    }
                 }
                 Effects::take(&mut app)
             };
             self.carry_out(effects);
+            if logged_in && !self.storage_kept.replace(true) {
+                // A session is kept from here on: the browser is asked to keep it.
+                wasm_bindgen_futures::spawn_local(dom::keep_storage());
+            }
             // Step 15: the text field follows `App::text_focus()` here.
         }
     }
 
     /// After the work: a frame if the app changed, a timer for the earliest search
-    /// deadline.
+    /// deadline, and whether something is being sent, for the update prompt.
     fn settle(self: &Rc<Self>) {
         if self.stopped() {
             return;
         }
-        let (dirty, deadline) = {
+        let (dirty, deadline, sending) = {
             let mut app = self.app.borrow_mut();
             let deadline = [
                 app.search_debounce_deadline(),
@@ -298,8 +431,10 @@ impl Shell {
             .into_iter()
             .flatten()
             .min();
-            (app.take_dirty(), deadline)
+            (app.take_dirty(), deadline, app.sends_out())
         };
+        // An update waits while something is being sent.
+        service_worker::sending(sending);
         if dirty {
             self.ask_frame();
         }
@@ -368,9 +503,13 @@ impl Shell {
             )]
             let _ = terminal.clear();
         }
+        #[cfg(feature = "bench-pictures")]
+        let started = crate::bench::now_ms();
         if terminal.draw(|frame| draw(frame, &mut app)).is_err() {
             dom::log_kind("a frame could not be drawn");
         }
+        #[cfg(feature = "bench-pictures")]
+        crate::bench::record_draw(crate::bench::now_ms() - started);
         app.after_draw();
         let mut effects = Effects::take(&mut app);
         effects.title = self.title(&mut app);
@@ -389,25 +528,50 @@ impl Shell {
         if on { app.take_window_title() } else { None }
     }
 
-    /// Does what the app asked: links, the clipboard, the title, the end.
-    fn carry_out(&self, effects: Effects) {
+    /// Does what the app asked: links, the page's address, the clipboard, the title,
+    /// the end.
+    fn carry_out(self: &Rc<Self>, effects: Effects) {
         for request in effects.requests {
             match request {
-                OsRequest::Open(target) => dom::open(&target),
+                OsRequest::Open(target) => {
+                    if !dom::open(&target) {
+                        self.run(Work::OpenRefused);
+                    }
+                }
+                // A login by the browser: the page goes to the account service, which
+                // sends it back with its answer (to the page's start).
+                OsRequest::Navigate(target) => dom::navigate(&target),
+                // After a logout: the page's start deletes the stores the SDK holds open.
+                OsRequest::Reload => dom::reload(),
                 OsRequest::RaiseWindow(_) => dom::raise(),
                 // There is no cache of icon files in the browser.
                 OsRequest::ClearNoticeIcons => {}
                 // "Allow notifications" in the settings: asked now, inside the key or
                 // the tap that chose it.
-                OsRequest::RequestNotificationPermission => dom::ask_notifications(),
-                // Step 16: the hidden `<input type="file">`, opened inside this gesture
-                // (`accept="image/*"` for pictures only, `multiple`); what is chosen goes
-                // to `App::on_files`.
-                OsRequest::PickFiles { .. } => dom::log_kind("picking files comes later"),
+                OsRequest::RequestNotificationPermission => {
+                    let weak = Rc::downgrade(self);
+                    dom::ask_notifications(move |permission| {
+                        run_from(&weak, Work::NotificationPermission(permission));
+                    });
+                }
+                // Hidden `<input type="file">`, opened inside this gesture (`accept="image/*"`
+                // for pictures only, `multiple`); chosen files come back via `Work::Files`.
+                OsRequest::PickFiles {
+                    images_only,
+                    multiple,
+                } => self.files.pick(images_only, multiple),
+                // A `Blob` of the bytes with their type, an `<a download>` with the already
+                // cleaned name, clicked now and its object URL revoked after a delay.
+                OsRequest::Download { name, mime, bytes } => {
+                    files_dom::download(&name, &mime, &bytes);
+                }
             }
         }
         if let Some(text) = effects.copy {
-            dom::copy(&text);
+            let weak = Rc::downgrade(self);
+            dom::copy(&text, move || {
+                run_from(&weak, Work::CopyFailed);
+            });
         }
         if let Some(title) = effects.title {
             dom::set_title(&title);
@@ -420,6 +584,16 @@ impl Shell {
     /// The app quit (Quit is not offered in the browser; if it comes anyway): the worker
     /// is told to stop, and the page says how to start again.
     fn close(&self) {
+        self.stop("Closed. Reload to start again.");
+    }
+
+    /// Another page of matrix-rat took over (`lock`): this one runs nothing more, and
+    /// says so (`text`), with Reload. Its worker is told to stop ([`Self::worker_stopped`]).
+    pub(crate) fn lose(&self, text: &str) {
+        self.stop(text);
+    }
+
+    fn stop(&self, text: &str) {
         if self.closed.replace(true) {
             return;
         }
@@ -428,7 +602,20 @@ impl Shell {
         if let Ok(mut app) = self.app.try_borrow_mut() {
             app.shut_down_worker();
         }
-        dom::show_stopped("Closed. Reload to start again.");
+        // Also if the app was busy: the worker ends all the same.
+        if let Some(worker) = &self.worker {
+            worker.shut_down();
+        }
+        dom::show_stopped(text);
+        // Nothing is sent any more: the update prompt does not wait for it.
+        service_worker::on_stopped();
+    }
+
+    /// Waits until the worker has ended and let go of the stores.
+    pub(crate) async fn worker_stopped(&self) {
+        if let Some(worker) = self.worker.clone() {
+            worker.stopped().await;
+        }
     }
 
     /// The grid as it is on the page now, for the pointer's cell.
@@ -493,4 +680,32 @@ fn run_from(shell: &Weak<Shell>, work: Work) -> bool {
     }
     shell.run(work);
     true
+}
+
+#[cfg(feature = "smoke-download")]
+thread_local! {
+    static SMOKE_SHELL: RefCell<Option<Weak<Shell>>> = const { RefCell::new(None) };
+}
+
+/// Off in release builds (`--features smoke-download` only): feeds an `OsRequest::Download`
+/// through the live shell's `carry_out` path so `check/smoke.mjs` can verify real Chromium
+/// downloads before step 11 merges logged-in sessions.
+#[cfg(feature = "smoke-download")]
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn smoke_download(name: &str, mime: &str, bytes: &[u8]) {
+    let shell = SMOKE_SHELL.with(|slot| slot.borrow().as_ref().and_then(Weak::upgrade));
+    let Some(shell) = shell else {
+        return;
+    };
+    if shell.stopped() {
+        return;
+    }
+    shell.carry_out(Effects {
+        requests: vec![OsRequest::Download {
+            name: name.to_owned(),
+            mime: mime.to_owned(),
+            bytes: bytes.to_vec(),
+        }],
+        ..Effects::default()
+    });
 }

@@ -7,9 +7,12 @@
          this way, so the page refuses to run in a frame itself. Scripts: trunk's loader
          is moved into a file of its own by tools/post_build.py; 'wasm-unsafe-eval' lets
          the page compile its wasm. style-src-attr: ratzilla colours every cell with a
-         style attribute. worker-src: the service worker (step 21). -->
+         style attribute. worker-src: the service worker, sw.js. -->
     <meta http-equiv="Content-Security-Policy"
           content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self' https:; img-src 'self' data: blob:; style-src 'self'; style-src-attr 'unsafe-inline'; font-src 'self'; manifest-src 'self'; base-uri 'self'; form-action 'none'; object-src 'none'" />
+    <!-- Right after it: an account service's answer is in the address until the start
+         cleans it (its code and state); nothing the page loads is told the address. -->
+    <meta name="referrer" content="no-referrer" />
     <!-- trunk fills in the public URL (/ locally, /matrix-rat/ on GitHub Pages). Before
          every relative link below, which it is the base of. -->
     <base data-trunk-public-url />
@@ -32,9 +35,10 @@
     <link data-trunk rel="rust" data-wasm-opt="z" />
   </head>
   <body>
-    <!-- A thin bar of fixed height above the grid: the version, and the page's own notes
-         (later: "Update available, reload?"). HTML, so the engine's layout is untouched. -->
-    <div id="bar"><span id="bar-version">matrix-rat</span><span id="bar-note"></span></div>
+    <!-- A thin bar of fixed height above the grid: the version, the page's own notes, and
+         at its end the update prompt ("Update available, reload?", src/service_worker.rs).
+         HTML, so the engine's layout is untouched. -->
+    <div id="bar"><span id="bar-version">matrix-rat</span><span id="bar-note"></span><span id="bar-update" hidden><span id="bar-update-text"></span><button id="bar-reload" type="button" hidden></button></span></div>
     <!-- ratzilla builds the grid in here, one <pre> per row. -->
     <div id="term"></div>
     <!-- The HTML key bar: shown on coarse pointers or when forced (mr.keybar), above step
@@ -52,11 +56,17 @@
       <button type="button" tabindex="-1" data-key="palette" aria-label="Command palette">☰</button>
     </div>
     <!-- Step 15: the native text field and Send button sit right below #keybar. -->
+    <!-- Hidden file picker (step 16): clicked inside the user's gesture when the app asks
+         to attach files or pick an avatar. Kept attached to the document so iOS Safari
+         fires change and cancel reliably. -->
+    <input id="file-picker" type="file" hidden tabindex="-1" aria-hidden="true" />
     <!-- When the app cannot go on, or does not start: the reason, and a link (to load the
-         page again). Text only, put in with textContent. -->
+         page again) or a button ("Use here", when another page runs the session). Text
+         only, put in with textContent. -->
     <div id="overlay" hidden>
       <p id="overlay-text"></p>
       <p><a id="overlay-link" hidden></a></p>
+      <p><button id="overlay-button" type="button" hidden></button></p>
     </div>
     <noscript><p class="noscript">matrix-rat needs JavaScript and WebAssembly.</p></noscript>
   </body>

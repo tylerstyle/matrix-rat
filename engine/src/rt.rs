@@ -37,7 +37,7 @@ pub use tokio::time::error::Elapsed;
 pub use tokio::time::{MissedTickBehavior, interval, sleep, timeout};
 
 #[cfg(target_family = "wasm")]
-pub use browser::{JoinSet, interval, sleep, sleep_until, timeout, timeout_at};
+pub use browser::{JoinSet, interval, sleep, sleep_until, timeout, timeout_at, yield_turn};
 #[cfg(target_family = "wasm")]
 pub use local::{AbortHandle, Elapsed, JoinError, JoinHandle, MissedTickBehavior};
 
@@ -131,5 +131,12 @@ mod browser {
 
     pub fn interval(period: Duration) -> local::Interval<Browser> {
         local::interval(period)
+    }
+
+    /// Yields to the browser's event loop via `setTimeout(0)` so painting and user input
+    /// can run between heavy synchronous steps (such as decoding thumbnails). Unlike
+    /// `sleep(Duration::ZERO)`, this always schedules a macrotask.
+    pub async fn yield_turn() {
+        gloo_timers::future::TimeoutFuture::new(0).await;
     }
 }

@@ -27,7 +27,8 @@ pub struct LoginForm {
     pub homeserver: LineEdit,
     pub username: LineEdit,
     pub password: LineEdit,
-    /// 0–2 are the text fields, 3 and 4 the two buttons.
+    /// 0–2 are the text fields, 3 and 4 the two login buttons, 5 "Log out" (on the
+    /// re-authenticate form only).
     pub focus: usize,
     /// A progress message while a login is running; input is locked meanwhile.
     pub busy: Option<String>,
@@ -36,6 +37,12 @@ pub struct LoginForm {
     pub note: Option<String>,
     /// Shown during a browser login, in case the browser did not open by itself.
     pub browser_url: Option<String>,
+    /// The re-authenticate form shows the offer to log out (what it loses): while the
+    /// focus is on "Log out", or after Esc. Pressing the button then logs out.
+    pub logout_offered: bool,
+    /// Why there is no login by the browser here (the browser's, on a page on plain
+    /// http elsewhere than this machine); None where there is one.
+    pub no_browser: Option<&'static str>,
     /// Present after a soft logout: homeserver and user are fixed so logging in again
     /// preserves the device and local encrypted store.
     pub reauth: Option<ReauthInfo>,
@@ -52,6 +59,8 @@ impl Default for LoginForm {
             error: None,
             note: None,
             browser_url: None,
+            logout_offered: false,
+            no_browser: None,
             reauth: None,
         }
     }
@@ -61,7 +70,13 @@ impl LoginForm {
     pub const FIELDS: usize = 3;
     pub const PASSWORD_BUTTON: usize = 3;
     pub const BROWSER_BUTTON: usize = 4;
-    const SLOTS: usize = 5;
+    pub const LOGOUT_BUTTON: usize = 5;
+    const SLOTS: usize = 6;
+
+    /// What the form says while "Log out" is offered: what it loses.
+    pub const LOGOUT_OFFER: &str = "Log out here? It deletes this device's keys and the \
+         messages kept here; messages you cannot decrypt elsewhere stay unreadable unless \
+         your keys are backed up. The device stays listed on your account.";
 
     pub fn new(error: Option<String>) -> Self {
         Self {
@@ -85,6 +100,8 @@ impl LoginForm {
             error: None,
             note: Some(note),
             browser_url: None,
+            logout_offered: false,
+            no_browser: None,
             reauth: Some(ReauthInfo {
                 user_id: target.user_id,
                 device_id: target.device_id,
@@ -92,6 +109,23 @@ impl LoginForm {
             }),
         }
     }
+
+    /// The form without its login by the browser where none can be offered (see
+    /// `App::set_browser_login_offered`). Only the login screen says why: a login again
+    /// by the browser keeps its button (it has no other, and the login's error then says
+    /// why it cannot be done here), and one by password never shows one.
+    pub fn browser_login(mut self, offered: bool) -> Self {
+        if !offered && self.reauth.is_none() {
+            self.no_browser = Some(Self::NO_BROWSER);
+            if self.focus == Self::BROWSER_BUTTON {
+                self.focus = Self::PASSWORD_BUTTON;
+            }
+        }
+        self
+    }
+
+    const NO_BROWSER: &str = "A login by the browser needs this page on https (or on \
+         localhost); log in with a password here.";
 
     pub fn is_reauth(&self) -> bool {
         self.reauth.is_some()
@@ -108,28 +142,65 @@ impl LoginForm {
     }
 
     pub fn allows_browser(&self) -> bool {
-        matches!(
-            &self.reauth,
-            None | Some(ReauthInfo {
-                kind: ReauthKind::Browser,
-                ..
-            })
-        )
+        self.no_browser.is_none()
+            && matches!(
+                &self.reauth,
+                None | Some(ReauthInfo {
+                    kind: ReauthKind::Browser,
+                    ..
+                })
+            )
     }
 
     pub fn can_focus(&self, slot: usize) -> bool {
         match &self.reauth {
-            None => slot < Self::SLOTS,
-            Some(info) => match info.kind {
-                ReauthKind::Password => slot == 2 || slot == Self::PASSWORD_BUTTON,
-                ReauthKind::Browser => slot == Self::BROWSER_BUTTON,
-            },
+            None => {
+                slot < Self::LOGOUT_BUTTON
+                    && (slot != Self::BROWSER_BUTTON || self.no_browser.is_none())
+            }
+            Some(info) => {
+                slot == Self::LOGOUT_BUTTON
+                    || match info.kind {
+                        ReauthKind::Password => slot == 2 || slot == Self::PASSWORD_BUTTON,
+                        ReauthKind::Browser => slot == Self::BROWSER_BUTTON,
+                    }
+            }
         }
     }
 
     pub fn focus_slot(&mut self, slot: usize) {
-        if self.can_focus(slot) {
-            self.focus = slot;
+        if self.can_focus(slot) && slot != self.focus {
+            self.move_focus(slot);
+        }
+    }
+
+    /// The focus on `slot`: the offer to log out shows while it is on "Log out", and
+    /// goes when it leaves.
+    fn move_focus(&mut self, slot: usize) {
+        self.focus = slot;
+        self.logout_offered = slot == Self::LOGOUT_BUTTON;
+    }
+
+    /// "Log out" pressed on the re-authenticate form (Enter on it, or a tap or a click):
+    /// with its offer shown (the focus moved onto it, or Esc showed it), that is the
+    /// confirmation; otherwise the offer shows first, with the focus on the button.
+    pub fn ask_logout(&mut self) -> bool {
+        if !self.is_reauth() {
+            return false;
+        }
+        if self.logout_offered {
+            return true;
+        }
+        self.move_focus(Self::LOGOUT_BUTTON);
+        false
+    }
+
+    /// Esc on an idle re-authenticate form: shows the offer to log out (what it loses),
+    /// or takes it back. The focus stays: confirming is an act of its own (Tab to "Log
+    /// out" and Enter, or a tap on it), never Enter right after Esc.
+    pub fn escape(&mut self) {
+        if self.is_reauth() {
+            self.logout_offered = !self.logout_offered;
         }
     }
 
@@ -171,21 +242,25 @@ impl LoginForm {
     }
 
     pub fn next(&mut self) {
+        let mut slot = self.focus;
         for _ in 0..Self::SLOTS {
-            self.focus = (self.focus + 1) % Self::SLOTS;
-            if self.can_focus(self.focus) {
+            slot = (slot + 1) % Self::SLOTS;
+            if self.can_focus(slot) {
                 break;
             }
         }
+        self.move_focus(slot);
     }
 
     pub fn previous(&mut self) {
+        let mut slot = self.focus;
         for _ in 0..Self::SLOTS {
-            self.focus = (self.focus + Self::SLOTS - 1) % Self::SLOTS;
-            if self.can_focus(self.focus) {
+            slot = (slot + Self::SLOTS - 1) % Self::SLOTS;
+            if self.can_focus(slot) {
                 break;
             }
         }
+        self.move_focus(slot);
     }
 }
 
@@ -2204,7 +2279,7 @@ mod tests {
         assert_eq!(pw.focus, 2);
         pw.focus_slot(LoginForm::BROWSER_BUTTON);
         assert_eq!(pw.focus, 2);
-        // Typing edits only password, Tab cycles only Password <-> Log in button.
+        // Typing edits only password; Tab cycles Password, Log in and Log out.
         pw.field_mut().unwrap().insert("secret_pw");
         assert!(!format!("{pw:?}").contains("secret_pw"));
         pw.next();
@@ -2229,8 +2304,14 @@ mod tests {
         assert_eq!(br.focus, LoginForm::BROWSER_BUTTON);
         assert!(br.field_mut().is_none());
         br.focus_slot(2);
+        assert_eq!(br.focus, LoginForm::BROWSER_BUTTON);
+        // Its two buttons: the login, and "Log out".
+        br.next();
+        assert_eq!(br.focus, LoginForm::LOGOUT_BUTTON);
         br.next();
         assert_eq!(br.focus, LoginForm::BROWSER_BUTTON);
+        br.previous();
+        assert_eq!(br.focus, LoginForm::LOGOUT_BUTTON);
         br.previous();
         assert_eq!(br.focus, LoginForm::BROWSER_BUTTON);
     }

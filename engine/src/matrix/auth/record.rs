@@ -1,0 +1,1041 @@
+//! The browser's saved session (docs/WEB-PHASE-2.md §2, "Stores, session and login"):
+//! the record `mr.session` in `localStorage`, the passphrase of its stores in
+//! `mr.passphrase`, the names of the stores, and which IndexedDB databases are ours and
+//! no longer in use.
+//!
+//! Nothing here has a `Debug`: the record holds the tokens, and the rest names the
+//! account, its device and its server.
+
+use matrix_sdk::authentication::matrix::MatrixSession;
+use matrix_sdk::authentication::oauth::{ClientId, OAuthSession, UserSession};
+use matrix_sdk::ruma::{OwnedDeviceId, OwnedUserId};
+use matrix_sdk::{AuthSession, SessionMeta, SessionTokens};
+use serde::{Deserialize, Serialize};
+
+use super::kv::{Kv, Refused};
+use super::{LOGGED_OUT_EXPIRED, LOGGED_OUT_UNTOLD, ReauthKind, ReauthTarget};
+
+/// The record's name in `localStorage`.
+pub(crate) const RECORD: &str = "mr.session";
+/// The stores' passphrase's name in `localStorage`.
+pub(crate) const PASSPHRASE: &str = "mr.passphrase";
+/// What the next start of this tab says on the login screen, in `sessionStorage`: a code
+/// of [`NOTES`], never text (the page reloads after a logout).
+pub(crate) const NOTE: &str = "mr.note";
+/// The record's format. A record of another one (a newer build's) is kept, with its
+/// stores, and the login screen says so.
+pub(crate) const VERSION: u32 = 1;
+
+/// Every store's name starts so (`mr-` and 24 hex digits), then the SDK's own
+/// (`{prefix}`, `{prefix}::matrix-sdk-crypto`, …; a migration's copy
+/// `backup-{prefix}-{time}`). Not the test build's `mrw-` (step 19).
+const STORE_PREFIX: &str = "mr-";
+/// Random bytes in a store's name: 24 hex digits.
+pub(crate) const STORE_RANDOM: usize = 12;
+/// Random bytes in a passphrase: 64 hex digits.
+pub(crate) const PASSPHRASE_RANDOM: usize = 32;
+const MIGRATION_COPY: &str = "backup-";
+
+/// The saved session.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Record {
+    pub version: u32,
+    /// The homeserver's address, as the client had it.
+    pub homeserver: String,
+    /// The prefix of this login's stores.
+    pub store: String,
+    pub login: Login,
+    pub user: String,
+    pub device: String,
+    /// None after a soft logout: the server no longer takes them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens: Option<Tokens>,
+    /// The server ended the session with `soft_logout`: the next start asks to log in
+    /// again, keeping the device and the stores.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub soft_logout: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// How the session was logged in.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(crate) enum Login {
+    Password,
+    /// By the browser (OAuth 2.0). `client_id` is None once the account service did
+    /// not come back with it: logging in again then registers anew.
+    Oauth {
+        issuer: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client_id: Option<String>,
+    },
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Tokens {
+    pub access: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh: Option<String>,
+}
+
+impl From<SessionTokens> for Tokens {
+    fn from(tokens: SessionTokens) -> Self {
+        Self {
+            access: tokens.access_token,
+            refresh: tokens.refresh_token,
+        }
+    }
+}
+
+/// What `localStorage` holds under [`RECORD`].
+pub(crate) enum Saved {
+    None,
+    Record(Record),
+    /// Written by another version of matrix-rat: kept, with its stores.
+    OtherVersion,
+    /// Not a record that can be read: kept, with every store.
+    Damaged,
+}
+
+impl Saved {
+    /// The record's stores, which are in use; `None` when it is not known which are
+    /// (another version's record, a damaged one): then no store is ours to delete.
+    pub(crate) fn stores_in_use(&self) -> Option<Option<&str>> {
+        match self {
+            Self::None => Some(None),
+            Self::Record(record) => Some(Some(record.store.as_str())),
+            Self::OtherVersion | Self::Damaged => None,
+        }
+    }
+}
+
+/// Reads the record.
+pub(crate) fn read(kv: &dyn Kv) -> Saved {
+    kv.get(RECORD).map_or(Saved::None, |text| parse(&text))
+}
+
+/// The record in `text`, if it is one this build can use.
+pub(crate) fn parse(text: &str) -> Saved {
+    #[derive(Deserialize)]
+    struct Format {
+        version: Option<u32>,
+    }
+    match serde_json::from_str::<Format>(text) {
+        Ok(Format {
+            version: Some(VERSION),
+        }) => {}
+        Ok(Format {
+            version: Some(_), ..
+        }) => return Saved::OtherVersion,
+        Ok(Format { version: None }) | Err(_) => return Saved::Damaged,
+    }
+    match serde_json::from_str::<Record>(text) {
+        Ok(record) if record.is_sound() => Saved::Record(record),
+        Ok(_) | Err(_) => Saved::Damaged,
+    }
+}
+
+impl Record {
+    pub(crate) fn new(
+        homeserver: String,
+        store: String,
+        login: Login,
+        user: String,
+        device: String,
+        tokens: Tokens,
+    ) -> Self {
+        Self {
+            version: VERSION,
+            homeserver,
+            store,
+            login,
+            user,
+            device,
+            tokens: Some(tokens),
+            soft_logout: false,
+        }
+    }
+
+    /// What a record must hold to be used: our store, an account and a device, and a
+    /// client id with the tokens of a login by the browser.
+    fn is_sound(&self) -> bool {
+        is_store_prefix(&self.store)
+            && url::Url::parse(&self.homeserver).is_ok()
+            && OwnedUserId::try_from(self.user.as_str()).is_ok()
+            && !self.device.is_empty()
+            && match &self.login {
+                Login::Password => true,
+                Login::Oauth { client_id, .. } => client_id.is_some() || self.tokens.is_none(),
+            }
+    }
+
+    /// Whether the next start asks to log in again rather than restore.
+    pub(crate) fn needs_reauth(&self) -> bool {
+        self.soft_logout || self.tokens.is_none()
+    }
+
+    /// What logging in again keeps: the server, the account, the device and the kind
+    /// of login, with its client id.
+    pub(crate) fn target(&self) -> ReauthTarget {
+        let (kind, client_id) = match &self.login {
+            Login::Password => (ReauthKind::Password, None),
+            Login::Oauth { client_id, .. } => (ReauthKind::Browser, client_id.clone()),
+        };
+        ReauthTarget {
+            homeserver: self.homeserver.clone(),
+            user_id: self.user.clone(),
+            device_id: self.device.clone(),
+            kind,
+            client_id,
+        }
+    }
+
+    /// The session to restore, if the record has its tokens.
+    pub(crate) fn auth_session(&self) -> Option<AuthSession> {
+        let tokens = self.tokens.as_ref()?;
+        let meta = SessionMeta {
+            user_id: OwnedUserId::try_from(self.user.as_str()).ok()?,
+            device_id: OwnedDeviceId::from(self.device.as_str()),
+        };
+        let tokens = SessionTokens {
+            access_token: tokens.access.clone(),
+            refresh_token: tokens.refresh.clone(),
+        };
+        Some(match &self.login {
+            Login::Password => AuthSession::Matrix(MatrixSession { meta, tokens }),
+            Login::Oauth { client_id, .. } => AuthSession::OAuth(Box::new(OAuthSession {
+                client_id: ClientId::new(client_id.clone()?),
+                user: UserSession { meta, tokens },
+            })),
+        })
+    }
+
+    /// A soft logout: the tokens go, the mark stays until the next login.
+    pub(crate) fn mark_soft_logout(&mut self) {
+        self.soft_logout = true;
+        self.tokens = None;
+    }
+
+    /// Refreshed tokens (or a renewed login's) of this session's account and device;
+    /// whether they were this session's. A login by the browser's take its client id
+    /// (`client_id`, the running client's): tokens are never kept without one, which
+    /// could not refresh them.
+    pub(crate) fn take_tokens(
+        &mut self,
+        user: &str,
+        device: &str,
+        tokens: Tokens,
+        client_id: Option<&str>,
+    ) -> bool {
+        if self.user != user || self.device != device {
+            return false;
+        }
+        if let Login::Oauth {
+            client_id: kept, ..
+        } = &mut self.login
+        {
+            match client_id {
+                Some(running) => *kept = Some(running.to_owned()),
+                None if kept.is_none() => return false,
+                None => {}
+            }
+        }
+        self.tokens = Some(tokens);
+        self.soft_logout = false;
+        true
+    }
+
+    /// The account service did not come back with this client id: logging in again
+    /// registers anew rather than use it. Only while the record waits for that login
+    /// again: a session that is running (renewed meanwhile, in another page) keeps its
+    /// client id and its tokens.
+    pub(crate) fn drop_client_id(&mut self, dropped: &str) -> bool {
+        if !self.needs_reauth() {
+            return false;
+        }
+        match &mut self.login {
+            Login::Oauth { client_id, .. } if client_id.as_deref() == Some(dropped) => {
+                *client_id = None;
+                // Without a client id the tokens cannot be refreshed: logging in again.
+                self.tokens = None;
+                true
+            }
+            Login::Password | Login::Oauth { .. } => false,
+        }
+    }
+
+    pub(crate) fn write(&self, kv: &dyn Kv) -> Result<(), Refused> {
+        let text = serde_json::to_string(self).map_err(|_| Refused)?;
+        kv.set(RECORD, &text)
+    }
+}
+
+/// Keeps a new login's record with the passphrase of its new stores: both, or neither.
+/// The passphrase is written first; if the record then cannot be, the old passphrase
+/// is put back, so that the old record is never paired with the new stores' key (nor
+/// the new record with the old one).
+pub(crate) fn write_new(kv: &dyn Kv, record: &Record, passphrase: &str) -> Result<(), Refused> {
+    let old = kv.get(PASSPHRASE).map(zeroize::Zeroizing::new);
+    kv.set(PASSPHRASE, passphrase)?;
+    if let Err(refused) = record.write(kv) {
+        match old {
+            Some(old) => {
+                let _ = kv.set(PASSPHRASE, &old);
+            }
+            None => kv.remove(PASSPHRASE),
+        }
+        return Err(refused);
+    }
+    Ok(())
+}
+
+/// Removes the record and the passphrase: the stores cannot be read from here on, and
+/// the next start deletes them.
+pub(crate) fn remove(kv: &dyn Kv) {
+    kv.remove(RECORD);
+    kv.remove(PASSPHRASE);
+}
+
+/// The notes a start may say after the page reloaded itself, by their codes in
+/// [`NOTE`]: only these texts go over, never other text.
+const NOTES: [(&str, &str); 2] = [
+    ("logged-out-untold", LOGGED_OUT_UNTOLD),
+    ("logged-out-expired", LOGGED_OUT_EXPIRED),
+];
+
+/// The code under which `note` is kept for the next start, if it is one of [`NOTES`].
+pub(crate) fn note_code(note: &str) -> Option<&'static str> {
+    NOTES
+        .into_iter()
+        .find(|(_, text)| *text == note)
+        .map(|(code, _)| code)
+}
+
+/// The note a code kept for the next start stands for; nothing for any other value.
+pub(crate) fn note_text(code: &str) -> Option<&'static str> {
+    NOTES
+        .into_iter()
+        .find(|(known, _)| *known == code)
+        .map(|(_, text)| text)
+}
+
+/// A new store's name, from [`STORE_RANDOM`] random bytes.
+pub(crate) fn new_store_prefix(random: &[u8; STORE_RANDOM]) -> String {
+    format!("{STORE_PREFIX}{}", hex(random))
+}
+
+/// A new passphrase, from [`PASSPHRASE_RANDOM`] random bytes.
+pub(crate) fn new_passphrase(random: &[u8; PASSPHRASE_RANDOM]) -> String {
+    hex(random)
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Whether `name` is a store's name as [`new_store_prefix`] makes them.
+fn is_store_prefix(name: &str) -> bool {
+    name.strip_prefix(STORE_PREFIX).is_some_and(|random| {
+        random.len() == STORE_RANDOM * 2
+            && random
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    })
+}
+
+/// The store a database of ours belongs to (its prefix), or None for one that is not
+/// ours.
+fn store_of(database: &str) -> Option<&str> {
+    let (copy, name) = match database.strip_prefix(MIGRATION_COPY) {
+        Some(rest) => (true, rest),
+        None => (false, database),
+    };
+    let end = STORE_PREFIX.len() + STORE_RANDOM * 2;
+    let prefix = name.get(..end).filter(|prefix| is_store_prefix(prefix))?;
+    let rest = &name[end..];
+    let ours = if copy {
+        rest.starts_with('-')
+    } else {
+        rest.is_empty() || rest.starts_with("::")
+    };
+    ours.then_some(prefix)
+}
+
+/// Whether the stores named `store` are there: the crypto store's database, which holds
+/// the device's keys (`{store}::matrix-sdk-crypto`). Without it, opening the stores
+/// would make an empty crypto store, with new identity keys for an old device.
+pub(crate) fn stores_exist(names: &[String], store: &str) -> bool {
+    let crypto = format!("{store}::matrix-sdk-crypto");
+    names.contains(&crypto)
+}
+
+/// What a login again does with the session it was for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Relogin {
+    /// The same account and device, with their record, stores and passphrase: they stay.
+    Keep,
+    /// Another device (or account): a new login, with new stores.
+    Fresh,
+    /// The same device without its stores, their passphrase or its record: not used
+    /// (new stores would give an old device new keys); its tokens go back.
+    StoresGone,
+    /// The saved session is another version's, damaged, or another session's: nothing
+    /// is written over it; the tokens go back.
+    NotKept,
+}
+
+/// The one rule of every login again (by password or by the browser): `saved` is what
+/// the storage holds now, `target` the account and device the login again was for,
+/// `new` the ones the server confirmed, and `stores` whether the saved session's
+/// stores and their passphrase are there. A store is only ever used for the device it
+/// was made for.
+pub(crate) fn relogin(
+    saved: &Saved,
+    target: (&str, &str),
+    new: (&str, &str),
+    stores: bool,
+) -> Relogin {
+    let same_device = new == target;
+    match saved {
+        Saved::OtherVersion | Saved::Damaged => Relogin::NotKept,
+        Saved::Record(record) if (record.user.as_str(), record.device.as_str()) != target => {
+            Relogin::NotKept
+        }
+        Saved::Record(_) if same_device && stores => Relogin::Keep,
+        Saved::Record(_) | Saved::None if same_device => Relogin::StoresGone,
+        Saved::Record(_) | Saved::None => Relogin::Fresh,
+    }
+}
+
+/// The databases to delete at start, before any client opens one: ours that do not
+/// belong to the saved session's stores (`keep`; None when there is no session).
+pub(crate) fn unused_databases(names: &[String], keep: Option<&str>) -> Vec<String> {
+    names
+        .iter()
+        .filter(|name| store_of(name).is_some_and(|store| Some(store) != keep))
+        .cloned()
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::kv::MemoryKv;
+    use super::*;
+
+    const STORE: &str = "mr-00112233445566778899aabb";
+    const OTHER: &str = "mr-ffeeddccbbaa998877665544";
+
+    fn tokens(access: &str) -> Tokens {
+        Tokens {
+            access: access.to_owned(),
+            refresh: Some(format!("{access}-refresh")),
+        }
+    }
+
+    fn oauth_record() -> Record {
+        Record::new(
+            "https://matrix.example.org/".to_owned(),
+            STORE.to_owned(),
+            Login::Oauth {
+                issuer: "https://account.example.org/".to_owned(),
+                client_id: Some("01CLIENT".to_owned()),
+            },
+            "@alice:example.org".to_owned(),
+            "DEVICEA".to_owned(),
+            tokens("at1"),
+        )
+    }
+
+    fn read_back(kv: &MemoryKv) -> Record {
+        match read(kv) {
+            Saved::Record(record) => record,
+            Saved::None | Saved::OtherVersion | Saved::Damaged => panic!("no record"),
+        }
+    }
+
+    #[test]
+    fn the_record_comes_back_as_written() {
+        let kv = MemoryKv::default();
+        assert!(matches!(read(&kv), Saved::None));
+        oauth_record().write(&kv).unwrap();
+        let back = read_back(&kv);
+        assert_eq!(back.version, VERSION);
+        assert_eq!(back.homeserver, "https://matrix.example.org/");
+        assert_eq!(back.store, STORE);
+        assert!(
+            back.login
+                == Login::Oauth {
+                    issuer: "https://account.example.org/".to_owned(),
+                    client_id: Some("01CLIENT".to_owned()),
+                }
+        );
+        assert_eq!(back.user, "@alice:example.org");
+        assert_eq!(back.device, "DEVICEA");
+        assert!(back.tokens == Some(tokens("at1")));
+        assert!(!back.soft_logout && !back.needs_reauth());
+        // No mark is written while there is none.
+        assert!(!kv.get(RECORD).unwrap().contains("soft_logout"));
+
+        let target = back.target();
+        assert_eq!(target.kind, ReauthKind::Browser);
+        assert_eq!(target.client_id.as_deref(), Some("01CLIENT"));
+        assert_eq!(target.device_id, "DEVICEA");
+        let Some(AuthSession::OAuth(session)) = back.auth_session() else {
+            panic!("an OAuth session");
+        };
+        assert_eq!(session.client_id.as_str(), "01CLIENT");
+        assert_eq!(session.user.meta.device_id.as_str(), "DEVICEA");
+        assert_eq!(session.user.tokens.access_token, "at1");
+        assert_eq!(
+            session.user.tokens.refresh_token.as_deref(),
+            Some("at1-refresh")
+        );
+    }
+
+    #[test]
+    fn a_password_login_restores_as_one() {
+        let kv = MemoryKv::default();
+        let mut record = oauth_record();
+        record.login = Login::Password;
+        record.write(&kv).unwrap();
+        let back = read_back(&kv);
+        assert_eq!(back.target().kind, ReauthKind::Password);
+        assert_eq!(back.target().client_id, None);
+        let Some(AuthSession::Matrix(session)) = back.auth_session() else {
+            panic!("a Matrix session");
+        };
+        assert_eq!(session.meta.user_id.as_str(), "@alice:example.org");
+        assert_eq!(session.tokens.access_token, "at1");
+    }
+
+    #[test]
+    fn a_record_of_another_format_or_a_damaged_one_is_not_used() {
+        let written = serde_json::to_value(oauth_record()).unwrap();
+        let with = |change: &dyn Fn(&mut serde_json::Value)| {
+            let mut value = written.clone();
+            change(&mut value);
+            parse(&value.to_string())
+        };
+        assert!(matches!(
+            with(&|v| v["version"] = 2.into()),
+            Saved::OtherVersion
+        ));
+        assert!(matches!(
+            with(&|v| v["version"] = 0.into()),
+            Saved::OtherVersion
+        ));
+        // A newer format may change anything else too.
+        assert!(matches!(
+            with(&|v| {
+                v["version"] = 7.into();
+                v["login"] = "something new".into();
+            }),
+            Saved::OtherVersion
+        ));
+        let damaged: [&dyn Fn(&mut serde_json::Value); 7] = [
+            &|v| {
+                v.as_object_mut().unwrap().remove("version");
+            },
+            &|v| v["version"] = "1".into(),
+            &|v| v["store"] = "mrw-0011223344aa".into(),
+            &|v| v["store"] = format!("{STORE}x").into(),
+            &|v| v["user"] = "alice".into(),
+            &|v| v["homeserver"] = "not an address".into(),
+            // A login by the browser with tokens but no client id cannot be refreshed.
+            &|v| {
+                v["login"].as_object_mut().unwrap().remove("client_id");
+            },
+        ];
+        for change in damaged {
+            assert!(matches!(with(change), Saved::Damaged));
+        }
+        assert!(matches!(parse("not json"), Saved::Damaged));
+        assert!(matches!(parse("[1]"), Saved::Damaged));
+        assert!(matches!(parse(""), Saved::Damaged));
+    }
+
+    #[test]
+    fn the_soft_logout_mark_comes_back_and_a_new_login_clears_it() {
+        let kv = MemoryKv::default();
+        let mut record = oauth_record();
+        record.mark_soft_logout();
+        record.write(&kv).unwrap();
+        let mut back = read_back(&kv);
+        assert!(back.soft_logout && back.needs_reauth());
+        assert!(back.tokens.is_none() && back.auth_session().is_none());
+        // Logging in again keeps the server, the account, the device and the client.
+        let target = back.target();
+        assert_eq!(target.homeserver, "https://matrix.example.org/");
+        assert_eq!(target.user_id, "@alice:example.org");
+        assert_eq!(target.device_id, "DEVICEA");
+        assert_eq!(target.client_id.as_deref(), Some("01CLIENT"));
+
+        // Tokens of another account or device are not this session's.
+        assert!(!back.take_tokens("@bob:example.org", "DEVICEA", tokens("x"), None));
+        assert!(!back.take_tokens("@alice:example.org", "DEVICEB", tokens("x"), None));
+        assert!(back.needs_reauth());
+        assert!(back.take_tokens("@alice:example.org", "DEVICEA", tokens("at2"), None));
+        back.write(&kv).unwrap();
+        let again = read_back(&kv);
+        assert!(!again.soft_logout && !again.needs_reauth());
+        assert!(again.tokens == Some(tokens("at2")));
+    }
+
+    #[test]
+    fn a_client_id_that_did_not_come_back_is_dropped_from_the_record() {
+        let mut record = oauth_record();
+        record.mark_soft_logout();
+        assert!(!record.drop_client_id("ANOTHER"));
+        assert_eq!(record.target().client_id.as_deref(), Some("01CLIENT"));
+        assert!(record.drop_client_id("01CLIENT"));
+        assert!(record.needs_reauth());
+        assert_eq!(record.target().client_id, None);
+        // Still a record to log in again with.
+        let kv = MemoryKv::default();
+        record.write(&kv).unwrap();
+        assert!(read_back(&kv).needs_reauth());
+        let mut password = oauth_record();
+        password.login = Login::Password;
+        password.mark_soft_logout();
+        assert!(!password.drop_client_id("01CLIENT"));
+    }
+
+    /// A login again that did not come back (in a page that is not current) never
+    /// takes the client id and the tokens of a session that runs: renewed meanwhile,
+    /// the record no longer waits for a login again.
+    #[test]
+    fn a_running_session_keeps_its_client_id_and_tokens() {
+        let mut record = oauth_record();
+        assert!(!record.needs_reauth());
+        assert!(!record.drop_client_id("01CLIENT"));
+        assert_eq!(record.target().client_id.as_deref(), Some("01CLIENT"));
+        assert!(record.tokens == Some(tokens("at1")));
+        // Renewed after a soft logout: the same.
+        record.mark_soft_logout();
+        assert!(record.take_tokens("@alice:example.org", "DEVICEA", tokens("at2"), None));
+        assert!(!record.drop_client_id("01CLIENT"));
+        assert!(record.tokens == Some(tokens("at2")) && !record.needs_reauth());
+    }
+
+    /// Tokens are never kept in a login by the browser's record without the client id
+    /// that refreshes them: the running client's is taken with them.
+    #[test]
+    fn refreshed_tokens_come_with_the_running_clients_id() {
+        let mut record = oauth_record();
+        record.mark_soft_logout();
+        assert!(record.drop_client_id("01CLIENT"));
+        // Without one: refused (the record would read as damaged).
+        assert!(!record.take_tokens("@alice:example.org", "DEVICEA", tokens("at2"), None));
+        assert!(record.tokens.is_none());
+        // With the running client's: kept, and the record is sound again.
+        assert!(record.take_tokens(
+            "@alice:example.org",
+            "DEVICEA",
+            tokens("at2"),
+            Some("01RUNNING")
+        ));
+        assert_eq!(record.target().client_id.as_deref(), Some("01RUNNING"));
+        let kv = MemoryKv::default();
+        record.write(&kv).unwrap();
+        assert!(read_back(&kv).tokens == Some(tokens("at2")));
+        // A password login's record has no client id to take.
+        let mut password = oauth_record();
+        password.login = Login::Password;
+        assert!(password.take_tokens("@alice:example.org", "DEVICEA", tokens("x"), None));
+        assert!(password.login == Login::Password);
+    }
+
+    /// A [`Kv`] that refuses to write the record.
+    #[derive(Default)]
+    struct NoRecord(MemoryKv);
+
+    impl Kv for NoRecord {
+        fn get(&self, name: &str) -> Option<String> {
+            self.0.get(name)
+        }
+        fn set(&self, name: &str, value: &str) -> Result<(), Refused> {
+            if name == RECORD {
+                return Err(Refused);
+            }
+            self.0.set(name, value)
+        }
+        fn remove(&self, name: &str) {
+            self.0.remove(name);
+        }
+    }
+
+    #[test]
+    fn a_new_login_keeps_its_record_and_passphrase_together_or_neither() {
+        let kv = MemoryKv::default();
+        write_new(&kv, &oauth_record(), "new-passphrase").unwrap();
+        assert_eq!(kv.get(PASSPHRASE).as_deref(), Some("new-passphrase"));
+        assert!(matches!(read(&kv), Saved::Record(_)));
+
+        // The record cannot be written: the old pair stays as it was.
+        let full = NoRecord::default();
+        full.0.set(RECORD, "old record").unwrap();
+        full.0.set(PASSPHRASE, "old-passphrase").unwrap();
+        assert!(write_new(&full, &oauth_record(), "new-passphrase").is_err());
+        assert_eq!(full.get(PASSPHRASE).as_deref(), Some("old-passphrase"));
+        assert_eq!(full.get(RECORD).as_deref(), Some("old record"));
+        // With no old passphrase, none is left behind.
+        let empty = NoRecord::default();
+        assert!(write_new(&empty, &oauth_record(), "new-passphrase").is_err());
+        assert_eq!(empty.get(PASSPHRASE), None);
+    }
+
+    #[test]
+    fn a_login_again_keeps_a_store_only_for_its_own_device() {
+        let saved = Saved::Record(oauth_record());
+        let me = ("@alice:example.org", "DEVICEA");
+        let other_device = ("@alice:example.org", "DEVICEB");
+        let other_account = ("@bob:example.org", "DEVICEA");
+        // The same device with its stores and passphrase: kept.
+        assert_eq!(relogin(&saved, me, me, true), Relogin::Keep);
+        // The same device without them (stores gone, or the passphrase missing, which
+        // the caller says as `stores` false): never new stores for it.
+        assert_eq!(relogin(&saved, me, me, false), Relogin::StoresGone);
+        // Another device, or another account: new stores, with or without the old ones.
+        for stores in [true, false] {
+            assert_eq!(relogin(&saved, me, other_device, stores), Relogin::Fresh);
+            assert_eq!(relogin(&saved, me, other_account, stores), Relogin::Fresh);
+        }
+        // No record (the device the login asked for as the target): the same device has
+        // no stores here; another device gets new ones.
+        assert_eq!(relogin(&Saved::None, me, me, false), Relogin::StoresGone);
+        assert_eq!(
+            relogin(&Saved::None, me, other_device, false),
+            Relogin::Fresh
+        );
+        // Another version's record, a damaged one, or another session's: never written
+        // over, whichever device the server names.
+        for saved in [Saved::OtherVersion, Saved::Damaged] {
+            for new in [me, other_device, other_account] {
+                for stores in [true, false] {
+                    assert_eq!(relogin(&saved, me, new, stores), Relogin::NotKept);
+                }
+            }
+        }
+        let theirs = Saved::Record(oauth_record());
+        for new in [me, other_device] {
+            assert_eq!(relogin(&theirs, other_device, new, true), Relogin::NotKept);
+        }
+    }
+
+    #[test]
+    fn a_browser_relogin_refuses_a_session_replaced_while_away() {
+        use super::super::oauth::{Pending, Return, take_return};
+
+        let reauth_pending = Pending {
+            homeserver: "https://matrix.example.org/".to_owned(),
+            issuer: "https://account.example.org/".to_owned(),
+            client_id: "01CLIENT".to_owned(),
+            token_endpoint: "https://account.example.org/oauth2/token".to_owned(),
+            revocation_endpoint: "https://account.example.org/oauth2/revoke".to_owned(),
+            redirect_uri: "https://app.example.org/matrix-rat/".to_owned(),
+            state: "S7aTe".to_owned(),
+            verifier: "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk".to_owned(),
+            device_id: "DEVICEA".to_owned(),
+            iss_required: false,
+            typed_homeserver: None,
+            reauth: true,
+            reauth_user: Some("@alice:example.org".to_owned()),
+            again: false,
+        };
+        let session = MemoryKv::default();
+        reauth_pending.write(&session).unwrap();
+        let Return::Answered {
+            pending: returned, ..
+        } = take_return(
+            &session,
+            Some(zeroize::Zeroizing::new("?code=c&state=S7aTe".to_owned())),
+        )
+        else {
+            panic!("the re-login under way was not read back");
+        };
+        assert_eq!(returned.reauth_user.as_deref(), Some("@alice:example.org"));
+
+        let local = MemoryKv::default();
+        let mut bob = oauth_record();
+        bob.user = "@bob:example.org".to_owned();
+        bob.device = "DEVICEB".to_owned();
+        bob.store = OTHER.to_owned();
+        write_new(&local, &bob, "bob-passphrase").unwrap();
+        let before_record = local.get(RECORD);
+        let before_pass = local.get(PASSPHRASE);
+
+        // Another tab logged in as another account while this tab was away:
+        // whatever the server returns, the re-login is not kept and bob's
+        // session stays untouched (tokens go back, RELOGIN_NOT_KEPT).
+        for new in [
+            ("@alice:example.org", "DEVICEA"),
+            ("@alice:example.org", "NEWDEV"),
+            ("@bob:example.org", "DEVICEB"),
+        ] {
+            let target = returned.relogin_target(new.0);
+            assert_eq!(relogin(&read(&local), target, new, true), Relogin::NotKept);
+        }
+        assert_eq!(local.get(RECORD), before_record);
+        assert_eq!(local.get(PASSPHRASE), before_pass);
+
+        // Another tab logged in as the same account on another device: not kept.
+        let mut alice_other = oauth_record();
+        alice_other.device = "DEVICEB".to_owned();
+        alice_other.store = OTHER.to_owned();
+        write_new(&local, &alice_other, "alice-b-passphrase").unwrap();
+        for new in [
+            ("@alice:example.org", "DEVICEA"),
+            ("@alice:example.org", "DEVICEB"),
+            ("@alice:example.org", "NEWDEV"),
+        ] {
+            let target = returned.relogin_target(new.0);
+            assert_eq!(relogin(&read(&local), target, new, true), Relogin::NotKept);
+        }
+
+        // Another account sharing the device id: `reauth_user` still catches it.
+        let mut bob_same_device = oauth_record();
+        bob_same_device.user = "@bob:example.org".to_owned();
+        bob_same_device.store = OTHER.to_owned();
+        write_new(&local, &bob_same_device, "bob-a-passphrase").unwrap();
+        for new in [
+            ("@alice:example.org", "DEVICEA"),
+            ("@bob:example.org", "DEVICEA"),
+        ] {
+            let target = returned.relogin_target(new.0);
+            assert_eq!(relogin(&read(&local), target, new, true), Relogin::NotKept);
+        }
+
+        // The record was removed while away: the old device's stores are gone
+        // (never fresh empty stores for DEVICEA); a server-issued new device is fresh.
+        remove(&local);
+        assert_eq!(
+            relogin(
+                &read(&local),
+                returned.relogin_target("@alice:example.org"),
+                ("@alice:example.org", "DEVICEA"),
+                false,
+            ),
+            Relogin::StoresGone
+        );
+        assert_eq!(
+            relogin(
+                &read(&local),
+                returned.relogin_target("@alice:example.org"),
+                ("@alice:example.org", "NEWDEV"),
+                false,
+            ),
+            Relogin::Fresh
+        );
+
+        // Another version's or damaged record: never written over.
+        local.set(RECORD, r#"{"version":99}"#).unwrap();
+        assert_eq!(
+            relogin(
+                &read(&local),
+                returned.relogin_target("@alice:example.org"),
+                ("@alice:example.org", "DEVICEA"),
+                true,
+            ),
+            Relogin::NotKept
+        );
+        local.set(RECORD, "not json").unwrap();
+        assert_eq!(
+            relogin(
+                &read(&local),
+                returned.relogin_target("@alice:example.org"),
+                ("@alice:example.org", "DEVICEA"),
+                true,
+            ),
+            Relogin::NotKept
+        );
+
+        // When the same session is still saved: same device with stores keeps them,
+        // without stores refuses empty stores, and a new device starts fresh.
+        write_new(&local, &oauth_record(), "alice-passphrase").unwrap();
+        assert_eq!(
+            relogin(
+                &read(&local),
+                returned.relogin_target("@alice:example.org"),
+                ("@alice:example.org", "DEVICEA"),
+                true,
+            ),
+            Relogin::Keep
+        );
+        assert_eq!(
+            relogin(
+                &read(&local),
+                returned.relogin_target("@alice:example.org"),
+                ("@alice:example.org", "DEVICEA"),
+                false,
+            ),
+            Relogin::StoresGone
+        );
+        assert_eq!(
+            relogin(
+                &read(&local),
+                returned.relogin_target("@alice:example.org"),
+                ("@alice:example.org", "NEWDEV"),
+                true,
+            ),
+            Relogin::Fresh
+        );
+
+        // An older `Pending` written before `reauth_user` existed still rejects a
+        // replaced session whose device differs, and guards against empty stores.
+        let legacy_json = r#"{"homeserver":"https://matrix.example.org/",
+            "issuer":"https://account.example.org/","client_id":"01CLIENT",
+            "token_endpoint":"https://account.example.org/oauth2/token",
+            "redirect_uri":"https://app.example.org/matrix-rat/",
+            "state":"S7aTe","verifier":"v","device_id":"DEVICEA","reauth":true}"#;
+        session
+            .set(super::super::oauth::PENDING, legacy_json)
+            .unwrap();
+        let Return::Answered {
+            pending: legacy, ..
+        } = take_return(
+            &session,
+            Some(zeroize::Zeroizing::new("?code=c&state=S7aTe".to_owned())),
+        )
+        else {
+            panic!("the legacy re-login under way was not read back");
+        };
+        assert_eq!(legacy.reauth_user, None);
+        write_new(&local, &bob, "bob-passphrase").unwrap();
+        assert_eq!(
+            relogin(
+                &read(&local),
+                legacy.relogin_target("@alice:example.org"),
+                ("@alice:example.org", "DEVICEA"),
+                true,
+            ),
+            Relogin::NotKept
+        );
+        write_new(&local, &alice_other, "alice-b-passphrase").unwrap();
+        assert_eq!(
+            relogin(
+                &read(&local),
+                legacy.relogin_target("@alice:example.org"),
+                ("@alice:example.org", "DEVICEA"),
+                true,
+            ),
+            Relogin::NotKept
+        );
+        remove(&local);
+        assert_eq!(
+            relogin(
+                &read(&local),
+                legacy.relogin_target("@alice:example.org"),
+                ("@alice:example.org", "DEVICEA"),
+                false,
+            ),
+            Relogin::StoresGone
+        );
+    }
+
+    #[test]
+    fn the_stores_are_there_when_their_crypto_store_is() {
+        let names: Vec<String> = [
+            format!("{STORE}::matrix-sdk-state"),
+            format!("{STORE}::matrix-sdk-crypto"),
+            format!("{OTHER}::matrix-sdk-state"),
+        ]
+        .into();
+        assert!(stores_exist(&names, STORE));
+        // Without its crypto store, a store is not there (its keys are gone).
+        assert!(!stores_exist(&names, OTHER));
+        assert!(!stores_exist(&[], STORE));
+        assert!(!stores_exist(
+            &[format!("{STORE}::matrix-sdk-crypto-meta")],
+            STORE
+        ));
+    }
+
+    #[test]
+    fn only_known_notes_go_over_a_reload() {
+        // Ours, beside the record and the passphrase (in `sessionStorage`).
+        assert!(NOTE.starts_with("mr.") && NOTE != RECORD && NOTE != PASSPHRASE);
+        for note in [LOGGED_OUT_UNTOLD, LOGGED_OUT_EXPIRED] {
+            let code = note_code(note).expect("a known note");
+            assert!(!code.contains(' '));
+            assert_eq!(note_text(code), Some(note));
+        }
+        assert_eq!(note_code("Something else."), None);
+        assert_eq!(note_text("Something else."), None);
+        assert_eq!(note_text(""), None);
+    }
+
+    #[test]
+    fn removing_the_session_takes_the_passphrase_too() {
+        let kv = MemoryKv::default();
+        oauth_record().write(&kv).unwrap();
+        kv.set(PASSPHRASE, "secret").unwrap();
+        kv.set("mr.config", "kept").unwrap();
+        remove(&kv);
+        assert!(matches!(read(&kv), Saved::None));
+        assert_eq!(kv.get(PASSPHRASE), None);
+        assert_eq!(kv.get("mr.config").as_deref(), Some("kept"));
+    }
+
+    #[test]
+    fn new_names_and_passphrases_are_hex_of_the_random_bytes() {
+        let store = new_store_prefix(&[0xab; STORE_RANDOM]);
+        assert_eq!(store, format!("mr-{}", "ab".repeat(STORE_RANDOM)));
+        assert!(is_store_prefix(&store));
+        assert_eq!(
+            new_passphrase(&[7; PASSPHRASE_RANDOM]),
+            "07".repeat(PASSPHRASE_RANDOM)
+        );
+    }
+
+    #[test]
+    fn at_start_our_databases_not_in_use_are_deleted() {
+        let names: Vec<String> = [
+            STORE,
+            &format!("{STORE}::matrix-sdk-state"),
+            &format!("{STORE}::matrix-sdk-crypto"),
+            &format!("{STORE}::matrix-sdk-crypto-meta"),
+            &format!("{STORE}::media"),
+            &format!("backup-{STORE}-1764300000000"),
+            OTHER,
+            &format!("{OTHER}::matrix-sdk-crypto"),
+            &format!("{OTHER}::event-cache"),
+            &format!("backup-{OTHER}-1764300000000"),
+            // The test build's (step 19), another site's, and look-alikes.
+            "mrw-0a1b2c3d4e5f",
+            "mrw-0a1b2c3d4e5f::matrix-sdk-crypto",
+            "keyval-store",
+            "mr-00112233",
+            &format!("{STORE}0"),
+            &format!("{STORE}-x"),
+            &format!("backup-{STORE}"),
+            &format!("backup-{STORE}::x"),
+            "MR-00112233445566778899AABB",
+        ]
+        .iter()
+        .map(|name| (*name).to_owned())
+        .collect();
+        let others = [
+            OTHER.to_owned(),
+            format!("{OTHER}::matrix-sdk-crypto"),
+            format!("{OTHER}::event-cache"),
+            format!("backup-{OTHER}-1764300000000"),
+        ];
+        assert_eq!(unused_databases(&names, Some(STORE)), others);
+        // No session: every store of ours goes, nothing else.
+        let mut all: Vec<String> = names[..6].to_vec();
+        all.extend(others.iter().cloned());
+        assert_eq!(unused_databases(&names, None), all);
+
+        // Another version's record or a damaged one: no store is known to be unused.
+        assert_eq!(Saved::OtherVersion.stores_in_use(), None);
+        assert_eq!(Saved::Damaged.stores_in_use(), None);
+        assert_eq!(Saved::None.stores_in_use(), Some(None));
+        assert_eq!(
+            Saved::Record(oauth_record()).stores_in_use(),
+            Some(Some(STORE))
+        );
+    }
+}

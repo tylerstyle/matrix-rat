@@ -219,10 +219,15 @@ fn render(frame: &mut Frame, theme: &Theme, encoded: &Encoded, area: Rect, skip:
     }
 }
 
-/// The browser has no encoded pictures (see `images::store::SlicedProtocol`).
+/// Puts an encoded half-block picture into the frame in the browser, leaving out the
+/// first `skip` rows and clipping to `area`.
 #[cfg(target_family = "wasm")]
-fn render(_frame: &mut Frame, _theme: &Theme, encoded: &Encoded, _area: Rect, _skip: u16) {
-    match encoded.protocol {}
+fn render(frame: &mut Frame, theme: &Theme, encoded: &Encoded, area: Rect, skip: u16) {
+    match &encoded.protocol {
+        crate::images::SlicedProtocol::Halfblocks(grid) => {
+            grid.render(area, skip, frame.buffer_mut(), theme);
+        }
+    }
 }
 
 /// A frame the size of the picture, with its name in the middle.

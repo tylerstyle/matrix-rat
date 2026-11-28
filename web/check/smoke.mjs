@@ -1,17 +1,36 @@
 // Drives the page in headless Chromium over the DevTools protocol (Node: its built-in
 // WebSocket and fetch, no npm packages). See check/smoke.sh.
 //
-//   node check/smoke.mjs <page URL> <DevTools port> [screenshot dir]
+//   node check/smoke.mjs <page URL> <DevTools port> [screenshot dir] [session page URL]
 //
-// Each part runs in a browser context of its own (its own storage). Prints only steps,
-// results and the page's console lines (which name kinds only).
+// Each part runs in a browser context of its own (its own storage, its own Web Locks); a
+// second page in the same context checks that one page at a time runs the session.
+// Prints only steps, results and the page's console lines (which name kinds only).
+//
+// The session (part 5) runs only with a session page URL: the page served with a proxy
+// to the dev homeserver at its own origin (`trunk serve`, web/Trunk.toml), on whose
+// test account it logs in.
 
-import { writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 
-const [pageUrl, debugPort, shots] = process.argv.slice(2);
+const [pageUrl, debugPort, shotsArg, sessionUrl] = process.argv.slice(2);
+const shots = shotsArg || "";
+const fixturesDir = process.env.SMOKE_FIXTURES || "";
+const downloadsDir = process.env.SMOKE_DOWNLOADS || "";
+const downloadDemoUrl = process.env.SMOKE_DOWNLOAD_URL || "";
 const DEBUG = `http://127.0.0.1:${debugPort}`;
 const results = [];
 const consoleLines = [];
+// Every response a page got: its session, its path and whether the service worker gave it.
+const responses = [];
+// Set while the network is cut on purpose: what fails then is marked as expected.
+let cut = false;
+// The browser's own lines of the page's failed requests (a 404 of the Matrix API), and
+// the addresses of all its requests, to look for secrets in.
+const networkLines = [];
+const networkUrls = [];
 
 function ok(step, pass, detail = "") {
   results.push({ step, pass });
@@ -23,9 +42,11 @@ function info(text) {
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 // A step that hangs (a frame that never loads) ends the check.
 setTimeout(() => {
-  console.log("FAIL  the check took more than 4 minutes");
+  console.log("FAIL  the check took more than 8 minutes");
+  console.log("console:");
+  for (const line of consoleLines) console.log(`  ${line}`);
   process.exit(1);
-}, 240000).unref();
+}, 480000).unref();
 
 // --- DevTools protocol -------------------------------------------------------------
 
@@ -37,29 +58,105 @@ await new Promise((resolve, reject) => {
 });
 let nextId = 1;
 const pending = new Map();
+const eventListeners = [];
+function waitEvent(method, predicate = () => true, timeout = 10000) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      const i = eventListeners.indexOf(entry);
+      if (i >= 0) eventListeners.splice(i, 1);
+      reject(new Error(`timed out waiting for ${method}`));
+    }, timeout);
+    const entry = {
+      method,
+      predicate,
+      resolve(params) {
+        clearTimeout(timer);
+        resolve(params);
+      },
+    };
+    eventListeners.push(entry);
+  });
+}
 ws.onmessage = (message) => {
   const data = JSON.parse(message.data);
+  const mark = cut ? "[offline] " : "";
+  const from = workers.has(data.sessionId) ? "[worker] " : "";
   if (data.id && pending.has(data.id)) {
     const { resolve, reject } = pending.get(data.id);
     pending.delete(data.id);
     data.error ? reject(new Error(data.error.message)) : resolve(data.result);
   } else if (data.method === "Runtime.consoleAPICalled") {
     const text = data.params.args.map((a) => a.value ?? a.description ?? "").join(" ");
-    consoleLines.push(`[${data.params.type}] ${text}`);
+    consoleLines.push(`${mark}${from}[${data.params.type}] ${text}`);
   } else if (data.method === "Runtime.exceptionThrown") {
-    consoleLines.push(`[exception] ${data.params.exceptionDetails.text}`);
+    const details = data.params.exceptionDetails;
+    consoleLines.push(`${mark}${from}[exception] ${details.text} ${details.exception?.description?.split("\n")[0] ?? ""}`);
+  } else if (data.method === "Network.requestWillBeSent") {
+    networkUrls.push(data.params.request.url);
   } else if (data.method === "Log.entryAdded") {
     // The page's own files only: their path says which one failed.
-    const url = data.params.entry.url;
-    const path = url?.startsWith("http") ? ` (${new URL(url).pathname})` : "";
-    consoleLines.push(`[browser ${data.params.entry.level}] ${data.params.entry.text}${path}`);
+    const entry = data.params.entry;
+    const url = entry.url;
+    const pathname = url?.startsWith("http") ? new URL(url).pathname : "";
+    if (entry.source === "network") {
+      // The Matrix API's paths name the account, its rooms and devices: not printed.
+      const shown = pathname.replace(/\/(user|rooms|profile|devices)\/[^/]+/g, "/$1/…");
+      networkLines.push({ level: entry.level, text: entry.text, path: shown, offline: cut });
+      consoleLines.push(`${mark}[network ${entry.level}] ${entry.text} (${shown})`);
+    } else {
+      consoleLines.push(`${mark}[browser ${entry.level}] ${entry.text}${pathname ? ` (${pathname})` : ""}`);
+    }
+  } else if (data.method === "Network.responseReceived") {
+    const url = new URL(data.params.response.url);
+    responses.push({ session: data.sessionId, origin: url.origin, path: url.pathname,
+      fromWorker: data.params.response.fromServiceWorker === true });
+  } else if (data.method === "ServiceWorker.workerErrorReported") {
+    // The worker's own errors: its message and line only (the worker logs nothing).
+    const error = data.params.errorMessage;
+    consoleLines.push(`${mark}[worker error] ${error.errorMessage} (line ${error.lineNumber})`);
+  } else if (data.method === "ServiceWorker.workerVersionUpdated") {
+    for (const version of data.params.versions) {
+      const state = `${version.status}/${version.runningStatus}`;
+      if (versionStates.get(version.versionId) !== state) {
+        versionStates.set(version.versionId, state);
+        workerLog.push(`version ${version.versionId}: ${state}`);
+      }
+    }
+  } else if (data.method === "Target.targetCreated" && data.params.targetInfo.type === "service_worker") {
+    // The service worker's own console and exceptions, as the pages'.
+    send("Target.attachToTarget", { targetId: data.params.targetInfo.targetId, flatten: true })
+      .then(({ sessionId }) => {
+        workers.add(sessionId);
+        return send("Runtime.enable", {}, sessionId);
+      })
+      .catch(() => {});
+  }
+  if (data.method) {
+    for (let i = eventListeners.length - 1; i >= 0; i--) {
+      const listener = eventListeners[i];
+      if (listener.method === data.method && listener.predicate(data)) {
+        eventListeners.splice(i, 1);
+        listener.resolve(data.params);
+      }
+    }
   }
 };
+const workers = new Set();
+// The service worker's versions as DevTools reports them (ServiceWorker.enable), for when
+// a check of the worker fails.
+const versionStates = new Map();
+const workerLog = [];
+// SMOKE_ONLY=<part>: only that part (plain, demo, touch, framed, scheme, session, links,
+// files, download, worker).
+const only = process.env.SMOKE_ONLY || null;
+const part = (name) => !only || only === name;
 function send(method, params = {}, sessionId) {
   const id = nextId++;
   ws.send(JSON.stringify({ id, method, params, sessionId }));
   return new Promise((resolve, reject) => pending.set(id, { resolve, reject }));
 }
+
+await send("Target.setDiscoverTargets", { discover: true });
 
 // Every content security policy violation on the console: the directive and the kind of
 // what was blocked, never its address.
@@ -69,13 +166,20 @@ const CSP_WATCH = `document.addEventListener("securitypolicyviolation", (e) =>
 const GRID = "document.getElementById('term_ratzilla_grid')";
 
 class Page {
-  static async open(name, url, width = 1280, height = 800, scheme = "dark") {
-    const { browserContextId } = await send("Target.createBrowserContext");
-    const { targetId } = await send("Target.createTarget", { url: "about:blank", browserContextId });
+  // A tab in a browser context of its own (its own storage, Web Locks and service
+  // workers), or in the given one's.
+  static async open(name, url, width = 1280, height = 800, scheme = "dark", context = null) {
+    const browserContextId = context ?? (await send("Target.createBrowserContext")).browserContextId;
+    // A window of its own: a tab behind another one is hidden, and a hidden page draws no
+    // frames (and gives no screenshot).
+    const { targetId } = await send("Target.createTarget", { url: "about:blank", browserContextId, newWindow: true });
     const { sessionId } = await send("Target.attachToTarget", { targetId, flatten: true });
-    const page = new Page(name, sessionId);
+    const page = new Page(name, sessionId, browserContextId);
+    page.context = browserContextId;
+    page.targetId = targetId;
     await page.cmd("Runtime.enable");
     await page.cmd("Log.enable");
+    await page.cmd("Network.enable");
     await page.cmd("Page.enable");
     await page.cmd("Page.addScriptToEvaluateOnNewDocument", { source: CSP_WATCH });
     await page.cmd("Emulation.setFocusEmulationEnabled", { enabled: true });
@@ -84,9 +188,13 @@ class Page {
     if (url) await page.navigate(url);
     return page;
   }
-  constructor(name, sessionId) {
+  constructor(name, sessionId, browserContextId) {
     this.name = name;
     this.sessionId = sessionId;
+    this.browserContextId = browserContextId;
+  }
+  close() {
+    return send("Target.closeTarget", { targetId: this.targetId });
   }
   cmd(method, params = {}) {
     return send(method, params, this.sessionId);
@@ -213,6 +321,19 @@ class Page {
     await this.cmd("Input.dispatchKeyEvent", { type: text ? "keyDown" : "rawKeyDown", text, ...common });
     await this.cmd("Input.dispatchKeyEvent", { type: "keyUp", ...common });
   }
+  // Text, a key per character (the shell reads `key`).
+  async type(text) {
+    for (const ch of text) {
+      const upper = ch.toUpperCase();
+      const code = /[a-z]/i.test(ch) ? `Key${upper}` : /[0-9]/.test(ch) ? `Digit${ch}` : "";
+      await this.key(ch, code, /[a-z0-9]/i.test(ch) ? upper.charCodeAt(0) : 0, 0, ch);
+    }
+  }
+  // Empties the login screen's field that has the focus.
+  async clearField() {
+    await this.key("End", "End", 35);
+    for (let i = 0; i < 40; i++) await this.key("Backspace", "Backspace", 8);
+  }
   async tap(x, y, id = 1) {
     await this.cmd("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x, y, id }] });
     await sleep(40);
@@ -239,11 +360,44 @@ class Page {
   overlay() {
     return this.eval(`(() => { const o = document.getElementById('overlay');
       const a = document.getElementById('overlay-link');
+      const b = document.getElementById('overlay-button');
       return { shown: !o.hidden, text: document.getElementById('overlay-text').textContent,
-        link: a.hidden ? null : a.getAttribute('href'), linkText: a.textContent }; })()`);
+        link: a.hidden ? null : a.getAttribute('href'), linkText: a.textContent,
+        button: b.hidden ? null : b.textContent, grid: !!${GRID} }; })()`);
+  }
+  async waitOverlay(predicate, what, timeout = 20000) {
+    const end = Date.now() + timeout;
+    let overlay = null;
+    while (Date.now() < end) {
+      overlay = await this.overlay().catch(() => null);
+      if (overlay && predicate(overlay)) return overlay;
+      await sleep(100);
+    }
+    info(`[${this.name}] timed out waiting for ${what}; overlay: ${overlay?.shown ? overlay.text : "none"}`);
+    return overlay;
+  }
+  // A real click on the overlay's button.
+  async clickOverlayButton() {
+    const at = await this.eval(`(() => { const r = document.getElementById('overlay-button').getBoundingClientRect();
+      return [r.left + r.width / 2, r.top + r.height / 2]; })()`);
+    await this.click(at[0], at[1]);
   }
   bar() {
     return this.eval("document.getElementById('bar').textContent");
+  }
+  // The bar's version and its update prompt (the words, and the button's if shown).
+  update() {
+    return this.eval(`(() => { const u = document.getElementById('bar-update');
+      const b = document.getElementById('bar-reload');
+      return { version: document.getElementById('bar-version').textContent,
+        shown: !!u && !u.hidden, text: document.getElementById('bar-update-text')?.textContent ?? '',
+        button: b && !b.hidden ? b.textContent : null }; })()`);
+  }
+  // The responses this tab got since the last call.
+  responses() {
+    const mine = responses.filter((r) => r.session === this.sessionId);
+    responses.splice(0, responses.length, ...responses.filter((r) => r.session !== this.sessionId));
+    return mine;
   }
   // The background of a cell in the grid's middle.
   background() {
@@ -253,6 +407,8 @@ class Page {
   }
   async screenshot(file) {
     if (!shots) return;
+    // A tab behind another draws no frame to take.
+    await this.cmd("Page.bringToFront");
     const { data } = await this.cmd("Page.captureScreenshot", { format: "png" });
     writeFileSync(`${shots}/${file}`, Buffer.from(data, "base64"));
   }
@@ -268,28 +424,81 @@ function fits(g) {
 const sizeNote = (g) => `${g.columns}x${g.rows} cells of ${g.cellW.toFixed(2)}x${g.cellH.toFixed(2)} px`;
 const demoUrl = new URL("?demo", pageUrl).href;
 
-// --- 1. Without ?demo: a note and a link, no app --------------------------------
+// --- 1. Without ?demo: the login screen; answers of a login by the browser --------
 
-{
+// The record, the passphrase, a login under way and the client cache, as booleans.
+const KEPT = `(() => ({ record: localStorage.getItem('mr.session') !== null,
+  passphrase: localStorage.getItem('mr.passphrase') !== null,
+  pending: sessionStorage.getItem('mr.oauth.pending') !== null,
+  clients: localStorage.getItem('mr.oauth.clients') }))()`;
+
+if (part("plain")) {
   const page = await Page.open("plain", pageUrl);
-  let overlay;
-  for (let i = 0; i < 100; i++) {
-    overlay = await page.overlay();
-    if (overlay.shown) break;
-    await sleep(100);
-  }
-  ok("without ?demo: the page says it runs only the demo, with a link to it",
-    overlay.shown && overlay.text.includes("runs only the demo") && overlay.link?.endsWith("?demo"),
-    `${overlay.text} / ${overlay.linkText} -> ${overlay.link}`);
-  ok("without ?demo: no grid", (await page.eval(`!${GRID}`)) === true);
+  const login = await page.waitText("Log in to Matrix");
+  ok("without ?demo: the login screen", login);
+  const text = await page.text();
+  ok("the login screen offers the browser login on a loopback address", text.includes("Log in with browser"));
+  ok("without ?demo: no overlay", !(await page.overlay()).shown);
   const bar = await page.bar();
   ok("the top bar names the version", /^matrix-rat \d+\.\d+\.\d+$/.test(bar), bar);
-  await page.screenshot("1-without-demo.png");
+  const kept = await page.eval(KEPT);
+  ok("nothing is kept before a login", !kept.record && !kept.passphrase && !kept.pending);
+  await page.screenshot("1-login.png");
+
+  // An answer with no login under way in this tab: named, and out of the address.
+  for (const query of ["?code=c0de&state=5tate", "?error=access_denied&state=5tate"]) {
+    await page.navigate(new URL(query, pageUrl).href);
+    const named = await page.waitText("No OAuth login was started here");
+    const search = await page.eval("location.search");
+    ok(`an answer with no login under way is named and cleaned (${query.split("=")[0]})`,
+      named && search === "", search ? "the address keeps its query" : "");
+  }
+  await page.screenshot("1-orphan.png");
+
+  // A login under way in this tab (as login_browser leaves it in sessionStorage), and
+  // its client id in the cache.
+  const redirect = new URL(pageUrl).origin + new URL(pageUrl).pathname;
+  const pending = (state) => JSON.stringify({
+    homeserver: "https://matrix.example.org/", issuer: "https://account.example.org/",
+    client_id: "01SMOKECLIENT", token_endpoint: "https://account.example.org/token",
+    revocation_endpoint: "https://account.example.org/revoke",
+    redirect_uri: redirect, state, verifier: "v".repeat(43), device_id: "SMOKEDEVICE",
+    iss_required: false, typed_homeserver: "typed.example.net" });
+  const cache = JSON.stringify({
+    [`https://account.example.org/ https://matrix.example.org/ ${redirect}`]: "01SMOKECLIENT" });
+  const underWay = async (query) => {
+    await page.eval(`(() => { sessionStorage.setItem('mr.oauth.pending', ${JSON.stringify(pending("5tate"))});
+      localStorage.setItem('mr.oauth.clients', ${JSON.stringify(cache)}); return true; })()`);
+    await page.navigate(new URL(query, pageUrl).href);
+  };
+
+  // The answer of another login (its state): refused, without a request.
+  await underWay("?code=c0de&state=0ther");
+  ok("an answer whose state is not the login's is refused",
+    await page.waitText("is not for the login"));
+  // The answer names another account service (RFC 9207's iss): refused, without a request.
+  await underWay(`?code=c0de&state=5tate&iss=${encodeURIComponent("https://other.example/")}`);
+  ok("an answer from another account service (iss) is refused",
+    await page.waitText("not from the"));
+  // The account service said no (error=access_denied, the right state).
+  await underWay("?error=access_denied&state=5tate");
+  ok("error=access_denied is named", await page.waitText("not completed (access_denied)"));
+  ok("the homeserver typed for it is on the login screen again",
+    (await page.text()).includes("typed.example.net"));
+  let after = await page.eval(KEPT);
+  ok("the login under way is taken once; the client id stays", !after.pending && after.clients !== null);
+  // No answer at all (Back, or a reload on the account service's page): the login did
+  // not come back, and its client id goes.
+  await underWay("");
+  ok("a login that did not come back is named", await page.waitText("did not come back"));
+  after = await page.eval(KEPT);
+  ok("and its client id is dropped from the cache", !after.pending && after.clients === null);
+  await page.screenshot("1-not-back.png");
 }
 
 // --- 2. The demo: drawn, keys, a click, the wheel, a resize, the title -------------
 
-{
+if (part("demo")) {
   const page = await Page.open("demo", demoUrl);
   const drawn = await page.waitText("Rooms");
   const g = await page.geometry();
@@ -450,9 +659,20 @@ const demoUrl = new URL("?demo", pageUrl).href;
   const asked = await page.eval("window.__asked");
   ok("Allow notifications asks the browser, inside the click", !!allow && asked.length === 1 && asked[0] === true,
     allow ? `asked ${asked.length} time(s), in the gesture: ${asked.join(", ") || "-"}` : "no Allow in the settings");
+  // What the browser answered is in the row. (A headless browser has nobody to ask: its
+  // answer is whatever `Notification.permission` says now.)
+  const permission = await page.eval("Notification.permission");
+  if (permission === "default") {
+    ok("not answered: the row still offers Allow", (await page.text()).includes("Allow notifications"), permission);
+  } else {
+    const said = permission === "granted" ? "allowed" : "blocked";
+    const shown = await page.waitText(said, 5000);
+    ok(`the browser's answer reaches the row: ${said}, and Allow is gone`,
+      shown && !(await page.text()).includes("Allow notifications"), `Notification.permission is ${permission}`);
+  }
   await page.screenshot("3-settings.png");
   await page.key("Escape", "Escape", 27);
-  await page.waitGone("Allow notifications");
+  await page.waitGone("Notification keywords");
 
   // A click on a room in the room list (its first 25 columns) opens it.
   const target = ["design", "off-topic", "nixos", "bob"];
@@ -470,6 +690,54 @@ const demoUrl = new URL("?demo", pageUrl).href;
   const after = await page.title();
   info(`title before the click: ${title}, after: ${after}`);
   await page.screenshot("4-room.png");
+
+  // Half-block pictures in #design: timeline thumbnail and full-screen viewer.
+  const designAt = await page.find(" design", 0, 25);
+  if (designAt) {
+    await page.click(designAt[0] + g.cellW * 2, designAt[1]);
+    await page.waitFor((t) => t.split("\n")[0].includes("#design"), "#design opened");
+  }
+  const waitHalfblocks = async (minCells, timeout = 10000) => {
+    const end = Date.now() + timeout;
+    let stats = { count: 0, coloured: 0, badHtml: 0, first: null };
+    while (Date.now() < end) {
+      stats = await page.eval(`(() => { const g = ${GRID}; if (!g) return { count: 0, coloured: 0, badHtml: 0, first: null };
+        let count = 0, coloured = 0, badHtml = 0, first = null;
+        for (const row of g.children) {
+          for (const s of row.children) {
+            const t = s.textContent || '';
+            if (/<[A-Za-z/!?]/.test(t)) badHtml++;
+            if (t === '▀' || t === '▄') {
+              count++;
+              const st = s.getAttribute('style') || '';
+              if (st.includes('color:') && st.includes('background-color:')) coloured++;
+              if (!first) { const r = s.getBoundingClientRect(); first = [r.left + r.width / 2, r.top + r.height / 2]; }
+            }
+          }
+        }
+        return { count, coloured, badHtml, first }; })()`);
+      if (stats.count >= minCells) return stats;
+      await sleep(100);
+    }
+    return stats;
+  };
+  const inlinePic = await waitHalfblocks(100);
+  ok("half-block picture renders in #design with coloured cells and valid html",
+    inlinePic.count >= 100 && inlinePic.coloured === inlinePic.count && inlinePic.badHtml === 0,
+    `${inlinePic.count} half-block cells, ${inlinePic.coloured} coloured, ${inlinePic.badHtml} bad`);
+  await page.screenshot("4b-picture.png");
+
+  if (inlinePic.first) {
+    await page.click(inlinePic.first[0], inlinePic.first[1]);
+  }
+  const viewerPic = await waitHalfblocks(inlinePic.count + 1);
+  const viewerTitle = (await page.text()).includes("palette.png · 1280×720");
+  ok("clicking the picture opens the half-block viewer",
+    viewerTitle && viewerPic.count > inlinePic.count && viewerPic.coloured === viewerPic.count && viewerPic.badHtml === 0,
+    `${viewerPic.count} half-block cells in viewer`);
+  await page.screenshot("4c-viewer.png");
+  await page.key("Escape", "Escape", 27);
+  await page.waitGone("palette.png · 1280×720");
 
   // A resize: the grid is measured and drawn again at the new size.
   await page.size(900, 600);
@@ -511,9 +779,12 @@ const demoUrl = new URL("?demo", pageUrl).href;
 
 // --- 2b. Touch: tap selects, long press opens context menu, swipe scrolls, page fixed --
 
-{
-  const page = await Page.open("touch", demoUrl, 720, 420);
+if (part("touch")) {
+  // A finger as the pointer from the start: the top bar is taller then (32 px, style.css),
+  // which ratzilla must measure when it makes the grid.
+  const page = await Page.open("touch", null, 720, 420);
   await page.cmd("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 2 });
+  await page.navigate(demoUrl);
   await page.waitText("Rooms");
   const g = await page.waitGeometry((x) => x.rows > 0 && fits(x));
 
@@ -531,18 +802,19 @@ const demoUrl = new URL("?demo", pageUrl).href;
   if (rust) await page.tap(rust[0] + g.cellW * 2, rust[1], 1);
   const openedRust = !!rust && (await page.waitFor((t) => t.split("\n")[0].includes("#rust"), "#rust tapped open"));
 
-  // Find a visible message line in the timeline (to the right of the sidebar) and tap it to select.
+  // A message's own text in the timeline (to the right of the sidebar), never a divider
+  // line or a border: whatever the number of rows, a tap on it selects the message.
   const msgPoint = await page.eval(`(() => {
     const g = ${GRID}; if (!g) return null;
     const rows = [...g.children];
-    for (let r = 3; r < rows.length - 5; r++) {
+    for (let r = 1; r < rows.length - 4; r++) {
       const cells = [...rows[r].children];
-      for (let c = 26; c < cells.length - 4; c++) {
-        if ((cells[c].textContent || "").trim().length > 0) {
-          const rect = cells[c].getBoundingClientRect();
-          return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2, row: r, col: c,
-            bg: getComputedStyle(cells[c]).backgroundColor };
-        }
+      const line = cells.map((s) => s.textContent || " ").join("");
+      const c = line.indexOf("Good to know", 26);
+      if (c >= 0) {
+        const rect = cells[c].getBoundingClientRect();
+        return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2, row: r, col: c,
+          bg: getComputedStyle(cells[c]).backgroundColor };
       }
     }
     return null;
@@ -592,7 +864,7 @@ const demoUrl = new URL("?demo", pageUrl).href;
 
 // --- 2c. Key bar and visual viewport -------------------------------------------------
 
-{
+if (part("keybar")) {
   // Forced key bar on a desktop-sized page (mr.keybar = "always"): test all bar actions,
   // pointerdown preventDefault (focus preservation), Ctrl/Alt latch & lock cycles.
   const page = await Page.open("keybar", null, 900, 600);
@@ -692,7 +964,7 @@ const demoUrl = new URL("?demo", pageUrl).href;
   ok("key bar Tab cycles focus back to composer", await page.waitText("tab-ok", 5000));
 }
 
-{
+if (part("viewport")) {
   // Phone-sized coarse pointer page: key bar appears automatically via matchMedia, and
   // visualViewport shrinking (iOS soft keyboard without window resize, plus CDP metrics)
   // gives fewer grid rows while keeping the key bar and composer visible.
@@ -783,7 +1055,7 @@ const demoUrl = new URL("?demo", pageUrl).href;
 
 // --- 3. In a frame: refused ----------------------------------------------------------
 
-{
+if (part("framed")) {
   // A page of the same origin without the page's content security policy (smoke.sh's
   // /frame-check) holds the demo in a frame.
   const page = await Page.open("framed", new URL("frame-check", pageUrl).href);
@@ -802,7 +1074,7 @@ const demoUrl = new URL("?demo", pageUrl).href;
 
 // --- 4. Stored settings and the colour scheme ----------------------------------------
 
-{
+if (part("scheme")) {
   // The settings come from the browser's storage (mr.config): a theme for a light system.
   const page = await Page.open("scheme", null, 1280, 800, "dark");
   await page.navigate(pageUrl);
@@ -827,10 +1099,966 @@ const demoUrl = new URL("?demo", pageUrl).href;
   ok("and back to dark", again === dark, again);
 }
 
+// --- 5. The session: login, reload, soft logout, logout ------------------------------
+
+// What the session must never put on the console (`secrets`), nor into an address it
+// asks for (`hidden`, the secrets but the account and the device, which the Matrix API's
+// paths name): filled in by part 5.
+const secrets = [];
+const hidden = [];
+const secret = (...values) => {
+  secrets.push(...values);
+  hidden.push(...values);
+};
+
+if (sessionUrl && part("session")) {
+  const page = await Page.open("session", sessionUrl);
+  ok("session page: the login screen", await page.waitText("Log in to Matrix", 60000));
+  // The dev homeserver behind the page's own origin; its test account.
+  const homeserver = new URL(sessionUrl).origin;
+  await page.clearField();
+  await page.type(homeserver);
+  await page.key("Tab", "Tab", 9);
+  await page.type("alice");
+  await page.key("Tab", "Tab", 9);
+  await page.type("alicepass");
+  secret("alicepass");
+  await page.key("Enter", "Enter", 13);
+  // The status line's "synced" and the account's rooms in the list (the test account has
+  // some; before the first sync the app shows an empty list).
+  const synced = (t) => t.includes("● synced") && !t.includes("no rooms yet") &&
+    !t.includes("Log in to Matrix") && !t.includes("Re-authenticate");
+  const loggedIn = await page.waitFor(synced, "the synced room list", 60000);
+  ok("a password login shows the room list", loggedIn);
+  // The list fills as the sync goes on: the picture a little later.
+  await sleep(3000);
+  await page.screenshot("9-logged-in.png");
+
+  // What the login kept: read here, compared, never printed.
+  const read = `(() => { let r = null; try { r = JSON.parse(localStorage.getItem('mr.session')); } catch (e) {}
+    return { r, p: localStorage.getItem('mr.passphrase') }; })()`;
+  const dbs = `indexedDB.databases().then((l) => l.map((d) => d.name))`;
+  const { r: record, p: passphrase } = await page.eval(read);
+  const names = await page.eval(dbs);
+  if (record) {
+    secret(record.store, record.tokens?.access, record.tokens?.refresh);
+    secrets.push(record.user, record.device);
+  }
+  if (passphrase) secret(passphrase);
+  ok("the record: format 1, a password login, its tokens, new stores",
+    record?.version === 1 && record?.login?.kind === "password" && !!record?.tokens?.access &&
+    /^mr-[0-9a-f]{24}$/.test(record?.store ?? "") && !record?.soft_logout);
+  ok("the passphrase is random and kept apart", /^[0-9a-f]{64}$/.test(passphrase ?? ""));
+  const ours = names.filter((n) => record && n.startsWith(`${record.store}::`));
+  ok("the stores are in IndexedDB under the record's prefix", ours.length >= 2, `${ours.length} databases`);
+
+  // A reload restores the session: no login screen.
+  await page.navigate(sessionUrl);
+  let sawLogin = false;
+  const restored = await page.waitFor((t) => {
+    sawLogin ||= t.includes("Log in to Matrix");
+    return synced(t);
+  }, "the restored session's sync", 60000);
+  const again = await page.eval(read);
+  ok("a reload restores the session without the login screen", restored && !sawLogin &&
+    again.r?.store === record?.store && again.r?.device === record?.device);
+  await sleep(3000);
+  await page.screenshot("9-restored.png");
+
+  // Offline (step 17's worker with step 11's session): the worker keeps the build's files,
+  // the stores keep the rooms: a reload with no network starts the session and lists them.
+  const ACTIVE = `navigator.serviceWorker.getRegistration().then((r) => r?.active?.state ?? null)`;
+  let workerActive = null;
+  for (let i = 0; i < 150 && workerActive !== "activated"; i++) {
+    workerActive = await page.eval(ACTIVE).catch(() => null);
+    if (workerActive !== "activated") await sleep(100);
+  }
+  // A page the worker does not control yet (the first visit) is loaded once more, online,
+  // so that the page and every file of it come from the worker.
+  if ((await page.eval("navigator.serviceWorker.controller === null")) === true) {
+    await page.navigate(sessionUrl);
+    await page.waitFor(synced, "the session under the worker", 60000);
+  }
+  const controlledHere = (await page.eval("navigator.serviceWorker.controller !== null")) === true;
+  cut = true;
+  const offline = (value) => page.cmd("Network.emulateNetworkConditions",
+    { offline: value, latency: 0, downloadThroughput: -1, uploadThroughput: -1 });
+  await offline(true);
+  await page.navigate(sessionUrl);
+  const offlineRooms = await page.waitFor((t) => t.includes("Rooms") && !t.includes("no rooms yet") &&
+    !t.includes("Log in to Matrix") && !t.includes("Re-authenticate") && t.includes("Test Lounge"),
+    "the stored rooms with no network", 30000);
+  await page.screenshot("9-session-offline.png");
+  const offlineRecord = (await page.eval(read)).r;
+  await offline(false);
+  await sleep(300);
+  cut = false;
+  ok("offline, a reload starts the real session from the worker and the stores, with its stored rooms",
+    workerActive === "activated" && controlledHere && offlineRooms && offlineRecord?.store === record?.store,
+    `worker: ${workerActive}, controlled: ${controlledHere}`);
+  await page.navigate(sessionUrl);
+  ok("back online the session syncs again", await page.waitFor(synced, "the sync after the network is back", 60000));
+
+  // One page runs the session: a second page of the origin (the same browser) says so
+  // and offers "Use here"; taking over stops the first page, which says so.
+  const second = await Page.open("second", sessionUrl, 1280, 800, "dark", page.context);
+  const elsewhere = await second.waitOverlay((o) => o.shown && o.button !== null, "Use here");
+  ok("a second page says matrix-rat is open elsewhere and offers Use here, running nothing",
+    !!elsewhere?.shown && elsewhere.text.includes("open in another tab or window") &&
+    elsewhere.button === "Use here" && !elsewhere.grid, elsewhere?.text ?? "no overlay");
+  await second.screenshot("10-elsewhere.png");
+  await second.clickOverlayButton();
+  const tookOver = await second.waitFor(synced, "the session in the second page", 60000);
+  ok("Use here: the second page runs the session", tookOver && !(await second.overlay()).shown);
+  const stopped = await page.waitOverlay((o) => o.shown, "the first page's stop");
+  ok("the first page stopped and says so, with Reload",
+    !!stopped?.shown && stopped.text.includes("this page stopped") && stopped.linkText === "Reload" &&
+    stopped.button === null, stopped?.text ?? "no overlay");
+  const moved = await second.eval(read);
+  if (moved.r?.tokens) secret(moved.r.tokens.access, moved.r.tokens.refresh);
+  ok("the session went over as it was: the same device, stores and passphrase",
+    moved.r?.device === record?.device && moved.r?.store === record?.store &&
+    moved.p === passphrase && !!moved.r?.tokens?.access && !moved.r?.soft_logout);
+  await sleep(2000);
+  await page.screenshot("10-stopped.png");
+  await second.screenshot("10-taken-over.png");
+  // The second page goes; Reload on the first: the session is its own again.
+  await second.close();
+  await page.navigate(sessionUrl);
+  ok("Reload on the first page, the second gone: the session runs there again",
+    await page.waitFor(synced, "the session back in the first page", 60000));
+
+  // A soft logout's mark (as mark_soft_logout writes it): the next start asks to log in
+  // again, and the same device and stores are kept.
+  await page.eval(`(() => { const r = JSON.parse(localStorage.getItem('mr.session'));
+    r.soft_logout = true; delete r.tokens; localStorage.setItem('mr.session', JSON.stringify(r)); return true; })()`);
+  await page.navigate(sessionUrl);
+  ok("a soft logout's mark asks to log in again", await page.waitText("Re-authenticate session", 60000));
+  await page.screenshot("9-reauth.png");
+  await page.type("alicepass");
+  await page.key("Enter", "Enter", 13);
+  const back = await page.waitFor(synced, "the sync after logging in again", 60000);
+  const renewed = await page.eval(read);
+  if (renewed.r?.tokens) secret(renewed.r.tokens.access, renewed.r.tokens.refresh);
+  ok("logging in again keeps the device and the stores; the mark goes", back &&
+    renewed.r?.device === record?.device && renewed.r?.store === record?.store &&
+    !renewed.r?.soft_logout && !!renewed.r?.tokens?.access && renewed.p === passphrase);
+
+  // Logout: the palette's Log out, confirmed. The page reloads itself, and its start
+  // deletes the stores.
+  await page.eval("window.__beforeLogout = 1");
+  await page.key("p", "KeyP", 80, 2);
+  await page.waitText("Command palette");
+  await page.type("log out");
+  await sleep(300);
+  await page.key("Enter", "Enter", 13);
+  await sleep(300);
+  await page.key("Enter", "Enter", 13);
+  await sleep(300);
+  await page.key("Enter", "Enter", 13);
+  let reloaded = false;
+  for (let i = 0; i < 300 && !reloaded; i++) {
+    await sleep(100);
+    reloaded = (await page.eval("document.readyState === 'complete' && window.__beforeLogout === undefined").catch(() => false)) === true;
+  }
+  ok("logout reloads the page", reloaded);
+  ok("after the logout: the login screen", await page.waitText("Log in to Matrix", 60000));
+  const gone = await page.eval(KEPT);
+  ok("the record and the passphrase are gone", !gone.record && !gone.passphrase);
+  let left = [];
+  for (let i = 0; i < 100; i++) {
+    left = (await page.eval(dbs)).filter((n) => n.startsWith("mr-"));
+    if (left.length === 0) break;
+    await sleep(100);
+  }
+  ok("the next start deleted the stores", left.length === 0, `${left.length} left`);
+  await page.screenshot("9-logged-out.png");
+
+  // The re-authenticate form's "Log out" (Esc shows what it loses): a session whose token the
+  // server no longer takes goes, here only. Logged in again first; the server ends that
+  // login (its token logs out), and the soft logout's mark asks for a login again.
+  await page.clearField();
+  await page.type(homeserver);
+  await page.key("Tab", "Tab", 9);
+  await page.type("alice");
+  await page.key("Tab", "Tab", 9);
+  await page.type("alicepass");
+  await page.key("Enter", "Enter", 13);
+  ok("logged in again for the re-authenticate form's Log out",
+    await page.waitFor(synced, "the synced room list", 60000));
+  const last = await page.eval(read);
+  if (last.r?.tokens) secret(last.r.tokens.access, last.r.tokens.refresh, last.r.store);
+  if (last.p) secret(last.p);
+  await page.eval(`(() => { const r = JSON.parse(localStorage.getItem('mr.session'));
+    window.__token = r.tokens.access; r.soft_logout = true; delete r.tokens;
+    localStorage.setItem('mr.session', JSON.stringify(r)); return true; })()`);
+  const token = await page.eval("window.__token");
+  await page.navigate(sessionUrl);
+  ok("the mark asks to log in again; the form offers Log out",
+    (await page.waitText("Re-authenticate session", 60000)) && (await page.text()).includes("Log out"));
+  const ended = await page.eval(`fetch('/_matrix/client/v3/logout', { method: 'POST',
+    headers: { Authorization: 'Bearer ' + ${JSON.stringify(token)}, 'Content-Type': 'application/json' },
+    body: '{}' }).then((r) => r.ok)`);
+  info(`the server ended that login: ${ended}`);
+  await page.eval("window.__beforeLogout = 1");
+  await page.key("Escape", "Escape", 27);
+  ok("Esc shows what Log out loses", (await page.waitText("Log out here?")) &&
+    (await page.text()).includes("backed up"));
+  await page.screenshot("11-reauth-logout.png");
+  // Esc then Enter never logs out: Enter is the form's own login again (an empty
+  // password here, which the server refuses).
+  await page.key("Enter", "Enter", 13);
+  await sleep(500);
+  await page.waitFor((t) => !t.includes("Re-authenticating"), "the login again's answer", 30000);
+  const stayed = (await page.eval("window.__beforeLogout").catch(() => undefined)) === 1;
+  const still = await page.eval(KEPT);
+  ok("Esc then Enter does not log out", stayed && still.record && still.passphrase &&
+    (await page.text()).includes("Re-authenticate session"));
+  // Tab to "Log out" (its footer says so), then Enter.
+  for (let i = 0; i < 4 && !(await page.text()).includes("Enter log out"); i++) {
+    await page.key("Tab", "Tab", 9);
+    await sleep(200);
+  }
+  ok("Tab to Log out: Enter logs out, the footer says", (await page.text()).includes("Enter log out"));
+  await page.screenshot("11-reauth-logout-focused.png");
+  await page.key("Enter", "Enter", 13);
+  let reloadedAgain = false;
+  for (let i = 0; i < 300 && !reloadedAgain; i++) {
+    await sleep(100);
+    reloadedAgain = (await page.eval("document.readyState === 'complete' && window.__beforeLogout === undefined").catch(() => false)) === true;
+  }
+  ok("Log out on the re-authenticate form reloads the page", reloadedAgain);
+  ok("the login screen says the session went here only",
+    (await page.waitText("Log in to Matrix", 60000)) && (await page.waitText("session had expired")));
+  const goneToo = await page.eval(KEPT);
+  ok("the record and the passphrase are gone", !goneToo.record && !goneToo.passphrase);
+  left = [];
+  for (let i = 0; i < 100; i++) {
+    left = (await page.eval(dbs)).filter((n) => n.startsWith("mr-"));
+    if (left.length === 0) break;
+    await sleep(100);
+  }
+  ok("and the next start deleted its stores", left.length === 0, `${left.length} left`);
+  await page.screenshot("11-logged-out.png");
+} else {
+  info("the session (part 5) needs a session page URL: skipped");
+}
+
+// --- 5b. The browser's answer about notifications, links and copy (step 18, part 1) --
+
+const keyC = (page) => page.key("c", "KeyC", 67, 0, "c");
+
+if (part("links")) {
+  // Granted: the answer is in the row, and a reload finds it already (nothing is asked
+  // again).
+  const page = await Page.open("granted", demoUrl);
+  await page.waitText("Rooms");
+  await page.key("F2", "F2", 113);
+  const allow = (await page.waitText("Allow notifications")) ? await page.find("Allow notifications") : null;
+  ok("not asked yet: the settings offer Allow", !!allow);
+  await send("Browser.grantPermissions", {
+    permissions: ["notifications"], origin: new URL(pageUrl).origin, browserContextId: page.browserContextId,
+  });
+  if (allow) await page.click(allow[0], allow[1]);
+  const said = await page.waitText("allowed", 5000);
+  ok("allowed: the row says so, and Allow is gone", said && !(await page.text()).includes("Allow notifications"));
+  await page.screenshot("9-allowed.png");
+  await page.navigate(demoUrl);
+  await page.waitText("Rooms");
+  await page.key("F2", "F2", 113);
+  const again = await page.waitText("allowed", 5000);
+  ok("after a reload the row already says allowed, with nothing to ask",
+    again && !(await page.text()).includes("Allow notifications"));
+}
+
+if (part("links")) {
+  // A browser without notifications (an iPhone's tab): said, nothing to ask.
+  const page = await Page.open("no-notifications", null);
+  await page.cmd("Page.addScriptToEvaluateOnNewDocument", { source: "delete window.Notification;" });
+  await page.navigate(demoUrl);
+  await page.waitText("Rooms");
+  await page.key("F2", "F2", 113);
+  const said = await page.waitText("not available", 5000);
+  ok("without the Notification API: the row says not available, with no Allow",
+    said && !(await page.text()).includes("Allow notifications"));
+  await page.screenshot("10-no-notifications.png");
+}
+
+if (part("links")) {
+  // Copy where the page has no clipboard (plain http, not a secure context).
+  const plain = new URL(demoUrl);
+  plain.hostname = "plain.test";
+  const page = await Page.open("plain-http", plain.href);
+  await page.waitText("Rooms");
+  const none = await page.eval("!window.isSecureContext && navigator.clipboard === undefined");
+  ok("plain http: the page has no clipboard", none === true);
+  await page.key("ArrowUp", "ArrowUp", 38);
+  await keyC(page);
+  ok("no clipboard: the app says it could not copy", await page.waitText("Could not copy", 5000));
+  ok("and the console names the kind only", consoleLines.some((line) => line.includes("matrix-rat: no clipboard here")));
+  await page.screenshot("11-no-clipboard.png");
+}
+
+if (part("links")) {
+  // Copy that the browser refuses.
+  const page = await Page.open("refused-copy", demoUrl);
+  await page.waitText("Rooms");
+  await page.eval(`Object.defineProperty(navigator, "clipboard", { configurable: true, value: {
+    writeText: () => Promise.reject(new DOMException("secret-clipboard-reason", "NotAllowedError")) } }); true`);
+  await page.key("ArrowUp", "ArrowUp", 38);
+  await keyC(page);
+  ok("a refused copy: the app says it could not copy", await page.waitText("Could not copy", 5000));
+  ok("and the console names the kind, not the reason",
+    consoleLines.some((line) => line.includes("matrix-rat: the browser refused to copy")) &&
+    !consoleLines.some((line) => line.includes("secret-clipboard-reason") || line.includes("NotAllowedError")));
+}
+
+// --- 6. Files in the shell (step 16): picker, drop, paste, too-large, download -------
+
+if (fixturesDir && part("files")) {
+  const page = await Page.open("files", demoUrl);
+  await page.waitText("Rooms");
+  await page.cmd("DOM.enable");
+  await page.cmd("Page.setInterceptFileChooserDialog", { enabled: true });
+
+  // Instrument #file-picker.click() (gesture + attributes) and Blob.prototype.arrayBuffer
+  // (to prove >LARGE_FILE files are never read).
+  await page.eval(`(() => {
+    window.__pickCalls = [];
+    window.__reads = [];
+    const origClick = HTMLInputElement.prototype.click;
+    HTMLInputElement.prototype.click = function () {
+      if (this.id === 'file-picker') {
+        window.__pickCalls.push({
+          active: navigator.userActivation ? navigator.userActivation.isActive : null,
+          accept: this.getAttribute('accept'),
+          multiple: this.multiple,
+        });
+      }
+      return origClick.apply(this, arguments);
+    };
+    const origAb = Blob.prototype.arrayBuffer;
+    Blob.prototype.arrayBuffer = function () {
+      window.__reads.push({ name: typeof this.name === 'string' ? this.name : null, size: this.size });
+      return origAb.apply(this, arguments);
+    };
+    return true;
+  })()`);
+
+  const helloPath = join(fixturesDir, "hello.txt");
+  const secondPath = join(fixturesDir, "second.txt");
+  const avatarPath = join(fixturesDir, "avatar.png");
+  const hugePath = join(fixturesDir, "huge.bin");
+
+  // 6a. Clicking the paperclip opens the hidden file picker inside the gesture;
+  // DOM.setFileInputFiles attaches multiple files to the composer.
+  const clip = await page.find("📎");
+  const chooser1P = waitEvent("Page.fileChooserOpened", (d) => d.sessionId === page.sessionId);
+  if (clip) await page.click(clip[0], clip[1]);
+  const chooser1 = clip ? await chooser1P.catch(() => null) : null;
+  const pick1 = (await page.eval("window.__pickCalls[0]")) ?? null;
+  if (chooser1) {
+    await page.cmd("DOM.setFileInputFiles", {
+      backendNodeId: chooser1.backendNodeId,
+      files: [helloPath, secondPath],
+    });
+  }
+  const pickedBoth = !!chooser1 && (await page.waitFor(
+    (t) => t.includes("hello.txt") && t.includes("second.txt") && t.includes("✕"),
+    "both picked chips",
+  ));
+  ok("file picker: clicking attach opens picker in gesture and attaches multiple files",
+    pickedBoth && chooser1?.mode === "selectMultiple" && pick1?.active === true &&
+      pick1?.accept === null && pick1?.multiple === true,
+    chooser1 ? `mode=${chooser1.mode}, accept=${pick1?.accept}, active=${pick1?.active}` : "no chooser");
+  await page.screenshot("12-files-attached.png");
+
+  // Send the attached chips in the demo so the composer clears, then pick hello.txt a
+  // second time to verify `input.value = ""` lets the same file trigger `change` again.
+  await page.key("Enter", "Enter", 13);
+  await page.waitGone("✕", 5000);
+  const chooser2P = waitEvent("Page.fileChooserOpened", (d) => d.sessionId === page.sessionId);
+  await page.key("a", "KeyA", 65, 1); // Alt-A
+  const chooser2 = await chooser2P.catch(() => null);
+  if (chooser2) {
+    await page.cmd("DOM.setFileInputFiles", {
+      backendNodeId: chooser2.backendNodeId,
+      files: [helloPath],
+    });
+  }
+  const repicked = !!chooser2 && (await page.waitFor(
+    (t) => t.includes("hello.txt") && t.includes("✕"),
+    "hello.txt re-attached",
+  ));
+  ok("file picker: picking the same file a second time still attaches it", repicked);
+
+  // 6b. Cancelling the picker leaves the app and existing chips untouched, and the picker
+  // opens cleanly again afterwards.
+  const beforeCancel = await page.text();
+  const chooser3P = waitEvent("Page.fileChooserOpened", (d) => d.sessionId === page.sessionId);
+  await page.key("a", "KeyA", 65, 1); // Alt-A
+  const chooser3 = await chooser3P.catch(() => null);
+  if (chooser3) {
+    await page.cmd("DOM.setFileInputFiles", { backendNodeId: chooser3.backendNodeId, files: [] });
+    await page.eval("document.getElementById('file-picker').dispatchEvent(new Event('cancel'))");
+  }
+  await sleep(300);
+  const afterCancel = await page.text();
+  const pickerVal = await page.eval("document.getElementById('file-picker').value");
+  ok("file picker: cancel leaves the app as it was",
+    !!chooser3 && afterCancel === beforeCancel && pickerVal === "");
+
+  // Remove the waiting chip (Backspace in an empty composer) before testing drop/paste.
+  await page.key("Backspace", "Backspace", 8);
+  await page.waitGone("✕", 5000);
+
+  // 6c. Avatar picker: opens with accept="image/*" and multiple=false inside the gesture.
+  await page.key("F2", "F2", 113);
+  const profileRow = (await page.waitText("Profile")) ? await page.find("Profile") : null;
+  if (profileRow) await page.click(profileRow[0], profileRow[1]);
+  const avatarField = (await page.waitText("Avatar file")) ? await page.find("Avatar file") : null;
+  const avatarChooserP = waitEvent("Page.fileChooserOpened", (d) => d.sessionId === page.sessionId);
+  if (avatarField) await page.click(avatarField[0], avatarField[1]);
+  const avatarChooser = avatarField ? await avatarChooserP.catch(() => null) : null;
+  const avatarPick = (await page.eval("window.__pickCalls.at(-1)")) ?? null;
+  if (avatarChooser) {
+    await page.cmd("DOM.setFileInputFiles", {
+      backendNodeId: avatarChooser.backendNodeId,
+      files: [avatarPath],
+    });
+  }
+  const avatarReady = !!avatarChooser && (await page.waitText("Picture ready"));
+  ok("avatar picker: opens single image/* picker in gesture and loads picture",
+    avatarReady && avatarChooser?.mode === "selectSingle" && avatarPick?.active === true &&
+      avatarPick?.accept === "image/*" && avatarPick?.multiple === false,
+    avatarPick ? `mode=${avatarChooser?.mode}, accept=${avatarPick.accept}, multiple=${avatarPick.multiple}` : "no chooser");
+  await page.key("Escape", "Escape", 27);
+  await page.waitGone("Avatar file");
+
+  // 6d. Drag and drop: a dropped link (`text/uri-list`) is prevented and ignored (the
+  // page stays where it was, nothing attached or pasted); a dropped file sets
+  // dropEffect="copy", is prevented, and attaches as a chip in the composer.
+  const uriDropResult = await page.eval(`(() => {
+    const term = document.getElementById('term');
+    const desc = Object.getOwnPropertyDescriptor(DataTransfer.prototype, 'dropEffect');
+    const uriDt = new DataTransfer();
+    uriDt.setData('text/uri-list', 'https://example.invalid/leave');
+    uriDt.setData('text/plain', 'https://example.invalid/leave');
+    const uriEffects = [];
+    Object.defineProperty(uriDt, 'dropEffect', {
+      configurable: true,
+      get() { return desc.get.call(this); },
+      set(v) { uriEffects.push(v); desc.set.call(this, v); },
+    });
+    const uriOver = new DragEvent('dragover', { bubbles: true, cancelable: true, dataTransfer: uriDt });
+    term.dispatchEvent(uriOver);
+    const uriDrop = new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: uriDt });
+    term.dispatchEvent(uriDrop);
+    return {
+      overPrevented: uriOver.defaultPrevented,
+      dropPrevented: uriDrop.defaultPrevented,
+      uriEffects,
+      href: location.href,
+    };
+  })()`);
+  await sleep(250);
+  const afterUriDrop = await page.text();
+  ok("drag and drop: a dropped text/uri-list is prevented and leaves the page and app alone",
+    uriDropResult.overPrevented && uriDropResult.dropPrevented &&
+      uriDropResult.uriEffects.includes("none") && uriDropResult.href === demoUrl &&
+      !afterUriDrop.includes("example.invalid") && !afterUriDrop.includes("✕"),
+    JSON.stringify(uriDropResult));
+
+  const dropResult = await page.eval(`(() => {
+    const term = document.getElementById('term');
+    const desc = Object.getOwnPropertyDescriptor(DataTransfer.prototype, 'dropEffect');
+    const fileDt = new DataTransfer();
+    fileDt.items.add(new File(['dropped content\\n'], 'dropped.txt', { type: 'text/plain' }));
+    const dropEffects = [];
+    Object.defineProperty(fileDt, 'dropEffect', {
+      configurable: true,
+      get() { return desc.get.call(this); },
+      set(v) { dropEffects.push(v); desc.set.call(this, v); },
+    });
+    const fileOver = new DragEvent('dragover', { bubbles: true, cancelable: true, dataTransfer: fileDt });
+    term.dispatchEvent(fileOver);
+    const dropEv = new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: fileDt });
+    term.dispatchEvent(dropEv);
+    return {
+      fileOverPrevented: fileOver.defaultPrevented,
+      dropEffects,
+      dropPrevented: dropEv.defaultPrevented,
+    };
+  })()`);
+  const droppedShown = await page.waitFor(
+    (t) => t.includes("dropped.txt") && t.includes("✕"),
+    "dropped.txt chip",
+  );
+  ok("drag and drop: file dragover/drop prevented with copy dropEffect and attached",
+    droppedShown && dropResult.fileOverPrevented &&
+      dropResult.dropEffects.includes("copy") && dropResult.dropPrevented,
+    JSON.stringify(dropResult));
+
+  // 6e. Paste: text-only paste goes to the composer (step 13); a paste carrying a file
+  // (even with accompanying text/plain) attaches only the file as a chip (step 16).
+  const textPastePrevented = await page.eval(`(() => {
+    const textDt = new DataTransfer();
+    textDt.setData('text/plain', 'plain-pasted-text');
+    const textPaste = new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: textDt });
+    document.dispatchEvent(textPaste);
+    return textPaste.defaultPrevented;
+  })()`);
+  const textPasted = await page.waitText("plain-pasted-text", 5000);
+  await page.key("c", "KeyC", 67, 2); // Ctrl-C clears draft
+  await page.waitGone("plain-pasted-text", 5000);
+  const filePastePrevented = await page.eval(`(() => {
+    const fileDt = new DataTransfer();
+    const png = Uint8Array.from(atob('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='), c => c.charCodeAt(0));
+    fileDt.items.add(new File([png], '', { type: 'image/png' }));
+    fileDt.setData('text/plain', 'file-name-must-not-paste');
+    const filePaste = new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: fileDt });
+    document.dispatchEvent(filePaste);
+    return filePaste.defaultPrevented;
+  })()`);
+  const pastedShown = await page.waitFor(
+    (t) => t.includes("image.png") && t.includes("✕"),
+    "pasted image.png chip",
+  );
+  const leakedText = (await page.text()).includes("file-name-must-not-paste");
+  ok("paste: text-only paste reaches composer; file paste attaches image.png without pasting text",
+    textPasted && textPastePrevented && pastedShown && filePastePrevented && !leakedText,
+    `text=${textPasted}, file=${pastedShown}, leakedText=${leakedText}`);
+
+  // 6f. Too-large file (>100 MB): named in UI as too large, NEVER read (0 arrayBuffer calls).
+  await page.eval("window.__reads = []");
+  const hugeChooserP = waitEvent("Page.fileChooserOpened", (d) => d.sessionId === page.sessionId);
+  await page.key("a", "KeyA", 65, 1); // Alt-A
+  const hugeChooser = await hugeChooserP.catch(() => null);
+  if (hugeChooser) {
+    await page.cmd("DOM.setFileInputFiles", {
+      backendNodeId: hugeChooser.backendNodeId,
+      files: [hugePath],
+    });
+  }
+  const hugeToast = !!hugeChooser && (await page.waitText("huge.bin is too large"));
+  const hugeReads = await page.eval("window.__reads.slice()");
+  ok("too-large file (picker): named as too large and never read",
+    hugeToast && hugeReads.length === 0,
+    `reads=${hugeReads.length}`);
+  await page.screenshot("13-too-large.png");
+
+  // Also check a synthetic >100 MB dropped file (150 MB) is refused without reading.
+  await page.eval(`(() => {
+    window.__reads = [];
+    const f = new File(['x'], 'giant.mkv', { type: 'video/x-matroska' });
+    Object.defineProperty(f, 'size', { value: 150000000 });
+    const dt = new DataTransfer();
+    dt.items.add(f);
+    const ev = new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt });
+    document.dispatchEvent(ev);
+    return true;
+  })()`);
+  const giantToast = await page.waitText("giant.mkv is too large");
+  const giantReads = await page.eval("window.__reads.slice()");
+  ok("too-large file (drop): named as too large and never read",
+    giantToast && giantReads.length === 0,
+    `reads=${giantReads.length}`);
+}
+
+// 6g. Download caught via CDP Browser.setDownloadBehavior: filename, exact binary bytes,
+// and delayed URL.revokeObjectURL after the download starts.
+if (downloadsDir && part("download")) {
+  const targetUrl = downloadDemoUrl || demoUrl;
+  const dlPage = await Page.open("download", targetUrl);
+  await dlPage.waitText("Rooms");
+  const hasHook = await dlPage.eval("typeof window.wasmBindings?.smoke_download === 'function'");
+  if (!hasHook) {
+    info("download headless case skipped: build has no smoke-download feature (set SMOKE_DOWNLOAD_DIST)");
+  } else {
+    await send("Browser.setDownloadBehavior", {
+      behavior: "allow",
+      browserContextId: dlPage.browserContextId,
+      downloadPath: downloadsDir,
+      eventsEnabled: true,
+    });
+    await dlPage.eval(`(() => {
+      window.__dl = { created: [], revoked: [], timers: [] };
+      const origCreate = URL.createObjectURL.bind(URL);
+      const origRevoke = URL.revokeObjectURL.bind(URL);
+      const origSetTimeout = window.setTimeout.bind(window);
+      URL.createObjectURL = (blob) => {
+        const u = origCreate(blob);
+        window.__dl.created.push(u);
+        return u;
+      };
+      URL.revokeObjectURL = (u) => {
+        window.__dl.revoked.push(u);
+        return origRevoke(u);
+      };
+      window.setTimeout = (fn, ms, ...args) => {
+        if (typeof ms === 'number' && ms >= 50000) {
+          window.__dl.timers.push({ fn: () => fn(...args), ms });
+          return 0;
+        }
+        return origSetTimeout(fn, ms, ...args);
+      };
+      return true;
+    })()`);
+
+    const payload = Buffer.concat([
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0xff, 0x42]),
+      Buffer.from("matrix-rat browser download check\n", "utf8"),
+    ]);
+    const fileName = "archive-demo.bin";
+    const willBeginP = waitEvent("Browser.downloadWillBegin");
+    const completedP = waitEvent(
+      "Browser.downloadProgress",
+      (d) => d.params.state === "completed" || d.params.state === "canceled",
+    );
+    await dlPage.eval(
+      `window.wasmBindings.smoke_download(${JSON.stringify(fileName)}, "application/octet-stream", new Uint8Array(${JSON.stringify([...payload])}))`,
+    );
+    const willBegin = await willBeginP;
+    const completed = await completedP;
+    const savedPath = join(downloadsDir, fileName);
+    const savedBytes = existsSync(savedPath) ? readFileSync(savedPath) : null;
+    const bytesMatch = savedBytes !== null && savedBytes.equals(payload);
+    const beforeRevoke = await dlPage.eval(
+      "({ created: window.__dl.created.slice(), revoked: window.__dl.revoked.slice(), timerMs: window.__dl.timers.map(t => t.ms) })",
+    );
+    await dlPage.eval("for (const t of window.__dl.timers) t.fn(); true");
+    const afterRevoke = await dlPage.eval("window.__dl.revoked.slice()");
+    const revokedSameUrl =
+      beforeRevoke.created.length === 1 &&
+      beforeRevoke.created[0].startsWith("blob:") &&
+      beforeRevoke.revoked.length === 0 &&
+      beforeRevoke.timerMs.length === 1 &&
+      afterRevoke.length === 1 &&
+      afterRevoke[0] === beforeRevoke.created[0];
+    ok("download: Browser.setDownloadBehavior receives exact filename and binary bytes",
+      willBegin.suggestedFilename === fileName && completed.state === "completed" && bytesMatch,
+      `name=${willBegin.suggestedFilename}, state=${completed.state}, bytes=${savedBytes?.length ?? 0}/${payload.length}`);
+    ok("download: blob URL stays valid until download starts and is revoked on timer",
+      revokedSameUrl,
+      `delay=${beforeRevoke.timerMs.join(",")}ms, revoked=${afterRevoke.length}`);
+  }
+}
+
+// --- 7. The service worker (step 17) -------------------------------------------------
+
+// A built worker's name, version and files (as tools/post_build.py wrote them).
+function workerOf(dir) {
+  const text = readFileSync(`${dir}/sw.js`, "utf8");
+  const build = JSON.parse(text.match(/const BUILD = (".*?");/)?.[1] ?? '""');
+  const files = JSON.parse(text.match(/const FILES = (\[[\s\S]*?\]);\n/)?.[1] ?? "[]");
+  return { build, files, version: build.slice(0, build.lastIndexOf("-")) };
+}
+// Every file of a build, as the worker names them.
+function filesOf(dir) {
+  return readdirSync(dir, { recursive: true })
+    .filter((file) => statSync(`${dir}/${file}`).isFile())
+    .map((file) => `./${file.split("\\").join("/")}`)
+    .sort();
+}
+const integrity = (file) => `sha384-${createHash("sha384").update(readFileSync(file)).digest("base64")}`;
+// The check's own addresses on the server (check/serve.py), asked from here, not the page.
+const server = async (what) => (await fetch(new URL(what, pageUrl))).json();
+// The paths asked of the server since the last call (each entry is "<path> <status>").
+const requests = async () => (await server("__requests")).map((entry) => entry.split(" ")[0]);
+// The worker's caches as a page sees them: each one's name and the addresses kept in it.
+const CACHES = `(async () => { const all = {}; for (const name of await caches.keys())
+  all[name] = (await (await caches.open(name)).keys()).map((r) => r.url).sort(); return all; })()`;
+const REGISTRATION = `navigator.serviceWorker.getRegistration().then((r) => r ? { scope: r.scope,
+  active: r.active?.state ?? null, waiting: !!r.waiting, installing: r.installing?.state ?? null,
+  viaCache: r.updateViaCache } : null)`;
+const prefix = `matrix-rat ${pageUrl} `;
+const addresses = (built) => built.files.map(([path]) => new URL(path, pageUrl).href).sort();
+const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+const origin = new URL(pageUrl).origin;
+const homeserver = new URL("_matrix/client/versions", pageUrl).href;
+const VERSIONS = `fetch(${JSON.stringify(homeserver)}, { cache: "no-store" }).then((r) => r.json()).then(() => "answered", () => "failed")`;
+
+if (part("worker")) {
+  const dist = process.env.SMOKE_DIST;
+  const next = process.env.SMOKE_NEXT || null;
+  const built = workerOf(dist);
+  const onDisk = filesOf(dist).filter((file) => file !== "./sw.js");
+  const listed = built.files.map(([path]) => path);
+  const wrong = built.files.filter(([path, sri]) => !onDisk.includes(path) || integrity(`${dist}/${path}`) !== sri);
+  ok("the build wrote its name and every file of it, with its integrity, into the worker",
+    /^\d+\.\d+\.\d+(-[\w.]+)?-[0-9a-f]{16}$/.test(built.build) && same(listed, onDisk) && wrong.length === 0,
+    `${built.build}: ${listed.join(" ")}`);
+  const own = new Set([new URL(pageUrl).pathname, ...built.files.map(([path]) => new URL(path, pageUrl).pathname)]);
+  const barText = (b) => `matrix-rat ${b.version}`;
+
+  const page = await Page.open("worker", demoUrl);
+  await page.cmd("ServiceWorker.enable");
+  await page.waitText("Rooms");
+  let registration = null;
+  for (let i = 0; i < 150 && registration?.active !== "activated"; i++) {
+    await sleep(100);
+    registration = await page.eval(REGISTRATION);
+  }
+  ok("the worker registers for the page's directory, its file never from the HTTP cache, and activates",
+    registration?.scope === pageUrl && registration.viaCache === "none" && registration.active === "activated",
+    JSON.stringify(registration));
+  ok("the first visit stays the network's: the worker does not take the page over",
+    (await page.eval("navigator.serviceWorker.controller === null")) === true);
+  let kept = await page.eval(CACHES);
+  ok("the build's files are kept in one cache named for the build, under their own addresses only",
+    same(Object.keys(kept), [prefix + built.build]) && same(kept[prefix + built.build], addresses(built)),
+    Object.entries(kept).map(([name, urls]) => `${name.slice(prefix.length)}: ${urls.length} files`).join(", "));
+
+  // Loaded again: the worker controls the page and gives it every file of the build.
+  await server("__requests");
+  page.responses();
+  await page.navigate(demoUrl);
+  const drawn = await page.waitText("Rooms");
+  const controlled = await page.eval("navigator.serviceWorker.controller !== null");
+  const got = page.responses().filter((r) => r.origin === origin && own.has(r.path));
+  const asked = (await requests()).filter((path) => own.has(path));
+  ok("loaded again, the page is the worker's: every file of the build from its cache, none from the server",
+    drawn && controlled && got.length >= 5 && got.every((r) => r.fromWorker) &&
+      got.some((r) => r.path.endsWith(".wasm")) && asked.length === 0,
+    `from the worker: ${got.filter((r) => r.fromWorker).map((r) => r.path).join(" ")}; ` +
+      `from the server: ${asked.join(" ") || "none"}`);
+
+  // The homeserver's address (here the server's /_matrix/, as behind trunk serve's proxy):
+  // the same origin, not a file of the build.
+  page.responses();
+  const twice = [await page.eval(VERSIONS), await page.eval(VERSIONS)];
+  const matrixGot = page.responses().filter((r) => r.path === new URL(homeserver).pathname);
+  const matrixAsked = (await requests()).filter((path) => path === new URL(homeserver).pathname);
+  ok("a request to the homeserver's address passes through the worker to the network",
+    same(twice, ["answered", "answered"]) && matrixGot.length === 2 && matrixGot.every((r) => !r.fromWorker) &&
+      matrixAsked.length === 2,
+    `${matrixAsked.length} of 2 reached the server, ${matrixGot.filter((r) => r.fromWorker).length} answered by the worker`);
+
+  // Another origin, from a page in the worker's scope that is not a file of the build
+  // (and has no content security policy, which would refuse the request before any worker
+  // saw it).
+  page.responses();
+  await page.navigate(new URL("passthrough-check", pageUrl).href);
+  const pageGot = page.responses().filter((r) => r.path === "/passthrough-check");
+  const inScope = await page.eval("navigator.serviceWorker.controller !== null");
+  const otherUrl = new URL("other", process.env.SMOKE_OTHER).href;
+  const otherAnswer = await page.eval(`fetch(${JSON.stringify(otherUrl)}, { cache: "no-store" }).then((r) => r.text(), () => "failed")`);
+  const otherGot = page.responses().filter((r) => r.origin === new URL(otherUrl).origin);
+  const otherAsked = await requests();
+  ok("a page that is not the build's, and a request to another origin, pass through the worker",
+    inScope && pageGot.length === 1 && !pageGot[0].fromWorker && otherAnswer === "from the other origin" &&
+      otherGot.length === 1 && !otherGot[0].fromWorker &&
+      otherAsked.includes("/passthrough-check") && otherAsked.includes("other:/other"),
+    `controlled: ${inScope}; the page and the other origin answered by the worker: ` +
+      `${pageGot.filter((r) => r.fromWorker).length + otherGot.filter((r) => r.fromWorker).length}`);
+
+  // A login's answer comes back as the page's address with ?code=…&state=…: the page loads
+  // from the cache, and no cache ever holds such an address.
+  page.responses();
+  await page.navigate(new URL("?code=x&state=y", pageUrl).href);
+  const answerGot = page.responses().filter((r) => r.path === new URL(pageUrl).pathname);
+  let answerBar = await page.update();
+  for (let i = 0; i < 100 && answerBar.version !== barText(built); i++) {
+    await sleep(100);
+    answerBar = await page.update();
+  }
+  // Step 11's start takes the answer out of the address (no login of this tab is under
+  // way: it says so) while the page itself comes from the worker.
+  const answerNamed = await page.waitText("No OAuth login was started here");
+  const answerSearch = await page.eval("location.search");
+  kept = await page.eval(CACHES);
+  const keys = Object.values(kept).flat();
+  ok("the address of a login's answer loads the page from the cache, is cleaned by the start, and no cache holds it",
+    answerGot.length === 1 && answerGot[0].fromWorker && answerBar.version === barText(built) &&
+      answerNamed && answerSearch === "" &&
+      keys.length > 0 && keys.every((key) => !key.includes("code=") && !key.includes("?") && !key.includes("#")),
+    `${answerBar.version}; the address's query: ${answerSearch === "" ? "gone" : "kept"}; ${keys.length} kept addresses, none with a query`);
+
+  // Offline: the network cut for the page; it starts again from the cache. Matrix needs
+  // the network.
+  await server("__requests");
+  cut = true;
+  const network = (offline) => page.cmd("Network.emulateNetworkConditions",
+    { offline, latency: 0, downloadThroughput: -1, uploadThroughput: -1 });
+  await network(true);
+  await page.navigate(demoUrl);
+  const offlineDrawn = await page.waitText("Rooms");
+  const offlineBar = await page.update();
+  const offlineMatrix = await page.eval(VERSIONS);
+  const reached = await requests();
+  await page.screenshot("9-offline.png");
+  await network(false);
+  cut = false;
+  ok("offline, a reload starts the demo from the cache; the homeserver cannot be reached",
+    offlineDrawn && offlineBar.version === barText(built) && offlineMatrix === "failed" &&
+      reached.filter((path) => path !== "/sw.js").length === 0,
+    `${offlineBar.version}; the homeserver: ${offlineMatrix}; reached the server: ${reached.join(" ") || "nothing"}`);
+
+  // From one build to the next (check/next-build.sh): a second tab, then the next build at
+  // the same address.
+  if (next) {
+    const nextBuilt = workerOf(next);
+    const second = await Page.open("worker, second tab", demoUrl, 1280, 800, "dark", page.context);
+    const drawn = [await second.waitText("Rooms")];
+    await page.navigate(demoUrl);
+    drawn.push(await page.waitText("Rooms"));
+    await server("__requests");
+    await server("__swap");
+    // The next build's .wasm is held back, so its worker is still installing while the
+    // pages start to watch it (a real network: the files take seconds to come).
+    await server("__hold_wasm");
+    let installing = null;
+    let midBar = null;
+    try {
+      // The next page load asks for the worker's file: the next build's.
+      await second.navigate(demoUrl);
+      drawn.push(await second.waitText("Rooms"));
+      for (let i = 0; i < 150 && (installing === null || installing.installing === null); i++) {
+        await sleep(100);
+        installing = await second.eval(REGISTRATION);
+      }
+      // This tab starts after the worker's `updatefound`: it finds the worker installing.
+      await page.navigate(demoUrl);
+      drawn.push(await page.waitText("Rooms"));
+      await sleep(500);
+      installing = await page.eval(REGISTRATION);
+      midBar = await page.update();
+    } finally {
+      await server("__release_wasm");
+    }
+    ok("a page that starts while the next build is still installing does not offer it yet",
+      installing?.installing !== null && !installing.waiting && midBar?.button === null,
+      JSON.stringify(installing));
+    const offered = async (tab) => {
+      let bar = await tab.update();
+      for (let i = 0; i < 300 && bar.button === null; i++) {
+        await sleep(100);
+        bar = await tab.update();
+      }
+      return bar;
+    };
+    const offer = await offered(page);
+    if (offer.button === null) {
+      info(`registration: ${JSON.stringify(await page.eval(REGISTRATION))}`);
+      info(`asked of the server since the swap: ${(await server("__requests")).join(" ")}`);
+      info(`the worker's versions: ${workerLog.join("; ")}`);
+    }
+    ok("the next build's worker installs and waits, and the bar offers it once it has installed (both tabs drawn)",
+      offer.shown && offer.text === "Update available, reload?" && offer.button === "Reload" &&
+        offer.version === barText(built) && drawn.every(Boolean),
+      `${offer.version} | ${offer.text} [${offer.button}]`);
+    // Without an offer the rest cannot be checked.
+    if (offer.button !== null) {
+      await page.screenshot("10-update-offered.png");
+      // On a phone: a finger as the pointer, 360 px wide. The version gives way; the prompt
+      // and its button stay whole, in a taller bar and a button that can be tapped; the
+      // note's gap is gone (it has no text).
+      await page.cmd("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 5 });
+      await page.cmd("Emulation.setDeviceMetricsOverride", { width: 360, height: 640, deviceScaleFactor: 1, mobile: true });
+      await sleep(500);
+      const narrow = await page.eval(`(() => { const b = document.getElementById('bar-reload').getBoundingClientRect();
+        const t = document.getElementById('bar-update-text').getBoundingClientRect();
+        const bar = document.getElementById('bar').getBoundingClientRect();
+        const hit = document.elementFromPoint(b.left + b.width / 2, b.top + b.height / 2);
+        return { left: t.left, right: b.right, width: innerWidth, height: b.height, bar: bar.height,
+          coarse: matchMedia('(pointer: coarse)').matches,
+          note: getComputedStyle(document.getElementById('bar-note')).display, hit: hit?.id ?? null }; })()`);
+      const phone = await page.waitGeometry(fits);
+      ok("on a phone's width the prompt and its button fit in the bar, and the button can be tapped",
+        narrow.left >= 0 && narrow.right <= narrow.width && narrow.coarse === true &&
+          Math.abs(narrow.bar - 32) < 0.5 && narrow.height >= 28 && narrow.note === "none" &&
+          narrow.hit === "bar-reload" && fits(phone), JSON.stringify(narrow));
+      await page.screenshot("10-update-phone.png");
+      await page.cmd("Emulation.setTouchEmulationEnabled", { enabled: false });
+      await page.size(1280, 800);
+      await sleep(500);
+      const desktop = await page.eval(`({ bar: document.getElementById('bar').getBoundingClientRect().height,
+        button: document.getElementById('bar-reload').getBoundingClientRect().height,
+        coarse: matchMedia('(pointer: coarse)').matches })`);
+      ok("on a desktop the bar stays 20 px and the button 16 px",
+        desktop.coarse === false && Math.abs(desktop.bar - 20) < 0.5 && Math.abs(desktop.button - 16) < 0.5,
+        JSON.stringify(desktop));
+      const secondOffer = await offered(second);
+      ok("the other tab offers it too", secondOffer.button === "Reload" && secondOffer.version === barText(built),
+        `${secondOffer.version} | ${secondOffer.text}`);
+      kept = await page.eval(CACHES);
+      ok("while it waits, both builds are kept", same(Object.keys(kept).sort(), [prefix + built.build, prefix + nextBuilt.build].sort()) &&
+        same(kept[prefix + nextBuilt.build], addresses(nextBuilt)),
+        Object.keys(kept).map((name) => name.slice(prefix.length)).join(", "));
+
+      // Never by itself: loaded again without Reload, the page still runs the first build.
+      await sleep(1000);
+      await page.navigate(demoUrl);
+      const stillDrawn = await page.waitText("Rooms");
+      const still = await offered(page);
+      const waiting = (await page.eval(REGISTRATION))?.waiting === true;
+      ok("the new build never takes over by itself: loaded again, the page runs the first build and offers the next",
+        stillDrawn && still.version === barText(built) && still.button === "Reload" && waiting,
+        `${still.version} | waiting: ${waiting}`);
+
+      // Keys on the focused Reload button are the button's, not the app's: Escape only
+      // lets go of it (the help behind stays), and Enter presses it.
+      await page.key("F1", "F1", 112);
+      const helpOpen = await page.waitText("This help");
+      await page.eval("document.getElementById('bar-reload').focus()");
+      await page.key("Escape", "Escape", 27);
+      await sleep(300);
+      const blurred = await page.eval("document.activeElement?.id !== 'bar-reload'");
+      const helpStays = (await page.text()).includes("This help");
+      ok("Escape on the focused Reload button lets go of it and does not reach the app",
+        helpOpen && blurred === true && helpStays, `blurred: ${blurred}, the help stays: ${helpStays}`);
+      await page.key("Escape", "Escape", 27);
+      await page.waitGone("This help");
+
+      // Reload, in the bar, from the keyboard: the page loads again in the next build, and
+      // so does the other tab.
+      await page.eval("document.getElementById('bar-reload').focus()");
+      await page.key("Enter", "Enter", 13, 0, "\r");
+      const updated = async (tab) => {
+        let bar = null;
+        for (let i = 0; i < 300 && bar?.version !== barText(nextBuilt); i++) {
+          await sleep(100);
+          bar = await tab.update().catch(() => null);
+        }
+        return bar ?? { version: "none", shown: false };
+      };
+      const after = await updated(page);
+      const afterDrawn = await page.waitText("Rooms");
+      ok("Reload brings the next build: the bar's version changes, the prompt is gone",
+        after.version === barText(nextBuilt) && !after.shown && afterDrawn, `${offer.version} -> ${after.version}`);
+      await page.screenshot("11-updated.png");
+      const secondAfter = await updated(second);
+      ok("the other tab follows: it loads again in the next build", secondAfter.version === barText(nextBuilt) && !secondAfter.shown,
+        secondAfter.version);
+      kept = await page.eval(CACHES);
+      ok("the first build's cache is gone", same(Object.keys(kept), [prefix + nextBuilt.build]) &&
+        same(kept[prefix + nextBuilt.build], addresses(nextBuilt)),
+        Object.keys(kept).map((name) => name.slice(prefix.length)).join(", "));
+    }
+  } else {
+    info("no SMOKE_NEXT: the update from one build to the next is not checked");
+  }
+}
+
 // --- The console -----------------------------------------------------------------
 
-const bad = consoleLines.filter((line) => /exception|csp-violation|panic|\[error\]|browser error/i.test(line));
+// The network cut on purpose (section 5): the homeserver's request fails, as it should.
+const expected = (line) => line.startsWith("[offline] ") && /ERR_INTERNET_DISCONNECTED|Failed to fetch/i.test(line);
+const bad = consoleLines.filter((line) => !expected(line) && /exception|csp-violation|panic|\[error\]|(?:browser|worker) error/i.test(line));
 ok("no exception, CSP violation, panic or error on the console", bad.length === 0);
+// The browser's lines of failed requests: only the Matrix API's answers that something
+// is not there (the SDK asks for the secret storage's key, which a new account has not).
+// (And, while the network is cut on purpose, its own failures.)
+const unexpected = networkLines.filter((line) => line.level === "error" &&
+  !(line.text.includes("status of 404") && line.path.startsWith("/_matrix/client/")) &&
+  !(line.offline && /ERR_INTERNET_DISCONNECTED|Failed to fetch/i.test(line.text)));
+ok("failed requests: only the Matrix API's 404s", unexpected.length === 0,
+  `${networkLines.length} line(s) of the browser's`);
+const leaked = secrets.filter((value) => value && consoleLines.some((line) => line.includes(value)));
+ok("the console names no password, token, passphrase, store, account or device",
+  leaked.length === 0, `${secrets.filter(Boolean).length} values looked for`);
+const inAddresses = hidden.filter((value) => value && networkUrls.some((url) => url.includes(value)));
+ok("no password, token, passphrase or store in an address asked for", inAddresses.length === 0);
 console.log("console:");
 for (const line of consoleLines) console.log(`  ${line}`);
 

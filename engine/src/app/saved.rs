@@ -803,6 +803,7 @@ impl App {
 
     fn reminders_notify(&self) -> bool {
         self.notify_mode != crate::notify::NotifyMode::Off
+            && self.notifications_allowed()
             && !self.do_not_disturb
             && !self.logged_out
     }
