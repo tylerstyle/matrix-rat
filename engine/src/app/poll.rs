@@ -246,7 +246,6 @@ impl App {
         };
         let slot = form.current_slot();
         match (code, mods) {
-            (KeyCode::Esc, _) => self.modal = None,
             (KeyCode::Tab, KeyModifiers::NONE) | (KeyCode::Down, KeyModifiers::NONE) => {
                 form.step(1);
             }
@@ -488,7 +487,7 @@ impl App {
             return;
         };
         match (code, mods) {
-            (KeyCode::Esc | KeyCode::Char('q'), KeyModifiers::NONE) => self.modal = None,
+            (KeyCode::Char('q'), KeyModifiers::NONE) => self.modal = None,
             (KeyCode::Up | KeyCode::Char('k'), KeyModifiers::NONE) | (KeyCode::BackTab, _) => {
                 popup.step(-1);
             }

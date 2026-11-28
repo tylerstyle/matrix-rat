@@ -279,7 +279,6 @@ impl App {
                     reason = "input events stand in for the terminal's (crate::input)"
                 )]
                 match code {
-                    KeyCode::Esc => Some(Click::Cancel),
                     KeyCode::Up => {
                         popup.step(sessions, -1);
                         None
@@ -318,7 +317,6 @@ impl App {
                     reason = "input events stand in for the terminal's (crate::input)"
                 )]
                 match code {
-                    KeyCode::Esc => Some(Click::Cancel),
                     _ if rename.request.is_some() => None,
                     KeyCode::Enter => Some(Click::Confirm),
                     _ => {
@@ -335,7 +333,6 @@ impl App {
                     reason = "input events stand in for the terminal's (crate::input)"
                 )]
                 match code {
-                    KeyCode::Esc => Some(Click::Cancel),
                     _ if sign_out.request.is_some() => None,
                     KeyCode::Enter if sign_out.typing() => Some(Click::Confirm),
                     _ if sign_out.typing() => {
@@ -542,7 +539,6 @@ impl App {
                     reason = "input events stand in for the terminal's (crate::input)"
                 )]
                 let click = match code {
-                    KeyCode::Esc => Some(Click::Cancel),
                     KeyCode::Enter => Some(popup.focused()),
                     KeyCode::Tab | KeyCode::Right | KeyCode::Down => {
                         popup.step_for(1, self.platform);
@@ -583,7 +579,6 @@ impl App {
             reason = "input events stand in for the terminal's (crate::input)"
         )]
         let click = match code {
-            KeyCode::Esc => Some(Click::Cancel),
             _ if busy => None,
             KeyCode::Tab | KeyCode::Down => {
                 step(focus, 1);

@@ -44,7 +44,6 @@ impl App {
         let page = popup.page.max(1) as isize;
         let plain = !mods.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
         match (code, mods) {
-            (KeyCode::Esc, _) => self.keywords_escape(),
             (KeyCode::Enter, _) => self.add_keyword(),
             (KeyCode::Delete, _) if plain => self.remove_keyword(None),
             (KeyCode::Up, _) | (KeyCode::Char('p'), KeyModifiers::CONTROL) => popup.step(-1),

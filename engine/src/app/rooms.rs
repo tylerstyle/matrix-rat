@@ -368,9 +368,6 @@ impl App {
         let Some(Modal::New(popup)) = &mut self.modal else {
             return;
         };
-        if code == KeyCode::Esc {
-            return self.manage_escape();
-        }
         if popup.busy.is_some() {
             return;
         }
@@ -1155,9 +1152,6 @@ impl App {
         let Some(Modal::RoomInfo(info)) = &mut self.modal else {
             return;
         };
-        if code == KeyCode::Esc {
-            return self.manage_escape();
-        }
         if info.setting_view.is_some() {
             return self.on_setting_view_key(code, mods);
         }

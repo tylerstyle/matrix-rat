@@ -190,7 +190,6 @@ impl App {
         };
         let page = palette.rows.max(1) as isize;
         match (code, mods) {
-            (KeyCode::Esc, _) => self.close_palette(),
             (KeyCode::Char('p'), m) if m == KeyModifiers::CONTROL => self.close_palette(),
             (KeyCode::Up, _) => palette.step(-1),
             (KeyCode::Down, _) => palette.step(1),

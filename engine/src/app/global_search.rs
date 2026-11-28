@@ -156,7 +156,7 @@ impl App {
         let toggle_key = (mods.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
             || matches!(code, KeyCode::F(_)))
             && self.keymap.lookup(Context::Global, key) == Some(Action::SearchEverywhere);
-        if code == KeyCode::Esc || toggle_key {
+        if toggle_key {
             self.close_global_search();
             return;
         }

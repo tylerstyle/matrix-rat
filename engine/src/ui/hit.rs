@@ -93,6 +93,9 @@ pub enum HitId {
     /// The dimmed area around an overlay; clicking it closes the overlay.
     Backdrop,
     Overlay,
+    /// The `Esc` part of a popup's (or the help overlay's) footer; tapping it does
+    /// what `Esc` does there.
+    PopupEscape,
     /// The picture of the message at this index.
     Image(usize),
     /// The play badge / summary line of an audio, voice, or video message.

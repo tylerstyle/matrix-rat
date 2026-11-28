@@ -404,7 +404,7 @@ impl App {
             reason = "input events stand in for the terminal's (crate::input)"
         )]
         match code {
-            KeyCode::Esc | KeyCode::Left => self.modal = None,
+            KeyCode::Left => self.modal = None,
             KeyCode::Up | KeyCode::BackTab => menu.step(-1),
             KeyCode::Down | KeyCode::Tab => menu.step(1),
             KeyCode::Home | KeyCode::PageUp => menu.select(0),

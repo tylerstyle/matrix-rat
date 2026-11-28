@@ -109,10 +109,6 @@ impl App {
         };
         let page = popup.page.max(1) as isize;
         match (code, mods) {
-            (KeyCode::Esc, _) => {
-                self.modal = None;
-                return;
-            }
             // Typing goes to the filter, so the switch is on Tab.
             (KeyCode::Tab | KeyCode::BackTab, _) => {
                 self.toggle_threads_mine();

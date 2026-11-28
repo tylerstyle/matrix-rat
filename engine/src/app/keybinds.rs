@@ -22,12 +22,18 @@ impl App {
     }
 
     pub(super) fn on_keybinds_key(&mut self, raw_key: KeyEvent, code: KeyCode, mods: KeyModifiers) {
+        // When called directly from `on_key` during capture, plain Esc cancels through
+        // `close_modal()` while modified Esc can still be captured as a binding.
+        if code == KeyCode::Esc && mods == KeyModifiers::NONE {
+            self.close_modal();
+            return;
+        }
         let Some(Modal::Keybinds(mut editor)) = self.modal.take() else {
             return;
         };
         let keep_open = match editor.stage {
             EditorStage::Capture => {
-                self.handle_capture_key(&mut editor, raw_key, code, mods);
+                self.handle_capture_key(&mut editor, raw_key);
                 true
             }
             EditorStage::Conflict {
@@ -36,7 +42,7 @@ impl App {
                 displaced,
             } => {
                 match (code, mods) {
-                    (KeyCode::Esc, _) | (KeyCode::Char('n'), KeyModifiers::NONE) => {
+                    (KeyCode::Char('n'), KeyModifiers::NONE) => {
                         editor.stage = EditorStage::Browse;
                         editor.feedback = None;
                     }
@@ -62,7 +68,7 @@ impl App {
     ) -> bool {
         let plain = mods.is_empty();
         match (code, plain) {
-            (KeyCode::Esc | KeyCode::F(2), _) => return false,
+            (KeyCode::F(2), _) => return false,
             (KeyCode::Up | KeyCode::BackTab, _) => editor.step(-1),
             (KeyCode::Down | KeyCode::Tab, _) => editor.step(1),
             (KeyCode::PageUp, _) => editor.step(-10),
@@ -97,18 +103,7 @@ impl App {
         true
     }
 
-    fn handle_capture_key(
-        &mut self,
-        editor: &mut Editor,
-        raw_key: KeyEvent,
-        code: KeyCode,
-        mods: KeyModifiers,
-    ) {
-        if (code, mods) == (KeyCode::Esc, KeyModifiers::NONE) {
-            editor.stage = EditorStage::Browse;
-            editor.feedback = None;
-            return;
-        }
+    fn handle_capture_key(&mut self, editor: &mut Editor, raw_key: KeyEvent) {
         let Some(cur) = editor.current_row() else {
             editor.stage = EditorStage::Browse;
             return;
