@@ -1602,7 +1602,7 @@ impl Timelines {
                 size,
                 full,
             } => self.media.fetch(key, *media, size, full),
-            MatrixCmd::SaveFile { file, dir, open } => self.media.save(file, dir, open),
+            MatrixCmd::SaveFile { file, to, open } => self.media.save(file, to, open),
             MatrixCmd::FetchAudio { id, file, dir } => self.media.fetch_audio(id, file, dir),
             MatrixCmd::CancelAudio => self.media.cancel_audio(),
             MatrixCmd::FetchSpeech { id, file, dir } => self.media.fetch_speech(id, file, dir),

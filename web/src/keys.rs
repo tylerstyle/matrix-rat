@@ -1,9 +1,11 @@
 //! The keyboard: a `keydown` event, field by field, into the engine's key
 //! (docs/WEB-PHASE-2.md §2, "Keys and mouse"), as a terminal would have sent it.
 //!
-//! What a desktop needs for the demo (step 10). Step 13 completes it; the rule for which
-//! chords stay the browser's ([`browser_keeps`]) is a fixed list here, until the shell can
-//! ask the engine whether it binds a key to an action the browser shows.
+//! Whether a translated key stops the browser's own action (`preventDefault`) and goes to
+//! the app is decided by [`accepts`] together with the engine's `App::binds`: only keys
+//! bound in the current screen to an action not hidden in the browser (plus plain typing
+//! and navigation) are taken, while paste chords (`Ctrl-V` / `Ctrl-Shift-V`) always stay
+//! with the browser so the `paste` event fires.
 
 use matrix_rat_engine::engine::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
@@ -31,13 +33,16 @@ pub struct KeyDown<'a> {
     pub repeat: bool,
 }
 
-/// The engine's key for a `keydown`, or `None` where the key is not the app's: the
-/// browser does what it does with it, and the shell leaves the event alone. For every
-/// key that goes to the app the shell stops the browser's own action (Tab moving the
-/// focus, Space scrolling, Alt opening a menu).
+/// The engine's key for a `keydown`, or `None` where the key cannot be an app key (IME
+/// composition, Meta chords, lone modifiers, media keys). Whether the browser's own
+/// action is stopped (`preventDefault`) and the key delivered is decided by [`accepts`]
+/// with the engine's `App::binds`.
 ///
-/// - Input methods (`Dead`, `Process`, `keyCode` 229, `isComposing`) are skipped: they go
-///   through the text field (step 15).
+/// - Input methods (`Process`, `keyCode` 229, `isComposing`, and non-Alt `Dead`) are
+///   skipped: they go through the text field (step 15).
+/// - macOS's Option dead keys (Option-E, -U, -N, -I send `key` `"Dead"` with `altKey`,
+///   no AltGr and no active composition, and on Chromium also `keyCode` 229) are recovered
+///   from `code` as Alt with that letter.
 /// - Meta (Cmd) chords stay the browser's: copy, paste, tabs.
 /// - Ctrl with a letter is the lower-case letter with `CONTROL`, also where the layout
 ///   puts another letter there (Ctrl-C on a Russian layout).
@@ -49,23 +54,30 @@ pub struct KeyDown<'a> {
 /// - Shift stays on a character, as a terminal reports it (the key map ignores it there);
 ///   Shift-Tab is `BackTab`.
 pub fn key_event(down: &KeyDown) -> Option<KeyEvent> {
-    let composing = down.composing || down.key_code == 229;
-    // Step 13: macOS's Option-E, -U, -N and -I send `key` "Dead" with `altKey` (the
-    // accent they start): with Alt and no AltGr or composition they are Alt-E and so on.
-    if composing || matches!(down.key, "Dead" | "Process" | "Unidentified" | "") {
+    if down.meta || down.composing || matches!(down.key, "Process" | "Unidentified" | "") {
         return None;
     }
-    if down.meta || browser_keeps(down) {
+    let (code, modifiers) = if down.key == "Dead" {
+        // macOS Option-E, -U, -N and -I start a dead-key accent, sending `key == "Dead"`
+        // with `altKey` (and `keyCode == 229` in Chromium) while `isComposing` is false.
+        // Without Alt, or with Ctrl / AltGr, a dead key belongs to the layout / IME.
+        if down.alt && !down.ctrl && !down.alt_graph {
+            (KeyCode::Char(from_code(down.code)?), held(down))
+        } else {
+            return None;
+        }
+    } else if down.key_code == 229 {
         return None;
-    }
-    let (code, modifiers) = match single_char(down.key) {
-        Some(typed) => char_key(down, typed),
-        None => {
-            let code = named(down.key)?;
-            if code == KeyCode::Tab && down.shift {
-                (KeyCode::BackTab, held(down))
-            } else {
-                (code, held(down))
+    } else {
+        match single_char(down.key) {
+            Some(typed) => char_key(down, typed),
+            None => {
+                let code = named(down.key)?;
+                if code == KeyCode::Tab && down.shift {
+                    (KeyCode::BackTab, held(down))
+                } else {
+                    (code, held(down))
+                }
             }
         }
     };
@@ -81,37 +93,34 @@ pub fn key_event(down: &KeyDown) -> Option<KeyEvent> {
     })
 }
 
-/// The chords the browser keeps, which never reach the app: reload, the address bar,
-/// zoom, the developer tools, full screen, switching tabs, paste, and the browser's other
-/// Ctrl letters that the engine binds nothing to; and Ctrl-G, whose action (search
-/// everywhere) the browser hides (§3), so it stays the browser's "find again". Ctrl-N and
-/// Ctrl-W are the app's: Chrome keeps them anyway, Firefox gives them to the page.
-///
-/// A fixed list: §2's rule (the browser's own action stops only for what the engine
-/// binds) needs the engine to say what it binds in the current screen, step 13's.
-pub fn browser_keeps(down: &KeyDown) -> bool {
-    if matches!(down.key, "F5" | "F11" | "F12") {
-        return true;
-    }
-    if !down.ctrl || down.alt || down.alt_graph {
-        return false;
-    }
-    let zoom = matches!(down.key, "+" | "=" | "-" | "_" | "0")
-        || matches!(
-            down.code,
-            "Equal" | "Minus" | "Digit0" | "NumpadAdd" | "NumpadSubtract" | "Numpad0"
-        );
-    let tabs = matches!(down.key, "Tab" | "PageUp" | "PageDown");
-    let letter = letter(down);
-    let tools = down.shift && matches!(letter, Some('i' | 'j' | 'c' | 'k'));
-    // Reload, the address bar, find again; paste (it must reach the page's `paste`
-    // event, step 13); a new tab, a bookmark, the history, the downloads, open and save:
-    // the engine binds none of these letters with Ctrl.
-    let browser = matches!(
-        letter,
-        Some('r' | 'l' | 'g' | 'v' | 't' | 'd' | 'h' | 'j' | 'o' | 's')
-    );
-    zoom || tabs || tools || browser
+/// Whether `event` is a browser paste chord (`Ctrl-V`, `Ctrl-Shift-V`, or `Shift-Insert`),
+/// which must never be prevented so the browser fires the `paste` event
+/// (docs/WEB-PHASE-2.md §2). `Cmd-V` is already skipped by [`key_event`] via `meta`.
+pub fn is_paste(event: KeyEvent) -> bool {
+    let ctrl_v = event.modifiers.contains(KeyModifiers::CONTROL)
+        && !event.modifiers.contains(KeyModifiers::ALT)
+        && matches!(event.code, KeyCode::Char('v' | 'V'));
+    let shift_insert = event.code == KeyCode::Insert && event.modifiers == KeyModifiers::SHIFT;
+    ctrl_v || shift_insert
+}
+
+/// Whether `event` is a `Ctrl-Shift-<character>` chord (DevTools inspector/console,
+/// private/incognito window, bookmarks bar, hard reload). `matrix-rat` does not bind
+/// `Ctrl-Shift` character chords (`keymap::normalize` strips Shift on characters), so
+/// leaving them to the browser prevents `Ctrl-Shift-K` or `Ctrl-Shift-C` from triggering
+/// `Ctrl-K` / `Ctrl-C`.
+fn is_ctrl_shift_char(event: KeyEvent) -> bool {
+    event.modifiers.contains(KeyModifiers::CONTROL)
+        && event.modifiers.contains(KeyModifiers::SHIFT)
+        && !event.modifiers.contains(KeyModifiers::ALT)
+        && matches!(event.code, KeyCode::Char(_))
+}
+
+/// Whether the shell calls `preventDefault` and delivers `event` to the engine: only when
+/// the engine binds it in the current screen (`bound`, from `App::binds`), and it is
+/// neither a paste chord nor a browser `Ctrl-Shift-<char>` chord.
+pub fn accepts(event: KeyEvent, bound: bool) -> bool {
+    bound && !is_paste(event) && !is_ctrl_shift_char(event)
 }
 
 /// The one character `key` is, if it is one (not a key's name such as "Enter").
@@ -217,7 +226,10 @@ fn named(key: &str) -> Option<KeyCode> {
 
 #[cfg(test)]
 mod tests {
+    use matrix_rat_engine::engine::{App, ColorScheme, Config, NothingHere, Platform};
+
     use super::*;
+    use crate::storage::{BrowserStorage, MemoryStore};
 
     const NONE: KeyModifiers = KeyModifiers::NONE;
     const SHIFT: KeyModifiers = KeyModifiers::SHIFT;
@@ -234,6 +246,20 @@ mod tests {
 
     fn press(code: KeyCode, modifiers: KeyModifiers) -> Option<KeyEvent> {
         Some(KeyEvent::new(code, modifiers))
+    }
+
+    fn browser_app() -> App {
+        let storage = Box::new(BrowserStorage::new(MemoryStore::default()));
+        let mut app = App::new_in_scheme(
+            &Config::default(),
+            storage,
+            Box::new(NothingHere),
+            None,
+            ColorScheme::Dark,
+        );
+        app.set_platform(Platform::Browser);
+        app.add_demo_space();
+        app
     }
 
     #[test]
@@ -287,6 +313,8 @@ mod tests {
             ("ContextMenu", KeyCode::Menu),
             ("F1", KeyCode::F(1)),
             ("F4", KeyCode::F(4)),
+            ("F5", KeyCode::F(5)),
+            ("F12", KeyCode::F(12)),
             ("F24", KeyCode::F(24)),
         ] {
             assert_eq!(key_event(&down(key, key)), press(code, NONE), "{key}");
@@ -385,6 +413,72 @@ mod tests {
     }
 
     #[test]
+    fn macos_option_dead_keys_resolve_from_code() {
+        for (code, expected) in [
+            ("KeyE", 'e'),
+            ("KeyU", 'u'),
+            ("KeyN", 'n'),
+            ("KeyI", 'i'),
+            ("Digit1", '1'),
+        ] {
+            let mac = KeyDown {
+                alt: true,
+                ..down("Dead", code)
+            };
+            assert_eq!(
+                key_event(&mac),
+                press(KeyCode::Char(expected), ALT),
+                "{code}"
+            );
+            // Chromium on macOS also sets keyCode = 229 on dead keys while isComposing is false.
+            let mac_chrome = KeyDown {
+                key_code: 229,
+                ..mac
+            };
+            assert_eq!(
+                key_event(&mac_chrome),
+                press(KeyCode::Char(expected), ALT),
+                "chromium {code}"
+            );
+        }
+        // Non-alphanumeric dead key (Option-`) is not an Alt-letter chord.
+        assert_eq!(
+            key_event(&KeyDown {
+                alt: true,
+                ..down("Dead", "Backquote")
+            }),
+            None
+        );
+        // AltGr, Ctrl+Alt (Windows AltGr fallback), or active IME composition stays skipped.
+        assert_eq!(
+            key_event(&KeyDown {
+                alt: true,
+                alt_graph: true,
+                ..down("Dead", "KeyE")
+            }),
+            None
+        );
+        assert_eq!(
+            key_event(&KeyDown {
+                ctrl: true,
+                alt: true,
+                ..down("Dead", "KeyE")
+            }),
+            None
+        );
+        assert_eq!(
+            key_event(&KeyDown {
+                alt: true,
+                composing: true,
+                ..down("Dead", "KeyE")
+            }),
+            None
+        );
+        // Plain dead key without Alt stays skipped.
+        assert_eq!(key_event(&down("Dead", "Quote")), None);
+    }
+
+    #[test]
     fn altgr_is_the_character_it_makes() {
         // Windows: AltGr comes with Ctrl and Alt.
         let windows = KeyDown {
@@ -429,6 +523,11 @@ mod tests {
             ..down("c", "KeyC")
         };
         assert_eq!(key_event(&copy), None);
+        let paste = KeyDown {
+            meta: true,
+            ..down("v", "KeyV")
+        };
+        assert_eq!(key_event(&paste), None);
         for key in [
             "Shift", "Control", "Alt", "Meta", "AltGraph", "CapsLock", "NumLock",
         ] {
@@ -438,54 +537,129 @@ mod tests {
     }
 
     #[test]
-    fn the_browsers_own_chords_stay_the_browsers() {
+    fn paste_chords_stay_the_browsers_even_if_bound() {
+        let ctrl_v = key_event(&KeyDown {
+            ctrl: true,
+            ..down("v", "KeyV")
+        })
+        .unwrap();
+        let ctrl_shift_v = key_event(&KeyDown {
+            ctrl: true,
+            shift: true,
+            ..down("V", "KeyV")
+        })
+        .unwrap();
+        let shift_insert = key_event(&KeyDown {
+            shift: true,
+            ..down("Insert", "Insert")
+        })
+        .unwrap();
+        assert!(is_paste(ctrl_v));
+        assert!(is_paste(ctrl_shift_v));
+        assert!(is_paste(shift_insert));
+        assert!(!accepts(ctrl_v, true));
+        assert!(!accepts(ctrl_shift_v, true));
+        assert!(!accepts(shift_insert, true));
+        // Alt-V is not Ctrl-V.
+        let alt_v = key_event(&KeyDown {
+            alt: true,
+            ..down("v", "KeyV")
+        })
+        .unwrap();
+        assert!(!is_paste(alt_v));
+    }
+
+    #[test]
+    fn engine_binds_decides_what_the_browser_keeps() {
+        let mut app = browser_app();
+        // Put text in the composer so Ctrl-C is bound, proving Ctrl-Shift-C still stays
+        // the browser's (DevTools inspector) and never clears the draft.
+        app.on_event(matrix_rat_engine::engine::InputEvent::Paste("draft".into()));
+        let taken = |d: KeyDown<'_>| key_event(&d).is_some_and(|ev| accepts(ev, app.binds(ev)));
         let ctrl = |key, code| KeyDown {
             ctrl: true,
             ..down(key, code)
         };
-        let ctrl_shift = |key, code| KeyDown {
-            shift: true,
-            ..ctrl(key, code)
+        let alt = |key, code| KeyDown {
+            alt: true,
+            ..down(key, code)
         };
-        for kept in [
-            down("F5", "F5"),
-            down("F11", "F11"),
-            down("F12", "F12"),
-            ctrl("r", "KeyR"),
-            ctrl_shift("R", "KeyR"),
-            ctrl("l", "KeyL"),
+
+        // Bound to visible browser actions: prevented and sent to the app.
+        for app_key in [
+            ctrl("p", "KeyP"),
+            ctrl("f", "KeyF"),
+            ctrl("k", "KeyK"),
+            ctrl("c", "KeyC"),
+            alt("ArrowLeft", "ArrowLeft"),
+            alt("ArrowRight", "ArrowRight"),
+            alt("ArrowUp", "ArrowUp"),
+            alt("ArrowDown", "ArrowDown"),
+            down("F1", "F1"),
+            down("F2", "F2"),
+            down("F4", "F4"),
+            down("a", "KeyA"),
+            down("Tab", "Tab"),
+            down(" ", "Space"),
+        ] {
+            assert!(taken(app_key), "expected app to take {}", app_key.key);
+        }
+
+        // Hidden in the browser (Ctrl-G, Ctrl-Q, Ctrl-Z), unbound browser chords
+        // (reload, address bar, zoom, tabs, DevTools, F5/F11/F12, Ctrl-Shift letters),
+        // and paste (Ctrl-V, Ctrl-Shift-V, Shift-Insert) stay the browser's.
+        for browser_key in [
             ctrl("g", "KeyG"),
+            ctrl("q", "KeyQ"),
+            ctrl("z", "KeyZ"),
+            ctrl("r", "KeyR"),
+            ctrl("l", "KeyL"),
+            ctrl("v", "KeyV"),
+            KeyDown {
+                shift: true,
+                ..ctrl("V", "KeyV")
+            },
+            KeyDown {
+                shift: true,
+                ..down("Insert", "Insert")
+            },
             ctrl("+", "Equal"),
             ctrl("=", "Equal"),
             ctrl("-", "Minus"),
             ctrl("0", "Digit0"),
             ctrl("Tab", "Tab"),
-            ctrl_shift("Tab", "Tab"),
             ctrl("PageDown", "PageDown"),
-            ctrl_shift("I", "KeyI"),
-            ctrl_shift("J", "KeyJ"),
-            ctrl_shift("C", "KeyC"),
-            ctrl_shift("K", "KeyK"),
+            KeyDown {
+                shift: true,
+                ..ctrl("I", "KeyI")
+            },
+            KeyDown {
+                shift: true,
+                ..ctrl("J", "KeyJ")
+            },
+            KeyDown {
+                shift: true,
+                ..ctrl("C", "KeyC")
+            },
+            KeyDown {
+                shift: true,
+                ..ctrl("K", "KeyK")
+            },
+            KeyDown {
+                shift: true,
+                ..ctrl("P", "KeyP")
+            },
+            down("F5", "F5"),
+            down("F11", "F11"),
+            down("F12", "F12"),
+            down("PrintScreen", "PrintScreen"),
         ] {
-            assert!(browser_keeps(&kept), "{}", kept.key);
-            assert_eq!(key_event(&kept), None, "{}", kept.key);
+            assert!(
+                !taken(browser_key),
+                "expected browser to keep {}",
+                browser_key.key
+            );
         }
-        for paste in [ctrl("v", "KeyV"), ctrl_shift("V", "KeyV")] {
-            assert_eq!(key_event(&paste), None);
-        }
-        // The app's: the palette, find, the room filter, new room, the line editor's.
-        for app in ["p", "f", "k", "n", "w", "c", "u", "a", "e", "b", "q", "z"] {
-            let chord = ctrl(app, "");
-            assert!(!browser_keeps(&chord), "{app}");
-            assert!(key_event(&chord).is_some(), "{app}");
-        }
-        assert!(key_event(&down("F1", "F1")).is_some());
-        // The same letters with Alt are the app's (Alt-R: the room filter).
-        let alt_r = KeyDown {
-            alt: true,
-            ..down("r", "KeyR")
-        };
-        assert!(!browser_keeps(&alt_r));
     }
 
     #[test]

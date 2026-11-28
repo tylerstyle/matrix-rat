@@ -22,7 +22,7 @@ use url::Url;
 
 use super::MatrixEvent;
 use crate::audio::{self, TempAudio};
-use crate::files;
+use crate::files::{self, SaveTo, Saved};
 use crate::images::{
     self, AVATAR_PIXELS, BROWSER_FULL_PIXELS, BROWSER_THUMBNAIL_PIXELS, Decoded, EMOTE_PIXELS,
     FULL_PIXELS, MAX_DOWNLOAD, THUMBNAIL_PIXELS, human_size,
@@ -208,9 +208,11 @@ impl Media {
         });
     }
 
-    /// Downloads a file (decrypting it if needed) and writes it into `dir` under a
-    /// name that is free there. The outcome arrives as [`MatrixEvent::FileSaved`].
-    pub fn save(&self, file: Attachment, dir: PathBuf, open: bool) {
+    /// Downloads a file (decrypting it if needed) and either writes it into a folder
+    /// under a name that is free there ([`SaveTo::Dir`]) or returns its bytes for a
+    /// browser download ([`SaveTo::Download`]). The outcome arrives as
+    /// [`MatrixEvent::FileSaved`].
+    pub fn save(&self, file: Attachment, to: SaveTo, open: bool) {
         let id = (format!("save {}", file.key), true);
         if !self.busy.lock().expect("not poisoned").insert(id.clone()) {
             return;
@@ -228,7 +230,8 @@ impl Media {
                 format: MediaFormat::File,
             };
             let work = async {
-                // Not kept in the SDK's cache: the copy on disk is the point.
+                // Not kept in the SDK's cache: the copy on disk or the browser's
+                // download is the point.
                 let bytes = client
                     .media()
                     .get_media_content(&request, false)
@@ -238,16 +241,26 @@ impl Media {
                         "the download failed".to_owned()
                     })?;
                 let name = file.name;
-                #[cfg(not(target_family = "wasm"))]
-                let written =
-                    tokio::task::spawn_blocking(move || files::write_new(&dir, &name, &bytes))
+                match to {
+                    SaveTo::Dir(dir) => {
+                        #[cfg(not(target_family = "wasm"))]
+                        let written = tokio::task::spawn_blocking(move || {
+                            files::write_new(&dir, &name, &bytes)
+                        })
                         .await;
-                // The browser has the page's thread only: the work is done in place.
-                #[cfg(target_family = "wasm")]
-                let written = Ok::<_, rt::JoinError>(files::write_new(&dir, &name, &bytes));
-                written
-                    .map_err(|_| "writing the file failed".to_owned())?
-                    .map_err(|err| format!("{err}"))
+                        // The browser has the page's thread only: the work is done in place.
+                        #[cfg(target_family = "wasm")]
+                        let written = Ok::<_, rt::JoinError>(files::write_new(&dir, &name, &bytes));
+                        written
+                            .map_err(|_| "writing the file failed".to_owned())?
+                            .map(Saved::Path)
+                            .map_err(|err| format!("{err}"))
+                    }
+                    SaveTo::Download => {
+                        let hint = file.audio.as_ref().and_then(|audio| audio.mime.as_deref());
+                        downloaded_bytes(&name, hint, bytes)
+                    }
+                }
             };
             let result = match rt::timeout(SAVE_TIMEOUT, work).await {
                 Ok(result) => result,
@@ -261,6 +274,21 @@ impl Media {
             });
         });
     }
+}
+
+/// Checks downloaded bytes against the browser's in-memory limit, cleans the sender's
+/// file name, and chooses a safe content type for [`Saved::Bytes`].
+fn downloaded_bytes(name: &str, hint: Option<&str>, bytes: Vec<u8>) -> Result<Saved, String> {
+    let clean = files::safe_name(name);
+    if let Some(reason) = crate::upload::too_large_in_memory(&clean, bytes.len() as u64) {
+        return Err(reason);
+    }
+    let mime = crate::upload::download_mime(&clean, &bytes, hint);
+    Ok(Saved::Bytes {
+        name: clean,
+        mime,
+        data: bytes,
+    })
 }
 
 impl Media {
@@ -1611,7 +1639,7 @@ mod tests {
                             }
                             handle.send(MatrixCmd::SaveFile {
                                 file: image.attachment().expect("can be saved"),
-                                dir: downloads.clone(),
+                                to: SaveTo::Dir(downloads.clone()),
                                 open: false,
                             });
                         }
@@ -1654,6 +1682,9 @@ mod tests {
         assert!(width <= THUMBNAIL_PIXELS.0 && height <= THUMBNAIL_PIXELS.1);
         assert!((width * 700).abs_diff(height * 1200) <= 1200, "{small:?}");
         // The saved file is the upload, byte for byte, under its own name.
+        let Saved::Path(saved) = saved else {
+            panic!("expected Saved::Path, got {saved:?}");
+        };
         assert_eq!(saved, downloads.join(&name));
         assert_eq!(std::fs::read(&saved).unwrap(), uploaded);
         handle.send(MatrixCmd::Shutdown);
@@ -1883,6 +1914,246 @@ mod tests {
         let (width, height) = (avatar.pixels.width(), avatar.pixels.height());
         assert_eq!(width, height);
         assert!(width > 0 && width <= AVATAR_PIXELS.0, "{width}");
+        handle.send(MatrixCmd::Shutdown);
+        while events.recv().await.is_some() {}
+        let _ = own_room.leave().await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn downloaded_bytes_cleans_name_picks_mime_and_enforces_limit() {
+        let mut png = Vec::new();
+        images::demo_picture(8, 8)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let Saved::Bytes { name, mime, data } =
+            downloaded_bytes("../../.hidden/photo", None, png.clone()).expect("under limit")
+        else {
+            panic!("expected Saved::Bytes");
+        };
+        assert_eq!(name, "photo");
+        assert_eq!(mime, "image/png");
+        assert_eq!(data, png);
+
+        let Saved::Bytes { name, mime, data } =
+            downloaded_bytes("../dir/voice\x1b[31m", Some("audio/ogg"), vec![0, 1, 2, 3])
+                .expect("under limit")
+        else {
+            panic!("expected Saved::Bytes");
+        };
+        assert_eq!(name, "voice[31m");
+        assert_eq!(mime, "audio/ogg");
+        assert_eq!(data, [0, 1, 2, 3]);
+
+        // Active document types are downgraded to application/octet-stream so a download
+        // Blob never holds scriptable HTML/SVG/XML in our origin (M1).
+        for (raw, body) in [
+            (
+                "invoice.html",
+                b"<html><script>alert(1)</script></html>".as_slice(),
+            ),
+            ("x.svg", b"<svg onload=alert(1)/>".as_slice()),
+            ("x.xml", b"<?xml version=\"1.0\"?><root/>".as_slice()),
+        ] {
+            let Saved::Bytes { mime, .. } =
+                downloaded_bytes(raw, None, body.to_vec()).expect("under limit")
+            else {
+                panic!("expected Saved::Bytes");
+            };
+            assert_eq!(mime, "application/octet-stream", "{raw}");
+        }
+        // A non-audio or wildcard hint from the sender is ignored (M1).
+        let Saved::Bytes { mime, .. } =
+            downloaded_bytes("voice", Some("text/html"), vec![0, 1, 2, 3]).expect("under limit")
+        else {
+            panic!("expected Saved::Bytes");
+        };
+        assert_eq!(mime, "application/octet-stream");
+        let Saved::Bytes { mime, .. } =
+            downloaded_bytes("voice", Some("audio/*"), vec![0, 1, 2, 3]).expect("under limit")
+        else {
+            panic!("expected Saved::Bytes");
+        };
+        assert_eq!(mime, "application/octet-stream");
+        // A type that is neither audio nor active: only the audio check keeps it out.
+        let Saved::Bytes { mime, .. } =
+            downloaded_bytes("voice", Some("application/pdf"), vec![0, 1, 2, 3])
+                .expect("under limit")
+        else {
+            panic!("expected Saved::Bytes");
+        };
+        assert_eq!(mime, "application/octet-stream");
+        // An audio type is taken whatever its case, spaces and parameters.
+        let Saved::Bytes { mime, .. } =
+            downloaded_bytes("voice", Some(" AUDIO/OGG; codecs=opus "), vec![0, 1, 2, 3])
+                .expect("under limit")
+        else {
+            panic!("expected Saved::Bytes");
+        };
+        assert_eq!(mime, "audio/ogg");
+
+        // Weak magic-byte prefixes in text files do not win over the extension (L1).
+        for (raw, body) in [
+            ("priorities.txt", b"P1 - fix login\n".as_slice()),
+            ("bmw.txt", b"BMW service log\n".as_slice()),
+        ] {
+            let Saved::Bytes { mime, .. } =
+                downloaded_bytes(raw, None, body.to_vec()).expect("under limit")
+            else {
+                panic!("expected Saved::Bytes");
+            };
+            assert_eq!(mime, "text/plain", "{raw}");
+        }
+
+        let err = downloaded_bytes(
+            "../secret/huge.bin",
+            None,
+            vec![0u8; files::LARGE_FILE as usize + 1],
+        )
+        .expect_err("over browser limit");
+        assert!(err.starts_with("huge.bin is too large"), "{err}");
+        assert!(err.contains("100 MB"), "{err}");
+    }
+
+    /// Uploads a file with a path-bearing name and saves it with [`SaveTo::Download`],
+    /// checking that the worker returns its exact bytes under a cleaned name with its
+    /// content type and writes nothing to disk. Setup as for the other end-to-end tests.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs a local homeserver"]
+    async fn uploaded_file_is_saved_into_bytes() {
+        use matrix_sdk::attachment::AttachmentConfig;
+        use matrix_sdk::config::SyncSettings;
+
+        use super::super::{MatrixCmd, spawn};
+        use crate::paths::Paths;
+
+        let homeserver = std::env::var("MATRIX_RAT_TEST_HOMESERVER")
+            .unwrap_or_else(|_| "http://127.0.0.1:6167".to_owned());
+        let username = std::env::var("MATRIX_RAT_TEST_USER").expect("MATRIX_RAT_TEST_USER");
+        let password = std::env::var("MATRIX_RAT_TEST_PASSWORD").expect("MATRIX_RAT_TEST_PASSWORD");
+
+        let uploader = Client::builder()
+            .homeserver_url(&homeserver)
+            .build()
+            .await
+            .unwrap();
+        uploader
+            .matrix_auth()
+            .login_username(&username, &password)
+            .initial_device_display_name("matrix-rat save-bytes test")
+            .send()
+            .await
+            .unwrap();
+        uploader.sync_once(SyncSettings::default()).await.unwrap();
+        let mut request = matrix_sdk::ruma::api::client::room::create_room::v3::Request::new();
+        request.name = Some(format!("Save bytes test {}", std::process::id()));
+        let own_room = uploader.create_room(request).await.unwrap();
+        let raw_name = format!("../secret/rat-save-{}.txt", std::process::id());
+        let expected_name = format!("rat-save-{}.txt", std::process::id());
+        let payload = format!("saved into bytes {}", std::process::id()).into_bytes();
+        own_room
+            .send_attachment(
+                &raw_name,
+                &mime::TEXT_PLAIN,
+                payload.clone(),
+                AttachmentConfig::new(),
+            )
+            .await
+            .unwrap();
+        let room_id = own_room.room_id().to_string();
+
+        let root =
+            std::env::temp_dir().join(format!("matrix-rat-save-bytes-{}", std::process::id()));
+        let paths = Paths {
+            config_dir: root.join("config"),
+            data_dir: root.join("data"),
+            log_dir: root.join("log"),
+            runtime_dir: root.join("run"),
+            profile: "it".into(),
+        };
+        paths.create_dirs().unwrap();
+        let (handle, mut events) = spawn(paths);
+        handle.send(MatrixCmd::LoginPassword {
+            homeserver,
+            username,
+            password: password.into(),
+        });
+
+        let wait = async {
+            let mut opened = false;
+            let mut requested = false;
+            loop {
+                match events.recv().await.expect("worker stopped") {
+                    MatrixEvent::LoginFailed(err)
+                    | MatrixEvent::Error(err)
+                    | MatrixEvent::ActionFailed(err) => panic!("{err}"),
+                    MatrixEvent::Rooms(rooms) if !opened => {
+                        if rooms.iter().any(|room| room.id == room_id) {
+                            opened = true;
+                            handle.send(MatrixCmd::OpenRoom {
+                                room_id: room_id.clone(),
+                                generation: 1,
+                            });
+                        }
+                    }
+                    MatrixEvent::Timeline { messages, .. } if !requested => {
+                        let found = messages
+                            .iter()
+                            .filter_map(|m| m.file.as_ref())
+                            .find(|file| file.name.contains(&expected_name));
+                        if let Some(file) = found {
+                            // Prove the uncleaned path-bearing name reached the worker, so
+                            // the assertion below tests worker-side cleaning rather than
+                            // SDK/server stripping.
+                            assert_eq!(file.name, raw_name);
+                            requested = true;
+                            handle.send(MatrixCmd::SaveFile {
+                                file: file.clone(),
+                                to: SaveTo::Download,
+                                open: true,
+                            });
+                        }
+                    }
+                    MatrixEvent::FileSaved { open, result, .. } => {
+                        return (open, result.expect("file could not be saved into bytes"));
+                    }
+                    _ => {}
+                }
+            }
+        };
+        let (open, saved) = tokio::time::timeout(Duration::from_secs(60), wait)
+            .await
+            .expect("timed out waiting for Saved::Bytes");
+        assert!(open);
+        let Saved::Bytes { name, mime, data } = saved else {
+            panic!("expected Saved::Bytes, got {saved:?}");
+        };
+        assert_eq!(name, expected_name);
+        assert_eq!(mime, "text/plain");
+        assert_eq!(data, payload);
+
+        // Nothing named after the attachment was written under `root`.
+        fn contains_name(dir: &std::path::Path, needle: &str) -> bool {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return false;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if entry.file_name().to_string_lossy().contains(needle) {
+                    return true;
+                }
+                if path.is_dir() && contains_name(&path, needle) {
+                    return true;
+                }
+            }
+            false
+        }
+        assert!(
+            !contains_name(&root, &expected_name),
+            "SaveTo::Download wrote {expected_name} under {}",
+            root.display()
+        );
+
         handle.send(MatrixCmd::Shutdown);
         while events.recv().await.is_some() {}
         let _ = own_room.leave().await;

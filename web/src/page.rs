@@ -1,9 +1,31 @@
 //! The page's own words and checks, apart from the DOM so they are tested natively: the
-//! top bar, the address's `?demo`, which links may be opened, where a panic happened.
+//! top bar, the address's `?demo`, which links may be opened, where the page may go,
+//! where a panic happened.
+
+use matrix_rat_engine::engine::NotificationPermission;
 
 /// The tab's title while the `window_title` setting is off (and before the app's first
 /// one): `index.html`'s.
 pub const TITLE: &str = "matrix-rat";
+
+/// One page runs the session on an origin (the shell's `lock`): what the others say.
+pub const OPEN_ELSEWHERE: &str = "matrix-rat is open in another tab or window. One page \
+     at a time runs your session.";
+/// The button that takes the session over to this page.
+pub const USE_HERE: &str = "Use here";
+pub const TAKING_OVER: &str = "Taking over from the other tab or window…";
+pub const WAITING: &str = "Waiting for matrix-rat in the other tab or window to stop…";
+/// Said by the page that was taken over from, which runs nothing more.
+pub const TAKEN_OVER: &str = "matrix-rat was opened in another tab or window; this page \
+     stopped.";
+pub const NOT_TAKEN_OVER: &str = "The session could not be taken over from the other tab \
+     or window.";
+/// The browser has Web Locks, but a request failed: the page cannot tell that it is the
+/// one page that runs the session, so it does not.
+pub const NO_LOCK: &str = "matrix-rat could not make sure that it runs in one tab or window \
+     only; this page stopped.";
+/// In the bar, where the browser cannot tell the pages apart (no Web Locks).
+pub const ONE_TAB: &str = "Open matrix-rat in one tab only";
 
 /// The top bar's text: the name and the version, and for a preview build its commit
 /// (`<meta name="preview">`, written by the build: "matrix-rat 1.2.0 · preview 1a2b3c4").
@@ -35,6 +57,26 @@ pub fn openable(url: &str) -> bool {
         .any(|allowed| scheme.eq_ignore_ascii_case(allowed))
 }
 
+/// Whether the page itself may go to an address (`OsRequest::Navigate`: a login by the
+/// browser, to the account service): only `https:`. The engine has checked that the
+/// account service's endpoints are on https; this is the page's own guard.
+pub fn navigable(url: &str) -> bool {
+    url.split_once(':').is_some_and(|(scheme, rest)| {
+        scheme.eq_ignore_ascii_case("https") && rest.starts_with("//")
+    })
+}
+
+/// What the browser said about notifications: `Notification.permission`, or the answer of
+/// `Notification.requestPermission()` (`"granted"`, `"denied"` or `"default"`). Anything
+/// else, or nothing, is not an answer: it counts as not asked yet.
+pub fn notification_permission(answer: Option<&str>) -> NotificationPermission {
+    match answer {
+        Some("granted") => NotificationPermission::Granted,
+        Some("denied") => NotificationPermission::Denied,
+        _ => NotificationPermission::Default,
+    }
+}
+
 /// The file a panic happened in, without the directories before it: the path of a
 /// dependency's file starts with the home directory of whoever built it (as the
 /// terminal's panic hook has it, `shell::terminal::place`).
@@ -56,6 +98,26 @@ pub fn place(file: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_one_page_notes_are_plain_words() {
+        for note in [
+            OPEN_ELSEWHERE,
+            USE_HERE,
+            TAKING_OVER,
+            WAITING,
+            TAKEN_OVER,
+            NOT_TAKEN_OVER,
+            NO_LOCK,
+            ONE_TAB,
+        ] {
+            assert!(!note.is_empty());
+            assert!(!note.contains("  "), "{note}");
+            for detail in ["http", "@", "mr.", "{"] {
+                assert!(!note.contains(detail), "{note}");
+            }
+        }
+    }
 
     #[test]
     fn the_bar_names_the_version_and_a_previews_commit() {
@@ -90,6 +152,47 @@ mod tests {
         assert!(!openable("/home/someone/Downloads/a.png"));
         assert!(!openable("matrix:r/room:example.org"));
         assert!(!openable(""));
+    }
+
+    #[test]
+    fn the_page_goes_only_to_https_addresses() {
+        assert!(navigable(
+            "https://account.example.org/authorize?client_id=x"
+        ));
+        assert!(navigable("HTTPS://account.example.org/"));
+        assert!(!navigable("http://account.example.org/authorize"));
+        assert!(!navigable("javascript:alert(1)"));
+        assert!(!navigable("https:alert(1)"));
+        assert!(!navigable(" https://account.example.org/"));
+        assert!(!navigable("data:text/html,x"));
+        assert!(!navigable("//account.example.org/"));
+        assert!(!navigable(""));
+    }
+
+    #[test]
+    fn the_browsers_answer_about_notifications_is_read_as_it_says() {
+        assert_eq!(
+            notification_permission(Some("granted")),
+            NotificationPermission::Granted
+        );
+        assert_eq!(
+            notification_permission(Some("denied")),
+            NotificationPermission::Denied
+        );
+        // Not asked yet, and what is not an answer.
+        for answer in [
+            Some("default"),
+            Some(""),
+            Some("GRANTED"),
+            Some("prompt"),
+            None,
+        ] {
+            assert_eq!(
+                notification_permission(answer),
+                NotificationPermission::Default,
+                "{answer:?}"
+            );
+        }
     }
 
     #[test]

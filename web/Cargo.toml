@@ -18,6 +18,11 @@ crate-type = ["cdylib", "rlib"]
 [features]
 # Opt-in browser picture decode/draw/scroll measurement harness (disabled in normal builds).
 bench-pictures = ["matrix-rat-engine/bench-pictures"]
+# Off in release builds. Exposes a minimal wasm_bindgen trigger so `check/smoke.mjs` can
+# exercise `Shell::carry_out(OsRequest::Download)` in headless Chromium while the shell
+# runs `?demo` (before step 11 merges real sessions and step 12 tests homeserver Save /
+# Archive downloads).
+smoke-download = []
 
 [dependencies]
 # The app, its drawing and its input types; for wasm32 with the browser's dependencies.
@@ -40,24 +45,40 @@ wasm-bindgen-futures = "0.4.80"
 js-sys = "0.3.107"
 web-sys = { version = "0.3.107", features = [
   "AddEventListenerOptions",
+  "BeforeUnloadEvent",
+  "Blob",
+  "BlobPropertyBag",
   "Clipboard",
+  "ClipboardEvent",
   "CssStyleDeclaration",
+  "DataTransfer",
+  "DataTransferItem",
+  "DataTransferItemList",
   "Document",
   "DomRect",
+  "DragEvent",
   "Element",
   "Event",
   "EventTarget",
+  "File",
+  "FileList",
   "FontFaceSet",
+  "History",
+  "HtmlAnchorElement",
   "HtmlElement",
+  "HtmlInputElement",
   "KeyboardEvent",
   "Location",
   "MediaQueryList",
   "MouseEvent",
   "Navigator",
   "Node",
+  "PageTransitionEvent",
   "Performance",
   "PointerEvent",
   "Storage",
+  "StorageManager",
+  "Url",
   "WheelEvent",
   "Window",
   "console",

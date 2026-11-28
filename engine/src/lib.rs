@@ -123,7 +123,10 @@ pub mod engine {
     pub use crate::matrix::{
         MatrixEvent, MatrixHandle, Notice, SecretStoreMode, WorkerOptions, spawn_with,
     };
-    pub use crate::notify::{DueReminder, NotifyIcon, NotifyMode};
+    // The browser's session: the account service's answer, at the page's start.
+    #[cfg(target_family = "wasm")]
+    pub use crate::matrix::{browser_login_offered, hand_over_oauth_answer, is_oauth_answer};
+    pub use crate::notify::{DueReminder, NotificationPermission, NotifyIcon, NotifyMode};
     pub use crate::paths::Paths;
     pub use crate::platform::Platform;
     pub use crate::probes::{NothingHere, Probes};

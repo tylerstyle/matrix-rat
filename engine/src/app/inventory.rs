@@ -1599,3 +1599,84 @@ fn keybinds_capture_takes_modified_esc_and_plain_esc_steps_back() {
         other => panic!("Esc in conflict should step back to Browse, got {other:?}"),
     }
 }
+
+#[test]
+fn every_modal_chord_is_reported_by_app_binds() {
+    let ctrl = |c: char| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
+    let alt = |c: char| KeyEvent::new(KeyCode::Char(c), KeyModifiers::ALT);
+    let plain = |code: KeyCode| KeyEvent::new(code, KeyModifiers::NONE);
+    let ctrl_del = KeyEvent::new(KeyCode::Delete, KeyModifiers::CONTROL);
+    let alt_bs = KeyEvent::new(KeyCode::Backspace, KeyModifiers::ALT);
+
+    let all = fixtures();
+    let open = |name: &str, platform: Platform| -> App {
+        let fixture = all
+            .iter()
+            .find(|f| f.name == name)
+            .unwrap_or_else(|| panic!("missing fixture {name:?}"));
+        let mut app = App::demo();
+        app.set_platform(platform);
+        (fixture.setup)(&mut app);
+        app
+    };
+
+    // Every modal with Ctrl/Alt/F-key chords of its own (in step with App::binds and
+    // each handler's `Keep App::binds in step` note).
+    let cases: &[(&str, &[KeyEvent])] = &[
+        ("settings browse", &[plain(KeyCode::F(2))]),
+        ("keybinds browse", &[plain(KeyCode::F(2))]),
+        (
+            "room info main",
+            &[plain(KeyCode::F(4)), alt('i'), alt('b'), alt('r')],
+        ),
+        ("find in room", &[ctrl('f')]),
+        ("palette", &[ctrl('p'), ctrl('n'), alt('p')]),
+        ("global search", &[ctrl('n'), alt('p')]),
+        ("threads", &[ctrl('p'), ctrl('n')]),
+        ("keywords", &[ctrl('p'), ctrl('n')]),
+        ("stickers", &[ctrl('p'), ctrl('n')]),
+        ("ignored users", &[alt('p'), ctrl('n')]),
+        ("poll form", &[ctrl_del, alt_bs]),
+        ("context menu", &[plain(KeyCode::Menu)]),
+    ];
+    for &(name, chords) in cases {
+        let app = open(name, Platform::Browser);
+        for &chord in chords {
+            assert!(
+                app.binds(chord),
+                "modal {name:?} must report binds=true for {chord:?}"
+            );
+        }
+        for unbound in [ctrl('r'), plain(KeyCode::F(5))] {
+            assert!(
+                !app.binds(unbound),
+                "modal {name:?} should leave {unbound:?} to the browser"
+            );
+        }
+    }
+
+    // GlobalSearch toggle (Ctrl-G) is hidden on Browser and bound on Terminal.
+    let web_gs = open("global search", Platform::Browser);
+    assert!(!web_gs.binds(ctrl('g')));
+    let term_gs = open("global search", Platform::Terminal);
+    assert!(term_gs.binds(ctrl('g')));
+
+    // PollForm: Alt-Backspace edits text / removes an empty answer on text slots
+    // (covered by line-edit + text focus), and is ignored on non-text slots.
+    let mut poll = open("poll form", Platform::Browser);
+    assert!(poll.binds(alt_bs));
+    if let Some(Modal::PollForm(form)) = &mut poll.modal {
+        while form.active_input_mut().is_some() {
+            form.focus += 1;
+        }
+    }
+    assert!(!poll.binds(alt_bs));
+    assert!(poll.binds(ctrl_del));
+
+    // Emoji picker (`app.rs`, not `emotes.rs::on_stickers_key`) has no Ctrl-P/Ctrl-N
+    // handler, while line-edit chords like Ctrl-U edit its search query.
+    let emoji = open("emoji picker", Platform::Browser);
+    assert!(!emoji.binds(ctrl('p')));
+    assert!(!emoji.binds(ctrl('n')));
+    assert!(emoji.binds(ctrl('u')));
+}

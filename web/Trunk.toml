@@ -2,6 +2,9 @@
 #
 #   nix-shell --run 'trunk build --release --cargo-profile web'   # dist/
 #   nix-shell --run 'trunk serve'                                 # http://127.0.0.1:8080/?demo
+#
+# Without ?demo the page logs in: with `trunk serve`, the dev homeserver is behind the
+# proxy below.
 [build]
 target = "index.html"
 dist = "dist"
@@ -16,6 +19,14 @@ wasm_opt = "version_133"
 addresses = ["127.0.0.1"]
 port = 8080
 no_autoreload = true
+
+# The dev homeserver (scripts/dev-homeserver.sh) at the page's own origin: log in with
+# the homeserver http://127.0.0.1:8080. The content security policy lets the page talk to
+# its own origin, and the browser asks no CORS question there. For the dev homeserver's
+# test accounts only: never a real account through the proxy (it puts a homeserver on
+# the page's origin, and its storage).
+[[proxy]]
+backend = "http://127.0.0.1:6167/_matrix"
 
 # Only the page and its sources start a rebuild, not the headless check.
 [watch]
