@@ -1,17 +1,26 @@
 // Drives the page in headless Chromium over the DevTools protocol (Node: its built-in
 // WebSocket and fetch, no npm packages). See check/smoke.sh.
 //
-//   node check/smoke.mjs <page URL> <DevTools port> [screenshot dir]
+//   node check/smoke.mjs <page URL> <DevTools port> [screenshot dir] [session page URL]
 //
 // Each part runs in a browser context of its own (its own storage). Prints only steps,
 // results and the page's console lines (which name kinds only).
+//
+// The session (part 5) runs only with a session page URL: the page served with a proxy
+// to the dev homeserver at its own origin (`trunk serve`, web/Trunk.toml), on whose
+// test account it logs in.
 
 import { writeFileSync } from "node:fs";
 
-const [pageUrl, debugPort, shots] = process.argv.slice(2);
+const [pageUrl, debugPort, shotsArg, sessionUrl] = process.argv.slice(2);
+const shots = shotsArg || "";
 const DEBUG = `http://127.0.0.1:${debugPort}`;
 const results = [];
 const consoleLines = [];
+// The browser's own lines of the page's failed requests (a 404 of the Matrix API), and
+// the addresses of all its requests, to look for secrets in.
+const networkLines = [];
+const networkUrls = [];
 
 function ok(step, pass, detail = "") {
   results.push({ step, pass });
@@ -48,11 +57,21 @@ ws.onmessage = (message) => {
     consoleLines.push(`[${data.params.type}] ${text}`);
   } else if (data.method === "Runtime.exceptionThrown") {
     consoleLines.push(`[exception] ${data.params.exceptionDetails.text}`);
+  } else if (data.method === "Network.requestWillBeSent") {
+    networkUrls.push(data.params.request.url);
   } else if (data.method === "Log.entryAdded") {
     // The page's own files only: their path says which one failed.
-    const url = data.params.entry.url;
-    const path = url?.startsWith("http") ? ` (${new URL(url).pathname})` : "";
-    consoleLines.push(`[browser ${data.params.entry.level}] ${data.params.entry.text}${path}`);
+    const entry = data.params.entry;
+    const url = entry.url;
+    const pathname = url?.startsWith("http") ? new URL(url).pathname : "";
+    if (entry.source === "network") {
+      // The Matrix API's paths name the account, its rooms and devices: not printed.
+      const shown = pathname.replace(/\/(user|rooms|profile|devices)\/[^/]+/g, "/$1/…");
+      networkLines.push({ level: entry.level, text: entry.text, path: shown });
+      consoleLines.push(`[network ${entry.level}] ${entry.text} (${shown})`);
+    } else {
+      consoleLines.push(`[browser ${entry.level}] ${entry.text}${pathname ? ` (${pathname})` : ""}`);
+    }
   }
 };
 function send(method, params = {}, sessionId) {
@@ -76,6 +95,7 @@ class Page {
     const page = new Page(name, sessionId);
     await page.cmd("Runtime.enable");
     await page.cmd("Log.enable");
+    await page.cmd("Network.enable");
     await page.cmd("Page.enable");
     await page.cmd("Page.addScriptToEvaluateOnNewDocument", { source: CSP_WATCH });
     await page.cmd("Emulation.setFocusEmulationEnabled", { enabled: true });
@@ -179,6 +199,19 @@ class Page {
     await this.cmd("Input.dispatchKeyEvent", { type: text ? "keyDown" : "rawKeyDown", text, ...common });
     await this.cmd("Input.dispatchKeyEvent", { type: "keyUp", ...common });
   }
+  // Text, a key per character (the shell reads `key`).
+  async type(text) {
+    for (const ch of text) {
+      const upper = ch.toUpperCase();
+      const code = /[a-z]/i.test(ch) ? `Key${upper}` : /[0-9]/.test(ch) ? `Digit${ch}` : "";
+      await this.key(ch, code, /[a-z0-9]/i.test(ch) ? upper.charCodeAt(0) : 0, 0, ch);
+    }
+  }
+  // Empties the login screen's field that has the focus.
+  async clearField() {
+    await this.key("End", "End", 35);
+    for (let i = 0; i < 40; i++) await this.key("Backspace", "Backspace", 8);
+  }
   title() {
     return this.eval("document.title");
   }
@@ -214,23 +247,67 @@ function fits(g) {
 const sizeNote = (g) => `${g.columns}x${g.rows} cells of ${g.cellW.toFixed(2)}x${g.cellH.toFixed(2)} px`;
 const demoUrl = new URL("?demo", pageUrl).href;
 
-// --- 1. Without ?demo: a note and a link, no app --------------------------------
+// --- 1. Without ?demo: the login screen; answers of a login by the browser --------
+
+// The record, the passphrase, a login under way and the client cache, as booleans.
+const KEPT = `(() => ({ record: localStorage.getItem('mr.session') !== null,
+  passphrase: localStorage.getItem('mr.passphrase') !== null,
+  pending: sessionStorage.getItem('mr.oauth.pending') !== null,
+  clients: localStorage.getItem('mr.oauth.clients') }))()`;
 
 {
   const page = await Page.open("plain", pageUrl);
-  let overlay;
-  for (let i = 0; i < 100; i++) {
-    overlay = await page.overlay();
-    if (overlay.shown) break;
-    await sleep(100);
-  }
-  ok("without ?demo: the page says it runs only the demo, with a link to it",
-    overlay.shown && overlay.text.includes("runs only the demo") && overlay.link?.endsWith("?demo"),
-    `${overlay.text} / ${overlay.linkText} -> ${overlay.link}`);
-  ok("without ?demo: no grid", (await page.eval(`!${GRID}`)) === true);
+  const login = await page.waitText("Log in to Matrix");
+  ok("without ?demo: the login screen", login);
+  const text = await page.text();
+  ok("the login screen offers the browser login on a loopback address", text.includes("Log in with browser"));
+  ok("without ?demo: no overlay", !(await page.overlay()).shown);
   const bar = await page.bar();
   ok("the top bar names the version", /^matrix-rat \d+\.\d+\.\d+$/.test(bar), bar);
-  await page.screenshot("1-without-demo.png");
+  const kept = await page.eval(KEPT);
+  ok("nothing is kept before a login", !kept.record && !kept.passphrase && !kept.pending);
+  await page.screenshot("1-login.png");
+
+  // An answer with no login under way in this tab: named, and out of the address.
+  for (const query of ["?code=c0de&state=5tate", "?error=access_denied&state=5tate"]) {
+    await page.navigate(new URL(query, pageUrl).href);
+    const named = await page.waitText("No OAuth login was started here");
+    const search = await page.eval("location.search");
+    ok(`an answer with no login under way is named and cleaned (${query.split("=")[0]})`,
+      named && search === "", search ? "the address keeps its query" : "");
+  }
+  await page.screenshot("1-orphan.png");
+
+  // A login under way in this tab (as login_browser leaves it in sessionStorage), and
+  // its client id in the cache.
+  const redirect = new URL(pageUrl).origin + new URL(pageUrl).pathname;
+  const pending = (state) => JSON.stringify({
+    homeserver: "https://matrix.example.org/", issuer: "https://account.example.org/",
+    client_id: "01SMOKECLIENT", token_endpoint: "https://account.example.org/token",
+    redirect_uri: redirect, state, verifier: "v".repeat(43), device_id: "SMOKEDEVICE" });
+  const cache = JSON.stringify({ [`https://account.example.org/ ${redirect}`]: "01SMOKECLIENT" });
+  const underWay = async (query) => {
+    await page.eval(`(() => { sessionStorage.setItem('mr.oauth.pending', ${JSON.stringify(pending("5tate"))});
+      localStorage.setItem('mr.oauth.clients', ${JSON.stringify(cache)}); return true; })()`);
+    await page.navigate(new URL(query, pageUrl).href);
+  };
+
+  // The answer of another login (its state): refused, without a request.
+  await underWay("?code=c0de&state=0ther");
+  ok("an answer whose state is not the login's is refused",
+    await page.waitText("is not for the login"));
+  // The account service said no (error=access_denied, the right state).
+  await underWay("?error=access_denied&state=5tate");
+  ok("error=access_denied is named", await page.waitText("not completed (access_denied)"));
+  let after = await page.eval(KEPT);
+  ok("the login under way is taken once; the client id stays", !after.pending && after.clients !== null);
+  // No answer at all (Back, or a reload on the account service's page): the login did
+  // not come back, and its client id goes.
+  await underWay("");
+  ok("a login that did not come back is named", await page.waitText("did not come back"));
+  after = await page.eval(KEPT);
+  ok("and its client id is dropped from the cache", !after.pending && after.clients === null);
+  await page.screenshot("1-not-back.png");
 }
 
 // --- 2. The demo: drawn, keys, a click, the wheel, a resize, the title -------------
@@ -398,10 +475,136 @@ const demoUrl = new URL("?demo", pageUrl).href;
   ok("and back to dark", again === dark, again);
 }
 
+// --- 5. The session: login, reload, soft logout, logout ------------------------------
+
+// What the session must never put on the console (`secrets`), nor into an address it
+// asks for (`hidden`, the secrets but the account and the device, which the Matrix API's
+// paths name): filled in by part 5.
+const secrets = [];
+const hidden = [];
+const secret = (...values) => {
+  secrets.push(...values);
+  hidden.push(...values);
+};
+
+if (sessionUrl) {
+  const page = await Page.open("session", sessionUrl);
+  ok("session page: the login screen", await page.waitText("Log in to Matrix", 60000));
+  // The dev homeserver behind the page's own origin; its test account.
+  const homeserver = new URL(sessionUrl).origin;
+  await page.clearField();
+  await page.type(homeserver);
+  await page.key("Tab", "Tab", 9);
+  await page.type("alice");
+  await page.key("Tab", "Tab", 9);
+  await page.type("alicepass");
+  secret("alicepass");
+  await page.key("Enter", "Enter", 13);
+  // The status line's "synced" and the account's rooms in the list (the test account has
+  // some; before the first sync the app shows an empty list).
+  const synced = (t) => t.includes("● synced") && !t.includes("no rooms yet") &&
+    !t.includes("Log in to Matrix") && !t.includes("Re-authenticate");
+  const loggedIn = await page.waitFor(synced, "the synced room list", 60000);
+  ok("a password login shows the room list", loggedIn);
+  // The list fills as the sync goes on: the picture a little later.
+  await sleep(3000);
+  await page.screenshot("9-logged-in.png");
+
+  // What the login kept: read here, compared, never printed.
+  const read = `(() => { let r = null; try { r = JSON.parse(localStorage.getItem('mr.session')); } catch (e) {}
+    return { r, p: localStorage.getItem('mr.passphrase') }; })()`;
+  const dbs = `indexedDB.databases().then((l) => l.map((d) => d.name))`;
+  const { r: record, p: passphrase } = await page.eval(read);
+  const names = await page.eval(dbs);
+  if (record) {
+    secret(record.store, record.tokens?.access, record.tokens?.refresh);
+    secrets.push(record.user, record.device);
+  }
+  if (passphrase) secret(passphrase);
+  ok("the record: format 1, a password login, its tokens, new stores",
+    record?.version === 1 && record?.login?.kind === "password" && !!record?.tokens?.access &&
+    /^mr-[0-9a-f]{24}$/.test(record?.store ?? "") && !record?.soft_logout);
+  ok("the passphrase is random and kept apart", /^[0-9a-f]{64}$/.test(passphrase ?? ""));
+  const ours = names.filter((n) => record && n.startsWith(`${record.store}::`));
+  ok("the stores are in IndexedDB under the record's prefix", ours.length >= 2, `${ours.length} databases`);
+
+  // A reload restores the session: no login screen.
+  await page.navigate(sessionUrl);
+  let sawLogin = false;
+  const restored = await page.waitFor((t) => {
+    sawLogin ||= t.includes("Log in to Matrix");
+    return synced(t);
+  }, "the restored session's sync", 60000);
+  const again = await page.eval(read);
+  ok("a reload restores the session without the login screen", restored && !sawLogin &&
+    again.r?.store === record?.store && again.r?.device === record?.device);
+  await sleep(3000);
+  await page.screenshot("9-restored.png");
+
+  // A soft logout's mark (as mark_soft_logout writes it): the next start asks to log in
+  // again, and the same device and stores are kept.
+  await page.eval(`(() => { const r = JSON.parse(localStorage.getItem('mr.session'));
+    r.soft_logout = true; delete r.tokens; localStorage.setItem('mr.session', JSON.stringify(r)); return true; })()`);
+  await page.navigate(sessionUrl);
+  ok("a soft logout's mark asks to log in again", await page.waitText("Re-authenticate session", 60000));
+  await page.screenshot("9-reauth.png");
+  await page.type("alicepass");
+  await page.key("Enter", "Enter", 13);
+  const back = await page.waitFor(synced, "the sync after logging in again", 60000);
+  const renewed = await page.eval(read);
+  if (renewed.r?.tokens) secret(renewed.r.tokens.access, renewed.r.tokens.refresh);
+  ok("logging in again keeps the device and the stores; the mark goes", back &&
+    renewed.r?.device === record?.device && renewed.r?.store === record?.store &&
+    !renewed.r?.soft_logout && !!renewed.r?.tokens?.access && renewed.p === passphrase);
+
+  // Logout: the palette's Log out, confirmed. The page reloads itself, and its start
+  // deletes the stores.
+  await page.eval("window.__beforeLogout = 1");
+  await page.key("p", "KeyP", 80, 2);
+  await page.waitText("Command palette");
+  await page.type("log out");
+  await sleep(300);
+  await page.key("Enter", "Enter", 13);
+  await sleep(300);
+  await page.key("Enter", "Enter", 13);
+  await sleep(300);
+  await page.key("Enter", "Enter", 13);
+  let reloaded = false;
+  for (let i = 0; i < 300 && !reloaded; i++) {
+    await sleep(100);
+    reloaded = (await page.eval("document.readyState === 'complete' && window.__beforeLogout === undefined").catch(() => false)) === true;
+  }
+  ok("logout reloads the page", reloaded);
+  ok("after the logout: the login screen", await page.waitText("Log in to Matrix", 60000));
+  const gone = await page.eval(KEPT);
+  ok("the record and the passphrase are gone", !gone.record && !gone.passphrase);
+  let left = [];
+  for (let i = 0; i < 100; i++) {
+    left = (await page.eval(dbs)).filter((n) => n.startsWith("mr-"));
+    if (left.length === 0) break;
+    await sleep(100);
+  }
+  ok("the next start deleted the stores", left.length === 0, `${left.length} left`);
+  await page.screenshot("9-logged-out.png");
+} else {
+  info("the session (part 5) needs a session page URL: skipped");
+}
+
 // --- The console -----------------------------------------------------------------
 
 const bad = consoleLines.filter((line) => /exception|csp-violation|panic|\[error\]|browser error/i.test(line));
 ok("no exception, CSP violation, panic or error on the console", bad.length === 0);
+// The browser's lines of failed requests: only the Matrix API's answers that something
+// is not there (the SDK asks for the secret storage's key, which a new account has not).
+const unexpected = networkLines.filter((line) => line.level === "error" &&
+  !(line.text.includes("status of 404") && line.path.startsWith("/_matrix/client/")));
+ok("failed requests: only the Matrix API's 404s", unexpected.length === 0,
+  `${networkLines.length} line(s) of the browser's`);
+const leaked = secrets.filter((value) => value && consoleLines.some((line) => line.includes(value)));
+ok("the console names no password, token, passphrase, store, account or device",
+  leaked.length === 0, `${secrets.filter(Boolean).length} values looked for`);
+const inAddresses = hidden.filter((value) => value && networkUrls.some((url) => url.includes(value)));
+ok("no password, token, passphrase or store in an address asked for", inAddresses.length === 0);
 console.log("console:");
 for (const line of consoleLines) console.log(`  ${line}`);
 

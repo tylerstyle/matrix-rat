@@ -2,11 +2,16 @@
 # A first headless look at the page (step 10): serves dist/ (after `trunk build`), starts
 # a headless Chromium of its own and drives it over the DevTools protocol
 # (check/smoke.mjs): the demo is drawn, a key and a click reach the app, a resize draws
-# the grid again, the title, the colour scheme, the frame check, the page without ?demo.
-# Step 12's headless check grows from it.
+# the grid again, the title, the colour scheme, the frame check, the page without ?demo
+# (the login screen, answers of a login by the browser). Step 12's headless check grows
+# from it.
 #
 #   nix-shell --run 'trunk build --release --cargo-profile web'
 #   nix-shell --run 'check/smoke.sh [screenshot dir]'
+#
+# The session (step 11: login, reload, soft logout, logout on the dev homeserver's test
+# account) with SMOKE_SESSION_URL: the page as `trunk serve` serves it, with its proxy to
+# the dev homeserver (web/Trunk.toml), e.g. SMOKE_SESSION_URL=http://127.0.0.1:8080/.
 #
 # Ports: SMOKE_HTTP_PORT (8093) and SMOKE_DEBUG_PORT (9233), on 127.0.0.1 only.
 set -euo pipefail
@@ -72,4 +77,4 @@ for _ in $(seq 100); do
   fi
   sleep 0.2
 done
-node check/smoke.mjs "http://127.0.0.1:$http_port/" "$debug_port" "$shots"
+node check/smoke.mjs "http://127.0.0.1:$http_port/" "$debug_port" "$shots" "${SMOKE_SESSION_URL:-}"
