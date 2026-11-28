@@ -1257,56 +1257,228 @@ fn browser_on_key_omits_ctrl_c_quit_hint_and_does_not_swallow_popup_global_chord
 }
 
 /// A login by the browser in the browser: the page goes to the account service
-/// (`Navigate`, its address not shown), and if the page comes back from the back-forward
-/// cache, the login is given up and the screen says it did not come back. In the
-/// terminal the address opens in the desktop's browser and is shown, as before.
+/// (`Navigate`, its address not shown), only while the login is under way: one given up
+/// (Esc) does not leave the page. In the terminal the address opens in the desktop's
+/// browser and is shown, as before.
 #[test]
-fn browser_login_navigates_and_logout_reloads_only_in_the_browser() {
+fn browser_login_navigates_only_while_under_way_and_logout_reloads_in_the_browser() {
+    use crate::matrix::{MatrixCmd, MatrixEvent};
     let url = "https://account.example.org/authorize?client_id=x";
     for platform in [Platform::Browser, Platform::Terminal] {
         let mut app = App::demo();
         app.set_platform(platform);
         let (handle, mut commands) = MatrixHandle::for_test();
         app.matrix = Some(handle);
-        app.on_matrix(crate::matrix::MatrixEvent::NeedLogin { reason: None });
+        app.on_matrix(MatrixEvent::NeedLogin { reason: None });
         let _ = app.take_os_requests();
-        app.on_matrix(crate::matrix::MatrixEvent::BrowserLoginUrl(url.to_owned()));
+        app.perform(Action::LoginBrowser);
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(MatrixCmd::LoginBrowser { .. })
+        ));
+        app.on_matrix(MatrixEvent::BrowserLoginUrl(url.to_owned()));
         let requests = app.take_os_requests();
         let Some(Modal::Login(form)) = &app.modal else {
             panic!("the login screen is gone");
         };
         if platform.is_browser() {
             assert_eq!(requests, [OsRequest::Navigate(url.to_owned())]);
-            assert!(form.redirected && form.browser_url.is_none());
+            assert!(form.browser_url.is_none());
             assert_eq!(form.busy.as_deref(), Some("Going to the login page…"));
             assert_eq!(format!("{:?}", requests[0]), "Navigate");
-            // Back from the account service, out of the back-forward cache.
-            app.on_page_shown_again();
-            let Some(Modal::Login(form)) = &app.modal else {
-                panic!("the login screen is gone");
-            };
-            assert!(form.busy.is_none() && !form.redirected);
-            assert_eq!(form.error.as_deref(), Some(crate::matrix::LOGIN_NOT_BACK));
-            assert!(matches!(
-                commands.try_recv(),
-                Ok(crate::matrix::MatrixCmd::CancelLogin)
-            ));
-            // Shown again with no login under way: nothing happens.
-            app.on_page_shown_again();
-            assert!(commands.try_recv().is_err());
+            // Esc before the address came: the login is given up, and the page stays.
+            key(&mut app, KeyCode::Esc);
+            assert!(matches!(commands.try_recv(), Ok(MatrixCmd::CancelLogin)));
+            app.on_matrix(MatrixEvent::BrowserLoginUrl(url.to_owned()));
+            assert!(app.take_os_requests().is_empty());
         } else {
             assert_eq!(requests, [OsRequest::Open(url.to_owned())]);
             assert_eq!(form.browser_url.as_deref(), Some(url));
-            assert!(!form.redirected);
-            app.on_page_shown_again();
-            assert!(commands.try_recv().is_err());
         }
 
         // Logged out: the browser reloads the page (its start deletes the stores).
-        app.on_matrix(crate::matrix::MatrixEvent::LoggedOut);
+        app.on_matrix(MatrixEvent::LoggedOut);
         let reload = app.take_os_requests().contains(&OsRequest::Reload);
         assert_eq!(reload, platform.is_browser(), "{platform:?}");
         assert_eq!(format!("{:?}", OsRequest::Reload), "Reload");
+    }
+}
+
+/// A login by the browser that came back to the page's start without a session: the
+/// login screen shows the homeserver typed for it again, and a login that starts again
+/// by itself (`invalid_client`) is under way at once, so its address is followed.
+#[test]
+fn a_login_by_the_browser_that_came_back_fills_the_login_screen() {
+    use crate::matrix::{MatrixEvent, ReauthKind, ReauthTarget};
+    let mut app = App::demo();
+    app.set_platform(Platform::Browser);
+    app.matrix = Some(MatrixHandle::for_test().0);
+    app.on_matrix(MatrixEvent::NeedLogin {
+        reason: Some("The login was not completed (access_denied); try again here.".to_owned()),
+    });
+    app.on_matrix(MatrixEvent::BrowserLoginBack {
+        homeserver: Some("example.org".to_owned()),
+        again: false,
+    });
+    let Some(Modal::Login(form)) = &app.modal else {
+        panic!("the login screen is gone");
+    };
+    assert_eq!(form.homeserver.as_str(), "example.org");
+    assert!(form.busy.is_none());
+    assert!(form.error.is_some());
+
+    app.on_matrix(MatrixEvent::BrowserLoginBack {
+        homeserver: Some("other.example.org".to_owned()),
+        again: true,
+    });
+    let Some(Modal::Login(form)) = &app.modal else {
+        panic!("the login screen is gone");
+    };
+    assert_eq!(form.homeserver.as_str(), "other.example.org");
+    assert_eq!(form.busy.as_deref(), Some("Going to the login page…"));
+    let _ = app.take_os_requests();
+    let url = "https://account.example.org/authorize";
+    app.on_matrix(MatrixEvent::BrowserLoginUrl(url.to_owned()));
+    assert_eq!(
+        app.take_os_requests(),
+        [OsRequest::Navigate(url.to_owned())]
+    );
+    // Its Debug names no homeserver.
+    let back = MatrixEvent::BrowserLoginBack {
+        homeserver: Some("secret.example.org".to_owned()),
+        again: true,
+    };
+    assert_eq!(
+        format!("{back:?}"),
+        "BrowserLoginBack(homeserver: true, again: true)"
+    );
+
+    // A login again keeps its own homeserver.
+    app.on_matrix(MatrixEvent::NeedReauth {
+        target: ReauthTarget {
+            homeserver: "https://matrix.example.org".to_owned(),
+            user_id: "@me:example.org".to_owned(),
+            device_id: "DEVICE".to_owned(),
+            kind: ReauthKind::Browser,
+            client_id: Some("C".to_owned()),
+        },
+        reason: "Log in again.".to_owned(),
+    });
+    app.on_matrix(MatrixEvent::BrowserLoginBack {
+        homeserver: Some("example.org".to_owned()),
+        again: true,
+    });
+    let Some(Modal::Login(form)) = &app.modal else {
+        panic!("the login screen is gone");
+    };
+    assert_eq!(form.homeserver.as_str(), "https://matrix.example.org");
+    assert!(form.busy.is_some());
+}
+
+/// The re-authenticate form is no dead end: "Log out" (Esc offers it) logs out of the
+/// session waiting for a login again, in the browser and in the terminal. It asks once
+/// first; the login screen itself has no such button.
+#[test]
+fn the_reauth_form_offers_to_log_out() {
+    use crate::matrix::{MatrixCmd, MatrixEvent, ReauthKind, ReauthTarget};
+    for platform in [Platform::Browser, Platform::Terminal] {
+        for kind in [ReauthKind::Password, ReauthKind::Browser] {
+            let mut app = App::demo();
+            app.set_platform(platform);
+            let (handle, mut commands) = MatrixHandle::for_test();
+            app.matrix = Some(handle);
+            app.on_matrix(MatrixEvent::NeedReauth {
+                target: ReauthTarget {
+                    homeserver: "https://matrix.example.org".to_owned(),
+                    user_id: "@me:example.org".to_owned(),
+                    device_id: "DEVICE".to_owned(),
+                    kind,
+                    client_id: None,
+                },
+                reason: "Log in again.".to_owned(),
+            });
+            let (_, screen) = render(&mut app, 100, 30);
+            assert!(screen.contains("Log out"), "{screen}");
+            assert!(screen.contains("Esc log out"), "{screen}");
+            assert!(!screen.contains("Log out here?"), "{screen}");
+            let form = |app: &App| match &app.modal {
+                Some(Modal::Login(form)) => form.clone(),
+                _ => panic!("the form is gone"),
+            };
+            let start = form(&app).focus;
+
+            // Esc offers it, and takes the offer back.
+            key(&mut app, KeyCode::Esc);
+            assert_eq!(form(&app).focus, LoginForm::LOGOUT_BUTTON);
+            assert!(form(&app).logout_offered);
+            let (_, screen) = render(&mut app, 100, 30);
+            assert!(screen.contains("Log out here?"), "{screen}");
+            assert!(screen.contains("stays listed"), "{screen}");
+            assert!(screen.contains("Esc back"), "{screen}");
+            key(&mut app, KeyCode::Esc);
+            assert!(!form(&app).logout_offered);
+            assert_eq!(form(&app).focus, start);
+            assert!(commands.try_recv().is_err());
+
+            // Tab reaches the button; Enter asks once, then logs out.
+            key(&mut app, KeyCode::Esc);
+            key(&mut app, KeyCode::Tab);
+            assert!(!form(&app).logout_offered);
+            while form(&app).focus != LoginForm::LOGOUT_BUTTON {
+                key(&mut app, KeyCode::Tab);
+            }
+            key(&mut app, KeyCode::Enter);
+            assert!(form(&app).logout_offered);
+            assert!(commands.try_recv().is_err());
+            key(&mut app, KeyCode::Enter);
+            assert!(matches!(commands.try_recv(), Ok(MatrixCmd::Logout)));
+            assert_eq!(form(&app).busy.as_deref(), Some("Logging out…"));
+
+            // The button by mouse (its action) asks once as well.
+            app.on_matrix(MatrixEvent::NeedReauth {
+                target: ReauthTarget {
+                    homeserver: "https://matrix.example.org".to_owned(),
+                    user_id: "@me:example.org".to_owned(),
+                    device_id: "DEVICE".to_owned(),
+                    kind,
+                    client_id: None,
+                },
+                reason: "Log in again.".to_owned(),
+            });
+            app.perform(Action::LoginLogout);
+            assert!(commands.try_recv().is_err());
+            app.perform(Action::LoginLogout);
+            assert!(matches!(commands.try_recv(), Ok(MatrixCmd::Logout)));
+            // The worker then says so, and asks for a login.
+            app.on_matrix(MatrixEvent::LoggedOut);
+            let reload = app.take_os_requests().contains(&OsRequest::Reload);
+            assert_eq!(reload, platform.is_browser(), "{platform:?}");
+        }
+
+        // The login screen has no "Log out", and Esc there does nothing.
+        let mut app = App::demo();
+        app.set_platform(platform);
+        let (handle, mut commands) = MatrixHandle::for_test();
+        app.matrix = Some(handle);
+        app.on_matrix(MatrixEvent::NeedLogin { reason: None });
+        let (_, screen) = render(&mut app, 100, 30);
+        assert!(!screen.contains("Log out"), "{screen}");
+        assert!(!screen.contains("Esc"), "{screen}");
+        key(&mut app, KeyCode::Esc);
+        app.perform(Action::LoginLogout);
+        app.perform(Action::LoginLogout);
+        let Some(Modal::Login(form)) = &app.modal else {
+            panic!("the login screen is gone");
+        };
+        assert!(!form.logout_offered && form.busy.is_none());
+        assert!(commands.try_recv().is_err());
+        for _ in 0..8 {
+            key(&mut app, KeyCode::Tab);
+            let Some(Modal::Login(form)) = &app.modal else {
+                panic!("the login screen is gone");
+            };
+            assert_ne!(form.focus, LoginForm::LOGOUT_BUTTON);
+        }
     }
 }
 
@@ -1355,4 +1527,19 @@ fn a_page_without_browser_login_says_why() {
 
     let (_, again) = login(false, Some(crate::matrix::ReauthKind::Browser));
     assert!(again.contains("Log in with browser"), "{again}");
+
+    // Said together with what else the login screen says (agy L3).
+    let mut app = App::demo();
+    app.set_platform(Platform::Browser);
+    app.set_browser_login_offered(false);
+    app.matrix = Some(MatrixHandle::for_test().0);
+    app.on_matrix(crate::matrix::MatrixEvent::NeedLogin {
+        reason: Some("Your session has expired. Please log in again.".to_owned()),
+    });
+    let (_, both) = render(&mut app, 100, 30);
+    assert!(both.contains("Your session has expired"), "{both}");
+    assert!(both.contains("needs this page on https"), "{both}");
+    let (_, again) = login(false, Some(crate::matrix::ReauthKind::Password));
+    assert!(again.contains("Log in again."), "{again}");
+    assert!(again.contains("needs this page on https"), "{again}");
 }

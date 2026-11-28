@@ -1300,6 +1300,7 @@ fn include_keymap_action(action: Action) -> ActionInclusion {
         | Action::WithdrawKnock
         | Action::LoginSubmit
         | Action::LoginBrowser
+        | Action::LoginLogout
         | Action::RecoverySubmit
         | Action::CloseModal
         | Action::OpenSettings
@@ -1453,6 +1454,7 @@ fn action_enabled(action: Action, ctx: &PaletteContext) -> bool {
         | Action::OpenEmoji
         | Action::LoginSubmit
         | Action::LoginBrowser
+        | Action::LoginLogout
         | Action::RecoverySubmit
         | Action::CloseModal
         | Action::OpenSettings
@@ -1659,6 +1661,7 @@ fn action_meta<'a>(
         | Action::DeclineInvite
         | Action::LoginSubmit
         | Action::LoginBrowser
+        | Action::LoginLogout
         | Action::RecoverySubmit
         | Action::CloseModal
         | Action::OpenSettings

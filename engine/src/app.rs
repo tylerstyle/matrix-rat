@@ -990,21 +990,6 @@ impl App {
         self.browser_login = offered;
     }
 
-    /// The browser's: the page was shown again from the back-forward cache. A login by
-    /// the browser that sent the page to the account service did not come back with its
-    /// answer (Back): it is given up, and the login screen says so.
-    pub fn on_page_shown_again(&mut self) {
-        if let Some(Modal::Login(form)) = &mut self.modal
-            && form.redirected
-        {
-            form.redirected = false;
-            form.busy = None;
-            form.error = Some(crate::matrix::LOGIN_NOT_BACK.to_owned());
-            self.dirty = true;
-            self.send_matrix(MatrixCmd::CancelLogin);
-        }
-    }
-
     /// A Matrix link or address to open once the rooms are there (the terminal's
     /// comes from the command line).
     pub fn set_startup_target(&mut self, target: Option<String>) {
@@ -3617,6 +3602,7 @@ impl App {
             }
             Action::LoginSubmit => self.submit_login(false),
             Action::LoginBrowser => self.submit_login(true),
+            Action::LoginLogout => self.logout_from_login(),
             Action::RecoverySubmit => self.submit_recovery(),
             Action::CloseModal => self.close_modal(),
             Action::OpenSettings => {
@@ -3761,7 +3747,7 @@ impl App {
         }
         form.error = None;
         form.browser_url = None;
-        form.redirected = false;
+        form.logout_offered = false;
         // In the browser the page itself goes to the account service.
         let waiting = if self.platform.is_browser() {
             "Going to the login page…"
@@ -3794,6 +3780,24 @@ impl App {
         self.send_matrix(command);
     }
 
+    /// "Log out" on the re-authenticate form: asked once (the form says what it means),
+    /// done when confirmed. The session waiting for a login again goes, here only: its
+    /// token no longer works, so the server cannot be told.
+    fn logout_from_login(&mut self) {
+        let Some(Modal::Login(form)) = &mut self.modal else {
+            return;
+        };
+        if form.busy.is_some() || !form.ask_logout() {
+            return;
+        }
+        form.logout_offered = false;
+        form.error = None;
+        form.busy = Some("Logging out…".to_owned());
+        self.send_matrix(MatrixCmd::Logout);
+        // At once: a quit before the worker is done must not leave them.
+        self.forget_what_the_account_kept();
+    }
+
     fn submit_recovery(&mut self) {
         let Some(Modal::Recovery(form)) = &mut self.modal else {
             return;
@@ -3814,7 +3818,6 @@ impl App {
             Some(Modal::Login(form)) => {
                 if form.busy.take().is_some() {
                     form.browser_url = None;
-                    form.redirected = false;
                     self.send_matrix(MatrixCmd::CancelLogin);
                 }
             }
@@ -3936,11 +3939,15 @@ impl App {
                     reason = "input events stand in for the terminal's (crate::input)"
                 )]
                 match code {
+                    // The login screen cannot be dismissed; a login again offers to log
+                    // out instead.
+                    KeyCode::Esc => form.escape(),
                     KeyCode::Tab | KeyCode::Down => form.next(),
                     KeyCode::BackTab | KeyCode::Up => form.previous(),
                     KeyCode::Enter => match form.focus {
                         LoginForm::BROWSER_BUTTON => self.submit_login(true),
                         LoginForm::PASSWORD_BUTTON => self.submit_login(false),
+                        LoginForm::LOGOUT_BUTTON => self.logout_from_login(),
                         focus if !form.is_reauth() && focus + 1 < LoginForm::FIELDS => form.next(),
                         _ => {
                             let browser = !form.allows_password();
@@ -4133,16 +4140,28 @@ impl App {
                 }
             }
             // In the browser the page goes there itself, and comes back with the
-            // answer: its address is not shown (it holds the login's state).
+            // answer: its address is not shown (it holds the login's state). Only while
+            // the login is under way: one given up (Esc) does not leave the page.
             MatrixEvent::BrowserLoginUrl(url) if self.platform.is_browser() => {
+                if let Some(Modal::Login(form)) = &self.modal
+                    && form.busy.is_some()
+                {
+                    self.os_requests.push(OsRequest::Navigate(url));
+                }
+            }
+            MatrixEvent::BrowserLoginBack { homeserver, again } => {
                 if let Some(Modal::Login(form)) = &mut self.modal {
-                    form.redirected = true;
-                    // Also when the login started again by itself (`invalid_client`).
-                    if form.busy.is_none() {
+                    if let Some(homeserver) = homeserver
+                        && !form.is_reauth()
+                    {
+                        form.homeserver = LineEdit::from(homeserver);
+                    }
+                    // The login starts again by itself (`invalid_client`): under way, as
+                    // if the user had asked; Esc gives it up.
+                    if again && form.busy.is_none() {
                         form.busy = Some("Going to the login page…".to_owned());
                     }
                 }
-                self.os_requests.push(OsRequest::Navigate(url));
             }
             MatrixEvent::BrowserLoginUrl(url) => {
                 self.open_externally(url.clone());

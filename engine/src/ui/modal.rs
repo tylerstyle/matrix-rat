@@ -3,7 +3,7 @@
 use ratatui::Frame;
 use ratatui::layout::{Position, Rect};
 use ratatui::style::{Modifier, Style};
-use ratatui::text::{Line, Span};
+use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, BorderType, Clear, Paragraph, Wrap};
 
 use super::hit::{HitId, InputTarget};
@@ -485,6 +485,25 @@ fn login_button(
     area.x + w + 2
 }
 
+/// "Log out" on the re-authenticate form, after its login button (which ends at `x`).
+fn logout_button(frame: &mut Frame, app: &mut App, buttons: Rect, x: u16, form: &LoginForm) {
+    let slice = Rect::new(
+        x,
+        buttons.y,
+        buttons.right().saturating_sub(x),
+        buttons.height,
+    );
+    login_button(
+        frame,
+        app,
+        slice,
+        " Log out ",
+        LoginForm::LOGOUT_BUTTON,
+        Action::LoginLogout,
+        form,
+    );
+}
+
 fn login(frame: &mut Frame, app: &mut App, area: Rect, form: &mut LoginForm) {
     let Some(rect) = centered(area, 64, 15) else {
         return;
@@ -498,8 +517,20 @@ fn login(frame: &mut Frame, app: &mut App, area: Rect, form: &mut LoginForm) {
     let footer = match (form.busy.is_some(), quit) {
         (true, Some(quit)) => format!("Esc cancel · {quit} quit"),
         (true, None) => "Esc cancel".to_owned(),
-        (false, Some(quit)) => format!("Tab next · Enter continue · {quit} quit"),
-        (false, None) => "Tab next · Enter continue".to_owned(),
+        (false, quit) => {
+            let mut footer = "Tab next · Enter continue".to_owned();
+            if form.is_reauth() {
+                footer.push_str(if form.logout_offered {
+                    " · Esc back"
+                } else {
+                    " · Esc log out"
+                });
+            }
+            if let Some(quit) = quit {
+                footer.push_str(&format!(" · {quit} quit"));
+            }
+            footer
+        }
     };
     let title = if form.is_reauth() {
         "Re-authenticate session"
@@ -539,7 +570,7 @@ fn login(frame: &mut Frame, app: &mut App, area: Rect, form: &mut LoginForm) {
                 }
 
                 let buttons = row(inner, 7);
-                login_button(
+                let x = login_button(
                     frame,
                     app,
                     buttons,
@@ -548,11 +579,12 @@ fn login(frame: &mut Frame, app: &mut App, area: Rect, form: &mut LoginForm) {
                     Action::LoginSubmit,
                     form,
                 );
+                logout_button(frame, app, buttons, x, form);
                 9
             }
             ReauthKind::Browser => {
                 let buttons = row(inner, 5);
-                login_button(
+                let x = login_button(
                     frame,
                     app,
                     buttons,
@@ -561,6 +593,7 @@ fn login(frame: &mut Frame, app: &mut App, area: Rect, form: &mut LoginForm) {
                     Action::LoginBrowser,
                     form,
                 );
+                logout_button(frame, app, buttons, x, form);
                 7
             }
         }
@@ -620,34 +653,51 @@ fn login(frame: &mut Frame, app: &mut App, area: Rect, form: &mut LoginForm) {
         inner.width,
         inner.height.saturating_sub(msg_start),
     );
-    let message = if let Some(url) = &form.browser_url {
-        Some((
+    let mut lines = match (&form.browser_url, &form.busy) {
+        (Some(url), _) => vec![(
             format!("Approve the login in your browser. If it did not open, visit:\n{url}"),
             Role::Muted,
-        ))
-    } else if let Some(busy) = &form.busy {
-        Some((sanitize(busy), Role::Muted))
-    } else if let Some(error) = &form.error {
-        Some((sanitize(error), Role::Error))
-    } else if let Some(note) = &form.note {
-        Some((sanitize(note), Role::Muted))
-    } else if let Some(why) = form.no_browser {
-        Some((why.to_owned(), Role::Muted))
-    } else {
-        Some((
+        )],
+        (None, Some(busy)) => vec![(sanitize(busy), Role::Muted)],
+        (None, None) if form.logout_offered => {
+            vec![(LoginForm::LOGOUT_OFFER.to_owned(), Role::Error)]
+        }
+        (None, None) => match (&form.error, &form.note) {
+            (Some(error), _) => vec![(sanitize(error), Role::Error)],
+            (None, Some(note)) => vec![(sanitize(note), Role::Muted)],
+            (None, None) => Vec::new(),
+        },
+    };
+    // Why there is no login by the browser here goes with whatever else is said.
+    if form.busy.is_none()
+        && form.browser_url.is_none()
+        && !form.logout_offered
+        && let Some(why) = form.no_browser
+    {
+        lines.push((why.to_owned(), Role::Muted));
+    }
+    if lines.is_empty() {
+        lines.push((
             "Use the browser login for matrix.org and other servers with single sign-on."
                 .to_owned(),
             Role::Muted,
-        ))
-    };
-    if let Some((text, role)) = message {
-        frame.render_widget(
-            Paragraph::new(text)
-                .style(theme.style(role))
-                .wrap(Wrap { trim: false }),
-            message_area,
-        );
+        ));
     }
+    let text = Text::from(
+        lines
+            .into_iter()
+            .flat_map(|(text, role)| {
+                let style = theme.style(role);
+                text.split('\n')
+                    .map(|line| Line::styled(line.to_owned(), style))
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>(),
+    );
+    frame.render_widget(
+        Paragraph::new(text).wrap(Wrap { trim: false }),
+        message_area,
+    );
     if let Some(cursor) = cursor {
         frame.set_cursor_position(cursor);
     }
