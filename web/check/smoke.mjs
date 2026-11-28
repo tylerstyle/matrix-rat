@@ -154,8 +154,8 @@ const workers = new Set();
 // a check of the worker fails.
 const versionStates = new Map();
 const workerLog = [];
-// SMOKE_ONLY=<part>: only that part (plain, leftovers, demo, touch, framed, scheme, session,
-// leftovers-live, links, files, download, worker).
+// SMOKE_ONLY=<part>: only that part (plain, leftovers, demo, touch, keybar, viewport,
+// field, framed, scheme, session, leftovers-live, links, files, download, worker).
 const only = process.env.SMOKE_ONLY || null;
 const part = (name) => !only || only === name;
 function send(method, params = {}, sessionId) {
@@ -256,13 +256,67 @@ class Page {
       const bar = document.getElementById('bar').getBoundingClientRect();
       const kb = document.getElementById('keybar');
       const kbRect = kb && !kb.hidden ? kb.getBoundingClientRect() : null;
+      const fld = document.getElementById('field');
+      const fldRect = fld && !fld.hidden ? fld.getBoundingClientRect() : null;
       const row = g?.firstElementChild; const cell = row?.firstElementChild?.getBoundingClientRect();
       const last = g?.lastElementChild?.getBoundingClientRect();
       return { rows: g ? g.children.length : 0, columns: row ? row.children.length : 0,
         cellW: cell?.width ?? 0, cellH: cell?.height ?? 0, lastBottom: last?.bottom ?? 0,
         rowRight: row ? row.lastElementChild.getBoundingClientRect().right : 0,
         term: { top: t.top, bottom: t.bottom, left: t.left, right: t.right }, barBottom: bar.bottom,
-        keybar: kbRect ? { top: kbRect.top, bottom: kbRect.bottom, height: kbRect.height } : null }; })()`);
+        keybar: kbRect ? { top: kbRect.top, bottom: kbRect.bottom, height: kbRect.height } : null,
+        field: fldRect ? { top: fldRect.top, bottom: fldRect.bottom, height: fldRect.height } : null }; })()`);
+  }
+  fieldState() {
+    return this.eval(`(() => {
+      const f = document.getElementById('field');
+      const ta = document.getElementById('field-text');
+      const sec = document.getElementById('field-secret');
+      const send = document.getElementById('field-send');
+      return {
+        visible: !!f && !f.hidden,
+        height: f && !f.hidden ? f.getBoundingClientRect().height : 0,
+        activeId: document.activeElement?.id ?? "",
+        ta: ta ? {
+          hidden: ta.hidden,
+          disabled: ta.disabled,
+          value: ta.value,
+          placeholder: ta.getAttribute('placeholder'),
+          enterHint: ta.getAttribute('enterkeyhint'),
+          fontSize: getComputedStyle(ta).fontSize,
+        } : null,
+        sec: sec ? {
+          hidden: sec.hidden,
+          disabled: sec.disabled,
+          type: sec.type,
+          autocomplete: sec.getAttribute('autocomplete'),
+          autocorrect: sec.getAttribute('autocorrect'),
+          autocapitalize: sec.getAttribute('autocapitalize'),
+          spellcheck: sec.getAttribute('spellcheck'),
+          enterHint: sec.getAttribute('enterkeyhint'),
+          valueLen: sec.value.length,
+          fontSize: getComputedStyle(sec).fontSize,
+        } : null,
+        send: send ? {
+          text: send.textContent,
+          disabled: send.disabled,
+        } : null,
+      };
+    })()`);
+  }
+  async pressSend(touchId = null) {
+    const pt = await this.eval(`(() => {
+      const b = document.getElementById('field-send');
+      if (!b || b.hidden) return null;
+      const r = b.getBoundingClientRect();
+      return r.width > 0 && r.height > 0 ? [r.left + r.width / 2, r.top + r.height / 2] : null;
+    })()`);
+    if (!pt) throw new Error("field-send not visible");
+    if (touchId !== null) {
+      await this.tap(pt[0], pt[1], touchId);
+    } else {
+      await this.click(pt[0], pt[1]);
+    }
   }
   keybarState() {
     return this.eval(`(() => {
@@ -1096,12 +1150,15 @@ if (part("viewport")) {
   await page.navigate(demoUrl);
   // Wait for the demo chat to render (composer icons appear in narrow chat view).
   await page.waitFor((t) => t.includes("📎") || t.includes("Rooms"), "demo drawn on phone");
-  const full = await page.waitGeometry((x) => x.rows > 25 && x.keybar !== null && fits(x));
+  const full = await page.waitGeometry((x) => x.rows > 25 && x.keybar !== null && x.field !== null && fits(x));
   const coarse = await page.eval("window.matchMedia('(pointer: coarse)').matches");
   const kbAuto = await page.keybarState();
-  ok("coarse pointer shows key bar automatically without mr.keybar override",
-    coarse === true && kbAuto.visible === true && full.keybar !== null && fits(full),
-    `coarse=${coarse}, ${sizeNote(full)}`);
+  const fldAuto = await page.fieldState();
+  ok("coarse pointer shows key bar and text field automatically without overrides",
+    coarse === true && kbAuto.visible === true && full.keybar !== null &&
+    fldAuto.visible === true && full.field !== null && Math.abs(full.field.height - 52) < 0.5 &&
+    fits(full),
+    `coarse=${coarse}, ${sizeNote(full)}, field=${fldAuto.height}px`);
 
   // Type a marker in the composer so we can verify the composer stays visible when shrunk.
   for (const [ch, code, keyCode] of [
@@ -1129,10 +1186,11 @@ if (part("viewport")) {
     return { h: s.getPropertyValue('--vv-height'), top: s.getPropertyValue('--vv-top') };
   })()`);
   const composerStillVisible = hasDraft && (await page.text()).includes("stay-vis");
-  const barAtBottom = vvShrunk.keybar !== null &&
+  const barAtBottom = vvShrunk.keybar !== null && vvShrunk.field !== null &&
     Math.abs(vvShrunk.keybar.top - vvShrunk.term.bottom) < 0.5 &&
-    Math.abs(vvShrunk.keybar.bottom - 452) < 1.5;
-  ok("visualViewport shrink (no window resize) reduces rows and keeps key bar & composer visible",
+    Math.abs(vvShrunk.field.top - vvShrunk.keybar.bottom) < 0.5 &&
+    Math.abs(vvShrunk.field.bottom - 452) < 1.5;
+  ok("visualViewport shrink (no window resize) reduces rows and keeps key bar, field & composer visible",
     vvShrunk.rows < full.rows && fits(vvShrunk) && barAtBottom && composerStillVisible &&
     vvProps.h === "440px" && vvProps.top === "12px",
     `${sizeNote(full)} -> ${sizeNote(vvShrunk)}, vv=${vvProps.h}@${vvProps.top}`);
@@ -1169,10 +1227,192 @@ if (part("viewport")) {
   await page.size(390, 460, true);
   const cdpShrunk = await page.waitGeometry((x) => x.rows > 0 && x.rows < full.rows - 10 && fits(x));
   const cdpComposer = (await page.text()).includes("stay-vis");
-  ok("CDP device metrics shrink reduces rows and keeps key bar & composer visible",
-    cdpShrunk.rows < full.rows && fits(cdpShrunk) && cdpComposer && cdpShrunk.keybar !== null &&
-    Math.abs(cdpShrunk.keybar.bottom - 460) < 1.5,
+  ok("CDP device metrics shrink reduces rows and keeps key bar, field & composer visible",
+    cdpShrunk.rows < full.rows && fits(cdpShrunk) && cdpComposer &&
+    cdpShrunk.keybar !== null && cdpShrunk.field !== null &&
+    Math.abs(cdpShrunk.field.bottom - 460) < 1.5,
     `${sizeNote(full)} -> ${sizeNote(cdpShrunk)}`);
+}
+
+// --- 2d. Native text field and Send button (step 15) ---------------------------------
+
+if (part("field")) {
+  // Desktop fine pointer hides #field by default; mr.text_field = "always" shows it.
+  const desk = await Page.open("field-desk", demoUrl, 900, 600);
+  await desk.waitText("Rooms");
+  const deskDefault = await desk.fieldState();
+  ok("desktop fine pointer hides #field by default",
+    deskDefault.visible === false && deskDefault.height === 0,
+    `visible=${deskDefault.visible}`);
+
+  await desk.eval("localStorage.setItem('mr.text_field', 'always')");
+  await desk.navigate(demoUrl);
+  await desk.waitText("Rooms");
+  const deskAlwaysG = await desk.waitGeometry((x) => x.rows > 0 && x.field !== null && fits(x));
+  const deskAlways = await desk.fieldState();
+  ok("mr.text_field=always shows 52 px #field on desktop with 16 px font and Send label",
+    deskAlways.visible && Math.abs(deskAlways.height - 52) < 0.5 &&
+    deskAlways.ta?.fontSize === "16px" && deskAlways.send?.text === "Send" &&
+    fits(deskAlwaysG),
+    `${sizeNote(deskAlwaysG)}, h=${deskAlways.height}px, font=${deskAlways.ta?.fontSize}`);
+  await desk.close();
+
+  // Phone coarse pointer: tap on composer focuses #field-text synchronously, IME / insertText
+  // updates the engine, Send keeps open open and closed closed, beforeinput joins Ctrl latch.
+  const phone = await Page.open("field-phone", null, 390, 844);
+  await phone.cmd("Emulation.setTouchEmulationEnabled", { enabled: true, configuration: "mobile", maxTouchPoints: 2 });
+  await phone.size(390, 844, true);
+  await phone.navigate(demoUrl);
+  await phone.waitFor((t) => t.includes("📎") || t.includes("Rooms"), "demo drawn on phone");
+  const g = await phone.waitGeometry((x) => x.rows > 25 && x.keybar !== null && x.field !== null && fits(x));
+  const initial = await phone.fieldState();
+  ok("phone shows #field automatically without unsolicited initial focus",
+    initial.visible && Math.abs(initial.height - 52) < 0.5 &&
+    initial.ta?.fontSize === "16px" && initial.activeId !== "field-text" &&
+    initial.send?.text === "Send" && initial.send?.disabled === false,
+    `active=${initial.activeId || "-"}, send=${initial.send?.text}`);
+
+  // Tap directly on the composer area at the bottom of #term: must focus #field-text synchronously.
+  const composerY = g.term.top + (g.rows - 1.5) * g.cellH;
+  const composerX = g.term.left + (g.columns * 0.5) * g.cellW;
+  await phone.tap(composerX, composerY, 10);
+  await sleep(100);
+  const afterTap = await phone.fieldState();
+  ok("touch tap on composer in #term synchronously focuses #field-text",
+    afterTap.activeId === "field-text",
+    `active=${afterTap.activeId || "-"}`);
+
+  // Type plain text via CDP Input.insertText, then IME composition + commit.
+  // Wide CJK glyphs occupy two grid cells in ratzilla (the trailing cell is empty, which
+  // `page.text()` joins as a space), so match `hello` + `你` + `好` allowing spacer cells.
+  await phone.cmd("Input.insertText", { text: "hello " });
+  await phone.cmd("Input.imeSetComposition", { text: "nihao", selectionStart: 5, selectionEnd: 5 });
+  await sleep(80);
+  await phone.cmd("Input.insertText", { text: "你好" });
+  const typedReachedEngine = await phone.waitFor((t) => /hello\s+你\s*好/.test(t), "hello 你好 in composer", 5000);
+  const duringDraft = await phone.fieldState();
+  ok("CDP insertText and IME composition reach the engine and preserve #field-text value",
+    typedReachedEngine && duringDraft.ta?.value === "hello 你好" && duringDraft.activeId === "field-text",
+    `value=${JSON.stringify(duringDraft.ta?.value)}`);
+  await phone.screenshot("6e-field-phone.png");
+
+  // Record pointerdown preventDefault on #field-send.
+  await phone.eval(`(() => {
+    window.__sendDown = [];
+    document.getElementById('field-send').addEventListener('pointerdown', (e) => {
+      window.__sendDown.push(e.defaultPrevented);
+    });
+    return true;
+  })()`);
+
+  // Tapping Send submits the message, clears #field-text, and keeps #field-text focused.
+  await phone.pressSend(11);
+  await sleep(150);
+  const afterSendOpen = await phone.fieldState();
+  const sendPrevented = await phone.eval("window.__sendDown.at(-1) === true");
+  ok("Send button pointerdown preventDefault sends message, clears field, and keeps keyboard open",
+    sendPrevented && afterSendOpen.activeId === "field-text" && afterSendOpen.ta?.value === "",
+    `prevented=${sendPrevented}, active=${afterSendOpen.activeId}, len=${afterSendOpen.ta?.value?.length}`);
+
+  // Soft-keyboard beforeinput(insertLineBreak) submits instead of inserting a raw newline.
+  await phone.cmd("Input.insertText", { text: "soft-enter-msg" });
+  await phone.waitText("soft-enter-msg", 5000);
+  const breakPrevented = await phone.eval(`(() => {
+    const ta = document.getElementById('field-text');
+    const ev = new InputEvent('beforeinput', { inputType: 'insertLineBreak', cancelable: true, bubbles: true });
+    ta.dispatchEvent(ev);
+    return ev.defaultPrevented;
+  })()`);
+  await sleep(150);
+  const afterSoftEnter = await phone.fieldState();
+  ok("soft-keyboard beforeinput(insertLineBreak) submits and clears field",
+    breakPrevented === true && afterSoftEnter.ta?.value === "" && afterSoftEnter.activeId === "field-text",
+    `prevented=${breakPrevented}, len=${afterSoftEnter.ta?.value?.length}`);
+
+  // Key-bar Ctrl latch joined with soft-keyboard beforeinput("P") -> opens Command palette,
+  // does not insert 'P', updates Send label to "Run", clears Ctrl latch.
+  await phone.pressBar("ctrl", 12);
+  const latchBefore = await phone.keybarState();
+  const latchPrevented = await phone.eval(`(() => {
+    const ta = document.getElementById('field-text');
+    const ev = new InputEvent('beforeinput', { inputType: 'insertText', data: 'P', cancelable: true, bubbles: true });
+    ta.dispatchEvent(ev);
+    return ev.defaultPrevented;
+  })()`);
+  const paletteOpened = await phone.waitText("Command palette", 5000);
+  const paletteField = await phone.fieldState();
+  const latchAfter = await phone.keybarState();
+  ok("beforeinput joins keybar Ctrl latch: cancels 'P', opens palette, updates Send to Run",
+    latchBefore.ctrl?.state === "latched" && latchPrevented === true && paletteOpened &&
+    paletteField.ta?.value === "" && paletteField.ta?.placeholder === "Find a command" &&
+    paletteField.send?.text === "Run" && latchAfter.ctrl?.state === "off",
+    `prevented=${latchPrevented}, send=${paletteField.send?.text}, latch=${latchAfter.ctrl?.state}`);
+  await phone.pressBar("esc", 13);
+  await phone.waitGone("Command palette", 5000);
+
+  // Tapping a message in the timeline blurs #field-text; tapping Send while blurred keeps it blurred.
+  const msgX = g.term.left + g.columns * 0.5 * g.cellW;
+  const msgY = g.term.top + g.rows * 0.4 * g.cellH;
+  await phone.tap(msgX, msgY, 14);
+  await sleep(150);
+  const afterTimelineTap = await phone.fieldState();
+  await phone.pressSend(15);
+  await sleep(100);
+  const afterSendClosed = await phone.fieldState();
+  ok("tapping timeline blurs #field-text, and tapping Send while closed keeps keyboard closed",
+    afterTimelineTap.activeId !== "field-text" && afterSendClosed.activeId !== "field-text",
+    `timeline=${afterTimelineTap.activeId || "-"}, sendClosed=${afterSendClosed.activeId || "-"}`);
+
+  // Tapping #field-text directly refocuses Composer (ShellCommand::FocusText).
+  const fieldCenter = await phone.eval(`(() => {
+    const r = document.getElementById('field-text').getBoundingClientRect();
+    return [r.left + r.width / 2, r.top + r.height / 2];
+  })()`);
+  await phone.tap(fieldCenter[0], fieldCenter[1], 16);
+  await sleep(100);
+  const afterDirectTap = await phone.fieldState();
+  ok("tapping #field-text directly focuses it and activates Composer",
+    afterDirectTap.activeId === "field-text",
+    `active=${afterDirectTap.activeId || "-"}`);
+
+  // Login screen on phone: tapping Login input focuses #field-text, Next advances to
+  // Password swapping to <input id="field-secret" type="password"> with no autofill leaks
+  // while keeping focus open, and leaving Password immediately clears #field-secret.
+  await phone.navigate(pageUrl);
+  await phone.waitText("Log in to Matrix", 20000);
+  const loginInit = await phone.fieldState();
+  const loginFieldPt = await phone.find("Username");
+  if (loginFieldPt) {
+    await phone.tap(loginFieldPt[0] + g.cellW * 10, loginFieldPt[1], 17);
+    await sleep(100);
+  }
+  const onUser = await phone.fieldState();
+  await phone.cmd("Input.insertText", { text: "alice" });
+  await sleep(80);
+  // Tap Send ("Next") while focused -> swaps to #field-secret type=password synchronously!
+  await phone.pressSend(18);
+  await sleep(120);
+  const onPass = await phone.fieldState();
+  secret("pw-smoke-field-test");
+  await phone.cmd("Input.insertText", { text: "pw-smoke-field-test" });
+  await sleep(100);
+  const passTyped = await phone.fieldState();
+  await phone.screenshot("6f-field-password.png");
+  // Leave Password via Shift-Tab -> #field-secret must be cleared immediately and hidden.
+  await phone.key("Tab", "Tab", 9, 8);
+  await sleep(120);
+  const leftPass = await phone.fieldState();
+  ok("Login screen: tap focuses Username, Next swaps to password input keeping keyboard open, leaving wipes secret",
+    loginInit.send?.text === "Next" && onUser.activeId === "field-text" &&
+    onPass.activeId === "field-secret" && !onPass.sec?.hidden && onPass.ta?.hidden &&
+    onPass.sec?.type === "password" && onPass.sec?.autocomplete === "off" &&
+    onPass.sec?.autocorrect === "off" && onPass.sec?.autocapitalize === "off" &&
+    onPass.sec?.spellcheck === "false" && onPass.sec?.fontSize === "16px" &&
+    onPass.send?.text === "Log in" && passTyped.sec?.valueLen === 19 &&
+    leftPass.sec?.hidden === true && leftPass.sec?.valueLen === 0 &&
+    leftPass.activeId === "field-text",
+    `user=${onUser.activeId}, pass=${onPass.activeId}/${onPass.sec?.type}/${onPass.send?.text}, typedLen=${passTyped.sec?.valueLen}, leftLen=${leftPass.sec?.valueLen}`);
+  await phone.close();
 }
 
 // --- 3. In a frame: refused ----------------------------------------------------------

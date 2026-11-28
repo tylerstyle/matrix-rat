@@ -223,6 +223,21 @@ impl App {
         self.focused_text().is_some()
     }
 
+    /// Whether `(col, row)` sits on a text input or the composer pane, so a touch shell
+    /// can focus its native text field synchronously inside the tap gesture.
+    pub fn is_text_hit(&self, col: u16, row: u16) -> bool {
+        matches!(
+            self.hits.at_rect(col, row).map(|(_, id)| id),
+            Some(
+                crate::ui::hit::HitId::ComposerText
+                    | crate::ui::hit::HitId::Pane(Pane::Composer)
+                    | crate::ui::hit::HitId::RoomFilter
+                    | crate::ui::hit::HitId::Input(_)
+                    | crate::ui::hit::HitId::Field(_)
+            )
+        )
+    }
+
     /// Where a typed key would go, with what the shell shows for it. A popup's field
     /// counts where its keys type (a paste into some popups moves the focus to their
     /// field first, which typing does not).
@@ -2633,5 +2648,68 @@ mod tests {
             "{shown}"
         );
         assert!(!shown.contains('7'), "{shown}");
+    }
+
+    #[test]
+    fn is_text_hit_identifies_inputs_and_composer_not_rooms_or_messages() {
+        use crate::ui::hit::HitId;
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let (mut app, _commands) = demo();
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+
+        let mut saw_composer = false;
+        let mut saw_filter = false;
+        let mut saw_room = false;
+        let mut saw_message = false;
+        for row in 0..30u16 {
+            for col in 0..100u16 {
+                match app.hits.at(col, row) {
+                    Some(HitId::ComposerText | HitId::Pane(Pane::Composer)) => {
+                        assert!(app.is_text_hit(col, row));
+                        saw_composer = true;
+                    }
+                    Some(HitId::RoomFilter) => {
+                        assert!(app.is_text_hit(col, row));
+                        saw_filter = true;
+                    }
+                    Some(HitId::Room(_)) => {
+                        assert!(!app.is_text_hit(col, row));
+                        saw_room = true;
+                    }
+                    Some(HitId::Message(_)) => {
+                        assert!(!app.is_text_hit(col, row));
+                        saw_message = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(
+            saw_composer && saw_filter && saw_room && saw_message,
+            "composer={saw_composer} filter={saw_filter} room={saw_room} message={saw_message}"
+        );
+
+        app.modal = Some(Modal::Login(login(0)));
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        let mut saw_login_input = false;
+        for row in 0..30u16 {
+            for col in 0..100u16 {
+                if matches!(
+                    app.hits.at(col, row),
+                    Some(HitId::Input(InputTarget::Login(_)))
+                ) {
+                    assert!(app.is_text_hit(col, row));
+                    saw_login_input = true;
+                }
+            }
+        }
+        assert!(saw_login_input);
     }
 }

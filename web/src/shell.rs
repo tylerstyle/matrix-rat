@@ -25,8 +25,8 @@ use std::time::Duration;
 use matrix_rat_engine::engine::{
     App, ColorScheme, Config, InputEvent, Instant, KeyEvent, MatrixEvent, MatrixHandle,
     MissedTickBehavior, NothingHere, NotificationPermission, OsRequest, Paths, Picked, Platform,
-    SecretStoreMode, Storage, WorkerOptions, browser_login_offered, draw, interval, sleep_until,
-    spawn_with,
+    SecretStoreMode, Storage, TextKind, WorkerOptions, browser_login_offered, draw, interval,
+    sleep_until, spawn_with,
 };
 use ratzilla::CellSized;
 use ratzilla::DomBackend;
@@ -36,10 +36,11 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen::closure::Closure;
 use web_sys::Element;
 
+use crate::field::{self, BeforeInputAction, FieldKeyAction, GestureFocus};
 use crate::keybar::{self, BarKey, KeyBarMode, ModifierLatch};
 use crate::keys::KeyDown;
 use crate::storage::{BrowserStorage, LocalStore, MemoryStore};
-use crate::{dom, files_dom, listen, page, pointer, service_worker};
+use crate::{dom, field_dom, files_dom, listen, page, pointer, service_worker};
 
 /// The module stopped: a panic ran its hook (the module runs no more after it, but a
 /// listener of the page may still call in). Nothing is done after it.
@@ -95,7 +96,7 @@ pub(crate) struct Shell {
     app: RefCell<App>,
     terminal: RefCell<Terminal<DomBackend>>,
     /// Work that came while other work was under way.
-    queue: RefCell<VecDeque<Work>>,
+    queue: RefCell<VecDeque<(Work, GestureFocus)>>,
     /// Work is under way (a listener's, or a frame's): new work waits in the queue.
     busy: Cell<bool>,
     /// An animation frame is asked for.
@@ -120,6 +121,8 @@ pub(crate) struct Shell {
     worker: Option<MatrixHandle>,
     /// The hidden file picker and the sequential reader for picked/pasted/dropped files.
     files: files_dom::Files,
+    /// Native HTML text field (`#field-text`, `#field-secret`) and Send button (`#field-send`).
+    field: field_dom::TextField,
 }
 
 /// A start that failed: its kind (for the console), and the handle of the worker it had
@@ -210,13 +213,16 @@ impl Shell {
             // until its notifications and recordings come.
         }
 
+        let coarse = dom::coarse_pointer();
         let keybar_mode = KeyBarMode::parse(dom::local_get(keybar::STORAGE_KEY).as_deref());
-        dom::set_keybar_visible(keybar_mode.visible(dom::coarse_pointer()));
+        dom::set_keybar_visible(keybar_mode.visible(coarse));
         dom::sync_keybar(ModifierLatch::default());
+        let field = field_dom::TextField::new().map_err(|kind| failed(kind, worker.as_ref()))?;
+        field.update_visibility(coarse);
         // Pin `body` to `visualViewport` and install the early `window` `resize` sync
         // BEFORE `DomBackend::new_by_id("term")`, so ratzilla measures `#term` at the
-        // right visual-viewport and key-bar height on startup and on every resize
-        // (docs/WEB-PHASE-2.md §3).
+        // right visual-viewport, key-bar, and text-field height on startup and on every
+        // resize (docs/WEB-PHASE-2.md §3).
         listen::install_viewport().map_err(|kind| failed(kind, worker.as_ref()))?;
 
         let backend = DomBackend::new_by_id("term")
@@ -240,7 +246,9 @@ impl Shell {
             storage_kept: Cell::new(false),
             worker,
             files,
+            field,
         });
+        shell.sync_field(GestureFocus::None, true);
         let weak = Rc::downgrade(&shell);
         #[cfg(feature = "smoke-download")]
         SMOKE_SHELL.with(|slot| *slot.borrow_mut() = Some(weak.clone()));
@@ -298,6 +306,55 @@ impl Shell {
         &self.files
     }
 
+    pub(crate) fn field(&self) -> &field_dom::TextField {
+        &self.field
+    }
+
+    pub(crate) fn is_busy(&self) -> bool {
+        self.busy.get()
+    }
+
+    /// Whether grid cell `(col, row)` sits on a text input or the composer pane.
+    pub(crate) fn is_text_hit(&self, col: u16, row: u16) -> bool {
+        self.app
+            .try_borrow()
+            .is_ok_and(|app| app.is_text_hit(col, row))
+    }
+
+    /// Routes a `keydown` inside `#field-text` or `#field-secret` using the active text
+    /// kind, composition state, and key-bar latch. Returns `(action, had_bar_modifier)`.
+    pub(crate) fn route_field_key(&self, down: &KeyDown<'_>) -> (FieldKeyAction, bool) {
+        let mut latch = self.latch.get();
+        let had_bar_modifier = latch.is_active();
+        let kind = self.field.active_kind().unwrap_or(TextKind::Line);
+        let action = field::route_field_key(down, &mut latch, kind, self.field.is_composing());
+        self.latch.set(latch);
+        (action, had_bar_modifier)
+    }
+
+    /// Handles a `beforeinput` event inside `#field-text` or `#field-secret`: joins
+    /// step 14's Ctrl/Alt latch and turns soft-keyboard line breaks into `Submit`.
+    /// Returns `(action, had_bar_modifier)`.
+    pub(crate) fn handle_field_beforeinput(
+        &self,
+        input_type: &str,
+        data: Option<&str>,
+    ) -> (BeforeInputAction, bool) {
+        let mut latch = self.latch.get();
+        let had_bar_modifier = latch.is_active();
+        let action =
+            field::beforeinput_action(input_type, data, &mut latch, self.field.is_composing());
+        self.latch.set(latch);
+        (action, had_bar_modifier)
+    }
+
+    /// Mirrors `App::text_focus()` into `#field` without holding the `App` borrow while
+    /// touching the DOM (since `.focus()` may fire synchronous DOM listeners).
+    fn sync_field(&self, gesture: GestureFocus, force_sync: bool) {
+        let focus = self.app.try_borrow().ok().and_then(|app| app.text_focus());
+        self.field.sync(focus.as_ref(), gesture, force_sync);
+    }
+
     /// Whether the app handles `key` in its current screen (docs/WEB-PHASE-2.md §2).
     pub(crate) fn binds(&self, key: KeyEvent) -> bool {
         self.app.try_borrow().is_ok_and(|app| app.binds(key))
@@ -345,17 +402,27 @@ impl Shell {
         self.latch.set(latch);
         dom::sync_keybar(latch);
         if let Some(event) = event {
-            self.run(Work::Input(event));
+            self.run_gesture(
+                Work::Input(event),
+                GestureFocus::Gesture {
+                    tapped_text_hit: false,
+                },
+            );
         }
     }
 
     /// Does `work` now, or, if other work is under way (a DOM call of its effects fired
     /// this event), right after it.
     pub(crate) fn run(self: &Rc<Self>, work: Work) {
+        self.run_gesture(work, GestureFocus::None);
+    }
+
+    /// As [`Self::run`], carrying gesture context for synchronous native field focus.
+    pub(crate) fn run_gesture(self: &Rc<Self>, work: Work, gesture: GestureFocus) {
         if self.stopped() {
             return;
         }
-        self.queue.borrow_mut().push_back(work);
+        self.queue.borrow_mut().push_back((work, gesture));
         if self.busy.replace(true) {
             return;
         }
@@ -372,10 +439,18 @@ impl Shell {
                 return;
             }
             let next = self.queue.borrow_mut().pop_front();
-            let Some(work) = next else {
+            let Some((work, gesture)) = next else {
                 return;
             };
             let logged_in = matches!(work, Work::Matrix(MatrixEvent::LoggedIn { .. }));
+            let force_sync = !matches!(
+                work,
+                Work::Input(InputEvent::Edit { .. })
+                    | Work::Tick
+                    | Work::Deadlines
+                    | Work::Matrix(_)
+                    | Work::Scheme(_)
+            );
             let effects = {
                 let mut app = self.app.borrow_mut();
                 match work {
@@ -411,7 +486,7 @@ impl Shell {
                 // A session is kept from here on: the browser is asked to keep it.
                 wasm_bindgen_futures::spawn_local(dom::keep_storage());
             }
-            // Step 15: the text field follows `App::text_focus()` here.
+            self.sync_field(gesture, force_sync);
         }
     }
 
@@ -599,6 +674,7 @@ impl Shell {
         }
         self.latch.set(ModifierLatch::default());
         dom::sync_keybar(ModifierLatch::default());
+        self.field.clear_on_stop();
         if let Ok(mut app) = self.app.try_borrow_mut() {
             app.shut_down_worker();
         }
