@@ -77,6 +77,42 @@ impl NotifyMode {
     }
 }
 
+/// What the browser said about showing notifications (`Notification.permission`, and the
+/// answer of `Notification.requestPermission()`). Used only on
+/// [`Platform::Browser`](crate::platform::Platform::Browser).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NotificationPermission {
+    /// Not asked yet (`"default"`), or the browser has not reported it yet.
+    #[default]
+    Default,
+    /// Allowed (`"granted"`): browser notifications may be shown.
+    Granted,
+    /// Blocked in the browser (`"denied"`).
+    Denied,
+    /// This browser does not offer notifications here (for instance an iOS Safari tab).
+    Unavailable,
+}
+
+/// How the `Notifications` setting row and the command palette describe the current
+/// state. Natively `"on"` or `"off"`; in the browser, also the permission state.
+pub fn setting_label(
+    platform: crate::platform::Platform,
+    on: bool,
+    permission: NotificationPermission,
+) -> &'static str {
+    if !platform.is_browser() {
+        return if on { "on" } else { "off" };
+    }
+    match (on, permission) {
+        (_, NotificationPermission::Unavailable) => "not available",
+        (true, NotificationPermission::Granted) => "allowed",
+        (true, NotificationPermission::Denied) => "blocked",
+        (true, NotificationPermission::Default) => "browser",
+        (false, NotificationPermission::Denied) => "off (blocked)",
+        (false, NotificationPermission::Default | NotificationPermission::Granted) => "off",
+    }
+}
+
 /// Title and text as shown: "sender in room" for rooms, the person for direct chats.
 #[cfg(any(not(target_family = "wasm"), test))]
 pub fn title_and_text(notice: &Notice, preview: bool) -> (String, String) {

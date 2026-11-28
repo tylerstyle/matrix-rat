@@ -356,6 +356,8 @@ pub struct App {
     /// What `auto` notifications are here, as the probes said at start: the desktop's
     /// or the terminal's.
     notify_auto: crate::notify::NotifyMode,
+    /// What the browser said about showing notifications (`Platform::Browser` only).
+    pub(crate) notification_permission: crate::notify::NotificationPermission,
     notification_preview: bool,
     /// Notifications made from a risen unread count, waiting to see whether a
     /// detailed one arrives for the same room; and when each room last got one.
@@ -534,6 +536,7 @@ impl std::fmt::Debug for App {
             .field("platform", &self.platform)
             .field("notify_mode", &self.notify_mode)
             .field("notify_auto", &self.notify_auto)
+            .field("notification_permission", &self.notification_permission)
             .field("pending_notices", &self.pending_notices.len())
             .field("link_previews", &self.link_previews)
             .field("previews", &self.previews)
@@ -760,6 +763,7 @@ impl App {
             notify_mode: crate::notify::NotifyMode::Off,
             notify_mode_on: crate::notify::NotifyMode::Auto,
             notify_auto: crate::notify::NotifyMode::Terminal,
+            notification_permission: crate::notify::NotificationPermission::Default,
             notification_preview: true,
             count_notices: Vec::new(),
             detailed_notices: Default::default(),
@@ -1052,6 +1056,53 @@ impl App {
     /// Text for the system clipboard, for the shell to send.
     pub fn take_pending_copy(&mut self) -> Option<String> {
         self.pending_copy.take()
+    }
+
+    /// The shell could not open a link (the browser opens only web and mail links).
+    pub fn on_open_refused(&mut self) {
+        self.show_toast("This link cannot be opened here");
+        self.dirty = true;
+    }
+
+    /// The shell could not put the text it was given on the clipboard (the browser has
+    /// none on plain http, or refused).
+    pub fn on_copy_failed(&mut self) {
+        if let Some(Modal::UserInfo(popup)) = &mut self.modal
+            && popup.notice.as_deref() == Some("Copied Matrix ID")
+        {
+            popup.notice = None;
+        }
+        self.show_toast("Could not copy");
+        self.dirty = true;
+    }
+
+    /// What the browser says about notifications now (at start, when the window gets
+    /// the focus, and as the answer to the permission it was asked for). Only
+    /// [`Platform::Browser`](crate::platform::Platform::Browser) asks: what waits to be
+    /// shown is dropped once they are not allowed.
+    pub fn on_notification_permission(
+        &mut self,
+        permission: crate::notify::NotificationPermission,
+    ) {
+        if self.notification_permission == permission {
+            return;
+        }
+        self.notification_permission = permission;
+        if self.platform.is_browser()
+            && permission != crate::notify::NotificationPermission::Granted
+        {
+            self.pending_notices.clear();
+            self.count_notices.clear();
+            self.bookmarks.notices.clear();
+        }
+        self.dirty = true;
+    }
+
+    /// Whether notifications may be shown at all: natively always (the mode says), in the
+    /// browser only once it has allowed them.
+    pub(crate) fn notifications_allowed(&self) -> bool {
+        !self.platform.is_browser()
+            || self.notification_permission == crate::notify::NotificationPermission::Granted
     }
 
     /// The `mouse` setting: whether clicks go to the app.
@@ -1376,14 +1427,12 @@ impl App {
                 "off"
             }
             .to_owned(),
-            Setting::Notifications => {
-                let on = self.notify_mode != crate::notify::NotifyMode::Off;
-                if self.platform.is_browser() && on {
-                    "browser".to_owned()
-                } else {
-                    switch(on)
-                }
-            }
+            Setting::Notifications => crate::notify::setting_label(
+                self.platform,
+                self.notify_mode != crate::notify::NotifyMode::Off,
+                self.notification_permission,
+            )
+            .to_owned(),
             Setting::DoNotDisturb => switch(self.do_not_disturb),
             Setting::WindowTitle => switch(self.window_title),
             Setting::DownloadDir => crate::files::display(&self.download_dir()),
@@ -1521,8 +1570,13 @@ impl App {
                 self.save_setting("room_previews", self.room_previews);
             }
             Setting::Notifications => {
-                use crate::notify::NotifyMode;
+                use crate::notify::{NotificationPermission, NotifyMode};
                 if self.platform.is_browser() {
+                    if self.notification_permission == NotificationPermission::Unavailable {
+                        self.show_toast("Notifications are not available in this browser");
+                        return;
+                    }
+                    let granted = self.notification_permission == NotificationPermission::Granted;
                     let on_mode = match self.notify_mode_on {
                         NotifyMode::Desktop => NotifyMode::Desktop,
                         NotifyMode::Auto | NotifyMode::Terminal | NotifyMode::Off => {
@@ -1536,8 +1590,10 @@ impl App {
                             self.notify_mode = on_mode;
                             self.save_setting("notifications", self.notify_mode.name());
                         }
-                        self.os_requests
-                            .push(OsRequest::RequestNotificationPermission);
+                        if !granted {
+                            self.os_requests
+                                .push(OsRequest::RequestNotificationPermission);
+                        }
                     } else {
                         self.notify_mode = if self.notify_mode == NotifyMode::Off {
                             on_mode
@@ -1545,7 +1601,7 @@ impl App {
                             NotifyMode::Off
                         };
                         self.save_setting("notifications", self.notify_mode.name());
-                        if self.notify_mode != NotifyMode::Off {
+                        if self.notify_mode != NotifyMode::Off && !granted {
                             self.os_requests
                                 .push(OsRequest::RequestNotificationPermission);
                         }
@@ -1679,6 +1735,7 @@ impl App {
             && self.room().is_some_and(|room| room.id == notice.room_id)
             && self.threads.open_root() == notice.thread.as_deref();
         if self.notify_mode == crate::notify::NotifyMode::Off
+            || !self.notifications_allowed()
             || self.do_not_disturb
             || watching
             || self.logged_out
@@ -1841,6 +1898,16 @@ impl App {
     /// shell writes the icon files).
     pub fn take_notices_with_icons(&mut self) -> ReadyNotices {
         let waiting = std::mem::take(&mut self.pending_notices);
+        if !self.notifications_allowed() {
+            // The browser has not allowed them: nothing waits for later.
+            self.bookmarks.notices.clear();
+            return ReadyNotices {
+                items: Vec::new(),
+                mode: self.notify_mode,
+                preview: self.notification_preview,
+                reminders: Vec::new(),
+            };
+        }
         let mut items = Vec::with_capacity(waiting.len());
         for notice in waiting {
             let icon = self.resolve_notice_icon(&notice);
