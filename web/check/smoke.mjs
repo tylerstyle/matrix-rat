@@ -653,7 +653,7 @@ if (sessionUrl) {
   ok("the next start deleted the stores", left.length === 0, `${left.length} left`);
   await page.screenshot("9-logged-out.png");
 
-  // The re-authenticate form's "Log out" (Esc offers it): a session whose token the
+  // The re-authenticate form's "Log out" (Esc shows what it loses): a session whose token the
   // server no longer takes goes, here only. Logged in again first; the server ends that
   // login (its token logs out), and the soft logout's mark asks for a login again.
   await page.clearField();
@@ -679,10 +679,27 @@ if (sessionUrl) {
     headers: { Authorization: 'Bearer ' + ${JSON.stringify(token)}, 'Content-Type': 'application/json' },
     body: '{}' }).then((r) => r.ok)`);
   info(`the server ended that login: ${ended}`);
-  await page.key("Escape", "Escape", 27);
-  ok("Esc offers Log out", await page.waitText("Log out here?"));
-  await page.screenshot("11-reauth-logout.png");
   await page.eval("window.__beforeLogout = 1");
+  await page.key("Escape", "Escape", 27);
+  ok("Esc shows what Log out loses", (await page.waitText("Log out here?")) &&
+    (await page.text()).includes("backed up"));
+  await page.screenshot("11-reauth-logout.png");
+  // Esc then Enter never logs out: Enter is the form's own login again (an empty
+  // password here, which the server refuses).
+  await page.key("Enter", "Enter", 13);
+  await sleep(500);
+  await page.waitFor((t) => !t.includes("Re-authenticating"), "the login again's answer", 30000);
+  const stayed = (await page.eval("window.__beforeLogout").catch(() => undefined)) === 1;
+  const still = await page.eval(KEPT);
+  ok("Esc then Enter does not log out", stayed && still.record && still.passphrase &&
+    (await page.text()).includes("Re-authenticate session"));
+  // Tab to "Log out" (its footer says so), then Enter.
+  for (let i = 0; i < 4 && !(await page.text()).includes("Enter log out"); i++) {
+    await page.key("Tab", "Tab", 9);
+    await sleep(200);
+  }
+  ok("Tab to Log out: Enter logs out, the footer says", (await page.text()).includes("Enter log out"));
+  await page.screenshot("11-reauth-logout-focused.png");
   await page.key("Enter", "Enter", 13);
   let reloadedAgain = false;
   for (let i = 0; i < 300 && !reloadedAgain; i++) {

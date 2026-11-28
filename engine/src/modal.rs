@@ -37,8 +37,8 @@ pub struct LoginForm {
     pub note: Option<String>,
     /// Shown during a browser login, in case the browser did not open by itself.
     pub browser_url: Option<String>,
-    /// "Log out" was asked for once on the re-authenticate form (Esc, or the button):
-    /// the form says what it means, and the button logs out when pressed again.
+    /// The re-authenticate form shows the offer to log out (what it loses): while the
+    /// focus is on "Log out", or after Esc. Pressing the button then logs out.
     pub logout_offered: bool,
     /// Why there is no login by the browser here (the browser's, on a page on plain
     /// http elsewhere than this machine); None where there is one.
@@ -73,9 +73,10 @@ impl LoginForm {
     pub const LOGOUT_BUTTON: usize = 5;
     const SLOTS: usize = 6;
 
-    /// What the form says once "Log out" was asked for.
-    pub const LOGOUT_OFFER: &str = "Log out here? Press Log out again. The session \
-         expired, so the server cannot be told: its device stays listed on your account.";
+    /// What the form says while "Log out" is offered: what it loses.
+    pub const LOGOUT_OFFER: &str = "Log out here? It deletes this device's keys and the \
+         messages kept here; messages you cannot decrypt elsewhere stay unreadable unless \
+         your keys are backed up. The device stays listed on your account.";
 
     pub fn new(error: Option<String>) -> Self {
         Self {
@@ -174,51 +175,38 @@ impl LoginForm {
     }
 
     pub fn focus_slot(&mut self, slot: usize) {
-        if self.can_focus(slot) {
-            if slot != self.focus {
-                self.logout_offered = false;
-            }
-            self.focus = slot;
+        if self.can_focus(slot) && slot != self.focus {
+            self.move_focus(slot);
         }
     }
 
-    /// "Log out" asked for on the re-authenticate form (Esc, or its button): the first
-    /// time it is offered (the button focused, the form says what it means); whether it
-    /// was offered already, and is now confirmed.
+    /// The focus on `slot`: the offer to log out shows while it is on "Log out", and
+    /// goes when it leaves.
+    fn move_focus(&mut self, slot: usize) {
+        self.focus = slot;
+        self.logout_offered = slot == Self::LOGOUT_BUTTON;
+    }
+
+    /// "Log out" pressed on the re-authenticate form (Enter on it, or a tap or a click):
+    /// with its offer shown (the focus moved onto it, or Esc showed it), that is the
+    /// confirmation; otherwise the offer shows first, with the focus on the button.
     pub fn ask_logout(&mut self) -> bool {
         if !self.is_reauth() {
             return false;
         }
-        if self.logout_offered && self.focus == Self::LOGOUT_BUTTON {
+        if self.logout_offered {
             return true;
         }
-        self.focus = Self::LOGOUT_BUTTON;
-        self.logout_offered = true;
+        self.move_focus(Self::LOGOUT_BUTTON);
         false
     }
 
-    /// Esc on an idle re-authenticate form: offers "Log out", or takes the offer back.
+    /// Esc on an idle re-authenticate form: shows the offer to log out (what it loses),
+    /// or takes it back. The focus stays: confirming is an act of its own (Tab to "Log
+    /// out" and Enter, or a tap on it), never Enter right after Esc.
     pub fn escape(&mut self) {
-        if self.logout_offered {
-            self.logout_offered = false;
-            self.focus = self.first_slot();
-        } else {
-            self.ask_logout();
-        }
-    }
-
-    /// Where the focus starts: the login's own field or button.
-    fn first_slot(&self) -> usize {
-        match &self.reauth {
-            Some(ReauthInfo {
-                kind: ReauthKind::Password,
-                ..
-            }) => 2,
-            Some(ReauthInfo {
-                kind: ReauthKind::Browser,
-                ..
-            }) => Self::BROWSER_BUTTON,
-            None => 0,
+        if self.is_reauth() {
+            self.logout_offered = !self.logout_offered;
         }
     }
 
@@ -260,23 +248,25 @@ impl LoginForm {
     }
 
     pub fn next(&mut self) {
-        self.logout_offered = false;
+        let mut slot = self.focus;
         for _ in 0..Self::SLOTS {
-            self.focus = (self.focus + 1) % Self::SLOTS;
-            if self.can_focus(self.focus) {
+            slot = (slot + 1) % Self::SLOTS;
+            if self.can_focus(slot) {
                 break;
             }
         }
+        self.move_focus(slot);
     }
 
     pub fn previous(&mut self) {
-        self.logout_offered = false;
+        let mut slot = self.focus;
         for _ in 0..Self::SLOTS {
-            self.focus = (self.focus + Self::SLOTS - 1) % Self::SLOTS;
-            if self.can_focus(self.focus) {
+            slot = (slot + Self::SLOTS - 1) % Self::SLOTS;
+            if self.can_focus(slot) {
                 break;
             }
         }
+        self.move_focus(slot);
     }
 }
 

@@ -1375,9 +1375,10 @@ fn a_login_by_the_browser_that_came_back_fills_the_login_screen() {
     assert!(form.busy.is_some());
 }
 
-/// The re-authenticate form is no dead end: "Log out" (Esc offers it) logs out of the
-/// session waiting for a login again, in the browser and in the terminal. It asks once
-/// first; the login screen itself has no such button.
+/// The re-authenticate form is no dead end: "Log out" logs out of the session waiting
+/// for a login again, in the browser and in the terminal. Esc shows what it loses, and
+/// never moves the focus: logging out is an act of its own (Tab to it and Enter, or a
+/// tap), never Esc then Enter. The login screen itself has no such button.
 #[test]
 fn the_reauth_form_offers_to_log_out() {
     use crate::matrix::{MatrixCmd, MatrixEvent, ReauthKind, ReauthTarget};
@@ -1387,16 +1388,19 @@ fn the_reauth_form_offers_to_log_out() {
             app.set_platform(platform);
             let (handle, mut commands) = MatrixHandle::for_test();
             app.matrix = Some(handle);
-            app.on_matrix(MatrixEvent::NeedReauth {
-                target: ReauthTarget {
-                    homeserver: "https://matrix.example.org".to_owned(),
-                    user_id: "@me:example.org".to_owned(),
-                    device_id: "DEVICE".to_owned(),
-                    kind,
-                    client_id: None,
-                },
-                reason: "Log in again.".to_owned(),
-            });
+            let ask = |app: &mut App| {
+                app.on_matrix(MatrixEvent::NeedReauth {
+                    target: ReauthTarget {
+                        homeserver: "https://matrix.example.org".to_owned(),
+                        user_id: "@me:example.org".to_owned(),
+                        device_id: "DEVICE".to_owned(),
+                        kind,
+                        client_id: None,
+                    },
+                    reason: "Log in again.".to_owned(),
+                });
+            };
+            ask(&mut app);
             let (_, screen) = render(&mut app, 100, 30);
             assert!(screen.contains("Log out"), "{screen}");
             assert!(screen.contains("Esc log out"), "{screen}");
@@ -1406,47 +1410,66 @@ fn the_reauth_form_offers_to_log_out() {
                 _ => panic!("the form is gone"),
             };
             let start = form(&app).focus;
+            assert_ne!(start, LoginForm::LOGOUT_BUTTON);
 
-            // Esc offers it, and takes the offer back.
+            // Esc shows the offer, what it loses, and leaves the focus; Esc again takes
+            // it back.
             key(&mut app, KeyCode::Esc);
-            assert_eq!(form(&app).focus, LoginForm::LOGOUT_BUTTON);
+            assert_eq!(form(&app).focus, start);
             assert!(form(&app).logout_offered);
             let (_, screen) = render(&mut app, 100, 30);
             assert!(screen.contains("Log out here?"), "{screen}");
-            assert!(screen.contains("stays listed"), "{screen}");
+            assert!(screen.contains("backed up"), "{screen}");
             assert!(screen.contains("Esc back"), "{screen}");
+            assert!(screen.contains("Enter continue"), "{screen}");
             key(&mut app, KeyCode::Esc);
             assert!(!form(&app).logout_offered);
             assert_eq!(form(&app).focus, start);
             assert!(commands.try_recv().is_err());
 
-            // Tab reaches the button; Enter asks once, then logs out.
+            // Esc then Enter never logs out: Enter is the form's own login.
             key(&mut app, KeyCode::Esc);
-            key(&mut app, KeyCode::Tab);
-            assert!(!form(&app).logout_offered);
+            key(&mut app, KeyCode::Enter);
+            let sent: Vec<MatrixCmd> = std::iter::from_fn(|| commands.try_recv().ok()).collect();
+            assert!(
+                !sent
+                    .iter()
+                    .any(|command| matches!(command, MatrixCmd::Logout)),
+                "{platform:?}"
+            );
+            let Some(Modal::Login(_)) = &app.modal else {
+                panic!("the form is gone");
+            };
+
+            // Tab to the button shows the offer; Enter on it logs out.
+            ask(&mut app);
             while form(&app).focus != LoginForm::LOGOUT_BUTTON {
                 key(&mut app, KeyCode::Tab);
+                assert!(commands.try_recv().is_err());
             }
-            key(&mut app, KeyCode::Enter);
             assert!(form(&app).logout_offered);
-            assert!(commands.try_recv().is_err());
+            let (_, screen) = render(&mut app, 100, 30);
+            assert!(screen.contains("Log out here?"), "{screen}");
+            assert!(screen.contains("Enter log out"), "{screen}");
+            // Off the button the offer goes, and back on it, it shows again.
+            key(&mut app, KeyCode::Tab);
+            assert!(!form(&app).logout_offered);
+            key(&mut app, KeyCode::BackTab);
+            assert!(form(&app).logout_offered);
             key(&mut app, KeyCode::Enter);
             assert!(matches!(commands.try_recv(), Ok(MatrixCmd::Logout)));
             assert_eq!(form(&app).busy.as_deref(), Some("Logging out…"));
 
-            // The button by mouse (its action) asks once as well.
-            app.on_matrix(MatrixEvent::NeedReauth {
-                target: ReauthTarget {
-                    homeserver: "https://matrix.example.org".to_owned(),
-                    user_id: "@me:example.org".to_owned(),
-                    device_id: "DEVICE".to_owned(),
-                    kind,
-                    client_id: None,
-                },
-                reason: "Log in again.".to_owned(),
-            });
+            // The button by mouse (its action): the offer first, then the logout.
+            ask(&mut app);
             app.perform(Action::LoginLogout);
             assert!(commands.try_recv().is_err());
+            assert!(form(&app).logout_offered);
+            app.perform(Action::LoginLogout);
+            assert!(matches!(commands.try_recv(), Ok(MatrixCmd::Logout)));
+            // After Esc showed the offer, a tap on the button is the confirmation.
+            ask(&mut app);
+            key(&mut app, KeyCode::Esc);
             app.perform(Action::LoginLogout);
             assert!(matches!(commands.try_recv(), Ok(MatrixCmd::Logout)));
             // The worker then says so, and asks for a login.

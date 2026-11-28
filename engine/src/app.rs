@@ -3809,9 +3809,10 @@ impl App {
         self.send_matrix(command);
     }
 
-    /// "Log out" on the re-authenticate form: asked once (the form says what it means),
-    /// done when confirmed. The session waiting for a login again goes, here only: its
-    /// token no longer works, so the server cannot be told.
+    /// "Log out" on the re-authenticate form: done once its offer (what it loses) is
+    /// shown, and the button pressed (`LoginForm::ask_logout`). The session waiting for a
+    /// login again goes, here only: its token no longer works, so the server cannot be
+    /// told.
     fn logout_from_login(&mut self) {
         let Some(Modal::Login(form)) = &mut self.modal else {
             return;

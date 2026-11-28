@@ -1152,7 +1152,7 @@ mod tests {
         assert!(rendered_pw.contains("Password"));
         assert!(rendered_pw.contains("Log in"));
         assert!(!rendered_pw.contains("Log in with browser"));
-        // Esc offers "Log out", which says what it means.
+        // Esc shows the offer to log out, which says what it loses; the focus stays.
         app.on_event(key(KeyCode::Esc));
         insta::assert_snapshot!("reauth_form_offers_logout", render(&mut app, 100, 30));
 

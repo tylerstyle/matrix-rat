@@ -596,7 +596,13 @@ fn login(frame: &mut Frame, app: &mut App, area: Rect, form: &mut LoginForm) {
         (true, Some(quit)) => format!("Esc cancel · {quit} quit"),
         (true, None) => "Esc cancel".to_owned(),
         (false, quit) => {
-            let mut footer = "Tab next · Enter continue".to_owned();
+            // On "Log out", with what it loses shown, Enter is that.
+            let enter = if form.focus == LoginForm::LOGOUT_BUTTON && form.logout_offered {
+                "Enter log out"
+            } else {
+                "Enter continue"
+            };
+            let mut footer = format!("Tab next · {enter}");
             if form.is_reauth() {
                 footer.push_str(if form.logout_offered {
                     " · Esc back"
