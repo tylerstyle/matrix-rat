@@ -424,8 +424,11 @@ fn carry_out(requests: Vec<OsRequest>, notice_icons: &icon_cache::IconCache) {
             OsRequest::Open(target) => open_in_browser(&target),
             OsRequest::RaiseWindow(command) => crate::focus::raise_window(&command),
             OsRequest::ClearNoticeIcons => notice_icons.clear(),
-            // Never asked here: the terminal takes paths, and has no such permission.
-            OsRequest::RequestNotificationPermission | OsRequest::PickFiles { .. } => {}
+            // Never asked here: the terminal takes paths, writes into its download
+            // folder, and has no such permission.
+            OsRequest::RequestNotificationPermission
+            | OsRequest::PickFiles { .. }
+            | OsRequest::Download { .. } => {}
         }
     }
 }

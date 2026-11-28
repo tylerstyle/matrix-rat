@@ -304,11 +304,13 @@ pub enum MatrixCmd {
     },
     /// Device verification and cross-signing.
     Verification(VerifyCmd),
-    /// Download a file and write it into `dir`; answered with [`MatrixEvent::FileSaved`].
+    /// Download a file and write it into a folder or return its bytes; answered with
+    /// [`MatrixEvent::FileSaved`].
     SaveFile {
         file: crate::model::Attachment,
-        dir: std::path::PathBuf,
-        /// Open it with the desktop's program for it afterwards.
+        to: crate::files::SaveTo,
+        /// Open it with the desktop's program for it afterwards (terminal only; in the
+        /// browser it downloads either way).
         open: bool,
     },
     /// Download a voice or audio message into a private file in `dir`, to be played,
@@ -606,7 +608,10 @@ impl MatrixCmd {
             // The address is from a message.
             Self::LinkPreview { .. } => ("LinkPreview", vec![]),
             Self::Verification(command) => ("Verification", vec![Some(format!("{command:?}"))]),
-            Self::SaveFile { open, .. } => ("SaveFile", vec![Some(format!("open: {open}"))]),
+            Self::SaveFile { to, open, .. } => (
+                "SaveFile",
+                vec![Some(format!("{to:?}")), Some(format!("open: {open}"))],
+            ),
             // The source of an encrypted file carries its key; the folder is a path.
             Self::FetchAudio { id, .. } => ("FetchAudio", vec![Some(format!("sound {id}"))]),
             Self::CancelAudio => ("CancelAudio", vec![]),
@@ -981,11 +986,12 @@ pub enum MatrixEvent {
         /// For a reminder's notification: the message it was for, and its thread.
         event: Option<(String, Option<String>)>,
     },
-    /// Outcome of [`MatrixCmd::SaveFile`]: where the file is now, or what went wrong.
+    /// Outcome of [`MatrixCmd::SaveFile`]: where the file is now (a path on disk, or
+    /// bytes for a browser download), or what went wrong.
     FileSaved {
         key: String,
         open: bool,
-        result: Result<std::path::PathBuf, String>,
+        result: Result<crate::files::Saved, String>,
     },
     /// Outcome of [`MatrixCmd::FetchAudio`]: the private copy to play (removed when
     /// dropped), or a short reason for the user.
@@ -2968,7 +2974,7 @@ mod tests {
             room_id: "!room:example.org".into(),
             span: crate::collect::Span::Days(7),
             held: 0,
-            dir: "/home/alice/secret-folder".into(),
+            to: crate::files::SaveTo::Dir("/home/alice/secret-folder".into()),
             room_name: "Plans of example.org".into(),
         });
         assert_eq!(
@@ -2979,6 +2985,53 @@ mod tests {
             command.describe(),
             "Collect(Archive(request 6, !room:example.org, Days(7)))"
         );
+        let download_archive = MatrixCmd::Collect(CollectCmd::Archive {
+            request: 6,
+            room_id: "!room:example.org".into(),
+            span: crate::collect::Span::Days(7),
+            held: 0,
+            to: crate::files::SaveTo::Download,
+            room_name: "Plans of example.org".into(),
+        });
+        assert_eq!(
+            format!("{download_archive:?}"),
+            "Collect(Archive(request 6, Days(7)))"
+        );
+        let attachment = crate::model::Attachment {
+            key: "mxc://example.org/secret-media".into(),
+            name: "secret-plan.pdf".into(),
+            size: Some(42),
+            kind: crate::model::MediaKind::File,
+            source: Box::new(matrix_sdk::ruma::events::room::MediaSource::Plain(
+                matrix_sdk::ruma::OwnedMxcUri::from("mxc://example.org/secret-media"),
+            )),
+            audio: None,
+        };
+        let save_dir = MatrixCmd::SaveFile {
+            file: attachment.clone(),
+            to: crate::files::SaveTo::Dir("/home/alice/secret-folder".into()),
+            open: false,
+        };
+        assert_eq!(format!("{save_dir:?}"), "SaveFile(Dir, open: false)");
+        let save_download = MatrixCmd::SaveFile {
+            file: attachment,
+            to: crate::files::SaveTo::Download,
+            open: true,
+        };
+        assert_eq!(
+            format!("{save_download:?}"),
+            "SaveFile(Download, open: true)"
+        );
+        let saved_bytes_event = MatrixEvent::FileSaved {
+            key: "mxc://example.org/secret-media".into(),
+            open: true,
+            result: Ok(crate::files::Saved::Bytes {
+                name: "secret-plan.pdf".into(),
+                mime: "application/pdf".into(),
+                data: b"classified".to_vec(),
+            }),
+        };
+        assert_eq!(format!("{saved_bytes_event:?}"), "FileSaved(ok: true)");
         let command = MatrixCmd::Collect(CollectCmd::Unread {
             request: 7,
             room_id: "!room:example.org".into(),
@@ -3027,7 +3080,24 @@ mod tests {
                 CollectEvent::Archived {
                     request: 6,
                     result: Ok(Archived {
-                        path: "/home/alice/secret-folder/Plans.md".into(),
+                        saved: crate::files::Saved::Path(
+                            "/home/alice/secret-folder/Plans.md".into(),
+                        ),
+                        messages: 3,
+                        cut: None,
+                    }),
+                },
+                "Collect(Archived(request 6, 3 messages))",
+            ),
+            (
+                CollectEvent::Archived {
+                    request: 6,
+                    result: Ok(Archived {
+                        saved: crate::files::Saved::Bytes {
+                            name: "Plans-of-example.md".into(),
+                            mime: "text/markdown".into(),
+                            data: b"# Plans of example.org".to_vec(),
+                        },
                         messages: 3,
                         cut: None,
                     }),
