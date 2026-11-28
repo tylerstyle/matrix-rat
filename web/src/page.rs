@@ -6,6 +6,21 @@
 /// one): `index.html`'s.
 pub const TITLE: &str = "matrix-rat";
 
+/// One page runs the session on an origin (the shell's `lock`): what the others say.
+pub const OPEN_ELSEWHERE: &str = "matrix-rat is open in another tab or window. One page \
+     at a time runs your session.";
+/// The button that takes the session over to this page.
+pub const USE_HERE: &str = "Use here";
+pub const TAKING_OVER: &str = "Taking over from the other tab or window…";
+pub const WAITING: &str = "Waiting for matrix-rat in the other tab or window to stop…";
+/// Said by the page that was taken over from, which runs nothing more.
+pub const TAKEN_OVER: &str = "matrix-rat was opened in another tab or window; this page \
+     stopped.";
+pub const NOT_TAKEN_OVER: &str = "The session could not be taken over from the other tab \
+     or window.";
+/// In the bar, where the browser cannot tell the pages apart (no Web Locks).
+pub const ONE_TAB: &str = "Open matrix-rat in one tab only";
+
 /// The top bar's text: the name and the version, and for a preview build its commit
 /// (`<meta name="preview">`, written by the build: "matrix-rat 1.2.0 · preview 1a2b3c4").
 pub fn bar_text(version: &str, preview: Option<&str>) -> String {
@@ -66,6 +81,25 @@ pub fn place(file: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_one_page_notes_are_plain_words() {
+        for note in [
+            OPEN_ELSEWHERE,
+            USE_HERE,
+            TAKING_OVER,
+            WAITING,
+            TAKEN_OVER,
+            NOT_TAKEN_OVER,
+            ONE_TAB,
+        ] {
+            assert!(!note.is_empty());
+            assert!(!note.contains("  "), "{note}");
+            for detail in ["http", "@", "mr.", "{"] {
+                assert!(!note.contains(detail), "{note}");
+            }
+        }
+    }
 
     #[test]
     fn the_bar_names_the_version_and_a_previews_commit() {

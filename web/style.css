@@ -93,6 +93,17 @@ body {
 #overlay a {
   color: #7fb4ca;
 }
+#overlay button {
+  font: inherit;
+  color: #1f1f28;
+  background: #7fb4ca;
+  border: 0;
+  padding: 6px 16px;
+  cursor: pointer;
+}
+#overlay button[hidden] {
+  display: none;
+}
 .noscript {
   padding: 16px;
 }

@@ -33,6 +33,8 @@ mod dom;
 #[cfg(target_family = "wasm")]
 mod listen;
 #[cfg(target_family = "wasm")]
+mod lock;
+#[cfg(target_family = "wasm")]
 mod shell;
 #[cfg(target_family = "wasm")]
 mod start;

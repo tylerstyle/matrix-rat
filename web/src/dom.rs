@@ -5,9 +5,12 @@
 
 use js_sys::{Array, Function, Promise, Reflect};
 use matrix_rat_engine::engine::ColorScheme;
+use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
-use web_sys::{Document, Element, Window};
+use web_sys::{
+    AddEventListenerOptions, Document, Element, Event, HtmlElement, PageTransitionEvent, Window,
+};
 
 use crate::page;
 
@@ -69,6 +72,9 @@ pub(crate) fn meta(name: &str) -> Option<String> {
 /// module runs no more).
 pub(crate) fn show_overlay(text: &str, link: Option<(&str, &str)>) {
     set_text("overlay-text", text);
+    if let Some(button) = element("overlay-button") {
+        let _ = button.set_attribute("hidden", "");
+    }
     if let Some(anchor) = element("overlay-link") {
         match link {
             Some((label, href)) => {
@@ -89,6 +95,67 @@ pub(crate) fn show_overlay(text: &str, link: Option<(&str, &str)>) {
 /// The overlay's words and a link that loads the page again.
 pub(crate) fn show_stopped(text: &str) {
     show_overlay(text, Some(("Reload", &address())));
+}
+
+/// The overlay's words and a button (`label`) that does `chosen`, once.
+pub(crate) fn show_choice(text: &str, label: &str, chosen: impl FnOnce() + 'static) {
+    show_overlay(text, None);
+    let Some(button) = element("overlay-button") else {
+        return;
+    };
+    button.set_text_content(Some(label));
+    let once = AddEventListenerOptions::new();
+    once.set_once(true);
+    let pressed = button.clone();
+    let handler = Closure::once_into_js(move |_: JsValue| {
+        // Pressed once: it goes, so that it is not taken twice.
+        let _ = pressed.set_attribute("hidden", "");
+        chosen();
+    });
+    if button
+        .add_event_listener_with_callback_and_add_event_listener_options(
+            "click",
+            handler.unchecked_ref(),
+            &once,
+        )
+        .is_err()
+    {
+        log_kind("the overlay's button could not be made");
+        return;
+    }
+    let _ = button.remove_attribute("hidden");
+    if let Some(button) = button.dyn_ref::<HtmlElement>() {
+        let _ = button.focus();
+    }
+}
+
+/// The overlay goes (the app runs under it).
+pub(crate) fn hide_overlay() {
+    if let Some(overlay) = element("overlay") {
+        let _ = overlay.set_attribute("hidden", "");
+    }
+}
+
+/// A page shown again from the back-forward cache (`pageshow`, persisted) loads anew.
+pub(crate) fn reload_when_shown_again() {
+    let Some(window) = window() else {
+        return;
+    };
+    let handler = Closure::<dyn FnMut(Event)>::new(|event: Event| {
+        if event
+            .dyn_ref::<PageTransitionEvent>()
+            .is_some_and(PageTransitionEvent::persisted)
+        {
+            reload();
+        }
+    });
+    if window
+        .add_event_listener_with_callback("pageshow", handler.as_ref().unchecked_ref())
+        .is_err()
+    {
+        log_kind("a listener could not be added");
+    }
+    handler.forget();
 }
 
 /// The tab's title.

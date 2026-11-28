@@ -12,7 +12,7 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen::closure::Closure;
 use web_sys::{
     AddEventListenerOptions, BeforeUnloadEvent, Element, Event, EventTarget, KeyboardEvent,
-    PageTransitionEvent, PointerEvent, WheelEvent,
+    PointerEvent, WheelEvent,
 };
 
 use crate::dom;
@@ -166,25 +166,13 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
     on(&window, "beforeunload", {
         let shell = shell.clone();
         move |event| {
-            if shell.sends_out()
+            if !shell.stopped()
+                && shell.sends_out()
                 && let Some(event) = event.dyn_ref::<BeforeUnloadEvent>()
             {
                 event.prevent_default();
                 // Older browsers ask only with a return value set.
                 event.set_return_value("");
-            }
-        }
-    })?;
-    // The page shown again from the back-forward cache (Back from the account
-    // service): a login by the browser under way did not come back.
-    on(&window, "pageshow", {
-        let shell = shell.clone();
-        move |event| {
-            if event
-                .dyn_ref::<PageTransitionEvent>()
-                .is_some_and(PageTransitionEvent::persisted)
-            {
-                shell.run(Work::PageShown);
             }
         }
     })?;

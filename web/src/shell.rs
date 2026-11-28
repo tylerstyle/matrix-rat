@@ -23,9 +23,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use matrix_rat_engine::engine::{
-    App, ColorScheme, Config, InputEvent, Instant, MatrixEvent, MissedTickBehavior, NothingHere,
-    OsRequest, Paths, Platform, SecretStoreMode, Storage, WorkerOptions, browser_login_offered,
-    draw, interval, sleep_until, spawn_with,
+    App, ColorScheme, Config, InputEvent, Instant, MatrixEvent, MatrixHandle, MissedTickBehavior,
+    NothingHere, OsRequest, Paths, Platform, SecretStoreMode, Storage, WorkerOptions,
+    browser_login_offered, draw, interval, sleep_until, spawn_with,
 };
 use ratzilla::CellSized;
 use ratzilla::DomBackend;
@@ -53,8 +53,6 @@ pub(crate) enum Work {
     Scheme(ColorScheme),
     /// The Matrix worker said something.
     Matrix(MatrixEvent),
-    /// The page was shown again from the back-forward cache (`pageshow`, persisted).
-    PageShown,
 }
 
 /// What the app asked for during a piece of work, carried out once it is no longer
@@ -102,6 +100,8 @@ pub(crate) struct Shell {
     closed: Cell<bool>,
     /// The browser was asked to keep the page's storage (once, at the first login).
     storage_kept: Cell<bool>,
+    /// The worker, to wait for its end when another page takes over (`lock`).
+    worker: Option<MatrixHandle>,
 }
 
 impl Shell {
@@ -148,6 +148,7 @@ impl Shell {
         // The browser's probes find nothing to run, as the engine's `NothingHere`: no
         // player, recorder, editor, programs or desktop. A type of the shell's own
         // could not be one: `Probes` names the engine's own types.
+        let worker = matrix.clone();
         let mut app = App::new_in_scheme(
             &config,
             storage,
@@ -190,6 +191,7 @@ impl Shell {
             armed: Cell::new(None),
             closed: Cell::new(false),
             storage_kept: Cell::new(false),
+            worker,
         });
         let weak = Rc::downgrade(&shell);
         let _ = shell.on_frame.set(Closure::new(move || {
@@ -265,7 +267,6 @@ impl Shell {
                     }
                     Work::Scheme(scheme) => app.on_color_scheme(scheme),
                     Work::Matrix(event) => app.on_matrix(event),
-                    Work::PageShown => app.on_page_shown_again(),
                 }
                 Effects::take(&mut app)
             };
@@ -422,13 +423,34 @@ impl Shell {
     /// The app quit (Quit is not offered in the browser; if it comes anyway): the worker
     /// is told to stop, and the page says how to start again.
     fn close(&self) {
+        self.stop("Closed. Reload to start again.");
+    }
+
+    /// Another page of matrix-rat took over (`lock`): this one runs nothing more, and
+    /// says so (`text`), with Reload. Its worker is told to stop ([`Self::worker_stopped`]).
+    pub(crate) fn lose(&self, text: &str) {
+        self.stop(text);
+    }
+
+    fn stop(&self, text: &str) {
         if self.closed.replace(true) {
             return;
         }
         if let Ok(mut app) = self.app.try_borrow_mut() {
             app.shut_down_worker();
         }
-        dom::show_stopped("Closed. Reload to start again.");
+        // Also if the app was busy: the worker ends all the same.
+        if let Some(worker) = &self.worker {
+            worker.shut_down();
+        }
+        dom::show_stopped(text);
+    }
+
+    /// Waits until the worker has ended and let go of the stores.
+    pub(crate) async fn worker_stopped(&self) {
+        if let Some(worker) = self.worker.clone() {
+            worker.stopped().await;
+        }
     }
 
     /// The grid as it is on the page now, for the pointer's cell.

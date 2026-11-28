@@ -6,8 +6,8 @@ use std::sync::atomic::Ordering;
 use matrix_rat_engine::engine::{hand_over_oauth_answer, is_oauth_answer};
 use wasm_bindgen::prelude::wasm_bindgen;
 
-use crate::shell::{STOPPED, Shell};
-use crate::{dom, page};
+use crate::shell::STOPPED;
+use crate::{dom, lock, page};
 
 /// Called by wasm-bindgen's loader once the module is instantiated.
 #[wasm_bindgen(start)]
@@ -26,6 +26,10 @@ pub fn start() {
         "bar-version",
         &page::bar_text(version, dom::meta("preview").as_deref()),
     );
+    // A page shown again from the back-forward cache is not the page it was: another of
+    // the origin may have run since, and a login by the browser it sent away did not come
+    // back. It loads anew, and its start finds out.
+    dom::reload_when_shown_again();
     let search = dom::search();
     let demo = page::wants_demo(&search);
     if !demo && is_oauth_answer(&search) {
@@ -39,11 +43,11 @@ pub fn start() {
         // ratzilla measures a cell when the grid is made: in the bundled font.
         dom::fonts_loaded().await;
         // The page's listeners hold the shell from here on, for the page's whole life.
-        if let Err(kind) = Shell::start(demo) {
-            // The listeners installed before it failed do nothing more.
-            STOPPED.store(true, Ordering::Relaxed);
-            dom::log_kind(kind);
-            dom::show_stopped("matrix-rat could not start.");
+        // The demo keeps nothing, and runs in any number of pages; the session in one.
+        if demo {
+            let _ = lock::start_shell(true);
+        } else {
+            lock::run_here().await;
         }
     });
 }
