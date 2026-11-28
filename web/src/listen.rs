@@ -11,10 +11,12 @@ use matrix_rat_engine::engine::{InputEvent, MouseButton, MouseEvent, MouseEventK
 use wasm_bindgen::JsCast;
 use wasm_bindgen::closure::Closure;
 use web_sys::{
-    AddEventListenerOptions, Element, Event, EventTarget, KeyboardEvent, PointerEvent, WheelEvent,
+    AddEventListenerOptions, ClipboardEvent, DragEvent, Element, Event, EventTarget, KeyboardEvent,
+    PointerEvent, WheelEvent,
 };
 
 use crate::dom;
+use crate::files_dom;
 use crate::keys::{self, KeyDown};
 use crate::pointer;
 use crate::shell::{Shell, Work};
@@ -168,6 +170,53 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
             move |_| shell.run(Work::Scheme(dom::color_scheme()))
         })?;
     }
+
+    // Hidden file picker (step 16): chosen files are read into `App::on_files`, cancel
+    // resets the input and leaves the app as it was.
+    let picker: EventTarget = shell.files().picker().clone().into();
+    on(&picker, "change", {
+        let shell = shell.clone();
+        move |_| files_dom::on_picker_change(&shell)
+    })?;
+    on(&picker, "cancel", {
+        let shell = shell.clone();
+        move |_| files_dom::on_picker_cancel(&shell)
+    })?;
+
+    // Step 16: pasted files and pictures; step 13 handles plain text paste when
+    // `paste_files` returns false.
+    on(&document, "paste", {
+        let shell = shell.clone();
+        move |event| {
+            let handled = event
+                .dyn_ref::<ClipboardEvent>()
+                .is_some_and(|event| files_dom::paste_files(&shell, event));
+            if !handled {
+                // Step 13: plain text paste (`InputEvent::Paste`).
+            }
+        }
+    })?;
+
+    // Step 16: files dropped anywhere on the page go to `App::on_files` instead of
+    // navigating away from the app.
+    for kind in ["dragenter", "dragover"] {
+        on(&document, kind, {
+            let shell = shell.clone();
+            move |event| {
+                if let Some(event) = event.dyn_ref::<DragEvent>() {
+                    files_dom::drag_over(&shell, event);
+                }
+            }
+        })?;
+    }
+    on(&document, "drop", {
+        let shell = shell.clone();
+        move |event| {
+            if let Some(event) = event.dyn_ref::<DragEvent>() {
+                files_dom::drop_files(&shell, event);
+            }
+        }
+    })?;
     Ok(())
 }
 
