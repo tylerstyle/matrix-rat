@@ -55,11 +55,13 @@ cache, and (from 0.7.0) archives for x86-64 and ARM64 Linux built by
 
 ## 3. How it is built
 
-One package, about 205,000 lines of Rust with its tests: a binary crate up to 1.0.3, since 1.1.0
-a library (which also builds for the browser) and the binary (945 unit tests and 43 tests against
-a real homeserver at 0.7.0; 1034 and 44 at 0.8.0; 1109 and 45 at 0.9.0; 1113 and 45 at 0.9.1;
-1589 and 47 at 1.0.0; 1593 and 47 at 1.0.1 and 1.0.2; 1620 and 49 at 1.0.3; 1747 and 56 at
-1.1.0, besides 13 measurements that are run by hand).
+About 205,000 lines of Rust with its tests, in a Cargo workspace since 1.2.0: the package
+`matrix-rat` at the root is the terminal app (`src/main.rs`, the command line), and
+`matrix-rat-engine` in `engine/` the library with everything else, which also builds for the
+browser. Before, one package: a binary crate up to 1.0.3, in 1.1 a library and the binary (945
+unit tests and 43 tests against a real homeserver at 0.7.0; 1034 and 44 at 0.8.0; 1109 and 45
+at 0.9.0; 1113 and 45 at 0.9.1; 1589 and 47 at 1.0.0; 1593 and 47 at 1.0.1 and 1.0.2; 1620 and
+49 at 1.0.3; 1747 and 56 at 1.1.0, besides 13 measurements that are run by hand).
 
 **Stack.** `matrix-sdk`, `matrix-sdk-ui` and `matrix-sdk-base` 0.20.0 (0.19.1 up to 1.0.3),
 pinned exactly (every minor release breaks APIs); `ratatui` 0.30 on `crossterm` 0.29; `tokio`;
@@ -71,29 +73,30 @@ Rust 1.99 or newer.
 
 **The two halves.**
 
-- The **UI thread owns all state** (`App`, in `src/app.rs` and `src/app/*.rs`) and draws
-  (`src/ui/*.rs`). Popups are the `Modal` enum (`src/modal.rs`); text fields are `LineEdit`
-  (`src/lineedit.rs`).
-- The **worker** (`src/matrix/*.rs`) runs on tokio and owns the SDK. The two talk only through
-  `MatrixCmd` (UI to worker) and `MatrixEvent` (worker to UI). SDK types stay in the worker.
+- The **UI thread owns all state** (`App`, in `engine/src/app.rs` and `engine/src/app/*.rs`) and
+  draws (`engine/src/ui/*.rs`). Popups are the `Modal` enum (`engine/src/modal.rs`); text fields
+  are `LineEdit` (`engine/src/lineedit.rs`).
+- The **worker** (`engine/src/matrix/*.rs`) runs on tokio and owns the SDK. The two talk only
+  through `MatrixCmd` (UI to worker) and `MatrixEvent` (worker to UI). SDK types stay in the
+  worker.
 - Requests carry a number or a generation, and an answer that no longer belongs to what is on
   screen is dropped.
 
 **Rules that hold everywhere.**
 
 - **One way in.** Every key, click, palette entry, menu item and slash command resolves to an
-  `Action` (`src/action.rs`, `src/keymap.rs`). A second way to do something is another way to
-  the same action, with the same confirmation and the same rights check, never a second
-  implementation. No key is handled outside the keymap.
-- **Mouse** goes through a per-frame `HitMap` (`src/ui/hit.rs`): what was drawn says what a
-  click on it means.
-- **Nothing private in logs or debug output**: no message text, typed text, secrets, ids,
-  paths, addresses, keywords, or error text as the SDK or a server worded it. Errors are logged
-  by kind (`src/logsafe.rs`); types that hold private data have hand-written `Debug`. One test
+  `Action` (`engine/src/action.rs`, `engine/src/keymap.rs`). A second way to do something is
+  another way to the same action, with the same confirmation and the same rights check, never a
+  second implementation. No key is handled outside the keymap.
+- **Mouse** goes through a per-frame `HitMap` (`engine/src/ui/hit.rs`): what was drawn says what
+  a click on it means.
+- **Nothing private in logs or debug output**: no message text, typed text, secrets, ids, paths,
+  addresses, keywords, or error text as the SDK or a server worded it. Errors are logged by kind
+  (`engine/src/logsafe.rs`); types that hold private data have hand-written `Debug`. One test
   fills the app and looks at its whole debug output.
 - **Everything from the network is hostile**: counts and lengths are bounded, text is made safe
-  for the terminal (`src/text.rs`), addresses are validated, and work on other people's content
-  has a time or size budget.
+  for the terminal (`engine/src/text.rs`), addresses are validated, and work on other people's
+  content has a time or size budget.
 - **Popups work at 80x24**: they scroll and keep their hint line.
 - **Never offer what will be refused**: an action the user lacks the right for is left out or
   greyed, with the reason.
@@ -104,13 +107,13 @@ Rust 1.99 or newer.
 
 | Area | Files |
 |---|---|
-| Event loop, state, dispatch | `src/app.rs`, `src/app/*.rs` (one file per feature) |
-| Drawing | `src/ui/*.rs`; the timeline in `src/ui/timeline.rs` with a row cache |
-| Message text | `src/rich.rs` (received HTML to styled lines), `src/format.rs` (typed Markdown to HTML), `src/highlight.rs` (code colours), `src/complete.rs` (completions) |
-| Pictures | `src/images.rs`, `src/ui/image.rs`, `src/matrix/media.rs` |
-| Worker | `src/matrix/mod.rs` (session loop), `rooms.rs` (timelines), `manage.rs` (rooms and their settings), `spaces.rs`, `left.rs` (rooms left in a session), `session.rs` and `keyring.rs` (login and the store key), `verify.rs`, `devices.rs`, `search.rs`, `notify.rs` |
-| Desktop | `src/notify.rs`, `src/portal.rs` (dark/light), `src/focus.rs` (window focus), `src/clipboard.rs`, `src/editor.rs` |
-| Config, themes, keys | `src/config.rs`, `src/theme.rs`, `themes/`, `contrib/themes/`, `src/keymap.rs` |
+| Event loop, state, dispatch | `engine/src/app.rs`, `engine/src/app/*.rs` (one file per feature) |
+| Drawing | `engine/src/ui/*.rs`; the timeline in `engine/src/ui/timeline.rs` with a row cache |
+| Message text | `engine/src/rich.rs` (received HTML to styled lines), `engine/src/format.rs` (typed Markdown to HTML), `engine/src/highlight.rs` (code colours), `engine/src/complete.rs` (completions) |
+| Pictures | `engine/src/images.rs`, `engine/src/ui/image.rs`, `engine/src/matrix/media.rs` |
+| Worker | `engine/src/matrix/mod.rs` (session loop), `rooms.rs` (timelines), `manage.rs` (rooms and their settings), `spaces.rs`, `left.rs` (rooms left in a session), `session.rs` and `keyring.rs` (login and the store key), `verify.rs`, `devices.rs`, `search.rs`, `notify.rs` |
+| Desktop | `engine/src/notify.rs`, `engine/src/portal.rs` (dark/light), `engine/src/focus.rs` (window focus), `engine/src/clipboard.rs`, `engine/src/editor.rs` |
+| Config, themes, keys | `engine/src/config.rs`, `engine/src/theme.rs`, `themes/`, `contrib/themes/`, `engine/src/keymap.rs` |
 
 ## 4. How the work is done
 
@@ -129,7 +132,7 @@ Rust 1.99 or newer.
   the reviewer's release check (README against the code, and blockers), tag and GitHub release
   with notes, then the NUR package. A published tag is never moved.
 - **Tests keep away from the person running them**: no test may reach the session's keyring,
-  message bus or display (a test bus is started with `src/testbus.rs`).
+  message bus or display (a test bus is started with `engine/src/testbus.rs`).
 
 ## 5. Decisions by the user
 

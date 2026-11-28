@@ -8,7 +8,8 @@
 #![warn(clippy::wildcard_enum_match_arm)]
 #![cfg_attr(test, allow(clippy::wildcard_enum_match_arm))]
 //! matrix-rat — a mouse-friendly Matrix client for the terminal: the command line. The
-//! client itself is the library (`src/lib.rs`); what this uses of it is `matrix_rat::cli`.
+//! client itself is the library `matrix_rat_engine` (`engine/`); what this uses of it is
+//! `matrix_rat_engine::cli`.
 
 use std::fmt;
 

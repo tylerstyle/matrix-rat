@@ -12,12 +12,13 @@
 // their links to the crate's own items lead somewhere, as they did when the binary was
 // the crate.
 #![allow(rustdoc::private_intra_doc_links)]
-//! matrix-rat — a mouse-friendly Matrix client for the terminal.
+//! matrix-rat — a mouse-friendly Matrix client for the terminal: its engine.
 //!
 //! The client itself: the app, the Matrix worker, the terminal shell, `serve` and the
-//! clients of its socket. The `matrix-rat` command (`src/main.rs`) reads the command line
-//! and calls what [`cli`] makes public; a shell drives what [`engine`] makes public;
-//! every module stays the crate's own.
+//! clients of its socket. The `matrix-rat` command (the package `matrix-rat` at the
+//! workspace's root, its `src/main.rs`) reads the command line and calls what [`cli`]
+//! makes public; a shell drives what [`engine`] makes public; every module stays the
+//! crate's own.
 
 mod action;
 mod app;
@@ -125,8 +126,8 @@ pub mod engine {
     pub use crate::ui::draw;
 }
 
-/// What the command line (`src/main.rs`) uses, under the paths it has inside the crate,
-/// and nothing else of those modules.
+/// What the command line (the package `matrix-rat`'s `src/main.rs`) uses, under the paths
+/// it has inside the crate, and nothing else of those modules.
 #[cfg(not(target_family = "wasm"))]
 pub mod cli {
     pub mod agent {
