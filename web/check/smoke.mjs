@@ -287,6 +287,26 @@ const demoUrl = new URL("?demo", pageUrl).href;
   const still = await page.overlay();
   ok("Ctrl-Q does not close the app", !still.shown && (await page.text()).includes("Rooms"));
 
+  // "Allow notifications" in the settings asks the browser, inside the click.
+  await page.eval(`(() => { window.__asked = [];
+    const ask = Notification.requestPermission.bind(Notification);
+    Notification.requestPermission = () => {
+      window.__asked.push(navigator.userActivation ? navigator.userActivation.isActive : null);
+      return ask(); };
+    return true; })()`);
+  await page.key("F2", "F2", 113);
+  const allow = (await page.waitText("Allow notifications")) ? await page.find("Allow notifications") : null;
+  if (allow) {
+    await page.click(allow[0], allow[1]);
+    await sleep(500);
+  }
+  const asked = await page.eval("window.__asked");
+  ok("Allow notifications asks the browser, inside the click", !!allow && asked.length === 1 && asked[0] === true,
+    allow ? `asked ${asked.length} time(s), in the gesture: ${asked.join(", ") || "-"}` : "no Allow in the settings");
+  await page.screenshot("3-settings.png");
+  await page.key("Escape", "Escape", 27);
+  await page.waitGone("Allow notifications");
+
   // A click on a room in the room list (its first 25 columns) opens it.
   const target = ["design", "off-topic", "nixos", "bob"];
   let clicked = null;
