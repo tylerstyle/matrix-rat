@@ -60,6 +60,8 @@ pub fn start() {
 fn install_panic_hook() {
     std::panic::set_hook(Box::new(|info| {
         STOPPED.store(true, Ordering::Relaxed);
+        // Another page (or this one, reloaded) may run the session now.
+        lock::let_go_of_all();
         match info.location() {
             Some(at) => dom::log_kind(&format!(
                 "stopped by a panic at {}:{}",

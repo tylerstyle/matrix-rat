@@ -18,6 +18,10 @@ pub const TAKEN_OVER: &str = "matrix-rat was opened in another tab or window; th
      stopped.";
 pub const NOT_TAKEN_OVER: &str = "The session could not be taken over from the other tab \
      or window.";
+/// The browser has Web Locks, but a request failed: the page cannot tell that it is the
+/// one page that runs the session, so it does not.
+pub const NO_LOCK: &str = "matrix-rat could not make sure that it runs in one tab or window \
+     only; this page stopped.";
 /// In the bar, where the browser cannot tell the pages apart (no Web Locks).
 pub const ONE_TAB: &str = "Open matrix-rat in one tab only";
 
@@ -91,6 +95,7 @@ mod tests {
             WAITING,
             TAKEN_OVER,
             NOT_TAKEN_OVER,
+            NO_LOCK,
             ONE_TAB,
         ] {
             assert!(!note.is_empty());

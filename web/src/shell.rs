@@ -104,11 +104,23 @@ pub(crate) struct Shell {
     worker: Option<MatrixHandle>,
 }
 
+/// A start that failed: its kind (for the console), and the handle of the worker it had
+/// started, which is told to end (`lock` waits for that before another page may run the
+/// session).
+pub(crate) type Failed = (&'static str, Option<MatrixHandle>);
+
+fn failed(kind: &'static str, worker: Option<&MatrixHandle>) -> Failed {
+    if let Some(worker) = worker {
+        worker.shut_down();
+    }
+    (kind, worker.cloned())
+}
+
 impl Shell {
     /// Builds the app (on the demo's data with `demo`, else with the Matrix worker and
     /// its session), the grid in `#term` and the listeners, and starts the beat and the
     /// first frame.
-    pub(crate) fn start(demo: bool) -> Result<Rc<Self>, &'static str> {
+    pub(crate) fn start(demo: bool) -> Result<Rc<Self>, Failed> {
         let storage: Box<dyn Storage> = match LocalStore::of_page() {
             Some(local) => Box::new(BrowserStorage::new(local)),
             None => {
@@ -177,8 +189,10 @@ impl Shell {
             // until its notifications and recordings come.
         }
 
-        let backend = DomBackend::new_by_id("term").map_err(|_| "the grid could not be made")?;
-        let terminal = Terminal::new(backend).map_err(|_| "the grid could not be made")?;
+        let backend = DomBackend::new_by_id("term")
+            .map_err(|_| failed("the grid could not be made", worker.as_ref()))?;
+        let terminal = Terminal::new(backend)
+            .map_err(|_| failed("the grid could not be made", worker.as_ref()))?;
         let shell = Rc::new(Self {
             app: RefCell::new(app),
             terminal: RefCell::new(terminal),
@@ -199,7 +213,11 @@ impl Shell {
                 shell.frame();
             }
         }));
-        listen::install(&shell)?;
+        if let Err(kind) = listen::install(&shell) {
+            // The listeners installed already hold it, and do nothing more.
+            shell.closed.set(true);
+            return Err(failed(kind, shell.worker.as_ref()));
+        }
         if let Some(mut events) = events {
             // What the worker says, each handled as it comes.
             let weak = Rc::downgrade(&shell);

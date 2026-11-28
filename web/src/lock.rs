@@ -12,7 +12,11 @@
 //!   tokens) before its own opens the stores.
 //!
 //! A browser without Web Locks (an old one, or a page on plain http, which is not a
-//! secure context) runs as before, and the bar asks for one tab only.
+//! secure context) runs as before, and the bar asks for one tab only. A lock request
+//! that fails stops the page: it runs the session only where it can tell.
+//!
+//! A page lets go of its locks when its start fails (once its worker has ended), and
+//! when it panics.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -24,6 +28,8 @@ use matrix_rat_engine::engine::{Instant, sleep_until};
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
+
+use matrix_rat_engine::engine::MatrixHandle;
 
 use crate::shell::{STOPPED, Shell};
 use crate::{dom, page};
@@ -48,8 +54,28 @@ enum Taken {
     Held(Held),
     /// Another page holds it.
     Elsewhere,
-    /// No Web Locks here, or the request failed.
+    /// No Web Locks here (`navigator.locks`).
     Unsupported,
+    /// Web Locks are here, but the request failed.
+    Failed,
+}
+
+thread_local! {
+    /// The `release` of every lock this page was granted, for the panic hook
+    /// ([`let_go_of_all`]).
+    static GRANTED: RefCell<Vec<Function>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The panic hook's: lets go of every lock this page holds, so that another page (or this
+/// one, reloaded) can run the session. The module runs nothing more after a panic.
+pub(crate) fn let_go_of_all() {
+    GRANTED.with(|granted| {
+        if let Ok(granted) = granted.try_borrow() {
+            for release in granted.iter() {
+                let _ = release.call0(&JsValue::NULL);
+            }
+        }
+    });
 }
 
 /// A lock this page holds, until it lets go ([`Held::release`]), it is taken from it,
@@ -95,11 +121,13 @@ async fn take(name: &str, mode: Mode) -> Taken {
         .ok()
         .and_then(|request| request.dyn_into::<Function>().ok())
     else {
-        return Taken::Unsupported;
+        dom::log_kind("a lock could not be asked for");
+        return Taken::Failed;
     };
     // What the request's callback found, and the promise the lock is held by.
     let (Some((answer, tell)), Some((hold, release))) = (resolvable(), resolvable()) else {
-        return Taken::Unsupported;
+        dom::log_kind("a lock could not be asked for");
+        return Taken::Failed;
     };
     let told = tell.clone();
     let callback = Closure::once_into_js(move |lock: JsValue| -> JsValue {
@@ -122,7 +150,8 @@ async fn take(name: &str, mode: Mode) -> Taken {
         let _ = Reflect::set(&options, &JsValue::from_str(flag), &JsValue::TRUE);
     }
     let Ok(ends) = request.call3(&locks, &JsValue::from_str(name), &options, &callback) else {
-        return Taken::Unsupported;
+        dom::log_kind("a lock could not be asked for");
+        return Taken::Failed;
     };
     let ends = Promise::resolve(&ends);
     // A request that fails before its callback (the page is going) is answered too; a
@@ -141,11 +170,14 @@ async fn take(name: &str, mode: Mode) -> Taken {
         .ok()
         .and_then(|found| found.as_string());
     match found.as_deref() {
-        Some("held") => Taken::Held(Held { release, ends }),
+        Some("held") => {
+            GRANTED.with(|granted| granted.borrow_mut().push(release.clone()));
+            Taken::Held(Held { release, ends })
+        }
         Some("elsewhere") => Taken::Elsewhere,
         _ => {
             dom::log_kind("a lock could not be asked for");
-            Taken::Unsupported
+            Taken::Failed
         }
     }
 }
@@ -156,7 +188,7 @@ async fn take_soon(name: &str) -> Taken {
     for _ in 0..4 {
         match take(name, Mode::IfAvailable).await {
             Taken::Elsewhere => sleep_until(Instant::now() + Duration::from_millis(250)).await,
-            taken @ (Taken::Held(_) | Taken::Unsupported) => return taken,
+            taken @ (Taken::Held(_) | Taken::Unsupported | Taken::Failed) => return taken,
         }
     }
     take(name, Mode::IfAvailable).await
@@ -166,8 +198,20 @@ async fn take_soon(name: &str) -> Taken {
 #[derive(Default)]
 struct Here {
     lost: Cell<bool>,
+    /// [`PAGE`]'s `release`, for a start that fails.
+    page: RefCell<Option<Function>>,
     worker: RefCell<Option<Held>>,
     shell: RefCell<Option<Rc<Shell>>>,
+}
+
+impl Here {
+    /// Lets go of [`PAGE`]: its watch ends without a word.
+    fn let_go_of_page(&self) {
+        let release = self.page.borrow_mut().take();
+        if let Some(release) = release {
+            let _ = release.call0(&JsValue::NULL);
+        }
+    }
 }
 
 /// The page's start, for a session: the shell runs if this is the one page that does.
@@ -178,8 +222,9 @@ pub(crate) async fn run_here() {
         Taken::Unsupported => {
             dom::log_kind("no Web Locks here: other pages of matrix-rat are not noticed");
             dom::set_text("bar-note", page::ONE_TAB);
-            start_shell(false);
+            let _ = start_shell(false);
         }
+        Taken::Failed => dom::show_stopped(page::NO_LOCK),
     }
 }
 
@@ -191,43 +236,61 @@ fn offer() {
             dom::show_overlay(page::TAKING_OVER, None);
             match take(PAGE, Mode::Steal).await {
                 Taken::Held(page) => go(page).await,
-                Taken::Elsewhere | Taken::Unsupported => dom::show_stopped(page::NOT_TAKEN_OVER),
+                Taken::Elsewhere | Taken::Unsupported | Taken::Failed => {
+                    dom::show_stopped(page::NOT_TAKEN_OVER);
+                }
             }
         });
     });
 }
 
 /// This page holds [`PAGE`]: once the worker of a page it was taken from has stopped, the
-/// shell starts.
+/// shell starts. Taken away again meanwhile, the page says nothing more here: its watch
+/// shows that it stopped, with Reload.
 async fn go(page: Held) {
     let here = Rc::new(Here::default());
+    *here.page.borrow_mut() = Some(page.release.clone());
     wasm_bindgen_futures::spawn_local(watch(page, here.clone()));
     let worker = match take_soon(WORKER).await {
-        Taken::Held(worker) => worker,
-        Taken::Elsewhere => {
+        Taken::Held(worker) => Some(worker),
+        Taken::Elsewhere if !here.lost.get() => {
             dom::log_kind("waiting for the other page's worker to stop");
             dom::show_overlay(page::WAITING, None);
             match take(WORKER, Mode::Wait).await {
-                Taken::Held(worker) => worker,
-                Taken::Elsewhere | Taken::Unsupported => {
-                    dom::show_stopped(page::NOT_TAKEN_OVER);
-                    return;
-                }
+                Taken::Held(worker) => Some(worker),
+                Taken::Elsewhere | Taken::Unsupported | Taken::Failed => None,
             }
         }
-        Taken::Unsupported => {
-            dom::show_stopped(page::NOT_TAKEN_OVER);
-            return;
-        }
+        Taken::Elsewhere | Taken::Unsupported | Taken::Failed => None,
     };
     // Taken away again meanwhile: the page that took it waits for this lock next.
     if here.lost.get() {
-        worker.release();
+        if let Some(worker) = worker {
+            worker.release();
+        }
         return;
     }
+    let Some(worker) = worker else {
+        dom::show_stopped(page::NO_LOCK);
+        here.let_go_of_page();
+        return;
+    };
     dom::hide_overlay();
-    *here.worker.borrow_mut() = Some(worker);
-    *here.shell.borrow_mut() = start_shell(false);
+    match start_shell(false) {
+        Ok(shell) => {
+            *here.worker.borrow_mut() = Some(worker);
+            *here.shell.borrow_mut() = Some(shell);
+        }
+        Err(handle) => {
+            // The page says it could not start. Another may run the session once this
+            // one's worker has ended.
+            if let Some(handle) = handle {
+                handle.stopped().await;
+            }
+            worker.release();
+            here.let_go_of_page();
+        }
+    }
 }
 
 /// Waits until [`PAGE`] is taken from this page ("Use here" in another): the page stops,
@@ -252,17 +315,15 @@ async fn watch(page: Held, here: Rc<Here>) {
     }
 }
 
-/// The shell, on the demo's data with `demo` or with the session; None if it could not
-/// start (the page says so).
-pub(crate) fn start_shell(demo: bool) -> Option<Rc<Shell>> {
-    match Shell::start(demo) {
-        Ok(shell) => Some(shell),
-        Err(kind) => {
-            // The listeners installed before it failed do nothing more.
-            STOPPED.store(true, Ordering::Relaxed);
-            dom::log_kind(kind);
-            dom::show_stopped("matrix-rat could not start.");
-            None
-        }
-    }
+/// The shell, on the demo's data with `demo` or with the session. If it could not start
+/// (the page says so): the handle of its worker, if one was started, which is told to
+/// end.
+pub(crate) fn start_shell(demo: bool) -> Result<Rc<Shell>, Option<MatrixHandle>> {
+    Shell::start(demo).map_err(|(kind, worker)| {
+        // The listeners installed before it failed do nothing more.
+        STOPPED.store(true, Ordering::Relaxed);
+        dom::log_kind(kind);
+        dom::show_stopped("matrix-rat could not start.");
+        worker
+    })
 }
