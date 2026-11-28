@@ -2310,7 +2310,7 @@ mod tests {
         let bytes_of = |cap: usize, messages: &[Message]| {
             write_bytes(
                 cap,
-                || messages.to_vec().into_iter(),
+                || messages.iter().cloned(),
                 &[],
                 None,
                 None,
@@ -2323,7 +2323,7 @@ mod tests {
         let newest = |n: usize, messages: &[Message]| {
             write_to(
                 Vec::new(),
-                || messages[messages.len() - n..].to_vec().into_iter(),
+                || messages[messages.len() - n..].iter().cloned(),
                 &[],
                 None,
                 Some(Cut::Size),
