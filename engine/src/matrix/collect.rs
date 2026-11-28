@@ -22,7 +22,6 @@
 //! why one archive takes so few events; loading history outside the live cache would
 //! lift that.
 
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -99,8 +98,8 @@ pub enum CollectCmd {
         room_id: String,
         count: usize,
     },
-    /// Write the messages of a joined room into a new Markdown file in `dir`;
-    /// answered with [`CollectEvent::Archived`].
+    /// Write the messages of a joined room as Markdown into a folder or into memory
+    /// ([`crate::files::SaveTo`]); answered with [`CollectEvent::Archived`].
     Archive {
         request: u64,
         room_id: String,
@@ -109,7 +108,7 @@ pub enum CollectCmd {
         /// least so many events are loaded (a timeline of its own starts with a
         /// handful, whatever the app has).
         held: usize,
-        dir: PathBuf,
+        to: crate::files::SaveTo,
         /// The room's name as the app shows it, for the heading and the file name.
         room_name: String,
     },
@@ -197,21 +196,23 @@ impl std::fmt::Debug for UnreadText {
     }
 }
 
-/// An archive that was written.
+/// An archive that was written, to disk or into memory for a download.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Archived {
-    pub path: PathBuf,
+    pub saved: crate::files::Saved,
     pub messages: usize,
     pub cut: Option<Cut>,
 }
 
-/// Hand-written: the path names the user's folders and the room.
+/// Hand-written: a path or a file name names the user's folders and the room, and the
+/// bytes are what people wrote.
 impl std::fmt::Debug for Archived {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Archived")
+            .field("saved", &self.saved)
             .field("messages", &self.messages)
             .field("cut", &self.cut)
-            .finish_non_exhaustive()
+            .finish()
     }
 }
 
@@ -324,7 +325,7 @@ impl Collector {
                 room_id,
                 span,
                 held,
-                dir,
+                to,
                 room_name,
             } => {
                 let room = super::left::joined_room(&self.client, &self.left, &room_id);
@@ -333,7 +334,7 @@ impl Collector {
                 self.running.spawn(async move {
                     let result = async {
                         let progress = Progress::new(&events, request);
-                        archive(&room?, span, held, dir, room_name, &ignored, &progress).await
+                        archive(&room?, span, held, to, room_name, &ignored, &progress).await
                     }
                     .await;
                     if let Err(err) = &result {
@@ -1162,30 +1163,46 @@ impl Drop for StopOnDrop {
     }
 }
 
-/// Loads the messages of `room` as far back as `span` says and writes them into a new
-/// file in `dir`.
+/// Where an archive is written while it is being built.
+enum ArchiveTarget {
+    File(crate::files::NewFile),
+    Bytes { name: String },
+}
+
+/// Loads the messages of `room` as far back as `span` says and writes them as Markdown
+/// into a new file in a folder ([`crate::files::SaveTo::Dir`]) or into memory for a
+/// browser download ([`crate::files::SaveTo::Download`]).
 async fn archive(
     room: &Room,
     span: Span,
     held: usize,
-    dir: PathBuf,
+    to: crate::files::SaveTo,
     room_name: String,
     ignored: &watch::Receiver<IgnoredSet>,
     progress: &Progress<'_>,
 ) -> Result<Archived> {
     let now = chrono::Local::now();
-    // The file first: a folder that cannot be written to is said at once, not after
-    // the whole room was loaded. Nothing of it stays if this is given up.
     let name = crate::archive::file_name(&room_name, now.date_naive());
-    #[cfg(not(target_family = "wasm"))]
-    let file =
-        tokio::task::spawn_blocking(move || crate::files::NewFile::create(&dir, &name)).await;
-    // The browser has the page's thread only: the work is done in place.
-    #[cfg(target_family = "wasm")]
-    let file = Ok::<_, rt::JoinError>(crate::files::NewFile::create(&dir, &name));
-    let file = file
-        .map_err(|_| anyhow!("could not write to the folder"))?
-        .map_err(|err| anyhow!("could not write to the folder: {err}"))?;
+    let target = match to {
+        crate::files::SaveTo::Dir(dir) => {
+            // The file first: a folder that cannot be written to is said at once, not
+            // after the whole room was loaded. Nothing of it stays if this is given up.
+            #[cfg(not(target_family = "wasm"))]
+            let file =
+                tokio::task::spawn_blocking(move || crate::files::NewFile::create(&dir, &name))
+                    .await;
+            // The browser has the page's thread only: the work is done in place.
+            #[cfg(target_family = "wasm")]
+            let file = Ok::<_, rt::JoinError>(crate::files::NewFile::create(&dir, &name));
+            let file = file
+                .map_err(|_| anyhow!("could not write to the folder"))?
+                .map_err(|err| anyhow!("could not write to the folder: {err}"))?;
+            ArchiveTarget::File(file)
+        }
+        crate::files::SaveTo::Download => ArchiveTarget::Bytes {
+            name: crate::files::safe_name(&name),
+        },
+    };
     let timeline = open(room).await?;
     let since = span.since(u64::try_from(now.timestamp_millis()).unwrap_or(0));
     let (items, cut) = load(&timeline, ARCHIVE_EVENTS, progress, |items| match span {
@@ -1203,11 +1220,36 @@ async fn archive(
     let stop = Arc::new(AtomicBool::new(false));
     // Given up while the file is written: the writing ends at the next message.
     let _guard = StopOnDrop(stop.clone());
-    let work = move || {
+    let work = move || -> std::io::Result<(crate::files::Saved, usize)> {
         let messages = || messages_of(&items, &own, &ignored);
-        write(
-            file, messages, &members, since, cut, &room_name, &now, &stop,
-        )
+        match target {
+            ArchiveTarget::File(file) => {
+                let (path, count) = write(
+                    file, messages, &members, since, cut, &room_name, &now, &stop,
+                )?;
+                Ok((crate::files::Saved::Path(path), count))
+            }
+            ArchiveTarget::Bytes { name } => {
+                let (data, count) = write_to(
+                    Vec::new(),
+                    messages,
+                    &members,
+                    since,
+                    cut,
+                    &room_name,
+                    &now,
+                    &stop,
+                )?;
+                Ok((
+                    crate::files::Saved::Bytes {
+                        name,
+                        mime: "text/markdown".to_owned(),
+                        data,
+                    },
+                    count,
+                ))
+            }
+        }
     };
     #[cfg(not(target_family = "wasm"))]
     let written = tokio::task::spawn_blocking(work).await;
@@ -1215,9 +1257,9 @@ async fn archive(
     #[cfg(target_family = "wasm")]
     let written = Ok::<_, rt::JoinError>(work());
     let written = written.map_err(|_| anyhow!("writing the file failed"))?;
-    let (path, messages) = written.map_err(|err| anyhow!("could not write the file: {err}"))?;
+    let (saved, messages) = written.map_err(|err| anyhow!("could not write the file: {err}"))?;
     Ok(Archived {
-        path,
+        saved,
         messages,
         cut,
     })
@@ -1267,24 +1309,16 @@ fn pairs(members: &[(String, String)]) -> impl Iterator<Item = (&str, &str)> {
         .map(|(name, id)| (name.as_str(), id.as_str()))
 }
 
-/// Writes the archive of `messages` (gone through twice, oldest first) into `file`
-/// and gives it its name. Gives the file's path and how many messages are in it.
-/// Ends early, leaving no file, when `stop` is set. People of one name among the
-/// messages and the room's `members` (names and IDs) are told apart.
+/// Writes the archive of `messages` (gone through twice, oldest first) into `out` and
+/// returns `out` with how many messages are in it. Ends early when `stop` is set. People
+/// of one name among the messages and the room's `members` (names and IDs) are told apart.
 ///
 /// With `since`, the oldest messages are left out as long as they were sent before
 /// it. Only those: a message between newer ones stays whatever time it claims, so
 /// nobody can keep their message out of an archive with a forged date.
 #[allow(clippy::too_many_arguments)]
-#[cfg_attr(
-    target_family = "wasm",
-    expect(
-        unreachable_code,
-        reason = "the browser's NewFile is never made (crate::files), so nothing gets past the writer"
-    )
-)]
-fn write<Tz: chrono::TimeZone, I: Iterator<Item = Message>>(
-    file: crate::files::NewFile,
+fn write_to<W: std::io::Write, Tz: chrono::TimeZone, I: Iterator<Item = Message>>(
+    out: W,
     messages: impl Fn() -> I,
     members: &[(String, String)],
     since: Option<u64>,
@@ -1292,7 +1326,7 @@ fn write<Tz: chrono::TimeZone, I: Iterator<Item = Message>>(
     room_name: &str,
     now: &chrono::DateTime<Tz>,
     stop: &AtomicBool,
-) -> std::io::Result<(PathBuf, usize)>
+) -> std::io::Result<(W, usize)>
 where
     Tz::Offset: std::fmt::Display,
 {
@@ -1319,7 +1353,7 @@ where
         })
     };
     let given_up = || std::io::Error::other("given up");
-    let mut writer = crate::archive::Writer::new(file, now.timezone());
+    let mut writer = crate::archive::Writer::new(out, now.timezone());
     writer.header(room_name, now, first, last, cut)?;
     for entry in entries() {
         if stop.load(Ordering::Relaxed) {
@@ -1327,16 +1361,37 @@ where
         }
         writer.entry(&entry)?;
     }
-    let (file, count) = writer.finish();
-    // Once more before the file gets its name: after that it is there to stay.
+    let (out, count) = writer.finish();
+    // Once more before the archive is finished: after that a file on disk is there to stay.
     if stop.load(Ordering::Relaxed) {
         return Err(given_up());
     }
+    Ok((out, count))
+}
+
+/// [`write_to`] into a [`crate::files::NewFile`], publishing it under its final name.
+#[allow(clippy::too_many_arguments)]
+fn write<Tz: chrono::TimeZone, I: Iterator<Item = Message>>(
+    file: crate::files::NewFile,
+    messages: impl Fn() -> I,
+    members: &[(String, String)],
+    since: Option<u64>,
+    cut: Option<Cut>,
+    room_name: &str,
+    now: &chrono::DateTime<Tz>,
+    stop: &AtomicBool,
+) -> std::io::Result<(std::path::PathBuf, usize)>
+where
+    Tz::Offset: std::fmt::Display,
+{
+    let (file, count) = write_to(file, messages, members, since, cut, room_name, now, stop)?;
     Ok((file.finish()?, count))
 }
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::*;
 
     #[test]
@@ -2019,6 +2074,83 @@ mod tests {
         );
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn archive_writes_markdown_into_memory_and_stops_when_given_up() {
+        let now = collect::local(&Utc, AT).unwrap();
+        let stop = AtomicBool::new(false);
+        let messages = vec![said("Ann", "first line"), said("Bob", "second line")];
+        let (bytes, count) = write_to(
+            Vec::new(),
+            || messages.clone().into_iter(),
+            &[],
+            None,
+            Some(Cut::Limit),
+            "Plans",
+            &now,
+            &stop,
+        )
+        .unwrap();
+        assert_eq!(count, 2);
+        let text = String::from_utf8(bytes).unwrap();
+        assert!(text.contains("# Plans"), "{text}");
+        assert!(
+            text.contains("first line") && text.contains("second line"),
+            "{text}"
+        );
+        assert!(text.contains("Not complete"), "{text}");
+
+        stop.store(true, Ordering::Relaxed);
+        assert!(
+            write_to(
+                Vec::new(),
+                || messages.clone().into_iter(),
+                &[],
+                None,
+                None,
+                "Plans",
+                &now,
+                &stop,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn archived_debug_hides_paths_names_and_bytes() {
+        let on_disk = Archived {
+            saved: crate::files::Saved::Path("/home/alice/secret/Plans.md".into()),
+            messages: 5,
+            cut: None,
+        };
+        let shown = format!("{on_disk:?}");
+        assert!(
+            shown.contains("Path") && shown.contains("messages: 5"),
+            "{shown}"
+        );
+        assert!(
+            !shown.contains("alice") && !shown.contains("Plans"),
+            "{shown}"
+        );
+
+        let in_memory = Archived {
+            saved: crate::files::Saved::Bytes {
+                name: "Secret-Room-2026-11-28.md".into(),
+                mime: "text/markdown".into(),
+                data: b"# Secret Room\nclassified text".to_vec(),
+            },
+            messages: 2,
+            cut: Some(Cut::Limit),
+        };
+        let shown = format!("{in_memory:?}");
+        assert!(
+            shown.contains("Bytes(29 bytes)") && shown.contains("messages: 2"),
+            "{shown}"
+        );
+        for leaked in ["Secret-Room", "text/markdown", "Secret Room", "classified"] {
+            assert!(!shown.contains(leaked), "{shown}");
+        }
     }
 
     #[test]
@@ -2806,16 +2938,19 @@ mod tests {
             room_id: room_id.clone(),
             span: Span::Loaded,
             held,
-            dir: out.clone(),
+            to: crate::files::SaveTo::Dir(out.clone()),
             room_name: room_name.clone(),
         }));
         let CollectEvent::Archived { result, .. } = answer(&mut events, 1).await else {
             panic!("not the answer to an archive");
         };
         let archived = result.expect("the archive is written");
-        assert!(archived.path.starts_with(&out));
+        let crate::files::Saved::Path(path) = &archived.saved else {
+            panic!("expected Saved::Path, got {:?}", archived.saved);
+        };
+        assert!(path.starts_with(&out));
         assert!(archived.messages >= 30, "{}", archived.messages);
-        let text = std::fs::read_to_string(&archived.path).expect("the archive");
+        let text = std::fs::read_to_string(path).expect("the archive");
         for body in &early {
             assert!(text.contains(body.as_str()), "{body} is not in the archive");
         }
@@ -3257,6 +3392,97 @@ mod tests {
         assert!(text.messages < collect::SUMMARY_MESSAGES, "{text:?}");
         assert!(text.messages >= all.len(), "{text:?}");
         assert!(!text.cut && text.stopped.is_none(), "{text:?}");
+
+        handle.send(MatrixCmd::Shutdown);
+        while events.recv().await.is_some() {}
+        let _ = other.matrix_auth().logout().await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Archives a room into memory ([`crate::files::SaveTo::Download`]) against the
+    /// dev homeserver and checks the returned Markdown bytes, filename and type.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs a local homeserver"]
+    async fn archive_is_written_into_bytes() {
+        use super::super::MatrixCmd;
+        use crate::model::MsgKind;
+
+        let Joined {
+            handle,
+            mut events,
+            other,
+            other_room,
+            room_id,
+            room_name,
+            root,
+            run,
+        } = joined_room("archive-bytes").await;
+
+        let sent: Vec<String> = (0..5).map(|n| format!("mem-{run}-{n}")).collect();
+        for body in &sent {
+            other_room
+                .send(
+                    matrix_sdk::ruma::events::room::message::RoomMessageEventContent::text_plain(
+                        body.clone(),
+                    ),
+                )
+                .await
+                .unwrap();
+        }
+        handle.send(MatrixCmd::OpenRoom {
+            room_id: room_id.clone(),
+            generation: 1,
+        });
+        let shown = async {
+            loop {
+                let MatrixEvent::Timeline {
+                    messages,
+                    generation: 1,
+                    ..
+                } = events.recv().await.expect("worker stopped")
+                else {
+                    continue;
+                };
+                if sent
+                    .iter()
+                    .all(|body| messages.iter().any(|m| &m.body == body))
+                {
+                    return messages
+                        .iter()
+                        .filter(|m| m.kind != MsgKind::ReadMarker)
+                        .count();
+                }
+            }
+        };
+        let held = tokio::time::timeout(Duration::from_secs(60), shown)
+            .await
+            .expect("the open room shows all the messages");
+        assert!(held >= sent.len(), "{held}");
+
+        handle.send(MatrixCmd::Collect(CollectCmd::Archive {
+            request: 1,
+            room_id: room_id.clone(),
+            span: Span::Loaded,
+            held,
+            to: crate::files::SaveTo::Download,
+            room_name: room_name.clone(),
+        }));
+        let CollectEvent::Archived { result, .. } = answer(&mut events, 1).await else {
+            panic!("not the answer to an archive");
+        };
+        let archived = result.expect("the archive is written into bytes");
+        assert!(archived.messages >= sent.len(), "{}", archived.messages);
+        assert_eq!(archived.cut, None);
+        let crate::files::Saved::Bytes { name, mime, data } = archived.saved else {
+            panic!("expected Saved::Bytes, got {:?}", archived.saved);
+        };
+        assert!(name.ends_with(".md"), "{name}");
+        assert_eq!(mime, "text/markdown");
+        let text = String::from_utf8(data).expect("archive is UTF-8 Markdown");
+        assert!(text.contains(&room_name), "{text}");
+        for body in &sent {
+            assert!(text.contains(body.as_str()), "{body} is not in the archive");
+        }
 
         handle.send(MatrixCmd::Shutdown);
         while events.recv().await.is_some() {}

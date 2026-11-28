@@ -503,6 +503,16 @@ const BY_EXTENSION: &[(&str, &str)] = &[
     ("zst", "application/zstd"),
 ];
 
+/// The content type of `bytes` called `name`: a picture's header first (fast, without
+/// decoding the pixels), else by extension, else by `hint` (when valid and specific),
+/// else by whether it looks like text.
+pub(crate) fn guess_mime(name: &str, bytes: &[u8], hint: Option<&str>) -> String {
+    if let Ok(format) = image::guess_format(bytes) {
+        return format.to_mime_type().to_owned();
+    }
+    mime_type(name, bytes, hint)
+}
+
 /// The type of a file that is not a picture this app can read: by its name, else by
 /// `hint` (the type the browser gave it, when it names one), else by whether it looks
 /// like text.

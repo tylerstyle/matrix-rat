@@ -11,8 +11,8 @@ use super::hit::HitId;
 use super::modal::{centered, popup};
 use crate::app::App;
 use crate::app::collect::{
-    ArchivePopup, ArchiveStage, CLICK_CLOSE, CLICK_COPY, CLICK_GO, CatchUpPopup, CatchUpStage, Of,
-    Popup, count, cut_note, thousands,
+    ArchivePlace, ArchivePopup, ArchiveStage, CLICK_CLOSE, CLICK_COPY, CLICK_GO, CatchUpPopup,
+    CatchUpStage, Of, Popup, count, cut_note, thousands,
 };
 use crate::collect::{Cut, Span as Stretch};
 use crate::files;
@@ -28,6 +28,7 @@ const NAME: usize = 40;
 /// The buttons of each stage, with what a click on them is.
 type Buttons = &'static [(&'static str, u8)];
 const ASK: Buttons = &[(" Write archive ", CLICK_GO), (" Cancel ", CLICK_CLOSE)];
+const ASK_BROWSER: Buttons = &[(" Download archive ", CLICK_GO), (" Cancel ", CLICK_CLOSE)];
 const CANCEL: Buttons = &[(" Cancel ", CLICK_CLOSE)];
 const CLOSE: Buttons = &[(" Close ", CLICK_CLOSE)];
 const ASK_NEWEST: Buttons = &[(" Summarise ", CLICK_GO), (" Cancel ", CLICK_CLOSE)];
@@ -104,17 +105,27 @@ fn draw_archive(frame: &mut Frame, app: &mut App, area: Rect, archive: &ArchiveP
                 room,
                 Role::StatusKey,
             ));
-            rows.extend(sentences(
-                &theme,
-                &format!(
-                    "Written as Markdown to {}, readable only by you. A file that is \
-                     there is never overwritten: the new one gets a number.",
-                    files::display(&archive.dir.join(&archive.file_name))
-                ),
-                room,
-                Role::Muted,
-            ));
-            ("↑↓ choose · Enter write · Esc cancel", ASK)
+            if app.platform.is_browser() {
+                rows.extend(sentences(
+                    &theme,
+                    &format!("Downloaded as Markdown ({}).", archive.file_name),
+                    room,
+                    Role::Muted,
+                ));
+                ("↑↓ choose · Enter download · Esc cancel", ASK_BROWSER)
+            } else {
+                rows.extend(sentences(
+                    &theme,
+                    &format!(
+                        "Written as Markdown to {}, readable only by you. A file that is \
+                         there is never overwritten: the new one gets a number.",
+                        files::display(&archive.dir.join(&archive.file_name))
+                    ),
+                    room,
+                    Role::Muted,
+                ));
+                ("↑↓ choose · Enter write · Esc cancel", ASK)
+            }
         }
         ArchiveStage::Running { loaded, .. } => {
             rows.extend(sentences(
@@ -123,27 +134,32 @@ fn draw_archive(frame: &mut Frame, app: &mut App, area: Rect, archive: &ArchiveP
                 room,
                 Role::Text,
             ));
-            rows.extend(sentences(
-                &theme,
+            let running_note = if app.platform.is_browser() {
+                "The download starts when they are all there. Esc gives it up."
+            } else {
                 "The file is written when they are all there. Esc gives it up; no file \
-                 is left then.",
-                room,
-                Role::Muted,
-            ));
+                 is left then."
+            };
+            rows.extend(sentences(&theme, running_note, room, Role::Muted));
             ("Esc cancel", CANCEL)
         }
-        ArchiveStage::Done(archived) => {
-            rows.extend(sentences(
-                &theme,
-                &format!(
+        ArchiveStage::Done {
+            place,
+            messages,
+            cut,
+        } => {
+            let headline = match place {
+                ArchivePlace::Path(path) => format!(
                     "Archived {} to {}",
-                    count(archived.messages, ""),
-                    files::display(&archived.path)
+                    count(*messages, ""),
+                    files::display(path)
                 ),
-                room,
-                Role::StatusOk,
-            ));
-            if let Some(note) = cut_note(archived.cut) {
+                ArchivePlace::Download(name) => {
+                    format!("Archived {} — downloading {name}", count(*messages, ""))
+                }
+            };
+            rows.extend(sentences(&theme, &headline, room, Role::StatusOk));
+            if let Some(note) = cut_note(*cut) {
                 rows.extend(sentences(&theme, &note, room, Role::StatusKey));
             }
             rows.extend(sentences(

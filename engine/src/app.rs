@@ -124,9 +124,20 @@ pub enum OsRequest {
     /// Asked only on [`Platform::Browser`](crate::platform::Platform::Browser): the
     /// terminal takes paths.
     PickFiles { images_only: bool, multiple: bool },
+    /// Save a file through the browser (a downloaded attachment or a room archive): the
+    /// shell builds a `Blob` of `bytes` with `mime` and triggers a download under `name`
+    /// (already cleaned; see `crate::files::safe_name`). Asked only on
+    /// [`Platform::Browser`](crate::platform::Platform::Browser): the terminal writes
+    /// into its download folder.
+    Download {
+        name: String,
+        mime: String,
+        bytes: Vec<u8>,
+    },
 }
 
-/// Hand-written: a link, a file's path and a command line are the user's.
+/// Hand-written: a link, a file's path or name, its bytes and a command line are the
+/// user's.
 impl std::fmt::Debug for OsRequest {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
@@ -143,6 +154,9 @@ impl std::fmt::Debug for OsRequest {
                     .field("images_only", images_only)
                     .field("multiple", multiple)
                     .finish();
+            }
+            Self::Download { bytes, .. } => {
+                return write!(f, "Download({} bytes)", bytes.len());
             }
         })
     }
@@ -1094,7 +1108,8 @@ impl App {
                 OsRequest::RaiseWindow(_)
                 | OsRequest::ClearNoticeIcons
                 | OsRequest::RequestNotificationPermission
-                | OsRequest::PickFiles { .. } => None,
+                | OsRequest::PickFiles { .. }
+                | OsRequest::Download { .. } => None,
             })
             .collect()
     }

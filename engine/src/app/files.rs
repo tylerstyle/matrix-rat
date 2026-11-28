@@ -1,9 +1,10 @@
-//! Saving attachments (files, and the originals of pictures) to the download folder.
+//! Saving attachments (files, and the originals of pictures) to the download folder
+//! (terminal) or as bytes for a browser download (`Platform::Browser`).
 
 use std::path::PathBuf;
 
-use super::App;
-use crate::files;
+use super::{App, OsRequest};
+use crate::files::{self, SaveTo, Saved};
 use crate::images::human_size;
 use crate::matrix::MatrixCmd;
 use crate::model::Attachment;
@@ -53,7 +54,8 @@ impl App {
             self.show_toast("Not connected to an account");
             return true;
         }
-        if open
+        if !self.platform.is_browser()
+            && open
             && let Some(path) = self.saved.get(&file.key).cloned()
             && path.exists()
         {
@@ -62,6 +64,29 @@ impl App {
         }
         if self.saving.contains(&file.key) {
             self.show_toast(format!("Still saving {}…", file.name));
+            return true;
+        }
+        if self.platform.is_browser() {
+            // In the browser the whole file sits in memory, decrypted, and once more in
+            // the shell's `Blob` (docs/WEB-PHASE-2.md §4): refuse above `LARGE_FILE`
+            // before starting the fetch when the sender stated a size. Files without a
+            // stated size are checked on the result after the fetch.
+            if let Some(size) = file.size
+                && let Some(reason) =
+                    crate::upload::too_large_in_memory(&files::safe_name(&file.name), size)
+            {
+                self.confirm_large = None;
+                self.show_toast(reason);
+                return true;
+            }
+            self.confirm_large = None;
+            self.saving.insert(file.key.clone());
+            self.show_toast(format!("Saving {}…", file.name));
+            self.send_matrix(MatrixCmd::SaveFile {
+                file,
+                to: SaveTo::Download,
+                open,
+            });
             return true;
         }
         // The whole file passes through memory, and the size is only the sender's
@@ -99,29 +124,40 @@ impl App {
         self.show_toast(format!("Saving {}…", file.name));
         self.send_matrix(MatrixCmd::SaveFile {
             file,
-            dir: self.download_dir(),
+            to: SaveTo::Dir(self.download_dir()),
             open,
         });
         true
     }
 
-    pub(super) fn on_file_saved(
-        &mut self,
-        key: String,
-        open: bool,
-        result: Result<PathBuf, String>,
-    ) {
-        // Not ours any more (logged out since): the file stays, nothing is shown or opened.
+    pub(super) fn on_file_saved(&mut self, key: String, open: bool, result: Result<Saved, String>) {
+        // Not ours any more (logged out since): a file on disk stays, bytes are dropped,
+        // nothing is shown or opened.
         if !self.saving.remove(&key) {
             return;
         }
         match result {
-            Ok(path) => {
+            Ok(Saved::Path(path)) => {
                 self.show_toast(format!("Saved to {}", files::display(&path)));
                 if open {
                     self.open_saved(&path);
                 }
                 self.saved.insert(key, path);
+            }
+            Ok(Saved::Bytes { name, mime, data }) => {
+                let name = files::safe_name(&name);
+                if let Some(reason) = crate::upload::too_large_in_memory(&name, data.len() as u64) {
+                    self.show_toast(reason);
+                    return;
+                }
+                // `open: true` downloads too: opening needs a gesture, and the finished
+                // download has none (docs/WEB-PHASE-2.md §4).
+                self.show_toast(format!("Downloading {name}"));
+                self.os_requests.push(OsRequest::Download {
+                    name,
+                    mime,
+                    bytes: data,
+                });
             }
             Err(err) => self.show_toast(format!("Could not save: {err}")),
         }
@@ -200,11 +236,11 @@ mod tests {
         (app, commands)
     }
 
-    fn saves(commands: &mut UnboundedReceiver<MatrixCmd>) -> Vec<(String, PathBuf, bool)> {
+    fn saves(commands: &mut UnboundedReceiver<MatrixCmd>) -> Vec<(String, SaveTo, bool)> {
         let mut seen = Vec::new();
         while let Ok(command) = commands.try_recv() {
-            if let MatrixCmd::SaveFile { file, dir, open } = command {
-                seen.push((file.name, dir, open));
+            if let MatrixCmd::SaveFile { file, to, open } = command {
+                seen.push((file.name, to, open));
             }
         }
         seen
@@ -232,7 +268,11 @@ mod tests {
         app.on_event(key(KeyCode::Char('s')));
         assert_eq!(
             saves(&mut commands),
-            [("report.pdf".to_owned(), PathBuf::from("/srv/inbox"), false)]
+            [(
+                "report.pdf".to_owned(),
+                SaveTo::Dir(PathBuf::from("/srv/inbox")),
+                false
+            )]
         );
         // Pressing again while it is on its way does not download it twice.
         app.on_event(key(KeyCode::Char('s')));
@@ -241,7 +281,7 @@ mod tests {
         app.on_matrix(MatrixEvent::FileSaved {
             key: "mxc://example.org/report.pdf".to_owned(),
             open: false,
-            result: Ok(PathBuf::from("/srv/inbox/report.pdf")),
+            result: Ok(Saved::Path(PathBuf::from("/srv/inbox/report.pdf"))),
         });
         assert_eq!(toast(&app), "Saved to /srv/inbox/report.pdf");
         // Saving again is allowed and makes a second copy.
@@ -279,7 +319,7 @@ mod tests {
         app.on_matrix(MatrixEvent::FileSaved {
             key: "mxc://example.org/blob.bin".to_owned(),
             open: true,
-            result: Ok(PathBuf::from("/tmp/blob.bin")),
+            result: Ok(Saved::Path(PathBuf::from("/tmp/blob.bin"))),
         });
         assert!(app.toast.is_none());
         assert!(app.saved.is_empty());
@@ -302,7 +342,7 @@ mod tests {
         app.on_matrix(MatrixEvent::FileSaved {
             key: "mxc://example.org/notes.txt".to_owned(),
             open: true,
-            result: Ok(PathBuf::from("/tmp/evil.desktop")),
+            result: Ok(Saved::Path(PathBuf::from("/tmp/evil.desktop"))),
         });
         assert!(
             toast(&app).contains("not opened automatically"),
@@ -421,7 +461,11 @@ mod tests {
         app.on_event(key(KeyCode::Char('o')));
         assert_eq!(
             saves(&mut commands),
-            [("voice.ogg".to_owned(), app.download_dir(), true)]
+            [(
+                "voice.ogg".to_owned(),
+                SaveTo::Dir(app.download_dir()),
+                true
+            )]
         );
 
         // `o` and clicking the thumbnail of a video play the video instead of viewing its thumbnail.
@@ -430,7 +474,7 @@ mod tests {
         assert!(!app.images.viewer_open());
         assert_eq!(
             saves(&mut commands),
-            [("clip.mp4".to_owned(), app.download_dir(), true)]
+            [("clip.mp4".to_owned(), SaveTo::Dir(app.download_dir()), true)]
         );
         app.saving.clear();
         app.click_image(1);
@@ -442,7 +486,11 @@ mod tests {
         app.on_event(key(KeyCode::Char('s')));
         assert_eq!(
             saves(&mut commands),
-            [("clip.mp4".to_owned(), app.download_dir(), false)]
+            [(
+                "clip.mp4".to_owned(),
+                SaveTo::Dir(app.download_dir()),
+                false
+            )]
         );
 
         // `o` on a location opens its geo: URI.
@@ -450,5 +498,149 @@ mod tests {
         app.timeline.selected = Some(2);
         app.on_event(key(KeyCode::Char('o')));
         assert_eq!(app.take_opened(), ["geo:51.5074,-0.1278"]);
+    }
+
+    #[test]
+    fn browser_saves_and_opens_into_downloads_with_cleaned_names() {
+        let (mut app, mut commands) = app_with(vec![file_message("../dir/report.pdf", 5000)]);
+        app.set_platform(crate::platform::Platform::Browser);
+        app.timeline.selected = Some(0);
+
+        // Save asks the worker for bytes, not a folder on disk.
+        app.perform(Action::Save);
+        assert_eq!(
+            saves(&mut commands),
+            [("../dir/report.pdf".to_owned(), SaveTo::Download, false)]
+        );
+        app.on_matrix(MatrixEvent::FileSaved {
+            key: "mxc://example.org/../dir/report.pdf".to_owned(),
+            open: false,
+            result: Ok(Saved::Bytes {
+                name: "../../.hidden/report\x1b[31m.pdf".to_owned(),
+                mime: "application/pdf".to_owned(),
+                data: b"%PDF-1.7".to_vec(),
+            }),
+        });
+        assert_eq!(toast(&app), "Downloading report[31m.pdf");
+        assert!(app.saved.is_empty());
+        assert_eq!(
+            app.take_os_requests(),
+            [OsRequest::Download {
+                name: "report[31m.pdf".to_owned(),
+                mime: "application/pdf".to_owned(),
+                bytes: b"%PDF-1.7".to_vec(),
+            }]
+        );
+
+        // `open: true` downloads too instead of trying to open a local path.
+        app.on_event(key(KeyCode::Char('o')));
+        assert_eq!(
+            saves(&mut commands),
+            [("../dir/report.pdf".to_owned(), SaveTo::Download, true)]
+        );
+        app.on_matrix(MatrixEvent::FileSaved {
+            key: "mxc://example.org/../dir/report.pdf".to_owned(),
+            open: true,
+            result: Ok(Saved::Bytes {
+                name: "report.pdf".to_owned(),
+                mime: "application/pdf".to_owned(),
+                data: b"pdf".to_vec(),
+            }),
+        });
+        assert_eq!(
+            app.take_os_requests(),
+            [OsRequest::Download {
+                name: "report.pdf".to_owned(),
+                mime: "application/pdf".to_owned(),
+                bytes: b"pdf".to_vec(),
+            }]
+        );
+
+        // Bytes arriving after logout are dropped without emitting a download.
+        app.perform(Action::Save);
+        let _ = saves(&mut commands);
+        app.reset_session();
+        let _ = app.take_os_requests();
+        app.toast = None;
+        app.on_matrix(MatrixEvent::FileSaved {
+            key: "mxc://example.org/../dir/report.pdf".to_owned(),
+            open: false,
+            result: Ok(Saved::Bytes {
+                name: "report.pdf".to_owned(),
+                mime: "application/pdf".to_owned(),
+                data: b"late".to_vec(),
+            }),
+        });
+        assert!(app.toast.is_none());
+        assert!(app.take_os_requests().is_empty());
+    }
+
+    #[test]
+    fn browser_refuses_files_over_the_limit_before_and_after_fetch() {
+        let huge = file_message("../secret/film.mkv", files::LARGE_FILE + 1);
+        let exact = file_message("exact.bin", files::LARGE_FILE);
+        let mut unstated = file_message("mystery.bin", 0);
+        unstated.file.as_mut().unwrap().size = None;
+        let (mut app, mut commands) = app_with(vec![huge, exact, unstated]);
+        app.set_platform(crate::platform::Platform::Browser);
+
+        // 1. Stated size over the limit: refused BEFORE the fetch, no SaveFile sent.
+        app.timeline.selected = Some(0);
+        app.perform(Action::Save);
+        assert!(saves(&mut commands).is_empty());
+        assert!(
+            toast(&app).starts_with("film.mkv is too large"),
+            "{}",
+            toast(&app)
+        );
+        assert!(toast(&app).contains("100 MB"), "{}", toast(&app));
+        // Pressing again still refuses (no terminal-style second-press override).
+        app.perform(Action::Save);
+        assert!(saves(&mut commands).is_empty());
+
+        // 2. Exactly at the limit: allowed to fetch.
+        app.timeline.selected = Some(1);
+        app.perform(Action::Save);
+        assert_eq!(
+            saves(&mut commands),
+            [("exact.bin".to_owned(), SaveTo::Download, false)]
+        );
+
+        // 3. No stated size: fetched directly, then refused and dropped if over the limit.
+        app.timeline.selected = Some(2);
+        app.perform(Action::Save);
+        assert_eq!(
+            saves(&mut commands),
+            [("mystery.bin".to_owned(), SaveTo::Download, false)]
+        );
+        app.on_matrix(MatrixEvent::FileSaved {
+            key: "mxc://example.org/mystery.bin".to_owned(),
+            open: false,
+            result: Ok(Saved::Bytes {
+                name: "../mystery.bin".to_owned(),
+                mime: "application/octet-stream".to_owned(),
+                data: vec![0u8; files::LARGE_FILE as usize + 1],
+            }),
+        });
+        assert!(
+            toast(&app).starts_with("mystery.bin is too large"),
+            "{}",
+            toast(&app)
+        );
+        assert!(app.take_os_requests().is_empty());
+    }
+
+    #[test]
+    fn os_request_download_debug_hides_name_mime_and_content() {
+        let request = OsRequest::Download {
+            name: "secret-report.pdf".to_owned(),
+            mime: "application/x-secret".to_owned(),
+            bytes: b"classified payload".to_vec(),
+        };
+        let shown = format!("{request:?}");
+        assert_eq!(shown, "Download(18 bytes)");
+        for leaked in ["secret-report", "x-secret", "classified", "payload"] {
+            assert!(!shown.contains(leaked), "{shown}");
+        }
     }
 }
