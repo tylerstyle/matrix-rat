@@ -826,7 +826,7 @@ matrix-agy to code. **Claude**: stays with a Claude helper.
 14. **The visual viewport and the key bar:** the bar's buttons and the Ctrl and Alt latch,
     for the bar's keys and the keyboard's `keydown`; its headless cases. **agy**
 15. **The native text field and the Send button**, with the field's `beforeinput` joined to
-    step 14's latch; its headless cases. **Claude**
+    step 14's latch; its headless cases. **agy**
 16. **Files in the shell:** the picker, reading the files, downloads, paste and drop; its
     headless cases. **agy**
 17. **The service worker and the update prompt.** **Claude**
@@ -839,14 +839,17 @@ matrix-agy to code. **Claude**: stays with a Claude helper.
 *D. Shipping*
 21. **The Pages workflow:** the version check, the post-build step, the icons, `SHA256SUMS`,
     the fetch before the lease, `web/publish-preview.sh`, the README's "In the browser" (with
-    the address rule). **Claude** (it writes to `gh-pages`)
+    the address rule). **agy** (the workflow, the script, the README); the pushes to
+    `gh-pages` stay with matrix-claude, each with the user's OK
 22. **Previews, the checklist, the release:** previews at the user's word after steps 11, 15
     and 20 (decided, §5), so the phone is heard early; 1.2.0 in `[workspace.package]`; then
     the release as usual (GitHub, the NUR, the user's update). **Claude**
 
-13 steps are agy's (1, 3, 4, 5, 6, 9, 12, 13, 14, 16, 18, 19, 20), 9 a Claude helper's (2, 7,
-8, 10, 11, 15, 17, 21, 22), among them the three that must stay with Claude: the move,
-the shell's loop, login.
+15 steps are agy's (1, 3, 4, 5, 6, 9, 12, 13, 14, 15, 16, 18, 19, 20, 21), 7 a Claude helper's
+(2, 7, 8, 10, 11, 17, 22), among them the three that must stay with Claude: the move, the
+shell's loop, login. Steps 15 and 21 moved to agy on 2026-11-28 (the user: agy does more of
+the coding, Claude reviews and orchestrates); fixes to a Claude helper's later steps may go to
+agy too, then reviewed by Claude.
 
 ### 8. Risks
 
