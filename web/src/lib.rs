@@ -7,11 +7,14 @@
 //! storage and draws it into ratzilla's DOM grid. Everything runs on the page's one
 //! thread: input is handled in the DOM listener that got it, a tick and the search
 //! timers are tasks of their own, and a frame is drawn on an animation frame when the
-//! app says something changed (`shell`).
+//! app says something changed (`shell`). Once the app has started, the page registers
+//! its service worker (`sw.js`), which keeps the build's files for a start without the
+//! network, and the bar offers a new build when one waits (`service_worker`).
 //!
 //! What is pure is built and tested natively too (`cargo test --workspace`): the keys
 //! ([`keys`]), the cell under the pointer ([`pointer`]), the storage over a map
-//! ([`storage`]) and the page's words ([`page`]). What touches the page is wasm32's only.
+//! ([`storage`]), the page's words ([`page`]) and the update prompt's state ([`update`]).
+//! What touches the page is wasm32's only.
 //!
 //! In this step (10) the page runs the demo (`?demo`) with a desktop's keyboard and
 //! mouse. The session (login, restore) is step 11; touch, paste and the whole key
@@ -27,11 +30,14 @@ pub mod keys;
 pub mod page;
 pub mod pointer;
 pub mod storage;
+pub mod update;
 
 #[cfg(target_family = "wasm")]
 mod dom;
 #[cfg(target_family = "wasm")]
 mod listen;
+#[cfg(target_family = "wasm")]
+mod service_worker;
 #[cfg(target_family = "wasm")]
 mod shell;
 #[cfg(target_family = "wasm")]

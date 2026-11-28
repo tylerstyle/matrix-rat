@@ -6,7 +6,7 @@ use std::sync::atomic::Ordering;
 use wasm_bindgen::prelude::wasm_bindgen;
 
 use crate::shell::{STOPPED, Shell};
-use crate::{dom, page};
+use crate::{dom, page, service_worker};
 
 /// Called by wasm-bindgen's loader once the module is instantiated.
 #[wasm_bindgen(start)]
@@ -44,6 +44,10 @@ pub fn start() {
             dom::log_kind(kind);
             dom::show_stopped("matrix-rat could not start.");
         }
+        // After the start, never before it: the worker keeps the build's files for a
+        // start without the network, and offers a new build in the bar. Also after a
+        // failed start, so a build that mends it can come in.
+        service_worker::register();
     });
 }
 

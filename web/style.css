@@ -55,10 +55,46 @@ body {
   color: #727169;
   background: #1f1f28;
 }
+/* The version and the note give way (cut short) before the update prompt does. */
+#bar-version,
 #bar-note {
-  color: #e6c384;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+#bar-note {
+  color: #e6c384;
+}
+#bar-update {
+  flex: none;
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  margin-left: auto;
+  color: #dcd7ba;
+}
+#bar-update[hidden],
+#bar-reload[hidden] {
+  display: none;
+}
+#bar-reload {
+  box-sizing: border-box;
+  height: 16px;
+  margin: 0;
+  padding: 0 8px;
+  border: 1px solid #7fb4ca;
+  border-radius: 3px;
+  font: inherit;
+  line-height: 14px;
+  color: #7fb4ca;
+  background: transparent;
+  cursor: pointer;
+}
+#bar-reload:hover,
+#bar-reload:focus-visible {
+  color: #1f1f28;
+  background: #7fb4ca;
+  outline: none;
 }
 /* ratzilla's grid: one <pre> per row, one <span> per cell. */
 #term {
