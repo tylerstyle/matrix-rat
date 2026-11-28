@@ -2,14 +2,32 @@
 //! runs, how a restore and a renewed login end, and what a soft logout keeps for the
 //! next login, and where the store's passphrase is kept. On this system
 //! [`super::session`] logs in and keeps the session on disk, and [`super::keyring`]
-//! keeps the passphrase; in the browser `browser` stands in for the session until
-//! phase 2 logs in there.
+//! keeps the passphrase; in the browser `browser` does both, with the record and the
+//! stores in the page's storage (docs/WEB-PHASE-2.md §2, "Stores, session and login").
+//! The browser's pure parts (the record, OAuth's pieces, the storage they are kept in)
+//! are built natively too, for their tests.
 
 use matrix_sdk::Client;
 use serde::{Deserialize, Serialize};
 
 #[cfg(not(target_family = "wasm"))]
 use super::keyring::KeyringKey;
+
+#[cfg(target_family = "wasm")]
+pub(super) mod browser;
+#[cfg(any(target_family = "wasm", test))]
+mod kv;
+#[cfg(any(target_family = "wasm", test))]
+mod oauth;
+#[cfg(target_family = "wasm")]
+mod page;
+#[cfg(any(target_family = "wasm", test))]
+mod record;
+
+/// Said by the login screen when a browser login went to the account service and the
+/// page never got its answer (Back, an unknown client id, a closed tab).
+pub(crate) const LOGIN_NOT_BACK: &str =
+    "The browser login did not come back to this page; try again.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -71,28 +89,32 @@ pub struct ActiveSession {
     pub target: ReauthTarget,
 }
 
-#[cfg_attr(
-    target_family = "wasm",
-    expect(
-        dead_code,
-        reason = "the browser restores no session before phase 2: only NoSession is made"
-    )
-)]
 pub enum RestoreOutcome {
-    /// No `session.json` exists yet.
+    /// No saved session exists yet.
     NoSession,
     /// Saved session restored cleanly.
     Restored(ActiveSession),
     /// Server soft-logged-out (or saved `soft_logout` marker); prompt re-auth against the
-    /// same device and store.
+    /// same device and store. `reason`: what the login screen says, when not the usual
+    /// (the browser's: a login by the browser that did not finish).
     NeedReauth {
         target: ReauthTarget,
         passphrase: String,
         in_keyring: bool,
+        reason: Option<String>,
     },
-    /// Keyring/store cannot be opened safely right now; `session.json` and `<data>/store`
-    /// have been kept untouched.
+    /// The saved session cannot be opened safely right now, or there is something to say
+    /// on the login screen; the saved session and its stores have been kept untouched.
     Blocked(String),
+    /// The browser's: a session to run at once, with `notice` for the user when there is
+    /// one. The answer to a login by the browser came back and the login is done (a new
+    /// device's note, as after `reauth_browser` natively), or a saved session was restored
+    /// past something to say (an answer that was not for this tab).
+    #[cfg(target_family = "wasm")]
+    Running {
+        session: ActiveSession,
+        notice: Option<String>,
+    },
 }
 
 pub struct ReauthOutcome {
@@ -100,80 +122,39 @@ pub struct ReauthOutcome {
     pub kept_device: bool,
 }
 
-/// The browser's stand-in for `session`, with the same calls: phase 2 logs in by an
-/// OAuth redirect and keeps the stores in IndexedDB. Until then there is no session to
-/// restore, none to make and nothing on a disk to keep or remove.
-#[cfg(target_family = "wasm")]
-pub(super) mod browser {
-    use anyhow::{Result, bail};
-    use matrix_sdk::Client;
-    use tokio::sync::mpsc::UnboundedSender;
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReauthDecision {
+    KeepStore,
+    /// `reason` is for the log, so it names no user and no device.
+    ReplaceStore {
+        reason: &'static str,
+    },
+}
 
-    pub use super::{ActiveSession, ReauthKind, ReauthOutcome, ReauthTarget, RestoreOutcome};
-    use crate::matrix::{MatrixEvent, WorkerOptions};
-    use crate::paths::Paths;
-
-    const NO_LOGIN: &str = "logging in is not available in the browser yet";
-
-    pub async fn restore(_paths: &Paths, _options: &WorkerOptions) -> RestoreOutcome {
-        RestoreOutcome::NoSession
+/// Pure identity verification for re-authentication: only reuse the existing store when
+/// both `user_id` and `device_id` match exactly and the store still exists (natively
+/// `<data>/store`; in the browser the record's stores and their passphrase).
+pub fn verify_reauth_identity(
+    expected_user_id: &str,
+    expected_device_id: &str,
+    actual_user_id: Option<&str>,
+    actual_device_id: Option<&str>,
+    store_exists: bool,
+) -> ReauthDecision {
+    if actual_user_id != Some(expected_user_id) {
+        return ReauthDecision::ReplaceStore {
+            reason: "signed in as a different user",
+        };
     }
-
-    pub fn mark_soft_logout(_paths: &Paths, _active: &ActiveSession) -> Result<()> {
-        Ok(())
+    if actual_device_id != Some(expected_device_id) {
+        return ReauthDecision::ReplaceStore {
+            reason: "server issued a new device ID",
+        };
     }
-
-    pub async fn forget(_paths: &Paths, _target: Option<&ReauthTarget>) {}
-
-    pub async fn clear(_paths: &Paths, _target: Option<&ReauthTarget>) {}
-
-    pub fn save_tokens(
-        _paths: &Paths,
-        _client: &Client,
-        _passphrase: &str,
-        _in_keyring: bool,
-    ) -> Result<()> {
-        Ok(())
+    if !store_exists {
+        return ReauthDecision::ReplaceStore {
+            reason: "local store no longer exists",
+        };
     }
-
-    pub async fn login_password(
-        _paths: &Paths,
-        _homeserver: &str,
-        _username: &str,
-        _password: &str,
-        _options: &WorkerOptions,
-    ) -> Result<ActiveSession> {
-        bail!(NO_LOGIN)
-    }
-
-    pub async fn reauth_password(
-        _paths: &Paths,
-        _target: &ReauthTarget,
-        _password: &str,
-        _existing_passphrase: &str,
-        _was_in_keyring: bool,
-        _options: &WorkerOptions,
-    ) -> Result<ReauthOutcome> {
-        bail!(NO_LOGIN)
-    }
-
-    pub async fn login_browser(
-        _paths: &Paths,
-        _homeserver: &str,
-        _events: &UnboundedSender<MatrixEvent>,
-        _options: &WorkerOptions,
-    ) -> Result<ActiveSession> {
-        bail!(NO_LOGIN)
-    }
-
-    pub async fn reauth_browser(
-        _paths: &Paths,
-        _target: &ReauthTarget,
-        _events: &UnboundedSender<MatrixEvent>,
-        _existing_passphrase: &str,
-        _was_in_keyring: bool,
-        _options: &WorkerOptions,
-    ) -> Result<ReauthOutcome> {
-        bail!(NO_LOGIN)
-    }
+    ReauthDecision::KeepStore
 }

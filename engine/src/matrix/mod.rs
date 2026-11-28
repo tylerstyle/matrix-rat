@@ -46,6 +46,12 @@ mod verify;
 #[cfg(not(target_family = "wasm"))]
 pub use agent::{AgentCmd, AgentEvent, MAX_WATCHED as AGENT_MAX_WATCHED};
 pub use auth::SecretStoreMode;
+// For the browser's shell: the answer of a login by the browser, and whether one is
+// offered on this page.
+#[cfg(target_family = "wasm")]
+pub use auth::browser::{browser_login_offered, hand_over_oauth_answer, is_oauth_answer};
+// For the app: what the login screen says when a login by the browser did not come back.
+pub(crate) use auth::LOGIN_NOT_BACK;
 pub use collect::{ARCHIVE_EVENTS, Archived, CollectCmd, CollectEvent, LAST_EVENTS, UnreadText};
 pub use devices::{
     BackupUpload, DevicesCmd, DevicesEvent, ServerBackup, Session, SessionList, SessionTrust,
@@ -1577,16 +1583,26 @@ impl Worker {
                         }
                         continue;
                     }
+                    // The browser's: a login by the browser that came back, or a
+                    // session restored with something to say.
+                    #[cfg(target_family = "wasm")]
+                    session::RestoreOutcome::Running { session, notice } => {
+                        if !self.run_active_session(session, notice, &mut pending).await {
+                            return;
+                        }
+                        continue;
+                    }
                     session::RestoreOutcome::NoSession => Some(PendingAuth::Fresh { reason: None }),
                     session::RestoreOutcome::NeedReauth {
                         target,
                         passphrase,
                         in_keyring,
+                        reason,
                     } => Some(PendingAuth::Reauth {
                         target,
                         passphrase,
                         in_keyring,
-                        reason: "Your previous session expired. Log in again to keep this device and its verification.".to_owned(),
+                        reason: reason.unwrap_or_else(|| "Your previous session expired. Log in again to keep this device and its verification.".to_owned()),
                     }),
                     session::RestoreOutcome::Blocked(reason) => {
                         Some(PendingAuth::Fresh { reason: Some(reason) })
@@ -3998,6 +4014,7 @@ mod tests {
             target,
             passphrase,
             in_keyring,
+            ..
         } = session::restore(&paths, &WorkerOptions::agent(SecretStoreMode::File)).await
         else {
             panic!("expected NeedReauth");
