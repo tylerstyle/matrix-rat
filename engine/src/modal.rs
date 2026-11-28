@@ -157,6 +157,19 @@ impl LoginForm {
         }
     }
 
+    /// [`Self::field_at_mut`], to read.
+    pub fn field_at(&self, slot: usize) -> Option<&LineEdit> {
+        if !self.can_focus(slot) {
+            return None;
+        }
+        match slot {
+            0 => Some(&self.homeserver),
+            1 => Some(&self.username),
+            2 => Some(&self.password),
+            _ => None,
+        }
+    }
+
     pub fn next(&mut self) {
         for _ in 0..Self::SLOTS {
             self.focus = (self.focus + 1) % Self::SLOTS;

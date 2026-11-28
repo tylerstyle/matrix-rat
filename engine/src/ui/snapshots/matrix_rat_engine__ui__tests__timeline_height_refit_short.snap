@@ -1,0 +1,18 @@
+---
+source: engine/src/ui/mod.rs
+expression: short
+---
+"╭ 1 Rooms ────────── + ╮╭ 2 #rust ─────────────────────────────────────────────────────────────────╮"
+"│ Filter rooms…        ││● bob  10:12                                                             ││"
+"│ ○ Unread  ○ People   ││  Message 12                                                             ││"
+"│ Favourites           ││                                                                         ││"
+"│▌R  rust              ││● alice  10:13                                                           ││"
+"│ M  matrix-rat        ││  Message 13                                                             ┃│"
+"│ People               ││                                                                         ││"
+"│ B  bob            2  ││● bob  10:14                                                             ││"
+"│ C  carol             ││  Message 14                                                   ↓ newest  ││"
+"│ Rooms                │╰ carol is typing… ────────────────────────────────────────────────────────╯"
+"│ D  design         5  │╭ 3 Message ───────────────────────────────────────────────────────────────╮"
+"│ N  nixos             ││ Click here or press Alt-3 to write                                 📎 🙂 │" Hidden by multi-width symbols: [(94, " "), (97, " ")]
+"╰──────────────────────╯╰──────────────────────────────────────────────────────────────────────────╯"
+" ● demo data  Enter reply  t thread  e edit  r react  Del delete  F1 help  F2 settings  F3 rat-dark "

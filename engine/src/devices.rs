@@ -359,6 +359,16 @@ impl ExportForm {
             _ => None,
         }
     }
+
+    /// [`Self::field_mut`], to read.
+    pub fn field(&self, slot: usize) -> Option<&LineEdit> {
+        match slot {
+            0 => Some(&self.path),
+            1 => Some(&self.passphrase),
+            2 => Some(&self.again),
+            _ => None,
+        }
+    }
 }
 
 /// Reading message keys from a file.
@@ -392,6 +402,15 @@ impl ImportForm {
         match slot {
             0 => Some(&mut self.path),
             1 => Some(&mut self.passphrase),
+            _ => None,
+        }
+    }
+
+    /// [`Self::field_mut`], to read.
+    pub fn field(&self, slot: usize) -> Option<&LineEdit> {
+        match slot {
+            0 => Some(&self.path),
+            1 => Some(&self.passphrase),
             _ => None,
         }
     }

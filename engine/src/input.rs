@@ -5,6 +5,10 @@
 //! popup) is the same whatever delivers it: the terminal today, a browser later. Only
 //! that edge converts (the `From` impls at the end, for crossterm's events).
 //!
+//! Two kinds have no counterpart in the terminal and come only from a shell that has a
+//! text field of its own (the browser's, see `App::text_focus`): [`InputEvent::Edit`],
+//! what was typed there, and [`InputEvent::Shell`], the shell's own buttons.
+//!
 //! The terminal's limits on what a key can be (Ctrl-I arrives as Tab, Ctrl-M as Enter,
 //! Ctrl-[ as Esc) are not this module's business: `keymap::validate_binding` keeps them.
 //!
@@ -28,9 +32,36 @@ pub enum InputEvent {
     Paste(String),
     /// The new size: columns, rows.
     Resize(u16, u16),
+    /// The whole text of the shell's own text field and its caret (a byte offset into
+    /// `text`), after it was edited there: typed, composed by an input method, dictated,
+    /// corrected, pasted into. It replaces the text of the target `App::text_focus`
+    /// names, as one edit of that target (not as a paste: nothing is attached). Never
+    /// from the terminal.
+    Edit {
+        text: String,
+        cursor: usize,
+    },
+    /// One of the shell's own buttons. Never from the terminal.
+    Shell(ShellCommand),
 }
 
-/// Never prints what was pasted: it may be a password or a recovery key.
+/// What a shell's own buttons ask for, beside the keys (the browser's Send button, a
+/// tap on its text field, the key bar's ☰). Each is a way to an action the keys have
+/// too, never a second implementation of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ShellCommand {
+    /// The Send button: the Send action in the composer (also from the messages, whose
+    /// text target is the composer), what Enter does in any other text target, nothing
+    /// without one.
+    Submit,
+    /// The text field was tapped while the messages have the focus: the composer takes
+    /// it, so that what is typed next is text, not the messages' one-key actions.
+    FocusText,
+    /// The command palette, as its key (`Ctrl-P` unless rebound) opens it.
+    Palette,
+}
+
+/// Never prints what was pasted or typed: it may be a password or a recovery key.
 impl fmt::Debug for InputEvent {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -42,6 +73,10 @@ impl fmt::Debug for InputEvent {
             InputEvent::Resize(columns, rows) => {
                 f.debug_tuple("Resize").field(columns).field(rows).finish()
             }
+            InputEvent::Edit { text, cursor } => {
+                write!(f, "Edit({} bytes, cursor {cursor})", text.len())
+            }
+            InputEvent::Shell(command) => f.debug_tuple("Shell").field(command).finish(),
         }
     }
 }
@@ -742,6 +777,16 @@ mod tests {
     fn debug_never_shows_what_was_pasted() {
         let paste = InputEvent::Paste("hunter2 recovery words".to_owned());
         assert_eq!(format!("{paste:?}"), "Paste(22 bytes)");
+        // Nor what was typed into the shell's field.
+        let edit = InputEvent::Edit {
+            text: "hunter2 recovery words".to_owned(),
+            cursor: 7,
+        };
+        assert_eq!(format!("{edit:?}"), "Edit(22 bytes, cursor 7)");
+        assert_eq!(
+            format!("{:?}", InputEvent::Shell(ShellCommand::Submit)),
+            "Shell(Submit)"
+        );
         assert_eq!(
             format!("{:?}", InputEvent::Resize(80, 24)),
             "Resize(80, 24)"

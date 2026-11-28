@@ -1,0 +1,2624 @@
+//! The engine's side of a shell's own text field (the browser's, docs/WEB-PHASE-2.md §3):
+//! the text target the field mirrors ([`App::text_focus`]), what is typed there
+//! ([`InputEvent::Edit`], a path of its own, not a paste's) and the shell's buttons
+//! ([`ShellCommand`]). The terminal has no such field: natively only the tests come here.
+//!
+//! [`InputEvent::Edit`]: crate::input::InputEvent::Edit
+
+use std::fmt;
+
+use zeroize::Zeroizing;
+
+use super::App;
+use super::thread_list;
+use crate::action::{Action, Pane};
+use crate::devices::{KeysStage, SessionStage};
+use crate::input::{KeyCode, KeyEvent, KeyModifiers, ShellCommand};
+use crate::lineedit::{EditOutcome, LineEdit};
+use crate::manage::{NewPopup, RoomSetting, SettingSubview, Stage as NewStage};
+use crate::modal::{Modal, PollFormSlot, ReasonConfirmKind, ReportForm};
+use crate::palette::Pick;
+use crate::people::OwnProfilePopup;
+use crate::saved::{RemindForm, Stage as SavedStage};
+use crate::time::Instant;
+use crate::ui::hit::InputTarget;
+
+/// The text target a shell's own text field mirrors: what it holds, where its caret
+/// is, and what it is for. From [`App::text_focus`]; compared with what the field shows
+/// after each event, so equal values mean nothing to write.
+#[derive(Clone, PartialEq, Eq)]
+pub struct TextFocus {
+    kind: TextKind,
+    label: &'static str,
+    /// Wiped when dropped: it may be a password, a passphrase or the recovery key, and
+    /// is a copy of the text the field keeps (and wipes) itself.
+    text: Zeroizing<String>,
+    cursor: usize,
+    submit: &'static str,
+    enter: EnterHint,
+    focused: bool,
+}
+
+impl TextFocus {
+    pub fn kind(&self) -> TextKind {
+        self.kind
+    }
+
+    /// What the target is called (a placeholder, a label for screen readers).
+    pub fn label(&self) -> &'static str {
+        self.label
+    }
+
+    /// The whole text, as the target holds it.
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    /// The caret: a byte offset into [`Self::text`], on a grapheme boundary.
+    pub fn cursor(&self) -> usize {
+        self.cursor
+    }
+
+    /// The label of the shell's submit button (Send, Log in, Next, …): what
+    /// [`ShellCommand::Submit`] does here.
+    pub fn submit_label(&self) -> &'static str {
+        self.submit
+    }
+
+    /// What the Enter key of an on-screen keyboard says for the target.
+    pub fn enter_hint(&self) -> EnterHint {
+        self.enter
+    }
+
+    /// Whether the field takes what is typed. Not while the messages have the focus:
+    /// the field shows the draft then, but a letter typed is not to reach the messages'
+    /// one-key actions; a tap on the field sends [`ShellCommand::FocusText`] first.
+    pub fn focused(&self) -> bool {
+        self.focused
+    }
+}
+
+/// Never prints the text, nor for a secret its length or caret.
+impl fmt::Debug for TextFocus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut out = f.debug_struct("TextFocus");
+        out.field("kind", &self.kind).field("label", &self.label);
+        if matches!(self.kind, TextKind::Secret { .. }) {
+            out.field("text", &format_args!("<redacted>"));
+        } else {
+            out.field("text", &format_args!("{} bytes", self.text.len()))
+                .field("cursor", &self.cursor);
+        }
+        out.field("submit", &self.submit)
+            .field("enter", &self.enter)
+            .field("focused", &self.focused)
+            .finish()
+    }
+}
+
+/// What a text target takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TextKind {
+    /// The composer: a message, with line breaks (from the composer's menu on a phone).
+    Composer,
+    /// One line of plain text.
+    Line,
+    /// One line that is a password, a passphrase or the recovery key: for a field that
+    /// does not suggest, correct or remember. `masked` when the popup shows it as dots
+    /// (the recovery key is shown as typed).
+    Secret { masked: bool },
+}
+
+/// What the Enter key of an on-screen keyboard says for a target; named after the
+/// values of HTML's `enterkeyhint`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum EnterHint {
+    /// Enter keeps or saves what was typed.
+    Done,
+    /// Enter acts: opens, logs in, runs.
+    Go,
+    /// Enter moves on to the next field.
+    Next,
+    /// Enter searches.
+    Search,
+    /// Enter sends.
+    Send,
+}
+
+/// A one-line text target: the room filter, or a popup's field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LineTarget {
+    RoomFilter,
+    Input(InputTarget),
+}
+
+/// Which text target is in focus, without what it holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Target {
+    /// The composer; `focused` as [`TextFocus::focused`].
+    Composer {
+        focused: bool,
+    },
+    Line(LineTarget),
+}
+
+/// The text target in focus, as [`App::focused_text`] finds it.
+enum Focused<'a> {
+    Composer {
+        focused: bool,
+    },
+    Line {
+        target: LineTarget,
+        field: &'a LineEdit,
+        label: &'static str,
+        submit: &'static str,
+        enter: EnterHint,
+    },
+}
+
+fn line<'a>(
+    target: InputTarget,
+    field: &'a LineEdit,
+    label: &'static str,
+    submit: &'static str,
+    enter: EnterHint,
+) -> Option<Focused<'a>> {
+    Some(Focused::Line {
+        target: LineTarget::Input(target),
+        field,
+        label,
+        submit,
+        enter,
+    })
+}
+
+impl App {
+    /// The text target that what is typed goes to now, for a shell with a text field of
+    /// its own to mirror. In a popup its text field in focus, or `None` when it has none
+    /// in focus or none at all; `None` while the help or the picture viewer is open
+    /// (they cover the composer); else the room filter with the room list, and the
+    /// composer with the composer and with the messages (not focused then).
+    pub fn text_focus(&self) -> Option<TextFocus> {
+        Some(match self.focused_text()? {
+            Focused::Composer { focused } => TextFocus {
+                kind: TextKind::Composer,
+                label: if self.thread_open() {
+                    "Thread reply"
+                } else {
+                    "Message"
+                },
+                text: Zeroizing::new(self.composer.text().to_owned()),
+                cursor: self.composer.cursor(),
+                submit: "Send",
+                enter: EnterHint::Send,
+                focused,
+            },
+            Focused::Line {
+                target,
+                field,
+                label,
+                submit,
+                enter,
+            } => TextFocus {
+                kind: if field.is_secret() {
+                    TextKind::Secret {
+                        masked: target != LineTarget::Input(InputTarget::Recovery),
+                    }
+                } else {
+                    TextKind::Line
+                },
+                label,
+                text: Zeroizing::new(field.as_str().to_owned()),
+                cursor: field.cursor(),
+                submit,
+                enter,
+                focused: true,
+            },
+        })
+    }
+
+    /// Where a typed key would go, with what the shell shows for it. A popup's field
+    /// counts where its keys type (a paste into some popups moves the focus to their
+    /// field first, which typing does not).
+    fn focused_text(&self) -> Option<Focused<'_>> {
+        use EnterHint::{Done, Go, Next, Search, Send};
+        use InputTarget as T;
+        let Some(modal) = &self.modal else {
+            // The help and the picture viewer cover the composer: nothing is typed
+            // where it cannot be seen (as with a paste).
+            if self.help_open || self.images.viewer_open() {
+                return None;
+            }
+            return Some(match self.focus {
+                Pane::Sidebar => Focused::Line {
+                    target: LineTarget::RoomFilter,
+                    field: &self.sidebar.filter,
+                    label: "Filter rooms",
+                    submit: "Open",
+                    enter: Go,
+                },
+                Pane::Composer => Focused::Composer { focused: true },
+                Pane::Timeline => Focused::Composer { focused: false },
+            });
+        };
+        match modal {
+            Modal::Login(form) => {
+                if form.busy.is_some() {
+                    return None;
+                }
+                let slot = form.focus;
+                let field = form.field_at(slot)?;
+                match slot {
+                    0 => line(T::Login(slot), field, "Homeserver", "Next", Next),
+                    1 => line(T::Login(slot), field, "Username", "Next", Next),
+                    _ => line(T::Login(slot), field, "Password", "Log in", Go),
+                }
+            }
+            Modal::Recovery(form) => {
+                if form.busy {
+                    return None;
+                }
+                line(T::Recovery, &form.key, "Recovery key", "Unlock", Go)
+            }
+            Modal::Settings(menu) => {
+                let field = menu.editing.as_ref()?;
+                line(T::DownloadDir, field, menu.current().label(), "Save", Done)
+            }
+            Modal::Emoji(picker) => line(T::EmojiQuery, &picker.query, "Find emoji", "Pick", Done),
+            Modal::Palette(palette) => {
+                let query = &palette.query;
+                // As a room or space picker, it is called what its title says and its
+                // button does what its footer's Enter does.
+                let Some(pick) = &palette.pick else {
+                    return line(T::PaletteQuery, query, "Find a command", "Run", Go);
+                };
+                let (title, ..) = pick.texts();
+                match pick {
+                    Pick::Forward(_) => line(T::PaletteQuery, query, title, "Forward", Send),
+                    Pick::IntoSpace { .. } | Pick::ToSpace { .. } => {
+                        line(T::PaletteQuery, query, title, "Add", Done)
+                    }
+                }
+            }
+            Modal::Search(bar) => line(T::SearchQuery, &bar.query, "Find in room", "Find", Search),
+            Modal::GlobalSearch(search) => {
+                let label = "Search messages";
+                if search.hits.is_empty() {
+                    line(T::GlobalSearchQuery, &search.query, label, "Search", Search)
+                } else {
+                    line(T::GlobalSearchQuery, &search.query, label, "Open", Go)
+                }
+            }
+            Modal::Verify(popup) => {
+                if !(popup.field_focused && popup.has_field(&self.verify)) {
+                    return None;
+                }
+                let field = popup.password.as_ref()?;
+                line(T::VerifyPassword, field, "Password", "Set up", Go)
+            }
+            Modal::New(popup) => {
+                if popup.busy.is_some() {
+                    return None;
+                }
+                let slot = popup.focus;
+                let field = popup.field_at(slot)?;
+                let target = T::NewField(slot);
+                match popup.stage {
+                    NewStage::Join => line(target, field, "Address", "Join", Go),
+                    // Enter on a person picked from the search: their profile (a chat
+                    // starts from there), or their ID into the field.
+                    NewStage::Direct if popup.user_selected.is_some() => {
+                        line(target, field, "User ID", "Open profile", Go)
+                    }
+                    NewStage::Invite if popup.user_selected.is_some() => {
+                        line(target, field, "User ID", "Pick", Done)
+                    }
+                    NewStage::Direct => line(target, field, "User ID", "Start chat", Go),
+                    NewStage::Invite => line(target, field, "User ID", "Invite", Go),
+                    NewStage::Browse => {
+                        let label = if slot == NewPopup::DIR_SERVER {
+                            "Server"
+                        } else {
+                            "Search"
+                        };
+                        // Enter searches until there is something to preview.
+                        if self.dir_search_debounce.is_some() || popup.dir_results.is_empty() {
+                            line(target, field, label, "Search", Search)
+                        } else {
+                            line(target, field, label, "Preview", Go)
+                        }
+                    }
+                    // Enter in these fields steps to the next slot (the knock's
+                    // reason: to the first button); only a button submits.
+                    NewStage::Preview => line(target, field, "Reason", "Next", Next),
+                    NewStage::Create | NewStage::CreateSpace => {
+                        let label = match slot {
+                            NewPopup::NAME => "Name",
+                            NewPopup::TOPIC => "Topic",
+                            _ => "Address",
+                        };
+                        line(target, field, label, "Next", Next)
+                    }
+                    NewStage::Choose => None,
+                }
+            }
+            Modal::RoomInfo(info) => {
+                if let Some(view) = &info.setting_view {
+                    if info.busy.is_some() {
+                        return None;
+                    }
+                    return match view {
+                        SettingSubview::EncryptConfirm {
+                            confirm, focus: 0, ..
+                        } => line(
+                            T::RoomSettingEncrypt,
+                            confirm,
+                            "Type ENCRYPT",
+                            "Turn on",
+                            Go,
+                        ),
+                        SettingSubview::Picture { path, focus: 0, .. } => line(
+                            T::RoomSettingAvatar,
+                            path,
+                            "Image path",
+                            "Set picture",
+                            Done,
+                        ),
+                        SettingSubview::Addresses {
+                            input, focus: 0, ..
+                        } if info.setting_editable(RoomSetting::Addresses) => {
+                            line(T::RoomSettingAlias, input, "Address", "Create local", Done)
+                        }
+                        SettingSubview::EncryptConfirm { .. }
+                        | SettingSubview::Picture { .. }
+                        | SettingSubview::Addresses { .. }
+                        | SettingSubview::JoinRule { .. }
+                        | SettingSubview::History { .. }
+                        | SettingSubview::Permissions { .. } => None,
+                    };
+                }
+                if let Some(prompt) = &info.ban_prompt {
+                    return line(T::BanReason, &prompt.reason, "Reason", "Ban", Go);
+                }
+                // The role chooser takes its keys; none of them type.
+                if info.role_chooser.is_some() {
+                    return None;
+                }
+                if let Some((row, field)) = &info.editing {
+                    return line(T::InfoEdit(*row), field, row.edit_label(), "Save", Done);
+                }
+                line(T::InfoFilter, &info.filter, "Filter", "Select", Go)
+            }
+            Modal::UserInfo(popup) => {
+                if popup.busy.is_some() {
+                    return None;
+                }
+                let prompt = popup.ban_prompt.as_ref()?;
+                line(T::BanReason, &prompt.reason, "Reason", "Ban", Go)
+            }
+            Modal::OwnProfile(form) => {
+                if form.busy.is_some() {
+                    return None;
+                }
+                match form.focus {
+                    OwnProfilePopup::NAME_INPUT => line(
+                        T::OwnProfileName,
+                        &form.display_name,
+                        "Display name",
+                        "Save name",
+                        Done,
+                    ),
+                    OwnProfilePopup::AVATAR_PATH => line(
+                        T::OwnProfileAvatar,
+                        &form.avatar_path,
+                        "Avatar file",
+                        "Set avatar",
+                        Done,
+                    ),
+                    _ => None,
+                }
+            }
+            Modal::IgnoredUsers(popup) => {
+                line(T::IgnoredFilter, &popup.filter, "Filter", "Unignore", Go)
+            }
+            // Its keys type only into the reason (a paste moves the focus there).
+            Modal::Report(form) => {
+                if form.focus != ReportForm::REASON {
+                    return None;
+                }
+                line(T::ReportReason, &form.reason, "Reason", "Report", Send)
+            }
+            // Likewise.
+            Modal::ReasonConfirm(popup) => {
+                if !popup.on_reason() {
+                    return None;
+                }
+                let submit = match popup.kind {
+                    ReasonConfirmKind::Redact { .. } => "Delete",
+                    ReasonConfirmKind::Ban { .. } => "Ban",
+                    ReasonConfirmKind::Kick { .. } => "Remove",
+                    ReasonConfirmKind::Unban { .. } => "Unban",
+                };
+                line(T::ReasonConfirm, &popup.reason, "Reason", submit, Go)
+            }
+            Modal::PollForm(form) => match form.current_slot() {
+                PollFormSlot::Question => {
+                    line(T::PollQuestion, &form.question, "Question", "Next", Next)
+                }
+                PollFormSlot::Answer(i) => {
+                    let field = form.answers.get(i)?;
+                    if i + 1 < form.answers.len() {
+                        line(T::PollAnswer(i), field, "Answer", "Next", Next)
+                    } else if form.editing.is_some() {
+                        line(T::PollAnswer(i), field, "Answer", "Save poll", Go)
+                    } else {
+                        line(T::PollAnswer(i), field, "Answer", "Create poll", Go)
+                    }
+                }
+                PollFormSlot::AddAnswer
+                | PollFormSlot::Kind
+                | PollFormSlot::MaxSelections
+                | PollFormSlot::Submit
+                | PollFormSlot::Cancel => None,
+            },
+            Modal::Stickers(picker) => {
+                line(T::StickerFilter, &picker.filter, "Filter", "Send", Send)
+            }
+            Modal::Threads(popup) => line(T::ThreadsFilter, &popup.filter, "Filter", "Open", Go),
+            Modal::Keywords(popup) => line(T::Keyword, &popup.input, "Keyword", "Add", Done),
+            // Typing anywhere in the reminder form types a time.
+            Modal::Saved(popup) => match &popup.stage {
+                SavedStage::Remind(form) => {
+                    line(T::Reminder, &form.input, "Remind at", "Set", Done)
+                }
+                SavedStage::List => None,
+            },
+            Modal::Sessions(popup) => match &popup.stage {
+                SessionStage::Rename(rename) if rename.request.is_none() => {
+                    line(T::Devices(0), &rename.name, "Name", "Rename", Done)
+                }
+                SessionStage::SignOut(sign_out) if sign_out.typing() => {
+                    let field = sign_out.password.as_ref()?;
+                    line(T::Devices(0), field, "Password", "Sign out", Go)
+                }
+                SessionStage::List | SessionStage::Rename(_) | SessionStage::SignOut(_) => None,
+            },
+            Modal::Keys(popup) => match &popup.stage {
+                KeysStage::Export(form) if form.request.is_none() => {
+                    let slot = form.focus;
+                    let field = form.field(slot)?;
+                    match slot {
+                        0 => line(T::Devices(slot), field, "File", "Next", Next),
+                        1 => line(T::Devices(slot), field, "Passphrase", "Next", Next),
+                        _ => line(T::Devices(slot), field, "Once more", "Export", Go),
+                    }
+                }
+                KeysStage::Import(form) if form.request.is_none() => {
+                    let slot = form.focus;
+                    let field = form.field(slot)?;
+                    match slot {
+                        0 => line(T::Devices(slot), field, "File", "Next", Next),
+                        _ => line(T::Devices(slot), field, "Passphrase", "Import", Go),
+                    }
+                }
+                KeysStage::Status | KeysStage::Export(_) | KeysStage::Import(_) => None,
+            },
+            // No text field: a paste into them is ignored too.
+            Modal::Menu(_)
+            | Modal::Keybinds(_)
+            | Modal::PollVote(_)
+            | Modal::Pinned(_)
+            | Modal::Details(_)
+            | Modal::Doctor(_)
+            | Modal::Collect(_) => None,
+        }
+    }
+
+    fn text_target(&self) -> Option<Target> {
+        Some(match self.focused_text()? {
+            Focused::Composer { focused } => Target::Composer { focused },
+            Focused::Line { target, .. } => Target::Line(target),
+        })
+    }
+
+    /// An [`InputEvent::Edit`](crate::input::InputEvent::Edit): the whole text of the
+    /// shell's field and its caret replace the text and cursor of the target in focus,
+    /// as one edit of it. Not a paste: nothing is attached, and a line target's text is
+    /// set, not inserted into. An edit that changes nothing does nothing. True if the
+    /// composer's text changed: the caller then runs what typing runs after (the typing
+    /// notice, the draft).
+    pub(super) fn on_edit(&mut self, text: &str, cursor: usize) -> bool {
+        let target = match self.text_target() {
+            None => return false,
+            Some(Target::Composer { .. }) => return self.edit_composer_text(text, cursor),
+            Some(Target::Line(target)) => target,
+        };
+        if self.edit_line(target, text, cursor) != EditOutcome::Ignored {
+            self.dirty = true;
+            // Typing defers a verification request (as a key does).
+            self.verify.last_key = Some(Instant::now());
+        }
+        false
+    }
+
+    /// The composer's side of [`Self::on_edit`]: the change as one splice, which the
+    /// pills follow. True if the text changed.
+    fn edit_composer_text(&mut self, raw: &str, cursor: usize) -> bool {
+        let raw_cursor = floor_char_boundary(raw, cursor);
+        // What the composer would keep of it, and the caret in that; the text as it is
+        // stays so (a draft can hold what typing would not leave, a tab say).
+        let (text, at) = if raw == self.composer.text() {
+            (raw.to_owned(), raw_cursor)
+        } else {
+            (composer_text(raw), composer_text(&raw[..raw_cursor]).len())
+        };
+        let at = crate::composer::floor_grapheme(&text, at);
+        let changed = text != self.composer.text();
+        if !changed && at == self.composer.cursor() {
+            return false;
+        }
+        self.dirty = true;
+        self.verify.last_key = Some(Instant::now());
+        self.cancel_pending_jump();
+        // From the messages: the composer takes the focus first, as with a paste.
+        if self.focus != Pane::Composer {
+            self.set_focus(Pane::Composer);
+        }
+        if !changed {
+            self.composer.set_cursor(at);
+            self.sync_completion();
+            return false;
+        }
+        let (start, old_end, new_end) = splice(self.composer.text(), &text);
+        self.composer
+            .replace_range(start..old_end, &text[start..new_end]);
+        self.adjust_marks_for_splice(start, old_end, new_end);
+        self.composer.set_cursor(at);
+        self.allow_text_edit_reopen_completion();
+        true
+    }
+
+    /// The line target's side of [`Self::on_edit`]: its text and cursor are set, then
+    /// what a paste into it runs after (refilter, a new search, an error cleared, …).
+    fn edit_line(&mut self, target: LineTarget, raw: &str, cursor: usize) -> EditOutcome {
+        use EditOutcome::Ignored;
+        let set = |field: &mut LineEdit| field.set_text(raw, cursor);
+        let target = match target {
+            LineTarget::RoomFilter => {
+                let outcome = set(&mut self.sidebar.filter);
+                if outcome != Ignored {
+                    self.cancel_pending_jump();
+                }
+                if outcome.changed() {
+                    self.sidebar.cursor = 0;
+                    self.sidebar.reveal_cursor = true;
+                }
+                return outcome;
+            }
+            LineTarget::Input(target) => target,
+        };
+        let modal = &mut self.modal;
+        match target {
+            InputTarget::Login(slot) => match modal {
+                Some(Modal::Login(form)) => form.field_at_mut(slot).map_or(Ignored, set),
+                _ => Ignored,
+            },
+            InputTarget::Recovery => match modal {
+                Some(Modal::Recovery(form)) => set(&mut form.key),
+                _ => Ignored,
+            },
+            InputTarget::DownloadDir => match modal {
+                Some(Modal::Settings(menu)) => menu.editing.as_mut().map_or(Ignored, set),
+                _ => Ignored,
+            },
+            InputTarget::EmojiQuery => match modal {
+                Some(Modal::Emoji(picker)) => {
+                    let outcome = set(&mut picker.query);
+                    if outcome.changed() {
+                        picker.refilter();
+                    }
+                    outcome
+                }
+                _ => Ignored,
+            },
+            InputTarget::PaletteQuery => match modal {
+                Some(Modal::Palette(palette)) => {
+                    let outcome = set(&mut palette.query);
+                    if outcome.changed() {
+                        palette.on_query_changed();
+                    }
+                    outcome
+                }
+                _ => Ignored,
+            },
+            InputTarget::SearchQuery => {
+                let outcome = match modal {
+                    Some(Modal::Search(bar)) => set(&mut bar.query),
+                    _ => Ignored,
+                };
+                if outcome.changed() {
+                    self.search_restart();
+                }
+                outcome
+            }
+            InputTarget::GlobalSearchQuery => {
+                let outcome = match modal {
+                    Some(Modal::GlobalSearch(search)) => set(&mut search.query),
+                    _ => Ignored,
+                };
+                if outcome.changed() {
+                    self.on_global_search_query_changed();
+                }
+                outcome
+            }
+            InputTarget::NewField(slot) => {
+                let Some(Modal::New(popup)) = modal else {
+                    return Ignored;
+                };
+                let stage = popup.stage;
+                let outcome = popup.field_at_mut(slot).map_or(Ignored, set);
+                if outcome.changed() {
+                    popup.error = None;
+                    match stage {
+                        NewStage::Direct | NewStage::Invite => self.on_user_search_input_changed(),
+                        NewStage::Browse => self.on_dir_search_input_changed(),
+                        NewStage::Choose
+                        | NewStage::Join
+                        | NewStage::Create
+                        | NewStage::CreateSpace
+                        | NewStage::Preview => {}
+                    }
+                }
+                outcome
+            }
+            InputTarget::InfoEdit(row) => match modal {
+                Some(Modal::RoomInfo(info)) => match &mut info.editing {
+                    Some((editing, field)) if *editing == row => set(field),
+                    _ => Ignored,
+                },
+                _ => Ignored,
+            },
+            InputTarget::InfoFilter => match modal {
+                Some(Modal::RoomInfo(info)) => info.apply_filter(set),
+                _ => Ignored,
+            },
+            InputTarget::BanReason => match modal {
+                Some(Modal::RoomInfo(info)) => info
+                    .ban_prompt
+                    .as_mut()
+                    .map_or(Ignored, |p| set(&mut p.reason)),
+                Some(Modal::UserInfo(popup)) => popup
+                    .ban_prompt
+                    .as_mut()
+                    .map_or(Ignored, |p| set(&mut p.reason)),
+                _ => Ignored,
+            },
+            InputTarget::VerifyPassword => match modal {
+                Some(Modal::Verify(popup)) => popup.password.as_mut().map_or(Ignored, set),
+                _ => Ignored,
+            },
+            InputTarget::IgnoredFilter => match modal {
+                Some(Modal::IgnoredUsers(popup)) => {
+                    let outcome = set(&mut popup.filter);
+                    if outcome.changed() {
+                        popup.refilter();
+                        popup.scroll = 0;
+                    }
+                    outcome
+                }
+                _ => Ignored,
+            },
+            InputTarget::ReportReason => match modal {
+                Some(Modal::Report(form)) => {
+                    let outcome = set(&mut form.reason);
+                    if outcome.changed() {
+                        form.error = None;
+                    }
+                    outcome
+                }
+                _ => Ignored,
+            },
+            InputTarget::ReasonConfirm => match modal {
+                Some(Modal::ReasonConfirm(popup)) => set(&mut popup.reason),
+                _ => Ignored,
+            },
+            InputTarget::Devices(slot) => match modal {
+                Some(Modal::Sessions(popup)) => match &mut popup.stage {
+                    SessionStage::Rename(rename) => {
+                        let outcome = set(&mut rename.name);
+                        if outcome.changed() {
+                            rename.error = None;
+                        }
+                        outcome
+                    }
+                    SessionStage::SignOut(sign_out) => {
+                        let outcome = sign_out.password.as_mut().map_or(Ignored, set);
+                        if outcome.changed() {
+                            sign_out.error = None;
+                        }
+                        outcome
+                    }
+                    SessionStage::List => Ignored,
+                },
+                Some(Modal::Keys(popup)) => match &mut popup.stage {
+                    KeysStage::Export(form) => {
+                        let outcome = form.field_mut(slot).map_or(Ignored, set);
+                        if outcome.changed() {
+                            form.error = None;
+                        }
+                        outcome
+                    }
+                    KeysStage::Import(form) => {
+                        let outcome = form.field_mut(slot).map_or(Ignored, set);
+                        if outcome.changed() {
+                            form.error = None;
+                        }
+                        outcome
+                    }
+                    KeysStage::Status => Ignored,
+                },
+                _ => Ignored,
+            },
+            InputTarget::OwnProfileName => match modal {
+                Some(Modal::OwnProfile(form)) => {
+                    let outcome = set(&mut form.display_name);
+                    if outcome.changed() {
+                        form.dirty_name = true;
+                        form.error = None;
+                        form.notice = None;
+                    }
+                    outcome
+                }
+                _ => Ignored,
+            },
+            InputTarget::OwnProfileAvatar => match modal {
+                Some(Modal::OwnProfile(form)) => {
+                    let outcome = set(&mut form.avatar_path);
+                    if outcome.changed() {
+                        form.error = None;
+                        form.notice = None;
+                    }
+                    outcome
+                }
+                _ => Ignored,
+            },
+            InputTarget::RoomSettingEncrypt => match modal {
+                Some(Modal::RoomInfo(info)) => match &mut info.setting_view {
+                    Some(SettingSubview::EncryptConfirm { confirm, error, .. }) => {
+                        let outcome = set(confirm);
+                        if outcome.changed() {
+                            *error = None;
+                        }
+                        outcome
+                    }
+                    _ => Ignored,
+                },
+                _ => Ignored,
+            },
+            InputTarget::RoomSettingAvatar => match modal {
+                Some(Modal::RoomInfo(info)) => match &mut info.setting_view {
+                    Some(SettingSubview::Picture {
+                        path,
+                        error,
+                        notice,
+                        ..
+                    }) => {
+                        let outcome = set(path);
+                        if outcome.changed() {
+                            *error = None;
+                            *notice = None;
+                        }
+                        outcome
+                    }
+                    _ => Ignored,
+                },
+                _ => Ignored,
+            },
+            InputTarget::RoomSettingAlias => match modal {
+                Some(Modal::RoomInfo(info)) => match &mut info.setting_view {
+                    Some(SettingSubview::Addresses {
+                        input,
+                        confirm_delete,
+                        error,
+                        notice,
+                        ..
+                    }) => {
+                        let outcome = set(input);
+                        if outcome.changed() {
+                            *confirm_delete = None;
+                            *error = None;
+                            *notice = None;
+                        }
+                        outcome
+                    }
+                    _ => Ignored,
+                },
+                _ => Ignored,
+            },
+            InputTarget::PollQuestion => match modal {
+                Some(Modal::PollForm(form)) => {
+                    let outcome = set(&mut form.question);
+                    if outcome.changed() {
+                        form.error = None;
+                    }
+                    outcome
+                }
+                _ => Ignored,
+            },
+            InputTarget::PollAnswer(i) => match modal {
+                Some(Modal::PollForm(form)) => {
+                    let outcome = form.answers.get_mut(i).map_or(Ignored, set);
+                    if outcome.changed() {
+                        form.error = None;
+                    }
+                    outcome
+                }
+                _ => Ignored,
+            },
+            InputTarget::StickerFilter => match modal {
+                Some(Modal::Stickers(picker)) => {
+                    let outcome = set(&mut picker.filter);
+                    if outcome.changed() {
+                        picker.refilter();
+                    }
+                    outcome
+                }
+                _ => Ignored,
+            },
+            InputTarget::ThreadsFilter => match modal {
+                Some(Modal::Threads(popup)) => {
+                    let outcome = set(&mut popup.filter);
+                    if outcome.changed() {
+                        thread_list::refilter(popup);
+                    }
+                    outcome
+                }
+                _ => Ignored,
+            },
+            InputTarget::Keyword => match modal {
+                Some(Modal::Keywords(popup)) => {
+                    let outcome = set(&mut popup.input);
+                    if outcome.changed() {
+                        popup.error = None;
+                        popup.confirm = None;
+                    }
+                    outcome
+                }
+                _ => Ignored,
+            },
+            InputTarget::Reminder => match modal {
+                Some(Modal::Saved(popup)) => match &mut popup.stage {
+                    SavedStage::Remind(form) => {
+                        let outcome = set(&mut form.input);
+                        if outcome != Ignored {
+                            form.select(RemindForm::TYPED);
+                        }
+                        if outcome.changed() {
+                            form.error = None;
+                        }
+                        outcome
+                    }
+                    SavedStage::List => Ignored,
+                },
+                _ => Ignored,
+            },
+        }
+    }
+
+    /// One of the shell's own buttons; each goes the way of an action or key there is.
+    pub(super) fn on_shell(&mut self, command: ShellCommand) {
+        match command {
+            ShellCommand::Submit => match self.text_target() {
+                None => {}
+                Some(Target::Composer { .. }) => self.perform(Action::Send),
+                // The action the room list's Enter is bound to by default, so that the
+                // button does what it says (Open) however Enter is bound.
+                Some(Target::Line(LineTarget::RoomFilter)) => self.perform(Action::SidebarOpen),
+                // A popup's own Enter.
+                Some(Target::Line(LineTarget::Input(_))) => {
+                    self.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+                }
+            },
+            ShellCommand::FocusText => {
+                if self.text_target() == Some(Target::Composer { focused: false }) {
+                    self.perform(Action::Focus(Pane::Composer));
+                }
+            }
+            ShellCommand::Palette => self.perform(Action::OpenPalette),
+        }
+    }
+}
+
+/// What the composer keeps of `raw`: its line breaks made `\n` (as a paste's are), then
+/// cleaned as everything put into it is ([`crate::composer::clean`]). Character by
+/// character, so the start of `raw` gives the start of the result.
+fn composer_text(raw: &str) -> String {
+    crate::composer::clean(&raw.replace("\r\n", "\n").replace('\r', "\n"))
+}
+
+/// `at` at most `text`'s length and moved down to a character boundary.
+fn floor_char_boundary(text: &str, at: usize) -> usize {
+    let mut at = at.min(text.len());
+    while !text.is_char_boundary(at) {
+        at -= 1;
+    }
+    at
+}
+
+/// The one splice that turns `old` into `new`: `old[start..old_end]` is replaced by
+/// `new[start..new_end]`, and what is before and after stays (the longest common start,
+/// then the longest common end of the rest). Each on a character boundary of both.
+fn splice(old: &str, new: &str) -> (usize, usize, usize) {
+    let mut start = old
+        .bytes()
+        .zip(new.bytes())
+        .take_while(|(a, b)| a == b)
+        .count();
+    while !old.is_char_boundary(start) || !new.is_char_boundary(start) {
+        start -= 1;
+    }
+    let room = old.len().min(new.len()) - start;
+    let mut end = old
+        .bytes()
+        .rev()
+        .zip(new.bytes().rev())
+        .take(room)
+        .take_while(|(a, b)| a == b)
+        .count();
+    while !old.is_char_boundary(old.len() - end) || !new.is_char_boundary(new.len() - end) {
+        end -= 1;
+    }
+    (start, old.len() - end, new.len() - end)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+    use std::path::Path;
+
+    use tokio::sync::mpsc::UnboundedReceiver;
+
+    use super::*;
+    use crate::complete::{Member, MentionKind, MentionMark};
+    use crate::devices::{ExportForm, ImportForm, KeysPopup, Rename, SessionsPopup, SignOut};
+    use crate::input::InputEvent;
+    use crate::manage::{BanPrompt, Confirm, InfoPopup, InfoRow, PreviewButton, RoleChooser};
+    use crate::matrix::{
+        EmoteCatalog, EmotePack, MatrixCmd, MatrixHandle, RoomDetails, RoomSettingsPower,
+        StickerItem, UserMatch,
+    };
+    use crate::modal::{
+        EmojiPicker, IgnoredUsersPopup, LoginForm, Pick, PinnedPopup, PollFormPopup, PollVotePopup,
+        ReasonConfirmPopup, RecoveryForm, SettingsMenu, StickerPicker, ThreadsPopup,
+    };
+    use crate::model::{Message, PollAnswer, PollInfo, RoomKind, ThreadInfo};
+    use crate::palette::{Category, ForwardTarget, Palette, Pick as RoomPick, PickItem};
+    use crate::people::UserInfoPopup;
+    use crate::saved::SavedPopup;
+    use crate::verify::VerifyPopup;
+
+    fn demo() -> (App, UnboundedReceiver<MatrixCmd>) {
+        let mut app = App::demo();
+        let (handle, commands) = MatrixHandle::for_test();
+        app.matrix = Some(handle);
+        (app, commands)
+    }
+
+    fn edit(app: &mut App, text: &str, cursor: usize) {
+        app.on_event(InputEvent::Edit {
+            text: text.to_owned(),
+            cursor,
+        });
+    }
+
+    fn shell(app: &mut App, command: ShellCommand) {
+        app.on_event(InputEvent::Shell(command));
+    }
+
+    /// The typing notices sent since the last look; anything else sent is forgotten.
+    fn typing(commands: &mut UnboundedReceiver<MatrixCmd>) -> Vec<bool> {
+        std::iter::from_fn(|| commands.try_recv().ok())
+            .filter_map(|command| match command {
+                MatrixCmd::Typing { typing, .. } => Some(typing),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn sent(commands: &mut UnboundedReceiver<MatrixCmd>) -> usize {
+        std::iter::from_fn(|| commands.try_recv().ok())
+            .filter(|command| matches!(command, MatrixCmd::Send { .. }))
+            .count()
+    }
+
+    /// Every text target by name: a target added later does not compile here until the
+    /// table below has a case for it.
+    fn name(target: InputTarget) -> &'static str {
+        match target {
+            InputTarget::Login(_) => "Login",
+            InputTarget::Recovery => "Recovery",
+            InputTarget::DownloadDir => "DownloadDir",
+            InputTarget::EmojiQuery => "EmojiQuery",
+            InputTarget::PaletteQuery => "PaletteQuery",
+            InputTarget::SearchQuery => "SearchQuery",
+            InputTarget::GlobalSearchQuery => "GlobalSearchQuery",
+            InputTarget::NewField(_) => "NewField",
+            InputTarget::InfoEdit(_) => "InfoEdit",
+            InputTarget::InfoFilter => "InfoFilter",
+            InputTarget::VerifyPassword => "VerifyPassword",
+            InputTarget::IgnoredFilter => "IgnoredFilter",
+            InputTarget::ReportReason => "ReportReason",
+            InputTarget::ReasonConfirm => "ReasonConfirm",
+            InputTarget::BanReason => "BanReason",
+            InputTarget::Devices(_) => "Devices",
+            InputTarget::OwnProfileName => "OwnProfileName",
+            InputTarget::OwnProfileAvatar => "OwnProfileAvatar",
+            InputTarget::RoomSettingEncrypt => "RoomSettingEncrypt",
+            InputTarget::RoomSettingAvatar => "RoomSettingAvatar",
+            InputTarget::RoomSettingAlias => "RoomSettingAlias",
+            InputTarget::PollQuestion => "PollQuestion",
+            InputTarget::PollAnswer(_) => "PollAnswer",
+            InputTarget::StickerFilter => "StickerFilter",
+            InputTarget::ThreadsFilter => "ThreadsFilter",
+            InputTarget::Keyword => "Keyword",
+            InputTarget::Reminder => "Reminder",
+        }
+    }
+
+    const LINE: TextKind = TextKind::Line;
+    const MASKED: TextKind = TextKind::Secret { masked: true };
+
+    /// One text target: how to get it into focus, what `text_focus` says of it then, what
+    /// is typed into it, and the mark its hook leaves (none before the edit, there after).
+    struct Case {
+        setup: fn(&mut App),
+        kind: TextKind,
+        label: &'static str,
+        text: &'static str,
+        cursor: usize,
+        submit: &'static str,
+        enter: EnterHint,
+        typed: &'static str,
+        hook: Option<fn(&App) -> bool>,
+    }
+
+    fn secret(text: &str) -> LineEdit {
+        let mut field = LineEdit::secret();
+        field.set(text);
+        field
+    }
+
+    fn info(app: &mut App) -> &mut InfoPopup {
+        if !matches!(app.modal, Some(Modal::RoomInfo(_))) {
+            app.modal = Some(Modal::RoomInfo(Box::new(InfoPopup::new(
+                "!room:example.org",
+                "Room",
+                RoomKind::Room,
+            ))));
+        }
+        match &mut app.modal {
+            Some(Modal::RoomInfo(info)) => info,
+            _ => unreachable!(),
+        }
+    }
+
+    fn new_popup(app: &mut App, stage: NewStage) -> &mut NewPopup {
+        app.modal = Some(Modal::New(Box::new(NewPopup::new(stage))));
+        match &mut app.modal {
+            Some(Modal::New(popup)) => popup,
+            _ => unreachable!(),
+        }
+    }
+
+    fn login(slot: usize) -> LoginForm {
+        let mut form = LoginForm::new(None);
+        form.homeserver.set("example.org");
+        form.username.set("al");
+        form.password = secret("pw");
+        form.focus_slot(slot);
+        form
+    }
+
+    fn own_profile(app: &mut App, slot: usize) {
+        let mut form = OwnProfilePopup::new(Some("@me:example.org".into()), None);
+        form.set_focus(slot);
+        form.display_name.set("Me");
+        form.error = Some("taken".into());
+        form.notice = Some("saved".into());
+        app.modal = Some(Modal::OwnProfile(form));
+    }
+
+    fn keys(stage: KeysStage) -> Option<Modal> {
+        Some(Modal::Keys(Box::new(KeysPopup { stage, focus: None })))
+    }
+
+    fn poll_form(app: &mut App, slot: PollFormSlot) {
+        let mut form = PollFormPopup::create("!room:example.org".into(), "Lunch?");
+        form.focus = form.slots().iter().position(|s| *s == slot).unwrap();
+        form.error = Some("no answers".into());
+        app.modal = Some(Modal::PollForm(form));
+    }
+
+    fn thread(root: &str, text: &str) -> ThreadInfo {
+        ThreadInfo {
+            root: root.into(),
+            sender: "Ann".into(),
+            text: text.into(),
+            replies: 1,
+            latest_sender: None,
+            latest_when: None,
+            unread: false,
+            mine: false,
+        }
+    }
+
+    fn sticker(code: &str) -> StickerItem {
+        StickerItem {
+            shortcode: code.into(),
+            name: code.into(),
+            url: format!("mxc://example.org/{code}"),
+            pack_name: "Pack".into(),
+            dimensions: None,
+            size: None,
+            mime: None,
+        }
+    }
+
+    fn pick_items() -> Vec<PickItem> {
+        vec![PickItem {
+            id: "!rats:example.org".into(),
+            name: "Rats".into(),
+            hint: None,
+            category: Category::Room,
+        }]
+    }
+
+    /// A person found by the search for "@bo", and picked with the arrow keys.
+    fn picked_person(popup: &mut NewPopup) {
+        popup.user.set("@bo");
+        popup.user_results.push(UserMatch {
+            user_id: "@bob:example.org".into(),
+            display_name: None,
+            avatar: None,
+        });
+        popup.step_user_search(1);
+    }
+
+    fn cases() -> Vec<Case> {
+        vec![
+            // Without a popup.
+            Case {
+                setup: |app| app.composer.set_text("hi"),
+                kind: TextKind::Composer,
+                label: "Message",
+                text: "hi",
+                cursor: 2,
+                submit: "Send",
+                enter: EnterHint::Send,
+                typed: "hi there",
+                hook: None,
+            },
+            Case {
+                setup: |app| {
+                    app.focus = Pane::Sidebar;
+                    app.sidebar.filter.set("ru");
+                    app.sidebar.cursor = 1;
+                },
+                kind: LINE,
+                label: "Filter rooms",
+                text: "ru",
+                cursor: 2,
+                submit: "Open",
+                enter: EnterHint::Go,
+                typed: "rus",
+                hook: Some(|app| app.sidebar.cursor == 0 && app.sidebar.reveal_cursor),
+            },
+            // The popups' fields.
+            Case {
+                setup: |app| app.modal = Some(Modal::Login(login(0))),
+                kind: LINE,
+                label: "Homeserver",
+                text: "example.org",
+                cursor: 11,
+                submit: "Next",
+                enter: EnterHint::Next,
+                typed: "example.com",
+                hook: None,
+            },
+            Case {
+                setup: |app| app.modal = Some(Modal::Login(login(1))),
+                kind: LINE,
+                label: "Username",
+                text: "al",
+                cursor: 2,
+                submit: "Next",
+                enter: EnterHint::Next,
+                typed: "alice",
+                hook: None,
+            },
+            Case {
+                setup: |app| app.modal = Some(Modal::Login(login(2))),
+                kind: MASKED,
+                label: "Password",
+                text: "pw",
+                cursor: 2,
+                submit: "Log in",
+                enter: EnterHint::Go,
+                typed: " hunter2 ",
+                hook: None,
+            },
+            Case {
+                setup: |app| {
+                    app.modal = Some(Modal::Recovery(RecoveryForm {
+                        key: secret("EsTc"),
+                        ..RecoveryForm::default()
+                    }));
+                },
+                kind: TextKind::Secret { masked: false },
+                label: "Recovery key",
+                text: "EsTc",
+                cursor: 4,
+                submit: "Unlock",
+                enter: EnterHint::Go,
+                typed: "EsTc 1234",
+                hook: None,
+            },
+            Case {
+                setup: |app| {
+                    app.modal = Some(Modal::Settings(SettingsMenu {
+                        editing: Some(LineEdit::from("~/Down")),
+                        ..SettingsMenu::default()
+                    }));
+                },
+                kind: LINE,
+                label: crate::modal::Setting::ALL[0].label(),
+                text: "~/Down",
+                cursor: 6,
+                submit: "Save",
+                enter: EnterHint::Done,
+                typed: "~/Downloads",
+                hook: None,
+            },
+            Case {
+                setup: |app| {
+                    app.modal = Some(Modal::Emoji(EmojiPicker::for_reaction(
+                        0,
+                        "$event:example.org".into(),
+                    )));
+                },
+                kind: LINE,
+                label: "Find emoji",
+                text: "",
+                cursor: 0,
+                submit: "Pick",
+                enter: EnterHint::Done,
+                typed: "rat",
+                hook: Some(|app| match &app.modal {
+                    Some(Modal::Emoji(picker)) => {
+                        picker.selected() == Some(Pick::Unicode(emojis::get("🐀").unwrap()))
+                    }
+                    _ => false,
+                }),
+            },
+            Case {
+                setup: |app| app.perform(Action::OpenPalette),
+                kind: LINE,
+                label: "Find a command",
+                text: "",
+                cursor: 0,
+                submit: "Run",
+                enter: EnterHint::Go,
+                typed: "no such thing at all",
+                hook: Some(
+                    |app| matches!(&app.modal, Some(Modal::Palette(p)) if p.filtered.is_empty()),
+                ),
+            },
+            // The palette as a room or space picker: called what its title says.
+            Case {
+                setup: |app| {
+                    let target = ForwardTarget {
+                        from_room_id: "!here:example.org".into(),
+                        event_id: "$event".into(),
+                        preview: "lunch?".into(),
+                    };
+                    app.modal = Some(Modal::Palette(Palette::open_pick(
+                        &pick_items(),
+                        RoomPick::Forward(target),
+                    )));
+                },
+                kind: LINE,
+                label: "Forward to room",
+                text: "",
+                cursor: 0,
+                submit: "Forward",
+                enter: EnterHint::Send,
+                typed: "no such room at all",
+                hook: Some(
+                    |app| matches!(&app.modal, Some(Modal::Palette(p)) if p.filtered.is_empty()),
+                ),
+            },
+            Case {
+                setup: |app| {
+                    let pick = RoomPick::IntoSpace {
+                        space_id: "!space:example.org".into(),
+                        space_name: "Space".into(),
+                        back: None,
+                    };
+                    app.modal = Some(Modal::Palette(Palette::open_pick(&pick_items(), pick)));
+                },
+                kind: LINE,
+                label: "Add a room to the space",
+                text: "",
+                cursor: 0,
+                submit: "Add",
+                enter: EnterHint::Done,
+                typed: "no such room at all",
+                hook: Some(
+                    |app| matches!(&app.modal, Some(Modal::Palette(p)) if p.filtered.is_empty()),
+                ),
+            },
+            Case {
+                setup: |app| {
+                    let pick = RoomPick::ToSpace {
+                        room_id: "!room:example.org".into(),
+                        room_name: "Room".into(),
+                        back: None,
+                    };
+                    app.modal = Some(Modal::Palette(Palette::open_pick(&pick_items(), pick)));
+                },
+                kind: LINE,
+                label: "Add to a space",
+                text: "",
+                cursor: 0,
+                submit: "Add",
+                enter: EnterHint::Done,
+                typed: "no such space at all",
+                hook: Some(
+                    |app| matches!(&app.modal, Some(Modal::Palette(p)) if p.filtered.is_empty()),
+                ),
+            },
+            Case {
+                setup: |app| {
+                    // The bar opens only where it can be drawn.
+                    app.screen = ratatui::layout::Rect::new(0, 0, 100, 30);
+                    app.perform(Action::Search);
+                },
+                kind: LINE,
+                label: "Find in room",
+                text: "",
+                cursor: 0,
+                submit: "Find",
+                enter: EnterHint::Search,
+                typed: "event cache",
+                hook: Some(
+                    |app| matches!(&app.modal, Some(Modal::Search(bar)) if bar.hit.is_some()),
+                ),
+            },
+            Case {
+                setup: |app| {
+                    app.modal = Some(Modal::GlobalSearch(
+                        crate::app::global_search::GlobalSearch::new(1),
+                    ));
+                },
+                kind: LINE,
+                label: "Search messages",
+                text: "",
+                cursor: 0,
+                submit: "Search",
+                enter: EnterHint::Search,
+                typed: "lunch",
+                hook: Some(|app| app.search_gen > 0),
+            },
+            Case {
+                setup: |app| {
+                    let mut verify = VerifyPopup::set_up();
+                    verify.password = Some(secret("pw"));
+                    verify.field_focused = true;
+                    app.modal = Some(Modal::Verify(verify));
+                },
+                kind: MASKED,
+                label: "Password",
+                text: "pw",
+                cursor: 2,
+                submit: "Set up",
+                enter: EnterHint::Go,
+                typed: "pw2",
+                hook: None,
+            },
+            Case {
+                setup: |app| {
+                    let popup = new_popup(app, NewStage::Join);
+                    popup.address.set("#ro");
+                    popup.error = Some("no such room".into());
+                },
+                kind: LINE,
+                label: "Address",
+                text: "#ro",
+                cursor: 3,
+                submit: "Join",
+                enter: EnterHint::Go,
+                typed: "#room:example.org",
+                hook: Some(|app| matches!(&app.modal, Some(Modal::New(p)) if p.error.is_none())),
+            },
+            Case {
+                setup: |app| {
+                    new_popup(app, NewStage::Direct);
+                },
+                kind: LINE,
+                label: "User ID",
+                text: "",
+                cursor: 0,
+                submit: "Start chat",
+                enter: EnterHint::Go,
+                typed: "@bob",
+                hook: Some(|app| app.user_search_gen > 0),
+            },
+            Case {
+                setup: |app| {
+                    new_popup(app, NewStage::Invite);
+                },
+                kind: LINE,
+                label: "User ID",
+                text: "",
+                cursor: 0,
+                submit: "Invite",
+                enter: EnterHint::Go,
+                typed: "@bob",
+                hook: Some(|app| app.user_search_gen > 0),
+            },
+            // With a person picked from the search, Enter takes that person.
+            Case {
+                setup: |app| picked_person(new_popup(app, NewStage::Direct)),
+                kind: LINE,
+                label: "User ID",
+                text: "@bo",
+                cursor: 3,
+                submit: "Open profile",
+                enter: EnterHint::Go,
+                typed: "@bob",
+                hook: Some(|app| app.user_search_gen > 0),
+            },
+            Case {
+                setup: |app| picked_person(new_popup(app, NewStage::Invite)),
+                kind: LINE,
+                label: "User ID",
+                text: "@bo",
+                cursor: 3,
+                submit: "Pick",
+                enter: EnterHint::Done,
+                typed: "@bob",
+                hook: Some(|app| app.user_search_gen > 0),
+            },
+            Case {
+                setup: |app| {
+                    new_popup(app, NewStage::Browse).focus = NewPopup::DIR_SEARCH;
+                },
+                kind: LINE,
+                label: "Search",
+                text: "",
+                cursor: 0,
+                submit: "Search",
+                enter: EnterHint::Search,
+                typed: "rust",
+                hook: Some(|app| app.dir_search_gen > 0),
+            },
+            Case {
+                setup: |app| {
+                    new_popup(app, NewStage::Browse).focus = NewPopup::DIR_SERVER;
+                },
+                kind: LINE,
+                label: "Server",
+                text: "",
+                cursor: 0,
+                submit: "Search",
+                enter: EnterHint::Search,
+                typed: "example.org",
+                hook: Some(|app| app.dir_search_gen > 0),
+            },
+            Case {
+                setup: |app| {
+                    let popup = new_popup(app, NewStage::Create);
+                    popup.focus = NewPopup::TOPIC;
+                    popup.error = Some("Give the room a name.".into());
+                },
+                kind: LINE,
+                label: "Topic",
+                text: "",
+                cursor: 0,
+                submit: "Next",
+                enter: EnterHint::Next,
+                typed: "Lunch plans",
+                hook: Some(|app| matches!(&app.modal, Some(Modal::New(p)) if p.error.is_none())),
+            },
+            Case {
+                setup: |app| {
+                    // A public room's address, in the slot of a private room's switch.
+                    let popup = new_popup(app, NewStage::Create);
+                    popup.public = true;
+                    popup.focus = NewPopup::EXTRA;
+                    popup.alias.set("lunch");
+                    popup.error = Some("That address is taken.".into());
+                },
+                kind: LINE,
+                label: "Address",
+                text: "lunch",
+                cursor: 5,
+                submit: "Next",
+                enter: EnterHint::Next,
+                typed: "lunch-plans",
+                hook: Some(|app| matches!(&app.modal, Some(Modal::New(p)) if p.error.is_none())),
+            },
+            Case {
+                setup: |app| {
+                    let popup = new_popup(app, NewStage::CreateSpace);
+                    popup.name.set("Rats");
+                    popup.error = Some("Give the space a name.".into());
+                },
+                kind: LINE,
+                label: "Name",
+                text: "Rats",
+                cursor: 4,
+                submit: "Next",
+                enter: EnterHint::Next,
+                typed: "Rat club",
+                hook: Some(|app| matches!(&app.modal, Some(Modal::New(p)) if p.error.is_none())),
+            },
+            Case {
+                setup: |app| {
+                    // No preview to go by: Join, Ask to join and Cancel, after the reason.
+                    let popup = new_popup(app, NewStage::Preview);
+                    assert!(popup.preview_has_reason());
+                    popup.error = Some("Could not ask to join.".into());
+                },
+                kind: LINE,
+                label: "Reason",
+                text: "",
+                cursor: 0,
+                submit: "Next",
+                enter: EnterHint::Next,
+                typed: "Ann sent me",
+                hook: Some(|app| matches!(&app.modal, Some(Modal::New(p)) if p.error.is_none())),
+            },
+            Case {
+                setup: |app| {
+                    info(app).editing = Some((InfoRow::Topic, LineEdit::from("old")));
+                },
+                kind: LINE,
+                label: "Topic",
+                text: "old",
+                cursor: 3,
+                submit: "Save",
+                enter: EnterHint::Done,
+                typed: "new topic",
+                hook: None,
+            },
+            Case {
+                setup: |app| info(app).confirm = Some(Confirm::Leave),
+                kind: LINE,
+                label: "Filter",
+                text: "",
+                cursor: 0,
+                submit: "Select",
+                enter: EnterHint::Go,
+                typed: "bob",
+                hook: Some(
+                    |app| matches!(&app.modal, Some(Modal::RoomInfo(i)) if i.confirm.is_none()),
+                ),
+            },
+            Case {
+                setup: |app| {
+                    info(app).ban_prompt =
+                        Some(BanPrompt::new("@bob:example.org".into(), "Bob".into()));
+                },
+                kind: LINE,
+                label: "Reason",
+                text: "",
+                cursor: 0,
+                submit: "Ban",
+                enter: EnterHint::Go,
+                typed: "spam",
+                hook: None,
+            },
+            Case {
+                setup: |app| {
+                    let mut popup = UserInfoPopup::new(
+                        "@bob:example.org".into(),
+                        Some("!room:example.org".into()),
+                        Some("Bob".into()),
+                        None,
+                        false,
+                        0,
+                        1,
+                        1,
+                        true,
+                    );
+                    popup.ban_prompt =
+                        Some(BanPrompt::new("@bob:example.org".into(), "Bob".into()));
+                    app.modal = Some(Modal::UserInfo(Box::new(popup)));
+                },
+                kind: LINE,
+                label: "Reason",
+                text: "",
+                cursor: 0,
+                submit: "Ban",
+                enter: EnterHint::Go,
+                typed: "spam",
+                hook: None,
+            },
+            Case {
+                setup: |app| {
+                    let mut popup = IgnoredUsersPopup::new(&[
+                        "@ann:example.org".to_owned(),
+                        "@bob:example.org".to_owned(),
+                    ]);
+                    popup.scroll = 1;
+                    app.modal = Some(Modal::IgnoredUsers(popup));
+                },
+                kind: LINE,
+                label: "Filter",
+                text: "",
+                cursor: 0,
+                submit: "Unignore",
+                enter: EnterHint::Go,
+                typed: "bob",
+                hook: Some(|app| {
+                    matches!(&app.modal, Some(Modal::IgnoredUsers(p))
+                        if p.filtered.len() == 1 && p.scroll == 0)
+                }),
+            },
+            Case {
+                setup: |app| {
+                    let mut form = ReportForm::new(
+                        "!room:example.org".into(),
+                        "$event:example.org".into(),
+                        Some("@bob:example.org".into()),
+                        "Bob".into(),
+                        false,
+                    );
+                    form.error = Some("too long".into());
+                    app.modal = Some(Modal::Report(form));
+                },
+                kind: LINE,
+                label: "Reason",
+                text: "",
+                cursor: 0,
+                submit: "Report",
+                enter: EnterHint::Send,
+                typed: "spam",
+                hook: Some(|app| matches!(&app.modal, Some(Modal::Report(f)) if f.error.is_none())),
+            },
+            Case {
+                setup: |app| {
+                    app.modal = Some(Modal::ReasonConfirm(ReasonConfirmPopup::ban(
+                        "!room:example.org".into(),
+                        "@bob:example.org".into(),
+                        "Bob".into(),
+                    )));
+                },
+                kind: LINE,
+                label: "Reason",
+                text: "",
+                cursor: 0,
+                submit: "Ban",
+                enter: EnterHint::Go,
+                typed: "spam",
+                hook: None,
+            },
+            Case {
+                setup: |app| {
+                    app.modal = Some(Modal::Sessions(Box::new(SessionsPopup {
+                        stage: SessionStage::Rename(Rename {
+                            device_id: "DEV".into(),
+                            name: LineEdit::from("laptop"),
+                            request: None,
+                            error: Some("refused".into()),
+                        }),
+                        ..SessionsPopup::default()
+                    })));
+                },
+                kind: LINE,
+                label: "Name",
+                text: "laptop",
+                cursor: 6,
+                submit: "Rename",
+                enter: EnterHint::Done,
+                typed: "old laptop",
+                hook: Some(|app| {
+                    matches!(&app.modal, Some(Modal::Sessions(p))
+                        if matches!(&p.stage, SessionStage::Rename(r) if r.error.is_none()))
+                }),
+            },
+            Case {
+                setup: |app| {
+                    app.modal = Some(Modal::Sessions(Box::new(SessionsPopup {
+                        stage: SessionStage::SignOut(SignOut {
+                            device_id: "DEV".into(),
+                            label: "laptop".into(),
+                            request: None,
+                            password: Some(LineEdit::secret()),
+                            web: None,
+                            error: Some("wrong password".into()),
+                            on_confirm: false,
+                        }),
+                        ..SessionsPopup::default()
+                    })));
+                },
+                kind: MASKED,
+                label: "Password",
+                text: "",
+                cursor: 0,
+                submit: "Sign out",
+                enter: EnterHint::Go,
+                typed: "hunter2",
+                hook: Some(|app| {
+                    matches!(&app.modal, Some(Modal::Sessions(p))
+                        if matches!(&p.stage, SessionStage::SignOut(s) if s.error.is_none()))
+                }),
+            },
+            Case {
+                setup: |app| {
+                    let mut form = ExportForm::new(Path::new("keys.txt"));
+                    form.focus = 0;
+                    form.error = Some("exists".into());
+                    app.modal = keys(KeysStage::Export(form));
+                },
+                kind: LINE,
+                label: "File",
+                text: "keys.txt",
+                cursor: 8,
+                submit: "Next",
+                enter: EnterHint::Next,
+                typed: "keys-2.txt",
+                hook: Some(|app| {
+                    matches!(&app.modal, Some(Modal::Keys(p))
+                        if matches!(&p.stage, KeysStage::Export(f) if f.error.is_none()))
+                }),
+            },
+            Case {
+                setup: |app| {
+                    let mut form = ExportForm::new(Path::new("keys.txt"));
+                    form.passphrase = secret("pass");
+                    form.error = Some("too short".into());
+                    app.modal = keys(KeysStage::Export(form));
+                },
+                kind: MASKED,
+                label: "Passphrase",
+                text: "pass",
+                cursor: 4,
+                submit: "Next",
+                enter: EnterHint::Next,
+                typed: "passphrase",
+                hook: Some(|app| {
+                    matches!(&app.modal, Some(Modal::Keys(p))
+                        if matches!(&p.stage, KeysStage::Export(f) if f.error.is_none()))
+                }),
+            },
+            Case {
+                setup: |app| {
+                    let mut form = ExportForm::new(Path::new("keys.txt"));
+                    form.focus = 2;
+                    app.modal = keys(KeysStage::Export(form));
+                },
+                kind: MASKED,
+                label: "Once more",
+                text: "",
+                cursor: 0,
+                submit: "Export",
+                enter: EnterHint::Go,
+                typed: "passphrase",
+                hook: None,
+            },
+            Case {
+                setup: |app| {
+                    let mut form = ImportForm::new();
+                    form.focus = 1;
+                    form.error = Some("wrong".into());
+                    app.modal = keys(KeysStage::Import(form));
+                },
+                kind: MASKED,
+                label: "Passphrase",
+                text: "",
+                cursor: 0,
+                submit: "Import",
+                enter: EnterHint::Go,
+                typed: "passphrase",
+                hook: Some(|app| {
+                    matches!(&app.modal, Some(Modal::Keys(p))
+                        if matches!(&p.stage, KeysStage::Import(f) if f.error.is_none()))
+                }),
+            },
+            Case {
+                setup: |app| own_profile(app, OwnProfilePopup::NAME_INPUT),
+                kind: LINE,
+                label: "Display name",
+                text: "Me",
+                cursor: 2,
+                submit: "Save name",
+                enter: EnterHint::Done,
+                typed: "Me Myself",
+                hook: Some(|app| {
+                    matches!(&app.modal, Some(Modal::OwnProfile(f))
+                        if f.dirty_name && f.error.is_none() && f.notice.is_none())
+                }),
+            },
+            Case {
+                setup: |app| own_profile(app, OwnProfilePopup::AVATAR_PATH),
+                kind: LINE,
+                label: "Avatar file",
+                text: "",
+                cursor: 0,
+                submit: "Set avatar",
+                enter: EnterHint::Done,
+                typed: "me.png",
+                hook: Some(|app| {
+                    matches!(&app.modal, Some(Modal::OwnProfile(f))
+                        if !f.dirty_name && f.error.is_none() && f.notice.is_none())
+                }),
+            },
+            Case {
+                setup: |app| {
+                    info(app).setting_view = Some(SettingSubview::EncryptConfirm {
+                        confirm: LineEdit::from("ENC"),
+                        focus: 0,
+                        error: Some("Type ENCRYPT".into()),
+                    });
+                },
+                kind: LINE,
+                label: "Type ENCRYPT",
+                text: "ENC",
+                cursor: 3,
+                submit: "Turn on",
+                enter: EnterHint::Go,
+                typed: "ENCRYPT",
+                hook: Some(|app| {
+                    matches!(&app.modal, Some(Modal::RoomInfo(i)) if matches!(
+                        &i.setting_view,
+                        Some(SettingSubview::EncryptConfirm { error: None, .. })
+                    ))
+                }),
+            },
+            Case {
+                setup: |app| {
+                    info(app).setting_view = Some(SettingSubview::Picture {
+                        path: LineEdit::new(),
+                        focus: 0,
+                        error: Some("not a picture".into()),
+                        notice: Some("ready".into()),
+                    });
+                },
+                kind: LINE,
+                label: "Image path",
+                text: "",
+                cursor: 0,
+                submit: "Set picture",
+                enter: EnterHint::Done,
+                typed: "room.png",
+                hook: Some(|app| {
+                    matches!(&app.modal, Some(Modal::RoomInfo(i)) if matches!(
+                        &i.setting_view,
+                        Some(SettingSubview::Picture { error: None, notice: None, .. })
+                    ))
+                }),
+            },
+            Case {
+                setup: |app| {
+                    let info = info(app);
+                    info.details = Some(RoomDetails {
+                        settings_power: RoomSettingsPower {
+                            can_aliases: true,
+                            ..RoomSettingsPower::default()
+                        },
+                        ..RoomDetails::default()
+                    });
+                    info.setting_view = Some(SettingSubview::Addresses {
+                        input: LineEdit::new(),
+                        focus: 0,
+                        selected: 0,
+                        confirm_delete: Some("#old:example.org".into()),
+                        error: Some("taken".into()),
+                        notice: Some("created".into()),
+                    });
+                },
+                kind: LINE,
+                label: "Address",
+                text: "",
+                cursor: 0,
+                submit: "Create local",
+                enter: EnterHint::Done,
+                typed: "lunch",
+                hook: Some(|app| {
+                    matches!(&app.modal, Some(Modal::RoomInfo(i)) if matches!(
+                        &i.setting_view,
+                        Some(SettingSubview::Addresses {
+                            confirm_delete: None,
+                            error: None,
+                            notice: None,
+                            ..
+                        })
+                    ))
+                }),
+            },
+            Case {
+                setup: |app| poll_form(app, PollFormSlot::Question),
+                kind: LINE,
+                label: "Question",
+                text: "Lunch?",
+                cursor: 6,
+                submit: "Next",
+                enter: EnterHint::Next,
+                typed: "Lunch where?",
+                hook: Some(
+                    |app| matches!(&app.modal, Some(Modal::PollForm(f)) if f.error.is_none()),
+                ),
+            },
+            Case {
+                setup: |app| poll_form(app, PollFormSlot::Answer(1)),
+                kind: LINE,
+                label: "Answer",
+                text: "",
+                cursor: 0,
+                submit: "Create poll",
+                enter: EnterHint::Go,
+                typed: "Pizza",
+                hook: Some(
+                    |app| matches!(&app.modal, Some(Modal::PollForm(f)) if f.error.is_none()),
+                ),
+            },
+            Case {
+                setup: |app| {
+                    let catalog = EmoteCatalog {
+                        packs: vec![EmotePack {
+                            id: "!room:example.org".into(),
+                            name: "Pack".into(),
+                            emojis: Vec::new(),
+                            stickers: vec![sticker("cat"), sticker("dog")],
+                        }],
+                    };
+                    app.modal = Some(Modal::Stickers(StickerPicker::new(
+                        "!room:example.org".into(),
+                        "",
+                        &catalog,
+                        false,
+                    )));
+                },
+                kind: LINE,
+                label: "Filter",
+                text: "",
+                cursor: 0,
+                submit: "Send",
+                enter: EnterHint::Send,
+                typed: "dog",
+                hook: Some(
+                    |app| matches!(&app.modal, Some(Modal::Stickers(p)) if p.filtered.len() == 1),
+                ),
+            },
+            Case {
+                setup: |app| {
+                    let mut popup = ThreadsPopup::new(
+                        "!room:example.org".into(),
+                        "Room".into(),
+                        1,
+                        vec![thread("$a", "alpha thread"), thread("$b", "beta thread")],
+                        false,
+                    );
+                    popup.selected = 1;
+                    app.modal = Some(Modal::Threads(popup));
+                },
+                kind: LINE,
+                label: "Filter",
+                text: "",
+                cursor: 0,
+                submit: "Open",
+                enter: EnterHint::Go,
+                typed: "alpha",
+                hook: Some(|app| {
+                    matches!(&app.modal, Some(Modal::Threads(p))
+                        if p.shown.len() == 1 && p.selected == 0)
+                }),
+            },
+            Case {
+                setup: |app| {
+                    let mut popup =
+                        crate::keywords::KeywordsPopup::new(Some((vec!["lunch".into()], 1)));
+                    popup.error = Some("already there".into());
+                    popup.confirm = Some("lunch".into());
+                    app.modal = Some(Modal::Keywords(popup));
+                },
+                kind: LINE,
+                label: "Keyword",
+                text: "",
+                cursor: 0,
+                submit: "Add",
+                enter: EnterHint::Done,
+                typed: "dinner",
+                hook: Some(|app| {
+                    matches!(&app.modal, Some(Modal::Keywords(p))
+                        if p.error.is_none() && p.confirm.is_none())
+                }),
+            },
+            Case {
+                setup: |app| {
+                    let mut form = RemindForm::new(
+                        "!room:example.org".into(),
+                        "$event:example.org".into(),
+                        false,
+                    );
+                    form.select(0);
+                    form.error = Some("not a time".into());
+                    app.modal = Some(Modal::Saved(SavedPopup::form(form)));
+                },
+                kind: LINE,
+                label: "Remind at",
+                text: "",
+                cursor: 0,
+                submit: "Set",
+                enter: EnterHint::Done,
+                typed: "9:00",
+                hook: Some(|app| {
+                    matches!(&app.modal, Some(Modal::Saved(p)) if matches!(
+                        &p.stage,
+                        SavedStage::Remind(f) if f.selected == RemindForm::TYPED && f.error.is_none()
+                    ))
+                }),
+            },
+        ]
+    }
+
+    /// `text_focus` and `Edit` on every text target: what the shell is told, and an edit
+    /// that changes the text and runs what a paste into the target runs after.
+    #[test]
+    fn every_text_target_is_mirrored_and_edited() {
+        let mut seen = BTreeSet::new();
+        for case in cases() {
+            let (mut app, _commands) = demo();
+            (case.setup)(&mut app);
+            let what = case.label;
+            let focus = app
+                .text_focus()
+                .unwrap_or_else(|| panic!("{what}: no target"));
+            assert_eq!(
+                (focus.kind(), focus.label(), focus.text(), focus.cursor()),
+                (case.kind, case.label, case.text, case.cursor),
+                "{what}"
+            );
+            assert_eq!(
+                (focus.submit_label(), focus.enter_hint()),
+                (case.submit, case.enter),
+                "{what}"
+            );
+            assert!(focus.focused(), "{what}");
+            seen.insert(match app.text_target() {
+                Some(Target::Composer { .. }) => "Composer",
+                Some(Target::Line(LineTarget::RoomFilter)) => "RoomFilter",
+                Some(Target::Line(LineTarget::Input(target))) => name(target),
+                None => unreachable!(),
+            });
+            if let Some(hook) = case.hook {
+                assert!(
+                    !hook(&app),
+                    "{what}: the hook's mark is there before the edit"
+                );
+            }
+
+            app.dirty = false;
+            edit(&mut app, case.typed, 1);
+            let after = app.text_focus().unwrap_or_else(|| panic!("{what}: gone"));
+            assert_eq!((after.text(), after.cursor()), (case.typed, 1), "{what}");
+            assert!(app.dirty, "{what}");
+            if let Some(hook) = case.hook {
+                assert!(hook(&app), "{what}: the hook did not run");
+            }
+            // The caret alone moves.
+            edit(&mut app, case.typed, case.typed.len());
+            let after = app.text_focus().unwrap();
+            assert_eq!(
+                (after.text(), after.cursor()),
+                (case.typed, case.typed.len())
+            );
+        }
+        let all: BTreeSet<_> = [
+            "Composer",
+            "RoomFilter",
+            "Login",
+            "Recovery",
+            "DownloadDir",
+            "EmojiQuery",
+            "PaletteQuery",
+            "SearchQuery",
+            "GlobalSearchQuery",
+            "NewField",
+            "InfoEdit",
+            "InfoFilter",
+            "VerifyPassword",
+            "IgnoredFilter",
+            "ReportReason",
+            "ReasonConfirm",
+            "BanReason",
+            "Devices",
+            "OwnProfileName",
+            "OwnProfileAvatar",
+            "RoomSettingEncrypt",
+            "RoomSettingAvatar",
+            "RoomSettingAlias",
+            "PollQuestion",
+            "PollAnswer",
+            "StickerFilter",
+            "ThreadsFilter",
+            "Keyword",
+            "Reminder",
+        ]
+        .into();
+        assert_eq!(seen, all);
+    }
+
+    /// The popups and states without a text field in focus, and the help and the
+    /// picture viewer: no target, and an edit or Submit there does nothing.
+    #[test]
+    fn no_target_behind_popups_without_a_field_nor_the_help_and_the_viewer() {
+        let menu = || {
+            crate::menu::Menu::new(
+                crate::menu::Target::Room {
+                    id: "!room:example.org".into(),
+                    kind: RoomKind::Room,
+                },
+                "Room",
+                vec![crate::menu::Item {
+                    label: "Mark as read".into(),
+                    hint: String::new(),
+                    run: None,
+                    confirm: None,
+                }],
+                crate::menu::Anchor::at(0, 0),
+            )
+            .unwrap()
+        };
+        let poll = PollInfo {
+            question: "Lunch?".into(),
+            max_selections: 1,
+            answers: vec![PollAnswer {
+                id: "a".into(),
+                text: "Pizza".into(),
+                votes: 0,
+                own: false,
+            }],
+            ..PollInfo::default()
+        };
+        let message = Message {
+            id: "m".into(),
+            body: "hello".into(),
+            ..Message::default()
+        };
+        let mut role_chooser = InfoPopup::new("!room:example.org", "Room", RoomKind::Room);
+        role_chooser.role_chooser = Some(RoleChooser::new(
+            &crate::matrix::RoomMember::default(),
+            true,
+            100,
+            1,
+        ));
+        let mut addresses = InfoPopup::new("!room:example.org", "Room", RoomKind::Room);
+        addresses.setting_view = Some(SettingSubview::Addresses {
+            input: LineEdit::new(),
+            focus: 0,
+            selected: 0,
+            confirm_delete: None,
+            error: None,
+            notice: None,
+        });
+        let mut busy = login(0);
+        busy.busy = Some("Logging in…".into());
+        let mut report = ReportForm::new(
+            "!room:example.org".into(),
+            "$event:example.org".into(),
+            None,
+            "Bob".into(),
+            false,
+        );
+        report.focus = ReportForm::REASON + 1;
+        let mut confirm = ReasonConfirmPopup::ban(
+            "!room:example.org".into(),
+            "@bob:example.org".into(),
+            "Bob".into(),
+        );
+        confirm.focus = 1;
+        let mut verify_typing = VerifyPopup::set_up();
+        verify_typing.password = Some(secret("pw"));
+        let popups = [
+            ("menu", Modal::Menu(menu())),
+            (
+                "keybinds",
+                Modal::Keybinds(crate::keymap::Editor::new(&crate::keymap::Keymap::default())),
+            ),
+            (
+                "poll vote",
+                Modal::PollVote(PollVotePopup::from_poll(
+                    "!room:example.org".into(),
+                    "$poll:example.org".into(),
+                    &poll,
+                )),
+            ),
+            (
+                "pinned",
+                Modal::Pinned(PinnedPopup::open(
+                    "!room:example.org".into(),
+                    "Room".into(),
+                    true,
+                )),
+            ),
+            (
+                "details",
+                Modal::Details(Box::new(crate::details::DetailsPopup::new(
+                    &message, true, true, 1,
+                ))),
+            ),
+            (
+                "verify without a field",
+                Modal::Verify(VerifyPopup::status()),
+            ),
+            // The field is there but has not the focus (a button has).
+            ("verify on a button", Modal::Verify(verify_typing)),
+            ("settings", Modal::Settings(SettingsMenu::default())),
+            ("busy login", Modal::Login(busy)),
+            ("report on a button", Modal::Report(report)),
+            ("confirm on a button", Modal::ReasonConfirm(confirm)),
+            ("role chooser", Modal::RoomInfo(Box::new(role_chooser))),
+            (
+                "addresses not editable",
+                Modal::RoomInfo(Box::new(addresses)),
+            ),
+            ("saved list", Modal::Saved(SavedPopup::list())),
+            ("sessions list", Modal::Sessions(Box::default())),
+            (
+                "key status",
+                Modal::Keys(Box::new(KeysPopup {
+                    stage: KeysStage::Status,
+                    focus: None,
+                })),
+            ),
+            (
+                "new: choose",
+                Modal::New(Box::new(NewPopup::new(NewStage::Choose))),
+            ),
+        ];
+        let nothing = |app: &mut App, what: &str| {
+            assert_eq!(app.text_focus(), None, "{what}");
+            let before = format!("{:?}", app.modal);
+            app.dirty = false;
+            edit(app, "typed", 5);
+            assert!(!app.dirty, "{what}");
+            assert!(app.composer.is_empty(), "{what}");
+            shell(app, ShellCommand::Submit);
+            assert_eq!(format!("{:?}", app.modal), before, "{what}");
+        };
+        for (what, popup) in popups {
+            let (mut app, _commands) = demo();
+            app.modal = Some(popup);
+            nothing(&mut app, what);
+        }
+        // Those opened the way the user opens them.
+        let (mut app, _commands) = demo();
+        app.perform(Action::Doctor);
+        assert!(matches!(app.modal, Some(Modal::Doctor(_))));
+        nothing(&mut app, "doctor");
+        let (mut app, _commands) = demo();
+        app.focus = Pane::Timeline;
+        app.timeline.selected = Some(0);
+        app.perform(Action::ArchiveRoom);
+        assert!(matches!(app.modal, Some(Modal::Collect(_))));
+        nothing(&mut app, "collect");
+        // The help and the viewer cover the composer.
+        let (mut app, _commands) = demo();
+        app.help_open = true;
+        nothing(&mut app, "help");
+        let (mut app, _commands) = demo();
+        app.images.open_viewer(&crate::model::ImageInfo {
+            key: crate::model::DEMO_IMAGE.to_owned(),
+            source: crate::model::ImageSource::Demo,
+            name: "photo.png".to_owned(),
+            caption: None,
+            dimensions: Some((10, 10)),
+            size: Some(10),
+            sticker: false,
+        });
+        nothing(&mut app, "viewer");
+    }
+
+    /// Autocorrect before or after a pill keeps it; a change over it makes it look for
+    /// its text again, as typing over it does.
+    #[test]
+    fn a_composer_edit_is_one_splice_that_the_pills_follow() {
+        let (mut app, _commands) = demo();
+        app.composer.set_text("hi Alice how");
+        app.complete.marks = vec![MentionMark {
+            kind: MentionKind::User {
+                label: "Alice".into(),
+                user_id: "@alice:example.org".into(),
+            },
+            at: Some(3),
+        }];
+        edit(&mut app, "hello Alice how", 5);
+        assert_eq!(
+            (app.composer.text(), app.composer.cursor()),
+            ("hello Alice how", 5)
+        );
+        assert_eq!(app.complete.marks[0].at, Some(6));
+        edit(&mut app, "hello Alice, how are you", 24);
+        assert_eq!(app.complete.marks[0].at, Some(6));
+        edit(&mut app, "hello Alicia, how are you", 12);
+        assert_eq!(app.complete.marks[0].at, None);
+        assert_eq!(app.composer.text(), "hello Alicia, how are you");
+    }
+
+    #[test]
+    fn the_splice_is_the_common_start_and_end() {
+        assert_eq!(splice("hello", "hello"), (5, 5, 5));
+        assert_eq!(splice("", "abc"), (0, 0, 3));
+        assert_eq!(splice("abc", ""), (0, 3, 0));
+        assert_eq!(splice("hi Alice", "hello Alice"), (1, 2, 5));
+        // A repeated letter: the start is taken first, so the end is what is left.
+        assert_eq!(splice("aa", "aaa"), (2, 2, 3));
+        // Never inside a character: é and è share their first byte.
+        assert_eq!(splice("é", "è"), (0, 2, 2));
+        assert_eq!(splice("xé", "xè"), (1, 3, 3));
+        assert_eq!(splice("éx", "èx"), (0, 2, 2));
+    }
+
+    #[test]
+    fn a_composer_edit_types_the_notice_but_an_empty_one_does_nothing() {
+        let (mut app, mut commands) = demo();
+        edit(&mut app, "hello", 5);
+        assert_eq!(typing(&mut commands), [true]);
+        // The same text and caret again: nothing at all, though a notice would be due.
+        app.typing_sent = None;
+        app.dirty = false;
+        edit(&mut app, "hello", 5);
+        assert!(typing(&mut commands).is_empty());
+        assert!(!app.dirty);
+        // Only the caret: drawn again, but no notice.
+        edit(&mut app, "hello", 2);
+        assert!(typing(&mut commands).is_empty());
+        assert!(app.dirty);
+        assert_eq!(app.composer.cursor(), 2);
+        // Typed on, and emptied: the notice, then its end.
+        edit(&mut app, "he-llo", 3);
+        assert_eq!(typing(&mut commands), [true]);
+        edit(&mut app, "", 0);
+        assert_eq!(typing(&mut commands), [false]);
+    }
+
+    #[test]
+    fn an_edited_path_is_text_not_an_attachment() {
+        let scratch = crate::upload::tests::Scratch::new("text-field-edit");
+        let file = scratch.file("notes.txt", b"hello");
+        let path = file.display().to_string();
+        let (mut app, _commands) = demo();
+        edit(&mut app, &path, path.len());
+        assert_eq!(app.composer.text(), path);
+        assert!(app.attachments().is_empty());
+        // Pasted, the same path is a file.
+        app.composer.take();
+        app.on_event(InputEvent::Paste(path.clone()));
+        assert_eq!(app.attachments().len(), 1);
+    }
+
+    #[test]
+    fn an_edit_from_the_messages_takes_the_focus_to_the_composer() {
+        let (mut app, _commands) = demo();
+        app.focus = Pane::Timeline;
+        app.timeline.selected = Some(0);
+        let focus = app.text_focus().unwrap();
+        assert_eq!(focus.kind(), TextKind::Composer);
+        assert!(!focus.focused());
+        // Nothing changed: the focus stays.
+        edit(&mut app, "", 0);
+        assert_eq!(app.focus, Pane::Timeline);
+        edit(&mut app, "x", 1);
+        assert_eq!(app.focus, Pane::Composer);
+        assert_eq!(app.timeline.selected, None);
+        assert_eq!(app.composer.text(), "x");
+        assert!(app.text_focus().unwrap().focused());
+    }
+
+    #[test]
+    fn a_composer_edit_opens_the_completion_as_typing_does() {
+        let (mut app, _commands) = demo();
+        let room_id = app.rooms[0].id.clone();
+        app.on_room_members(
+            room_id,
+            vec![Member {
+                user_id: "@alice:example.org".into(),
+                display_name: "Alice".into(),
+            }],
+            true,
+        );
+        edit(&mut app, "hi @Ali", 7);
+        assert!(app.complete.active.is_some());
+    }
+
+    /// The caret comes from our own shell, but nothing from outside may panic.
+    #[test]
+    fn the_caret_is_clamped() {
+        let (mut app, _commands) = demo();
+        // Line breaks as a paste's, a tab as typed; past the end: at the end.
+        edit(&mut app, "a\r\nb\tc", 99);
+        assert_eq!(
+            (app.composer.text(), app.composer.cursor()),
+            ("a\nb    c", 8)
+        );
+        // Inside é: before it.
+        edit(&mut app, "héllo", 2);
+        assert_eq!((app.composer.text(), app.composer.cursor()), ("héllo", 1));
+        // A line target alike.
+        app.focus = Pane::Sidebar;
+        edit(&mut app, "héllo", 99);
+        assert_eq!(
+            (app.sidebar.filter.as_str(), app.sidebar.filter.cursor()),
+            ("héllo", 6)
+        );
+        edit(&mut app, "héllo", 2);
+        assert_eq!(app.sidebar.filter.cursor(), 1);
+        edit(&mut app, "two\nlines", 4);
+        assert_eq!(app.sidebar.filter.as_str(), "two lines");
+    }
+
+    #[test]
+    fn submit_sends_or_does_what_enter_does() {
+        // The composer: the Send action.
+        let (mut app, mut commands) = demo();
+        edit(&mut app, "hello", 5);
+        shell(&mut app, ShellCommand::Submit);
+        assert_eq!(sent(&mut commands), 1);
+        assert!(app.composer.is_empty());
+        // From the messages too: the field shows the draft there.
+        app.composer.set_text("again");
+        app.focus = Pane::Timeline;
+        shell(&mut app, ShellCommand::Submit);
+        assert_eq!(sent(&mut commands), 1);
+        // The room filter: the room the list's cursor is on opens.
+        let (mut app, _commands) = demo();
+        app.focus = Pane::Sidebar;
+        edit(&mut app, "design", 6);
+        let want = app.cursor_room().unwrap();
+        assert_ne!(Some(want), app.open_index());
+        shell(&mut app, ShellCommand::Submit);
+        assert_eq!(app.open_index(), Some(want));
+        assert_eq!(app.focus, Pane::Composer);
+        // A popup's field: its Enter (here: on to the next field).
+        let (mut app, _commands) = demo();
+        app.modal = Some(Modal::Login(login(0)));
+        shell(&mut app, ShellCommand::Submit);
+        assert_eq!(app.text_focus().unwrap().label(), "Username");
+    }
+
+    /// What the matrix side was asked for, typing notices aside.
+    fn asked(commands: &mut UnboundedReceiver<MatrixCmd>) -> usize {
+        std::iter::from_fn(|| commands.try_recv().ok())
+            .filter(|command| !matches!(command, MatrixCmd::Typing { .. }))
+            .count()
+    }
+
+    fn new_focus(app: &App) -> usize {
+        match &app.modal {
+            Some(Modal::New(popup)) if popup.busy.is_none() => popup.focus,
+            _ => panic!("the popup is gone or busy"),
+        }
+    }
+
+    /// The fields of the forms to create a room or a space, and the knock's reason, say
+    /// Next: their Enter, and so Submit, steps to the next slot and submits nothing.
+    #[test]
+    fn submit_in_a_field_that_says_next_steps_on_as_enter_does() {
+        let (mut app, mut commands) = demo();
+        new_popup(&mut app, NewStage::Create).name.set("Lunch");
+        shell(&mut app, ShellCommand::Submit);
+        assert_eq!(new_focus(&app), NewPopup::TOPIC);
+        let focus = app.text_focus().unwrap();
+        assert_eq!(
+            (focus.label(), focus.text(), focus.submit_label()),
+            ("Topic", "", "Next")
+        );
+        assert_eq!(focus.enter_hint(), EnterHint::Next);
+        // On from the topic: the access switch, where nothing is typed.
+        shell(&mut app, ShellCommand::Submit);
+        assert_eq!(new_focus(&app), NewPopup::ACCESS);
+        assert!(app.text_focus().is_none());
+        // A public room's address: on to the Create button.
+        let popup = new_popup(&mut app, NewStage::Create);
+        popup.name.set("Lunch");
+        popup.public = true;
+        popup.focus = NewPopup::EXTRA;
+        shell(&mut app, ShellCommand::Submit);
+        assert_eq!(new_focus(&app), NewPopup::BUTTON);
+        assert!(app.text_focus().is_none());
+        // A space's name: on to its topic.
+        new_popup(&mut app, NewStage::CreateSpace).name.set("Rats");
+        shell(&mut app, ShellCommand::Submit);
+        assert_eq!(new_focus(&app), NewPopup::TOPIC);
+        assert_eq!(app.text_focus().unwrap().label(), "Topic");
+        // The knock's reason: on to the first button, without knocking.
+        new_popup(&mut app, NewStage::Preview)
+            .preview_reason
+            .set("Ann sent me");
+        shell(&mut app, ShellCommand::Submit);
+        assert_eq!(new_focus(&app), 1);
+        assert!(app.text_focus().is_none());
+        match &app.modal {
+            Some(Modal::New(popup)) => {
+                assert_eq!(popup.preview_button_at(1), Some(PreviewButton::Join));
+                assert_eq!(popup.preview_reason.as_str(), "Ann sent me");
+            }
+            _ => unreachable!(),
+        }
+        // Nothing was created, joined or asked for.
+        assert_eq!(asked(&mut commands), 0);
+    }
+
+    /// With a person picked from the search, Submit takes that person as Enter does.
+    #[test]
+    fn submit_on_a_picked_person_takes_them() {
+        // To invite: their ID into the field; the button invites again.
+        let (mut app, mut commands) = demo();
+        picked_person(new_popup(&mut app, NewStage::Invite));
+        shell(&mut app, ShellCommand::Submit);
+        let focus = app.text_focus().unwrap();
+        assert_eq!(
+            (focus.text(), focus.submit_label()),
+            ("@bob:example.org", "Invite")
+        );
+        assert!(matches!(&app.modal, Some(Modal::New(p)) if p.busy.is_none()));
+        assert_eq!(asked(&mut commands), 0);
+        // To start a chat: their profile, where the chat starts.
+        picked_person(new_popup(&mut app, NewStage::Direct));
+        shell(&mut app, ShellCommand::Submit);
+        assert!(matches!(app.modal, Some(Modal::UserInfo(_))));
+    }
+
+    #[test]
+    fn focus_text_moves_from_the_messages_to_the_composer_only() {
+        let (mut app, _commands) = demo();
+        app.focus = Pane::Timeline;
+        shell(&mut app, ShellCommand::FocusText);
+        assert_eq!(app.focus, Pane::Composer);
+        // The room list's field is its filter: the focus stays.
+        app.focus = Pane::Sidebar;
+        shell(&mut app, ShellCommand::FocusText);
+        assert_eq!(app.focus, Pane::Sidebar);
+        // Behind a popup, nothing moves.
+        app.focus = Pane::Timeline;
+        app.modal = Some(Modal::Login(login(0)));
+        shell(&mut app, ShellCommand::FocusText);
+        assert_eq!(app.focus, Pane::Timeline);
+        assert!(matches!(app.modal, Some(Modal::Login(_))));
+    }
+
+    #[test]
+    fn palette_opens_as_its_key_does() {
+        let (mut app, _commands) = demo();
+        shell(&mut app, ShellCommand::Palette);
+        assert!(matches!(app.modal, Some(Modal::Palette(_))));
+        // Over another popup, the action refuses as it does for the key.
+        let (mut app, _commands) = demo();
+        app.modal = Some(Modal::Login(login(0)));
+        shell(&mut app, ShellCommand::Palette);
+        assert!(matches!(app.modal, Some(Modal::Login(_))));
+    }
+
+    #[test]
+    fn debug_never_shows_the_text() {
+        let (mut app, _commands) = demo();
+        app.composer.set_text("my private draft");
+        let shown = format!("{:?}", app.text_focus().unwrap());
+        assert!(
+            shown.contains("16 bytes") && !shown.contains("private"),
+            "{shown}"
+        );
+        app.modal = Some(Modal::Login(login(2)));
+        edit(&mut app, "hunter2", 7);
+        let shown = format!("{:?}", app.text_focus().unwrap());
+        // Not even its length.
+        assert!(
+            shown.contains("<redacted>") && !shown.contains("hunter2"),
+            "{shown}"
+        );
+        assert!(!shown.contains('7'), "{shown}");
+    }
+}

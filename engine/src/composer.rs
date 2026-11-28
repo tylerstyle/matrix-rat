@@ -25,6 +25,34 @@ impl std::fmt::Debug for Composer {
     }
 }
 
+/// What the composer keeps of text put into it: a tab becomes four spaces and other
+/// control characters but the line break go (they have no defined width and would
+/// corrupt the display). Character by character, so what it keeps of the start of a
+/// text is the start of what it keeps of the whole.
+pub fn clean(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '\t' => out.push_str("    "),
+            '\n' => out.push('\n'),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// `at` moved down to the nearest grapheme boundary of `text`, at most its end.
+pub fn floor_grapheme(text: &str, at: usize) -> usize {
+    if at >= text.len() {
+        return text.len();
+    }
+    text.grapheme_indices(true)
+        .take_while(|&(i, _)| i <= at)
+        .last()
+        .map_or(0, |(i, _)| i)
+}
+
 /// One row as displayed. `range` excludes a trailing newline.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VisualLine {
@@ -56,16 +84,12 @@ impl Composer {
     /// grapheme boundary within `text`.
     pub fn set_text_with_cursor(&mut self, text: &str, cursor: usize) {
         self.text = text.to_owned();
-        if cursor >= self.text.len() {
-            self.cursor = self.text.len();
-        } else {
-            self.cursor = self
-                .text
-                .grapheme_indices(true)
-                .take_while(|&(i, _)| i <= cursor)
-                .last()
-                .map_or(0, |(i, _)| i);
-        }
+        self.set_cursor(cursor);
+    }
+
+    /// Places the cursor at `at`, snapped down to a grapheme boundary within the text.
+    pub fn set_cursor(&mut self, at: usize) {
+        self.cursor = floor_grapheme(&self.text, at);
     }
 
     /// Replaces `range` with `with` (sanitized like [`Self::insert`]) and moves the cursor
@@ -73,15 +97,7 @@ impl Composer {
     pub fn replace_range(&mut self, range: Range<usize>, with: &str) {
         let start = range.start.min(self.text.len());
         let end = range.end.min(self.text.len()).max(start);
-        let clean: String = with
-            .chars()
-            .flat_map(|c| match c {
-                '\t' => vec![' '; 4],
-                '\n' => vec!['\n'],
-                c if c.is_control() => vec![],
-                c => vec![c],
-            })
-            .collect();
+        let clean = clean(with);
         self.text.replace_range(start..end, &clean);
         self.cursor = start + clean.len();
     }
@@ -94,15 +110,7 @@ impl Composer {
     /// Inserts at the cursor. Tabs become spaces and other control characters are
     /// dropped: they have no defined width and would corrupt the display.
     pub fn insert(&mut self, s: &str) {
-        let clean: String = s
-            .chars()
-            .flat_map(|c| match c {
-                '\t' => vec![' '; 4],
-                '\n' => vec!['\n'],
-                c if c.is_control() => vec![],
-                c => vec![c],
-            })
-            .collect();
+        let clean = clean(s);
         self.text.insert_str(self.cursor, &clean);
         self.cursor += clean.len();
     }

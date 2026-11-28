@@ -508,11 +508,14 @@ async fn nothing_to_retry_or_discard_is_said() {
     })
     .await
     .expect("both answered");
+    // Each command's work runs as a task of its own (`with_active_timeline`), so the two
+    // answers come in either order.
+    toasts.sort();
     assert_eq!(
         toasts,
         [
-            "Could not retry: nothing waits to be sent here any more",
             "Could not discard: nothing waits to be sent here any more",
+            "Could not retry: nothing waits to be sent here any more",
         ]
     );
 }

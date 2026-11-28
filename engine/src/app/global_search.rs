@@ -197,7 +197,7 @@ impl App {
         }
     }
 
-    fn on_global_search_query_changed(&mut self) {
+    pub(super) fn on_global_search_query_changed(&mut self) {
         self.search_gen += 1;
         let next_gen = self.search_gen;
         let was_searching = {

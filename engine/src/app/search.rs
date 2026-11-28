@@ -192,7 +192,7 @@ impl App {
     }
 
     /// The query changed: go to the newest match.
-    fn search_restart(&mut self) {
+    pub(super) fn search_restart(&mut self) {
         if !matches!(self.modal, Some(Modal::Search(_))) {
             return;
         }

@@ -102,16 +102,18 @@ mod watch;
 /// [`Platform`](engine::Platform)), hands the app its input and
 /// the worker's events, draws it with [`draw`](engine::draw), and carries out what it
 /// asks: [`OsRequest`](engine::OsRequest)s, the notices
-/// ([`ReadyNotices`](engine::ReadyNotices)), the window title, the text to copy.
+/// ([`ReadyNotices`](engine::ReadyNotices)), the window title, the text to copy. A shell
+/// with a text field of its own mirrors [`App::text_focus`](engine::App::text_focus) in
+/// it and hands back what is typed there as [`InputEvent::Edit`](engine::InputEvent::Edit).
 /// `App`'s `pub` methods are exactly that; what only the terminal can carry out
 /// (players, recorders, programs, the editor, the clipboard's tools, the pictures'
 /// escape codes) stays the crate's.
 pub mod engine {
-    pub use crate::app::{App, OsRequest, ReadyNotices};
+    pub use crate::app::{App, EnterHint, OsRequest, ReadyNotices, TextFocus, TextKind};
     pub use crate::config::Config;
     pub use crate::input::{
         InputEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MediaKeyCode, ModifierKeyCode,
-        MouseButton, MouseEvent, MouseEventKind,
+        MouseButton, MouseEvent, MouseEventKind, ShellCommand,
     };
     pub use crate::matrix::{
         MatrixEvent, MatrixHandle, Notice, SecretStoreMode, WorkerOptions, spawn_with,

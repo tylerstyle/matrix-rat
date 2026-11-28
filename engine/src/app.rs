@@ -35,6 +35,7 @@ mod safety;
 mod saved;
 pub mod search;
 mod spaces;
+mod text_field;
 mod thread;
 mod thread_list;
 mod title;
@@ -44,6 +45,7 @@ mod voice;
 
 pub use attach::AttachState;
 pub use playback::{AudioState, AudioView};
+pub use text_field::{EnterHint, TextFocus, TextKind};
 pub use voice::{RecordingView, TakePhase};
 
 use std::path::PathBuf;
@@ -166,6 +168,8 @@ pub struct TimelineState {
     pub reveal_unread: bool,
     /// Visible rows, as of the last draw.
     pub page: usize,
+    /// The selected message was drawn in the last frame (used by the height refit).
+    pub selected_in_view: bool,
     /// Set by the draw when the oldest loaded message is on screen.
     pub want_older: bool,
     pub loading_older: bool,
@@ -217,6 +221,7 @@ impl std::fmt::Debug for TimelineState {
             .field("reveal_selected", &self.reveal_selected)
             .field("reveal_unread", &self.reveal_unread)
             .field("page", &self.page)
+            .field("selected_in_view", &self.selected_in_view)
             .field("want_older", &self.want_older)
             .field("loading_older", &self.loading_older)
             .field("reached_start", &self.reached_start)
@@ -4632,6 +4637,21 @@ impl App {
                 } else {
                     self.on_paste(&text);
                 }
+                self.update_typing();
+                self.note_draft();
+            }
+            InputEvent::Edit { mut text, cursor } => {
+                // Typed into the shell's own field: what typing runs after runs only
+                // if the draft changed (no typing notice for a moved caret).
+                if self.on_edit(&text, cursor) {
+                    self.update_typing();
+                    self.note_draft();
+                }
+                // It may have been a password.
+                zeroize::Zeroize::zeroize(&mut text);
+            }
+            InputEvent::Shell(command) => {
+                self.on_shell(command);
                 self.update_typing();
                 self.note_draft();
             }
@@ -11272,7 +11292,7 @@ mod tests {
         app.focus = Pane::Composer;
         type_text(&mut app, "my private draft @Ali");
         assert!(app.complete.active.is_some());
-        shown.push(format!("{app:?}"));
+        shown.push(format!("{app:?} {:?}", app.text_focus()));
         app.on_event(key(KeyCode::Esc));
 
         // One popup after another; where it takes text, something is typed into it.
@@ -11301,13 +11321,13 @@ mod tests {
             if takes_text {
                 type_text(&mut app, "needle");
             }
-            shown.push(format!("{app:?}"));
+            shown.push(format!("{app:?} {:?}", app.text_focus()));
         }
         app.modal = Some(Modal::Settings(SettingsMenu {
             editing: Some(LineEdit::from("/home/alice/elsewhere")),
             ..SettingsMenu::default()
         }));
-        shown.push(format!("{app:?}"));
+        shown.push(format!("{app:?} {:?}", app.text_focus()));
         app.modal = Some(Modal::Login(LoginForm::reauth(
             crate::matrix::ReauthTarget {
                 homeserver: "https://private.example.org".into(),
@@ -11319,7 +11339,7 @@ mod tests {
             "Session of @self-secret expired".into(),
         )));
         type_text(&mut app, "typed into the password");
-        shown.push(format!("{app:?}"));
+        shown.push(format!("{app:?} {:?}", app.text_focus()));
 
         // A waiting voice note, a draft playback, and a running recording with private
         // folders/commands: none of them leak into Debug.
@@ -11352,11 +11372,11 @@ mod tests {
         assert_eq!(app.attachments().len(), 1);
         app.perform(Action::PlayVoiceNote);
         let _play_req = app.take_audio_start().expect("draft player request");
-        shown.push(format!("{app:?}"));
+        shown.push(format!("{app:?} {:?}", app.text_focus()));
         app.stop_audio();
         app.perform(Action::RecordVoice);
         let _rec_req = app.take_record_start().expect("recording request");
-        shown.push(format!("{app:?}"));
+        shown.push(format!("{app:?} {:?}", app.text_focus()));
         app.cancel_recording();
         let _ = app.clear_attachments();
         let _ = std::fs::remove_dir_all(&voice_dir);
@@ -11368,7 +11388,7 @@ mod tests {
         app.timeline.selected = Some(1);
         app.perform(Action::OpenThread);
         assert!(app.threads.open.is_some());
-        shown.push(format!("{app:?}"));
+        shown.push(format!("{app:?} {:?}", app.text_focus()));
 
         let all = shown.join("\n");
         for popup in [
@@ -11395,6 +11415,11 @@ mod tests {
         assert!(all.contains("title_written: Some(\"matrix-rat"), "{all}");
         assert!(all.contains("found: Found {"), "{all}");
         assert!(all.contains("bookmarks: SavedState {"), "{all}");
+        // What a shell's own text field is told, for the composer, the popups' fields
+        // and a password.
+        assert!(all.contains("TextFocus { kind: Composer"), "{all}");
+        assert!(all.contains("TextFocus { kind: Line"), "{all}");
+        assert!(all.contains("TextFocus { kind: Secret"), "{all}");
         for text in &shown {
             for private in PRIVATE {
                 assert!(!text.contains(private), "{private} in {text}");
