@@ -1,6 +1,7 @@
-//! Sending files: read and prepared off the worker's loop, then handed to the SDK's
-//! send queue, which shows them in the timeline at once, uploads (encrypting in
-//! encrypted rooms), reports progress and keeps what failed for another try.
+//! Sending files: read (from a path) or taken as they are (bytes the browser holds) and
+//! prepared off the worker's loop, then handed to the SDK's send queue, which shows them
+//! in the timeline at once, uploads (encrypting in encrypted rooms), reports progress
+//! and keeps what failed for another try.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -17,6 +18,7 @@ use matrix_sdk_ui::timeline::{AttachmentConfig, AttachmentSource, Timeline};
 use tokio::sync::mpsc::UnboundedSender;
 
 use super::MatrixEvent;
+use crate::files::Source;
 use crate::format::Outgoing;
 use crate::logsafe;
 use crate::rt::{self, JoinSet};
@@ -83,23 +85,38 @@ impl VoiceMeta {
 /// that the details of a recording can never end up with another file.
 #[derive(Clone)]
 pub struct OutgoingFile {
-    pub path: PathBuf,
+    /// A path (the terminal), or bytes in memory (the browser).
+    pub source: Source,
     pub voice: Option<VoiceMeta>,
 }
 
-/// Hand-written: a path can say a lot about the user.
+/// Hand-written: a path or a name can say a lot about the user; bytes as a length only.
 impl std::fmt::Debug for OutgoingFile {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self.voice {
-            Some(_) => "OutgoingFile(voice)",
-            None => "OutgoingFile",
-        })
+        let voice = self.voice.is_some();
+        match &self.source {
+            Source::Path(_) if voice => f.write_str("OutgoingFile(voice)"),
+            Source::Path(_) => f.write_str("OutgoingFile"),
+            Source::Bytes { data, .. } if voice => {
+                write!(f, "OutgoingFile({} bytes, voice)", data.len())
+            }
+            Source::Bytes { data, .. } => write!(f, "OutgoingFile({} bytes)", data.len()),
+        }
+    }
+}
+
+impl From<Source> for OutgoingFile {
+    fn from(source: Source) -> Self {
+        Self {
+            source,
+            voice: None,
+        }
     }
 }
 
 impl From<PathBuf> for OutgoingFile {
     fn from(path: PathBuf) -> Self {
-        Self { path, voice: None }
+        Source::Path(path).into()
     }
 }
 
@@ -107,7 +124,7 @@ impl From<PathBuf> for OutgoingFile {
 #[cfg(test)]
 impl PartialEq<PathBuf> for OutgoingFile {
     fn eq(&self, path: &PathBuf) -> bool {
-        self.path == *path
+        self.source.path() == Some(path.as_path())
     }
 }
 
@@ -266,17 +283,17 @@ fn caption_content(
     }
 }
 
-/// A file read and ready for the SDK, under the name the user is told about it; or
-/// why it cannot be sent, as a sentence for the user. Reads the file: not for the
-/// worker's loop.
+/// A file read (or taken from memory) and ready for the SDK, under the name the user
+/// is told about it; or why it cannot be sent, as a sentence for the user. Reads the
+/// file, decodes a picture: not for the worker's loop.
 fn ready(
     file: OutgoingFile,
     limit: Option<u64>,
 ) -> Result<(String, AttachmentSource, mime::Mime, AttachmentConfig), String> {
     let prepared = match file.voice {
         // The file of a recording has a name of this app's making.
-        Some(_) => upload::prepare_as(&file.path, VOICE_TOLD.to_owned(), limit)?,
-        None => upload::prepare(&file.path, limit)?,
+        Some(_) => upload::prepare_source_as(&file.source, VOICE_TOLD.to_owned(), limit)?,
+        None => upload::prepare_source(&file.source, limit)?,
     };
     let told = match file.voice {
         Some(_) => VOICE_TOLD_WITHIN.to_owned(),
@@ -629,7 +646,7 @@ mod tests {
         let files = vec![
             OutgoingFile::from(plain.clone()),
             OutgoingFile {
-                path: recording.clone(),
+                source: Source::Path(recording.clone()),
                 voice: Some(voice.clone()),
             },
         ];
@@ -671,7 +688,7 @@ mod tests {
         // A recording that cannot be read or sent is not called by its file's name.
         let failed = |path: &std::path::Path, limit| {
             let file = OutgoingFile {
-                path: path.to_owned(),
+                source: Source::Path(path.to_owned()),
                 voice: Some(voice.clone()),
             };
             match super::ready(file, limit) {
@@ -688,6 +705,64 @@ mod tests {
         );
         assert!(!large.contains("song"), "{large}");
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Bytes in memory (the browser's) go out as a file read from disk does: under the
+    /// name they are shown with, their type, a picture with its size and small version;
+    /// with voice details as a voice message under the fixed name.
+    #[test]
+    fn files_from_bytes_go_out_as_files_from_disk_do() {
+        let bytes = |name: &str, mime: &str, data: Vec<u8>| -> OutgoingFile {
+            Source::Bytes {
+                name: name.to_owned(),
+                mime: mime.to_owned(),
+                data: data.into(),
+            }
+            .into()
+        };
+        let png = crate::upload::tests::png(1200, 700);
+        let (told, source, mime, config) =
+            ready(bytes("photos/../cat.png", "image/png", png.clone()), None).unwrap();
+        assert_eq!(told, "cat.png");
+        assert_eq!(mime, mime::IMAGE_PNG);
+        assert!(matches!(
+            source,
+            AttachmentSource::Data { ref filename, ref bytes } if filename == "cat.png" && *bytes == png
+        ));
+        let Some(AttachmentInfo::Image(info)) = config.info else {
+            panic!("not a picture");
+        };
+        assert_eq!((info.width, info.height), (UInt::new(1200), UInt::new(700)));
+        assert!(config.thumbnail.is_some());
+
+        let (told, _, mime, config) =
+            ready(bytes("notes.txt", "", b"some notes".to_vec()), None).unwrap();
+        assert_eq!(
+            (told.as_str(), mime.essence_str()),
+            ("notes.txt", "text/plain")
+        );
+        assert!(matches!(config.info, Some(AttachmentInfo::File(_))));
+        // The server's limit.
+        let refused = ready(bytes("notes.txt", "", b"some notes".to_vec()), Some(4));
+        assert!(refused.is_err_and(|reason| reason.starts_with("notes.txt is too large")));
+
+        // With voice details: a voice message, never called by the name it came with.
+        let mut voice = bytes("my-secret-recording.ogg", "audio/ogg", ogg(40));
+        voice.voice = Some(VoiceMeta {
+            duration: Duration::from_secs(2),
+            waveform: vec![512; 4],
+        });
+        assert_eq!(format!("{voice:?}"), "OutgoingFile(40 bytes, voice)");
+        let (told, source, _, config) = ready(voice, None).unwrap();
+        assert_eq!(told, "the voice message");
+        assert!(matches!(
+            source,
+            AttachmentSource::Data { ref filename, .. } if filename == "voice-message.ogg"
+        ));
+        assert!(matches!(config.info, Some(AttachmentInfo::Voice(_))));
+        // A length only, never the name or the content.
+        let plain = bytes("secret-plan.pdf", "application/pdf", b"%PDF".to_vec());
+        assert_eq!(format!("{plain:?}"), "OutgoingFile(4 bytes)");
     }
 
     #[test]
@@ -923,6 +998,158 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// Files the browser holds in memory (`Source::Bytes`, web phase 2 step 8) go out
+    /// as files read from disk do: a text file and a picture, under the names they
+    /// are shown with (the folder a browser may put before them is dropped), with
+    /// their size, the picture's pixel size and a small version, and content that can
+    /// be fetched back. Setup as for [`files_are_sent_and_arrive`].
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs a local homeserver"]
+    async fn files_from_bytes_are_sent_and_arrive() {
+        let homeserver = std::env::var("MATRIX_RAT_TEST_HOMESERVER")
+            .unwrap_or_else(|_| "http://127.0.0.1:6167".to_owned());
+        let username = std::env::var("MATRIX_RAT_TEST_USER").expect("MATRIX_RAT_TEST_USER");
+        let password = std::env::var("MATRIX_RAT_TEST_PASSWORD").expect("MATRIX_RAT_TEST_PASSWORD");
+        let root =
+            std::env::temp_dir().join(format!("matrix-rat-upload-bytes-{}", std::process::id()));
+        let paths = Paths {
+            config_dir: root.join("config"),
+            data_dir: root.join("data"),
+            log_dir: root.join("log"),
+            runtime_dir: root.join("run"),
+            profile: "it".into(),
+        };
+        paths.create_dirs().unwrap();
+
+        // Nothing of these is on disk: they are bytes, as the browser hands them over.
+        let text_name = format!("memo-{}.txt", std::process::id());
+        let text_content = format!(
+            "a memo held in memory\nby test run {}\n",
+            std::process::id()
+        );
+        let picture_name = format!("sketch-{}.png", std::process::id());
+        let png = crate::upload::tests::png(1200, 700);
+        let bytes = |name: String, mime: &str, data: &[u8]| -> OutgoingFile {
+            Source::Bytes {
+                name,
+                mime: mime.to_owned(),
+                data: data.into(),
+            }
+            .into()
+        };
+        let files = vec![
+            bytes(
+                format!("Documents/{text_name}"),
+                "text/plain",
+                text_content.as_bytes(),
+            ),
+            // No type from the browser: the content tells.
+            bytes(picture_name.clone(), "", &png),
+        ];
+        let caption = format!("the bytes caption {}", std::process::id());
+
+        let (handle, mut events) = spawn(paths);
+        handle.send(MatrixCmd::LoginPassword {
+            homeserver,
+            username,
+            password: password.into(),
+        });
+
+        let wait = async {
+            let mut room_id = None;
+            let mut files = Some(files);
+            let mut fetched = false;
+            loop {
+                match events.recv().await.expect("worker stopped") {
+                    MatrixEvent::LoginFailed(err)
+                    | MatrixEvent::Error(err)
+                    | MatrixEvent::ActionFailed(err) => panic!("{err}"),
+                    MatrixEvent::FilesNotSent { reason, .. } => panic!("not sent: {reason}"),
+                    MatrixEvent::Rooms(rooms) if room_id.is_none() => {
+                        let joined = rooms.iter().find(|r| !r.is_pending());
+                        if let Some(room) = joined {
+                            room_id = Some(room.id.clone());
+                            handle.send(MatrixCmd::OpenRoom {
+                                room_id: room.id.clone(),
+                                generation: 1,
+                            });
+                            let files = files.take().unwrap();
+                            let listed = format!("{files:?}");
+                            let command = MatrixCmd::SendFiles {
+                                send: 0,
+                                room_id: room.id.clone(),
+                                files,
+                                caption: Some(crate::format::parse(&caption)),
+                                reply_to: None,
+                            };
+                            // Neither the names, the content nor the caption may reach
+                            // a log.
+                            let debug = format!("{command:?} {listed}");
+                            assert!(!debug.contains("memo-") && !debug.contains("sketch-"));
+                            assert!(!debug.contains("held in memory") && !debug.contains(&caption));
+                            handle.send(command);
+                        }
+                    }
+                    MatrixEvent::Timeline {
+                        generation: 1,
+                        messages,
+                        ..
+                    } => {
+                        let file = messages
+                            .iter()
+                            .find(|m| m.file.as_ref().is_some_and(|f| f.name == text_name));
+                        let picture = messages
+                            .iter()
+                            .find(|m| m.image.as_ref().is_some_and(|i| i.name == picture_name));
+                        let (Some(file), Some(picture)) = (file, picture) else {
+                            continue;
+                        };
+                        let sent = |m: &crate::model::Message| {
+                            m.state == SendState::Sent
+                                && m.own
+                                && matches!(m.item, Some(ItemRef::Event(_)))
+                        };
+                        if !sent(file) || !sent(picture) || fetched {
+                            continue;
+                        }
+                        let attached = file.file.as_ref().unwrap();
+                        assert_eq!(attached.size, Some(text_content.len() as u64));
+                        assert!(attached.key.starts_with("mxc://"));
+                        assert!(file.body.contains(&caption), "{}", file.body);
+                        let image = picture.image.as_ref().unwrap();
+                        assert_eq!(image.size, Some(png.len() as u64));
+                        assert_eq!(image.dimensions, Some((1200, 700)));
+                        let ImageSource::Matrix(media) = &image.source else {
+                            panic!("not a Matrix source");
+                        };
+                        assert!(media.thumbnail.is_some(), "no small version was sent");
+                        fetched = true;
+                        handle.send(MatrixCmd::FetchImage {
+                            key: image.key.clone(),
+                            media: media.clone(),
+                            size: image.size,
+                            full: true,
+                        });
+                    }
+                    MatrixEvent::Image {
+                        full: true, result, ..
+                    } => {
+                        let decoded = result.expect("the sent picture could not be loaded");
+                        return decoded.original;
+                    }
+                    _ => {}
+                }
+            }
+        };
+        let whole = tokio::time::timeout(Duration::from_secs(60), wait)
+            .await
+            .expect("timed out waiting for the files sent from bytes");
+        assert_eq!(whole, (1200, 700));
+        handle.send(MatrixCmd::Shutdown);
+        while events.recv().await.is_some() {}
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     /// Sends a small file as a voice message through the worker and waits until the
     /// server has it: the event says it is a voice message, how long it is and how
     /// loud along the way, under the fixed name; and this app reads it back as one.
@@ -990,7 +1217,7 @@ mod tests {
                                 send: 1,
                                 room_id: room.id.clone(),
                                 files: vec![OutgoingFile {
-                                    path: path.clone(),
+                                    source: Source::Path(path.clone()),
                                     voice: Some(VoiceMeta {
                                         duration,
                                         waveform: waveform.clone(),

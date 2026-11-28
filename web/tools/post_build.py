@@ -45,8 +45,8 @@ tag = (
     f'integrity="{sri(code.encode())}" crossorigin="anonymous"></script>'
 )
 html = html[: match.start()] + tag + html[match.end() :]
-if re.search(r"<script(?![^>]*\ssrc=)[^>]*>", html):
+if re.search(r"<script(?![^>]*\ssrc=)[^>]*>", html, re.I):
     fail("an inline script is left")
-if "<style" in html:
+if re.search(r"<style\b", html, re.I):
     fail("an inline style element is left")
 html_file.write_text(html)

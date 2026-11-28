@@ -2375,6 +2375,7 @@ fn draw_setting_subview(frame: &mut Frame, app: &mut App, area: Rect, info: &mut
             focus,
             error,
             notice,
+            ..
         } => {
             draw_picture_subview(
                 frame,
@@ -2595,13 +2596,19 @@ fn draw_picture_subview(
     let Some(rect) = centered(area, 68, 13) else {
         return;
     };
+    // In the browser the field is the file picker's: a tap or Enter opens it.
+    let browser = app.platform.is_browser();
     let inner = popup(
         frame,
         app,
         area,
         rect,
         "Room picture",
-        "Tab path/focus · Enter apply · Esc back",
+        if browser {
+            "Tab focus · Enter apply · Esc back"
+        } else {
+            "Tab path/focus · Enter apply · Esc back"
+        },
     );
     if inner.width < 14 || inner.height < 7 {
         return;
@@ -2636,23 +2643,33 @@ fn draw_picture_subview(
         draw_avatar(frame, &mut app.images, theme, url, avatar, false);
     }
 
+    let field_row = row(inner, 2);
     let (cursor, input_rect) = field(
         frame,
         theme,
-        row(inner, 2),
-        "Image path",
+        field_row,
+        if browser { "Picture" } else { "Image path" },
         path,
         false,
         !busy && focus == 0,
     );
+    // Nothing is typed into the picker's field.
+    let cursor = cursor.filter(|_| !browser);
     if !busy {
+        // In the browser the whole row, its label too, as the hint below says; the
+        // terminal's field is its value, where a click places the cursor.
+        let target = if browser { field_row } else { input_rect };
         app.hits
-            .add(input_rect, HitId::Input(InputTarget::RoomSettingAvatar));
+            .add(target, HitId::Input(InputTarget::RoomSettingAvatar));
     }
     frame.render_widget(
         Line::from(Span::styled(
             fit(
-                "Drop an image file or press Tab inside Image path to complete.",
+                if browser {
+                    "Tap Picture to choose an image, or drop one here."
+                } else {
+                    "Drop an image file or press Tab inside Image path to complete."
+                },
                 room,
             ),
             theme.style(Role::Muted),

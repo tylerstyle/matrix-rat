@@ -41,13 +41,17 @@ pub struct KeyDown<'a> {
 /// - Meta (Cmd) chords stay the browser's: copy, paste, tabs.
 /// - Ctrl with a letter is the lower-case letter with `CONTROL`, also where the layout
 ///   puts another letter there (Ctrl-C on a Russian layout).
-/// - Alt with a letter or a digit is taken from `code`: macOS puts the character the
-///   Option key composes into `key` (Option-R gives "®").
+/// - Alt with a Latin letter or a digit in `key` is that, in lower case (Alt-A on an
+///   AZERTY keyboard, where A is on `KeyQ`); with any other character it is taken from
+///   `code`: macOS puts the character the Option key composes into `key` (Option-R
+///   gives "®"), another script its own letter.
 /// - AltGr is the character it makes, with no Ctrl or Alt.
 /// - Shift stays on a character, as a terminal reports it (the key map ignores it there);
 ///   Shift-Tab is `BackTab`.
 pub fn key_event(down: &KeyDown) -> Option<KeyEvent> {
     let composing = down.composing || down.key_code == 229;
+    // Step 13: macOS's Option-E, -U, -N and -I send `key` "Dead" with `altKey` (the
+    // accent they start): with Alt and no AltGr or composition they are Alt-E and so on.
     if composing || matches!(down.key, "Dead" | "Process" | "Unidentified" | "") {
         return None;
     }
@@ -129,7 +133,11 @@ fn char_key(down: &KeyDown, typed: char) -> (KeyCode, KeyModifiers) {
     }
     let modifiers = held(down);
     let typed = if down.alt {
-        from_code(down.code).unwrap_or(typed)
+        Some(typed)
+            .filter(char::is_ascii_alphanumeric)
+            .map(|typed| typed.to_ascii_lowercase())
+            .or_else(|| from_code(down.code))
+            .unwrap_or(typed)
     } else if down.ctrl {
         letter(down).unwrap_or(typed)
     } else {
@@ -341,7 +349,7 @@ mod tests {
     }
 
     #[test]
-    fn alt_with_a_letter_or_digit_comes_from_the_keys_place() {
+    fn alt_with_a_letter_or_digit_is_the_layouts_or_else_the_keys_place() {
         let alt = |key, code| KeyDown {
             alt: true,
             ..down(key, code)
@@ -358,6 +366,17 @@ mod tests {
             ..alt("R", "KeyR")
         };
         assert_eq!(key_event(&shifted), press(KeyCode::Char('r'), ALT | SHIFT));
+        // AZERTY: A is where QWERTY has Q, and Alt-A is Alt-A (attach), not Alt-Q.
+        assert_eq!(key_event(&alt("a", "KeyQ")), press(KeyCode::Char('a'), ALT));
+        // Dvorak: R is on KeyO.
+        assert_eq!(key_event(&alt("r", "KeyO")), press(KeyCode::Char('r'), ALT));
+        // AZERTY's digits are on Shift: Alt and the 1 key types "&", and is Alt-1.
+        assert_eq!(
+            key_event(&alt("&", "Digit1")),
+            press(KeyCode::Char('1'), ALT)
+        );
+        // Russian: the letter on KeyR is "к", and Alt with it is Alt-R.
+        assert_eq!(key_event(&alt("к", "KeyR")), press(KeyCode::Char('r'), ALT));
         // Not a letter or digit: as typed.
         assert_eq!(
             key_event(&alt(".", "Period")),

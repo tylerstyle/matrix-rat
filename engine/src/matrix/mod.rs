@@ -371,8 +371,8 @@ pub enum MatrixCmd {
         root: String,
         command: Box<MatrixCmd>,
     },
-    /// Send files from disk, in order. They show up in the timeline at once and upload
-    /// in the background.
+    /// Send files, from disk or from memory, in order. They show up in the timeline at
+    /// once and upload in the background.
     SendFiles {
         /// The app's number for this send; the answer carries it.
         send: u64,
@@ -472,9 +472,9 @@ pub enum MatrixCmd {
     SetOwnDisplayName {
         name: Option<String>,
     },
-    /// Uploads and sets a new account avatar picture from disk.
+    /// Uploads and sets a new account avatar picture, from disk or from memory.
     SetOwnAvatar {
-        path: std::path::PathBuf,
+        source: crate::files::Source,
     },
     /// Clears the account's avatar picture.
     RemoveOwnAvatar,
@@ -687,7 +687,8 @@ impl MatrixCmd {
                 "SetOwnDisplayName",
                 vec![Some(format!("clear: {}", name.is_none()))],
             ),
-            Self::SetOwnAvatar { .. } => ("SetOwnAvatar", vec![]),
+            // A path or bytes: which, and how many bytes.
+            Self::SetOwnAvatar { source } => ("SetOwnAvatar", vec![Some(format!("{source:?}"))]),
             Self::RemoveOwnAvatar => ("RemoveOwnAvatar", vec![]),
             Self::SearchDirectory {
                 generation, server, ..
@@ -2420,8 +2421,8 @@ impl Worker {
                     Some(MatrixCmd::SetOwnDisplayName { name }) => {
                         people_mgr.set_display_name(name);
                     }
-                    Some(MatrixCmd::SetOwnAvatar { path }) => {
-                        people_mgr.set_avatar(path);
+                    Some(MatrixCmd::SetOwnAvatar { source }) => {
+                        people_mgr.set_avatar(source);
                     }
                     Some(MatrixCmd::RemoveOwnAvatar) => {
                         people_mgr.remove_avatar();
@@ -2900,6 +2901,29 @@ mod tests {
             command.describe(),
             "SendFiles(!room:example.org, 2 files, 1 voice)"
         );
+        // From memory (the browser): a length, no name, no content.
+        let secret = crate::files::Source::Bytes {
+            name: "secret-plan.pdf".into(),
+            mime: "application/pdf".into(),
+            data: b"the secret plan".to_vec().into(),
+        };
+        let command = MatrixCmd::SendFiles {
+            send: 8,
+            room_id: "!room:example.org".into(),
+            files: vec![secret.clone().into()],
+            caption: None,
+            reply_to: None,
+        };
+        assert_eq!(format!("{command:?}"), "SendFiles(1 files)");
+        if let MatrixCmd::SendFiles { files, .. } = &command {
+            assert_eq!(format!("{files:?}"), "[OutgoingFile(15 bytes)]");
+        }
+        let command = MatrixCmd::SetOwnAvatar { source: secret };
+        assert_eq!(format!("{command:?}"), "SetOwnAvatar(Bytes(15 bytes))");
+        let command = MatrixCmd::SetOwnAvatar {
+            source: std::path::PathBuf::from("/home/someone/secret-face.png").into(),
+        };
+        assert_eq!(format!("{command:?}"), "SetOwnAvatar(Path)");
         // A sound to transcribe: its number, and no reason as anything worded it.
         let event = MatrixEvent::SpeechFetched {
             id: 3,

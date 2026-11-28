@@ -36,11 +36,16 @@ pub(crate) fn log_kind(kind: &str) {
     web_sys::console::log_1(&JsValue::from_str(&format!("matrix-rat: {kind}")));
 }
 
-/// The page's address as it is now (`location.href`), to load it again.
+/// The page's address as it is now (`location.href`) without its `#fragment`, to load
+/// it again: a link to the same address with a fragment would only scroll.
 pub(crate) fn address() -> String {
-    window()
+    let href = window()
         .and_then(|window| window.location().href().ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    match href.split_once('#') {
+        Some((page, _)) => page.to_owned(),
+        None => href,
+    }
 }
 
 /// The address's query, with its `?` (`location.search`).
@@ -293,7 +298,8 @@ pub(crate) fn copy(text: &str) {
     };
     match write.call1(&clipboard, &JsValue::from_str(text)) {
         Ok(promise) => {
-            let promise = Promise::from(promise);
+            // `resolve`, in case a browser gives no promise back.
+            let promise = Promise::resolve(&promise);
             wasm_bindgen_futures::spawn_local(async move {
                 if JsFuture::from(promise).await.is_err() {
                     log_kind("the browser refused to copy");

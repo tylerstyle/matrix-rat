@@ -40,6 +40,8 @@ pub fn start() {
         dom::fonts_loaded().await;
         // The page's listeners hold the shell from here on, for the page's whole life.
         if let Err(kind) = Shell::start(demo) {
+            // The listeners installed before it failed do nothing more.
+            STOPPED.store(true, Ordering::Relaxed);
             dom::log_kind(kind);
             dom::show_stopped("matrix-rat could not start.");
         }

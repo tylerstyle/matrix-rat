@@ -357,13 +357,18 @@ impl App {
                             "Turn on",
                             Go,
                         ),
-                        SettingSubview::Picture { path, focus: 0, .. } => line(
-                            T::RoomSettingAvatar,
-                            path,
-                            "Image path",
-                            "Set picture",
-                            Done,
-                        ),
+                        // In the browser the field is the file picker's: nothing to type.
+                        SettingSubview::Picture { path, focus: 0, .. }
+                            if !self.platform.is_browser() =>
+                        {
+                            line(
+                                T::RoomSettingAvatar,
+                                path,
+                                "Image path",
+                                "Set picture",
+                                Done,
+                            )
+                        }
                         SettingSubview::Addresses {
                             input, focus: 0, ..
                         } if info.setting_editable(RoomSetting::Addresses) => {
@@ -408,7 +413,8 @@ impl App {
                         "Save name",
                         Done,
                     ),
-                    OwnProfilePopup::AVATAR_PATH => line(
+                    // In the browser the field is the file picker's: nothing to type.
+                    OwnProfilePopup::AVATAR_PATH if !self.platform.is_browser() => line(
                         T::OwnProfileAvatar,
                         &form.avatar_path,
                         "Avatar file",
@@ -1884,6 +1890,7 @@ mod tests {
                         focus: 0,
                         error: Some("not a picture".into()),
                         notice: Some("ready".into()),
+                        picked: None,
                     });
                 },
                 kind: LINE,

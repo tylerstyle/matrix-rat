@@ -424,7 +424,8 @@ fn carry_out(requests: Vec<OsRequest>, notice_icons: &icon_cache::IconCache) {
             OsRequest::Open(target) => open_in_browser(&target),
             OsRequest::RaiseWindow(command) => crate::focus::raise_window(&command),
             OsRequest::ClearNoticeIcons => notice_icons.clear(),
-            OsRequest::RequestNotificationPermission => {}
+            // Never asked here: the terminal takes paths, and has no such permission.
+            OsRequest::RequestNotificationPermission | OsRequest::PickFiles { .. } => {}
             // The browser's: the terminal's app never asks for them.
             OsRequest::Navigate(_) | OsRequest::Reload => {}
         }

@@ -1,5 +1,6 @@
 //! Attaching files to a message: dropped or pasted paths, the `/upload` command with
-//! Tab completion, and the files waiting in the composer until Enter sends them.
+//! Tab completion (in the browser: its file picker, and the files it hands over,
+//! `App::on_files`), and the files waiting in the composer until Enter sends them.
 
 use std::collections::HashMap;
 
@@ -13,7 +14,7 @@ use crate::matrix::MatrixCmd;
 #[cfg(test)]
 use crate::model::RoomKind;
 use crate::model::{ItemRef, Message, OWN_NAME};
-use crate::upload::{self, Chosen};
+use crate::upload::{self, Chosen, Source};
 
 /// Where files wait: a room, or one thread of it (room id and what names the thread).
 /// Like drafts, they belong to the conversation they were attached in.
@@ -159,8 +160,12 @@ impl AttachState {
             return;
         }
         let pending = &self.pending;
-        let waits =
-            |path: &std::path::Path| pending.values().flatten().any(|file| file.path == path);
+        let waits = |path: &std::path::Path| {
+            pending
+                .values()
+                .flatten()
+                .any(|file| file.path() == Some(path))
+        };
         self.pasted.retain(|picture| waits(picture.path()));
         self.voices.retain(|voice| waits(voice.path()));
     }
@@ -170,8 +175,9 @@ impl AttachState {
         !self.handed.is_empty()
     }
 
-    /// The voice message recorded here that waits in the file `path`, if it is one.
-    pub fn voice(&self, path: &std::path::Path) -> Option<&super::voice::VoiceNote> {
+    /// The voice message recorded here that waits as `file`, if it is one.
+    pub fn voice(&self, file: &Chosen) -> Option<&super::voice::VoiceNote> {
+        let path = file.path()?;
         self.voices.iter().find(|voice| voice.path() == path)
     }
 
@@ -179,7 +185,7 @@ impl AttachState {
     #[cfg(any(not(target_family = "wasm"), test))]
     pub(super) fn add_voice(&mut self, scope: Scope, voice: super::voice::VoiceNote, size: u64) {
         self.pending.entry(scope).or_default().push(Chosen {
-            path: voice.path().to_owned(),
+            source: Source::Path(voice.path().to_owned()),
             name: super::voice::VOICE_NAME.to_owned(),
             size,
         });
@@ -232,7 +238,7 @@ impl App {
         let mut refusal = None;
         for file in files {
             let waiting = self.attach.pending.entry(scope.clone()).or_default();
-            if waiting.iter().any(|other| other.path == file.path) {
+            if waiting.iter().any(|other| other.source == file.source) {
                 refusal = Some(format!("{} is already attached", file.name));
             } else if let Some(reason) = upload::too_large(&file.name, file.size, self.attach.limit)
             {
@@ -254,6 +260,10 @@ impl App {
     /// A paste that is nothing but the paths of existing files (what a terminal types
     /// when files are dropped on it) attaches them. False: it is text.
     pub(super) fn attach_pasted(&mut self, text: &str) -> bool {
+        // In the browser no pasted text names a file: files come through `on_files`.
+        if self.platform.is_browser() {
+            return false;
+        }
         // Where no file can be attached (an edit, an invitation or pending knock), a path is text.
         let pending = self.room().is_none_or(|room| room.is_pending());
         if pending || matches!(self.compose_mode, ComposeMode::Edit(_)) {
@@ -284,7 +294,9 @@ impl App {
             && index < waiting.len()
         {
             let removed = waiting.remove(index);
-            self.stop_draft_audio_for(&removed.path);
+            if let Some(path) = removed.path() {
+                self.stop_draft_audio_for(path);
+            }
             self.attach.sweep();
         }
     }
@@ -309,7 +321,8 @@ impl App {
     }
 
     /// Alt-A and the paperclip: starts an `/upload` command. A draft that is being
-    /// written comes back when the file is chosen, as its caption.
+    /// written comes back when the file is chosen, as its caption. In the browser: its
+    /// file picker, and the draft stays where it is.
     pub(super) fn begin_attach(&mut self) {
         if !self.can_attach() {
             return;
@@ -318,6 +331,10 @@ impl App {
             return;
         };
         self.set_focus(Pane::Composer);
+        if self.platform.is_browser() {
+            self.pick_files(false, true);
+            return;
+        }
         if upload::command_argument(self.composer.text()).is_some() {
             return;
         }
@@ -379,6 +396,12 @@ impl App {
         if !self.can_attach() {
             return true;
         }
+        // No path names a file in the browser: the command asks for its picker.
+        if self.platform.is_browser() {
+            self.restore_draft();
+            self.pick_files(false, true);
+            return true;
+        }
         match upload::command_files(argument) {
             Ok(files) => {
                 let wanted = files.len();
@@ -419,8 +442,12 @@ impl App {
         }
     }
 
-    /// Tab in an `/upload` command completes the path. False anywhere else.
+    /// Tab in an `/upload` command completes the path. False anywhere else, and in the
+    /// browser, where no path names a file (the command opens its file picker).
     fn complete_upload_path(&mut self) -> bool {
+        if self.platform.is_browser() {
+            return false;
+        }
         let text = self.composer.text().to_owned();
         let Some(argument) = upload::command_argument(&text) else {
             return false;
@@ -503,14 +530,20 @@ impl App {
         // sent unless all of it can be; the file in question keeps its place, for the
         // user to take off.
         for file in &files {
-            let is_voice = self.attach.voice(&file.path).is_some();
-            let problem = match upload::check(&file.path) {
-                Ok(now) => {
-                    let name = if is_voice { &file.name } else { &now.name };
-                    upload::too_large(name, now.size, self.attach.limit)
-                }
-                Err(_) if is_voice => Some("The voice message is no longer available".to_owned()),
-                Err(reason) => Some(reason),
+            let is_voice = self.attach.voice(file).is_some();
+            let problem = match &file.source {
+                // In memory, as it was: only the server's limit may have come since.
+                Source::Bytes { .. } => upload::too_large(&file.name, file.size, self.attach.limit),
+                Source::Path(path) => match upload::check(path) {
+                    Ok(now) => {
+                        let name = if is_voice { &file.name } else { &now.name };
+                        upload::too_large(name, now.size, self.attach.limit)
+                    }
+                    Err(_) if is_voice => {
+                        Some("The voice message is no longer available".to_owned())
+                    }
+                    Err(reason) => Some(reason),
+                },
             };
             if let Some(problem) = problem {
                 self.show_toast(problem);
@@ -531,8 +564,8 @@ impl App {
                 files: files
                     .iter()
                     .map(|file| crate::matrix::OutgoingFile {
-                        path: file.path.clone(),
-                        voice: self.attach.voice(&file.path).map(|voice| voice.meta()),
+                        source: file.source.clone(),
+                        voice: self.attach.voice(file).map(|voice| voice.meta()),
                     })
                     .collect(),
                 caption,
@@ -548,7 +581,7 @@ impl App {
                 ComposeMode::Normal | ComposeMode::Edit(_) => None,
             };
             for (n, file) in files.iter().enumerate() {
-                let mut body = match self.attach.voice(&file.path) {
+                let mut body = match self.attach.voice(file) {
                     Some(voice) => {
                         format!("🎤 {} · {}", file.name, crate::audio::clock(voice.duration))
                     }
@@ -613,7 +646,7 @@ impl App {
             let here = self.attach_scope().as_ref() == Some(&handed.scope);
             let waiting = self.attach.pending.entry(handed.scope).or_default();
             for file in handed.files {
-                if !waiting.iter().any(|other| other.path == file.path) {
+                if !waiting.iter().any(|other| other.source == file.source) {
                     waiting.push(file);
                 }
             }
@@ -700,7 +733,10 @@ mod tests {
                 ..
             } = command
             {
-                let files = files.into_iter().map(|file| file.path).collect();
+                let files = files
+                    .into_iter()
+                    .map(|file| file.source.path().expect("a file on disk").to_owned())
+                    .collect();
                 seen.push((room_id, files, caption, reply_to));
             }
         }
@@ -714,7 +750,7 @@ mod tests {
     fn paths(app: &App) -> Vec<PathBuf> {
         app.attachments()
             .iter()
-            .map(|file| file.path.clone())
+            .map(|file| file.path().expect("a file on disk").to_owned())
             .collect()
     }
 
@@ -1087,7 +1123,7 @@ mod tests {
         let mut app = App::demo();
         let room = app.rooms[0].id.clone();
         let file = |name: &str, size: u64| Chosen {
-            path: PathBuf::from(format!("/nowhere/{name}")),
+            source: Source::Path(PathBuf::from(format!("/nowhere/{name}"))),
             name: name.to_owned(),
             size,
         };

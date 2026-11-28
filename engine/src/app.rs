@@ -24,6 +24,7 @@ mod notes;
 mod palette;
 mod paste_picture;
 mod people;
+mod picked;
 #[cfg(test)]
 mod platform;
 mod playback;
@@ -123,6 +124,12 @@ pub enum OsRequest {
     /// The browser's: the page loads anew (after a logout, so that its start deletes the
     /// stores the SDK still holds open). The terminal never gets it.
     Reload,
+    /// The browser's file picker, inside the user's gesture (Attach, and the avatar
+    /// fields): only pictures if `images_only`, several files if `multiple`. What is
+    /// chosen comes back through `App::on_files`; nothing, if the picker is cancelled.
+    /// Asked only on [`Platform::Browser`](crate::platform::Platform::Browser): the
+    /// terminal takes paths.
+    PickFiles { images_only: bool, multiple: bool },
 }
 
 /// Hand-written: a link, a file's path and a command line are the user's.
@@ -135,6 +142,16 @@ impl std::fmt::Debug for OsRequest {
             Self::RequestNotificationPermission => "RequestNotificationPermission",
             Self::Navigate(_) => "Navigate",
             Self::Reload => "Reload",
+            Self::PickFiles {
+                images_only,
+                multiple,
+            } => {
+                return f
+                    .debug_struct("PickFiles")
+                    .field("images_only", images_only)
+                    .field("multiple", multiple)
+                    .finish();
+            }
         })
     }
 }
@@ -1112,7 +1129,8 @@ impl App {
                 | OsRequest::ClearNoticeIcons
                 | OsRequest::RequestNotificationPermission
                 | OsRequest::Navigate(_)
-                | OsRequest::Reload => None,
+                | OsRequest::Reload
+                | OsRequest::PickFiles { .. } => None,
             })
             .collect()
     }
@@ -5604,6 +5622,10 @@ impl App {
                 {
                     popup.set_focus(crate::people::OwnProfilePopup::AVATAR_PATH);
                     popup.avatar_path.place(rel_col, false);
+                    // In the browser the field is the file picker's.
+                    if self.platform.is_browser() {
+                        self.pick_files(true, false);
+                    }
                 }
             }
             InputTarget::RoomSettingEncrypt => {
@@ -5627,6 +5649,10 @@ impl App {
                 {
                     *focus = 0;
                     path.place(rel_col, false);
+                    // In the browser the field is the file picker's.
+                    if self.platform.is_browser() {
+                        self.pick_files(true, false);
+                    }
                 }
             }
             InputTarget::RoomSettingAlias => {
@@ -5739,15 +5765,43 @@ pub(super) fn validate_avatar_path(raw: &str, limit: Option<u64>) -> Result<Path
         return Err("Enter an image file path first.".to_owned());
     }
     let files = crate::upload::command_files(raw)?;
-    if files.len() != 1 {
+    // One file, which a command names by its path.
+    let [
+        crate::upload::Chosen {
+            source: crate::files::Source::Path(path),
+            ..
+        },
+    ] = files.as_slice()
+    else {
         return Err("Choose a single image file.".to_owned());
-    }
-    let path = &files[0].path;
+    };
+    avatar_file_check(path, limit)?;
+    Ok(path.clone())
+}
+
+/// A picture on disk as an avatar must be: one this app can read, within the server's
+/// limit.
+fn avatar_file_check(path: &std::path::Path, limit: Option<u64>) -> Result<(), String> {
     let prepared = crate::upload::prepare(path, limit)?;
     if prepared.picture.is_none() || !prepared.mime.starts_with("image/") {
         return Err(format!("{} is not a supported image", prepared.name));
     }
-    Ok(path.clone())
+    Ok(())
+}
+
+/// Checks a picked avatar (in the browser: bytes) as [`validate_avatar_path`] checks a
+/// typed path: a picture this app can read, by its content, within the server's limit.
+/// The file picker's `accept` and the type the file came with are no check.
+pub(super) fn validate_avatar_source(
+    source: &crate::files::Source,
+    limit: Option<u64>,
+) -> Result<(), String> {
+    match source {
+        crate::files::Source::Path(path) => avatar_file_check(path, limit),
+        crate::files::Source::Bytes { name, data, .. } => {
+            crate::upload::avatar_type(&crate::upload::bytes_name(name), data, limit).map(|_| ())
+        }
+    }
 }
 
 #[cfg(test)]
@@ -10206,7 +10260,7 @@ mod tests {
         app.attach.pending.insert(
             ("!a".to_owned(), None),
             vec![crate::upload::Chosen {
-                path: note.clone(),
+                source: note.clone().into(),
                 name: "note.txt".to_owned(),
                 size: 16,
             }],

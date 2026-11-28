@@ -402,6 +402,10 @@ impl Shell {
                 // "Allow notifications" in the settings: asked now, inside the key or
                 // the tap that chose it.
                 OsRequest::RequestNotificationPermission => dom::ask_notifications(),
+                // Step 16: the hidden `<input type="file">`, opened inside this gesture
+                // (`accept="image/*"` for pictures only, `multiple`); what is chosen goes
+                // to `App::on_files`.
+                OsRequest::PickFiles { .. } => dom::log_kind("picking files comes later"),
             }
         }
         if let Some(text) = effects.copy {

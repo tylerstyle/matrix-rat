@@ -4,6 +4,7 @@ use super::App;
 use super::rooms::NO_ACCOUNT;
 use crate::action::Pane;
 use crate::complete::MentionMark;
+use crate::files::Source;
 use crate::input::{KeyCode, KeyModifiers};
 use crate::lineedit::EditKeys;
 use crate::manage::{Confirm, InfoRow};
@@ -963,6 +964,7 @@ impl App {
                             }
                             OwnProfileAction::Avatar => {
                                 form.avatar_path.clear();
+                                form.avatar_file = None;
                             }
                             OwnProfileAction::RemoveAvatar => {
                                 form.current_avatar = None;
@@ -1000,16 +1002,21 @@ impl App {
         }
         form.error = None;
         form.notice = None;
-        match super::dropped_single_image_path(full_text) {
-            Ok(Some(path)) => {
-                form.avatar_path.set(&path);
-                form.set_focus(OwnProfilePopup::SET_AVATAR);
-                return;
-            }
-            Ok(None) => {}
-            Err(err) => {
-                form.error = Some(err.to_owned());
-                return;
+        // In the browser no pasted text names a file, and the avatar field shows the
+        // name of the picture picked: files come through `on_files`.
+        let browser = self.platform.is_browser();
+        if !browser {
+            match super::dropped_single_image_path(full_text) {
+                Ok(Some(path)) => {
+                    form.avatar_path.set(&path);
+                    form.set_focus(OwnProfilePopup::SET_AVATAR);
+                    return;
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    form.error = Some(err.to_owned());
+                    return;
+                }
             }
         }
         match form.focus {
@@ -1018,7 +1025,7 @@ impl App {
                     form.dirty_name = true;
                 }
             }
-            OwnProfilePopup::AVATAR_PATH => {
+            OwnProfilePopup::AVATAR_PATH if !browser => {
                 form.avatar_path.paste(first_line);
             }
             _ => {}
@@ -1055,9 +1062,15 @@ impl App {
             _ => return,
         };
         let plain = !mods.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        // In the browser the avatar field is the file picker's: nothing to complete or
+        // type, and Backspace or Delete takes the picture picked off again.
+        let browser = self.platform.is_browser();
         match (code, mods) {
             (KeyCode::Tab, KeyModifiers::NONE) => {
-                if focus == OwnProfilePopup::AVATAR_PATH && self.complete_own_avatar_path() {
+                if focus == OwnProfilePopup::AVATAR_PATH
+                    && !browser
+                    && self.complete_own_avatar_path()
+                {
                     return;
                 }
                 if let Some(Modal::OwnProfile(form)) = &mut self.modal {
@@ -1120,10 +1133,19 @@ impl App {
                             }
                         }
                         OwnProfilePopup::AVATAR_PATH
-                            if form
-                                .avatar_path
-                                .handle_key(code, mods, EditKeys::FULL)
-                                .changed() =>
+                            if browser && matches!(code, KeyCode::Backspace | KeyCode::Delete) =>
+                        {
+                            form.avatar_path.clear();
+                            form.avatar_file = None;
+                            form.error = None;
+                            form.notice = None;
+                        }
+                        OwnProfilePopup::AVATAR_PATH
+                            if !browser
+                                && form
+                                    .avatar_path
+                                    .handle_key(code, mods, EditKeys::FULL)
+                                    .changed() =>
                         {
                             form.error = None;
                             form.notice = None;
@@ -1194,16 +1216,30 @@ impl App {
         let connected = self.matrix.is_some();
         let limit = self.attach.limit;
         let signed_in = self.user_id.is_some();
-        let raw = match &mut self.modal {
+        let browser = self.platform.is_browser();
+        let (raw, picked) = match &mut self.modal {
             Some(Modal::OwnProfile(form)) => {
                 form.error = None;
                 form.notice = None;
-                form.avatar_path.as_str().trim().to_owned()
+                (
+                    form.avatar_path.as_str().trim().to_owned(),
+                    form.avatar_file.clone(),
+                )
             }
             _ => return,
         };
-        let path = match super::validate_avatar_path(&raw, limit) {
-            Ok(path) => path,
+        let checked = if browser {
+            // Nothing picked yet: Set avatar (or Enter) opens the picker for one.
+            let Some(source) = picked else {
+                self.pick_files(true, false);
+                return;
+            };
+            super::validate_avatar_source(&source, limit).map(|()| source)
+        } else {
+            super::validate_avatar_path(&raw, limit).map(Source::Path)
+        };
+        let source = match checked {
+            Ok(source) => source,
             Err(err) => {
                 if let Some(Modal::OwnProfile(form)) = &mut self.modal {
                     form.error = Some(err);
@@ -1225,7 +1261,7 @@ impl App {
             form.busy = Some("Uploading avatar…");
             form.pending = Some(OwnProfileAction::Avatar);
         }
-        self.send_matrix(MatrixCmd::SetOwnAvatar { path });
+        self.send_matrix(MatrixCmd::SetOwnAvatar { source });
     }
 
     fn submit_remove_avatar(&mut self) {
@@ -2018,7 +2054,7 @@ mod tests {
         app.on_event(key(KeyCode::Enter));
         assert!(matches!(
             drain_cmds(&mut commands).as_slice(),
-            [MatrixCmd::SetOwnAvatar { path }] if path == &img
+            [MatrixCmd::SetOwnAvatar { source: Source::Path(path) }] if path == &img
         ));
         app.on_matrix(MatrixEvent::OwnProfileResult {
             what: OwnProfileAction::Avatar,
