@@ -77,6 +77,7 @@ impl App {
         };
 
         PaletteContext {
+            platform: self.platform,
             focus: self.focus,
             compose_mode: self.compose_mode,
             in_invite,
@@ -318,7 +319,8 @@ impl App {
             | Setting::TranslateCommand
             | Setting::TranslateLanguage
             | Setting::SummaryCommand => {
-                let mut menu = SettingsMenu::select(setting, self.has_theme_pair());
+                let mut menu =
+                    SettingsMenu::select_on(setting, self.has_theme_pair(), self.platform);
                 let text = self.setting_text(setting).unwrap_or_default();
                 menu.editing = Some(LineEdit::from(text.as_str()));
                 self.open_modal(Modal::Settings(menu));
@@ -339,18 +341,20 @@ impl App {
                 // Select Log out in Settings without arming confirm_logout yet so the
                 // existing two-step confirmation applies and a held/auto-repeated Enter
                 // cannot confirm logout immediately.
-                self.open_modal(Modal::Settings(SettingsMenu::select(
+                self.open_modal(Modal::Settings(SettingsMenu::select_on(
                     Setting::Logout,
                     self.has_theme_pair(),
+                    self.platform,
                 )));
             }
             Setting::ThemePairing => {
                 if self.has_theme_pair() {
                     self.change_setting(setting, 0);
                 } else {
-                    self.open_modal(Modal::Settings(SettingsMenu::select(
+                    self.open_modal(Modal::Settings(SettingsMenu::select_on(
                         Setting::ThemeDark,
                         true,
+                        self.platform,
                     )));
                 }
             }

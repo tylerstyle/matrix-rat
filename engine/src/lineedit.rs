@@ -289,9 +289,94 @@ impl LineEdit {
         EditOutcome::Changed
     }
 
-    #[cfg(test)]
+    /// Byte offset of the cursor, on a grapheme boundary.
     pub fn cursor(&self) -> usize {
         self.cursor
+    }
+
+    /// Replaces the whole text with `raw` and puts the cursor at `cursor`, a byte offset
+    /// into `raw`: what a shell's own text field holds after it was edited there
+    /// (`InputEvent::Edit`). The text is made one line the way typing it is (a line
+    /// break becomes a space, control characters go; in a secret field control
+    /// characters go and nothing else changes, without copies, see the type's
+    /// documentation) and cut at the byte cap; the cursor goes along to a grapheme
+    /// boundary. Whatever `cursor` is (past the end, inside a character), nothing
+    /// panics.
+    pub fn set_text(&mut self, raw: &str, cursor: usize) -> EditOutcome {
+        let mut cursor = cursor.min(raw.len());
+        while !raw.is_char_boundary(cursor) {
+            cursor -= 1;
+        }
+        // The text as it is (also one this field was given that typing would not
+        // leave so, a tab say): only the cursor can have moved.
+        if raw == self.text {
+            return self.move_to(cursor);
+        }
+        if self.secret {
+            return self.set_secret_text(raw, cursor);
+        }
+        let mut text = sanitize_line(raw);
+        if let Some(limit) = self.max_bytes {
+            text.truncate(fitting(&text, limit));
+        }
+        let at = sanitize_line(&raw[..cursor]).len().min(text.len());
+        let changed = text != self.text;
+        if changed {
+            self.text = text;
+        }
+        let at = self.snap_cursor(at);
+        let moved = at != self.cursor;
+        self.cursor = at;
+        match (changed, moved) {
+            (true, _) => EditOutcome::Changed,
+            (false, true) => EditOutcome::Moved,
+            (false, false) => EditOutcome::Ignored,
+        }
+    }
+
+    /// [`Self::set_text`] for a secret: `raw` without its control characters, up to the
+    /// byte cap (as typing it would leave it), compared with the text and written into
+    /// the field's own buffer character by character, so that no copy of it is made.
+    fn set_secret_text(&mut self, raw: &str, cursor: usize) -> EditOutcome {
+        let limit = self.max_bytes;
+        let kept = || {
+            raw.chars()
+                .filter(|c| !unsafe_char(*c))
+                .scan(0usize, move |len, c| {
+                    *len += c.len_utf8();
+                    limit.is_none_or(|limit| *len <= limit).then_some(c)
+                })
+        };
+        let changed = !kept().eq(self.text.chars());
+        if changed {
+            // Wiped, and the buffer (with its room) kept for what comes.
+            self.text.zeroize();
+            self.cursor = 0;
+            self.insert_secret(raw);
+        }
+        let at: usize = raw[..cursor]
+            .chars()
+            .filter(|c| !unsafe_char(*c))
+            .map(char::len_utf8)
+            .sum();
+        let at = self.snap_cursor(at.min(self.text.len()));
+        let moved = at != self.cursor;
+        self.cursor = at;
+        match (changed, moved) {
+            (true, _) => EditOutcome::Changed,
+            (false, true) => EditOutcome::Moved,
+            (false, false) => EditOutcome::Ignored,
+        }
+    }
+
+    /// The cursor to `at` (a character boundary), rounded to a grapheme boundary.
+    fn move_to(&mut self, at: usize) -> EditOutcome {
+        let at = self.snap_cursor(at);
+        if at == self.cursor {
+            return EditOutcome::Ignored;
+        }
+        self.cursor = at;
+        EditOutcome::Moved
     }
 
     fn clip_to_limit(&mut self) {
@@ -301,13 +386,7 @@ impl LineEdit {
         if self.text.len() <= limit {
             return;
         }
-        let mut end = 0;
-        for (i, g) in self.text.grapheme_indices(true) {
-            if i + g.len() > limit {
-                break;
-            }
-            end = i + g.len();
-        }
+        let end = fitting(&self.text, limit);
         self.text.truncate(end);
         self.wipe_erased();
         self.cursor = self.snap_cursor(self.cursor.min(end));
@@ -643,6 +722,21 @@ impl LineEdit {
     }
 }
 
+/// How many bytes of `text` fit into `limit`, whole grapheme clusters only.
+fn fitting(text: &str, limit: usize) -> usize {
+    if text.len() <= limit {
+        return text.len();
+    }
+    let mut end = 0;
+    for (i, g) in text.grapheme_indices(true) {
+        if i + g.len() > limit {
+            break;
+        }
+        end = i + g.len();
+    }
+    end
+}
+
 #[cfg(test)]
 mod tests {
     /// The whole buffer of a secret field, text and spare room. Only for a field
@@ -743,6 +837,74 @@ mod tests {
         assert!(!format!("{field:?}").contains("hunter2"));
         // An ordinary field is left alone.
         assert_eq!(super::LineEdit::new().text.capacity(), 0);
+    }
+
+    /// What a shell's own text field holds replaces the text, made one line as typing
+    /// it would be; the cursor from outside is clamped, never trusted.
+    #[test]
+    fn set_text_replaces_the_text_and_clamps_the_cursor() {
+        use super::{EditOutcome, LineEdit};
+        let mut field = LineEdit::new();
+        assert_eq!(field.set_text("héllo", 3), EditOutcome::Changed);
+        assert_eq!((field.as_str(), field.cursor()), ("héllo", 3));
+        // The same again changes nothing; only the cursor is a move.
+        assert_eq!(field.set_text("héllo", 3), EditOutcome::Ignored);
+        assert_eq!(field.set_text("héllo", 0), EditOutcome::Moved);
+        assert_eq!(field.cursor(), 0);
+        // Past the end: at the end. Inside a character (the second byte of é): before it.
+        assert_eq!(field.set_text("héllo", 99), EditOutcome::Moved);
+        assert_eq!(field.cursor(), "héllo".len());
+        field.set_text("héllo", 2);
+        assert_eq!(field.cursor(), 1);
+        // Inside a grapheme cluster (the combining accent of e + ◌́): after the cluster.
+        field.set_text("ae\u{301}b", 3);
+        assert_eq!(field.cursor(), 4);
+        // One line: a line break becomes a space, control characters go, a tab is four
+        // spaces; the cursor stays after what it was after.
+        field.set_text("a\r\nb\u{1b}c", 3);
+        assert_eq!((field.as_str(), field.cursor()), ("a bc", 2));
+        field.set_text("a\tb", 2);
+        assert_eq!((field.as_str(), field.cursor()), ("a    b", 5));
+        // What the field holds already stays as it is, also if typing would not leave
+        // it so: only the cursor moves.
+        let mut given = LineEdit::with_text("a\tb");
+        assert_eq!(given.set_text("a\tb", 1), EditOutcome::Moved);
+        assert_eq!((given.as_str(), given.cursor()), ("a\tb", 1));
+        // The byte cap holds, at a grapheme, and the cursor stays inside.
+        let mut capped = LineEdit::new().with_max_bytes(4);
+        assert_eq!(capped.set_text("abcdé", 6), EditOutcome::Changed);
+        assert_eq!((capped.as_str(), capped.cursor()), ("abcd", 4));
+        // Empty.
+        assert_eq!(capped.set_text("", 0), EditOutcome::Changed);
+        assert!(capped.is_empty() && capped.cursor() == 0);
+        assert_eq!(capped.set_text("", 5), EditOutcome::Ignored);
+    }
+
+    #[test]
+    fn a_secret_is_set_in_its_own_buffer_and_what_it_replaces_is_wiped() {
+        use super::{EditOutcome, LineEdit};
+        let mut field = LineEdit::secret();
+        assert_eq!(field.set_text("hunter2", 7), EditOutcome::Changed);
+        let at = field.text.as_ptr();
+        assert_eq!(field.set_text("hunter2", 7), EditOutcome::Ignored);
+        assert_eq!(field.set_text("hunter2", 1), EditOutcome::Moved);
+        // Spaces stay, also at the ends; control characters go (and the cursor with them).
+        assert_eq!(field.set_text(" pass\u{1b}word ", 7), EditOutcome::Changed);
+        assert_eq!((field.as_str(), field.cursor()), (" password ", 6));
+        // In the same buffer: nothing was copied to another place.
+        assert_eq!(field.text.as_ptr(), at);
+        // What it replaced is wiped at once (the buffer is filled first, to be read).
+        let room = field.text.capacity();
+        field.set("x".repeat(room));
+        assert_eq!(field.set_text("ab", 9), EditOutcome::Changed);
+        assert_eq!((field.as_str(), field.cursor()), ("ab", 2));
+        assert!(buffer(&mut field)[2..].iter().all(|b| *b == 0));
+        // The byte cap, as typing stops at it.
+        let mut capped = LineEdit::secret().with_max_bytes(4);
+        assert_eq!(capped.set_text("abcdef", 6), EditOutcome::Changed);
+        assert_eq!((capped.as_str(), capped.cursor()), ("abcd", 4));
+        assert_eq!(capped.set_text("abcdxy", 6), EditOutcome::Ignored);
+        assert!(!format!("{capped:?}").contains("abcd"));
     }
 
     use super::*;

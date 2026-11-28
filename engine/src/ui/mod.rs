@@ -9,6 +9,9 @@ mod details;
 mod devices;
 mod doctor;
 mod global_search;
+#[cfg(test)]
+pub(crate) mod help;
+#[cfg(not(test))]
 mod help;
 pub mod hit;
 mod image;

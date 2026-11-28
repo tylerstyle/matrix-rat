@@ -382,6 +382,11 @@ impl App {
                     self.show_toast(no_recovery_key_reason(self.verify.security));
                 }
             }
+            (KeysStage::Status, Click::Export | Click::Import)
+                if !self.platform.has_key_files() =>
+            {
+                self.show_toast(crate::platform::BROWSER_KEYS_UNAVAILABLE);
+            }
             (KeysStage::Status, Click::Export) => {
                 let download_dir = download_dir.unwrap_or_default();
                 let date = chrono::Local::now().format("%Y-%m-%d").to_string();
@@ -540,11 +545,11 @@ impl App {
                     KeyCode::Esc => Some(Click::Cancel),
                     KeyCode::Enter => Some(popup.focused()),
                     KeyCode::Tab | KeyCode::Right | KeyCode::Down => {
-                        popup.step(1);
+                        popup.step_for(1, self.platform);
                         None
                     }
                     KeyCode::BackTab | KeyCode::Left | KeyCode::Up => {
-                        popup.step(-1);
+                        popup.step_for(-1, self.platform);
                         None
                     }
                     KeyCode::Char('k') if plain => Some(Click::RecoveryKey),

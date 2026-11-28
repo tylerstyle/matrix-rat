@@ -157,6 +157,19 @@ impl LoginForm {
         }
     }
 
+    /// [`Self::field_at_mut`], to read.
+    pub fn field_at(&self, slot: usize) -> Option<&LineEdit> {
+        if !self.can_focus(slot) {
+            return None;
+        }
+        match slot {
+            0 => Some(&self.homeserver),
+            1 => Some(&self.username),
+            2 => Some(&self.password),
+            _ => None,
+        }
+    }
+
     pub fn next(&mut self) {
         for _ in 0..Self::SLOTS {
             self.focus = (self.focus + 1) % Self::SLOTS;
@@ -640,22 +653,26 @@ impl Setting {
         Setting::Logout,
     ];
 
-    /// The heading shown above this row, if it starts a group.
-    pub fn heading(self) -> Option<&'static str> {
+    /// The group this row belongs to, for headings in the settings menu.
+    pub fn group(self) -> &'static str {
         match self {
-            Setting::Theme => Some("Appearance"),
-            Setting::Mouse => Some("Behaviour"),
-            Setting::Keys => Some("Help"),
-            Setting::Profile => Some("Account"),
-            Setting::SidebarWidth
+            Setting::Theme
+            | Setting::ThemePairing
+            | Setting::ThemeDark
+            | Setting::ThemeLight
+            | Setting::SidebarWidth
             | Setting::RoomPreviews
-            | Setting::LinkPreviews
-            | Setting::EscClosesChat
             | Setting::RoomsBar
+            | Setting::LinkPreviews => "Appearance",
+            Setting::Mouse
+            | Setting::EscClosesChat
             | Setting::TypingNotices
             | Setting::ReadReceipts
-            | Setting::DoNotDisturb
+            | Setting::ReadMarkers
+            | Setting::SearchHistory
             | Setting::Notifications
+            | Setting::DoNotDisturb
+            | Setting::WindowTitle
             | Setting::Keywords
             | Setting::DownloadDir
             | Setting::AudioPlayer
@@ -665,19 +682,14 @@ impl Setting {
             | Setting::TranslateCommand
             | Setting::TranslateLanguage
             | Setting::KeepNotes
-            | Setting::SummaryCommand
+            | Setting::SummaryCommand => "Behaviour",
+            Setting::Keys | Setting::Doctor => "Help",
+            Setting::Profile
             | Setting::Encryption
-            | Setting::Logout
-            | Setting::ReadMarkers
-            | Setting::SearchHistory
-            | Setting::ThemeDark
-            | Setting::ThemeLight
-            | Setting::ThemePairing
-            | Setting::IgnoredUsers
             | Setting::Sessions
             | Setting::KeyBackup
-            | Setting::WindowTitle
-            | Setting::Doctor => None,
+            | Setting::IgnoredUsers
+            | Setting::Logout => "Account",
         }
     }
 
@@ -721,7 +733,60 @@ impl Setting {
         }
     }
 
+    #[cfg(test)]
     pub fn hint(self) -> &'static str {
+        self.hint_for(crate::platform::Platform::Terminal)
+    }
+
+    pub fn hint_for(self, platform: crate::platform::Platform) -> &'static str {
+        if !platform.has_key_files() && self == Setting::KeyBackup {
+            return "Whether your message keys are backed up; enter your recovery key.";
+        }
+        if platform.is_browser() {
+            match self {
+                Setting::Notifications => {
+                    return "Browser notifications while the app is open. Choose Allow (or →) to ask for permission.";
+                }
+                Setting::WindowTitle => {
+                    return "The tab's title shows how many messages wait: matrix-rat (3). Off: the tab's title is left alone.";
+                }
+                Setting::Doctor => {
+                    return "Grid size, notifications, storage, keys and config as the app found them, to copy into a bug report.";
+                }
+                Setting::Theme
+                | Setting::ThemePairing
+                | Setting::ThemeDark
+                | Setting::ThemeLight
+                | Setting::SidebarWidth
+                | Setting::RoomPreviews
+                | Setting::LinkPreviews
+                | Setting::Mouse
+                | Setting::EscClosesChat
+                | Setting::RoomsBar
+                | Setting::TypingNotices
+                | Setting::ReadReceipts
+                | Setting::ReadMarkers
+                | Setting::SearchHistory
+                | Setting::DoNotDisturb
+                | Setting::Keywords
+                | Setting::DownloadDir
+                | Setting::AudioPlayer
+                | Setting::AudioRecorder
+                | Setting::TranscribeCommand
+                | Setting::TranscribeModel
+                | Setting::TranslateCommand
+                | Setting::TranslateLanguage
+                | Setting::KeepNotes
+                | Setting::SummaryCommand
+                | Setting::Keys
+                | Setting::Profile
+                | Setting::Encryption
+                | Setting::Sessions
+                | Setting::KeyBackup
+                | Setting::IgnoredUsers
+                | Setting::Logout => {}
+            }
+        }
         match self {
             Setting::Theme => {
                 "F3 cycles this, or the active dark/light slot when paired; themes/ files reload live."
@@ -825,27 +890,46 @@ pub struct SettingsMenu {
     pub editing: Option<LineEdit>,
     /// Whether `ThemeDark` and `ThemeLight` slot rows are shown.
     pub show_theme_pair: bool,
+    /// Where the app runs; determines which rows are shown.
+    pub platform: crate::platform::Platform,
 }
 
 impl SettingsMenu {
-    pub fn for_pairing(paired: bool) -> Self {
+    pub fn for_platform(paired: bool, platform: crate::platform::Platform) -> Self {
         Self {
             show_theme_pair: paired,
+            platform,
             ..Self::default()
         }
     }
 
+    #[cfg(test)]
     pub fn select(setting: Setting, show_theme_pair: bool) -> Self {
+        Self::select_on(
+            setting,
+            show_theme_pair,
+            crate::platform::Platform::Terminal,
+        )
+    }
+
+    pub fn select_on(
+        setting: Setting,
+        show_theme_pair: bool,
+        platform: crate::platform::Platform,
+    ) -> Self {
         let selected = Setting::ALL.iter().position(|s| *s == setting).unwrap_or(0);
         Self {
             selected,
             show_theme_pair,
+            platform,
             ..Self::default()
         }
     }
 
     pub fn shows(&self, setting: Setting) -> bool {
-        self.show_theme_pair || !matches!(setting, Setting::ThemeDark | Setting::ThemeLight)
+        setting.available_on(self.platform)
+            && (self.show_theme_pair
+                || !matches!(setting, Setting::ThemeDark | Setting::ThemeLight))
     }
 
     pub fn current(&self) -> Setting {

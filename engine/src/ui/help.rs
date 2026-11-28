@@ -6,18 +6,28 @@ use ratatui::widgets::{Block, BorderType, Clear, Paragraph};
 use super::hit::HitId;
 use crate::app::App;
 use crate::keymap::{Context, Keymap, Preset};
+use crate::platform::Platform;
 use crate::theme::{Role, Theme};
 
 const MOUSE_HINT: &str =
     "Mouse: click to focus · right click for a menu · wheel scrolls · drag the room list's edge";
 
 /// The heading and the bindings of one context.
-fn section(theme: &Theme, keymap: &Keymap, context: Context) -> Vec<Line<'static>> {
+fn section(
+    theme: &Theme,
+    keymap: &Keymap,
+    context: Context,
+    platform: Platform,
+) -> Vec<Line<'static>> {
     let mut lines = vec![Line::from(Span::styled(
         context.title(),
         theme.style(Role::SidebarSection),
     ))];
-    for binding in keymap.bindings().iter().filter(|b| b.context == context) {
+    for binding in keymap
+        .bindings()
+        .iter()
+        .filter(|b| b.context == context && b.action.available_on(platform))
+    {
         lines.push(Line::from(vec![
             Span::styled(
                 format!(" {:<11} ", binding.label),
@@ -78,16 +88,20 @@ fn flow(
     out
 }
 
-fn sections(theme: &Theme, keymap: &Keymap) -> Vec<(Context, Vec<Line<'static>>)> {
+pub(crate) fn sections(
+    theme: &Theme,
+    keymap: &Keymap,
+    platform: Platform,
+) -> Vec<(Context, Vec<Line<'static>>)> {
     Context::ALL
         .into_iter()
-        .map(|context| (context, section(theme, keymap, context)))
+        .map(|context| (context, section(theme, keymap, context, platform)))
         .collect()
 }
 
 pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
     let theme = app.theme.clone();
-    let sections = sections(&theme, &app.keymap);
+    let sections = sections(&theme, &app.keymap, app.platform);
 
     // Two columns when there is room, otherwise one long one. Every key has to be
     // reachable: the blank lines go first, then the mouse hint, and what still does
@@ -187,7 +201,12 @@ mod tests {
     fn sections_text(columns: usize, spaced: bool) -> Vec<Vec<String>> {
         let theme = Theme::builtin(crate::theme::DEFAULT_THEME).unwrap();
         let keymap = Keymap::default();
-        text(&flow(&theme, &sections(&theme, &keymap), columns, spaced))
+        text(&flow(
+            &theme,
+            &sections(&theme, &keymap, Platform::Terminal),
+            columns,
+            spaced,
+        ))
     }
 
     fn text(columns: &[Vec<Line<'static>>]) -> Vec<Vec<String>> {

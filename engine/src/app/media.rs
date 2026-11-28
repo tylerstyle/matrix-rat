@@ -82,6 +82,12 @@ impl App {
         if self.selectable(index) {
             self.timeline.selected = Some(index);
         }
+        if self.platform.is_browser()
+            && self.messages().get(index).is_some_and(Message::is_playable)
+        {
+            self.show_toast("Playing comes in a later version; Save downloads it");
+            return;
+        }
         let sound = self.messages().get(index).is_some_and(|m| m.is_sound());
         let audio = self.audio_caps();
         if sound && self.timeline.selected == Some(index) && (audio.can_play || audio.selected) {
@@ -96,7 +102,11 @@ impl App {
     }
 
     pub(super) fn on_viewer_key(&mut self, code: KeyCode, mods: KeyModifiers) {
-        if let Some(action) = self.keymap.lookup_popup_global(code, mods) {
+        if let Some(action) = self
+            .keymap
+            .lookup_popup_global(code, mods)
+            .filter(|a| a.available_on(self.platform))
+        {
             #[expect(
                 clippy::wildcard_enum_match_arm,
                 reason = "lookup_popup_global only returns Action::Quit or Action::Suspend"
@@ -124,10 +134,11 @@ impl App {
             }
             return;
         }
-        if self.keymap.lookup(
-            crate::keymap::Context::Timeline,
-            crate::input::KeyEvent::new(code, mods),
-        ) == Some(crate::action::Action::OpenExternal)
+        if crate::action::Action::OpenExternal.available_on(self.platform)
+            && self.keymap.lookup(
+                crate::keymap::Context::Timeline,
+                crate::input::KeyEvent::new(code, mods),
+            ) == Some(crate::action::Action::OpenExternal)
         {
             if !self.save_attachment_for(true, crate::action::Action::OpenExternal) {
                 self.show_toast("This picture cannot be opened in another program");

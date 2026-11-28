@@ -11,7 +11,7 @@ use crate::modal::Modal;
 
 impl App {
     pub(super) fn open_keybinds_editor(&mut self) {
-        self.open_modal(Modal::Keybinds(Editor::new(&self.keymap)));
+        self.open_modal(Modal::Keybinds(Editor::new_on(&self.keymap, self.platform)));
     }
 
     pub(super) fn is_keybinds_capturing(&self) -> bool {

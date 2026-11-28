@@ -127,6 +127,7 @@ impl Facts {
         let set = |name: &str| std::env::var_os(name).is_some_and(|value| !value.is_empty());
         let path = std::env::var_os("PATH");
         Self {
+            platform: crate::platform::Platform::Terminal,
             version: env!("CARGO_PKG_VERSION"),
             term: text("TERM"),
             term_program: text("TERM_PROGRAM"),

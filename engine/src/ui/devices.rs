@@ -9,9 +9,9 @@ use super::modal::{button, centered, field, popup, row};
 use crate::action::Action;
 use crate::app::App;
 use crate::devices::{
-    Click, ExportForm, ImportForm, KeysPopup, KeysStage, STATUS_BUTTONS, SessionStage,
-    SessionsPopup, Tone, backup_lines, label, last_seen, session_lines, trust_text, trust_tone,
-    wants_recovery_key,
+    BROWSER_KEYS_UNAVAILABLE, Click, ExportForm, ImportForm, KeysPopup, KeysStage, STATUS_BUTTONS,
+    SessionStage, SessionsPopup, Tone, backup_lines, label, last_seen, session_lines, trust_text,
+    trust_tone, wants_recovery_key,
 };
 use crate::lineedit::LineEdit;
 use crate::matrix::Session;
@@ -49,6 +49,8 @@ struct Dialog<'a> {
     fields: Vec<FieldSpec<'a>>,
     /// Label, what it does, and whether it has the keyboard focus.
     buttons: Vec<(&'static str, Click, bool)>,
+    /// Buttons kept visible but drawn greyed out.
+    disabled: &'static [Click],
     note: Option<(String, Role)>,
 }
 
@@ -123,7 +125,14 @@ fn draw_dialog(frame: &mut Frame, app: &mut App, area: Rect, dialog: Dialog) {
         for (text, click, focused) in dialog.buttons {
             let w = (width(text) as u16).min(at.right().saturating_sub(x));
             let rect = Rect::new(x, at.y, w, at.height);
-            button(frame, &theme, rect, text, focused);
+            if dialog.disabled.contains(&click) {
+                frame.render_widget(
+                    Line::from(Span::styled(text.to_owned(), theme.style(Role::Muted))),
+                    rect,
+                );
+            } else {
+                button(frame, &theme, rect, text, focused);
+            }
             app.hits.add(rect, HitId::Do(Action::Devices(click)));
             x += w + 2;
         }
@@ -178,6 +187,7 @@ pub fn draw_sessions(frame: &mut Frame, app: &mut App, area: Rect, state: &mut S
                         (" Cancel ", Click::Cancel, false),
                     ]
                 },
+                disabled: &[],
                 note,
             };
             draw_dialog(frame, app, area, dialog);
@@ -259,6 +269,7 @@ pub fn draw_sessions(frame: &mut Frame, app: &mut App, area: Rect, state: &mut S
                 body,
                 fields,
                 buttons,
+                disabled: &[],
                 note,
             };
             draw_dialog(frame, app, area, dialog);
@@ -422,14 +433,23 @@ pub fn draw_keys(frame: &mut Frame, app: &mut App, area: Rect, state: &mut KeysP
     match &mut state.stage {
         KeysStage::Status => {
             let security = app.verify.security;
-            let body = backup_lines(security, &app.devices.backup, app.devices.upload)
-                .into_iter()
-                .map(|(tone, text)| match tone {
-                    Tone::Good => (format!("✓ {text}"), Role::StatusOk),
-                    Tone::Warn => (format!("! {text}"), Role::Error),
-                    Tone::Plain => (format!("  {text}"), Role::Text),
-                })
-                .collect();
+            let key_files = app.platform.has_key_files();
+            let mut body: Vec<(String, Role)> =
+                backup_lines(security, &app.devices.backup, app.devices.upload)
+                    .into_iter()
+                    .map(|(tone, text)| match tone {
+                        Tone::Good => (format!("✓ {text}"), Role::StatusOk),
+                        Tone::Warn => (format!("! {text}"), Role::Error),
+                        Tone::Plain => (format!("  {text}"), Role::Text),
+                    })
+                    .collect();
+            if !key_files {
+                body.push((String::new(), Role::Muted));
+                body.push((
+                    format!("Export / import keys — {BROWSER_KEYS_UNAVAILABLE}."),
+                    Role::Muted,
+                ));
+            }
             let labels = [
                 " Enter recovery key ",
                 " Export keys… ",
@@ -451,10 +471,19 @@ pub fn draw_keys(frame: &mut Frame, app: &mut App, area: Rect, state: &mut KeysP
             });
             let dialog = Dialog {
                 title: "Key backup and recovery",
-                footer: "k recovery key · e export · i import · Esc close",
+                footer: if key_files {
+                    "k recovery key · e export · i import · Esc close"
+                } else {
+                    "k recovery key · Esc close"
+                },
                 body,
                 fields: Vec::new(),
                 buttons,
+                disabled: if key_files {
+                    &[]
+                } else {
+                    &[Click::Export, Click::Import]
+                },
                 note,
             };
             draw_dialog(frame, app, area, dialog);
@@ -523,6 +552,7 @@ pub fn draw_keys(frame: &mut Frame, app: &mut App, area: Rect, state: &mut KeysP
                         (" Cancel ", Click::Cancel, focus == ExportForm::CANCEL),
                     ]
                 },
+                disabled: &[],
                 note,
             };
             draw_dialog(frame, app, area, dialog);
@@ -577,6 +607,7 @@ pub fn draw_keys(frame: &mut Frame, app: &mut App, area: Rect, state: &mut KeysP
                         (" Cancel ", Click::Cancel, focus == ImportForm::CANCEL),
                     ]
                 },
+                disabled: &[],
                 note,
             };
             draw_dialog(frame, app, area, dialog);

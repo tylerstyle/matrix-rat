@@ -289,10 +289,14 @@ pub fn draw_viewer(frame: &mut Frame, app: &mut App, area: Rect) {
     }
     let title = truncate(&title, usize::from(area.width.saturating_sub(6)));
     // The way to the system's viewer is named: in here a picture may be only blocks.
-    let hint = match app.keymap.label_in(
-        crate::keymap::Context::Timeline,
-        crate::action::Action::OpenExternal,
-    ) {
+    let hint = match app
+        .keymap
+        .label_in(
+            crate::keymap::Context::Timeline,
+            crate::action::Action::OpenExternal,
+        )
+        .filter(|_| crate::action::Action::OpenExternal.available_on(app.platform))
+    {
         Some(key) => format!(" {key} system viewer · Esc close "),
         None => " Esc close ".to_owned(),
     };

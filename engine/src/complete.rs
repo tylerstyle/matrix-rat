@@ -10,7 +10,9 @@ use matrix_sdk::ruma::{OwnedUserId, RoomAliasId, RoomId, UserId};
 use nucleo_matcher::pattern::{AtomKind, CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
 
+use crate::action::Action;
 use crate::matrix::EmoteCatalog;
+use crate::platform::Platform;
 use crate::text::sanitize_line;
 
 /// Maximum number of completion candidates retained and displayed in the popup (slash
@@ -270,6 +272,8 @@ pub struct Context<'a> {
     pub rooms: &'a [RoomTarget],
     /// Custom emoji offered next to the standard ones.
     pub emotes: &'a EmoteCatalog,
+    /// Host platform, used to hide commands unavailable there (e.g. `/catchup` on Browser).
+    pub platform: Platform,
 }
 
 /// Slash commands recognised by `crate::format`, `crate::upload` and the app (polls,
@@ -394,7 +398,7 @@ pub fn find(text: &str, cursor: usize, ctx: &Context<'_>) -> Option<Completion> 
 
     let (kind, range, query) = detect_trigger(prefix, &mask)?;
     let items = match kind {
-        Kind::Command => match_commands(query),
+        Kind::Command => match_commands(query, ctx.platform),
         Kind::Emoji => match_emoji(query, ctx.emotes),
         Kind::Mention => match_mentions(query, ctx),
         Kind::Room => match_rooms(query, ctx.rooms),
@@ -491,12 +495,21 @@ fn is_trigger_boundary(before: Option<char>) -> bool {
     }
 }
 
-/// All commands are offered (the popup scrolls): there are few, and a list that
-/// stops short would hide some of them from someone looking for what there is.
-fn match_commands(query: &str) -> Vec<Candidate> {
+fn command_available(cmd: &str, platform: Platform) -> bool {
+    match cmd {
+        "/catchup" => Action::CatchUp.available_on(platform),
+        _ => true,
+    }
+}
+
+/// All commands available on `platform` are offered (the popup scrolls): there are few,
+/// and a list that stops short would hide some of them from someone looking for what
+/// there is.
+fn match_commands(query: &str, platform: Platform) -> Vec<Candidate> {
     let items: Vec<Candidate> = if query.is_empty() {
         COMMANDS
             .iter()
+            .filter(|&&(cmd, _)| command_available(cmd, platform))
             .map(|&(cmd, desc)| command_candidate(cmd, desc))
             .collect()
     } else {
@@ -512,6 +525,7 @@ fn match_commands(query: &str) -> Vec<Candidate> {
         let mut scored: Vec<(u32, usize, &(&str, &str))> = COMMANDS
             .iter()
             .enumerate()
+            .filter(|&(_, &(cmd, _))| command_available(cmd, platform))
             .filter_map(|(idx, pair)| {
                 let name = &pair.0[1..];
                 let score = pattern.score(Utf32Str::new(name, &mut buf), &mut matcher)?;
@@ -1498,6 +1512,7 @@ mod tests {
             can_mention_room: true,
             rooms,
             emotes: &NO_EMOTES,
+            platform: Platform::Terminal,
         }
     }
 
@@ -1618,6 +1633,7 @@ mod tests {
             can_mention_room: true,
             rooms: &[],
             emotes: &NO_EMOTES,
+            platform: Platform::Terminal,
         };
 
         let empty = find("@", 1, &ctx).unwrap();
@@ -1636,6 +1652,7 @@ mod tests {
             can_mention_room: false,
             rooms: &[],
             emotes: &NO_EMOTES,
+            platform: Platform::Terminal,
         };
         let no_room = find("@room", 5, &restricted);
         assert!(no_room.is_none());
@@ -1745,6 +1762,7 @@ mod tests {
             can_mention_room: false,
             rooms: &[],
             emotes: &emotes,
+            platform: Platform::Terminal,
         };
         let found = find("hi :smi", 7, &ctx).expect("emoji completion");
         assert_eq!(found.kind, Kind::Emoji);
@@ -1832,6 +1850,7 @@ mod tests {
             can_mention_room: true,
             rooms: &[],
             emotes: &NO_EMOTES,
+            platform: Platform::Terminal,
         };
         // Empty query: recent speaker first, then case-insensitive alphabetical, then @room last.
         let empty = find("@", 1, &ctx).unwrap();
@@ -1861,6 +1880,7 @@ mod tests {
             can_mention_room: false,
             rooms: &[],
             emotes: &NO_EMOTES,
+            platform: Platform::Terminal,
         };
         // `str::to_lowercase("ΟΣ")` is `"ος"` (final sigma), so `"ΟΣ"` gets the exact
         // boost and ranks ahead of `"ος1"` (prefix boost only).
@@ -1886,6 +1906,7 @@ mod tests {
             can_mention_room: false,
             rooms: &[],
             emotes: &NO_EMOTES,
+            platform: Platform::Terminal,
         };
         let empty = find("@", 1, &ctx).unwrap();
         assert_eq!(empty.items.len(), MAX_CANDIDATES);

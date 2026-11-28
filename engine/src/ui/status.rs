@@ -142,6 +142,9 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
                            ctx: Context,
                            action: A,
                            text: &'static str| {
+            if !action.available_on(app.platform) {
+                return;
+            }
             if let Some(k) = hint_key(ctx, action) {
                 list.push((k, text, Some(action)));
             }
@@ -246,8 +249,10 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
                         if message.poll.as_ref().is_some_and(|poll| !poll.ended) {
                             Some("vote")
                         } else if message.is_playable() && !(in_app && message.is_sound()) {
-                            // Voice and audio: `x` above, where it plays them.
-                            Some("play")
+                            // Voice and audio: `x` above, where it plays them. In the
+                            // browser playing is not available yet, and a video with a
+                            // thumbnail must not fall through to "view".
+                            (!app.platform.is_browser()).then_some("play")
                         } else if message.image.is_some() {
                             Some("view")
                         } else {

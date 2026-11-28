@@ -1,0 +1,146 @@
+//! The host environment the engine runs in: a terminal, or a browser.
+//!
+//! Natively the platform is always [`Platform::Terminal`]. The browser shell sets
+//! [`Platform::Browser`] at start (`App::set_platform`), which hides actions and
+//! settings the browser cannot carry out and adjusts the wording of those it handles
+//! differently.
+//!
+//! The lists of hidden actions and settings live in this one module so the palette,
+//! the help, the menus, the key-bindings editor, the settings menu and the inventory
+//! tests all share a single source of truth.
+
+use crate::action::{Action, Dir};
+use crate::modal::Setting;
+
+/// Where the app runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Platform {
+    /// Native terminal application (default).
+    #[default]
+    Terminal,
+    /// Web application running in a browser tab or installed app.
+    Browser,
+}
+
+impl Platform {
+    /// True when running in a browser.
+    pub fn is_browser(self) -> bool {
+        matches!(self, Self::Browser)
+    }
+
+    /// Whether room key export/import to and from local files is available on this
+    /// platform (`docs/WEB-PHASE-2.md` §4). False on [`Platform::Browser`], where the
+    /// SDK has no file export/import and keys come from key backup.
+    pub fn has_key_files(self) -> bool {
+        !self.is_browser()
+    }
+}
+
+/// Why room key export and import are greyed out in the browser (`docs/WEB-PHASE-2.md` §4).
+pub const BROWSER_KEYS_UNAVAILABLE: &str =
+    "Not available in the browser: use the terminal app or another client";
+
+/// The 17 actions hidden on [`Platform::Browser`] (`docs/WEB-PHASE-2.md` §3).
+/// Kept in one place so the palette, the help, the menus, the key-bindings editor
+/// and the inventory tests cannot drift apart.
+pub(crate) const BROWSER_HIDDEN_ACTIONS: [Action; 17] = [
+    Action::Quit,
+    Action::Suspend,
+    Action::ComposeInEditor,
+    Action::PastePicture,
+    Action::RecordVoice,
+    Action::PlayVoiceNote,
+    Action::PlayAudio,
+    Action::PauseAudio,
+    Action::SeekAudio(Dir::Left),
+    Action::SeekAudio(Dir::Right),
+    Action::Transcribe,
+    Action::TranscribeAgain,
+    Action::Translate,
+    Action::TranslateAgain,
+    Action::CatchUp,
+    Action::SearchEverywhere,
+    Action::OpenExternal,
+];
+
+/// The 11 settings rows hidden on [`Platform::Browser`] (`docs/WEB-PHASE-2.md` §3).
+/// Kept in one place so the settings menu, the command palette and the tests share
+/// the same list.
+pub(crate) const BROWSER_HIDDEN_SETTINGS: [Setting; 11] = [
+    Setting::Mouse,
+    Setting::SearchHistory,
+    Setting::DownloadDir,
+    Setting::AudioPlayer,
+    Setting::AudioRecorder,
+    Setting::TranscribeCommand,
+    Setting::TranscribeModel,
+    Setting::TranslateCommand,
+    Setting::TranslateLanguage,
+    Setting::KeepNotes,
+    Setting::SummaryCommand,
+];
+
+impl Action {
+    /// Whether this action is offered on `platform`.
+    pub fn available_on(self, platform: Platform) -> bool {
+        match platform {
+            Platform::Terminal => true,
+            Platform::Browser => {
+                if let Action::Setting(setting) = self {
+                    setting.available_on(platform)
+                } else {
+                    !BROWSER_HIDDEN_ACTIONS.contains(&self)
+                }
+            }
+        }
+    }
+}
+
+impl Setting {
+    /// Whether this setting row is offered on `platform`.
+    pub fn available_on(self, platform: Platform) -> bool {
+        match platform {
+            Platform::Terminal => true,
+            Platform::Browser => !BROWSER_HIDDEN_SETTINGS.contains(&self),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::keymap::ACTIONS;
+
+    #[test]
+    fn hidden_lists_are_unique_and_known() {
+        assert_eq!(BROWSER_HIDDEN_ACTIONS.len(), 17);
+        for (i, action) in BROWSER_HIDDEN_ACTIONS.iter().enumerate() {
+            assert!(
+                !BROWSER_HIDDEN_ACTIONS[..i].contains(action),
+                "duplicate hidden action: {action:?}"
+            );
+            assert!(
+                ACTIONS.iter().any(|spec| spec.action == *action),
+                "hidden action missing from keymap::ACTIONS: {action:?}"
+            );
+            assert!(action.available_on(Platform::Terminal));
+            assert!(!action.available_on(Platform::Browser));
+        }
+
+        assert_eq!(BROWSER_HIDDEN_SETTINGS.len(), 11);
+        for (i, setting) in BROWSER_HIDDEN_SETTINGS.iter().enumerate() {
+            assert!(
+                !BROWSER_HIDDEN_SETTINGS[..i].contains(setting),
+                "duplicate hidden setting: {setting:?}"
+            );
+            assert!(
+                Setting::ALL.contains(setting),
+                "hidden setting missing from Setting::ALL: {setting:?}"
+            );
+            assert!(setting.available_on(Platform::Terminal));
+            assert!(!setting.available_on(Platform::Browser));
+            assert!(Action::Setting(*setting).available_on(Platform::Terminal));
+            assert!(!Action::Setting(*setting).available_on(Platform::Browser));
+        }
+    }
+}

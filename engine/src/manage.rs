@@ -657,6 +657,21 @@ impl NewPopup {
         }
     }
 
+    /// [`Self::field_at_mut`], to read.
+    pub fn field_at(&self, slot: usize) -> Option<&LineEdit> {
+        match (self.stage, slot) {
+            (Stage::Join, 0) => Some(&self.address),
+            (Stage::Direct | Stage::Invite, 0) => Some(&self.user),
+            (Stage::Browse, Self::DIR_SEARCH) => Some(&self.dir_query),
+            (Stage::Browse, Self::DIR_SERVER) => Some(&self.dir_server),
+            (Stage::Preview, 0) if self.preview_has_reason() => Some(&self.preview_reason),
+            (Stage::Create | Stage::CreateSpace, Self::NAME) => Some(&self.name),
+            (Stage::Create | Stage::CreateSpace, Self::TOPIC) => Some(&self.topic),
+            (Stage::Create | Stage::CreateSpace, Self::EXTRA) if self.public => Some(&self.alias),
+            _ => None,
+        }
+    }
+
     /// Flips the switch in `slot`; false if there is none.
     pub fn flip(&mut self, slot: usize) -> bool {
         match (self.stage, slot) {
@@ -873,6 +888,32 @@ pub enum InfoRow {
     Setting(RoomSetting),
     /// Index into the details' member list.
     Member(usize),
+}
+
+impl InfoRow {
+    /// The label of the row's value while it is being typed (only the name, the own
+    /// name and the topic are).
+    pub fn edit_label(self) -> &'static str {
+        match self {
+            InfoRow::Name => "Name",
+            InfoRow::OwnName => "Your name",
+            InfoRow::Topic
+            | InfoRow::Favourite
+            | InfoRow::LowPriority
+            | InfoRow::Pinned
+            | InfoRow::Notify
+            | InfoRow::Invite
+            | InfoRow::AddToSpace
+            | InfoRow::RemoveFromSpace
+            | InfoRow::Leave
+            | InfoRow::KnockRequest(_)
+            | InfoRow::AddChild
+            | InfoRow::Child(_)
+            | InfoRow::SettingsToggle
+            | InfoRow::Setting(_)
+            | InfoRow::Member(_) => "Topic",
+        }
+    }
 }
 
 /// One combined row in the Room Addresses subview.
