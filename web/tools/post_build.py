@@ -6,9 +6,9 @@
    a hash) for scripts: trunk 0.21 can only inline it. Then checks that no inline script
    or style element is left.
 2. Writes the service worker (sw.js, docs/WEB-PHASE-2.md §5) into the staging directory:
-   the one in web/ with this build's name (the version and a digest of every file) and
-   its files (each path with its integrity) filled in. Last, so it sees the page as
-   shipped.
+   the one in web/ with this build's name (the version and a digest of every file and of
+   the worker itself) and its files (each path with its integrity) filled in. Last, so
+   it sees the page as shipped.
 
 (The manifest, the icons and the build's meta are step 21's.)
 
@@ -75,10 +75,12 @@ def worker_files(stage: Path):
     return files
 
 
-def build_name(version: str, files) -> str:
-    """The version and a digest of every file: two builds of one version (previews) have
-    caches of their own, and any change of a file is a new worker."""
-    digest = hashlib.sha256(json.dumps(files).encode()).hexdigest()[:16]
+def build_name(version: str, files, template: str) -> str:
+    """The version and a digest of every file and of the worker itself: two builds of one
+    version (previews, or a change of sw.js alone) have caches of their own, and any
+    change is a new worker."""
+    payload = json.dumps({"files": files, "worker": template}).encode()
+    digest = hashlib.sha256(payload).hexdigest()[:16]
     return f"{version}-{digest}"
 
 
@@ -104,8 +106,9 @@ def main():
 
     workspace = tomllib.loads((WEB.parent / "Cargo.toml").read_text())
     version = workspace["workspace"]["package"]["version"]
+    template = (WEB / WORKER).read_text()
     files = worker_files(stage)
-    worker = fill_worker((WEB / WORKER).read_text(), build_name(version, files), files)
+    worker = fill_worker(template, build_name(version, files, template), files)
     (stage / WORKER).write_text(worker)
 
 

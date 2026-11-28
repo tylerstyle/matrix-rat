@@ -16,7 +16,7 @@
 // Nothing is logged.
 "use strict";
 
-// This build: its version and a digest of its files (post_build.py).
+// This build: its version and a digest of its files and of this worker (post_build.py).
 const BUILD = /* build */ "";
 // Every file of the build but this one: its path relative to the worker, and the
 // subresource integrity of its content (post_build.py).
@@ -47,16 +47,27 @@ KEYS.set(new URL("./", SCOPE).pathname, PAGE);
 self.addEventListener("install", (event) => {
   event.waitUntil(
     (async () => {
-      const cache = await caches.open(CACHE);
+      // Everything first, the cache after: a file that fails leaves no empty cache. No
+      // redirect either: a redirected response kept for ./index.html would fail a
+      // navigation served from the cache.
       const fetched = await Promise.all(
         FILES.map(async ([path, integrity]) => {
           const url = new URL(path, SCOPE).href;
-          const response = await fetch(url, { cache: "no-cache", integrity });
-          if (!response.ok) throw new Error("a file of the build did not come");
+          const response = await fetch(url, { cache: "no-cache", redirect: "error", integrity });
+          if (!response.ok || response.redirected) {
+            throw new Error("a file of the build did not come");
+          }
           return [url, response];
         }),
       );
-      await Promise.all(fetched.map(([url, response]) => cache.put(url, response)));
+      const cache = await caches.open(CACHE);
+      try {
+        await Promise.all(fetched.map(([url, response]) => cache.put(url, response)));
+      } catch (error) {
+        // Half a build must not stay under this build's name.
+        await caches.delete(CACHE).catch(() => {});
+        throw error;
+      }
     })(),
   );
   // No skipWaiting() here: a new build waits for the page's word ("activate").
