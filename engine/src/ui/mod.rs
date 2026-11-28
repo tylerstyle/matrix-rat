@@ -1724,4 +1724,150 @@ mod tests {
         assert!(app.composer_view.area.is_empty());
         assert!(app.composer_view.cursor.is_none());
     }
+
+    /// Demo app with 24 numbered messages in the open room, enough to overflow both
+    /// tall (30-row) and short (14-row) viewports deterministically.
+    fn refit_app() -> App {
+        use crate::model::{Message, MsgKind, SendState};
+        let mut app = App::demo();
+        let messages: Vec<Message> = (1..=24)
+            .map(|n| Message {
+                id: format!("m{n:02}"),
+                sender: if n % 2 == 1 { "alice" } else { "bob" }.into(),
+                time: format!("10:{n:02}"),
+                day: "Today".into(),
+                body: format!("Message {n:02}"),
+                kind: MsgKind::Text,
+                state: SendState::Sent,
+                ..Message::default()
+            })
+            .collect();
+        app.rooms[app.active].messages = messages;
+        app.timeline_rev += 1;
+        app
+    }
+
+    #[test]
+    fn timeline_height_refit_keeps_selected_message() {
+        use crate::input::InputEvent;
+        use crate::ui::hit::HitId;
+
+        let mut app = refit_app();
+        // Draw tall first so `page` is recorded.
+        let _ = render(&mut app, 100, 30);
+        // Move up into the timeline to select a message near the top of the tall view.
+        for _ in 0..13 {
+            app.perform(Action::SelectOlder);
+        }
+        let selected = app.timeline.selected.expect("message selected");
+        let label = app.rooms[app.active].messages[selected].body.clone();
+        let tall = render(&mut app, 100, 30);
+        assert!(tall.contains(&label), "{label} not on tall screen:\n{tall}");
+        assert!(app.hits.rect_of(HitId::Message(selected)).is_some());
+        insta::assert_snapshot!("timeline_height_refit_tall", tall);
+
+        // Shrink the window (terminal resize or phone keyboard): the selected message
+        // stays in view instead of scrolling off the top.
+        app.on_event(InputEvent::Resize(100, 14));
+        let short = render(&mut app, 100, 14);
+        assert!(
+            short.contains(&label),
+            "{label} lost after shrinking:\n{short}"
+        );
+        assert!(app.hits.rect_of(HitId::Message(selected)).is_some());
+        insta::assert_snapshot!("timeline_height_refit_short", short);
+
+        // Grow tall again: the selected message remains visible and scroll is fitted.
+        app.on_event(InputEvent::Resize(100, 30));
+        let tall_again = render(&mut app, 100, 30);
+        assert!(
+            tall_again.contains(&label),
+            "{label} lost after growing tall again:\n{tall_again}"
+        );
+        assert!(app.hits.rect_of(HitId::Message(selected)).is_some());
+        insta::assert_snapshot!("timeline_height_refit_tall_again", tall_again);
+    }
+
+    #[test]
+    fn height_change_keeps_newest_at_bottom_when_following() {
+        let mut app = refit_app();
+        let tall = render(&mut app, 100, 30);
+        assert_eq!(app.timeline.scroll, 0);
+        assert!(tall.contains("Message 24"), "{tall}");
+
+        let short = render(&mut app, 100, 14);
+        assert_eq!(app.timeline.scroll, 0);
+        assert!(short.contains("Message 24"), "{short}");
+
+        let tall_again = render(&mut app, 100, 30);
+        assert_eq!(app.timeline.scroll, 0);
+        assert!(tall_again.contains("Message 24"), "{tall_again}");
+    }
+
+    #[test]
+    fn height_change_clamps_scroll_to_new_range() {
+        let mut app = refit_app();
+        // Draw short and scroll all the way to the oldest message.
+        let _ = render(&mut app, 100, 12);
+        app.perform(Action::JumpToOldest);
+        let _ = render(&mut app, 100, 12);
+        let scroll_short = app.timeline.scroll;
+        assert!(scroll_short > 0);
+
+        // Grow taller: max_scroll shrinks, so scroll is clamped to the new range and
+        // the oldest message stays at the top.
+        let tall = render(&mut app, 100, 30);
+        assert!(
+            app.timeline.scroll < scroll_short,
+            "expected scroll {} < {scroll_short}",
+            app.timeline.scroll
+        );
+        assert!(tall.contains("Message 01"), "{tall}");
+
+        // Grow tall enough to hold every message: scroll clamps all the way to 0.
+        let huge = render(&mut app, 100, 80);
+        assert_eq!(app.timeline.scroll, 0);
+        assert!(
+            huge.contains("Message 01") && huge.contains("Message 24"),
+            "{huge}"
+        );
+    }
+
+    #[test]
+    fn same_height_does_not_refit_scroll() {
+        use crate::ui::hit::HitId;
+
+        let mut app = refit_app();
+        let _ = render(&mut app, 100, 30);
+        // Select an older message near the top of the tall view.
+        for _ in 0..13 {
+            app.perform(Action::SelectOlder);
+        }
+        let selected = app.timeline.selected.expect("selected");
+        let _ = render(&mut app, 100, 30);
+        assert!(app.hits.rect_of(HitId::Message(selected)).is_some());
+        assert!(!app.timeline.reveal_selected);
+
+        // Changing height refits once to keep `selected` in view...
+        let _ = render(&mut app, 100, 14);
+        assert!(app.hits.rect_of(HitId::Message(selected)).is_some());
+
+        // ...then scrolling away at the same height is left alone on subsequent frames.
+        app.perform(Action::PageDown);
+        app.perform(Action::PageDown);
+        let _ = render(&mut app, 100, 14);
+        assert!(
+            app.hits.rect_of(HitId::Message(selected)).is_none(),
+            "selected message should be scrolled off screen"
+        );
+        let scrolled = app.timeline.scroll;
+        let _ = render(&mut app, 100, 14);
+        assert_eq!(app.timeline.scroll, scrolled);
+        assert!(app.hits.rect_of(HitId::Message(selected)).is_none());
+
+        // And once scrolled away from selection, another height change does not yank
+        // back to the off-screen selection.
+        let _ = render(&mut app, 100, 10);
+        assert!(app.hits.rect_of(HitId::Message(selected)).is_none());
+    }
 }
