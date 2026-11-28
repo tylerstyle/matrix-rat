@@ -47,6 +47,9 @@ allow = [
 # Several versions of one crate are the dependencies' business.
 multiple-versions = "allow"
 wildcards = "deny"
+# Except the workspace's own path dependency (the app on its engine, Cargo.toml): it has
+# no version, and none of our crates is published (`publish = false`).
+allow-wildcard-paths = true
 
 [sources]
 unknown-registry = "deny"

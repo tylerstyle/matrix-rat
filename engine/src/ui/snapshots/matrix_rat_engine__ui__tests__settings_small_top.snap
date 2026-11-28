@@ -1,0 +1,28 @@
+---
+source: engine/src/ui/mod.rs
+expression: top
+---
+"╭ 1 Rooms╭ Settings ──────────────────────────────────────────────────╮────────╮"
+"│ Filter │ Appearance                                                 │       ││"
+"│ ○ Unrea│ › Theme                 ◂ rat-dark ▸                       │h is a ││"
+"│ Favouri│   Follow dark/light     ○ off                              │       ││"
+"│▌R  rust│   Dark theme            ◂ (unset) ▸                        │ the   ││"
+"│ M  matr│   Light theme           ◂ (unset) ▸                        │       ││"
+"│ People │   Room list width       ◂ 24 ▸                             │───────┃│"
+"│ B  bob │   Room previews         ○ off                              │       ┃│"
+"│ C  caro│   Rooms bar             ● on                               │ded?   ┃│"
+"│ Rooms  │   Link previews         ◂ off ▸                            │       ┃│"
+"│ D  desi│ Behaviour                                                  │       ┃│"
+"│ N  nixo│   Mouse                 ● on                               │still …┃│"
+"│ O  off-│   Esc closes the chat   ● on                               │       ┃│"
+"│        │   Typing notices        ● on                               │       ┃│"
+"│        │   Read receipts         ● on                               │       ┃│"
+"│        │   Read markers          ● on                               │       ┃│"
+"│        │   Search history        ● 3 months                         │       ┃│"
+"│        │   Notifications         ○ off                              │       ┃│"
+"│        │   Do not disturb        ○ off                              │ 🐀    ┃│" Hidden by multi-width symbols: [(73, " ")]
+"│        │   Unread count in title ● on                             ▼ │────────╯"
+"│        │ F3 cycles this, or the active dark/light slot when paired; │────────╮"
+"│        │ themes/ files reload live.                                 │  📎 🙂 │" Hidden by multi-width symbols: [(74, " "), (77, " ")]
+"╰────────╰───────────────── ↑↓ select · ←→ change · Enter · Esc close ╯────────╯"
+" ● demo data  Enter send      Ctrl-P palette  F1 help  F2 settings  F3 rat-dark "

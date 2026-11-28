@@ -9,12 +9,14 @@
 { pkgs ? import <nixpkgs> { }, lib ? pkgs.lib, rustPlatform ? pkgs.rustPlatform }:
 rustPlatform.buildRustPackage {
   pname = "matrix-rat";
-  version = (lib.importTOML ./Cargo.toml).package.version;
+  # One version for the workspace's crates (Cargo.toml, [workspace.package]).
+  version = (lib.importTOML ./Cargo.toml).workspace.package.version;
 
-  # Only what the build reads, so a 10 GB target/ directory is never copied.
+  # Only what the build reads, so a 10 GB target/ directory is never copied: the app
+  # (src/), the engine (engine/), and the files they build in or install.
   src = lib.fileset.toSource {
     root = ./.;
-    fileset = lib.fileset.unions [ ./Cargo.toml ./Cargo.lock ./src ./themes ./contrib ./assets ];
+    fileset = lib.fileset.unions [ ./Cargo.toml ./Cargo.lock ./src ./engine ./themes ./contrib ./assets ];
   };
   cargoLock.lockFile = ./Cargo.lock;
 
