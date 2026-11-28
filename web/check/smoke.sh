@@ -18,6 +18,8 @@ shots="${1:-}"
 [ -z "$shots" ] || mkdir -p "$shots"
 work="$(mktemp -d)"
 
+# `plain.test` is this same server under a name that is not localhost: a page on plain
+# http there is not a secure context, so `navigator.clipboard` is missing (the copy check).
 # dist/ as GitHub Pages serves it: static files, wasm as application/wasm. And for the
 # frame check, /frame-check: a page of the same origin, without the page's content
 # security policy, that puts the demo into a frame.
@@ -48,6 +50,7 @@ EOF
 server=$!
 
 chromium --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage \
+  --host-resolver-rules="MAP plain.test 127.0.0.1" \
   --remote-debugging-address=127.0.0.1 --remote-debugging-port="$debug_port" \
   --user-data-dir="$work/profile" about:blank >/dev/null 2>&1 &
 browser=$!

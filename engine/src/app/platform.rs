@@ -30,7 +30,7 @@ use crate::model::{
     Room, RoomKind, SendState,
 };
 use crate::notes::{NoteKind, NoteState};
-use crate::notify::{NotifyIcon, NotifyMode};
+use crate::notify::{NotificationPermission, NotifyIcon, NotifyMode};
 use crate::palette::{Palette, Target};
 use crate::platform::{
     BROWSER_HIDDEN_ACTIONS, BROWSER_HIDDEN_SETTINGS, BROWSER_KEYS_UNAVAILABLE, Platform,
@@ -756,14 +756,21 @@ fn four_config_fields_without_a_row_are_read_and_ignored_in_browser() {
 
     // Under `NotifyMode::Auto` on Browser, notices resolve desktop tile/avatar icons
     // (not `NotifyIcon::Generic`).
-    app.pending_notices.push(Notice {
+    let notice = |app: &App| Notice {
         room_id: app.rooms[0].id.clone(),
         room: app.rooms[0].name.clone(),
         sender: "alice".into(),
         body: "hi".into(),
         highlight: true,
         thread: None,
-    });
+    };
+    // Nothing is shown before the browser has allowed notifications.
+    let waiting = notice(&app);
+    app.pending_notices.push(waiting);
+    assert!(app.take_notices_with_icons().items.is_empty());
+    app.on_notification_permission(NotificationPermission::Granted);
+    let waiting = notice(&app);
+    app.pending_notices.push(waiting);
     let ready = app.take_notices_with_icons();
     assert_eq!(ready.items.len(), 1);
     assert!(
@@ -1254,4 +1261,253 @@ fn browser_on_key_omits_ctrl_c_quit_hint_and_does_not_swallow_popup_global_chord
         !web_help.help_open,
         "`F1` bound to Quit must fall through to close Help on Browser"
     );
+}
+
+fn toast(app: &App) -> Option<&str> {
+    app.toast.as_ref().map(|(text, _)| text.as_str())
+}
+
+#[test]
+fn a_refused_link_and_a_failed_copy_are_said() {
+    let mut app = rich_app(Platform::Browser);
+    let _ = app.take_dirty();
+    app.on_open_refused();
+    assert_eq!(toast(&app), Some("This link cannot be opened here"));
+    assert!(
+        app.take_dirty(),
+        "the shell's answer comes outside any event"
+    );
+    app.on_copy_failed();
+    assert_eq!(toast(&app), Some("Could not copy"));
+    assert!(app.take_dirty());
+
+    // A copy that came to nothing does not stay said in the popup that asked.
+    app.open_user_info("@bob:example.org".into(), None, None);
+    let Some(Modal::UserInfo(popup)) = &mut app.modal else {
+        panic!("the user's popup did not open");
+    };
+    popup.notice = Some("Copied Matrix ID".to_owned());
+    app.on_copy_failed();
+    let Some(Modal::UserInfo(popup)) = &app.modal else {
+        panic!("the user's popup closed");
+    };
+    assert_eq!(popup.notice, None);
+    assert_eq!(toast(&app), Some("Could not copy"));
+}
+
+const PERMISSIONS: [NotificationPermission; 4] = [
+    NotificationPermission::Default,
+    NotificationPermission::Granted,
+    NotificationPermission::Denied,
+    NotificationPermission::Unavailable,
+];
+
+fn browser_app(mode: NotifyMode, permission: NotificationPermission) -> App {
+    let mut app = App::demo();
+    app.set_platform(Platform::Browser);
+    app.notify_mode = mode;
+    app.notification_permission = permission;
+    app
+}
+
+/// Opens the settings with the notifications row selected.
+fn settings_at_notifications(app: &mut App) {
+    app.perform(Action::OpenSettings);
+    for _ in 0..Setting::ALL.len() {
+        if matches!(&app.modal, Some(Modal::Settings(menu)) if menu.current() == Setting::Notifications)
+        {
+            return;
+        }
+        key(app, KeyCode::Down);
+    }
+    panic!("the notifications row was not reached");
+}
+
+fn notifications_index() -> usize {
+    Setting::ALL
+        .iter()
+        .position(|&setting| setting == Setting::Notifications)
+        .unwrap()
+}
+
+#[test]
+fn the_notifications_row_says_what_the_browser_answered() {
+    use NotificationPermission::{Default, Denied, Granted, Unavailable};
+    let cases = [
+        (NotifyMode::Auto, Default, "browser"),
+        (NotifyMode::Auto, Granted, "allowed"),
+        (NotifyMode::Auto, Denied, "blocked"),
+        (NotifyMode::Auto, Unavailable, "not available"),
+        (NotifyMode::Off, Default, "off"),
+        (NotifyMode::Off, Granted, "off"),
+        (NotifyMode::Off, Denied, "off (blocked)"),
+        (NotifyMode::Off, Unavailable, "not available"),
+    ];
+    for (mode, permission, said) in cases {
+        let mut app = browser_app(mode, permission);
+        assert_eq!(
+            app.setting_value(Setting::Notifications),
+            said,
+            "{mode:?} {permission:?}"
+        );
+        // The command palette says the same.
+        let palette = Palette::open(app.palette_context());
+        let entry = palette
+            .entries
+            .iter()
+            .find(|e| e.target == Target::Action(Action::Setting(Setting::Notifications)))
+            .expect("the notifications setting in the palette");
+        assert_eq!(entry.hint.as_deref(), Some(said), "{mode:?} {permission:?}");
+        // The terminal knows nothing of it.
+        app.set_platform(Platform::Terminal);
+        assert_eq!(
+            app.setting_value(Setting::Notifications),
+            if mode == NotifyMode::Off { "off" } else { "on" }
+        );
+    }
+}
+
+#[test]
+fn allow_is_offered_only_until_the_browser_has_answered() {
+    for permission in PERMISSIONS {
+        for width in [90u16, 45] {
+            let mut app = browser_app(NotifyMode::Auto, permission);
+            settings_at_notifications(&mut app);
+            let (_, screen) = render(&mut app, width, 45);
+            let allow = app
+                .hits
+                .rect_of(HitId::Setting(notifications_index(), 1))
+                .is_some();
+            let asking = permission == NotificationPermission::Default;
+            assert_eq!(
+                allow, asking,
+                "{permission:?} at {width} columns:\n{screen}"
+            );
+            assert_eq!(
+                screen.contains("Allow notifications"),
+                asking && width == 90,
+                "{permission:?} at {width} columns:\n{screen}"
+            );
+            if width == 90 {
+                // The state, and a word of the hint under the rows.
+                let (state, hint) = match permission {
+                    NotificationPermission::Default => ("browser", "Choose"),
+                    NotificationPermission::Granted => ("allowed", "Allowed"),
+                    NotificationPermission::Denied => ("blocked", "browser's"),
+                    NotificationPermission::Unavailable => ("not available", "iPhone,"),
+                };
+                assert!(screen.contains(state), "{permission:?}:\n{screen}");
+                assert!(screen.contains(hint), "{permission:?}:\n{screen}");
+            }
+        }
+    }
+    // The terminal's row is as it was.
+    let mut term = App::demo();
+    settings_at_notifications(&mut term);
+    let (_, screen) = render(&mut term, 90, 45);
+    assert!(!screen.contains("Allow notifications"), "{screen}");
+    assert!(
+        term.hits
+            .rect_of(HitId::Setting(notifications_index(), 1))
+            .is_none()
+    );
+}
+
+#[test]
+fn the_permission_is_asked_for_only_where_asking_can_change_it() {
+    let asks = |mode, permission, delta| {
+        let mut app = browser_app(mode, permission);
+        app.change_setting(Setting::Notifications, delta);
+        (
+            app.take_os_requests() == vec![OsRequest::RequestNotificationPermission],
+            app.notify_mode,
+            toast(&app).map(str::to_owned),
+        )
+    };
+    use NotificationPermission::{Default, Denied, Granted, Unavailable};
+    // Not asked yet, or asked and blocked (it may have been unblocked since): ask.
+    assert!(asks(NotifyMode::Off, Default, 1).0);
+    assert!(asks(NotifyMode::Auto, Default, 1).0);
+    assert!(asks(NotifyMode::Auto, Denied, 1).0);
+    assert!(asks(NotifyMode::Off, Denied, 0).0);
+    // Allowed already: nothing to ask, and the switch only switches.
+    assert_eq!(
+        asks(NotifyMode::Auto, Granted, 1),
+        (false, NotifyMode::Auto, None)
+    );
+    assert_eq!(asks(NotifyMode::Auto, Granted, 0).1, NotifyMode::Off);
+    assert_eq!(
+        asks(NotifyMode::Off, Granted, 0),
+        (false, NotifyMode::Auto, None)
+    );
+    // No notifications here: said, and nothing changes.
+    assert_eq!(
+        asks(NotifyMode::Off, Unavailable, 1),
+        (
+            false,
+            NotifyMode::Off,
+            Some("Notifications are not available in this browser".to_owned())
+        )
+    );
+    assert_eq!(asks(NotifyMode::Off, Unavailable, 0).1, NotifyMode::Off);
+}
+
+#[test]
+fn the_browser_shows_notices_only_once_it_allowed_them() {
+    let elsewhere = || Notice {
+        room_id: "!elsewhere:example.org".into(),
+        room: "Elsewhere".into(),
+        sender: "alice".into(),
+        body: "hi".into(),
+        highlight: false,
+        thread: None,
+    };
+    let reminder = || crate::notify::DueReminder {
+        notice: elsewhere(),
+        event: None,
+        count: 2,
+    };
+    for permission in PERMISSIONS {
+        let allowed = permission == NotificationPermission::Granted;
+        let mut app = browser_app(NotifyMode::Auto, permission);
+        app.on_notice(elsewhere());
+        assert_eq!(
+            app.pending_notices.len(),
+            usize::from(allowed),
+            "{permission:?}"
+        );
+        app.bookmarks.notices.push(reminder());
+        let ready = app.take_notices_with_icons();
+        assert_eq!(ready.items.len(), usize::from(allowed), "{permission:?}");
+        assert_eq!(
+            ready.reminders.len(),
+            usize::from(allowed),
+            "{permission:?}"
+        );
+        // What is not shown is not kept for later either.
+        assert!(app.bookmarks.notices.is_empty() && app.pending_notices.is_empty());
+    }
+
+    // Blocked while notices wait: they go.
+    let mut app = browser_app(NotifyMode::Auto, NotificationPermission::Granted);
+    app.on_notice(elsewhere());
+    app.bookmarks.notices.push(reminder());
+    assert_eq!(app.pending_notices.len(), 1);
+    app.on_notification_permission(NotificationPermission::Denied);
+    assert!(app.pending_notices.is_empty() && app.bookmarks.notices.is_empty());
+
+    // The same answer again changes nothing and asks for no frame.
+    let _ = app.take_dirty();
+    app.on_notification_permission(NotificationPermission::Denied);
+    assert!(!app.take_dirty());
+    app.on_notification_permission(NotificationPermission::Granted);
+    assert!(app.take_dirty());
+
+    // The terminal never asks the browser: its notices come whatever the field says.
+    let mut term = App::demo();
+    term.notify_mode = NotifyMode::Desktop;
+    term.notification_permission = NotificationPermission::Denied;
+    term.on_notice(elsewhere());
+    assert_eq!(term.pending_notices.len(), 1);
+    assert_eq!(term.take_notices_with_icons().items.len(), 1);
 }

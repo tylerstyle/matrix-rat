@@ -4,7 +4,7 @@
 //! whole account).
 
 use js_sys::{Array, Function, Promise, Reflect};
-use matrix_rat_engine::engine::ColorScheme;
+use matrix_rat_engine::engine::{ColorScheme, NotificationPermission};
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{Document, Element, Window};
@@ -158,16 +158,17 @@ pub(crate) async fn fonts_loaded() {
 }
 
 /// Opens a link in a new tab, inside the user's gesture (the click or key that asked):
-/// only `https:`, `http:` and `mailto:`.
-pub(crate) fn open(url: &str) {
+/// only `https:`, `http:` and `mailto:`. Whether it was: a link refused is for the app
+/// to say (`App::on_open_refused`).
+pub(crate) fn open(url: &str) -> bool {
     if !page::openable(url) {
-        // Step 18: the note "This link cannot be opened here".
         log_kind("a link that cannot be opened here was not opened");
-        return;
+        return false;
     }
     if let Some(window) = window() {
         let _ = window.open_with_url_and_target_and_features(url, "_blank", "noopener,noreferrer");
     }
+    true
 }
 
 /// Asks for this window to come to the front (a notification was clicked). Browsers
@@ -178,25 +179,40 @@ pub(crate) fn raise() {
     }
 }
 
-/// Asks the browser to allow notifications: `Notification.requestPermission()`, called
-/// while the key or the tap that asked is still being handled, as browsers want. The
-/// answer comes later.
-pub(crate) fn ask_notifications() {
-    let Some(window) = window() else {
-        return;
-    };
+/// `Notification` and its `requestPermission`, where the browser has them (iOS has them
+/// only for the app on the home screen).
+fn notification_api() -> Option<(JsValue, Function)> {
+    let window = window()?;
     let notification = Reflect::get(&window, &JsValue::from_str("Notification"))
         .ok()
-        .filter(|notification| notification.is_function());
-    let request = notification.as_ref().and_then(|notification| {
-        Reflect::get(notification, &JsValue::from_str("requestPermission"))
-            .ok()?
-            .dyn_into::<Function>()
-            .ok()
-    });
-    let (Some(notification), Some(request)) = (notification, request) else {
+        .filter(|notification| notification.is_function())?;
+    let request = Reflect::get(&notification, &JsValue::from_str("requestPermission"))
+        .ok()?
+        .dyn_into::<Function>()
+        .ok()?;
+    Some((notification, request))
+}
+
+/// What the browser says about notifications now (`Notification.permission`), without
+/// asking; `Unavailable` where it has none.
+pub(crate) fn notification_permission() -> NotificationPermission {
+    let Some((notification, _)) = notification_api() else {
+        return NotificationPermission::Unavailable;
+    };
+    let answer = Reflect::get(&notification, &JsValue::from_str("permission"))
+        .ok()
+        .and_then(|permission| permission.as_string());
+    page::notification_permission(answer.as_deref())
+}
+
+/// Asks the browser to allow notifications: `Notification.requestPermission()`, called
+/// while the key or the tap that asked is still being handled, as browsers want. The
+/// answer comes later, to `on_answer` (at once where the browser has no such call).
+pub(crate) fn ask_notifications(on_answer: impl FnOnce(NotificationPermission) + 'static) {
+    let Some((notification, request)) = notification_api() else {
         // iOS has them only for the app on the home screen.
         log_kind("no notifications here");
+        on_answer(NotificationPermission::Unavailable);
         return;
     };
     match request.call0(&notification) {
@@ -205,30 +221,40 @@ pub(crate) fn ask_notifications() {
             let answer = Promise::resolve(&answer);
             wasm_bindgen_futures::spawn_local(async move {
                 match JsFuture::from(answer).await {
-                    // Step 18: the app hears the answer ("granted", "denied" or
-                    // "default"); the notices are shown only after a "granted".
                     Ok(answer) => {
-                        if answer.as_string().as_deref() != Some("granted") {
+                        let permission =
+                            page::notification_permission(answer.as_string().as_deref());
+                        if permission != NotificationPermission::Granted {
                             log_kind("notifications were not allowed");
                         }
+                        on_answer(permission);
                     }
-                    Err(_) => log_kind("the browser refused to ask about notifications"),
+                    Err(_) => {
+                        log_kind("the browser refused to ask about notifications");
+                        on_answer(notification_permission());
+                    }
                 }
             });
         }
-        Err(_) => log_kind("the browser refused to ask about notifications"),
+        Err(_) => {
+            log_kind("the browser refused to ask about notifications");
+            on_answer(notification_permission());
+        }
     }
 }
 
-/// Puts `text` on the clipboard, inside the user's gesture. Best effort, as the
-/// terminal's: plain http has no clipboard (`navigator.clipboard` is missing), and the
-/// browser may refuse (step 18 says so with the engine's "could not copy").
-pub(crate) fn copy(text: &str) {
+/// Puts `text` on the clipboard, inside the user's gesture. Plain http has no clipboard
+/// (`navigator.clipboard` is missing) and the browser may refuse: then `on_failed`, for
+/// the app to say so.
+pub(crate) fn copy(text: &str, on_failed: impl FnOnce() + 'static) {
     let Some(window) = window() else {
+        on_failed();
         return;
     };
     let navigator = window.navigator();
-    let clipboard = Reflect::get(&navigator, &JsValue::from_str("clipboard")).ok();
+    let clipboard = Reflect::get(&navigator, &JsValue::from_str("clipboard"))
+        .ok()
+        .filter(|clipboard| clipboard.is_object());
     let write = clipboard.as_ref().and_then(|clipboard| {
         Reflect::get(clipboard, &JsValue::from_str("writeText"))
             .ok()?
@@ -237,6 +263,7 @@ pub(crate) fn copy(text: &str) {
     });
     let (Some(clipboard), Some(write)) = (clipboard, write) else {
         log_kind("no clipboard here");
+        on_failed();
         return;
     };
     match write.call1(&clipboard, &JsValue::from_str(text)) {
@@ -246,9 +273,13 @@ pub(crate) fn copy(text: &str) {
             wasm_bindgen_futures::spawn_local(async move {
                 if JsFuture::from(promise).await.is_err() {
                     log_kind("the browser refused to copy");
+                    on_failed();
                 }
             });
         }
-        Err(_) => log_kind("the browser refused to copy"),
+        Err(_) => {
+            log_kind("the browser refused to copy");
+            on_failed();
+        }
     }
 }
