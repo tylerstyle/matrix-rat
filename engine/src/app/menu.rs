@@ -1767,7 +1767,7 @@ mod tests {
         let (mut app, mut terminal) = demo();
         let area = app.composer_view.area;
         app.on_event(right(area.x + 1, area.y));
-        assert_eq!(labels(&app), ["Attach file…", "Emoji…"]);
+        assert_eq!(labels(&app), ["Attach file…", "Emoji…", "Line break"]);
         assert_eq!(app.focus, Pane::Composer);
         let text = screen(&mut app, &mut terminal);
         assert!(same_line(&text, "│ Attach file… ", " Alt-A │"), "{text}");
@@ -1782,7 +1782,13 @@ mod tests {
         }
         screen(&mut app, &mut terminal);
         app.on_event(key(KeyCode::Menu));
-        assert_eq!(labels(&app), ["Attach file…", "Emoji…", "Clear draft"]);
+        assert_eq!(
+            labels(&app),
+            ["Attach file…", "Emoji…", "Line break", "Clear draft"]
+        );
+        choose(&mut app, &mut terminal, "Line break");
+        assert_eq!(app.composer.text(), "draft\n");
+        app.on_event(key(KeyCode::Menu));
         choose(&mut app, &mut terminal, "Clear draft");
         assert!(app.composer.is_empty());
         assert!(app.modal.is_none());

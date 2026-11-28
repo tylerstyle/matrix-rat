@@ -886,6 +886,7 @@ pub fn composer_items(
         ));
     }
     items.push(Item::action(keys, "Emoji…", Composer, Action::OpenEmoji));
+    items.push(Item::action(keys, "Line break", Composer, Action::Newline));
     if has_draft {
         items.push(Item::new("Clear draft", "", Run::ClearDraft));
     }
@@ -1502,22 +1503,27 @@ mod tests {
 
         assert_eq!(
             labels(&composer_items(true, false, false, true, &keys())),
-            ["Attach file…", "Emoji…", "Clear draft"]
+            ["Attach file…", "Emoji…", "Line break", "Clear draft"]
         );
         assert_eq!(
             labels(&composer_items(false, true, false, false, &keys())),
-            ["Emoji…"]
+            ["Emoji…", "Line break"]
         );
         // Recording has its entry where the machine can record.
         assert_eq!(
             labels(&composer_items(true, true, false, false, &keys())),
-            ["Attach file…", "Record voice message", "Emoji…"]
+            [
+                "Attach file…",
+                "Record voice message",
+                "Emoji…",
+                "Line break"
+            ]
         );
         // While a recording runs, the entry says "Stop recording" even if attaching
         // or the recorder is unavailable.
         assert_eq!(
             labels(&composer_items(false, false, true, false, &keys())),
-            ["Stop recording", "Emoji…"]
+            ["Stop recording", "Emoji…", "Line break"]
         );
         // No word about pasting: that is the terminal's.
         assert!(
