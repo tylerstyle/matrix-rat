@@ -29,8 +29,8 @@ pub(crate) const LOGGED_OUT_UNTOLD: &str = "Logged out here. The server could no
      the session may still be listed on your account.";
 /// Said by the login screen after "Log out" on the re-authenticate form: the session had
 /// expired, so there was no token to tell the server with.
-pub(crate) const LOGGED_OUT_EXPIRED: &str = "Logged out here. The session had expired, so the \
-     server could not be told: its device may still be listed on your account.";
+pub(crate) const LOGGED_OUT_EXPIRED: &str = "Logged out here. The session had expired, so its \
+     device may still be listed on your account.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "lowercase")]

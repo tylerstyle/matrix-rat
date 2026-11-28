@@ -111,17 +111,11 @@ impl LoginForm {
     }
 
     /// The form without its login by the browser where none can be offered (see
-    /// `App::set_browser_login_offered`). A login again by the browser keeps its button:
-    /// it has no other, and the login's error then says why it cannot be done here.
+    /// `App::set_browser_login_offered`). Only the login screen says why: a login again
+    /// by the browser keeps its button (it has no other, and the login's error then says
+    /// why it cannot be done here), and one by password never shows one.
     pub fn browser_login(mut self, offered: bool) -> Self {
-        let browser_reauth = matches!(
-            &self.reauth,
-            Some(ReauthInfo {
-                kind: ReauthKind::Browser,
-                ..
-            })
-        );
-        if !offered && !browser_reauth {
+        if !offered && self.reauth.is_none() {
             self.no_browser = Some(Self::NO_BROWSER);
             if self.focus == Self::BROWSER_BUTTON {
                 self.focus = Self::PASSWORD_BUTTON;

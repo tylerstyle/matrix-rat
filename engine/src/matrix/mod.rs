@@ -46,6 +46,9 @@ mod verify;
 #[cfg(not(target_family = "wasm"))]
 pub use agent::{AgentCmd, AgentEvent, MAX_WATCHED as AGENT_MAX_WATCHED};
 pub use auth::SecretStoreMode;
+// For the app's tests: the longest note the login screen gets after a logout.
+#[cfg(test)]
+pub(crate) use auth::LOGGED_OUT_EXPIRED;
 // For the browser's shell: the answer of a login by the browser, and whether one is
 // offered on this page.
 #[cfg(target_family = "wasm")]

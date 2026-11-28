@@ -1562,7 +1562,22 @@ fn a_page_without_browser_login_says_why() {
     let (_, both) = render(&mut app, 100, 30);
     assert!(both.contains("Your session has expired"), "{both}");
     assert!(both.contains("needs this page on https"), "{both}");
+    // A login again by password never shows a browser login: nothing to say why.
     let (_, again) = login(false, Some(crate::matrix::ReauthKind::Password));
     assert!(again.contains("Log in again."), "{again}");
-    assert!(again.contains("needs this page on https"), "{again}");
+    assert!(!again.contains("needs this page on https"), "{again}");
+
+    // The longest note there, after "Log out" on the re-authenticate form, fits with it
+    // to its last word (agy's re-review, N1).
+    let mut app = App::demo();
+    app.set_platform(Platform::Browser);
+    app.set_browser_login_offered(false);
+    app.matrix = Some(MatrixHandle::for_test().0);
+    app.on_matrix(crate::matrix::MatrixEvent::NeedLogin {
+        reason: Some(crate::matrix::LOGGED_OUT_EXPIRED.to_owned()),
+    });
+    let (_, both) = render(&mut app, 100, 30);
+    assert!(both.contains("Logged out here."), "{both}");
+    assert!(both.contains("on your account."), "{both}");
+    assert!(both.contains("with a password here."), "{both}");
 }
