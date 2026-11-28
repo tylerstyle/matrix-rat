@@ -477,6 +477,7 @@ fn browser(facts: &Facts) -> Section {
             "nothing is announced until it is turned off",
         ));
     }
+    lines.push(fine("Pictures", "coloured blocks"));
     lines.push(fine("Storage", "the browser's storage"));
     lines.push(with(
         "Key export and import",

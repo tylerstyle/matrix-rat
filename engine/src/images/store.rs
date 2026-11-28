@@ -26,16 +26,30 @@ use ratatui_image::{FontSize, Resize};
 #[cfg(any(not(target_family = "wasm"), test))]
 use tokio::sync::mpsc::UnboundedSender;
 
+#[cfg(target_family = "wasm")]
+use super::BROWSER_THUMBNAIL_PIXELS;
+#[cfg(target_family = "wasm")]
+use super::halfblocks::HalfblockGrid;
 use super::{
     Decoded, EMOTE_CELLS, EMOTE_IN_FLIGHT, Graphics, Pixels, Protocol, Request, STICKER_MAX_CELLS,
-    Slot, THUMBNAIL_PIXELS, UNKNOWN_CELLS, demo_picture, fit_cells, inline_limit,
+    Slot, THUMBNAIL_PIXELS, UNKNOWN_CELLS, browser_skip_download_reason, demo_picture, fit_cells,
+    inline_limit,
 };
 use crate::model::{DEMO_IMAGE, ImageInfo, ImageSource};
+use crate::platform::Platform;
 use crate::time::Instant;
 
 /// Memory the cache may hold before the pictures unused for longest are dropped.
+/// Smaller in the browser to stay friendly to mobile memory limits.
+#[cfg(not(target_family = "wasm"))]
 const CACHE_BYTES: usize = 64 * 1024 * 1024;
+#[cfg(target_family = "wasm")]
+const CACHE_BYTES: usize = 16 * 1024 * 1024;
 const CACHE_ENTRIES: usize = 256;
+/// Maximum newly-encoded inline pictures per draw frame on the browser's single thread.
+/// Already-cached encodings do not count against this budget; remaining pictures stay as
+/// placeholders for one frame and fill in on the next animation frame.
+pub const BROWSER_ENCODE_PER_FRAME: usize = 2;
 /// Room pictures kept; at 96x96 each that is some 20 MB at the very most. On top of
 /// that each keeps, for each size it is drawn at, what the terminal is sent: kitty's
 /// base64 of the pixels of those cells, which is a third more than their four bytes
@@ -60,17 +74,15 @@ const RETRY_MAX: Duration = Duration::from_secs(30 * 60);
 /// Above this many pixels a kitty transmission is compressed, if the terminal can.
 #[cfg(any(not(target_family = "wasm"), test))]
 const COMPRESS_ABOVE: u32 = 512 * 512;
-/// Why the viewer shows no picture where nothing draws one (shown after its name).
-#[cfg(any(target_family = "wasm", test))]
-const NOT_DRAWN: &str = "pictures are not drawn in the browser yet";
 
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
-/// What the terminal is sent for a picture. The browser draws no picture into cells
-/// yet (phase 4 does): there it has no value, so no [`Encoded`] is ever made, and every
-/// picture keeps its placeholder.
+/// What the browser draws for a picture: half-block cells (`▀`/`▄`/` ` with fg/bg RGB
+/// colours), cached per picture and cell size.
 #[cfg(target_family = "wasm")]
-pub enum SlicedProtocol {}
+pub enum SlicedProtocol {
+    Halfblocks(HalfblockGrid),
+}
 
 /// A picture turned into what the terminal draws, for one size in cells.
 pub struct Encoded {
@@ -227,15 +239,31 @@ fn encode_emote(
     })
 }
 
-/// The browser encodes nothing (see [`SlicedProtocol`]).
+/// Turns pixels into cached half-block cells in the browser. Terminal-only graphics
+/// protocols (kitty) are never used there.
 #[cfg(target_family = "wasm")]
 fn encode(
-    _pixels: &DynamicImage,
-    _size: (u16, u16),
-    _graphics: Graphics,
+    pixels: &DynamicImage,
+    size: (u16, u16),
+    graphics: Graphics,
     _kitty_id: u32,
 ) -> Option<Encoded> {
-    None
+    match graphics.protocol? {
+        Protocol::Halfblocks => {
+            let grid = HalfblockGrid::encode(pixels, size)?;
+            let bytes = grid.bytes();
+            Some(Encoded {
+                size,
+                protocol: SlicedProtocol::Halfblocks(grid),
+                kitty_id: None,
+                // Half blocks are plain cells; there is nothing to transmit.
+                shown: true,
+                bytes,
+                drawn: 0,
+            })
+        }
+        Protocol::Kitty { .. } => None,
+    }
 }
 
 #[cfg(target_family = "wasm")]
@@ -417,9 +445,17 @@ pub struct ImageStore {
     /// the frame: no copy there carries it in the next frame (see
     /// [`ImageStore::verify`]).
     emotes_painted_over: Vec<(u16, u16)>,
-    /// A custom emoji's data was painted over: the frame is drawn again, the data
-    /// travelling with another copy.
+    /// A custom emoji's data was painted over, or inline encoding hit its per-frame
+    /// budget: the frame is drawn again.
     redraw: bool,
+    /// Optional cap on newly encoded inline pictures per frame (`None` on the terminal;
+    /// `Some(BROWSER_ENCODE_PER_FRAME)` in the browser).
+    encode_budget: Option<usize>,
+    /// Inline pictures encoded so far during the current frame.
+    encoded_this_frame: usize,
+    /// Where the app runs: enables browser-only pre-download size checks without altering
+    /// native terminal behaviour.
+    platform: Platform,
 }
 
 impl std::fmt::Debug for ImageStore {
@@ -466,6 +502,13 @@ impl ImageStore {
             emote_rev: 0,
             emotes_painted_over: Vec::new(),
             redraw: false,
+            encode_budget: None,
+            encoded_this_frame: 0,
+            platform: if cfg!(target_family = "wasm") {
+                Platform::Browser
+            } else {
+                Platform::Terminal
+            },
         }
     }
 
@@ -473,8 +516,23 @@ impl ImageStore {
         self.graphics.protocol.is_some()
     }
 
-    fn is_kitty(&self) -> bool {
+    pub(crate) fn is_kitty(&self) -> bool {
         matches!(self.graphics.protocol, Some(Protocol::Kitty { .. }))
+    }
+
+    /// Limits how many inline pictures may be encoded in a single frame (`None` for
+    /// unlimited, the terminal default).
+    pub fn set_encode_budget(&mut self, budget: Option<usize>) {
+        self.encode_budget = budget;
+    }
+
+    /// Updates which platform this store is serving, invalidating cached layouts if it
+    /// changed (e.g. browser pre-download dimension limits).
+    pub fn set_platform(&mut self, platform: Platform) {
+        if self.platform != platform {
+            self.platform = platform;
+            self.layout_rev += 1;
+        }
     }
 
     /// Viewer encodings are then done on a thread and delivered through `sender`.
@@ -504,12 +562,14 @@ impl ImageStore {
         if !self.enabled() {
             return Slot::Off;
         }
-        if let Some(Entry {
-            state: State::Failed(reason),
-            ..
-        }) = self.entries.get(&info.key)
-        {
-            return Slot::Failed(reason.clone());
+        match self.entries.get(&info.key).map(|entry| &entry.state) {
+            Some(State::Failed(reason)) => return Slot::Failed(reason.clone()),
+            Some(State::Ready { .. }) => {}
+            Some(State::Loading { .. }) | None => {
+                if let Some(reason) = browser_skip_download_reason(self.platform, info) {
+                    return Slot::Failed(reason.to_owned());
+                }
+            }
         }
         let mut limit = inline_limit(width);
         if info.sticker {
@@ -533,6 +593,7 @@ impl ImageStore {
         self.frame += 1;
         self.animating = false;
         self.unverified.clear();
+        self.encoded_this_frame = 0;
     }
 
     /// Advances the loading indicator. True if one is on screen, so a redraw is due.
@@ -554,12 +615,23 @@ impl ImageStore {
             return;
         }
         let frame = self.frame;
+        let skip_reason = browser_skip_download_reason(self.platform, info);
         if let Some(entry) = self.entries.get_mut(&info.key) {
             entry.used = frame;
             match entry.state {
-                State::Loading { since } if since.elapsed() >= REQUEST_TIMEOUT => {}
-                State::Loading { .. } | State::Failed(_) | State::Ready { .. } => return,
+                State::Ready { .. } | State::Failed(_) => return,
+                State::Loading { since }
+                    if since.elapsed() < REQUEST_TIMEOUT && skip_reason.is_none() =>
+                {
+                    return;
+                }
+                State::Loading { .. } => {}
             }
+        }
+        if let Some(reason) = skip_reason {
+            self.layout_rev += 1;
+            self.insert(&info.key, State::Failed(reason.to_owned()));
+            return;
         }
         match &info.source {
             ImageSource::Demo => {
@@ -712,13 +784,6 @@ impl ImageStore {
     /// It is made for each size it is drawn at, and kept for each: the room list draws
     /// it four cells by two with room previews on, everything else two by one, and the
     /// two are on screen together or take turns in a narrow window.
-    #[cfg_attr(
-        target_family = "wasm",
-        expect(
-            unreachable_code,
-            reason = "the browser's Encoded is never made (SlicedProtocol), so nothing gets past taking one out"
-        )
-    )]
     pub fn avatar(&mut self, url: &str, cells: (u16, u16), covered: bool) -> Option<&mut Encoded> {
         if !self.is_kitty() {
             return None;
@@ -1047,7 +1112,24 @@ impl ImageStore {
         };
         match result {
             Ok(decoded) => {
-                viewer.original = Some(decoded.original);
+                // On the terminal `full` always fetches the original file; in the browser
+                // it may fetch a bounded server thumbnail, so preserve known original
+                // dimensions when larger.
+                #[cfg(not(target_family = "wasm"))]
+                {
+                    viewer.original = Some(decoded.original);
+                }
+                #[cfg(target_family = "wasm")]
+                {
+                    viewer.original = Some(match viewer.original {
+                        Some(known)
+                            if known.0 >= decoded.original.0 && known.1 >= decoded.original.1 =>
+                        {
+                            known
+                        }
+                        _ => decoded.original,
+                    });
+                }
                 viewer.state = ViewerState::Ready(decoded.pixels.clone());
                 // A picture that failed between the messages gets a second chance.
                 if matches!(
@@ -1057,7 +1139,10 @@ impl ImageStore {
                         ..
                     })
                 ) {
+                    #[cfg(not(target_family = "wasm"))]
                     let (width, height) = THUMBNAIL_PIXELS;
+                    #[cfg(target_family = "wasm")]
+                    let (width, height) = BROWSER_THUMBNAIL_PIXELS;
                     let small = Arc::new(decoded.pixels.thumbnail(width, height));
                     self.learn(key, decoded.original);
                     self.layout_rev += 1;
@@ -1111,9 +1196,19 @@ impl ImageStore {
             if hold {
                 return None;
             }
+            if self
+                .encode_budget
+                .is_some_and(|limit| self.encoded_this_frame >= limit)
+            {
+                // Budget spent for this frame: keep the placeholder for now and ask the
+                // shell for another frame so remaining pictures fill in progressively.
+                self.redraw = true;
+                return None;
+            }
             if let State::Ready { pixels, encoded } = &mut entry.state {
                 Self::discard(&mut self.garbage, encoded.take());
                 *encoded = encode(pixels, size, graphics, id);
+                self.encoded_this_frame += 1;
             }
             // The encoding counts towards the cache's size. This picture stays: it
             // was used in this frame.
@@ -1215,13 +1310,6 @@ impl ImageStore {
 
     /// [`ImageStore::settle`] for the one of a small picture's encodings that is made
     /// for `cells`.
-    #[cfg_attr(
-        target_family = "wasm",
-        expect(
-            unreachable_code,
-            reason = "the browser's Encoded is never made (SlicedProtocol), so nothing gets past taking one out"
-        )
-    )]
     fn settle_one(
         garbage: &mut Vec<u32>,
         encoded: &mut Vec<Encoded>,
@@ -1296,12 +1384,22 @@ impl ImageStore {
             encoding: None,
             encoding_stale: false,
         };
+        if let Some(reason) = browser_skip_download_reason(self.platform, info) {
+            viewer.state = ViewerState::Failed(reason.to_owned());
+            self.viewer = Some(viewer);
+            return;
+        }
         match &info.source {
             ImageSource::Demo => {
-                // The demo picture is drawn at any size; make it worth a large window.
+                // The demo picture is drawn at any size; natively make it worth a large
+                // window, while in the browser half-blocks need far fewer pixels.
                 let key = info.key.as_str();
                 debug_assert_eq!(key, DEMO_IMAGE);
-                viewer.state = ViewerState::Ready(Arc::new(demo_picture(1280, 720)));
+                #[cfg(not(target_family = "wasm"))]
+                let (w, h) = (1280, 720);
+                #[cfg(target_family = "wasm")]
+                let (w, h) = (320, 180);
+                viewer.state = ViewerState::Ready(Arc::new(demo_picture(w, h)));
                 viewer.original = Some((1280, 720));
             }
             ImageSource::Matrix(media) => self.requests.push(Request {
@@ -1321,9 +1419,18 @@ impl ImageStore {
     }
 
     /// The pixel size of the picture in the viewer, once it is loaded.
+    /// In the browser, half-block cells need far fewer source pixels than kitty graphics,
+    /// so we size the viewer to the picture's original dimensions rather than the smaller
+    /// decoded thumbnail buffer.
     pub fn viewer_pixels(&self) -> Option<(u32, u32)> {
-        match &self.viewer.as_ref()?.state {
+        let viewer = self.viewer.as_ref()?;
+        match &viewer.state {
+            #[cfg(not(target_family = "wasm"))]
             ViewerState::Ready(pixels) => Some((pixels.width(), pixels.height())),
+            #[cfg(target_family = "wasm")]
+            ViewerState::Ready(pixels) => {
+                Some(viewer.original.unwrap_or((pixels.width(), pixels.height())))
+            }
             ViewerState::Loading | ViewerState::Failed(_) => None,
         }
     }
@@ -1331,8 +1438,6 @@ impl ImageStore {
     /// What the viewer shows at `size` cells. Starts the encoding for that size if it
     /// is missing; `covered` as for [`ImageStore::inline`].
     pub fn viewer_content(&mut self, size: (u16, u16), covered: bool) -> ViewerContent<'_> {
-        #[cfg(target_family = "wasm")]
-        self.nothing_draws_the_viewer();
         let graphics = self.graphics;
         let hold = covered && self.is_kitty();
         let needs_encoding = match self.viewer.as_ref() {
@@ -1354,12 +1459,13 @@ impl ImageStore {
         let Some(viewer) = self.viewer.as_mut() else {
             return ViewerContent::Loading;
         };
-        let pixels = match &viewer.state {
-            ViewerState::Loading => return ViewerContent::Loading,
-            ViewerState::Failed(reason) => return ViewerContent::Failed(reason),
-            ViewerState::Ready(pixels) => pixels.clone(),
+        let ready_pixels = match &viewer.state {
+            ViewerState::Ready(pixels) => Some(pixels.clone()),
+            ViewerState::Loading | ViewerState::Failed(_) => None,
         };
-        if needs_encoding {
+        if let Some(pixels) = ready_pixels
+            && needs_encoding
+        {
             Self::discard(&mut self.garbage, viewer.encoded.take());
             #[cfg(any(not(target_family = "wasm"), test))]
             match encoder {
@@ -1371,31 +1477,32 @@ impl ImageStore {
                         let _ = sender.send(EncodeDone { key, size, encoded });
                     });
                 }
-                None => viewer.encoded = encode(&pixels, size, graphics, id),
+                None => {
+                    viewer.encoded = encode(&pixels, size, graphics, id);
+                    if viewer.encoded.is_none() {
+                        viewer.state = ViewerState::Failed("could not be prepared".to_owned());
+                    }
+                }
             }
-            // No thread to encode on in the browser (where nothing gets here: see
-            // `nothing_draws_the_viewer`).
+            // No thread to encode on in the browser: encode half blocks in place.
             #[cfg(all(target_family = "wasm", not(test)))]
             {
                 viewer.encoded = encode(&pixels, size, graphics, id);
+                if viewer.encoded.is_none() {
+                    viewer.state = ViewerState::Failed("could not be prepared".to_owned());
+                }
             }
+        }
+        match &viewer.state {
+            ViewerState::Loading => return ViewerContent::Loading,
+            ViewerState::Failed(reason) => return ViewerContent::Failed(reason),
+            ViewerState::Ready(_) => {}
         }
         match viewer.encoded.as_mut() {
             Some(encoded) if encoded.size == size && (encoded.shown || !hold) => {
                 ViewerContent::Ready(encoded)
             }
             _ => ViewerContent::Preparing,
-        }
-    }
-
-    /// Nothing here draws a picture into cells (the browser, until phase 4): once the
-    /// viewer's pixels are there it says so, instead of preparing the picture for ever.
-    #[cfg(any(target_family = "wasm", test))]
-    fn nothing_draws_the_viewer(&mut self) {
-        if let Some(viewer) = self.viewer.as_mut()
-            && matches!(viewer.state, ViewerState::Ready(_))
-        {
-            viewer.state = ViewerState::Failed(NOT_DRAWN.to_owned());
         }
     }
 
@@ -1691,14 +1798,14 @@ mod tests {
         ));
     }
 
-    /// Where nothing draws pictures (the browser), the viewer says so once the picture
-    /// is there, and stays so: no "Preparing the picture…" for ever.
+    /// When synchronous encoding fails (for example, pictures turned off or a zero-sized
+    /// area without a background thread), the viewer reports failure instead of staying
+    /// stuck on "Preparing the picture…".
     #[test]
-    fn where_nothing_draws_the_viewer_says_so_instead_of_preparing() {
-        let mut store = ImageStore::new(Graphics::halfblocks());
+    fn viewer_reports_failure_when_synchronous_encoding_cannot_produce_a_picture() {
+        let mut store = ImageStore::new(Graphics::off());
         let image = remote_image("mxc://x/a", Some((2000, 1000)));
         store.open_viewer(&image);
-        store.nothing_draws_the_viewer();
         assert!(matches!(
             store.viewer_content((20, 10), false),
             ViewerContent::Loading
@@ -1706,13 +1813,68 @@ mod tests {
         store.on_loaded(&image.key, true, Ok(decoded(400, 200)));
         assert_eq!(store.viewer_pixels(), Some((400, 200)));
         for _ in 0..2 {
-            store.nothing_draws_the_viewer();
             assert!(matches!(
                 store.viewer_content((20, 10), false),
-                ViewerContent::Failed(NOT_DRAWN)
+                ViewerContent::Failed("could not be prepared")
             ));
         }
         assert_eq!(store.viewer_pixels(), None);
+    }
+
+    /// With a per-frame encode budget (used on the browser's single thread), only a
+    /// bounded number of inline pictures encode per frame; the rest request another frame
+    /// and fill in progressively while already-cached pictures reuse their cells for free.
+    #[test]
+    fn encode_budget_bounds_work_per_frame_and_reuses_cached_cells() {
+        let mut store = ImageStore::new(Graphics::halfblocks());
+        store.set_encode_budget(Some(2));
+        let images: Vec<ImageInfo> = (0..5)
+            .map(|n| remote_image(&format!("mxc://x/p{n}"), Some((160, 120))))
+            .collect();
+        store.begin_frame();
+        for img in &images {
+            store.request(img);
+            store.on_loaded(&img.key, false, Ok(decoded(160, 120)));
+        }
+
+        // Frame 1: encodes p0 and p1; p2..p4 wait and request another frame.
+        store.begin_frame();
+        let ready: Vec<bool> = images
+            .iter()
+            .map(|img| store.inline(&img.key, (16, 6), false).is_some())
+            .collect();
+        assert_eq!(ready, [true, true, false, false, false]);
+        assert!(store.take_redraw());
+
+        // Frame 2: p0 and p1 hit the cache without spending budget; p2 and p3 encode; p4 waits.
+        store.begin_frame();
+        let ready: Vec<bool> = images
+            .iter()
+            .map(|img| store.inline(&img.key, (16, 6), false).is_some())
+            .collect();
+        assert_eq!(ready, [true, true, true, true, false]);
+        assert!(store.take_redraw());
+
+        // Frame 3: p4 finishes encoding; no further redraw needed.
+        store.begin_frame();
+        let ready: Vec<bool> = images
+            .iter()
+            .map(|img| store.inline(&img.key, (16, 6), false).is_some())
+            .collect();
+        assert_eq!(ready, [true, true, true, true, true]);
+        assert!(!store.take_redraw());
+
+        // Frame 4: all 5 hit cache; zero encodings performed.
+        store.begin_frame();
+        for img in &images {
+            assert!(store.inline(&img.key, (16, 6), false).is_some());
+        }
+        assert_eq!(store.encoded_this_frame, 0);
+        assert!(!store.take_redraw());
+
+        // Clearing drops cached encodings along with entries.
+        store.clear();
+        assert!(store.entries.is_empty());
     }
 
     #[test]
@@ -2179,5 +2341,92 @@ mod tests {
         store.on_avatar(url, Ok(decoded(96, 96)));
         assert_eq!(store.request_avatar(url).unwrap().width(), 96);
         assert_eq!(store.request_avatar(url).unwrap().height(), 96);
+    }
+
+    #[test]
+    fn browser_store_skips_oversized_encrypted_without_thumbnail() {
+        use std::io::{Cursor, Read};
+
+        use matrix_sdk::ruma::MxcUri;
+        use matrix_sdk::ruma::events::room::{EncryptedFile, MediaSource};
+        use matrix_sdk_base::crypto::AttachmentEncryptor;
+
+        let encrypted = |url: &str| {
+            let mut input = Cursor::new(b"x");
+            let mut enc = AttachmentEncryptor::new(&mut input);
+            let mut cipher = Vec::new();
+            enc.read_to_end(&mut cipher).unwrap();
+            let keys = enc.finish();
+            MediaSource::Encrypted(Box::new(EncryptedFile::new(
+                <&MxcUri>::from(url).to_owned(),
+                keys.encryption_info,
+                keys.hashes,
+            )))
+        };
+
+        let huge_no_thumb = ImageInfo {
+            key: "mxc://example.org/huge".into(),
+            source: ImageSource::Matrix(Box::new(crate::model::MediaRef {
+                full: encrypted("mxc://example.org/huge"),
+                thumbnail: None,
+            })),
+            name: "photo.jpg".into(),
+            caption: None,
+            dimensions: Some((4032, 3024)),
+            size: Some(2_200_000),
+            sticker: false,
+        };
+        let huge_with_thumb = ImageInfo {
+            key: "mxc://example.org/with-thumb".into(),
+            source: ImageSource::Matrix(Box::new(crate::model::MediaRef {
+                full: encrypted("mxc://example.org/with-thumb"),
+                thumbnail: Some((encrypted("mxc://example.org/thumb"), Some(90_000))),
+            })),
+            ..huge_no_thumb.clone()
+        };
+
+        // Browser: oversized encrypted picture without thumbnail fails immediately without
+        // emitting any inline or viewer fetch request.
+        let mut browser = ImageStore::new(Graphics::halfblocks());
+        browser.set_platform(Platform::Browser);
+        browser.begin_frame();
+        assert_eq!(
+            browser.slot(&huge_no_thumb, 80),
+            Slot::Failed("too large to show here".to_owned())
+        );
+        browser.request(&huge_no_thumb);
+        assert!(browser.take_requests().is_empty());
+        assert_eq!(
+            browser.failure(&huge_no_thumb.key),
+            Some("too large to show here")
+        );
+        browser.open_viewer(&huge_no_thumb);
+        assert!(browser.take_requests().is_empty());
+        assert!(matches!(
+            browser.viewer_content((40, 20), false),
+            ViewerContent::Failed("too large to show here")
+        ));
+
+        // Browser: same huge encrypted picture WITH a sender thumbnail is still requested.
+        assert!(matches!(
+            browser.slot(&huge_with_thumb, 80),
+            Slot::Cells(_, _)
+        ));
+        browser.request(&huge_with_thumb);
+        assert_eq!(browser.take_requests().len(), 1);
+        browser.open_viewer(&huge_with_thumb);
+        assert_eq!(browser.take_requests().len(), 1);
+
+        // Terminal: never skips download for browser limits.
+        let mut terminal = ImageStore::new(Graphics::halfblocks());
+        terminal.begin_frame();
+        assert!(matches!(
+            terminal.slot(&huge_no_thumb, 80),
+            Slot::Cells(_, _)
+        ));
+        terminal.request(&huge_no_thumb);
+        assert_eq!(terminal.take_requests().len(), 1);
+        terminal.open_viewer(&huge_no_thumb);
+        assert_eq!(terminal.take_requests().len(), 1);
     }
 }

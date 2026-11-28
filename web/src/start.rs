@@ -31,6 +31,9 @@ pub fn start() {
     // back. It loads anew, and its start finds out.
     dom::reload_when_shown_again();
     let search = dom::search();
+    #[cfg(feature = "bench-pictures")]
+    let demo = page::wants_demo(&search) || search.contains("bench-pictures");
+    #[cfg(not(feature = "bench-pictures"))]
     let demo = page::wants_demo(&search);
     if !demo && is_oauth_answer(&search) {
         // An account service's answer (a login by the browser, or what is left of

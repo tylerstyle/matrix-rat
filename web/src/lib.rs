@@ -30,6 +30,8 @@ pub mod page;
 pub mod pointer;
 pub mod storage;
 
+#[cfg(all(target_family = "wasm", feature = "bench-pictures"))]
+mod bench;
 #[cfg(target_family = "wasm")]
 mod dom;
 #[cfg(target_family = "wasm")]

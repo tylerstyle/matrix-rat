@@ -8,6 +8,10 @@ description = "The core of matrix-rat: the app, the drawing, the Matrix worker, 
 repository.workspace = true
 publish = false
 
+[features]
+# Opt-in browser picture decode/draw/scroll measurement helpers (disabled in normal builds).
+bench-pictures = []
+
 [dependencies]
 # What the core uses on both targets: the app, the drawing and the Matrix worker. What
 # only the terminal, the OS, the command line and `serve` use is in the next section, the

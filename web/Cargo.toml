@@ -16,6 +16,8 @@ publish = false
 crate-type = ["cdylib", "rlib"]
 
 [features]
+# Opt-in browser picture decode/draw/scroll measurement harness (disabled in normal builds).
+bench-pictures = ["matrix-rat-engine/bench-pictures"]
 # Off in release builds. Exposes a minimal wasm_bindgen trigger so `check/smoke.mjs` can
 # exercise `Shell::carry_out(OsRequest::Download)` in headless Chromium while the shell
 # runs `?demo` (before step 11 merges real sessions and step 12 tests homeserver Save /
@@ -72,6 +74,7 @@ web-sys = { version = "0.3.107", features = [
   "Navigator",
   "Node",
   "PageTransitionEvent",
+  "Performance",
   "PointerEvent",
   "Storage",
   "StorageManager",

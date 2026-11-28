@@ -250,7 +250,20 @@ impl Shell {
         }
         shell.beat();
         shell.ask_frame();
+        #[cfg(feature = "bench-pictures")]
+        crate::bench::register(&shell);
         Ok(shell)
+    }
+
+    #[cfg(feature = "bench-pictures")]
+    pub(crate) fn with_app_mut<R>(&self, f: impl FnOnce(&mut App) -> R) -> R {
+        let mut app = self.app.borrow_mut();
+        f(&mut app)
+    }
+
+    #[cfg(feature = "bench-pictures")]
+    pub(crate) fn kick_frame(self: &Rc<Self>) {
+        self.settle();
     }
 
     /// A send was handed to the worker and not answered yet: leaving the page now
@@ -425,9 +438,13 @@ impl Shell {
             )]
             let _ = terminal.clear();
         }
+        #[cfg(feature = "bench-pictures")]
+        let started = crate::bench::now_ms();
         if terminal.draw(|frame| draw(frame, &mut app)).is_err() {
             dom::log_kind("a frame could not be drawn");
         }
+        #[cfg(feature = "bench-pictures")]
+        crate::bench::record_draw(crate::bench::now_ms() - started);
         app.after_draw();
         let mut effects = Effects::take(&mut app);
         effects.title = self.title(&mut app);
