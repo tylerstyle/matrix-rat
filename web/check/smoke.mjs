@@ -73,7 +73,7 @@ class Page {
     const { browserContextId } = await send("Target.createBrowserContext");
     const { targetId } = await send("Target.createTarget", { url: "about:blank", browserContextId });
     const { sessionId } = await send("Target.attachToTarget", { targetId, flatten: true });
-    const page = new Page(name, sessionId);
+    const page = new Page(name, sessionId, browserContextId);
     await page.cmd("Runtime.enable");
     await page.cmd("Log.enable");
     await page.cmd("Page.enable");
@@ -84,9 +84,10 @@ class Page {
     if (url) await page.navigate(url);
     return page;
   }
-  constructor(name, sessionId) {
+  constructor(name, sessionId, browserContextId) {
     this.name = name;
     this.sessionId = sessionId;
+    this.browserContextId = browserContextId;
   }
   cmd(method, params = {}) {
     return send(method, params, this.sessionId);
@@ -303,9 +304,20 @@ const demoUrl = new URL("?demo", pageUrl).href;
   const asked = await page.eval("window.__asked");
   ok("Allow notifications asks the browser, inside the click", !!allow && asked.length === 1 && asked[0] === true,
     allow ? `asked ${asked.length} time(s), in the gesture: ${asked.join(", ") || "-"}` : "no Allow in the settings");
+  // What the browser answered is in the row. (A headless browser has nobody to ask: its
+  // answer is whatever `Notification.permission` says now.)
+  const permission = await page.eval("Notification.permission");
+  if (permission === "default") {
+    ok("not answered: the row still offers Allow", (await page.text()).includes("Allow notifications"), permission);
+  } else {
+    const said = permission === "granted" ? "allowed" : "blocked";
+    const shown = await page.waitText(said, 5000);
+    ok(`the browser's answer reaches the row: ${said}, and Allow is gone`,
+      shown && !(await page.text()).includes("Allow notifications"), `Notification.permission is ${permission}`);
+  }
   await page.screenshot("3-settings.png");
   await page.key("Escape", "Escape", 27);
-  await page.waitGone("Allow notifications");
+  await page.waitGone("Notification keywords");
 
   // A click on a room in the room list (its first 25 columns) opens it.
   const target = ["design", "off-topic", "nixos", "bob"];
@@ -396,6 +408,75 @@ const demoUrl = new URL("?demo", pageUrl).href;
     again = await page.background();
   }
   ok("and back to dark", again === dark, again);
+}
+
+// --- 5. The browser's answer about notifications, links and copy (step 18, part 1) ----
+
+const keyC = (page) => page.key("c", "KeyC", 67, 0, "c");
+
+{
+  // Granted: the answer is in the row, and a reload finds it already (nothing is asked
+  // again).
+  const page = await Page.open("granted", demoUrl);
+  await page.waitText("Rooms");
+  await page.key("F2", "F2", 113);
+  const allow = (await page.waitText("Allow notifications")) ? await page.find("Allow notifications") : null;
+  ok("not asked yet: the settings offer Allow", !!allow);
+  await send("Browser.grantPermissions", {
+    permissions: ["notifications"], origin: new URL(pageUrl).origin, browserContextId: page.browserContextId,
+  });
+  if (allow) await page.click(allow[0], allow[1]);
+  const said = await page.waitText("allowed", 5000);
+  ok("allowed: the row says so, and Allow is gone", said && !(await page.text()).includes("Allow notifications"));
+  await page.screenshot("9-allowed.png");
+  await page.navigate(demoUrl);
+  await page.waitText("Rooms");
+  await page.key("F2", "F2", 113);
+  const again = await page.waitText("allowed", 5000);
+  ok("after a reload the row already says allowed, with nothing to ask",
+    again && !(await page.text()).includes("Allow notifications"));
+}
+
+{
+  // A browser without notifications (an iPhone's tab): said, nothing to ask.
+  const page = await Page.open("no-notifications", null);
+  await page.cmd("Page.addScriptToEvaluateOnNewDocument", { source: "delete window.Notification;" });
+  await page.navigate(demoUrl);
+  await page.waitText("Rooms");
+  await page.key("F2", "F2", 113);
+  const said = await page.waitText("not available", 5000);
+  ok("without the Notification API: the row says not available, with no Allow",
+    said && !(await page.text()).includes("Allow notifications"));
+  await page.screenshot("10-no-notifications.png");
+}
+
+{
+  // Copy where the page has no clipboard (plain http, not a secure context).
+  const plain = new URL(demoUrl);
+  plain.hostname = "plain.test";
+  const page = await Page.open("plain-http", plain.href);
+  await page.waitText("Rooms");
+  const none = await page.eval("!window.isSecureContext && navigator.clipboard === undefined");
+  ok("plain http: the page has no clipboard", none === true);
+  await page.key("ArrowUp", "ArrowUp", 38);
+  await keyC(page);
+  ok("no clipboard: the app says it could not copy", await page.waitText("Could not copy", 5000));
+  ok("and the console names the kind only", consoleLines.some((line) => line.includes("matrix-rat: no clipboard here")));
+  await page.screenshot("11-no-clipboard.png");
+}
+
+{
+  // Copy that the browser refuses.
+  const page = await Page.open("refused-copy", demoUrl);
+  await page.waitText("Rooms");
+  await page.eval(`Object.defineProperty(navigator, "clipboard", { configurable: true, value: {
+    writeText: () => Promise.reject(new DOMException("secret-clipboard-reason", "NotAllowedError")) } }); true`);
+  await page.key("ArrowUp", "ArrowUp", 38);
+  await keyC(page);
+  ok("a refused copy: the app says it could not copy", await page.waitText("Could not copy", 5000));
+  ok("and the console names the kind, not the reason",
+    consoleLines.some((line) => line.includes("matrix-rat: the browser refused to copy")) &&
+    !consoleLines.some((line) => line.includes("secret-clipboard-reason") || line.includes("NotAllowedError")));
 }
 
 // --- The console -----------------------------------------------------------------
