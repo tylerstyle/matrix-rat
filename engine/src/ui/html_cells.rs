@@ -15,13 +15,18 @@ use crate::app::App;
 use crate::config::LinkPreviews;
 use crate::details::{DetailsView, SourceState};
 use crate::input::{InputEvent, KeyCode, KeyEvent, KeyModifiers};
-use crate::matrix::{EventSource, MatrixCmd, MatrixHandle, SearchHit, SourceKind};
+use crate::matrix::{
+    DirectoryPage, EmoteCatalog, EmotePack, EventSource, MatrixCmd, MatrixEvent, MatrixHandle,
+    PublicRoom, SearchHit, SourceKind, StickerItem, UserMatch, UserProfile, UserSharedRoom,
+};
+use crate::menu::{Anchor, Menu, Target};
 use crate::modal::Modal;
 use crate::model::{
     Attachment, DeletedBy, Deletion, ItemRef, MediaKind, Message, MsgKind, PollAnswer, PollInfo,
-    Reaction, Room, RoomKind, SendState, ThreadSummary,
+    Reaction, ReadBy, Reader, Room, RoomKind, SendState, ThreadSummary,
 };
 use crate::previews::Raw;
+use crate::ui::hit::HitId;
 
 /// Markup of every kind: tags, closing tags, comments and declarations, processing
 /// instructions, entities, and `<` before a combining mark, a joiner and an emoji.
@@ -42,6 +47,7 @@ const MARKUP: [&str; 10] = [
 const HTML: &str = "<p>&lt;script&gt;alert(1)&lt;/script&gt; <b>&lt;b&gt;</b> &#60;i&#62; \
     <code>&lt;/div&gt;</code></p><blockquote>&lt;!-- x --&gt;</blockquote>\
     <pre><code>&lt;?php echo 1; ?&gt;\n&lt;/pre&gt;</code></pre>\
+    <pre><code class=\"language-xml\">&lt;b&gt;second&lt;/b&gt;</code></pre>\
     <ul><li>&lt;li&gt;</li></ul><a href=\"https://example.org\">&lt;a&gt;</a>";
 
 const SENDER: &str = "<b>mallory</b>";
@@ -246,10 +252,31 @@ fn draw_and_check(app: &mut App, scene: &str) {
     for (width, height) in [(120, 40), (80, 24), (46, 30)] {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal.draw(|frame| super::draw(frame, app)).unwrap();
-        seen += check(
-            terminal.backend().buffer(),
-            &format!("{scene} at {width}x{height}"),
-        );
+        let buffer = terminal.backend().buffer();
+        let at = format!("{scene} at {width}x{height}");
+        seen += check(buffer, &at);
+        // A popup (or the completions) must show markup of its own: the messages
+        // behind it do not count.
+        let overlay = app.hits.last_rect_of(HitId::Overlay);
+        if app.modal.is_some() {
+            assert!(
+                overlay.is_some(),
+                "{at}: a popup is open but none was drawn"
+            );
+        }
+        if let Some(rect) = overlay {
+            let mut inside = Buffer::empty(rect);
+            for y in rect.top()..rect.bottom() {
+                for x in rect.left()..rect.right() {
+                    inside[(x, y)] = buffer[(x, y)].clone();
+                }
+            }
+            assert!(
+                check(&inside, &at) > 0,
+                "{at}: no markup in the popup:\n{}",
+                terminal.backend()
+            );
+        }
     }
     assert!(seen > 0, "{scene}: no markup on the screen");
 }
@@ -297,6 +324,20 @@ fn the_check_finds_two_graphemes() {
     let mut buffer = Buffer::empty(Rect::new(0, 0, 2, 1));
     buffer[(0, 0)].set_symbol("ab");
     check(&buffer, "a cell made up");
+}
+
+#[test]
+#[should_panic(expected = "no markup in the popup")]
+fn the_check_wants_markup_in_the_popup_itself() {
+    // Only words of the app's own, over a timeline full of markup.
+    let mut app = markup_app();
+    let target = Target::Room {
+        id: app.rooms[0].id.clone(),
+        kind: app.rooms[0].kind,
+    };
+    let menu = Menu::new(target, "", crate::menu::link_items(), Anchor::at(0, 0));
+    app.modal = Some(Modal::Menu(menu.expect("a menu")));
+    draw_and_check(&mut app, "a menu of plain words");
 }
 
 #[test]
@@ -433,12 +474,47 @@ fn polls_the_menu_deleting_replying_editing_and_forwarding() {
     assert!(matches!(app.modal, Some(Modal::PollForm(_))));
     draw_and_check(&mut app, "editing a poll");
 
+    // A message's own menu shows nothing of others (it has no title). These menus do:
+    // who read it, which of its code blocks to copy, and a room's menu.
     let mut app = markup_app();
+    app.rooms[0].messages[0].read_by = ReadBy {
+        readers: vec![
+            Reader {
+                name: SENDER.into(),
+                time: "<i>12:00</i>".into(),
+                ..Reader::default()
+            },
+            Reader {
+                name: "</div> &lt;eve&gt;".into(),
+                ..Reader::default()
+            },
+        ],
+        total: 5,
+    };
     select(&mut app, 0);
-    app.focus = Pane::Timeline;
+    choose(&mut app, "Read by");
+    assert!(matches!(&app.modal, Some(Modal::Menu(menu)) if menu.title == "Read by"));
+    draw_and_check(&mut app, "who read a message");
+
+    let mut app = markup_app();
+    select(&mut app, 1);
+    app.perform(Action::CopyCode);
+    assert!(
+        matches!(&app.modal, Some(Modal::Menu(menu)) if menu.title == "Copy which code block?")
+    );
+    draw_and_check(&mut app, "choosing a code block");
+
+    let mut app = markup_app();
+    let index = add_markup_room(&mut app);
+    app.sidebar.cursor = app
+        .visible_rooms()
+        .iter()
+        .position(|&room| room == index)
+        .expect("the room is listed");
+    app.focus = Pane::Sidebar;
     app.perform(Action::ContextMenu);
-    assert!(matches!(app.modal, Some(Modal::Menu(_))));
-    draw_and_check(&mut app, "the message's menu");
+    assert!(matches!(&app.modal, Some(Modal::Menu(menu)) if menu.title == ROOM_NAME));
+    draw_and_check(&mut app, "a room's menu");
 
     let mut app = markup_app();
     select(&mut app, OWN);
@@ -585,4 +661,164 @@ fn a_room_named_in_markup() {
         "the room info does not show the name and the address:\n{shown}"
     );
     draw_and_check(&mut app, "the room info of a room named in markup");
+}
+
+#[test]
+fn a_person_and_their_rooms() {
+    // Old user IDs may hold any printable ASCII but ':'.
+    const USER_ID: &str = "@<b>mallory</b>:example.org";
+    let (mut app, _commands) = connected_app();
+    add_markup_room(&mut app);
+    app.rooms[0].messages[0].sender_id = Some(USER_ID.into());
+    select(&mut app, 0);
+    app.perform(Action::UserInfo);
+    let Some(Modal::UserInfo(popup)) = &app.modal else {
+        panic!("the user info did not open");
+    };
+    assert_eq!(popup.user_id, USER_ID);
+    let request = popup.request;
+    app.on_matrix(MatrixEvent::UserProfile {
+        request,
+        result: Ok(Box::new(UserProfile {
+            user_id: USER_ID.into(),
+            display_name: Some(SENDER.into()),
+            shared_rooms: vec![
+                UserSharedRoom {
+                    room_id: "!markup:example.org".into(),
+                    name: ROOM_NAME.into(),
+                    direct: false,
+                    invited: false,
+                },
+                UserSharedRoom {
+                    room_id: "!dm:example.org".into(),
+                    name: "<i>just us</i> &amp;".into(),
+                    direct: true,
+                    invited: false,
+                },
+            ],
+            room_name: Some(ROOM_NAME.into()),
+            ..UserProfile::default()
+        })),
+    });
+    let shown = screen(&mut app, 120, 40);
+    assert!(
+        shown.contains(USER_ID) && shown.contains("<i>just us</i>"),
+        "the user ID or the shared rooms are not shown:\n{shown}"
+    );
+    draw_and_check(&mut app, "a person's info");
+}
+
+#[test]
+fn completing_names_of_people_and_rooms() {
+    let mut app = markup_app();
+    add_markup_room(&mut app);
+    app.focus = Pane::Composer;
+    type_text(&mut app, "@");
+    draw_and_check(&mut app, "completing a person's name");
+    // Not a popup: that the completions were drawn at all is checked here.
+    assert!(app.hits.last_rect_of(HitId::Overlay).is_some());
+
+    let mut app = markup_app();
+    add_markup_room(&mut app);
+    app.focus = Pane::Composer;
+    type_text(&mut app, "#");
+    draw_and_check(&mut app, "completing a room's name");
+    assert!(app.hits.last_rect_of(HitId::Overlay).is_some());
+}
+
+#[test]
+fn the_room_directory_and_people_found() {
+    // A new chat: the people the server finds.
+    let (mut app, _commands) = connected_app();
+    app.perform(Action::NewRoom);
+    key(&mut app, KeyCode::Char('2'));
+    type_text(&mut app, "mal");
+    let Some(Modal::New(popup)) = &app.modal else {
+        panic!("the new chat form did not open");
+    };
+    let generation = popup.user_search_gen.expect("a search for people");
+    app.on_matrix(MatrixEvent::UserSearchResults {
+        generation,
+        results: vec![
+            UserMatch {
+                user_id: "@<b>mallory</b>:example.org".into(),
+                display_name: Some(SENDER.into()),
+                avatar: None,
+            },
+            UserMatch {
+                user_id: "@eve:example.org".into(),
+                display_name: Some("<script>eve</script> &lt;".into()),
+                avatar: None,
+            },
+        ],
+    });
+    draw_and_check(&mut app, "people found");
+
+    // The room directory: names, addresses and topics of public rooms.
+    let (mut app, _commands) = connected_app();
+    app.perform(Action::NewRoom);
+    key(&mut app, KeyCode::Char('5'));
+    key(&mut app, KeyCode::Enter);
+    let Some(Modal::New(popup)) = &app.modal else {
+        panic!("the room directory did not open");
+    };
+    let generation = popup.dir_search_gen.expect("a directory search");
+    app.on_matrix(MatrixEvent::DirectoryResults(DirectoryPage {
+        generation,
+        append: false,
+        rooms: MARKUP
+            .iter()
+            .enumerate()
+            .map(|(index, topic)| PublicRoom {
+                room_id: format!("!public{index}:example.org"),
+                name: Some(format!("{ROOM_NAME} {index}")),
+                alias: Some(format!("#<i>public</i>{index}:example.org")),
+                topic: Some((*topic).into()),
+                avatar: None,
+                joined_members: 3,
+                world_readable: true,
+                knock: false,
+                joined: false,
+            })
+            .collect(),
+        has_more: false,
+    }));
+    draw_and_check(&mut app, "the room directory");
+}
+
+#[test]
+fn the_sticker_picker() {
+    let (mut app, _commands) = connected_app();
+    app.perform(Action::OpenStickers);
+    assert!(matches!(app.modal, Some(Modal::Stickers(_))));
+    let room_id = app.rooms[app.active].id.clone();
+    let sticker = |code: &str, name: &str, pack: &str| StickerItem {
+        shortcode: code.into(),
+        name: name.into(),
+        url: format!("mxc://example.org/{code}"),
+        pack_name: pack.into(),
+        dimensions: Some((128, 96)),
+        size: Some(4096),
+        mime: Some("image/png".into()),
+    };
+    app.on_matrix(MatrixEvent::EmotePacks {
+        room_id: Some(room_id),
+        catalog: EmoteCatalog {
+            packs: vec![EmotePack {
+                id: "room".into(),
+                name: "<b>pack</b>".into(),
+                emojis: Vec::new(),
+                stickers: vec![
+                    sticker("rat", "<script>rat</script>", "<b>pack</b>"),
+                    sticker("sad", "</div> &lt;sad&gt;", "<b>pack</b>"),
+                    sticker("happy", "<!-- happy -->", "<?pack?>"),
+                ],
+            }],
+        },
+    });
+    let Some(Modal::Stickers(picker)) = &app.modal else {
+        panic!("the sticker picker closed");
+    };
+    assert_eq!(picker.filtered.len(), 3);
+    draw_and_check(&mut app, "the sticker picker");
 }
