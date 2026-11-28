@@ -1,5 +1,6 @@
 # What `cargo deny check` holds the dependencies to: no known vulnerability, only
-# licences that go with ours (Apache-2.0), nothing from outside crates.io.
+# licences that go with ours (Apache-2.0), nothing from outside crates.io (but one git
+# revision, [sources]).
 # Run in CI (.github/workflows/checks.yml) and by hand: `cargo deny check`.
 
 [graph]
@@ -67,3 +68,6 @@ allow-wildcard-paths = true
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
+# ratzilla (the browser's grid, web/Cargo.toml) at a git revision, until a crates.io
+# release has #189 and #191 (docs/WEB-PHASE-2.md §2). Then this goes.
+allow-git = ["https://github.com/ratatui/ratzilla"]

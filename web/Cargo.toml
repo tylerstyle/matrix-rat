@@ -1,0 +1,59 @@
+[package]
+name = "matrix-rat-web"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "matrix-rat in the browser: the page's shell around the engine"
+repository.workspace = true
+publish = false
+
+# A cdylib for the page (trunk and wasm-bindgen make the browser's module of it), and an
+# rlib, so that the pure modules (the keys, the cell under the pointer, the storage over
+# a map) build and are tested natively in `cargo test --workspace` (docs/WEB-PHASE-2.md
+# §1, §6). What touches the page is `cfg(target_family = "wasm")`.
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# The app, its drawing and its input types; for wasm32 with the browser's dependencies.
+matrix-rat-engine = { path = "../engine" }
+# The engine's `Storage` answers with anyhow's errors.
+anyhow.workspace = true
+
+# The page: its grid and the JS glue. Not built natively.
+[target.'cfg(target_family = "wasm")'.dependencies]
+# The grid in the DOM. Its `main` after 0.3.1, the revision the test build ran on the
+# phone: #189 (`size()` matches the grid it builds) and #191 (the grid is kept on a resize
+# that keeps its size). Until a release on crates.io has both (docs/WEB-PHASE-2.md §2);
+# then that release, and deny.toml's `allow-git` and default.nix's hash go.
+ratzilla = { git = "https://github.com/ratatui/ratzilla", rev = "2f6f7eff05d966b9e9efcbacbca0027991123b5a" }
+# Exactly the wasm-bindgen CLI of web/shell.nix and web/Trunk.toml (and Cargo.lock's): a
+# mismatch makes a page that does not start.
+wasm-bindgen = "=0.2.130"
+# The versions Cargo.lock has already (through matrix-sdk and the engine).
+wasm-bindgen-futures = "0.4.80"
+js-sys = "0.3.107"
+web-sys = { version = "0.3.107", features = [
+  "AddEventListenerOptions",
+  "Clipboard",
+  "CssStyleDeclaration",
+  "Document",
+  "DomRect",
+  "Element",
+  "Event",
+  "EventTarget",
+  "FontFaceSet",
+  "HtmlElement",
+  "KeyboardEvent",
+  "Location",
+  "MediaQueryList",
+  "MouseEvent",
+  "Navigator",
+  "Node",
+  "PointerEvent",
+  "Storage",
+  "WheelEvent",
+  "Window",
+  "console",
+] }

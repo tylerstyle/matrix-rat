@@ -13,12 +13,29 @@ rustPlatform.buildRustPackage {
   version = (lib.importTOML ./Cargo.toml).workspace.package.version;
 
   # Only what the build reads, so a 10 GB target/ directory is never copied: the app
-  # (src/), the engine (engine/), and the files they build in or install.
+  # (src/), the engine (engine/), and the files they build in or install. The browser's
+  # crate (web/) is a member of the workspace, so cargo reads its manifest and sources,
+  # but builds only the default members (the app and the engine); its page, fonts and
+  # built files stay out.
   src = lib.fileset.toSource {
     root = ./.;
-    fileset = lib.fileset.unions [ ./Cargo.toml ./Cargo.lock ./src ./engine ./themes ./contrib ./assets ];
+    fileset = lib.fileset.unions [
+      ./Cargo.toml
+      ./Cargo.lock
+      ./src
+      ./engine
+      ./web/Cargo.toml
+      ./web/src
+      ./themes
+      ./contrib
+      ./assets
+    ];
   };
-  cargoLock.lockFile = ./Cargo.lock;
+  cargoLock = {
+    lockFile = ./Cargo.lock;
+    # Crates from git (web/Cargo.toml): ratzilla's revision, until a crates.io release.
+    outputHashes."ratzilla-0.3.1" = "sha256-eiMkqJ6qEzyGSIJGo8tJ/suEVESnesBxgBb/9kezT/w=";
+  };
 
   # aws-lc-rs (TLS) and the bundled SQLite compile C code.
   nativeBuildInputs = with pkgs; [ pkg-config cmake perl ];
