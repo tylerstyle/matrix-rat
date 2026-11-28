@@ -1637,25 +1637,7 @@ fn info_row(
     if let Some((editing, text)) = &mut info.editing
         && *editing == row
     {
-        let label = match row {
-            InfoRow::Name => "Name",
-            InfoRow::OwnName => "Your name",
-            InfoRow::Topic
-            | InfoRow::Favourite
-            | InfoRow::LowPriority
-            | InfoRow::Pinned
-            | InfoRow::Notify
-            | InfoRow::Invite
-            | InfoRow::AddToSpace
-            | InfoRow::RemoveFromSpace
-            | InfoRow::Leave
-            | InfoRow::KnockRequest(_)
-            | InfoRow::AddChild
-            | InfoRow::Child(_)
-            | InfoRow::SettingsToggle
-            | InfoRow::Setting(_)
-            | InfoRow::Member(_) => "Topic",
-        };
+        let label = row.edit_label();
         let value_x = rect.x + 2 + ACTION_LABEL as u16;
         let space = (rect.width as usize).saturating_sub(2 + ACTION_LABEL + 1);
         let view = text.view(space, false);
