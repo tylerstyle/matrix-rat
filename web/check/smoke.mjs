@@ -124,12 +124,20 @@ ws.onmessage = (message) => {
     }
   } else if (data.method === "Target.targetCreated" && data.params.targetInfo.type === "service_worker") {
     // The service worker's own console and exceptions, as the pages'.
-    send("Target.attachToTarget", { targetId: data.params.targetInfo.targetId, flatten: true })
+    const info = data.params.targetInfo;
+    send("Target.attachToTarget", { targetId: info.targetId, flatten: true })
       .then(({ sessionId }) => {
         workers.add(sessionId);
+        workerTargets.set(info.targetId, { sessionId, url: info.url, browserContextId: info.browserContextId });
         return send("Runtime.enable", {}, sessionId);
       })
       .catch(() => {});
+  } else if (data.method === "Target.targetDestroyed") {
+    const entry = workerTargets.get(data.params.targetId);
+    if (entry) {
+      workers.delete(entry.sessionId);
+      workerTargets.delete(data.params.targetId);
+    }
   }
   if (data.method) {
     for (let i = eventListeners.length - 1; i >= 0; i--) {
@@ -142,6 +150,26 @@ ws.onmessage = (message) => {
   }
 };
 const workers = new Set();
+const workerTargets = new Map();
+async function evalInWorker(browserContextId, urlPrefix, expression) {
+  const matches = (entry) =>
+    (!entry.browserContextId || entry.browserContextId === browserContextId) &&
+    entry.url.startsWith(urlPrefix);
+  let target = [...workerTargets.values()].find(matches);
+  if (!target) {
+    const { targetInfos } = await send("Target.getTargets");
+    const found = targetInfos.find((t) => t.type === "service_worker" && matches(t));
+    if (!found) throw new Error("service worker target not found");
+    const { sessionId } = await send("Target.attachToTarget", { targetId: found.targetId, flatten: true });
+    workers.add(sessionId);
+    target = { sessionId, url: found.url, browserContextId: found.browserContextId };
+    workerTargets.set(found.targetId, target);
+    await send("Runtime.enable", {}, sessionId);
+  }
+  const r = await send("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true }, target.sessionId);
+  if (r.exceptionDetails) throw new Error("worker evaluate failed");
+  return r.result.value;
+}
 // The service worker's versions as DevTools reports them (ServiceWorker.enable), for when
 // a check of the worker fails.
 const versionStates = new Map();
@@ -972,6 +1000,343 @@ if (sessionUrl && part("session")) {
   await page.navigate(sessionUrl);
   ok("back online the session syncs again", await page.waitFor(synced, "the sync after the network is back", 60000));
 
+  // Notifications through the active service worker (step 18 part 2):
+  // 1) Message in another room calls registration.showNotification with terminal title/body,
+  //    icon-192.png and badge-96.png.
+  // 2) Clicking the notification (real sw.js notificationclick) closes it, focuses and opens that room.
+  // 3) notification_preview = false hides sender, room and message text.
+  // 4) Without an active worker: falls back to new Notification (with onclick), and when
+  //    new Notification throws (Android Chrome) reports cleanly once without panicking.
+  {
+    const hsCall = async (method, path, token, body = undefined) => {
+      const headers = { "Content-Type": "application/json" };
+      if (token) headers.Authorization = `Bearer ${token}`;
+      const res = await fetch(`${homeserver}${path}`, {
+        method,
+        headers,
+        body: body === undefined ? undefined : JSON.stringify(body),
+      });
+      return { ok: res.ok, status: res.status, json: await res.json().catch(() => ({})) };
+    };
+    const currentToken = (await page.eval(read)).r?.tokens?.access;
+    const bobLogin = await hsCall("POST", "/_matrix/client/v3/login", null, {
+      type: "m.login.password",
+      identifier: { type: "m.id.user", user: "bob" },
+      password: "bobpass",
+      initial_device_display_name: "smoke notify sender",
+    });
+    const bobToken = bobLogin.json?.access_token;
+    const bobUserId = bobLogin.json?.user_id;
+    secret("bobpass");
+    if (bobToken) secret(bobToken);
+    let txn = 1;
+    const bobSend = (roomId, body) =>
+      hsCall(
+        "PUT",
+        `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/send/m.room.message/smoke-notify-${Date.now()}-${txn++}`,
+        bobToken,
+        { msgtype: "m.text", body },
+      );
+    let loungeId = null;
+    let awayId = null;
+    let secondId = null;
+    try {
+      const joined = await hsCall("GET", "/_matrix/client/v3/joined_rooms", currentToken);
+      for (const roomId of joined.json?.joined_rooms ?? []) {
+        const nameRes = await hsCall(
+          "GET",
+          `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/state/m.room.name`,
+          currentToken,
+        );
+        if (nameRes.json?.name === "Test Lounge") {
+          loungeId = roomId;
+          break;
+        }
+      }
+      if (loungeId && bobToken) {
+        await hsCall("POST", `/_matrix/client/v3/join/${encodeURIComponent(loungeId)}`, bobToken, {});
+      }
+      const awayRes = await hsCall("POST", "/_matrix/client/v3/createRoom", currentToken, {
+        name: "Notice Away",
+      });
+      awayId = awayRes.json?.room_id ?? null;
+      const secondRes = await hsCall("POST", "/_matrix/client/v3/createRoom", currentToken, {
+        name: "Notice Second",
+        invite: bobUserId ? [bobUserId] : [],
+      });
+      secondId = secondRes.json?.room_id ?? null;
+      if (secondId && bobToken) {
+        await hsCall("POST", `/_matrix/client/v3/join/${encodeURIComponent(secondId)}`, bobToken, {});
+      }
+
+      await send("Browser.grantPermissions", {
+        permissions: ["notifications"],
+        origin: homeserver,
+        browserContextId: page.browserContextId,
+      });
+
+      const openRoom = async (roomName) => {
+        // Use the room filter (Ctrl-K) with a lowercase query so the filtered room sits
+        // at cursor 0 regardless of invites above joined rooms, then press Enter to open it.
+        await page.key("k", "KeyK", 75, 2);
+        await page.type(roomName.toLowerCase());
+        const listed = await page.waitText(roomName, 30000);
+        if (listed) {
+          await page.key("Enter", "Enter", 13);
+        }
+        const opened = await page.waitFor(
+          (t) => t.split("\n")[0].includes(roomName),
+          `${roomName} header`,
+          15000,
+        );
+        // Clear the filter so the sidebar is back to normal.
+        await page.key("k", "KeyK", 75, 2);
+        await page.key("Escape", "Escape", 27);
+        return opened;
+      };
+      const installShowSpy = () =>
+        page.eval(`(() => {
+          window.__shown = [];
+          window.__shownDone = 0;
+          const origShow = ServiceWorkerRegistration.prototype.showNotification;
+          ServiceWorkerRegistration.prototype.showNotification = function (title, options) {
+            window.__shown.push({ title, options });
+            return Promise.resolve(origShow.apply(this, arguments)).finally(() => { window.__shownDone++; });
+          };
+          return true;
+        })()`);
+      const waitShown = async (count = 1, timeout = 25000) => {
+        const end = Date.now() + timeout;
+        while (Date.now() < end) {
+          const st = await page.eval("({ n: window.__shown?.length ?? 0, done: window.__shownDone ?? 0 })");
+          if (st.n >= count && st.done >= count) return page.eval("window.__shown");
+          await sleep(100);
+        }
+        return page.eval("window.__shown ?? []");
+      };
+
+      // Reload once with permission already granted and SW controlling so App starts with
+      // NotificationPermission::Granted and active registration ready.
+      await page.navigate(sessionUrl);
+      await page.waitFor(synced, "synced with notifications granted", 60000);
+      const swReady = await page.eval("navigator.serviceWorker.controller !== null");
+      await installShowSpy();
+      const onAway = await openRoom("Notice Away");
+      // Let OwnMembers finish if needed before Bob writes into Test Lounge.
+      await sleep(1500);
+      const bobProfile = bobUserId
+        ? await hsCall("GET", `/_matrix/client/v3/profile/${encodeURIComponent(bobUserId)}/displayname`, bobToken)
+        : { json: {} };
+      const bobName = bobProfile.json?.displayname || "bob";
+      const msg1 = "hello from another room";
+      await bobSend(loungeId, msg1);
+      const shown1 = await waitShown(1);
+      const first = shown1[0] ?? null;
+      const expectedIcon = new URL("icons/icon-192.png", sessionUrl).href;
+      const expectedBadge = new URL("icons/badge-96.png", sessionUrl).href;
+      const titleOk = first?.title === `${bobName} in Test Lounge`;
+      const bodyOk = first?.options?.body === msg1;
+      const iconsOk =
+        first?.options?.icon === expectedIcon && first?.options?.badge === expectedBadge;
+      const dataOk =
+        first?.options?.data?.room_id === loungeId && first?.options?.data?.kind === "notice";
+      ok(
+        "notification in another room goes through active service worker with title, body, icon and badge",
+        swReady && onAway && titleOk && bodyOk && iconsOk && dataOk,
+        first ? `title=${JSON.stringify(first.title)}, icon=${first.options?.icon}, badge=${first.options?.badge}` : "no notification",
+      );
+
+      // Fire a real notificationclick inside sw.js on the real Notification from getNotifications().
+      let clickResult = null;
+      let switchedToLounge = false;
+      if (first) {
+        clickResult = await evalInWorker(
+          page.browserContextId,
+          homeserver,
+          `(async () => {
+            const notes = await self.registration.getNotifications();
+            if (notes.length === 0) return { found: 0, remaining: 0, waited: 0 };
+            const n = notes[notes.length - 1];
+            const ev = new NotificationEvent("notificationclick", { notification: n });
+            // Script-constructed ExtendableEvents forbid native waitUntil; capture the
+            // promise sw.js hands to waitUntil and await it directly.
+            const waited = [];
+            ev.waitUntil = (p) => waited.push(Promise.resolve(p));
+            self.dispatchEvent(ev);
+            await Promise.all(waited);
+            const after = await self.registration.getNotifications();
+            return { found: notes.length, remaining: after.length, waited: waited.length };
+          })()`,
+        );
+        switchedToLounge = await page.waitFor(
+          (t) => t.split("\n")[0].includes("Test Lounge"),
+          "Test Lounge opened after notificationclick",
+          15000,
+        );
+      }
+      ok(
+        "notificationclick in sw.js closes the notification and opens its room",
+        !!clickResult && clickResult.found >= 1 && clickResult.remaining === 0 && clickResult.waited === 1 && switchedToLounge,
+        clickResult ? `found=${clickResult.found}, remaining=${clickResult.remaining}, waited=${clickResult.waited}, opened=${switchedToLounge}` : "not run",
+      );
+      await page.screenshot("9b-notify-clicked.png");
+
+      // Preview off (`notification_preview = false` in mr.config): hides sender, room and message text.
+      const hiddenText = "secret-preview-off-payload-99";
+      await page.eval(`localStorage.setItem('mr.config', 'notification_preview = false\\n')`);
+      await page.navigate(sessionUrl);
+      await page.waitFor(synced, "synced with preview off", 60000);
+      await installShowSpy();
+      await openRoom("Notice Away");
+      await sleep(1500);
+      await bobSend(loungeId, hiddenText);
+      const shownOff = await waitShown(1);
+      const offNote = shownOff[0] ?? null;
+      const previewHidden =
+        offNote?.title === "matrix-rat" &&
+        offNote?.options?.body === "New message" &&
+        !offNote.title.includes(bobName) &&
+        !offNote.title.includes("Test Lounge") &&
+        !offNote.options.body.includes(hiddenText) &&
+        offNote.options?.data?.room_id === loungeId;
+      ok(
+        "notification preview off hides sender, room and message text",
+        previewHidden,
+        offNote ? `title=${JSON.stringify(offNote.title)}, body=${JSON.stringify(offNote.options?.body)}` : "no notification",
+      );
+      // Close lingering notifications before next check and restore mr.config.
+      await evalInWorker(
+        page.browserContextId,
+        homeserver,
+        `(async () => { for (const n of await self.registration.getNotifications()) n.close(); return true; })()`,
+      ).catch(() => {});
+      await page.eval(`localStorage.removeItem('mr.config')`);
+
+      // Privacy: neither message body nor room name/ID leaked onto the console.
+      const leakedNotice = [msg1, hiddenText, loungeId].filter((v) =>
+        v && consoleLines.some((line) => line.includes(v)),
+      );
+      ok("notification content and room IDs never reach the console", leakedNotice.length === 0);
+
+      // Fallback 1: without navigator.serviceWorker, falls back to new Notification and onclick opens the room.
+      const fallbackScript1 = await page.cmd("Page.addScriptToEvaluateOnNewDocument", {
+        source: `(() => {
+          Object.defineProperty(Navigator.prototype, "serviceWorker", { configurable: true, get: () => undefined });
+          window.__fallback = [];
+          function StubNotification(title, options) {
+            this.title = title;
+            this.options = options;
+            this.closed = false;
+            this.onclick = null;
+            this.close = () => { this.closed = true; };
+            window.__fallback.push(this);
+          }
+          StubNotification.permission = "granted";
+          StubNotification.requestPermission = () => Promise.resolve("granted");
+          window.Notification = StubNotification;
+        })();`,
+      });
+      try {
+        await page.navigate(sessionUrl);
+        await page.waitFor(synced, "synced without serviceWorker (fallback)", 60000);
+        await openRoom("Notice Away");
+        await sleep(1500);
+        const fbMsg = "fallback without worker";
+        await bobSend(loungeId, fbMsg);
+        const fbEnd = Date.now() + 25000;
+        let fbCount = 0;
+        while (Date.now() < fbEnd && fbCount < 1) {
+          fbCount = await page.eval("window.__fallback.length");
+          if (fbCount < 1) await sleep(100);
+        }
+        const fbNote = await page.eval(
+          "window.__fallback[0] ? { title: window.__fallback[0].title, body: window.__fallback[0].options?.body, room: window.__fallback[0].options?.data?.room_id } : null",
+        );
+        if (fbCount >= 1) {
+          await page.eval("window.__fallback[0].onclick?.(); true");
+        }
+        const fbOpened =
+          fbCount >= 1 &&
+          (await page.waitFor((t) => t.split("\n")[0].includes("Test Lounge"), "fallback onclick opens room", 15000));
+        const fbClosed = fbCount >= 1 && (await page.eval("window.__fallback[0].closed === true"));
+        ok(
+          "without a service worker, falls back to new Notification and onclick opens the room",
+          !!fbNote && fbNote.body === fbMsg && fbNote.room === loungeId && fbOpened && fbClosed,
+          fbNote ? `title=${JSON.stringify(fbNote.title)}, opened=${fbOpened}, closed=${fbClosed}` : "no fallback notification",
+        );
+      } finally {
+        await page.cmd("Page.removeScriptToEvaluateOnNewDocument", { identifier: fallbackScript1.identifier });
+      }
+
+      // Fallback 2 (Android Chrome Illegal constructor): no panic, logs and toasts ONCE across multiple notices.
+      const fallbackScript2 = await page.cmd("Page.addScriptToEvaluateOnNewDocument", {
+        source: `(() => {
+          Object.defineProperty(Navigator.prototype, "serviceWorker", { configurable: true, get: () => undefined });
+          window.__throws = 0;
+          function ThrowingNotification() {
+            window.__throws++;
+            throw new TypeError("Illegal constructor secret-notify-err");
+          }
+          ThrowingNotification.permission = "granted";
+          ThrowingNotification.requestPermission = () => Promise.resolve("granted");
+          window.Notification = ThrowingNotification;
+        })();`,
+      });
+      try {
+        await page.navigate(sessionUrl);
+        await page.waitFor(synced, "synced with throwing Notification", 60000);
+        await openRoom("Notice Away");
+        await sleep(1500);
+        const logStart = consoleLines.length;
+        await bobSend(loungeId, "first throwing notice");
+        await bobSend(secondId, "second throwing notice");
+        const endThrow = Date.now() + 25000;
+        let throws = 0;
+        let toastShown = false;
+        while (Date.now() < endThrow && (throws < 2 || !toastShown)) {
+          throws = await page.eval("window.__throws");
+          if (!toastShown && (await page.text()).includes("Notifications are not available in this browser")) {
+            toastShown = true;
+          }
+          if (throws < 2 || !toastShown) await sleep(100);
+        }
+        await sleep(400);
+        const newLogs = consoleLines.slice(logStart);
+        const onceLogs = newLogs.filter((line) =>
+          line.includes("matrix-rat: notifications are not available without a service worker"),
+        );
+        const rawErrLeaked = newLogs.some(
+          (line) => line.includes("Illegal constructor") || line.includes("secret-notify-err"),
+        );
+        const alive = !(await page.overlay()).shown && (await page.text()).includes("Rooms");
+        ok(
+          "throwing new Notification (Android Chrome) does not panic and logs/notes once",
+          throws >= 2 && toastShown && onceLogs.length === 1 && !rawErrLeaked && alive,
+          `throws=${throws}, logs=${onceLogs.length}, toast=${toastShown}, alive=${alive}`,
+        );
+      } finally {
+        await page.cmd("Page.removeScriptToEvaluateOnNewDocument", { identifier: fallbackScript2.identifier });
+      }
+    } finally {
+      for (const roomId of [awayId, secondId]) {
+        if (roomId && currentToken) {
+          await hsCall("POST", `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/leave`, currentToken, {}).catch(() => {});
+          await hsCall("POST", `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/forget`, currentToken, {}).catch(() => {});
+        }
+      }
+      if (secondId && bobToken) {
+        await hsCall("POST", `/_matrix/client/v3/rooms/${encodeURIComponent(secondId)}/leave`, bobToken, {}).catch(() => {});
+        await hsCall("POST", `/_matrix/client/v3/rooms/${encodeURIComponent(secondId)}/forget`, bobToken, {}).catch(() => {});
+      }
+      if (bobToken) {
+        await hsCall("POST", "/_matrix/client/v3/logout", bobToken, {}).catch(() => {});
+      }
+    }
+    // Reload cleanly with service worker restored before the rest of part 5.
+    await page.navigate(sessionUrl);
+    await page.waitFor(synced, "clean session reload after notification checks", 60000);
+  }
+
   // One page runs the session: a second page of the origin (the same browser) says so
   // and offers "Use here"; taking over stops the first page, which says so.
   const second = await Page.open("second", sessionUrl, 1280, 800, "dark", page.context);
@@ -1561,6 +1926,8 @@ if (part("worker")) {
   ok("the build wrote its name and every file of it, with its integrity, into the worker",
     /^\d+\.\d+\.\d+(-[\w.]+)?-[0-9a-f]{16}$/.test(built.build) && same(listed, onDisk) && wrong.length === 0,
     `${built.build}: ${listed.join(" ")}`);
+  ok("the worker's file list includes the notification icon and monochrome badge",
+    listed.includes("./icons/icon-192.png") && listed.includes("./icons/badge-96.png"));
   const own = new Set([new URL(pageUrl).pathname, ...built.files.map(([path]) => new URL(path, pageUrl).pathname)]);
   const barText = (b) => `matrix-rat ${b.version}`;
 
