@@ -217,6 +217,12 @@ impl App {
         })
     }
 
+    /// Whether a text field currently accepts typing, without cloning any field text
+    /// (including secrets).
+    pub(super) fn has_text_focus(&self) -> bool {
+        self.focused_text().is_some()
+    }
+
     /// Where a typed key would go, with what the shell shows for it. A popup's field
     /// counts where its keys type (a paste into some popups moves the focus to their
     /// field first, which typing does not).

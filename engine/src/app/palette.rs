@@ -191,6 +191,7 @@ impl App {
         };
         let page = palette.rows.max(1) as isize;
         match (code, mods) {
+            // Keep App::binds in step with any Ctrl/Alt/F-key chord handled here.
             (KeyCode::Char('p'), m) if m == KeyModifiers::CONTROL => self.close_palette(),
             (KeyCode::Up, _) => palette.step(-1),
             (KeyCode::Down, _) => palette.step(1),

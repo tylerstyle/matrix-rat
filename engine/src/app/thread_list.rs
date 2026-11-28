@@ -119,6 +119,7 @@ impl App {
                 self.activate_thread_row(selected);
                 return;
             }
+            // Keep App::binds in step with any Ctrl/Alt/F-key chord handled here.
             (KeyCode::Up, _) | (KeyCode::Char('p'), KeyModifiers::CONTROL) => popup.step(-1),
             (KeyCode::Down, _) | (KeyCode::Char('n'), KeyModifiers::CONTROL) => popup.step(1),
             (KeyCode::PageUp, _) => popup.step(-page),

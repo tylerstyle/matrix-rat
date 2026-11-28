@@ -4129,6 +4129,7 @@ impl App {
                     reason = "input events stand in for the terminal's (crate::input)"
                 )]
                 match code {
+                    // Keep App::binds in step with any Ctrl/Alt/F-key chord handled here.
                     KeyCode::F(2) => self.close_modal(),
                     KeyCode::Up | KeyCode::BackTab => menu.step(-1),
                     KeyCode::Down | KeyCode::Tab => menu.step(1),
@@ -4804,6 +4805,140 @@ impl App {
         }
     }
 
+    /// Whether this key has a meaning in the current screen on [`self.platform`], so the
+    /// browser shell should call `preventDefault` and hand it to [`Self::on_event`]
+    /// instead of leaving it to the browser (docs/WEB-PHASE-2.md §2, "Keys and mouse").
+    ///
+    /// Actions hidden on [`self.platform`] (such as `SearchEverywhere` on `Ctrl-G`,
+    /// `Quit` on `Ctrl-Q`, `Suspend` on `Ctrl-Z` in the browser) return `false`.
+    pub fn binds(&self, key: KeyEvent) -> bool {
+        let (code, mods) = keymap::normalize(key);
+        if self.is_keybinds_capturing() {
+            return true;
+        }
+        if (self.modal.is_some() || self.help_open || self.images.viewer_open())
+            && self
+                .keymap
+                .lookup_popup_global(code, mods)
+                .is_some_and(|a| a.available_on(self.platform))
+        {
+            return true;
+        }
+        let context = match self.focus {
+            Pane::Sidebar => Context::Sidebar,
+            Pane::Timeline => Context::Timeline,
+            Pane::Composer => Context::Composer,
+        };
+        if let Some(modal) = &self.modal {
+            let modal_chord = match modal {
+                Modal::Settings(menu) => menu.editing.is_none() && code == KeyCode::F(2),
+                Modal::Keybinds(editor) => {
+                    matches!(editor.stage, crate::keymap::EditorStage::Browse)
+                        && code == KeyCode::F(2)
+                }
+                Modal::RoomInfo(info) => {
+                    info.setting_view.is_none()
+                        && info.ban_prompt.is_none()
+                        && info.role_chooser.is_none()
+                        && info.editing.is_none()
+                        && ((code == KeyCode::F(4) && mods.is_empty())
+                            || (mods == KeyModifiers::ALT
+                                && matches!(code, KeyCode::Char('i' | 'b' | 'r'))))
+                }
+                Modal::Search(_) => (code, mods) == (KeyCode::Char('f'), KeyModifiers::CONTROL),
+                Modal::Palette(_) => matches!(
+                    (code, mods),
+                    (KeyCode::Char('p' | 'n'), KeyModifiers::CONTROL)
+                        | (KeyCode::Char('p'), KeyModifiers::ALT)
+                ),
+                Modal::GlobalSearch(_) => {
+                    matches!(
+                        (code, mods),
+                        (KeyCode::Char('n'), KeyModifiers::CONTROL)
+                            | (KeyCode::Char('p'), KeyModifiers::ALT)
+                    ) || (self.keymap.lookup(Context::Global, key)
+                        == Some(Action::SearchEverywhere)
+                        && Action::SearchEverywhere.available_on(self.platform))
+                }
+                Modal::Threads(_) | Modal::Keywords(_) | Modal::Stickers(_) => matches!(
+                    (code, mods),
+                    (KeyCode::Char('p' | 'n'), KeyModifiers::CONTROL)
+                ),
+                Modal::IgnoredUsers(_) => matches!(
+                    (code, mods),
+                    (KeyCode::Char('p'), KeyModifiers::ALT)
+                        | (KeyCode::Char('n'), KeyModifiers::CONTROL)
+                ),
+                Modal::PollForm(_) => (code, mods) == (KeyCode::Delete, KeyModifiers::CONTROL),
+                Modal::Menu(_) => {
+                    self.keymap.lookup(context, key) == Some(Action::ContextMenu)
+                        && Action::ContextMenu.available_on(self.platform)
+                }
+                Modal::Login(_)
+                | Modal::Recovery(_)
+                | Modal::Emoji(_)
+                | Modal::Verify(_)
+                | Modal::New(_)
+                | Modal::UserInfo(_)
+                | Modal::OwnProfile(_)
+                | Modal::Report(_)
+                | Modal::Pinned(_)
+                | Modal::ReasonConfirm(_)
+                | Modal::Sessions(_)
+                | Modal::Keys(_)
+                | Modal::PollVote(_)
+                | Modal::Details(_)
+                | Modal::Doctor(_)
+                | Modal::Saved(_)
+                | Modal::Collect(_) => false,
+            };
+            if modal_chord {
+                return true;
+            }
+            // Check chord first and use `has_text_focus` (borrows without copying secrets).
+            if Self::is_line_edit_chord(code, mods) && self.has_text_focus() {
+                return true;
+            }
+            return Self::is_plain_app_key(code, mods);
+        }
+        if self.images.viewer_open() {
+            if self.keymap.lookup(Context::Timeline, key).is_some_and(|a| {
+                matches!(a, Action::Save | Action::OpenExternal) && a.available_on(self.platform)
+            }) {
+                return true;
+            }
+            return Self::is_plain_app_key(code, mods);
+        }
+        if self.help_open {
+            if code == KeyCode::F(1)
+                || self
+                    .keymap
+                    .lookup(context, key)
+                    .is_some_and(|a| a == Action::ToggleHelp && a.available_on(self.platform))
+            {
+                return true;
+            }
+            return Self::is_plain_app_key(code, mods);
+        }
+        // Ctrl-C clears a non-empty draft (or reply/edit mode / waiting attachments),
+        // and on the terminal shows a quit hint when the draft is empty.
+        if (code, mods) == (KeyCode::Char('c'), KeyModifiers::CONTROL) {
+            return !self.composer.is_empty()
+                || self.compose_mode != ComposeMode::Normal
+                || !self.attachments().is_empty()
+                || Action::Quit.available_on(self.platform);
+        }
+        if let Some(action) = self.keymap.lookup(context, key) {
+            return action.available_on(self.platform);
+        }
+        match self.focus {
+            Pane::Composer if Self::is_composer_chord(code, mods) => return true,
+            Pane::Sidebar if Self::is_line_edit_chord(code, mods) => return true,
+            Pane::Composer | Pane::Sidebar | Pane::Timeline => {}
+        }
+        Self::is_plain_app_key(code, mods)
+    }
+
     fn on_key(&mut self, key: KeyEvent) {
         self.dirty = true;
         self.verify.last_key = Some(Instant::now());
@@ -4998,6 +5133,68 @@ impl App {
             self.allow_text_edit_reopen_completion();
         } else {
             self.sync_completion();
+        }
+    }
+
+    /// Whether `(code, mods)` is a plain typing or navigation key the app itself uses
+    /// (excluding unbound system keys like `Insert`, `PrintScreen`, `Pause`, `KeypadBegin`
+    /// and function keys).
+    fn is_plain_app_key(code: KeyCode, mods: KeyModifiers) -> bool {
+        if mods.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) {
+            return false;
+        }
+        matches!(
+            code,
+            KeyCode::Char(_)
+                | KeyCode::Enter
+                | KeyCode::Tab
+                | KeyCode::BackTab
+                | KeyCode::Backspace
+                | KeyCode::Delete
+                | KeyCode::Esc
+                | KeyCode::Left
+                | KeyCode::Right
+                | KeyCode::Up
+                | KeyCode::Down
+                | KeyCode::Home
+                | KeyCode::End
+                | KeyCode::PageUp
+                | KeyCode::PageDown
+        )
+    }
+
+    /// Whether `(code, mods)` is a Ctrl/Alt editing chord handled by [`Self::edit_composer`].
+    fn is_composer_chord(code: KeyCode, mods: KeyModifiers) -> bool {
+        let ctrl = mods.contains(KeyModifiers::CONTROL);
+        let alt = mods.contains(KeyModifiers::ALT);
+        #[expect(
+            clippy::wildcard_enum_match_arm,
+            reason = "input events stand in for the terminal's (crate::input)"
+        )]
+        match code {
+            KeyCode::Char('b' | 'f') => alt && !ctrl,
+            KeyCode::Char('w' | 'a' | 'e') | KeyCode::Left | KeyCode::Right => ctrl && !alt,
+            KeyCode::Backspace => ctrl || alt,
+            _ => false,
+        }
+    }
+
+    /// Whether `(code, mods)` is a Ctrl/Alt editing chord handled by
+    /// [`crate::lineedit::LineEdit::handle_key`].
+    fn is_line_edit_chord(code: KeyCode, mods: KeyModifiers) -> bool {
+        let ctrl = mods.contains(KeyModifiers::CONTROL);
+        let alt = mods.contains(KeyModifiers::ALT);
+        #[expect(
+            clippy::wildcard_enum_match_arm,
+            reason = "input events stand in for the terminal's (crate::input)"
+        )]
+        match code {
+            KeyCode::Char('b' | 'f') => alt && !ctrl,
+            KeyCode::Char('w' | 'a' | 'e' | 'u' | 'k') | KeyCode::Left | KeyCode::Right => {
+                ctrl && !alt
+            }
+            KeyCode::Backspace => ctrl || alt,
+            _ => false,
         }
     }
 

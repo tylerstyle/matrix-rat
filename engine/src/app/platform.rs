@@ -1511,3 +1511,177 @@ fn the_browser_shows_notices_only_once_it_allowed_them() {
     assert_eq!(term.pending_notices.len(), 1);
     assert_eq!(term.take_notices_with_icons().items.len(), 1);
 }
+
+#[test]
+fn browser_binds_matches_available_actions_and_active_context() {
+    let ctrl = |c: char| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
+    let alt = |c: char| KeyEvent::new(KeyCode::Char(c), KeyModifiers::ALT);
+    let plain = |code: KeyCode| KeyEvent::new(code, KeyModifiers::NONE);
+
+    let mut term = rich_app(Platform::Terminal);
+    let mut web = rich_app(Platform::Browser);
+    let _ = render(&mut term, 100, 30);
+    let _ = render(&mut web, 100, 30);
+
+    // Default visible chords are bound on both platforms.
+    for ev in [
+        ctrl('p'),
+        ctrl('f'),
+        ctrl('k'),
+        KeyEvent::new(KeyCode::Left, KeyModifiers::ALT),
+        KeyEvent::new(KeyCode::Right, KeyModifiers::ALT),
+        KeyEvent::new(KeyCode::Up, KeyModifiers::ALT),
+        KeyEvent::new(KeyCode::Down, KeyModifiers::ALT),
+        plain(KeyCode::F(1)),
+        plain(KeyCode::F(2)),
+        plain(KeyCode::F(4)),
+        alt('e'),
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT),
+        plain(KeyCode::Char('a')),
+        plain(KeyCode::Enter),
+        plain(KeyCode::Tab),
+        plain(KeyCode::Esc),
+        plain(KeyCode::Up),
+    ] {
+        assert!(term.binds(ev), "expected Terminal to bind {ev:?}");
+        assert!(web.binds(ev), "expected Browser to bind {ev:?}");
+    }
+
+    // Actions hidden on Browser (SearchEverywhere, Quit, Suspend, RecordVoice)
+    // are bound on Terminal and left to the browser on Browser.
+    for ev in [ctrl('g'), ctrl('q'), ctrl('z'), alt('m')] {
+        assert!(term.binds(ev), "expected Terminal to bind {ev:?}");
+        assert!(!web.binds(ev), "expected Browser not to bind {ev:?}");
+    }
+
+    // Unbound browser chords stay the browser's on both platforms.
+    for ev in [
+        ctrl('r'),
+        ctrl('l'),
+        ctrl('v'),
+        ctrl('t'),
+        KeyEvent::new(KeyCode::Tab, KeyModifiers::CONTROL),
+        KeyEvent::new(KeyCode::PageDown, KeyModifiers::CONTROL),
+        KeyEvent::new(KeyCode::Char('='), KeyModifiers::CONTROL),
+        KeyEvent::new(KeyCode::Char('-'), KeyModifiers::CONTROL),
+        KeyEvent::new(KeyCode::Char('0'), KeyModifiers::CONTROL),
+        plain(KeyCode::F(5)),
+        plain(KeyCode::F(11)),
+        plain(KeyCode::F(12)),
+        plain(KeyCode::Insert),
+        KeyEvent::new(KeyCode::Insert, KeyModifiers::SHIFT),
+        plain(KeyCode::PrintScreen),
+        plain(KeyCode::Pause),
+    ] {
+        assert!(!term.binds(ev), "expected Terminal not to bind {ev:?}");
+        assert!(!web.binds(ev), "expected Browser not to bind {ev:?}");
+    }
+
+    // Ctrl-C: empty draft shows the quit hint on Terminal (true), does nothing on
+    // Browser (false); non-empty draft clears the draft on both (true).
+    assert!(term.binds(ctrl('c')));
+    assert!(!web.binds(ctrl('c')));
+    web.composer.insert("hello");
+    assert!(web.binds(ctrl('c')));
+    web.composer.take();
+
+    // Context sensitivity: line-editing chords apply in Composer/Sidebar, not Timeline.
+    web.set_focus(Pane::Composer);
+    assert!(web.binds(ctrl('a')));
+    assert!(web.binds(ctrl('e')));
+    assert!(web.binds(ctrl('w')));
+    assert!(web.binds(alt('b')));
+    assert!(web.binds(alt('f')));
+    assert!(!web.binds(ctrl('u')));
+
+    web.set_focus(Pane::Sidebar);
+    assert!(web.binds(ctrl('u')));
+    assert!(web.binds(ctrl('a')));
+
+    web.set_focus(Pane::Timeline);
+    assert!(!web.binds(ctrl('a')));
+    assert!(!web.binds(ctrl('e')));
+    assert!(!web.binds(ctrl('w')));
+    assert!(!web.binds(ctrl('u')));
+
+    // Modals: only their own chords, line-edit chords (when focused on text), and plain keys.
+    web.perform(Action::OpenPalette);
+    assert!(web.binds(ctrl('p')));
+    assert!(web.binds(ctrl('n')));
+    assert!(web.binds(alt('p')));
+    assert!(web.binds(ctrl('u')));
+    assert!(!web.binds(ctrl('f')));
+    assert!(!web.binds(ctrl('g')));
+    assert!(!web.binds(ctrl('r')));
+    assert!(!web.binds(plain(KeyCode::F(5))));
+    web.on_event(InputEvent::Key(plain(KeyCode::Esc)));
+
+    web.perform(Action::OpenSettings);
+    assert!(web.binds(plain(KeyCode::F(2))));
+    assert!(!web.binds(ctrl('p')));
+    assert!(!web.binds(ctrl('g')));
+    assert!(!web.binds(plain(KeyCode::F(5))));
+    web.on_event(InputEvent::Key(plain(KeyCode::Esc)));
+
+    web.perform(Action::Search);
+    assert!(matches!(web.modal, Some(Modal::Search(_))));
+    assert!(web.binds(ctrl('f')));
+    assert!(web.binds(ctrl('u')));
+    assert!(!web.binds(ctrl('p')));
+    assert!(!web.binds(ctrl('r')));
+    web.on_event(InputEvent::Key(plain(KeyCode::Esc)));
+
+    // Keybinds capture mode accepts every key so the user can rebind to it.
+    web.perform(Action::Setting(Setting::Keys));
+    web.on_event(InputEvent::Key(plain(KeyCode::Enter)));
+    assert!(web.is_keybinds_capturing());
+    assert!(web.binds(plain(KeyCode::F(5))));
+    assert!(web.binds(ctrl('r')));
+    web.on_event(InputEvent::Key(plain(KeyCode::Esc)));
+    web.on_event(InputEvent::Key(plain(KeyCode::Esc)));
+
+    // Custom rebinds follow the same availability filter, including when a hidden action
+    // shadows a composer line-editing chord (on_key matches the keymap before edit_composer).
+    web.set_focus(Pane::Composer);
+    web.keymap.apply_rebind(
+        Context::Global,
+        Action::OpenPalette,
+        KeyCode::F(5),
+        KeyModifiers::NONE,
+    );
+    assert!(web.binds(plain(KeyCode::F(5))));
+    web.keymap.apply_rebind(
+        Context::Global,
+        Action::Quit,
+        KeyCode::F(6),
+        KeyModifiers::NONE,
+    );
+    assert!(!web.binds(plain(KeyCode::F(6))));
+    web.keymap.apply_rebind(
+        Context::Global,
+        Action::Quit,
+        KeyCode::Char('w'),
+        KeyModifiers::CONTROL,
+    );
+    assert!(!web.binds(ctrl('w')));
+    term.keymap.apply_rebind(
+        Context::Global,
+        Action::Quit,
+        KeyCode::F(6),
+        KeyModifiers::NONE,
+    );
+    assert!(term.binds(plain(KeyCode::F(6))));
+
+    // Modal-specific chords: context menu toggle, keywords Ctrl-P/N.
+    web.open_menu_by_key();
+    assert!(matches!(web.modal, Some(Modal::Menu(_))));
+    assert!(web.binds(plain(KeyCode::Menu)));
+    web.on_event(InputEvent::Key(plain(KeyCode::Esc)));
+
+    web.perform(Action::Setting(Setting::Keywords));
+    assert!(matches!(web.modal, Some(Modal::Keywords(_))));
+    assert!(web.binds(ctrl('p')));
+    assert!(web.binds(ctrl('n')));
+    assert!(!web.binds(ctrl('r')));
+    web.on_event(InputEvent::Key(plain(KeyCode::Esc)));
+}

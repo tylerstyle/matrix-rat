@@ -404,6 +404,7 @@ impl App {
             return;
         };
         match (code, mods) {
+            // Keep App::binds in step with any Ctrl/Alt/F-key chord handled here.
             (KeyCode::Char('f'), m) if m == KeyModifiers::CONTROL => self.close_search(),
             (KeyCode::Enter, m) if m.contains(KeyModifiers::SHIFT) => self.search_step(false),
             (KeyCode::Enter | KeyCode::Up, _) => self.search_step(true),

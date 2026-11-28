@@ -392,6 +392,7 @@ impl App {
             Pane::Timeline => Context::Timeline,
             Pane::Composer => Context::Composer,
         };
+        // Keep App::binds in step with any Ctrl/Alt/F-key chord handled here.
         if self.keymap.lookup(context, key) == Some(Action::ContextMenu) {
             self.modal = None;
             return;
