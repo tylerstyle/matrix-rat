@@ -1289,6 +1289,16 @@ impl App {
             .then_some(DEFAULT_LIGHT_THEME)
     }
 
+    /// Monotonic revision of the active theme: increments whenever the theme changes.
+    pub fn theme_rev(&self) -> u64 {
+        self.theme_rev
+    }
+
+    /// Palette colours of the active theme, for a browser shell's HTML chrome around the grid.
+    pub fn page_colors(&self) -> crate::theme::PageColors {
+        self.theme.page_colors()
+    }
+
     /// Switches to the theme paired with `scheme` if a dark/light pair is configured.
     pub fn on_color_scheme(&mut self, scheme: ColorScheme) {
         if self.color_scheme == scheme {
