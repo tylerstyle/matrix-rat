@@ -1651,6 +1651,22 @@ mod tests {
             panic!("expected Saved::Bytes");
         };
         assert_eq!(mime, "application/octet-stream");
+        // A type that is neither audio nor active: only the audio check keeps it out.
+        let Saved::Bytes { mime, .. } =
+            downloaded_bytes("voice", Some("application/pdf"), vec![0, 1, 2, 3])
+                .expect("under limit")
+        else {
+            panic!("expected Saved::Bytes");
+        };
+        assert_eq!(mime, "application/octet-stream");
+        // An audio type is taken whatever its case, spaces and parameters.
+        let Saved::Bytes { mime, .. } =
+            downloaded_bytes("voice", Some(" AUDIO/OGG; codecs=opus "), vec![0, 1, 2, 3])
+                .expect("under limit")
+        else {
+            panic!("expected Saved::Bytes");
+        };
+        assert_eq!(mime, "audio/ogg");
 
         // Weak magic-byte prefixes in text files do not win over the extension (L1).
         for (raw, body) in [

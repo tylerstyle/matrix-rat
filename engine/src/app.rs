@@ -1944,6 +1944,8 @@ impl App {
             popup.clear_user_search();
             popup.clear_dir_search();
         }
+        // Popups that show the session's rooms or messages go with it (an archive or a
+        // catch-up among them: what ran for it was forgotten above).
         if matches!(
             self.modal,
             Some(
@@ -1964,6 +1966,7 @@ impl App {
                     | Modal::Threads(_)
                     | Modal::Keywords(_)
                     | Modal::Saved(_)
+                    | Modal::Collect(_)
             )
         ) {
             self.modal = None;

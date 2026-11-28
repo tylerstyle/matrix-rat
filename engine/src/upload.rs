@@ -845,4 +845,53 @@ pub(crate) mod tests {
         let wide = png(MAX_DECODE_SIDE + 1, 2);
         assert!(avatar_type("wide.png", &wide, None).is_err());
     }
+
+    /// Whether a download of this type is inert: no page that can run script. A check of
+    /// its own, apart from [`safe_download_mime`]'s list of what is not, so that a type
+    /// added to the app is looked at before it can be downloaded.
+    fn inert(mime: &str) -> bool {
+        let Some((kind, subtype)) = mime.split_once('/') else {
+            return false;
+        };
+        const MARKUP: [&str; 8] = [
+            "html",
+            "xhtml",
+            "xml",
+            "svg",
+            "xsl",
+            "xslt",
+            "javascript",
+            "ecmascript",
+        ];
+        // By its words: "openxmlformats" is no XML that a browser shows.
+        let markup = subtype
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|word| MARKUP.contains(&word));
+        match kind {
+            "application" | "audio" | "video" | "image" => !markup,
+            "text" => matches!(subtype, "plain" | "csv" | "css" | "markdown" | "calendar"),
+            _ => false,
+        }
+    }
+
+    #[test]
+    fn every_type_a_download_can_get_is_inert() {
+        assert!(!inert("text/html") && !inert("image/svg+xml") && !inert("text/xsl"));
+        assert!(!inert("application/x-javascript") && !inert("multipart/mixed"));
+        // Every type by name, for content that is no picture.
+        for (extension, _) in BY_EXTENSION {
+            let mime = download_mime(&format!("file.{extension}"), b"some text", None);
+            assert!(inert(&mime), "{extension}: {mime}");
+        }
+        // Every type a picture can be read as, whether or not it is read here.
+        for format in image::ImageFormat::all() {
+            let mime = format.to_mime_type();
+            if mime.starts_with("image/") {
+                let safe = safe_download_mime(mime.to_owned());
+                assert!(inert(&safe), "{format:?}: {safe}");
+            }
+        }
+        // And the pictures that are read here, by what they are.
+        assert_eq!(download_mime("x", &png(4, 4), None), "image/png");
+    }
 }
