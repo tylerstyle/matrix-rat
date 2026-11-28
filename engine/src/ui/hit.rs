@@ -238,16 +238,6 @@ impl HitMap {
             .copied()
     }
 
-    /// For tests: where `id` was registered last in the last frame (the topmost).
-    #[cfg(test)]
-    pub fn last_rect_of(&self, id: HitId) -> Option<Rect> {
-        self.entries
-            .iter()
-            .rev()
-            .find(|(_, entry)| *entry == id)
-            .map(|(rect, _)| *rect)
-    }
-
     /// Where something was drawn in the last frame: the smallest rectangle around
     /// everything registered for it (a message is registered row by row).
     pub fn rect_of(&self, id: HitId) -> Option<Rect> {
