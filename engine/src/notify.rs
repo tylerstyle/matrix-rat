@@ -19,7 +19,6 @@ use serde::Deserialize;
 
 use crate::images::Pixels;
 use crate::matrix::Notice;
-#[cfg(any(not(target_family = "wasm"), test))]
 use crate::text::truncate;
 use crate::theme::{Role, Theme};
 
@@ -114,7 +113,6 @@ pub fn setting_label(
 }
 
 /// Title and text as shown: "sender in room" for rooms, the person for direct chats.
-#[cfg(any(not(target_family = "wasm"), test))]
 pub fn title_and_text(notice: &Notice, preview: bool) -> (String, String) {
     // Without preview nothing of the conversation is shown: not the text, not who
     // wrote, not where.
@@ -136,7 +134,6 @@ pub fn title_and_text(notice: &Notice, preview: bool) -> (String, String) {
 
 /// Title and text of a reminder's notification (see `crate::saved`). The notice
 /// carries the message's sender and text only where they may be shown.
-#[cfg(any(not(target_family = "wasm"), test))]
 pub fn reminder_title_and_text(due: &DueReminder, preview: bool) -> (String, String) {
     let notice = &due.notice;
     // One for several names none of them, with or without preview.

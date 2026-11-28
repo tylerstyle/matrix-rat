@@ -126,7 +126,10 @@ pub mod engine {
     // The browser's session: the account service's answer, at the page's start.
     #[cfg(target_family = "wasm")]
     pub use crate::matrix::{browser_login_offered, hand_over_oauth_answer, is_oauth_answer};
-    pub use crate::notify::{DueReminder, NotificationPermission, NotifyIcon, NotifyMode};
+    pub use crate::notify::{
+        DueReminder, NotificationPermission, NotifyIcon, NotifyMode, reminder_title_and_text,
+        title_and_text,
+    };
     pub use crate::paths::Paths;
     pub use crate::platform::Platform;
     pub use crate::probes::{NothingHere, Probes};

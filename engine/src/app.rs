@@ -1121,6 +1121,19 @@ impl App {
         self.dirty = true;
     }
 
+    /// The browser could not show a notification without an active service worker (for
+    /// instance Android Chrome, which refuses `new Notification` in a page): reported once
+    /// by the shell.
+    pub fn on_notification_failed(&mut self, worker_pending: bool) {
+        let text = if worker_pending {
+            "Notifications need the service worker; reload once ready"
+        } else {
+            "Notifications are not available in this browser"
+        };
+        self.show_toast(text);
+        self.dirty = true;
+    }
+
     /// What the browser says about notifications now (at start, when the window gets
     /// the focus, and as the answer to the permission it was asked for). Only
     /// [`Platform::Browser`](crate::platform::Platform::Browser) asks: what waits to be

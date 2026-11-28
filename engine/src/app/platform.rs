@@ -1858,6 +1858,24 @@ fn the_browser_shows_notices_only_once_it_allowed_them() {
 }
 
 #[test]
+fn notification_failure_reports_plain_toast() {
+    let mut app = browser_app(NotifyMode::Auto, NotificationPermission::Granted);
+    let _ = app.take_dirty();
+    app.on_notification_failed(true);
+    assert!(app.take_dirty());
+    assert_eq!(
+        toast(&app),
+        Some("Notifications need the service worker; reload once ready")
+    );
+    app.on_notification_failed(false);
+    assert!(app.take_dirty());
+    assert_eq!(
+        toast(&app),
+        Some("Notifications are not available in this browser")
+    );
+}
+
+#[test]
 fn browser_binds_matches_available_actions_and_active_context() {
     let ctrl = |c: char| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
     let alt = |c: char| KeyEvent::new(KeyCode::Char(c), KeyModifiers::ALT);
