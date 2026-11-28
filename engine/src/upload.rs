@@ -517,10 +517,14 @@ fn mime_type(name: &str, bytes: &[u8], hint: Option<&str>) -> String {
         return BY_EXTENSION[at].1.to_owned();
     }
     // Only a type that says something: the browser gives "" for what it does not know,
-    // and some give the catch-all.
+    // and some give the catch-all (maybe with parameters); a wildcard names no type.
     if let Some(given) = hint
         .and_then(|hint| hint.trim().parse::<mime::Mime>().ok())
-        .filter(|given| *given != mime::APPLICATION_OCTET_STREAM)
+        .filter(|given| {
+            given.essence_str() != mime::APPLICATION_OCTET_STREAM.essence_str()
+                && given.type_() != mime::STAR
+                && given.subtype() != mime::STAR
+        })
     {
         return given.essence_str().to_owned();
     }
@@ -717,6 +721,24 @@ pub(crate) mod tests {
         assert_eq!(
             mime("notes", "application/octet-stream", b"words"),
             "text/plain"
+        );
+        assert_eq!(
+            mime(
+                "notes",
+                "application/octet-stream; charset=binary",
+                b"words"
+            ),
+            "text/plain"
+        );
+        // A wildcard names no type: never sent as one.
+        assert_eq!(mime("notes", "*/*", b"words"), "text/plain");
+        assert_eq!(
+            mime("blob", "image/*", &[0, 159, 146]),
+            "application/octet-stream"
+        );
+        assert_eq!(
+            mime("blob", "*/plain", &[0, 159, 146]),
+            "application/octet-stream"
         );
         assert_eq!(
             mime("blob", "not a type", &[0, 159, 146]),

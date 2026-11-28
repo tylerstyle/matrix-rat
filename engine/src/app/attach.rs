@@ -260,6 +260,10 @@ impl App {
     /// A paste that is nothing but the paths of existing files (what a terminal types
     /// when files are dropped on it) attaches them. False: it is text.
     pub(super) fn attach_pasted(&mut self, text: &str) -> bool {
+        // In the browser no pasted text names a file: files come through `on_files`.
+        if self.platform.is_browser() {
+            return false;
+        }
         // Where no file can be attached (an edit, an invitation or pending knock), a path is text.
         let pending = self.room().is_none_or(|room| room.is_pending());
         if pending || matches!(self.compose_mode, ComposeMode::Edit(_)) {
@@ -438,8 +442,12 @@ impl App {
         }
     }
 
-    /// Tab in an `/upload` command completes the path. False anywhere else.
+    /// Tab in an `/upload` command completes the path. False anywhere else, and in the
+    /// browser, where no path names a file (the command opens its file picker).
     fn complete_upload_path(&mut self) -> bool {
+        if self.platform.is_browser() {
+            return false;
+        }
         let text = self.composer.text().to_owned();
         let Some(argument) = upload::command_argument(&text) else {
             return false;

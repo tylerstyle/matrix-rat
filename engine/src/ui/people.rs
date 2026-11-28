@@ -530,8 +530,11 @@ pub fn draw_own_profile(frame: &mut Frame, app: &mut App, area: Rect, form: &mut
     );
     cursor = at.filter(|_| !browser).or(cursor);
     if !busy {
+        // In the browser the whole row, its label too, as the hint below says; the
+        // terminal's field is its value, where a click places the cursor.
+        let target = if browser { r5 } else { path_rect };
         app.hits
-            .add(path_rect, HitId::Input(InputTarget::OwnProfileAvatar));
+            .add(target, HitId::Input(InputTarget::OwnProfileAvatar));
     }
 
     // Row 6: Set avatar & optional Remove avatar buttons.

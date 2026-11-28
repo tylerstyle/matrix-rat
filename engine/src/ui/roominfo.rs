@@ -2643,10 +2643,11 @@ fn draw_picture_subview(
         draw_avatar(frame, &mut app.images, theme, url, avatar, false);
     }
 
+    let field_row = row(inner, 2);
     let (cursor, input_rect) = field(
         frame,
         theme,
-        row(inner, 2),
+        field_row,
         if browser { "Picture" } else { "Image path" },
         path,
         false,
@@ -2655,8 +2656,11 @@ fn draw_picture_subview(
     // Nothing is typed into the picker's field.
     let cursor = cursor.filter(|_| !browser);
     if !busy {
+        // In the browser the whole row, its label too, as the hint below says; the
+        // terminal's field is its value, where a click places the cursor.
+        let target = if browser { field_row } else { input_rect };
         app.hits
-            .add(input_rect, HitId::Input(InputTarget::RoomSettingAvatar));
+            .add(target, HitId::Input(InputTarget::RoomSettingAvatar));
     }
     frame.render_widget(
         Line::from(Span::styled(
