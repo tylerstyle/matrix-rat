@@ -6,9 +6,13 @@
 // Each part runs in a browser context of its own (its own storage). Prints only steps,
 // results and the page's console lines (which name kinds only).
 
-import { writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 
 const [pageUrl, debugPort, shots] = process.argv.slice(2);
+const fixturesDir = process.env.SMOKE_FIXTURES || "";
+const downloadsDir = process.env.SMOKE_DOWNLOADS || "";
+const downloadDemoUrl = process.env.SMOKE_DOWNLOAD_URL || "";
 const DEBUG = `http://127.0.0.1:${debugPort}`;
 const results = [];
 const consoleLines = [];
@@ -37,6 +41,25 @@ await new Promise((resolve, reject) => {
 });
 let nextId = 1;
 const pending = new Map();
+const eventListeners = [];
+function waitEvent(method, predicate = () => true, timeout = 10000) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      const i = eventListeners.indexOf(entry);
+      if (i >= 0) eventListeners.splice(i, 1);
+      reject(new Error(`timed out waiting for ${method}`));
+    }, timeout);
+    const entry = {
+      method,
+      predicate,
+      resolve(params) {
+        clearTimeout(timer);
+        resolve(params);
+      },
+    };
+    eventListeners.push(entry);
+  });
+}
 ws.onmessage = (message) => {
   const data = JSON.parse(message.data);
   if (data.id && pending.has(data.id)) {
@@ -53,6 +76,15 @@ ws.onmessage = (message) => {
     const url = data.params.entry.url;
     const path = url?.startsWith("http") ? ` (${new URL(url).pathname})` : "";
     consoleLines.push(`[browser ${data.params.entry.level}] ${data.params.entry.text}${path}`);
+  }
+  if (data.method) {
+    for (let i = eventListeners.length - 1; i >= 0; i--) {
+      const listener = eventListeners[i];
+      if (listener.method === data.method && listener.predicate(data)) {
+        eventListeners.splice(i, 1);
+        listener.resolve(data.params);
+      }
+    }
   }
 };
 function send(method, params = {}, sessionId) {
@@ -73,7 +105,7 @@ class Page {
     const { browserContextId } = await send("Target.createBrowserContext");
     const { targetId } = await send("Target.createTarget", { url: "about:blank", browserContextId });
     const { sessionId } = await send("Target.attachToTarget", { targetId, flatten: true });
-    const page = new Page(name, sessionId);
+    const page = new Page(name, sessionId, browserContextId);
     await page.cmd("Runtime.enable");
     await page.cmd("Log.enable");
     await page.cmd("Page.enable");
@@ -84,9 +116,10 @@ class Page {
     if (url) await page.navigate(url);
     return page;
   }
-  constructor(name, sessionId) {
+  constructor(name, sessionId, browserContextId) {
     this.name = name;
     this.sessionId = sessionId;
+    this.browserContextId = browserContextId;
   }
   cmd(method, params = {}) {
     return send(method, params, this.sessionId);
@@ -396,6 +429,307 @@ const demoUrl = new URL("?demo", pageUrl).href;
     again = await page.background();
   }
   ok("and back to dark", again === dark, again);
+}
+
+// --- 5. Files in the shell (step 16): picker, drop, paste, too-large, download -------
+
+if (fixturesDir) {
+  const page = await Page.open("files", demoUrl);
+  await page.waitText("Rooms");
+  await page.cmd("DOM.enable");
+  await page.cmd("Page.setInterceptFileChooserDialog", { enabled: true });
+
+  // Instrument #file-picker.click() (gesture + attributes) and Blob.prototype.arrayBuffer
+  // (to prove >LARGE_FILE files are never read).
+  await page.eval(`(() => {
+    window.__pickCalls = [];
+    window.__reads = [];
+    const origClick = HTMLInputElement.prototype.click;
+    HTMLInputElement.prototype.click = function () {
+      if (this.id === 'file-picker') {
+        window.__pickCalls.push({
+          active: navigator.userActivation ? navigator.userActivation.isActive : null,
+          accept: this.getAttribute('accept'),
+          multiple: this.multiple,
+        });
+      }
+      return origClick.apply(this, arguments);
+    };
+    const origAb = Blob.prototype.arrayBuffer;
+    Blob.prototype.arrayBuffer = function () {
+      window.__reads.push({ name: typeof this.name === 'string' ? this.name : null, size: this.size });
+      return origAb.apply(this, arguments);
+    };
+    return true;
+  })()`);
+
+  const helloPath = join(fixturesDir, "hello.txt");
+  const secondPath = join(fixturesDir, "second.txt");
+  const avatarPath = join(fixturesDir, "avatar.png");
+  const hugePath = join(fixturesDir, "huge.bin");
+
+  // 5a. Clicking the paperclip opens the hidden file picker inside the gesture;
+  // DOM.setFileInputFiles attaches multiple files to the composer.
+  const clip = await page.find("📎");
+  const chooser1P = waitEvent("Page.fileChooserOpened", (d) => d.sessionId === page.sessionId);
+  if (clip) await page.click(clip[0], clip[1]);
+  const chooser1 = clip ? await chooser1P.catch(() => null) : null;
+  const pick1 = (await page.eval("window.__pickCalls[0]")) ?? null;
+  if (chooser1) {
+    await page.cmd("DOM.setFileInputFiles", {
+      backendNodeId: chooser1.backendNodeId,
+      files: [helloPath, secondPath],
+    });
+  }
+  const pickedBoth = !!chooser1 && (await page.waitFor(
+    (t) => t.includes("hello.txt") && t.includes("second.txt") && t.includes("✕"),
+    "both picked chips",
+  ));
+  ok("file picker: clicking attach opens picker in gesture and attaches multiple files",
+    pickedBoth && chooser1?.mode === "selectMultiple" && pick1?.active === true &&
+      pick1?.accept === null && pick1?.multiple === true,
+    chooser1 ? `mode=${chooser1.mode}, accept=${pick1?.accept}, active=${pick1?.active}` : "no chooser");
+  await page.screenshot("9-files-attached.png");
+
+  // Send the attached chips in the demo so the composer clears, then pick hello.txt a
+  // second time to verify `input.value = ""` lets the same file trigger `change` again.
+  await page.key("Enter", "Enter", 13);
+  await page.waitGone("✕", 5000);
+  const chooser2P = waitEvent("Page.fileChooserOpened", (d) => d.sessionId === page.sessionId);
+  await page.key("a", "KeyA", 65, 1); // Alt-A
+  const chooser2 = await chooser2P.catch(() => null);
+  if (chooser2) {
+    await page.cmd("DOM.setFileInputFiles", {
+      backendNodeId: chooser2.backendNodeId,
+      files: [helloPath],
+    });
+  }
+  const repicked = !!chooser2 && (await page.waitFor(
+    (t) => t.includes("hello.txt") && t.includes("✕"),
+    "hello.txt re-attached",
+  ));
+  ok("file picker: picking the same file a second time still attaches it", repicked);
+
+  // 5b. Cancelling the picker leaves the app and existing chips untouched, and the picker
+  // opens cleanly again afterwards.
+  const beforeCancel = await page.text();
+  const chooser3P = waitEvent("Page.fileChooserOpened", (d) => d.sessionId === page.sessionId);
+  await page.key("a", "KeyA", 65, 1); // Alt-A
+  const chooser3 = await chooser3P.catch(() => null);
+  if (chooser3) {
+    await page.cmd("DOM.setFileInputFiles", { backendNodeId: chooser3.backendNodeId, files: [] });
+    await page.eval("document.getElementById('file-picker').dispatchEvent(new Event('cancel'))");
+  }
+  await sleep(300);
+  const afterCancel = await page.text();
+  const pickerVal = await page.eval("document.getElementById('file-picker').value");
+  ok("file picker: cancel leaves the app as it was",
+    !!chooser3 && afterCancel === beforeCancel && pickerVal === "");
+
+  // Remove the waiting chip (Backspace in an empty composer) before testing drop/paste.
+  await page.key("Backspace", "Backspace", 8);
+  await page.waitGone("✕", 5000);
+
+  // 5c. Avatar picker: opens with accept="image/*" and multiple=false inside the gesture.
+  await page.key("F2", "F2", 113);
+  const profileRow = (await page.waitText("Profile")) ? await page.find("Profile") : null;
+  if (profileRow) await page.click(profileRow[0], profileRow[1]);
+  const avatarField = (await page.waitText("Avatar file")) ? await page.find("Avatar file") : null;
+  const avatarChooserP = waitEvent("Page.fileChooserOpened", (d) => d.sessionId === page.sessionId);
+  if (avatarField) await page.click(avatarField[0], avatarField[1]);
+  const avatarChooser = avatarField ? await avatarChooserP.catch(() => null) : null;
+  const avatarPick = (await page.eval("window.__pickCalls.at(-1)")) ?? null;
+  if (avatarChooser) {
+    await page.cmd("DOM.setFileInputFiles", {
+      backendNodeId: avatarChooser.backendNodeId,
+      files: [avatarPath],
+    });
+  }
+  const avatarReady = !!avatarChooser && (await page.waitText("Picture ready"));
+  ok("avatar picker: opens single image/* picker in gesture and loads picture",
+    avatarReady && avatarChooser?.mode === "selectSingle" && avatarPick?.active === true &&
+      avatarPick?.accept === "image/*" && avatarPick?.multiple === false,
+    avatarPick ? `mode=${avatarChooser?.mode}, accept=${avatarPick.accept}, multiple=${avatarPick.multiple}` : "no chooser");
+  await page.key("Escape", "Escape", 27);
+  await page.waitGone("Avatar file");
+
+  // 5d. Drop of a file (dragover + drop): non-file dragover ignored, file dragover
+  // prevented with dropEffect="copy", drop attaches chip in composer.
+  const dropResult = await page.eval(`(() => {
+    const term = document.getElementById('term');
+    const textDt = new DataTransfer();
+    textDt.setData('text/plain', 'not a file');
+    const textOver = new DragEvent('dragover', { bubbles: true, cancelable: true, dataTransfer: textDt });
+    term.dispatchEvent(textOver);
+
+    const fileDt = new DataTransfer();
+    fileDt.items.add(new File(['dropped content\\n'], 'dropped.txt', { type: 'text/plain' }));
+    const dropEffects = [];
+    const desc = Object.getOwnPropertyDescriptor(DataTransfer.prototype, 'dropEffect');
+    Object.defineProperty(fileDt, 'dropEffect', {
+      configurable: true,
+      get() { return desc.get.call(this); },
+      set(v) { dropEffects.push(v); desc.set.call(this, v); },
+    });
+    const fileOver = new DragEvent('dragover', { bubbles: true, cancelable: true, dataTransfer: fileDt });
+    term.dispatchEvent(fileOver);
+    const dropEv = new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: fileDt });
+    term.dispatchEvent(dropEv);
+    return {
+      textOverPrevented: textOver.defaultPrevented,
+      fileOverPrevented: fileOver.defaultPrevented,
+      dropEffects,
+      dropPrevented: dropEv.defaultPrevented,
+    };
+  })()`);
+  const droppedShown = await page.waitFor(
+    (t) => t.includes("dropped.txt") && t.includes("✕"),
+    "dropped.txt chip",
+  );
+  ok("drag and drop: file dragover/drop prevented and attached; text drag left alone",
+    droppedShown && !dropResult.textOverPrevented && dropResult.fileOverPrevented &&
+      dropResult.dropEffects.includes("copy") && dropResult.dropPrevented,
+    JSON.stringify(dropResult));
+
+  // 5e. Paste of a file: text-only paste is NOT prevented (left for step 13); an unnamed
+  // pasted PNG image IS prevented and attached under fallback name "image.png".
+  const pasteResult = await page.eval(`(() => {
+    const textDt = new DataTransfer();
+    textDt.setData('text/plain', 'plain pasted text');
+    const textPaste = new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: textDt });
+    document.dispatchEvent(textPaste);
+
+    const fileDt = new DataTransfer();
+    const png = Uint8Array.from(atob('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='), c => c.charCodeAt(0));
+    fileDt.items.add(new File([png], '', { type: 'image/png' }));
+    const filePaste = new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: fileDt });
+    document.dispatchEvent(filePaste);
+    return {
+      textPastePrevented: textPaste.defaultPrevented,
+      filePastePrevented: filePaste.defaultPrevented,
+    };
+  })()`);
+  const pastedShown = await page.waitFor(
+    (t) => t.includes("image.png") && t.includes("✕"),
+    "pasted image.png chip",
+  );
+  ok("paste: unnamed pasted picture attaches as image.png; text-only paste untouched",
+    pastedShown && !pasteResult.textPastePrevented && pasteResult.filePastePrevented,
+    JSON.stringify(pasteResult));
+
+  // 5f. Too-large file (>100 MB): named in UI as too large, NEVER read (0 arrayBuffer calls).
+  await page.eval("window.__reads = []");
+  const hugeChooserP = waitEvent("Page.fileChooserOpened", (d) => d.sessionId === page.sessionId);
+  await page.key("a", "KeyA", 65, 1); // Alt-A
+  const hugeChooser = await hugeChooserP.catch(() => null);
+  if (hugeChooser) {
+    await page.cmd("DOM.setFileInputFiles", {
+      backendNodeId: hugeChooser.backendNodeId,
+      files: [hugePath],
+    });
+  }
+  const hugeToast = !!hugeChooser && (await page.waitText("huge.bin is too large"));
+  const hugeReads = await page.eval("window.__reads.slice()");
+  ok("too-large file (picker): named as too large and never read",
+    hugeToast && hugeReads.length === 0,
+    `reads=${hugeReads.length}`);
+  await page.screenshot("10-too-large.png");
+
+  // Also check a synthetic >100 MB dropped file (150 MB) is refused without reading.
+  await page.eval(`(() => {
+    window.__reads = [];
+    const f = new File(['x'], 'giant.mkv', { type: 'video/x-matroska' });
+    Object.defineProperty(f, 'size', { value: 150000000 });
+    const dt = new DataTransfer();
+    dt.items.add(f);
+    const ev = new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: dt });
+    document.dispatchEvent(ev);
+    return true;
+  })()`);
+  const giantToast = await page.waitText("giant.mkv is too large");
+  const giantReads = await page.eval("window.__reads.slice()");
+  ok("too-large file (drop): named as too large and never read",
+    giantToast && giantReads.length === 0,
+    `reads=${giantReads.length}`);
+}
+
+// 5g. Download caught via CDP Browser.setDownloadBehavior: filename, exact binary bytes,
+// and delayed URL.revokeObjectURL after the download starts.
+if (downloadsDir) {
+  const targetUrl = downloadDemoUrl || demoUrl;
+  const dlPage = await Page.open("download", targetUrl);
+  await dlPage.waitText("Rooms");
+  const hasHook = await dlPage.eval("typeof window.wasmBindings?.smoke_download === 'function'");
+  if (!hasHook) {
+    info("download headless case skipped: build has no smoke-download feature (set SMOKE_DOWNLOAD_DIST)");
+  } else {
+    await send("Browser.setDownloadBehavior", {
+      behavior: "allow",
+      browserContextId: dlPage.browserContextId,
+      downloadPath: downloadsDir,
+      eventsEnabled: true,
+    });
+    await dlPage.eval(`(() => {
+      window.__dl = { created: [], revoked: [], timers: [] };
+      const origCreate = URL.createObjectURL.bind(URL);
+      const origRevoke = URL.revokeObjectURL.bind(URL);
+      const origSetTimeout = window.setTimeout.bind(window);
+      URL.createObjectURL = (blob) => {
+        const u = origCreate(blob);
+        window.__dl.created.push(u);
+        return u;
+      };
+      URL.revokeObjectURL = (u) => {
+        window.__dl.revoked.push(u);
+        return origRevoke(u);
+      };
+      window.setTimeout = (fn, ms, ...args) => {
+        if (typeof ms === 'number' && ms >= 50000) {
+          window.__dl.timers.push({ fn: () => fn(...args), ms });
+          return 0;
+        }
+        return origSetTimeout(fn, ms, ...args);
+      };
+      return true;
+    })()`);
+
+    const payload = Buffer.concat([
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0xff, 0x42]),
+      Buffer.from("matrix-rat browser download check\n", "utf8"),
+    ]);
+    const fileName = "archive-demo.bin";
+    const willBeginP = waitEvent("Browser.downloadWillBegin");
+    const completedP = waitEvent(
+      "Browser.downloadProgress",
+      (d) => d.params.state === "completed" || d.params.state === "canceled",
+    );
+    await dlPage.eval(
+      `window.wasmBindings.smoke_download(${JSON.stringify(fileName)}, "application/octet-stream", new Uint8Array(${JSON.stringify([...payload])}))`,
+    );
+    const willBegin = await willBeginP;
+    const completed = await completedP;
+    const savedPath = join(downloadsDir, fileName);
+    const savedBytes = existsSync(savedPath) ? readFileSync(savedPath) : null;
+    const bytesMatch = savedBytes !== null && savedBytes.equals(payload);
+    const beforeRevoke = await dlPage.eval(
+      "({ created: window.__dl.created.slice(), revoked: window.__dl.revoked.slice(), timerMs: window.__dl.timers.map(t => t.ms) })",
+    );
+    await dlPage.eval("for (const t of window.__dl.timers) t.fn(); true");
+    const afterRevoke = await dlPage.eval("window.__dl.revoked.slice()");
+    const revokedSameUrl =
+      beforeRevoke.created.length === 1 &&
+      beforeRevoke.created[0].startsWith("blob:") &&
+      beforeRevoke.revoked.length === 0 &&
+      beforeRevoke.timerMs.length === 1 &&
+      afterRevoke.length === 1 &&
+      afterRevoke[0] === beforeRevoke.created[0];
+    ok("download: Browser.setDownloadBehavior receives exact filename and binary bytes",
+      willBegin.suggestedFilename === fileName && completed.state === "completed" && bytesMatch,
+      `name=${willBegin.suggestedFilename}, state=${completed.state}, bytes=${savedBytes?.length ?? 0}/${payload.length}`);
+    ok("download: blob URL stays valid until download starts and is revoked on timer",
+      revokedSameUrl,
+      `delay=${beforeRevoke.timerMs.join(",")}ms, revoked=${afterRevoke.length}`);
+  }
 }
 
 // --- The console -----------------------------------------------------------------
