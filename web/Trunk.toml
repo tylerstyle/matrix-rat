@@ -1,0 +1,29 @@
+# trunk 0.21 (nixpkgs; web/shell.nix). In web/:
+#
+#   nix-shell --run 'trunk build --release --cargo-profile web'   # dist/
+#   nix-shell --run 'trunk serve'                                 # http://127.0.0.1:8080/?demo
+[build]
+target = "index.html"
+dist = "dist"
+
+# The exact tool versions web/shell.nix provides, so trunk never downloads its own. The
+# wasm-bindgen CLI is the version of the crate in Cargo.lock and web/Cargo.toml's `=`.
+[tools]
+wasm_bindgen = "0.2.130"
+wasm_opt = "version_133"
+
+[serve]
+addresses = ["127.0.0.1"]
+port = 8080
+no_autoreload = true
+
+# Only the page and its sources start a rebuild, not the headless check.
+[watch]
+ignore = ["check"]
+
+# trunk 0.21 can only inline its module loader: the hook moves it into a file of its own,
+# so the content security policy needs no 'unsafe-inline' for scripts.
+[[hooks]]
+stage = "post_build"
+command = "python3"
+command_arguments = ["tools/post_build.py"]
