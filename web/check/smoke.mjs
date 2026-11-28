@@ -26,6 +26,14 @@ const consoleLines = [];
 // the addresses of all its requests, to look for secrets in.
 const networkLines = [];
 const networkUrls = [];
+// What must never appear on the console (`secrets`), nor in an address asked for
+// (`hidden`, secrets other than account/device IDs which Matrix API paths name).
+const secrets = [];
+const hidden = [];
+const secret = (...values) => {
+  secrets.push(...values);
+  hidden.push(...values);
+};
 
 function ok(step, pass, detail = "") {
   results.push({ step, pass });
@@ -398,6 +406,120 @@ const KEPT = `(() => ({ record: localStorage.getItem('mr.session') !== null,
   after = await page.eval(KEPT);
   ok("and its client id is dropped from the cache", !after.pending && after.clients === null);
   await page.screenshot("1-not-back.png");
+}
+
+// --- 1b. The test build's leftovers (step 19): offline / refused / corrupt ----------
+
+{
+  const openDb = (name) => `new Promise((resolve, reject) => {
+    const req = indexedDB.open(${JSON.stringify(name)}, 1);
+    req.onsuccess = () => { req.result.close(); resolve(true); };
+    req.onerror = () => reject(req.error);
+  })`;
+
+  // Seed on the origin via ?demo (which does not run session cleanup), then open plain pageUrl.
+  const page = await Page.open("leftovers", demoUrl);
+  await page.waitText("Rooms");
+
+  const refusedToken = "mrw-secret-refused-token-19";
+  const refusedPass = "mrw-secret-refused-passphrase-19";
+  const refusedOauth = "mrw-secret-refused-oauth-19";
+  const refusedStore = "mrw-leftover-test";
+  const refusedHost = "evil.leftover.invalid";
+  secret(refusedToken, refusedPass, refusedOauth, refusedStore, refusedHost);
+  secrets.push("OLDTESTDEV");
+
+  const seededSession = JSON.stringify({
+    homeserver: `http://${refusedHost}/`,
+    store: refusedStore,
+    auth: {
+      kind: "password",
+      session: {
+        user_id: "@old:evil.leftover.invalid",
+        device_id: "OLDTESTDEV",
+        access_token: refusedToken,
+      },
+    },
+  });
+  await page.eval(`(async () => {
+    localStorage.setItem('mrw.session', ${JSON.stringify(seededSession)});
+    localStorage.setItem('mrw.passphrase', ${JSON.stringify(refusedPass)});
+    localStorage.setItem('mrw.oauth', ${JSON.stringify(refusedOauth)});
+    sessionStorage.setItem('mrw.oauth', ${JSON.stringify(refusedOauth)});
+    localStorage.setItem('mr.config', 'theme = "default"\\n');
+    localStorage.setItem('mr.keep', 'sentinel-keep');
+    await ${openDb(refusedStore)};
+    await ${openDb(`${refusedStore}::matrix-sdk-crypto`)};
+    await ${openDb(`backup-${refusedStore}-1764300000000`)};
+    await ${openDb("mr-keep-test")};
+    return true;
+  })()`);
+
+  const urlsBefore = networkUrls.length;
+  await page.navigate(pageUrl);
+  const loginShown = await page.waitText("Log in to Matrix");
+  const afterRefused = await page.eval(`(async () => {
+    const dbs = (await indexedDB.databases()).map((d) => d.name);
+    return {
+      mrwSession: localStorage.getItem('mrw.session'),
+      mrwPass: localStorage.getItem('mrw.passphrase'),
+      mrwLocalOauth: localStorage.getItem('mrw.oauth'),
+      mrwSessionOauth: sessionStorage.getItem('mrw.oauth'),
+      mrConfig: localStorage.getItem('mr.config'),
+      mrKeep: localStorage.getItem('mr.keep'),
+      mrwDbs: dbs.filter((n) => n.startsWith('mrw-') || n.startsWith('backup-mrw-')),
+      hasMrKeepDb: dbs.includes('mr-keep-test'),
+    };
+  })()`);
+  const contactedRefused = networkUrls.slice(urlsBefore).some((u) => u.includes(refusedHost));
+  ok("test build leftovers (refused http homeserver): mrw.* and mrw-* deleted, mr.* and mr-* kept, no logout sent",
+    loginShown &&
+    afterRefused.mrwSession === null &&
+    afterRefused.mrwPass === null &&
+    afterRefused.mrwLocalOauth === null &&
+    afterRefused.mrwSessionOauth === null &&
+    afterRefused.mrwDbs.length === 0 &&
+    afterRefused.mrConfig === 'theme = "default"\n' &&
+    afterRefused.mrKeep === "sentinel-keep" &&
+    afterRefused.hasMrKeepDb &&
+    !contactedRefused &&
+    consoleLines.some((l) => l.includes("matrix-rat: skipped logging out the test build's device (homeserver refused)")) &&
+    consoleLines.some((l) => l.includes("matrix-rat: removed the test build's leftovers")),
+    `mrwDbs=${afterRefused.mrwDbs.length}, mrKeepDb=${afterRefused.hasMrKeepDb}, contacted=${contactedRefused}`);
+
+  // Corrupt mrw.session JSON: still deletes every mrw.* key and mrw-* database while keeping mr.*.
+  await page.eval(`(async () => {
+    localStorage.setItem('mrw.session', '{not valid json');
+    localStorage.setItem('mrw.passphrase', 'corrupt-pass');
+    sessionStorage.setItem('mrw.oauth', 'corrupt-oauth');
+    await ${openDb("mrw-corrupt-test")};
+    return true;
+  })()`);
+  await page.navigate(pageUrl);
+  const loginAfterCorrupt = await page.waitText("Log in to Matrix");
+  const afterCorrupt = await page.eval(`(async () => {
+    const dbs = (await indexedDB.databases()).map((d) => d.name);
+    return {
+      mrwSession: localStorage.getItem('mrw.session'),
+      mrwPass: localStorage.getItem('mrw.passphrase'),
+      mrwSessionOauth: sessionStorage.getItem('mrw.oauth'),
+      mrConfig: localStorage.getItem('mr.config'),
+      mrKeep: localStorage.getItem('mr.keep'),
+      mrwDbs: dbs.filter((n) => n.startsWith('mrw-') || n.startsWith('backup-mrw-')),
+      hasMrKeepDb: dbs.includes('mr-keep-test'),
+    };
+  })()`);
+  ok("test build leftovers (corrupt mrw.session): mrw.* and mrw-* deleted, mr.* and mr-* kept",
+    loginAfterCorrupt &&
+    afterCorrupt.mrwSession === null &&
+    afterCorrupt.mrwPass === null &&
+    afterCorrupt.mrwSessionOauth === null &&
+    afterCorrupt.mrwDbs.length === 0 &&
+    afterCorrupt.mrConfig === 'theme = "default"\n' &&
+    afterCorrupt.mrKeep === "sentinel-keep" &&
+    afterCorrupt.hasMrKeepDb,
+    `mrwDbs=${afterCorrupt.mrwDbs.length}, mrKeepDb=${afterCorrupt.hasMrKeepDb}`);
+  await page.close();
 }
 
 // --- 2. The demo: drawn, keys, a click, the wheel, a resize, the title -------------
@@ -808,16 +930,6 @@ const KEPT = `(() => ({ record: localStorage.getItem('mr.session') !== null,
 
 // --- 5. The session: login, reload, soft logout, logout ------------------------------
 
-// What the session must never put on the console (`secrets`), nor into an address it
-// asks for (`hidden`, the secrets but the account and the device, which the Matrix API's
-// paths name): filled in by part 5.
-const secrets = [];
-const hidden = [];
-const secret = (...values) => {
-  secrets.push(...values);
-  hidden.push(...values);
-};
-
 if (sessionUrl) {
   const page = await Page.open("session", sessionUrl);
   ok("session page: the login screen", await page.waitText("Log in to Matrix", 60000));
@@ -1013,6 +1125,108 @@ if (sessionUrl) {
   }
   ok("and the next start deleted its stores", left.length === 0, `${left.length} left`);
   await page.screenshot("11-logged-out.png");
+
+  // Step 19: live logout of a phase 1 test-build device against the dev homeserver.
+  {
+    const loginRes = await fetch(`${homeserver}/_matrix/client/v3/login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        type: "m.login.password",
+        identifier: { type: "m.id.user", user: "alice" },
+        password: "alicepass",
+        initial_device_display_name: "matrix-rat web (test build)",
+      }),
+    });
+    const loginJson = loginRes.ok ? await loginRes.json() : null;
+    const oldToken = loginJson?.access_token ?? "";
+    const oldDevice = loginJson?.device_id ?? "";
+    const oldUser = loginJson?.user_id ?? "";
+    const oldStore = "mrw-0a1b2c3d4e5f";
+    const oldPass = "deadbeef".repeat(8);
+    const oldOauth = "mrw-live-oauth-secret-19";
+    if (oldToken) secret(oldToken, oldStore, oldPass, oldOauth);
+    if (oldDevice) secrets.push(oldDevice);
+
+    const beforeWhoami = oldToken
+      ? await fetch(`${homeserver}/_matrix/client/v3/account/whoami`, {
+          headers: { Authorization: `Bearer ${oldToken}` },
+        })
+      : null;
+
+    const openDb = (name) => `new Promise((resolve, reject) => {
+      const req = indexedDB.open(${JSON.stringify(name)}, 1);
+      req.onsuccess = () => { req.result.close(); resolve(true); };
+      req.onerror = () => reject(req.error);
+    })`;
+    const leftoverPage = await Page.open("leftover-live", new URL("?demo", sessionUrl).href);
+    await leftoverPage.waitText("Rooms", 60000);
+    const oldSaved = JSON.stringify({
+      homeserver,
+      store: oldStore,
+      auth: {
+        kind: "password",
+        session: {
+          user_id: oldUser,
+          device_id: oldDevice,
+          access_token: oldToken,
+        },
+      },
+    });
+    await leftoverPage.eval(`(async () => {
+      localStorage.setItem('mrw.session', ${JSON.stringify(oldSaved)});
+      localStorage.setItem('mrw.passphrase', ${JSON.stringify(oldPass)});
+      localStorage.setItem('mrw.oauth', ${JSON.stringify(oldOauth)});
+      sessionStorage.setItem('mrw.oauth', ${JSON.stringify(oldOauth)});
+      localStorage.setItem('mr.config', 'theme = "default"\\n');
+      await ${openDb(oldStore)};
+      await ${openDb(`${oldStore}::matrix-sdk-crypto`)};
+      await ${openDb("mr-live-keep")};
+      return true;
+    })()`);
+
+    await leftoverPage.navigate(sessionUrl);
+    const ready = await leftoverPage.waitText("Log in to Matrix", 60000);
+    const state = await leftoverPage.eval(`(async () => {
+      const dbs = (await indexedDB.databases()).map((d) => d.name);
+      return {
+        mrwSession: localStorage.getItem('mrw.session'),
+        mrwPass: localStorage.getItem('mrw.passphrase'),
+        mrwLocalOauth: localStorage.getItem('mrw.oauth'),
+        mrwSessionOauth: sessionStorage.getItem('mrw.oauth'),
+        mrConfig: localStorage.getItem('mr.config'),
+        mrwDbs: dbs.filter((n) => n.startsWith('mrw-') || n.startsWith('backup-mrw-')),
+        hasMrKeepDb: dbs.includes('mr-live-keep'),
+      };
+    })()`);
+
+    const afterWhoami = oldToken
+      ? await fetch(`${homeserver}/_matrix/client/v3/account/whoami`, {
+          headers: { Authorization: `Bearer ${oldToken}` },
+        })
+      : null;
+    const afterWhoamiJson = afterWhoami ? await afterWhoami.json().catch(() => null) : null;
+    const loggedOutOnServer =
+      beforeWhoami?.status === 200 &&
+      afterWhoami?.status === 401 &&
+      afterWhoamiJson?.errcode === "M_UNKNOWN_TOKEN";
+
+    ok("test build leftovers (live homeserver): mrw.* and mrw-* deleted and mr.* kept",
+      ready &&
+      state.mrwSession === null &&
+      state.mrwPass === null &&
+      state.mrwLocalOauth === null &&
+      state.mrwSessionOauth === null &&
+      state.mrwDbs.length === 0 &&
+      state.mrConfig === 'theme = "default"\n' &&
+      state.hasMrKeepDb &&
+      consoleLines.some((l) => l.includes("matrix-rat: logged out the test build's device")),
+      `mrwDbs=${state.mrwDbs.length}, mrKeepDb=${state.hasMrKeepDb}`);
+    ok("test build leftovers (live homeserver): old access_token revoked (whoami -> 401 M_UNKNOWN_TOKEN)",
+      loggedOutOnServer,
+      `before=${beforeWhoami?.status ?? "-"}, after=${afterWhoami?.status ?? "-"} ${afterWhoamiJson?.errcode ?? ""}`);
+    await leftoverPage.close();
+  }
 } else {
   info("the session (part 5) needs a session page URL: skipped");
 }
