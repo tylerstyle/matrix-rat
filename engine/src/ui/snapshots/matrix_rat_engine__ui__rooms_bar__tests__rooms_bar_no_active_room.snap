@@ -1,5 +1,5 @@
 ---
-source: src/ui/rooms_bar.rs
+source: engine/src/ui/rooms_bar.rs
 expression: "top(&mut app, 60, 12, 2)"
 ---
 " ☰ Rooms                                                   " Hidden by multi-width symbols: [(2, " ")]

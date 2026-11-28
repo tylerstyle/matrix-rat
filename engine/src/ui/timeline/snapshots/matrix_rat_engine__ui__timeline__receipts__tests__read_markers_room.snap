@@ -1,5 +1,5 @@
 ---
-source: src/ui/timeline/receipts.rs
+source: engine/src/ui/timeline/receipts.rs
 expression: "lines(&busy, 44).join(\"\\n\")"
 ---
 ────────────────── Today ───────────────────

@@ -1,5 +1,5 @@
 ---
-source: src/notify.rs
+source: engine/src/notify.rs
 expression: rendered
 ---
 R:

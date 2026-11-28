@@ -1,5 +1,5 @@
 ---
-source: src/app/thread_list.rs
+source: engine/src/app/thread_list.rs
 expression: "screen(&mut app, &mut terminal)"
 ---
 "╭ 1 Rooms ────────── + ╮╭ 2 #Alpha ────────────────────────────────────────────╮"

@@ -1,5 +1,5 @@
 ---
-source: src/ui/rooms_bar.rs
+source: engine/src/ui/rooms_bar.rs
 expression: "lines.join(\"\\n\")"
 ---
 " ☰ Rooms and everything else that could ever … B ² D ⁵ N ¹²" Hidden by multi-width symbols: [(2, " ")]

@@ -1,5 +1,5 @@
 ---
-source: src/app/previews.rs
+source: engine/src/app/previews.rs
 expression: text
 ---
 "╭ 1 Rooms ────────── + ╮╭ 2 #Alpha ────────────────────────────────────────────────────────────────╮"

@@ -1,5 +1,5 @@
 ---
-source: src/app/attach.rs
+source: engine/src/app/attach.rs
 expression: "screen(&mut app, 70, 14)"
 ---
 "╭ 1 Rooms ────────── + ╮╭ 2 #rust ───────────────────────────────────╮"
