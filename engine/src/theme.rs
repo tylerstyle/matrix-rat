@@ -15,6 +15,7 @@ use crate::storage::{Key, Listing, Storage};
 
 const BUILTIN: &[(&str, &str)] = &[
     ("rat-dark", include_str!("../../themes/rat-dark.toml")),
+    ("rat-light", include_str!("../../themes/rat-light.toml")),
     (
         "catppuccin-mocha",
         include_str!("../../themes/catppuccin-mocha.toml"),
