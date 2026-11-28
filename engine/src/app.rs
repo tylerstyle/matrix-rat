@@ -160,6 +160,8 @@ pub struct TimelineState {
     pub reveal_unread: bool,
     /// Visible rows, as of the last draw.
     pub page: usize,
+    /// The selected message was drawn in the last frame (used by the height refit).
+    pub selected_in_view: bool,
     /// Set by the draw when the oldest loaded message is on screen.
     pub want_older: bool,
     pub loading_older: bool,
@@ -211,6 +213,7 @@ impl std::fmt::Debug for TimelineState {
             .field("reveal_selected", &self.reveal_selected)
             .field("reveal_unread", &self.reveal_unread)
             .field("page", &self.page)
+            .field("selected_in_view", &self.selected_in_view)
             .field("want_older", &self.want_older)
             .field("loading_older", &self.loading_older)
             .field("reached_start", &self.reached_start)

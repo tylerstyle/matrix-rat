@@ -1841,6 +1841,12 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, popup: Option<Rect>) {
     let max_scroll = rows.len().saturating_sub(height);
 
     let view = &mut app.timeline;
+    // Height changed since the last draw (resize, phone keyboard, composer or banner
+    // height change): fit the scroll position to the new height once, keeping the
+    // selected message in view if it was visible before (and leaving a view that
+    // follows the newest or scrolled away from selection where it is).
+    let height_changed = view.page != 0 && view.page != height;
+    let keep_selected = height_changed && view.selected_in_view;
     view.drawn = true;
     view.view_full = rows.len() > height;
     view.page = height;
@@ -1860,7 +1866,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, popup: Option<Rect>) {
             view.scroll = max_scroll - top;
         }
     }
-    if view.reveal_selected {
+    if view.reveal_selected || keep_selected {
         view.reveal_selected = false;
         if let Some(selected) = view.selected {
             let first = rows.iter().position(|r| r.msg == Some(selected));
@@ -1894,10 +1900,12 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, popup: Option<Rect>) {
     let pad = height.saturating_sub(rows.len()) as u16;
     // The message whose buttons are still to be put on a row with room for them.
     let mut waiting: Option<(usize, notes::Buttons)> = None;
+    let mut selected_in_view = false;
     for (n, row) in rows.iter().skip(top).take(height).enumerate() {
         let rect = Rect::new(content.x, content.y + pad + n as u16, content.width, 1);
         if let Some(msg) = row.msg {
             if selected == Some(msg) {
+                selected_in_view = true;
                 frame
                     .buffer_mut()
                     .set_style(rect, theme.style(Role::MessageSelected));
@@ -1989,6 +1997,8 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, popup: Option<Rect>) {
             );
         }
     }
+
+    app.timeline.selected_in_view = selected_in_view;
 
     // Pictures are painted over the rows kept free for them; what is scrolled out of
     // the view is left out. Nothing new is sent to the terminal where something is
