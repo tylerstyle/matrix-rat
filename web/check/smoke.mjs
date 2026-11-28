@@ -1437,6 +1437,65 @@ if (part("framed")) {
 // --- 4. Stored settings and the colour scheme ----------------------------------------
 
 if (part("scheme")) {
+  const chromeColors = `(() => {
+    const bg = (id) => {
+      const el = id === 'body' ? document.body : document.getElementById(id);
+      return el ? getComputedStyle(el).backgroundColor : null;
+    };
+    const metaLight = document.getElementById('theme-color-light')?.getAttribute('content') ?? null;
+    const metaDark = document.getElementById('theme-color-dark')?.getAttribute('content') ?? null;
+    return {
+      body: bg('body'),
+      bar: bg('bar'),
+      keybar: bg('keybar'),
+      field: bg('field'),
+      fieldText: bg('field-text'),
+      send: bg('field-send'),
+      metaLight,
+      metaDark,
+    };
+  })()`;
+
+  // Empty mr.config + prefers-color-scheme: light -> default partner is rat-light (newsprint
+  // paper #f4f1ea / surface #e9e5da), and the page frame around the grid (body, #bar,
+  // #keybar, #field, #field-send, theme-color) follows rat-light; switching to dark moves
+  // both grid and page frame back to rat-dark (#16161d / #1f1f28).
+  const frame = await Page.open("scheme-frame", null, 390, 844, "light");
+  await frame.cmd("Emulation.setTouchEmulationEnabled", { enabled: true, configuration: "mobile", maxTouchPoints: 2 });
+  await frame.size(390, 844, true);
+  await frame.navigate(demoUrl);
+  await frame.waitFor((t) => t.includes("📎") || t.includes("Rooms"), "demo drawn in rat-light");
+  let lightGrid = await frame.background();
+  for (let i = 0; i < 40 && lightGrid !== "rgb(244, 241, 234)"; i++) {
+    await sleep(100);
+    lightGrid = await frame.background();
+  }
+  const lightChrome = await frame.eval(chromeColors);
+  ok("with empty mr.config on light scheme, grid and page chrome follow rat-light paper",
+    lightGrid === "rgb(244, 241, 234)" && lightChrome.body === "rgb(244, 241, 234)" &&
+    lightChrome.bar === "rgb(233, 229, 218)" && lightChrome.keybar === "rgb(233, 229, 218)" &&
+    lightChrome.field === "rgb(233, 229, 218)" && lightChrome.fieldText === "rgb(244, 241, 234)" &&
+    lightChrome.send === "rgb(36, 71, 107)" &&
+    lightChrome.metaLight === "#e9e5da" && lightChrome.metaDark === "#e9e5da",
+    `grid=${lightGrid}, bar=${lightChrome.bar}, send=${lightChrome.send}, meta=${lightChrome.metaLight}`);
+  await frame.screenshot("8b-rat-light-phone.png");
+
+  await frame.scheme("dark");
+  let darkGrid = lightGrid;
+  for (let i = 0; i < 50 && darkGrid !== "rgb(22, 22, 29)"; i++) {
+    await sleep(100);
+    darkGrid = await frame.background();
+  }
+  const darkChrome = await frame.eval(chromeColors);
+  ok("switching to dark moves both grid and page chrome to rat-dark",
+    darkGrid === "rgb(22, 22, 29)" && darkChrome.body === "rgb(22, 22, 29)" &&
+    darkChrome.bar === "rgb(31, 31, 40)" && darkChrome.keybar === "rgb(31, 31, 40)" &&
+    darkChrome.field === "rgb(31, 31, 40)" && darkChrome.fieldText === "rgb(22, 22, 29)" &&
+    darkChrome.send === "rgb(127, 180, 202)" &&
+    darkChrome.metaDark === "#1f1f28" && darkChrome.metaLight === "#1f1f28",
+    `grid=${darkGrid}, bar=${darkChrome.bar}, send=${darkChrome.send}, meta=${darkChrome.metaDark}`);
+  await frame.close();
+
   // The settings come from the browser's storage (mr.config): a theme for a light system.
   const page = await Page.open("scheme", null, 1280, 800, "dark");
   await page.navigate(pageUrl);
@@ -1450,7 +1509,10 @@ if (part("scheme")) {
     await sleep(100);
     light = await page.background();
   }
-  ok("the stored settings are read and the theme follows the system's scheme", light !== dark, `${dark} -> ${light}`);
+  const solChrome = await page.eval(chromeColors);
+  ok("the stored settings are read and the theme and page bar follow the system's scheme",
+    light === "rgb(253, 246, 227)" && solChrome.bar === "rgb(238, 232, 213)",
+    `${dark} -> ${light}, bar=${solChrome.bar}`);
   await page.screenshot("8-light.png");
   await page.scheme("dark");
   let again = light;
@@ -1458,7 +1520,9 @@ if (part("scheme")) {
     await sleep(100);
     again = await page.background();
   }
-  ok("and back to dark", again === dark, again);
+  const backChrome = await page.eval(chromeColors);
+  ok("and back to dark", again === dark && backChrome.bar === "rgb(31, 31, 40)",
+    `${again}, bar=${backChrome.bar}`);
 }
 
 // --- 5. The session: login, reload, soft logout, logout ------------------------------

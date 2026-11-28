@@ -4,7 +4,7 @@
 //! whole account).
 
 use js_sys::{Array, Function, Promise, Reflect};
-use matrix_rat_engine::engine::{ColorScheme, NotificationPermission};
+use matrix_rat_engine::engine::{ColorScheme, NotificationPermission, PageColors};
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
@@ -284,6 +284,63 @@ pub(crate) fn apply_viewport_pin(pin: Option<ViewportPin>) {
             let _ = style.remove_property("--vv-height");
             let _ = style.remove_property("--vv-top");
             let _ = style.remove_property("--vv-left");
+        }
+    }
+}
+
+/// Applies the active theme's palette colours to `:root` (`--mr-*`, `color-scheme`) and
+/// `<meta name="theme-color">`, removing any slot left as `Color::Reset` so CSS defaults
+/// take over.
+pub(crate) fn apply_page_colors(colors: PageColors) {
+    if let Some(root) = document()
+        .and_then(|document| document.document_element())
+        .and_then(|element| element.dyn_into::<HtmlElement>().ok())
+    {
+        let style = root.style();
+        let props: [(&str, Option<[u8; 3]>); 9] = [
+            ("--mr-bg", colors.bg),
+            ("--mr-surface", colors.surface),
+            ("--mr-surface-high", colors.surface_high),
+            ("--mr-fg", colors.fg),
+            ("--mr-muted", colors.muted),
+            ("--mr-outline", colors.outline),
+            ("--mr-primary", colors.primary),
+            ("--mr-on-primary", colors.on_primary),
+            ("--mr-accent", colors.accent),
+        ];
+        for (name, rgb) in props {
+            match rgb {
+                Some([r, g, b]) => {
+                    let _ = style.set_property(name, &format!("#{r:02x}{g:02x}{b:02x}"));
+                }
+                None => {
+                    let _ = style.remove_property(name);
+                }
+            }
+        }
+        match colors.is_light() {
+            Some(true) => {
+                let _ = style.set_property("color-scheme", "light");
+            }
+            Some(false) => {
+                let _ = style.set_property("color-scheme", "dark");
+            }
+            None => {
+                let _ = style.remove_property("color-scheme");
+            }
+        }
+    }
+    let meta_rgb = colors.surface.or(colors.bg);
+    for (id, fallback) in [
+        ("theme-color-dark", "#1f1f28"),
+        ("theme-color-light", "#e9e5da"),
+    ] {
+        if let Some(meta) = element(id) {
+            let value = match meta_rgb {
+                Some([r, g, b]) => format!("#{r:02x}{g:02x}{b:02x}"),
+                None => fallback.to_owned(),
+            };
+            let _ = meta.set_attribute("content", &value);
         }
     }
 }

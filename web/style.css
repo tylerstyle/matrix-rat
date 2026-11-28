@@ -1,7 +1,9 @@
-/* The page around ratzilla's grid, in matrix-rat's rat-dark colours (themes/rat-dark.toml).
-   A file of its own, not a <style> element: the content security policy allows
-   stylesheets only from the page's own origin. The grid itself is coloured by the app's
-   theme, cell by cell. */
+/* The page around ratzilla's grid. Defaults to rat-dark (themes/rat-dark.toml) and
+   rat-light (themes/rat-light.toml) under prefers-color-scheme: light so the first paint
+   before wasm starts never flashes dark; once the app runs, Shell updates --mr-* on
+   :root whenever the active theme changes (App::theme_rev). A file of its own, not a
+   <style> element: the content security policy allows stylesheets only from the page's
+   own origin. The grid itself is coloured by the app's theme, cell by cell. */
 
 /* The bundled font (assets/fonts: DejaVu Sans Mono, its licence next to it). "block":
    the grid waits for it (src/dom.rs, fonts_loaded), so no other font is ever measured. */
@@ -25,10 +27,32 @@
    pointer is a finger, so the Reload button can be tapped (below). */
 :root {
   --bar-height: 20px;
+  --mr-bg: #16161d;
+  --mr-surface: #1f1f28;
+  --mr-surface-high: #2a2a37;
+  --mr-fg: #dcd7ba;
+  --mr-muted: #727169;
+  --mr-outline: #54546d;
+  --mr-primary: #7fb4ca;
+  --mr-on-primary: #16161d;
+  --mr-accent: #e6c384;
+}
+@media (prefers-color-scheme: light) {
+  :root {
+    --mr-bg: #f4f1ea;
+    --mr-surface: #e9e5da;
+    --mr-surface-high: #dcd6c6;
+    --mr-fg: #000000;
+    --mr-muted: #6b665b;
+    --mr-outline: #c4bdab;
+    --mr-primary: #24476b;
+    --mr-on-primary: #f4f1ea;
+    --mr-accent: #7d5f0e;
+  }
 }
 html {
   height: 100%;
-  background: #16161d;
+  background: var(--mr-bg);
   overscroll-behavior: none;
 }
 /* The bar on top, the grid in the middle, the key bar (and step 15's text field) under
@@ -47,8 +71,8 @@ body {
   flex-direction: column;
   overflow: hidden;
   overscroll-behavior: none;
-  background: #16161d;
-  color: #dcd7ba;
+  background: var(--mr-bg);
+  color: var(--mr-fg);
   /* Emoji and CJK, which DejaVu Sans Mono lacks, come from the system's fonts. */
   font-family: "MatrixRatMono", monospace;
   font-size: 15px;
@@ -67,8 +91,8 @@ body {
   white-space: nowrap;
   font-size: 12px;
   line-height: var(--bar-height);
-  color: #727169;
-  background: #1f1f28;
+  color: var(--mr-muted);
+  background: var(--mr-surface);
 }
 /* The version and the note give way (cut short) before the update prompt does. */
 #bar-version,
@@ -78,7 +102,7 @@ body {
   text-overflow: ellipsis;
 }
 #bar-note {
-  color: #e6c384;
+  color: var(--mr-accent);
 }
 /* No note: no gap for it either. */
 #bar-note:empty {
@@ -90,7 +114,7 @@ body {
   gap: 8px;
   align-items: center;
   margin-left: auto;
-  color: #dcd7ba;
+  color: var(--mr-fg);
 }
 #bar-update[hidden],
 #bar-reload[hidden] {
@@ -101,18 +125,18 @@ body {
   height: 16px;
   margin: 0;
   padding: 0 8px;
-  border: 1px solid #7fb4ca;
+  border: 1px solid var(--mr-primary);
   border-radius: 3px;
   font: inherit;
   line-height: 14px;
-  color: #7fb4ca;
+  color: var(--mr-primary);
   background: transparent;
   cursor: pointer;
 }
 #bar-reload:hover,
 #bar-reload:focus-visible {
-  color: #1f1f28;
-  background: #7fb4ca;
+  color: var(--mr-on-primary);
+  background: var(--mr-primary);
   outline: none;
 }
 /* A finger: 16 px is hard to hit at the top edge of a phone, under its status bar. */
@@ -153,8 +177,8 @@ body {
   box-sizing: border-box;
   height: 44px;
   padding: 4px;
-  background: #1f1f28;
-  border-top: 1px solid #2a2a37;
+  background: var(--mr-surface);
+  border-top: 1px solid var(--mr-surface-high);
   touch-action: manipulation;
   -webkit-user-select: none;
   user-select: none;
@@ -175,9 +199,9 @@ body {
   line-height: 1;
   white-space: nowrap;
   overflow: hidden;
-  color: #dcd7ba;
-  background: #2a2a37;
-  border: 1px solid #363646;
+  color: var(--mr-fg);
+  background: var(--mr-surface-high);
+  border: 1px solid color-mix(in srgb, var(--mr-surface-high) 65%, var(--mr-outline));
   border-radius: 4px;
   -webkit-appearance: none;
   appearance: none;
@@ -187,20 +211,20 @@ body {
   -webkit-touch-callout: none;
 }
 #keybar button:active {
-  background: #363646;
+  background: color-mix(in srgb, var(--mr-surface-high) 65%, var(--mr-outline));
 }
 /* Latched for one key: drawn pressed. */
 #keybar button[data-state="latched"] {
-  color: #16161d;
-  background: #7fb4ca;
-  border-color: #7fb4ca;
+  color: var(--mr-on-primary);
+  background: var(--mr-primary);
+  border-color: var(--mr-primary);
   font-weight: bold;
 }
 /* Locked until tapped again: distinct warm accent + underline. */
 #keybar button[data-state="locked"] {
-  color: #16161d;
-  background: #e6c384;
-  border-color: #e6c384;
+  color: var(--mr-on-primary);
+  background: var(--mr-accent);
+  border-color: var(--mr-accent);
   font-weight: bold;
   text-decoration: underline;
 }
@@ -225,8 +249,8 @@ body {
   box-sizing: border-box;
   height: 52px;
   padding: 4px 8px;
-  background: #1f1f28;
-  border-top: 1px solid #2a2a37;
+  background: var(--mr-surface);
+  border-top: 1px solid var(--mr-surface-high);
 }
 #field[hidden],
 #field-text[hidden],
@@ -244,14 +268,19 @@ body {
   font-family: inherit;
   font-size: 16px;
   line-height: 22px;
-  color: #dcd7ba;
-  background: #16161d;
-  border: 1px solid #54546d;
+  color: var(--mr-fg);
+  background: var(--mr-bg);
+  border: 1px solid var(--mr-outline);
   border-radius: 4px;
   -webkit-appearance: none;
   appearance: none;
   -webkit-user-select: text;
   user-select: text;
+}
+#field-text::placeholder,
+#field-secret::placeholder {
+  color: var(--mr-muted);
+  opacity: 1;
 }
 #field-text {
   padding: 10px 8px;
@@ -264,13 +293,13 @@ body {
 }
 #field-text:focus,
 #field-secret:focus {
-  border-color: #7fb4ca;
+  border-color: var(--mr-primary);
   outline: none;
 }
 #field-text:disabled,
 #field-secret:disabled {
-  color: #727169;
-  border-color: #2a2a37;
+  color: var(--mr-muted);
+  border-color: var(--mr-surface-high);
   opacity: 0.7;
 }
 #field-send {
@@ -284,8 +313,8 @@ body {
   font-size: 15px;
   font-weight: bold;
   white-space: nowrap;
-  color: #16161d;
-  background: #7fb4ca;
+  color: var(--mr-on-primary);
+  background: var(--mr-primary);
   border: 0;
   border-radius: 4px;
   -webkit-appearance: none;
@@ -297,8 +326,8 @@ body {
   -webkit-touch-callout: none;
 }
 #field-send:disabled {
-  color: #727169;
-  background: #2a2a37;
+  color: var(--mr-muted);
+  background: var(--mr-surface-high);
   cursor: default;
 }
 #file-picker {
@@ -320,18 +349,18 @@ body {
   justify-content: center;
   padding: 16px;
   text-align: center;
-  background: rgb(22 22 29 / 0.94);
+  background: color-mix(in srgb, var(--mr-bg) 94%, transparent);
 }
 #overlay[hidden] {
   display: none;
 }
 #overlay a {
-  color: #7fb4ca;
+  color: var(--mr-primary);
 }
 #overlay button {
   font: inherit;
-  color: #1f1f28;
-  background: #7fb4ca;
+  color: var(--mr-on-primary);
+  background: var(--mr-primary);
   border: 0;
   padding: 6px 16px;
   cursor: pointer;

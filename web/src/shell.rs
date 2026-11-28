@@ -107,6 +107,8 @@ pub(crate) struct Shell {
     told: Cell<Option<Size>>,
     /// The `window_title` setting as it was at the last frame.
     title_on: Cell<bool>,
+    /// Last `App::theme_rev()` mirrored to `:root`'s `--mr-*` CSS custom properties.
+    theme_rev: Cell<Option<u64>>,
     /// The search deadline a timer waits for.
     armed: Cell<Option<Instant>>,
     /// The HTML key bar's `Ctrl` and `Alt` latch state.
@@ -239,6 +241,7 @@ impl Shell {
             on_frame: OnceCell::new(),
             told: Cell::new(None),
             title_on: Cell::new(false),
+            theme_rev: Cell::new(None),
             armed: Cell::new(None),
             latch: Cell::new(ModifierLatch::default()),
             keybar_mode,
@@ -248,6 +251,7 @@ impl Shell {
             files,
             field,
         });
+        shell.sync_theme();
         shell.sync_field(GestureFocus::None, true);
         let weak = Rc::downgrade(&shell);
         #[cfg(feature = "smoke-download")]
@@ -346,6 +350,20 @@ impl Shell {
             field::beforeinput_action(input_type, data, &mut latch, self.field.is_composing());
         self.latch.set(latch);
         (action, had_bar_modifier)
+    }
+
+    /// Mirrors the active theme's palette colours to `:root` if `App::theme_rev()` moved.
+    fn sync_theme(&self) {
+        let update = self.app.try_borrow().ok().and_then(|app| {
+            let rev = app.theme_rev();
+            (self.theme_rev.get() != Some(rev)).then(|| {
+                self.theme_rev.set(Some(rev));
+                app.page_colors()
+            })
+        });
+        if let Some(colors) = update {
+            dom::apply_page_colors(colors);
+        }
     }
 
     /// Mirrors `App::text_focus()` into `#field` without holding the `App` borrow while
@@ -496,7 +514,7 @@ impl Shell {
         if self.stopped() {
             return;
         }
-        let (dirty, deadline, sending) = {
+        let (dirty, deadline, sending, theme_update) = {
             let mut app = self.app.borrow_mut();
             let deadline = [
                 app.search_debounce_deadline(),
@@ -506,8 +524,16 @@ impl Shell {
             .into_iter()
             .flatten()
             .min();
-            (app.take_dirty(), deadline, app.sends_out())
+            let rev = app.theme_rev();
+            let theme_update = (self.theme_rev.get() != Some(rev)).then(|| {
+                self.theme_rev.set(Some(rev));
+                app.page_colors()
+            });
+            (app.take_dirty(), deadline, app.sends_out(), theme_update)
         };
+        if let Some(colors) = theme_update {
+            dom::apply_page_colors(colors);
+        }
         // An update waits while something is being sent.
         service_worker::sending(sending);
         if dirty {
