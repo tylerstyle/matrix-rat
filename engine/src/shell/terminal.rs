@@ -425,6 +425,8 @@ fn carry_out(requests: Vec<OsRequest>, notice_icons: &icon_cache::IconCache) {
             OsRequest::RaiseWindow(command) => crate::focus::raise_window(&command),
             OsRequest::ClearNoticeIcons => notice_icons.clear(),
             OsRequest::RequestNotificationPermission => {}
+            // The browser's: the terminal's app never asks for them.
+            OsRequest::Navigate(_) | OsRequest::Reload => {}
         }
     }
 }

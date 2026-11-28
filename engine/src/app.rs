@@ -117,6 +117,12 @@ pub enum OsRequest {
     /// Ask the browser for notification permission (emitted from "Allow notifications"
     /// inside a user gesture; ignored by the terminal shell).
     RequestNotificationPermission,
+    /// The browser's: the page goes to this address (a login by the browser, to the
+    /// account service). The terminal never gets it.
+    Navigate(String),
+    /// The browser's: the page loads anew (after a logout, so that its start deletes the
+    /// stores the SDK still holds open). The terminal never gets it.
+    Reload,
 }
 
 /// Hand-written: a link, a file's path and a command line are the user's.
@@ -127,6 +133,8 @@ impl std::fmt::Debug for OsRequest {
             Self::RaiseWindow(_) => "RaiseWindow",
             Self::ClearNoticeIcons => "ClearNoticeIcons",
             Self::RequestNotificationPermission => "RequestNotificationPermission",
+            Self::Navigate(_) => "Navigate",
+            Self::Reload => "Reload",
         })
     }
 }
@@ -264,6 +272,9 @@ pub struct ReadyNotices {
 
 pub struct App {
     pub(crate) platform: crate::platform::Platform,
+    /// A login by the browser can be offered (not on a page on plain http elsewhere than
+    /// this machine: see [`Self::set_browser_login_offered`]).
+    browser_login: bool,
     pub(crate) rooms: Vec<Room>,
     pub(crate) active: usize,
     pub(crate) focus: Pane,
@@ -694,6 +705,7 @@ impl App {
     fn with_theme(theme: Theme, probes: Box<dyn Probes>, storage: Box<dyn Storage>) -> Self {
         Self {
             platform: crate::platform::Platform::Terminal,
+            browser_login: true,
             rooms: demo_rooms(),
             active: 0,
             focus: Pane::Composer,
@@ -954,6 +966,28 @@ impl App {
         self.bookmarks.stored = stored;
     }
 
+    /// Whether the login screen offers a login by the browser (on by default). The
+    /// browser's shell turns it off on a page on plain http elsewhere than this machine,
+    /// where account services take no redirect; the login screen then says so.
+    pub fn set_browser_login_offered(&mut self, offered: bool) {
+        self.browser_login = offered;
+    }
+
+    /// The browser's: the page was shown again from the back-forward cache. A login by
+    /// the browser that sent the page to the account service did not come back with its
+    /// answer (Back): it is given up, and the login screen says so.
+    pub fn on_page_shown_again(&mut self) {
+        if let Some(Modal::Login(form)) = &mut self.modal
+            && form.redirected
+        {
+            form.redirected = false;
+            form.busy = None;
+            form.error = Some(crate::matrix::LOGIN_NOT_BACK.to_owned());
+            self.dirty = true;
+            self.send_matrix(MatrixCmd::CancelLogin);
+        }
+    }
+
     /// A Matrix link or address to open once the rooms are there (the terminal's
     /// comes from the command line).
     pub fn set_startup_target(&mut self, target: Option<String>) {
@@ -1076,7 +1110,9 @@ impl App {
                 OsRequest::Open(target) => Some(target),
                 OsRequest::RaiseWindow(_)
                 | OsRequest::ClearNoticeIcons
-                | OsRequest::RequestNotificationPermission => None,
+                | OsRequest::RequestNotificationPermission
+                | OsRequest::Navigate(_)
+                | OsRequest::Reload => None,
             })
             .collect()
     }
@@ -3707,9 +3743,16 @@ impl App {
         }
         form.error = None;
         form.browser_url = None;
+        form.redirected = false;
+        // In the browser the page itself goes to the account service.
+        let waiting = if self.platform.is_browser() {
+            "Going to the login page…"
+        } else {
+            "Waiting for your browser…"
+        };
         let command = if form.is_reauth() {
             if browser {
-                form.busy = Some("Waiting for your browser…".to_owned());
+                form.busy = Some(waiting.to_owned());
                 MatrixCmd::ReauthBrowser
             } else {
                 form.busy = Some("Re-authenticating…".to_owned());
@@ -3718,7 +3761,7 @@ impl App {
                 }
             }
         } else if browser {
-            form.busy = Some("Waiting for your browser…".to_owned());
+            form.busy = Some(waiting.to_owned());
             MatrixCmd::LoginBrowser {
                 homeserver: form.homeserver.as_str().to_owned(),
             }
@@ -3753,6 +3796,7 @@ impl App {
             Some(Modal::Login(form)) => {
                 if form.busy.take().is_some() {
                     form.browser_url = None;
+                    form.redirected = false;
                     self.send_matrix(MatrixCmd::CancelLogin);
                 }
             }
@@ -4046,20 +4090,37 @@ impl App {
             MatrixEvent::NeedLogin { reason } => {
                 self.reset_session();
                 self.remove_notes_file();
-                self.open_modal(Modal::Login(LoginForm::new(reason)));
+                let form = LoginForm::new(reason).browser_login(self.browser_login);
+                self.open_modal(Modal::Login(form));
             }
             MatrixEvent::NeedReauth { target, reason } => {
                 // Soft logout: keep notes.json on disk until reauth, as with saved.json.
                 self.reset_session();
-                self.open_modal(Modal::Login(LoginForm::reauth(target, reason)));
+                let form = LoginForm::reauth(target, reason).browser_login(self.browser_login);
+                self.open_modal(Modal::Login(form));
             }
-            MatrixEvent::LoggedOut => self.forget_what_the_account_kept(),
+            MatrixEvent::LoggedOut => {
+                self.forget_what_the_account_kept();
+                // The SDK holds the stores open until the page goes: the next start
+                // deletes them.
+                if self.platform.is_browser() {
+                    self.os_requests.push(OsRequest::Reload);
+                }
+            }
             MatrixEvent::LoginFailed(error) => {
                 if let Some(Modal::Login(form)) = &mut self.modal {
                     form.busy = None;
                     form.browser_url = None;
                     form.error = Some(error);
                 }
+            }
+            // In the browser the page goes there itself, and comes back with the
+            // answer: its address is not shown (it holds the login's state).
+            MatrixEvent::BrowserLoginUrl(url) if self.platform.is_browser() => {
+                if let Some(Modal::Login(form)) = &mut self.modal {
+                    form.redirected = true;
+                }
+                self.os_requests.push(OsRequest::Navigate(url));
             }
             MatrixEvent::BrowserLoginUrl(url) => {
                 self.open_externally(url.clone());

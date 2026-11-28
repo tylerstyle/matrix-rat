@@ -599,7 +599,8 @@ fn login(frame: &mut Frame, app: &mut App, area: Rect, form: &mut LoginForm) {
             ),
         ];
         let mut x = buttons.x;
-        for (label, slot, action) in labels {
+        let offered = if form.no_browser.is_some() { 1 } else { 2 };
+        for (label, slot, action) in labels.into_iter().take(offered) {
             let slice = Rect::new(
                 x,
                 buttons.y,
@@ -630,6 +631,8 @@ fn login(frame: &mut Frame, app: &mut App, area: Rect, form: &mut LoginForm) {
         Some((sanitize(error), Role::Error))
     } else if let Some(note) = &form.note {
         Some((sanitize(note), Role::Muted))
+    } else if let Some(why) = form.no_browser {
+        Some((why.to_owned(), Role::Muted))
     } else {
         Some((
             "Use the browser login for matrix.org and other servers with single sign-on."

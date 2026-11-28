@@ -36,6 +36,12 @@ pub struct LoginForm {
     pub note: Option<String>,
     /// Shown during a browser login, in case the browser did not open by itself.
     pub browser_url: Option<String>,
+    /// The browser's: the page was sent to the account service for a login by the
+    /// browser (if it comes back from the back-forward cache, the login did not).
+    pub redirected: bool,
+    /// Why there is no login by the browser here (the browser's, on a page on plain
+    /// http elsewhere than this machine); None where there is one.
+    pub no_browser: Option<&'static str>,
     /// Present after a soft logout: homeserver and user are fixed so logging in again
     /// preserves the device and local encrypted store.
     pub reauth: Option<ReauthInfo>,
@@ -52,6 +58,8 @@ impl Default for LoginForm {
             error: None,
             note: None,
             browser_url: None,
+            redirected: false,
+            no_browser: None,
             reauth: None,
         }
     }
@@ -85,6 +93,8 @@ impl LoginForm {
             error: None,
             note: Some(note),
             browser_url: None,
+            redirected: false,
+            no_browser: None,
             reauth: Some(ReauthInfo {
                 user_id: target.user_id,
                 device_id: target.device_id,
@@ -92,6 +102,29 @@ impl LoginForm {
             }),
         }
     }
+
+    /// The form without its login by the browser where none can be offered (see
+    /// `App::set_browser_login_offered`). A login again by the browser keeps its button:
+    /// it has no other, and the login's error then says why it cannot be done here.
+    pub fn browser_login(mut self, offered: bool) -> Self {
+        let browser_reauth = matches!(
+            &self.reauth,
+            Some(ReauthInfo {
+                kind: ReauthKind::Browser,
+                ..
+            })
+        );
+        if !offered && !browser_reauth {
+            self.no_browser = Some(Self::NO_BROWSER);
+            if self.focus == Self::BROWSER_BUTTON {
+                self.focus = Self::PASSWORD_BUTTON;
+            }
+        }
+        self
+    }
+
+    const NO_BROWSER: &str = "A login by the browser needs this page on https (or on \
+         localhost); log in with a password here.";
 
     pub fn is_reauth(&self) -> bool {
         self.reauth.is_some()
@@ -108,18 +141,21 @@ impl LoginForm {
     }
 
     pub fn allows_browser(&self) -> bool {
-        matches!(
-            &self.reauth,
-            None | Some(ReauthInfo {
-                kind: ReauthKind::Browser,
-                ..
-            })
-        )
+        self.no_browser.is_none()
+            && matches!(
+                &self.reauth,
+                None | Some(ReauthInfo {
+                    kind: ReauthKind::Browser,
+                    ..
+                })
+            )
     }
 
     pub fn can_focus(&self, slot: usize) -> bool {
         match &self.reauth {
-            None => slot < Self::SLOTS,
+            None => {
+                slot < Self::SLOTS && (slot != Self::BROWSER_BUTTON || self.no_browser.is_none())
+            }
             Some(info) => match info.kind {
                 ReauthKind::Password => slot == 2 || slot == Self::PASSWORD_BUTTON,
                 ReauthKind::Browser => slot == Self::BROWSER_BUTTON,
