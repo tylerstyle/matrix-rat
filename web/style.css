@@ -77,6 +77,9 @@ body {
   margin: 0;
   font: inherit;
 }
+#file-picker {
+  display: none;
+}
 /* Over the page under the bar (which keeps saying the version) when the app cannot go
    on, or does not start. */
 #overlay {

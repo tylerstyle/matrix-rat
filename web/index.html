@@ -37,6 +37,10 @@
     <div id="bar"><span id="bar-version">matrix-rat</span><span id="bar-note"></span></div>
     <!-- ratzilla builds the grid in here, one <pre> per row. -->
     <div id="term"></div>
+    <!-- Hidden file picker (step 16): clicked inside the user's gesture when the app asks
+         to attach files or pick an avatar. Kept attached to the document so iOS Safari
+         fires change and cancel reliably. -->
+    <input id="file-picker" type="file" hidden tabindex="-1" aria-hidden="true" />
     <!-- When the app cannot go on, or does not start: the reason, and a link (to load the
          page again). Text only, put in with textContent. -->
     <div id="overlay" hidden>

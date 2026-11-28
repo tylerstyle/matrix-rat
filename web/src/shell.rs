@@ -23,7 +23,7 @@ use std::time::Duration;
 
 use matrix_rat_engine::engine::{
     App, ColorScheme, Config, InputEvent, Instant, KeyEvent, MissedTickBehavior, NothingHere,
-    NotificationPermission, OsRequest, Platform, Storage, draw, interval, sleep_until,
+    NotificationPermission, OsRequest, Picked, Platform, Storage, draw, interval, sleep_until,
 };
 use ratzilla::CellSized;
 use ratzilla::DomBackend;
@@ -34,7 +34,7 @@ use wasm_bindgen::closure::Closure;
 use web_sys::Element;
 
 use crate::storage::{BrowserStorage, LocalStore, MemoryStore};
-use crate::{dom, listen, page, pointer};
+use crate::{dom, files_dom, listen, page, pointer};
 
 /// The module stopped: a panic ran its hook (the module runs no more after it, but a
 /// listener of the page may still call in). Nothing is done after it.
@@ -49,6 +49,8 @@ pub(crate) enum Work {
     Deadlines,
     /// The system's colour scheme changed.
     Scheme(ColorScheme),
+    /// Files from the picker, a paste or a drop: `App::on_files`.
+    Files(Vec<Picked>),
     /// A link could not be opened: the app says so.
     OpenRefused,
     /// The text could not be put on the clipboard: the app says so.
@@ -101,6 +103,8 @@ pub(crate) struct Shell {
     armed: Cell<Option<Instant>>,
     /// The app quit: the page shows so, and nothing more is done.
     closed: Cell<bool>,
+    /// The hidden file picker and the sequential reader for picked/pasted/dropped files.
+    files: files_dom::Files,
 }
 
 impl Shell {
@@ -149,6 +153,7 @@ impl Shell {
 
         let backend = DomBackend::new_by_id("term").map_err(|_| "the grid could not be made")?;
         let terminal = Terminal::new(backend).map_err(|_| "the grid could not be made")?;
+        let files = files_dom::Files::new()?;
         let shell = Rc::new(Self {
             app: RefCell::new(app),
             terminal: RefCell::new(terminal),
@@ -160,8 +165,11 @@ impl Shell {
             title_on: Cell::new(false),
             armed: Cell::new(None),
             closed: Cell::new(false),
+            files,
         });
         let weak = Rc::downgrade(&shell);
+        #[cfg(feature = "smoke-download")]
+        SMOKE_SHELL.with(|slot| *slot.borrow_mut() = Some(weak.clone()));
         let _ = shell.on_frame.set(Closure::new(move || {
             if let Some(shell) = weak.upgrade() {
                 shell.frame();
@@ -176,6 +184,10 @@ impl Shell {
     /// Whether nothing more is to be done: the app quit, or the module stopped.
     pub(crate) fn stopped(&self) -> bool {
         self.closed.get() || STOPPED.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn files(&self) -> &files_dom::Files {
+        &self.files
     }
 
     /// Whether the app handles `key` in its current screen (docs/WEB-PHASE-2.md §2).
@@ -229,6 +241,7 @@ impl Shell {
                         app.tick_dir_search();
                     }
                     Work::Scheme(scheme) => app.on_color_scheme(scheme),
+                    Work::Files(files) => app.on_files(files),
                     Work::OpenRefused => app.on_open_refused(),
                     Work::CopyFailed => app.on_copy_failed(),
                     Work::NotificationPermission(permission) => {
@@ -369,13 +382,17 @@ impl Shell {
                         run_from(&weak, Work::NotificationPermission(permission));
                     });
                 }
-                // Step 16: the hidden `<input type="file">`, opened inside this gesture
-                // (`accept="image/*"` for pictures only, `multiple`); what is chosen goes
-                // to `App::on_files`.
-                OsRequest::PickFiles { .. } => dom::log_kind("picking files comes later"),
-                // Step 16: a `Blob` of the bytes with their type, an `<a download>` with
-                // the name, clicked inside this gesture, its object URL revoked after.
-                OsRequest::Download { .. } => dom::log_kind("downloading comes later"),
+                // Hidden `<input type="file">`, opened inside this gesture (`accept="image/*"`
+                // for pictures only, `multiple`); chosen files come back via `Work::Files`.
+                OsRequest::PickFiles {
+                    images_only,
+                    multiple,
+                } => self.files.pick(images_only, multiple),
+                // A `Blob` of the bytes with their type, an `<a download>` with the already
+                // cleaned name, clicked now and its object URL revoked after a delay.
+                OsRequest::Download { name, mime, bytes } => {
+                    files_dom::download(&name, &mime, &bytes);
+                }
             }
         }
         if let Some(text) = effects.copy {
@@ -466,4 +483,32 @@ fn run_from(shell: &Weak<Shell>, work: Work) -> bool {
     }
     shell.run(work);
     true
+}
+
+#[cfg(feature = "smoke-download")]
+thread_local! {
+    static SMOKE_SHELL: RefCell<Option<Weak<Shell>>> = const { RefCell::new(None) };
+}
+
+/// Off in release builds (`--features smoke-download` only): feeds an `OsRequest::Download`
+/// through the live shell's `carry_out` path so `check/smoke.mjs` can verify real Chromium
+/// downloads before step 11 merges logged-in sessions.
+#[cfg(feature = "smoke-download")]
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn smoke_download(name: &str, mime: &str, bytes: &[u8]) {
+    let shell = SMOKE_SHELL.with(|slot| slot.borrow().as_ref().and_then(Weak::upgrade));
+    let Some(shell) = shell else {
+        return;
+    };
+    if shell.stopped() {
+        return;
+    }
+    shell.carry_out(Effects {
+        requests: vec![OsRequest::Download {
+            name: name.to_owned(),
+            mime: mime.to_owned(),
+            bytes: bytes.to_vec(),
+        }],
+        ..Effects::default()
+    });
 }

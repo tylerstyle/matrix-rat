@@ -15,6 +15,13 @@ publish = false
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+[features]
+# Off in release builds. Exposes a minimal wasm_bindgen trigger so `check/smoke.mjs` can
+# exercise `Shell::carry_out(OsRequest::Download)` in headless Chromium while the shell
+# runs `?demo` (before step 11 merges real sessions and step 12 tests homeserver Save /
+# Archive downloads).
+smoke-download = []
+
 [dependencies]
 # The app, its drawing and its input types; for wasm32 with the browser's dependencies.
 matrix-rat-engine = { path = "../engine" }
@@ -36,17 +43,26 @@ wasm-bindgen-futures = "0.4.80"
 js-sys = "0.3.107"
 web-sys = { version = "0.3.107", features = [
   "AddEventListenerOptions",
+  "Blob",
+  "BlobPropertyBag",
   "Clipboard",
   "ClipboardEvent",
   "CssStyleDeclaration",
   "DataTransfer",
+  "DataTransferItem",
+  "DataTransferItemList",
   "Document",
   "DomRect",
+  "DragEvent",
   "Element",
   "Event",
   "EventTarget",
+  "File",
+  "FileList",
   "FontFaceSet",
+  "HtmlAnchorElement",
   "HtmlElement",
+  "HtmlInputElement",
   "KeyboardEvent",
   "Location",
   "MediaQueryList",
@@ -55,6 +71,7 @@ web-sys = { version = "0.3.107", features = [
   "Node",
   "PointerEvent",
   "Storage",
+  "Url",
   "WheelEvent",
   "Window",
   "console",
