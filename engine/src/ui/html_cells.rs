@@ -19,7 +19,7 @@ use crate::matrix::{EventSource, MatrixCmd, MatrixHandle, SearchHit, SourceKind}
 use crate::modal::Modal;
 use crate::model::{
     Attachment, DeletedBy, Deletion, ItemRef, MediaKind, Message, MsgKind, PollAnswer, PollInfo,
-    Reaction, SendState, ThreadSummary,
+    Reaction, Room, RoomKind, SendState, ThreadSummary,
 };
 use crate::previews::Raw;
 
@@ -514,4 +514,75 @@ fn reporting_a_link_preview_and_a_toast() {
     select(&mut app, 3);
     app.perform(Action::Save);
     draw_and_check(&mut app, "saving a file");
+}
+
+/// A room's name, alias and topic: whoever may rename the room writes them, and the
+/// name shows on almost every screen.
+const ROOM_NAME: &str = "<b>ops</b> <!-- & --> </div><?x";
+
+/// Adds a room named in markup, with news, to the room list (the demo's rooms keep
+/// their names). Returns where it is.
+fn add_markup_room(app: &mut App) -> usize {
+    let mut room = Room::new("!markup:example.org", ROOM_NAME, RoomKind::Room);
+    room.alias = Some("#<i>ops</i>:example.org".into());
+    room.unread = 3;
+    room.mention = true;
+    room.preview = Some(format!("{SENDER}: {}", MARKUP[0]));
+    room.messages = app.rooms[0].messages.clone();
+    app.rooms.push(room);
+    app.rooms.len() - 1
+}
+
+/// The screen as text, drawn once at `width` x `height`.
+fn screen(app: &mut App, width: u16, height: u16) -> String {
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+    terminal.draw(|frame| super::draw(frame, app)).unwrap();
+    format!("{}", terminal.backend())
+}
+
+#[test]
+fn a_room_named_in_markup() {
+    // In the room list, and as a tile in the rooms bar of a narrow window.
+    let mut app = markup_app();
+    add_markup_room(&mut app);
+    assert!(
+        screen(&mut app, 120, 40).contains("<b>ops</b>"),
+        "the room list does not show the room"
+    );
+    app.focus = Pane::Composer;
+    let narrow = screen(&mut app, 46, 30);
+    assert!(
+        narrow
+            .lines()
+            .next()
+            .is_some_and(|bar| bar.contains("Rooms")),
+        "no rooms bar in the narrow window:\n{narrow}"
+    );
+    draw_and_check(
+        &mut app,
+        "a room named in markup, in the room list and the rooms bar",
+    );
+
+    // Open: the chat's title bar, and the name, address and topic in its room info.
+    let mut app = markup_app();
+    app.active = add_markup_room(&mut app);
+    assert!(
+        screen(&mut app, 120, 40).contains("<b>ops</b>"),
+        "the chat's title does not name the room"
+    );
+    draw_and_check(&mut app, "the open room's title");
+    app.perform(Action::RoomInfo);
+    let Some(Modal::RoomInfo(info)) = &mut app.modal else {
+        panic!("the room info did not open");
+    };
+    let details = info.details.as_mut().expect("the demo's details");
+    assert_eq!(details.name, ROOM_NAME);
+    details.alias = Some("#<i>ops</i>:example.org".into());
+    details.topic = format!("{} {}", MARKUP[2], MARKUP[4]);
+    let shown = screen(&mut app, 120, 40);
+    assert!(
+        shown.contains("<b>ops</b>") && shown.contains("#<i>ops</i>"),
+        "the room info does not show the name and the address:\n{shown}"
+    );
+    draw_and_check(&mut app, "the room info of a room named in markup");
 }
