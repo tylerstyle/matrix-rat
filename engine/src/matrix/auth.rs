@@ -125,6 +125,8 @@ pub struct ReauthOutcome {
     pub kept_device: bool,
 }
 
+/// The native session's (the browser's has `record::relogin`).
+#[cfg(not(target_family = "wasm"))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReauthDecision {
     KeepStore,
@@ -135,8 +137,8 @@ pub enum ReauthDecision {
 }
 
 /// Pure identity verification for re-authentication: only reuse the existing store when
-/// both `user_id` and `device_id` match exactly and the store still exists (natively
-/// `<data>/store`; in the browser the record's stores and their passphrase).
+/// both `user_id` and `device_id` match exactly and `<data>/store` still exists.
+#[cfg(not(target_family = "wasm"))]
 pub fn verify_reauth_identity(
     expected_user_id: &str,
     expected_device_id: &str,

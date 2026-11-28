@@ -372,6 +372,44 @@ pub(crate) fn stores_exist(names: &[String], store: &str) -> bool {
     names.contains(&crypto)
 }
 
+/// What a login again does with the session it was for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Relogin {
+    /// The same account and device, with their record, stores and passphrase: they stay.
+    Keep,
+    /// Another device (or account): a new login, with new stores.
+    Fresh,
+    /// The same device without its stores, their passphrase or its record: not used
+    /// (new stores would give an old device new keys); its tokens go back.
+    StoresGone,
+    /// The saved session is another version's, damaged, or another session's: nothing
+    /// is written over it; the tokens go back.
+    NotKept,
+}
+
+/// The one rule of every login again (by password or by the browser): `saved` is what
+/// the storage holds now, `target` the account and device the login again was for,
+/// `new` the ones the server confirmed, and `stores` whether the saved session's
+/// stores and their passphrase are there. A store is only ever used for the device it
+/// was made for.
+pub(crate) fn relogin(
+    saved: &Saved,
+    target: (&str, &str),
+    new: (&str, &str),
+    stores: bool,
+) -> Relogin {
+    let same_device = new == target;
+    match saved {
+        Saved::OtherVersion | Saved::Damaged => Relogin::NotKept,
+        Saved::Record(record) if (record.user.as_str(), record.device.as_str()) != target => {
+            Relogin::NotKept
+        }
+        Saved::Record(_) if same_device && stores => Relogin::Keep,
+        Saved::Record(_) | Saved::None if same_device => Relogin::StoresGone,
+        Saved::Record(_) | Saved::None => Relogin::Fresh,
+    }
+}
+
 /// The databases to delete at start, before any client opens one: ours that do not
 /// belong to the saved session's stores (`keep`; None when there is no session).
 pub(crate) fn unused_databases(names: &[String], keep: Option<&str>) -> Vec<String> {
@@ -647,6 +685,44 @@ mod tests {
         let empty = NoRecord::default();
         assert!(write_new(&empty, &oauth_record(), "new-passphrase").is_err());
         assert_eq!(empty.get(PASSPHRASE), None);
+    }
+
+    #[test]
+    fn a_login_again_keeps_a_store_only_for_its_own_device() {
+        let saved = Saved::Record(oauth_record());
+        let me = ("@alice:example.org", "DEVICEA");
+        let other_device = ("@alice:example.org", "DEVICEB");
+        let other_account = ("@bob:example.org", "DEVICEA");
+        // The same device with its stores and passphrase: kept.
+        assert_eq!(relogin(&saved, me, me, true), Relogin::Keep);
+        // The same device without them (stores gone, or the passphrase missing, which
+        // the caller says as `stores` false): never new stores for it.
+        assert_eq!(relogin(&saved, me, me, false), Relogin::StoresGone);
+        // Another device, or another account: new stores, with or without the old ones.
+        for stores in [true, false] {
+            assert_eq!(relogin(&saved, me, other_device, stores), Relogin::Fresh);
+            assert_eq!(relogin(&saved, me, other_account, stores), Relogin::Fresh);
+        }
+        // No record (the device the login asked for as the target): the same device has
+        // no stores here; another device gets new ones.
+        assert_eq!(relogin(&Saved::None, me, me, false), Relogin::StoresGone);
+        assert_eq!(
+            relogin(&Saved::None, me, other_device, false),
+            Relogin::Fresh
+        );
+        // Another version's record, a damaged one, or another session's: never written
+        // over, whichever device the server names.
+        for saved in [Saved::OtherVersion, Saved::Damaged] {
+            for new in [me, other_device, other_account] {
+                for stores in [true, false] {
+                    assert_eq!(relogin(&saved, me, new, stores), Relogin::NotKept);
+                }
+            }
+        }
+        let theirs = Saved::Record(oauth_record());
+        for new in [me, other_device] {
+            assert_eq!(relogin(&theirs, other_device, new, true), Relogin::NotKept);
+        }
     }
 
     #[test]

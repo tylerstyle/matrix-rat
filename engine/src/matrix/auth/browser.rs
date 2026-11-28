@@ -31,9 +31,9 @@ use super::kv::{Kv, PageStorage};
 use super::oauth::{
     self, AfterInvalidClient, Answer, Pending, Refusal, Registration, Return, Unusable,
 };
-use super::record::{self, Login, Record, Saved, Tokens};
+use super::page;
+use super::record::{self, Login, Record, Relogin, Saved, Tokens};
 pub use super::{ActiveSession, ReauthKind, ReauthOutcome, ReauthTarget, RestoreOutcome};
-use super::{ReauthDecision, page, verify_reauth_identity};
 use crate::logsafe::Why;
 use crate::matrix::{MatrixCmd, MatrixEvent, WorkerOptions};
 use crate::paths::Paths;
@@ -63,8 +63,15 @@ const LOGIN_NOT_BACK: &str = "The browser login did not come back to this page; 
 const FRESH_STORE: &str = "Server issued a new device ID; started a fresh local store.";
 const STORES_GONE: &str = "The local stores of the saved session are gone; log in again to \
      start new ones.";
+/// On the re-authenticate form, whose "Log out" is the way on.
 const STORES_GONE_REAUTH: &str = "The local stores of this session are gone, so its device \
      cannot be used here again: log out, then log in.";
+/// After a login again by the browser: the session was forgotten here, and its tokens
+/// given back.
+const STORES_GONE_RELOGIN: &str = "The local stores of this session were gone, so the \
+     session was ended; log in again.";
+const RELOGIN_NOT_KEPT: &str = "The login again was not kept: the saved session here is \
+     another one, or could not be read.";
 const NO_WHOAMI: &str = "Could not reach the homeserver; try again here.";
 const WHOAMI_REFUSED: &str = "The homeserver refused the new login; try again here.";
 const NOT_CONFIRMED: &str = "The homeserver did not confirm the new login; try again here.";
@@ -320,7 +327,7 @@ async fn store_client(
         .indexeddb_store(store, Some(passphrase))
         // One page holds the stores, as one process does natively: the lease of the
         // SDK's lock between processes would be written to IndexedDB 20 times a second.
-        // (Two tabs: an open point of step 11's report.)
+        // (One page per origin: the Web Locks of web/src/lock.rs.)
         .cross_process_store_config(CrossProcessLockConfig::SingleProcess)
         .with_encryption_settings(encryption_settings())
         .with_threading_support(crate::matrix::threads::SUPPORT)
@@ -474,63 +481,83 @@ async fn commit_kept(
     })
 }
 
-/// After a login again: the same account and device keep their stores; another
-/// account or device is a new login with new stores (`kept_device: false`, the native
-/// note). The same device without its stores (or their passphrase) is not used: new
-/// stores would give an old device new keys. Its tokens are given back.
+/// Where a login again was asked for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Again {
+    /// On the re-authenticate form (by password): it stays, with its "Log out".
+    Form,
+    /// By the browser: its answer came to a page start.
+    Redirect,
+}
+
+/// After a login again, by [`record::relogin`]'s one rule: the same account and device
+/// keep their stores; another account or device is a new login with new stores
+/// (`kept_device: false`, the native note). The same device without its stores, their
+/// passphrase or its record is not used (new stores would give an old device new keys),
+/// and a saved session of another version, a damaged one or another session's is not
+/// written over: the tokens are given back. `target` is the account and device it was
+/// for, `passphrase` the stores' one, if there is one.
 async fn finish_reauth(
     local: &PageStorage,
     new: NewSession,
-    target: &ReauthTarget,
-    passphrase: &str,
+    target: (&str, &str),
+    passphrase: Option<&str>,
+    again: Again,
     options: &WorkerOptions,
 ) -> Result<ReauthOutcome> {
-    let saved = match record::read(local) {
-        Saved::Record(saved)
-            if saved.user == target.user_id && saved.device == target.device_id =>
-        {
-            Some(saved)
-        }
-        Saved::Record(_) | Saved::None | Saved::OtherVersion | Saved::Damaged => None,
-    };
-    let stores_exist = match &saved {
-        Some(saved) => match page::database_names().await {
-            Some(names) => record::stores_exist(&names, &saved.store),
-            None => {
-                page::log_kind("the databases could not be listed: the stores are taken as there");
-                true
+    let saved = record::read(local);
+    let stores = match (&saved, passphrase) {
+        (Saved::Record(saved), Some(passphrase)) if !passphrase.is_empty() => {
+            match page::database_names().await {
+                Some(names) => record::stores_exist(&names, &saved.store),
+                None => {
+                    page::log_kind(
+                        "the databases could not be listed: the stores are taken as there",
+                    );
+                    true
+                }
             }
-        },
-        None => false,
+        }
+        (Saved::Record(_) | Saved::None | Saved::OtherVersion | Saved::Damaged, _) => false,
     };
-    let decision = verify_reauth_identity(
-        &target.user_id,
-        &target.device_id,
-        Some(&new.user),
-        Some(&new.device),
-        stores_exist && !passphrase.is_empty(),
+    let rule = record::relogin(
+        &saved,
+        target,
+        (new.user.as_str(), new.device.as_str()),
+        stores,
     );
-    let same_device = new.user == target.user_id && new.device == target.device_id;
-    match (decision, saved) {
-        (ReauthDecision::KeepStore, Some(saved)) => {
+    match (rule, saved, passphrase) {
+        (Relogin::Keep, Saved::Record(saved), Some(passphrase)) => {
             let session = commit_kept(local, new, saved, passphrase.to_owned(), options).await?;
             Ok(ReauthOutcome {
                 session,
                 kept_device: true,
             })
         }
-        (ReauthDecision::KeepStore | ReauthDecision::ReplaceStore { .. }, _) if same_device => {
-            page::log_kind("logged in again, but the device's stores are gone");
-            new.unkept().give_back().await;
-            bail!(STORES_GONE_REAUTH)
-        }
-        (ReauthDecision::KeepStore | ReauthDecision::ReplaceStore { .. }, _) => {
+        (Relogin::Fresh, _, _) => {
             page::log_kind("logged in again as another device: new stores");
             let session = commit_fresh(local, new, options).await?;
             Ok(ReauthOutcome {
                 session,
                 kept_device: false,
             })
+        }
+        (Relogin::NotKept, _, _) => {
+            page::log_kind("logged in again, but the saved session is not this one's: not kept");
+            new.unkept().give_back().await;
+            bail!(RELOGIN_NOT_KEPT)
+        }
+        (Relogin::Keep | Relogin::StoresGone, _, _) => {
+            page::log_kind("logged in again, but the device's stores are gone");
+            new.unkept().give_back().await;
+            match again {
+                Again::Form => bail!(STORES_GONE_REAUTH),
+                Again::Redirect => {
+                    // Its device was just ended: nothing of it is left to use here.
+                    record::remove(local);
+                    bail!(STORES_GONE_RELOGIN)
+                }
+            }
         }
     }
 }
@@ -841,25 +868,28 @@ async fn finish_redirect(
         })),
     };
     let committed = if pending.reauth {
-        // A login again of the saved session: its stores stay if the account and the
-        // device are the same.
-        let reauth = match record::read(local) {
-            Saved::Record(saved) => Some((saved.target(), local.get(record::PASSPHRASE))),
-            Saved::None | Saved::OtherVersion | Saved::Damaged => None,
-        };
-        match reauth {
-            Some((target, Some(passphrase))) => {
-                finish_reauth(local, new, &target, &passphrase, options)
-                    .await
-                    .map(|outcome| {
-                        let notice = (!outcome.kept_device).then(|| FRESH_STORE.to_owned());
-                        (outcome.session, notice)
-                    })
+        // A login again of the saved session (its account and device), or, without a
+        // record, of the device this login asked for: by the one rule.
+        let target = match record::read(local) {
+            Saved::Record(saved) => (saved.user, saved.device),
+            Saved::None | Saved::OtherVersion | Saved::Damaged => {
+                (new.user.clone(), pending.device_id.clone())
             }
-            Some((_, None)) | None => commit_fresh(local, new, options)
-                .await
-                .map(|session| (session, Some(FRESH_STORE.to_owned()))),
-        }
+        };
+        let passphrase = local.get(record::PASSPHRASE).map(Zeroizing::new);
+        finish_reauth(
+            local,
+            new,
+            (target.0.as_str(), target.1.as_str()),
+            passphrase.as_deref().map(String::as_str),
+            Again::Redirect,
+            options,
+        )
+        .await
+        .map(|outcome| {
+            let notice = (!outcome.kept_device).then(|| FRESH_STORE.to_owned());
+            (outcome.session, notice)
+        })
     } else {
         commit_fresh(local, new, options)
             .await
@@ -1022,7 +1052,15 @@ pub async fn reauth_password(
         .map_err(|err| refused(&err))?;
     let new = NewSession::of_password_login(&client)?;
     drop(client);
-    finish_reauth(&local, new, target, existing_passphrase, options).await
+    finish_reauth(
+        &local,
+        new,
+        (target.user_id.as_str(), target.device_id.as_str()),
+        Some(existing_passphrase),
+        Again::Form,
+        options,
+    )
+    .await
 }
 
 /// A login by the browser: the page goes to the account service, and the answer comes
