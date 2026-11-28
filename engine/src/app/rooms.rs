@@ -1204,6 +1204,7 @@ impl App {
             reason = "input events stand in for the terminal's (crate::input)"
         )]
         match code {
+            // Keep App::binds in step with any Ctrl/Alt/F-key chord handled here.
             KeyCode::F(4) if mods.is_empty() => self.close_manage(),
             KeyCode::Up | KeyCode::BackTab => info.step(-1),
             KeyCode::Down | KeyCode::Tab => info.step(1),
@@ -1267,6 +1268,7 @@ impl App {
             KeyCode::Delete if matches!(row, Some(InfoRow::KnockRequest(_))) && plain && !blind => {
                 self.decline_knock()
             }
+            // Keep App::binds in step with any Ctrl/Alt/F-key chord handled here.
             KeyCode::Char('i')
                 if mods == KeyModifiers::ALT && matches!(row, Some(InfoRow::Member(_))) =>
             {

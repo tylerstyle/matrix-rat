@@ -13,8 +13,8 @@
 //!
 //! What is pure is built and tested natively too (`cargo test --workspace`): the keys
 //! ([`keys`]), the cell under the pointer ([`pointer`]), the storage over a map
-//! ([`storage`]), the page's words ([`page`]) and the update prompt's state ([`update`]).
-//! What touches the page is wasm32's only.
+//! ([`storage`]), the file rules ([`files`]), the page's words ([`page`]) and the update
+//! prompt's state ([`update`]). What touches the page is wasm32's only.
 //!
 //! In this step (10) the page runs the demo (`?demo`) with a desktop's keyboard and
 //! mouse. The session (login, restore) is step 11; touch, paste and the whole key
@@ -26,16 +26,23 @@
 #![warn(clippy::wildcard_enum_match_arm)]
 #![cfg_attr(test, allow(clippy::wildcard_enum_match_arm))]
 
+pub mod files;
 pub mod keys;
 pub mod page;
 pub mod pointer;
 pub mod storage;
 pub mod update;
 
+#[cfg(all(target_family = "wasm", feature = "bench-pictures"))]
+mod bench;
 #[cfg(target_family = "wasm")]
 mod dom;
 #[cfg(target_family = "wasm")]
+mod files_dom;
+#[cfg(target_family = "wasm")]
 mod listen;
+#[cfg(target_family = "wasm")]
+mod lock;
 #[cfg(target_family = "wasm")]
 mod service_worker;
 #[cfg(target_family = "wasm")]

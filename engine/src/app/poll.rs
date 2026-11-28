@@ -304,6 +304,7 @@ impl App {
             {
                 form.step_max(1);
             }
+            // Keep App::binds in step with any Ctrl/Alt/F-key chord handled here.
             (KeyCode::Delete, KeyModifiers::CONTROL) | (KeyCode::Backspace, KeyModifiers::ALT) => {
                 if let PollFormSlot::Answer(i) = slot
                     && form.answers.get(i).is_some_and(|e| e.is_empty())

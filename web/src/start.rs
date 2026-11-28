@@ -3,10 +3,11 @@
 
 use std::sync::atomic::Ordering;
 
+use matrix_rat_engine::engine::{hand_over_oauth_answer, is_oauth_answer};
 use wasm_bindgen::prelude::wasm_bindgen;
 
-use crate::shell::{STOPPED, Shell};
-use crate::{dom, page, service_worker};
+use crate::shell::STOPPED;
+use crate::{dom, lock, page, service_worker};
 
 /// Called by wasm-bindgen's loader once the module is instantiated.
 #[wasm_bindgen(start)]
@@ -25,27 +26,33 @@ pub fn start() {
         "bar-version",
         &page::bar_text(version, dom::meta("preview").as_deref()),
     );
-    if !page::wants_demo(&dom::search()) {
-        // Step 11: the session (restore, the login screen) starts here. Until then the
-        // page says what it can do, rather than offer a login that cannot work.
-        dom::show_overlay(
-            "This build of matrix-rat runs only the demo: logging in comes later.",
-            Some(("Open the demo", &dom::demo_address())),
-        );
-        return;
+    // A page shown again from the back-forward cache is not the page it was: another of
+    // the origin may have run since, and a login by the browser it sent away did not come
+    // back. It loads anew, and its start finds out.
+    dom::reload_when_shown_again();
+    let search = dom::search();
+    #[cfg(feature = "bench-pictures")]
+    let demo = page::wants_demo(&search) || search.contains("bench-pictures");
+    #[cfg(not(feature = "bench-pictures"))]
+    let demo = page::wants_demo(&search);
+    if !demo && is_oauth_answer(&search) {
+        // An account service's answer (a login by the browser, or what is left of
+        // one): to the worker's start, which checks it against the login under way in
+        // this tab; out of the address bar and the history at once.
+        hand_over_oauth_answer(search);
+        dom::clean_address();
     }
     // From here the worker may be registered, even if the start panics (the hook does).
     service_worker::allow_register();
-    wasm_bindgen_futures::spawn_local(async {
+    wasm_bindgen_futures::spawn_local(async move {
         // ratzilla measures a cell when the grid is made: in the bundled font.
         dom::fonts_loaded().await;
         // The page's listeners hold the shell from here on, for the page's whole life.
-        if let Err(kind) = Shell::start() {
-            // The listeners installed before it failed do nothing more.
-            STOPPED.store(true, Ordering::Relaxed);
-            dom::log_kind(kind);
-            dom::show_stopped("matrix-rat could not start.");
-            service_worker::on_stopped();
+        // The demo keeps nothing, and runs in any number of pages; the session in one.
+        if demo {
+            let _ = lock::start_shell(true);
+        } else {
+            lock::run_here().await;
         }
         // After the start, never before it: the worker keeps the build's files for a
         // start without the network, and offers a new build in the bar. Also after a
@@ -62,6 +69,8 @@ pub fn start() {
 fn install_panic_hook() {
     std::panic::set_hook(Box::new(|info| {
         STOPPED.store(true, Ordering::Relaxed);
+        // Another page (or this one, reloaded) may run the session now.
+        lock::let_go_of_all();
         match info.location() {
             Some(at) => dom::log_kind(&format!(
                 "stopped by a panic at {}:{}",

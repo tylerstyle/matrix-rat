@@ -46,6 +46,7 @@ impl App {
         match (code, mods) {
             (KeyCode::Enter, _) => self.add_keyword(),
             (KeyCode::Delete, _) if plain => self.remove_keyword(None),
+            // Keep App::binds in step with any Ctrl/Alt/F-key chord handled here.
             (KeyCode::Up, _) | (KeyCode::Char('p'), KeyModifiers::CONTROL) => popup.step(-1),
             (KeyCode::Down, _) | (KeyCode::Char('n'), KeyModifiers::CONTROL) => popup.step(1),
             (KeyCode::PageUp, _) => popup.step(-page),

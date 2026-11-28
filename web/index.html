@@ -10,6 +10,9 @@
          style attribute. worker-src: the service worker, sw.js. -->
     <meta http-equiv="Content-Security-Policy"
           content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self' https:; img-src 'self' data: blob:; style-src 'self'; style-src-attr 'unsafe-inline'; font-src 'self'; manifest-src 'self'; base-uri 'self'; form-action 'none'; object-src 'none'" />
+    <!-- Right after it: an account service's answer is in the address until the start
+         cleans it (its code and state); nothing the page loads is told the address. -->
+    <meta name="referrer" content="no-referrer" />
     <!-- trunk fills in the public URL (/ locally, /matrix-rat/ on GitHub Pages). Before
          every relative link below, which it is the base of. -->
     <base data-trunk-public-url />
@@ -38,11 +41,17 @@
     <div id="bar"><span id="bar-version">matrix-rat</span><span id="bar-note"></span><span id="bar-update" hidden><span id="bar-update-text"></span><button id="bar-reload" type="button" hidden></button></span></div>
     <!-- ratzilla builds the grid in here, one <pre> per row. -->
     <div id="term"></div>
+    <!-- Hidden file picker (step 16): clicked inside the user's gesture when the app asks
+         to attach files or pick an avatar. Kept attached to the document so iOS Safari
+         fires change and cancel reliably. -->
+    <input id="file-picker" type="file" hidden tabindex="-1" aria-hidden="true" />
     <!-- When the app cannot go on, or does not start: the reason, and a link (to load the
-         page again). Text only, put in with textContent. -->
+         page again) or a button ("Use here", when another page runs the session). Text
+         only, put in with textContent. -->
     <div id="overlay" hidden>
       <p id="overlay-text"></p>
       <p><a id="overlay-link" hidden></a></p>
+      <p><button id="overlay-button" type="button" hidden></button></p>
     </div>
     <noscript><p class="noscript">matrix-rat needs JavaScript and WebAssembly.</p></noscript>
   </body>

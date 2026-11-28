@@ -1,27 +1,31 @@
 //! The page's listeners: our own, never ratzilla's (its listeners sit on the grid, which
 //! it replaces on a resize, ratzilla #192; and it has only `keydown` and the mouse).
-//! Keys on the document, the pointer and the wheel on `#term`, which stays when ratzilla
-//! rebuilds the grid inside it; the window's size and focus; the colour scheme
-//! (docs/WEB-PHASE-2.md §2).
+//! Keys and paste on the document, the pointer, touch and wheel on `#term`, which stays
+//! when ratzilla rebuilds the grid inside it; the window's size and focus; the colour
+//! scheme (docs/WEB-PHASE-2.md §2).
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::time::Duration;
 
-use matrix_rat_engine::engine::{InputEvent, MouseButton, MouseEvent, MouseEventKind};
+use matrix_rat_engine::engine::{
+    InputEvent, Instant, KeyModifiers, MouseButton, MouseEvent, MouseEventKind, sleep_until,
+};
 use wasm_bindgen::JsCast;
 use wasm_bindgen::closure::Closure;
 use web_sys::{
-    AddEventListenerOptions, Element, Event, EventTarget, HtmlElement, KeyboardEvent, PointerEvent,
-    WheelEvent,
+    AddEventListenerOptions, BeforeUnloadEvent, ClipboardEvent, DragEvent, Element, Event,
+    EventTarget, HtmlElement, KeyboardEvent, PointerEvent, WheelEvent,
 };
 
 use crate::dom;
+use crate::files_dom;
 use crate::keys::{self, KeyDown, ReloadButtonKey};
-use crate::pointer;
+use crate::pointer::{self, TouchEffect, TouchGesture, WheelScroll};
 use crate::shell::{Shell, Work};
 
-/// A press on the grid, while it is held: the pointer, its button and the cell it was
-/// last at.
+/// A mouse press on the grid, while it is held: the pointer, its button and the cell it
+/// was last at.
 #[derive(Clone, Copy)]
 struct Press {
     pointer: i32,
@@ -29,8 +33,10 @@ struct Press {
     cell: (u16, u16),
 }
 
-/// The press being dragged; other pointers wait until it ends.
+/// The press being dragged; other pointers (and touch) wait until it ends.
 type Held = Cell<Option<Press>>;
+/// The active touch gesture; other pointers (and mouse) wait until it ends.
+type Touch = RefCell<TouchGesture>;
 
 /// Adds `handler` as the listener of `kind` on `target`, for the page's whole life.
 fn on(
@@ -80,44 +86,69 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
             }
         }
     })?;
+    on(&document, "paste", {
+        let shell = shell.clone();
+        move |event| {
+            if let Some(event) = event.dyn_ref::<ClipboardEvent>() {
+                paste(&shell, event);
+            }
+        }
+    })?;
 
     let held: Rc<Held> = Rc::new(Cell::new(None));
+    let touch: Rc<Touch> = Rc::new(RefCell::new(TouchGesture::default()));
     on(&term, "pointerdown", {
-        let (shell, term, held) = (shell.clone(), term.clone(), held.clone());
+        let (shell, term, held, touch) = (shell.clone(), term.clone(), held.clone(), touch.clone());
         move |event| {
             if let Some(event) = event.dyn_ref::<PointerEvent>() {
-                pointer_down(&shell, &term, &held, event);
+                pointer_down(&shell, &term, &held, &touch, event);
             }
         }
     })?;
     on(&term, "pointermove", {
-        let (shell, term, held) = (shell.clone(), term.clone(), held.clone());
+        let (shell, term, held, touch) = (shell.clone(), term.clone(), held.clone(), touch.clone());
         move |event| {
             if let Some(event) = event.dyn_ref::<PointerEvent>() {
-                pointer_move(&shell, &term, &held, event);
+                pointer_move(&shell, &term, &held, &touch, event);
             }
         }
     })?;
     on(&term, "pointerup", {
-        let (shell, term, held) = (shell.clone(), term.clone(), held.clone());
+        let (shell, term, held, touch) = (shell.clone(), term.clone(), held.clone(), touch.clone());
         move |event| {
             if let Some(event) = event.dyn_ref::<PointerEvent>() {
-                pointer_up(&shell, &term, &held, event);
+                pointer_up(&shell, &term, &held, &touch, event);
             }
         }
     })?;
     on(&term, "pointercancel", {
-        let held = held.clone();
+        let (held, touch) = (held.clone(), touch.clone());
         move |event| {
-            if let Some(event) = event.dyn_ref::<PointerEvent>()
-                && pressed(&held, event).is_some()
-            {
-                held.set(None);
+            if let Some(event) = event.dyn_ref::<PointerEvent>() {
+                if is_touch(event) {
+                    touch.borrow_mut().cancel(event.pointer_id());
+                } else if pressed(&held, event).is_some() {
+                    held.set(None);
+                }
             }
         }
     })?;
-    // A right click opens the app's menu, not the browser's (the browser's again once
-    // the app is closed).
+    // If capture is lost without a normal up/cancel, drop the gesture so other pointers
+    // are never locked out and no stale long press fires.
+    on(&term, "lostpointercapture", {
+        let (held, touch) = (held.clone(), touch.clone());
+        move |event| {
+            if let Some(event) = event.dyn_ref::<PointerEvent>() {
+                if is_touch(event) {
+                    touch.borrow_mut().cancel(event.pointer_id());
+                } else if pressed(&held, event).is_some() {
+                    held.set(None);
+                }
+            }
+        }
+    })?;
+    // A right click or long press opens the app's menu, not the browser's (the browser's
+    // again once the app is closed).
     on(&term, "contextmenu", {
         let shell = shell.clone();
         move |event| {
@@ -126,11 +157,12 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
             }
         }
     })?;
+    let wheel_scroll = Rc::new(Cell::new(WheelScroll::default()));
     on_active(&term, "wheel", {
-        let (shell, term) = (shell.clone(), term.clone());
+        let (shell, term, wheel_scroll) = (shell.clone(), term.clone(), wheel_scroll.clone());
         move |event| {
             if let Some(event) = event.dyn_ref::<WheelEvent>() {
-                wheel(&shell, &term, event);
+                wheel(&shell, &term, &wheel_scroll, event);
             }
         }
     })?;
@@ -148,16 +180,38 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
         move |_| shell.run(Work::Input(InputEvent::FocusGained))
     })?;
     on(&window, "blur", {
-        let shell = shell.clone();
-        move |_| shell.run(Work::Input(InputEvent::FocusLost))
+        let (shell, held, touch) = (shell.clone(), held.clone(), touch.clone());
+        move |_| {
+            held.set(None);
+            touch.borrow_mut().clear();
+            shell.run(Work::Input(InputEvent::FocusLost));
+        }
     })?;
     on(&document, "visibilitychange", {
-        let (shell, document) = (shell.clone(), document.clone());
+        let (shell, document, held, touch) =
+            (shell.clone(), document.clone(), held.clone(), touch.clone());
         move |_| {
             if document.hidden() {
+                held.set(None);
+                touch.borrow_mut().clear();
                 shell.run(Work::Input(InputEvent::FocusLost));
             } else if document.has_focus().unwrap_or(false) {
                 shell.run(Work::Input(InputEvent::FocusGained));
+            }
+        }
+    })?;
+
+    // Leaving the page while a send is on its way loses it: the browser asks first.
+    on(&window, "beforeunload", {
+        let shell = shell.clone();
+        move |event| {
+            if !shell.stopped()
+                && shell.sends_out()
+                && let Some(event) = event.dyn_ref::<BeforeUnloadEvent>()
+            {
+                event.prevent_default();
+                // Older browsers ask only with a return value set.
+                event.set_return_value("");
             }
         }
     })?;
@@ -169,10 +223,45 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
             move |_| shell.run(Work::Scheme(dom::color_scheme()))
         })?;
     }
+
+    // Hidden file picker (step 16): chosen files are read into `App::on_files`, cancel
+    // resets the input and leaves the app as it was.
+    let picker: EventTarget = shell.files().picker().clone().into();
+    on(&picker, "change", {
+        let shell = shell.clone();
+        move |_| files_dom::on_picker_change(&shell)
+    })?;
+    on(&picker, "cancel", {
+        let shell = shell.clone();
+        move |_| files_dom::on_picker_cancel(&shell)
+    })?;
+
+    // Step 16: drops anywhere on the page always prevent navigation while the app runs;
+    // dropped files go to `App::on_files` and drops without files (links, text) are
+    // ignored.
+    for kind in ["dragenter", "dragover"] {
+        on(&document, kind, {
+            let shell = shell.clone();
+            move |event| {
+                if let Some(event) = event.dyn_ref::<DragEvent>() {
+                    files_dom::drag_over(&shell, event);
+                }
+            }
+        })?;
+    }
+    on(&document, "drop", {
+        let shell = shell.clone();
+        move |event| {
+            if let Some(event) = event.dyn_ref::<DragEvent>() {
+                files_dom::drop_files(&shell, event);
+            }
+        }
+    })?;
     Ok(())
 }
 
-/// A key: to the app, and the browser's own action stopped; or the browser's.
+/// A key: to the app, with the browser's own action stopped, only when the engine binds
+/// it in the current screen to an action not hidden in the browser.
 fn keydown(shell: &Rc<Shell>, event: &KeyboardEvent) {
     // Once the app is closed or stopped, every key is the browser's again.
     if shell.stopped() {
@@ -180,6 +269,8 @@ fn keydown(shell: &Rc<Shell>, event: &KeyboardEvent) {
     }
     // Step 15: keys in the text field are the field's, except those that mean more than
     // editing.
+    // Step 14: the key bar's latched Ctrl / Alt joins the modifiers here and clears after
+    // one key.
     let (key, code) = (event.key(), event.code());
     // The update prompt's Reload button, a real button in the top bar: Enter and Space
     // press it (the browser does, so the key must not be stopped or sent to the app),
@@ -216,8 +307,37 @@ fn keydown(shell: &Rc<Shell>, event: &KeyboardEvent) {
     let Some(key) = keys::key_event(&down) else {
         return;
     };
+    if !keys::accepts(key, shell.binds(key)) {
+        return;
+    }
     event.prevent_default();
     shell.run(Work::Input(InputEvent::Key(key)));
+}
+
+/// Pasted files and pictures go to `App::on_files`; otherwise pasted text becomes
+/// `InputEvent::Paste(text)` while the grid takes keys.
+fn paste(shell: &Rc<Shell>, event: &ClipboardEvent) {
+    if shell.stopped() {
+        return;
+    }
+    // Files and pictures first: copying a file in a desktop file manager can also put its
+    // name or path in `text/plain`, which must not be pasted alongside the file.
+    if files_dom::paste_files(shell, event) {
+        return;
+    }
+    // Step 15: while the hidden text field has the focus, the browser pastes into the
+    // field itself and `input` carries the text to the engine.
+    let Some(data) = event.clipboard_data() else {
+        return;
+    };
+    let Ok(text) = data.get_data("text/plain") else {
+        return;
+    };
+    if text.is_empty() {
+        return;
+    }
+    event.prevent_default();
+    shell.run(Work::Input(InputEvent::Paste(text)));
 }
 
 /// A mouse event for the app at a cell.
@@ -230,7 +350,35 @@ fn mouse(kind: MouseEventKind, (column, row): (u16, u16), event: &web_sys::Mouse
     }))
 }
 
-/// Touch is step 13's: a tap, a long press, a swipe.
+/// A touch-synthesized mouse event (no keyboard modifiers).
+fn touch_mouse(kind: MouseEventKind, (column, row): (u16, u16)) -> Work {
+    Work::Input(InputEvent::Mouse(MouseEvent {
+        kind,
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    }))
+}
+
+/// Delivers the engine input events produced by a touch gesture.
+fn emit_touch(shell: &Rc<Shell>, effect: TouchEffect) {
+    match effect {
+        TouchEffect::Tap { cell } => {
+            shell.run(touch_mouse(MouseEventKind::Down(MouseButton::Left), cell));
+            shell.run(touch_mouse(MouseEventKind::Up(MouseButton::Left), cell));
+        }
+        TouchEffect::LongPress { cell } => {
+            shell.run(touch_mouse(MouseEventKind::Down(MouseButton::Right), cell));
+            shell.run(touch_mouse(MouseEventKind::Up(MouseButton::Right), cell));
+        }
+        TouchEffect::Swipe { kind, steps, cell } => {
+            for _ in 0..steps {
+                shell.run(touch_mouse(kind, cell));
+            }
+        }
+    }
+}
+
 fn is_touch(event: &PointerEvent) -> bool {
     event.pointer_type() == "touch"
 }
@@ -241,14 +389,59 @@ fn pressed(held: &Held, event: &PointerEvent) -> Option<Press> {
         .filter(|press| press.pointer == event.pointer_id())
 }
 
-fn pointer_down(shell: &Rc<Shell>, term: &Element, held: &Held, event: &PointerEvent) {
-    if is_touch(event) || shell.stopped() {
+fn pointer_down(
+    shell: &Rc<Shell>,
+    term: &Element,
+    held: &Held,
+    touch: &Rc<Touch>,
+    event: &PointerEvent,
+) {
+    if shell.stopped() {
         return;
     }
-    // Another pointer is dragging (a pen beside the mouse): this one waits.
-    if held
-        .get()
-        .is_some_and(|press| press.pointer != event.pointer_id())
+    if is_touch(event) {
+        // One pointer at a time: ignore touch while a mouse drag is held.
+        if held.get().is_some() {
+            return;
+        }
+        let Some(grid) = shell.grid(term) else {
+            return;
+        };
+        let pointer = event.pointer_id();
+        let Some(generation) = touch.borrow_mut().down(
+            pointer,
+            f64::from(event.client_x()),
+            f64::from(event.client_y()),
+            &grid,
+        ) else {
+            return;
+        };
+        event.prevent_default();
+        let _ = term.set_pointer_capture(pointer);
+        let shell_weak = Rc::downgrade(shell);
+        let touch_ref = touch.clone();
+        let deadline = Instant::now() + Duration::from_millis(pointer::LONG_PRESS_MS);
+        wasm_bindgen_futures::spawn_local(async move {
+            sleep_until(deadline).await;
+            let Some(shell) = shell_weak.upgrade() else {
+                return;
+            };
+            if shell.stopped() {
+                return;
+            }
+            let effect = touch_ref.borrow_mut().long_press(pointer, generation);
+            if let Some(effect) = effect {
+                emit_touch(&shell, effect);
+            }
+        });
+        return;
+    }
+
+    // Another pointer is dragging (touch or another mouse/pen): this one waits.
+    if touch.borrow().is_active()
+        || held
+            .get()
+            .is_some_and(|press| press.pointer != event.pointer_id())
     {
         return;
     }
@@ -274,7 +467,31 @@ fn pointer_down(shell: &Rc<Shell>, term: &Element, held: &Held, event: &PointerE
     shell.run(mouse(MouseEventKind::Down(button), cell, event));
 }
 
-fn pointer_move(shell: &Rc<Shell>, term: &Element, held: &Held, event: &PointerEvent) {
+fn pointer_move(
+    shell: &Rc<Shell>,
+    term: &Element,
+    held: &Held,
+    touch: &Touch,
+    event: &PointerEvent,
+) {
+    if shell.stopped() {
+        return;
+    }
+    if is_touch(event) {
+        let Some(grid) = shell.grid(term) else {
+            return;
+        };
+        let effect = touch.borrow_mut().move_to(
+            event.pointer_id(),
+            f64::from(event.client_x()),
+            f64::from(event.client_y()),
+            &grid,
+        );
+        if let Some(effect) = effect {
+            emit_touch(shell, effect);
+        }
+        return;
+    }
     let Some(press) = pressed(held, event) else {
         return;
     };
@@ -292,11 +509,23 @@ fn pointer_move(shell: &Rc<Shell>, term: &Element, held: &Held, event: &PointerE
     shell.run(mouse(MouseEventKind::Drag(press.button), cell, event));
 }
 
-fn pointer_up(shell: &Rc<Shell>, term: &Element, held: &Held, event: &PointerEvent) {
+fn pointer_up(shell: &Rc<Shell>, term: &Element, held: &Held, touch: &Touch, event: &PointerEvent) {
+    if is_touch(event) {
+        let effect = touch.borrow_mut().up(event.pointer_id());
+        if !shell.stopped()
+            && let Some(effect) = effect
+        {
+            emit_touch(shell, effect);
+        }
+        return;
+    }
     let Some(press) = pressed(held, event) else {
         return;
     };
     held.set(None);
+    if shell.stopped() {
+        return;
+    }
     let cell = shell
         .grid(term)
         .and_then(|grid| grid.cell_near(event.client_x().into(), event.client_y().into()))
@@ -304,20 +533,25 @@ fn pointer_up(shell: &Rc<Shell>, term: &Element, held: &Held, event: &PointerEve
     shell.run(mouse(MouseEventKind::Up(press.button), cell, event));
 }
 
-/// One step of the wheel over the grid. With Ctrl it is the browser's zoom.
-fn wheel(shell: &Rc<Shell>, term: &Element, event: &WheelEvent) {
+/// Wheel over the grid: pixel, line and page modes brought to whole lines. With Ctrl it
+/// is the browser's zoom.
+fn wheel(shell: &Rc<Shell>, term: &Element, scroll: &Cell<WheelScroll>, event: &WheelEvent) {
     if event.ctrl_key() || shell.stopped() {
         return;
     }
     event.prevent_default();
-    let Some(kind) = pointer::wheel(event.delta_y()) else {
+    let Some(grid) = shell.grid(term) else {
         return;
     };
-    let Some(cell) = shell
-        .grid(term)
-        .and_then(|grid| grid.cell_near(event.client_x().into(), event.client_y().into()))
-    else {
+    let Some(cell) = grid.cell_near(event.client_x().into(), event.client_y().into()) else {
         return;
     };
-    shell.run(mouse(kind, cell, event));
+    let mut state = scroll.get();
+    let result = state.feed(event.delta_y(), event.delta_mode(), &grid);
+    scroll.set(state);
+    if let Some((kind, steps)) = result {
+        for _ in 0..steps {
+            shell.run(mouse(kind, cell, event));
+        }
+    }
 }

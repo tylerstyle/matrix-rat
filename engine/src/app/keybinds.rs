@@ -68,6 +68,7 @@ impl App {
     ) -> bool {
         let plain = mods.is_empty();
         match (code, plain) {
+            // Keep App::binds in step with any Ctrl/Alt/F-key chord handled here.
             (KeyCode::F(2), _) => return false,
             (KeyCode::Up | KeyCode::BackTab, _) => editor.step(-1),
             (KeyCode::Down | KeyCode::Tab, _) => editor.step(1),

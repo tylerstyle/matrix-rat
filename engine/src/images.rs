@@ -10,8 +10,12 @@
 //! [`detect`]; the cache, with what the terminal is sent (ratatui-image's encodings,
 //! made on a thread of their own for the viewer), is in [`store`].
 
+#[cfg(feature = "bench-pictures")]
+pub mod bench;
 #[cfg(not(target_family = "wasm"))]
 mod detect;
+#[cfg(any(target_family = "wasm", test))]
+pub(crate) mod halfblocks;
 mod store;
 
 use std::io::Cursor;
@@ -19,14 +23,18 @@ use std::sync::Arc;
 
 use image::imageops::FilterType;
 use image::{DynamicImage, ImageDecoder, ImageReader, Limits, Rgba, RgbaImage};
+use matrix_sdk::ruma::events::room::MediaSource;
 
-use crate::model::MediaRef;
+use crate::model::{ImageInfo, ImageSource, MediaRef};
+use crate::platform::Platform;
 
 #[cfg(not(target_family = "wasm"))]
 pub(crate) use detect::{in_multiplexer, placeholders_broken};
 #[cfg(not(target_family = "wasm"))]
 pub use store::EncodeDone;
-pub use store::{Encoded, ImageStore, ViewerContent};
+#[cfg(target_family = "wasm")]
+pub use store::SlicedProtocol;
+pub use store::{BROWSER_ENCODE_PER_FRAME, Encoded, ImageStore, ViewerContent};
 
 /// The largest picture drawn between messages, in cells.
 pub const MAX_COLS: u16 = 40;
@@ -37,13 +45,106 @@ const STICKER_MAX_CELLS: (u16, u16) = (18, 7);
 const UNKNOWN_CELLS: (u16, u16) = (24, 8);
 /// Pictures between messages are kept no larger than this, in pixels.
 pub const THUMBNAIL_PIXELS: (u32, u32) = (640, 480);
+/// Smaller thumbnail ceiling in the browser: half-block thumbnails draw at most
+/// `MAX_COLS` × `(2 * MAX_ROWS)` = 40×24 pixels, so 160×120 keeps plenty of headroom
+/// while cutting single-threaded wasm decode work by ~16× vs `THUMBNAIL_PIXELS`.
+pub const BROWSER_THUMBNAIL_PIXELS: (u32, u32) = (160, 120);
 /// The viewer never needs more than a large screen's worth.
 pub const FULL_PIXELS: (u32, u32) = (3840, 2160);
+/// Viewer ceiling in the browser: half-block cells on even a wide desktop grid use at
+/// most ~200×120 pixels, so 480×360 stays crisp without stalling the page's thread.
+pub const BROWSER_FULL_PIXELS: (u32, u32) = (480, 360);
 /// Files above this are not downloaded.
 pub const MAX_DOWNLOAD: u64 = 20 * 1024 * 1024;
 /// Decoding refuses pictures wider or taller than this (decompression bombs).
 pub const MAX_DECODE_SIDE: u32 = 16_384;
 pub const MAX_DECODE_ALLOC: u64 = 256 * 1024 * 1024;
+/// Browser-only decode ceilings calibrated from 4× CPU-throttled Chromium measurements:
+/// 1.2 MP keeps worst-case single-task JPEG decode at <= ~230 ms at 4× (under the 250 ms
+/// budget) and peak RGBA allocation <= 4.8 MiB, while allowing Element-size 800×600
+/// (0.48 MP) and HD 1280×720 (0.92 MP) sender thumbnails. Above these ceilings, decoding
+/// refuses at the header with "too large to show here" while Save still downloads the
+/// original file.
+pub const BROWSER_MAX_DECODE_SIDE: u32 = 2048;
+pub const BROWSER_MAX_DECODE_PIXELS: u64 = 1_200_000;
+pub const BROWSER_MAX_DECODE_ALLOC: u64 = 64 * 1024 * 1024;
+
+/// Resource limits checked before decoding a picture's pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DecodeLimits {
+    pub max_side: u32,
+    pub max_pixels: u64,
+    pub max_alloc: u64,
+    pub too_large_reason: &'static str,
+}
+
+impl DecodeLimits {
+    /// Native terminal limits (unchanged: decoded on a blocking thread with full memory).
+    pub const NATIVE: Self = Self {
+        max_side: MAX_DECODE_SIDE,
+        max_pixels: u64::MAX,
+        max_alloc: MAX_DECODE_ALLOC,
+        too_large_reason: "too large to show",
+    };
+
+    /// Browser limits: single-threaded wasm where linear memory never shrinks back.
+    pub const BROWSER: Self = Self {
+        max_side: BROWSER_MAX_DECODE_SIDE,
+        max_pixels: BROWSER_MAX_DECODE_PIXELS,
+        max_alloc: BROWSER_MAX_DECODE_ALLOC,
+        too_large_reason: "too large to show here",
+    };
+
+    pub const fn for_target() -> Self {
+        if cfg!(target_family = "wasm") {
+            Self::BROWSER
+        } else {
+            Self::NATIVE
+        }
+    }
+
+    /// Whether an image of `(width, height)` pixels exceeds these dimension, pixel-count,
+    /// or RGBA-buffer ceilings.
+    pub fn exceeds_dimensions(self, width: u32, height: u32) -> bool {
+        let total_pixels = u64::from(width) * u64::from(height);
+        let as_rgba = total_pixels.saturating_mul(4);
+        width > self.max_side
+            || height > self.max_side
+            || total_pixels > self.max_pixels
+            || as_rgba > self.max_alloc
+    }
+}
+
+/// Returns the user-facing refusal reason (`"too large to show here"`) when `platform`
+/// is [`Platform::Browser`], `info` has no usable thumbnail, and its event-declared
+/// dimensions already exceed [`DecodeLimits::BROWSER`].
+///
+/// In that case the app skips downloading the image altogether (both inline and in the
+/// viewer) while keeping Save (`s`) working for the original file. The post-download
+/// header check in [`decode_with_limits`] still stays active because event-declared
+/// dimensions are optional and untrusted.
+pub fn browser_skip_download_reason(platform: Platform, info: &ImageInfo) -> Option<&'static str> {
+    if !platform.is_browser() {
+        return None;
+    }
+    let ImageSource::Matrix(media) = &info.source else {
+        return None;
+    };
+    let (width, height) = info.dimensions?;
+    // A usable thumbnail exists when:
+    // - the file is unencrypted (`MediaSource::Plain`): the homeserver scales thumbnails
+    //   for both inline (`BROWSER_THUMBNAIL_PIXELS`) and the viewer (`BROWSER_FULL_PIXELS`);
+    // - or the sender attached a thumbnail (`media.thumbnail.is_some()`): both inline and
+    //   the browser viewer download the sender's thumbnail first.
+    let has_usable_thumbnail =
+        matches!(media.full, MediaSource::Plain(_)) || media.thumbnail.is_some();
+    if has_usable_thumbnail {
+        return None;
+    }
+    DecodeLimits::BROWSER
+        .exceeds_dimensions(width, height)
+        .then_some(DecodeLimits::BROWSER.too_large_reason)
+}
 /// Room pictures are kept as squares of this size; they are shown in two cells (four
 /// by two in the room list with room previews), which is some 20 to 80 pixels each way.
 pub const AVATAR_PIXELS: (u32, u32) = (96, 96);
@@ -133,20 +234,32 @@ pub fn inline_limit(width: usize) -> (u16, u16) {
 }
 
 /// Decodes a downloaded file and scales it down to fit `max` pixels. Runs on a blocking
-/// thread. The error is a short reason for the user.
+/// thread natively, or bounded by [`DecodeLimits::BROWSER`] in the browser. The error is
+/// a short reason for the user.
 pub fn decode(bytes: &[u8], max: (u32, u32)) -> Result<Decoded, String> {
+    decode_with_limits(bytes, max, DecodeLimits::for_target())
+}
+
+/// [`decode`] with explicit [`DecodeLimits`], so browser and native limits are both
+/// unit-tested natively.
+pub fn decode_with_limits(
+    bytes: &[u8],
+    max: (u32, u32),
+    decode_limits: DecodeLimits,
+) -> Result<Decoded, String> {
     let mut limits = Limits::default();
-    limits.max_image_width = Some(MAX_DECODE_SIDE);
-    limits.max_image_height = Some(MAX_DECODE_SIDE);
-    limits.max_alloc = Some(MAX_DECODE_ALLOC);
+    limits.max_image_width = Some(decode_limits.max_side);
+    limits.max_image_height = Some(decode_limits.max_side);
+    limits.max_alloc = Some(decode_limits.max_alloc);
     let mut reader = ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .map_err(|_| "not a picture this app can read".to_owned())?;
     reader.limits(limits);
+    let too_large = decode_limits.too_large_reason;
     let reason = |err: image::ImageError| {
         #[expect(clippy::wildcard_enum_match_arm, reason = "foreign image::ImageError")]
         match err {
-            image::ImageError::Limits(_) => "too large to show".to_owned(),
+            image::ImageError::Limits(_) => too_large.to_owned(),
             image::ImageError::Unsupported(_) => "not a picture this app can read".to_owned(),
             _ => "the file is damaged".to_owned(),
         }
@@ -157,9 +270,10 @@ pub fn decode(bytes: &[u8], max: (u32, u32)) -> Result<Decoded, String> {
     // Whatever the file's own format, the pixels may end up as four bytes each
     // (turning the picture, scaling it), so that is what has to fit.
     let (width, height) = decoder.dimensions();
-    let as_rgba = u64::from(width) * u64::from(height) * 4;
-    if decoder.total_bytes().max(as_rgba) > MAX_DECODE_ALLOC {
-        return Err("too large to show".to_owned());
+    if decode_limits.exceeds_dimensions(width, height)
+        || decoder.total_bytes() > decode_limits.max_alloc
+    {
+        return Err(too_large.to_owned());
     }
     let orientation = decoder
         .orientation()
@@ -698,5 +812,197 @@ mod tests {
         // Warm on the left, cool on the right.
         assert!(left[0] > left[2]);
         assert!(right[2] > right[0]);
+    }
+
+    #[test]
+    fn browser_decode_limits_allow_sender_thumbnails_and_refuse_large_photos() {
+        // Native limits are unchanged.
+        assert_eq!(DecodeLimits::NATIVE.max_side, 16_384);
+        assert_eq!(DecodeLimits::NATIVE.max_alloc, 256 * 1024 * 1024);
+        assert_eq!(DecodeLimits::NATIVE.too_large_reason, "too large to show");
+        assert_eq!(
+            DecodeLimits::BROWSER.too_large_reason,
+            "too large to show here"
+        );
+        assert_eq!(DecodeLimits::BROWSER.max_alloc, 64 * 1024 * 1024);
+
+        // An Element-size 800x600 JPEG sender thumbnail decodes cleanly under browser limits.
+        let mut thumb = Vec::new();
+        demo_picture(800, 600)
+            .to_rgb8()
+            .write_to(&mut Cursor::new(&mut thumb), image::ImageFormat::Jpeg)
+            .unwrap();
+        let decoded =
+            decode_with_limits(&thumb, BROWSER_THUMBNAIL_PIXELS, DecodeLimits::BROWSER).unwrap();
+        assert_eq!(decoded.original, (800, 600));
+        assert!(decoded.pixels.width() <= BROWSER_THUMBNAIL_PIXELS.0);
+        assert!(decoded.pixels.height() <= BROWSER_THUMBNAIL_PIXELS.1);
+
+        // Helper: valid PNG header with custom width/height (rejected before pixel decode).
+        let header_png = |w: u32, h: u32| {
+            let mut png = Vec::new();
+            DynamicImage::new_luma8(4, 4)
+                .write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
+                .unwrap();
+            png[16..20].copy_from_slice(&w.to_be_bytes());
+            png[20..24].copy_from_slice(&h.to_be_bytes());
+            let crc = crc32(&png[12..29]);
+            png[29..33].copy_from_slice(&crc.to_be_bytes());
+            png
+        };
+
+        // 1600x1200 (1.92 MP > 1.2 MP), 4032x3024 (12 MP), and 2049x100 (side > 2048)
+        // are all refused at the header under browser limits with "too large to show here".
+        for (w, h) in [(1600, 1200), (4032, 3024), (2049, 100)] {
+            let png = header_png(w, h);
+            assert_eq!(
+                decode_with_limits(&png, BROWSER_THUMBNAIL_PIXELS, DecodeLimits::BROWSER)
+                    .err()
+                    .as_deref(),
+                Some("too large to show here"),
+                "{w}x{h} should be refused by browser limits"
+            );
+            // The same header passes native limits (failing later only on missing pixel data).
+            assert_eq!(
+                decode_with_limits(&png, THUMBNAIL_PIXELS, DecodeLimits::NATIVE)
+                    .err()
+                    .as_deref(),
+                Some("the file is damaged"),
+                "{w}x{h} should pass native limits"
+            );
+        }
+
+        // Exactly at the 1.2 MP ceiling (1200x1000) passes the browser header check.
+        let at_cap = header_png(1200, 1000);
+        assert_eq!(
+            decode_with_limits(&at_cap, BROWSER_THUMBNAIL_PIXELS, DecodeLimits::BROWSER)
+                .err()
+                .as_deref(),
+            Some("the file is damaged")
+        );
+    }
+
+    #[test]
+    fn browser_skip_download_policy_checks_thumbnail_and_declared_dimensions() {
+        use std::io::Read;
+
+        use matrix_sdk::ruma::MxcUri;
+        use matrix_sdk::ruma::events::room::EncryptedFile;
+        use matrix_sdk_base::crypto::AttachmentEncryptor;
+
+        let encrypted_source = |url: &str| {
+            let mut input = Cursor::new(b"x");
+            let mut enc = AttachmentEncryptor::new(&mut input);
+            let mut cipher = Vec::new();
+            enc.read_to_end(&mut cipher).unwrap();
+            let keys = enc.finish();
+            MediaSource::Encrypted(Box::new(EncryptedFile::new(
+                <&MxcUri>::from(url).to_owned(),
+                keys.encryption_info,
+                keys.hashes,
+            )))
+        };
+        let plain_source = |url: &str| MediaSource::Plain(<&MxcUri>::from(url).to_owned());
+
+        let make_info =
+            |full: MediaSource, thumbnail: Option<MediaSource>, dimensions: Option<(u32, u32)>| {
+                ImageInfo {
+                    key: "mxc://example.org/photo".into(),
+                    source: ImageSource::Matrix(Box::new(MediaRef {
+                        full,
+                        thumbnail: thumbnail.map(|src| (src, Some(90_000))),
+                    })),
+                    name: "photo.jpg".into(),
+                    caption: None,
+                    dimensions,
+                    size: Some(2_200_000),
+                    sticker: false,
+                }
+            };
+
+        // 1. Plain source with huge declared dimensions -> server thumbnail works: never skip.
+        let plain_huge = make_info(
+            plain_source("mxc://example.org/plain"),
+            None,
+            Some((4032, 3024)),
+        );
+        assert_eq!(
+            browser_skip_download_reason(Platform::Browser, &plain_huge),
+            None
+        );
+
+        // 2. Encrypted source WITH sender thumbnail and huge dimensions -> sender thumbnail
+        //    is used for both inline and browser viewer: never skip.
+        let enc_with_thumb = make_info(
+            encrypted_source("mxc://example.org/enc-full"),
+            Some(encrypted_source("mxc://example.org/enc-thumb")),
+            Some((4032, 3024)),
+        );
+        assert_eq!(
+            browser_skip_download_reason(Platform::Browser, &enc_with_thumb),
+            None
+        );
+
+        // 3. Encrypted source WITHOUT sender thumbnail and declared dimensions within the
+        //    browser limit -> does not skip.
+        for dims in [(800, 600), (1200, 1000), (1280, 720), (2048, 500)] {
+            let ok = make_info(
+                encrypted_source("mxc://example.org/enc-ok"),
+                None,
+                Some(dims),
+            );
+            assert_eq!(
+                browser_skip_download_reason(Platform::Browser, &ok),
+                None,
+                "{dims:?} should be allowed"
+            );
+        }
+
+        // 4. Encrypted source WITHOUT sender thumbnail and declared dimensions above the
+        //    browser pixel cap (1.2 MP) or side cap (2048 px) -> skips download immediately.
+        for dims in [
+            (4032, 3024),
+            (1600, 1200),
+            (1200, 1001),
+            (3000, 100),
+            (100, 2049),
+        ] {
+            let huge = make_info(
+                encrypted_source("mxc://example.org/enc-huge"),
+                None,
+                Some(dims),
+            );
+            assert_eq!(
+                browser_skip_download_reason(Platform::Browser, &huge),
+                Some("too large to show here"),
+                "{dims:?} should skip download in browser"
+            );
+            // Native terminal NEVER skips for browser limits.
+            assert_eq!(
+                browser_skip_download_reason(Platform::Terminal, &huge),
+                None,
+                "{dims:?} must never skip on Terminal"
+            );
+        }
+
+        // 5. Encrypted source WITHOUT sender thumbnail and missing dimensions (`None`) ->
+        //    does not skip (falls through to download + header check).
+        let enc_unknown = make_info(encrypted_source("mxc://example.org/enc-none"), None, None);
+        assert_eq!(
+            browser_skip_download_reason(Platform::Browser, &enc_unknown),
+            None
+        );
+
+        // 6. Demo image with large dimensions -> never skips.
+        let demo = ImageInfo {
+            key: crate::model::DEMO_IMAGE.into(),
+            source: ImageSource::Demo,
+            name: "palette.png".into(),
+            caption: None,
+            dimensions: Some((4032, 3024)),
+            size: None,
+            sticker: false,
+        };
+        assert_eq!(browser_skip_download_reason(Platform::Browser, &demo), None);
     }
 }

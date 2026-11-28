@@ -153,6 +153,7 @@ impl App {
 
     pub(super) fn on_global_search_key(&mut self, code: KeyCode, mods: KeyModifiers) {
         let key = KeyEvent::new(code, mods);
+        // Keep App::binds in step with any Ctrl/Alt/F-key chord handled here.
         let toggle_key = (mods.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
             || matches!(code, KeyCode::F(_)))
             && self.keymap.lookup(Context::Global, key) == Some(Action::SearchEverywhere);
