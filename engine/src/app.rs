@@ -78,7 +78,7 @@ use crate::model::{
 };
 use crate::probes::Probes;
 use crate::storage::{Key, Storage};
-use crate::theme::{ColorScheme, DEFAULT_THEME, Theme};
+use crate::theme::{ColorScheme, DEFAULT_LIGHT_THEME, DEFAULT_THEME, Theme};
 use crate::time::Instant;
 use crate::ui::hit::{Button, HitId, HitMap, InputTarget};
 use crate::ui::{SIDEBAR_MIN, max_sidebar};
@@ -1272,13 +1272,21 @@ impl App {
 
     fn desired_theme(&self) -> String {
         let paired = match self.color_scheme {
-            ColorScheme::Dark => &self.theme_dark,
-            ColorScheme::Light => &self.theme_light,
+            ColorScheme::Dark => self.theme_dark.as_deref(),
+            ColorScheme::Light => self.theme_light.as_deref(),
         };
         paired
-            .as_deref()
+            .or_else(|| self.default_light_partner())
             .unwrap_or(self.base_theme.as_str())
             .to_owned()
+    }
+
+    /// `rat-dark` turns into `rat-light` in light mode, unless `theme_light` names a theme.
+    fn default_light_partner(&self) -> Option<&'static str> {
+        (self.color_scheme == ColorScheme::Light
+            && self.theme_light.is_none()
+            && self.base_theme == DEFAULT_THEME)
+            .then_some(DEFAULT_LIGHT_THEME)
     }
 
     /// Switches to the theme paired with `scheme` if a dark/light pair is configured.
@@ -1423,6 +1431,13 @@ impl App {
         } else {
             self.base_theme = name.clone();
             self.config_theme = name.clone();
+            // `rat-dark` chosen in light mode stays: without `theme_light` it would turn
+            // into its light partner at the next start or switch.
+            if self.color_scheme == ColorScheme::Light && name == DEFAULT_THEME {
+                self.theme_light = Some(name.clone());
+                self.config_theme_light = Some(name.clone());
+                self.save_setting("theme_light", name.clone());
+            }
             self.save_setting("theme", name);
         }
     }
@@ -9234,7 +9249,82 @@ mod tests {
         let reloaded = Config::load(&gen_file).unwrap();
         assert_eq!(reloaded.theme, gen_app.wanted_theme);
         assert!(reloaded.theme_dark.is_none());
-        assert!(reloaded.theme_light.is_none());
+        // From a name not in the list, F3 lands on the first theme, rat-dark; chosen while
+        // light, it is kept with `theme_light` (else it would turn into rat-light).
+        assert_eq!(gen_app.wanted_theme, DEFAULT_THEME);
+        assert_eq!(reloaded.theme_light.as_deref(), Some(DEFAULT_THEME));
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn rat_dark_turns_into_rat_light_in_light_mode_unless_told_otherwise() {
+        let nanos = crate::time::SystemTime::now()
+            .duration_since(crate::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "matrix-rat-theme-default-pair-{}-{nanos}",
+            std::process::id()
+        ));
+        let themes_dir = dir.join("themes");
+        std::fs::create_dir_all(&themes_dir).unwrap();
+        let app_for = |config: &str, scheme: ColorScheme| {
+            let file = dir.join("config.toml");
+            std::fs::write(&file, config).unwrap();
+            let cfg = Config::load(&file).unwrap();
+            let mut app = App::new_in_scheme(
+                &cfg,
+                themes_in(themes_dir.clone()),
+                test_probes(),
+                None,
+                scheme,
+            );
+            app.set_config_file(&file);
+            (app, file)
+        };
+
+        // Nothing said: rat-dark, and rat-light while light, also when it changes live.
+        let (mut app, _) = app_for("", ColorScheme::Light);
+        assert_eq!(app.theme.name, "rat-light");
+        app.on_color_scheme(ColorScheme::Dark);
+        assert_eq!(app.theme.name, "rat-dark");
+        app.on_color_scheme(ColorScheme::Light);
+        assert_eq!(app.theme.name, "rat-light");
+
+        // rat-dark named: the same.
+        let (app, _) = app_for("theme = \"rat-dark\"\n", ColorScheme::Light);
+        assert_eq!(app.theme.name, "rat-light");
+
+        // Another theme, or `theme_light`, wins.
+        let (app, _) = app_for("theme = \"gruvbox-dark\"\n", ColorScheme::Light);
+        assert_eq!(app.theme.name, "gruvbox-dark");
+        let (app, _) = app_for("theme_light = \"solarized-light\"\n", ColorScheme::Light);
+        assert_eq!(app.theme.name, "solarized-light");
+
+        // rat-dark chosen while light stays, then and after a restart.
+        let (mut app, file) = app_for("theme = \"nord\"\n", ColorScheme::Light);
+        app.apply_theme("rat-dark".to_owned());
+        assert_eq!(app.theme.name, "rat-dark");
+        let saved = Config::load(&file).unwrap();
+        assert_eq!(saved.theme, "rat-dark");
+        assert_eq!(saved.theme_light.as_deref(), Some("rat-dark"));
+        let cfg = Config::load(&file).unwrap();
+        let again = App::new_in_scheme(
+            &cfg,
+            themes_in(themes_dir.clone()),
+            test_probes(),
+            None,
+            ColorScheme::Light,
+        );
+        assert_eq!(again.theme.name, "rat-dark");
+
+        // Chosen while dark, it pairs as before: nothing extra is saved.
+        let (mut app, file) = app_for("theme = \"nord\"\n", ColorScheme::Dark);
+        app.apply_theme("rat-dark".to_owned());
+        assert!(Config::load(&file).unwrap().theme_light.is_none());
+        app.on_color_scheme(ColorScheme::Light);
+        assert_eq!(app.theme.name, "rat-light");
 
         let _ = std::fs::remove_dir_all(dir);
     }

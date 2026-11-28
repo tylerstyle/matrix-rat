@@ -18,6 +18,8 @@ pub(super) mod browser;
 #[cfg(any(target_family = "wasm", test))]
 mod kv;
 #[cfg(any(target_family = "wasm", test))]
+mod leftovers;
+#[cfg(any(target_family = "wasm", test))]
 mod oauth;
 #[cfg(target_family = "wasm")]
 mod page;
