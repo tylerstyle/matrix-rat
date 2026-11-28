@@ -322,14 +322,20 @@ fn settings(frame: &mut Frame, app: &mut App, area: Rect, menu: &mut SettingsMen
                 let state_w = width(&state);
                 spans.push(Span::styled(state, theme.style(role)));
                 if setting == Setting::Notifications && app.platform.is_browser() {
-                    let allow = " Allow notifications ";
-                    let allow_w = width(allow);
-                    if state_w + 2 + allow_w <= room {
-                        let allow_x = value_x + state_w as u16 + 2;
-                        spans.push(Span::raw("  "));
+                    let choice = [
+                        (2usize, " Allow notifications "),
+                        (2, " Allow "),
+                        (1, " Allow "),
+                        (1, "Allow"),
+                    ]
+                    .into_iter()
+                    .find(|(gap, label)| state_w + gap + width(label) <= room);
+                    if let Some((gap, allow)) = choice {
+                        let allow_x = value_x + (state_w + gap) as u16;
+                        spans.push(Span::raw(" ".repeat(gap)));
                         spans.push(Span::styled(allow, theme.style(Role::StatusKey)));
                         app.hits.add(
-                            Rect::new(allow_x, rect.y, allow_w as u16, 1),
+                            Rect::new(allow_x, rect.y, width(allow) as u16, 1),
                             HitId::Setting(index, 1),
                         );
                     }
@@ -483,15 +489,17 @@ fn login(frame: &mut Frame, app: &mut App, area: Rect, form: &mut LoginForm) {
     let Some(rect) = centered(area, 64, 15) else {
         return;
     };
-    let quit = app
-        .keymap
-        .label_in(Context::Global, Action::Quit)
-        .or_else(|| app.keymap.label_for(Action::Quit))
-        .unwrap_or("Ctrl-Q");
-    let footer = if form.busy.is_some() {
-        format!("Esc cancel · {quit} quit")
-    } else {
-        format!("Tab next · Enter continue · {quit} quit")
+    let quit = Action::Quit.available_on(app.platform).then(|| {
+        app.keymap
+            .label_in(Context::Global, Action::Quit)
+            .or_else(|| app.keymap.label_for(Action::Quit))
+            .unwrap_or("Ctrl-Q")
+    });
+    let footer = match (form.busy.is_some(), quit) {
+        (true, Some(quit)) => format!("Esc cancel · {quit} quit"),
+        (true, None) => "Esc cancel".to_owned(),
+        (false, Some(quit)) => format!("Tab next · Enter continue · {quit} quit"),
+        (false, None) => "Tab next · Enter continue".to_owned(),
     };
     let title = if form.is_reauth() {
         "Re-authenticate session"
