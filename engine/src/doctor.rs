@@ -21,6 +21,7 @@ use crate::images::{Graphics, Protocol};
 use crate::keymap::Keymap;
 use crate::matrix::SecretStoreMode;
 use crate::notify::NotifyMode;
+use crate::platform::Platform;
 
 #[cfg(not(target_family = "wasm"))]
 pub use here::command_line;
@@ -71,6 +72,7 @@ pub struct Report {
 /// a terminal or a desktop.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Facts {
+    pub platform: Platform,
     pub version: &'static str,
     pub term: String,
     pub term_program: String,
@@ -140,11 +142,12 @@ pub enum Summary {
 }
 
 impl Facts {
-    /// What a machine with nothing to find tells the doctor (`probes::NothingHere`,
-    /// the browser's): no terminal, desktop, helpers or programs, not over SSH, and
-    /// everything else a plain default for the app to fill in from what it knows.
+    /// What a browser shell (with no local terminal, desktop helpers or programs,
+    /// `probes::NothingHere`) tells the doctor: `Platform::Browser`, not over SSH, and
+    /// plain defaults for the app to fill in from what it knows.
     pub fn nothing_here() -> Self {
         Self {
+            platform: Platform::Browser,
             version: env!("CARGO_PKG_VERSION"),
             term: String::new(),
             term_program: String::new(),
@@ -268,10 +271,19 @@ impl Recording {
 /// config took it away, or gave it to another action. Those without a key by design
 /// (reached through the palette and the menus) are not worth listing. Descriptions
 /// from the keymap table, each once.
+#[cfg(any(not(target_family = "wasm"), test))]
 pub fn unbound(keymap: &Keymap) -> Vec<&'static str> {
+    unbound_on(keymap, Platform::Terminal)
+}
+
+/// Like [`unbound`], omitting actions hidden on `platform`.
+pub fn unbound_on(keymap: &Keymap, platform: Platform) -> Vec<&'static str> {
     let preset = Keymap::preset_bindings(keymap.preset());
     let mut out: Vec<&'static str> = Vec::new();
     for spec in crate::keymap::ACTIONS {
+        if !spec.action.available_on(platform) {
+            continue;
+        }
         let meant = preset.iter().any(|binding| binding.action == spec.action);
         let bound = keymap
             .bindings()
@@ -386,14 +398,16 @@ const NOT_ASKED: &str =
 
 impl Report {
     pub fn new(facts: &Facts) -> Self {
-        Self {
-            sections: vec![
+        let sections = match facts.platform {
+            Platform::Terminal => vec![
                 terminal(facts),
                 pictures(facts),
                 desktop(facts),
                 keys_and_config(facts),
             ],
-        }
+            Platform::Browser => vec![browser(facts), keys_and_config(facts)],
+        };
+        Self { sections }
     }
 
     /// The report as plain text, for the clipboard and the command line.
@@ -428,6 +442,51 @@ impl Report {
             .flat_map(|section| &section.lines)
             .filter(|line| line.level == Level::Missing)
             .count()
+    }
+}
+
+fn browser(facts: &Facts) -> Section {
+    let mut lines = vec![
+        fine("matrix-rat", facts.version),
+        match facts.size {
+            Some((columns, rows)) => fine("Grid size", format!("{columns} x {rows}")),
+            None => with("Grid size", "not known", Level::Fine, "not drawn yet"),
+        },
+        if facts.no_color {
+            with("Colours", "none", Level::Note, "bold, dim and reverse only")
+        } else {
+            fine("Colours", "16 million")
+        },
+        match facts.notifications {
+            NotifyMode::Off => with(
+                "Notifications",
+                "off",
+                Level::Note,
+                "turned off in the settings",
+            ),
+            NotifyMode::Auto | NotifyMode::Desktop | NotifyMode::Terminal => {
+                fine("Notifications", "browser (while the app is open)")
+            }
+        },
+    ];
+    if facts.do_not_disturb {
+        lines.push(with(
+            "Do not disturb",
+            "on",
+            Level::Note,
+            "nothing is announced until it is turned off",
+        ));
+    }
+    lines.push(fine("Storage", "the browser's storage"));
+    lines.push(with(
+        "Key export and import",
+        "not available",
+        Level::Note,
+        "use the terminal app or another client; keys come through the key backup",
+    ));
+    Section {
+        title: "Browser",
+        lines,
     }
 }
 
@@ -754,7 +813,11 @@ fn keys_and_config(facts: &Facts) -> Section {
         fine(
             "Theme",
             if facts.own_theme {
-                "a file of your own"
+                if facts.platform.is_browser() {
+                    "a theme of your own"
+                } else {
+                    "a file of your own"
+                }
             } else {
                 "built in"
             },
@@ -844,6 +907,7 @@ impl Popup {
 #[cfg(test)]
 pub(crate) fn sample() -> Facts {
     Facts {
+        platform: Platform::Terminal,
         version: "1.2.3",
         term: "xterm-kitty".to_owned(),
         term_program: String::new(),
