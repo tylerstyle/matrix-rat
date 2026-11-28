@@ -94,9 +94,15 @@ pub fn file_name(raw_name: &str, mime: &str) -> String {
 }
 
 /// Whether a `DragEvent`'s `dataTransfer.types` includes files (so `dragover` /
-/// `dragenter` should call `preventDefault()` and accept the drop).
+/// `dragenter` sets `dropEffect` to `"copy"` rather than `"none"`).
 pub fn has_files_type<'a>(types: impl IntoIterator<Item = &'a str>) -> bool {
     types.into_iter().any(|kind| kind == "Files")
+}
+
+/// `dataTransfer.dropEffect` during `dragenter` / `dragover`: `"copy"` for files,
+/// `"none"` otherwise (navigation is still prevented via `preventDefault`).
+pub fn drop_effect(has_files: bool) -> &'static str {
+    if has_files { "copy" } else { "none" }
 }
 
 /// Safe non-empty download filename for `<a download>`. The engine already cleans names
@@ -228,6 +234,8 @@ mod tests {
         assert!(!has_files_type(std::iter::empty::<&str>()));
         // HTML Drag and Drop specifies the exact token "Files".
         assert!(!has_files_type(["files"]));
+        assert_eq!(drop_effect(true), "copy");
+        assert_eq!(drop_effect(false), "none");
     }
 
     #[test]

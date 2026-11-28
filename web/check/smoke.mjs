@@ -835,19 +835,46 @@ if (fixturesDir) {
   await page.key("Escape", "Escape", 27);
   await page.waitGone("Avatar file");
 
-  // 6d. Drop of a file (dragover + drop): non-file dragover ignored, file dragover
-  // prevented with dropEffect="copy", drop attaches chip in composer.
+  // 6d. Drag and drop: a dropped link (`text/uri-list`) is prevented and ignored (the
+  // page stays where it was, nothing attached or pasted); a dropped file sets
+  // dropEffect="copy", is prevented, and attaches as a chip in the composer.
+  const uriDropResult = await page.eval(`(() => {
+    const term = document.getElementById('term');
+    const desc = Object.getOwnPropertyDescriptor(DataTransfer.prototype, 'dropEffect');
+    const uriDt = new DataTransfer();
+    uriDt.setData('text/uri-list', 'https://example.invalid/leave');
+    uriDt.setData('text/plain', 'https://example.invalid/leave');
+    const uriEffects = [];
+    Object.defineProperty(uriDt, 'dropEffect', {
+      configurable: true,
+      get() { return desc.get.call(this); },
+      set(v) { uriEffects.push(v); desc.set.call(this, v); },
+    });
+    const uriOver = new DragEvent('dragover', { bubbles: true, cancelable: true, dataTransfer: uriDt });
+    term.dispatchEvent(uriOver);
+    const uriDrop = new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: uriDt });
+    term.dispatchEvent(uriDrop);
+    return {
+      overPrevented: uriOver.defaultPrevented,
+      dropPrevented: uriDrop.defaultPrevented,
+      uriEffects,
+      href: location.href,
+    };
+  })()`);
+  await sleep(250);
+  const afterUriDrop = await page.text();
+  ok("drag and drop: a dropped text/uri-list is prevented and leaves the page and app alone",
+    uriDropResult.overPrevented && uriDropResult.dropPrevented &&
+      uriDropResult.uriEffects.includes("none") && uriDropResult.href === demoUrl &&
+      !afterUriDrop.includes("example.invalid") && !afterUriDrop.includes("✕"),
+    JSON.stringify(uriDropResult));
+
   const dropResult = await page.eval(`(() => {
     const term = document.getElementById('term');
-    const textDt = new DataTransfer();
-    textDt.setData('text/plain', 'not a file');
-    const textOver = new DragEvent('dragover', { bubbles: true, cancelable: true, dataTransfer: textDt });
-    term.dispatchEvent(textOver);
-
+    const desc = Object.getOwnPropertyDescriptor(DataTransfer.prototype, 'dropEffect');
     const fileDt = new DataTransfer();
     fileDt.items.add(new File(['dropped content\\n'], 'dropped.txt', { type: 'text/plain' }));
     const dropEffects = [];
-    const desc = Object.getOwnPropertyDescriptor(DataTransfer.prototype, 'dropEffect');
     Object.defineProperty(fileDt, 'dropEffect', {
       configurable: true,
       get() { return desc.get.call(this); },
@@ -858,7 +885,6 @@ if (fixturesDir) {
     const dropEv = new DragEvent('drop', { bubbles: true, cancelable: true, dataTransfer: fileDt });
     term.dispatchEvent(dropEv);
     return {
-      textOverPrevented: textOver.defaultPrevented,
       fileOverPrevented: fileOver.defaultPrevented,
       dropEffects,
       dropPrevented: dropEv.defaultPrevented,
@@ -868,8 +894,8 @@ if (fixturesDir) {
     (t) => t.includes("dropped.txt") && t.includes("✕"),
     "dropped.txt chip",
   );
-  ok("drag and drop: file dragover/drop prevented and attached; text drag left alone",
-    droppedShown && !dropResult.textOverPrevented && dropResult.fileOverPrevented &&
+  ok("drag and drop: file dragover/drop prevented with copy dropEffect and attached",
+    droppedShown && dropResult.fileOverPrevented &&
       dropResult.dropEffects.includes("copy") && dropResult.dropPrevented,
     JSON.stringify(dropResult));
 

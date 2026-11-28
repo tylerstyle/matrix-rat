@@ -221,8 +221,9 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
         move |_| files_dom::on_picker_cancel(&shell)
     })?;
 
-    // Step 16: files dropped anywhere on the page go to `App::on_files` instead of
-    // navigating away from the app.
+    // Step 16: drops anywhere on the page always prevent navigation while the app runs;
+    // dropped files go to `App::on_files` and drops without files (links, text) are
+    // ignored.
     for kind in ["dragenter", "dragover"] {
         on(&document, kind, {
             let shell = shell.clone();

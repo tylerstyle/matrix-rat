@@ -246,35 +246,31 @@ pub(crate) fn paste_files(shell: &Rc<Shell>, event: &ClipboardEvent) -> bool {
     true
 }
 
-/// Handles `dragenter` and `dragover` on the page: prevents browser navigation only when
-/// files are being dragged.
+/// Handles `dragenter` and `dragover` on the page: always prevents browser navigation
+/// while the app runs (so dropping a link or URL never replaces the app), and sets
+/// `dropEffect` to `"copy"` for files or `"none"` otherwise.
 pub(crate) fn drag_over(shell: &Rc<Shell>, event: &DragEvent) {
     if shell.stopped() {
         return;
     }
-    let Some(data) = event.data_transfer() else {
-        return;
-    };
-    if transfer_has_files(&data) {
-        event.prevent_default();
-        data.set_drop_effect("copy");
+    event.prevent_default();
+    if let Some(data) = event.data_transfer() {
+        data.set_drop_effect(files::drop_effect(transfer_has_files(&data)));
     }
 }
 
-/// Handles `drop` on the page: prevents navigation for file drops and hands the files to
-/// the bounded reader.
+/// Handles `drop` on the page: always prevents browser navigation while the app runs (so
+/// dropping a link or URL never leaves the app); files go to the bounded reader and drops
+/// without files are ignored (never pasted).
 pub(crate) fn drop_files(shell: &Rc<Shell>, event: &DragEvent) {
     if shell.stopped() {
         return;
     }
+    event.prevent_default();
     let Some(data) = event.data_transfer() else {
         return;
     };
     let batch = extract_transfer_files(&data);
-    if batch.is_empty() && !transfer_has_files(&data) {
-        return;
-    }
-    event.prevent_default();
     if !batch.is_empty() {
         shell.files().enqueue(shell, batch);
     }
