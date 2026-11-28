@@ -5,9 +5,12 @@
 
 use js_sys::{Array, Function, Promise, Reflect};
 use matrix_rat_engine::engine::{ColorScheme, NotificationPermission};
+use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
-use web_sys::{Document, Element, Window};
+use web_sys::{
+    AddEventListenerOptions, Document, Element, Event, HtmlElement, PageTransitionEvent, Window,
+};
 
 use crate::page;
 
@@ -55,14 +58,6 @@ pub(crate) fn search() -> String {
         .unwrap_or_default()
 }
 
-/// The page's path with `?demo`: where the demo runs.
-pub(crate) fn demo_address() -> String {
-    let path = window()
-        .and_then(|window| window.location().pathname().ok())
-        .unwrap_or_default();
-    format!("{path}?demo")
-}
-
 /// The content of `<meta name="…">`, if there is one with some.
 pub(crate) fn meta(name: &str) -> Option<String> {
     document()?
@@ -77,6 +72,9 @@ pub(crate) fn meta(name: &str) -> Option<String> {
 /// module runs no more).
 pub(crate) fn show_overlay(text: &str, link: Option<(&str, &str)>) {
     set_text("overlay-text", text);
+    if let Some(button) = element("overlay-button") {
+        let _ = button.set_attribute("hidden", "");
+    }
     if let Some(anchor) = element("overlay-link") {
         match link {
             Some((label, href)) => {
@@ -97,6 +95,67 @@ pub(crate) fn show_overlay(text: &str, link: Option<(&str, &str)>) {
 /// The overlay's words and a link that loads the page again.
 pub(crate) fn show_stopped(text: &str) {
     show_overlay(text, Some(("Reload", &address())));
+}
+
+/// The overlay's words and a button (`label`) that does `chosen`, once.
+pub(crate) fn show_choice(text: &str, label: &str, chosen: impl FnOnce() + 'static) {
+    show_overlay(text, None);
+    let Some(button) = element("overlay-button") else {
+        return;
+    };
+    button.set_text_content(Some(label));
+    let once = AddEventListenerOptions::new();
+    once.set_once(true);
+    let pressed = button.clone();
+    let handler = Closure::once_into_js(move |_: JsValue| {
+        // Pressed once: it goes, so that it is not taken twice.
+        let _ = pressed.set_attribute("hidden", "");
+        chosen();
+    });
+    if button
+        .add_event_listener_with_callback_and_add_event_listener_options(
+            "click",
+            handler.unchecked_ref(),
+            &once,
+        )
+        .is_err()
+    {
+        log_kind("the overlay's button could not be made");
+        return;
+    }
+    let _ = button.remove_attribute("hidden");
+    if let Some(button) = button.dyn_ref::<HtmlElement>() {
+        let _ = button.focus();
+    }
+}
+
+/// The overlay goes (the app runs under it).
+pub(crate) fn hide_overlay() {
+    if let Some(overlay) = element("overlay") {
+        let _ = overlay.set_attribute("hidden", "");
+    }
+}
+
+/// A page shown again from the back-forward cache (`pageshow`, persisted) loads anew.
+pub(crate) fn reload_when_shown_again() {
+    let Some(window) = window() else {
+        return;
+    };
+    let handler = Closure::<dyn FnMut(Event)>::new(|event: Event| {
+        if event
+            .dyn_ref::<PageTransitionEvent>()
+            .is_some_and(PageTransitionEvent::persisted)
+        {
+            reload();
+        }
+    });
+    if window
+        .add_event_listener_with_callback("pageshow", handler.as_ref().unchecked_ref())
+        .is_err()
+    {
+        log_kind("a listener could not be added");
+    }
+    handler.forget();
 }
 
 /// The tab's title.
@@ -169,6 +228,71 @@ pub(crate) fn open(url: &str) -> bool {
         let _ = window.open_with_url_and_target_and_features(url, "_blank", "noopener,noreferrer");
     }
     true
+}
+
+/// The page goes to `url` (a login by the browser: the account service), as a link
+/// followed would: Back comes back here. Only `https:` ([`page::navigable`]).
+pub(crate) fn navigate(url: &str) {
+    if !page::navigable(url) {
+        log_kind("the page was not sent to an address that is not https");
+        return;
+    }
+    if let Some(window) = window()
+        && window.location().assign(url).is_err()
+    {
+        log_kind("the page could not go to the login page");
+    }
+}
+
+/// Loads the page anew (after a logout: its start deletes the stores).
+pub(crate) fn reload() {
+    if let Some(window) = window() {
+        let _ = window.location().reload();
+    }
+}
+
+/// Takes the query (an account service's answer) out of the address bar and the
+/// history, without loading the page again: the address keeps only its path.
+pub(crate) fn clean_address() {
+    let Some(window) = window() else {
+        return;
+    };
+    let path = window
+        .location()
+        .pathname()
+        .unwrap_or_else(|_| "/".to_owned());
+    let cleaned = window
+        .history()
+        .and_then(|history| history.replace_state_with_url(&JsValue::NULL, "", Some(&path)));
+    if cleaned.is_err() {
+        log_kind("the address could not be cleaned");
+    }
+}
+
+/// Asks the browser to keep the page's storage (the session, the stores) when it runs
+/// short of space: `navigator.storage.persist()`, unless it is kept already. Browsers
+/// decide themselves (Firefox may ask the user); the answer is only logged.
+pub(crate) async fn keep_storage() {
+    let Some(storage) = window().map(|window| window.navigator().storage()) else {
+        return;
+    };
+    let kept = |promise: Result<Promise, JsValue>| async move {
+        match promise {
+            Ok(promise) => JsFuture::from(promise)
+                .await
+                .ok()
+                .and_then(|kept| kept.as_bool()),
+            Err(_) => None,
+        }
+    };
+    if kept(storage.persisted()).await == Some(true) {
+        return;
+    }
+    match kept(storage.persist()).await {
+        Some(true) => log_kind("the browser keeps this page's storage"),
+        Some(false) => log_kind("the browser may clear this page's storage when short of space"),
+        None => log_kind("the browser was not asked to keep this page's storage"),
+    }
 }
 
 /// Asks for this window to come to the front (a notification was clicked). Browsers

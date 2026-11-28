@@ -14,8 +14,8 @@ use matrix_rat_engine::engine::{
 use wasm_bindgen::JsCast;
 use wasm_bindgen::closure::Closure;
 use web_sys::{
-    AddEventListenerOptions, ClipboardEvent, DragEvent, Element, Event, EventTarget, KeyboardEvent,
-    PointerEvent, WheelEvent,
+    AddEventListenerOptions, BeforeUnloadEvent, ClipboardEvent, DragEvent, Element, Event,
+    EventTarget, KeyboardEvent, PointerEvent, WheelEvent,
 };
 
 use crate::dom;
@@ -197,6 +197,21 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
                 shell.run(Work::Input(InputEvent::FocusLost));
             } else if document.has_focus().unwrap_or(false) {
                 shell.run(Work::Input(InputEvent::FocusGained));
+            }
+        }
+    })?;
+
+    // Leaving the page while a send is on its way loses it: the browser asks first.
+    on(&window, "beforeunload", {
+        let shell = shell.clone();
+        move |event| {
+            if !shell.stopped()
+                && shell.sends_out()
+                && let Some(event) = event.dyn_ref::<BeforeUnloadEvent>()
+            {
+                event.prevent_default();
+                // Older browsers ask only with a return value set.
+                event.set_return_value("");
             }
         }
     })?;

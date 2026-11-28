@@ -79,6 +79,8 @@ pub enum Action {
     WithdrawKnock,
     LoginSubmit,
     LoginBrowser,
+    /// "Log out" on the re-authenticate form (asked once, then confirmed).
+    LoginLogout,
     RecoverySubmit,
     /// Esc on a popup.
     CloseModal,
@@ -302,6 +304,7 @@ impl Action {
             | Action::SidebarBottom
             | Action::LoginSubmit
             | Action::LoginBrowser
+            | Action::LoginLogout
             | Action::RecoverySubmit
             | Action::CloseModal
             | Action::OpenSettings

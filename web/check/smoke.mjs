@@ -1,21 +1,31 @@
 // Drives the page in headless Chromium over the DevTools protocol (Node: its built-in
 // WebSocket and fetch, no npm packages). See check/smoke.sh.
 //
-//   node check/smoke.mjs <page URL> <DevTools port> [screenshot dir]
+//   node check/smoke.mjs <page URL> <DevTools port> [screenshot dir] [session page URL]
 //
-// Each part runs in a browser context of its own (its own storage). Prints only steps,
-// results and the page's console lines (which name kinds only).
+// Each part runs in a browser context of its own (its own storage, its own Web Locks); a
+// second page in the same context checks that one page at a time runs the session.
+// Prints only steps, results and the page's console lines (which name kinds only).
+//
+// The session (part 5) runs only with a session page URL: the page served with a proxy
+// to the dev homeserver at its own origin (`trunk serve`, web/Trunk.toml), on whose
+// test account it logs in.
 
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
-const [pageUrl, debugPort, shots] = process.argv.slice(2);
+const [pageUrl, debugPort, shotsArg, sessionUrl] = process.argv.slice(2);
+const shots = shotsArg || "";
 const fixturesDir = process.env.SMOKE_FIXTURES || "";
 const downloadsDir = process.env.SMOKE_DOWNLOADS || "";
 const downloadDemoUrl = process.env.SMOKE_DOWNLOAD_URL || "";
 const DEBUG = `http://127.0.0.1:${debugPort}`;
 const results = [];
 const consoleLines = [];
+// The browser's own lines of the page's failed requests (a 404 of the Matrix API), and
+// the addresses of all its requests, to look for secrets in.
+const networkLines = [];
+const networkUrls = [];
 
 function ok(step, pass, detail = "") {
   results.push({ step, pass });
@@ -27,9 +37,9 @@ function info(text) {
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 // A step that hangs (a frame that never loads) ends the check.
 setTimeout(() => {
-  console.log("FAIL  the check took more than 4 minutes");
+  console.log("FAIL  the check took more than 6 minutes");
   process.exit(1);
-}, 240000).unref();
+}, 360000).unref();
 
 // --- DevTools protocol -------------------------------------------------------------
 
@@ -71,11 +81,21 @@ ws.onmessage = (message) => {
     consoleLines.push(`[${data.params.type}] ${text}`);
   } else if (data.method === "Runtime.exceptionThrown") {
     consoleLines.push(`[exception] ${data.params.exceptionDetails.text}`);
+  } else if (data.method === "Network.requestWillBeSent") {
+    networkUrls.push(data.params.request.url);
   } else if (data.method === "Log.entryAdded") {
     // The page's own files only: their path says which one failed.
-    const url = data.params.entry.url;
-    const path = url?.startsWith("http") ? ` (${new URL(url).pathname})` : "";
-    consoleLines.push(`[browser ${data.params.entry.level}] ${data.params.entry.text}${path}`);
+    const entry = data.params.entry;
+    const url = entry.url;
+    const pathname = url?.startsWith("http") ? new URL(url).pathname : "";
+    if (entry.source === "network") {
+      // The Matrix API's paths name the account, its rooms and devices: not printed.
+      const shown = pathname.replace(/\/(user|rooms|profile|devices)\/[^/]+/g, "/$1/…");
+      networkLines.push({ level: entry.level, text: entry.text, path: shown });
+      consoleLines.push(`[network ${entry.level}] ${entry.text} (${shown})`);
+    } else {
+      consoleLines.push(`[browser ${entry.level}] ${entry.text}${pathname ? ` (${pathname})` : ""}`);
+    }
   }
   if (data.method) {
     for (let i = eventListeners.length - 1; i >= 0; i--) {
@@ -101,13 +121,17 @@ const CSP_WATCH = `document.addEventListener("securitypolicyviolation", (e) =>
 const GRID = "document.getElementById('term_ratzilla_grid')";
 
 class Page {
-  static async open(name, url, width = 1280, height = 800, scheme = "dark") {
-    const { browserContextId } = await send("Target.createBrowserContext");
+  // A page in a browser context of its own, or in `context` (another page's).
+  static async open(name, url, width = 1280, height = 800, scheme = "dark", context = null) {
+    const browserContextId = context ?? (await send("Target.createBrowserContext")).browserContextId;
     const { targetId } = await send("Target.createTarget", { url: "about:blank", browserContextId });
     const { sessionId } = await send("Target.attachToTarget", { targetId, flatten: true });
     const page = new Page(name, sessionId, browserContextId);
+    page.context = browserContextId;
+    page.targetId = targetId;
     await page.cmd("Runtime.enable");
     await page.cmd("Log.enable");
+    await page.cmd("Network.enable");
     await page.cmd("Page.enable");
     await page.cmd("Page.addScriptToEvaluateOnNewDocument", { source: CSP_WATCH });
     await page.cmd("Emulation.setFocusEmulationEnabled", { enabled: true });
@@ -120,6 +144,9 @@ class Page {
     this.name = name;
     this.sessionId = sessionId;
     this.browserContextId = browserContextId;
+  }
+  close() {
+    return send("Target.closeTarget", { targetId: this.targetId });
   }
   cmd(method, params = {}) {
     return send(method, params, this.sessionId);
@@ -212,6 +239,19 @@ class Page {
     await this.cmd("Input.dispatchKeyEvent", { type: text ? "keyDown" : "rawKeyDown", text, ...common });
     await this.cmd("Input.dispatchKeyEvent", { type: "keyUp", ...common });
   }
+  // Text, a key per character (the shell reads `key`).
+  async type(text) {
+    for (const ch of text) {
+      const upper = ch.toUpperCase();
+      const code = /[a-z]/i.test(ch) ? `Key${upper}` : /[0-9]/.test(ch) ? `Digit${ch}` : "";
+      await this.key(ch, code, /[a-z0-9]/i.test(ch) ? upper.charCodeAt(0) : 0, 0, ch);
+    }
+  }
+  // Empties the login screen's field that has the focus.
+  async clearField() {
+    await this.key("End", "End", 35);
+    for (let i = 0; i < 40; i++) await this.key("Backspace", "Backspace", 8);
+  }
   async tap(x, y, id = 1) {
     await this.cmd("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x, y, id }] });
     await sleep(40);
@@ -238,8 +278,27 @@ class Page {
   overlay() {
     return this.eval(`(() => { const o = document.getElementById('overlay');
       const a = document.getElementById('overlay-link');
+      const b = document.getElementById('overlay-button');
       return { shown: !o.hidden, text: document.getElementById('overlay-text').textContent,
-        link: a.hidden ? null : a.getAttribute('href'), linkText: a.textContent }; })()`);
+        link: a.hidden ? null : a.getAttribute('href'), linkText: a.textContent,
+        button: b.hidden ? null : b.textContent, grid: !!${GRID} }; })()`);
+  }
+  async waitOverlay(predicate, what, timeout = 20000) {
+    const end = Date.now() + timeout;
+    let overlay = null;
+    while (Date.now() < end) {
+      overlay = await this.overlay().catch(() => null);
+      if (overlay && predicate(overlay)) return overlay;
+      await sleep(100);
+    }
+    info(`[${this.name}] timed out waiting for ${what}; overlay: ${overlay?.shown ? overlay.text : "none"}`);
+    return overlay;
+  }
+  // A real click on the overlay's button.
+  async clickOverlayButton() {
+    const at = await this.eval(`(() => { const r = document.getElementById('overlay-button').getBoundingClientRect();
+      return [r.left + r.width / 2, r.top + r.height / 2]; })()`);
+    await this.click(at[0], at[1]);
   }
   bar() {
     return this.eval("document.getElementById('bar').textContent");
@@ -252,6 +311,8 @@ class Page {
   }
   async screenshot(file) {
     if (!shots) return;
+    // A tab behind another draws no frame to take.
+    await this.cmd("Page.bringToFront");
     const { data } = await this.cmd("Page.captureScreenshot", { format: "png" });
     writeFileSync(`${shots}/${file}`, Buffer.from(data, "base64"));
   }
@@ -267,23 +328,76 @@ function fits(g) {
 const sizeNote = (g) => `${g.columns}x${g.rows} cells of ${g.cellW.toFixed(2)}x${g.cellH.toFixed(2)} px`;
 const demoUrl = new URL("?demo", pageUrl).href;
 
-// --- 1. Without ?demo: a note and a link, no app --------------------------------
+// --- 1. Without ?demo: the login screen; answers of a login by the browser --------
+
+// The record, the passphrase, a login under way and the client cache, as booleans.
+const KEPT = `(() => ({ record: localStorage.getItem('mr.session') !== null,
+  passphrase: localStorage.getItem('mr.passphrase') !== null,
+  pending: sessionStorage.getItem('mr.oauth.pending') !== null,
+  clients: localStorage.getItem('mr.oauth.clients') }))()`;
 
 {
   const page = await Page.open("plain", pageUrl);
-  let overlay;
-  for (let i = 0; i < 100; i++) {
-    overlay = await page.overlay();
-    if (overlay.shown) break;
-    await sleep(100);
-  }
-  ok("without ?demo: the page says it runs only the demo, with a link to it",
-    overlay.shown && overlay.text.includes("runs only the demo") && overlay.link?.endsWith("?demo"),
-    `${overlay.text} / ${overlay.linkText} -> ${overlay.link}`);
-  ok("without ?demo: no grid", (await page.eval(`!${GRID}`)) === true);
+  const login = await page.waitText("Log in to Matrix");
+  ok("without ?demo: the login screen", login);
+  const text = await page.text();
+  ok("the login screen offers the browser login on a loopback address", text.includes("Log in with browser"));
+  ok("without ?demo: no overlay", !(await page.overlay()).shown);
   const bar = await page.bar();
   ok("the top bar names the version", /^matrix-rat \d+\.\d+\.\d+$/.test(bar), bar);
-  await page.screenshot("1-without-demo.png");
+  const kept = await page.eval(KEPT);
+  ok("nothing is kept before a login", !kept.record && !kept.passphrase && !kept.pending);
+  await page.screenshot("1-login.png");
+
+  // An answer with no login under way in this tab: named, and out of the address.
+  for (const query of ["?code=c0de&state=5tate", "?error=access_denied&state=5tate"]) {
+    await page.navigate(new URL(query, pageUrl).href);
+    const named = await page.waitText("No OAuth login was started here");
+    const search = await page.eval("location.search");
+    ok(`an answer with no login under way is named and cleaned (${query.split("=")[0]})`,
+      named && search === "", search ? "the address keeps its query" : "");
+  }
+  await page.screenshot("1-orphan.png");
+
+  // A login under way in this tab (as login_browser leaves it in sessionStorage), and
+  // its client id in the cache.
+  const redirect = new URL(pageUrl).origin + new URL(pageUrl).pathname;
+  const pending = (state) => JSON.stringify({
+    homeserver: "https://matrix.example.org/", issuer: "https://account.example.org/",
+    client_id: "01SMOKECLIENT", token_endpoint: "https://account.example.org/token",
+    revocation_endpoint: "https://account.example.org/revoke",
+    redirect_uri: redirect, state, verifier: "v".repeat(43), device_id: "SMOKEDEVICE",
+    iss_required: false, typed_homeserver: "typed.example.net" });
+  const cache = JSON.stringify({
+    [`https://account.example.org/ https://matrix.example.org/ ${redirect}`]: "01SMOKECLIENT" });
+  const underWay = async (query) => {
+    await page.eval(`(() => { sessionStorage.setItem('mr.oauth.pending', ${JSON.stringify(pending("5tate"))});
+      localStorage.setItem('mr.oauth.clients', ${JSON.stringify(cache)}); return true; })()`);
+    await page.navigate(new URL(query, pageUrl).href);
+  };
+
+  // The answer of another login (its state): refused, without a request.
+  await underWay("?code=c0de&state=0ther");
+  ok("an answer whose state is not the login's is refused",
+    await page.waitText("is not for the login"));
+  // The answer names another account service (RFC 9207's iss): refused, without a request.
+  await underWay(`?code=c0de&state=5tate&iss=${encodeURIComponent("https://other.example/")}`);
+  ok("an answer from another account service (iss) is refused",
+    await page.waitText("not from the"));
+  // The account service said no (error=access_denied, the right state).
+  await underWay("?error=access_denied&state=5tate");
+  ok("error=access_denied is named", await page.waitText("not completed (access_denied)"));
+  ok("the homeserver typed for it is on the login screen again",
+    (await page.text()).includes("typed.example.net"));
+  let after = await page.eval(KEPT);
+  ok("the login under way is taken once; the client id stays", !after.pending && after.clients !== null);
+  // No answer at all (Back, or a reload on the account service's page): the login did
+  // not come back, and its client id goes.
+  await underWay("");
+  ok("a login that did not come back is named", await page.waitText("did not come back"));
+  after = await page.eval(KEPT);
+  ok("and its client id is dropped from the cache", !after.pending && after.clients === null);
+  await page.screenshot("1-not-back.png");
 }
 
 // --- 2. The demo: drawn, keys, a click, the wheel, a resize, the title -------------
@@ -644,7 +758,218 @@ const demoUrl = new URL("?demo", pageUrl).href;
   ok("and back to dark", again === dark, again);
 }
 
-// --- 5. The browser's answer about notifications, links and copy (step 18, part 1) ----
+// --- 5. The session: login, reload, soft logout, logout ------------------------------
+
+// What the session must never put on the console (`secrets`), nor into an address it
+// asks for (`hidden`, the secrets but the account and the device, which the Matrix API's
+// paths name): filled in by part 5.
+const secrets = [];
+const hidden = [];
+const secret = (...values) => {
+  secrets.push(...values);
+  hidden.push(...values);
+};
+
+if (sessionUrl) {
+  const page = await Page.open("session", sessionUrl);
+  ok("session page: the login screen", await page.waitText("Log in to Matrix", 60000));
+  // The dev homeserver behind the page's own origin; its test account.
+  const homeserver = new URL(sessionUrl).origin;
+  await page.clearField();
+  await page.type(homeserver);
+  await page.key("Tab", "Tab", 9);
+  await page.type("alice");
+  await page.key("Tab", "Tab", 9);
+  await page.type("alicepass");
+  secret("alicepass");
+  await page.key("Enter", "Enter", 13);
+  // The status line's "synced" and the account's rooms in the list (the test account has
+  // some; before the first sync the app shows an empty list).
+  const synced = (t) => t.includes("● synced") && !t.includes("no rooms yet") &&
+    !t.includes("Log in to Matrix") && !t.includes("Re-authenticate");
+  const loggedIn = await page.waitFor(synced, "the synced room list", 60000);
+  ok("a password login shows the room list", loggedIn);
+  // The list fills as the sync goes on: the picture a little later.
+  await sleep(3000);
+  await page.screenshot("9-logged-in.png");
+
+  // What the login kept: read here, compared, never printed.
+  const read = `(() => { let r = null; try { r = JSON.parse(localStorage.getItem('mr.session')); } catch (e) {}
+    return { r, p: localStorage.getItem('mr.passphrase') }; })()`;
+  const dbs = `indexedDB.databases().then((l) => l.map((d) => d.name))`;
+  const { r: record, p: passphrase } = await page.eval(read);
+  const names = await page.eval(dbs);
+  if (record) {
+    secret(record.store, record.tokens?.access, record.tokens?.refresh);
+    secrets.push(record.user, record.device);
+  }
+  if (passphrase) secret(passphrase);
+  ok("the record: format 1, a password login, its tokens, new stores",
+    record?.version === 1 && record?.login?.kind === "password" && !!record?.tokens?.access &&
+    /^mr-[0-9a-f]{24}$/.test(record?.store ?? "") && !record?.soft_logout);
+  ok("the passphrase is random and kept apart", /^[0-9a-f]{64}$/.test(passphrase ?? ""));
+  const ours = names.filter((n) => record && n.startsWith(`${record.store}::`));
+  ok("the stores are in IndexedDB under the record's prefix", ours.length >= 2, `${ours.length} databases`);
+
+  // A reload restores the session: no login screen.
+  await page.navigate(sessionUrl);
+  let sawLogin = false;
+  const restored = await page.waitFor((t) => {
+    sawLogin ||= t.includes("Log in to Matrix");
+    return synced(t);
+  }, "the restored session's sync", 60000);
+  const again = await page.eval(read);
+  ok("a reload restores the session without the login screen", restored && !sawLogin &&
+    again.r?.store === record?.store && again.r?.device === record?.device);
+  await sleep(3000);
+  await page.screenshot("9-restored.png");
+
+  // One page runs the session: a second page of the origin (the same browser) says so
+  // and offers "Use here"; taking over stops the first page, which says so.
+  const second = await Page.open("second", sessionUrl, 1280, 800, "dark", page.context);
+  const elsewhere = await second.waitOverlay((o) => o.shown && o.button !== null, "Use here");
+  ok("a second page says matrix-rat is open elsewhere and offers Use here, running nothing",
+    !!elsewhere?.shown && elsewhere.text.includes("open in another tab or window") &&
+    elsewhere.button === "Use here" && !elsewhere.grid, elsewhere?.text ?? "no overlay");
+  await second.screenshot("10-elsewhere.png");
+  await second.clickOverlayButton();
+  const tookOver = await second.waitFor(synced, "the session in the second page", 60000);
+  ok("Use here: the second page runs the session", tookOver && !(await second.overlay()).shown);
+  const stopped = await page.waitOverlay((o) => o.shown, "the first page's stop");
+  ok("the first page stopped and says so, with Reload",
+    !!stopped?.shown && stopped.text.includes("this page stopped") && stopped.linkText === "Reload" &&
+    stopped.button === null, stopped?.text ?? "no overlay");
+  const moved = await second.eval(read);
+  if (moved.r?.tokens) secret(moved.r.tokens.access, moved.r.tokens.refresh);
+  ok("the session went over as it was: the same device, stores and passphrase",
+    moved.r?.device === record?.device && moved.r?.store === record?.store &&
+    moved.p === passphrase && !!moved.r?.tokens?.access && !moved.r?.soft_logout);
+  await sleep(2000);
+  await page.screenshot("10-stopped.png");
+  await second.screenshot("10-taken-over.png");
+  // The second page goes; Reload on the first: the session is its own again.
+  await second.close();
+  await page.navigate(sessionUrl);
+  ok("Reload on the first page, the second gone: the session runs there again",
+    await page.waitFor(synced, "the session back in the first page", 60000));
+
+  // A soft logout's mark (as mark_soft_logout writes it): the next start asks to log in
+  // again, and the same device and stores are kept.
+  await page.eval(`(() => { const r = JSON.parse(localStorage.getItem('mr.session'));
+    r.soft_logout = true; delete r.tokens; localStorage.setItem('mr.session', JSON.stringify(r)); return true; })()`);
+  await page.navigate(sessionUrl);
+  ok("a soft logout's mark asks to log in again", await page.waitText("Re-authenticate session", 60000));
+  await page.screenshot("9-reauth.png");
+  await page.type("alicepass");
+  await page.key("Enter", "Enter", 13);
+  const back = await page.waitFor(synced, "the sync after logging in again", 60000);
+  const renewed = await page.eval(read);
+  if (renewed.r?.tokens) secret(renewed.r.tokens.access, renewed.r.tokens.refresh);
+  ok("logging in again keeps the device and the stores; the mark goes", back &&
+    renewed.r?.device === record?.device && renewed.r?.store === record?.store &&
+    !renewed.r?.soft_logout && !!renewed.r?.tokens?.access && renewed.p === passphrase);
+
+  // Logout: the palette's Log out, confirmed. The page reloads itself, and its start
+  // deletes the stores.
+  await page.eval("window.__beforeLogout = 1");
+  await page.key("p", "KeyP", 80, 2);
+  await page.waitText("Command palette");
+  await page.type("log out");
+  await sleep(300);
+  await page.key("Enter", "Enter", 13);
+  await sleep(300);
+  await page.key("Enter", "Enter", 13);
+  await sleep(300);
+  await page.key("Enter", "Enter", 13);
+  let reloaded = false;
+  for (let i = 0; i < 300 && !reloaded; i++) {
+    await sleep(100);
+    reloaded = (await page.eval("document.readyState === 'complete' && window.__beforeLogout === undefined").catch(() => false)) === true;
+  }
+  ok("logout reloads the page", reloaded);
+  ok("after the logout: the login screen", await page.waitText("Log in to Matrix", 60000));
+  const gone = await page.eval(KEPT);
+  ok("the record and the passphrase are gone", !gone.record && !gone.passphrase);
+  let left = [];
+  for (let i = 0; i < 100; i++) {
+    left = (await page.eval(dbs)).filter((n) => n.startsWith("mr-"));
+    if (left.length === 0) break;
+    await sleep(100);
+  }
+  ok("the next start deleted the stores", left.length === 0, `${left.length} left`);
+  await page.screenshot("9-logged-out.png");
+
+  // The re-authenticate form's "Log out" (Esc shows what it loses): a session whose token the
+  // server no longer takes goes, here only. Logged in again first; the server ends that
+  // login (its token logs out), and the soft logout's mark asks for a login again.
+  await page.clearField();
+  await page.type(homeserver);
+  await page.key("Tab", "Tab", 9);
+  await page.type("alice");
+  await page.key("Tab", "Tab", 9);
+  await page.type("alicepass");
+  await page.key("Enter", "Enter", 13);
+  ok("logged in again for the re-authenticate form's Log out",
+    await page.waitFor(synced, "the synced room list", 60000));
+  const last = await page.eval(read);
+  if (last.r?.tokens) secret(last.r.tokens.access, last.r.tokens.refresh, last.r.store);
+  if (last.p) secret(last.p);
+  await page.eval(`(() => { const r = JSON.parse(localStorage.getItem('mr.session'));
+    window.__token = r.tokens.access; r.soft_logout = true; delete r.tokens;
+    localStorage.setItem('mr.session', JSON.stringify(r)); return true; })()`);
+  const token = await page.eval("window.__token");
+  await page.navigate(sessionUrl);
+  ok("the mark asks to log in again; the form offers Log out",
+    (await page.waitText("Re-authenticate session", 60000)) && (await page.text()).includes("Log out"));
+  const ended = await page.eval(`fetch('/_matrix/client/v3/logout', { method: 'POST',
+    headers: { Authorization: 'Bearer ' + ${JSON.stringify(token)}, 'Content-Type': 'application/json' },
+    body: '{}' }).then((r) => r.ok)`);
+  info(`the server ended that login: ${ended}`);
+  await page.eval("window.__beforeLogout = 1");
+  await page.key("Escape", "Escape", 27);
+  ok("Esc shows what Log out loses", (await page.waitText("Log out here?")) &&
+    (await page.text()).includes("backed up"));
+  await page.screenshot("11-reauth-logout.png");
+  // Esc then Enter never logs out: Enter is the form's own login again (an empty
+  // password here, which the server refuses).
+  await page.key("Enter", "Enter", 13);
+  await sleep(500);
+  await page.waitFor((t) => !t.includes("Re-authenticating"), "the login again's answer", 30000);
+  const stayed = (await page.eval("window.__beforeLogout").catch(() => undefined)) === 1;
+  const still = await page.eval(KEPT);
+  ok("Esc then Enter does not log out", stayed && still.record && still.passphrase &&
+    (await page.text()).includes("Re-authenticate session"));
+  // Tab to "Log out" (its footer says so), then Enter.
+  for (let i = 0; i < 4 && !(await page.text()).includes("Enter log out"); i++) {
+    await page.key("Tab", "Tab", 9);
+    await sleep(200);
+  }
+  ok("Tab to Log out: Enter logs out, the footer says", (await page.text()).includes("Enter log out"));
+  await page.screenshot("11-reauth-logout-focused.png");
+  await page.key("Enter", "Enter", 13);
+  let reloadedAgain = false;
+  for (let i = 0; i < 300 && !reloadedAgain; i++) {
+    await sleep(100);
+    reloadedAgain = (await page.eval("document.readyState === 'complete' && window.__beforeLogout === undefined").catch(() => false)) === true;
+  }
+  ok("Log out on the re-authenticate form reloads the page", reloadedAgain);
+  ok("the login screen says the session went here only",
+    (await page.waitText("Log in to Matrix", 60000)) && (await page.waitText("session had expired")));
+  const goneToo = await page.eval(KEPT);
+  ok("the record and the passphrase are gone", !goneToo.record && !goneToo.passphrase);
+  left = [];
+  for (let i = 0; i < 100; i++) {
+    left = (await page.eval(dbs)).filter((n) => n.startsWith("mr-"));
+    if (left.length === 0) break;
+    await sleep(100);
+  }
+  ok("and the next start deleted its stores", left.length === 0, `${left.length} left`);
+  await page.screenshot("11-logged-out.png");
+} else {
+  info("the session (part 5) needs a session page URL: skipped");
+}
+
+// --- 5b. The browser's answer about notifications, links and copy (step 18, part 1) --
 
 const keyC = (page) => page.key("c", "KeyC", 67, 0, "c");
 
@@ -1048,6 +1373,17 @@ if (downloadsDir) {
 
 const bad = consoleLines.filter((line) => /exception|csp-violation|panic|\[error\]|browser error/i.test(line));
 ok("no exception, CSP violation, panic or error on the console", bad.length === 0);
+// The browser's lines of failed requests: only the Matrix API's answers that something
+// is not there (the SDK asks for the secret storage's key, which a new account has not).
+const unexpected = networkLines.filter((line) => line.level === "error" &&
+  !(line.text.includes("status of 404") && line.path.startsWith("/_matrix/client/")));
+ok("failed requests: only the Matrix API's 404s", unexpected.length === 0,
+  `${networkLines.length} line(s) of the browser's`);
+const leaked = secrets.filter((value) => value && consoleLines.some((line) => line.includes(value)));
+ok("the console names no password, token, passphrase, store, account or device",
+  leaked.length === 0, `${secrets.filter(Boolean).length} values looked for`);
+const inAddresses = hidden.filter((value) => value && networkUrls.some((url) => url.includes(value)));
+ok("no password, token, passphrase or store in an address asked for", inAddresses.length === 0);
 console.log("console:");
 for (const line of consoleLines) console.log(`  ${line}`);
 

@@ -1145,12 +1145,16 @@ mod tests {
             reason: "Session expired; log in again to keep this device.".into(),
         });
         let rendered_pw = render(&mut app, 100, 30);
+        insta::assert_snapshot!("reauth_form", rendered_pw);
         assert!(rendered_pw.contains("Re-authenticate session"));
         assert!(rendered_pw.contains("https://example.org"));
         assert!(rendered_pw.contains("@alice:example.org"));
         assert!(rendered_pw.contains("Password"));
         assert!(rendered_pw.contains("Log in"));
         assert!(!rendered_pw.contains("Log in with browser"));
+        // Esc shows the offer to log out, which says what it loses; the focus stays.
+        app.on_event(key(KeyCode::Esc));
+        insta::assert_snapshot!("reauth_form_offers_logout", render(&mut app, 100, 30));
 
         app.on_matrix(MatrixEvent::NeedReauth {
             target: ReauthTarget {
