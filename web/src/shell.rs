@@ -23,9 +23,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use matrix_rat_engine::engine::{
-    App, ColorScheme, Config, InputEvent, Instant, MatrixEvent, MatrixHandle, MissedTickBehavior,
-    NothingHere, OsRequest, Paths, Platform, SecretStoreMode, Storage, WorkerOptions,
-    browser_login_offered, draw, interval, sleep_until, spawn_with,
+    App, ColorScheme, Config, InputEvent, Instant, KeyEvent, MatrixEvent, MatrixHandle,
+    MissedTickBehavior, NothingHere, NotificationPermission, OsRequest, Paths, Picked, Platform,
+    SecretStoreMode, Storage, WorkerOptions, browser_login_offered, draw, interval, sleep_until,
+    spawn_with,
 };
 use ratzilla::CellSized;
 use ratzilla::DomBackend;
@@ -36,7 +37,7 @@ use wasm_bindgen::closure::Closure;
 use web_sys::Element;
 
 use crate::storage::{BrowserStorage, LocalStore, MemoryStore};
-use crate::{dom, listen, page, pointer};
+use crate::{dom, files_dom, listen, page, pointer};
 
 /// The module stopped: a panic ran its hook (the module runs no more after it, but a
 /// listener of the page may still call in). Nothing is done after it.
@@ -53,6 +54,14 @@ pub(crate) enum Work {
     Scheme(ColorScheme),
     /// The Matrix worker said something.
     Matrix(MatrixEvent),
+    /// Files from the picker, a paste or a drop: `App::on_files`.
+    Files(Vec<Picked>),
+    /// A link could not be opened: the app says so.
+    OpenRefused,
+    /// The text could not be put on the clipboard: the app says so.
+    CopyFailed,
+    /// The browser answered the question about notifications.
+    NotificationPermission(NotificationPermission),
 }
 
 /// What the app asked for during a piece of work, carried out once it is no longer
@@ -67,7 +76,8 @@ struct Effects {
 
 impl Effects {
     fn take(app: &mut App) -> Self {
-        // Step 18: notifications while the app is open. Taken all the same, as the
+        // Step 18 (part 2): notifications while the app is open, shown with the service
+        // worker (step 17) once the app has them allowed. Taken all the same, as the
         // terminal's loop does each turn: it also asks for the senders' avatars.
         let _ = app.take_notices_with_icons();
         Self {
@@ -102,6 +112,8 @@ pub(crate) struct Shell {
     storage_kept: Cell<bool>,
     /// The worker, to wait for its end when another page takes over (`lock`).
     worker: Option<MatrixHandle>,
+    /// The hidden file picker and the sequential reader for picked/pasted/dropped files.
+    files: files_dom::Files,
 }
 
 /// A start that failed: its kind (for the console), and the handle of the worker it had
@@ -172,6 +184,9 @@ impl Shell {
         // do (Quit, Suspend, the editor, the players, search everywhere, …) and the
         // settings that mean nothing here, and words the rest for it.
         app.set_platform(Platform::Browser);
+        // What the browser says about notifications, asked of nobody: only a tap on
+        // "Allow notifications" asks.
+        app.on_notification_permission(dom::notification_permission());
         // The browser reports Shift-Enter and every modifier.
         app.set_keyboard_enhanced(true);
         if demo {
@@ -193,6 +208,7 @@ impl Shell {
             .map_err(|_| failed("the grid could not be made", worker.as_ref()))?;
         let terminal = Terminal::new(backend)
             .map_err(|_| failed("the grid could not be made", worker.as_ref()))?;
+        let files = files_dom::Files::new().map_err(|kind| failed(kind, worker.as_ref()))?;
         let shell = Rc::new(Self {
             app: RefCell::new(app),
             terminal: RefCell::new(terminal),
@@ -206,8 +222,11 @@ impl Shell {
             closed: Cell::new(false),
             storage_kept: Cell::new(false),
             worker,
+            files,
         });
         let weak = Rc::downgrade(&shell);
+        #[cfg(feature = "smoke-download")]
+        SMOKE_SHELL.with(|slot| *slot.borrow_mut() = Some(weak.clone()));
         let _ = shell.on_frame.set(Closure::new(move || {
             if let Some(shell) = weak.upgrade() {
                 shell.frame();
@@ -245,6 +264,15 @@ impl Shell {
         self.closed.get() || STOPPED.load(Ordering::Relaxed)
     }
 
+    pub(crate) fn files(&self) -> &files_dom::Files {
+        &self.files
+    }
+
+    /// Whether the app handles `key` in its current screen (docs/WEB-PHASE-2.md §2).
+    pub(crate) fn binds(&self, key: KeyEvent) -> bool {
+        self.app.try_borrow().is_ok_and(|app| app.binds(key))
+    }
+
     /// Does `work` now, or, if other work is under way (a DOM call of its effects fired
     /// this event), right after it.
     pub(crate) fn run(self: &Rc<Self>, work: Work) {
@@ -275,7 +303,15 @@ impl Shell {
             let effects = {
                 let mut app = self.app.borrow_mut();
                 match work {
-                    Work::Input(event) => app.on_event(event),
+                    Work::Input(event) => {
+                        // The permission may have been changed in the browser's own
+                        // settings while another window had the focus.
+                        let gained = matches!(event, InputEvent::FocusGained);
+                        app.on_event(event);
+                        if gained {
+                            app.on_notification_permission(dom::notification_permission());
+                        }
+                    }
                     Work::Tick => app.on_tick(),
                     // Each does its search only if its deadline has come.
                     Work::Deadlines => {
@@ -285,6 +321,12 @@ impl Shell {
                     }
                     Work::Scheme(scheme) => app.on_color_scheme(scheme),
                     Work::Matrix(event) => app.on_matrix(event),
+                    Work::Files(files) => app.on_files(files),
+                    Work::OpenRefused => app.on_open_refused(),
+                    Work::CopyFailed => app.on_copy_failed(),
+                    Work::NotificationPermission(permission) => {
+                        app.on_notification_permission(permission);
+                    }
                 }
                 Effects::take(&mut app)
             };
@@ -406,10 +448,14 @@ impl Shell {
 
     /// Does what the app asked: links, the page's address, the clipboard, the title,
     /// the end.
-    fn carry_out(&self, effects: Effects) {
+    fn carry_out(self: &Rc<Self>, effects: Effects) {
         for request in effects.requests {
             match request {
-                OsRequest::Open(target) => dom::open(&target),
+                OsRequest::Open(target) => {
+                    if !dom::open(&target) {
+                        self.run(Work::OpenRefused);
+                    }
+                }
                 // A login by the browser: the page goes to the account service, which
                 // sends it back with its answer (to the page's start).
                 OsRequest::Navigate(target) => dom::navigate(&target),
@@ -420,18 +466,30 @@ impl Shell {
                 OsRequest::ClearNoticeIcons => {}
                 // "Allow notifications" in the settings: asked now, inside the key or
                 // the tap that chose it.
-                OsRequest::RequestNotificationPermission => dom::ask_notifications(),
-                // Step 16: the hidden `<input type="file">`, opened inside this gesture
-                // (`accept="image/*"` for pictures only, `multiple`); what is chosen goes
-                // to `App::on_files`.
-                OsRequest::PickFiles { .. } => dom::log_kind("picking files comes later"),
-                // Step 16: a `Blob` of the bytes with their type, an `<a download>` with
-                // the name, clicked inside this gesture, its object URL revoked after.
-                OsRequest::Download { .. } => dom::log_kind("downloading comes later"),
+                OsRequest::RequestNotificationPermission => {
+                    let weak = Rc::downgrade(self);
+                    dom::ask_notifications(move |permission| {
+                        run_from(&weak, Work::NotificationPermission(permission));
+                    });
+                }
+                // Hidden `<input type="file">`, opened inside this gesture (`accept="image/*"`
+                // for pictures only, `multiple`); chosen files come back via `Work::Files`.
+                OsRequest::PickFiles {
+                    images_only,
+                    multiple,
+                } => self.files.pick(images_only, multiple),
+                // A `Blob` of the bytes with their type, an `<a download>` with the already
+                // cleaned name, clicked now and its object URL revoked after a delay.
+                OsRequest::Download { name, mime, bytes } => {
+                    files_dom::download(&name, &mime, &bytes);
+                }
             }
         }
         if let Some(text) = effects.copy {
-            dom::copy(&text);
+            let weak = Rc::downgrade(self);
+            dom::copy(&text, move || {
+                run_from(&weak, Work::CopyFailed);
+            });
         }
         if let Some(title) = effects.title {
             dom::set_title(&title);
@@ -536,4 +594,32 @@ fn run_from(shell: &Weak<Shell>, work: Work) -> bool {
     }
     shell.run(work);
     true
+}
+
+#[cfg(feature = "smoke-download")]
+thread_local! {
+    static SMOKE_SHELL: RefCell<Option<Weak<Shell>>> = const { RefCell::new(None) };
+}
+
+/// Off in release builds (`--features smoke-download` only): feeds an `OsRequest::Download`
+/// through the live shell's `carry_out` path so `check/smoke.mjs` can verify real Chromium
+/// downloads before step 11 merges logged-in sessions.
+#[cfg(feature = "smoke-download")]
+#[wasm_bindgen::prelude::wasm_bindgen]
+pub fn smoke_download(name: &str, mime: &str, bytes: &[u8]) {
+    let shell = SMOKE_SHELL.with(|slot| slot.borrow().as_ref().and_then(Weak::upgrade));
+    let Some(shell) = shell else {
+        return;
+    };
+    if shell.stopped() {
+        return;
+    }
+    shell.carry_out(Effects {
+        requests: vec![OsRequest::Download {
+            name: name.to_owned(),
+            mime: mime.to_owned(),
+            bytes: bytes.to_vec(),
+        }],
+        ..Effects::default()
+    });
 }

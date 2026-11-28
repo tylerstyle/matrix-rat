@@ -105,6 +105,7 @@ impl App {
             room_previews: self.room_previews,
             link_previews: self.link_previews,
             notifications: self.notify_mode != crate::notify::NotifyMode::Off,
+            notification_permission: self.notification_permission,
             download_dir: crate::files::display(&self.download_dir()),
             audio_player: self.audio.setting_text(),
             audio_recorder: self.audio.recorder_setting_text(),
@@ -190,6 +191,7 @@ impl App {
         };
         let page = palette.rows.max(1) as isize;
         match (code, mods) {
+            // Keep App::binds in step with any Ctrl/Alt/F-key chord handled here.
             (KeyCode::Char('p'), m) if m == KeyModifiers::CONTROL => self.close_palette(),
             (KeyCode::Up, _) => palette.step(-1),
             (KeyCode::Down, _) => palette.step(1),

@@ -2,6 +2,8 @@
 //! top bar, the address's `?demo`, which links may be opened, where the page may go,
 //! where a panic happened.
 
+use matrix_rat_engine::engine::NotificationPermission;
+
 /// The tab's title while the `window_title` setting is off (and before the app's first
 /// one): `index.html`'s.
 pub const TITLE: &str = "matrix-rat";
@@ -62,6 +64,17 @@ pub fn navigable(url: &str) -> bool {
     url.split_once(':').is_some_and(|(scheme, rest)| {
         scheme.eq_ignore_ascii_case("https") && rest.starts_with("//")
     })
+}
+
+/// What the browser said about notifications: `Notification.permission`, or the answer of
+/// `Notification.requestPermission()` (`"granted"`, `"denied"` or `"default"`). Anything
+/// else, or nothing, is not an answer: it counts as not asked yet.
+pub fn notification_permission(answer: Option<&str>) -> NotificationPermission {
+    match answer {
+        Some("granted") => NotificationPermission::Granted,
+        Some("denied") => NotificationPermission::Denied,
+        _ => NotificationPermission::Default,
+    }
 }
 
 /// The file a panic happened in, without the directories before it: the path of a
@@ -154,6 +167,32 @@ mod tests {
         assert!(!navigable("data:text/html,x"));
         assert!(!navigable("//account.example.org/"));
         assert!(!navigable(""));
+    }
+
+    #[test]
+    fn the_browsers_answer_about_notifications_is_read_as_it_says() {
+        assert_eq!(
+            notification_permission(Some("granted")),
+            NotificationPermission::Granted
+        );
+        assert_eq!(
+            notification_permission(Some("denied")),
+            NotificationPermission::Denied
+        );
+        // Not asked yet, and what is not an answer.
+        for answer in [
+            Some("default"),
+            Some(""),
+            Some("GRANTED"),
+            Some("prompt"),
+            None,
+        ] {
+            assert_eq!(
+                notification_permission(answer),
+                NotificationPermission::Default,
+                "{answer:?}"
+            );
+        }
     }
 
     #[test]

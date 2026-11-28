@@ -75,6 +75,7 @@ impl super::App {
         };
         let page = popup.page.max(1) as isize;
         match (code, mods) {
+            // Keep App::binds in step with any Ctrl/Alt/F-key chord handled here.
             (KeyCode::Up, _) | (KeyCode::Char('p'), KeyModifiers::ALT) => popup.step(-1),
             (KeyCode::Down, _) | (KeyCode::Char('n'), KeyModifiers::CONTROL) => popup.step(1),
             (KeyCode::PageUp, _) => popup.step(-page),

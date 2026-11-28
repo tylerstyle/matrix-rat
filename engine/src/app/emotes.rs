@@ -144,6 +144,7 @@ impl App {
         };
         let page = picker.page.max(1) as isize;
         match (code, mods) {
+            // Keep App::binds in step with any Ctrl/Alt/F-key chord handled here.
             (KeyCode::Up, _) | (KeyCode::Char('p'), KeyModifiers::CONTROL) => picker.step(-1),
             (KeyCode::Down, _) | (KeyCode::Char('n'), KeyModifiers::CONTROL) => picker.step(1),
             (KeyCode::PageUp, _) => picker.step(-page),

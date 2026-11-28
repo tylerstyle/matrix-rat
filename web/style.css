@@ -23,6 +23,7 @@
 html {
   height: 100%;
   background: #16161d;
+  overscroll-behavior: none;
 }
 /* The bar on top, the grid under it filling the rest. (The visual viewport, for a phone's
    keyboard, is step 14's.) */
@@ -32,6 +33,7 @@ body {
   display: flex;
   flex-direction: column;
   overflow: hidden;
+  overscroll-behavior: none;
   background: #16161d;
   color: #dcd7ba;
   /* Emoji and CJK, which DejaVu Sans Mono lacks, come from the system's fonts. */
@@ -66,13 +68,17 @@ body {
   min-height: 0;
   overflow: hidden;
   cursor: default;
+  touch-action: pinch-zoom;
   -webkit-user-select: none;
   user-select: none;
-  /* touch-action (taps, swipes and no overscroll) is step 13's. */
+  -webkit-touch-callout: none;
 }
 #term pre {
   margin: 0;
   font: inherit;
+}
+#file-picker {
+  display: none;
 }
 /* Over the page under the bar (which keeps saying the version) when the app cannot go
    on, or does not start. */
