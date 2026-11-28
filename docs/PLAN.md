@@ -175,6 +175,7 @@ it would ship: the user, 2026-11-20); the plan of 1.1.0 in
 Decided by the user on 2026-11-26, after research the same day. matrix-rat built for the
 browser (WebAssembly) with [ratzilla](https://github.com/ratatui/ratzilla), ratatui's web
 backend, and installable on iOS and Android as a home-screen app (a PWA).
+Phase 2 (1.2.0), in steps: [`WEB-PHASE-2.md`](WEB-PHASE-2.md).
 
 - **What carries over:** drawing (`ui::draw`) and key handling (`App::on_key`) as they are.
   matrix-sdk and matrix-sdk-ui 0.19.1 (and 0.20.0) build for the browser (feature `js`;
