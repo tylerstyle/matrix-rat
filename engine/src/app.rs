@@ -4689,7 +4689,10 @@ impl App {
         // Quit and suspend work everywhere, including behind popups (handy for fetching
         // a password from another program).
         if (self.modal.is_some() || self.help_open)
-            && let Some(action) = self.keymap.lookup_popup_global(code, mods)
+            && let Some(action) = self
+                .keymap
+                .lookup_popup_global(code, mods)
+                .filter(|a| a.available_on(self.platform))
         {
             self.perform(action);
             return;
@@ -4736,12 +4739,14 @@ impl App {
         // Ctrl-C never quits (too easy to hit); it clears the draft instead.
         if (code, mods) == (KeyCode::Char('c'), KeyModifiers::CONTROL) {
             if !self.clear_draft() {
-                let quit = self
-                    .keymap
-                    .label_in(Context::Global, Action::Quit)
-                    .or_else(|| self.keymap.label_for(Action::Quit))
-                    .unwrap_or("Ctrl-Q");
-                self.show_toast(format!("Press {quit} to quit"));
+                if Action::Quit.available_on(self.platform) {
+                    let quit = self
+                        .keymap
+                        .label_in(Context::Global, Action::Quit)
+                        .or_else(|| self.keymap.label_for(Action::Quit))
+                        .unwrap_or("Ctrl-Q");
+                    self.show_toast(format!("Press {quit} to quit"));
+                }
             } else {
                 self.cancel_pending_jump();
             }

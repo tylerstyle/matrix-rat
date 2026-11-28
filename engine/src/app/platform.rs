@@ -500,6 +500,12 @@ fn hidden_actions_absent_from_palette_help_menus_and_key_list_in_browser() {
             app.take_summary_start().is_none(),
             "{action:?} started a summary command"
         );
+
+        // Direct `perform` returns before setting `dirty` (also catches actions
+        // like PauseAudio/SeekAudio that have no visible effect when idle).
+        app.dirty = false;
+        app.perform(action);
+        assert!(!app.dirty, "{action:?} dirtied app on Browser");
     }
 
     // Direct `perform` for `SeekAudio` also stays a no-op with no side effects.
@@ -639,7 +645,7 @@ fn hidden_settings_absent_and_three_rows_reworded_in_browser() {
     assert!(
         Setting::Notifications
             .hint_for(Platform::Browser)
-            .contains("Allow notifications")
+            .contains("Choose Allow (or →)")
     );
     assert!(
         Setting::WindowTitle
@@ -1069,12 +1075,27 @@ fn browser_hides_login_quit_catchup_completion_viewer_external_and_status_play()
     assert!(!web_img.contains("system viewer"), "{web_img}");
     assert!(web_img.contains("Esc close"), "{web_img}");
 
-    // --- L5: Status bar omits "play" hint on Browser for playable media ---
-    // Without an in-app player, Timeline's Open hint would be "Enter play" on Terminal.
-    let status_bar_for_voice = |platform: Platform| {
+    // --- L5 & N1: Status bar omits "play" (and does not fall through to "view" on
+    // videos with a thumbnail) on Browser ---
+    let video_with_thumbnail = |id: &str| {
+        let mut msg = picture_message(id);
+        let key = format!("mxc://example.org/{id}-vid");
+        let source = MediaSource::Plain(key.clone().into());
+        msg.body = "▶ clip.mp4".into();
+        msg.file = Some(Attachment {
+            key,
+            name: "clip.mp4".into(),
+            kind: MediaKind::Video,
+            size: Some(1024 * 1024),
+            source: Box::new(source),
+            audio: None,
+        });
+        msg
+    };
+    let status_bar_for_msg = |platform: Platform, msg: Message| {
         let mut app = App::demo();
         let mut room = Room::new("!room:example.org", "general", RoomKind::Room);
-        room.messages = vec![voice_message("v2")];
+        room.messages = vec![msg];
         app.rooms = vec![room];
         app.active = 0;
         app.set_platform(platform);
@@ -1083,8 +1104,154 @@ fn browser_hides_login_quit_catchup_completion_viewer_external_and_status_play()
         let (_, screen) = render(&mut app, 120, 30);
         screen.lines().last().unwrap_or("").to_owned()
     };
-    let term_last = status_bar_for_voice(Platform::Terminal);
+    // Voice message (no in-app player): "play" on Terminal, absent on Browser.
+    let term_last = status_bar_for_msg(Platform::Terminal, voice_message("v2"));
     assert!(term_last.contains("play"), "{term_last}");
-    let web_last = status_bar_for_voice(Platform::Browser);
+    let web_last = status_bar_for_msg(Platform::Browser, voice_message("v2"));
     assert!(!web_last.contains("play"), "{web_last}");
+    // Video with a thumbnail: "play" on Terminal, neither "play" nor "view" on Browser.
+    let term_vid = status_bar_for_msg(Platform::Terminal, video_with_thumbnail("vid1"));
+    assert!(term_vid.contains("play"), "{term_vid}");
+    let web_vid = status_bar_for_msg(Platform::Browser, video_with_thumbnail("vid1"));
+    assert!(
+        !web_vid.contains("play") && !web_vid.contains("view"),
+        "video with thumbnail must show neither play nor view in Browser:\n{web_vid}"
+    );
+}
+
+#[test]
+fn browser_on_key_omits_ctrl_c_quit_hint_and_does_not_swallow_popup_global_chords() {
+    let ctrl = |c: char| InputEvent::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL));
+
+    // --- Ctrl-C on empty draft: Quit hint on Terminal, silent on Browser ---
+    let mut term = App::demo();
+    term.set_platform(Platform::Terminal);
+    term.on_event(ctrl('c'));
+    assert_eq!(
+        term.toast.as_ref().map(|(t, _)| t.as_str()),
+        Some("Press Ctrl-Q to quit")
+    );
+
+    let mut web = App::demo();
+    web.set_platform(Platform::Browser);
+    web.on_event(ctrl('c'));
+    assert!(
+        web.toast.is_none(),
+        "Ctrl-C on empty draft must not suggest quitting in Browser: {:?}",
+        web.toast
+    );
+    // Ctrl-C still clears a non-empty draft on Browser.
+    web.composer.set_text("hello");
+    web.on_event(ctrl('c'));
+    assert!(web.composer.is_empty());
+    assert!(web.toast.is_none());
+
+    // --- Popup-global Quit/Suspend chords behind a modal ---
+    // Bind Quit to Ctrl-U (which clears a LineEdit query inside a modal) so we can
+    // prove Terminal intercepts it globally while Browser lets the modal handle it.
+    let mut term_modal = App::demo();
+    term_modal.set_platform(Platform::Terminal);
+    term_modal.keymap.apply_rebind(
+        Context::Global,
+        Action::Quit,
+        KeyCode::Char('u'),
+        KeyModifiers::CONTROL,
+    );
+    term_modal.perform(Action::OpenPalette);
+    let Some(Modal::Palette(ref mut p)) = term_modal.modal else {
+        panic!("palette did not open");
+    };
+    p.query.set("hello");
+    term_modal.on_event(ctrl('u'));
+    assert!(term_modal.should_quit());
+    let Some(Modal::Palette(ref p)) = term_modal.modal else {
+        panic!("palette closed unexpectedly");
+    };
+    assert_eq!(p.query.as_str(), "hello");
+
+    let mut web_modal = App::demo();
+    web_modal.set_platform(Platform::Browser);
+    web_modal.keymap.apply_rebind(
+        Context::Global,
+        Action::Quit,
+        KeyCode::Char('u'),
+        KeyModifiers::CONTROL,
+    );
+    web_modal.perform(Action::OpenPalette);
+    let Some(Modal::Palette(ref mut p)) = web_modal.modal else {
+        panic!("palette did not open");
+    };
+    p.query.set("hello");
+    web_modal.on_event(ctrl('u'));
+    assert!(!web_modal.should_quit());
+    let Some(Modal::Palette(ref p)) = web_modal.modal else {
+        panic!("palette closed unexpectedly");
+    };
+    assert_eq!(
+        p.query.as_str(),
+        "",
+        "Ctrl-U bound to Quit must reach the modal instead of being swallowed on Browser"
+    );
+
+    // Same for Suspend (Ctrl-Z default) behind a modal, and Quit behind Help.
+    let mut term_susp = App::demo();
+    term_susp.set_platform(Platform::Terminal);
+    term_susp.perform(Action::OpenSettings);
+    term_susp.on_event(ctrl('z'));
+    assert!(term_susp.suspend_requested);
+
+    let mut web_susp = App::demo();
+    web_susp.set_platform(Platform::Browser);
+    web_susp.keymap.apply_rebind(
+        Context::Global,
+        Action::Suspend,
+        KeyCode::Char('u'),
+        KeyModifiers::CONTROL,
+    );
+    web_susp.perform(Action::OpenPalette);
+    let Some(Modal::Palette(ref mut p)) = web_susp.modal else {
+        panic!("palette did not open");
+    };
+    p.query.set("keep");
+    web_susp.on_event(ctrl('u'));
+    assert!(!web_susp.suspend_requested);
+    let Some(Modal::Palette(ref p)) = web_susp.modal else {
+        panic!("palette closed unexpectedly");
+    };
+    assert_eq!(
+        p.query.as_str(),
+        "",
+        "Ctrl-U bound to Suspend must reach the modal instead of being swallowed on Browser"
+    );
+
+    // Behind the help overlay: Quit bound to `F1` (a popup-global F-key that also closes
+    // Help) quits on Terminal, and falls through to close Help on Browser.
+    let mut term_help = App::demo();
+    term_help.set_platform(Platform::Terminal);
+    term_help.keymap.apply_rebind(
+        Context::Global,
+        Action::Quit,
+        KeyCode::F(1),
+        KeyModifiers::NONE,
+    );
+    term_help.help_open = true;
+    key(&mut term_help, KeyCode::F(1));
+    assert!(term_help.should_quit());
+    assert!(term_help.help_open);
+
+    let mut web_help = App::demo();
+    web_help.set_platform(Platform::Browser);
+    web_help.keymap.apply_rebind(
+        Context::Global,
+        Action::Quit,
+        KeyCode::F(1),
+        KeyModifiers::NONE,
+    );
+    web_help.help_open = true;
+    key(&mut web_help, KeyCode::F(1));
+    assert!(!web_help.should_quit());
+    assert!(
+        !web_help.help_open,
+        "`F1` bound to Quit must fall through to close Help on Browser"
+    );
 }
