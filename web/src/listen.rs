@@ -19,8 +19,17 @@ use crate::keys::{self, KeyDown};
 use crate::pointer;
 use crate::shell::{Shell, Work};
 
-/// The button pressed on the grid and the cell it was last at, while it is held.
-type Held = Cell<Option<(MouseButton, (u16, u16))>>;
+/// A press on the grid, while it is held: the pointer, its button and the cell it was
+/// last at.
+#[derive(Clone, Copy)]
+struct Press {
+    pointer: i32,
+    button: MouseButton,
+    cell: (u16, u16),
+}
+
+/// The press being dragged; other pointers wait until it ends.
+type Held = Cell<Option<Press>>;
 
 /// Adds `handler` as the listener of `kind` on `target`, for the page's whole life.
 fn on(
@@ -98,10 +107,24 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
     })?;
     on(&term, "pointercancel", {
         let held = held.clone();
-        move |_| held.set(None)
+        move |event| {
+            if let Some(event) = event.dyn_ref::<PointerEvent>()
+                && pressed(&held, event).is_some()
+            {
+                held.set(None);
+            }
+        }
     })?;
-    // A right click opens the app's menu, not the browser's.
-    on(&term, "contextmenu", |event| event.prevent_default())?;
+    // A right click opens the app's menu, not the browser's (the browser's again once
+    // the app is closed).
+    on(&term, "contextmenu", {
+        let shell = shell.clone();
+        move |event| {
+            if !shell.stopped() {
+                event.prevent_default();
+            }
+        }
+    })?;
     on_active(&term, "wheel", {
         let (shell, term) = (shell.clone(), term.clone());
         move |event| {
@@ -191,8 +214,21 @@ fn is_touch(event: &PointerEvent) -> bool {
     event.pointer_type() == "touch"
 }
 
+/// The press held, if `event` is its pointer's.
+fn pressed(held: &Held, event: &PointerEvent) -> Option<Press> {
+    held.get()
+        .filter(|press| press.pointer == event.pointer_id())
+}
+
 fn pointer_down(shell: &Rc<Shell>, term: &Element, held: &Held, event: &PointerEvent) {
     if is_touch(event) || shell.stopped() {
+        return;
+    }
+    // Another pointer is dragging (a pen beside the mouse): this one waits.
+    if held
+        .get()
+        .is_some_and(|press| press.pointer != event.pointer_id())
+    {
         return;
     }
     let Some(button) = pointer::button(event.button()) else {
@@ -207,13 +243,18 @@ fn pointer_down(shell: &Rc<Shell>, term: &Element, held: &Held, event: &PointerE
     // No selection of the grid's text, no focus moved; the drag stays ours when the
     // pointer leaves the grid.
     event.prevent_default();
-    let _ = term.set_pointer_capture(event.pointer_id());
-    held.set(Some((button, cell)));
+    let pointer = event.pointer_id();
+    let _ = term.set_pointer_capture(pointer);
+    held.set(Some(Press {
+        pointer,
+        button,
+        cell,
+    }));
     shell.run(mouse(MouseEventKind::Down(button), cell, event));
 }
 
 fn pointer_move(shell: &Rc<Shell>, term: &Element, held: &Held, event: &PointerEvent) {
-    let Some((button, last)) = held.get() else {
+    let Some(press) = pressed(held, event) else {
         return;
     };
     let Some(cell) = shell
@@ -223,22 +264,23 @@ fn pointer_move(shell: &Rc<Shell>, term: &Element, held: &Held, event: &PointerE
         return;
     };
     // A drag is told cell by cell, as a terminal reports it.
-    if cell == last {
+    if cell == press.cell {
         return;
     }
-    held.set(Some((button, cell)));
-    shell.run(mouse(MouseEventKind::Drag(button), cell, event));
+    held.set(Some(Press { cell, ..press }));
+    shell.run(mouse(MouseEventKind::Drag(press.button), cell, event));
 }
 
 fn pointer_up(shell: &Rc<Shell>, term: &Element, held: &Held, event: &PointerEvent) {
-    let Some((button, last)) = held.take() else {
+    let Some(press) = pressed(held, event) else {
         return;
     };
+    held.set(None);
     let cell = shell
         .grid(term)
         .and_then(|grid| grid.cell_near(event.client_x().into(), event.client_y().into()))
-        .unwrap_or(last);
-    shell.run(mouse(MouseEventKind::Up(button), cell, event));
+        .unwrap_or(press.cell);
+    shell.run(mouse(MouseEventKind::Up(press.button), cell, event));
 }
 
 /// One step of the wheel over the grid. With Ctrl it is the browser's zoom.
