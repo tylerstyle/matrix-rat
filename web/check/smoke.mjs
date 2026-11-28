@@ -179,6 +179,26 @@ class Page {
     await this.cmd("Input.dispatchKeyEvent", { type: text ? "keyDown" : "rawKeyDown", text, ...common });
     await this.cmd("Input.dispatchKeyEvent", { type: "keyUp", ...common });
   }
+  async tap(x, y, id = 1) {
+    await this.cmd("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x, y, id }] });
+    await sleep(40);
+    await this.cmd("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+  }
+  async longPress(x, y, holdMs = 600, id = 2) {
+    await this.cmd("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x, y, id }] });
+    await sleep(holdMs);
+    await this.cmd("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+  }
+  async swipe(x, startY, endY, steps = 10, id = 3) {
+    await this.cmd("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x, y: startY, id }] });
+    for (let i = 1; i <= steps; i++) {
+      const y = startY + ((endY - startY) * i) / steps;
+      await sleep(15);
+      await this.cmd("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x, y, id }] });
+    }
+    await sleep(15);
+    await this.cmd("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+  }
   title() {
     return this.eval("document.title");
   }
@@ -267,9 +287,26 @@ const demoUrl = new URL("?demo", pageUrl).href;
   await page.key("Escape", "Escape", 27);
   ok("Escape closes it", await page.waitGone("This help"));
 
-  // A chord: Ctrl-P opens the palette (and the browser does not print).
+  // Track defaultPrevented on bubble-phase keydown (after the shell's document listener).
+  // Record the app's exact defaultPrevented decision first, then stop unprevented Ctrl
+  // browser shortcuts (reload, find bar, DevTools inspector) from disrupting the rest of
+  // this test page.
+  await page.eval(`(() => {
+    window.__keys = [];
+    window.addEventListener("keydown", (e) => {
+      window.__keys.push({ key: e.key, ctrl: e.ctrlKey, prevented: e.defaultPrevented });
+      if (!e.defaultPrevented && e.ctrlKey) e.preventDefault();
+    });
+    return true;
+  })()`);
+  const lastKey = () => page.eval("window.__keys.at(-1) ?? null");
+
+  // Chords bound in the browser: Ctrl-P, Ctrl-F and Ctrl-K reach the app with defaultPrevented.
   await page.key("p", "KeyP", 80, 2);
-  ok("Ctrl-P reaches the app: the palette", await page.waitText("Command palette"));
+  const ctrlP = await lastKey();
+  ok("Ctrl-P reaches the app with defaultPrevented: the palette",
+    (await page.waitText("Command palette")) && ctrlP?.prevented === true,
+    `prevented=${ctrlP?.prevented}`);
   // Typed into the palette: "quit" finds no Quit.
   for (const [ch, code, keyCode] of [["q", "KeyQ", 81], ["u", "KeyU", 85], ["i", "KeyI", 73], ["t", "KeyT", 84]]) {
     await page.key(ch, code, keyCode, 0, ch);
@@ -281,11 +318,85 @@ const demoUrl = new URL("?demo", pageUrl).href;
   await page.screenshot("3-palette.png");
   await page.key("Escape", "Escape", 27);
   await page.waitGone("Command palette");
-  // Ctrl-Q reaches the app, which does not quit in the browser.
+
+  await page.key("f", "KeyF", 70, 2);
+  const ctrlF = await lastKey();
+  ok("Ctrl-F reaches the app with defaultPrevented: find in room",
+    (await page.waitText("Enter older")) && ctrlF?.prevented === true,
+    `prevented=${ctrlF?.prevented}`);
+  await page.key("Escape", "Escape", 27);
+  await page.waitGone("Enter older");
+
+  // Paste reaches the composer while the grid takes keys (focus is on the composer).
+  // Ctrl-V itself must not be prevented so the browser fires the paste event.
+  await page.key("v", "KeyV", 86, 2);
+  const ctrlV = await lastKey();
+  ok("Ctrl-V stays the browser's (default not prevented)", ctrlV?.prevented === false,
+    `prevented=${ctrlV?.prevented}`);
+  const pasteResult = await page.eval(`(() => {
+    const dt = new DataTransfer();
+    dt.setData("text/plain", "pasted-from-smoke");
+    const ev = new ClipboardEvent("paste", { clipboardData: dt, bubbles: true, cancelable: true });
+    document.dispatchEvent(ev);
+    return ev.defaultPrevented;
+  })()`);
+  const pasted = await page.waitText("pasted-from-smoke", 5000);
+  ok("paste reaches the composer", pasted && pasteResult === true, `prevented=${pasteResult}`);
+  // Ctrl-Shift-C (DevTools inspector) must stay the browser's and NOT clear the draft.
+  await page.key("C", "KeyC", 67, 2 | 8);
+  const ctrlShiftC = await lastKey();
+  await sleep(150);
+  ok("Ctrl-Shift-C stays the browser's and keeps the draft",
+    ctrlShiftC?.prevented === false && (await page.text()).includes("pasted-from-smoke"),
+    `prevented=${ctrlShiftC?.prevented}`);
+  // Clear the draft with Ctrl-C (which is bound while the draft is non-empty).
+  await page.key("c", "KeyC", 67, 2);
+  const ctrlC = await lastKey();
+  ok("Ctrl-C clears a non-empty draft",
+    (await page.waitGone("pasted-from-smoke", 5000)) && ctrlC?.prevented === true,
+    `prevented=${ctrlC?.prevented}`);
+  // Ctrl-Shift-K (Firefox Web Console) must stay the browser's and NOT focus the filter.
+  await page.key("K", "KeyK", 75, 2 | 8);
+  const ctrlShiftK = await lastKey();
+  ok("Ctrl-Shift-K stays the browser's (default not prevented)",
+    ctrlShiftK?.prevented === false,
+    `prevented=${ctrlShiftK?.prevented}`);
+
+  await page.key("k", "KeyK", 75, 2);
+  const ctrlK = await lastKey();
+  for (const [ch, code, keyCode] of [["r", "KeyR", 82], ["u", "KeyU", 85], ["s", "KeyS", 83], ["t", "KeyT", 84]]) {
+    await page.key(ch, code, keyCode, 0, ch);
+  }
+  const filtered = await page.waitFor((t) => t.includes("rust") && !t.includes("off-topic"), "room filter narrowed to rust", 5000);
+  ok("Ctrl-K reaches the app with defaultPrevented: room filter",
+    filtered && ctrlK?.prevented === true,
+    `prevented=${ctrlK?.prevented}`);
+  await page.key("Escape", "Escape", 27);
+  await page.waitText("off-topic");
+
+  // Chords the browser keeps: Ctrl-G (hidden SearchEverywhere), Ctrl-R (reload), Ctrl-Q (hidden Quit).
+  await page.key("g", "KeyG", 71, 2);
+  const ctrlG = await lastKey();
+  await sleep(250);
+  const afterG = await page.text();
+  ok("Ctrl-G stays the browser's (default not prevented, no search all rooms)",
+    ctrlG?.prevented === false && !afterG.includes("Search all rooms"),
+    `prevented=${ctrlG?.prevented}`);
+
+  await page.key("r", "KeyR", 82, 2);
+  const ctrlR = await lastKey();
+  await sleep(250);
+  ok("Ctrl-R stays the browser's (default not prevented)",
+    ctrlR?.prevented === false && (await page.text()).includes("Rooms"),
+    `prevented=${ctrlR?.prevented}`);
+
   await page.key("q", "KeyQ", 81, 2);
-  await sleep(500);
+  const ctrlQ = await lastKey();
+  await sleep(300);
   const still = await page.overlay();
-  ok("Ctrl-Q does not close the app", !still.shown && (await page.text()).includes("Rooms"));
+  ok("Ctrl-Q stays the browser's and does not close the app",
+    ctrlQ?.prevented === false && !still.shown && (await page.text()).includes("Rooms"),
+    `prevented=${ctrlQ?.prevented}`);
 
   // "Allow notifications" in the settings asks the browser, inside the click.
   await page.eval(`(() => { window.__asked = [];
@@ -334,22 +445,113 @@ const demoUrl = new URL("?demo", pageUrl).href;
   const back = await page.waitGeometry((x) => x.columns === g.columns && x.rows === g.rows && fits(x));
   ok("and back", back.columns === g.columns && back.rows === g.rows && fits(back), sizeNote(back));
 
-  // The wheel over the messages scrolls them: in a small window, where the messages of
-  // #rust do not fit.
+  // The wheel over the messages scrolls them in pixel mode (deltaMode === 0): in a small
+  // window, where the messages of #rust do not fit.
   await page.size(720, 420);
   const small = await page.waitGeometry((x) => x.rows < 24 && fits(x));
   const rust = await page.find(" rust", 0, 25);
   if (rust) await page.click(rust[0] + small.cellW * 2, rust[1]);
   await page.waitFor((t) => t.split("\n")[0].includes("#rust"), "#rust opened");
   await sleep(300);
+  await page.eval(`(() => {
+    window.__wheels = [];
+    document.getElementById("term").addEventListener("wheel", (e) => {
+      window.__wheels.push({ mode: e.deltaMode, dy: e.deltaY, prevented: e.defaultPrevented });
+    });
+    return true;
+  })()`);
   const before = await page.text();
   const [x, y] = [small.term.left + small.columns * small.cellW * 0.7, small.term.top + small.rows * small.cellH * 0.4];
   for (let i = 0; i < 3; i++) {
     await page.cmd("Input.dispatchMouseEvent", { type: "mouseWheel", x, y, deltaX: 0, deltaY: -100 });
   }
   const scrolled = await page.waitFor((t) => t !== before, "the messages to scroll", 5000);
-  ok("the wheel reaches the app: the messages scroll", scrolled, sizeNote(small));
+  const wheels = await page.eval("window.__wheels");
+  const pixelWheel = wheels.length >= 3 && wheels.every((w) => w.mode === 0 && w.prevented === true);
+  ok("the wheel in pixel mode scrolls the messages", scrolled && pixelWheel,
+    `${sizeNote(small)}, ${wheels.length} events, mode=${wheels[0]?.mode ?? "-"}`);
   await page.screenshot("6-wheel.png");
+}
+
+// --- 2b. Touch: tap selects, long press opens context menu, swipe scrolls, page fixed --
+
+{
+  const page = await Page.open("touch", demoUrl, 720, 420);
+  await page.cmd("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 2 });
+  await page.waitText("Rooms");
+  const g = await page.waitGeometry((x) => x.rows > 0 && fits(x));
+
+  const css = await page.eval(`(() => {
+    const term = getComputedStyle(document.getElementById("term"));
+    const body = getComputedStyle(document.body);
+    return { touchAction: term.touchAction, overscroll: body.overscrollBehavior };
+  })()`);
+  ok("CSS locks overscroll and keeps pinch-zoom on #term",
+    css.touchAction === "pinch-zoom" && css.overscroll === "none",
+    `touch-action=${css.touchAction}, overscroll=${css.overscroll}`);
+
+  // Tap on #rust in the room list opens it.
+  const rust = await page.find(" rust", 0, 25);
+  if (rust) await page.tap(rust[0] + g.cellW * 2, rust[1], 1);
+  const openedRust = !!rust && (await page.waitFor((t) => t.split("\n")[0].includes("#rust"), "#rust tapped open"));
+
+  // Find a visible message line in the timeline (to the right of the sidebar) and tap it to select.
+  const msgPoint = await page.eval(`(() => {
+    const g = ${GRID}; if (!g) return null;
+    const rows = [...g.children];
+    for (let r = 3; r < rows.length - 5; r++) {
+      const cells = [...rows[r].children];
+      for (let c = 26; c < cells.length - 4; c++) {
+        if ((cells[c].textContent || "").trim().length > 0) {
+          const rect = cells[c].getBoundingClientRect();
+          return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2, row: r, col: c,
+            bg: getComputedStyle(cells[c]).backgroundColor };
+        }
+      }
+    }
+    return null;
+  })()`);
+  let selected = false;
+  if (msgPoint) {
+    await page.tap(msgPoint.x, msgPoint.y, 2);
+    for (let i = 0; i < 30; i++) {
+      await sleep(100);
+      const nowBg = await page.eval(`(() => {
+        const g = ${GRID};
+        const cell = g?.children[${msgPoint.row}]?.children[${msgPoint.col}];
+        return cell ? getComputedStyle(cell).backgroundColor : null;
+      })()`);
+      if (nowBg && nowBg !== msgPoint.bg) {
+        selected = true;
+        break;
+      }
+    }
+  }
+  ok("touch tap selects a room and a message", openedRust && selected,
+    msgPoint ? `row ${msgPoint.row} col ${msgPoint.col}` : "no message cell");
+
+  // Long press (600 ms) on the message opens the context menu.
+  const beforeMenu = await page.text();
+  if (msgPoint) {
+    await page.longPress(msgPoint.x, msgPoint.y, 600, 3);
+  }
+  const menuOpened = !!msgPoint && (await page.waitFor((t) => t.includes("Reply") && t.includes("Copy"), "context menu after long press", 5000));
+  ok("touch long press opens the context menu", menuOpened);
+  await page.screenshot("6b-long-press.png");
+  await page.key("Escape", "Escape", 27);
+  await page.waitFor((t) => t === beforeMenu, "context menu closed", 5000);
+
+  // Vertical swipe down scrolls toward older messages while the page never scrolls.
+  const beforeSwipe = await page.text();
+  const swipeX = g.term.left + g.columns * g.cellW * 0.7;
+  const startY = g.term.top + g.rows * g.cellH * 0.25;
+  const endY = startY + g.cellH * 8;
+  await page.swipe(swipeX, startY, endY, 10, 4);
+  const swiped = await page.waitFor((t) => t !== beforeSwipe, "messages to scroll on swipe", 5000);
+  const offset = await page.eval("({ x: window.scrollX, y: window.scrollY })");
+  ok("touch swipe scrolls the messages and keeps page scroll offset at 0",
+    swiped && offset.x === 0 && offset.y === 0,
+    `scroll=(${offset.x},${offset.y})`);
 }
 
 // --- 3. In a frame: refused ----------------------------------------------------------

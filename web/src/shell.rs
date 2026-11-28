@@ -22,8 +22,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use matrix_rat_engine::engine::{
-    App, ColorScheme, Config, InputEvent, Instant, MissedTickBehavior, NothingHere, OsRequest,
-    Platform, Storage, draw, interval, sleep_until,
+    App, ColorScheme, Config, InputEvent, Instant, KeyEvent, MissedTickBehavior, NothingHere,
+    OsRequest, Platform, Storage, draw, interval, sleep_until,
 };
 use ratzilla::CellSized;
 use ratzilla::DomBackend;
@@ -166,6 +166,11 @@ impl Shell {
     /// Whether nothing more is to be done: the app quit, or the module stopped.
     pub(crate) fn stopped(&self) -> bool {
         self.closed.get() || STOPPED.load(Ordering::Relaxed)
+    }
+
+    /// Whether the app handles `key` in its current screen (docs/WEB-PHASE-2.md §2).
+    pub(crate) fn binds(&self, key: KeyEvent) -> bool {
+        self.app.try_borrow().is_ok_and(|app| app.binds(key))
     }
 
     /// Does `work` now, or, if other work is under way (a DOM call of its effects fired
