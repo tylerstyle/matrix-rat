@@ -336,6 +336,9 @@ impl Shell {
                 // (`accept="image/*"` for pictures only, `multiple`); what is chosen goes
                 // to `App::on_files`.
                 OsRequest::PickFiles { .. } => dom::log_kind("picking files comes later"),
+                // Step 16: a `Blob` of the bytes with their type, an `<a download>` with
+                // the name, clicked inside this gesture, its object URL revoked after.
+                OsRequest::Download { .. } => dom::log_kind("downloading comes later"),
             }
         }
         if let Some(text) = effects.copy {
