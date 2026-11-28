@@ -67,6 +67,10 @@ pub struct Update {
     sending: bool,
     /// The page is loading again.
     reloading: bool,
+    /// A new worker took this page over while something was being sent, and then the app
+    /// stopped: the bar offers Reload again (no reload on its own after a panic), and
+    /// Reload then loads the page at once.
+    held_reload: bool,
 }
 
 impl Update {
@@ -75,7 +79,26 @@ impl Update {
     pub fn waiting(&mut self) -> Step {
         self.waiting = true;
         self.told = false;
+        self.held_reload = false;
         self.next()
+    }
+
+    /// The app stopped (a panic, or it quit): nothing is being sent any more, and no
+    /// piece of work will say so. An update that waited for sending to end is offered
+    /// again instead of going on by itself (a build that panics at every start must not
+    /// reload in a loop); Reload goes ahead at once.
+    pub fn stopped(&mut self) {
+        let was_sending = std::mem::replace(&mut self.sending, false);
+        if self.reloading || !was_sending {
+            return;
+        }
+        self.chosen = false;
+        self.told = false;
+        if self.taken_over {
+            self.taken_over = false;
+            self.waiting = true;
+            self.held_reload = true;
+        }
     }
 
     /// Reload was chosen in the bar.
@@ -119,7 +142,7 @@ impl Update {
         if self.reloading || self.sending {
             return Step::Wait;
         }
-        if self.taken_over {
+        if self.taken_over || (self.chosen && self.held_reload) {
             self.reloading = true;
             return Step::Reload;
         }
@@ -218,6 +241,69 @@ mod tests {
         assert_eq!(update.choose(), Step::Activate);
         // The one told was replaced by a newer build before it took over.
         assert_eq!(update.waiting(), Step::Activate);
+        assert_eq!(update.prompt(), Prompt::Updating);
+    }
+
+    #[test]
+    fn a_stop_while_sending_offers_a_chosen_update_again() {
+        let mut update = Update::default();
+        update.sending(true);
+        update.waiting();
+        assert_eq!(update.choose(), Step::Wait);
+        assert_eq!(update.prompt(), Prompt::AfterSending);
+        // The app panics: nothing will say that sending is over.
+        update.stopped();
+        assert_eq!(update.prompt(), Prompt::Offer);
+        assert_eq!(update.prompt().button(), Some("Reload"));
+        // Reload now goes ahead at once, and the page loads again once.
+        assert_eq!(update.choose(), Step::Activate);
+        assert_eq!(update.taken_over(), Step::Reload);
+        assert_eq!(update.taken_over(), Step::Wait);
+    }
+
+    #[test]
+    fn a_stop_while_another_tabs_update_waits_does_not_reload_by_itself() {
+        let mut update = Update::default();
+        update.sending(true);
+        assert_eq!(update.taken_over(), Step::Wait);
+        assert_eq!(update.prompt(), Prompt::AfterSending);
+        // No reload on its own after a panic: a build that panics at start would loop.
+        update.stopped();
+        assert_eq!(update.prompt(), Prompt::Offer);
+        // The worker already controls the page: Reload loads it, there is nothing to tell.
+        assert_eq!(update.choose(), Step::Reload);
+        assert_eq!(update.prompt(), Prompt::Updating);
+        assert_eq!(update.choose(), Step::Wait);
+    }
+
+    #[test]
+    fn a_stop_clears_sending_whatever_was_waiting() {
+        let mut update = Update::default();
+        update.sending(true);
+        update.stopped();
+        assert_eq!(update.prompt(), Prompt::Nothing);
+        // An update found afterwards is offered and goes ahead on Reload.
+        assert_eq!(update.waiting(), Step::Wait);
+        assert_eq!(update.choose(), Step::Activate);
+
+        // With an update waiting (not chosen) it stays offered.
+        let mut offered = Update::default();
+        offered.sending(true);
+        offered.waiting();
+        offered.stopped();
+        assert_eq!(offered.prompt(), Prompt::Offer);
+        assert_eq!(offered.choose(), Step::Activate);
+    }
+
+    #[test]
+    fn a_stop_leaves_an_update_that_is_going_ahead_alone() {
+        let mut update = Update::default();
+        update.waiting();
+        assert_eq!(update.choose(), Step::Activate);
+        update.stopped();
+        assert_eq!(update.prompt(), Prompt::Updating);
+        assert_eq!(update.taken_over(), Step::Reload);
+        update.stopped();
         assert_eq!(update.prompt(), Prompt::Updating);
     }
 }

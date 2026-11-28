@@ -361,6 +361,8 @@ impl Shell {
             app.shut_down_worker();
         }
         dom::show_stopped("Closed. Reload to start again.");
+        // Nothing is sent any more: the update prompt does not wait for it.
+        service_worker::on_stopped();
     }
 
     /// The grid as it is on the page now, for the pointer's cell.

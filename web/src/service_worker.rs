@@ -9,6 +9,7 @@
 //! work, [`sending`]).
 
 use std::cell::{Cell, RefCell};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use js_sys::Reflect;
@@ -44,10 +45,24 @@ thread_local! {
     static FOLLOWED: RefCell<Option<ServiceWorker>> = const { RefCell::new(None) };
 }
 
+/// The start's gate is passed (the page is not framed and it starts): the worker may be
+/// registered, also from the panic hook if the start panics before it gets there.
+static REGISTER_ALLOWED: AtomicBool = AtomicBool::new(false);
+/// [`register`] has run: it never runs twice (the panic hook may ask after the start did).
+static REGISTERED: AtomicBool = AtomicBool::new(false);
+
+/// Lets [`on_stopped`] register the worker, from here on.
+pub(crate) fn allow_register() {
+    REGISTER_ALLOWED.store(true, Ordering::Relaxed);
+}
+
 /// Registers the worker, once the app has started; never waited for. Where the browser
 /// has no service workers (plain http anywhere but on this machine, some private
 /// windows), the app runs as before, only not offline.
 pub(crate) fn register() {
+    if REGISTERED.swap(true, Ordering::Relaxed) {
+        return;
+    }
     let Some(container) = container() else {
         dom::log_kind("no service worker here: the app is not kept for offline use");
         return;
@@ -82,7 +97,11 @@ pub(crate) fn register() {
             dom::log_kind("the service worker could not be registered");
             return;
         };
-        REGISTRATION.with(|kept| *kept.borrow_mut() = Some(registration.clone()));
+        REGISTRATION.with(|kept| {
+            if let Ok(mut kept) = kept.try_borrow_mut() {
+                *kept = Some(registration.clone());
+            }
+        });
         if controlled {
             watch(&registration);
         }
@@ -93,6 +112,28 @@ pub(crate) fn register() {
 /// Whether something is being sent: after every piece of the app's work.
 pub(crate) fn sending(sending: bool) {
     act(|update| update.sending(sending));
+}
+
+/// The app stopped (a panic, or it quit): no piece of work will say that sending is
+/// over, so the bar must not wait for it, and Reload activates at once (it never reloads
+/// by itself here: a build that panics at every start would loop). If the start panicked
+/// before the worker was registered, it is registered now, so that a build that mends it
+/// is still offered in the bar. Never panics itself: a state that is borrowed is left as
+/// it is.
+pub(crate) fn on_stopped() {
+    let prompt = UPDATE.with(|update| {
+        let mut update = update.try_borrow_mut().ok()?;
+        update.stopped();
+        Some(update.prompt())
+    });
+    if let Some(prompt) = prompt
+        && SHOWN.replace(prompt) != prompt
+    {
+        show(prompt);
+    }
+    if REGISTER_ALLOWED.load(Ordering::Relaxed) {
+        register();
+    }
 }
 
 /// `navigator.serviceWorker`, where there is one (a secure context; not every private
@@ -188,11 +229,15 @@ async fn check_now_and_then(registration: ServiceWorkerRegistration) {
 
 /// Changes what is known, shows it, and does the next step.
 fn act(change: impl FnOnce(&mut Update) -> Step) {
-    let (step, prompt) = UPDATE.with(|update| {
-        let mut update = update.borrow_mut();
+    // Never a second panic from here (the panic hook calls in): a state that is
+    // borrowed is left alone.
+    let Some((step, prompt)) = UPDATE.with(|update| {
+        let mut update = update.try_borrow_mut().ok()?;
         let step = change(&mut update);
-        (step, update.prompt())
-    });
+        Some((step, update.prompt()))
+    }) else {
+        return;
+    };
     if SHOWN.replace(prompt) != prompt {
         show(prompt);
     }
@@ -224,10 +269,11 @@ fn show(prompt: Prompt) {
 /// Tells the waiting build to take over.
 fn activate() {
     let waiting = REGISTRATION.with(|registration| {
-        registration
-            .borrow()
-            .as_ref()
-            .and_then(ServiceWorkerRegistration::waiting)
+        registration.try_borrow().ok().and_then(|registration| {
+            registration
+                .as_ref()
+                .and_then(ServiceWorkerRegistration::waiting)
+        })
     });
     let told =
         waiting.is_some_and(|worker| worker.post_message(&JsValue::from_str("activate")).is_ok());

@@ -34,6 +34,8 @@ pub fn start() {
         );
         return;
     }
+    // From here the worker may be registered, even if the start panics (the hook does).
+    service_worker::allow_register();
     wasm_bindgen_futures::spawn_local(async {
         // ratzilla measures a cell when the grid is made: in the bundled font.
         dom::fonts_loaded().await;
@@ -43,6 +45,7 @@ pub fn start() {
             STOPPED.store(true, Ordering::Relaxed);
             dom::log_kind(kind);
             dom::show_stopped("matrix-rat could not start.");
+            service_worker::on_stopped();
         }
         // After the start, never before it: the worker keeps the build's files for a
         // start without the network, and offers a new build in the bar. Also after a
@@ -68,5 +71,7 @@ fn install_panic_hook() {
             None => dom::log_kind("stopped by a panic"),
         }
         dom::show_stopped("matrix-rat stopped.");
+        // The bar does not wait for sending to end; a waiting build is still offered.
+        service_worker::on_stopped();
     }));
 }
