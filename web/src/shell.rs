@@ -23,7 +23,7 @@ use std::time::Duration;
 
 use matrix_rat_engine::engine::{
     App, ColorScheme, Config, InputEvent, Instant, MissedTickBehavior, NothingHere, OsRequest,
-    Storage, draw, interval, sleep_until,
+    Platform, Storage, draw, interval, sleep_until,
 };
 use ratzilla::CellSized;
 use ratzilla::DomBackend;
@@ -127,7 +127,10 @@ impl Shell {
             None,
             dom::color_scheme(),
         );
-        // Step 4: the browser platform (hidden actions and settings, its wording).
+        // The browser: once, before the first event. It hides what the browser cannot
+        // do (Quit, Suspend, the editor, the players, search everywhere, …) and the
+        // settings that mean nothing here, and words the rest for it.
+        app.set_platform(Platform::Browser);
         // The browser reports Shift-Enter and every modifier.
         app.set_keyboard_enhanced(true);
         // The demo, as `matrix-rat --demo`: nothing it changes is written (the
@@ -326,6 +329,10 @@ impl Shell {
                 OsRequest::RaiseWindow(_) => dom::raise(),
                 // There is no cache of icon files in the browser.
                 OsRequest::ClearNoticeIcons => {}
+                // Step 18: `Notification.requestPermission()`, inside this gesture.
+                OsRequest::RequestNotificationPermission => {
+                    dom::log_kind("notifications are not asked for yet");
+                }
             }
         }
         if let Some(text) = effects.copy {
@@ -339,8 +346,8 @@ impl Shell {
         }
     }
 
-    /// The app quit (Quit is not offered in the browser, step 4; if it comes anyway):
-    /// the worker is told to stop, and the page says how to start again.
+    /// The app quit (Quit is not offered in the browser; if it comes anyway): the worker
+    /// is told to stop, and the page says how to start again.
     fn close(&self) {
         if self.closed.replace(true) {
             return;
