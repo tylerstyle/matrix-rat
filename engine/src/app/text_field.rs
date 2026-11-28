@@ -178,12 +178,6 @@ impl App {
     /// in focus or none at all; `None` while the help or the picture viewer is open
     /// (they cover the composer); else the room filter with the room list, and the
     /// composer with the composer and with the messages (not focused then).
-    /// Whether a text field currently accepts typing, without cloning any field text
-    /// (including secrets).
-    pub(super) fn has_text_focus(&self) -> bool {
-        self.focused_text().is_some()
-    }
-
     pub fn text_focus(&self) -> Option<TextFocus> {
         Some(match self.focused_text()? {
             Focused::Composer { focused } => TextFocus {
@@ -221,6 +215,12 @@ impl App {
                 focused: true,
             },
         })
+    }
+
+    /// Whether a text field currently accepts typing, without cloning any field text
+    /// (including secrets).
+    pub(super) fn has_text_focus(&self) -> bool {
+        self.focused_text().is_some()
     }
 
     /// Where a typed key would go, with what the shell shows for it. A popup's field
