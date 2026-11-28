@@ -19,11 +19,13 @@ clap = { version = "4", features = ["derive"] }
 tokio = { workspace = true, features = ["rt"] }
 tracing.workspace = true
 
-# The terminal app (this package, src/main.rs) and its engine (engine/: the app, the
-# drawing, the Matrix worker, the terminal shell, `serve`), docs/WEB-PHASE-2.md §1. At the
-# root, `cargo build`, `cargo run` and `cargo test` mean the default members.
+# The terminal app (this package, src/main.rs), its engine (engine/: the app, the
+# drawing, the Matrix worker, the terminal shell, `serve`) and the web app (web/: the
+# browser's shell around the engine), docs/WEB-PHASE-2.md §1. At the root, `cargo build`,
+# `cargo run` and `cargo test` mean the default members: the terminal app and its engine,
+# never the web app (which trunk builds in web/).
 [workspace]
-members = [".", "engine"]
+members = [".", "engine", "web"]
 default-members = [".", "engine"]
 resolver = "3"
 
@@ -59,3 +61,14 @@ opt-level = 1
 lto = "fat"
 codegen-units = 1
 strip = true
+
+# The browser's wasm (web/: `trunk build --release --cargo-profile web`): the release
+# profile, optimised for size, since the page downloads it. The terminal's release
+# profile stays as it is. Only the debug info is stripped: `strip = true` also takes the
+# wasm's `target_features` section, without which wasm-bindgen and wasm-opt do not know
+# the features rustc used (bulk memory), and wasm-opt refuses the module. wasm-opt drops
+# the names and the rest.
+[profile.web]
+inherits = "release"
+opt-level = "z"
+strip = "debuginfo"

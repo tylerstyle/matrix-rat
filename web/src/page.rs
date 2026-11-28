@@ -1,0 +1,112 @@
+//! The page's own words and checks, apart from the DOM so they are tested natively: the
+//! top bar, the address's `?demo`, which links may be opened, where a panic happened.
+
+/// The tab's title while the `window_title` setting is off (and before the app's first
+/// one): `index.html`'s.
+pub const TITLE: &str = "matrix-rat";
+
+/// The top bar's text: the name and the version, and for a preview build its commit
+/// (`<meta name="preview">`, written by the build: "matrix-rat 1.2.0 · preview 1a2b3c4").
+pub fn bar_text(version: &str, preview: Option<&str>) -> String {
+    match preview.map(str::trim).filter(|commit| !commit.is_empty()) {
+        Some(commit) => format!("matrix-rat {version} · preview {commit}"),
+        None => format!("matrix-rat {version}"),
+    }
+}
+
+/// Whether the address asks for the demo: `?demo` among its parameters (`location.search`,
+/// with its `?`).
+pub fn wants_demo(search: &str) -> bool {
+    search
+        .strip_prefix('?')
+        .unwrap_or(search)
+        .split('&')
+        .any(|parameter| parameter == "demo" || parameter.starts_with("demo="))
+}
+
+/// Whether a link may be opened in a new tab: only `https:`, `http:` and `mailto:`
+/// (§2's table). Anything else (`javascript:`, `data:`, a file's path) is not.
+pub fn openable(url: &str) -> bool {
+    let Some((scheme, _)) = url.trim_start().split_once(':') else {
+        return false;
+    };
+    ["https", "http", "mailto"]
+        .iter()
+        .any(|allowed| scheme.eq_ignore_ascii_case(allowed))
+}
+
+/// The file a panic happened in, without the directories before it: the path of a
+/// dependency's file starts with the home directory of whoever built it (as the
+/// terminal's panic hook has it, `shell::terminal::place`).
+pub fn place(file: &str) -> &str {
+    if !file.starts_with('/') {
+        return file;
+    }
+    // `…/registry/src/<index>/<crate>-<version>/src/…`: from the crate on.
+    if let Some((_, rest)) = file.split_once("/registry/src/") {
+        return rest.split_once('/').map_or(rest, |(_, rest)| rest);
+    }
+    // `…/git/checkouts/<repository>-<hash>/<revision>/src/…`: from the repository on.
+    if let Some((_, rest)) = file.split_once("/git/checkouts/") {
+        return rest;
+    }
+    file.rsplit('/').next().unwrap_or(file)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_bar_names_the_version_and_a_previews_commit() {
+        assert_eq!(bar_text("1.2.0", None), "matrix-rat 1.2.0");
+        assert_eq!(bar_text("1.2.0", Some("")), "matrix-rat 1.2.0");
+        assert_eq!(bar_text("1.2.0", Some("  ")), "matrix-rat 1.2.0");
+        assert_eq!(
+            bar_text("1.2.0", Some("1a2b3c4")),
+            "matrix-rat 1.2.0 · preview 1a2b3c4"
+        );
+    }
+
+    #[test]
+    fn the_demo_is_asked_for_by_its_parameter() {
+        assert!(wants_demo("?demo"));
+        assert!(wants_demo("?demo=1"));
+        assert!(wants_demo("?lang=en&demo"));
+        assert!(!wants_demo(""));
+        assert!(!wants_demo("?"));
+        assert!(!wants_demo("?demonstration"));
+        assert!(!wants_demo("?code=demo"));
+    }
+
+    #[test]
+    fn only_web_and_mail_links_are_opened() {
+        assert!(openable("https://matrix.org/"));
+        assert!(openable("HTTP://example.org"));
+        assert!(openable("mailto:someone@example.org"));
+        assert!(!openable("javascript:alert(1)"));
+        assert!(!openable("data:text/html,x"));
+        assert!(!openable("file:///etc/passwd"));
+        assert!(!openable("/home/someone/Downloads/a.png"));
+        assert!(!openable("matrix:r/room:example.org"));
+        assert!(!openable(""));
+    }
+
+    #[test]
+    fn a_panics_place_names_no_home_directory() {
+        assert_eq!(place("engine/src/app.rs"), "engine/src/app.rs");
+        assert_eq!(
+            place(
+                "/home/someone/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/matrix-sdk-0.20.0/src/client.rs"
+            ),
+            "matrix-sdk-0.20.0/src/client.rs"
+        );
+        assert_eq!(
+            place(
+                "/home/someone/.cargo/git/checkouts/ratzilla-7e2b124d88432e8b/2f6f7ef/src/backend/dom.rs"
+            ),
+            "ratzilla-7e2b124d88432e8b/2f6f7ef/src/backend/dom.rs"
+        );
+        assert_eq!(place("/home/someone/elsewhere/lib.rs"), "lib.rs");
+    }
+}

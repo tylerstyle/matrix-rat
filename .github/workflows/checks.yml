@@ -1,7 +1,8 @@
 # Holds the dependencies to deny.toml: no known vulnerability, only the licences
-# allowed there, nothing from outside crates.io. Runs for every change, and once a
-# week for advisories that were published since. And checks that the core still builds
-# for the browser (docs/WEB-PHASE-1.md), as scripts/check.sh does.
+# allowed there, nothing from outside crates.io but ratzilla's revision (deny.toml).
+# Runs for every change, and once a week for advisories that were published since. And
+# checks that the core and its browser shell still build for the browser
+# (docs/WEB-PHASE-2.md), as scripts/check.sh does.
 #
 # The actions are pinned to exact commits: a tag can be moved, a commit cannot.
 name: Checks
@@ -29,6 +30,10 @@ jobs:
       - uses: EmbarkStudios/cargo-deny-action@81891abc19297b21343b15ef67dc61e4aea74fda # v2.1.4
         with:
           command: check
+          # Every crate of the workspace as a root: with a root package, cargo deny
+          # starts from that alone, and the browser's crate (web/) and its dependencies
+          # would go unchecked. `--all-features` is the action's default.
+          arguments: --all-features --workspace
           # The toolchain the package asks for (rust-version in Cargo.toml).
           rust-version: "1.99.0"
 
@@ -49,7 +54,8 @@ jobs:
           components: clippy
           targets: wasm32-unknown-unknown
 
-      # The engine's library only: the command line (src/main.rs) is the terminal's.
-      # Clippy needs no linker. Warnings are errors, as in scripts/check.sh.
+      # The engine's library and the browser's shell (web/): the command line
+      # (src/main.rs) is the terminal's. Clippy needs no linker. Warnings are errors, as
+      # in scripts/check.sh.
       - name: cargo clippy for wasm32-unknown-unknown
-        run: cargo clippy --target wasm32-unknown-unknown -p matrix-rat-engine --lib --locked -- -D warnings
+        run: cargo clippy --target wasm32-unknown-unknown -p matrix-rat-engine -p matrix-rat-web --lib --locked -- -D warnings

@@ -1,0 +1,98 @@
+/* The page around ratzilla's grid, in matrix-rat's rat-dark colours (themes/rat-dark.toml).
+   A file of its own, not a <style> element: the content security policy allows
+   stylesheets only from the page's own origin. The grid itself is coloured by the app's
+   theme, cell by cell. */
+
+/* The bundled font (assets/fonts: DejaVu Sans Mono, its licence next to it). "block":
+   the grid waits for it (src/dom.rs, fonts_loaded), so no other font is ever measured. */
+@font-face {
+  font-family: "MatrixRatMono";
+  src: url("fonts/DejaVuSansMono.woff2") format("woff2");
+  font-weight: normal;
+  font-style: normal;
+  font-display: block;
+}
+@font-face {
+  font-family: "MatrixRatMono";
+  src: url("fonts/DejaVuSansMono-Bold.woff2") format("woff2");
+  font-weight: bold;
+  font-style: normal;
+  font-display: block;
+}
+
+html {
+  height: 100%;
+  background: #16161d;
+}
+/* The bar on top, the grid under it filling the rest. (The visual viewport, for a phone's
+   keyboard, is step 14's.) */
+body {
+  height: 100dvh;
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: #16161d;
+  color: #dcd7ba;
+  /* Emoji and CJK, which DejaVu Sans Mono lacks, come from the system's fonts. */
+  font-family: "MatrixRatMono", monospace;
+  font-size: 15px;
+}
+/* A fixed height: ratzilla measures #term only when the window is resized, so nothing
+   above it may change its height later. */
+#bar {
+  flex: none;
+  display: flex;
+  gap: 12px;
+  align-items: center;
+  box-sizing: border-box;
+  height: 20px;
+  padding: 0 8px;
+  overflow: hidden;
+  white-space: nowrap;
+  font-size: 12px;
+  line-height: 20px;
+  color: #727169;
+  background: #1f1f28;
+}
+#bar-note {
+  color: #e6c384;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+/* ratzilla's grid: one <pre> per row, one <span> per cell. */
+#term {
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+  cursor: default;
+  -webkit-user-select: none;
+  user-select: none;
+  /* touch-action (taps, swipes and no overscroll) is step 13's. */
+}
+#term pre {
+  margin: 0;
+  font: inherit;
+}
+/* Over the page under the bar (which keeps saying the version) when the app cannot go
+   on, or does not start. */
+#overlay {
+  position: fixed;
+  inset: 20px 0 0 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  text-align: center;
+  background: rgb(22 22 29 / 0.94);
+}
+#overlay[hidden] {
+  display: none;
+}
+#overlay a {
+  color: #7fb4ca;
+}
+.noscript {
+  padding: 16px;
+}

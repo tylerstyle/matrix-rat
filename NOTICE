@@ -1,2 +1,7 @@
 matrix-rat
 Copyright 2026 tylerstyle
+
+The browser's page (web/) bundles the font DejaVu Sans Mono 2.37, regular and bold,
+converted to WOFF2 in web/assets/fonts/. Its glyphs are (c) Bitstream (Bitstream Vera)
+and (c) Tavmjong Bah (Arev); the DejaVu changes are in the public domain. Its licence is
+web/assets/fonts/LICENSE.

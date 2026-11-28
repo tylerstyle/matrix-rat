@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <!-- First, so it covers everything after it. A meta element because GitHub Pages
+         sends no headers of ours (docs/WEB-PHASE-2.md §5); frame-ancestors cannot be set
+         this way, so the page refuses to run in a frame itself. Scripts: trunk's loader
+         is moved into a file of its own by tools/post_build.py; 'wasm-unsafe-eval' lets
+         the page compile its wasm. style-src-attr: ratzilla colours every cell with a
+         style attribute. worker-src: the service worker (step 21). -->
+    <meta http-equiv="Content-Security-Policy"
+          content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self' https:; img-src 'self' data: blob:; style-src 'self'; style-src-attr 'unsafe-inline'; font-src 'self'; manifest-src 'self'; base-uri 'self'; form-action 'none'; object-src 'none'" />
+    <!-- trunk fills in the public URL (/ locally, /matrix-rat/ on GitHub Pages). Before
+         every relative link below, which it is the base of. -->
+    <base data-trunk-public-url />
+    <meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content" />
+    <meta name="robots" content="noindex" />
+    <meta name="color-scheme" content="dark" />
+    <meta name="theme-color" content="#1f1f28" />
+    <!-- A preview build's commit, shown in the top bar ("· preview 1a2b3c4"); written by
+         the build of a preview (step 21), empty in every other. -->
+    <meta name="preview" content="" />
+    <title>matrix-rat</title>
+    <!-- No icon yet (step 21 renders them): an empty one, so the browser does not ask
+         the site for /favicon.ico. -->
+    <link rel="icon" href="data:," />
+    <!-- The bundled font (assets/fonts, DejaVu Sans Mono): loaded at once, since the grid
+         waits for it. -->
+    <link rel="preload" href="fonts/DejaVuSansMono.woff2" as="font" type="font/woff2" crossorigin />
+    <link data-trunk rel="css" href="style.css" />
+    <link data-trunk rel="copy-dir" href="assets/fonts" />
+    <link data-trunk rel="rust" data-wasm-opt="z" />
+  </head>
+  <body>
+    <!-- A thin bar of fixed height above the grid: the version, and the page's own notes
+         (later: "Update available, reload?"). HTML, so the engine's layout is untouched. -->
+    <div id="bar"><span id="bar-version">matrix-rat</span><span id="bar-note"></span></div>
+    <!-- ratzilla builds the grid in here, one <pre> per row. -->
+    <div id="term"></div>
+    <!-- When the app cannot go on, or does not start: the reason, and a link (to load the
+         page again). Text only, put in with textContent. -->
+    <div id="overlay" hidden>
+      <p id="overlay-text"></p>
+      <p><a id="overlay-link" hidden></a></p>
+    </div>
+    <noscript><p class="noscript">matrix-rat needs JavaScript and WebAssembly.</p></noscript>
+  </body>
+</html>

@@ -5,6 +5,7 @@
 ## Structure
 - `Cargo.toml`, `src/main.rs` — the Cargo workspace and the package `matrix-rat`: the terminal app's command line
 - `engine/` — the package `matrix-rat-engine` (library `matrix_rat_engine`): Rust TUI, Matrix client, audio/media, and `engine/src/agent/` (`serve`, `mcp`, `send`/`read`/`listen`)
+- `web/` — the package `matrix-rat-web`: the browser's page around the engine (ratzilla's DOM grid, `index.html`, `Trunk.toml`; build with `web/shell.nix`: `trunk build --release --cargo-profile web`). Not a default member: `cargo build` at the root builds only the terminal app and the engine
 - `docs/` — Design docs (`PLAN.md`, `REVIEW-LOG.md`, `reviews/`, `screenshots/`)
 - `scripts/check.sh` — Milestone gate (`fmt`, `clippy`, `test`, `build`)
 - `default.nix`, `shell.nix` — Nix package & matching Rust toolchain dev shell
@@ -17,8 +18,8 @@ nix-shell --run scripts/check.sh
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-cargo clippy --target wasm32-unknown-unknown -p matrix-rat-engine --lib -- -D warnings  # the engine for the browser (docs/WEB-PHASE-2.md)
-cargo deny check
+cargo clippy --target wasm32-unknown-unknown -p matrix-rat-engine -p matrix-rat-web --lib -- -D warnings  # the engine and its shell for the browser (docs/WEB-PHASE-2.md)
+cargo deny --workspace check  # every crate as a root, the browser's too
 # Server-backed ignored tests (requires local dev homeserver):
 cargo test -- --ignored --test-threads=1
 ```
