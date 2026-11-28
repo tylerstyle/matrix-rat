@@ -1529,3 +1529,67 @@ fn reason_confirm(frame: &mut Frame, app: &mut App, area: Rect, form: &mut Reaso
         app.hits.add(cancel_rect, HitId::ReasonConfirmBtn(false));
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn slice_span(text: &str, span: (usize, usize)) -> String {
+        let (start, len) = span;
+        let mut col = 0usize;
+        let mut out = String::new();
+        for ch in text.chars() {
+            let cw = width(&ch.to_string());
+            if col >= start && col < start + len {
+                out.push(ch);
+            }
+            col += cw;
+        }
+        out
+    }
+
+    #[test]
+    fn popup_footer_wide_unchanged_and_spans_only_the_esc_part() {
+        // Esc part at the start.
+        let (text, span) = popup_footer("Esc close · Enter open", 40);
+        assert_eq!(text, " Esc close · Enter open ");
+        assert_eq!(slice_span(&text, span.unwrap()), " Esc close");
+
+        // Esc part in the middle.
+        let (text, span) = popup_footer("↑↓ move · Esc back · Enter ok", 40);
+        assert_eq!(text, " ↑↓ move · Esc back · Enter ok ");
+        assert_eq!(slice_span(&text, span.unwrap()), "Esc back");
+
+        // Esc part at the end.
+        let (text, span) = popup_footer("↑↓ move · Enter pick · Esc close", 40);
+        assert_eq!(text, " ↑↓ move · Enter pick · Esc close ");
+        assert_eq!(slice_span(&text, span.unwrap()), "Esc close ");
+    }
+
+    #[test]
+    fn popup_footer_narrow_draws_esc_part_alone_and_truncates_when_even_it_overflows() {
+        // Whole footer (32 cols + 2 spaces = 34) does not fit in avail=20 -> Esc part alone.
+        let (text, span) = popup_footer("↑↓ move · Enter pick · Esc close", 20);
+        assert_eq!(text, " Esc close ");
+        assert_eq!(span, Some((0, width(&text))));
+
+        // Even the Esc part ("Enter or Esc close", 18 cols) overflows avail=12 (max_text=10).
+        let (text, span) = popup_footer("↑↓ move · Enter or Esc close", 12);
+        assert!(width(&text) <= 12, "{text:?}");
+        assert!(!text.contains('·'), "{text:?}");
+        assert_eq!(span, Some((0, width(&text))));
+    }
+
+    #[test]
+    fn popup_footer_without_esc_part_stays_unchanged_with_no_hit_span() {
+        assert_eq!(
+            popup_footer("Enter close", 40),
+            (" Enter close ".to_owned(), None)
+        );
+        assert_eq!(
+            popup_footer("Enter close", 6),
+            (" Enter close ".to_owned(), None)
+        );
+        assert_eq!(popup_footer("", 40), ("  ".to_owned(), None));
+    }
+}

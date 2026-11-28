@@ -19,7 +19,9 @@ use super::App;
 use super::global_search::GlobalSearch;
 use crate::action::{Action, Dir, Pane};
 use crate::details::DetailsPopup;
-use crate::devices::{ExportForm, KeysPopup, KeysStage, Rename, SessionStage, SessionsPopup};
+use crate::devices::{
+    ExportForm, ImportForm, KeysPopup, KeysStage, Rename, SessionStage, SessionsPopup, SignOut,
+};
 use crate::input::{
     InputEvent, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
@@ -47,7 +49,7 @@ use crate::people::{OwnProfilePopup, UserInfoPopup};
 use crate::platform::{BROWSER_HIDDEN_ACTIONS, Platform};
 use crate::saved::{RemindForm, SavedPopup};
 use crate::ui;
-use crate::ui::hit::HitId;
+use crate::ui::hit::{Button, HitId};
 use crate::verify::VerifyPopup;
 
 fn render(app: &mut App, width: u16, height: u16) -> Terminal<TestBackend> {
@@ -81,48 +83,81 @@ fn cells_text(terminal: &Terminal<TestBackend>, rect: ratatui::layout::Rect) -> 
     out
 }
 
-/// Actions whose default keys all require Esc, Ctrl, Alt or Shift-Enter and that the
-/// command palette leaves out, together with the tap target / non-chord way that
-/// reaches each (`docs/WEB-PHASE-2.md` §3).
-const TOUCH_WAYS: &[(Action, &str)] = &[
+/// Actions whose default keys all require Esc, Ctrl, Alt, or a non-phone key (F-keys,
+/// PgUp/PgDn, Del, Home/End, Shift-Tab, Shift-Enter) and that the command palette leaves
+/// out, together with an optional live `HitId` checked in a rendered demo frame and the
+/// tap/gesture way that reaches each (`docs/WEB-PHASE-2.md` §3).
+const TOUCH_WAYS: &[(Action, Option<HitId>, &str)] = &[
     (
         Action::OpenPalette,
+        Some(HitId::Button(Button::Palette)),
         "status bar Button::Palette; browser key bar ☰ (ShellCommand::Palette)",
     ),
     (
         Action::Back,
+        None,
         "popup footer HitId::PopupEscape, backdrop, CancelCompose, CloseThread, CloseChat",
     ),
-    (Action::FocusDir(Dir::Left), "tap on pane (HitId::Pane)"),
-    (Action::FocusDir(Dir::Right), "tap on pane (HitId::Pane)"),
-    (Action::FocusDir(Dir::Up), "tap on pane (HitId::Pane)"),
-    (Action::FocusDir(Dir::Down), "tap on pane (HitId::Pane)"),
+    (
+        Action::FocusPrev,
+        Some(HitId::Pane(Pane::Sidebar)),
+        "tap on pane (HitId::Pane); Tab",
+    ),
+    (
+        Action::FocusDir(Dir::Left),
+        Some(HitId::Pane(Pane::Sidebar)),
+        "tap on pane (HitId::Pane)",
+    ),
+    (
+        Action::FocusDir(Dir::Right),
+        Some(HitId::Pane(Pane::Timeline)),
+        "tap on pane (HitId::Pane)",
+    ),
+    (
+        Action::FocusDir(Dir::Up),
+        Some(HitId::Pane(Pane::Timeline)),
+        "tap on pane (HitId::Pane)",
+    ),
+    (
+        Action::FocusDir(Dir::Down),
+        Some(HitId::Pane(Pane::Composer)),
+        "tap on pane (HitId::Pane)",
+    ),
     (
         Action::RoomPrev,
+        Some(HitId::Room(0)),
         "tap on room (HitId::Room / HitId::BarRoom)",
     ),
     (
         Action::RoomNext,
+        Some(HitId::Room(0)),
         "tap on room (HitId::Room / HitId::BarRoom)",
     ),
     (
+        Action::PageUp,
+        None,
+        "scroll the messages or room list (swipe or wheel)",
+    ),
+    (
+        Action::PageDown,
+        None,
+        "scroll the messages or room list (swipe or wheel)",
+    ),
+    (
         Action::SpacePrev,
+        Some(HitId::Do(Action::SpacePrev)),
         "sidebar space header (HitId::Do(Action::SpacePrev)) and palette space entries",
     ),
-    (Action::SidebarTop, "scroll the room list (swipe or wheel)"),
-    (
-        Action::SidebarBottom,
-        "scroll the room list (swipe or wheel)",
-    ),
-    (Action::JumpToOldest, "scroll the messages (swipe or wheel)"),
     (
         Action::Newline,
+        None,
         "\"Line break\" in composer context menu (menu::composer_items)",
     ),
 ];
 
-/// Every action in `keymap::ACTIONS` has a way without Esc, Ctrl or Alt: a plain default
-/// key, the command palette, an entry in `TOUCH_WAYS`, or `BROWSER_HIDDEN_ACTIONS`.
+/// Every action in `keymap::ACTIONS` has a way without Esc, Ctrl, Alt, or desktop-only
+/// keys: a plain phone/key-bar default key, the command palette, an entry in
+/// `TOUCH_WAYS`, or `BROWSER_HIDDEN_ACTIONS`.
 #[test]
 fn every_action_has_a_way_without_esc_ctrl_or_alt() {
     let mut app = App::demo();
@@ -160,7 +195,16 @@ fn every_action_has_a_way_without_esc_ctrl_or_alt() {
     });
     app.space_at = Some(0);
     collect_palette(&app, &mut palette_actions);
+    // Render once at a wide width with a space present so every `Some(hit_id)` in
+    // `TOUCH_WAYS` (including the status bar's palette button where it fits) is verified
+    // as actually registered on screen.
     app.space_at = None;
+    let _ = render(&mut app, 160, 35);
+    let demo_hits: Vec<HitId> = TOUCH_WAYS
+        .iter()
+        .filter_map(|&(_, hit, _)| hit)
+        .filter(|&hit| app.hits.rect_of(hit).is_some())
+        .collect();
     for kind in [RoomKind::Invite, RoomKind::Knock] {
         let idx = app.rooms.len();
         app.rooms
@@ -169,12 +213,28 @@ fn every_action_has_a_way_without_esc_ctrl_or_alt() {
         collect_palette(&app, &mut palette_actions);
     }
 
+    // Only keys present on a phone keyboard or the browser's key bar count as plain keys
+    // (no Esc, Ctrl, Alt, Shift-Enter, F-keys, PgUp/PgDn, Del, Home/End, Insert, Menu,
+    // or Shift-Tab).
     let has_plain_key = |action: Action| -> bool {
-        DEFAULT
-            .iter()
-            .any(|b| b.action == action && b.code != KeyCode::Esc && b.mods.is_empty())
+        DEFAULT.iter().any(|b| {
+            b.action == action
+                && b.mods.is_empty()
+                && matches!(
+                    b.code,
+                    KeyCode::Char(_)
+                        | KeyCode::Enter
+                        | KeyCode::Backspace
+                        | KeyCode::Tab
+                        | KeyCode::Left
+                        | KeyCode::Right
+                        | KeyCode::Up
+                        | KeyCode::Down
+                )
+        })
     };
-    let in_touch_ways = |action: Action| -> bool { TOUCH_WAYS.iter().any(|&(a, _)| a == action) };
+    let in_touch_ways =
+        |action: Action| -> bool { TOUCH_WAYS.iter().any(|&(a, _, _)| a == action) };
 
     let mut uncovered = Vec::new();
     for spec in ACTIONS {
@@ -189,26 +249,32 @@ fn every_action_has_a_way_without_esc_ctrl_or_alt() {
     }
     assert!(
         uncovered.is_empty(),
-        "actions with no plain default key, palette entry, touch way or browser-hidden entry: {uncovered:?}"
+        "actions with no plain phone/key-bar default key, palette entry, touch way or browser-hidden entry: {uncovered:?}"
     );
 
-    // No stale or redundant entries in `TOUCH_WAYS`.
-    for (i, &(action, way)) in TOUCH_WAYS.iter().enumerate() {
+    // No stale or redundant entries in `TOUCH_WAYS`, and every declared `HitId` is live.
+    for (i, &(action, hit, way)) in TOUCH_WAYS.iter().enumerate() {
         assert!(
-            !TOUCH_WAYS[..i].iter().any(|&(a, _)| a == action),
+            !TOUCH_WAYS[..i].iter().any(|&(a, _, _)| a == action),
             "duplicate TOUCH_WAYS entry: {action:?}"
         );
         assert!(
             !way.is_empty(),
             "TOUCH_WAYS entry for {action:?} must name its tap target"
         );
+        if let Some(hit) = hit {
+            assert!(
+                demo_hits.contains(&hit),
+                "TOUCH_WAYS hit target {hit:?} for {action:?} was not registered in a demo frame"
+            );
+        }
         assert!(
             !BROWSER_HIDDEN_ACTIONS.contains(&action),
             "TOUCH_WAYS entry {action:?} is already in BROWSER_HIDDEN_ACTIONS"
         );
         assert!(
             !has_plain_key(action),
-            "TOUCH_WAYS entry {action:?} already has a plain default key"
+            "TOUCH_WAYS entry {action:?} already has a plain phone/key-bar default key"
         );
         assert!(
             !palette_actions.contains(&action),
@@ -296,15 +362,25 @@ fn popup_state(app: &App) -> String {
                     }
                 ),
                 Modal::New(p) => format!("stage={:?},busy={}", p.stage, p.busy.is_some()),
-                Modal::RoomInfo(i) => format!(
-                    "editing={},ban={},role={},setting_view={},confirm={},filter_empty={}",
-                    i.editing.is_some(),
-                    i.ban_prompt.is_some(),
-                    i.role_chooser.is_some(),
-                    i.setting_view.is_some(),
-                    i.confirm.is_some(),
-                    i.filter.is_empty()
-                ),
+                Modal::RoomInfo(i) => {
+                    let addr_confirm = matches!(
+                        &i.setting_view,
+                        Some(SettingSubview::Addresses {
+                            confirm_delete: Some(_),
+                            ..
+                        })
+                    );
+                    format!(
+                        "editing={},ban={},role={},setting_view={},addr_confirm={},confirm={},filter_empty={}",
+                        i.editing.is_some(),
+                        i.ban_prompt.is_some(),
+                        i.role_chooser.is_some(),
+                        i.setting_view.is_some(),
+                        addr_confirm,
+                        i.confirm.is_some(),
+                        i.filter.is_empty()
+                    )
+                }
                 Modal::UserInfo(u) => format!(
                     "busy={},ban={},role={},confirm={}",
                     u.busy.is_some(),
@@ -601,6 +677,43 @@ fn fixtures() -> Vec<Fixture> {
             has_esc_footer: true,
             backdrop_ignored: false,
         },
+        Fixture {
+            name: "room info confirm",
+            setup: |app| {
+                let mut info = room_info_base();
+                info.confirm = Some(Confirm::Leave);
+                app.modal = Some(Modal::RoomInfo(Box::new(info)));
+            },
+            has_esc_footer: true,
+            backdrop_ignored: false,
+        },
+        Fixture {
+            name: "room info filter",
+            setup: |app| {
+                let mut info = room_info_base();
+                info.filter = LineEdit::from("bob");
+                app.modal = Some(Modal::RoomInfo(Box::new(info)));
+            },
+            has_esc_footer: true,
+            backdrop_ignored: false,
+        },
+        Fixture {
+            name: "room info addresses confirm delete",
+            setup: |app| {
+                let mut info = room_info_base();
+                info.setting_view = Some(SettingSubview::Addresses {
+                    input: LineEdit::new(),
+                    focus: 0,
+                    selected: 0,
+                    confirm_delete: Some("#old:example.org".into()),
+                    error: None,
+                    notice: None,
+                });
+                app.modal = Some(Modal::RoomInfo(Box::new(info)));
+            },
+            has_esc_footer: true,
+            backdrop_ignored: false,
+        },
         // UserInfo: idle (closes), ban/role/confirm sub-states (step back), busy (Esc &
         // footer close; backdrop does nothing).
         Fixture {
@@ -649,7 +762,8 @@ fn fixtures() -> Vec<Fixture> {
             has_esc_footer: true,
             backdrop_ignored: true,
         },
-        // OwnProfile: idle (closes) and busy (Esc, footer and backdrop all wait).
+        // OwnProfile: idle (closes) and busy (Esc, footer tap, and backdrop all wait —
+        // leaving the state unchanged, asserted explicitly below).
         Fixture {
             name: "own profile idle",
             setup: |app| {
@@ -837,6 +951,25 @@ fn fixtures() -> Vec<Fixture> {
             backdrop_ignored: false,
         },
         Fixture {
+            name: "sessions sign out",
+            setup: |app| {
+                app.modal = Some(Modal::Sessions(Box::new(SessionsPopup {
+                    stage: SessionStage::SignOut(SignOut {
+                        device_id: "DEV".into(),
+                        label: "laptop".into(),
+                        request: None,
+                        password: None,
+                        web: None,
+                        error: None,
+                        on_confirm: false,
+                    }),
+                    ..SessionsPopup::default()
+                })));
+            },
+            has_esc_footer: true,
+            backdrop_ignored: false,
+        },
+        Fixture {
             name: "keys status",
             setup: |app| {
                 app.modal = Some(Modal::Keys(Box::new(KeysPopup {
@@ -852,6 +985,17 @@ fn fixtures() -> Vec<Fixture> {
             setup: |app| {
                 app.modal = Some(Modal::Keys(Box::new(KeysPopup {
                     stage: KeysStage::Export(ExportForm::new(Path::new("keys.txt"))),
+                    focus: None,
+                })));
+            },
+            has_esc_footer: true,
+            backdrop_ignored: false,
+        },
+        Fixture {
+            name: "keys import",
+            setup: |app| {
+                app.modal = Some(Modal::Keys(Box::new(KeysPopup {
+                    stage: KeysStage::Import(ImportForm::new()),
                     focus: None,
                 })));
             },
@@ -956,6 +1100,16 @@ fn fixtures() -> Vec<Fixture> {
             backdrop_ignored: false,
         },
         Fixture {
+            name: "keywords confirm",
+            setup: |app| {
+                let mut popup = KeywordsPopup::new(Some((vec!["lunch".into()], 1)));
+                popup.confirm = Some("lunch".into());
+                app.modal = Some(Modal::Keywords(popup));
+            },
+            has_esc_footer: true,
+            backdrop_ignored: false,
+        },
+        Fixture {
             name: "doctor",
             setup: |app| app.perform(Action::Doctor),
             has_esc_footer: true,
@@ -975,6 +1129,21 @@ fn fixtures() -> Vec<Fixture> {
                     "$e".into(),
                     true,
                 ))));
+            },
+            has_esc_footer: true,
+            backdrop_ignored: false,
+        },
+        Fixture {
+            name: "saved remind form from list",
+            setup: |app| {
+                let mut popup = SavedPopup::list();
+                popup.stage = crate::saved::Stage::Remind(Box::new(RemindForm::new(
+                    "!room:example.org".into(),
+                    "$e".into(),
+                    true,
+                )));
+                popup.form_only = false;
+                app.modal = Some(Modal::Saved(popup));
             },
             has_esc_footer: true,
             backdrop_ignored: false,
@@ -1072,6 +1241,16 @@ fn every_popup_escape_footer_tap_and_backdrop_agree_and_fit_narrow() {
             let _ = render(&mut app_esc, 100, 35);
             esc(&mut app_esc);
             let after_esc = popup_state(&app_esc);
+            // Only idle Login and busy OwnProfile intentionally wait on Esc; every other
+            // fixture must change state (step back or close) so no fixture proves nothing.
+            if matches!(fixture.name, "login idle" | "own profile busy") {
+                assert_eq!(
+                    after_esc, before,
+                    "{label}: Esc should leave state unchanged"
+                );
+            } else {
+                assert_ne!(after_esc, before, "{label}: Esc did not change popup state");
+            }
 
             // 2. Footer Esc tap (wide)
             let mut app_footer = make();
@@ -1079,14 +1258,30 @@ fn every_popup_escape_footer_tap_and_backdrop_agree_and_fit_narrow() {
             if fixture.has_esc_footer {
                 let rect = app_footer
                     .hits
-                    .rect_of(HitId::PopupEscape)
+                    .last_rect_of(HitId::PopupEscape)
                     .unwrap_or_else(|| panic!("{label}: missing HitId::PopupEscape at 100 cols"));
-                let text = cells_text(&term_wide, rect);
-                assert!(
-                    text.contains("Esc"),
-                    "{label}: PopupEscape rect at 100 cols had {text:?}"
+                assert_eq!(
+                    rect.height, 1,
+                    "{label}: PopupEscape rect must be a single border row: {rect:?}"
                 );
-                click(&mut app_footer, rect.x + rect.width / 2, rect.y);
+                let text = cells_text(&term_wide, rect);
+                let trimmed = text.trim();
+                assert!(
+                    trimmed.contains("Esc")
+                        && !trimmed.contains('·')
+                        && !trimmed.contains('─')
+                        && !trimmed.contains('╰')
+                        && !trimmed.contains('╯'),
+                    "{label}: PopupEscape rect at 100 cols must cover only the Esc part, got {text:?}"
+                );
+                let cx = rect.x + rect.width / 2;
+                assert_eq!(
+                    app_footer.hits.at(cx, rect.y),
+                    Some(HitId::PopupEscape),
+                    "{label}: click target ({cx}, {}) at 100 cols did not hit PopupEscape",
+                    rect.y
+                );
+                click(&mut app_footer, cx, rect.y);
                 assert_eq!(
                     popup_state(&app_footer),
                     after_esc,
@@ -1094,7 +1289,7 @@ fn every_popup_escape_footer_tap_and_backdrop_agree_and_fit_narrow() {
                 );
             } else {
                 assert!(
-                    app_footer.hits.rect_of(HitId::PopupEscape).is_none(),
+                    app_footer.hits.last_rect_of(HitId::PopupEscape).is_none(),
                     "{label}: unexpected HitId::PopupEscape"
                 );
             }
@@ -1127,14 +1322,47 @@ fn every_popup_escape_footer_tap_and_backdrop_agree_and_fit_narrow() {
                 let term_narrow = render(&mut app_narrow, 40, 30);
                 let rect = app_narrow
                     .hits
-                    .rect_of(HitId::PopupEscape)
+                    .last_rect_of(HitId::PopupEscape)
                     .unwrap_or_else(|| panic!("{label}: missing HitId::PopupEscape at 40 cols"));
-                let text = cells_text(&term_narrow, rect);
-                assert!(
-                    text.contains("Esc"),
-                    "{label}: at 40 cols PopupEscape rect did not draw Esc: {text:?}"
+                assert_eq!(
+                    rect.height, 1,
+                    "{label}: 40-col PopupEscape rect must be a single border row: {rect:?}"
                 );
-                click(&mut app_narrow, rect.x + rect.width / 2, rect.y);
+                let text = cells_text(&term_narrow, rect);
+                let trimmed = text.trim();
+                assert!(
+                    trimmed.contains("Esc")
+                        && !trimmed.contains('·')
+                        && !trimmed.contains('─')
+                        && !trimmed.contains('╰')
+                        && !trimmed.contains('╯'),
+                    "{label}: at 40 cols PopupEscape rect must cover only the Esc part, got {text:?}"
+                );
+                // When the whole footer does not fit at 40 cols (no `·` drawn on the
+                // popup's bottom border), no other footer part may be drawn beside Esc.
+                if let Some(overlay) = app_narrow.hits.last_rect_of(HitId::Overlay)
+                    && overlay.width > 2
+                {
+                    let border_inner = cells_text(
+                        &term_narrow,
+                        ratatui::layout::Rect::new(overlay.x + 1, rect.y, overlay.width - 2, 1),
+                    );
+                    if !border_inner.contains('·') {
+                        let non_border = border_inner.trim_matches(['─', ' ']);
+                        assert_eq!(
+                            non_border, trimmed,
+                            "{label}: at 40 cols collapsed footer drew extra text: {border_inner:?}"
+                        );
+                    }
+                }
+                let cx = rect.x + rect.width / 2;
+                assert_eq!(
+                    app_narrow.hits.at(cx, rect.y),
+                    Some(HitId::PopupEscape),
+                    "{label}: click target ({cx}, {}) at 40 cols did not hit PopupEscape",
+                    rect.y
+                );
+                click(&mut app_narrow, cx, rect.y);
                 assert_eq!(
                     popup_state(&app_narrow),
                     after_esc,
@@ -1190,4 +1418,113 @@ fn composer_menu_has_line_break_next_to_clear_draft() {
         cd,
         "Line break should sit next to Clear draft: {labels:?}"
     );
+}
+
+/// In Keybinds capture, a modified Esc (Alt-Esc, Shift-Esc) is still captured as a
+/// binding (or conflict), while plain Esc steps back to Browse; in Conflict, Esc also
+/// steps back to Browse and clears feedback.
+#[test]
+fn keybinds_capture_takes_modified_esc_and_plain_esc_steps_back() {
+    let mut app = App::demo();
+    let mut ed = Editor::new_on(&app.keymap, app.platform);
+    // Pick the first row in Capture stage and press Alt-Esc.
+    let target = ed.current_row().expect("at least one keybind row");
+    ed.stage = EditorStage::Capture;
+    app.modal = Some(Modal::Keybinds(ed));
+
+    app.on_event(InputEvent::Key(KeyEvent::new(
+        KeyCode::Esc,
+        KeyModifiers::ALT,
+    )));
+    match &app.modal {
+        Some(Modal::Keybinds(ed)) => match &ed.stage {
+            EditorStage::Browse => {
+                assert_eq!(
+                    app.keymap.lookup(
+                        target.context,
+                        KeyEvent::new(KeyCode::Esc, KeyModifiers::ALT)
+                    ),
+                    Some(target.action),
+                    "Alt-Esc in capture should rebind the selected action"
+                );
+            }
+            EditorStage::Conflict { code, mods, .. } => {
+                assert_eq!((*code, *mods), (KeyCode::Esc, KeyModifiers::ALT));
+            }
+            EditorStage::Capture => panic!("Alt-Esc left Keybinds stuck in Capture"),
+        },
+        other => panic!("Alt-Esc in capture unexpectedly closed Keybinds: {other:?}"),
+    }
+
+    // Pressing Shift-Esc in capture is also captured rather than cancelling.
+    if let Some(Modal::Keybinds(ed)) = &mut app.modal {
+        ed.stage = EditorStage::Capture;
+        ed.feedback = None;
+    }
+    app.on_event(InputEvent::Key(KeyEvent::new(
+        KeyCode::Esc,
+        KeyModifiers::SHIFT,
+    )));
+    match &app.modal {
+        Some(Modal::Keybinds(ed)) => match &ed.stage {
+            EditorStage::Browse => {
+                assert_eq!(
+                    app.keymap.lookup(
+                        target.context,
+                        KeyEvent::new(KeyCode::Esc, KeyModifiers::SHIFT)
+                    ),
+                    Some(target.action),
+                    "Shift-Esc in capture should rebind the selected action"
+                );
+            }
+            EditorStage::Conflict { code, mods, .. } => {
+                assert_eq!((*code, *mods), (KeyCode::Esc, KeyModifiers::SHIFT));
+            }
+            EditorStage::Capture => panic!("Shift-Esc left Keybinds stuck in Capture"),
+        },
+        other => panic!("Shift-Esc in capture unexpectedly closed Keybinds: {other:?}"),
+    }
+
+    // Plain Esc in Capture cancels back to Browse without altering bindings.
+    let before_lookup = app.keymap.lookup(
+        target.context,
+        KeyEvent::new(KeyCode::Esc, KeyModifiers::SHIFT),
+    );
+    if let Some(Modal::Keybinds(ed)) = &mut app.modal {
+        ed.stage = EditorStage::Capture;
+        ed.feedback = Some(("press a key".into(), false));
+    }
+    esc(&mut app);
+    match &app.modal {
+        Some(Modal::Keybinds(ed)) => {
+            assert!(matches!(ed.stage, EditorStage::Browse));
+            assert!(ed.feedback.is_none());
+        }
+        other => panic!("plain Esc in capture should step back to Browse, got {other:?}"),
+    }
+    assert_eq!(
+        app.keymap.lookup(
+            target.context,
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::SHIFT)
+        ),
+        before_lookup
+    );
+
+    // Esc in Conflict also steps back to Browse and clears feedback.
+    if let Some(Modal::Keybinds(ed)) = &mut app.modal {
+        ed.stage = EditorStage::Conflict {
+            code: KeyCode::Char('x'),
+            mods: KeyModifiers::CONTROL,
+            displaced: Action::ToggleSidebar,
+        };
+        ed.feedback = Some(("conflict".into(), true));
+    }
+    esc(&mut app);
+    match &app.modal {
+        Some(Modal::Keybinds(ed)) => {
+            assert!(matches!(ed.stage, EditorStage::Browse));
+            assert!(ed.feedback.is_none());
+        }
+        other => panic!("Esc in conflict should step back to Browse, got {other:?}"),
+    }
 }
