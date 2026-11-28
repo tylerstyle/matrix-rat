@@ -15,13 +15,15 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen::closure::Closure;
 use web_sys::{
     AddEventListenerOptions, BeforeUnloadEvent, ClipboardEvent, DragEvent, Element, Event,
-    EventTarget, HtmlElement, KeyboardEvent, PointerEvent, WheelEvent,
+    EventTarget, HtmlElement, KeyboardEvent, MessageEvent, PointerEvent, WheelEvent,
 };
 
 use crate::dom;
 use crate::files_dom;
 use crate::keys::{self, KeyDown, ReloadButtonKey};
+use crate::notify_dom;
 use crate::pointer::{self, TouchEffect, TouchGesture, WheelScroll};
+use crate::service_worker;
 use crate::shell::{Shell, Work};
 
 /// A mouse press on the grid, while it is held: the pointer, its button and the cell it
@@ -257,6 +259,18 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
             }
         }
     })?;
+
+    // Notification clicks posted back from the service worker (`sw.js` `notificationclick`).
+    if let Some(container) = service_worker::container() {
+        on(&container, "message", {
+            let shell = shell.clone();
+            move |event| {
+                if let Some(event) = event.dyn_ref::<MessageEvent>() {
+                    notify_dom::on_worker_message(&shell, event);
+                }
+            }
+        })?;
+    }
     Ok(())
 }
 

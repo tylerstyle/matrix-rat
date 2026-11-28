@@ -27,3 +27,11 @@ for s in 64 128 256 512; do rsvg-convert -w $s -h $s icon.svg -o icon-$s.png; do
 rsvg-convert -w 512 -h 512 avatar.svg -o avatar-512.png
 rsvg-convert social-preview.svg -o social-preview.png
 ```
+
+The browser's notification icons (`web/assets/icons/`):
+
+```sh
+rsvg-convert -w 192 -h 192 icon.svg -o ../web/assets/icons/icon-192.png
+printf 'svg { color: #ffffff; }\n' > /tmp/badge-white.css
+rsvg-convert -w 96 -h 96 --stylesheet /tmp/badge-white.css icon-outline.svg -o ../web/assets/icons/badge-96.png
+```

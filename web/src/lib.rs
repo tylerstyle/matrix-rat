@@ -13,8 +13,9 @@
 //!
 //! What is pure is built and tested natively too (`cargo test --workspace`): the keys
 //! ([`keys`]), the cell under the pointer ([`pointer`]), the storage over a map
-//! ([`storage`]), the file rules ([`files`]), the page's words ([`page`]) and the update
-//! prompt's state ([`update`]). What touches the page is wasm32's only.
+//! ([`storage`]), the file rules ([`files`]), browser notifications ([`notify`]), the
+//! page's words ([`page`]) and the update prompt's state ([`update`]). What touches the
+//! page is wasm32's only.
 //!
 //! In this step (10) the page runs the demo (`?demo`) with a desktop's keyboard and
 //! mouse. The session (login, restore) is step 11; touch, paste and the whole key
@@ -28,6 +29,7 @@
 
 pub mod files;
 pub mod keys;
+pub mod notify;
 pub mod page;
 pub mod pointer;
 pub mod storage;
@@ -43,6 +45,8 @@ mod files_dom;
 mod listen;
 #[cfg(target_family = "wasm")]
 mod lock;
+#[cfg(target_family = "wasm")]
+mod notify_dom;
 #[cfg(target_family = "wasm")]
 mod service_worker;
 #[cfg(target_family = "wasm")]

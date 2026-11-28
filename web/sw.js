@@ -123,6 +123,51 @@ self.addEventListener("fetch", (event) => {
   );
 });
 
-// Step 18, notifications while the app is open: the page shows them with
-// `registration.showNotification`; a "notificationclick" listener goes here, which
-// focuses the app's window and tells it the room to open (a message to the page).
+// Notifications while the app is open (docs/WEB-PHASE-2.md §2): a click closes the
+// notification, focuses an open window of this app and tells it which room (or saved
+// reminder) to open. Same-origin windows of this scope only; nothing is logged.
+self.addEventListener("notificationclick", (event) => {
+  event.notification.close();
+  const data = event.notification.data;
+  if (!data || typeof data !== "object" || typeof data.room_id !== "string") {
+    return;
+  }
+  const message = {
+    type: "notice-click",
+    kind: typeof data.kind === "string" ? data.kind : "notice",
+    room_id: data.room_id,
+    event_id: typeof data.event_id === "string" ? data.event_id : null,
+    thread: typeof data.thread === "string" ? data.thread : null,
+  };
+  event.waitUntil(
+    (async () => {
+      const inScope = (list) =>
+        list.filter((client) => {
+          try {
+            return new URL(client.url).origin === self.location.origin && client.url.startsWith(SCOPE);
+          } catch {
+            return false;
+          }
+        });
+      let list = inScope(
+        await self.clients.matchAll({ type: "window", includeUncontrolled: false }),
+      );
+      if (list.length === 0) {
+        // First visit before reload: the worker is active and showed the notification,
+        // while the page itself is not yet controlled.
+        list = inScope(
+          await self.clients.matchAll({ type: "window", includeUncontrolled: true }),
+        );
+      }
+      const target =
+        list.find((client) => client.focused) ??
+        list.find((client) => client.visibilityState === "visible") ??
+        list[0];
+      if (!target) return;
+      if (typeof target.focus === "function") {
+        await target.focus().catch(() => {});
+      }
+      target.postMessage(message);
+    })(),
+  );
+});

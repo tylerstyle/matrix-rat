@@ -25,8 +25,8 @@ use std::time::Duration;
 use matrix_rat_engine::engine::{
     App, ColorScheme, Config, InputEvent, Instant, KeyEvent, MatrixEvent, MatrixHandle,
     MissedTickBehavior, NothingHere, NotificationPermission, OsRequest, Paths, Picked, Platform,
-    SecretStoreMode, Storage, WorkerOptions, browser_login_offered, draw, interval, sleep_until,
-    spawn_with,
+    ReadyNotices, SecretStoreMode, Storage, WorkerOptions, browser_login_offered, draw, interval,
+    sleep_until, spawn_with,
 };
 use ratzilla::CellSized;
 use ratzilla::DomBackend;
@@ -36,8 +36,9 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen::closure::Closure;
 use web_sys::Element;
 
+use crate::notify::{DeliveryState, FallbackNote, NoticeClick};
 use crate::storage::{BrowserStorage, LocalStore, MemoryStore};
-use crate::{dom, files_dom, listen, page, pointer, service_worker};
+use crate::{dom, files_dom, listen, notify_dom, page, pointer, service_worker};
 
 /// The module stopped: a panic ran its hook (the module runs no more after it, but a
 /// listener of the page may still call in). Nothing is done after it.
@@ -62,6 +63,12 @@ pub(crate) enum Work {
     CopyFailed,
     /// The browser answered the question about notifications.
     NotificationPermission(NotificationPermission),
+    /// The user clicked a browser notification (via `sw.js` or the fallback `Notification`).
+    NoticeClick(NoticeClick),
+    /// Notifications could not be shown without an active service worker (reported once).
+    NotificationFailed {
+        worker_pending: bool,
+    },
 }
 
 /// What the app asked for during a piece of work, carried out once it is no longer
@@ -69,6 +76,7 @@ pub(crate) enum Work {
 #[derive(Default)]
 struct Effects {
     requests: Vec<OsRequest>,
+    notices: Option<ReadyNotices>,
     copy: Option<String>,
     title: Option<String>,
     quit: bool,
@@ -76,12 +84,11 @@ struct Effects {
 
 impl Effects {
     fn take(app: &mut App) -> Self {
-        // Step 18 (part 2): notifications while the app is open, shown with the service
-        // worker (step 17) once the app has them allowed. Taken all the same, as the
-        // terminal's loop does each turn: it also asks for the senders' avatars.
-        let _ = app.take_notices_with_icons();
+        let ready = app.take_notices_with_icons();
+        let notices = (!ready.items.is_empty() || !ready.reminders.is_empty()).then_some(ready);
         Self {
             requests: app.take_os_requests(),
+            notices,
             copy: app.take_pending_copy(),
             title: None,
             quit: app.should_quit(),
@@ -114,6 +121,8 @@ pub(crate) struct Shell {
     worker: Option<MatrixHandle>,
     /// The hidden file picker and the sequential reader for picked/pasted/dropped files.
     files: files_dom::Files,
+    /// Once-guards for notification delivery failures.
+    notify: RefCell<DeliveryState>,
 }
 
 /// A start that failed: its kind (for the console), and the handle of the worker it had
@@ -223,6 +232,7 @@ impl Shell {
             storage_kept: Cell::new(false),
             worker,
             files,
+            notify: RefCell::new(DeliveryState::default()),
         });
         let weak = Rc::downgrade(&shell);
         #[cfg(feature = "smoke-download")]
@@ -279,6 +289,25 @@ impl Shell {
 
     pub(crate) fn files(&self) -> &files_dom::Files {
         &self.files
+    }
+
+    pub(crate) fn notify_fallback_failed(&self, worker_supported: bool) -> Option<FallbackNote> {
+        self.notify
+            .try_borrow_mut()
+            .ok()?
+            .on_fallback_failed(worker_supported)
+    }
+
+    pub(crate) fn notify_worker_rejected(&self) -> bool {
+        self.notify
+            .try_borrow_mut()
+            .is_ok_and(|mut state| state.on_worker_rejected())
+    }
+
+    pub(crate) fn notify_worker_shown(&self) {
+        if let Ok(mut state) = self.notify.try_borrow_mut() {
+            state.on_worker_shown();
+        }
     }
 
     /// Whether the app handles `key` in its current screen (docs/WEB-PHASE-2.md §2).
@@ -339,6 +368,15 @@ impl Shell {
                     Work::CopyFailed => app.on_copy_failed(),
                     Work::NotificationPermission(permission) => {
                         app.on_notification_permission(permission);
+                    }
+                    Work::NoticeClick(click) => {
+                        app.on_matrix(MatrixEvent::NoticeClicked {
+                            room_id: click.room_id,
+                            event: click.event,
+                        });
+                    }
+                    Work::NotificationFailed { worker_pending } => {
+                        app.on_notification_failed(worker_pending);
                     }
                 }
                 Effects::take(&mut app)
@@ -504,6 +542,9 @@ impl Shell {
                 }
             }
         }
+        if let Some(ready) = effects.notices {
+            notify_dom::deliver(self, ready);
+        }
         if let Some(text) = effects.copy {
             let weak = Rc::downgrade(self);
             dom::copy(&text, move || {
@@ -606,7 +647,7 @@ impl Shell {
 }
 
 /// Runs `work` on the shell, if it is still there and going; whether it is.
-fn run_from(shell: &Weak<Shell>, work: Work) -> bool {
+pub(crate) fn run_from(shell: &Weak<Shell>, work: Work) -> bool {
     let Some(shell) = shell.upgrade() else {
         return false;
     };

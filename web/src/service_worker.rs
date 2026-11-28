@@ -35,8 +35,8 @@ thread_local! {
     static UPDATE: RefCell<Update> = RefCell::new(Update::default());
     /// What the bar says now.
     static SHOWN: Cell<Prompt> = const { Cell::new(Prompt::Nothing) };
-    /// The page's registration, once registered. (Step 18: `showNotification` goes
-    /// through it.)
+    /// The page's registration, once registered (`notify_dom` sends `showNotification`
+    /// through it).
     static REGISTRATION: RefCell<Option<ServiceWorkerRegistration>> = const { RefCell::new(None) };
     /// The installing worker whose `statechange` is followed, so that `watch` and an
     /// `updatefound` that both see it attach one listener.
@@ -136,13 +136,50 @@ pub(crate) fn on_stopped() {
 
 /// `navigator.serviceWorker`, where there is one (a secure context; not every private
 /// window).
-fn container() -> Option<ServiceWorkerContainer> {
+pub(crate) fn container() -> Option<ServiceWorkerContainer> {
     let navigator = dom::window()?.navigator();
     let container = Reflect::get(&navigator, &JsValue::from_str("serviceWorker")).ok()?;
     if container.is_undefined() || container.is_null() {
         return None;
     }
     container.dyn_into().ok()
+}
+
+/// Whether this browser/context exposes `navigator.serviceWorker`.
+pub(crate) fn supported() -> bool {
+    container().is_some()
+}
+
+/// The page's service worker registration once its worker is active (for
+/// `ServiceWorkerRegistration.showNotification`). Returns `None` before registration
+/// completes or while the first worker is still installing.
+pub(crate) fn active_registration() -> Option<ServiceWorkerRegistration> {
+    REGISTRATION.with(|kept| {
+        kept.try_borrow()
+            .ok()
+            .and_then(|kept| kept.as_ref().filter(|reg| reg.active().is_some()).cloned())
+    })
+}
+
+/// Whether `source` from a `navigator.serviceWorker` `message` event is our active
+/// service worker (the page's controller or the active worker of our registration).
+pub(crate) fn is_our_worker(source: &JsValue) -> bool {
+    if !source.is_instance_of::<ServiceWorker>() {
+        return false;
+    }
+    if container()
+        .and_then(|container| container.controller())
+        .is_some_and(|controller| js_sys::Object::is(controller.as_ref(), source))
+    {
+        return true;
+    }
+    REGISTRATION.with(|kept| {
+        kept.try_borrow().is_ok_and(|kept| {
+            kept.as_ref()
+                .and_then(ServiceWorkerRegistration::active)
+                .is_some_and(|active| js_sys::Object::is(active.as_ref(), source))
+        })
+    })
 }
 
 /// Adds `handler` as the listener of `kind` on `target`, for the page's whole life.
