@@ -9,16 +9,18 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use matrix_rat_engine::engine::{
-    InputEvent, Instant, KeyModifiers, MouseButton, MouseEvent, MouseEventKind, sleep_until,
+    InputEvent, Instant, KeyModifiers, MouseButton, MouseEvent, MouseEventKind, ShellCommand,
+    sleep_until,
 };
 use wasm_bindgen::JsCast;
 use wasm_bindgen::closure::Closure;
 use web_sys::{
     AddEventListenerOptions, BeforeUnloadEvent, ClipboardEvent, DragEvent, Element, Event,
-    EventTarget, HtmlElement, KeyboardEvent, PointerEvent, WheelEvent,
+    EventTarget, HtmlElement, InputEvent as DomInputEvent, KeyboardEvent, PointerEvent, WheelEvent,
 };
 
 use crate::dom;
+use crate::field::{BeforeInputAction, FieldKeyAction, GestureFocus};
 use crate::files_dom;
 use crate::keybar::BarKey;
 use crate::keys::{self, KeyDown, ReloadButtonKey};
@@ -238,8 +240,8 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
         })?;
     }
 
-    // Show/hide the key bar if the primary pointer changes (e.g. tablet docking a mouse)
-    // and re-measure `#term` when its height enters or leaves the layout.
+    // Show/hide the key bar and native text field if the primary pointer changes (e.g.
+    // tablet docking a mouse) and re-measure `#term` when either enters or leaves layout.
     if let Some(query) = dom::coarse_query() {
         on(&query, "change", {
             let shell = shell.clone();
@@ -247,13 +249,86 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
                 if shell.stopped() {
                     return;
                 }
-                let visible = shell.keybar_mode().visible(dom::coarse_pointer());
-                if dom::set_keybar_visible(visible) {
+                let coarse = dom::coarse_pointer();
+                let bar_changed = dom::set_keybar_visible(shell.keybar_mode().visible(coarse));
+                let field_changed = shell.field().update_visibility(coarse);
+                if bar_changed || field_changed {
                     dom::dispatch_resize();
                 }
             }
         })?;
     }
+
+    // Native text field (#field-text, #field-secret) and Send button (#field-send)
+    // (step 15, docs/WEB-PHASE-2.md §3).
+    let field_targets: [EventTarget; 2] = [
+        shell.field().textarea().clone().into(),
+        shell.field().secret().clone().into(),
+    ];
+    for target in field_targets {
+        on(&target, "beforeinput", {
+            let shell = shell.clone();
+            move |event| {
+                if let Some(event) = event.dyn_ref::<DomInputEvent>() {
+                    field_beforeinput(&shell, event);
+                }
+            }
+        })?;
+        on(&target, "input", {
+            let shell = shell.clone();
+            move |_| field_input(&shell)
+        })?;
+        on(&target, "compositionstart", {
+            let shell = shell.clone();
+            move |_| {
+                if !shell.stopped() {
+                    shell.field().set_composing(true);
+                }
+            }
+        })?;
+        on(&target, "compositionend", {
+            let shell = shell.clone();
+            move |_| {
+                if !shell.stopped() {
+                    shell.field().set_composing(false);
+                    field_input(&shell);
+                }
+            }
+        })?;
+        on(&target, "focus", {
+            let shell = shell.clone();
+            move |_| {
+                if !shell.stopped() {
+                    shell.run(Work::Input(InputEvent::Shell(ShellCommand::FocusText)));
+                }
+            }
+        })?;
+        on(&target, "select", {
+            let shell = shell.clone();
+            move |_| field_selection(&shell)
+        })?;
+    }
+    on(&document, "selectionchange", {
+        let shell = shell.clone();
+        move |_| field_selection(&shell)
+    })?;
+    let send_button: EventTarget = shell.field().send_button().clone().into();
+    on(&send_button, "pointerdown", {
+        let shell = shell.clone();
+        move |event| {
+            if let Some(event) = event.dyn_ref::<PointerEvent>() {
+                field_send_down(&shell, event);
+            }
+        }
+    })?;
+    on(&send_button, "contextmenu", {
+        let shell = shell.clone();
+        move |event| {
+            if !shell.stopped() {
+                event.prevent_default();
+            }
+        }
+    })?;
 
     // ratzilla measures the grid again on a window resize (its own listener, added
     // before this one) and builds it in its next draw.
@@ -380,6 +455,88 @@ fn keybar_down(shell: &Rc<Shell>, event: &PointerEvent) {
     shell.press_bar_key(key);
 }
 
+/// A tap or primary press on the native text field's Send button: `pointerdown` with
+/// `preventDefault` leaves the soft keyboard as it is (open stays open, closed stays
+/// closed) while sending `ShellCommand::Submit`.
+fn field_send_down(shell: &Rc<Shell>, event: &PointerEvent) {
+    if shell.stopped() {
+        return;
+    }
+    if !is_touch(event) && event.button() != 0 {
+        return;
+    }
+    if shell.field().send_button().disabled() {
+        return;
+    }
+    event.prevent_default();
+    shell.run_gesture(
+        Work::Input(InputEvent::Shell(ShellCommand::Submit)),
+        GestureFocus::Preserve,
+    );
+}
+
+/// Intercepts `beforeinput` on `#field-text` / `#field-secret` for step 14's latched
+/// `Ctrl`/`Alt` chords (phone soft keyboards) and mobile soft-keyboard line-break submits.
+fn field_beforeinput(shell: &Rc<Shell>, event: &DomInputEvent) {
+    if shell.stopped() {
+        return;
+    }
+    let input_type = event.input_type();
+    let data = event.data();
+    let (action, had_bar_modifier) = shell.handle_field_beforeinput(&input_type, data.as_deref());
+    match action {
+        BeforeInputAction::Allow => {}
+        BeforeInputAction::Key(key) => {
+            if had_bar_modifier {
+                dom::sync_keybar(shell.latch());
+            }
+            event.prevent_default();
+            if keys::accepts(key, shell.binds(key)) {
+                shell.run_gesture(
+                    Work::Input(InputEvent::Key(key)),
+                    GestureFocus::Gesture {
+                        tapped_text_hit: false,
+                    },
+                );
+            }
+        }
+        BeforeInputAction::Submit => {
+            event.prevent_default();
+            shell.run_gesture(
+                Work::Input(InputEvent::Shell(ShellCommand::Submit)),
+                GestureFocus::Preserve,
+            );
+        }
+    }
+}
+
+/// Pushes the native field's full text and grapheme-aligned caret to `App` as one `Edit`.
+fn field_input(shell: &Rc<Shell>) {
+    if shell.stopped() {
+        return;
+    }
+    let Some((text, cursor)) = shell.field().read_value_and_cursor() else {
+        return;
+    };
+    shell.run(Work::Input(InputEvent::Edit { text, cursor }));
+}
+
+/// Pushes caret movement inside the focused native field to `App` (no-op when unchanged).
+fn field_selection(shell: &Rc<Shell>) {
+    if shell.stopped()
+        || shell.is_busy()
+        || !shell.field().visible()
+        || !shell.field().is_dom_focused()
+        || shell.field().is_composing()
+    {
+        return;
+    }
+    let Some((text, cursor)) = shell.field().read_value_and_cursor() else {
+        return;
+    };
+    shell.run(Work::Input(InputEvent::Edit { text, cursor }));
+}
+
 /// A key: to the app, with the browser's own action stopped, only when the engine binds
 /// it in the current screen to an action not hidden in the browser.
 fn keydown(shell: &Rc<Shell>, event: &KeyboardEvent) {
@@ -387,18 +544,15 @@ fn keydown(shell: &Rc<Shell>, event: &KeyboardEvent) {
     if shell.stopped() {
         return;
     }
-    // Step 15: keys in the text field are the field's, except those that mean more than
-    // editing; on a phone soft keyboard, `beforeinput` joins the key bar's latch via
-    // `ModifierLatch::apply_text` (cancelling text insertion with `preventDefault` and
-    // calling `dom::sync_keybar(shell.latch())` before delivering the modified key).
     let (key, code) = (event.key(), event.code());
     // The update prompt's Reload button, a real button in the top bar: Enter and Space
     // press it (the browser does, so the key must not be stopped or sent to the app),
     // and Escape lets go of it.
-    if let Some(target) = event
-        .target()
-        .and_then(|target| target.dyn_into::<Element>().ok())
-        && target.id() == "bar-reload"
+    let target = event.target();
+    if let Some(el) = target
+        .as_ref()
+        .and_then(|target| target.dyn_ref::<Element>())
+        && el.id() == "bar-reload"
     {
         match keys::reload_button_key(
             &key,
@@ -408,7 +562,7 @@ fn keydown(shell: &Rc<Shell>, event: &KeyboardEvent) {
         ) {
             ReloadButtonKey::Activate => return,
             ReloadButtonKey::Blur => {
-                if let Some(button) = target.dyn_ref::<HtmlElement>() {
+                if let Some(button) = el.dyn_ref::<HtmlElement>() {
                     let _ = button.blur();
                 }
                 event.prevent_default();
@@ -429,6 +583,35 @@ fn keydown(shell: &Rc<Shell>, event: &KeyboardEvent) {
         key_code: event.key_code(),
         repeat: event.repeat(),
     };
+    // Step 15: keys in the native text field edit natively unless they mean more than
+    // editing (Enter, Esc, Tab, Up/Down, PageUp/PageDown, F-keys, app Ctrl/Alt chords,
+    // or any key with step 14's key-bar latch active).
+    if target
+        .as_ref()
+        .is_some_and(|t| shell.field().is_field_target(t))
+    {
+        let (action, had_bar_modifier) = shell.route_field_key(&down);
+        let FieldKeyAction::Engine(key) = action else {
+            return;
+        };
+        if had_bar_modifier {
+            dom::sync_keybar(shell.latch());
+        }
+        if !keys::accepts(key, shell.binds(key)) {
+            if had_bar_modifier && !event.ctrl_key() && !event.alt_key() && !event.meta_key() {
+                event.prevent_default();
+            }
+            return;
+        }
+        event.prevent_default();
+        shell.run_gesture(
+            Work::Input(InputEvent::Key(key)),
+            GestureFocus::Gesture {
+                tapped_text_hit: false,
+            },
+        );
+        return;
+    }
     let had_bar_modifier = shell.latch_active();
     let Some(key) = shell.apply_keydown(down) else {
         return;
@@ -443,11 +626,17 @@ fn keydown(shell: &Rc<Shell>, event: &KeyboardEvent) {
         return;
     }
     event.prevent_default();
-    shell.run(Work::Input(InputEvent::Key(key)));
+    shell.run_gesture(
+        Work::Input(InputEvent::Key(key)),
+        GestureFocus::Gesture {
+            tapped_text_hit: false,
+        },
+    );
 }
 
 /// Pasted files and pictures go to `App::on_files`; otherwise pasted text becomes
-/// `InputEvent::Paste(text)` while the grid takes keys.
+/// `InputEvent::Paste(text)` while the grid takes keys, or pastes natively into `#field`
+/// when focused (and `input` carries the result to the engine as `InputEvent::Edit`).
 fn paste(shell: &Rc<Shell>, event: &ClipboardEvent) {
     if shell.stopped() {
         return;
@@ -457,8 +646,12 @@ fn paste(shell: &Rc<Shell>, event: &ClipboardEvent) {
     if files_dom::paste_files(shell, event) {
         return;
     }
-    // Step 15: while the hidden text field has the focus, the browser pastes into the
-    // field itself and `input` carries the text to the engine.
+    if event
+        .target()
+        .is_some_and(|target| shell.field().is_field_target(&target))
+    {
+        return;
+    }
     let Some(data) = event.clipboard_data() else {
         return;
     };
@@ -496,7 +689,11 @@ fn touch_mouse(kind: MouseEventKind, (column, row): (u16, u16)) -> Work {
 fn emit_touch(shell: &Rc<Shell>, effect: TouchEffect) {
     match effect {
         TouchEffect::Tap { cell } => {
-            shell.run(touch_mouse(MouseEventKind::Down(MouseButton::Left), cell));
+            let tapped_text_hit = shell.is_text_hit(cell.0, cell.1);
+            shell.run_gesture(
+                touch_mouse(MouseEventKind::Down(MouseButton::Left), cell),
+                GestureFocus::Gesture { tapped_text_hit },
+            );
             shell.run(touch_mouse(MouseEventKind::Up(MouseButton::Left), cell));
         }
         TouchEffect::LongPress { cell } => {
@@ -596,7 +793,14 @@ fn pointer_down(
         button,
         cell,
     }));
-    shell.run(mouse(MouseEventKind::Down(button), cell, event));
+    let gesture = if button == MouseButton::Left {
+        GestureFocus::Gesture {
+            tapped_text_hit: shell.is_text_hit(cell.0, cell.1),
+        }
+    } else {
+        GestureFocus::None
+    };
+    shell.run_gesture(mouse(MouseEventKind::Down(button), cell, event), gesture);
 }
 
 fn pointer_move(

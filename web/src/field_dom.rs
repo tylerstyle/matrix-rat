@@ -1,0 +1,346 @@
+//! DOM side of the native HTML text field (`#field`, `#field-text`, `#field-secret`,
+//! `#field-send`) (docs/WEB-PHASE-2.md §3).
+//!
+//! Mirrors `App::text_focus()` into a real `<textarea>` (for messages and one-line
+//! inputs) or `<input type=password|text>` (for secrets), never writing back the shell's
+//! own `Edit` (which would break iOS autocorrect) and wiping `#field-secret` immediately
+//! whenever leaving a secret target or stopping the app.
+
+use std::cell::Cell;
+
+use matrix_rat_engine::engine::{TextFocus, TextKind};
+use wasm_bindgen::JsCast;
+use web_sys::{
+    Element, EventTarget, HtmlButtonElement, HtmlElement, HtmlInputElement, HtmlTextAreaElement,
+};
+
+use crate::dom;
+use crate::field::{self, FieldElement, FieldMode, FieldTarget, GestureFocus};
+
+/// Live DOM handles and state for the native text field row.
+pub(crate) struct TextField {
+    container: Element,
+    textarea: HtmlTextAreaElement,
+    secret: HtmlInputElement,
+    send: HtmlButtonElement,
+    mode: FieldMode,
+    visible: Cell<bool>,
+    composing: Cell<bool>,
+    last_target: Cell<Option<FieldTarget>>,
+    active_kind: Cell<Option<TextKind>>,
+}
+
+impl TextField {
+    pub(crate) fn new() -> Result<Self, &'static str> {
+        let container = dom::element("field").ok_or("no #field")?;
+        let textarea = dom::element("field-text")
+            .ok_or("no #field-text")?
+            .dyn_into::<HtmlTextAreaElement>()
+            .map_err(|_| "#field-text is not a textarea")?;
+        let secret = dom::element("field-secret")
+            .ok_or("no #field-secret")?
+            .dyn_into::<HtmlInputElement>()
+            .map_err(|_| "#field-secret is not an input")?;
+        let send = dom::element("field-send")
+            .ok_or("no #field-send")?
+            .dyn_into::<HtmlButtonElement>()
+            .map_err(|_| "#field-send is not a button")?;
+        let mode = FieldMode::parse(dom::local_get(field::STORAGE_KEY).as_deref());
+        Ok(Self {
+            container,
+            textarea,
+            secret,
+            send,
+            mode,
+            visible: Cell::new(false),
+            composing: Cell::new(false),
+            last_target: Cell::new(None),
+            active_kind: Cell::new(None),
+        })
+    }
+
+    pub(crate) fn textarea(&self) -> &HtmlTextAreaElement {
+        &self.textarea
+    }
+
+    pub(crate) fn secret(&self) -> &HtmlInputElement {
+        &self.secret
+    }
+
+    pub(crate) fn send_button(&self) -> &HtmlButtonElement {
+        &self.send
+    }
+
+    pub(crate) fn visible(&self) -> bool {
+        self.visible.get()
+    }
+
+    pub(crate) fn is_composing(&self) -> bool {
+        self.composing.get()
+    }
+
+    pub(crate) fn set_composing(&self, composing: bool) {
+        self.composing.set(composing);
+    }
+
+    pub(crate) fn active_kind(&self) -> Option<TextKind> {
+        self.active_kind.get()
+    }
+
+    /// Shows or hides `#field` according to `mode` and `coarse_pointer`.
+    /// Returns `true` if visibility changed (caller should dispatch `window` `resize`).
+    pub(crate) fn update_visibility(&self, coarse_pointer: bool) -> bool {
+        let show = self.mode.visible(coarse_pointer);
+        let was_hidden = self.container.has_attribute("hidden");
+        self.visible.set(show);
+        if show && was_hidden {
+            let _ = self.container.remove_attribute("hidden");
+            true
+        } else if !show && !was_hidden {
+            self.wipe_secret();
+            self.blur_active();
+            let _ = self.container.set_attribute("hidden", "");
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Whether `target` is `#field-text` or `#field-secret`.
+    pub(crate) fn is_field_target(&self, target: &EventTarget) -> bool {
+        target
+            .dyn_ref::<Element>()
+            .is_some_and(|el| el.id() == "field-text" || el.id() == "field-secret")
+    }
+
+    /// Whether `#field-text` or `#field-secret` currently has DOM focus.
+    pub(crate) fn is_dom_focused(&self) -> bool {
+        dom::document()
+            .and_then(|doc| doc.active_element())
+            .is_some_and(|el| el.id() == "field-text" || el.id() == "field-secret")
+    }
+
+    /// Reads the current value and UTF-8 grapheme-boundary caret offset from whichever
+    /// field control is active.
+    pub(crate) fn read_value_and_cursor(&self) -> Option<(String, usize)> {
+        if !self.visible.get() {
+            return None;
+        }
+        let kind = self.active_kind.get()?;
+        let (value, sel) = match kind {
+            TextKind::Secret { .. } => {
+                let value = self.secret.value();
+                let sel = self
+                    .secret
+                    .selection_start()
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| field::byte_to_utf16(&value, value.len()));
+                (value, sel)
+            }
+            TextKind::Composer | TextKind::Line => {
+                let value = self.textarea.value();
+                let sel = self
+                    .textarea
+                    .selection_start()
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| field::byte_to_utf16(&value, value.len()));
+                (value, sel)
+            }
+        };
+        let cursor = field::utf16_to_byte(&value, sel);
+        Some((value, cursor))
+    }
+
+    /// Mirrors `focus` (from `App::text_focus()`) into the DOM controls.
+    ///
+    /// Never rewrites `value` when the DOM already holds the same text (so iOS
+    /// autocorrect is not disrupted by our own `Edit`). While an IME composition is
+    /// active, leaves `value` untouched unless the target changed or `force_sync` is set
+    /// and the engine's text diverged (e.g. tapping Send on Android Gboard clears the
+    /// composer while Gboard still holds an open word composition). Calls `.focus()`
+    /// synchronously when `gesture` warrants it so iOS Safari, iOS Firefox, and Android
+    /// Chrome open the soft keyboard inside the user's tap gesture.
+    pub(crate) fn sync(&self, focus: Option<&TextFocus>, gesture: GestureFocus, force_sync: bool) {
+        let before = self.last_target.get();
+        let after = focus.map(|f| FieldTarget {
+            kind: f.kind(),
+            label: f.label(),
+            focused: f.focused(),
+        });
+        self.last_target.set(after);
+        self.active_kind.set(focus.map(TextFocus::kind));
+
+        if !self.visible.get() {
+            if !matches!(focus.map(TextFocus::kind), Some(TextKind::Secret { .. })) {
+                self.wipe_secret();
+            }
+            return;
+        }
+
+        let was_dom_focused = self.is_dom_focused();
+        let Some(focus) = focus else {
+            self.wipe_secret();
+            if !self.textarea.value().is_empty() {
+                self.textarea.set_value("");
+            }
+            self.composing.set(false);
+            self.textarea.set_disabled(true);
+            self.secret.set_disabled(true);
+            self.send.set_disabled(true);
+            let _ = self.secret.set_attribute("hidden", "");
+            let _ = self.textarea.remove_attribute("hidden");
+            if was_dom_focused {
+                self.blur_active();
+            }
+            return;
+        };
+
+        let attrs = field::attrs_for(focus.kind(), focus.enter_hint());
+        self.send.set_text_content(Some(focus.submit_label()));
+        self.send.set_disabled(false);
+
+        let target_changed =
+            before.map(|b| (b.kind, b.label)) != Some((focus.kind(), focus.label()));
+
+        match attrs.element {
+            FieldElement::SecretInput => {
+                if !self.textarea.value().is_empty() {
+                    self.textarea.set_value("");
+                }
+                self.textarea.set_disabled(true);
+                let _ = self.textarea.set_attribute("hidden", "");
+
+                if self.secret.type_() != attrs.input_type {
+                    self.secret.set_type(attrs.input_type);
+                }
+                set_attr_if_changed(&self.secret, "placeholder", focus.label());
+                set_attr_if_changed(&self.secret, "aria-label", focus.label());
+                set_attr_if_changed(&self.secret, "enterkeyhint", attrs.enter_key_hint);
+                let _ = self.secret.remove_attribute("hidden");
+                self.secret.set_disabled(false);
+
+                if !self.composing.get()
+                    || target_changed
+                    || (force_sync && self.secret.value() != focus.text())
+                {
+                    self.composing.set(false);
+                    sync_input_value(&self.secret, focus.text(), focus.cursor());
+                }
+            }
+            FieldElement::TextArea => {
+                self.wipe_secret();
+                self.secret.set_disabled(true);
+                let _ = self.secret.set_attribute("hidden", "");
+
+                set_attr_if_changed(&self.textarea, "placeholder", focus.label());
+                set_attr_if_changed(&self.textarea, "aria-label", focus.label());
+                set_attr_if_changed(&self.textarea, "enterkeyhint", attrs.enter_key_hint);
+                set_attr_if_changed(&self.textarea, "autocapitalize", attrs.autocapitalize);
+                set_attr_if_changed(&self.textarea, "autocorrect", attrs.autocorrect);
+                set_attr_if_changed(&self.textarea, "spellcheck", attrs.spellcheck);
+                let _ = self.textarea.remove_attribute("hidden");
+                self.textarea.set_disabled(false);
+
+                if !self.composing.get()
+                    || target_changed
+                    || (force_sync && self.textarea.value() != focus.text())
+                {
+                    self.composing.set(false);
+                    sync_textarea_value(&self.textarea, focus.text(), focus.cursor());
+                }
+            }
+        }
+
+        if !focus.focused() {
+            if was_dom_focused {
+                self.blur_active();
+            }
+            return;
+        }
+
+        if field::should_focus_after_gesture(before, after, gesture, was_dom_focused) {
+            match attrs.element {
+                FieldElement::SecretInput => {
+                    let _ = self.secret.focus();
+                    let pos = field::byte_to_utf16(focus.text(), focus.cursor());
+                    let _ = self.secret.set_selection_range(pos, pos);
+                }
+                FieldElement::TextArea => {
+                    let _ = self.textarea.focus();
+                    let pos = field::byte_to_utf16(focus.text(), focus.cursor());
+                    let _ = self.textarea.set_selection_range(pos, pos);
+                }
+            }
+        }
+    }
+
+    /// Wipes any secret value, disables controls, and blurs on `Shell::stop`.
+    pub(crate) fn clear_on_stop(&self) {
+        self.composing.set(false);
+        self.wipe_secret();
+        self.textarea.set_disabled(true);
+        self.secret.set_disabled(true);
+        self.send.set_disabled(true);
+        self.blur_active();
+    }
+
+    fn wipe_secret(&self) {
+        if !self.secret.value().is_empty() {
+            self.secret.set_value("");
+        }
+    }
+
+    fn blur_active(&self) {
+        if let Some(el) = dom::document()
+            .and_then(|doc| doc.active_element())
+            .filter(|el| el.id() == "field-text" || el.id() == "field-secret")
+            && let Some(html) = el.dyn_ref::<HtmlElement>()
+        {
+            let _ = html.blur();
+        }
+    }
+}
+
+fn set_attr_if_changed(el: &Element, name: &str, value: &str) {
+    if el.get_attribute(name).as_deref() != Some(value) {
+        let _ = el.set_attribute(name, value);
+    }
+}
+
+fn sync_textarea_value(el: &HtmlTextAreaElement, text: &str, cursor: usize) {
+    let current = el.value();
+    if current != text {
+        el.set_value(text);
+        let pos = field::byte_to_utf16(text, cursor);
+        let _ = el.set_selection_range(pos, pos);
+        return;
+    }
+    // Same text: only move the caret if there is no active selection range and the
+    // engine's caret disagrees with the DOM's (e.g. clicking inside the TUI composer).
+    if let (Ok(Some(start)), Ok(Some(end))) = (el.selection_start(), el.selection_end())
+        && start == end
+        && field::utf16_to_byte(&current, start) != cursor
+    {
+        let pos = field::byte_to_utf16(text, cursor);
+        let _ = el.set_selection_range(pos, pos);
+    }
+}
+
+fn sync_input_value(el: &HtmlInputElement, text: &str, cursor: usize) {
+    let current = el.value();
+    if current != text {
+        el.set_value(text);
+        let pos = field::byte_to_utf16(text, cursor);
+        let _ = el.set_selection_range(pos, pos);
+        return;
+    }
+    if let (Ok(Some(start)), Ok(Some(end))) = (el.selection_start(), el.selection_end())
+        && start == end
+        && field::utf16_to_byte(&current, start) != cursor
+    {
+        let pos = field::byte_to_utf16(text, cursor);
+        let _ = el.set_selection_range(pos, pos);
+    }
+}
