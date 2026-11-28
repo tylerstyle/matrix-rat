@@ -386,7 +386,7 @@ mod tests {
     #[test]
     #[ignore = "writes docs/screenshots"]
     fn write_screenshots() {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/screenshots");
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../docs/screenshots");
         std::fs::create_dir_all(&dir).unwrap();
 
         // The main view, with room previews and a picture.

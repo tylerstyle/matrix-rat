@@ -2909,8 +2909,18 @@ name = "matrix-rat"
 version = "1.1.0"
 dependencies = [
  "anyhow",
- "chrono",
  "clap",
+ "matrix-rat-engine",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "matrix-rat-engine"
+version = "1.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
  "comrak",
  "crossterm",
  "emojis",

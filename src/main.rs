@@ -14,7 +14,7 @@ use std::fmt;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use matrix_rat::cli::{
+use matrix_rat_engine::cli::{
     agent, config, doctor, lock, logging, logsafe, notify, paths, runtime, shell, theme, watch,
 };
 

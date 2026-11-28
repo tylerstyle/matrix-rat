@@ -14,33 +14,36 @@ use serde::Deserialize;
 use crate::storage::{Key, Listing, Storage};
 
 const BUILTIN: &[(&str, &str)] = &[
-    ("rat-dark", include_str!("../themes/rat-dark.toml")),
+    ("rat-dark", include_str!("../../themes/rat-dark.toml")),
     (
         "catppuccin-mocha",
-        include_str!("../themes/catppuccin-mocha.toml"),
+        include_str!("../../themes/catppuccin-mocha.toml"),
     ),
     (
         "catppuccin-latte",
-        include_str!("../themes/catppuccin-latte.toml"),
+        include_str!("../../themes/catppuccin-latte.toml"),
     ),
-    ("gruvbox-dark", include_str!("../themes/gruvbox-dark.toml")),
+    (
+        "gruvbox-dark",
+        include_str!("../../themes/gruvbox-dark.toml"),
+    ),
     (
         "gruvbox-light",
-        include_str!("../themes/gruvbox-light.toml"),
+        include_str!("../../themes/gruvbox-light.toml"),
     ),
-    ("tokyo-night", include_str!("../themes/tokyo-night.toml")),
-    ("nord", include_str!("../themes/nord.toml")),
-    ("dracula", include_str!("../themes/dracula.toml")),
-    ("rose-pine", include_str!("../themes/rose-pine.toml")),
+    ("tokyo-night", include_str!("../../themes/tokyo-night.toml")),
+    ("nord", include_str!("../../themes/nord.toml")),
+    ("dracula", include_str!("../../themes/dracula.toml")),
+    ("rose-pine", include_str!("../../themes/rose-pine.toml")),
     (
         "solarized-light",
-        include_str!("../themes/solarized-light.toml"),
+        include_str!("../../themes/solarized-light.toml"),
     ),
     (
         "high-contrast",
-        include_str!("../themes/high-contrast.toml"),
+        include_str!("../../themes/high-contrast.toml"),
     ),
-    ("terminal", include_str!("../themes/terminal.toml")),
+    ("terminal", include_str!("../../themes/terminal.toml")),
 ];
 
 pub const DEFAULT_THEME: &str = "rat-dark";
@@ -48,10 +51,16 @@ pub const DEFAULT_THEME: &str = "rat-dark";
 /// Templates for theme generators, by the name used on the command line.
 #[cfg(any(not(target_family = "wasm"), test))]
 pub const TEMPLATES: &[(&str, &str)] = &[
-    ("noctalia", include_str!("../contrib/themes/noctalia.toml")),
-    ("matugen", include_str!("../contrib/themes/noctalia.toml")),
-    ("wallust", include_str!("../contrib/themes/wallust.toml")),
-    ("pywal", include_str!("../contrib/themes/pywal.toml")),
+    (
+        "noctalia",
+        include_str!("../../contrib/themes/noctalia.toml"),
+    ),
+    (
+        "matugen",
+        include_str!("../../contrib/themes/noctalia.toml"),
+    ),
+    ("wallust", include_str!("../../contrib/themes/wallust.toml")),
+    ("pywal", include_str!("../../contrib/themes/pywal.toml")),
 ];
 
 macro_rules! roles {
