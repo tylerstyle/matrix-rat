@@ -150,16 +150,16 @@ async fn take(name: &str, mode: Mode) -> Taken {
     }
 }
 
-/// [`PAGE`], if no page holds it. A few times: a page that reloads asks for it while the
-/// one before it may still be letting go.
-async fn take_page() -> Taken {
+/// The lock `name`, if no page holds it. A few times: a page that reloads asks for its
+/// locks while the page before it (in the same tab) may still be letting go of them.
+async fn take_soon(name: &str) -> Taken {
     for _ in 0..4 {
-        match take(PAGE, Mode::IfAvailable).await {
+        match take(name, Mode::IfAvailable).await {
             Taken::Elsewhere => sleep_until(Instant::now() + Duration::from_millis(250)).await,
             taken @ (Taken::Held(_) | Taken::Unsupported) => return taken,
         }
     }
-    take(PAGE, Mode::IfAvailable).await
+    take(name, Mode::IfAvailable).await
 }
 
 /// What a page that runs the session has to let go of if it loses [`PAGE`].
@@ -172,7 +172,7 @@ struct Here {
 
 /// The page's start, for a session: the shell runs if this is the one page that does.
 pub(crate) async fn run_here() {
-    match take_page().await {
+    match take_soon(PAGE).await {
         Taken::Held(page) => go(page).await,
         Taken::Elsewhere => offer(),
         Taken::Unsupported => {
@@ -202,10 +202,10 @@ fn offer() {
 async fn go(page: Held) {
     let here = Rc::new(Here::default());
     wasm_bindgen_futures::spawn_local(watch(page, here.clone()));
-    let worker = match take(WORKER, Mode::IfAvailable).await {
+    let worker = match take_soon(WORKER).await {
         Taken::Held(worker) => worker,
         Taken::Elsewhere => {
-            dom::log_kind("waiting for the page taken over from to stop");
+            dom::log_kind("waiting for the other page's worker to stop");
             dom::show_overlay(page::WAITING, None);
             match take(WORKER, Mode::Wait).await {
                 Taken::Held(worker) => worker,
