@@ -336,7 +336,7 @@ impl App {
 }
 
 /// After the filter changed: the first thread that passes it is selected.
-fn refilter(popup: &mut ThreadsPopup) {
+pub(super) fn refilter(popup: &mut ThreadsPopup) {
     popup.refresh();
     popup.selected = 0;
     popup.scroll = 0;
