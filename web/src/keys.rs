@@ -114,6 +114,31 @@ pub fn browser_keeps(down: &KeyDown) -> bool {
     zoom || tabs || tools || browser
 }
 
+/// What a `keydown` on the top bar's Reload button (`#bar-reload`) means.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReloadButtonKey {
+    /// Enter or Space, with no Ctrl, Alt or Meta: the button's own, so the browser
+    /// presses it (the app does not see the key, and nothing is sent to the chat).
+    Activate,
+    /// Escape, with no Ctrl, Alt or Meta: the button lets go of the focus; the app does
+    /// not see the key.
+    Blur,
+    /// Any other key: as it would be anywhere else on the page.
+    Pass,
+}
+
+/// How a `keydown` is treated while the Reload button has the keyboard focus.
+pub fn reload_button_key(key: &str, ctrl: bool, alt: bool, meta: bool) -> ReloadButtonKey {
+    if ctrl || alt || meta {
+        return ReloadButtonKey::Pass;
+    }
+    match key {
+        "Enter" | " " => ReloadButtonKey::Activate,
+        "Escape" | "Esc" => ReloadButtonKey::Blur,
+        _ => ReloadButtonKey::Pass,
+    }
+}
+
 /// The one character `key` is, if it is one (not a key's name such as "Enter").
 fn single_char(key: &str) -> Option<char> {
     let mut chars = key.chars();
@@ -497,5 +522,31 @@ mod tests {
         let event = key_event(&held).unwrap();
         assert_eq!(event.kind, KeyEventKind::Repeat);
         assert_eq!(event.code, KeyCode::Down);
+    }
+
+    #[test]
+    fn the_reload_button_keeps_enter_and_space_and_lets_go_on_escape() {
+        let key = |key| reload_button_key(key, false, false, false);
+        assert_eq!(key("Enter"), ReloadButtonKey::Activate);
+        assert_eq!(key(" "), ReloadButtonKey::Activate);
+        assert_eq!(key("Escape"), ReloadButtonKey::Blur);
+        assert_eq!(key("Esc"), ReloadButtonKey::Blur);
+        // Anything else is the page's as usual: Tab moves on, letters go to the app.
+        for other in ["Tab", "a", "ArrowDown", "F1", "Backspace"] {
+            assert_eq!(key(other), ReloadButtonKey::Pass, "{other}");
+        }
+        // With Ctrl, Alt or Meta it is a chord, not a press of the button.
+        for (ctrl, alt, meta) in [
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+        ] {
+            for named in ["Enter", " ", "Escape"] {
+                assert_eq!(
+                    reload_button_key(named, ctrl, alt, meta),
+                    ReloadButtonKey::Pass
+                );
+            }
+        }
     }
 }

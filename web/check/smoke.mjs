@@ -691,10 +691,24 @@ if (part("worker")) {
         stillDrawn && still.version === barText(built) && still.button === "Reload" && waiting,
         `${still.version} | waiting: ${waiting}`);
 
-      // Reload, in the bar: the page loads again in the next build, and so does the other tab.
-      const at = await page.eval(`(() => { const r = document.getElementById('bar-reload').getBoundingClientRect();
-        return [r.left + r.width / 2, r.top + r.height / 2]; })()`);
-      await page.click(at[0], at[1]);
+      // Keys on the focused Reload button are the button's, not the app's: Escape only
+      // lets go of it (the help behind stays), and Enter presses it.
+      await page.key("F1", "F1", 112);
+      const helpOpen = await page.waitText("This help");
+      await page.eval("document.getElementById('bar-reload').focus()");
+      await page.key("Escape", "Escape", 27);
+      await sleep(300);
+      const blurred = await page.eval("document.activeElement?.id !== 'bar-reload'");
+      const helpStays = (await page.text()).includes("This help");
+      ok("Escape on the focused Reload button lets go of it and does not reach the app",
+        helpOpen && blurred === true && helpStays, `blurred: ${blurred}, the help stays: ${helpStays}`);
+      await page.key("Escape", "Escape", 27);
+      await page.waitGone("This help");
+
+      // Reload, in the bar, from the keyboard: the page loads again in the next build, and
+      // so does the other tab.
+      await page.eval("document.getElementById('bar-reload').focus()");
+      await page.key("Enter", "Enter", 13, 0, "\r");
       const updated = async (tab) => {
         let bar = null;
         for (let i = 0; i < 300 && bar?.version !== barText(nextBuilt); i++) {
