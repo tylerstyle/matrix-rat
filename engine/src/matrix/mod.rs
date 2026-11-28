@@ -1536,6 +1536,19 @@ pub fn spawn_with(
     (MatrixHandle { commands }, event_rx)
 }
 
+/// The browser's login by the browser that starts again by itself after the token
+/// endpoint's `invalid_client` (once), for the login screen (`reauth` false) or the
+/// login again.
+#[cfg(target_family = "wasm")]
+fn restart_login(reauth: bool) -> Option<MatrixCmd> {
+    session::take_restart(reauth)
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn restart_login(_reauth: bool) -> Option<MatrixCmd> {
+    None
+}
+
 enum SessionEnd {
     Shutdown,
     /// The server no longer accepts our token.
@@ -1614,7 +1627,8 @@ impl Worker {
             let (active, post_notice) = match auth {
                 Some(PendingAuth::Fresh { reason }) => {
                     self.emit(MatrixEvent::NeedLogin { reason });
-                    let Some(pair) = self.wait_for_login(None).await else {
+                    let first = restart_login(false);
+                    let Some(pair) = self.wait_for_login(None, first).await else {
                         return;
                     };
                     pair
@@ -1629,8 +1643,9 @@ impl Worker {
                         target: target.clone(),
                         reason,
                     });
+                    let first = restart_login(true);
                     let Some(pair) = self
-                        .wait_for_login(Some((target, passphrase, in_keyring)))
+                        .wait_for_login(Some((target, passphrase, in_keyring)), first)
                         .await
                     else {
                         return;
@@ -1739,11 +1754,13 @@ impl Worker {
         true
     }
 
-    /// Handles login (and soft-logout re-authentication) commands until one succeeds.
+    /// Handles login (and soft-logout re-authentication) commands until one succeeds,
+    /// starting with `first` if given (the browser's login started again by itself).
     /// Returns the active session and any non-fatal warning notice (`None` means shut down).
     async fn wait_for_login(
         &mut self,
         reauth: Option<(ReauthTarget, String, bool)>,
+        mut first: Option<MatrixCmd>,
     ) -> Option<(session::ActiveSession, Option<String>)> {
         let Worker {
             paths,
@@ -1752,7 +1769,11 @@ impl Worker {
             events,
         } = self;
         loop {
-            let request = match commands.recv().await? {
+            let next = match first.take() {
+                Some(request) => request,
+                None => commands.recv().await?,
+            };
+            let request = match next {
                 MatrixCmd::Shutdown => return None,
                 // The setting holds for the next session.
                 MatrixCmd::SearchHistory { enabled } => {

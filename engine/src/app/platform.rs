@@ -1255,3 +1255,104 @@ fn browser_on_key_omits_ctrl_c_quit_hint_and_does_not_swallow_popup_global_chord
         "`F1` bound to Quit must fall through to close Help on Browser"
     );
 }
+
+/// A login by the browser in the browser: the page goes to the account service
+/// (`Navigate`, its address not shown), and if the page comes back from the back-forward
+/// cache, the login is given up and the screen says it did not come back. In the
+/// terminal the address opens in the desktop's browser and is shown, as before.
+#[test]
+fn browser_login_navigates_and_logout_reloads_only_in_the_browser() {
+    let url = "https://account.example.org/authorize?client_id=x";
+    for platform in [Platform::Browser, Platform::Terminal] {
+        let mut app = App::demo();
+        app.set_platform(platform);
+        let (handle, mut commands) = MatrixHandle::for_test();
+        app.matrix = Some(handle);
+        app.on_matrix(crate::matrix::MatrixEvent::NeedLogin { reason: None });
+        let _ = app.take_os_requests();
+        app.on_matrix(crate::matrix::MatrixEvent::BrowserLoginUrl(url.to_owned()));
+        let requests = app.take_os_requests();
+        let Some(Modal::Login(form)) = &app.modal else {
+            panic!("the login screen is gone");
+        };
+        if platform.is_browser() {
+            assert_eq!(requests, [OsRequest::Navigate(url.to_owned())]);
+            assert!(form.redirected && form.browser_url.is_none());
+            assert_eq!(form.busy.as_deref(), Some("Going to the login page…"));
+            assert_eq!(format!("{:?}", requests[0]), "Navigate");
+            // Back from the account service, out of the back-forward cache.
+            app.on_page_shown_again();
+            let Some(Modal::Login(form)) = &app.modal else {
+                panic!("the login screen is gone");
+            };
+            assert!(form.busy.is_none() && !form.redirected);
+            assert_eq!(form.error.as_deref(), Some(crate::matrix::LOGIN_NOT_BACK));
+            assert!(matches!(
+                commands.try_recv(),
+                Ok(crate::matrix::MatrixCmd::CancelLogin)
+            ));
+            // Shown again with no login under way: nothing happens.
+            app.on_page_shown_again();
+            assert!(commands.try_recv().is_err());
+        } else {
+            assert_eq!(requests, [OsRequest::Open(url.to_owned())]);
+            assert_eq!(form.browser_url.as_deref(), Some(url));
+            assert!(!form.redirected);
+            app.on_page_shown_again();
+            assert!(commands.try_recv().is_err());
+        }
+
+        // Logged out: the browser reloads the page (its start deletes the stores).
+        app.on_matrix(crate::matrix::MatrixEvent::LoggedOut);
+        let reload = app.take_os_requests().contains(&OsRequest::Reload);
+        assert_eq!(reload, platform.is_browser(), "{platform:?}");
+        assert_eq!(format!("{:?}", OsRequest::Reload), "Reload");
+    }
+}
+
+/// On a page on plain http elsewhere than this machine there is no login by the
+/// browser: the login screen has no such button, says why, and Tab skips it. A login
+/// again by the browser keeps its only button.
+#[test]
+fn a_page_without_browser_login_says_why() {
+    let login = |offered: bool, reauth: Option<crate::matrix::ReauthKind>| {
+        let mut app = App::demo();
+        app.set_platform(Platform::Browser);
+        app.set_browser_login_offered(offered);
+        app.matrix = Some(MatrixHandle::for_test().0);
+        app.on_matrix(match reauth {
+            None => crate::matrix::MatrixEvent::NeedLogin { reason: None },
+            Some(kind) => crate::matrix::MatrixEvent::NeedReauth {
+                target: crate::matrix::ReauthTarget {
+                    homeserver: "https://matrix.example.org".to_owned(),
+                    user_id: "@me:example.org".to_owned(),
+                    device_id: "DEVICE".to_owned(),
+                    kind,
+                    client_id: None,
+                },
+                reason: "Log in again.".to_owned(),
+            },
+        });
+        let (_, screen) = render(&mut app, 100, 30);
+        (app, screen)
+    };
+
+    let (_, offered) = login(true, None);
+    assert!(offered.contains("Log in with browser"), "{offered}");
+    assert!(!offered.contains("needs this page on https"), "{offered}");
+
+    let (mut app, plain) = login(false, None);
+    assert!(!plain.contains("Log in with browser"), "{plain}");
+    assert!(plain.contains("needs this page on https"), "{plain}");
+    for _ in 0..6 {
+        key(&mut app, KeyCode::Tab);
+        let Some(Modal::Login(form)) = &app.modal else {
+            panic!("the login screen is gone");
+        };
+        assert_ne!(form.focus, LoginForm::BROWSER_BUTTON);
+        assert!(!form.allows_browser());
+    }
+
+    let (_, again) = login(false, Some(crate::matrix::ReauthKind::Browser));
+    assert!(again.contains("Log in with browser"), "{again}");
+}

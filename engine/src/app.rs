@@ -4137,6 +4137,10 @@ impl App {
             MatrixEvent::BrowserLoginUrl(url) if self.platform.is_browser() => {
                 if let Some(Modal::Login(form)) = &mut self.modal {
                     form.redirected = true;
+                    // Also when the login started again by itself (`invalid_client`).
+                    if form.busy.is_none() {
+                        form.busy = Some("Going to the login page…".to_owned());
+                    }
                 }
                 self.os_requests.push(OsRequest::Navigate(url));
             }

@@ -44,6 +44,9 @@ pub(crate) const OTHER_LOGIN: &str =
     "The answer that came back is not for the login started here; try again here.";
 pub(crate) const INVALID_CLIENT: &str = "The account service no longer knows this app's \
      registration: log in with the browser again to register it anew.";
+/// Said while the login starts again by itself after `invalid_client`.
+pub(crate) const REGISTERING_AGAIN: &str =
+    "The account service no longer knew this app: registering it again.";
 
 /// How this page registers with an account service.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -114,6 +117,10 @@ pub(crate) struct Pending {
     /// A login again of the saved session's device and stores (`reauth_browser`).
     #[serde(default)]
     pub reauth: bool,
+    /// The login started again by itself after the token endpoint's `invalid_client`:
+    /// it does not start again a second time.
+    #[serde(default)]
+    pub again: bool,
 }
 
 impl Pending {
@@ -294,8 +301,8 @@ pub(crate) fn read_whoami(body: &str, device_id: &str) -> Result<OwnedUserId, No
 /// Why the token endpoint refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Refusal {
-    /// It no longer knows the client id: the entry goes from the cache, and the next
-    /// login registers anew (once: nothing starts again by itself).
+    /// It no longer knows the client id: the entry goes from the cache, and the login
+    /// starts again with a new registration, once ([`after_invalid_client`]).
     InvalidClient,
     /// Any other error code, as it may be shown.
     Other(String),
@@ -311,6 +318,23 @@ pub(crate) fn read_refusal(body: &str) -> Refusal {
         Ok(Error { error }) if error == "invalid_client" => Refusal::InvalidClient,
         Ok(Error { error }) => Refusal::Other(error_code(&error)),
         Err(_) => Refusal::Other(error_code("")),
+    }
+}
+
+/// What follows the token endpoint's `invalid_client` for the login `pending`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AfterInvalidClient {
+    /// The login starts again at once, registering anew.
+    StartAgain,
+    /// It was started again already: the login screen says so, and the user decides.
+    GiveUp,
+}
+
+pub(crate) fn after_invalid_client(pending: &Pending) -> AfterInvalidClient {
+    if pending.again {
+        AfterInvalidClient::GiveUp
+    } else {
+        AfterInvalidClient::StartAgain
     }
 }
 
@@ -414,6 +438,7 @@ mod tests {
             verifier: "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk".to_owned(),
             device_id: "DEVICEA".to_owned(),
             reauth: false,
+            again: false,
         }
     }
 
@@ -629,7 +654,7 @@ mod tests {
     fn the_notes_say_what_to_do_and_name_nothing_of_the_login() {
         // The orphan answer's note, as the design words it.
         assert_eq!(ORPHAN, "No OAuth login was started here; try again here.");
-        for note in [ORPHAN, OTHER_LOGIN, INVALID_CLIENT] {
+        for note in [ORPHAN, OTHER_LOGIN, INVALID_CLIENT, REGISTERING_AGAIN] {
             assert!(note.contains("again"), "{note}");
             for detail in ["code=", "state", "client_id", "http", "@", "{"] {
                 assert!(!note.contains(detail), "{note}");
@@ -695,6 +720,30 @@ mod tests {
             cached_client(&local, &login.issuer, &login.redirect_uri).as_deref(),
             Some("NEWER")
         );
+
+        // The login starts again by itself once; the login started again does not.
+        assert_eq!(after_invalid_client(&login), AfterInvalidClient::StartAgain);
+        let again = Pending {
+            again: true,
+            ..pending()
+        };
+        assert_eq!(after_invalid_client(&again), AfterInvalidClient::GiveUp);
+        // The mark goes over the redirect with the login (and a login written before
+        // it existed reads as a first one).
+        let session = MemoryKv::default();
+        again.write(&session).unwrap();
+        let Return::NotBack { pending: read } = take_return(&session, None) else {
+            panic!("the login under way was not read back");
+        };
+        assert!(read.again);
+        let old = r#"{"homeserver":"h","issuer":"i","client_id":"c","token_endpoint":"t",
+            "redirect_uri":"r","state":"s","verifier":"v","device_id":"d"}"#;
+        session.set(PENDING, old).unwrap();
+        let Return::NotBack { pending: read } = take_return(&session, None) else {
+            panic!("the older login under way was not read");
+        };
+        assert!(!read.again && !read.reauth);
+        assert_eq!(after_invalid_client(&read), AfterInvalidClient::StartAgain);
     }
 
     #[test]

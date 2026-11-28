@@ -9,7 +9,7 @@
 //! the errors and notes for the login screen name no account, device, address, token,
 //! code or state either.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use anyhow::{Result, anyhow, bail};
 use matrix_sdk::authentication::oauth::registration::{
@@ -26,12 +26,14 @@ use url::Url;
 use zeroize::Zeroizing;
 
 use super::kv::{Kv, PageStorage};
-use super::oauth::{self, Answer, Pending, Refusal, Registration, Return, Unusable};
+use super::oauth::{
+    self, AfterInvalidClient, Answer, Pending, Refusal, Registration, Return, Unusable,
+};
 use super::record::{self, Login, Record, Saved, Tokens};
 pub use super::{ActiveSession, ReauthKind, ReauthOutcome, ReauthTarget, RestoreOutcome};
 use super::{LOGIN_NOT_BACK, ReauthDecision, page, verify_reauth_identity};
 use crate::logsafe::Why;
-use crate::matrix::{MatrixEvent, WorkerOptions};
+use crate::matrix::{MatrixCmd, MatrixEvent, WorkerOptions};
 use crate::paths::Paths;
 
 /// The device's name in the account's sessions.
@@ -59,6 +61,38 @@ thread_local! {
     /// The account service's answer (the page's query), from the shell, for the next
     /// restore only.
     static ANSWER: RefCell<Option<Zeroizing<String>>> = const { RefCell::new(None) };
+    /// A login by the browser to start again at once: the token endpoint no longer knew
+    /// its client id (`invalid_client`). Taken by the worker ([`take_restart`]).
+    static RESTART: RefCell<Option<Restart>> = const { RefCell::new(None) };
+    /// The next login by the browser is that start again: it is not started again a
+    /// second time (`Pending::again`).
+    static AGAIN: Cell<bool> = const { Cell::new(false) };
+}
+
+/// A login by the browser to start again: at this homeserver, or a login again of the
+/// saved session.
+struct Restart {
+    homeserver: String,
+    reauth: bool,
+}
+
+/// The browser's: the login by the browser that starts again by itself after
+/// `invalid_client` (once), as the command the user would give: `LoginBrowser` on the
+/// login screen (`reauth` false), `ReauthBrowser` when asked to log in again.
+pub fn take_restart(reauth: bool) -> Option<MatrixCmd> {
+    let restart = RESTART.with(|restart| restart.borrow_mut().take())?;
+    if restart.reauth != reauth {
+        return None;
+    }
+    AGAIN.with(|again| again.set(true));
+    page::log_kind("the login by the browser starts again with a new registration");
+    Some(if reauth {
+        MatrixCmd::ReauthBrowser
+    } else {
+        MatrixCmd::LoginBrowser {
+            homeserver: restart.homeserver,
+        }
+    })
 }
 
 /// The shell hands over the page's query when it holds an account service's answer
@@ -504,7 +538,18 @@ async fn finish_redirect(
         return Err(match oauth::read_refusal(&body) {
             Refusal::InvalidClient => {
                 did_not_come_back(local, &pending);
-                oauth::INVALID_CLIENT.to_owned()
+                match oauth::after_invalid_client(&pending) {
+                    AfterInvalidClient::StartAgain => {
+                        RESTART.with(|restart| {
+                            *restart.borrow_mut() = Some(Restart {
+                                homeserver: pending.homeserver.clone(),
+                                reauth: pending.reauth,
+                            });
+                        });
+                        oauth::REGISTERING_AGAIN.to_owned()
+                    }
+                    AfterInvalidClient::GiveUp => oauth::INVALID_CLIENT.to_owned(),
+                }
             }
             Refusal::Other(code) => oauth::refused_note(&code),
         });
@@ -801,6 +846,8 @@ async fn start_redirect(
     reauth: Option<&ReauthTarget>,
     events: &UnboundedSender<MatrixEvent>,
 ) -> Result<UnderWay> {
+    // Taken first: whatever happens to this login, the next is a new one.
+    let again = AGAIN.with(|again| again.replace(false));
     let here = page::here().ok_or_else(|| anyhow!("The page's address could not be read."))?;
     let registration = oauth::registration_kind(&here.protocol, &here.hostname)
         .ok_or_else(|| anyhow!(NO_REDIRECT))?;
@@ -846,6 +893,7 @@ async fn start_redirect(
         verifier: oauth::verifier(&random()?),
         device_id,
         reauth: reauth.is_some(),
+        again,
     };
     let url = oauth::authorization_url(
         &metadata.authorization_endpoint,
