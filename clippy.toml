@@ -11,8 +11,10 @@ disallowed-methods = [
     { path = "std::process::Child::wait_with_output", reason = "waits for the program to end" },
     { path = "std::thread::JoinHandle::join", reason = "waits for the thread to end" },
     { path = "std::sync::mpsc::Receiver::recv", reason = "waits without a limit" },
-    { path = "tokio::runtime::Runtime::block_on", reason = "blocks its thread on a future" },
-    { path = "tokio::runtime::Handle::block_on", reason = "blocks its thread on a future" },
+    # On wasm32 tokio has no runtime (`rt`), so these two paths do not exist there;
+    # `allow-invalid` silences that warning while keeping the ban active natively.
+    { path = "tokio::runtime::Runtime::block_on", reason = "blocks its thread on a future", allow-invalid = true },
+    { path = "tokio::runtime::Handle::block_on", reason = "blocks its thread on a future", allow-invalid = true },
     { path = "futures_executor::local_pool::block_on", reason = "blocks its thread on a future" },
     { path = "tokio::sync::mpsc::Receiver::blocking_recv", reason = "waits without a limit" },
     { path = "tokio::sync::mpsc::UnboundedReceiver::blocking_recv", reason = "waits without a limit" },

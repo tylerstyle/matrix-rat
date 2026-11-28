@@ -3,8 +3,9 @@
 # Run in CI (.github/workflows/checks.yml) and by hand: `cargo deny check`.
 
 [graph]
-# What is released: Linux on the two architectures the archives are built for.
-targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
+# What is released: Linux on the two architectures the archives are built for, and the
+# browser build (docs/WEB-PHASE-2.md).
+targets = ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "wasm32-unknown-unknown"]
 
 [advisories]
 # Unmaintained crates anywhere in the tree, not only our direct dependencies (cargo-deny
@@ -19,6 +20,10 @@ ignore = [
     # stays in the tree whatever we do (matrix-sdk-ui moved to `jiff` with 0.20); our own
     # use (local time of a message) can move to `jiff`, which the SDK brings now.
     { id = "RUSTSEC-2026-0543", reason = "chrono, used by oauth2 (through matrix-sdk) and us; no known flaw" },
+    # Unmaintained, with no known flaw; a proc-macro, so none of it runs in the browser,
+    # only at build time. Reached only through matrix-sdk-indexeddb ->
+    # matrix_indexed_db_futures -> wasm_evt_listener, which is not ours to replace.
+    { id = "RUSTSEC-2024-0388", reason = "derivative, proc-macro via matrix-sdk-indexeddb; unmaintained, no known flaw" },
 ]
 
 [licenses]
@@ -42,6 +47,14 @@ allow = [
     "Zlib",
     "zlib-acknowledgement",
 ]
+
+# cargo deny joins the targets into one graph: rustls-platform-verifier (which the Linux
+# builds use) names webpki-root-certs for wasm32, while reqwest leaves
+# rustls-platform-verifier out of the browser build. Neither build compiles it; the
+# licence is permissive anyway.
+[[licenses.exceptions]]
+name = "webpki-root-certs"
+allow = ["CDLA-Permissive-2.0"]
 
 [bans]
 # Several versions of one crate are the dependencies' business.

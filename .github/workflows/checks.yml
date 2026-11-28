@@ -41,16 +41,15 @@ jobs:
           persist-credentials: false
 
       # The toolchain the package asks for (rust-version in Cargo.toml), as the job
-      # above has it, plus the browser's standard library: with warnings as errors, a
-      # new release's lints would otherwise fail the check with no change here.
+      # above has it, plus clippy and the browser's standard library: with warnings as
+      # errors, a new release's lints would otherwise fail the check with no change here.
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: "1.99.0"
+          components: clippy
           targets: wasm32-unknown-unknown
 
-      # The engine's library only: the command line (src/main.rs) is the terminal's. A
-      # check needs no linker. Warnings are errors, as in scripts/check.sh.
-      - name: cargo check for wasm32-unknown-unknown
-        env:
-          RUSTFLAGS: -D warnings
-        run: cargo check -p matrix-rat-engine --lib --target wasm32-unknown-unknown --locked
+      # The engine's library only: the command line (src/main.rs) is the terminal's.
+      # Clippy needs no linker. Warnings are errors, as in scripts/check.sh.
+      - name: cargo clippy for wasm32-unknown-unknown
+        run: cargo clippy --target wasm32-unknown-unknown -p matrix-rat-engine --lib --locked -- -D warnings
