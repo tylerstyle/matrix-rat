@@ -1,0 +1,826 @@
+//! Tests for [`Platform::Browser`] vs [`Platform::Terminal`]: hidden actions,
+//! tap targets, hidden and reworded settings, doctor / `NothingHere`, ignored
+//! terminal-only config fields, and greyed Keys export/import.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use matrix_sdk::ruma::events::room::MediaSource;
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
+use ratatui::layout::Rect;
+
+use super::{App, OsRequest};
+use crate::action::{Action, Dir, Pane};
+use crate::audio;
+use crate::audio::recorder::Tool;
+use crate::config::Config;
+use crate::devices::{BROWSER_KEYS_UNAVAILABLE, Click, KeysStage};
+use crate::doctor::Report;
+use crate::input::{
+    InputEvent, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
+use crate::keymap::{Context, Keymap};
+use crate::matrix::{MatrixHandle, SecretStoreMode, SyncStatus};
+use crate::menu::{self, Run};
+use crate::modal::{Modal, Setting};
+use crate::model::{
+    Attachment, AudioMeta, ImageInfo, ImageSource, ItemRef, MediaKind, MediaRef, Message, MsgKind,
+    Room, RoomKind, SendState,
+};
+use crate::notes::{NoteKind, NoteState};
+use crate::notify::NotifyMode;
+use crate::palette::{Palette, Target};
+use crate::platform::{BROWSER_HIDDEN_ACTIONS, BROWSER_HIDDEN_SETTINGS, Platform};
+use crate::probes::{NothingHere, Probes};
+use crate::storage::FsStorage;
+use crate::theme::{ColorScheme, Role};
+use crate::ui;
+use crate::ui::Mic;
+use crate::ui::hit::HitId;
+
+fn render(app: &mut App, width: u16, height: u16) -> (Terminal<TestBackend>, String) {
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+    terminal.draw(|frame| ui::draw(frame, app)).unwrap();
+    let text = format!("{}", terminal.backend());
+    (terminal, text)
+}
+
+fn click(app: &mut App, col: u16, row: u16) {
+    app.on_event(InputEvent::Mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: col,
+        row,
+        modifiers: KeyModifiers::NONE,
+    }));
+}
+
+fn key(app: &mut App, code: KeyCode) {
+    app.on_event(InputEvent::Key(KeyEvent::new(code, KeyModifiers::NONE)));
+}
+
+fn voice_message(id: &str) -> Message {
+    let key = format!("mxc://example.org/{id}");
+    let source = MediaSource::Plain(key.clone().into());
+    Message {
+        id: id.into(),
+        item: Some(ItemRef::Event(format!("${id}"))),
+        sender: "alice".into(),
+        sender_id: Some("@alice:example.org".into()),
+        time: "10:00".into(),
+        day: "Today".into(),
+        body: "▶ Voice message · 0:12".into(),
+        state: SendState::Sent,
+        file: Some(Attachment {
+            key,
+            name: "voice.ogg".into(),
+            kind: MediaKind::Voice,
+            size: Some(12_000),
+            source: Box::new(source),
+            audio: Some(Arc::new(AudioMeta {
+                duration: Some(Duration::from_secs(12)),
+                waveform: Vec::new(),
+                mime: Some("audio/ogg".into()),
+            })),
+        }),
+        ..Message::default()
+    }
+}
+
+fn picture_message(id: &str) -> Message {
+    let key = format!("mxc://example.org/{id}");
+    let source = MediaSource::Plain(key.clone().into());
+    Message {
+        id: id.into(),
+        item: Some(ItemRef::Event(format!("${id}"))),
+        sender: "alice".into(),
+        sender_id: Some("@alice:example.org".into()),
+        time: "10:01".into(),
+        day: "Today".into(),
+        body: "🖼 cat.png".into(),
+        state: SendState::Sent,
+        image: Some(ImageInfo {
+            key,
+            name: "cat.png".into(),
+            caption: None,
+            dimensions: Some((100, 100)),
+            size: Some(2048),
+            sticker: false,
+            source: ImageSource::Matrix(Box::new(MediaRef {
+                full: source,
+                thumbnail: None,
+            })),
+        }),
+        ..Message::default()
+    }
+}
+
+fn text_message(id: &str, body: &str) -> Message {
+    Message {
+        id: id.into(),
+        item: Some(ItemRef::Event(format!("${id}"))),
+        sender: "alice".into(),
+        sender_id: Some("@alice:example.org".into()),
+        time: "10:02".into(),
+        day: "Today".into(),
+        body: body.into(),
+        state: SendState::Sent,
+        kind: MsgKind::Text,
+        ..Message::default()
+    }
+}
+
+/// Connected app with every optional terminal capability enabled (player, recorder,
+/// transcriber, translator, summary command) so every hidden action would otherwise
+/// be offered in menus, palette, help and key list.
+fn rich_app(platform: Platform) -> App {
+    let mut app = App::demo();
+    let (handle, _commands) = MatrixHandle::for_test();
+    app.matrix = Some(handle);
+    app.sync = Some(SyncStatus::Synced);
+    app.user_id = Some("@you:example.org".into());
+
+    let mut room = Room::new("!room:example.org", "general", RoomKind::Room);
+    room.unread = 3;
+    room.messages = vec![
+        voice_message("v1"),
+        picture_message("p1"),
+        text_message("t1", "Guten Morgen"),
+    ];
+    app.rooms = vec![room];
+    app.active = 0;
+
+    app.set_test_player(audio::Kind::Mpv, PathBuf::from("/nonexistent"));
+    app.set_test_recorder(
+        Tool::new(PathBuf::from("/bin/true"), Vec::new()),
+        Tool::new(PathBuf::from("/bin/true"), Vec::new()),
+    );
+    app.set_test_notes(PathBuf::from("/nonexistent"), true);
+    app.collect.command = Ok(crate::catchup::Command::for_test(
+        PathBuf::from("/bin/true"),
+        Vec::new(),
+    ));
+    // Give both voice and text messages finished notes so TranscribeAgain and
+    // TranslateAgain appear on Terminal.
+    app.notes.notes.set_from(
+        "$v1",
+        NoteKind::Transcript,
+        NoteState::Done("hello".into()),
+        0,
+    );
+    app.notes.notes.set_from(
+        "$t1",
+        NoteKind::Translation,
+        NoteState::Done("Good morning".into()),
+        0,
+    );
+
+    app.set_platform(platform);
+    app
+}
+
+#[test]
+fn hidden_actions_absent_from_palette_help_menus_and_key_list_in_browser() {
+    // --- 1. Command palette ---
+    // Bind `TranscribeAgain` and `TranslateAgain` (unbound in DEFAULT) so all 15
+    // palette-eligible hidden actions are present on Terminal and proven absent on Browser.
+    let mut term_app = rich_app(Platform::Terminal);
+    let mut web_app = rich_app(Platform::Browser);
+    for app in [&mut term_app, &mut web_app] {
+        app.keymap.apply_rebind(
+            Context::Timeline,
+            Action::TranscribeAgain,
+            KeyCode::F(9),
+            KeyModifiers::NONE,
+        );
+        app.keymap.apply_rebind(
+            Context::Timeline,
+            Action::TranslateAgain,
+            KeyCode::F(10),
+            KeyModifiers::NONE,
+        );
+    }
+
+    let term_palette = Palette::open(term_app.palette_context());
+    let web_palette = Palette::open(web_app.palette_context());
+
+    let palette_actions = |palette: &Palette| -> Vec<Action> {
+        palette
+            .entries
+            .iter()
+            .filter_map(|e| match e.target {
+                Target::Action(action) => Some(action),
+                Target::Room(_) | Target::Space(_) | Target::Theme(_) => None,
+            })
+            .collect()
+    };
+    let term_pal_actions = palette_actions(&term_palette);
+    let web_pal_actions = palette_actions(&web_palette);
+
+    for &action in &BROWSER_HIDDEN_ACTIONS {
+        assert!(
+            !web_pal_actions.contains(&action),
+            "hidden action {action:?} leaked into Browser palette"
+        );
+        // `SeekAudio` is skipped from the palette on both platforms (cursor/seek stepping).
+        if !matches!(action, Action::SeekAudio(_)) {
+            assert!(
+                term_pal_actions.contains(&action),
+                "expected {action:?} in Terminal palette"
+            );
+        }
+    }
+
+    // --- 2. Help overlay ---
+    // Bind any hidden action that has no default binding (e.g. TranscribeAgain,
+    // TranslateAgain, CatchUp) so the test proves all 17 are present on Terminal
+    // and absent on Browser.
+    let mut all_bound = Keymap::default();
+    let extra_keys = [
+        (Context::Timeline, Action::TranscribeAgain, KeyCode::F(9)),
+        (Context::Timeline, Action::TranslateAgain, KeyCode::F(10)),
+        (Context::Global, Action::CatchUp, KeyCode::F(11)),
+    ];
+    for (ctx, action, code) in extra_keys {
+        all_bound.apply_rebind(ctx, action, code, KeyModifiers::NONE);
+    }
+
+    let term_help_actions = ui::help::visible_actions(&all_bound, Platform::Terminal);
+    let web_help_actions = ui::help::visible_actions(&all_bound, Platform::Browser);
+    for &action in &BROWSER_HIDDEN_ACTIONS {
+        assert!(
+            term_help_actions.contains(&action),
+            "expected {action:?} in Terminal help"
+        );
+        assert!(
+            !web_help_actions.contains(&action),
+            "hidden action {action:?} leaked into Browser help"
+        );
+    }
+
+    // Also render the actual help overlay and check that Quit ("Ctrl-Q") and
+    // SearchEverywhere ("Search all rooms") show on Terminal and vanish on Browser.
+    let mut term_help = rich_app(Platform::Terminal);
+    term_help.help_open = true;
+    let (_, term_screen) = render(&mut term_help, 120, 60);
+    assert!(term_screen.contains("Search all rooms"), "{term_screen}");
+    assert!(
+        term_screen.contains("Suspend to the shell"),
+        "{term_screen}"
+    );
+
+    let mut web_help = rich_app(Platform::Browser);
+    web_help.help_open = true;
+    let (_, web_screen) = render(&mut web_help, 120, 60);
+    assert!(!web_screen.contains("Search all rooms"), "{web_screen}");
+    assert!(!web_screen.contains("Suspend to the shell"), "{web_screen}");
+
+    // --- 3. Context menus ---
+    let menu_actions_for = |platform: Platform| -> Vec<Action> {
+        let mut actions = Vec::new();
+        // Voice message (PlayAudio, Transcribe, TranscribeAgain)
+        let mut app = rich_app(platform);
+        app.set_focus(Pane::Timeline);
+        app.timeline.selected = Some(0);
+        app.open_menu_by_key();
+        if let Some(Modal::Menu(menu)) = &app.modal {
+            actions.extend(menu.items.iter().filter_map(|i| match i.run {
+                Some(Run::Do(a)) => Some(a),
+                _ => None,
+            }));
+        }
+        // Picture message (OpenExternal)
+        let mut app = rich_app(platform);
+        app.set_focus(Pane::Timeline);
+        app.timeline.selected = Some(1);
+        app.open_menu_by_key();
+        if let Some(Modal::Menu(menu)) = &app.modal {
+            actions.extend(menu.items.iter().filter_map(|i| match i.run {
+                Some(Run::Do(a)) => Some(a),
+                _ => None,
+            }));
+        }
+        // Text message (Translate, TranslateAgain)
+        let mut app = rich_app(platform);
+        app.set_focus(Pane::Timeline);
+        app.timeline.selected = Some(2);
+        app.open_menu_by_key();
+        if let Some(Modal::Menu(menu)) = &app.modal {
+            actions.extend(menu.items.iter().filter_map(|i| match i.run {
+                Some(Run::Do(a)) => Some(a),
+                _ => None,
+            }));
+        }
+        // Room menu (CatchUp)
+        let mut app = rich_app(platform);
+        app.set_focus(Pane::Sidebar);
+        app.open_menu_by_key();
+        if let Some(Modal::Menu(menu)) = &app.modal {
+            actions.extend(menu.items.iter().filter_map(|i| match i.run {
+                Some(Run::Do(a)) => Some(a),
+                _ => None,
+            }));
+        }
+        // Composer menu (RecordVoice)
+        let mut app = rich_app(platform);
+        app.set_focus(Pane::Composer);
+        app.open_menu_by_key();
+        if let Some(Modal::Menu(menu)) = &app.modal {
+            actions.extend(menu.items.iter().filter_map(|i| match i.run {
+                Some(Run::Do(a)) => Some(a),
+                _ => None,
+            }));
+        }
+        actions
+    };
+
+    let term_menu_actions = menu_actions_for(Platform::Terminal);
+    let web_menu_actions = menu_actions_for(Platform::Browser);
+    for expected in [
+        Action::PlayAudio,
+        Action::Transcribe,
+        Action::TranscribeAgain,
+        Action::Translate,
+        Action::TranslateAgain,
+        Action::OpenExternal,
+        Action::CatchUp,
+        Action::RecordVoice,
+    ] {
+        assert!(
+            term_menu_actions.contains(&expected),
+            "expected {expected:?} in Terminal menus"
+        );
+    }
+    for &action in &BROWSER_HIDDEN_ACTIONS {
+        assert!(
+            !web_menu_actions.contains(&action),
+            "hidden action {action:?} leaked into Browser menus"
+        );
+    }
+    // Directly verify `menu::filter_for_platform` filters every one of the 17 actions.
+    let mut synthetic: Vec<menu::Item> = BROWSER_HIDDEN_ACTIONS
+        .iter()
+        .map(|&action| menu::Item {
+            label: "x".into(),
+            hint: String::new(),
+            run: Some(Run::Do(action)),
+            confirm: None,
+        })
+        .collect();
+    let mut term_synth = synthetic.clone();
+    menu::filter_for_platform(&mut term_synth, Platform::Terminal);
+    assert_eq!(term_synth.len(), BROWSER_HIDDEN_ACTIONS.len());
+    menu::filter_for_platform(&mut synthetic, Platform::Browser);
+    assert!(synthetic.is_empty());
+
+    // --- 4. Key-bindings editor (key list) ---
+    let mut term_keys = rich_app(Platform::Terminal);
+    term_keys.perform(Action::Setting(Setting::Keys));
+    let Some(Modal::Keybinds(term_editor)) = &term_keys.modal else {
+        panic!("Terminal keybinds editor did not open");
+    };
+    let mut web_keys = rich_app(Platform::Browser);
+    web_keys.perform(Action::Setting(Setting::Keys));
+    let Some(Modal::Keybinds(web_editor)) = &web_keys.modal else {
+        panic!("Browser keybinds editor did not open");
+    };
+
+    for &action in &BROWSER_HIDDEN_ACTIONS {
+        assert!(
+            term_editor.rows().iter().any(|r| r.action == action),
+            "expected {action:?} in Terminal key list"
+        );
+        assert!(
+            !web_editor.rows().iter().any(|r| r.action == action),
+            "hidden action {action:?} leaked into Browser key list"
+        );
+    }
+
+    // --- 5. Performing hidden actions on Browser is a no-op ---
+    let mut app = rich_app(Platform::Browser);
+    app.perform(Action::Quit);
+    assert!(!app.should_quit());
+    app.perform(Action::Suspend);
+    assert!(!app.suspend_requested);
+    app.perform(Action::SearchEverywhere);
+    assert!(app.modal.is_none());
+    app.perform(Action::SeekAudio(Dir::Left));
+    app.perform(Action::SeekAudio(Dir::Right));
+}
+
+#[test]
+fn hidden_settings_absent_and_three_rows_reworded_in_browser() {
+    let mut term_app = App::demo();
+    term_app.theme_dark = Some("rat-dark".into());
+    term_app.theme_light = Some("rat-light".into());
+    term_app.perform(Action::OpenSettings);
+    let Some(Modal::Settings(term_menu)) = term_app.modal.clone() else {
+        panic!("Terminal settings did not open");
+    };
+
+    let mut web_app = App::demo();
+    web_app.notify_mode = NotifyMode::Terminal;
+    web_app.theme_dark = Some("rat-dark".into());
+    web_app.theme_light = Some("rat-light".into());
+    web_app.set_platform(Platform::Browser);
+    // `terminal` notification mode is normalized to `auto` on Browser.
+    assert_eq!(web_app.notify_mode, NotifyMode::Auto);
+    assert_eq!(web_app.setting_value(Setting::Notifications), "browser");
+
+    web_app.perform(Action::OpenSettings);
+    let Some(Modal::Settings(web_menu)) = web_app.modal.clone() else {
+        panic!("Browser settings did not open");
+    };
+
+    // All 11 hidden settings absent in Browser, present in Terminal.
+    for &setting in &BROWSER_HIDDEN_SETTINGS {
+        assert!(
+            term_menu.shows(setting),
+            "expected {setting:?} in Terminal settings"
+        );
+        assert!(
+            !web_menu.shows(setting),
+            "hidden setting {setting:?} leaked into Browser settings"
+        );
+    }
+    // Also absent from the Browser command palette.
+    let web_palette = Palette::open(web_app.palette_context());
+    for &setting in &BROWSER_HIDDEN_SETTINGS {
+        assert!(
+            !web_palette
+                .entries
+                .iter()
+                .any(|e| e.target == Target::Action(Action::Setting(setting))),
+            "hidden setting {setting:?} leaked into Browser palette"
+        );
+    }
+
+    // Render Browser settings tall enough to show every row: "Behaviour" heading
+    // survives even though Mouse is hidden, and "Allow notifications" is shown.
+    let (_, web_screen) = render(&mut web_app, 90, 45);
+    assert!(web_screen.contains("Behaviour"), "{web_screen}");
+    assert!(web_screen.contains("Allow notifications"), "{web_screen}");
+    for &setting in &BROWSER_HIDDEN_SETTINGS {
+        assert!(
+            !web_screen.contains(setting.label()),
+            "hidden setting label {:?} appeared in Browser settings:\n{web_screen}",
+            setting.label()
+        );
+    }
+
+    // Terminal settings must NOT show "Allow notifications".
+    let (_, term_screen) = render(&mut term_app, 90, 50);
+    assert!(
+        !term_screen.contains("Allow notifications"),
+        "{term_screen}"
+    );
+
+    // Clicking "Allow notifications" in Browser emits RequestNotificationPermission
+    // and keeps notifications enabled (never `terminal`).
+    let notif_index = Setting::ALL
+        .iter()
+        .position(|&s| s == Setting::Notifications)
+        .unwrap();
+    let allow_rect = web_app
+        .hits
+        .rect_of(HitId::Setting(notif_index, 1))
+        .expect("Allow notifications button hit target");
+    click(&mut web_app, allow_rect.x, allow_rect.y);
+    assert_eq!(
+        web_app.take_os_requests(),
+        vec![OsRequest::RequestNotificationPermission]
+    );
+    assert_eq!(web_app.notify_mode, NotifyMode::Auto);
+
+    // Toggling off and back on emits RequestNotificationPermission only when turning on.
+    let row_rect = web_app
+        .hits
+        .rect_of(HitId::Setting(notif_index, 0))
+        .expect("Notifications row hit target");
+    click(&mut web_app, row_rect.x, row_rect.y);
+    assert_eq!(web_app.notify_mode, NotifyMode::Off);
+    assert_eq!(web_app.setting_value(Setting::Notifications), "off");
+    assert!(web_app.take_os_requests().is_empty());
+
+    click(&mut web_app, row_rect.x, row_rect.y);
+    assert_eq!(web_app.notify_mode, NotifyMode::Auto);
+    assert_eq!(
+        web_app.take_os_requests(),
+        vec![OsRequest::RequestNotificationPermission]
+    );
+
+    // Three reworded rows' hints.
+    assert!(
+        Setting::Notifications
+            .hint_for(Platform::Browser)
+            .contains("Allow notifications")
+    );
+    assert!(
+        Setting::WindowTitle
+            .hint_for(Platform::Browser)
+            .contains("tab's title")
+    );
+    assert!(
+        Setting::WindowTitle
+            .hint_for(Platform::Terminal)
+            .contains("terminal's title")
+    );
+    assert!(
+        Setting::Doctor
+            .hint_for(Platform::Browser)
+            .contains("Browser")
+    );
+    assert!(
+        !Setting::Doctor
+            .hint_for(Platform::Browser)
+            .contains("Terminal")
+    );
+
+    // Doctor report from NothingHere and from a Browser App uses browser wording
+    // with zero spurious Missing items.
+    let nothing_report = Report::new(&NothingHere.environment());
+    assert_eq!(nothing_report.missing(), 0);
+    let nothing_text = nothing_report.as_text();
+    assert!(nothing_text.contains("Browser"), "{nothing_text}");
+    assert!(
+        nothing_text.contains("the browser's storage"),
+        "{nothing_text}"
+    );
+    assert!(nothing_text.contains("not drawn yet"), "{nothing_text}");
+    for forbidden in [
+        "TERM",
+        "xdg-open",
+        "mpv",
+        "not run in a terminal",
+        "session bus",
+        "secret_store = file",
+    ] {
+        assert!(
+            !nothing_text.contains(forbidden),
+            "terminal wording {forbidden:?} leaked into NothingHere report:\n{nothing_text}"
+        );
+    }
+
+    let browser_report = Report::new(&web_app.doctor_facts());
+    assert_eq!(browser_report.missing(), 0);
+    let browser_text = browser_report.as_text();
+    assert!(browser_text.contains("Browser"), "{browser_text}");
+    assert!(
+        browser_text.contains("browser (while the app is open)"),
+        "{browser_text}"
+    );
+    assert!(!browser_text.contains("xdg-open"), "{browser_text}");
+}
+
+#[test]
+fn four_config_fields_without_a_row_are_read_and_ignored_in_browser() {
+    let toml = r#"
+        notification_icon = "outline"
+        notification_click_command = "raise-terminal --title chat"
+        images = "halfblocks"
+        secret_store = "keyring"
+        mouse = false
+        search_history = true
+        notifications = "terminal"
+    "#;
+    let config = Config::parse(toml).expect("valid config");
+    assert!(
+        config.ignored.is_empty(),
+        "unexpected ignored settings: {:?}",
+        config.ignored
+    );
+    assert_eq!(config.secret_store, SecretStoreMode::Keyring);
+
+    let mut app = App::new_in_scheme(
+        &config,
+        Box::new(FsStorage::default()),
+        Box::new(NothingHere),
+        None,
+        ColorScheme::Dark,
+    );
+    app.set_platform(Platform::Browser);
+
+    // Mouse forced on, search history forced off, terminal notifications normalized.
+    assert!(app.mouse_on());
+    assert!(!app.search_history);
+    assert_eq!(app.notify_mode, NotifyMode::Auto);
+
+    // Clicking a notification raises the window with an empty command (the shell
+    // command from config is ignored in the browser).
+    let room_id = app.rooms[0].id.clone();
+    app.on_notice_click(&room_id, None);
+    assert_eq!(
+        app.take_os_requests(),
+        vec![OsRequest::RaiseWindow(String::new())]
+    );
+
+    // Doctor report on Browser ignores `images` and `secret_store`.
+    let report = Report::new(&app.doctor_facts()).as_text();
+    assert!(!report.contains("halfblocks"), "{report}");
+    assert!(!report.contains("keyring"), "{report}");
+}
+
+#[test]
+fn keys_popup_greys_export_and_import_with_reason_in_browser() {
+    let mut app = rich_app(Platform::Browser);
+    app.perform(Action::Setting(Setting::KeyBackup));
+    assert!(matches!(app.modal, Some(Modal::Keys(_))));
+
+    let (terminal, screen) = render(&mut app, 90, 30);
+    assert!(screen.contains("Export keys…"), "{screen}");
+    assert!(screen.contains("Import keys…"), "{screen}");
+    // The reason wraps across lines inside the 70-column dialog; collapse frame
+    // borders and whitespace to verify the exact sentence.
+    let collapsed: String = screen
+        .replace(['"', '│'], " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(collapsed.contains(BROWSER_KEYS_UNAVAILABLE), "{screen}");
+    assert!(!screen.contains("e export"), "{screen}");
+
+    // Export and Import buttons are drawn with muted (greyed) foreground style.
+    let export_rect = app
+        .hits
+        .rect_of(HitId::Do(Action::Devices(Click::Export)))
+        .expect("Export keys button");
+    let import_rect = app
+        .hits
+        .rect_of(HitId::Do(Action::Devices(Click::Import)))
+        .expect("Import keys button");
+    let muted_fg = app.theme.style(Role::Muted).fg;
+    assert_eq!(
+        Some(
+            terminal
+                .backend()
+                .buffer()
+                .cell((export_rect.x + 1, export_rect.y))
+                .unwrap()
+                .fg
+        ),
+        muted_fg
+    );
+    assert_eq!(
+        Some(
+            terminal
+                .backend()
+                .buffer()
+                .cell((import_rect.x + 1, import_rect.y))
+                .unwrap()
+                .fg
+        ),
+        muted_fg
+    );
+
+    // Clicking or pressing `e`/`i` refuses with the reason and stays on Status.
+    click(&mut app, export_rect.x, export_rect.y);
+    assert!(matches!(
+        app.modal,
+        Some(Modal::Keys(ref k)) if matches!(k.stage, KeysStage::Status)
+    ));
+    assert_eq!(
+        app.toast.as_ref().map(|(t, _)| t.as_str()),
+        Some(BROWSER_KEYS_UNAVAILABLE)
+    );
+
+    app.toast = None;
+    key(&mut app, KeyCode::Char('i'));
+    assert!(matches!(
+        app.modal,
+        Some(Modal::Keys(ref k)) if matches!(k.stage, KeysStage::Status)
+    ));
+    assert_eq!(
+        app.toast.as_ref().map(|(t, _)| t.as_str()),
+        Some(BROWSER_KEYS_UNAVAILABLE)
+    );
+
+    // Tab skips Export and Import in Browser.
+    key(&mut app, KeyCode::Tab);
+    if let Some(Modal::Keys(ref k)) = app.modal {
+        assert!(!matches!(k.focused(), Click::Export | Click::Import));
+    }
+
+    // In Browser palette, Export and Import are present but disabled with reason.
+    let palette = Palette::open(app.palette_context());
+    for click in [Click::Export, Click::Import] {
+        let entry = palette
+            .entries
+            .iter()
+            .find(|e| e.target == Target::Action(Action::Devices(click)))
+            .expect("key file entry in palette");
+        assert!(!entry.enabled);
+        assert!(
+            entry
+                .hint
+                .as_deref()
+                .is_some_and(|h| h.contains("not available in the browser"))
+        );
+    }
+
+    // On Terminal, Export opens ExportForm as before.
+    let mut term_app = rich_app(Platform::Terminal);
+    term_app.perform(Action::Setting(Setting::KeyBackup));
+    key(&mut term_app, KeyCode::Char('e'));
+    assert!(matches!(
+        term_app.modal,
+        Some(Modal::Keys(ref k)) if matches!(k.stage, KeysStage::Export(_))
+    ));
+}
+
+#[test]
+fn browser_hides_note_and_voice_play_targets_and_shows_play_media_note() {
+    // --- PlayMedia stays drawn; tapping it shows the browser note ---
+    let mut web = rich_app(Platform::Browser);
+    web.set_focus(Pane::Timeline);
+    web.timeline.selected = Some(0);
+    let (_, screen) = render(&mut web, 100, 30);
+    assert!(screen.contains("▶"), "{screen}");
+    let play_rect = web
+        .hits
+        .rect_of(HitId::PlayMedia(0))
+        .expect("PlayMedia badge stays in Browser");
+    click(&mut web, play_rect.x, play_rect.y);
+    assert_eq!(
+        web.toast.as_ref().map(|(t, _)| t.as_str()),
+        Some("Playing comes in a later version; Save downloads it")
+    );
+
+    // --- NoteButton (transcribe / translate) drawn on Terminal, absent on Browser ---
+    let has_note_button = |app: &App| -> bool {
+        (0..30u16)
+            .flat_map(|r| (0..100u16).map(move |c| (c, r)))
+            .any(|(c, r)| matches!(app.hits.at(c, r), Some(HitId::NoteButton(_, _))))
+    };
+
+    let mut term = rich_app(Platform::Terminal);
+    term.set_focus(Pane::Timeline);
+    term.timeline.selected = Some(2);
+    let _ = render(&mut term, 100, 30);
+    assert!(
+        has_note_button(&term),
+        "expected NoteButton hits on Terminal"
+    );
+
+    let mut web = rich_app(Platform::Browser);
+    web.set_focus(Pane::Timeline);
+    web.timeline.selected = Some(2);
+    let _ = render(&mut web, 100, 30);
+    assert!(
+        !has_note_button(&web),
+        "NoteButton hits must not be drawn on Browser"
+    );
+
+    // --- Mic button hidden on Browser, Idle on Terminal ---
+    assert_eq!(term.mic_button(), Mic::Idle);
+    assert_eq!(web.mic_button(), Mic::Hidden);
+
+    // --- Waiting voice AttachmentPlay (▶) drawn on Terminal, absent on Browser ---
+    let mut voice_app = App::demo();
+    let dir = std::env::temp_dir().join(format!(
+        "matrix-rat-browser-platform-voice-{}",
+        std::process::id()
+    ));
+    let temp = audio::TempAudio::voice(&dir, b"ogg").expect("temp voice file");
+    let chosen = crate::upload::Chosen {
+        path: temp.path().to_path_buf(),
+        name: "Voice message".into(),
+        size: 12_000,
+    };
+    let voice_note = crate::app::voice::VoiceNote::for_test(temp, Duration::from_secs(12));
+    voice_app.attach.voices.push(voice_note);
+
+    let draw_attach = |platform: Platform| -> (String, crate::ui::hit::HitMap) {
+        let mut terminal = Terminal::new(TestBackend::new(40, 1)).unwrap();
+        let mut hits = crate::ui::hit::HitMap::default();
+        let files = [chosen.clone()];
+        terminal
+            .draw(|frame| {
+                ui::attach::draw(
+                    frame,
+                    &files,
+                    &voice_app.attach,
+                    &voice_app.audio,
+                    platform,
+                    &voice_app.theme,
+                    &mut hits,
+                    Rect::new(0, 0, 40, 1),
+                );
+            })
+            .unwrap();
+        (format!("{}", terminal.backend()), hits)
+    };
+
+    let (term_chip, term_hits) = draw_attach(Platform::Terminal);
+    assert!(term_chip.contains("▶"), "{term_chip}");
+    assert!(term_hits.rect_of(HitId::AttachmentPlay(0)).is_some());
+    assert!(term_hits.rect_of(HitId::Attachment(0)).is_some());
+
+    let (web_chip, web_hits) = draw_attach(Platform::Browser);
+    assert!(!web_chip.contains("▶"), "{web_chip}");
+    assert!(web_hits.rect_of(HitId::AttachmentPlay(0)).is_none());
+    assert!(web_hits.rect_of(HitId::Attachment(0)).is_some());
+
+    drop(voice_app);
+    let _ = std::fs::remove_dir(&dir);
+}

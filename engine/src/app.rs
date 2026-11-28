@@ -24,6 +24,8 @@ mod notes;
 mod palette;
 mod paste_picture;
 mod people;
+#[cfg(test)]
+mod platform;
 mod playback;
 mod poll;
 mod previews;
