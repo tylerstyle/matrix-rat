@@ -9249,7 +9249,10 @@ mod tests {
         let reloaded = Config::load(&gen_file).unwrap();
         assert_eq!(reloaded.theme, gen_app.wanted_theme);
         assert!(reloaded.theme_dark.is_none());
-        assert!(reloaded.theme_light.is_none());
+        // From a name not in the list, F3 lands on the first theme, rat-dark; chosen while
+        // light, it is kept with `theme_light` (else it would turn into rat-light).
+        assert_eq!(gen_app.wanted_theme, DEFAULT_THEME);
+        assert_eq!(reloaded.theme_light.as_deref(), Some(DEFAULT_THEME));
 
         let _ = std::fs::remove_dir_all(dir);
     }
