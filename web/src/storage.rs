@@ -206,8 +206,14 @@ impl LocalStore {
     /// browsers' private windows).
     pub fn of_page() -> Option<Self> {
         let storage = web_sys::window()?.local_storage().ok()??;
-        // A store that cannot be written is no store: the app then keeps what it keeps
-        // in memory, and says nothing is lost that was not lost anyway.
+        // A store that holds something is kept, even when it is full: what is there is
+        // still read and removed, and a write that does not fit is a write error.
+        if storage.length().ok()? > 0 {
+            return Some(Self(storage));
+        }
+        // An empty store that cannot be written is no store (an old private window's
+        // has no room at all): the app then keeps what it keeps in memory, and says
+        // nothing is lost that was not lost anyway.
         let probe = "mr.probe";
         storage.set_item(probe, "").ok()?;
         storage.remove_item(probe).ok()?;
