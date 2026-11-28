@@ -9,6 +9,24 @@
 //! on when sending is done. A worker that takes over from another tab (its Reload) is
 //! followed the same way.
 
+use std::time::Duration;
+
+/// How often a page that stays open asks the browser for a new build, while it is
+/// visible. A phone's home-screen app may stay open for weeks; a page load asks by itself.
+pub const CHECK_EVERY: Duration = Duration::from_secs(60 * 60);
+
+/// A timer (or a return to the page) may come this much before the hour is full and still
+/// count: timers drift, and the clock they are compared with is another.
+const CHECK_SLACK: Duration = Duration::from_secs(60);
+
+/// Whether the hour is over since the last time the browser was asked (`last_ms`, the
+/// wall clock in milliseconds; `None`: never), at `now_ms`. The wall clock, not a timer,
+/// so a device that slept in between counts the time it slept.
+pub fn check_due(last_ms: Option<f64>, now_ms: f64) -> bool {
+    let needed = (CHECK_EVERY - CHECK_SLACK).as_secs_f64() * 1000.0;
+    last_ms.is_none_or(|last| now_ms - last >= needed)
+}
+
 /// What the bar says about an update.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Prompt {
@@ -125,9 +143,12 @@ impl Update {
     /// What the bar says now.
     pub fn prompt(&self) -> Prompt {
         let going = self.chosen || self.taken_over;
-        if going && self.sending {
+        // Once the page loads again it says so, whatever starts to be sent meanwhile.
+        if self.reloading {
+            Prompt::Updating
+        } else if going && self.sending {
             Prompt::AfterSending
-        } else if going || self.reloading {
+        } else if going {
             Prompt::Updating
         } else if self.waiting {
             Prompt::Offer
@@ -242,6 +263,36 @@ mod tests {
         // The one told was replaced by a newer build before it took over.
         assert_eq!(update.waiting(), Step::Activate);
         assert_eq!(update.prompt(), Prompt::Updating);
+    }
+
+    #[test]
+    fn a_send_after_the_reload_began_does_not_bring_back_the_wait() {
+        let mut update = Update::default();
+        update.waiting();
+        update.choose();
+        assert_eq!(update.taken_over(), Step::Reload);
+        // The page is loading again; something starts to be sent meanwhile.
+        assert_eq!(update.sending(true), Step::Wait);
+        assert_eq!(update.prompt(), Prompt::Updating);
+        assert_eq!(update.sending(false), Step::Wait);
+        assert_eq!(update.prompt(), Prompt::Updating);
+    }
+
+    #[test]
+    fn the_hourly_check_is_due_after_the_hour_less_a_little_slack() {
+        const MINUTE: f64 = 60_000.0;
+        // Never asked: due.
+        assert!(check_due(None, 1_000.0));
+        let last = 5_000_000.0;
+        assert!(!check_due(Some(last), last));
+        assert!(!check_due(Some(last), last + 58.0 * MINUTE));
+        // A timer that drifts a little early still counts.
+        assert!(check_due(Some(last), last + 59.0 * MINUTE));
+        assert!(check_due(Some(last), last + 60.0 * MINUTE));
+        // A device that slept for a day.
+        assert!(check_due(Some(last), last + 24.0 * 60.0 * MINUTE));
+        // A clock set back is not due: the next hour of the new time counts.
+        assert!(!check_due(Some(last), last - 10.0 * MINUTE));
     }
 
     #[test]

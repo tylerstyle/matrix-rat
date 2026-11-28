@@ -663,16 +663,34 @@ if (part("worker")) {
     // Without an offer the rest cannot be checked.
     if (offer.button !== null) {
       await page.screenshot("10-update-offered.png");
-      // On a phone's width the version gives way; the prompt and its button stay whole.
-      await page.size(360, 640);
-      await sleep(300);
+      // On a phone: a finger as the pointer, 360 px wide. The version gives way; the prompt
+      // and its button stay whole, in a taller bar and a button that can be tapped; the
+      // note's gap is gone (it has no text).
+      await page.cmd("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 5 });
+      await page.cmd("Emulation.setDeviceMetricsOverride", { width: 360, height: 640, deviceScaleFactor: 1, mobile: true });
+      await sleep(500);
       const narrow = await page.eval(`(() => { const b = document.getElementById('bar-reload').getBoundingClientRect();
         const t = document.getElementById('bar-update-text').getBoundingClientRect();
-        return { left: t.left, right: b.right, width: innerWidth, height: b.height }; })()`);
-      ok("on a phone's width the prompt and its button fit in the bar",
-        narrow.left >= 0 && narrow.right <= narrow.width && narrow.height > 0, JSON.stringify(narrow));
+        const bar = document.getElementById('bar').getBoundingClientRect();
+        const hit = document.elementFromPoint(b.left + b.width / 2, b.top + b.height / 2);
+        return { left: t.left, right: b.right, width: innerWidth, height: b.height, bar: bar.height,
+          coarse: matchMedia('(pointer: coarse)').matches,
+          note: getComputedStyle(document.getElementById('bar-note')).display, hit: hit?.id ?? null }; })()`);
+      const phone = await page.waitGeometry(fits);
+      ok("on a phone's width the prompt and its button fit in the bar, and the button can be tapped",
+        narrow.left >= 0 && narrow.right <= narrow.width && narrow.coarse === true &&
+          Math.abs(narrow.bar - 32) < 0.5 && narrow.height >= 28 && narrow.note === "none" &&
+          narrow.hit === "bar-reload" && fits(phone), JSON.stringify(narrow));
       await page.screenshot("10-update-phone.png");
+      await page.cmd("Emulation.setTouchEmulationEnabled", { enabled: false });
       await page.size(1280, 800);
+      await sleep(500);
+      const desktop = await page.eval(`({ bar: document.getElementById('bar').getBoundingClientRect().height,
+        button: document.getElementById('bar-reload').getBoundingClientRect().height,
+        coarse: matchMedia('(pointer: coarse)').matches })`);
+      ok("on a desktop the bar stays 20 px and the button 16 px",
+        desktop.coarse === false && Math.abs(desktop.bar - 20) < 0.5 && Math.abs(desktop.button - 16) < 0.5,
+        JSON.stringify(desktop));
       const secondOffer = await offered(second);
       ok("the other tab offers it too", secondOffer.button === "Reload" && secondOffer.version === barText(built),
         `${secondOffer.version} | ${secondOffer.text}`);

@@ -20,6 +20,12 @@
   font-display: block;
 }
 
+/* The bar's height: fixed for the whole session (ratzilla measures #term only when the
+   window is resized, so nothing above it may change its height later). Taller where the
+   pointer is a finger, so the Reload button can be tapped (below). */
+:root {
+  --bar-height: 20px;
+}
 html {
   height: 100%;
   background: #16161d;
@@ -46,12 +52,12 @@ body {
   gap: 12px;
   align-items: center;
   box-sizing: border-box;
-  height: 20px;
+  height: var(--bar-height);
   padding: 0 8px;
   overflow: hidden;
   white-space: nowrap;
   font-size: 12px;
-  line-height: 20px;
+  line-height: var(--bar-height);
   color: #727169;
   background: #1f1f28;
 }
@@ -64,6 +70,10 @@ body {
 }
 #bar-note {
   color: #e6c384;
+}
+/* No note: no gap for it either. */
+#bar-note:empty {
+  display: none;
 }
 #bar-update {
   flex: none;
@@ -96,6 +106,17 @@ body {
   background: #7fb4ca;
   outline: none;
 }
+/* A finger: 16 px is hard to hit at the top edge of a phone, under its status bar. */
+@media (pointer: coarse) {
+  :root {
+    --bar-height: 32px;
+  }
+  #bar-reload {
+    height: 28px;
+    padding: 0 12px;
+    line-height: 26px;
+  }
+}
 /* ratzilla's grid: one <pre> per row, one <span> per cell. */
 #term {
   flex: 1;
@@ -114,7 +135,7 @@ body {
    on, or does not start. */
 #overlay {
   position: fixed;
-  inset: 20px 0 0 0;
+  inset: var(--bar-height) 0 0 0;
   display: flex;
   flex-direction: column;
   align-items: center;

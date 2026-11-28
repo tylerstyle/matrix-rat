@@ -10,7 +10,6 @@
 
 use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
 
 use js_sys::Reflect;
 use matrix_rat_engine::engine::{MissedTickBehavior, interval};
@@ -23,16 +22,15 @@ use web_sys::{
 };
 
 use crate::dom;
-use crate::update::{Prompt, Step, Update};
+use crate::update::{CHECK_EVERY, Prompt, Step, Update, check_due};
 
 /// The worker's file, next to the page (the page's base is its directory).
 const SCRIPT: &str = "sw.js";
 
-/// How often a page that stays open asks for a new build, while it is visible. A phone's
-/// home-screen app may stay open for weeks; a page load asks by itself.
-const CHECK_EVERY: Duration = Duration::from_secs(60 * 60);
-
 thread_local! {
+    /// The wall clock (`Date.now()`, milliseconds) when the browser was last asked for a
+    /// new build: at the page's load, then at each hourly check.
+    static LAST_ASKED: Cell<Option<f64>> = const { Cell::new(None) };
     /// What is known about an update.
     static UPDATE: RefCell<Update> = RefCell::new(Update::default());
     /// What the bar says now.
@@ -209,21 +207,51 @@ fn look(registration: &ServiceWorkerRegistration) {
     }
 }
 
-/// Asks the browser for a new build now and then, while the page is visible. The page's
-/// load has asked already. Offline the question fails, and nothing is said.
+/// Asks the browser for a new build now and then, while the page is visible: once an hour
+/// ([`CHECK_EVERY`]), and on the return to a page that was hidden when the hour came (a
+/// phone's page may sit in the background for days). The page's load has asked already.
+/// Offline the question fails, and nothing is said.
 async fn check_now_and_then(registration: ServiceWorkerRegistration) {
+    LAST_ASKED.set(Some(js_sys::Date::now()));
+    if let Some(document) = dom::document() {
+        let registration = registration.clone();
+        let back = move |_: Event| {
+            if !dom::document().is_some_and(|document| document.hidden()) && check_due_now() {
+                ask(&registration);
+            }
+        };
+        if on(&document, "visibilitychange", back).is_err() {
+            dom::log_kind("checks for a new build on return could not be set up");
+        }
+    }
     let mut every = interval(CHECK_EVERY);
     every.set_missed_tick_behavior(MissedTickBehavior::Skip);
     // The first tick is at once.
     every.tick().await;
     loop {
         every.tick().await;
+        // A hidden page asks when it is shown again (`visibilitychange`).
         if dom::document().is_some_and(|document| document.hidden()) {
             continue;
         }
-        if let Ok(asked) = registration.update() {
-            let _ = JsFuture::from(asked).await;
+        if check_due_now() {
+            ask(&registration);
         }
+    }
+}
+
+/// Whether the hour is over since the browser was last asked.
+fn check_due_now() -> bool {
+    check_due(LAST_ASKED.get(), js_sys::Date::now())
+}
+
+/// Asks the browser for a new build; the answer (a rejection, offline) is dropped.
+fn ask(registration: &ServiceWorkerRegistration) {
+    LAST_ASKED.set(Some(js_sys::Date::now()));
+    if let Ok(asked) = registration.update() {
+        wasm_bindgen_futures::spawn_local(async move {
+            let _ = JsFuture::from(asked).await;
+        });
     }
 }
 
