@@ -157,6 +157,53 @@ protocol, such as [kitty](https://sw.kovidgoyal.net/kitty/) or Ghostty, and run 
 directly in it: inside tmux, zellij or screen (and in WezTerm and Konsole) pictures are
 drawn with coloured blocks instead.
 
+## In the browser
+
+matrix-rat also runs in a browser and on phones at
+**[https://tylerstyle.github.io/matrix-rat/](https://tylerstyle.github.io/matrix-rat/)**
+(try it with no account at
+[`?demo`](https://tylerstyle.github.io/matrix-rat/?demo)). Everything runs locally in your
+browser as WebAssembly and talks directly to your homeserver — there is no backend of ours,
+no analytics, and nothing loaded from another origin.
+
+**Install it as an app**
+
+- **iPhone and iPad (Safari):** open the link in Safari, tap **Share**, then **Add to Home
+  Screen**. Safari deletes a site's stored data after 7 days without a visit in a regular tab
+  (which logs you out); a home-screen app is exempt, so installing it to the home screen is
+  recommended on iOS and iPadOS.
+- **Android (Chrome):** open the link in Chrome, open the menu, then **Install app**.
+- **Desktop:** Chrome and Edge offer **Install** from the address bar or menu; Firefox runs
+  it in a tab.
+
+**What to expect in the browser**
+
+- **One tab runs your session.** Your login, passphrase and encrypted message store live in
+  the browser's storage (one account per browser profile). Opening a second tab or window
+  offers **Use here** to hand the session over cleanly without splitting keys or refresh
+  tokens.
+- **Updates and offline use.** When a new version is ready, the top bar offers to reload
+  (waiting until any outgoing sends finish). Offline, the app still opens and shows stored
+  rooms; Matrix itself needs the network.
+- **Files and encryption.** Attach files through the picker, paste or drag-and-drop (up to
+  100 MB); saving an attachment or archiving a room downloads it. Room key export and import
+  are not available in the browser: unlock history with your recovery key (key backup) or by
+  verifying from another device.
+- **Terminal-only features** stay in the terminal app: voice recording and playback, local
+  transcripts, translations and summaries, writing in `$EDITOR`, searching across all rooms
+  (`Ctrl-G`), and the agent commands (`serve`, `mcp`).
+
+**The address rule (origin security).** GitHub Pages serves every site of an account under
+the same origin (`https://tylerstyle.github.io`). Any script running on another page of that
+origin could read matrix-rat's session tokens, store passphrase and encrypted stores. For
+this reason, **no other GitHub Pages site may be hosted on the `tylerstyle` account.**
+
+**Builds and verification.** Releases are built from their git tags by
+[`.github/workflows/pages.yml`](.github/workflows/pages.yml) (the build job holds no write
+token and fetches pinned build tools verified by SHA-256) and deployed to the `gh-pages`
+branch. `SHA256SUMS` covers every served file and is also attached to each GitHub release as
+`matrix-rat-web-<version>.sha256`.
+
 ## First steps
 
 You need an existing Matrix account; matrix-rat does not register new ones.
