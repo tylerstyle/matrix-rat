@@ -22,7 +22,8 @@ no_autoreload = true
 ignore = ["check"]
 
 # trunk 0.21 can only inline its module loader: the hook moves it into a file of its own,
-# so the content security policy needs no 'unsafe-inline' for scripts.
+# so the content security policy needs no 'unsafe-inline' for scripts. Then it writes the
+# service worker (sw.js) with this build's name and files into the build.
 [[hooks]]
 stage = "post_build"
 command = "python3"
