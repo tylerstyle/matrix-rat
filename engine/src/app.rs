@@ -1082,6 +1082,12 @@ impl App {
         self.bookmarks.stored = true;
     }
 
+    /// For tests outside `app`: a worker to talk to, as with an account.
+    #[cfg(test)]
+    pub(crate) fn connect_for_test(&mut self, matrix: MatrixHandle) {
+        self.matrix = Some(matrix);
+    }
+
     /// For tests: what was asked to be opened since the last look.
     #[cfg(test)]
     pub(crate) fn take_opened(&mut self) -> Vec<String> {
