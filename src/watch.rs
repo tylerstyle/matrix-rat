@@ -192,11 +192,20 @@ pub fn signal_running_instances(paths: &Paths) -> usize {
     told
 }
 
+/// The binary's name, which Linux puts in `/proc/<pid>/comm` (truncated at 15 bytes;
+/// `"matrix-rat"` is 10). Kept as a literal rather than `env!("CARGO_PKG_NAME")`, which
+/// reads `"matrix-rat-engine"` once this module lives in the engine crate.
+const BINARY_NAME: &str = "matrix-rat";
+
+fn comm_matches(comm: &str) -> bool {
+    comm.trim() == BINARY_NAME
+}
+
 /// Whether process `pid` is a matrix-rat. Where the system cannot tell us (no /proc),
 /// the lock on the pid file has to be proof enough.
 fn is_this_program(pid: u32) -> bool {
     match std::fs::read_to_string(format!("/proc/{pid}/comm")) {
-        Ok(name) => name.trim() == env!("CARGO_PKG_NAME"),
+        Ok(name) => comm_matches(&name),
         Err(_) => !std::path::Path::new("/proc/self").exists(),
     }
 }
@@ -400,5 +409,17 @@ mod tests {
         assert!(paths.pid_file().exists());
         drop(lock);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn comm_matches_the_binary_name_only() {
+        // Linux truncates `/proc/<pid>/comm` at 15 bytes (`TASK_COMM_LEN - 1`).
+        assert!(BINARY_NAME.len() <= 15);
+        assert!(comm_matches("matrix-rat\n"));
+        assert!(comm_matches("matrix-rat"));
+        assert!(!comm_matches("matrix-rat-engine\n"));
+        assert!(!comm_matches("matrix-rat-engi\n"));
+        assert!(!comm_matches("matrix-rat2\n"));
+        assert!(!comm_matches(""));
     }
 }

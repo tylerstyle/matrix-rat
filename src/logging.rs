@@ -105,4 +105,53 @@ mod tests {
             assert!(log.contains(kept), "{kept} was not logged");
         }
     }
+
+    /// `EnvFilter` matches targets by prefix, so `off,matrix_rat=info` and the README's
+    /// `MATRIX_RAT_LOG=matrix_rat=debug` keep covering `matrix_rat_engine` once the core
+    /// moves into its own crate, while still keeping out the libraries.
+    #[test]
+    fn engine_target_matches_the_matrix_rat_filter() {
+        let capture = |spec: &str, emit: fn()| {
+            let written = Written::default();
+            let writer = written.clone();
+            let filter = EnvFilter::try_new(spec).expect("filter parses");
+            let subscriber = tracing_subscriber::fmt()
+                .with_writer(move || writer.clone())
+                .with_ansi(false)
+                .with_env_filter(filter)
+                .finish();
+            tracing::subscriber::with_default(subscriber, emit);
+            String::from_utf8(written.0.lock().expect("not poisoned").clone())
+                .expect("the log is text")
+        };
+
+        let default_log = capture(DEFAULT_FILTER, || {
+            tracing::info!(target: "matrix_rat_engine::matrix", "engine info");
+            tracing::warn!(target: "matrix_rat_engine::watch", "engine warn");
+            tracing::info!(target: "matrix_rat_engine", "engine bare");
+            tracing::debug!(target: "matrix_rat_engine::matrix", "engine debug");
+            tracing::warn!(target: "matrix_sdk::http_client", "sdk warn");
+            tracing::error!(target: "matrix_sdk_ui::sync_service", "sdk ui error");
+        });
+        for kept in ["engine info", "engine warn", "engine bare"] {
+            assert!(default_log.contains(kept), "{kept} was not logged");
+        }
+        for gone in ["engine debug", "sdk warn", "sdk ui error"] {
+            assert!(!default_log.contains(gone), "{gone} was logged");
+        }
+
+        let debug_log = capture("matrix_rat=debug", || {
+            tracing::debug!(target: "matrix_rat_engine::matrix", "engine debug");
+            tracing::info!(target: "matrix_rat_engine::logging", "engine info");
+            tracing::debug!(target: "matrix_rat", "binary debug");
+            tracing::trace!(target: "matrix_rat_engine::matrix", "engine trace");
+            tracing::warn!(target: "matrix_sdk::http_client", "sdk warn");
+        });
+        for kept in ["engine debug", "engine info", "binary debug"] {
+            assert!(debug_log.contains(kept), "{kept} was not logged");
+        }
+        for gone in ["engine trace", "sdk warn"] {
+            assert!(!debug_log.contains(gone), "{gone} was logged");
+        }
+    }
 }
