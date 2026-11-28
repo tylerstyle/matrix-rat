@@ -2,7 +2,6 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
-use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -30,6 +29,7 @@ use super::manage::{
     room as resolve_room,
 };
 use super::safety;
+use crate::files::Source;
 use crate::rt::{self, JoinSet};
 use crate::text::{is_blank, sanitize_line};
 use crate::time::Instant;
@@ -545,13 +545,13 @@ impl People {
         });
     }
 
-    pub fn set_avatar(&mut self, path: PathBuf) {
+    pub fn set_avatar(&mut self, source: Source) {
         self.reap();
         let client = self.client.clone();
         let events = self.events.clone();
         let poke = self.sync_poke.clone();
         self.tasks.spawn(async move {
-            let result = set_avatar(&client, &path).await;
+            let result = set_avatar(&client, source).await;
             if result.is_ok() {
                 poke.notify_one();
             }
@@ -1241,10 +1241,11 @@ pub(super) async fn set_display_name(client: &Client, name: Option<String>) -> R
         .map_err(|err| failed("update your display name", &err))
 }
 
-/// Reads and validates a local image file for either an account or room avatar upload.
+/// Reads and validates an image, a local file or bytes in memory, for either an account
+/// or room avatar upload.
 pub(super) async fn prepare_avatar_upload(
     client: &Client,
-    path: &Path,
+    source: Source,
 ) -> Result<(mime::Mime, Vec<u8>), String> {
     let limit = rt::timeout(
         Duration::from_secs(5),
@@ -1254,7 +1255,18 @@ pub(super) async fn prepare_avatar_upload(
     .ok()
     .and_then(Result::ok)
     .map(Into::into);
-    let owned_path = path.to_owned();
+    let owned_path = match source {
+        Source::Path(path) => path,
+        // Checked by `App` before it was sent, and again here as a path is: the
+        // header only (the small version a file to send gets would go unused).
+        Source::Bytes { name, data, .. } => {
+            let name = upload::bytes_name(&name);
+            let mime = upload::avatar_type(&name, &data, limit)?
+                .parse()
+                .map_err(|_| format!("{name} has an unsupported image type"))?;
+            return Ok((mime, data.to_vec()));
+        }
+    };
     #[cfg(not(target_family = "wasm"))]
     let prepared = tokio::task::spawn_blocking(move || upload::prepare(&owned_path, limit)).await;
     // The browser has the page's thread only: the work is done in place.
@@ -1274,8 +1286,8 @@ pub(super) async fn prepare_avatar_upload(
     Ok((mime, prepared.bytes))
 }
 
-pub(super) async fn set_avatar(client: &Client, path: &Path) -> Result<(), String> {
-    let (mime, bytes) = prepare_avatar_upload(client, path).await?;
+pub(super) async fn set_avatar(client: &Client, source: Source) -> Result<(), String> {
+    let (mime, bytes) = prepare_avatar_upload(client, source).await?;
     let mxc = rt::timeout(UPLOAD_TIMEOUT, client.account().upload_avatar(&mime, bytes))
         .await
         .map_err(|_| "Uploading the avatar took too long.".to_owned())?
@@ -1929,6 +1941,171 @@ mod tests {
         assert_eq!(guard.len(), SHARED_ROOM_COOLDOWN_CAP);
     }
 
+    /// Your avatar from bytes in memory (the browser's, web phase 2 step 8): bytes
+    /// that are no picture are refused by the worker too; a picture is set, the server
+    /// holds what was given, and it is removed again.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs a local homeserver"]
+    async fn own_avatar_from_bytes_is_set_and_removed() {
+        use matrix_sdk::media::{MediaFormat, MediaRequestParameters};
+        use matrix_sdk::ruma::events::room::MediaSource;
+        use tokio::sync::mpsc::UnboundedReceiver;
+
+        use crate::matrix::{MatrixCmd, MatrixEvent, spawn};
+        use crate::paths::Paths;
+
+        async fn next(
+            events: &mut UnboundedReceiver<MatrixEvent>,
+            step: &str,
+            mut pick: impl FnMut(MatrixEvent) -> Option<MatrixEvent>,
+        ) -> MatrixEvent {
+            tokio::time::timeout(Duration::from_secs(45), async {
+                loop {
+                    match events.recv().await.expect("worker stopped") {
+                        MatrixEvent::LoginFailed(err) | MatrixEvent::Error(err) => {
+                            panic!("worker error: {err}")
+                        }
+                        other => {
+                            if let Some(found) = pick(other) {
+                                return found;
+                            }
+                        }
+                    }
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("timed out waiting for: {step}"))
+        }
+        let avatar_result = |e: MatrixEvent| {
+            matches!(
+                e,
+                MatrixEvent::OwnProfileResult {
+                    what: OwnProfileAction::Avatar,
+                    ..
+                }
+            )
+            .then_some(e)
+        };
+        let bytes = |name: &str, data: &[u8]| Source::Bytes {
+            name: name.to_owned(),
+            mime: "image/png".to_owned(),
+            data: data.into(),
+        };
+
+        let homeserver = std::env::var("MATRIX_RAT_TEST_HOMESERVER")
+            .unwrap_or_else(|_| "http://127.0.0.1:6167".to_owned());
+        let username = std::env::var("MATRIX_RAT_TEST_USER").expect("MATRIX_RAT_TEST_USER");
+        let password = std::env::var("MATRIX_RAT_TEST_PASSWORD").expect("MATRIX_RAT_TEST_PASSWORD");
+        let root =
+            std::env::temp_dir().join(format!("matrix-rat-avatar-bytes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = Paths {
+            config_dir: root.join("config"),
+            data_dir: root.join("data"),
+            log_dir: root.join("log"),
+            runtime_dir: root.join("run"),
+            profile: "it".into(),
+        };
+        paths.create_dirs().unwrap();
+        let (handle, mut events) = spawn(paths);
+        handle.send(MatrixCmd::LoginPassword {
+            homeserver: homeserver.clone(),
+            username: username.clone(),
+            password: password.clone().into(),
+        });
+        let before = match next(&mut events, "initial own profile", |e| {
+            matches!(e, MatrixEvent::OwnProfile(_)).then_some(e)
+        })
+        .await
+        {
+            MatrixEvent::OwnProfile(profile) => profile.avatar,
+            _ => unreachable!(),
+        };
+
+        // Called a picture, typed as one by the browser, and none: refused.
+        handle.send(MatrixCmd::SetOwnAvatar {
+            source: bytes("me.png", b"no picture at all"),
+        });
+        let MatrixEvent::OwnProfileResult { result, .. } =
+            next(&mut events, "refused avatar", avatar_result).await
+        else {
+            unreachable!()
+        };
+        assert_eq!(result.unwrap_err(), "me.png is not a supported image");
+
+        let mut png = Vec::new();
+        crate::images::demo_picture(40, 24)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        handle.send(MatrixCmd::SetOwnAvatar {
+            source: bytes("Pictures/me.png", &png),
+        });
+        let MatrixEvent::OwnProfileResult { result, .. } =
+            next(&mut events, "set avatar", avatar_result).await
+        else {
+            unreachable!()
+        };
+        result.expect("set avatar from bytes");
+        let MatrixEvent::OwnProfile(profile) = next(&mut events, "avatar synced", |e| {
+            matches!(&e, MatrixEvent::OwnProfile(p) if p.avatar.is_some() && p.avatar != before)
+                .then_some(e)
+        })
+        .await
+        else {
+            unreachable!()
+        };
+        // What the server holds is what was given.
+        let mxc = profile.avatar.unwrap();
+        let checker = Client::builder()
+            .homeserver_url(&homeserver)
+            .build()
+            .await
+            .unwrap();
+        checker
+            .matrix_auth()
+            .login_username(&username, &password)
+            .initial_device_display_name("matrix-rat avatar test")
+            .send()
+            .await
+            .unwrap();
+        let request = MediaRequestParameters {
+            source: MediaSource::Plain(OwnedMxcUri::from(mxc)),
+            format: MediaFormat::File,
+        };
+        let held = checker.media().get_media_content(&request, false).await;
+        let _ = checker.logout().await;
+
+        handle.send(MatrixCmd::RemoveOwnAvatar);
+        let removed = next(&mut events, "remove avatar", |e| {
+            matches!(
+                e,
+                MatrixEvent::OwnProfileResult {
+                    what: OwnProfileAction::RemoveAvatar,
+                    ..
+                }
+            )
+            .then_some(e)
+        })
+        .await;
+        handle.send(MatrixCmd::Logout);
+        let _ = tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(event) = events.recv().await {
+                if matches!(event, MatrixEvent::NeedLogin { .. }) {
+                    break;
+                }
+            }
+        })
+        .await;
+        handle.send(MatrixCmd::Shutdown);
+        while events.recv().await.is_some() {}
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(held.expect("the avatar could not be fetched"), png);
+        let MatrixEvent::OwnProfileResult { result, .. } = removed else {
+            unreachable!()
+        };
+        result.expect("remove avatar");
+    }
+
     #[tokio::test]
     #[ignore = "needs a local homeserver"]
     async fn own_profile_room_name_avatar_and_user_info_sync() {
@@ -2055,7 +2232,9 @@ mod tests {
                 .unwrap();
             let avatar_path = root.join("avatar.png");
             std::fs::write(&avatar_path, &png_bytes).unwrap();
-            handle.send(MatrixCmd::SetOwnAvatar { path: avatar_path });
+            handle.send(MatrixCmd::SetOwnAvatar {
+                source: Source::Path(avatar_path),
+            });
             recv_until(&mut events, "set avatar result", |e| match e {
                 MatrixEvent::OwnProfileResult {
                     what: OwnProfileAction::Avatar,

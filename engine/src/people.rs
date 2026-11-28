@@ -392,7 +392,11 @@ pub struct OwnProfilePopup {
     pub current_name: Option<String>,
     pub current_avatar: Option<String>,
     pub display_name: LineEdit,
+    /// The path typed or dropped; in the browser the name of the picture picked.
     pub avatar_path: LineEdit,
+    /// In the browser: the picture picked (or pasted, or dropped), checked, waiting for
+    /// Set avatar.
+    pub avatar_file: Option<crate::files::Source>,
     pub dirty_name: bool,
     pub focus: usize,
     pub busy: Option<&'static str>,
@@ -433,6 +437,7 @@ impl OwnProfilePopup {
             current_avatar,
             display_name,
             avatar_path: LineEdit::new().with_max_bytes(4096),
+            avatar_file: None,
             dirty_name: false,
             focus: Self::NAME_INPUT,
             busy: None,

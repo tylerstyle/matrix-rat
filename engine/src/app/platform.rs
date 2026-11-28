@@ -968,7 +968,7 @@ fn browser_hides_note_and_voice_play_targets_and_shows_play_media_note() {
     ));
     let temp = audio::TempAudio::voice(&dir, b"ogg").expect("temp voice file");
     let chosen = crate::upload::Chosen {
-        path: temp.path().to_path_buf(),
+        source: temp.path().to_path_buf().into(),
         name: "Voice message".into(),
         size: 12_000,
     };

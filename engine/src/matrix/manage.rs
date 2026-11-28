@@ -1,7 +1,6 @@
 //! Room management: joining, creating, leaving, inviting, and the details of a room
 //! (members, roles, what we may do there).
 
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -183,10 +182,11 @@ pub enum ManageCmd {
     EnableEncryption {
         room_id: String,
     },
-    /// Upload and set the room's avatar picture (`m.room.avatar`).
+    /// Upload and set the room's avatar picture (`m.room.avatar`), from disk or from
+    /// memory.
     SetRoomAvatar {
         room_id: String,
-        path: PathBuf,
+        source: crate::files::Source,
     },
     /// Remove the room's avatar picture.
     RemoveRoomAvatar {
@@ -1338,13 +1338,13 @@ impl Manager {
                     },
                 );
             }
-            ManageCmd::SetRoomAvatar { room_id, path } => {
+            ManageCmd::SetRoomAvatar { room_id, source } => {
                 self.spawn_setting(
                     room_id,
                     Change::RoomAvatar,
                     move |client, room| async move {
                         let (mime, bytes) =
-                            super::people::prepare_avatar_upload(&client, &path).await?;
+                            super::people::prepare_avatar_upload(&client, source).await?;
                         rt::timeout(
                             Duration::from_secs(60),
                             room.upload_avatar(&mime, bytes, None),
@@ -4503,7 +4503,15 @@ mod tests {
             },
             ManageCmd::SetRoomAvatar {
                 room_id: "!secret_r:example.org".into(),
-                path: PathBuf::from("/tmp/secret-room-avatar.png"),
+                source: std::path::PathBuf::from("/tmp/secret-room-avatar.png").into(),
+            },
+            ManageCmd::SetRoomAvatar {
+                room_id: "!secret_r:example.org".into(),
+                source: crate::files::Source::Bytes {
+                    name: "secret-room-avatar.png".into(),
+                    mime: "image/png".into(),
+                    data: b"secret bytes".to_vec().into(),
+                },
             },
             ManageCmd::RemoveRoomAvatar {
                 room_id: "!secret_r:example.org".into(),
@@ -4543,6 +4551,7 @@ mod tests {
         let cmds_dbg = format!("{cmds:?}");
         for secret in [
             "secret-room-avatar",
+            "secret bytes",
             "secret-main",
             "secret-alt",
             "secret-local",
@@ -4812,6 +4821,110 @@ mod tests {
         .await;
 
         bob.cleanup(&cleanup_rooms).await;
+        alice.cleanup(&cleanup_rooms).await;
+        if let Err(payload) = outcome {
+            std::panic::resume_unwind(payload);
+        }
+    }
+
+    /// A room picture from bytes in memory (the browser's, web phase 2 step 8): bytes
+    /// that are no picture are refused by the worker too, a picture is set (the
+    /// room's details show it, its content is what was given) and removed again.
+    /// Setup as for the other end-to-end tests.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs a local homeserver"]
+    async fn a_room_picture_from_bytes_is_set_and_removed() {
+        use std::panic::AssertUnwindSafe;
+
+        use futures::FutureExt;
+        use matrix_sdk::media::{MediaFormat, MediaRequestParameters};
+        use matrix_sdk::ruma::OwnedMxcUri;
+        use matrix_sdk::ruma::events::room::MediaSource;
+
+        use crate::files::Source;
+
+        let (hs, alice_user, alice_pass, _, _) = test_server_and_accounts();
+        let mut alice = ServerWorker::login("picture-bytes", &hs, &alice_user, &alice_pass).await;
+        let mut cleanup_rooms = Vec::new();
+        let bytes = |name: &str, data: &[u8]| Source::Bytes {
+            name: name.to_owned(),
+            mime: "image/png".to_owned(),
+            data: data.into(),
+        };
+
+        let outcome = AssertUnwindSafe(async {
+            let tag = std::process::id();
+            alice.manage(ManageCmd::Create {
+                request: 1,
+                name: format!("matrix-rat picture {tag}"),
+                topic: None,
+                alias: None,
+                encrypted: false,
+            });
+            let room_id = opened(&mut alice.events).await.unwrap();
+            cleanup_rooms.push(room_id.clone());
+
+            // Called a picture, typed as one by the browser, and none: refused.
+            alice.manage(ManageCmd::SetRoomAvatar {
+                room_id: room_id.clone(),
+                source: bytes("crest.png", b"no picture at all"),
+            });
+            let refused = loop {
+                if let ManageEvent::Done {
+                    change: Change::RoomAvatar,
+                    result,
+                    ..
+                } = next_manage(&mut alice.events).await
+                {
+                    break result.expect_err("bytes that are no picture were taken");
+                }
+            };
+            assert_eq!(refused, "crest.png is not a supported image");
+
+            let mut png = Vec::new();
+            crate::images::demo_picture(48, 30)
+                .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+                .unwrap();
+            alice.manage(ManageCmd::SetRoomAvatar {
+                room_id: room_id.clone(),
+                source: bytes("Pictures/crest.png", &png),
+            });
+            done(&mut alice.events, Change::RoomAvatar).await;
+            alice.manage(ManageCmd::Info {
+                room_id: room_id.clone(),
+            });
+            let details = info(&mut alice.events, &room_id, |d| d.avatar_url.is_some()).await;
+            // What the server holds is what was given.
+            let mxc = details.avatar_url.unwrap();
+            let checker = matrix_sdk::Client::builder()
+                .homeserver_url(&hs)
+                .build()
+                .await
+                .unwrap();
+            checker
+                .matrix_auth()
+                .login_username(&alice_user, &alice_pass)
+                .initial_device_display_name("matrix-rat picture test")
+                .send()
+                .await
+                .unwrap();
+            let request = MediaRequestParameters {
+                source: MediaSource::Plain(OwnedMxcUri::from(mxc)),
+                format: MediaFormat::File,
+            };
+            let held = checker.media().get_media_content(&request, false).await;
+            let _ = checker.logout().await;
+            assert_eq!(held.expect("the room picture could not be fetched"), png);
+
+            alice.manage(ManageCmd::RemoveRoomAvatar {
+                room_id: room_id.clone(),
+            });
+            done(&mut alice.events, Change::RemoveRoomAvatar).await;
+            info(&mut alice.events, &room_id, |d| d.avatar_url.is_none()).await;
+        })
+        .catch_unwind()
+        .await;
+
         alice.cleanup(&cleanup_rooms).await;
         if let Err(payload) = outcome {
             std::panic::resume_unwind(payload);

@@ -1,0 +1,852 @@
+//! Files a shell hands over (docs/WEB-PHASE-2.md §4): what the browser's file picker
+//! gives ([`OsRequest::PickFiles`] asks for it), and files pasted or dropped on the page.
+//! They become chips in the composer, as files dropped on a terminal do, or the picture
+//! an avatar field waits with. The terminal takes paths, and never comes here.
+
+use super::{App, OsRequest};
+use crate::files::Picked;
+use crate::manage::SettingSubview;
+use crate::modal::Modal;
+use crate::people::OwnProfilePopup;
+use crate::upload::{self, Chosen};
+
+/// Where files handed over go.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Destination {
+    /// The picture for your avatar, in your profile.
+    OwnAvatar,
+    /// The picture for the room, in its picture view.
+    RoomAvatar,
+    /// The files waiting in the composer.
+    Composer,
+}
+
+impl App {
+    /// Asks the shell for the browser's file picker, in the gesture being handled: only
+    /// pictures if `images_only`, several files if `multiple`.
+    pub(super) fn pick_files(&mut self, images_only: bool, multiple: bool) {
+        self.os_requests.push(OsRequest::PickFiles {
+            images_only,
+            multiple,
+        });
+    }
+
+    /// The files the shell was given: chosen in its file picker, pasted or dropped. In
+    /// your profile and in the room's picture they are the picture its field waits with
+    /// (one picture, checked as a path is); elsewhere they join the files waiting in the
+    /// composer of the open conversation, as files dropped on a terminal do. In the
+    /// browser a file larger than [`crate::files::LARGE_FILE`] is refused with a note
+    /// (there it would sit in memory whole), whatever the server takes; the shell need
+    /// not read it for that ([`Picked::TooLarge`]). Other popups, a popup waiting for
+    /// an answer, the help and the picture viewer take none (as they take no dropped
+    /// paths), and nothing of them is read.
+    pub fn on_files(&mut self, files: Vec<Picked>) {
+        self.dirty = true;
+        if files.is_empty() {
+            return;
+        }
+        // Where they go is decided before any of them is looked at: files that go
+        // nowhere are not read, nor asked about on disk.
+        let destination = match &self.modal {
+            Some(Modal::OwnProfile(form)) if form.busy.is_none() => Destination::OwnAvatar,
+            Some(Modal::RoomInfo(info))
+                if info.busy.is_none()
+                    && matches!(info.setting_view, Some(SettingSubview::Picture { .. })) =>
+            {
+                Destination::RoomAvatar
+            }
+            Some(_) => return,
+            // The picture viewer and the help cover the composer: nothing is attached
+            // where it cannot be seen.
+            None if self.help_open || self.images.viewer_open() => return,
+            None => Destination::Composer,
+        };
+        let given = files.len();
+        // An avatar field takes one picture: more are refused as they are.
+        let (taken, refusal) = if destination != Destination::Composer && given > 1 {
+            (Vec::new(), None)
+        } else {
+            self.read_picked(files)
+        };
+        match destination {
+            Destination::OwnAvatar => self.own_avatar_picked(given, taken, refusal),
+            Destination::RoomAvatar => self.room_avatar_picked(given, taken, refusal),
+            Destination::Composer => self.attach_picked(taken, refusal),
+        }
+    }
+
+    /// The files given that can be taken, and why the last of the others cannot. In
+    /// the browser a file larger than [`crate::files::LARGE_FILE`] is refused.
+    fn read_picked(&self, files: Vec<Picked>) -> (Vec<Chosen>, Option<String>) {
+        let mut taken = Vec::new();
+        let mut refusal = None;
+        for file in files {
+            match file {
+                Picked::Read(source) => match upload::chosen(source) {
+                    Ok(file) => {
+                        let in_memory = self
+                            .platform
+                            .is_browser()
+                            .then(|| upload::too_large_in_memory(&file.name, file.size))
+                            .flatten();
+                        match in_memory {
+                            Some(reason) => refusal = Some(reason),
+                            None => taken.push(file),
+                        }
+                    }
+                    Err(reason) => refusal = Some(reason),
+                },
+                Picked::TooLarge { name, size } => {
+                    let name = upload::bytes_name(&name);
+                    refusal = Some(
+                        upload::too_large_in_memory(&name, size)
+                            .unwrap_or_else(|| format!("{name} could not be read")),
+                    );
+                }
+            }
+        }
+        (taken, refusal)
+    }
+
+    /// The files given with no popup open: they join the files waiting in the composer
+    /// of the open conversation.
+    fn attach_picked(&mut self, taken: Vec<Chosen>, refusal: Option<String>) {
+        self.cancel_pending_jump();
+        if let Some(reason) = refusal {
+            self.show_toast(reason);
+        }
+        if taken.is_empty() {
+            return;
+        }
+        if self.room().is_none() {
+            self.show_toast("Open a room to attach files");
+            return;
+        }
+        if !self.can_attach() {
+            return;
+        }
+        // Files answer an `/upload` command that was being typed (natively; the
+        // browser's picker brings the draft back as it opens).
+        if self.attach_files(taken) > 0 && upload::command_argument(self.composer.text()).is_some()
+        {
+            self.restore_draft();
+        }
+    }
+
+    /// The files given while your profile is open: the picture for Set avatar.
+    fn own_avatar_picked(&mut self, given: usize, taken: Vec<Chosen>, refusal: Option<String>) {
+        let limit = self.attach.limit;
+        let Some(Modal::OwnProfile(form)) = &mut self.modal else {
+            return;
+        };
+        form.notice = None;
+        match one_picture(given, taken, refusal, limit) {
+            Ok(file) => {
+                form.error = None;
+                form.avatar_path.set(&file.name);
+                form.avatar_file = Some(file.source);
+                form.set_focus(OwnProfilePopup::SET_AVATAR);
+                form.notice = Some("Picture ready: Set avatar uploads it.".to_owned());
+            }
+            Err(err) => form.error = Some(err),
+        }
+    }
+
+    /// The files given while the room's picture is being changed: the picture for Set
+    /// picture.
+    fn room_avatar_picked(&mut self, given: usize, taken: Vec<Chosen>, refusal: Option<String>) {
+        let limit = self.attach.limit;
+        let Some(Modal::RoomInfo(info)) = &mut self.modal else {
+            return;
+        };
+        let Some(SettingSubview::Picture {
+            path,
+            focus,
+            error,
+            notice,
+            picked,
+        }) = &mut info.setting_view
+        else {
+            return;
+        };
+        *notice = None;
+        match one_picture(given, taken, refusal, limit) {
+            Ok(file) => {
+                *error = None;
+                path.set(&file.name);
+                *picked = Some(file.source);
+                // The Set picture button.
+                *focus = 1;
+                *notice = Some("Picture ready: Set picture uploads it.".to_owned());
+            }
+            Err(err) => *error = Some(err),
+        }
+    }
+}
+
+/// The one picture an avatar field takes of the `given` files: checked as a typed path
+/// is (`validate_avatar_path`), or why not.
+fn one_picture(
+    given: usize,
+    taken: Vec<Chosen>,
+    refusal: Option<String>,
+    limit: Option<u64>,
+) -> Result<Chosen, String> {
+    if given > 1 {
+        return Err("Choose a single image file.".to_owned());
+    }
+    if let Some(reason) = refusal {
+        return Err(reason);
+    }
+    let [file] =
+        <[Chosen; 1]>::try_from(taken).map_err(|_| "Choose a single image file.".to_owned())?;
+    super::validate_avatar_source(&file.source, limit)?;
+    Ok(file)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use tokio::sync::mpsc::UnboundedReceiver;
+
+    use super::*;
+    use crate::action::Action;
+    use crate::files::{LARGE_FILE, Source};
+    use crate::input::{
+        InputEvent, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    };
+    use crate::lineedit::LineEdit;
+    use crate::manage::InfoPopup;
+    use crate::matrix::{ManageCmd, MatrixCmd, MatrixHandle, RoomDetails};
+    use crate::model::{Room, RoomKind};
+    use crate::platform::Platform;
+    use crate::ui::hit::{HitId, InputTarget};
+    use crate::upload::tests::{Scratch, png};
+
+    fn key(app: &mut App, code: KeyCode) {
+        app.on_event(InputEvent::Key(KeyEvent::new(code, KeyModifiers::NONE)));
+    }
+
+    fn type_text(app: &mut App, text: &str) {
+        for c in text.chars() {
+            key(app, KeyCode::Char(c));
+        }
+    }
+
+    fn toast(app: &App) -> &str {
+        app.toast.as_ref().map_or("", |(text, _)| text.as_str())
+    }
+
+    fn bytes(name: &str, data: &[u8]) -> Picked {
+        Picked::Read(Source::Bytes {
+            name: name.to_owned(),
+            mime: String::new(),
+            data: data.into(),
+        })
+    }
+
+    /// Connected, signed in, on `platform`, with one room open.
+    fn connected(platform: Platform) -> (App, UnboundedReceiver<MatrixCmd>) {
+        let mut app = App::demo();
+        app.set_platform(platform);
+        let (handle, commands) = MatrixHandle::for_test();
+        app.matrix = Some(handle);
+        app.user_id = Some("@me:example.org".into());
+        app.rooms = vec![Room::new("!a", "Alpha", RoomKind::Room)];
+        app.active = 0;
+        (app, commands)
+    }
+
+    fn commands(receiver: &mut UnboundedReceiver<MatrixCmd>) -> Vec<MatrixCmd> {
+        std::iter::from_fn(|| receiver.try_recv().ok()).collect()
+    }
+
+    fn screen(app: &mut App, width: u16, height: u16) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|frame| crate::ui::draw(frame, app)).unwrap();
+        format!("{}", terminal.backend())
+    }
+
+    /// A tap on the field `target` as last drawn.
+    fn tap(app: &mut App, target: InputTarget) {
+        let rect = app
+            .hits
+            .rect_of(HitId::Input(target))
+            .expect("the field on screen");
+        app.on_event(InputEvent::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: rect.x + 1,
+            row: rect.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+    }
+
+    /// Files the browser hands over become chips, under the names they are shown with,
+    /// and Enter sends their bytes (the same bytes, not copies) with the caption.
+    #[test]
+    fn bytes_from_the_browser_become_chips_and_are_sent() {
+        let (mut app, mut receiver) = connected(Platform::Browser);
+        type_text(&mut app, "look");
+        let picture = png(40, 30);
+        app.on_files(vec![
+            bytes("../holiday/beach.png", &picture),
+            bytes("notes.txt", b"some notes"),
+        ]);
+        let chips: Vec<_> = app
+            .attachments()
+            .iter()
+            .map(|file| (file.name.as_str(), file.size, file.path().is_none()))
+            .collect();
+        assert_eq!(
+            chips,
+            [
+                ("beach.png", picture.len() as u64, true),
+                ("notes.txt", 10, true)
+            ]
+        );
+        // The draft stays: it is the caption.
+        assert_eq!(app.composer.text(), "look");
+        assert_eq!(app.focus, crate::action::Pane::Composer);
+        let shown = screen(&mut app, 100, 30);
+        assert!(shown.contains("beach.png"), "{shown}");
+        assert!(shown.contains("notes.txt"), "{shown}");
+
+        // The same file again is the same chip.
+        app.on_files(vec![bytes("notes.txt", b"some notes")]);
+        assert_eq!(app.attachments().len(), 2);
+        assert_eq!(toast(&app), "notes.txt is already attached");
+
+        let waiting = Arc::clone(match &app.attachments()[0].source {
+            Source::Bytes { data, .. } => data,
+            Source::Path(_) => panic!("not bytes"),
+        });
+        key(&mut app, KeyCode::Enter);
+        let sent = commands(&mut receiver)
+            .into_iter()
+            .find_map(|command| match command {
+                MatrixCmd::SendFiles { files, caption, .. } => Some((files, caption)),
+                _ => None,
+            })
+            .expect("the files to be sent");
+        let (files, caption) = sent;
+        assert!(caption.is_some());
+        assert_eq!(files.len(), 2);
+        match &files[0].source {
+            Source::Bytes { name, data, .. } => {
+                assert_eq!(name, "../holiday/beach.png");
+                assert!(Arc::ptr_eq(data, &waiting), "the bytes were copied");
+            }
+            Source::Path(_) => panic!("not bytes"),
+        }
+        assert!(files.iter().all(|file| file.voice.is_none()));
+        assert!(app.attachments().is_empty());
+        assert!(app.sends_out());
+    }
+
+    /// Above the browser's limit a file is refused with a note, read or not; the
+    /// terminal, sending the same file from its disk, holds to the server's limit only.
+    #[test]
+    fn the_browser_refuses_what_would_sit_in_memory_and_the_terminal_does_not() {
+        let scratch = Scratch::new("in-memory");
+        let large = scratch.0.join("film.mkv");
+        // Sparse: as large as it says, without taking the room.
+        std::fs::File::create(&large)
+            .unwrap()
+            .set_len(LARGE_FILE + 1)
+            .unwrap();
+
+        let (mut app, _receiver) = connected(Platform::Browser);
+        app.attach.limit = Some(4 * LARGE_FILE);
+        app.on_files(vec![Picked::TooLarge {
+            name: "dir/film.mkv".into(),
+            size: 3 * LARGE_FILE / 2,
+        }]);
+        assert!(app.attachments().is_empty());
+        assert_eq!(
+            toast(&app),
+            "film.mkv is too large: 150 MB, the browser takes up to 100 MB"
+        );
+        // Read anyway (a shell that did not look first): the same.
+        app.on_files(vec![Picked::Read(Source::Path(large.clone()))]);
+        assert!(app.attachments().is_empty());
+        assert_eq!(
+            toast(&app),
+            "film.mkv is too large: 100 MB, the browser takes up to 100 MB"
+        );
+        // One too large among others: the others are taken.
+        app.on_files(vec![
+            Picked::TooLarge {
+                name: "film.mkv".into(),
+                size: 2 * LARGE_FILE,
+            },
+            bytes("notes.txt", b"notes"),
+        ]);
+        assert_eq!(app.attachments().len(), 1);
+        assert!(toast(&app).starts_with("film.mkv is too large"));
+
+        // The terminal: the file dropped (pasted as its path) is taken, the server
+        // takes it.
+        let (mut app, _receiver) = connected(Platform::Terminal);
+        app.attach.limit = Some(4 * LARGE_FILE);
+        app.on_event(InputEvent::Paste(large.display().to_string()));
+        assert_eq!(app.attachments().len(), 1);
+        assert_eq!(app.attachments()[0].path(), Some(large.as_path()));
+        // And where the server's limit is not known, the fallback holds as before.
+        let (mut app, _receiver) = connected(Platform::Terminal);
+        app.on_event(InputEvent::Paste(large.display().to_string()));
+        assert!(app.attachments().is_empty());
+        assert!(
+            toast(&app).contains("the server's limit is not known"),
+            "{}",
+            toast(&app)
+        );
+    }
+
+    /// Attach asks for the browser's file picker (several files, any kind); the
+    /// terminal starts an `/upload` command as before and asks for nothing.
+    #[test]
+    fn the_file_picker_is_asked_for_only_in_the_browser() {
+        let (mut app, _receiver) = connected(Platform::Terminal);
+        type_text(&mut app, "draft");
+        app.perform(Action::Attach);
+        assert_eq!(app.composer.text(), "/upload ");
+        assert!(app.take_os_requests().is_empty());
+
+        let (mut app, _receiver) = connected(Platform::Browser);
+        type_text(&mut app, "draft");
+        app.perform(Action::Attach);
+        assert_eq!(
+            app.take_os_requests(),
+            [OsRequest::PickFiles {
+                images_only: false,
+                multiple: true
+            }]
+        );
+        assert_eq!(app.composer.text(), "draft");
+        // An `/upload` command typed out asks for the picker too, and the draft is back.
+        app.composer.set_text("");
+        app.perform(Action::Attach);
+        app.take_os_requests();
+        app.composer.set_text("/upload /etc/hostname");
+        key(&mut app, KeyCode::Enter);
+        assert_eq!(
+            app.take_os_requests(),
+            [OsRequest::PickFiles {
+                images_only: false,
+                multiple: true
+            }]
+        );
+        assert_eq!(app.composer.text(), "");
+        assert!(app.attachments().is_empty());
+        // Where nothing can be attached, no picker either.
+        app.rooms[0] = Room::new("!a", "Alpha", RoomKind::Invite);
+        app.perform(Action::Attach);
+        assert!(app.take_os_requests().is_empty());
+        assert_eq!(
+            format!(
+                "{:?}",
+                OsRequest::PickFiles {
+                    images_only: true,
+                    multiple: false
+                }
+            ),
+            "PickFiles { images_only: true, multiple: false }"
+        );
+    }
+
+    /// Files given while a popup without a file field is open, or the help, go
+    /// nowhere; with no room open, the note says where they would go.
+    #[test]
+    fn files_go_only_where_they_can_be_seen() {
+        let (mut app, _receiver) = connected(Platform::Browser);
+        app.help_open = true;
+        app.on_files(vec![bytes("a.txt", b"a")]);
+        app.help_open = false;
+        app.perform(Action::OpenPalette);
+        assert!(matches!(app.modal, Some(Modal::Palette(_))));
+        app.on_files(vec![bytes("a.txt", b"a")]);
+        app.modal = None;
+        assert!(app.attachments().is_empty());
+        app.chat_closed = true;
+        app.on_files(vec![bytes("a.txt", b"a")]);
+        assert_eq!(toast(&app), "Open a room to attach files");
+        app.chat_closed = false;
+        app.on_files(Vec::new());
+        assert!(app.attachments().is_empty());
+        // Your profile while the avatar is being uploaded: nothing is taken, nothing said.
+        own_profile(&mut app).busy = Some("Uploading avatar…");
+        app.on_files(vec![bytes("me.png", &png(8, 8))]);
+        let form = own_profile(&mut app);
+        assert!(form.avatar_file.is_none() && form.error.is_none());
+        assert_eq!(form.avatar_path.as_str(), "");
+        app.modal = None;
+        app.on_files(vec![bytes("a.txt", b"a")]);
+        assert_eq!(app.attachments().len(), 1);
+    }
+
+    /// Where `label` begins on `screen`: the column and row of its field.
+    fn label_at(screen: &str, label: &str) -> (u16, u16) {
+        // An empty field: its label, padded, then its line.
+        let needle = format!("{label:<13}_");
+        screen
+            .lines()
+            .enumerate()
+            .find_map(|(row, line)| {
+                // Each line of the test screen begins with a quote.
+                line.find(&needle)
+                    .map(|at| ((crate::text::width(&line[..at]) - 1) as u16, row as u16))
+            })
+            .unwrap_or_else(|| panic!("{label:?} not on screen:\n{screen}"))
+    }
+
+    fn click(app: &mut App, column: u16, row: u16) {
+        app.on_event(InputEvent::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        }));
+    }
+
+    /// The hint says to tap the field's name: in the browser the whole row, its label
+    /// too, opens the picker. In the terminal the field is its value only, where a click
+    /// places the cursor.
+    #[test]
+    fn the_whole_avatar_row_opens_the_picker_in_the_browser() {
+        let picker = || OsRequest::PickFiles {
+            images_only: true,
+            multiple: false,
+        };
+        let (mut app, _receiver) = connected(Platform::Browser);
+        own_profile(&mut app);
+        let (column, row) = label_at(&screen(&mut app, 100, 30), "Avatar file");
+        click(&mut app, column, row);
+        assert_eq!(app.take_os_requests(), [picker()]);
+        assert_eq!(own_profile(&mut app).focus, OwnProfilePopup::AVATAR_PATH);
+
+        app.modal = None;
+        picture_view(&mut app);
+        let (column, row) = label_at(&screen(&mut app, 100, 30), "Picture");
+        click(&mut app, column, row);
+        assert_eq!(app.take_os_requests(), [picker()]);
+
+        let (mut app, _receiver) = connected(Platform::Terminal);
+        own_profile(&mut app);
+        let (column, row) = label_at(&screen(&mut app, 100, 30), "Avatar file");
+        let field = HitId::Input(InputTarget::OwnProfileAvatar);
+        assert_ne!(app.hits.at(column, row), Some(field));
+        assert_eq!(app.hits.at(column + 13, row), Some(field));
+        app.modal = None;
+        picture_view(&mut app);
+        let (column, row) = label_at(&screen(&mut app, 100, 30), "Image path");
+        let field = HitId::Input(InputTarget::RoomSettingAvatar);
+        assert_ne!(app.hits.at(column, row), Some(field));
+        assert_eq!(app.hits.at(column + 13, row), Some(field));
+        click(&mut app, column, row);
+        assert!(app.take_os_requests().is_empty());
+    }
+
+    /// A pasted path attaches a file and Tab completes one in an `/upload` command in
+    /// the terminal; in the browser no path names a file, so neither happens there.
+    #[test]
+    fn pasted_paths_and_completed_paths_are_the_terminals_only() {
+        let scratch = Scratch::new("browser-paths");
+        let notes = scratch.file("notes.txt", b"notes");
+        let typed = format!("/upload {}", scratch.0.join("no").display());
+
+        let (mut app, _receiver) = connected(Platform::Terminal);
+        app.perform(Action::Focus(crate::action::Pane::Composer));
+        app.on_event(InputEvent::Paste(notes.display().to_string()));
+        assert_eq!(app.attachments().len(), 1);
+        app.composer.set_text(&typed);
+        key(&mut app, KeyCode::Tab);
+        assert!(
+            app.composer.text().ends_with("notes.txt"),
+            "{}",
+            app.composer.text()
+        );
+
+        let (mut app, _receiver) = connected(Platform::Browser);
+        app.perform(Action::Focus(crate::action::Pane::Composer));
+        app.on_event(InputEvent::Paste(notes.display().to_string()));
+        assert!(app.attachments().is_empty());
+        // It is text.
+        assert_eq!(app.composer.text(), notes.display().to_string());
+        app.composer.set_text(&typed);
+        key(&mut app, KeyCode::Tab);
+        assert!(
+            !app.composer.text().contains("notes.txt"),
+            "{}",
+            app.composer.text()
+        );
+        assert_ne!(toast(&app), "No file or folder matches");
+        assert!(app.attachments().is_empty());
+    }
+
+    fn own_profile(app: &mut App) -> &mut OwnProfilePopup {
+        if !matches!(app.modal, Some(Modal::OwnProfile(_))) {
+            app.modal = Some(Modal::OwnProfile(OwnProfilePopup::new(
+                app.user_id.clone(),
+                None,
+            )));
+        }
+        match &mut app.modal {
+            Some(Modal::OwnProfile(form)) => form,
+            _ => unreachable!(),
+        }
+    }
+
+    /// In the browser the avatar field opens the picker (a tap, Enter, Set avatar with
+    /// nothing picked); the picture picked is checked as a path is, waits in the field
+    /// under its name, and Set avatar sends its bytes. Nothing is typed into the field.
+    #[test]
+    fn your_avatar_from_the_browsers_picker() {
+        let (mut app, mut receiver) = connected(Platform::Browser);
+        own_profile(&mut app).set_focus(OwnProfilePopup::AVATAR_PATH);
+        // Not a text target: the browser's field closes its keyboard.
+        assert!(app.text_focus().is_none());
+        let shown = screen(&mut app, 100, 30);
+        assert!(
+            shown.contains("Tap Avatar file to choose a picture"),
+            "{shown}"
+        );
+        // A tap on the field.
+        tap(&mut app, InputTarget::OwnProfileAvatar);
+        let picker = || OsRequest::PickFiles {
+            images_only: true,
+            multiple: false,
+        };
+        assert_eq!(app.take_os_requests(), [picker()]);
+        // Enter, and Set avatar, with nothing picked.
+        key(&mut app, KeyCode::Enter);
+        assert_eq!(app.take_os_requests(), [picker()]);
+        own_profile(&mut app).set_focus(OwnProfilePopup::SET_AVATAR);
+        key(&mut app, KeyCode::Enter);
+        assert_eq!(app.take_os_requests(), [picker()]);
+        assert!(commands(&mut receiver).is_empty());
+
+        // What is refused: the form says why, and nothing waits.
+        app.attach.limit = Some(1_000);
+        let refused = |app: &mut App, files: Vec<Picked>| {
+            app.on_files(files);
+            let form = own_profile(app);
+            assert!(form.avatar_file.is_none());
+            assert_eq!(form.avatar_path.as_str(), "");
+            form.error.clone().unwrap_or_default()
+        };
+        assert_eq!(
+            refused(
+                &mut app,
+                vec![bytes("me.png", b"plain text, not a picture")]
+            ),
+            "me.png is not a supported image"
+        );
+        let mut broken = png(16, 16)[..8].to_vec();
+        broken.extend_from_slice(b"no header follows");
+        assert_eq!(
+            refused(&mut app, vec![bytes("cut.png", &broken)]),
+            "cut.png is not a supported image"
+        );
+        let large = png(400, 300);
+        assert!(large.len() > 1_000);
+        assert!(
+            refused(&mut app, vec![bytes("big.png", &large)]).starts_with("big.png is too large:")
+        );
+        let small = png(16, 10);
+        assert_eq!(
+            refused(
+                &mut app,
+                vec![bytes("a.png", &small), bytes("b.png", &small)]
+            ),
+            "Choose a single image file."
+        );
+        assert_eq!(
+            refused(
+                &mut app,
+                vec![Picked::TooLarge {
+                    name: "huge.png".into(),
+                    size: 2 * LARGE_FILE
+                }]
+            ),
+            "huge.png is too large: 200 MB, the browser takes up to 100 MB"
+        );
+        assert!(commands(&mut receiver).is_empty());
+
+        // A picture: it waits, named, with Set avatar in focus.
+        app.on_files(vec![bytes("../me/face.png", &small)]);
+        let form = own_profile(&mut app);
+        assert_eq!(form.error, None);
+        assert_eq!(form.avatar_path.as_str(), "face.png");
+        assert_eq!(form.focus, OwnProfilePopup::SET_AVATAR);
+        assert!(form.avatar_file.is_some());
+        // Typing in the field changes nothing; Backspace takes the picture off.
+        form.set_focus(OwnProfilePopup::AVATAR_PATH);
+        type_text(&mut app, "/etc/passwd");
+        assert_eq!(own_profile(&mut app).avatar_path.as_str(), "face.png");
+        key(&mut app, KeyCode::Backspace);
+        assert!(own_profile(&mut app).avatar_file.is_none());
+        assert_eq!(own_profile(&mut app).avatar_path.as_str(), "");
+        app.on_files(vec![bytes("face.png", &small)]);
+
+        // Set avatar: its bytes go, as they came.
+        key(&mut app, KeyCode::Enter);
+        assert!(app.take_os_requests().is_empty());
+        let sent = commands(&mut receiver);
+        assert!(
+            matches!(
+                sent.as_slice(),
+                [MatrixCmd::SetOwnAvatar { source: Source::Bytes { data, .. } }] if **data == *small
+            ),
+            "{sent:?}"
+        );
+        assert_eq!(own_profile(&mut app).busy, Some("Uploading avatar…"));
+        app.on_matrix(crate::matrix::MatrixEvent::OwnProfileResult {
+            what: crate::matrix::OwnProfileAction::Avatar,
+            result: Ok(()),
+        });
+        let form = own_profile(&mut app);
+        assert!(form.avatar_file.is_none());
+        assert_eq!(form.avatar_path.as_str(), "");
+    }
+
+    /// The terminal's avatar field takes a path, as before, and asks for no picker.
+    #[test]
+    fn your_avatar_in_the_terminal_is_still_a_path() {
+        let (mut app, mut receiver) = connected(Platform::Terminal);
+        own_profile(&mut app).set_focus(OwnProfilePopup::AVATAR_PATH);
+        assert!(app.text_focus().is_some());
+        let shown = screen(&mut app, 100, 30);
+        assert!(shown.contains("Tab completes image paths"), "{shown}");
+        tap(&mut app, InputTarget::OwnProfileAvatar);
+        key(&mut app, KeyCode::Enter);
+        assert!(app.take_os_requests().is_empty());
+        assert_eq!(
+            own_profile(&mut app).error.as_deref(),
+            Some("Enter an image file path first.")
+        );
+        let scratch = Scratch::new("terminal-avatar");
+        let face = scratch.file("face.png", &png(16, 10));
+        type_text(&mut app, &face.display().to_string());
+        key(&mut app, KeyCode::Enter);
+        assert!(matches!(
+            commands(&mut receiver).as_slice(),
+            [MatrixCmd::SetOwnAvatar { source: Source::Path(path) }] if *path == face
+        ));
+    }
+
+    fn picture_view(app: &mut App) -> &mut InfoPopup {
+        if !matches!(app.modal, Some(Modal::RoomInfo(_))) {
+            let mut info = InfoPopup::new("!a", "Alpha", RoomKind::Room);
+            let mut details = RoomDetails::default();
+            details.settings_power.can_avatar = true;
+            info.details = Some(details);
+            info.setting_view = Some(SettingSubview::Picture {
+                path: LineEdit::new(),
+                focus: 0,
+                error: None,
+                notice: None,
+                picked: None,
+            });
+            app.modal = Some(Modal::RoomInfo(Box::new(info)));
+        }
+        match &mut app.modal {
+            Some(Modal::RoomInfo(info)) => info,
+            _ => unreachable!(),
+        }
+    }
+
+    fn picked(app: &mut App) -> (String, bool, Option<String>) {
+        match &picture_view(app).setting_view {
+            Some(SettingSubview::Picture {
+                path,
+                picked,
+                error,
+                ..
+            }) => (path.as_str().to_owned(), picked.is_some(), error.clone()),
+            _ => panic!("not the picture view"),
+        }
+    }
+
+    /// The room's picture in the browser, as your avatar: the picker, the checks on the
+    /// bytes, and Set picture sends them.
+    #[test]
+    fn the_rooms_picture_from_the_browsers_picker() {
+        let (mut app, mut receiver) = connected(Platform::Browser);
+        picture_view(&mut app);
+        assert!(app.text_focus().is_none());
+        let shown = screen(&mut app, 100, 30);
+        assert!(shown.contains("Tap Picture to choose an image"), "{shown}");
+        let picker = || OsRequest::PickFiles {
+            images_only: true,
+            multiple: false,
+        };
+        tap(&mut app, InputTarget::RoomSettingAvatar);
+        assert_eq!(app.take_os_requests(), [picker()]);
+        // Enter with nothing picked: the picker again, nothing sent.
+        key(&mut app, KeyCode::Enter);
+        assert_eq!(app.take_os_requests(), [picker()]);
+        assert!(commands(&mut receiver).is_empty());
+
+        app.on_files(vec![bytes("crest.png", b"GIF89a but not really")]);
+        assert_eq!(
+            picked(&mut app),
+            (
+                String::new(),
+                false,
+                Some("crest.png is not a supported image".into())
+            )
+        );
+        let crest = png(32, 20);
+        app.on_files(vec![bytes("crest.png", &crest)]);
+        assert_eq!(picked(&mut app), ("crest.png".into(), true, None));
+        let shown = screen(&mut app, 100, 30);
+        assert!(
+            shown.contains("Picture ready: Set picture uploads it."),
+            "{shown}"
+        );
+        // Pasted text is not a path here.
+        app.on_event(InputEvent::Paste("/etc/passwd".into()));
+        assert_eq!(picked(&mut app), ("crest.png".into(), true, None));
+        key(&mut app, KeyCode::Enter);
+        let sent: Vec<_> = commands(&mut receiver)
+            .into_iter()
+            .filter_map(|command| match command {
+                MatrixCmd::Manage(command) => Some(command),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            matches!(
+                sent.as_slice(),
+                [ManageCmd::SetRoomAvatar { room_id, source: Source::Bytes { data, .. } }]
+                    if room_id == "!a" && **data == *crest
+            ),
+            "{sent:?}"
+        );
+    }
+
+    /// Bytes as an avatar never go as a path would: a `Source::Path` handed over (a
+    /// shell of another kind) is checked as a typed path is.
+    #[test]
+    fn a_path_handed_over_is_checked_as_a_typed_one() {
+        let (mut app, _receiver) = connected(Platform::Browser);
+        own_profile(&mut app);
+        let scratch = Scratch::new("handed-path");
+        let text = scratch.file("face.png", b"not a picture");
+        app.on_files(vec![Picked::Read(Source::Path(text))]);
+        assert_eq!(
+            own_profile(&mut app).error.as_deref(),
+            Some("face.png is not a supported image")
+        );
+        let face = scratch.file("real.png", &png(8, 8));
+        app.on_files(vec![Picked::Read(Source::Path(face.clone()))]);
+        assert_eq!(
+            own_profile(&mut app).avatar_file,
+            Some(Source::Path(PathBuf::from(&face)))
+        );
+    }
+}

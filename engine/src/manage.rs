@@ -1099,10 +1099,14 @@ pub enum SettingSubview {
         error: Option<String>,
     },
     Picture {
+        /// The path typed or dropped; in the browser the name of the picture picked.
         path: LineEdit,
         focus: usize,
         error: Option<String>,
         notice: Option<String>,
+        /// In the browser: the picture picked (or pasted, or dropped), checked, waiting
+        /// for Set picture.
+        picked: Option<crate::files::Source>,
     },
     Addresses {
         input: LineEdit,
@@ -3125,6 +3129,11 @@ mod tests {
                 focus: 0,
                 error: Some("SECRET_ERR".into()),
                 notice: Some("SECRET_NOTE".into()),
+                picked: Some(crate::files::Source::Bytes {
+                    name: "secret-picked.png".into(),
+                    mime: "image/png".into(),
+                    data: b"SECRET_BYTES".to_vec().into(),
+                }),
             },
             SettingSubview::Addresses {
                 input: LineEdit::with_text("#secret-typed:example.org"),
@@ -3146,6 +3155,7 @@ mod tests {
             "SECRET_ERR",
             "SECRET_NOTE",
             "secret-pic",
+            "SECRET_BYTES",
             "secret-typed",
             "secret-del",
         ] {
@@ -3159,6 +3169,7 @@ mod tests {
             focus: 0,
             error: None,
             notice: None,
+            picked: None,
         });
         let mut revoked = d.clone();
         revoked.settings_power.can_avatar = false;

@@ -48,11 +48,11 @@ pub fn draw(
     for (index, file) in files.iter().take(listed).enumerate() {
         let row = Rect::new(area.x, area.y + index as u16, area.width, 1);
         let size = format!(" · {}", human_size(file.size));
-        if let Some(voice) = state.voice(&file.path) {
+        if let Some(voice) = state.voice(file) {
             // A voice message recorded here: drop size first, then the label, so
             // `🎤 0:12 ▶ ✕` stays legible and clickable at narrow widths.
             let playing = if show_play {
-                audio.playing_draft(&file.path)
+                audio.playing_draft(voice.path())
             } else {
                 None
             };
@@ -156,7 +156,7 @@ pub fn draw(
         let label = match files.first() {
             // A single row for several files: the first by name, the rest counted.
             Some(first) if listed == 0 => {
-                let icon = if state.voice(&first.path).is_some() {
+                let icon = if state.voice(first).is_some() {
                     "🎤"
                 } else {
                     "📎"
