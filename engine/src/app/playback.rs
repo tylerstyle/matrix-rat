@@ -321,6 +321,9 @@ impl App {
     }
 
     pub(crate) fn audio_caps(&self) -> AudioCaps {
+        if !Action::PlayAudio.available_on(self.platform) {
+            return AudioCaps::default();
+        }
         let room_id = self.room_id();
         let selected = self
             .timeline

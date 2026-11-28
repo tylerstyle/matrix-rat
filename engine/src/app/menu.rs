@@ -107,9 +107,10 @@ impl App {
         &mut self,
         target: Target,
         title: &str,
-        items: Vec<menu::Item>,
+        mut items: Vec<menu::Item>,
         at: Anchor,
     ) {
+        menu::filter_for_platform(&mut items, self.platform);
         match Menu::new(target, title, items, at) {
             Some(menu) => self.open_modal(Modal::Menu(menu)),
             None => self.show_toast("Nothing to do here"),

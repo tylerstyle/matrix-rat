@@ -56,6 +56,7 @@ mod notify;
 mod palette;
 mod paths;
 mod people;
+mod platform;
 mod previews;
 mod probes;
 mod rich;
@@ -97,7 +98,8 @@ mod watch;
 /// [`App::new_in_scheme`](engine::App::new_in_scheme) from a [`Config`](engine::Config),
 /// a [`Storage`](engine::Storage) of the shell's, the [`Probes`](engine::Probes) (in
 /// the browser [`NothingHere`](engine::NothingHere): nothing there to run) and the
-/// Matrix worker; the shell sets what it decides at start, hands the app its input and
+/// Matrix worker; the shell sets what it decides at start (such as its
+/// [`Platform`](engine::Platform)), hands the app its input and
 /// the worker's events, draws it with [`draw`](engine::draw), and carries out what it
 /// asks: [`OsRequest`](engine::OsRequest)s, the notices
 /// ([`ReadyNotices`](engine::ReadyNotices)), the window title, the text to copy.
@@ -116,6 +118,7 @@ pub mod engine {
     };
     pub use crate::notify::{DueReminder, NotifyIcon, NotifyMode};
     pub use crate::paths::Paths;
+    pub use crate::platform::Platform;
     pub use crate::probes::{NothingHere, Probes};
     // The app's clock, and the timers its shell waits with: a tick for
     // `App::on_tick`, and the debounce deadlines it gives (`App::search_debounce_deadline`).

@@ -365,6 +365,13 @@ impl App {
 
     /// What the action of `kind` would do with `message` now.
     pub(crate) fn note_offer(&self, message: &Message, kind: NoteKind) -> NoteOffer {
+        let action = match kind {
+            NoteKind::Transcript => crate::action::Action::Transcribe,
+            NoteKind::Translation => crate::action::Action::Translate,
+        };
+        if !action.available_on(self.platform) {
+            return NoteOffer::NotThis;
+        }
         let Some(event) = message.event_id() else {
             return NoteOffer::NotThis;
         };

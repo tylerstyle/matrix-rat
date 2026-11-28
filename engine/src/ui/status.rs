@@ -142,6 +142,9 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
                            ctx: Context,
                            action: A,
                            text: &'static str| {
+            if !action.available_on(app.platform) {
+                return;
+            }
             if let Some(k) = hint_key(ctx, action) {
                 list.push((k, text, Some(action)));
             }

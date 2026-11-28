@@ -183,10 +183,15 @@ fn settings(frame: &mut Frame, app: &mut App, area: Rect, menu: &mut SettingsMen
         .enumerate()
         .filter(|(_, s)| menu.shows(*s))
         .collect();
-    let headings = visible_settings
-        .iter()
-        .filter(|(_, s)| s.heading().is_some())
-        .count() as u16;
+    let mut headings = 0u16;
+    let mut last_group: Option<&'static str> = None;
+    for &(_, setting) in &visible_settings {
+        let group = setting.group();
+        if last_group != Some(group) {
+            headings += 1;
+            last_group = Some(group);
+        }
+    }
     let rows = visible_settings.len() as u16 + headings;
     // Blank lines between the groups only where there is room for them.
     let airy = area.height >= rows + headings + 6;
@@ -210,12 +215,15 @@ fn settings(frame: &mut Frame, app: &mut App, area: Rect, menu: &mut SettingsMen
     }
     let mut lines = Vec::with_capacity(rows as usize + headings as usize);
     let mut selected_line = 0usize;
+    let mut current_group: Option<&'static str> = None;
     for (pos, &(index, setting)) in visible_settings.iter().enumerate() {
-        if let Some(heading) = setting.heading() {
+        let group = setting.group();
+        if current_group != Some(group) {
             if airy && pos > 0 {
                 lines.push(SettingLine::Blank);
             }
-            lines.push(SettingLine::Heading(heading));
+            lines.push(SettingLine::Heading(group));
+            current_group = Some(group);
         }
         if menu.selected == index {
             selected_line = lines.len();
@@ -306,11 +314,26 @@ fn settings(frame: &mut Frame, app: &mut App, area: Rect, menu: &mut SettingsMen
             | Setting::RoomPreviews
             | Setting::KeepNotes
             | Setting::Notifications => {
-                // "on", or what is on: "3 months" of search history.
+                // "on", or what is on: "3 months" of search history, "browser" in the browser.
                 let on = value != "off";
                 let role = if on { Role::StatusOk } else { Role::Muted };
                 let dot = if on { "● " } else { "○ " };
-                spans.push(Span::styled(format!("{dot}{value}"), theme.style(role)));
+                let state = format!("{dot}{value}");
+                let state_w = width(&state);
+                spans.push(Span::styled(state, theme.style(role)));
+                if setting == Setting::Notifications && app.platform.is_browser() {
+                    let allow = " Allow notifications ";
+                    let allow_w = width(allow);
+                    if state_w + 2 + allow_w <= room {
+                        let allow_x = value_x + state_w as u16 + 2;
+                        spans.push(Span::raw("  "));
+                        spans.push(Span::styled(allow, theme.style(Role::StatusKey)));
+                        app.hits.add(
+                            Rect::new(allow_x, rect.y, allow_w as u16, 1),
+                            HitId::Setting(index, 1),
+                        );
+                    }
+                }
             }
             Setting::DownloadDir
             | Setting::AudioPlayer
@@ -415,7 +438,7 @@ fn settings(frame: &mut Frame, app: &mut App, area: Rect, menu: &mut SettingsMen
             (inner.height - hint_top).min(2),
         );
         frame.render_widget(
-            Paragraph::new(menu.current().hint())
+            Paragraph::new(menu.current().hint_for(app.platform))
                 .style(theme.style(Role::Muted))
                 .wrap(Wrap { trim: true }),
             hint,

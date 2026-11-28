@@ -7,8 +7,10 @@ use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
 
 use super::hit::{HitId, HitMap};
+use crate::action::Action;
 use crate::app::AudioView;
 use crate::images::human_size;
+use crate::platform::Platform;
 use crate::text::{truncate, width};
 use crate::theme::{Role, Theme};
 use crate::upload::Chosen;
@@ -30,10 +32,12 @@ pub fn draw(
     files: &[Chosen],
     state: &crate::app::AttachState,
     audio: &crate::app::AudioState,
+    platform: Platform,
     theme: &Theme,
     hits: &mut HitMap,
     area: Rect,
 ) {
+    let show_play = Action::PlayVoiceNote.available_on(platform);
     let available = area.height as usize;
     // With more files than rows, the last row says how many are not shown.
     let listed = if files.len() > available {
@@ -47,9 +51,17 @@ pub fn draw(
         if let Some(voice) = state.voice(&file.path) {
             // A voice message recorded here: drop size first, then the label, so
             // `🎤 0:12 ▶ ✕` stays legible and clickable at narrow widths.
-            let playing = audio.playing_draft(&file.path);
+            let playing = if show_play {
+                audio.playing_draft(&file.path)
+            } else {
+                None
+            };
             let play_sym = if playing.is_some() { STOP } else { PLAY };
-            let controls_w = width(play_sym) + width(CLOSE);
+            let controls_w = if show_play {
+                width(play_sym) + width(CLOSE)
+            } else {
+                width(CLOSE)
+            };
             let budget = (row.width as usize).saturating_sub(controls_w);
             let label = match playing {
                 Some(AudioView::Playing {
@@ -90,18 +102,23 @@ pub fn draw(
                 Line::from(Span::styled(label, theme.style(Role::Banner))),
                 row,
             );
-            let play = Rect::new(row.x + label_width, row.y, width(play_sym) as u16, 1);
-            if play.right() <= row.right() {
-                let id = HitId::AttachmentPlay(index);
-                let style = if playing.is_some() {
-                    theme.style(Role::Link).add_modifier(Modifier::BOLD)
-                } else {
-                    theme.style(Role::Link)
-                };
-                frame.render_widget(Line::from(Span::styled(play_sym, style)), play);
-                hits.add(play, id);
-            }
-            let close = Rect::new(play.right(), row.y, width(CLOSE) as u16, 1);
+            let close_x = if show_play {
+                let play = Rect::new(row.x + label_width, row.y, width(play_sym) as u16, 1);
+                if play.right() <= row.right() {
+                    let id = HitId::AttachmentPlay(index);
+                    let style = if playing.is_some() {
+                        theme.style(Role::Link).add_modifier(Modifier::BOLD)
+                    } else {
+                        theme.style(Role::Link)
+                    };
+                    frame.render_widget(Line::from(Span::styled(play_sym, style)), play);
+                    hits.add(play, id);
+                }
+                play.right()
+            } else {
+                row.x + label_width
+            };
+            let close = Rect::new(close_x, row.y, width(CLOSE) as u16, 1);
             if close.right() <= row.right() {
                 let id = HitId::Attachment(index);
                 frame.render_widget(

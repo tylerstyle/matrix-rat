@@ -110,6 +110,9 @@ pub enum OsRequest {
     /// The icon files written for desktop notifications go, and so does whatever is
     /// still on its way to be written: the session ended.
     ClearNoticeIcons,
+    /// Ask the browser for notification permission (emitted from "Allow notifications"
+    /// inside a user gesture; ignored by the terminal shell).
+    RequestNotificationPermission,
 }
 
 /// Hand-written: a link, a file's path and a command line are the user's.
@@ -119,6 +122,7 @@ impl std::fmt::Debug for OsRequest {
             Self::Open(_) => "Open",
             Self::RaiseWindow(_) => "RaiseWindow",
             Self::ClearNoticeIcons => "ClearNoticeIcons",
+            Self::RequestNotificationPermission => "RequestNotificationPermission",
         })
     }
 }
@@ -252,6 +256,7 @@ pub struct ReadyNotices {
 }
 
 pub struct App {
+    pub(crate) platform: crate::platform::Platform,
     pub(crate) rooms: Vec<Room>,
     pub(crate) active: usize,
     pub(crate) focus: Pane,
@@ -500,6 +505,7 @@ impl std::fmt::Debug for App {
             .field("active_from", &self.active_from.is_some())
             .field("title_written", &self.title_written)
             .field("found", &self.found)
+            .field("platform", &self.platform)
             .field("notify_mode", &self.notify_mode)
             .field("notify_auto", &self.notify_auto)
             .field("pending_notices", &self.pending_notices.len())
@@ -680,6 +686,7 @@ impl App {
 
     fn with_theme(theme: Theme, probes: Box<dyn Probes>, storage: Box<dyn Storage>) -> Self {
         Self {
+            platform: crate::platform::Platform::Terminal,
             rooms: demo_rooms(),
             active: 0,
             focus: Pane::Composer,
@@ -952,6 +959,37 @@ impl App {
         self.found.keyboard_enhanced = Some(enhanced);
     }
 
+    /// Where the app runs (`Platform::Terminal` by default). Set at start by a
+    /// non-terminal shell (`Platform::Browser`): hides actions and settings the browser
+    /// cannot carry out, adjusts wording, and ignores terminal-only config fields.
+    pub fn set_platform(&mut self, platform: crate::platform::Platform) {
+        self.platform = platform;
+        if platform.is_browser() {
+            // Always on in the browser; the Mouse setting is hidden.
+            self.mouse = true;
+            // Search history is not fetched in the browser (no local search index).
+            self.search_history = false;
+            // `terminal` notifications are not offered in the browser: treat a saved
+            // `terminal` mode as `auto` (browser notifications).
+            if self.notify_mode == crate::notify::NotifyMode::Terminal {
+                self.notify_mode = crate::notify::NotifyMode::Auto;
+            }
+            if self.notify_mode_on == crate::notify::NotifyMode::Terminal {
+                self.notify_mode_on = crate::notify::NotifyMode::Auto;
+            }
+            // `notification_click_command` is a shell command: read and ignored in the
+            // browser (the empty string still lets `RaiseWindow` focus the tab).
+            if let Some(command) = &mut self.notification_click_command {
+                command.clear();
+            }
+        }
+    }
+
+    /// Where the app runs.
+    pub fn platform(&self) -> crate::platform::Platform {
+        self.platform
+    }
+
     /// The app is to end: the user quit, or the shell ended it.
     pub fn should_quit(&self) -> bool {
         self.should_quit
@@ -1023,7 +1061,9 @@ impl App {
             .into_iter()
             .filter_map(|request| match request {
                 OsRequest::Open(target) => Some(target),
-                OsRequest::RaiseWindow(_) | OsRequest::ClearNoticeIcons => None,
+                OsRequest::RaiseWindow(_)
+                | OsRequest::ClearNoticeIcons
+                | OsRequest::RequestNotificationPermission => None,
             })
             .collect()
     }
@@ -1297,7 +1337,14 @@ impl App {
                 "off"
             }
             .to_owned(),
-            Setting::Notifications => switch(self.notify_mode != crate::notify::NotifyMode::Off),
+            Setting::Notifications => {
+                let on = self.notify_mode != crate::notify::NotifyMode::Off;
+                if self.platform.is_browser() && on {
+                    "browser".to_owned()
+                } else {
+                    switch(on)
+                }
+            }
             Setting::DoNotDisturb => switch(self.do_not_disturb),
             Setting::WindowTitle => switch(self.window_title),
             Setting::DownloadDir => crate::files::display(&self.download_dir()),
@@ -1331,6 +1378,9 @@ impl App {
     /// Changes a setting from the menu: `delta` is -1 or 1 for ◂ ▸, 0 for Enter or a
     /// click on the row.
     fn change_setting(&mut self, setting: Setting, delta: i8) {
+        if !setting.available_on(self.platform) {
+            return;
+        }
         match setting {
             Setting::Theme => self.step_theme(if delta < 0 { -1 } else { 1 }),
             Setting::ThemePairing => self.toggle_theme_pairing(),
@@ -1433,12 +1483,42 @@ impl App {
             }
             Setting::Notifications => {
                 use crate::notify::NotifyMode;
-                self.notify_mode = if self.notify_mode == NotifyMode::Off {
-                    self.notify_mode_on
+                if self.platform.is_browser() {
+                    let on_mode = match self.notify_mode_on {
+                        NotifyMode::Desktop => NotifyMode::Desktop,
+                        NotifyMode::Auto | NotifyMode::Terminal | NotifyMode::Off => {
+                            NotifyMode::Auto
+                        }
+                    };
+                    if delta > 0 {
+                        // "Allow notifications": keep notifications on and ask the
+                        // browser for permission inside the user's gesture.
+                        if self.notify_mode == NotifyMode::Off {
+                            self.notify_mode = on_mode;
+                            self.save_setting("notifications", self.notify_mode.name());
+                        }
+                        self.os_requests
+                            .push(OsRequest::RequestNotificationPermission);
+                    } else {
+                        self.notify_mode = if self.notify_mode == NotifyMode::Off {
+                            on_mode
+                        } else {
+                            NotifyMode::Off
+                        };
+                        self.save_setting("notifications", self.notify_mode.name());
+                        if self.notify_mode != NotifyMode::Off {
+                            self.os_requests
+                                .push(OsRequest::RequestNotificationPermission);
+                        }
+                    }
                 } else {
-                    NotifyMode::Off
-                };
-                self.save_setting("notifications", self.notify_mode.name());
+                    self.notify_mode = if self.notify_mode == NotifyMode::Off {
+                        self.notify_mode_on
+                    } else {
+                        NotifyMode::Off
+                    };
+                    self.save_setting("notifications", self.notify_mode.name());
+                }
             }
             Setting::DownloadDir
             | Setting::AudioPlayer
@@ -3115,6 +3195,9 @@ impl App {
     }
 
     pub(crate) fn perform(&mut self, action: Action) {
+        if !action.available_on(self.platform) {
+            return;
+        }
         self.dirty = true;
         if !matches!(
             action,
@@ -3472,7 +3555,10 @@ impl App {
             Action::OpenSettings => {
                 if self.modal.is_none() {
                     let paired = self.has_theme_pair();
-                    self.open_modal(Modal::Settings(SettingsMenu::for_pairing(paired)));
+                    self.open_modal(Modal::Settings(SettingsMenu::for_platform(
+                        paired,
+                        self.platform,
+                    )));
                 }
             }
             Action::Search => self.open_search(),
