@@ -63,17 +63,22 @@ impl App {
             return true;
         }
         if self.saving.contains(&file.key) {
-            self.show_toast(format!("Still saving {}…", file.name));
+            let shown = if self.platform.is_browser() {
+                files::safe_name(&file.name)
+            } else {
+                file.name.clone()
+            };
+            self.show_toast(format!("Still saving {shown}…"));
             return true;
         }
         if self.platform.is_browser() {
+            let shown = files::safe_name(&file.name);
             // In the browser the whole file sits in memory, decrypted, and once more in
             // the shell's `Blob` (docs/WEB-PHASE-2.md §4): refuse above `LARGE_FILE`
             // before starting the fetch when the sender stated a size. Files without a
             // stated size are checked on the result after the fetch.
             if let Some(size) = file.size
-                && let Some(reason) =
-                    crate::upload::too_large_in_memory(&files::safe_name(&file.name), size)
+                && let Some(reason) = crate::upload::too_large_in_memory(&shown, size)
             {
                 self.confirm_large = None;
                 self.show_toast(reason);
@@ -81,7 +86,7 @@ impl App {
             }
             self.confirm_large = None;
             self.saving.insert(file.key.clone());
-            self.show_toast(format!("Saving {}…", file.name));
+            self.show_toast(format!("Saving {shown}…"));
             self.send_matrix(MatrixCmd::SaveFile {
                 file,
                 to: SaveTo::Download,

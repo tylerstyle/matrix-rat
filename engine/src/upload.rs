@@ -503,14 +503,47 @@ const BY_EXTENSION: &[(&str, &str)] = &[
     ("zst", "application/zstd"),
 ];
 
-/// The content type of `bytes` called `name`: a picture's header first (fast, without
-/// decoding the pixels), else by extension, else by `hint` (when valid and specific),
-/// else by whether it looks like text.
-pub(crate) fn guess_mime(name: &str, bytes: &[u8], hint: Option<&str>) -> String {
-    if let Ok(format) = image::guess_format(bytes) {
-        return format.to_mime_type().to_owned();
+/// The content type of a browser download called `name` with `bytes`: a decoded picture
+/// header first ([`picture_type`], avoiding magic-byte false positives like `BM`/`P1` in
+/// text files), else by extension, else by `audio_hint` only when it is a concrete
+/// `audio/*` type, else by whether it looks like text. Active document types that could
+/// run script in our origin if ever opened (`text/html`, SVG, XML, `+xml`, script) are
+/// mapped to `application/octet-stream`.
+pub(crate) fn download_mime(name: &str, bytes: &[u8], audio_hint: Option<&str>) -> String {
+    let raw = if let Some(mime) = picture_type(bytes) {
+        mime.to_owned()
+    } else {
+        let hint = audio_hint.filter(|hint| {
+            hint.trim()
+                .parse::<mime::Mime>()
+                .is_ok_and(|parsed| parsed.type_() == mime::AUDIO && parsed.subtype() != mime::STAR)
+        });
+        mime_type(name, bytes, hint)
+    };
+    safe_download_mime(raw)
+}
+
+/// Content types a browser could render as an active document in our origin if a blob
+/// download were ever opened instead of saved: never put these on a download `Blob`.
+fn safe_download_mime(mime: String) -> String {
+    let lower = mime.to_ascii_lowercase();
+    let active = matches!(
+        lower.as_str(),
+        "text/html"
+            | "application/xhtml+xml"
+            | "image/svg+xml"
+            | "application/xml"
+            | "text/xml"
+            | "text/javascript"
+            | "application/javascript"
+            | "application/ecmascript"
+            | "text/ecmascript"
+    ) || lower.ends_with("+xml");
+    if active {
+        "application/octet-stream".to_owned()
+    } else {
+        mime
     }
-    mime_type(name, bytes, hint)
 }
 
 /// The type of a file that is not a picture this app can read: by its name, else by

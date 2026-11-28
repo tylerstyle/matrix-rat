@@ -407,19 +407,21 @@ impl App {
         if ours {
             self.collect.archive = None;
         }
-        let popup_waiting = matches!(
-            &self.modal,
-            Some(Modal::Collect(Popup::Archive(popup)))
-                if matches!(popup.stage, ArchiveStage::Running { request: asked, .. } if asked == request)
-        );
+        let popup_waiting = ours
+            && matches!(
+                &self.modal,
+                Some(Modal::Collect(Popup::Archive(popup)))
+                    if matches!(popup.stage, ArchiveStage::Running { request: asked, .. } if asked == request)
+            );
         match result {
             Ok(archived) => {
                 let place = match archived.saved {
                     Saved::Path(path) => ArchivePlace::Path(path),
                     Saved::Bytes { name, mime, data } => {
-                        // An in-memory archive that was given up leaves no file on
-                        // disk: drop it rather than triggering an unasked download.
-                        if !ours && !popup_waiting {
+                        // An in-memory archive that was given up or belongs to an ended
+                        // session leaves no file on disk: drop it rather than triggering
+                        // an unasked download.
+                        if !ours {
                             return;
                         }
                         let name = files::safe_name(&name);
@@ -1017,10 +1019,23 @@ mod tests {
         app.on_event(key(KeyCode::Down));
         app.on_event(key(KeyCode::Up));
         app.on_event(key(KeyCode::Enter));
+        let sent = commands.try_recv().unwrap();
         assert_eq!(
-            asked(&mut commands),
-            ["Collect(Archive(request 1, !a:example.org, Days(7)))"]
+            sent.describe(),
+            "Collect(Archive(request 1, !a:example.org, Days(7)))"
         );
+        assert!(
+            matches!(
+                &sent,
+                MatrixCmd::Collect(CollectCmd::Archive {
+                    to: SaveTo::Dir(dir),
+                    ..
+                }) if dir == &app.download_dir()
+            ),
+            "terminal archive must target download_dir, got {}",
+            sent.describe()
+        );
+        assert!(asked(&mut commands).is_empty());
         // A second Enter starts nothing more.
         app.on_event(key(KeyCode::Enter));
         assert!(asked(&mut commands).is_empty());
@@ -1332,6 +1347,30 @@ mod tests {
         app.on_matrix(crate::matrix::MatrixEvent::Collect(
             CollectEvent::Archived {
                 request: 3,
+                result: Ok(Archived {
+                    saved: Saved::Bytes {
+                        name: "Alpha-2026-11-28.md".into(),
+                        mime: "text/markdown".into(),
+                        data: markdown.clone(),
+                    },
+                    messages: 1,
+                    cut: None,
+                }),
+            },
+        ));
+        assert!(app.take_os_requests().is_empty());
+        assert!(app.toast.is_none());
+
+        // Logging out while an archive is running drops its late bytes too.
+        app.perform(Action::ArchiveRoom);
+        app.on_event(key(KeyCode::Enter));
+        let _ = commands.try_recv();
+        app.reset_session();
+        let _ = app.take_os_requests();
+        app.toast = None;
+        app.on_matrix(crate::matrix::MatrixEvent::Collect(
+            CollectEvent::Archived {
+                request: 4,
                 result: Ok(Archived {
                     saved: Saved::Bytes {
                         name: "Alpha-2026-11-28.md".into(),

@@ -254,13 +254,13 @@ impl Media {
 }
 
 /// Checks downloaded bytes against the browser's in-memory limit, cleans the sender's
-/// file name, and chooses the content type for [`Saved::Bytes`].
+/// file name, and chooses a safe content type for [`Saved::Bytes`].
 fn downloaded_bytes(name: &str, hint: Option<&str>, bytes: Vec<u8>) -> Result<Saved, String> {
     let clean = files::safe_name(name);
     if let Some(reason) = crate::upload::too_large_in_memory(&clean, bytes.len() as u64) {
         return Err(reason);
     }
-    let mime = crate::upload::guess_mime(&clean, &bytes, hint);
+    let mime = crate::upload::download_mime(&clean, &bytes, hint);
     Ok(Saved::Bytes {
         name: clean,
         mime,
@@ -1621,6 +1621,50 @@ mod tests {
         assert_eq!(mime, "audio/ogg");
         assert_eq!(data, [0, 1, 2, 3]);
 
+        // Active document types are downgraded to application/octet-stream so a download
+        // Blob never holds scriptable HTML/SVG/XML in our origin (M1).
+        for (raw, body) in [
+            (
+                "invoice.html",
+                b"<html><script>alert(1)</script></html>".as_slice(),
+            ),
+            ("x.svg", b"<svg onload=alert(1)/>".as_slice()),
+            ("x.xml", b"<?xml version=\"1.0\"?><root/>".as_slice()),
+        ] {
+            let Saved::Bytes { mime, .. } =
+                downloaded_bytes(raw, None, body.to_vec()).expect("under limit")
+            else {
+                panic!("expected Saved::Bytes");
+            };
+            assert_eq!(mime, "application/octet-stream", "{raw}");
+        }
+        // A non-audio or wildcard hint from the sender is ignored (M1).
+        let Saved::Bytes { mime, .. } =
+            downloaded_bytes("voice", Some("text/html"), vec![0, 1, 2, 3]).expect("under limit")
+        else {
+            panic!("expected Saved::Bytes");
+        };
+        assert_eq!(mime, "application/octet-stream");
+        let Saved::Bytes { mime, .. } =
+            downloaded_bytes("voice", Some("audio/*"), vec![0, 1, 2, 3]).expect("under limit")
+        else {
+            panic!("expected Saved::Bytes");
+        };
+        assert_eq!(mime, "application/octet-stream");
+
+        // Weak magic-byte prefixes in text files do not win over the extension (L1).
+        for (raw, body) in [
+            ("priorities.txt", b"P1 - fix login\n".as_slice()),
+            ("bmw.txt", b"BMW service log\n".as_slice()),
+        ] {
+            let Saved::Bytes { mime, .. } =
+                downloaded_bytes(raw, None, body.to_vec()).expect("under limit")
+            else {
+                panic!("expected Saved::Bytes");
+            };
+            assert_eq!(mime, "text/plain", "{raw}");
+        }
+
         let err = downloaded_bytes(
             "../secret/huge.bin",
             None,
@@ -1718,6 +1762,10 @@ mod tests {
                             .filter_map(|m| m.file.as_ref())
                             .find(|file| file.name.contains(&expected_name));
                         if let Some(file) = found {
+                            // Prove the uncleaned path-bearing name reached the worker, so
+                            // the assertion below tests worker-side cleaning rather than
+                            // SDK/server stripping.
+                            assert_eq!(file.name, raw_name);
                             requested = true;
                             handle.send(MatrixCmd::SaveFile {
                                 file: file.clone(),
@@ -1743,6 +1791,28 @@ mod tests {
         assert_eq!(name, expected_name);
         assert_eq!(mime, "text/plain");
         assert_eq!(data, payload);
+
+        // Nothing named after the attachment was written under `root`.
+        fn contains_name(dir: &std::path::Path, needle: &str) -> bool {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return false;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if entry.file_name().to_string_lossy().contains(needle) {
+                    return true;
+                }
+                if path.is_dir() && contains_name(&path, needle) {
+                    return true;
+                }
+            }
+            false
+        }
+        assert!(
+            !contains_name(&root, &expected_name),
+            "SaveTo::Download wrote {expected_name} under {}",
+            root.display()
+        );
 
         handle.send(MatrixCmd::Shutdown);
         while events.recv().await.is_some() {}
