@@ -258,6 +258,11 @@ const demoUrl = new URL("?demo", pageUrl).href;
   await page.key("F1", "F1", 112);
   const help = await page.waitText("This help");
   ok("a key reaches the app: F1 opens the help", help);
+  // The browser platform hides what the browser cannot do: Quit, Suspend, search
+  // everywhere (whose Ctrl-G stays the browser's).
+  const helpText = await page.text();
+  const hidden = ["Ctrl-Q", "Suspend to the shell", "Search all rooms"].filter((h) => helpText.includes(h));
+  ok("the help lists no action the browser hides", help && hidden.length === 0, hidden.join(", ") || "none listed");
   await page.screenshot("3-help.png");
   await page.key("Escape", "Escape", 27);
   ok("Escape closes it", await page.waitGone("This help"));
@@ -265,8 +270,22 @@ const demoUrl = new URL("?demo", pageUrl).href;
   // A chord: Ctrl-P opens the palette (and the browser does not print).
   await page.key("p", "KeyP", 80, 2);
   ok("Ctrl-P reaches the app: the palette", await page.waitText("Command palette"));
+  // Typed into the palette: "quit" finds no Quit.
+  for (const [ch, code, keyCode] of [["q", "KeyQ", 81], ["u", "KeyU", 85], ["i", "KeyI", 73], ["t", "KeyT", 84]]) {
+    await page.key(ch, code, keyCode, 0, ch);
+  }
+  const typed = await page.waitText("quit", 5000);
+  await sleep(300);
+  const palette = await page.text();
+  ok("the palette finds no Quit", typed && !palette.includes("Quit"));
+  await page.screenshot("3-palette.png");
   await page.key("Escape", "Escape", 27);
   await page.waitGone("Command palette");
+  // Ctrl-Q reaches the app, which does not quit in the browser.
+  await page.key("q", "KeyQ", 81, 2);
+  await sleep(500);
+  const still = await page.overlay();
+  ok("Ctrl-Q does not close the app", !still.shown && (await page.text()).includes("Rooms"));
 
   // A click on a room in the room list (its first 25 columns) opens it.
   const target = ["design", "off-topic", "nixos", "bob"];
