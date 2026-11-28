@@ -67,7 +67,8 @@ pub(crate) async fn database_names() -> Option<Vec<String>> {
     let databases = Reflect::get(&factory, &JsValue::from_str("databases")).ok()?;
     let databases = databases.dyn_ref::<Function>()?;
     let promise = databases.call0(&factory).ok()?;
-    let list = JsFuture::from(Promise::from(promise)).await.ok()?;
+    // `resolve`, in case a browser gives no promise back.
+    let list = JsFuture::from(Promise::resolve(&promise)).await.ok()?;
     Some(
         Array::from(&list)
             .iter()

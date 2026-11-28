@@ -47,9 +47,17 @@ pub(crate) struct PageStorage(web_sys::Storage);
 
 #[cfg(target_family = "wasm")]
 impl PageStorage {
-    /// `localStorage`, unless the browser refuses it.
+    /// `localStorage`, unless the browser refuses it. An empty one that cannot be
+    /// written is none (an old private window's has no room at all, as the shell's
+    /// `LocalStore::of_page` finds): no login is made that could not be kept.
     pub(crate) fn local() -> Option<Self> {
-        web_sys::window()?.local_storage().ok()?.map(Self)
+        let storage = web_sys::window()?.local_storage().ok()??;
+        if storage.length().ok()? == 0 {
+            let probe = "mr.probe";
+            storage.set_item(probe, "").ok()?;
+            storage.remove_item(probe).ok()?;
+        }
+        Some(Self(storage))
     }
 
     /// `sessionStorage`, unless the browser refuses it.
