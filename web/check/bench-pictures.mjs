@@ -7,15 +7,15 @@
 
 import { writeFileSync } from "node:fs";
 
-const [pageUrl, debugPort, shots] = process.argv.slice(2);
+const [pageUrl, debugPort, shots, mode] = process.argv.slice(2);
 const DEBUG = `http://127.0.0.1:${debugPort}`;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const GRID = "document.getElementById('term_ratzilla_grid')";
 
 setTimeout(() => {
-  console.error("FAIL  bench-pictures timed out after 5 minutes");
+  console.error("FAIL  bench-pictures timed out after 8 minutes");
   process.exit(1);
-}, 300000).unref();
+}, 480000).unref();
 
 const version = await (await fetch(`${DEBUG}/json/version`)).json();
 const ws = new WebSocket(version.webSocketDebuggerUrl);
@@ -332,9 +332,99 @@ async function measureProfile(label, width, height, rates, takeShot = false) {
   return summary;
 }
 
+// Measure single-task decode time and wasm linear memory (before/after) on a fresh
+// browser context per (fixture, rate) for encrypted-room image sizes (phone viewport).
+async function measureEncryptedDecodes(rates) {
+  const fixtures = [
+    { name: "800x600.jpg", w: 800, h: 600, png: false, label: "800x600 JPEG (Element thumb)" },
+    { name: "1200x1000.jpg", w: 1200, h: 1000, png: false, label: "1200x1000 JPEG (1.2 MP cap)" },
+    { name: "1200x1000.png", w: 1200, h: 1000, png: true, label: "1200x1000 PNG (1.2 MP cap)" },
+    { name: "1600x1200.jpg", w: 1600, h: 1200, png: false, label: "1600x1200 JPEG (1.9 MP)" },
+    { name: "1600x1200.png", w: 1600, h: 1200, png: true, label: "1600x1200 PNG (1.9 MP)" },
+    { name: "4032x3024.jpg", w: 4032, h: 3024, png: false, label: "4032x3024 JPEG (12 MP)" },
+    { name: "4032x3024.png", w: 4032, h: 3024, png: true, label: "4032x3024 PNG (12 MP)" },
+  ];
+
+  // Generate fixtures once on a throwaway unthrottled page and POST them to our local
+  // fixture server so measured pages start with clean, un-grown wasm linear memory.
+  console.log("\n=== Generating encrypted-room test fixtures (throwaway page) ===");
+  const gen = await BenchPage.open(benchUrl, 390, 844);
+  await gen.throttle(1);
+  const fixtureBytes = {};
+  for (const f of fixtures) {
+    const size = await gen.eval(`(async () => {
+      const bytes = window.wasmBindings.bench_generate_bytes(${f.w}, ${f.h}, ${f.png});
+      const r = await fetch('/fixture/${f.name}', { method: 'POST', body: bytes });
+      if (!r.ok) throw new Error('fixture POST failed: ' + r.status);
+      return bytes.length;
+    })()`);
+    fixtureBytes[f.name] = size;
+    console.log(`  generated ${f.name}: ${(size / 1024).toFixed(1)} kB`);
+  }
+  await gen.close();
+
+  const fmtMiB = (b) => `${(b / (1024 * 1024)).toFixed(2)} MiB`;
+  const out = {};
+  console.log("\n=== Encrypted-room single decode + wasm linear memory (Phone 390x844, fresh context each) ===");
+  for (const f of fixtures) {
+    out[f.name] = { label: f.label, fileBytes: fixtureBytes[f.name], uncapped: {}, capped4x: null };
+    for (const rate of rates) {
+      const page = await BenchPage.open(benchUrl, 390, 844);
+      // Warm up tiny JPEG/PNG paths? No: keep wasm memory completely untouched, just
+      // read idle linear memory before fetching & decoding.
+      const memIdle = await page.eval(`window.wasmBindings.bench_wasm_memory_bytes()`);
+      await page.eval(`(async () => {
+        window.__fixture = new Uint8Array(await (await fetch('/fixture/${f.name}')).arrayBuffer());
+      })()`);
+      await page.throttle(rate);
+      await sleep(50);
+      const res = JSON.parse(
+        await page.eval(`window.wasmBindings.bench_decode_raw(window.__fixture, false)`)
+      );
+      const memAfterJs = await page.eval(`window.wasmBindings.bench_wasm_memory_bytes()`);
+      await page.close();
+      out[f.name].uncapped[`rate_${rate}`] = {
+        ...res,
+        memIdle,
+        memAfterJs,
+      };
+      console.log(
+        `  ${f.label.padEnd(30)} @${rate}x: ` +
+          `single-task=${res.ms.toFixed(1)} ms | ` +
+          `wasm mem idle=${fmtMiB(memIdle)} -> before=${fmtMiB(res.memBefore)} -> after=${fmtMiB(memAfterJs)} ` +
+          `(+${fmtMiB(memAfterJs - memIdle)})`
+      );
+    }
+
+    // Also verify browser-capped behaviour at 4x on a fresh context.
+    const capPage = await BenchPage.open(benchUrl, 390, 844);
+    const memIdle = await capPage.eval(`window.wasmBindings.bench_wasm_memory_bytes()`);
+    await capPage.eval(`(async () => {
+      window.__fixture = new Uint8Array(await (await fetch('/fixture/${f.name}')).arrayBuffer());
+    })()`);
+    await capPage.throttle(4);
+    await sleep(50);
+    const capRes = JSON.parse(
+      await capPage.eval(`window.wasmBindings.bench_decode_raw(window.__fixture, true)`)
+    );
+    const memAfterJs = await capPage.eval(`window.wasmBindings.bench_wasm_memory_bytes()`);
+    await capPage.close();
+    out[f.name].capped4x = { ...capRes, memIdle, memAfterJs };
+    console.log(
+      `  ${f.label.padEnd(30)} @4x [BROWSER CAP]: ` +
+        `${capRes.ok ? "ALLOWED" : "REJECTED (" + capRes.error + ")"} in ${capRes.ms.toFixed(1)} ms | ` +
+        `wasm mem ${fmtMiB(memIdle)} -> ${fmtMiB(memAfterJs)} (+${fmtMiB(memAfterJs - memIdle)})`
+    );
+  }
+  return out;
+}
+
 const results = {};
-results.phone = await measureProfile("Phone viewport", 390, 844, [1, 4, 6], false);
-results.desktop = await measureProfile("Desktop viewport", 1280, 800, [1, 4, 6], true);
+if (mode !== "--large-only") {
+  results.phone = await measureProfile("Phone viewport", 390, 844, [1, 4, 6], false);
+  results.desktop = await measureProfile("Desktop viewport", 1280, 800, [1, 4, 6], true);
+}
+results.encrypted = await measureEncryptedDecodes([1, 4, 6]);
 
 if (shots) {
   writeFileSync(`${shots}/bench-results.json`, JSON.stringify(results, null, 2));

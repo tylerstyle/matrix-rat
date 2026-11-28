@@ -10,7 +10,7 @@ use matrix_sdk::ruma::events::room::MediaSource;
 
 use crate::action::Pane;
 use crate::app::App;
-use crate::images::{BROWSER_THUMBNAIL_PIXELS, Decoded, decode};
+use crate::images::{BROWSER_THUMBNAIL_PIXELS, DecodeLimits, Decoded, decode, decode_with_limits};
 use crate::matrix::MatrixEvent;
 use crate::model::{ImageInfo, ImageSource, ItemRef, MediaRef, Message, Room, RoomKind, SendState};
 
@@ -49,6 +49,18 @@ pub fn synthetic_thumbnail(index: usize, width: u32, height: u32, png: bool) -> 
 /// Decodes `bytes` with the browser's inline thumbnail ceiling (`BROWSER_THUMBNAIL_PIXELS`).
 pub fn decode_thumbnail(bytes: &[u8]) -> Result<Decoded, String> {
     decode(bytes, BROWSER_THUMBNAIL_PIXELS)
+}
+
+/// Decodes `bytes` down to `BROWSER_THUMBNAIL_PIXELS` using either uncapped (`NATIVE`)
+/// or `BROWSER` decode limits, for measuring large encrypted-room images and verifying
+/// the browser cap.
+pub fn decode_measured(bytes: &[u8], capped: bool) -> Result<(u32, u32), String> {
+    let limits = if capped {
+        DecodeLimits::BROWSER
+    } else {
+        DecodeLimits::NATIVE
+    };
+    decode_with_limits(bytes, BROWSER_THUMBNAIL_PIXELS, limits).map(|d| d.original)
 }
 
 /// Replaces `app`'s rooms with a single `#bench` room holding `count` picture messages

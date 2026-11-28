@@ -157,3 +157,35 @@ pub fn bench_take_draws() -> String {
     let draw_ms = DRAW_MS.with(|log| std::mem::take(&mut *log.borrow_mut()));
     fmt_f64_list(&draw_ms)
 }
+
+/// Current wasm linear memory size in bytes (`memory.buffer.byteLength`).
+#[wasm_bindgen]
+pub fn bench_wasm_memory_bytes() -> f64 {
+    (core::arch::wasm32::memory_size(0) as u64 * 65_536) as f64
+}
+
+/// Generates one synthetic JPEG or PNG image of `width` × `height` pixels (intended to be
+/// run on a throwaway page so generation never pre-grows linear memory on measured pages).
+#[wasm_bindgen]
+pub fn bench_generate_bytes(width: u32, height: u32, png: bool) -> Vec<u8> {
+    bench_pictures::synthetic_thumbnail(0, width, height, png)
+}
+
+/// Decodes `bytes` synchronously in a single JS turn and reports the elapsed time and
+/// wasm linear memory size before/after.
+#[wasm_bindgen]
+pub fn bench_decode_raw(bytes: &[u8], capped: bool) -> String {
+    let mem_before = bench_wasm_memory_bytes();
+    let t0 = now_ms();
+    let outcome = bench_pictures::decode_measured(bytes, capped);
+    let ms = now_ms() - t0;
+    let mem_after = bench_wasm_memory_bytes();
+    match outcome {
+        Ok((w, h)) => format!(
+            "{{\"ok\":true,\"ms\":{ms:.3},\"memBefore\":{mem_before:.0},\"memAfter\":{mem_after:.0},\"origW\":{w},\"origH\":{h}}}"
+        ),
+        Err(reason) => format!(
+            "{{\"ok\":false,\"ms\":{ms:.3},\"memBefore\":{mem_before:.0},\"memAfter\":{mem_after:.0},\"error\":\"{reason}\"}}"
+        ),
+    }
+}
