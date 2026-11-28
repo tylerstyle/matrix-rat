@@ -526,19 +526,25 @@ pub(crate) fn download_mime(name: &str, bytes: &[u8], audio_hint: Option<&str>) 
 /// Content types a browser could render as an active document in our origin if a blob
 /// download were ever opened instead of saved: never put these on a download `Blob`.
 fn safe_download_mime(mime: String) -> String {
+    /// A word of the subtype that makes a type a document or a script (`text/html`,
+    /// `application/xhtml+xml`, `image/svg+xml`, any `+xml`, `text/javascript`), of any
+    /// kind: a sender's `audio/html` too.
+    const ACTIVE: [&str; 8] = [
+        "html",
+        "xhtml",
+        "xml",
+        "svg",
+        "xsl",
+        "xslt",
+        "javascript",
+        "ecmascript",
+    ];
     let lower = mime.to_ascii_lowercase();
-    let active = matches!(
-        lower.as_str(),
-        "text/html"
-            | "application/xhtml+xml"
-            | "image/svg+xml"
-            | "application/xml"
-            | "text/xml"
-            | "text/javascript"
-            | "application/javascript"
-            | "application/ecmascript"
-            | "text/ecmascript"
-    ) || lower.ends_with("+xml");
+    let subtype = lower.split_once('/').map_or(lower.as_str(), |(_, subtype)| subtype);
+    // By its words: "openxmlformats" (a Word file) is no XML that a browser shows.
+    let active = subtype
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|word| ACTIVE.contains(&word));
     if active {
         "application/octet-stream".to_owned()
     } else {
@@ -864,12 +870,16 @@ pub(crate) mod tests {
             "ecmascript",
         ];
         // By its words: "openxmlformats" is no XML that a browser shows.
+        let subtype = subtype.to_ascii_lowercase();
         let markup = subtype
             .split(|c: char| !c.is_ascii_alphanumeric())
             .any(|word| MARKUP.contains(&word));
         match kind {
             "application" | "audio" | "video" | "image" => !markup,
-            "text" => matches!(subtype, "plain" | "csv" | "css" | "markdown" | "calendar"),
+            "text" => matches!(
+                subtype.as_str(),
+                "plain" | "csv" | "css" | "markdown" | "calendar"
+            ),
             _ => false,
         }
     }
@@ -893,5 +903,13 @@ pub(crate) mod tests {
         }
         // And the pictures that are read here, by what they are.
         assert_eq!(download_mime("x", &png(4, 4), None), "image/png");
+        // A sender's audio type of any word, and what is left: text or plain bytes.
+        for hint in ["audio/html", "audio/xml", "audio/X-SVG", "audio/ogg"] {
+            let mime = download_mime("voice", &[0, 1, 2, 3], Some(hint));
+            assert!(inert(&mime), "{hint}: {mime}");
+        }
+        assert!(inert(&download_mime("notes", b"plain words", None)));
+        assert!(inert(&download_mime("blob", &[0, 159, 146, 150], None)));
+        assert!(!inert("application/X-JAVASCRIPT"));
     }
 }
