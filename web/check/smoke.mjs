@@ -757,7 +757,7 @@ if (part("worker")) {
 
 // The network cut on purpose (section 5): the homeserver's request fails, as it should.
 const expected = (line) => line.startsWith("[offline] ") && /ERR_INTERNET_DISCONNECTED|Failed to fetch/i.test(line);
-const bad = consoleLines.filter((line) => !expected(line) && /exception|csp-violation|panic|\[error\]|browser error/i.test(line));
+const bad = consoleLines.filter((line) => !expected(line) && /exception|csp-violation|panic|\[error\]|(?:browser|worker) error/i.test(line));
 ok("no exception, CSP violation, panic or error on the console", bad.length === 0);
 console.log("console:");
 for (const line of consoleLines) console.log(`  ${line}`);
