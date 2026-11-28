@@ -203,6 +203,13 @@ impl DirectorySearcher {
         };
         self.server_label = via_server.as_ref().map(|s| s.to_string());
 
+        #[cfg_attr(
+            target_family = "wasm",
+            expect(
+                clippy::arc_with_non_send_sync,
+                reason = "the browser runs on one thread; the SDK's directory search holds JS handles that are not Send, while natively the Arc is shared between tasks"
+            )
+        )]
         let search = Arc::new(Mutex::new(RoomDirectorySearch::new(self.client.clone())));
         self.current = Some((generation, Arc::clone(&search)));
         let server_label = self.server_label.clone();

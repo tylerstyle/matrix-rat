@@ -332,6 +332,13 @@ impl Timelines {
         }
         let room = self.room(room_id)?;
         if let Some(root) = &self.thread {
+            #[cfg_attr(
+                target_family = "wasm",
+                expect(
+                    clippy::arc_with_non_send_sync,
+                    reason = "the browser runs on one thread; the SDK's timeline holds JS handles that are not Send, while natively the Arc is shared between tasks"
+                )
+            )]
             let timeline = Arc::new(threads::open(&room, root).await?);
             // One thread at a time stays alive besides the one shown; rooms keep their
             // places. The thread shown is not this one when the UI has not yet heard
@@ -344,6 +351,13 @@ impl Timelines {
             self.keep(key, timeline.clone());
             return Ok(timeline);
         }
+        #[cfg_attr(
+            target_family = "wasm",
+            expect(
+                clippy::arc_with_non_send_sync,
+                reason = "the browser runs on one thread; the SDK's timeline holds JS handles that are not Send, while natively the Arc is shared between tasks"
+            )
+        )]
         let timeline = Arc::new(room_timeline(&room).await?);
         // Sync only delivers the members it thinks are needed, which leaves many
         // senders (bridged users above all) without a name. Fetch the member list once;
@@ -782,12 +796,20 @@ impl Timelines {
                     .then(|| target.content().thread_root().map(|id| id.to_string()))
                     .flatten()
             });
+            #[cfg_attr(
+                target_family = "wasm",
+                expect(
+                    clippy::arc_with_non_send_sync,
+                    reason = "the browser runs on one thread; the SDK's timeline holds JS handles that are not Send, while natively the Arc is shared between tasks"
+                )
+            )]
+            let timeline = Arc::new(timeline);
             let _ = open_tx.send(OpenedTimeline::Detached {
                 room_id,
                 thread: resolved_thread,
                 generation,
                 target_event: event_id,
-                timeline: Arc::new(timeline),
+                timeline,
             });
         }));
     }
@@ -1513,6 +1535,13 @@ impl Timelines {
                             continue;
                         }
                         let done = async {
+                            #[cfg_attr(
+                                target_family = "wasm",
+                                expect(
+                                    clippy::arc_with_non_send_sync,
+                                    reason = "the browser runs on one thread; the SDK's timeline holds JS handles that are not Send, while natively the Arc is shared between tasks"
+                                )
+                            )]
                             let timeline = match open {
                                 Some(timeline) => timeline,
                                 None => Arc::new(room_timeline(&room).await?),
