@@ -784,6 +784,25 @@ fn four_config_fields_without_a_row_are_read_and_ignored_in_browser() {
     let report = Report::new(&app.doctor_facts()).as_text();
     assert!(!report.contains("halfblocks"), "{report}");
     assert!(!report.contains("keyring"), "{report}");
+    assert!(report.contains("Pictures: coloured blocks"), "{report}");
+    assert_eq!(
+        app.images.graphics,
+        crate::images::Graphics::halfblocks(),
+        "Browser always uses half-block pictures regardless of config.images"
+    );
+}
+
+#[test]
+fn browser_platform_enables_halfblock_pictures_and_disables_kitty() {
+    let mut app = App::demo();
+    app.images = crate::images::ImageStore::new(crate::images::testing::kitty());
+    assert!(app.images.is_kitty());
+
+    app.set_platform(Platform::Browser);
+    assert!(!app.images.is_kitty());
+    assert_eq!(app.images.graphics, crate::images::Graphics::halfblocks());
+    assert!(app.images.enabled());
+    assert!(!app.images.emote_pictures());
 }
 
 #[test]

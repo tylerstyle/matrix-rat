@@ -1432,4 +1432,59 @@ mod tests {
         assert!(screen(&terminal).contains("palette.png · 1280×720"));
         assert!(picture_cells(terminal.backend().buffer()).len() > 40 * 12);
     }
+
+    #[test]
+    fn browser_progressively_encodes_pictures_and_keeps_cache_on_height_resize() {
+        let messages: Vec<Message> = (0..5)
+            .map(|n| {
+                picture(
+                    &format!("p{n}"),
+                    remote_image(&format!("mxc://example.org/p{n}"), Some((160, 60))),
+                )
+            })
+            .collect();
+        let (mut app, mut terminal, _commands) = app_with(Graphics::halfblocks(), messages);
+        app.set_platform(crate::platform::Platform::Browser);
+        terminal.backend_mut().resize(80, 45);
+        app.on_event(InputEvent::Resize(80, 45));
+        frame(&mut app, &mut terminal);
+        for n in 0..5 {
+            app.on_matrix(MatrixEvent::Image {
+                key: format!("mxc://example.org/p{n}"),
+                full: false,
+                result: Ok(decoded(160, 60)),
+            });
+        }
+        // First frame encodes at most BROWSER_ENCODE_PER_FRAME pictures and marks dirty
+        // so the shell schedules the next animation frame.
+        app.dirty = false;
+        frame(&mut app, &mut terminal);
+        let first_cells = picture_cells(terminal.backend().buffer()).len();
+        assert!(first_cells > 0);
+        assert!(
+            app.dirty,
+            "remaining pictures should schedule another frame"
+        );
+
+        // Subsequent frames fill in all remaining pictures and settle cleanly.
+        let mut frames = 1;
+        while app.take_dirty() {
+            frame(&mut app, &mut terminal);
+            frames += 1;
+            assert!(frames <= 5, "progressive encoding did not settle");
+        }
+        let all_cells = picture_cells(terminal.backend().buffer()).len();
+        assert!(all_cells > first_cells);
+
+        // A height-only resize (like opening a phone keyboard) keeps the timeline width
+        // unchanged, so cached half-block encodings stay warm and do not re-encode.
+        terminal.backend_mut().resize(80, 35);
+        app.on_event(InputEvent::Resize(80, 35));
+        app.dirty = false;
+        frame(&mut app, &mut terminal);
+        assert!(
+            !app.dirty,
+            "cached half-block encodings should not trigger progressive re-encode on height-only resize"
+        );
+    }
 }

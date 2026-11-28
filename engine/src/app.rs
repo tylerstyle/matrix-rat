@@ -1014,6 +1014,17 @@ impl App {
             if let Some(command) = &mut self.notification_click_command {
                 command.clear();
             }
+            // Browser draws pictures as half-block cells only (never terminal graphics
+            // protocols like kitty); bound per-frame encodings so a screen of thumbnails
+            // fills in progressively without stalling the page's single thread.
+            if !matches!(
+                self.images.graphics.protocol,
+                Some(crate::images::Protocol::Halfblocks)
+            ) {
+                self.images = crate::images::ImageStore::new(crate::images::Graphics::halfblocks());
+            }
+            self.images
+                .set_encode_budget(Some(crate::images::BROWSER_ENCODE_PER_FRAME));
         }
     }
 
@@ -4699,8 +4710,12 @@ impl App {
                 self.note_draft();
             }
             InputEvent::Resize(..) => {
-                // A resized terminal may have dropped the pictures it was sent.
-                self.images.forget_encoded();
+                // A resized terminal may have dropped kitty pictures it was sent.
+                // Half-block grids live in memory and stay valid whenever a picture's
+                // cell dimensions did not change (e.g. a phone keyboard changing height).
+                if self.images.is_kitty() {
+                    self.images.forget_encoded();
+                }
                 self.dirty = true;
             }
             InputEvent::FocusGained => {

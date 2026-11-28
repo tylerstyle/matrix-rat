@@ -12,6 +12,8 @@
 
 #[cfg(not(target_family = "wasm"))]
 mod detect;
+#[cfg(any(target_family = "wasm", test))]
+pub(crate) mod halfblocks;
 mod store;
 
 use std::io::Cursor;
@@ -26,7 +28,9 @@ use crate::model::MediaRef;
 pub(crate) use detect::{in_multiplexer, placeholders_broken};
 #[cfg(not(target_family = "wasm"))]
 pub use store::EncodeDone;
-pub use store::{Encoded, ImageStore, ViewerContent};
+#[cfg(target_family = "wasm")]
+pub use store::SlicedProtocol;
+pub use store::{BROWSER_ENCODE_PER_FRAME, Encoded, ImageStore, ViewerContent};
 
 /// The largest picture drawn between messages, in cells.
 pub const MAX_COLS: u16 = 40;
@@ -37,8 +41,15 @@ const STICKER_MAX_CELLS: (u16, u16) = (18, 7);
 const UNKNOWN_CELLS: (u16, u16) = (24, 8);
 /// Pictures between messages are kept no larger than this, in pixels.
 pub const THUMBNAIL_PIXELS: (u32, u32) = (640, 480);
+/// Smaller thumbnail ceiling in the browser: half-block thumbnails draw at most
+/// `MAX_COLS` × `(2 * MAX_ROWS)` = 40×24 pixels, so 160×120 keeps plenty of headroom
+/// while cutting single-threaded wasm decode work by ~16× vs `THUMBNAIL_PIXELS`.
+pub const BROWSER_THUMBNAIL_PIXELS: (u32, u32) = (160, 120);
 /// The viewer never needs more than a large screen's worth.
 pub const FULL_PIXELS: (u32, u32) = (3840, 2160);
+/// Viewer ceiling in the browser: half-block cells on even a wide desktop grid use at
+/// most ~200×120 pixels, so 480×360 stays crisp without stalling the page's thread.
+pub const BROWSER_FULL_PIXELS: (u32, u32) = (480, 360);
 /// Files above this are not downloaded.
 pub const MAX_DOWNLOAD: u64 = 20 * 1024 * 1024;
 /// Decoding refuses pictures wider or taller than this (decompression bombs).

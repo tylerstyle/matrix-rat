@@ -822,3 +822,97 @@ fn the_sticker_picker() {
     assert_eq!(picker.filtered.len(), 3);
     draw_and_check(&mut app, "the sticker picker");
 }
+
+#[test]
+fn a_half_block_picture_and_its_viewer() {
+    use crate::images::halfblocks::HalfblockGrid;
+    use crate::images::testing::decoded;
+    use crate::model::{ImageInfo, ImageSource, MediaRef};
+    use crate::platform::Platform;
+    use image::{DynamicImage, Rgba, RgbaImage};
+    use matrix_sdk::ruma::OwnedMxcUri;
+    use matrix_sdk::ruma::events::room::MediaSource;
+
+    let mut app = markup_app();
+    app.set_platform(Platform::Browser);
+
+    let key = "mxc://example.org/markup-pic";
+    let info = ImageInfo {
+        key: key.to_owned(),
+        source: ImageSource::Matrix(Box::new(MediaRef {
+            full: MediaSource::Plain(OwnedMxcUri::from(key)),
+            thumbnail: None,
+        })),
+        name: "<script>pic</script>.png".to_owned(),
+        caption: Some("<b>caption</b> <!-- comment --> <?pi?>".to_owned()),
+        dimensions: Some((160, 100)),
+        size: Some(4096),
+        sticker: false,
+    };
+    let mut pic_msg = message(200, "🖼  <script>pic</script>.png");
+    pic_msg.image = Some(info.clone());
+    app.rooms[0].messages.push(pic_msg);
+    let pic_index = app.rooms[0].messages.len() - 1;
+    select(&mut app, pic_index);
+
+    // Draw placeholder first (name contains markup), then deliver decoded pixels and draw
+    // the rendered half-block picture in the timeline.
+    draw_and_check(&mut app, "half-block picture placeholder");
+    app.images.on_loaded(key, false, Ok(decoded(160, 100)));
+    draw_and_check(&mut app, "half-block picture in timeline");
+
+    let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+    terminal.draw(|frame| super::draw(frame, &mut app)).unwrap();
+    let halfblocks = terminal
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .filter(|cell| matches!(cell.symbol(), "▀" | "▄"))
+        .count();
+    assert!(
+        halfblocks > 0,
+        "expected rendered half-block cells in the timeline"
+    );
+
+    // Open the full-window picture viewer and verify every cell (title has markup,
+    // interior holds half-block cells).
+    app.images.open_viewer(&info);
+    app.images.on_loaded(key, true, Ok(decoded(480, 300)));
+    draw_and_check(&mut app, "half-block picture viewer");
+    terminal.draw(|frame| super::draw(frame, &mut app)).unwrap();
+    let viewer_halfblocks = terminal
+        .backend()
+        .buffer()
+        .content()
+        .iter()
+        .filter(|cell| matches!(cell.symbol(), "▀" | "▄"))
+        .count();
+    assert!(
+        viewer_halfblocks > halfblocks,
+        "expected larger half-block picture in viewer ({viewer_halfblocks} vs {halfblocks})"
+    );
+
+    // Also verify our pure browser HalfblockGrid renderer directly with opaque,
+    // transparent, top-only, and bottom-only pixels, including vertical cropping.
+    let mut rgba = RgbaImage::new(8, 8);
+    for y in 0..8u32 {
+        for x in 0..8u32 {
+            let alpha = if (x + y) % 3 == 0 { 0 } else { 255 };
+            rgba.put_pixel(x, y, Rgba([(x * 30) as u8, (y * 30) as u8, 180, alpha]));
+        }
+    }
+    let grid = HalfblockGrid::encode(&DynamicImage::ImageRgba8(rgba), (8, 4)).unwrap();
+    for skip in [0u16, 1, 2] {
+        let area = Rect::new(0, 0, 8, 4 - skip);
+        let mut buf = Buffer::empty(area);
+        grid.render(area, skip, &mut buf, &app.theme);
+        assert_eq!(check(&buf, "pure HalfblockGrid"), 0);
+        assert!(
+            buf.content()
+                .iter()
+                .any(|cell| matches!(cell.symbol(), "▀" | "▄")),
+            "expected half-block glyphs from HalfblockGrid at skip={skip}"
+        );
+    }
+}
