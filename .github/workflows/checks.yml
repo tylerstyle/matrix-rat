@@ -48,9 +48,9 @@ jobs:
           toolchain: "1.99.0"
           targets: wasm32-unknown-unknown
 
-      # The library only: the command line (src/main.rs) is the terminal's. A check
-      # needs no linker. Warnings are errors, as in scripts/check.sh.
+      # The engine's library only: the command line (src/main.rs) is the terminal's. A
+      # check needs no linker. Warnings are errors, as in scripts/check.sh.
       - name: cargo check for wasm32-unknown-unknown
         env:
           RUSTFLAGS: -D warnings
-        run: cargo check --lib --target wasm32-unknown-unknown --locked
+        run: cargo check -p matrix-rat-engine --lib --target wasm32-unknown-unknown --locked
