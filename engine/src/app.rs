@@ -3749,7 +3749,11 @@ impl App {
         self.send_matrix(MatrixCmd::Recover { key });
     }
 
-    /// Esc on a popup. The login form cannot be dismissed, only a running login.
+    /// Single step-back/close path for popups, shared by `Esc`, a tap on the footer's
+    /// `Esc` part (`HitId::PopupEscape`), and a backdrop tap (except where a stray tap is
+    /// ignored). Steps back one level where a popup has a sub-state (e.g. Settings value
+    /// editing, Keybinds capture/conflict, room-info/user-info sub-views, details source),
+    /// and closes the popup otherwise; the login form only cancels a running login.
     fn close_modal(&mut self) {
         match &mut self.modal {
             Some(Modal::Login(form)) => {

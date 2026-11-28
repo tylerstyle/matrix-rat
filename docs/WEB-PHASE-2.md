@@ -430,8 +430,12 @@ the palette itself):
 |---|---|
 | OpenPalette (Ctrl-P) | the status bar's palette button where it fits (`status.rs:323-335`); in the browser the key bar's ☰, always |
 | Back (Esc) | depends on the place, below |
-| FocusDir (Alt-arrows) | a tap on the pane; Tab and Shift-Tab |
+| FocusDir (Alt-arrows), FocusPrev (Shift-Tab) | a tap on the pane; Tab |
 | RoomPrev, RoomNext (Ctrl-↑/↓) | a tap on the room, in the list or the rooms bar |
+| PageUp, PageDown (PgUp, PgDn) | scrolling the messages or room list (swipe or wheel) |
+| SpacePrev (unbound by default) | the sidebar's space line (`sidebar.rs:517-520`) and the palette's space entries |
+| SidebarTop, SidebarBottom (Vim `g`/`G`) | the command palette; scrolling the room list (swipe or wheel) |
+| JumpToOldest (Vim `g`) | the command palette; scrolling the messages (swipe or wheel) |
 | Newline (Shift-Enter, Alt-Enter) | **gap**: no menu has it, and phone keyboards have no Shift-Enter. New: "Line break" in the composer menu (`menu.rs:860-892`) |
 
 The rest are in the palette, most also as taps: Focus 1-3 (Alt-1/2/3), FocusRoomFilter

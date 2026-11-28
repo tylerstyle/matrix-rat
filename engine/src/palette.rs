@@ -969,6 +969,33 @@ fn collect_actions(ctx: &PaletteContext, out: &mut Vec<Entry>) {
         );
     }
 
+    // Keep jump-to-extremes actions reachable in the palette even without the Vim preset.
+    for action in [
+        Action::JumpToOldest,
+        Action::SidebarTop,
+        Action::SidebarBottom,
+    ] {
+        if seen.contains(&action) {
+            continue;
+        }
+        seen.push(action);
+        let description = keymap::action_spec(action).map_or("", |spec| spec.description);
+        let (title, aliases) = action_meta(action, description, ctx);
+        let enabled = action_enabled(action, ctx);
+        let group = if action_contextual(action, ctx) { 0 } else { 1 };
+        push_entry(
+            out,
+            Target::Action(action),
+            Category::Action,
+            title.clone(),
+            None,
+            title,
+            aliases,
+            enabled,
+            group,
+        );
+    }
+
     // Without a key of its own by default, so it is not among the bindings above;
     // given one, it is, and must not be listed twice.
     if ctx
@@ -1262,8 +1289,6 @@ fn include_keymap_action(action: Action) -> ActionInclusion {
         | Action::Back
         | Action::SidebarUp
         | Action::SidebarDown
-        | Action::SidebarTop
-        | Action::SidebarBottom
         | Action::SidebarOpen
         | Action::SelectOlder
         | Action::SelectNewer
@@ -1329,6 +1354,8 @@ fn include_keymap_action(action: Action) -> ActionInclusion {
         | Action::Manage(_)
         | Action::ContextMenu
         | Action::JumpToOldest
+        | Action::SidebarTop
+        | Action::SidebarBottom
         | Action::JumpToUnread
         | Action::ToggleUnread
         | Action::MarkAllRead
@@ -1682,9 +1709,6 @@ fn action_meta<'a>(
         | Action::InviteUser
         | Action::Manage(_)
         | Action::ContextMenu
-        | Action::JumpToOldest
-        | Action::SidebarTop
-        | Action::SidebarBottom
         | Action::ToggleUnread
         | Action::MarkAllRead
         | Action::PinMessage
@@ -1704,6 +1728,18 @@ fn action_meta<'a>(
         | Action::Doctor
         | Action::ArchiveRoom
         | Action::CatchUp => (Cow::Borrowed(description), &[]),
+        Action::JumpToOldest => (
+            Cow::Borrowed(description),
+            &["oldest", "first message", "top", "start of room", "history"],
+        ),
+        Action::SidebarTop => (
+            Cow::Borrowed(description),
+            &["top", "first room", "room list", "sidebar"],
+        ),
+        Action::SidebarBottom => (
+            Cow::Borrowed(description),
+            &["bottom", "last room", "room list", "sidebar"],
+        ),
     }
 }
 
