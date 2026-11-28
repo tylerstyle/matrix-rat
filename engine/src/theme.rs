@@ -48,6 +48,9 @@ const BUILTIN: &[(&str, &str)] = &[
 ];
 
 pub const DEFAULT_THEME: &str = "rat-dark";
+/// The default theme's light partner: while the theme is `rat-dark` and `theme_light` names
+/// no theme, a light terminal or browser gets this one.
+pub const DEFAULT_LIGHT_THEME: &str = "rat-light";
 
 /// Templates for theme generators, by the name used on the command line.
 #[cfg(any(not(target_family = "wasm"), test))]

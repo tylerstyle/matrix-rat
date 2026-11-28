@@ -369,7 +369,9 @@ file that is not valid TOML at all stops the start.
 
 ### Themes
 
-Thirteen themes are built in; `F3` cycles them. `theme = "terminal"` uses your terminal's own
+Thirteen themes are built in; `F3` cycles them. The default, `rat-dark`, has a light
+partner, `rat-light` (flat, newsprint-like), which it turns into when your desktop or
+browser is light, unless `theme_light` names another theme. `theme = "terminal"` uses your terminal's own
 colours, and `theme = "high-contrast"` is black and white with a few strong colours. With
 the environment variable `NO_COLOR` set, every theme is shown without any colour: what is
 selected or a badge is reversed, the room-list cursor underlined. Over SSH, `COLORTERM` is
