@@ -465,7 +465,6 @@ impl App {
                 reason = "input events stand in for the terminal's (crate::input)"
             )]
             match code {
-                KeyCode::Esc => self.saved_escape(),
                 KeyCode::Enter => self.accept_reminder(),
                 KeyCode::Up | KeyCode::BackTab => form.step(-1),
                 KeyCode::Down | KeyCode::Tab => form.step(1),
@@ -485,7 +484,6 @@ impl App {
         }
         let page = popup.page.max(1) as isize;
         match (code, mods) {
-            (KeyCode::Esc, _) => self.modal = None,
             (KeyCode::Up, _) | (KeyCode::Char('k'), KeyModifiers::NONE) => popup.step(-1, len),
             (KeyCode::Down, _) | (KeyCode::Char('j'), KeyModifiers::NONE) => popup.step(1, len),
             (KeyCode::PageUp, _) => popup.step(-page, len),

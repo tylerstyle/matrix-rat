@@ -421,25 +421,36 @@ keyboard (caught in the field's `beforeinput` and not inserted) or another key o
 goes to the engine with the modifier. ☰ sends `ShellCommand::Palette`, not Ctrl-P, since the
 palette can be bound to another key.
 
-**The inventory: every action without Esc, Ctrl or Alt.** From `keymap.rs`'s `DEFAULT`
-(`keymap.rs:280-874`) and the popups. Of the actions whose default keys all need one of the
-three, the command palette lists all but five (`palette.rs:1233-1255` leaves out movement and
-the palette itself):
+**The inventory: every action without Esc, Ctrl, Alt or a key phones lack.** From
+`keymap.rs`'s `DEFAULT` (`keymap.rs:280-874`) and the popups. A default key counts only if it
+needs none of the three and a phone has it, on its keyboard or the key bar: a letter, Enter,
+Backspace, Tab or an arrow. F1-F4, PgUp, PgDn, Del, End, Menu and Shift-Tab do not count. Of
+the actions with no key that counts, the command palette lists all but those in the first six
+rows (`palette.rs:1283-1299` leaves out movement and the palette itself); the last three rows
+are actions with no default key, only Vim keys or none:
 
-| Action (default keys) | Without Esc, Ctrl or Alt |
+| Action (default keys) | The way on a phone |
 |---|---|
 | OpenPalette (Ctrl-P) | the status bar's palette button where it fits (`status.rs:323-335`); in the browser the key bar's ☰, always |
 | Back (Esc) | depends on the place, below |
-| FocusDir (Alt-arrows) | a tap on the pane; Tab and Shift-Tab |
+| FocusDir (Alt-arrows), FocusPrev (Shift-Tab) | a tap on the pane, or where the room list is out of sight, on the rooms bar's label (`CloseChat`); Tab |
 | RoomPrev, RoomNext (Ctrl-↑/↓) | a tap on the room, in the list or the rooms bar |
+| PageUp, PageDown (PgUp, PgDn) | scrolling the messages (swipe or wheel) |
 | Newline (Shift-Enter, Alt-Enter) | **gap**: no menu has it, and phone keyboards have no Shift-Enter. New: "Line break" in the composer menu (`menu.rs:860-892`) |
+| SpacePrev (unbound by default) | the sidebar's space line (`sidebar.rs:517-520`) and the palette's space entries |
+| SidebarTop, SidebarBottom (Vim `g`/`G`) | the command palette, which also takes the focus to the room list and so shows it on a phone; scrolling the list (swipe or wheel) |
+| JumpToOldest (Vim `g`) | the command palette; scrolling the messages (swipe or wheel) |
 
 The rest are in the palette, most also as taps: Focus 1-3 (Alt-1/2/3), FocusRoomFilter
 (Alt-R, Ctrl-K; also the filter line and the screen without a chat, `nochat.rs:31`),
 OpenEmoji and Attach (the composer's symbols and its menu), RoomActive (Alt-N), Search
 (Ctrl-F), JumpToUnread (Alt-U), SpaceNext (Alt-S; the space line, `sidebar.rs:517-520`),
 FilterUnread and FilterPeople (Alt-O, Alt-D; the chips, `sidebar.rs:448`), ToggleSidebar
-(Ctrl-B; the rooms bar), NewRoom (Ctrl-N). Ctrl-C clears the draft (`app.rs:4622-4624`):
+(Ctrl-B; the rooms bar), NewRoom (Ctrl-N). So are the actions whose only default keys
+phones lack: OpenSettings (F2) and CycleTheme (F3), also the status line's buttons where they
+fit; RoomInfo (F4), also in a room's menu (`menu.rs:749`); Delete (Del), in the message menu;
+JumpToNewest (End), also the jump-to-newest button. ToggleHelp (F1) and ContextMenu (Menu)
+have `?` and `m` as well. Ctrl-C clears the draft (`app.rs:4622-4624`):
 "Clear draft" in the composer menu (`menu.rs:889`). The line editing chords (Ctrl-W/K/U/A/E,
 word moves) edit text and are no actions: Home, End and Backspace do the basics, and on
 phones the native field edits.
@@ -526,12 +537,15 @@ New in step 5, for the terminal and the browser alike:
   jump-to-newest button.
 
 Two tests keep it so, for the terminal and the browser alike. Every action in `keymap`'s
-`ACTIONS` has a way without the three: a plain default key, the palette, or an entry in a
-short list that names its tap target or says "hidden in the browser" (the list above). And
-for each popup state in a list of fixtures (every `Modal` variant, and each sub-state named
-above), Esc and a tap on the footer's Esc part leave the same state; a backdrop tap leaves
-that state too, except on Login, Recovery and Verify (where it does nothing) and on the busy
-UserInfo and OwnProfile (likewise); and at 40 columns the footer's Esc part is drawn.
+`ACTIONS` has a way on a phone: a default key that counts (a phone keyboard's or the key
+bar's, without the three; above), the palette, or an entry in a short list that names its
+way, with its tap target where it has one checked on screen both wide and at 40 columns, or
+says "hidden in the browser" (the list above). And for each popup state in a list of
+fixtures (every `Modal` variant, and each sub-state named above), Esc and a tap on the
+footer's Esc part leave the same state; a backdrop tap leaves that state too, except on
+Login, Recovery and Verify (where it does nothing) and on the busy UserInfo and OwnProfile
+(likewise); and at 40 columns the footer's Esc part is drawn, with nothing on the border
+cut.
 
 **The Send button** sits beside the text field, as in the test build. Its label and action
 come from the text target in focus (Send, Log in, Next, Search, …): it sends

@@ -750,7 +750,6 @@ impl App {
         };
         match popup {
             Popup::Archive(popup) => match (&popup.stage, code) {
-                (_, KeyCode::Esc) => self.close_collect(),
                 (ArchiveStage::Asking, KeyCode::Up | KeyCode::BackTab) => {
                     popup.selected = popup.selected.saturating_sub(1);
                 }
@@ -770,7 +769,6 @@ impl App {
                     reason = "input events stand in for the terminal's (crate::input)"
                 )]
                 match code {
-                    KeyCode::Esc => self.close_collect(),
                     KeyCode::Enter =>
                     {
                         #[warn(clippy::wildcard_enum_match_arm)]

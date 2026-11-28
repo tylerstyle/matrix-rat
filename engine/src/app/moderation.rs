@@ -114,10 +114,6 @@ impl App {
         let Some(Modal::ReasonConfirm(popup)) = &mut self.modal else {
             return;
         };
-        if mods == KeyModifiers::NONE && code == KeyCode::Esc {
-            self.modal = None;
-            return;
-        }
         if mods == KeyModifiers::NONE && code == KeyCode::Tab {
             popup.step(1);
             return;
@@ -351,7 +347,6 @@ impl App {
 
     pub(super) fn on_pinned_key(&mut self, code: KeyCode, mods: KeyModifiers) {
         match (code, mods) {
-            (KeyCode::Esc, KeyModifiers::NONE) => self.modal = None,
             (KeyCode::Up, KeyModifiers::NONE) | (KeyCode::Char('k'), KeyModifiers::NONE) => {
                 if let Some(Modal::Pinned(popup)) = &mut self.modal {
                     popup.step(-1);

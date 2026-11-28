@@ -75,9 +75,6 @@ impl super::App {
         };
         let page = popup.page.max(1) as isize;
         match (code, mods) {
-            (KeyCode::Esc, _) => {
-                self.modal = None;
-            }
             (KeyCode::Up, _) | (KeyCode::Char('p'), KeyModifiers::ALT) => popup.step(-1),
             (KeyCode::Down, _) | (KeyCode::Char('n'), KeyModifiers::CONTROL) => popup.step(1),
             (KeyCode::PageUp, _) => popup.step(-page),
@@ -143,9 +140,6 @@ impl super::App {
             return;
         };
         match (code, mods) {
-            (KeyCode::Esc, _) => {
-                self.modal = None;
-            }
             (KeyCode::Tab, m) if m.is_empty() => form.step(1),
             (KeyCode::BackTab, _) => form.step(-1),
             (KeyCode::Down, m) if m.is_empty() => form.step(1),

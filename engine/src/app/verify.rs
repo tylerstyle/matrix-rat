@@ -181,10 +181,6 @@ impl App {
             reason = "input events stand in for the terminal's (crate::input)"
         )]
         let pressed = match code {
-            KeyCode::Esc => {
-                let button = popup.escape(state);
-                return self.press(button);
-            }
             // Space never chooses a button: it is too easy to type by accident.
             KeyCode::Enter if typing => Some(Button::SetUp),
             KeyCode::Enter => popup.focused(state),

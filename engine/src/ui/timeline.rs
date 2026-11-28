@@ -1512,6 +1512,7 @@ fn renumber_hit(id: HitId, to: usize) -> HitId {
         | HitId::Do(_)
         | HitId::Backdrop
         | HitId::Overlay
+        | HitId::PopupEscape
         | HitId::Attachment(_)
         | HitId::AttachmentPlay(_)
         | HitId::Palette(_)
