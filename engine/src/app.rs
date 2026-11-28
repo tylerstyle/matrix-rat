@@ -13,6 +13,8 @@ mod emotes;
 mod external_editor;
 mod files;
 pub mod global_search;
+#[cfg(test)]
+mod inventory;
 mod keybinds;
 mod keywords;
 #[cfg(test)]
