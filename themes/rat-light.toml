@@ -1,0 +1,21 @@
+name = "rat-light"
+
+# A first draft: newsprint. Warm, flat paper; black ink for the text; a few dark,
+# print-like colours for what has to stand out.
+[palette]
+bg = "#f4f1ea"
+surface = "#e9e5da"
+surface_high = "#dcd6c6"
+fg = "#000000"
+muted = "#6b665b"
+outline = "#c4bdab"
+primary = "#24476b"
+on_primary = "#f4f1ea"
+secondary = "#8a3324"
+accent = "#7d5f0e"
+error = "#b3261e"
+success = "#3c6626"
+warning = "#9a5200"
+
+[users]
+colors = ["#24476b", "#8a3324", "#3c6626", "#5e4590", "#7d5f0e", "#1d6662", "#9b3b67", "#4f5a66"]

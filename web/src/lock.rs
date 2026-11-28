@@ -32,7 +32,7 @@ use wasm_bindgen_futures::JsFuture;
 use matrix_rat_engine::engine::MatrixHandle;
 
 use crate::shell::{STOPPED, Shell};
-use crate::{dom, page};
+use crate::{dom, page, service_worker};
 
 /// Held by the page that runs the session, for its whole life.
 const PAGE: &str = "mr.page";
@@ -224,7 +224,10 @@ pub(crate) async fn run_here() {
             dom::set_text("bar-note", page::ONE_TAB);
             let _ = start_shell(false);
         }
-        Taken::Failed => dom::show_stopped(page::NO_LOCK),
+        Taken::Failed => {
+            dom::show_stopped(page::NO_LOCK);
+            service_worker::on_stopped();
+        }
     }
 }
 
@@ -238,6 +241,7 @@ fn offer() {
                 Taken::Held(page) => go(page).await,
                 Taken::Elsewhere | Taken::Unsupported | Taken::Failed => {
                     dom::show_stopped(page::NOT_TAKEN_OVER);
+                    service_worker::on_stopped();
                 }
             }
         });
@@ -272,6 +276,7 @@ async fn go(page: Held) {
     }
     let Some(worker) = worker else {
         dom::show_stopped(page::NO_LOCK);
+        service_worker::on_stopped();
         here.let_go_of_page();
         return;
     };
@@ -307,7 +312,10 @@ async fn watch(page: Held, here: Rc<Here>) {
             shell.lose(page::TAKEN_OVER);
             shell.worker_stopped().await;
         }
-        None => dom::show_stopped(page::TAKEN_OVER),
+        None => {
+            dom::show_stopped(page::TAKEN_OVER);
+            service_worker::on_stopped();
+        }
     }
     let worker = here.worker.borrow_mut().take();
     if let Some(worker) = worker {
@@ -324,6 +332,7 @@ pub(crate) fn start_shell(demo: bool) -> Result<Rc<Shell>, Option<MatrixHandle>>
         STOPPED.store(true, Ordering::Relaxed);
         dom::log_kind(kind);
         dom::show_stopped("matrix-rat could not start.");
+        service_worker::on_stopped();
         worker
     })
 }

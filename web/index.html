@@ -7,7 +7,7 @@
          this way, so the page refuses to run in a frame itself. Scripts: trunk's loader
          is moved into a file of its own by tools/post_build.py; 'wasm-unsafe-eval' lets
          the page compile its wasm. style-src-attr: ratzilla colours every cell with a
-         style attribute. worker-src: the service worker (step 21). -->
+         style attribute. worker-src: the service worker, sw.js. -->
     <meta http-equiv="Content-Security-Policy"
           content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self' https:; img-src 'self' data: blob:; style-src 'self'; style-src-attr 'unsafe-inline'; font-src 'self'; manifest-src 'self'; base-uri 'self'; form-action 'none'; object-src 'none'" />
     <!-- Right after it: an account service's answer is in the address until the start
@@ -35,11 +35,27 @@
     <link data-trunk rel="rust" data-wasm-opt="z" />
   </head>
   <body>
-    <!-- A thin bar of fixed height above the grid: the version, and the page's own notes
-         (later: "Update available, reload?"). HTML, so the engine's layout is untouched. -->
-    <div id="bar"><span id="bar-version">matrix-rat</span><span id="bar-note"></span></div>
+    <!-- A thin bar of fixed height above the grid: the version, the page's own notes, and
+         at its end the update prompt ("Update available, reload?", src/service_worker.rs).
+         HTML, so the engine's layout is untouched. -->
+    <div id="bar"><span id="bar-version">matrix-rat</span><span id="bar-note"></span><span id="bar-update" hidden><span id="bar-update-text"></span><button id="bar-reload" type="button" hidden></button></span></div>
     <!-- ratzilla builds the grid in here, one <pre> per row. -->
     <div id="term"></div>
+    <!-- The HTML key bar: shown on coarse pointers or when forced (mr.keybar), above step
+         15's text field. Fixed height, pointerdown with preventDefault keeps focus on the
+         text field (docs/WEB-PHASE-2.md §3). -->
+    <div id="keybar" role="toolbar" aria-label="Key bar" hidden>
+      <button type="button" tabindex="-1" data-key="esc">Esc</button>
+      <button type="button" tabindex="-1" data-key="tab">Tab</button>
+      <button type="button" tabindex="-1" id="key-ctrl" data-key="ctrl" data-state="off" aria-pressed="false">Ctrl</button>
+      <button type="button" tabindex="-1" id="key-alt" data-key="alt" data-state="off" aria-pressed="false">Alt</button>
+      <button type="button" tabindex="-1" data-key="left" aria-label="Left arrow">←</button>
+      <button type="button" tabindex="-1" data-key="up" aria-label="Up arrow">↑</button>
+      <button type="button" tabindex="-1" data-key="down" aria-label="Down arrow">↓</button>
+      <button type="button" tabindex="-1" data-key="right" aria-label="Right arrow">→</button>
+      <button type="button" tabindex="-1" data-key="palette" aria-label="Command palette">☰</button>
+    </div>
+    <!-- Step 15: the native text field and Send button sit right below #keybar. -->
     <!-- Hidden file picker (step 16): clicked inside the user's gesture when the app asks
          to attach files or pick an avatar. Kept attached to the document so iOS Safari
          fires change and cancel reliably. -->

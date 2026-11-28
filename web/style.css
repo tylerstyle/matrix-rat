@@ -20,15 +20,28 @@
   font-display: block;
 }
 
+/* The bar's height: fixed for the whole session (ratzilla measures #term only when the
+   window is resized, so nothing above it may change its height later). Taller where the
+   pointer is a finger, so the Reload button can be tapped (below). */
+:root {
+  --bar-height: 20px;
+}
 html {
   height: 100%;
   background: #16161d;
   overscroll-behavior: none;
 }
-/* The bar on top, the grid under it filling the rest. (The visual viewport, for a phone's
-   keyboard, is step 14's.) */
+/* The bar on top, the grid in the middle, the key bar (and step 15's text field) under
+   it. Fixed to the visual viewport (--vv-width, --vv-height, --vv-top, --vv-left) at
+   normal scale so opening a phone's soft keyboard shrinks the grid and keeps the composer
+   and key bar in sight; while pinch-zoomed the properties are dropped and body keeps its
+   full layout size (docs/WEB-PHASE-2.md §3). */
 body {
-  height: 100dvh;
+  position: fixed;
+  left: var(--vv-left, 0px);
+  top: var(--vv-top, 0px);
+  width: var(--vv-width, 100%);
+  height: var(--vv-height, 100dvh);
   margin: 0;
   display: flex;
   flex-direction: column;
@@ -48,19 +61,70 @@ body {
   gap: 12px;
   align-items: center;
   box-sizing: border-box;
-  height: 20px;
+  height: var(--bar-height);
   padding: 0 8px;
   overflow: hidden;
   white-space: nowrap;
   font-size: 12px;
-  line-height: 20px;
+  line-height: var(--bar-height);
   color: #727169;
   background: #1f1f28;
 }
+/* The version and the note give way (cut short) before the update prompt does. */
+#bar-version,
 #bar-note {
-  color: #e6c384;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+#bar-note {
+  color: #e6c384;
+}
+/* No note: no gap for it either. */
+#bar-note:empty {
+  display: none;
+}
+#bar-update {
+  flex: none;
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  margin-left: auto;
+  color: #dcd7ba;
+}
+#bar-update[hidden],
+#bar-reload[hidden] {
+  display: none;
+}
+#bar-reload {
+  box-sizing: border-box;
+  height: 16px;
+  margin: 0;
+  padding: 0 8px;
+  border: 1px solid #7fb4ca;
+  border-radius: 3px;
+  font: inherit;
+  line-height: 14px;
+  color: #7fb4ca;
+  background: transparent;
+  cursor: pointer;
+}
+#bar-reload:hover,
+#bar-reload:focus-visible {
+  color: #1f1f28;
+  background: #7fb4ca;
+  outline: none;
+}
+/* A finger: 16 px is hard to hit at the top edge of a phone, under its status bar. */
+@media (pointer: coarse) {
+  :root {
+    --bar-height: 32px;
+  }
+  #bar-reload {
+    height: 28px;
+    padding: 0 12px;
+    line-height: 26px;
+  }
 }
 /* ratzilla's grid: one <pre> per row, one <span> per cell. */
 #term {
@@ -77,14 +141,91 @@ body {
   margin: 0;
   font: inherit;
 }
+/* Fixed-height HTML key bar above step 15's text field (docs/WEB-PHASE-2.md §3). 44 px
+   gives a comfortable phone tap target without wrapping or changing height after ratzilla
+   measures #term. */
+#keybar {
+  flex: none;
+  display: flex;
+  align-items: stretch;
+  justify-content: center;
+  gap: 4px;
+  box-sizing: border-box;
+  height: 44px;
+  padding: 4px;
+  background: #1f1f28;
+  border-top: 1px solid #2a2a37;
+  touch-action: manipulation;
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+}
+#keybar[hidden] {
+  display: none;
+}
+#keybar button {
+  flex: 1 1 0;
+  min-width: 0;
+  max-width: 72px;
+  box-sizing: border-box;
+  padding: 0 2px;
+  margin: 0;
+  font-family: inherit;
+  font-size: 13px;
+  line-height: 1;
+  white-space: nowrap;
+  overflow: hidden;
+  color: #dcd7ba;
+  background: #2a2a37;
+  border: 1px solid #363646;
+  border-radius: 4px;
+  -webkit-appearance: none;
+  appearance: none;
+  touch-action: manipulation;
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+}
+#keybar button:active {
+  background: #363646;
+}
+/* Latched for one key: drawn pressed. */
+#keybar button[data-state="latched"] {
+  color: #16161d;
+  background: #7fb4ca;
+  border-color: #7fb4ca;
+  font-weight: bold;
+}
+/* Locked until tapped again: distinct warm accent + underline. */
+#keybar button[data-state="locked"] {
+  color: #16161d;
+  background: #e6c384;
+  border-color: #e6c384;
+  font-weight: bold;
+  text-decoration: underline;
+}
+@media (max-width: 360px) {
+  #keybar {
+    gap: 3px;
+    padding: 4px 3px;
+  }
+  #keybar button {
+    font-size: 12px;
+  }
+}
 #file-picker {
   display: none;
 }
-/* Over the page under the bar (which keeps saying the version) when the app cannot go
-   on, or does not start. */
+/* Over the page under the bar (which keeps saying the version and update prompt) when the
+   app cannot go on, or does not start. Absolute inside the fixed body (above #term and
+   #keybar) so it follows --bar-height and the visual viewport and never lets #keybar
+   bleed through. */
 #overlay {
-  position: fixed;
-  inset: 20px 0 0 0;
+  position: absolute;
+  inset: var(--bar-height) 0 0 0;
+  z-index: 10;
+  box-sizing: border-box;
+  overflow: auto;
   display: flex;
   flex-direction: column;
   align-items: center;

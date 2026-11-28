@@ -9,10 +9,13 @@ use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{
-    AddEventListenerOptions, Document, Element, Event, HtmlElement, PageTransitionEvent, Window,
+    AddEventListenerOptions, Document, Element, Event, HtmlElement, PageTransitionEvent,
+    VisualViewport, Window,
 };
 
+use crate::keybar::{LatchState, ModifierLatch};
 use crate::page;
+use crate::viewport::{ViewportPin, VisualViewportMetrics};
 
 pub(crate) fn window() -> Option<Window> {
     web_sys::window()
@@ -193,6 +196,105 @@ pub(crate) fn color_scheme() -> ColorScheme {
         ColorScheme::Light
     } else {
         ColorScheme::Dark
+    }
+}
+
+/// Reads a single key from `localStorage`, returning `None` when storage is missing,
+/// refused, or the key is unset.
+pub(crate) fn local_get(key: &str) -> Option<String> {
+    window()?
+        .local_storage()
+        .ok()??
+        .get_item(key)
+        .ok()
+        .flatten()
+}
+
+/// The media query of a coarse primary pointer (phone / tablet touch screen).
+pub(crate) fn coarse_query() -> Option<web_sys::MediaQueryList> {
+    window()?.match_media("(pointer: coarse)").ok().flatten()
+}
+
+/// Whether the primary pointer is coarse.
+pub(crate) fn coarse_pointer() -> bool {
+    coarse_query().is_some_and(|query| query.matches())
+}
+
+/// Shows or hides `#keybar`, returning `true` if its visibility changed.
+pub(crate) fn set_keybar_visible(visible: bool) -> bool {
+    let Some(bar) = element("keybar") else {
+        return false;
+    };
+    let was_hidden = bar.has_attribute("hidden");
+    if visible && was_hidden {
+        let _ = bar.remove_attribute("hidden");
+        true
+    } else if !visible && !was_hidden {
+        let _ = bar.set_attribute("hidden", "");
+        true
+    } else {
+        false
+    }
+}
+
+/// Mirrors the `Ctrl` and `Alt` latch state onto `#key-ctrl` and `#key-alt`.
+pub(crate) fn sync_keybar(latch: ModifierLatch) {
+    sync_modifier_button("key-ctrl", latch.ctrl);
+    sync_modifier_button("key-alt", latch.alt);
+}
+
+fn sync_modifier_button(id: &str, state: LatchState) {
+    let Some(button) = element(id) else {
+        return;
+    };
+    let _ = button.set_attribute("data-state", state.data_state());
+    let _ = button.set_attribute("aria-pressed", state.aria_pressed());
+}
+
+/// Reads the current `window.visualViewport` dimensions and offsets.
+pub(crate) fn visual_viewport_metrics(viewport: &VisualViewport) -> VisualViewportMetrics {
+    VisualViewportMetrics {
+        width: viewport.width(),
+        height: viewport.height(),
+        offset_top: viewport.offset_top(),
+        offset_left: viewport.offset_left(),
+        scale: viewport.scale(),
+    }
+}
+
+/// Pins `body` to the visual viewport via CSS custom properties on `:root`, or removes
+/// them while pinch-zoomed so `body` keeps its full layout size (docs/WEB-PHASE-2.md §3).
+pub(crate) fn apply_viewport_pin(pin: Option<ViewportPin>) {
+    let Some(root) = document()
+        .and_then(|document| document.document_element())
+        .and_then(|element| element.dyn_into::<HtmlElement>().ok())
+    else {
+        return;
+    };
+    let style = root.style();
+    match pin {
+        Some(pin) => {
+            let _ = style.set_property("--vv-width", &format!("{}px", pin.width));
+            let _ = style.set_property("--vv-height", &format!("{}px", pin.height));
+            let _ = style.set_property("--vv-top", &format!("{}px", pin.top));
+            let _ = style.set_property("--vv-left", &format!("{}px", pin.left));
+        }
+        None => {
+            let _ = style.remove_property("--vv-width");
+            let _ = style.remove_property("--vv-height");
+            let _ = style.remove_property("--vv-top");
+            let _ = style.remove_property("--vv-left");
+        }
+    }
+}
+
+/// Dispatches a `resize` event on `window` so ratzilla's `DomBackend` re-measures
+/// `#term` (docs/WEB-PHASE-2.md §3).
+pub(crate) fn dispatch_resize() {
+    if let Some(window) = window()
+        && let Ok(resize) = Event::new("resize")
+    {
+        let _ = window.dispatch_event(&resize);
     }
 }
 

@@ -7,7 +7,7 @@ use matrix_rat_engine::engine::{hand_over_oauth_answer, is_oauth_answer};
 use wasm_bindgen::prelude::wasm_bindgen;
 
 use crate::shell::STOPPED;
-use crate::{dom, lock, page};
+use crate::{dom, lock, page, service_worker};
 
 /// Called by wasm-bindgen's loader once the module is instantiated.
 #[wasm_bindgen(start)]
@@ -42,6 +42,8 @@ pub fn start() {
         hand_over_oauth_answer(search);
         dom::clean_address();
     }
+    // From here the worker may be registered, even if the start panics (the hook does).
+    service_worker::allow_register();
     wasm_bindgen_futures::spawn_local(async move {
         // ratzilla measures a cell when the grid is made: in the bundled font.
         dom::fonts_loaded().await;
@@ -52,6 +54,10 @@ pub fn start() {
         } else {
             lock::run_here().await;
         }
+        // After the start, never before it: the worker keeps the build's files for a
+        // start without the network, and offers a new build in the bar. Also after a
+        // failed start, so a build that mends it can come in.
+        service_worker::register();
     });
 }
 
@@ -74,5 +80,7 @@ fn install_panic_hook() {
             None => dom::log_kind("stopped by a panic"),
         }
         dom::show_stopped("matrix-rat stopped.");
+        // The bar does not wait for sending to end; a waiting build is still offered.
+        service_worker::on_stopped();
     }));
 }
