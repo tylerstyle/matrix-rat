@@ -15,12 +15,12 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen::closure::Closure;
 use web_sys::{
     AddEventListenerOptions, BeforeUnloadEvent, ClipboardEvent, DragEvent, Element, Event,
-    EventTarget, KeyboardEvent, PointerEvent, WheelEvent,
+    EventTarget, HtmlElement, KeyboardEvent, PointerEvent, WheelEvent,
 };
 
 use crate::dom;
 use crate::files_dom;
-use crate::keys::{self, KeyDown};
+use crate::keys::{self, KeyDown, ReloadButtonKey};
 use crate::pointer::{self, TouchEffect, TouchGesture, WheelScroll};
 use crate::shell::{Shell, Work};
 
@@ -272,6 +272,26 @@ fn keydown(shell: &Rc<Shell>, event: &KeyboardEvent) {
     // Step 14: the key bar's latched Ctrl / Alt joins the modifiers here and clears after
     // one key.
     let (key, code) = (event.key(), event.code());
+    // The update prompt's Reload button, a real button in the top bar: Enter and Space
+    // press it (the browser does, so the key must not be stopped or sent to the app),
+    // and Escape lets go of it.
+    if let Some(target) = event
+        .target()
+        .and_then(|target| target.dyn_into::<Element>().ok())
+        && target.id() == "bar-reload"
+    {
+        match keys::reload_button_key(&key, event.ctrl_key(), event.alt_key(), event.meta_key()) {
+            ReloadButtonKey::Activate => return,
+            ReloadButtonKey::Blur => {
+                if let Some(button) = target.dyn_ref::<HtmlElement>() {
+                    let _ = button.blur();
+                }
+                event.prevent_default();
+                return;
+            }
+            ReloadButtonKey::Pass => {}
+        }
+    }
     let down = KeyDown {
         key: &key,
         code: &code,

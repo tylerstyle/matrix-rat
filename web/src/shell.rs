@@ -37,7 +37,7 @@ use wasm_bindgen::closure::Closure;
 use web_sys::Element;
 
 use crate::storage::{BrowserStorage, LocalStore, MemoryStore};
-use crate::{dom, files_dom, listen, page, pointer};
+use crate::{dom, files_dom, listen, page, pointer, service_worker};
 
 /// The module stopped: a panic ran its hook (the module runs no more after it, but a
 /// listener of the page may still call in). Nothing is done after it.
@@ -353,12 +353,12 @@ impl Shell {
     }
 
     /// After the work: a frame if the app changed, a timer for the earliest search
-    /// deadline.
+    /// deadline, and whether something is being sent, for the update prompt.
     fn settle(self: &Rc<Self>) {
         if self.stopped() {
             return;
         }
-        let (dirty, deadline) = {
+        let (dirty, deadline, sending) = {
             let mut app = self.app.borrow_mut();
             let deadline = [
                 app.search_debounce_deadline(),
@@ -368,8 +368,10 @@ impl Shell {
             .into_iter()
             .flatten()
             .min();
-            (app.take_dirty(), deadline)
+            (app.take_dirty(), deadline, app.sends_out())
         };
+        // An update waits while something is being sent.
+        service_worker::sending(sending);
         if dirty {
             self.ask_frame();
         }
@@ -540,6 +542,8 @@ impl Shell {
             worker.shut_down();
         }
         dom::show_stopped(text);
+        // Nothing is sent any more: the update prompt does not wait for it.
+        service_worker::on_stopped();
     }
 
     /// Waits until the worker has ended and let go of the stores.

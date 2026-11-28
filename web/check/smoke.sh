@@ -3,17 +3,26 @@
 # a headless Chromium of its own and drives it over the DevTools protocol
 # (check/smoke.mjs): the demo is drawn, a key and a click reach the app, a resize draws
 # the grid again, the title, the colour scheme, the frame check, the page without ?demo
-# (the login screen, answers of a login by the browser). Step 12's headless check grows
-# from it.
+# (the login screen, answers of a login by the browser); the service worker (step 17):
+# what the build wrote into it, registration, an offline start, what it leaves alone, and
+# with SMOKE_NEXT an update to a second build. Step 12's headless check grows from it.
 #
 #   nix-shell --run 'trunk build --release --cargo-profile web'
 #   nix-shell --run 'check/smoke.sh [screenshot dir]'
 #
-# The session (step 11: login, reload, soft logout, logout on the dev homeserver's test
-# account) with SMOKE_SESSION_URL: the page as `trunk serve` serves it, with its proxy to
-# the dev homeserver (web/Trunk.toml), e.g. SMOKE_SESSION_URL=http://127.0.0.1:8080/.
+# The session (step 11: login, reload, an offline start, soft logout, logout on the dev
+# homeserver's test account) with SMOKE_SESSION_URL: the page as `trunk serve` serves it,
+# with its proxy to the dev homeserver (web/Trunk.toml), e.g.
+# SMOKE_SESSION_URL=http://127.0.0.1:8080/.
 #
-# Ports: SMOKE_HTTP_PORT (8093) and SMOKE_DEBUG_PORT (9233), on 127.0.0.1 only.
+# The update from one build to the next: a second build of another version
+# (check/next-build.sh), served at the same address once the first one runs.
+#
+#   nix-shell --run 'check/next-build.sh /tmp/next'
+#   nix-shell --run 'SMOKE_NEXT=/tmp/next check/smoke.sh [screenshot dir]'
+#
+# Ports: SMOKE_HTTP_PORT (8093), SMOKE_OTHER_PORT (8094, another origin) and
+# SMOKE_DEBUG_PORT (9233), on 127.0.0.1 only.
 # Optional: SMOKE_DOWNLOAD_DIST points to a build made with `--features smoke-download
 # --public-url /download-check/` so the release dist/ stays free of test hooks while the
 # download case still runs in the same Chromium session.
@@ -21,8 +30,14 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 [ -f dist/index.html ] || { echo "smoke: build first (trunk build)" >&2; exit 2; }
 http_port="${SMOKE_HTTP_PORT:-8093}"
+other_port="${SMOKE_OTHER_PORT:-8094}"
 debug_port="${SMOKE_DEBUG_PORT:-9233}"
+next="${SMOKE_NEXT:-}"
+[ -z "$next" ] || [ -f "$next/sw.js" ] || { echo "smoke: SMOKE_NEXT has no build" >&2; exit 2; }
+[ -z "$next" ] || next="$(cd "$next" && pwd)"
 download_dist="${SMOKE_DOWNLOAD_DIST:-}"
+[ -z "$download_dist" ] || [ -f "$download_dist/index.html" ] || { echo "smoke: SMOKE_DOWNLOAD_DIST has no build" >&2; exit 2; }
+[ -z "$download_dist" ] || download_dist="$(cd "$download_dist" && pwd)"
 shots="${1:-}"
 [ -z "$shots" ] || mkdir -p "$shots"
 work="$(mktemp -d)"
@@ -46,46 +61,14 @@ with open(root / "huge.bin", "wb") as f:
     f.truncate(105_000_000)
 EOF
 
-# `plain.test` is this same server under a name that is not localhost: a page on plain
-# http there is not a secure context, so `navigator.clipboard` is missing (the copy check).
-# dist/ as GitHub Pages serves it: static files, wasm as application/wasm. And for the
-# frame check, /frame-check: a page of the same origin, without the page's content
-# security policy, that puts the demo into a frame. Optional /download-check/ serves
-# SMOKE_DOWNLOAD_DIST on the same port.
-python3 -I - "$PWD/dist" "$http_port" "$download_dist" >/dev/null 2>&1 <<'EOF' &
-import functools, http.server, os, posixpath, sys, urllib.parse
-root, port, dl_root = sys.argv[1], int(sys.argv[2]), sys.argv[3]
-FRAME = (b'<!doctype html><link rel="icon" href="data:,">'
-         b'<iframe id="framed" src="/?demo" width="600" height="300"></iframe>')
-class Files(http.server.SimpleHTTPRequestHandler):
-    extensions_map = {
-        **http.server.SimpleHTTPRequestHandler.extensions_map,
-        ".wasm": "application/wasm",
-        ".js": "text/javascript",
-        ".woff2": "font/woff2",
-    }
-    def translate_path(self, path):
-        parsed = urllib.parse.urlsplit(path).path
-        if dl_root and (parsed == "/download-check" or parsed.startswith("/download-check/")):
-            rel = parsed[len("/download-check"):] or "/"
-            rel = posixpath.normpath(urllib.parse.unquote(rel))
-            words = [w for w in rel.split("/") if w and w not in (".", "..")]
-            return os.path.join(dl_root, *words)
-        return super().translate_path(path)
-    def do_GET(self):
-        if self.path != "/frame-check":
-            return super().do_GET()
-        self.send_response(200)
-        self.send_header("Content-Type", "text/html; charset=utf-8")
-        self.send_header("Content-Length", str(len(FRAME)))
-        self.end_headers()
-        self.wfile.write(FRAME)
-http.server.ThreadingHTTPServer(
-    ("127.0.0.1", port), functools.partial(Files, directory=root)
-).serve_forever()
-EOF
+# dist/ as GitHub Pages serves it, and the addresses of the checks (check/serve.py): the
+# frame check, a page outside the worker's files, the homeserver's stand-in, another
+# origin, the next build, and /download-check/ (SMOKE_DOWNLOAD_DIST).
+python3 -I check/serve.py "$PWD/dist" "$http_port" "$other_port" "$next" "$download_dist" >/dev/null 2>&1 &
 server=$!
 
+# `plain.test` is this same server under a name that is not localhost: a page on plain
+# http there is not a secure context, so `navigator.clipboard` is missing (the copy check).
 chromium --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage \
   --host-resolver-rules="MAP plain.test 127.0.0.1" \
   --remote-debugging-address=127.0.0.1 --remote-debugging-port="$debug_port" \
@@ -114,5 +97,6 @@ for _ in $(seq 100); do
 done
 download_url=""
 [ -z "$download_dist" ] || download_url="http://127.0.0.1:$http_port/download-check/?demo"
-SMOKE_FIXTURES="$fixtures" SMOKE_DOWNLOADS="$downloads" SMOKE_DOWNLOAD_URL="$download_url" \
+SMOKE_DIST="$PWD/dist" SMOKE_NEXT="$next" SMOKE_OTHER="http://127.0.0.1:$other_port/" \
+  SMOKE_FIXTURES="$fixtures" SMOKE_DOWNLOADS="$downloads" SMOKE_DOWNLOAD_URL="$download_url" \
   node check/smoke.mjs "http://127.0.0.1:$http_port/" "$debug_port" "$shots" "${SMOKE_SESSION_URL:-}"

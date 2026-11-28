@@ -1,0 +1,320 @@
+//! The service worker (`sw.js`, docs/WEB-PHASE-2.md §5): registered once the app has
+//! started, and the top bar's update prompt fed from it ([`crate::update`]).
+//!
+//! A page the worker controls runs the build in the worker's cache. When the browser
+//! finds a new build (at a page load, and here once an hour while the page is visible),
+//! its worker installs and waits; the bar offers it. Reload tells it to take over
+//! ("activate"), and `controllerchange` loads the page again, unless something is being
+//! sent: then both wait until sending is done (the shell says so after each piece of
+//! work, [`sending`]).
+
+use std::cell::{Cell, RefCell};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use js_sys::Reflect;
+use matrix_rat_engine::engine::{MissedTickBehavior, interval};
+use wasm_bindgen::closure::Closure;
+use wasm_bindgen::{JsCast, JsValue};
+use wasm_bindgen_futures::JsFuture;
+use web_sys::{
+    Event, EventTarget, RegistrationOptions, ServiceWorker, ServiceWorkerContainer,
+    ServiceWorkerRegistration, ServiceWorkerUpdateViaCache,
+};
+
+use crate::dom;
+use crate::update::{CHECK_EVERY, Prompt, Step, Update, check_due};
+
+/// The worker's file, next to the page (the page's base is its directory).
+const SCRIPT: &str = "sw.js";
+
+thread_local! {
+    /// The wall clock (`Date.now()`, milliseconds) when the browser was last asked for a
+    /// new build: at the page's load, then at each hourly check.
+    static LAST_ASKED: Cell<Option<f64>> = const { Cell::new(None) };
+    /// What is known about an update.
+    static UPDATE: RefCell<Update> = RefCell::new(Update::default());
+    /// What the bar says now.
+    static SHOWN: Cell<Prompt> = const { Cell::new(Prompt::Nothing) };
+    /// The page's registration, once registered. (Step 18: `showNotification` goes
+    /// through it.)
+    static REGISTRATION: RefCell<Option<ServiceWorkerRegistration>> = const { RefCell::new(None) };
+    /// The installing worker whose `statechange` is followed, so that `watch` and an
+    /// `updatefound` that both see it attach one listener.
+    static FOLLOWED: RefCell<Option<ServiceWorker>> = const { RefCell::new(None) };
+}
+
+/// The start's gate is passed (the page is not framed and it starts): the worker may be
+/// registered, also from the panic hook if the start panics before it gets there.
+static REGISTER_ALLOWED: AtomicBool = AtomicBool::new(false);
+/// [`register`] has run: it never runs twice (the panic hook may ask after the start did).
+static REGISTERED: AtomicBool = AtomicBool::new(false);
+
+/// Lets [`on_stopped`] register the worker, from here on.
+pub(crate) fn allow_register() {
+    REGISTER_ALLOWED.store(true, Ordering::Relaxed);
+}
+
+/// Registers the worker, once the app has started; never waited for. Where the browser
+/// has no service workers (plain http anywhere but on this machine, some private
+/// windows), the app runs as before, only not offline.
+pub(crate) fn register() {
+    if REGISTERED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let Some(container) = container() else {
+        dom::log_kind("no service worker here: the app is not kept for offline use");
+        return;
+    };
+    // A page loaded through the worker. Only such a page is offered an update: a page
+    // that came from the network (the first visit, a forced reload) gets the newest
+    // build at its next load anyway, and no worker would take it over.
+    let controlled = container.controller().is_some();
+    if controlled {
+        let installed =
+            on(&container, "controllerchange", |_| act(Update::taken_over)).and_then(|()| {
+                match dom::element("bar-reload") {
+                    Some(button) => on(&button, "click", |_| act(Update::choose)),
+                    None => Err(()),
+                }
+            });
+        if installed.is_err() {
+            dom::log_kind("the update prompt could not be set up");
+        }
+    }
+    let options = RegistrationOptions::new();
+    options.set_scope("./");
+    // The worker's file never from the HTTP cache: a new build is seen at once.
+    options.set_update_via_cache(ServiceWorkerUpdateViaCache::None);
+    let registered = container.register_with_options(SCRIPT, &options);
+    wasm_bindgen_futures::spawn_local(async move {
+        let Some(registration) = JsFuture::from(registered)
+            .await
+            .ok()
+            .and_then(|registration| registration.dyn_into::<ServiceWorkerRegistration>().ok())
+        else {
+            dom::log_kind("the service worker could not be registered");
+            return;
+        };
+        REGISTRATION.with(|kept| {
+            if let Ok(mut kept) = kept.try_borrow_mut() {
+                *kept = Some(registration.clone());
+            }
+        });
+        if controlled {
+            watch(&registration);
+        }
+        check_now_and_then(registration).await;
+    });
+}
+
+/// Whether something is being sent: after every piece of the app's work.
+pub(crate) fn sending(sending: bool) {
+    act(|update| update.sending(sending));
+}
+
+/// The app stopped (a panic, or it quit): no piece of work will say that sending is
+/// over, so the bar must not wait for it, and Reload activates at once (it never reloads
+/// by itself here: a build that panics at every start would loop). If the start panicked
+/// before the worker was registered, it is registered now, so that a build that mends it
+/// is still offered in the bar. Never panics itself: a state that is borrowed is left as
+/// it is.
+pub(crate) fn on_stopped() {
+    let prompt = UPDATE.with(|update| {
+        let mut update = update.try_borrow_mut().ok()?;
+        update.stopped();
+        Some(update.prompt())
+    });
+    if let Some(prompt) = prompt
+        && SHOWN.replace(prompt) != prompt
+    {
+        show(prompt);
+    }
+    if REGISTER_ALLOWED.load(Ordering::Relaxed) {
+        register();
+    }
+}
+
+/// `navigator.serviceWorker`, where there is one (a secure context; not every private
+/// window).
+fn container() -> Option<ServiceWorkerContainer> {
+    let navigator = dom::window()?.navigator();
+    let container = Reflect::get(&navigator, &JsValue::from_str("serviceWorker")).ok()?;
+    if container.is_undefined() || container.is_null() {
+        return None;
+    }
+    container.dyn_into().ok()
+}
+
+/// Adds `handler` as the listener of `kind` on `target`, for the page's whole life.
+fn on(target: &EventTarget, kind: &str, handler: impl FnMut(Event) + 'static) -> Result<(), ()> {
+    let closure = Closure::<dyn FnMut(Event)>::new(handler);
+    target
+        .add_event_listener_with_callback(kind, closure.as_ref().unchecked_ref())
+        .map_err(|_| ())?;
+    closure.forget();
+    Ok(())
+}
+
+/// Follows the registration's new builds: one that waits already, one still installing
+/// (found before this page watched, as on a real network, where a build's files take
+/// seconds to come), and each one found later, once it has installed.
+fn watch(registration: &ServiceWorkerRegistration) {
+    follow(registration);
+    let found = {
+        let registration = registration.clone();
+        move |_| follow(&registration)
+    };
+    if on(registration, "updatefound", found).is_err() {
+        dom::log_kind("new builds could not be followed");
+    }
+}
+
+/// Looks at a build that waits, and follows the one that installs until it waits (or
+/// fails, and nothing waits). Called when the page starts watching and at every
+/// `updatefound`: an installing worker is followed once, whichever comes first, and one
+/// that has moved on to waiting before the event ran is seen by `look`.
+fn follow(registration: &ServiceWorkerRegistration) {
+    look(registration);
+    let Some(installing) = registration.installing() else {
+        return;
+    };
+    let followed = FOLLOWED.with(|followed| {
+        followed.try_borrow().is_ok_and(|followed| {
+            followed
+                .as_ref()
+                .is_some_and(|before| js_sys::Object::is(before.as_ref(), installing.as_ref()))
+        })
+    });
+    if followed {
+        return;
+    }
+    let registration = registration.clone();
+    if on(&installing, "statechange", move |_| look(&registration)).is_err() {
+        dom::log_kind("a new build could not be followed");
+        return;
+    }
+    FOLLOWED.with(|followed| {
+        if let Ok(mut followed) = followed.try_borrow_mut() {
+            *followed = Some(installing);
+        }
+    });
+}
+
+/// A new build waits: the bar offers it.
+fn look(registration: &ServiceWorkerRegistration) {
+    if registration.waiting().is_some() {
+        act(Update::waiting);
+    }
+}
+
+/// Asks the browser for a new build now and then, while the page is visible: once an hour
+/// ([`CHECK_EVERY`]), and on the return to a page that was hidden when the hour came (a
+/// phone's page may sit in the background for days). The page's load has asked already.
+/// Offline the question fails, and nothing is said.
+async fn check_now_and_then(registration: ServiceWorkerRegistration) {
+    LAST_ASKED.set(Some(js_sys::Date::now()));
+    if let Some(document) = dom::document() {
+        let registration = registration.clone();
+        let back = move |_: Event| {
+            if !dom::document().is_some_and(|document| document.hidden()) && check_due_now() {
+                ask(&registration);
+            }
+        };
+        if on(&document, "visibilitychange", back).is_err() {
+            dom::log_kind("checks for a new build on return could not be set up");
+        }
+    }
+    let mut every = interval(CHECK_EVERY);
+    every.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    // The first tick is at once.
+    every.tick().await;
+    loop {
+        every.tick().await;
+        // A hidden page asks when it is shown again (`visibilitychange`).
+        if dom::document().is_some_and(|document| document.hidden()) {
+            continue;
+        }
+        if check_due_now() {
+            ask(&registration);
+        }
+    }
+}
+
+/// Whether the hour is over since the browser was last asked.
+fn check_due_now() -> bool {
+    check_due(LAST_ASKED.get(), js_sys::Date::now())
+}
+
+/// Asks the browser for a new build; the answer (a rejection, offline) is dropped.
+fn ask(registration: &ServiceWorkerRegistration) {
+    LAST_ASKED.set(Some(js_sys::Date::now()));
+    if let Ok(asked) = registration.update() {
+        wasm_bindgen_futures::spawn_local(async move {
+            let _ = JsFuture::from(asked).await;
+        });
+    }
+}
+
+/// Changes what is known, shows it, and does the next step.
+fn act(change: impl FnOnce(&mut Update) -> Step) {
+    // Never a second panic from here (the panic hook calls in): a state that is
+    // borrowed is left alone.
+    let Some((step, prompt)) = UPDATE.with(|update| {
+        let mut update = update.try_borrow_mut().ok()?;
+        let step = change(&mut update);
+        Some((step, update.prompt()))
+    }) else {
+        return;
+    };
+    if SHOWN.replace(prompt) != prompt {
+        show(prompt);
+    }
+    match step {
+        Step::Wait => {}
+        Step::Activate => activate(),
+        Step::Reload => reload(),
+    }
+}
+
+/// The bar's prompt: its words and the Reload button's (as text only).
+fn show(prompt: Prompt) {
+    dom::set_text("bar-update-text", prompt.text());
+    dom::set_text("bar-reload", prompt.button().unwrap_or_default());
+    for (id, shown) in [
+        ("bar-update", prompt != Prompt::Nothing),
+        ("bar-reload", prompt.button().is_some()),
+    ] {
+        if let Some(element) = dom::element(id) {
+            let _ = if shown {
+                element.remove_attribute("hidden")
+            } else {
+                element.set_attribute("hidden", "")
+            };
+        }
+    }
+}
+
+/// Tells the waiting build to take over.
+fn activate() {
+    let waiting = REGISTRATION.with(|registration| {
+        registration.try_borrow().ok().and_then(|registration| {
+            registration
+                .as_ref()
+                .and_then(ServiceWorkerRegistration::waiting)
+        })
+    });
+    let told =
+        waiting.is_some_and(|worker| worker.post_message(&JsValue::from_str("activate")).is_ok());
+    if !told {
+        dom::log_kind("the new build could not be told to take over");
+    }
+}
+
+/// Loads the page again, now from the new build.
+fn reload() {
+    if let Some(window) = dom::window()
+        && window.location().reload().is_err()
+    {
+        dom::log_kind("the page could not be loaded again");
+    }
+}
