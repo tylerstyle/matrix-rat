@@ -81,7 +81,7 @@ self.addEventListener("message", (event) => {
   switch (event.data) {
     // The user chose Reload, and nothing is being sent: this build takes over now.
     case "activate":
-      self.skipWaiting();
+      event.waitUntil(self.skipWaiting());
       break;
     // Step 18 adds its messages here.
     default:
