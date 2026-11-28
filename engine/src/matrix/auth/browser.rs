@@ -10,6 +10,7 @@
 //! code or state either.
 
 use std::cell::{Cell, RefCell};
+use std::time::Duration;
 
 use anyhow::{Result, anyhow, bail};
 use matrix_sdk::authentication::oauth::registration::{
@@ -17,6 +18,7 @@ use matrix_sdk::authentication::oauth::registration::{
 };
 use matrix_sdk::authentication::oauth::{ClientId, OAuthSession, UserSession};
 use matrix_sdk::encryption::{BackupDownloadStrategy, EncryptionSettings};
+use matrix_sdk::ruma::api::client::discovery::get_authorization_server_metadata;
 use matrix_sdk::ruma::serde::Raw;
 use matrix_sdk::ruma::{DeviceId, OwnedDeviceId};
 use matrix_sdk::{AuthSession, Client, SessionMeta, SessionTokens};
@@ -31,7 +33,7 @@ use super::oauth::{
 };
 use super::record::{self, Login, Record, Saved, Tokens};
 pub use super::{ActiveSession, ReauthKind, ReauthOutcome, ReauthTarget, RestoreOutcome};
-use super::{LOGIN_NOT_BACK, ReauthDecision, page, verify_reauth_identity};
+use super::{ReauthDecision, page, verify_reauth_identity};
 use crate::logsafe::Why;
 use crate::matrix::{MatrixCmd, MatrixEvent, WorkerOptions};
 use crate::paths::Paths;
@@ -55,18 +57,35 @@ const NO_STORES: &str = "Could not open the local stores. Log in again to start 
 const NOT_RESTORED: &str = "Could not restore your session. Log in again.";
 const NOT_REACHED: &str = "The account service could not be reached; try again here.";
 const NOT_READ: &str = "The account service's answer could not be read; try again here.";
+/// Said by the login screen when a browser login went to the account service and the
+/// page never got its answer (Back, an unknown client id, a closed tab).
+const LOGIN_NOT_BACK: &str = "The browser login did not come back to this page; try again.";
 const FRESH_STORE: &str = "Server issued a new device ID; started a fresh local store.";
+const STORES_GONE: &str = "The local stores of the saved session are gone; log in again to \
+     start new ones.";
+const STORES_GONE_REAUTH: &str = "The local stores of this session are gone, so its device \
+     cannot be used here again: log out, then log in.";
+const NO_WHOAMI: &str = "Could not reach the homeserver; try again here.";
+const WHOAMI_REFUSED: &str = "The homeserver refused the new login; try again here.";
+const NOT_CONFIRMED: &str = "The homeserver did not confirm the new login; try again here.";
+
+/// How long a request of the login's own (the token request, `whoami`, giving tokens
+/// back) may take.
+const WAIT: Duration = Duration::from_secs(30);
 
 thread_local! {
     /// The account service's answer (the page's query), from the shell, for the next
     /// restore only.
     static ANSWER: RefCell<Option<Zeroizing<String>>> = const { RefCell::new(None) };
     /// A login by the browser to start again at once: the token endpoint no longer knew
-    /// its client id (`invalid_client`). Taken by the worker ([`take_restart`]).
+    /// its client id (`invalid_client`). Taken by the worker ([`take_back`]).
     static RESTART: RefCell<Option<Restart>> = const { RefCell::new(None) };
     /// The next login by the browser is that start again: it is not started again a
     /// second time (`Pending::again`).
     static AGAIN: Cell<bool> = const { Cell::new(false) };
+    /// The homeserver as typed for a login by the browser that came back without a
+    /// session, for the login screen to show again. Taken by the worker ([`take_back`]).
+    static TYPED: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
 /// A login by the browser to start again: at this homeserver, or a login again of the
@@ -76,23 +95,63 @@ struct Restart {
     reauth: bool,
 }
 
-/// The browser's: the login by the browser that starts again by itself after
-/// `invalid_client` (once), as the command the user would give: `LoginBrowser` on the
-/// login screen (`reauth` false), `ReauthBrowser` when asked to log in again.
-pub fn take_restart(reauth: bool) -> Option<MatrixCmd> {
-    let restart = RESTART.with(|restart| restart.borrow_mut().take())?;
-    if restart.reauth != reauth {
-        return None;
-    }
-    AGAIN.with(|again| again.set(true));
-    page::log_kind("the login by the browser starts again with a new registration");
-    Some(if reauth {
-        MatrixCmd::ReauthBrowser
-    } else {
-        MatrixCmd::LoginBrowser {
-            homeserver: restart.homeserver,
+/// The browser's: what the login screen gets back of a login by the browser that came
+/// back to this page's start without a session: the homeserver as typed (a new
+/// login's, for the login screen, `reauth` false), and the login that starts again by
+/// itself after `invalid_client` (once), as the command the user would give:
+/// `LoginBrowser` on the login screen, `ReauthBrowser` when asked to log in again.
+pub fn take_back(reauth: bool) -> (Option<String>, Option<MatrixCmd>) {
+    let typed = TYPED
+        .with(|typed| typed.borrow_mut().take())
+        .filter(|_| !reauth);
+    let restart = RESTART
+        .with(|restart| restart.borrow_mut().take())
+        .filter(|restart| restart.reauth == reauth);
+    let command = restart.map(|restart| {
+        AGAIN.with(|again| again.set(true));
+        page::log_kind("the login by the browser starts again with a new registration");
+        if reauth {
+            MatrixCmd::ReauthBrowser
+        } else {
+            MatrixCmd::LoginBrowser {
+                homeserver: restart.homeserver,
+            }
         }
-    })
+    });
+    (typed, command)
+}
+
+/// What a page start left for the login screen goes: a start that has a session (or a
+/// new start) never starts a login by itself, and shows no homeserver of an earlier one.
+fn forget_back() {
+    RESTART.with(|restart| restart.borrow_mut().take());
+    AGAIN.with(|again| again.set(false));
+    TYPED.with(|typed| typed.borrow_mut().take());
+}
+
+/// A login by the browser that did not finish: the homeserver typed for it (a new
+/// login's, not a login again's) goes back on the login screen.
+fn keep_typed(reauth: bool, homeserver: Option<String>) {
+    if !reauth {
+        TYPED.with(|typed| *typed.borrow_mut() = homeserver);
+    }
+}
+
+/// The browser's: `note` (one of the fixed notes of a logout) for the login screen of
+/// the page's next start, which comes with a reload: kept in this tab's
+/// `sessionStorage` under a code, never as text.
+pub fn keep_note(note: &str) {
+    if let (Some(code), Some(session)) = (record::note_code(note), PageStorage::session()) {
+        let _ = session.set(record::NOTE, code);
+    }
+}
+
+/// The note the page's previous start kept ([`keep_note`]), once.
+fn take_note() -> Option<&'static str> {
+    let session = PageStorage::session()?;
+    let code = session.get(record::NOTE)?;
+    session.remove(record::NOTE);
+    record::note_text(&code)
 }
 
 /// The shell hands over the page's query when it holds an account service's answer
@@ -130,6 +189,96 @@ fn join(first: Option<String>, then: &str) -> String {
     match first {
         Some(first) => format!("{first} {then}"),
         None => then.to_owned(),
+    }
+}
+
+/// Where the tokens of a login that is not kept are given back.
+#[derive(Clone)]
+enum GiveBack {
+    /// A login by password's: `/logout` at the homeserver (its device goes with it).
+    Logout { homeserver: String },
+    /// A login by the browser's: the account service's revocation endpoint (RFC 7009),
+    /// for its client.
+    Revoke { endpoint: String, client_id: String },
+}
+
+/// The tokens of a login that is not kept (its stores could not be made or kept, or
+/// the homeserver did not confirm it), to give back: otherwise its device would stay
+/// listed on the account, with tokens nobody holds.
+struct Unkept {
+    to: GiveBack,
+    access: Zeroizing<String>,
+    refresh: Option<Zeroizing<String>>,
+}
+
+impl Unkept {
+    fn new(to: GiveBack, access: &str, refresh: Option<&str>) -> Self {
+        Self {
+            to,
+            access: Zeroizing::new(access.to_owned()),
+            refresh: refresh.map(|refresh| Zeroizing::new(refresh.to_owned())),
+        }
+    }
+
+    /// Best effort, and said in the console by its kind only.
+    async fn give_back(self) {
+        let http = matrix_sdk::reqwest::Client::new();
+        let given = match &self.to {
+            GiveBack::Logout { homeserver } => {
+                match Url::parse(homeserver).ok().filter(oauth::https_or_loopback) {
+                    Some(homeserver) => {
+                        let logout = format!(
+                            "{}/_matrix/client/v3/logout",
+                            homeserver.as_str().trim_end_matches('/')
+                        );
+                        let bearer = Zeroizing::new(format!("Bearer {}", self.access.as_str()));
+                        http.post(logout)
+                            .header("Authorization", bearer.as_str())
+                            .header("Content-Type", "application/json")
+                            .body("{}")
+                            .timeout(WAIT)
+                            .send()
+                            .await
+                            .is_ok_and(|response| response.status().is_success())
+                    }
+                    None => false,
+                }
+            }
+            GiveBack::Revoke {
+                endpoint,
+                client_id,
+            } => match Url::parse(endpoint).ok().filter(oauth::require_https) {
+                Some(endpoint) => {
+                    // The refresh token first (it ends the grant), then the access token.
+                    let mut all = true;
+                    let tokens = [
+                        (self.refresh.as_deref().map(String::as_str), "refresh_token"),
+                        (Some(self.access.as_str()), "access_token"),
+                    ];
+                    for (token, hint) in tokens {
+                        let Some(token) = token else {
+                            continue;
+                        };
+                        let body = oauth::revocation_request(token, hint, client_id);
+                        all &= http
+                            .post(endpoint.clone())
+                            .header("Content-Type", "application/x-www-form-urlencoded")
+                            .body(body.to_string())
+                            .timeout(WAIT)
+                            .send()
+                            .await
+                            .is_ok_and(|response| response.status().is_success());
+                    }
+                    all
+                }
+                None => false,
+            },
+        };
+        page::log_kind(if given {
+            "the tokens of a login not kept were given back"
+        } else {
+            "the tokens of a login not kept could not be given back"
+        });
     }
 }
 
@@ -193,6 +342,7 @@ struct NewSession {
     user: String,
     device: String,
     tokens: Tokens,
+    give_back: GiveBack,
 }
 
 impl NewSession {
@@ -202,14 +352,27 @@ impl NewSession {
             .matrix_auth()
             .session()
             .ok_or_else(|| anyhow!("The login gave no session."))?;
+        let homeserver = client.homeserver().to_string();
         Ok(Self {
-            homeserver: client.homeserver().to_string(),
+            give_back: GiveBack::Logout {
+                homeserver: homeserver.clone(),
+            },
+            homeserver,
             user: session.meta.user_id.to_string(),
             device: session.meta.device_id.to_string(),
             tokens: session.tokens.clone().into(),
             login: Login::Password,
             session: AuthSession::Matrix(session),
         })
+    }
+
+    /// Its tokens, to give back if the login is not kept.
+    fn unkept(&self) -> Unkept {
+        Unkept::new(
+            self.give_back.clone(),
+            &self.tokens.access,
+            self.tokens.refresh.as_deref(),
+        )
     }
 
     fn record(self, store: String) -> (AuthSession, Record) {
@@ -225,9 +388,25 @@ impl NewSession {
     }
 }
 
-/// A new login gets new stores: a new prefix and passphrase. The previous stores (and
-/// the previous passphrase) go: the next start deletes what the record no longer names.
+/// A new login gets new stores, made for its device: a new prefix and passphrase. The
+/// previous stores (and the previous passphrase) go: the next start deletes what the
+/// record no longer names. A login that could not be kept gives its tokens back.
 async fn commit_fresh(
+    local: &PageStorage,
+    new: NewSession,
+    options: &WorkerOptions,
+) -> Result<ActiveSession> {
+    let unkept = new.unkept();
+    match commit_new_stores(local, new, options).await {
+        Ok(session) => Ok(session),
+        Err(err) => {
+            unkept.give_back().await;
+            Err(err)
+        }
+    }
+}
+
+async fn commit_new_stores(
     local: &PageStorage,
     new: NewSession,
     options: &WorkerOptions,
@@ -246,10 +425,8 @@ async fn commit_fresh(
         page::log_kind("the new session could not be started");
         anyhow!(NOT_RESTORED)
     })?;
-    local
-        .set(record::PASSPHRASE, &passphrase)
-        .and_then(|()| record.write(local))
-        .map_err(|_| anyhow!(NO_STORAGE))?;
+    // Both or neither: the old record never pairs with the new stores' passphrase.
+    record::write_new(local, &record, &passphrase).map_err(|_| anyhow!(NO_STORAGE))?;
     page::log_kind("logged in: new stores");
     Ok(ActiveSession {
         client,
@@ -261,6 +438,7 @@ async fn commit_fresh(
 
 /// A login again of the saved session's account and device: its stores and passphrase
 /// stay, the record gets the new tokens (and a login by the browser its client id).
+/// Its stores are only ever opened for their own account and device.
 async fn commit_kept(
     local: &PageStorage,
     new: NewSession,
@@ -268,6 +446,9 @@ async fn commit_kept(
     passphrase: String,
     options: &WorkerOptions,
 ) -> Result<ActiveSession> {
+    if saved.user != new.user || saved.device != new.device {
+        bail!(NOT_RESTORED);
+    }
     let client = store_client(
         &saved.homeserver,
         &saved.store,
@@ -280,7 +461,7 @@ async fn commit_kept(
         anyhow!(NOT_RESTORED)
     })?;
     saved.login = new.login;
-    if !saved.take_tokens(&new.user, &new.device, new.tokens) {
+    if !saved.take_tokens(&new.user, &new.device, new.tokens, None) {
         bail!(NOT_RESTORED);
     }
     saved.write(local).map_err(|_| anyhow!(NO_STORAGE))?;
@@ -293,8 +474,10 @@ async fn commit_kept(
     })
 }
 
-/// After a login again: the same account and device keep their stores; anything else
-/// is a new login with new stores (`kept_device: false`, the native note).
+/// After a login again: the same account and device keep their stores; another
+/// account or device is a new login with new stores (`kept_device: false`, the native
+/// note). The same device without its stores (or their passphrase) is not used: new
+/// stores would give an old device new keys. Its tokens are given back.
 async fn finish_reauth(
     local: &PageStorage,
     new: NewSession,
@@ -310,13 +493,24 @@ async fn finish_reauth(
         }
         Saved::Record(_) | Saved::None | Saved::OtherVersion | Saved::Damaged => None,
     };
+    let stores_exist = match &saved {
+        Some(saved) => match page::database_names().await {
+            Some(names) => record::stores_exist(&names, &saved.store),
+            None => {
+                page::log_kind("the databases could not be listed: the stores are taken as there");
+                true
+            }
+        },
+        None => false,
+    };
     let decision = verify_reauth_identity(
         &target.user_id,
         &target.device_id,
         Some(&new.user),
         Some(&new.device),
-        saved.is_some() && !passphrase.is_empty(),
+        stores_exist && !passphrase.is_empty(),
     );
+    let same_device = new.user == target.user_id && new.device == target.device_id;
     match (decision, saved) {
         (ReauthDecision::KeepStore, Some(saved)) => {
             let session = commit_kept(local, new, saved, passphrase.to_owned(), options).await?;
@@ -324,6 +518,11 @@ async fn finish_reauth(
                 session,
                 kept_device: true,
             })
+        }
+        (ReauthDecision::KeepStore | ReauthDecision::ReplaceStore { .. }, _) if same_device => {
+            page::log_kind("logged in again, but the device's stores are gone");
+            new.unkept().give_back().await;
+            bail!(STORES_GONE_REAUTH)
         }
         (ReauthDecision::KeepStore | ReauthDecision::ReplaceStore { .. }, _) => {
             page::log_kind("logged in again as another device: new stores");
@@ -353,7 +552,21 @@ fn refused(err: &matrix_sdk::Error) -> anyhow::Error {
 /// the browser (or what is left of one), then restore the saved session, ask to log in
 /// again, or show the login screen.
 pub async fn restore(_paths: &Paths, options: &WorkerOptions) -> RestoreOutcome {
+    // What an earlier start left for the login screen is not this one's.
+    forget_back();
+    let outcome = restore_here(options).await;
+    if matches!(
+        outcome,
+        RestoreOutcome::Restored(_) | RestoreOutcome::Running { .. }
+    ) {
+        forget_back();
+    }
+    outcome
+}
+
+async fn restore_here(options: &WorkerOptions) -> RestoreOutcome {
     let answer = take_answer();
+    let kept = take_note().map(str::to_owned);
     let Some(local) = PageStorage::local() else {
         page::log_kind("no localStorage here: no session can be kept");
         return RestoreOutcome::Blocked(NO_STORAGE.to_owned());
@@ -369,20 +582,25 @@ pub async fn restore(_paths: &Paths, options: &WorkerOptions) -> RestoreOutcome 
         None => Return::Nothing,
     };
     let note = match returned {
-        Return::Nothing => None,
+        Return::Nothing => kept,
         Return::Orphan => {
             page::log_kind("an OAuth answer, but no login was started in this tab");
-            Some(oauth::ORPHAN.to_owned())
+            Some(join(kept, oauth::ORPHAN))
         }
         Return::NotBack { pending } => {
             page::log_kind("a login by the browser did not come back");
             did_not_come_back(&local, &pending);
-            Some(LOGIN_NOT_BACK.to_owned())
+            keep_typed(pending.reauth, pending.typed_homeserver.clone());
+            Some(join(kept, LOGIN_NOT_BACK))
         }
         Return::Answered { pending, search } => {
+            let (reauth, typed) = (pending.reauth, pending.typed_homeserver.clone());
             match finish_redirect(&local, pending, &search, options).await {
                 Ok((session, notice)) => return RestoreOutcome::Running { session, notice },
-                Err(note) => Some(note),
+                Err(note) => {
+                    keep_typed(reauth, typed);
+                    Some(join(kept, &note))
+                }
             }
         }
     };
@@ -411,6 +629,16 @@ async fn restore_record(
         page::log_kind("the stores' passphrase is missing");
         return RestoreOutcome::Blocked(join(note, NO_PASSPHRASE));
     };
+    // Opening stores that are gone would make them anew: an empty crypto store, new
+    // keys for an old device. (A login again would do the same.)
+    match page::database_names().await {
+        Some(names) if !record::stores_exist(&names, &saved.store) => {
+            page::log_kind("the saved session's stores are gone");
+            return RestoreOutcome::Blocked(join(note, STORES_GONE));
+        }
+        Some(_) => {}
+        None => page::log_kind("the databases could not be listed: the stores are taken as there"),
+    }
     let target = saved.target();
     if saved.needs_reauth() {
         page::log_kind("the saved session asks to log in again");
@@ -471,16 +699,12 @@ async fn delete_unused(keep: Option<&str>) {
     page::log_kind("deleted the stores of an earlier login");
 }
 
-/// The account service did not come back with `pending`'s client id: it goes, from the
-/// cache and, for a login again, from the record, so that the next login registers
-/// anew.
+/// The account service did not come back with `pending`'s client id (a page start found
+/// the login under way without its answer, or the token endpoint no longer knew it): it
+/// goes, from the cache and, for a login again, from the record if that still waits
+/// for it ([`Record::drop_client_id`]), so that the next login registers anew.
 fn did_not_come_back(local: &PageStorage, pending: &Pending) {
-    oauth::forget_client(
-        local,
-        &pending.issuer,
-        &pending.redirect_uri,
-        &pending.client_id,
-    );
+    oauth::forget_client(local, &pending.registered(), &pending.client_id);
     if pending.reauth
         && let Saved::Record(mut saved) = record::read(local)
         && saved.drop_client_id(&pending.client_id)
@@ -498,11 +722,15 @@ async fn finish_redirect(
     search: &str,
     options: &WorkerOptions,
 ) -> Result<(ActiveSession, Option<String>), String> {
-    let code = match oauth::read_answer(search, &pending.state) {
+    let code = match oauth::read_answer(search, &pending) {
         Ok(Answer::Code(code)) => code,
         Ok(Answer::Refused(code)) => {
             page::log_kind("the account service did not log in");
-            return Err(oauth::refused_note(&code));
+            return Err(oauth::refused_note(code));
+        }
+        Err(Unusable::OtherService) => {
+            page::log_kind("an OAuth answer from another account service");
+            return Err(oauth::OTHER_SERVICE.to_owned());
         }
         Err(Unusable::OtherLogin | Unusable::NoCode) => {
             page::log_kind("an OAuth answer that is not for this login");
@@ -524,6 +752,7 @@ async fn finish_redirect(
         .header("Content-Type", "application/x-www-form-urlencoded")
         .header("Accept", "application/json")
         .body(oauth::token_request(&pending, &code).to_string())
+        .timeout(WAIT)
         .send()
         .await
         .map_err(|_| {
@@ -540,9 +769,14 @@ async fn finish_redirect(
                 did_not_come_back(local, &pending);
                 match oauth::after_invalid_client(&pending) {
                     AfterInvalidClient::StartAgain => {
+                        // As typed, if it was: the login screen shows it.
+                        let homeserver = pending
+                            .typed_homeserver
+                            .clone()
+                            .unwrap_or_else(|| pending.homeserver.clone());
                         RESTART.with(|restart| {
                             *restart.borrow_mut() = Some(Restart {
-                                homeserver: pending.homeserver.clone(),
+                                homeserver,
                                 reauth: pending.reauth,
                             });
                         });
@@ -551,7 +785,7 @@ async fn finish_redirect(
                     AfterInvalidClient::GiveUp => oauth::INVALID_CLIENT.to_owned(),
                 }
             }
-            Refusal::Other(code) => oauth::refused_note(&code),
+            Refusal::Other(code) => oauth::refused_note(code),
         });
     }
     let granted = oauth::read_granted(&body).ok_or_else(|| {
@@ -559,40 +793,33 @@ async fn finish_redirect(
         NOT_READ.to_owned()
     })?;
     drop(body);
+    let give_back = GiveBack::Revoke {
+        endpoint: pending.revocation_endpoint.clone(),
+        client_id: pending.client_id.clone(),
+    };
 
-    // Who the token is for, and which device: the one this login asked for.
-    let whoami = format!(
-        "{}/_matrix/client/v3/account/whoami",
-        homeserver.as_str().trim_end_matches('/')
-    );
-    let bearer = Zeroizing::new(format!("Bearer {}", granted.access_token));
-    let answer = http
-        .get(whoami)
-        .header("Authorization", bearer.as_str())
-        .send()
-        .await
-        .map_err(|_| {
-            page::log_kind("whoami failed");
-            "Could not reach the homeserver; try again here.".to_owned()
-        })?;
-    drop(bearer);
-    if !answer.status().is_success() {
-        page::log_kind("whoami was refused");
-        return Err("The homeserver refused the new login; try again here.".to_owned());
+    // Who the token is for: the account, and the device the stores are made for (the
+    // server's, whichever this login asked for).
+    let (user, device) = match whoami(&http, &homeserver, &granted.access_token).await {
+        Ok(who) => who,
+        Err(note) => {
+            Unkept::new(
+                give_back,
+                &granted.access_token,
+                granted.refresh_token.as_deref(),
+            )
+            .give_back()
+            .await;
+            return Err(note.to_owned());
+        }
+    };
+    if device != pending.device_id {
+        page::log_kind("the server gave another device than the login asked for");
     }
-    let user = answer
-        .text()
-        .await
-        .ok()
-        .and_then(|body| oauth::read_whoami(&body, &pending.device_id).ok())
-        .ok_or_else(|| {
-            page::log_kind("whoami named another device, or nothing");
-            "The homeserver did not confirm the new login; try again here.".to_owned()
-        })?;
 
     let meta = SessionMeta {
         user_id: user,
-        device_id: OwnedDeviceId::from(pending.device_id.as_str()),
+        device_id: OwnedDeviceId::from(device.as_str()),
     };
     let tokens = SessionTokens {
         access_token: granted.access_token,
@@ -607,6 +834,7 @@ async fn finish_redirect(
             issuer: pending.issuer.clone(),
             client_id: Some(pending.client_id.clone()),
         },
+        give_back,
         session: AuthSession::OAuth(Box::new(OAuthSession {
             client_id: ClientId::new(pending.client_id.clone()),
             user: UserSession { meta, tokens },
@@ -638,6 +866,40 @@ async fn finish_redirect(
             .map(|session| (session, None))
     };
     committed.map_err(|err| err.to_string())
+}
+
+/// `/account/whoami` for `access_token`: the account and the device. Err: what the
+/// login screen says.
+async fn whoami(
+    http: &matrix_sdk::reqwest::Client,
+    homeserver: &Url,
+    access_token: &str,
+) -> Result<(matrix_sdk::ruma::OwnedUserId, String), &'static str> {
+    let whoami = format!(
+        "{}/_matrix/client/v3/account/whoami",
+        homeserver.as_str().trim_end_matches('/')
+    );
+    let bearer = Zeroizing::new(format!("Bearer {access_token}"));
+    let answer = http
+        .get(whoami)
+        .header("Authorization", bearer.as_str())
+        .timeout(WAIT)
+        .send()
+        .await
+        .map_err(|_| {
+            page::log_kind("whoami failed");
+            NO_WHOAMI
+        })?;
+    drop(bearer);
+    if !answer.status().is_success() {
+        page::log_kind("whoami was refused");
+        return Err(WHOAMI_REFUSED);
+    }
+    let body = answer.text().await.map_err(|_| NO_WHOAMI)?;
+    oauth::read_whoami(&body).map_err(|_| {
+        page::log_kind("whoami named no device, or nothing");
+        NOT_CONFIRMED
+    })
 }
 
 // ----- while a session runs -------------------------------------------------------
@@ -674,10 +936,14 @@ pub fn save_tokens(
     let (Some(meta), Some(tokens)) = (client.session_meta(), client.session_tokens()) else {
         return Ok(());
     };
+    // A login by the browser's tokens go with the running client's id, which refreshes
+    // them (a record whose client id was dropped gets it back).
+    let client_id = client.oauth().client_id().map(|id| id.as_str().to_owned());
     if saved.take_tokens(
         meta.user_id.as_str(),
         meta.device_id.as_str(),
         tokens.into(),
+        client_id.as_deref(),
     ) {
         saved
             .write(&local)
@@ -760,8 +1026,8 @@ pub async fn reauth_password(
 }
 
 /// A login by the browser: the page goes to the account service, and the answer comes
-/// to the next page start ([`restore`]). This never ends by itself: dropped (Esc, or
-/// the page shown again from the back-forward cache), it gives the login up.
+/// to the next page start ([`restore`]). This never ends by itself: dropped (Esc), it
+/// gives the login up.
 pub async fn login_browser(
     _paths: &Paths,
     homeserver: &str,
@@ -788,20 +1054,20 @@ pub async fn reauth_browser(
     std::future::pending().await
 }
 
-/// A login by the browser under way in this page. Dropped while the page is still here,
-/// the login was given up: it goes, and so does its client id (as when a page start
-/// finds it without an answer).
+/// A login by the browser under way in this page. Dropped while the page is still here
+/// (Esc), the login was given up: it goes from this tab, if it is still the one under
+/// way there. Its client id stays: the account service never said it does not know it.
 struct UnderWay {
-    local: PageStorage,
     session: PageStorage,
-    pending: Pending,
+    state: String,
 }
 
 impl Drop for UnderWay {
     fn drop(&mut self) {
-        self.session.remove(oauth::PENDING);
-        did_not_come_back(&self.local, &self.pending);
-        page::log_kind("a login by the browser was given up");
+        if oauth::give_up(&self.session, &self.state) {
+            page::log_kind("a login by the browser was given up");
+        }
+        zeroize::Zeroize::zeroize(&mut self.state);
     }
 }
 
@@ -855,10 +1121,24 @@ async fn start_redirect(
     let session = PageStorage::session().ok_or_else(|| anyhow!(NO_STORAGE))?;
     let client = memory_client(homeserver).await?;
     let service = client.oauth();
-    let metadata = service.server_metadata().await.map_err(|_| {
+    // As the SDK's `server_metadata`, with the raw answer kept: whether the account
+    // service names itself in its answers (RFC 9207), which the SDK does not read.
+    let no_browser_login = || {
         page::log_kind("no login by the browser here");
         anyhow!("This homeserver offers no login by the browser; log in with a password.")
-    })?;
+    };
+    let raw = client
+        .send(get_authorization_server_metadata::v1::Request::new())
+        .await
+        .map_err(|_| no_browser_login())?
+        .metadata;
+    let iss_required = raw
+        .get_field::<bool>("authorization_response_iss_parameter_supported")
+        .ok()
+        .flatten()
+        .unwrap_or(false);
+    let metadata = raw.deserialize().map_err(|_| no_browser_login())?;
+    metadata.validate_urls().map_err(|_| no_browser_login())?;
     if !oauth::require_https(&metadata.authorization_endpoint)
         || !oauth::require_https(&metadata.token_endpoint)
     {
@@ -867,15 +1147,21 @@ async fn start_redirect(
     }
     let issuer = metadata.issuer.to_string();
     let redirect_uri = here.redirect_uri();
+    let resolved = client.homeserver().to_string();
+    let at = oauth::Registered {
+        issuer: &issuer,
+        homeserver: &resolved,
+        redirect_uri: &redirect_uri,
+    };
     let known = reauth
         .and_then(|target| target.client_id.clone())
-        .or_else(|| oauth::cached_client(&local, &issuer, &redirect_uri));
+        .or_else(|| oauth::cached_client(&local, &at));
     let client_id = match known {
         Some(client_id) => client_id,
         None => {
             let client_id = register(&service, registration, &redirect_uri, &here.base).await?;
             // Best effort: without it the next login registers again.
-            let _ = oauth::remember_client(&local, &issuer, &redirect_uri, &client_id);
+            let _ = oauth::remember_client(&local, &at, &client_id);
             client_id
         }
     };
@@ -884,14 +1170,18 @@ async fn start_redirect(
         |target| target.device_id.clone(),
     );
     let pending = Pending {
-        homeserver: client.homeserver().to_string(),
+        homeserver: resolved,
         issuer,
         client_id,
         token_endpoint: metadata.token_endpoint.to_string(),
+        revocation_endpoint: metadata.revocation_endpoint.to_string(),
         redirect_uri,
         state: oauth::state(&random()?),
         verifier: oauth::verifier(&random()?),
         device_id,
+        iss_required,
+        // Kept in this tab only, never in an address.
+        typed_homeserver: reauth.is_none().then(|| homeserver.to_owned()),
         reauth: reauth.is_some(),
         again,
     };
@@ -902,9 +1192,8 @@ async fn start_redirect(
     );
     pending.write(&session).map_err(|_| anyhow!(NO_STORAGE))?;
     let under_way = UnderWay {
-        local,
         session,
-        pending,
+        state: pending.state.clone(),
     };
     page::log_kind("going to the account service");
     let _ = events.send(MatrixEvent::BrowserLoginUrl(url.to_string()));

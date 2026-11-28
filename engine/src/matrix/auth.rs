@@ -24,10 +24,13 @@ mod page;
 #[cfg(any(target_family = "wasm", test))]
 mod record;
 
-/// Said by the login screen when a browser login went to the account service and the
-/// page never got its answer (Back, an unknown client id, a closed tab).
-pub(crate) const LOGIN_NOT_BACK: &str =
-    "The browser login did not come back to this page; try again.";
+/// Said by the login screen after a logout the server did not hear of.
+pub(crate) const LOGGED_OUT_UNTOLD: &str = "Logged out here. The server could not be told, so \
+     the session may still be listed on your account.";
+/// Said by the login screen after "Log out" on the re-authenticate form: the session had
+/// expired, so there was no token to tell the server with.
+pub(crate) const LOGGED_OUT_EXPIRED: &str = "Logged out here. The session had expired, so the \
+     server could not be told: its device may still be listed on your account.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "lowercase")]

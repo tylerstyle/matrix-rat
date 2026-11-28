@@ -50,8 +50,6 @@ pub use auth::SecretStoreMode;
 // offered on this page.
 #[cfg(target_family = "wasm")]
 pub use auth::browser::{browser_login_offered, hand_over_oauth_answer, is_oauth_answer};
-// For the app: what the login screen says when a login by the browser did not come back.
-pub(crate) use auth::LOGIN_NOT_BACK;
 pub use collect::{ARCHIVE_EVENTS, Archived, CollectCmd, CollectEvent, LAST_EVENTS, UnreadText};
 pub use devices::{
     BackupUpload, DevicesCmd, DevicesEvent, ServerBackup, Session, SessionList, SessionTrust,
@@ -893,6 +891,14 @@ pub enum MatrixEvent {
     LoginFailed(String),
     /// The page the user has to open to continue a browser login.
     BrowserLoginUrl(String),
+    /// The browser's, after `NeedLogin` or `NeedReauth` at a page start: a login by the
+    /// browser came back without a session. `homeserver` is the one typed for it (a new
+    /// login's), for the login screen to show again; `again`: it starts again by itself
+    /// at once (after `invalid_client`), as if the user had asked.
+    BrowserLoginBack {
+        homeserver: Option<String>,
+        again: bool,
+    },
     LoggedIn {
         user_id: String,
     },
@@ -1196,6 +1202,13 @@ impl MatrixEvent {
             ),
             Self::LoginFailed(error) => ("LoginFailed", vec![text(error)]),
             Self::BrowserLoginUrl(_) => ("BrowserLoginUrl", vec![]),
+            Self::BrowserLoginBack { homeserver, again } => (
+                "BrowserLoginBack",
+                vec![
+                    Some(format!("homeserver: {}", homeserver.is_some())),
+                    Some(format!("again: {again}")),
+                ],
+            ),
             Self::LoggedIn { user_id } => ("LoggedIn", vec![id(user_id)]),
             Self::LoggedOut => ("LoggedOut", vec![]),
             Self::Sync(status) => ("Sync", vec![Some(format!("{status:?}"))]),
@@ -1446,6 +1459,12 @@ impl MatrixHandle {
         let _ = self.commands.send(command);
     }
 
+    /// Tells the worker to end (as `App::shut_down_worker`), for a shell that holds a
+    /// handle of its own. Again after it ended: nothing.
+    pub fn shut_down(&self) {
+        self.send(MatrixCmd::Shutdown);
+    }
+
     /// Waits until the worker has ended: it takes no more commands, and has let go
     /// of the store. For a program that ends when the worker does.
     pub async fn stopped(&self) {
@@ -1536,18 +1555,48 @@ pub fn spawn_with(
     (MatrixHandle { commands }, event_rx)
 }
 
-/// The browser's login by the browser that starts again by itself after the token
-/// endpoint's `invalid_client` (once), for the login screen (`reauth` false) or the
-/// login again.
+/// The browser's, right after the login screen was asked for: what a login by the
+/// browser that came back without a session left for it (`MatrixEvent::BrowserLoginBack`),
+/// and the login that starts again by itself after the token endpoint's
+/// `invalid_client` (once), for the login screen (`reauth` false) or the login again.
 #[cfg(target_family = "wasm")]
-fn restart_login(reauth: bool) -> Option<MatrixCmd> {
-    session::take_restart(reauth)
+fn browser_login_back(events: &UnboundedSender<MatrixEvent>, reauth: bool) -> Option<MatrixCmd> {
+    let (homeserver, restart) = session::take_back(reauth);
+    if homeserver.is_some() || restart.is_some() {
+        let _ = events.send(MatrixEvent::BrowserLoginBack {
+            homeserver,
+            again: restart.is_some(),
+        });
+    }
+    restart
 }
 
 #[cfg(not(target_family = "wasm"))]
-fn restart_login(_reauth: bool) -> Option<MatrixCmd> {
+fn browser_login_back(_events: &UnboundedSender<MatrixEvent>, _reauth: bool) -> Option<MatrixCmd> {
     None
 }
+
+/// The browser's: a note of a logout for the login screen after the reload that follows
+/// (`OsRequest::Reload`). Natively the login screen comes without one.
+#[cfg(target_family = "wasm")]
+fn keep_note_over_reload(note: &str) {
+    session::keep_note(note);
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn keep_note_over_reload(_note: &str) {}
+
+/// The browser's: before the server is told of a logout, the record and the stores'
+/// passphrase go (the client holds its token in memory), so that a page closed meanwhile
+/// does not keep the session. Natively the session's files go after: the client uses
+/// them until it is done.
+#[cfg(target_family = "wasm")]
+async fn before_logout(paths: &Paths, target: &ReauthTarget) {
+    session::forget(paths, Some(target)).await;
+}
+
+#[cfg(not(target_family = "wasm"))]
+async fn before_logout(_paths: &Paths, _target: &ReauthTarget) {}
 
 enum SessionEnd {
     Shutdown,
@@ -1627,7 +1676,7 @@ impl Worker {
             let (active, post_notice) = match auth {
                 Some(PendingAuth::Fresh { reason }) => {
                     self.emit(MatrixEvent::NeedLogin { reason });
-                    let first = restart_login(false);
+                    let first = browser_login_back(&self.events, false);
                     let Some(pair) = self.wait_for_login(None, first).await else {
                         return;
                     };
@@ -1643,7 +1692,7 @@ impl Worker {
                         target: target.clone(),
                         reason,
                     });
-                    let first = restart_login(true);
+                    let first = browser_login_back(&self.events, true);
                     let Some(pair) = self
                         .wait_for_login(Some((target, passphrase, in_keyring)), first)
                         .await
@@ -1708,6 +1757,7 @@ impl Worker {
             Ok(SessionEnd::LoggedOut) => {
                 let target = active.target.clone();
                 let mut reason = None;
+                before_logout(&self.paths, &target).await;
                 // Tell the server, but log out here even if it cannot be reached.
                 match rt::timeout(Duration::from_secs(10), active.client.logout()).await {
                     Ok(Ok(())) => {}
@@ -1717,15 +1767,14 @@ impl Worker {
                             _ => crate::logsafe::TIMED_OUT,
                         };
                         tracing::warn!(%why, "could not log out on the server");
-                        reason = Some(
-                            "Logged out here. The server could not be told, so the session \
-                             may still be listed on your account."
-                                .to_owned(),
-                        );
+                        reason = Some(auth::LOGGED_OUT_UNTOLD.to_owned());
                     }
                 }
                 drop(active);
                 session::clear(&self.paths, Some(&target)).await;
+                if let Some(note) = &reason {
+                    keep_note_over_reload(note);
+                }
                 self.emit(MatrixEvent::LoggedOut);
                 *pending = Some(PendingAuth::Fresh { reason });
             }
@@ -1759,7 +1808,7 @@ impl Worker {
     /// Returns the active session and any non-fatal warning notice (`None` means shut down).
     async fn wait_for_login(
         &mut self,
-        reauth: Option<(ReauthTarget, String, bool)>,
+        mut reauth: Option<(ReauthTarget, String, bool)>,
         mut first: Option<MatrixCmd>,
     ) -> Option<(session::ActiveSession, Option<String>)> {
         let Worker {
@@ -1784,6 +1833,20 @@ impl Worker {
                 | MatrixCmd::LoginBrowser { .. }
                 | MatrixCmd::ReauthPassword { .. }
                 | MatrixCmd::ReauthBrowser) => request,
+                // "Log out" on the re-authenticate form: the session that waits for a
+                // login again goes, here only (its token no longer works, so the server
+                // cannot be told); then the login screen, as after any logout.
+                MatrixCmd::Logout => {
+                    if let Some((target, _, _)) = reauth.take() {
+                        session::clear(paths, Some(&target)).await;
+                        keep_note_over_reload(auth::LOGGED_OUT_EXPIRED);
+                        let _ = events.send(MatrixEvent::LoggedOut);
+                        let _ = events.send(MatrixEvent::NeedLogin {
+                            reason: Some(auth::LOGGED_OUT_EXPIRED.to_owned()),
+                        });
+                    }
+                    continue;
+                }
                 // Anything else was meant for a session that has ended.
                 MatrixCmd::CancelLogin
                 | MatrixCmd::Recover { .. }
@@ -1814,7 +1877,6 @@ impl Worker {
                 | MatrixCmd::MarkRoomsRead { .. }
                 | MatrixCmd::Join { .. }
                 | MatrixCmd::Leave { .. }
-                | MatrixCmd::Logout
                 | MatrixCmd::Previews(_)
                 | MatrixCmd::FetchImage { .. }
                 | MatrixCmd::Verification(_)

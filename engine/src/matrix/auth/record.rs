@@ -13,12 +13,15 @@ use matrix_sdk::{AuthSession, SessionMeta, SessionTokens};
 use serde::{Deserialize, Serialize};
 
 use super::kv::{Kv, Refused};
-use super::{ReauthKind, ReauthTarget};
+use super::{LOGGED_OUT_EXPIRED, LOGGED_OUT_UNTOLD, ReauthKind, ReauthTarget};
 
 /// The record's name in `localStorage`.
 pub(crate) const RECORD: &str = "mr.session";
 /// The stores' passphrase's name in `localStorage`.
 pub(crate) const PASSPHRASE: &str = "mr.passphrase";
+/// What the next start of this tab says on the login screen, in `sessionStorage`: a code
+/// of [`NOTES`], never text (the page reloads after a logout).
+pub(crate) const NOTE: &str = "mr.note";
 /// The record's format. A record of another one (a newer build's) is kept, with its
 /// stores, and the login screen says so.
 pub(crate) const VERSION: u32 = 1;
@@ -217,10 +220,28 @@ impl Record {
     }
 
     /// Refreshed tokens (or a renewed login's) of this session's account and device;
-    /// whether they were this session's.
-    pub(crate) fn take_tokens(&mut self, user: &str, device: &str, tokens: Tokens) -> bool {
+    /// whether they were this session's. A login by the browser's take its client id
+    /// (`client_id`, the running client's): tokens are never kept without one, which
+    /// could not refresh them.
+    pub(crate) fn take_tokens(
+        &mut self,
+        user: &str,
+        device: &str,
+        tokens: Tokens,
+        client_id: Option<&str>,
+    ) -> bool {
         if self.user != user || self.device != device {
             return false;
+        }
+        if let Login::Oauth {
+            client_id: kept, ..
+        } = &mut self.login
+        {
+            match client_id {
+                Some(running) => *kept = Some(running.to_owned()),
+                None if kept.is_none() => return false,
+                None => {}
+            }
         }
         self.tokens = Some(tokens);
         self.soft_logout = false;
@@ -228,8 +249,13 @@ impl Record {
     }
 
     /// The account service did not come back with this client id: logging in again
-    /// registers anew rather than use it.
+    /// registers anew rather than use it. Only while the record waits for that login
+    /// again: a session that is running (renewed meanwhile, in another page) keeps its
+    /// client id and its tokens.
     pub(crate) fn drop_client_id(&mut self, dropped: &str) -> bool {
+        if !self.needs_reauth() {
+            return false;
+        }
         match &mut self.login {
             Login::Oauth { client_id, .. } if client_id.as_deref() == Some(dropped) => {
                 *client_id = None;
@@ -247,11 +273,53 @@ impl Record {
     }
 }
 
+/// Keeps a new login's record with the passphrase of its new stores: both, or neither.
+/// The passphrase is written first; if the record then cannot be, the old passphrase
+/// is put back, so that the old record is never paired with the new stores' key (nor
+/// the new record with the old one).
+pub(crate) fn write_new(kv: &dyn Kv, record: &Record, passphrase: &str) -> Result<(), Refused> {
+    let old = kv.get(PASSPHRASE).map(zeroize::Zeroizing::new);
+    kv.set(PASSPHRASE, passphrase)?;
+    if let Err(refused) = record.write(kv) {
+        match old {
+            Some(old) => {
+                let _ = kv.set(PASSPHRASE, &old);
+            }
+            None => kv.remove(PASSPHRASE),
+        }
+        return Err(refused);
+    }
+    Ok(())
+}
+
 /// Removes the record and the passphrase: the stores cannot be read from here on, and
 /// the next start deletes them.
 pub(crate) fn remove(kv: &dyn Kv) {
     kv.remove(RECORD);
     kv.remove(PASSPHRASE);
+}
+
+/// The notes a start may say after the page reloaded itself, by their codes in
+/// [`NOTE`]: only these texts go over, never other text.
+const NOTES: [(&str, &str); 2] = [
+    ("logged-out-untold", LOGGED_OUT_UNTOLD),
+    ("logged-out-expired", LOGGED_OUT_EXPIRED),
+];
+
+/// The code under which `note` is kept for the next start, if it is one of [`NOTES`].
+pub(crate) fn note_code(note: &str) -> Option<&'static str> {
+    NOTES
+        .into_iter()
+        .find(|(_, text)| *text == note)
+        .map(|(code, _)| code)
+}
+
+/// The note a code kept for the next start stands for; nothing for any other value.
+pub(crate) fn note_text(code: &str) -> Option<&'static str> {
+    NOTES
+        .into_iter()
+        .find(|(known, _)| *known == code)
+        .map(|(_, text)| text)
 }
 
 /// A new store's name, from [`STORE_RANDOM`] random bytes.
@@ -294,6 +362,14 @@ fn store_of(database: &str) -> Option<&str> {
         rest.is_empty() || rest.starts_with("::")
     };
     ours.then_some(prefix)
+}
+
+/// Whether the stores named `store` are there: the crypto store's database, which holds
+/// the device's keys (`{store}::matrix-sdk-crypto`). Without it, opening the stores
+/// would make an empty crypto store, with new identity keys for an old device.
+pub(crate) fn stores_exist(names: &[String], store: &str) -> bool {
+    let crypto = format!("{store}::matrix-sdk-crypto");
+    names.contains(&crypto)
 }
 
 /// The databases to delete at start, before any client opens one: ours that do not
@@ -460,10 +536,10 @@ mod tests {
         assert_eq!(target.client_id.as_deref(), Some("01CLIENT"));
 
         // Tokens of another account or device are not this session's.
-        assert!(!back.take_tokens("@bob:example.org", "DEVICEA", tokens("x")));
-        assert!(!back.take_tokens("@alice:example.org", "DEVICEB", tokens("x")));
+        assert!(!back.take_tokens("@bob:example.org", "DEVICEA", tokens("x"), None));
+        assert!(!back.take_tokens("@alice:example.org", "DEVICEB", tokens("x"), None));
         assert!(back.needs_reauth());
-        assert!(back.take_tokens("@alice:example.org", "DEVICEA", tokens("at2")));
+        assert!(back.take_tokens("@alice:example.org", "DEVICEA", tokens("at2"), None));
         back.write(&kv).unwrap();
         let again = read_back(&kv);
         assert!(!again.soft_logout && !again.needs_reauth());
@@ -473,8 +549,9 @@ mod tests {
     #[test]
     fn a_client_id_that_did_not_come_back_is_dropped_from_the_record() {
         let mut record = oauth_record();
+        record.mark_soft_logout();
         assert!(!record.drop_client_id("ANOTHER"));
-        assert!(!record.needs_reauth());
+        assert_eq!(record.target().client_id.as_deref(), Some("01CLIENT"));
         assert!(record.drop_client_id("01CLIENT"));
         assert!(record.needs_reauth());
         assert_eq!(record.target().client_id, None);
@@ -484,7 +561,124 @@ mod tests {
         assert!(read_back(&kv).needs_reauth());
         let mut password = oauth_record();
         password.login = Login::Password;
+        password.mark_soft_logout();
         assert!(!password.drop_client_id("01CLIENT"));
+    }
+
+    /// A login again that did not come back (in a page that is not current) never
+    /// takes the client id and the tokens of a session that runs: renewed meanwhile,
+    /// the record no longer waits for a login again.
+    #[test]
+    fn a_running_session_keeps_its_client_id_and_tokens() {
+        let mut record = oauth_record();
+        assert!(!record.needs_reauth());
+        assert!(!record.drop_client_id("01CLIENT"));
+        assert_eq!(record.target().client_id.as_deref(), Some("01CLIENT"));
+        assert!(record.tokens == Some(tokens("at1")));
+        // Renewed after a soft logout: the same.
+        record.mark_soft_logout();
+        assert!(record.take_tokens("@alice:example.org", "DEVICEA", tokens("at2"), None));
+        assert!(!record.drop_client_id("01CLIENT"));
+        assert!(record.tokens == Some(tokens("at2")) && !record.needs_reauth());
+    }
+
+    /// Tokens are never kept in a login by the browser's record without the client id
+    /// that refreshes them: the running client's is taken with them.
+    #[test]
+    fn refreshed_tokens_come_with_the_running_clients_id() {
+        let mut record = oauth_record();
+        record.mark_soft_logout();
+        assert!(record.drop_client_id("01CLIENT"));
+        // Without one: refused (the record would read as damaged).
+        assert!(!record.take_tokens("@alice:example.org", "DEVICEA", tokens("at2"), None));
+        assert!(record.tokens.is_none());
+        // With the running client's: kept, and the record is sound again.
+        assert!(record.take_tokens(
+            "@alice:example.org",
+            "DEVICEA",
+            tokens("at2"),
+            Some("01RUNNING")
+        ));
+        assert_eq!(record.target().client_id.as_deref(), Some("01RUNNING"));
+        let kv = MemoryKv::default();
+        record.write(&kv).unwrap();
+        assert!(read_back(&kv).tokens == Some(tokens("at2")));
+        // A password login's record has no client id to take.
+        let mut password = oauth_record();
+        password.login = Login::Password;
+        assert!(password.take_tokens("@alice:example.org", "DEVICEA", tokens("x"), None));
+        assert!(password.login == Login::Password);
+    }
+
+    /// A [`Kv`] that refuses to write the record.
+    #[derive(Default)]
+    struct NoRecord(MemoryKv);
+
+    impl Kv for NoRecord {
+        fn get(&self, name: &str) -> Option<String> {
+            self.0.get(name)
+        }
+        fn set(&self, name: &str, value: &str) -> Result<(), Refused> {
+            if name == RECORD {
+                return Err(Refused);
+            }
+            self.0.set(name, value)
+        }
+        fn remove(&self, name: &str) {
+            self.0.remove(name);
+        }
+    }
+
+    #[test]
+    fn a_new_login_keeps_its_record_and_passphrase_together_or_neither() {
+        let kv = MemoryKv::default();
+        write_new(&kv, &oauth_record(), "new-passphrase").unwrap();
+        assert_eq!(kv.get(PASSPHRASE).as_deref(), Some("new-passphrase"));
+        assert!(matches!(read(&kv), Saved::Record(_)));
+
+        // The record cannot be written: the old pair stays as it was.
+        let full = NoRecord::default();
+        full.0.set(RECORD, "old record").unwrap();
+        full.0.set(PASSPHRASE, "old-passphrase").unwrap();
+        assert!(write_new(&full, &oauth_record(), "new-passphrase").is_err());
+        assert_eq!(full.get(PASSPHRASE).as_deref(), Some("old-passphrase"));
+        assert_eq!(full.get(RECORD).as_deref(), Some("old record"));
+        // With no old passphrase, none is left behind.
+        let empty = NoRecord::default();
+        assert!(write_new(&empty, &oauth_record(), "new-passphrase").is_err());
+        assert_eq!(empty.get(PASSPHRASE), None);
+    }
+
+    #[test]
+    fn the_stores_are_there_when_their_crypto_store_is() {
+        let names: Vec<String> = [
+            format!("{STORE}::matrix-sdk-state"),
+            format!("{STORE}::matrix-sdk-crypto"),
+            format!("{OTHER}::matrix-sdk-state"),
+        ]
+        .into();
+        assert!(stores_exist(&names, STORE));
+        // Without its crypto store, a store is not there (its keys are gone).
+        assert!(!stores_exist(&names, OTHER));
+        assert!(!stores_exist(&[], STORE));
+        assert!(!stores_exist(
+            &[format!("{STORE}::matrix-sdk-crypto-meta")],
+            STORE
+        ));
+    }
+
+    #[test]
+    fn only_known_notes_go_over_a_reload() {
+        // Ours, beside the record and the passphrase (in `sessionStorage`).
+        assert!(NOTE.starts_with("mr.") && NOTE != RECORD && NOTE != PASSPHRASE);
+        for note in [LOGGED_OUT_UNTOLD, LOGGED_OUT_EXPIRED] {
+            let code = note_code(note).expect("a known note");
+            assert!(!code.contains(' '));
+            assert_eq!(note_text(code), Some(note));
+        }
+        assert_eq!(note_code("Something else."), None);
+        assert_eq!(note_text("Something else."), None);
+        assert_eq!(note_text(""), None);
     }
 
     #[test]
