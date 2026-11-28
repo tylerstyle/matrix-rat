@@ -474,8 +474,8 @@ The inventory test (step 5) uses this same list, so the two cannot drift apart.
 
 **Esc, by place** (101 strings outside the tests, in 20 files under `src/ui`, name it).
 Today a tap on the backdrop does what Esc does in most popups (`app.rs:4873-4927`), but not
-in all; Esc goes through `close_modal` (`app.rs:3652-3697`), the backdrop through a list of
-its own:
+in all; Esc goes through `close_modal` (`app.rs:3652-3697`; Settings and Keybinds step back
+in their key handlers before it), the backdrop through a list of its own:
 - The backdrop closes the whole popup where Esc steps back one level: New and RoomInfo
   (`close_manage` against `manage_escape`, `app/rooms.rs:996`, `:1010`), Settings while a
   value is typed (`app.rs:3849`), UserInfo with its ban prompt, role chooser or question open
@@ -492,11 +492,22 @@ its own:
   (`ui/help.rs:107-127`), with no close button. One column is about 8 px on a phone.
 
 New in step 5, for the terminal and the browser alike:
-- **The backdrop calls `close_modal()`**, the function Esc calls, instead of its own list;
-  the help and the picture viewer close as now. One difference stays on purpose: UserInfo and
-  OwnProfile ignore a stray tap while they wait for the server, as now (Esc closes UserInfo
-  even then, `app/people.rs:342-353`; a deliberate key is not a stray tap). The wait ends by
-  itself.
+- **Esc, the footer's Esc part and the backdrop go through one function.** `close_modal()`
+  takes over the two step-backs that Esc handles before reaching it today: Settings while a
+  value is typed (`menu.editing = None`, now in `on_modal_key`, `app.rs:3849`) and Keybinds
+  while it captures a key or shows a conflict (back to `EditorStage::Browse`, now in
+  `on_keybinds_key`, `app/keybinds.rs:39`, `:107`); as it stands, `close_modal()` closes both
+  popups whole (`app.rs:3666-3681`). Esc and `HitId::PopupEscape` then always call it. The
+  backdrop replaces its own list (`app.rs:4873-4927`) with the same call, except where a stray
+  tap must not act:
+  - Login, Recovery and Verify keep no backdrop action, as now: a tap beside the popup must
+    not cancel a login, dismiss the recovery key or decline a running emoji verification
+    (`close_modal()` calls `verify_escape()` for Verify, `app.rs:3687`). Their way out without
+    Esc is their own buttons and the footer's Esc part (below), a deliberate tap.
+  - UserInfo and OwnProfile ignore a stray tap while they wait for the server, as now (Esc
+    closes UserInfo even then, `app/people.rs:342-353`; a deliberate key is not a stray tap).
+    The wait ends by itself.
+  The help and the picture viewer close on a backdrop tap as now.
 - **The footer's Esc part is a tap target.** Every popup but the context menu and find in
   room draws its frame through `popup()` (`ui/modal.rs:66-105`, 38 calls in 16 files), and the
   footers there name Esc wherever Esc does something ("Esc close", "Esc cancel", "Esc
@@ -517,8 +528,9 @@ Two tests keep it so, for the terminal and the browser alike. Every action in `k
 `ACTIONS` has a way without the three: a plain default key, the palette, or an entry in a
 short list that names its tap target or says "hidden in the browser" (the list above). And
 for each popup state in a list of fixtures (every `Modal` variant, and each sub-state named
-above), Esc, a backdrop tap and a tap on the footer's Esc part leave the same state (except
-the busy UserInfo and OwnProfile above), and at 40 columns the footer's Esc part is drawn.
+above), Esc and a tap on the footer's Esc part leave the same state; a backdrop tap leaves
+that state too, except on Login, Recovery and Verify (where it does nothing) and on the busy
+UserInfo and OwnProfile (likewise); and at 40 columns the footer's Esc part is drawn.
 
 **The Send button** sits beside the text field, as in the test build. Its label and action
 come from the text target in focus (Send, Log in, Next, Search, …): it sends
@@ -765,9 +777,10 @@ matrix-agy to code. **Claude**: stays with a Claude helper.
    other 3 rows and `NothingHere`'s terminal wording for the browser, ignores the 4
    configuration fields without a row, greys key export and import with the reason.
    Natively it is always the terminal. **agy**
-5. **The inventory's gaps:** "Line break" in the composer menu; the backdrop through
-   `close_modal()`; the footer's Esc part as a tap target (with the help and find in room);
-   the two tests. **agy**
+5. **The inventory's gaps:** "Line break" in the composer menu; `close_modal()` with the
+   Settings and Keybinds step-backs, and Esc, the footer's Esc part and the backdrop through
+   it (no backdrop action on Login, Recovery and Verify); the footer's Esc part as a tap
+   target (with the help and find in room); the two tests. **agy**
 6. **The height refit** of the message view, with its snapshot test. **agy**
 7. **The text field's surface:** `text_focus` (with the room filter, `None` behind popups
    without a text field), `InputEvent::Edit` with its own path (the composer's splice and
@@ -866,6 +879,12 @@ before it was taken in:
   (Details' source view). The busy recovery, the running set-up and the busy login get the
   footer's Esc part as their target (§3). Kept on purpose: a stray tap does not close
   UserInfo or OwnProfile while they wait for the server.
+- **Re-review (Task 86), one high finding, taken in:** routing the backdrop straight into
+  `close_modal()` would have closed Settings and Keybinds whole (Esc steps back there before
+  it reaches `close_modal()`) and let a stray tap cancel a login, dismiss the recovery key or
+  decline a running verification. Now `close_modal()` takes over the two step-backs, and
+  Login, Recovery and Verify keep no backdrop action (their footer's Esc part and buttons are
+  deliberate taps); the test says so (§3).
 - **H3** (the room filter): in `text_focus()` (§3).
 - **H4** (`Edit`): its own path, the composer's splice with the pills, `update_typing`, no
   `attach_pasted`, `None` behind popups without a text field, `FocusText` from the messages,
