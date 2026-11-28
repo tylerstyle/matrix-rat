@@ -540,7 +540,9 @@ fn safe_download_mime(mime: String) -> String {
         "ecmascript",
     ];
     let lower = mime.to_ascii_lowercase();
-    let subtype = lower.split_once('/').map_or(lower.as_str(), |(_, subtype)| subtype);
+    let subtype = lower
+        .split_once('/')
+        .map_or(lower.as_str(), |(_, subtype)| subtype);
     // By its words: "openxmlformats" (a Word file) is no XML that a browser shows.
     let active = subtype
         .split(|c: char| !c.is_ascii_alphanumeric())
