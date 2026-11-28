@@ -17,8 +17,8 @@ use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{
-    Event, EventTarget, RegistrationOptions, ServiceWorkerContainer, ServiceWorkerRegistration,
-    ServiceWorkerUpdateViaCache,
+    Event, EventTarget, RegistrationOptions, ServiceWorker, ServiceWorkerContainer,
+    ServiceWorkerRegistration, ServiceWorkerUpdateViaCache,
 };
 
 use crate::dom;
@@ -39,6 +39,9 @@ thread_local! {
     /// The page's registration, once registered. (Step 18: `showNotification` goes
     /// through it.)
     static REGISTRATION: RefCell<Option<ServiceWorkerRegistration>> = const { RefCell::new(None) };
+    /// The installing worker whose `statechange` is followed, so that `watch` and an
+    /// `updatefound` that both see it attach one listener.
+    static FOLLOWED: RefCell<Option<ServiceWorker>> = const { RefCell::new(None) };
 }
 
 /// Registers the worker, once the app has started; never waited for. Where the browser
@@ -113,26 +116,49 @@ fn on(target: &EventTarget, kind: &str, handler: impl FnMut(Event) + 'static) ->
     Ok(())
 }
 
-/// Follows the registration's new builds: one that waits already (found at this page's
-/// load), and each one found later, once it has installed.
+/// Follows the registration's new builds: one that waits already, one still installing
+/// (found before this page watched, as on a real network, where a build's files take
+/// seconds to come), and each one found later, once it has installed.
 fn watch(registration: &ServiceWorkerRegistration) {
-    look(registration);
+    follow(registration);
     let found = {
         let registration = registration.clone();
-        move |_| {
-            let Some(installing) = registration.installing() else {
-                return;
-            };
-            let registration = registration.clone();
-            // Installed: it waits (or failed, and nothing waits).
-            if on(&installing, "statechange", move |_| look(&registration)).is_err() {
-                dom::log_kind("a new build could not be followed");
-            }
-        }
+        move |_| follow(&registration)
     };
     if on(registration, "updatefound", found).is_err() {
         dom::log_kind("new builds could not be followed");
     }
+}
+
+/// Looks at a build that waits, and follows the one that installs until it waits (or
+/// fails, and nothing waits). Called when the page starts watching and at every
+/// `updatefound`: an installing worker is followed once, whichever comes first, and one
+/// that has moved on to waiting before the event ran is seen by `look`.
+fn follow(registration: &ServiceWorkerRegistration) {
+    look(registration);
+    let Some(installing) = registration.installing() else {
+        return;
+    };
+    let followed = FOLLOWED.with(|followed| {
+        followed.try_borrow().is_ok_and(|followed| {
+            followed
+                .as_ref()
+                .is_some_and(|before| js_sys::Object::is(before.as_ref(), installing.as_ref()))
+        })
+    });
+    if followed {
+        return;
+    }
+    let registration = registration.clone();
+    if on(&installing, "statechange", move |_| look(&registration)).is_err() {
+        dom::log_kind("a new build could not be followed");
+        return;
+    }
+    FOLLOWED.with(|followed| {
+        if let Ok(mut followed) = followed.try_borrow_mut() {
+            *followed = Some(installing);
+        }
+    });
 }
 
 /// A new build waits: the bar offers it.

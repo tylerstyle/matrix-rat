@@ -16,7 +16,9 @@ a few addresses of its own for the checks. On 127.0.0.1 only.
   answer, never cached.
 - /__requests (for the check itself, not the page): the paths asked for since the last
   call, each with its answer's status ("/sw.js 200"), as JSON. /__swap: from now on the
-  next build (another version) is served at the same address.
+  next build (another version) is served at the same address. /__hold_wasm: the build's
+  .wasm is not answered until /__release_wasm (at most 20 seconds), so a new worker is
+  still installing for as long as the check wants.
 - On the other port, /other: an answer for any origin (CORS), never cached.
 """
 
@@ -47,6 +49,13 @@ TYPES = {
 
 state = {"root": Path(root), "requests": []}
 lock = threading.Lock()
+# Open while the build's .wasm is answered; /__hold_wasm closes it, so a worker that
+# installs the build waits for the file (the network of a real visitor), and
+# /__release_wasm opens it again. A request waits at most WASM_WAIT seconds, so a check
+# that forgets to release does not hang for ever.
+wasm_open = threading.Event()
+wasm_open.set()
+WASM_WAIT = 20.0
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -55,7 +64,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def log_request(self, code="-", size="-"):
         path = self.path.split("?", 1)[0]
-        if path not in ("/__requests", "/__swap"):
+        if path not in ("/__requests", "/__swap", "/__hold_wasm", "/__release_wasm"):
             with lock:
                 state["requests"].append(f"{path} {getattr(code, 'value', code)}")
 
@@ -77,6 +86,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         file = (base / path.lstrip("/")).resolve()
         if not file.is_relative_to(base.resolve()) or not file.is_file():
             return self.answer(b"not found", "text/plain", status=404)
+        if file.suffix == ".wasm":
+            wasm_open.wait(WASM_WAIT)
         body = file.read_bytes()
         etag = f'"{hashlib.sha256(body).hexdigest()[:20]}"'
         if self.headers.get("If-None-Match") == etag:
@@ -94,6 +105,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if path == "/__swap":
             with lock:
                 state["root"] = Path(next_root) if next_root else state["root"]
+            return self.answer(b"{}", "application/json")
+        if path == "/__hold_wasm":
+            wasm_open.clear()
+            return self.answer(b"{}", "application/json")
+        if path == "/__release_wasm":
+            wasm_open.set()
             return self.answer(b"{}", "application/json")
         if path == "/frame-check":
             return self.answer(FRAME, "text/html; charset=utf-8")

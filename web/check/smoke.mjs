@@ -617,9 +617,31 @@ if (part("worker")) {
     drawn.push(await page.waitText("Rooms"));
     await server("__requests");
     await server("__swap");
-    // The next page load asks for the worker's file: the next build's.
-    await page.navigate(demoUrl);
-    drawn.push(await page.waitText("Rooms"));
+    // The next build's .wasm is held back, so its worker is still installing while the
+    // pages start to watch it (a real network: the files take seconds to come).
+    await server("__hold_wasm");
+    let installing = null;
+    let midBar = null;
+    try {
+      // The next page load asks for the worker's file: the next build's.
+      await second.navigate(demoUrl);
+      drawn.push(await second.waitText("Rooms"));
+      for (let i = 0; i < 150 && (installing === null || installing.installing === null); i++) {
+        await sleep(100);
+        installing = await second.eval(REGISTRATION);
+      }
+      // This tab starts after the worker's `updatefound`: it finds the worker installing.
+      await page.navigate(demoUrl);
+      drawn.push(await page.waitText("Rooms"));
+      await sleep(500);
+      installing = await page.eval(REGISTRATION);
+      midBar = await page.update();
+    } finally {
+      await server("__release_wasm");
+    }
+    ok("a page that starts while the next build is still installing does not offer it yet",
+      installing?.installing !== null && !installing.waiting && midBar?.button === null,
+      JSON.stringify(installing));
     const offered = async (tab) => {
       let bar = await tab.update();
       for (let i = 0; i < 300 && bar.button === null; i++) {
@@ -634,7 +656,7 @@ if (part("worker")) {
       info(`asked of the server since the swap: ${(await server("__requests")).join(" ")}`);
       info(`the worker's versions: ${workerLog.join("; ")}`);
     }
-    ok("the next build's worker installs and waits, and the bar offers it (both tabs drawn)",
+    ok("the next build's worker installs and waits, and the bar offers it once it has installed (both tabs drawn)",
       offer.shown && offer.text === "Update available, reload?" && offer.button === "Reload" &&
         offer.version === barText(built) && drawn.every(Boolean),
       `${offer.version} | ${offer.text} [${offer.button}]`);
