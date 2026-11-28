@@ -6,6 +6,7 @@ use std::time::Duration;
 use super::{
     App, PathCompleteResult, bump_search_gen, complete_path_field, dropped_single_image_path,
     search_debounce_deadline, take_due_search_debounce, validate_avatar_path,
+    validate_avatar_source,
 };
 use crate::action::{Action, Pane};
 use crate::files::Source;
@@ -1057,6 +1058,7 @@ impl App {
     }
 
     pub(super) fn on_manage_paste(&mut self, full_text: &str, first_line: &str) {
+        let browser = self.platform.is_browser();
         match &mut self.modal {
             Some(Modal::New(popup)) if popup.busy.is_none() => {
                 let search_stage = matches!(popup.stage, Stage::Direct | Stage::Invite);
@@ -1087,11 +1089,16 @@ impl App {
                                 *error = None;
                             }
                         }
+                        // In the browser no pasted text names a file, and the field
+                        // shows the name of the picture picked: files come through
+                        // `on_files`.
+                        SettingSubview::Picture { .. } if browser => {}
                         SettingSubview::Picture {
                             path,
                             focus,
                             error,
                             notice,
+                            ..
                         } => match dropped_single_image_path(full_text) {
                             Ok(Some(dropped)) => {
                                 path.set(dropped);
@@ -2641,6 +2648,7 @@ impl App {
                     focus: 0,
                     error: None,
                     notice: None,
+                    picked: None,
                 });
             }
             RoomSetting::Addresses => {
@@ -2666,6 +2674,7 @@ impl App {
 
     fn on_setting_view_key(&mut self, code: KeyCode, mods: KeyModifiers) {
         let plain = !mods.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        let browser = self.platform.is_browser();
         let Some(Modal::RoomInfo(info)) = &mut self.modal else {
             return;
         };
@@ -2768,6 +2777,7 @@ impl App {
                 focus,
                 error,
                 notice,
+                picked,
             }) => {
                 let stops: &[usize] = if has_avatar {
                     &[0, 1, 2, 3]
@@ -2780,7 +2790,11 @@ impl App {
                     reason = "input events stand in for the terminal's (crate::input)"
                 )]
                 match code {
-                    KeyCode::Tab if mods.is_empty() && *focus == 0 && !path.is_empty() => {
+                    // In the browser the field is the file picker's: nothing to complete
+                    // or type, and Backspace or Delete takes the picture picked off again.
+                    KeyCode::Tab
+                        if mods.is_empty() && *focus == 0 && !path.is_empty() && !browser =>
+                    {
                         self.complete_room_avatar_path();
                     }
                     KeyCode::Tab if mods.is_empty() => {
@@ -2797,6 +2811,13 @@ impl App {
                         let slot = if *focus == 0 { 1 } else { *focus };
                         self.on_setting_slot(slot);
                     }
+                    KeyCode::Backspace | KeyCode::Delete if browser && *focus == 0 => {
+                        path.clear();
+                        *picked = None;
+                        *error = None;
+                        *notice = None;
+                    }
+                    _ if browser => {}
                     _ if *focus == 0 && path.handle_key(code, mods, EditKeys::FULL).changed() => {
                         *error = None;
                         *notice = None;
@@ -3111,6 +3132,7 @@ impl App {
 
     fn submit_room_avatar(&mut self) {
         let limit = self.attach.limit;
+        let browser = self.platform.is_browser();
         let Some(Modal::RoomInfo(info)) = &self.modal else {
             return;
         };
@@ -3119,11 +3141,23 @@ impl App {
             return;
         }
         let room_id = info.room_id.clone();
-        let raw = match &info.setting_view {
-            Some(SettingSubview::Picture { path, .. }) => path.as_str().to_owned(),
+        let (raw, picked) = match &info.setting_view {
+            Some(SettingSubview::Picture { path, picked, .. }) => {
+                (path.as_str().to_owned(), picked.clone())
+            }
             _ => return,
         };
-        let source = match validate_avatar_path(&raw, limit).map(Source::Path) {
+        let checked = if browser {
+            // Nothing picked yet: Set picture (or Enter) opens the picker for one.
+            let Some(source) = picked else {
+                self.pick_files(true, false);
+                return;
+            };
+            validate_avatar_source(&source, limit).map(|()| source)
+        } else {
+            validate_avatar_path(&raw, limit).map(Source::Path)
+        };
+        let source = match checked {
             Ok(source) => source,
             Err(err) => {
                 self.setting_view_error(err);

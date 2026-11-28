@@ -71,7 +71,8 @@ pub use write::{NewFile, write_new};
 #[cfg(any(not(target_family = "wasm"), test))]
 use crate::text::sanitize_line;
 
-/// Asked about once before a download this large starts.
+/// Asked about once before a download this large starts. Also the most the browser
+/// takes of a file to send: there the whole file sits in memory (docs/WEB-PHASE-2.md §4).
 pub const LARGE_FILE: u64 = 100 * 1000 * 1000;
 
 /// Where a file to send comes from: a path on this machine's disk (the terminal: typed,
@@ -120,6 +121,27 @@ impl Source {
 impl From<PathBuf> for Source {
     fn from(path: PathBuf) -> Self {
         Self::Path(path)
+    }
+}
+
+/// A file a shell was given (from the browser's file picker, a paste or a drop), as
+/// [`crate::engine::App::on_files`] takes it.
+pub enum Picked {
+    /// Read: in the browser a [`Source::Bytes`].
+    Read(Source),
+    /// Not read, being larger than [`LARGE_FILE`]: in the browser it would sit in
+    /// memory whole. `App` says why it was not taken; the shell need not read it for
+    /// that.
+    TooLarge { name: String, size: u64 },
+}
+
+/// Hand-written, as [`Source`]: no name, no path.
+impl std::fmt::Debug for Picked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Read(source) => write!(f, "Read({source:?})"),
+            Self::TooLarge { size, .. } => write!(f, "TooLarge({size} bytes)"),
+        }
     }
 }
 

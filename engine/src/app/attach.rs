@@ -1,5 +1,6 @@
 //! Attaching files to a message: dropped or pasted paths, the `/upload` command with
-//! Tab completion, and the files waiting in the composer until Enter sends them.
+//! Tab completion (in the browser: its file picker, and the files it hands over,
+//! `App::on_files`), and the files waiting in the composer until Enter sends them.
 
 use std::collections::HashMap;
 
@@ -316,7 +317,8 @@ impl App {
     }
 
     /// Alt-A and the paperclip: starts an `/upload` command. A draft that is being
-    /// written comes back when the file is chosen, as its caption.
+    /// written comes back when the file is chosen, as its caption. In the browser: its
+    /// file picker, and the draft stays where it is.
     pub(super) fn begin_attach(&mut self) {
         if !self.can_attach() {
             return;
@@ -325,6 +327,10 @@ impl App {
             return;
         };
         self.set_focus(Pane::Composer);
+        if self.platform.is_browser() {
+            self.pick_files(false, true);
+            return;
+        }
         if upload::command_argument(self.composer.text()).is_some() {
             return;
         }
@@ -384,6 +390,12 @@ impl App {
             return false;
         };
         if !self.can_attach() {
+            return true;
+        }
+        // No path names a file in the browser: the command asks for its picker.
+        if self.platform.is_browser() {
+            self.restore_draft();
+            self.pick_files(false, true);
             return true;
         }
         match upload::command_files(argument) {

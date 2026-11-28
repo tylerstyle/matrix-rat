@@ -515,7 +515,9 @@ pub fn draw_own_profile(frame: &mut Frame, app: &mut App, area: Rect, form: &mut
         }
     }
 
-    // Row 5: Avatar file path input.
+    // Row 5: Avatar file path input; in the browser the file picker's field, which a
+    // tap or Enter opens and nothing is typed into.
+    let browser = app.platform.is_browser();
     let r5 = row(inner, 5);
     let (at, path_rect) = field(
         frame,
@@ -526,7 +528,7 @@ pub fn draw_own_profile(frame: &mut Frame, app: &mut App, area: Rect, form: &mut
         false,
         !busy && form.focus == OwnProfilePopup::AVATAR_PATH,
     );
-    cursor = at.or(cursor);
+    cursor = at.filter(|_| !browser).or(cursor);
     if !busy {
         app.hits
             .add(path_rect, HitId::Input(InputTarget::OwnProfileAvatar));
@@ -579,7 +581,14 @@ pub fn draw_own_profile(frame: &mut Frame, app: &mut App, area: Rect, form: &mut
     if inner.height >= 10 && r8.width > 0 {
         frame.render_widget(
             Line::from(Span::styled(
-                truncate("Tab completes image paths, or drop a picture here.", room),
+                truncate(
+                    if browser {
+                        "Tap Avatar file to choose a picture, or drop one here."
+                    } else {
+                        "Tab completes image paths, or drop a picture here."
+                    },
+                    room,
+                ),
                 theme.style(Role::Muted),
             )),
             r8,
@@ -603,6 +612,7 @@ pub fn draw_own_profile(frame: &mut Frame, app: &mut App, area: Rect, form: &mut
                     "Clear display name to reset to your localpart."
                 }
                 OwnProfilePopup::REMOVE_AVATAR => "Enter removes your current profile picture.",
+                _ if browser => "Choose a PNG, JPEG, GIF, WebP or BMP picture.",
                 _ => "Enter PNG, JPEG, GIF, WebP or BMP file path.",
             };
             (hint.to_owned(), Role::Muted)

@@ -89,6 +89,22 @@ impl Chosen {
     }
 }
 
+/// A file from either source, as the composer shows it; or why it cannot be sent (a
+/// path: as [`check`] says). Bytes are taken as they are: only their size is asked, by
+/// whoever takes them.
+pub fn chosen(source: Source) -> Result<Chosen, String> {
+    match source {
+        Source::Path(path) => check(&path),
+        Source::Bytes {
+            ref name, ref data, ..
+        } => Ok(Chosen {
+            name: bytes_name(name),
+            size: data.len() as u64,
+            source,
+        }),
+    }
+}
+
 /// The name of a file given as bytes, safe to show and to send: what the browser says
 /// is only the file's own name, but nothing stops it from carrying a path or control
 /// characters.
@@ -124,6 +140,18 @@ fn unreadable(name: &str, err: &std::io::Error) -> String {
         PermissionDenied => format!("{name} cannot be read (permission denied)"),
         _ => format!("{name} cannot be read"),
     }
+}
+
+/// Why the browser does not take a file of `size` bytes, if it does not: there the whole
+/// file sits in memory (docs/WEB-PHASE-2.md §4), whatever the server takes.
+pub fn too_large_in_memory(name: &str, size: u64) -> Option<String> {
+    (size > LARGE_FILE).then(|| {
+        format!(
+            "{name} is too large: {}, the browser takes up to {}",
+            human_size(size),
+            human_size(LARGE_FILE)
+        )
+    })
 }
 
 /// Why a file of `size` bytes is refused, if it is. `limit` is the server's, if known.
@@ -590,6 +618,15 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_browser_takes_up_to_what_it_keeps_in_memory() {
+        assert_eq!(too_large_in_memory("a", LARGE_FILE), None);
+        assert_eq!(
+            too_large_in_memory("film.mkv", 150_000_000).unwrap(),
+            "film.mkv is too large: 150 MB, the browser takes up to 100 MB"
+        );
+    }
+
+    #[test]
     fn names_of_files_given_as_bytes_are_made_safe() {
         assert_eq!(bytes_name("holiday.jpg"), "holiday.jpg");
         assert_eq!(bytes_name("../../etc/passwd"), "passwd");
@@ -599,6 +636,38 @@ pub(crate) mod tests {
         for nothing in ["", "   ", "dir/", "..", "."] {
             assert_eq!(bytes_name(nothing), "file", "{nothing:?}");
         }
+    }
+
+    #[test]
+    fn bytes_become_a_chip_of_their_name_and_size() {
+        let file = chosen(bytes("../secret/notes.txt", "text/plain", b"hello")).unwrap();
+        assert_eq!((file.name.as_str(), file.size), ("notes.txt", 5));
+        assert_eq!(file.path(), None);
+        // The source keeps what it was given; only what is shown is cleaned.
+        assert!(
+            matches!(&file.source, Source::Bytes { name, .. } if name == "../secret/notes.txt")
+        );
+        // Never the name, nor the content, in a log.
+        assert_eq!(format!("{file:?}"), "Chosen(5 bytes)");
+        assert_eq!(format!("{:?}", file.source), "Bytes(5 bytes)");
+        assert_eq!(
+            format!("{:?}", Source::Path("/home/me/secret.pdf".into())),
+            "Path"
+        );
+        assert_eq!(
+            format!(
+                "{:?}",
+                crate::files::Picked::TooLarge {
+                    name: "secret.mkv".into(),
+                    size: 7
+                }
+            ),
+            "TooLarge(7 bytes)"
+        );
+        assert_eq!(
+            format!("{:?}", crate::files::Picked::Read(file.source)),
+            "Read(Bytes(5 bytes))"
+        );
     }
 
     #[test]
