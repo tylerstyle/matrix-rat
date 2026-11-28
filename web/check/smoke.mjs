@@ -212,6 +212,26 @@ class Page {
     await this.cmd("Input.dispatchKeyEvent", { type: text ? "keyDown" : "rawKeyDown", text, ...common });
     await this.cmd("Input.dispatchKeyEvent", { type: "keyUp", ...common });
   }
+  async tap(x, y, id = 1) {
+    await this.cmd("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x, y, id }] });
+    await sleep(40);
+    await this.cmd("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+  }
+  async longPress(x, y, holdMs = 600, id = 2) {
+    await this.cmd("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x, y, id }] });
+    await sleep(holdMs);
+    await this.cmd("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+  }
+  async swipe(x, startY, endY, steps = 10, id = 3) {
+    await this.cmd("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x, y: startY, id }] });
+    for (let i = 1; i <= steps; i++) {
+      const y = startY + ((endY - startY) * i) / steps;
+      await sleep(15);
+      await this.cmd("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x, y, id }] });
+    }
+    await sleep(15);
+    await this.cmd("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+  }
   title() {
     return this.eval("document.title");
   }
@@ -300,9 +320,26 @@ const demoUrl = new URL("?demo", pageUrl).href;
   await page.key("Escape", "Escape", 27);
   ok("Escape closes it", await page.waitGone("This help"));
 
-  // A chord: Ctrl-P opens the palette (and the browser does not print).
+  // Track defaultPrevented on bubble-phase keydown (after the shell's document listener).
+  // Record the app's exact defaultPrevented decision first, then stop unprevented Ctrl
+  // browser shortcuts (reload, find bar, DevTools inspector) from disrupting the rest of
+  // this test page.
+  await page.eval(`(() => {
+    window.__keys = [];
+    window.addEventListener("keydown", (e) => {
+      window.__keys.push({ key: e.key, ctrl: e.ctrlKey, prevented: e.defaultPrevented });
+      if (!e.defaultPrevented && e.ctrlKey) e.preventDefault();
+    });
+    return true;
+  })()`);
+  const lastKey = () => page.eval("window.__keys.at(-1) ?? null");
+
+  // Chords bound in the browser: Ctrl-P, Ctrl-F and Ctrl-K reach the app with defaultPrevented.
   await page.key("p", "KeyP", 80, 2);
-  ok("Ctrl-P reaches the app: the palette", await page.waitText("Command palette"));
+  const ctrlP = await lastKey();
+  ok("Ctrl-P reaches the app with defaultPrevented: the palette",
+    (await page.waitText("Command palette")) && ctrlP?.prevented === true,
+    `prevented=${ctrlP?.prevented}`);
   // Typed into the palette: "quit" finds no Quit.
   for (const [ch, code, keyCode] of [["q", "KeyQ", 81], ["u", "KeyU", 85], ["i", "KeyI", 73], ["t", "KeyT", 84]]) {
     await page.key(ch, code, keyCode, 0, ch);
@@ -314,11 +351,85 @@ const demoUrl = new URL("?demo", pageUrl).href;
   await page.screenshot("3-palette.png");
   await page.key("Escape", "Escape", 27);
   await page.waitGone("Command palette");
-  // Ctrl-Q reaches the app, which does not quit in the browser.
+
+  await page.key("f", "KeyF", 70, 2);
+  const ctrlF = await lastKey();
+  ok("Ctrl-F reaches the app with defaultPrevented: find in room",
+    (await page.waitText("Enter older")) && ctrlF?.prevented === true,
+    `prevented=${ctrlF?.prevented}`);
+  await page.key("Escape", "Escape", 27);
+  await page.waitGone("Enter older");
+
+  // Paste reaches the composer while the grid takes keys (focus is on the composer).
+  // Ctrl-V itself must not be prevented so the browser fires the paste event.
+  await page.key("v", "KeyV", 86, 2);
+  const ctrlV = await lastKey();
+  ok("Ctrl-V stays the browser's (default not prevented)", ctrlV?.prevented === false,
+    `prevented=${ctrlV?.prevented}`);
+  const pasteResult = await page.eval(`(() => {
+    const dt = new DataTransfer();
+    dt.setData("text/plain", "pasted-from-smoke");
+    const ev = new ClipboardEvent("paste", { clipboardData: dt, bubbles: true, cancelable: true });
+    document.dispatchEvent(ev);
+    return ev.defaultPrevented;
+  })()`);
+  const pasted = await page.waitText("pasted-from-smoke", 5000);
+  ok("paste reaches the composer", pasted && pasteResult === true, `prevented=${pasteResult}`);
+  // Ctrl-Shift-C (DevTools inspector) must stay the browser's and NOT clear the draft.
+  await page.key("C", "KeyC", 67, 2 | 8);
+  const ctrlShiftC = await lastKey();
+  await sleep(150);
+  ok("Ctrl-Shift-C stays the browser's and keeps the draft",
+    ctrlShiftC?.prevented === false && (await page.text()).includes("pasted-from-smoke"),
+    `prevented=${ctrlShiftC?.prevented}`);
+  // Clear the draft with Ctrl-C (which is bound while the draft is non-empty).
+  await page.key("c", "KeyC", 67, 2);
+  const ctrlC = await lastKey();
+  ok("Ctrl-C clears a non-empty draft",
+    (await page.waitGone("pasted-from-smoke", 5000)) && ctrlC?.prevented === true,
+    `prevented=${ctrlC?.prevented}`);
+  // Ctrl-Shift-K (Firefox Web Console) must stay the browser's and NOT focus the filter.
+  await page.key("K", "KeyK", 75, 2 | 8);
+  const ctrlShiftK = await lastKey();
+  ok("Ctrl-Shift-K stays the browser's (default not prevented)",
+    ctrlShiftK?.prevented === false,
+    `prevented=${ctrlShiftK?.prevented}`);
+
+  await page.key("k", "KeyK", 75, 2);
+  const ctrlK = await lastKey();
+  for (const [ch, code, keyCode] of [["r", "KeyR", 82], ["u", "KeyU", 85], ["s", "KeyS", 83], ["t", "KeyT", 84]]) {
+    await page.key(ch, code, keyCode, 0, ch);
+  }
+  const filtered = await page.waitFor((t) => t.includes("rust") && !t.includes("off-topic"), "room filter narrowed to rust", 5000);
+  ok("Ctrl-K reaches the app with defaultPrevented: room filter",
+    filtered && ctrlK?.prevented === true,
+    `prevented=${ctrlK?.prevented}`);
+  await page.key("Escape", "Escape", 27);
+  await page.waitText("off-topic");
+
+  // Chords the browser keeps: Ctrl-G (hidden SearchEverywhere), Ctrl-R (reload), Ctrl-Q (hidden Quit).
+  await page.key("g", "KeyG", 71, 2);
+  const ctrlG = await lastKey();
+  await sleep(250);
+  const afterG = await page.text();
+  ok("Ctrl-G stays the browser's (default not prevented, no search all rooms)",
+    ctrlG?.prevented === false && !afterG.includes("Search all rooms"),
+    `prevented=${ctrlG?.prevented}`);
+
+  await page.key("r", "KeyR", 82, 2);
+  const ctrlR = await lastKey();
+  await sleep(250);
+  ok("Ctrl-R stays the browser's (default not prevented)",
+    ctrlR?.prevented === false && (await page.text()).includes("Rooms"),
+    `prevented=${ctrlR?.prevented}`);
+
   await page.key("q", "KeyQ", 81, 2);
-  await sleep(500);
+  const ctrlQ = await lastKey();
+  await sleep(300);
   const still = await page.overlay();
-  ok("Ctrl-Q does not close the app", !still.shown && (await page.text()).includes("Rooms"));
+  ok("Ctrl-Q stays the browser's and does not close the app",
+    ctrlQ?.prevented === false && !still.shown && (await page.text()).includes("Rooms"),
+    `prevented=${ctrlQ?.prevented}`);
 
   // "Allow notifications" in the settings asks the browser, inside the click.
   await page.eval(`(() => { window.__asked = [];
@@ -336,9 +447,20 @@ const demoUrl = new URL("?demo", pageUrl).href;
   const asked = await page.eval("window.__asked");
   ok("Allow notifications asks the browser, inside the click", !!allow && asked.length === 1 && asked[0] === true,
     allow ? `asked ${asked.length} time(s), in the gesture: ${asked.join(", ") || "-"}` : "no Allow in the settings");
+  // What the browser answered is in the row. (A headless browser has nobody to ask: its
+  // answer is whatever `Notification.permission` says now.)
+  const permission = await page.eval("Notification.permission");
+  if (permission === "default") {
+    ok("not answered: the row still offers Allow", (await page.text()).includes("Allow notifications"), permission);
+  } else {
+    const said = permission === "granted" ? "allowed" : "blocked";
+    const shown = await page.waitText(said, 5000);
+    ok(`the browser's answer reaches the row: ${said}, and Allow is gone`,
+      shown && !(await page.text()).includes("Allow notifications"), `Notification.permission is ${permission}`);
+  }
   await page.screenshot("3-settings.png");
   await page.key("Escape", "Escape", 27);
-  await page.waitGone("Allow notifications");
+  await page.waitGone("Notification keywords");
 
   // A click on a room in the room list (its first 25 columns) opens it.
   const target = ["design", "off-topic", "nixos", "bob"];
@@ -367,22 +489,113 @@ const demoUrl = new URL("?demo", pageUrl).href;
   const back = await page.waitGeometry((x) => x.columns === g.columns && x.rows === g.rows && fits(x));
   ok("and back", back.columns === g.columns && back.rows === g.rows && fits(back), sizeNote(back));
 
-  // The wheel over the messages scrolls them: in a small window, where the messages of
-  // #rust do not fit.
+  // The wheel over the messages scrolls them in pixel mode (deltaMode === 0): in a small
+  // window, where the messages of #rust do not fit.
   await page.size(720, 420);
   const small = await page.waitGeometry((x) => x.rows < 24 && fits(x));
   const rust = await page.find(" rust", 0, 25);
   if (rust) await page.click(rust[0] + small.cellW * 2, rust[1]);
   await page.waitFor((t) => t.split("\n")[0].includes("#rust"), "#rust opened");
   await sleep(300);
+  await page.eval(`(() => {
+    window.__wheels = [];
+    document.getElementById("term").addEventListener("wheel", (e) => {
+      window.__wheels.push({ mode: e.deltaMode, dy: e.deltaY, prevented: e.defaultPrevented });
+    });
+    return true;
+  })()`);
   const before = await page.text();
   const [x, y] = [small.term.left + small.columns * small.cellW * 0.7, small.term.top + small.rows * small.cellH * 0.4];
   for (let i = 0; i < 3; i++) {
     await page.cmd("Input.dispatchMouseEvent", { type: "mouseWheel", x, y, deltaX: 0, deltaY: -100 });
   }
   const scrolled = await page.waitFor((t) => t !== before, "the messages to scroll", 5000);
-  ok("the wheel reaches the app: the messages scroll", scrolled, sizeNote(small));
+  const wheels = await page.eval("window.__wheels");
+  const pixelWheel = wheels.length >= 3 && wheels.every((w) => w.mode === 0 && w.prevented === true);
+  ok("the wheel in pixel mode scrolls the messages", scrolled && pixelWheel,
+    `${sizeNote(small)}, ${wheels.length} events, mode=${wheels[0]?.mode ?? "-"}`);
   await page.screenshot("6-wheel.png");
+}
+
+// --- 2b. Touch: tap selects, long press opens context menu, swipe scrolls, page fixed --
+
+{
+  const page = await Page.open("touch", demoUrl, 720, 420);
+  await page.cmd("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 2 });
+  await page.waitText("Rooms");
+  const g = await page.waitGeometry((x) => x.rows > 0 && fits(x));
+
+  const css = await page.eval(`(() => {
+    const term = getComputedStyle(document.getElementById("term"));
+    const body = getComputedStyle(document.body);
+    return { touchAction: term.touchAction, overscroll: body.overscrollBehavior };
+  })()`);
+  ok("CSS locks overscroll and keeps pinch-zoom on #term",
+    css.touchAction === "pinch-zoom" && css.overscroll === "none",
+    `touch-action=${css.touchAction}, overscroll=${css.overscroll}`);
+
+  // Tap on #rust in the room list opens it.
+  const rust = await page.find(" rust", 0, 25);
+  if (rust) await page.tap(rust[0] + g.cellW * 2, rust[1], 1);
+  const openedRust = !!rust && (await page.waitFor((t) => t.split("\n")[0].includes("#rust"), "#rust tapped open"));
+
+  // Find a visible message line in the timeline (to the right of the sidebar) and tap it to select.
+  const msgPoint = await page.eval(`(() => {
+    const g = ${GRID}; if (!g) return null;
+    const rows = [...g.children];
+    for (let r = 3; r < rows.length - 5; r++) {
+      const cells = [...rows[r].children];
+      for (let c = 26; c < cells.length - 4; c++) {
+        if ((cells[c].textContent || "").trim().length > 0) {
+          const rect = cells[c].getBoundingClientRect();
+          return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2, row: r, col: c,
+            bg: getComputedStyle(cells[c]).backgroundColor };
+        }
+      }
+    }
+    return null;
+  })()`);
+  let selected = false;
+  if (msgPoint) {
+    await page.tap(msgPoint.x, msgPoint.y, 2);
+    for (let i = 0; i < 30; i++) {
+      await sleep(100);
+      const nowBg = await page.eval(`(() => {
+        const g = ${GRID};
+        const cell = g?.children[${msgPoint.row}]?.children[${msgPoint.col}];
+        return cell ? getComputedStyle(cell).backgroundColor : null;
+      })()`);
+      if (nowBg && nowBg !== msgPoint.bg) {
+        selected = true;
+        break;
+      }
+    }
+  }
+  ok("touch tap selects a room and a message", openedRust && selected,
+    msgPoint ? `row ${msgPoint.row} col ${msgPoint.col}` : "no message cell");
+
+  // Long press (600 ms) on the message opens the context menu.
+  const beforeMenu = await page.text();
+  if (msgPoint) {
+    await page.longPress(msgPoint.x, msgPoint.y, 600, 3);
+  }
+  const menuOpened = !!msgPoint && (await page.waitFor((t) => t.includes("Reply") && t.includes("Copy"), "context menu after long press", 5000));
+  ok("touch long press opens the context menu", menuOpened);
+  await page.screenshot("6b-long-press.png");
+  await page.key("Escape", "Escape", 27);
+  await page.waitFor((t) => t === beforeMenu, "context menu closed", 5000);
+
+  // Vertical swipe down scrolls toward older messages while the page never scrolls.
+  const beforeSwipe = await page.text();
+  const swipeX = g.term.left + g.columns * g.cellW * 0.7;
+  const startY = g.term.top + g.rows * g.cellH * 0.25;
+  const endY = startY + g.cellH * 8;
+  await page.swipe(swipeX, startY, endY, 10, 4);
+  const swiped = await page.waitFor((t) => t !== beforeSwipe, "messages to scroll on swipe", 5000);
+  const offset = await page.eval("({ x: window.scrollX, y: window.scrollY })");
+  ok("touch swipe scrolls the messages and keeps page scroll offset at 0",
+    swiped && offset.x === 0 && offset.y === 0,
+    `scroll=(${offset.x},${offset.y})`);
 }
 
 // --- 3. In a frame: refused ----------------------------------------------------------
@@ -431,7 +644,76 @@ const demoUrl = new URL("?demo", pageUrl).href;
   ok("and back to dark", again === dark, again);
 }
 
-// --- 5. Files in the shell (step 16): picker, drop, paste, too-large, download -------
+// --- 5. The browser's answer about notifications, links and copy (step 18, part 1) ----
+
+const keyC = (page) => page.key("c", "KeyC", 67, 0, "c");
+
+{
+  // Granted: the answer is in the row, and a reload finds it already (nothing is asked
+  // again).
+  const page = await Page.open("granted", demoUrl);
+  await page.waitText("Rooms");
+  await page.key("F2", "F2", 113);
+  const allow = (await page.waitText("Allow notifications")) ? await page.find("Allow notifications") : null;
+  ok("not asked yet: the settings offer Allow", !!allow);
+  await send("Browser.grantPermissions", {
+    permissions: ["notifications"], origin: new URL(pageUrl).origin, browserContextId: page.browserContextId,
+  });
+  if (allow) await page.click(allow[0], allow[1]);
+  const said = await page.waitText("allowed", 5000);
+  ok("allowed: the row says so, and Allow is gone", said && !(await page.text()).includes("Allow notifications"));
+  await page.screenshot("9-allowed.png");
+  await page.navigate(demoUrl);
+  await page.waitText("Rooms");
+  await page.key("F2", "F2", 113);
+  const again = await page.waitText("allowed", 5000);
+  ok("after a reload the row already says allowed, with nothing to ask",
+    again && !(await page.text()).includes("Allow notifications"));
+}
+
+{
+  // A browser without notifications (an iPhone's tab): said, nothing to ask.
+  const page = await Page.open("no-notifications", null);
+  await page.cmd("Page.addScriptToEvaluateOnNewDocument", { source: "delete window.Notification;" });
+  await page.navigate(demoUrl);
+  await page.waitText("Rooms");
+  await page.key("F2", "F2", 113);
+  const said = await page.waitText("not available", 5000);
+  ok("without the Notification API: the row says not available, with no Allow",
+    said && !(await page.text()).includes("Allow notifications"));
+  await page.screenshot("10-no-notifications.png");
+}
+
+{
+  // Copy where the page has no clipboard (plain http, not a secure context).
+  const plain = new URL(demoUrl);
+  plain.hostname = "plain.test";
+  const page = await Page.open("plain-http", plain.href);
+  await page.waitText("Rooms");
+  const none = await page.eval("!window.isSecureContext && navigator.clipboard === undefined");
+  ok("plain http: the page has no clipboard", none === true);
+  await page.key("ArrowUp", "ArrowUp", 38);
+  await keyC(page);
+  ok("no clipboard: the app says it could not copy", await page.waitText("Could not copy", 5000));
+  ok("and the console names the kind only", consoleLines.some((line) => line.includes("matrix-rat: no clipboard here")));
+  await page.screenshot("11-no-clipboard.png");
+}
+
+{
+  // Copy that the browser refuses.
+  const page = await Page.open("refused-copy", demoUrl);
+  await page.waitText("Rooms");
+  await page.eval(`Object.defineProperty(navigator, "clipboard", { configurable: true, value: {
+    writeText: () => Promise.reject(new DOMException("secret-clipboard-reason", "NotAllowedError")) } }); true`);
+  await page.key("ArrowUp", "ArrowUp", 38);
+  await keyC(page);
+  ok("a refused copy: the app says it could not copy", await page.waitText("Could not copy", 5000));
+  ok("and the console names the kind, not the reason",
+    consoleLines.some((line) => line.includes("matrix-rat: the browser refused to copy")) &&
+    !consoleLines.some((line) => line.includes("secret-clipboard-reason") || line.includes("NotAllowedError")));
+}
+
+// --- 6. Files in the shell (step 16): picker, drop, paste, too-large, download -------
 
 if (fixturesDir) {
   const page = await Page.open("files", demoUrl);
@@ -468,7 +750,7 @@ if (fixturesDir) {
   const avatarPath = join(fixturesDir, "avatar.png");
   const hugePath = join(fixturesDir, "huge.bin");
 
-  // 5a. Clicking the paperclip opens the hidden file picker inside the gesture;
+  // 6a. Clicking the paperclip opens the hidden file picker inside the gesture;
   // DOM.setFileInputFiles attaches multiple files to the composer.
   const clip = await page.find("📎");
   const chooser1P = waitEvent("Page.fileChooserOpened", (d) => d.sessionId === page.sessionId);
@@ -489,7 +771,7 @@ if (fixturesDir) {
     pickedBoth && chooser1?.mode === "selectMultiple" && pick1?.active === true &&
       pick1?.accept === null && pick1?.multiple === true,
     chooser1 ? `mode=${chooser1.mode}, accept=${pick1?.accept}, active=${pick1?.active}` : "no chooser");
-  await page.screenshot("9-files-attached.png");
+  await page.screenshot("12-files-attached.png");
 
   // Send the attached chips in the demo so the composer clears, then pick hello.txt a
   // second time to verify `input.value = ""` lets the same file trigger `change` again.
@@ -510,7 +792,7 @@ if (fixturesDir) {
   ));
   ok("file picker: picking the same file a second time still attaches it", repicked);
 
-  // 5b. Cancelling the picker leaves the app and existing chips untouched, and the picker
+  // 6b. Cancelling the picker leaves the app and existing chips untouched, and the picker
   // opens cleanly again afterwards.
   const beforeCancel = await page.text();
   const chooser3P = waitEvent("Page.fileChooserOpened", (d) => d.sessionId === page.sessionId);
@@ -530,7 +812,7 @@ if (fixturesDir) {
   await page.key("Backspace", "Backspace", 8);
   await page.waitGone("✕", 5000);
 
-  // 5c. Avatar picker: opens with accept="image/*" and multiple=false inside the gesture.
+  // 6c. Avatar picker: opens with accept="image/*" and multiple=false inside the gesture.
   await page.key("F2", "F2", 113);
   const profileRow = (await page.waitText("Profile")) ? await page.find("Profile") : null;
   if (profileRow) await page.click(profileRow[0], profileRow[1]);
@@ -553,7 +835,7 @@ if (fixturesDir) {
   await page.key("Escape", "Escape", 27);
   await page.waitGone("Avatar file");
 
-  // 5d. Drop of a file (dragover + drop): non-file dragover ignored, file dragover
+  // 6d. Drop of a file (dragover + drop): non-file dragover ignored, file dragover
   // prevented with dropEffect="copy", drop attaches chip in composer.
   const dropResult = await page.eval(`(() => {
     const term = document.getElementById('term');
@@ -591,33 +873,37 @@ if (fixturesDir) {
       dropResult.dropEffects.includes("copy") && dropResult.dropPrevented,
     JSON.stringify(dropResult));
 
-  // 5e. Paste of a file: text-only paste is NOT prevented (left for step 13); an unnamed
-  // pasted PNG image IS prevented and attached under fallback name "image.png".
-  const pasteResult = await page.eval(`(() => {
+  // 6e. Paste: text-only paste goes to the composer (step 13); a paste carrying a file
+  // (even with accompanying text/plain) attaches only the file as a chip (step 16).
+  const textPastePrevented = await page.eval(`(() => {
     const textDt = new DataTransfer();
-    textDt.setData('text/plain', 'plain pasted text');
+    textDt.setData('text/plain', 'plain-pasted-text');
     const textPaste = new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: textDt });
     document.dispatchEvent(textPaste);
-
+    return textPaste.defaultPrevented;
+  })()`);
+  const textPasted = await page.waitText("plain-pasted-text", 5000);
+  await page.key("c", "KeyC", 67, 2); // Ctrl-C clears draft
+  await page.waitGone("plain-pasted-text", 5000);
+  const filePastePrevented = await page.eval(`(() => {
     const fileDt = new DataTransfer();
     const png = Uint8Array.from(atob('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII='), c => c.charCodeAt(0));
     fileDt.items.add(new File([png], '', { type: 'image/png' }));
+    fileDt.setData('text/plain', 'file-name-must-not-paste');
     const filePaste = new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: fileDt });
     document.dispatchEvent(filePaste);
-    return {
-      textPastePrevented: textPaste.defaultPrevented,
-      filePastePrevented: filePaste.defaultPrevented,
-    };
+    return filePaste.defaultPrevented;
   })()`);
   const pastedShown = await page.waitFor(
     (t) => t.includes("image.png") && t.includes("✕"),
     "pasted image.png chip",
   );
-  ok("paste: unnamed pasted picture attaches as image.png; text-only paste untouched",
-    pastedShown && !pasteResult.textPastePrevented && pasteResult.filePastePrevented,
-    JSON.stringify(pasteResult));
+  const leakedText = (await page.text()).includes("file-name-must-not-paste");
+  ok("paste: text-only paste reaches composer; file paste attaches image.png without pasting text",
+    textPasted && textPastePrevented && pastedShown && filePastePrevented && !leakedText,
+    `text=${textPasted}, file=${pastedShown}, leakedText=${leakedText}`);
 
-  // 5f. Too-large file (>100 MB): named in UI as too large, NEVER read (0 arrayBuffer calls).
+  // 6f. Too-large file (>100 MB): named in UI as too large, NEVER read (0 arrayBuffer calls).
   await page.eval("window.__reads = []");
   const hugeChooserP = waitEvent("Page.fileChooserOpened", (d) => d.sessionId === page.sessionId);
   await page.key("a", "KeyA", 65, 1); // Alt-A
@@ -633,7 +919,7 @@ if (fixturesDir) {
   ok("too-large file (picker): named as too large and never read",
     hugeToast && hugeReads.length === 0,
     `reads=${hugeReads.length}`);
-  await page.screenshot("10-too-large.png");
+  await page.screenshot("13-too-large.png");
 
   // Also check a synthetic >100 MB dropped file (150 MB) is refused without reading.
   await page.eval(`(() => {
@@ -653,7 +939,7 @@ if (fixturesDir) {
     `reads=${giantReads.length}`);
 }
 
-// 5g. Download caught via CDP Browser.setDownloadBehavior: filename, exact binary bytes,
+// 6g. Download caught via CDP Browser.setDownloadBehavior: filename, exact binary bytes,
 // and delayed URL.revokeObjectURL after the download starts.
 if (downloadsDir) {
   const targetUrl = downloadDemoUrl || demoUrl;

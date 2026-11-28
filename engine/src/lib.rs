@@ -121,7 +121,7 @@ pub mod engine {
     pub use crate::matrix::{
         MatrixEvent, MatrixHandle, Notice, SecretStoreMode, WorkerOptions, spawn_with,
     };
-    pub use crate::notify::{DueReminder, NotifyIcon, NotifyMode};
+    pub use crate::notify::{DueReminder, NotificationPermission, NotifyIcon, NotifyMode};
     pub use crate::paths::Paths;
     pub use crate::platform::Platform;
     pub use crate::probes::{NothingHere, Probes};

@@ -22,8 +22,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use matrix_rat_engine::engine::{
-    App, ColorScheme, Config, InputEvent, Instant, MissedTickBehavior, NothingHere, OsRequest,
-    Picked, Platform, Storage, draw, interval, sleep_until,
+    App, ColorScheme, Config, InputEvent, Instant, KeyEvent, MissedTickBehavior, NothingHere,
+    NotificationPermission, OsRequest, Picked, Platform, Storage, draw, interval, sleep_until,
 };
 use ratzilla::CellSized;
 use ratzilla::DomBackend;
@@ -51,6 +51,12 @@ pub(crate) enum Work {
     Scheme(ColorScheme),
     /// Files from the picker, a paste or a drop: `App::on_files`.
     Files(Vec<Picked>),
+    /// A link could not be opened: the app says so.
+    OpenRefused,
+    /// The text could not be put on the clipboard: the app says so.
+    CopyFailed,
+    /// The browser answered the question about notifications.
+    NotificationPermission(NotificationPermission),
 }
 
 /// What the app asked for during a piece of work, carried out once it is no longer
@@ -65,7 +71,8 @@ struct Effects {
 
 impl Effects {
     fn take(app: &mut App) -> Self {
-        // Step 18: notifications while the app is open. Taken all the same, as the
+        // Step 18 (part 2): notifications while the app is open, shown with the service
+        // worker (step 17) once the app has them allowed. Taken all the same, as the
         // terminal's loop does each turn: it also asks for the senders' avatars.
         let _ = app.take_notices_with_icons();
         Self {
@@ -135,6 +142,9 @@ impl Shell {
         // do (Quit, Suspend, the editor, the players, search everywhere, …) and the
         // settings that mean nothing here, and words the rest for it.
         app.set_platform(Platform::Browser);
+        // What the browser says about notifications, asked of nobody: only a tap on
+        // "Allow notifications" asks.
+        app.on_notification_permission(dom::notification_permission());
         // The browser reports Shift-Enter and every modifier.
         app.set_keyboard_enhanced(true);
         // The demo, as `matrix-rat --demo`: nothing it changes is written (the
@@ -180,6 +190,11 @@ impl Shell {
         &self.files
     }
 
+    /// Whether the app handles `key` in its current screen (docs/WEB-PHASE-2.md §2).
+    pub(crate) fn binds(&self, key: KeyEvent) -> bool {
+        self.app.try_borrow().is_ok_and(|app| app.binds(key))
+    }
+
     /// Does `work` now, or, if other work is under way (a DOM call of its effects fired
     /// this event), right after it.
     pub(crate) fn run(self: &Rc<Self>, work: Work) {
@@ -209,7 +224,15 @@ impl Shell {
             let effects = {
                 let mut app = self.app.borrow_mut();
                 match work {
-                    Work::Input(event) => app.on_event(event),
+                    Work::Input(event) => {
+                        // The permission may have been changed in the browser's own
+                        // settings while another window had the focus.
+                        let gained = matches!(event, InputEvent::FocusGained);
+                        app.on_event(event);
+                        if gained {
+                            app.on_notification_permission(dom::notification_permission());
+                        }
+                    }
                     Work::Tick => app.on_tick(),
                     // Each does its search only if its deadline has come.
                     Work::Deadlines => {
@@ -219,6 +242,11 @@ impl Shell {
                     }
                     Work::Scheme(scheme) => app.on_color_scheme(scheme),
                     Work::Files(files) => app.on_files(files),
+                    Work::OpenRefused => app.on_open_refused(),
+                    Work::CopyFailed => app.on_copy_failed(),
+                    Work::NotificationPermission(permission) => {
+                        app.on_notification_permission(permission);
+                    }
                 }
                 Effects::take(&mut app)
             };
@@ -335,16 +363,25 @@ impl Shell {
     }
 
     /// Does what the app asked: links, the clipboard, the title, the end.
-    fn carry_out(&self, effects: Effects) {
+    fn carry_out(self: &Rc<Self>, effects: Effects) {
         for request in effects.requests {
             match request {
-                OsRequest::Open(target) => dom::open(&target),
+                OsRequest::Open(target) => {
+                    if !dom::open(&target) {
+                        self.run(Work::OpenRefused);
+                    }
+                }
                 OsRequest::RaiseWindow(_) => dom::raise(),
                 // There is no cache of icon files in the browser.
                 OsRequest::ClearNoticeIcons => {}
                 // "Allow notifications" in the settings: asked now, inside the key or
                 // the tap that chose it.
-                OsRequest::RequestNotificationPermission => dom::ask_notifications(),
+                OsRequest::RequestNotificationPermission => {
+                    let weak = Rc::downgrade(self);
+                    dom::ask_notifications(move |permission| {
+                        run_from(&weak, Work::NotificationPermission(permission));
+                    });
+                }
                 // Hidden `<input type="file">`, opened inside this gesture (`accept="image/*"`
                 // for pictures only, `multiple`); chosen files come back via `Work::Files`.
                 OsRequest::PickFiles {
@@ -359,7 +396,10 @@ impl Shell {
             }
         }
         if let Some(text) = effects.copy {
-            dom::copy(&text);
+            let weak = Rc::downgrade(self);
+            dom::copy(&text, move || {
+                run_from(&weak, Work::CopyFailed);
+            });
         }
         if let Some(title) = effects.title {
             dom::set_title(&title);

@@ -437,6 +437,8 @@ pub struct PaletteContext {
     pub room_previews: bool,
     pub link_previews: crate::config::LinkPreviews,
     pub notifications: bool,
+    /// What the browser said about showing them (`Platform::Browser` only).
+    pub notification_permission: crate::notify::NotificationPermission,
     pub download_dir: String,
     /// What the settings show for the audio player.
     pub audio_player: String,
@@ -516,6 +518,7 @@ impl std::fmt::Debug for PaletteContext {
             .field("room_previews", &self.room_previews)
             .field("link_previews", &self.link_previews)
             .field("notifications", &self.notifications)
+            .field("notification_permission", &self.notification_permission)
             .field("recording", &self.recording)
             .field("can_play_voice_note", &self.can_play_voice_note)
             .field("playing_voice_note", &self.playing_voice_note)
@@ -2143,11 +2146,14 @@ fn collect_settings(ctx: &PaletteContext, out: &mut Vec<Entry>) {
         SettingItem {
             target: Target::Action(Action::Setting(Setting::Notifications)),
             title: Setting::Notifications.label(),
-            hint: Some(if ctx.platform.is_browser() && ctx.notifications {
-                "browser".to_owned()
-            } else {
-                switch(ctx.notifications)
-            }),
+            hint: Some(
+                crate::notify::setting_label(
+                    ctx.platform,
+                    ctx.notifications,
+                    ctx.notification_permission,
+                )
+                .to_owned(),
+            ),
             aliases: if ctx.platform.is_browser() {
                 &[
                     "toggle notifications",
@@ -2472,6 +2478,7 @@ mod tests {
             room_previews: true,
             link_previews: crate::config::LinkPreviews::Off,
             notifications: true,
+            notification_permission: crate::notify::NotificationPermission::Default,
             download_dir: "~/Downloads".to_owned(),
             audio_player: "auto: mpv".to_owned(),
             audio_recorder: "auto: pw-record + opusenc".to_owned(),

@@ -17,6 +17,7 @@ use crate::modal::{
     EMOJI_CELL, EmojiPicker, IgnoredUsersPopup, LoginForm, Modal, Pick, PinnedPopup,
     ReasonConfirmKind, ReasonConfirmPopup, RecoveryForm, ReportForm, Setting, SettingsMenu,
 };
+use crate::notify::NotificationPermission;
 use crate::text::{sanitize, sanitize_line, truncate, width};
 use crate::theme::{Role, Theme};
 
@@ -253,6 +254,26 @@ pub(super) fn button(frame: &mut Frame, theme: &Theme, rect: Rect, label: &str, 
     frame.render_widget(Line::from(Span::styled(label.to_owned(), style)), rect);
 }
 
+/// What the selected row does, for the bottom of the settings. In the browser the
+/// notifications row also says what the browser answered.
+fn settings_hint(app: &App, setting: Setting) -> &'static str {
+    if setting != Setting::Notifications || !app.platform.is_browser() {
+        return setting.hint_for(app.platform);
+    }
+    match app.notification_permission {
+        NotificationPermission::Default => setting.hint_for(app.platform),
+        NotificationPermission::Granted => {
+            "Browser notifications while the app is open. Allowed by this browser."
+        }
+        NotificationPermission::Denied => {
+            "Notifications are blocked in this browser. Allow them in the browser's site settings."
+        }
+        NotificationPermission::Unavailable => {
+            "This browser does not offer notifications here (on iPhone, add the app to the Home Screen)."
+        }
+    }
+}
+
 fn settings(frame: &mut Frame, app: &mut App, area: Rect, menu: &mut SettingsMenu) {
     /// Room for the longest label ("Notification keywords") and a space.
     const LABEL: u16 = 22;
@@ -392,14 +413,31 @@ fn settings(frame: &mut Frame, app: &mut App, area: Rect, menu: &mut SettingsMen
             | Setting::RoomPreviews
             | Setting::KeepNotes
             | Setting::Notifications => {
-                // "on", or what is on: "3 months" of search history, "browser" in the browser.
-                let on = value != "off";
-                let role = if on { Role::StatusOk } else { Role::Muted };
-                let dot = if on { "● " } else { "○ " };
-                let state = format!("{dot}{value}");
+                // "on", or what is on: "3 months" of search history. In the browser the
+                // notifications say what it allowed: only "allowed" is on.
+                let browser_notify = setting == Setting::Notifications && app.platform.is_browser();
+                let permission = app.notification_permission;
+                let (dot, role) = if browser_notify {
+                    let asked = app.notify_mode != crate::notify::NotifyMode::Off;
+                    match permission {
+                        NotificationPermission::Granted if asked => ("● ", Role::StatusOk),
+                        NotificationPermission::Denied if asked => ("○ ", Role::Error),
+                        NotificationPermission::Granted
+                        | NotificationPermission::Denied
+                        | NotificationPermission::Default
+                        | NotificationPermission::Unavailable => ("○ ", Role::Muted),
+                    }
+                } else if value != "off" {
+                    ("● ", Role::StatusOk)
+                } else {
+                    ("○ ", Role::Muted)
+                };
+                let state = truncate(&format!("{dot}{value}"), room);
                 let state_w = width(&state);
                 spans.push(Span::styled(state, theme.style(role)));
-                if setting == Setting::Notifications && app.platform.is_browser() {
+                // Only until the browser has answered: after that the settings say what
+                // it answered, and there is nothing to ask.
+                if browser_notify && permission == NotificationPermission::Default {
                     let choice = [
                         (2usize, " Allow notifications "),
                         (2, " Allow "),
@@ -522,7 +560,7 @@ fn settings(frame: &mut Frame, app: &mut App, area: Rect, menu: &mut SettingsMen
             (inner.height - hint_top).min(2),
         );
         frame.render_widget(
-            Paragraph::new(menu.current().hint_for(app.platform))
+            Paragraph::new(settings_hint(app, menu.current()))
                 .style(theme.style(Role::Muted))
                 .wrap(Wrap { trim: true }),
             hint,
