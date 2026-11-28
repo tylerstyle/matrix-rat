@@ -7,7 +7,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use super::{
-    Chosen, Completion, FALLBACK_LIMIT, Prepared, display_name, mime_type, picture, shell_words,
+    Chosen, Completion, FALLBACK_LIMIT, Prepared, Source, display_name, prepared, shell_words,
     too_large, unreadable,
 };
 
@@ -56,7 +56,7 @@ pub fn check(path: &Path) -> Result<Chosen, String> {
     }
     open(path).map_err(|err| unreadable(&name, &err))?;
     Ok(Chosen {
-        path: path.to_owned(),
+        source: Source::Path(path.to_owned()),
         name,
         size: meta.len(),
     })
@@ -235,18 +235,7 @@ pub fn prepare_as(path: &Path, name: String, limit: Option<u64>) -> Result<Prepa
     if let Some(reason) = too_large(&name, bytes.len() as u64, limit) {
         return Err(reason);
     }
-    let format = image::guess_format(&bytes).ok();
-    let picture = format.and_then(|format| picture(&bytes, format));
-    let mime = match (&picture, format) {
-        (Some(_), Some(format)) => format.to_mime_type().to_owned(),
-        _ => mime_type(&name, &bytes).to_owned(),
-    };
-    Ok(Prepared {
-        name,
-        bytes,
-        mime,
-        picture,
-    })
+    Ok(prepared(name, bytes, None))
 }
 
 #[cfg(test)]

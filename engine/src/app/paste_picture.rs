@@ -187,7 +187,7 @@ mod tests {
     fn paths(app: &App) -> Vec<PathBuf> {
         app.attachments()
             .iter()
-            .map(|file| file.path.clone())
+            .map(|file| file.path().expect("a file on disk").to_owned())
             .collect()
     }
 
@@ -206,7 +206,10 @@ mod tests {
                 command => command,
             };
             if let MatrixCmd::SendFiles { files: sent, .. } = command {
-                files.extend(sent.into_iter().map(|file| file.path));
+                files.extend(
+                    sent.into_iter()
+                        .map(|file| file.source.path().expect("a file on disk").to_owned()),
+                );
             }
         }
         files
