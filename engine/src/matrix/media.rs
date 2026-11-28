@@ -370,14 +370,50 @@ fn fetch_small_file_directly(browser: bool, size: Option<u64>, full: bool) -> bo
     !browser && !full && size.is_some_and(|size| size <= SMALL_FILE)
 }
 
-/// Server thumbnail size to request for an unencrypted `MediaSource::Plain` picture, if
-/// any. Native terminals ask the server for inline thumbnails only; the browser also asks
-/// for a bounded thumbnail in the half-block viewer.
-fn server_thumbnail_size(browser: bool, full: bool) -> Option<(u32, u32)> {
-    if !full || browser {
-        Some(pixel_limit(browser, full))
+/// Which smaller source (if any) [`download`] should try before falling back to the
+/// original `media.full` file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ThumbnailPlan {
+    /// Download the sender's pre-generated thumbnail (`media.thumbnail`).
+    SenderThumbnail,
+    /// Ask the homeserver for a scaled thumbnail of `media.full` (`MediaSource::Plain` only).
+    ServerThumbnail((u32, u32)),
+    /// Skip thumbnails and fetch `media.full`.
+    FullOnly,
+}
+
+/// Decides which thumbnail source to try first for a picture fetch.
+///
+/// - Native inline (`!browser, !full`): sender thumbnail, else server thumbnail for plain media.
+/// - Native viewer (`!browser, full`): always the full original (kitty/native viewer).
+/// - Browser inline (`browser, !full`): sender thumbnail, else small 160×120 server thumbnail.
+/// - Browser viewer (`browser, full`): 480×360 server thumbnail for plain media; sender
+///   thumbnail for encrypted media when present (plenty for half blocks at `BROWSER_FULL_PIXELS`,
+///   avoiding decoding a 12 MP original on the page thread); whole file only when none exists.
+fn thumbnail_plan(
+    browser: bool,
+    full: bool,
+    has_sender_thumb: bool,
+    encrypted: bool,
+) -> ThumbnailPlan {
+    if !full {
+        if has_sender_thumb {
+            ThumbnailPlan::SenderThumbnail
+        } else if !encrypted {
+            ThumbnailPlan::ServerThumbnail(pixel_limit(browser, false))
+        } else {
+            ThumbnailPlan::FullOnly
+        }
+    } else if browser {
+        if !encrypted {
+            ThumbnailPlan::ServerThumbnail(pixel_limit(true, true))
+        } else if has_sender_thumb {
+            ThumbnailPlan::SenderThumbnail
+        } else {
+            ThumbnailPlan::FullOnly
+        }
     } else {
-        None
+        ThumbnailPlan::FullOnly
     }
 }
 
@@ -721,39 +757,37 @@ async fn download(
     full: bool,
 ) -> Result<Vec<u8>, String> {
     const IS_BROWSER: bool = cfg!(target_family = "wasm");
-    if fetch_small_file_directly(IS_BROWSER, size, full)
+    download_for(client, media, size, full, IS_BROWSER).await
+}
+
+async fn download_for(
+    client: &Client,
+    media: &MediaRef,
+    size: Option<u64>,
+    full: bool,
+    browser: bool,
+) -> Result<Vec<u8>, String> {
+    if fetch_small_file_directly(browser, size, full)
         && let Ok(bytes) = get(client, &media.full, None, SMALL_FILE_LIMIT).await
     {
         return Ok(bytes);
     }
-    if !full {
-        match (&media.thumbnail, &media.full) {
-            // The sender's own thumbnail; the only kind there is for encrypted files.
-            (Some((thumbnail, _)), _) => {
-                if let Ok(bytes) = get(client, thumbnail, None, MAX_DOWNLOAD).await {
-                    return Ok(bytes);
-                }
+    let encrypted = matches!(media.full, MediaSource::Encrypted(_));
+    match thumbnail_plan(browser, full, media.thumbnail.is_some(), encrypted) {
+        ThumbnailPlan::SenderThumbnail => {
+            if let Some((thumbnail, _)) = &media.thumbnail
+                && let Ok(bytes) = get(client, thumbnail, None, MAX_DOWNLOAD).await
+            {
+                return Ok(bytes);
             }
-            // The server can scale an unencrypted file down for us.
-            (None, MediaSource::Plain(_)) => {
-                if let Some(target) = server_thumbnail_size(IS_BROWSER, false) {
-                    let pixels = Some(Thumb::scale(target));
-                    if let Ok(bytes) = get(client, &media.full, pixels, MAX_DOWNLOAD).await {
-                        return Ok(bytes);
-                    }
-                }
+        }
+        ThumbnailPlan::ServerThumbnail(target) => {
+            let pixels = Some(Thumb::scale(target));
+            if let Ok(bytes) = get(client, &media.full, pixels, MAX_DOWNLOAD).await {
+                return Ok(bytes);
             }
-            _ => {}
         }
-    } else if let Some(target) = server_thumbnail_size(IS_BROWSER, true)
-        && matches!(media.full, MediaSource::Plain(_))
-    {
-        // In the browser's half-block viewer, ask the server for a bounded thumbnail
-        // first so a multi-megapixel unencrypted photo does not stall the page thread.
-        let pixels = Some(Thumb::scale(target));
-        if let Ok(bytes) = get(client, &media.full, pixels, MAX_DOWNLOAD).await {
-            return Ok(bytes);
-        }
+        ThumbnailPlan::FullOnly => {}
     }
     // Saves a request when the sender is honest about a large file.
     if let Some(size) = size.filter(|size| *size > MAX_DOWNLOAD) {
@@ -1302,14 +1336,176 @@ mod tests {
         assert!(!fetch_small_file_directly(true, Some(1024), false));
         assert!(!fetch_small_file_directly(true, Some(SMALL_FILE), false));
 
-        // Server thumbnail sizes: browser asks for bounded thumbnails both inline and in viewer.
-        assert_eq!(server_thumbnail_size(false, false), Some(THUMBNAIL_PIXELS));
-        assert_eq!(server_thumbnail_size(false, true), None);
+        // Thumbnail plan across native/browser, inline/viewer, plain/encrypted, and
+        // presence of a sender thumbnail.
         assert_eq!(
-            server_thumbnail_size(true, false),
-            Some(BROWSER_THUMBNAIL_PIXELS)
+            thumbnail_plan(false, false, true, true),
+            ThumbnailPlan::SenderThumbnail
         );
-        assert_eq!(server_thumbnail_size(true, true), Some(BROWSER_FULL_PIXELS));
+        assert_eq!(
+            thumbnail_plan(false, false, false, false),
+            ThumbnailPlan::ServerThumbnail(THUMBNAIL_PIXELS)
+        );
+        assert_eq!(
+            thumbnail_plan(false, false, false, true),
+            ThumbnailPlan::FullOnly
+        );
+        // Native viewer always fetches the whole file (even when a sender thumbnail exists).
+        assert_eq!(
+            thumbnail_plan(false, true, true, true),
+            ThumbnailPlan::FullOnly
+        );
+        assert_eq!(
+            thumbnail_plan(false, true, false, false),
+            ThumbnailPlan::FullOnly
+        );
+        // Browser inline prefers sender thumbnail, else small 160x120 server thumbnail.
+        assert_eq!(
+            thumbnail_plan(true, false, true, true),
+            ThumbnailPlan::SenderThumbnail
+        );
+        assert_eq!(
+            thumbnail_plan(true, false, false, false),
+            ThumbnailPlan::ServerThumbnail(BROWSER_THUMBNAIL_PIXELS)
+        );
+        assert_eq!(
+            thumbnail_plan(true, false, false, true),
+            ThumbnailPlan::FullOnly
+        );
+        // Browser viewer: encrypted uses sender thumbnail when present, full only when absent;
+        // unencrypted uses bounded 480x360 server thumbnail.
+        assert_eq!(
+            thumbnail_plan(true, true, true, true),
+            ThumbnailPlan::SenderThumbnail
+        );
+        assert_eq!(
+            thumbnail_plan(true, true, false, true),
+            ThumbnailPlan::FullOnly
+        );
+        assert_eq!(
+            thumbnail_plan(true, true, false, false),
+            ThumbnailPlan::ServerThumbnail(BROWSER_FULL_PIXELS)
+        );
+        assert_eq!(
+            thumbnail_plan(true, true, true, false),
+            ThumbnailPlan::ServerThumbnail(BROWSER_FULL_PIXELS)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn browser_viewer_fetches_encrypted_sender_thumbnail_first_and_falls_back_when_absent() {
+        use matrix_sdk::ruma::events::room::EncryptedFile;
+        use matrix_sdk_base::crypto::AttachmentEncryptor;
+
+        let encrypt = |plain: &[u8]| {
+            let mut input = std::io::Cursor::new(plain);
+            let mut enc = AttachmentEncryptor::new(&mut input);
+            let mut cipher = Vec::new();
+            enc.read_to_end(&mut cipher).unwrap();
+            let keys = enc.finish();
+            (cipher, keys)
+        };
+        let (thumb_cipher, thumb_keys) = encrypt(b"THUMB-BYTES");
+        let (full_cipher, full_keys) = encrypt(b"FULL-ORIGINAL-BYTES");
+        let thumb_len = thumb_cipher.len() as u64;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let thumb_body = Arc::new(thumb_cipher);
+        let full_body = Arc::new(full_cipher);
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let thumb_body = thumb_body.clone();
+                let full_body = full_body.clone();
+                tokio::spawn(async move {
+                    let mut req = Vec::new();
+                    let mut buf = [0u8; 1024];
+                    while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match socket.read(&mut buf).await {
+                            Ok(n) if n > 0 => req.extend_from_slice(&buf[..n]),
+                            _ => return,
+                        }
+                    }
+                    let req = String::from_utf8_lossy(&req);
+                    let path = req.split(' ').nth(1).unwrap_or("");
+                    let body: &[u8] = if path.ends_with("/thumb") {
+                        &thumb_body
+                    } else if path.ends_with("/full") {
+                        &full_body
+                    } else {
+                        let _ = socket
+                            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+                            .await;
+                        return;
+                    };
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = socket.write_all(head.as_bytes()).await;
+                    let _ = socket.write_all(body).await;
+                });
+            }
+        });
+
+        let client = Client::builder()
+            .homeserver_url(format!("http://{address}"))
+            .build()
+            .await
+            .unwrap();
+        let enc_source = |url: &str, info, hashes| {
+            let file = EncryptedFile::new(<&MxcUri>::from(url).to_owned(), info, hashes);
+            MediaSource::Encrypted(Box::new(file))
+        };
+        let with_thumb = MediaRef {
+            full: enc_source(
+                "mxc://example.org/full",
+                full_keys.encryption_info.clone(),
+                full_keys.hashes.clone(),
+            ),
+            thumbnail: Some((
+                enc_source(
+                    "mxc://example.org/thumb",
+                    thumb_keys.encryption_info.clone(),
+                    thumb_keys.hashes.clone(),
+                ),
+                Some(thumb_len),
+            )),
+        };
+        let without_thumb = MediaRef {
+            full: enc_source(
+                "mxc://example.org/full",
+                full_keys.encryption_info.clone(),
+                full_keys.hashes.clone(),
+            ),
+            thumbnail: None,
+        };
+
+        // Browser viewer with sender thumbnail: uses sender thumbnail instead of full original.
+        assert_eq!(
+            download_for(&client, &with_thumb, Some(5_000_000), true, true)
+                .await
+                .unwrap(),
+            b"THUMB-BYTES"
+        );
+        // Native viewer with sender thumbnail: still fetches the full original.
+        assert_eq!(
+            download_for(&client, &with_thumb, Some(5_000_000), true, false)
+                .await
+                .unwrap(),
+            b"FULL-ORIGINAL-BYTES"
+        );
+        // Browser viewer without a sender thumbnail: falls back to full original.
+        assert_eq!(
+            download_for(&client, &without_thumb, Some(5_000_000), true, true)
+                .await
+                .unwrap(),
+            b"FULL-ORIGINAL-BYTES"
+        );
     }
 
     /// Uploads a PNG into an unencrypted room of the test user, then checks that the

@@ -1487,4 +1487,67 @@ mod tests {
             "cached half-block encodings should not trigger progressive re-encode on height-only resize"
         );
     }
+
+    #[test]
+    fn browser_oversized_picture_shows_placeholder_and_still_allows_save() {
+        let mut info = remote_image(KEY, Some((4032, 3024)));
+        info.name = "phone-photo.jpg".into();
+        info.size = Some(2_200_000);
+        let (mut app, mut terminal, mut commands) =
+            app_with(Graphics::halfblocks(), vec![picture("1", info)]);
+        app.set_platform(crate::platform::Platform::Browser);
+        frame(&mut app, &mut terminal);
+        fetches(&mut commands);
+
+        // Simulated browser decode limit refusal (e.g. encrypted 12 MP photo without thumbnail).
+        let reason = crate::images::DecodeLimits::BROWSER.too_large_reason;
+        app.on_matrix(MatrixEvent::Image {
+            key: KEY.into(),
+            full: false,
+            result: Err(reason.to_owned()),
+        });
+        frame(&mut app, &mut terminal);
+        assert!(
+            screen(&terminal).contains("phone-photo.jpg — too large to show here"),
+            "{}",
+            screen(&terminal)
+        );
+        assert!(picture_cells(terminal.backend().buffer()).is_empty());
+
+        // Save still downloads the original file from the timeline.
+        app.on_event(key(KeyCode::Up));
+        app.on_event(key(KeyCode::Char('s')));
+        frame(&mut app, &mut terminal);
+        assert!(screen(&terminal).contains("Saving phone-photo.jpg"));
+        let sent: Vec<MatrixCmd> = std::iter::from_fn(|| commands.try_recv().ok()).collect();
+        assert!(
+            sent.iter()
+                .any(|cmd| matches!(cmd, MatrixCmd::SaveFile { open: false, .. })),
+            "Save must still work when inline decode was refused"
+        );
+
+        // Opening the viewer also reports "too large to show here" when full decode is refused,
+        // and Save inside the viewer still works once the previous save completes.
+        app.saving.clear();
+        app.on_event(key(KeyCode::Char('o')));
+        assert!(app.images.viewer_open());
+        app.on_matrix(MatrixEvent::Image {
+            key: KEY.into(),
+            full: true,
+            result: Err(reason.to_owned()),
+        });
+        frame(&mut app, &mut terminal);
+        assert!(
+            screen(&terminal).contains("phone-photo.jpg: too large to show here"),
+            "{}",
+            screen(&terminal)
+        );
+        app.on_event(key(KeyCode::Char('s')));
+        let sent: Vec<MatrixCmd> = std::iter::from_fn(|| commands.try_recv().ok()).collect();
+        assert!(
+            sent.iter()
+                .any(|cmd| matches!(cmd, MatrixCmd::SaveFile { open: false, .. })),
+            "Save must still work from the viewer when decode was refused"
+        );
+    }
 }

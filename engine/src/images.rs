@@ -57,6 +57,50 @@ pub const MAX_DOWNLOAD: u64 = 20 * 1024 * 1024;
 /// Decoding refuses pictures wider or taller than this (decompression bombs).
 pub const MAX_DECODE_SIDE: u32 = 16_384;
 pub const MAX_DECODE_ALLOC: u64 = 256 * 1024 * 1024;
+/// Browser-only decode ceilings calibrated from 4× CPU-throttled Chromium measurements:
+/// 1.2 MP keeps worst-case single-task JPEG decode at <= ~230 ms at 4× (under the 250 ms
+/// budget) and peak RGBA allocation <= 4.8 MiB, while allowing Element-size 800×600
+/// (0.48 MP) and HD 1280×720 (0.92 MP) sender thumbnails. Above these ceilings, decoding
+/// refuses at the header with "too large to show here" while Save still downloads the
+/// original file.
+pub const BROWSER_MAX_DECODE_SIDE: u32 = 2048;
+pub const BROWSER_MAX_DECODE_PIXELS: u64 = 1_200_000;
+pub const BROWSER_MAX_DECODE_ALLOC: u64 = 64 * 1024 * 1024;
+
+/// Resource limits checked before decoding a picture's pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DecodeLimits {
+    pub max_side: u32,
+    pub max_pixels: u64,
+    pub max_alloc: u64,
+    pub too_large_reason: &'static str,
+}
+
+impl DecodeLimits {
+    /// Native terminal limits (unchanged: decoded on a blocking thread with full memory).
+    pub const NATIVE: Self = Self {
+        max_side: MAX_DECODE_SIDE,
+        max_pixels: u64::MAX,
+        max_alloc: MAX_DECODE_ALLOC,
+        too_large_reason: "too large to show",
+    };
+
+    /// Browser limits: single-threaded wasm where linear memory never shrinks back.
+    pub const BROWSER: Self = Self {
+        max_side: BROWSER_MAX_DECODE_SIDE,
+        max_pixels: BROWSER_MAX_DECODE_PIXELS,
+        max_alloc: BROWSER_MAX_DECODE_ALLOC,
+        too_large_reason: "too large to show here",
+    };
+
+    pub const fn for_target() -> Self {
+        if cfg!(target_family = "wasm") {
+            Self::BROWSER
+        } else {
+            Self::NATIVE
+        }
+    }
+}
 /// Room pictures are kept as squares of this size; they are shown in two cells (four
 /// by two in the room list with room previews), which is some 20 to 80 pixels each way.
 pub const AVATAR_PIXELS: (u32, u32) = (96, 96);
@@ -146,20 +190,32 @@ pub fn inline_limit(width: usize) -> (u16, u16) {
 }
 
 /// Decodes a downloaded file and scales it down to fit `max` pixels. Runs on a blocking
-/// thread. The error is a short reason for the user.
+/// thread natively, or bounded by [`DecodeLimits::BROWSER`] in the browser. The error is
+/// a short reason for the user.
 pub fn decode(bytes: &[u8], max: (u32, u32)) -> Result<Decoded, String> {
+    decode_with_limits(bytes, max, DecodeLimits::for_target())
+}
+
+/// [`decode`] with explicit [`DecodeLimits`], so browser and native limits are both
+/// unit-tested natively.
+pub fn decode_with_limits(
+    bytes: &[u8],
+    max: (u32, u32),
+    decode_limits: DecodeLimits,
+) -> Result<Decoded, String> {
     let mut limits = Limits::default();
-    limits.max_image_width = Some(MAX_DECODE_SIDE);
-    limits.max_image_height = Some(MAX_DECODE_SIDE);
-    limits.max_alloc = Some(MAX_DECODE_ALLOC);
+    limits.max_image_width = Some(decode_limits.max_side);
+    limits.max_image_height = Some(decode_limits.max_side);
+    limits.max_alloc = Some(decode_limits.max_alloc);
     let mut reader = ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .map_err(|_| "not a picture this app can read".to_owned())?;
     reader.limits(limits);
+    let too_large = decode_limits.too_large_reason;
     let reason = |err: image::ImageError| {
         #[expect(clippy::wildcard_enum_match_arm, reason = "foreign image::ImageError")]
         match err {
-            image::ImageError::Limits(_) => "too large to show".to_owned(),
+            image::ImageError::Limits(_) => too_large.to_owned(),
             image::ImageError::Unsupported(_) => "not a picture this app can read".to_owned(),
             _ => "the file is damaged".to_owned(),
         }
@@ -170,9 +226,14 @@ pub fn decode(bytes: &[u8], max: (u32, u32)) -> Result<Decoded, String> {
     // Whatever the file's own format, the pixels may end up as four bytes each
     // (turning the picture, scaling it), so that is what has to fit.
     let (width, height) = decoder.dimensions();
-    let as_rgba = u64::from(width) * u64::from(height) * 4;
-    if decoder.total_bytes().max(as_rgba) > MAX_DECODE_ALLOC {
-        return Err("too large to show".to_owned());
+    let total_pixels = u64::from(width) * u64::from(height);
+    let as_rgba = total_pixels * 4;
+    if width > decode_limits.max_side
+        || height > decode_limits.max_side
+        || total_pixels > decode_limits.max_pixels
+        || decoder.total_bytes().max(as_rgba) > decode_limits.max_alloc
+    {
+        return Err(too_large.to_owned());
     }
     let orientation = decoder
         .orientation()
@@ -711,5 +772,73 @@ mod tests {
         // Warm on the left, cool on the right.
         assert!(left[0] > left[2]);
         assert!(right[2] > right[0]);
+    }
+
+    #[test]
+    fn browser_decode_limits_allow_sender_thumbnails_and_refuse_large_photos() {
+        // Native limits are unchanged.
+        assert_eq!(DecodeLimits::NATIVE.max_side, 16_384);
+        assert_eq!(DecodeLimits::NATIVE.max_alloc, 256 * 1024 * 1024);
+        assert_eq!(DecodeLimits::NATIVE.too_large_reason, "too large to show");
+        assert_eq!(
+            DecodeLimits::BROWSER.too_large_reason,
+            "too large to show here"
+        );
+        assert_eq!(DecodeLimits::BROWSER.max_alloc, 64 * 1024 * 1024);
+
+        // An Element-size 800x600 JPEG sender thumbnail decodes cleanly under browser limits.
+        let mut thumb = Vec::new();
+        demo_picture(800, 600)
+            .to_rgb8()
+            .write_to(&mut Cursor::new(&mut thumb), image::ImageFormat::Jpeg)
+            .unwrap();
+        let decoded =
+            decode_with_limits(&thumb, BROWSER_THUMBNAIL_PIXELS, DecodeLimits::BROWSER).unwrap();
+        assert_eq!(decoded.original, (800, 600));
+        assert!(decoded.pixels.width() <= BROWSER_THUMBNAIL_PIXELS.0);
+        assert!(decoded.pixels.height() <= BROWSER_THUMBNAIL_PIXELS.1);
+
+        // Helper: valid PNG header with custom width/height (rejected before pixel decode).
+        let header_png = |w: u32, h: u32| {
+            let mut png = Vec::new();
+            DynamicImage::new_luma8(4, 4)
+                .write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
+                .unwrap();
+            png[16..20].copy_from_slice(&w.to_be_bytes());
+            png[20..24].copy_from_slice(&h.to_be_bytes());
+            let crc = crc32(&png[12..29]);
+            png[29..33].copy_from_slice(&crc.to_be_bytes());
+            png
+        };
+
+        // 1600x1200 (1.92 MP > 1.2 MP), 4032x3024 (12 MP), and 2049x100 (side > 2048)
+        // are all refused at the header under browser limits with "too large to show here".
+        for (w, h) in [(1600, 1200), (4032, 3024), (2049, 100)] {
+            let png = header_png(w, h);
+            assert_eq!(
+                decode_with_limits(&png, BROWSER_THUMBNAIL_PIXELS, DecodeLimits::BROWSER)
+                    .err()
+                    .as_deref(),
+                Some("too large to show here"),
+                "{w}x{h} should be refused by browser limits"
+            );
+            // The same header passes native limits (failing later only on missing pixel data).
+            assert_eq!(
+                decode_with_limits(&png, THUMBNAIL_PIXELS, DecodeLimits::NATIVE)
+                    .err()
+                    .as_deref(),
+                Some("the file is damaged"),
+                "{w}x{h} should pass native limits"
+            );
+        }
+
+        // Exactly at the 1.2 MP ceiling (1200x1000) passes the browser header check.
+        let at_cap = header_png(1200, 1000);
+        assert_eq!(
+            decode_with_limits(&at_cap, BROWSER_THUMBNAIL_PIXELS, DecodeLimits::BROWSER)
+                .err()
+                .as_deref(),
+            Some("the file is damaged")
+        );
     }
 }
