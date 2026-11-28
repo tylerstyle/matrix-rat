@@ -32,9 +32,11 @@ use super::BROWSER_THUMBNAIL_PIXELS;
 use super::halfblocks::HalfblockGrid;
 use super::{
     Decoded, EMOTE_CELLS, EMOTE_IN_FLIGHT, Graphics, Pixels, Protocol, Request, STICKER_MAX_CELLS,
-    Slot, THUMBNAIL_PIXELS, UNKNOWN_CELLS, demo_picture, fit_cells, inline_limit,
+    Slot, THUMBNAIL_PIXELS, UNKNOWN_CELLS, browser_skip_download_reason, demo_picture, fit_cells,
+    inline_limit,
 };
 use crate::model::{DEMO_IMAGE, ImageInfo, ImageSource};
+use crate::platform::Platform;
 use crate::time::Instant;
 
 /// Memory the cache may hold before the pictures unused for longest are dropped.
@@ -451,6 +453,9 @@ pub struct ImageStore {
     encode_budget: Option<usize>,
     /// Inline pictures encoded so far during the current frame.
     encoded_this_frame: usize,
+    /// Where the app runs: enables browser-only pre-download size checks without altering
+    /// native terminal behaviour.
+    platform: Platform,
 }
 
 impl std::fmt::Debug for ImageStore {
@@ -499,6 +504,11 @@ impl ImageStore {
             redraw: false,
             encode_budget: None,
             encoded_this_frame: 0,
+            platform: if cfg!(target_family = "wasm") {
+                Platform::Browser
+            } else {
+                Platform::Terminal
+            },
         }
     }
 
@@ -514,6 +524,15 @@ impl ImageStore {
     /// unlimited, the terminal default).
     pub fn set_encode_budget(&mut self, budget: Option<usize>) {
         self.encode_budget = budget;
+    }
+
+    /// Updates which platform this store is serving, invalidating cached layouts if it
+    /// changed (e.g. browser pre-download dimension limits).
+    pub fn set_platform(&mut self, platform: Platform) {
+        if self.platform != platform {
+            self.platform = platform;
+            self.layout_rev += 1;
+        }
     }
 
     /// Viewer encodings are then done on a thread and delivered through `sender`.
@@ -543,12 +562,14 @@ impl ImageStore {
         if !self.enabled() {
             return Slot::Off;
         }
-        if let Some(Entry {
-            state: State::Failed(reason),
-            ..
-        }) = self.entries.get(&info.key)
-        {
-            return Slot::Failed(reason.clone());
+        match self.entries.get(&info.key).map(|entry| &entry.state) {
+            Some(State::Failed(reason)) => return Slot::Failed(reason.clone()),
+            Some(State::Ready { .. }) => {}
+            Some(State::Loading { .. }) | None => {
+                if let Some(reason) = browser_skip_download_reason(self.platform, info) {
+                    return Slot::Failed(reason.to_owned());
+                }
+            }
         }
         let mut limit = inline_limit(width);
         if info.sticker {
@@ -594,12 +615,23 @@ impl ImageStore {
             return;
         }
         let frame = self.frame;
+        let skip_reason = browser_skip_download_reason(self.platform, info);
         if let Some(entry) = self.entries.get_mut(&info.key) {
             entry.used = frame;
             match entry.state {
-                State::Loading { since } if since.elapsed() >= REQUEST_TIMEOUT => {}
-                State::Loading { .. } | State::Failed(_) | State::Ready { .. } => return,
+                State::Ready { .. } | State::Failed(_) => return,
+                State::Loading { since }
+                    if since.elapsed() < REQUEST_TIMEOUT && skip_reason.is_none() =>
+                {
+                    return;
+                }
+                State::Loading { .. } => {}
             }
+        }
+        if let Some(reason) = skip_reason {
+            self.layout_rev += 1;
+            self.insert(&info.key, State::Failed(reason.to_owned()));
+            return;
         }
         match &info.source {
             ImageSource::Demo => {
@@ -1352,6 +1384,11 @@ impl ImageStore {
             encoding: None,
             encoding_stale: false,
         };
+        if let Some(reason) = browser_skip_download_reason(self.platform, info) {
+            viewer.state = ViewerState::Failed(reason.to_owned());
+            self.viewer = Some(viewer);
+            return;
+        }
         match &info.source {
             ImageSource::Demo => {
                 // The demo picture is drawn at any size; natively make it worth a large
@@ -2304,5 +2341,92 @@ mod tests {
         store.on_avatar(url, Ok(decoded(96, 96)));
         assert_eq!(store.request_avatar(url).unwrap().width(), 96);
         assert_eq!(store.request_avatar(url).unwrap().height(), 96);
+    }
+
+    #[test]
+    fn browser_store_skips_oversized_encrypted_without_thumbnail() {
+        use std::io::{Cursor, Read};
+
+        use matrix_sdk::ruma::MxcUri;
+        use matrix_sdk::ruma::events::room::{EncryptedFile, MediaSource};
+        use matrix_sdk_base::crypto::AttachmentEncryptor;
+
+        let encrypted = |url: &str| {
+            let mut input = Cursor::new(b"x");
+            let mut enc = AttachmentEncryptor::new(&mut input);
+            let mut cipher = Vec::new();
+            enc.read_to_end(&mut cipher).unwrap();
+            let keys = enc.finish();
+            MediaSource::Encrypted(Box::new(EncryptedFile::new(
+                <&MxcUri>::from(url).to_owned(),
+                keys.encryption_info,
+                keys.hashes,
+            )))
+        };
+
+        let huge_no_thumb = ImageInfo {
+            key: "mxc://example.org/huge".into(),
+            source: ImageSource::Matrix(Box::new(crate::model::MediaRef {
+                full: encrypted("mxc://example.org/huge"),
+                thumbnail: None,
+            })),
+            name: "photo.jpg".into(),
+            caption: None,
+            dimensions: Some((4032, 3024)),
+            size: Some(2_200_000),
+            sticker: false,
+        };
+        let huge_with_thumb = ImageInfo {
+            key: "mxc://example.org/with-thumb".into(),
+            source: ImageSource::Matrix(Box::new(crate::model::MediaRef {
+                full: encrypted("mxc://example.org/with-thumb"),
+                thumbnail: Some((encrypted("mxc://example.org/thumb"), Some(90_000))),
+            })),
+            ..huge_no_thumb.clone()
+        };
+
+        // Browser: oversized encrypted picture without thumbnail fails immediately without
+        // emitting any inline or viewer fetch request.
+        let mut browser = ImageStore::new(Graphics::halfblocks());
+        browser.set_platform(Platform::Browser);
+        browser.begin_frame();
+        assert_eq!(
+            browser.slot(&huge_no_thumb, 80),
+            Slot::Failed("too large to show here".to_owned())
+        );
+        browser.request(&huge_no_thumb);
+        assert!(browser.take_requests().is_empty());
+        assert_eq!(
+            browser.failure(&huge_no_thumb.key),
+            Some("too large to show here")
+        );
+        browser.open_viewer(&huge_no_thumb);
+        assert!(browser.take_requests().is_empty());
+        assert!(matches!(
+            browser.viewer_content((40, 20), false),
+            ViewerContent::Failed("too large to show here")
+        ));
+
+        // Browser: same huge encrypted picture WITH a sender thumbnail is still requested.
+        assert!(matches!(
+            browser.slot(&huge_with_thumb, 80),
+            Slot::Cells(_, _)
+        ));
+        browser.request(&huge_with_thumb);
+        assert_eq!(browser.take_requests().len(), 1);
+        browser.open_viewer(&huge_with_thumb);
+        assert_eq!(browser.take_requests().len(), 1);
+
+        // Terminal: never skips download for browser limits.
+        let mut terminal = ImageStore::new(Graphics::halfblocks());
+        terminal.begin_frame();
+        assert!(matches!(
+            terminal.slot(&huge_no_thumb, 80),
+            Slot::Cells(_, _)
+        ));
+        terminal.request(&huge_no_thumb);
+        assert_eq!(terminal.take_requests().len(), 1);
+        terminal.open_viewer(&huge_no_thumb);
+        assert_eq!(terminal.take_requests().len(), 1);
     }
 }

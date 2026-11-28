@@ -701,7 +701,8 @@ pub struct ImageInfo {
     pub name: String,
     /// Text the sender wrote under the picture.
     pub caption: Option<String>,
-    /// Pixel size as stated by the sender; not to be trusted beyond layout.
+    /// Pixel size as stated by the sender; used for layout and to skip browser downloads
+    /// when no thumbnail exists (untrusted: decoded headers are still checked).
     pub dimensions: Option<(u32, u32)>,
     /// File size in bytes, as stated by the sender.
     pub size: Option<u64>,

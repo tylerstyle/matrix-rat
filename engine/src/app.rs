@@ -1026,6 +1026,7 @@ impl App {
             self.images
                 .set_encode_budget(Some(crate::images::BROWSER_ENCODE_PER_FRAME));
         }
+        self.images.set_platform(platform);
     }
 
     /// Where the app runs.

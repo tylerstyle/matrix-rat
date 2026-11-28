@@ -23,8 +23,10 @@ use std::sync::Arc;
 
 use image::imageops::FilterType;
 use image::{DynamicImage, ImageDecoder, ImageReader, Limits, Rgba, RgbaImage};
+use matrix_sdk::ruma::events::room::MediaSource;
 
-use crate::model::MediaRef;
+use crate::model::{ImageInfo, ImageSource, MediaRef};
+use crate::platform::Platform;
 
 #[cfg(not(target_family = "wasm"))]
 pub(crate) use detect::{in_multiplexer, placeholders_broken};
@@ -100,6 +102,48 @@ impl DecodeLimits {
             Self::NATIVE
         }
     }
+
+    /// Whether an image of `(width, height)` pixels exceeds these dimension, pixel-count,
+    /// or RGBA-buffer ceilings.
+    pub fn exceeds_dimensions(self, width: u32, height: u32) -> bool {
+        let total_pixels = u64::from(width) * u64::from(height);
+        let as_rgba = total_pixels.saturating_mul(4);
+        width > self.max_side
+            || height > self.max_side
+            || total_pixels > self.max_pixels
+            || as_rgba > self.max_alloc
+    }
+}
+
+/// Returns the user-facing refusal reason (`"too large to show here"`) when `platform`
+/// is [`Platform::Browser`], `info` has no usable thumbnail, and its event-declared
+/// dimensions already exceed [`DecodeLimits::BROWSER`].
+///
+/// In that case the app skips downloading the image altogether (both inline and in the
+/// viewer) while keeping Save (`s`) working for the original file. The post-download
+/// header check in [`decode_with_limits`] still stays active because event-declared
+/// dimensions are optional and untrusted.
+pub fn browser_skip_download_reason(platform: Platform, info: &ImageInfo) -> Option<&'static str> {
+    if !platform.is_browser() {
+        return None;
+    }
+    let ImageSource::Matrix(media) = &info.source else {
+        return None;
+    };
+    let (width, height) = info.dimensions?;
+    // A usable thumbnail exists when:
+    // - the file is unencrypted (`MediaSource::Plain`): the homeserver scales thumbnails
+    //   for both inline (`BROWSER_THUMBNAIL_PIXELS`) and the viewer (`BROWSER_FULL_PIXELS`);
+    // - or the sender attached a thumbnail (`media.thumbnail.is_some()`): both inline and
+    //   the browser viewer download the sender's thumbnail first.
+    let has_usable_thumbnail =
+        matches!(media.full, MediaSource::Plain(_)) || media.thumbnail.is_some();
+    if has_usable_thumbnail {
+        return None;
+    }
+    DecodeLimits::BROWSER
+        .exceeds_dimensions(width, height)
+        .then_some(DecodeLimits::BROWSER.too_large_reason)
 }
 /// Room pictures are kept as squares of this size; they are shown in two cells (four
 /// by two in the room list with room previews), which is some 20 to 80 pixels each way.
@@ -226,12 +270,8 @@ pub fn decode_with_limits(
     // Whatever the file's own format, the pixels may end up as four bytes each
     // (turning the picture, scaling it), so that is what has to fit.
     let (width, height) = decoder.dimensions();
-    let total_pixels = u64::from(width) * u64::from(height);
-    let as_rgba = total_pixels * 4;
-    if width > decode_limits.max_side
-        || height > decode_limits.max_side
-        || total_pixels > decode_limits.max_pixels
-        || decoder.total_bytes().max(as_rgba) > decode_limits.max_alloc
+    if decode_limits.exceeds_dimensions(width, height)
+        || decoder.total_bytes() > decode_limits.max_alloc
     {
         return Err(too_large.to_owned());
     }
@@ -840,5 +880,129 @@ mod tests {
                 .as_deref(),
             Some("the file is damaged")
         );
+    }
+
+    #[test]
+    fn browser_skip_download_policy_checks_thumbnail_and_declared_dimensions() {
+        use std::io::Read;
+
+        use matrix_sdk::ruma::MxcUri;
+        use matrix_sdk::ruma::events::room::EncryptedFile;
+        use matrix_sdk_base::crypto::AttachmentEncryptor;
+
+        let encrypted_source = |url: &str| {
+            let mut input = Cursor::new(b"x");
+            let mut enc = AttachmentEncryptor::new(&mut input);
+            let mut cipher = Vec::new();
+            enc.read_to_end(&mut cipher).unwrap();
+            let keys = enc.finish();
+            MediaSource::Encrypted(Box::new(EncryptedFile::new(
+                <&MxcUri>::from(url).to_owned(),
+                keys.encryption_info,
+                keys.hashes,
+            )))
+        };
+        let plain_source = |url: &str| MediaSource::Plain(<&MxcUri>::from(url).to_owned());
+
+        let make_info =
+            |full: MediaSource, thumbnail: Option<MediaSource>, dimensions: Option<(u32, u32)>| {
+                ImageInfo {
+                    key: "mxc://example.org/photo".into(),
+                    source: ImageSource::Matrix(Box::new(MediaRef {
+                        full,
+                        thumbnail: thumbnail.map(|src| (src, Some(90_000))),
+                    })),
+                    name: "photo.jpg".into(),
+                    caption: None,
+                    dimensions,
+                    size: Some(2_200_000),
+                    sticker: false,
+                }
+            };
+
+        // 1. Plain source with huge declared dimensions -> server thumbnail works: never skip.
+        let plain_huge = make_info(
+            plain_source("mxc://example.org/plain"),
+            None,
+            Some((4032, 3024)),
+        );
+        assert_eq!(
+            browser_skip_download_reason(Platform::Browser, &plain_huge),
+            None
+        );
+
+        // 2. Encrypted source WITH sender thumbnail and huge dimensions -> sender thumbnail
+        //    is used for both inline and browser viewer: never skip.
+        let enc_with_thumb = make_info(
+            encrypted_source("mxc://example.org/enc-full"),
+            Some(encrypted_source("mxc://example.org/enc-thumb")),
+            Some((4032, 3024)),
+        );
+        assert_eq!(
+            browser_skip_download_reason(Platform::Browser, &enc_with_thumb),
+            None
+        );
+
+        // 3. Encrypted source WITHOUT sender thumbnail and declared dimensions within the
+        //    browser limit -> does not skip.
+        for dims in [(800, 600), (1200, 1000), (1280, 720), (2048, 500)] {
+            let ok = make_info(
+                encrypted_source("mxc://example.org/enc-ok"),
+                None,
+                Some(dims),
+            );
+            assert_eq!(
+                browser_skip_download_reason(Platform::Browser, &ok),
+                None,
+                "{dims:?} should be allowed"
+            );
+        }
+
+        // 4. Encrypted source WITHOUT sender thumbnail and declared dimensions above the
+        //    browser pixel cap (1.2 MP) or side cap (2048 px) -> skips download immediately.
+        for dims in [
+            (4032, 3024),
+            (1600, 1200),
+            (1200, 1001),
+            (3000, 100),
+            (100, 2049),
+        ] {
+            let huge = make_info(
+                encrypted_source("mxc://example.org/enc-huge"),
+                None,
+                Some(dims),
+            );
+            assert_eq!(
+                browser_skip_download_reason(Platform::Browser, &huge),
+                Some("too large to show here"),
+                "{dims:?} should skip download in browser"
+            );
+            // Native terminal NEVER skips for browser limits.
+            assert_eq!(
+                browser_skip_download_reason(Platform::Terminal, &huge),
+                None,
+                "{dims:?} must never skip on Terminal"
+            );
+        }
+
+        // 5. Encrypted source WITHOUT sender thumbnail and missing dimensions (`None`) ->
+        //    does not skip (falls through to download + header check).
+        let enc_unknown = make_info(encrypted_source("mxc://example.org/enc-none"), None, None);
+        assert_eq!(
+            browser_skip_download_reason(Platform::Browser, &enc_unknown),
+            None
+        );
+
+        // 6. Demo image with large dimensions -> never skips.
+        let demo = ImageInfo {
+            key: crate::model::DEMO_IMAGE.into(),
+            source: ImageSource::Demo,
+            name: "palette.png".into(),
+            caption: None,
+            dimensions: Some((4032, 3024)),
+            size: None,
+            sticker: false,
+        };
+        assert_eq!(browser_skip_download_reason(Platform::Browser, &demo), None);
     }
 }

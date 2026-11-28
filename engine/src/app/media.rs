@@ -1550,4 +1550,168 @@ mod tests {
             "Save must still work from the viewer when decode was refused"
         );
     }
+
+    #[test]
+    fn browser_skips_download_for_oversized_encrypted_picture_without_thumbnail_and_allows_save() {
+        use std::io::{Cursor, Read};
+
+        use matrix_sdk::ruma::MxcUri;
+        use matrix_sdk::ruma::events::room::{EncryptedFile, MediaSource};
+        use matrix_sdk_base::crypto::AttachmentEncryptor;
+
+        let encrypted = |url: &str| {
+            let mut input = Cursor::new(b"x");
+            let mut enc = AttachmentEncryptor::new(&mut input);
+            let mut cipher = Vec::new();
+            enc.read_to_end(&mut cipher).unwrap();
+            let keys = enc.finish();
+            MediaSource::Encrypted(Box::new(EncryptedFile::new(
+                <&MxcUri>::from(url).to_owned(),
+                keys.encryption_info,
+                keys.hashes,
+            )))
+        };
+        let make_encrypted =
+            |key: &str, name: &str, dims: Option<(u32, u32)>, has_thumb: bool| ImageInfo {
+                key: key.into(),
+                source: crate::model::ImageSource::Matrix(Box::new(crate::model::MediaRef {
+                    full: encrypted(key),
+                    thumbnail: has_thumb.then(|| (encrypted(&format!("{key}-t")), Some(90_000))),
+                })),
+                name: name.into(),
+                caption: None,
+                dimensions: dims,
+                size: Some(2_200_000),
+                sticker: false,
+            };
+        let app_on_platform = |platform: crate::platform::Platform, messages: Vec<Message>| {
+            let mut app = App::demo();
+            let (handle, commands) = MatrixHandle::for_test();
+            app.matrix = Some(handle);
+            app.sync = Some(SyncStatus::Synced);
+            app.images = ImageStore::new(Graphics::halfblocks());
+            app.set_platform(platform);
+            app.rooms = vec![Room::new("!a", "Alpha", RoomKind::Room)];
+            app.active = 0;
+            app.rooms[0].messages = messages;
+            app.timeline.reached_start = true;
+            let mut terminal = Terminal::new(TestBackend::new(80, 30)).unwrap();
+            frame(&mut app, &mut terminal);
+            (app, terminal, commands)
+        };
+
+        // 1. Browser: encrypted 12 MP photo without thumbnail skips download immediately,
+        //    shows "too large to show here" inline and in the viewer, and Save still works.
+        let huge = make_encrypted(
+            "mxc://example.org/huge",
+            "phone-photo.jpg",
+            Some((4032, 3024)),
+            false,
+        );
+        let (mut app, mut terminal, mut commands) = app_on_platform(
+            crate::platform::Platform::Browser,
+            vec![picture("1", huge.clone())],
+        );
+        assert!(
+            fetches(&mut commands).is_empty(),
+            "browser must not download oversized encrypted picture without thumbnail"
+        );
+        assert!(
+            screen(&terminal).contains("phone-photo.jpg — too large to show here"),
+            "{}",
+            screen(&terminal)
+        );
+        assert!(picture_cells(terminal.backend().buffer()).is_empty());
+
+        // Clicking the placeholder opens the viewer showing "too large to show here"
+        // without issuing any FetchImage command either.
+        let row = row_of(&terminal, "too large to show here") as u16;
+        app.on_event(click(40, row));
+        assert!(app.images.viewer_open());
+        frame(&mut app, &mut terminal);
+        assert!(
+            fetches(&mut commands).is_empty(),
+            "opening viewer must not download oversized encrypted picture without thumbnail"
+        );
+        assert!(
+            screen(&terminal).contains("phone-photo.jpg: too large to show here"),
+            "{}",
+            screen(&terminal)
+        );
+
+        // Save still works from the viewer AND from the timeline.
+        app.on_event(key(KeyCode::Char('s')));
+        let sent: Vec<MatrixCmd> = std::iter::from_fn(|| commands.try_recv().ok()).collect();
+        assert!(
+            sent.iter()
+                .any(|cmd| matches!(cmd, MatrixCmd::SaveFile { open: false, .. })),
+            "Save from viewer must still download original"
+        );
+        app.saving.clear();
+        app.on_event(key(KeyCode::Esc));
+        assert!(!app.images.viewer_open());
+        app.on_event(key(KeyCode::Char('s')));
+        let sent: Vec<MatrixCmd> = std::iter::from_fn(|| commands.try_recv().ok()).collect();
+        assert!(
+            sent.iter()
+                .any(|cmd| matches!(cmd, MatrixCmd::SaveFile { open: false, .. })),
+            "Save from timeline must still download original"
+        );
+
+        // 2. Browser: encrypted side-cap breach (3000x100) without thumbnail also skips.
+        let wide = make_encrypted(
+            "mxc://example.org/wide",
+            "pano.jpg",
+            Some((3000, 100)),
+            false,
+        );
+        let (_, terminal, mut commands) =
+            app_on_platform(crate::platform::Platform::Browser, vec![picture("1", wide)]);
+        assert!(fetches(&mut commands).is_empty());
+        assert!(screen(&terminal).contains("pano.jpg — too large to show here"));
+
+        // 3. Browser: cases that MUST still download (plain huge, encrypted with sender thumb,
+        //    encrypted within limit, encrypted with missing dimensions).
+        let cases = vec![
+            remote_image("mxc://example.org/plain-huge", Some((4032, 3024))),
+            make_encrypted(
+                "mxc://example.org/enc-thumb",
+                "with-thumb.jpg",
+                Some((4032, 3024)),
+                true,
+            ),
+            make_encrypted(
+                "mxc://example.org/enc-cap",
+                "cap.jpg",
+                Some((1200, 1000)),
+                false,
+            ),
+            make_encrypted("mxc://example.org/enc-none", "unknown.jpg", None, false),
+        ];
+        for info in cases {
+            let name = info.name.clone();
+            let (_, _, mut commands) =
+                app_on_platform(crate::platform::Platform::Browser, vec![picture("1", info)]);
+            assert_eq!(
+                fetches(&mut commands),
+                ["FetchImage(full: false)"],
+                "{name} must not be skipped on Browser"
+            );
+        }
+
+        // 4. Native Terminal: same huge encrypted photo without thumbnail is fetched normally.
+        let (mut term_app, mut term_ui, mut term_commands) = app_on_platform(
+            crate::platform::Platform::Terminal,
+            vec![picture("1", huge)],
+        );
+        assert_eq!(
+            fetches(&mut term_commands),
+            ["FetchImage(full: false)"],
+            "Terminal must not skip download for browser limits"
+        );
+        term_app.on_event(key(KeyCode::Up));
+        term_app.on_event(key(KeyCode::Char('o')));
+        frame(&mut term_app, &mut term_ui);
+        assert_eq!(fetches(&mut term_commands), ["FetchImage(full: true)"]);
+    }
 }
