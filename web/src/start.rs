@@ -25,7 +25,12 @@ pub fn start() {
         "bar-version",
         &page::bar_text(version, dom::meta("preview").as_deref()),
     );
-    if !page::wants_demo(&dom::search()) {
+    let search = dom::search();
+    #[cfg(feature = "bench-pictures")]
+    let wants_start = page::wants_demo(&search) || search.contains("bench-pictures");
+    #[cfg(not(feature = "bench-pictures"))]
+    let wants_start = page::wants_demo(&search);
+    if !wants_start {
         // Step 11: the session (restore, the login screen) starts here. Until then the
         // page says what it can do, rather than offer a login that cannot work.
         dom::show_overlay(

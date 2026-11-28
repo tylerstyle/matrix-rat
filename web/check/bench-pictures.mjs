@@ -1,0 +1,346 @@
+// Measures browser half-block picture decoding, drawing, and scrolling under CDP CPU
+// throttling (rates 1, 4, and 6 — simulating a phone).
+//
+//   node check/bench-pictures.mjs <page URL> <DevTools port> [screenshot dir]
+//
+// Requires a build with `--features bench-pictures`.
+
+import { writeFileSync } from "node:fs";
+
+const [pageUrl, debugPort, shots] = process.argv.slice(2);
+const DEBUG = `http://127.0.0.1:${debugPort}`;
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const GRID = "document.getElementById('term_ratzilla_grid')";
+
+setTimeout(() => {
+  console.error("FAIL  bench-pictures timed out after 5 minutes");
+  process.exit(1);
+}, 300000).unref();
+
+const version = await (await fetch(`${DEBUG}/json/version`)).json();
+const ws = new WebSocket(version.webSocketDebuggerUrl);
+await new Promise((resolve, reject) => {
+  ws.onopen = resolve;
+  ws.onerror = reject;
+});
+
+let nextId = 1;
+const pending = new Map();
+const errors = [];
+ws.onmessage = (message) => {
+  const data = JSON.parse(message.data);
+  if (data.id && pending.has(data.id)) {
+    const { resolve, reject } = pending.get(data.id);
+    pending.delete(data.id);
+    data.error ? reject(new Error(data.error.message)) : resolve(data.result);
+  } else if (data.method === "Runtime.exceptionThrown") {
+    errors.push(`[exception] ${data.params.exceptionDetails.text}`);
+  } else if (data.method === "Runtime.consoleAPICalled" && data.params.type === "error") {
+    const text = data.params.args.map((a) => a.value ?? a.description ?? "").join(" ");
+    errors.push(`[error] ${text}`);
+  }
+};
+function send(method, params = {}, sessionId) {
+  const id = nextId++;
+  ws.send(JSON.stringify({ id, method, params, sessionId }));
+  return new Promise((resolve, reject) => pending.set(id, { resolve, reject }));
+}
+
+function stats(arr) {
+  if (!arr.length) return { n: 0, min: 0, p50: 0, mean: 0, p95: 0, max: 0, sum: 0 };
+  const s = [...arr].sort((a, b) => a - b);
+  const sum = s.reduce((a, b) => a + b, 0);
+  const pick = (q) => s[Math.min(s.length - 1, Math.floor(q * (s.length - 1)))];
+  return {
+    n: s.length,
+    min: +s[0].toFixed(2),
+    p50: +pick(0.5).toFixed(2),
+    mean: +(sum / s.length).toFixed(2),
+    p95: +pick(0.95).toFixed(2),
+    max: +s[s.length - 1].toFixed(2),
+    sum: +sum.toFixed(2),
+  };
+}
+
+class BenchPage {
+  static async open(url, width, height) {
+    const { browserContextId } = await send("Target.createBrowserContext");
+    const { targetId } = await send("Target.createTarget", { url: "about:blank", browserContextId });
+    const { sessionId } = await send("Target.attachToTarget", { targetId, flatten: true });
+    const page = new BenchPage(sessionId, browserContextId);
+    await page.cmd("Runtime.enable");
+    await page.cmd("Page.enable");
+    await page.cmd("Emulation.setFocusEmulationEnabled", { enabled: true });
+    await page.cmd("Emulation.setDeviceMetricsOverride", {
+      width,
+      height,
+      deviceScaleFactor: 1,
+      mobile: width < 500,
+    });
+    await page.cmd("Page.navigate", { url });
+    for (let i = 0; i < 200; i++) {
+      await sleep(100);
+      const ready = await page
+        .eval(`!!(window.wasmBindings?.bench_prepare && ${GRID})`)
+        .catch(() => false);
+      if (ready) return page;
+    }
+    throw new Error("bench page did not become ready");
+  }
+  constructor(sessionId, browserContextId) {
+    this.sessionId = sessionId;
+    this.browserContextId = browserContextId;
+  }
+  cmd(method, params = {}) {
+    return send(method, params, this.sessionId);
+  }
+  async eval(expression) {
+    const r = await this.cmd("Runtime.evaluate", {
+      expression,
+      returnByValue: true,
+      awaitPromise: true,
+    });
+    if (r.exceptionDetails) {
+      throw new Error(`evaluate failed: ${r.exceptionDetails.text}`);
+    }
+    return r.result.value;
+  }
+  async throttle(rate) {
+    await this.cmd("Emulation.setCPUThrottlingRate", { rate });
+  }
+  async halfblockCount() {
+    return this.eval(`(() => { const g = ${GRID}; if (!g) return 0;
+      let n = 0; for (const r of g.children) for (const s of r.children) {
+        const t = s.textContent || ''; if (t === '▀' || t === '▄') n++;
+      } return n; })()`);
+  }
+  async screenshot(file) {
+    if (!shots) return;
+    const { data } = await this.cmd("Page.captureScreenshot", { format: "png" });
+    writeFileSync(`${shots}/${file}`, Buffer.from(data, "base64"));
+  }
+  async close() {
+    await send("Target.disposeBrowserContext", { browserContextId: this.browserContextId });
+  }
+}
+
+const benchUrl = new URL("?bench-pictures", pageUrl).href;
+
+// Measure a single viewport + CPU throttling rate.
+async function measureProfile(label, width, height, rates, takeShot = false) {
+  console.log(`\n=== ${label} (${width}x${height}) ===`);
+  const page = await BenchPage.open(benchUrl, width, height);
+
+  // Warmup run (unthrottled) so wasm JIT/tier-up doesn't skew the first measurement.
+  await page.throttle(1);
+  await page.eval(`window.wasmBindings.bench_prepare(1, 320, 240, 160, 120, false, false)`);
+  await page.eval(`window.wasmBindings.bench_decode_and_draw()`);
+
+  const summary = {};
+  for (const rate of rates) {
+    await page.throttle(rate);
+    await sleep(50);
+
+    // (a) 1 thumbnail (JPEG 160x120 -> 32x12 cells; repeat 5 times and report median/max).
+    const oneJpeg = { total: [], decode: [], draw: [], bytes: 0, cells: 0 };
+    for (let run = 0; run < 5; run++) {
+      const prep = JSON.parse(
+        await page.eval(`window.wasmBindings.bench_prepare(1, 320, 240, 160, 120, false, false)`)
+      );
+      oneJpeg.bytes = prep.bytes[0];
+      const res = JSON.parse(await page.eval(`window.wasmBindings.bench_decode_and_draw()`));
+      oneJpeg.total.push(res.totalMs);
+      oneJpeg.decode.push(res.decodeMs[0]);
+      oneJpeg.draw.push(res.drawMs.reduce((a, b) => a + b, 0));
+      oneJpeg.cells = await page.halfblockCount();
+    }
+
+    // (a-png) 1 thumbnail (PNG 160x120 -> 32x12 cells; 5 runs).
+    const onePng = { total: [], decode: [], draw: [], bytes: 0 };
+    for (let run = 0; run < 5; run++) {
+      const prep = JSON.parse(
+        await page.eval(`window.wasmBindings.bench_prepare(1, 320, 240, 160, 120, false, true)`)
+      );
+      onePng.bytes = prep.bytes[0];
+      const res = JSON.parse(await page.eval(`window.wasmBindings.bench_decode_and_draw()`));
+      onePng.total.push(res.totalMs);
+      onePng.decode.push(res.decodeMs[0]);
+      onePng.draw.push(res.drawMs.reduce((a, b) => a + b, 0));
+    }
+
+    // (b1) Screen of 10 thumbnails visible together (compact 160x60 stickers -> 16x3 cells each,
+    //      decoded from 160x120 JPEGs, 3 runs).
+    const tenScreen = { total: [], maxDecode: [], maxDraw: [], sumDecode: [], sumDraw: [], frames: [], cells: 0 };
+    for (let run = 0; run < 3; run++) {
+      await page.eval(`window.wasmBindings.bench_prepare(10, 160, 60, 160, 120, true, false)`);
+      const res = JSON.parse(await page.eval(`window.wasmBindings.bench_decode_and_draw()`));
+      tenScreen.total.push(res.totalMs);
+      tenScreen.maxDecode.push(Math.max(...res.decodeMs));
+      tenScreen.sumDecode.push(res.decodeMs.reduce((a, b) => a + b, 0));
+      tenScreen.maxDraw.push(res.drawMs.length ? Math.max(...res.drawMs) : 0);
+      tenScreen.sumDraw.push(res.drawMs.reduce((a, b) => a + b, 0));
+      tenScreen.frames.push(res.drawMs.length);
+      tenScreen.cells = await page.halfblockCount();
+    }
+    if (takeShot && rate === rates[0]) {
+      await page.screenshot("bench-10-screen.png");
+    }
+
+    // (b2) Burst of 10 standard photo thumbnails (320x240 display -> up to 32x12 cells each,
+    //      decoded from 160x120 JPEGs) + (c) scrolling across them!
+    const tenPhotos = { total: [], maxDecode: [], maxDraw: [], sumDecode: [], sumDraw: [], frames: [], cells: 0 };
+    for (let run = 0; run < 3; run++) {
+      await page.eval(`window.wasmBindings.bench_prepare(10, 320, 240, 160, 120, false, false)`);
+      const res = JSON.parse(await page.eval(`window.wasmBindings.bench_decode_and_draw()`));
+      tenPhotos.total.push(res.totalMs);
+      tenPhotos.maxDecode.push(Math.max(...res.decodeMs));
+      tenPhotos.sumDecode.push(res.decodeMs.reduce((a, b) => a + b, 0));
+      tenPhotos.maxDraw.push(res.drawMs.length ? Math.max(...res.drawMs) : 0);
+      tenPhotos.sumDraw.push(res.drawMs.reduce((a, b) => a + b, 0));
+      tenPhotos.frames.push(res.drawMs.length);
+      tenPhotos.cells = await page.halfblockCount();
+    }
+    if (takeShot && rate === rates[0]) {
+      await page.screenshot("bench-10-photos.png");
+    }
+
+    // (c) Scroll across the 10 cached photo thumbnails: 40 wheel events (20 up, 20 down),
+    //     waiting for one requestAnimationFrame per scroll step so we measure real
+    //     end-to-end frame time (Rust + DOM mutation + Chromium layout/paint) AND Rust draw time.
+    await page.eval(`window.wasmBindings.bench_reset_draws()`);
+    const center = await page.eval(`(() => { const r = document.getElementById('term').getBoundingClientRect();
+      return [r.left + r.width * 0.65, r.top + r.height * 0.5]; })()`);
+    const rafDeltas = [];
+    for (let step = 0; step < 40; step++) {
+      const deltaY = step < 20 ? -120 : 120;
+      const t0 = await page.eval(`performance.now()`);
+      await page.cmd("Input.dispatchMouseEvent", {
+        type: "mouseWheel",
+        x: center[0],
+        y: center[1],
+        deltaX: 0,
+        deltaY,
+      });
+      const dt = await page.eval(
+        `new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve(performance.now() - ${t0}))))`
+      );
+      // Note: two rAFs measure commit + paint latency of the frame; also measure single-rAF step below.
+      rafDeltas.push(dt);
+    }
+    const scrollDraws = JSON.parse(await page.eval(`window.wasmBindings.bench_take_draws()`));
+
+    // Also measure continuous rAF-to-rAF intervals during rapid scrolling (1 wheel event per rAF).
+    await page.eval(`window.wasmBindings.bench_reset_draws()`);
+    const burstRaf = [];
+    await page.eval(`(() => { window.__rafTimes = []; window.__rafRunning = true;
+      const tick = (t) => { window.__rafTimes.push(t); if (window.__rafRunning) requestAnimationFrame(tick); };
+      requestAnimationFrame(tick); })()`);
+    for (let step = 0; step < 30; step++) {
+      const deltaY = step < 15 ? -120 : 120;
+      await page.cmd("Input.dispatchMouseEvent", {
+        type: "mouseWheel",
+        x: center[0],
+        y: center[1],
+        deltaX: 0,
+        deltaY,
+      });
+      await sleep(16);
+    }
+    await sleep(60);
+    const rawRaf = await page.eval(`(() => { window.__rafRunning = false; return window.__rafTimes; })()`);
+    for (let i = 1; i < rawRaf.length; i++) burstRaf.push(rawRaf[i] - rawRaf[i - 1]);
+    const burstDraws = JSON.parse(await page.eval(`window.wasmBindings.bench_take_draws()`));
+
+    const row = {
+      rate,
+      oneJpeg: {
+        bytes: oneJpeg.bytes,
+        cells: oneJpeg.cells,
+        decode: stats(oneJpeg.decode),
+        draw: stats(oneJpeg.draw),
+        total: stats(oneJpeg.total),
+      },
+      onePng: {
+        bytes: onePng.bytes,
+        decode: stats(onePng.decode),
+        draw: stats(onePng.draw),
+        total: stats(onePng.total),
+      },
+      tenScreen: {
+        cells: tenScreen.cells,
+        frames: stats(tenScreen.frames),
+        sumDecode: stats(tenScreen.sumDecode),
+        maxDecode: stats(tenScreen.maxDecode),
+        sumDraw: stats(tenScreen.sumDraw),
+        maxDraw: stats(tenScreen.maxDraw),
+        total: stats(tenScreen.total),
+      },
+      tenPhotos: {
+        cells: tenPhotos.cells,
+        frames: stats(tenPhotos.frames),
+        sumDecode: stats(tenPhotos.sumDecode),
+        maxDecode: stats(tenPhotos.maxDecode),
+        sumDraw: stats(tenPhotos.sumDraw),
+        maxDraw: stats(tenPhotos.maxDraw),
+        total: stats(tenPhotos.total),
+      },
+      scrollStep: {
+        rustDraw: stats(scrollDraws),
+        commitPaint2Raf: stats(rafDeltas),
+      },
+      scrollContinuous: {
+        rustDraw: stats(burstDraws),
+        rafInterval: stats(burstRaf),
+      },
+    };
+    summary[`rate_${rate}`] = row;
+
+    console.log(`--- CPU throttling ${rate}x ---`);
+    console.log(
+      `  (a) 1 JPEG (160x120, ${row.oneJpeg.bytes} B -> ${row.oneJpeg.cells} cells): ` +
+        `decode p50=${row.oneJpeg.decode.p50}ms (max ${row.oneJpeg.decode.max}ms), ` +
+        `draw p50=${row.oneJpeg.draw.p50}ms (max ${row.oneJpeg.draw.max}ms), ` +
+        `end-to-end p50=${row.oneJpeg.total.p50}ms (max ${row.oneJpeg.total.max}ms)`
+    );
+    console.log(
+      `  (a) 1 PNG  (160x120, ${row.onePng.bytes} B): ` +
+        `decode p50=${row.onePng.decode.p50}ms (max ${row.onePng.decode.max}ms), ` +
+        `draw p50=${row.onePng.draw.p50}ms (max ${row.onePng.draw.max}ms), ` +
+        `end-to-end p50=${row.onePng.total.p50}ms (max ${row.onePng.total.max}ms)`
+    );
+    console.log(
+      `  (b1) 10 compact thumbs on screen (${row.tenScreen.cells} cells, ${row.tenScreen.frames.p50} frames): ` +
+        `sumDecode p50=${row.tenScreen.sumDecode.p50}ms (max 1-thumb ${row.tenScreen.maxDecode.max}ms), ` +
+        `sumDraw p50=${row.tenScreen.sumDraw.p50}ms (max 1-frame ${row.tenScreen.maxDraw.max}ms), ` +
+        `wall p50=${row.tenScreen.total.p50}ms`
+    );
+    console.log(
+      `  (b2) 10 photo thumbs burst (${row.tenPhotos.cells} visible cells, ${row.tenPhotos.frames.p50} frames): ` +
+        `sumDecode p50=${row.tenPhotos.sumDecode.p50}ms (max 1-thumb ${row.tenPhotos.maxDecode.max}ms), ` +
+        `sumDraw p50=${row.tenPhotos.sumDraw.p50}ms (max 1-frame ${row.tenPhotos.maxDraw.max}ms), ` +
+        `wall p50=${row.tenPhotos.total.p50}ms`
+    );
+    console.log(
+      `  (c) Scroll across 10 cached photos (step-by-step): ` +
+        `rustDraw p50=${row.scrollStep.rustDraw.p50}ms p95=${row.scrollStep.rustDraw.p95}ms max=${row.scrollStep.rustDraw.max}ms | ` +
+        `continuous rAF interval p50=${row.scrollContinuous.rafInterval.p50}ms p95=${row.scrollContinuous.rafInterval.p95}ms max=${row.scrollContinuous.rafInterval.max}ms ` +
+        `(rustDraw p50=${row.scrollContinuous.rustDraw.p50}ms max=${row.scrollContinuous.rustDraw.max}ms)`
+    );
+  }
+
+  await page.close();
+  return summary;
+}
+
+const results = {};
+results.phone = await measureProfile("Phone viewport", 390, 844, [1, 4, 6], false);
+results.desktop = await measureProfile("Desktop viewport", 1280, 800, [1, 4, 6], true);
+
+if (shots) {
+  writeFileSync(`${shots}/bench-results.json`, JSON.stringify(results, null, 2));
+}
+if (errors.length) {
+  console.error("Browser errors during benchmark:\n" + errors.join("\n"));
+  process.exit(1);
+}
+ws.close();

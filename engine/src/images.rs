@@ -10,6 +10,8 @@
 //! [`detect`]; the cache, with what the terminal is sent (ratatui-image's encodings,
 //! made on a thread of their own for the viewer), is in [`store`].
 
+#[cfg(feature = "bench-pictures")]
+pub mod bench;
 #[cfg(not(target_family = "wasm"))]
 mod detect;
 #[cfg(any(target_family = "wasm", test))]

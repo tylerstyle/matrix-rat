@@ -324,6 +324,54 @@ const demoUrl = new URL("?demo", pageUrl).href;
   info(`title before the click: ${title}, after: ${after}`);
   await page.screenshot("4-room.png");
 
+  // Half-block pictures in #design: timeline thumbnail and full-screen viewer.
+  const designAt = await page.find(" design", 0, 25);
+  if (designAt) {
+    await page.click(designAt[0] + g.cellW * 2, designAt[1]);
+    await page.waitFor((t) => t.split("\n")[0].includes("#design"), "#design opened");
+  }
+  const waitHalfblocks = async (minCells, timeout = 10000) => {
+    const end = Date.now() + timeout;
+    let stats = { count: 0, coloured: 0, badHtml: 0, first: null };
+    while (Date.now() < end) {
+      stats = await page.eval(`(() => { const g = ${GRID}; if (!g) return { count: 0, coloured: 0, badHtml: 0, first: null };
+        let count = 0, coloured = 0, badHtml = 0, first = null;
+        for (const row of g.children) {
+          for (const s of row.children) {
+            const t = s.textContent || '';
+            if (/<[A-Za-z/!?]/.test(t)) badHtml++;
+            if (t === '▀' || t === '▄') {
+              count++;
+              const st = s.getAttribute('style') || '';
+              if (st.includes('color:') && st.includes('background-color:')) coloured++;
+              if (!first) { const r = s.getBoundingClientRect(); first = [r.left + r.width / 2, r.top + r.height / 2]; }
+            }
+          }
+        }
+        return { count, coloured, badHtml, first }; })()`);
+      if (stats.count >= minCells) return stats;
+      await sleep(100);
+    }
+    return stats;
+  };
+  const inlinePic = await waitHalfblocks(100);
+  ok("half-block picture renders in #design with coloured cells and valid html",
+    inlinePic.count >= 100 && inlinePic.coloured === inlinePic.count && inlinePic.badHtml === 0,
+    `${inlinePic.count} half-block cells, ${inlinePic.coloured} coloured, ${inlinePic.badHtml} bad`);
+  await page.screenshot("4b-picture.png");
+
+  if (inlinePic.first) {
+    await page.click(inlinePic.first[0], inlinePic.first[1]);
+  }
+  const viewerPic = await waitHalfblocks(inlinePic.count + 1);
+  const viewerTitle = (await page.text()).includes("palette.png · 1280×720");
+  ok("clicking the picture opens the half-block viewer",
+    viewerTitle && viewerPic.count > inlinePic.count && viewerPic.coloured === viewerPic.count && viewerPic.badHtml === 0,
+    `${viewerPic.count} half-block cells in viewer`);
+  await page.screenshot("4c-viewer.png");
+  await page.key("Escape", "Escape", 27);
+  await page.waitGone("palette.png · 1280×720");
+
   // A resize: the grid is measured and drawn again at the new size.
   await page.size(900, 600);
   const smaller = await page.waitGeometry((x) => x.columns < g.columns && x.rows < g.rows && fits(x));

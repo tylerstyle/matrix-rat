@@ -15,6 +15,10 @@ publish = false
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+[features]
+# Opt-in browser picture decode/draw/scroll measurement harness (disabled in normal builds).
+bench-pictures = ["matrix-rat-engine/bench-pictures"]
+
 [dependencies]
 # The app, its drawing and its input types; for wasm32 with the browser's dependencies.
 matrix-rat-engine = { path = "../engine" }
@@ -51,6 +55,7 @@ web-sys = { version = "0.3.107", features = [
   "MouseEvent",
   "Navigator",
   "Node",
+  "Performance",
   "PointerEvent",
   "Storage",
   "WheelEvent",
