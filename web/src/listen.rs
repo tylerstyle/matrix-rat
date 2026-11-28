@@ -14,10 +14,10 @@ use web_sys::{
     AddEventListenerOptions, Element, Event, EventTarget, KeyboardEvent, PointerEvent, WheelEvent,
 };
 
+use crate::dom;
 use crate::keys::{self, KeyDown};
 use crate::pointer;
 use crate::shell::{Shell, Work};
-use crate::{dom, shell};
 
 /// The button pressed on the grid and the cell it was last at, while it is held.
 type Held = Cell<Option<(MouseButton, (u16, u16))>>;
@@ -150,6 +150,10 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
 
 /// A key: to the app, and the browser's own action stopped; or the browser's.
 fn keydown(shell: &Rc<Shell>, event: &KeyboardEvent) {
+    // Once the app is closed or stopped, every key is the browser's again.
+    if shell.stopped() {
+        return;
+    }
     // Step 15: keys in the text field are the field's, except those that mean more than
     // editing.
     let (key, code) = (event.key(), event.code());
@@ -239,7 +243,7 @@ fn pointer_up(shell: &Rc<Shell>, term: &Element, held: &Held, event: &PointerEve
 
 /// One step of the wheel over the grid. With Ctrl it is the browser's zoom.
 fn wheel(shell: &Rc<Shell>, term: &Element, event: &WheelEvent) {
-    if event.ctrl_key() || shell::STOPPED.load(std::sync::atomic::Ordering::Relaxed) {
+    if event.ctrl_key() || shell.stopped() {
         return;
     }
     event.prevent_default();
