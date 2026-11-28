@@ -384,6 +384,8 @@ fn summarised(messages: usize, cut: bool, of: Of, program: &str) -> String {
                          events)",
                         thousands(LAST_EVENTS)
                     ),
+                    // Only an archive is cut by its size; said plainly should it come here.
+                    Some(Cut::Size) => " (the older ones did not fit)".to_owned(),
                 }
             };
             format!(

@@ -298,6 +298,10 @@ pub fn cut_note(cut: Option<Cut>) -> Option<String> {
             count(ARCHIVE_EVENTS, "")
         )),
         Cut::LoadFailed => Some("Not complete: older messages could not be loaded.".to_owned()),
+        Cut::Size => Some(format!(
+            "Not complete: an archive in the browser holds at most {}; these are the newest.",
+            crate::images::human_size(files::LARGE_FILE)
+        )),
     }
 }
 
@@ -619,7 +623,8 @@ impl App {
                         CatchUpStage::Failed("Could not load the messages.".to_owned())
                     }
                     (Some(_), Some(Cut::Limit)) => CatchUpStage::NothingInNewest,
-                    (Some(_), None) | (None, _) => CatchUpStage::Nothing,
+                    // Only an archive is cut by its size.
+                    (Some(_), None | Some(Cut::Size)) | (None, _) => CatchUpStage::Nothing,
                 }
             }
             Ok(text) => match popup.last {
@@ -1285,7 +1290,7 @@ mod tests {
                         data: markdown.clone(),
                     },
                     messages: 2,
-                    cut: None,
+                    cut: Some(Cut::Size),
                 }),
             },
         ));
@@ -1302,6 +1307,15 @@ mod tests {
             done.contains("Archived 2 messages") && done.contains("Alpha-2026-11-28.md"),
             "{done}"
         );
+        // Cut by its size: said so, and not as the limit on events.
+        assert!(
+            done.contains(
+                "Not complete: an archive in the browser holds at most 100 MB; these are the \
+                 newest."
+            ),
+            "{done}"
+        );
+        assert!(!done.contains("One archive takes"), "{done}");
         app.on_event(key(KeyCode::Enter));
         assert!(app.modal.is_none());
 
@@ -1361,11 +1375,13 @@ mod tests {
         assert!(app.take_os_requests().is_empty());
         assert!(app.toast.is_none());
 
-        // Logging out while an archive is running drops its late bytes too.
+        // Logging out while an archive is running closes its popup and drops its late
+        // bytes too.
         app.perform(Action::ArchiveRoom);
         app.on_event(key(KeyCode::Enter));
         let _ = commands.try_recv();
         app.reset_session();
+        assert!(app.modal.is_none());
         let _ = app.take_os_requests();
         app.toast = None;
         app.on_matrix(crate::matrix::MatrixEvent::Collect(

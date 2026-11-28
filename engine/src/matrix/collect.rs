@@ -1325,6 +1325,37 @@ fn write_to<W: std::io::Write, Tz: chrono::TimeZone, I: Iterator<Item = Message>
 where
     Tz::Offset: std::fmt::Display,
 {
+    write_marked(
+        out,
+        messages,
+        members,
+        since,
+        cut,
+        room_name,
+        now,
+        stop,
+        |_| {},
+    )
+}
+
+/// [`write_to`], calling `before` just before each message's entry is written with
+/// that message's place among the kept ones (those `since` leaves in, oldest first).
+/// Messages that make no entry are not marked.
+#[allow(clippy::too_many_arguments)]
+fn write_marked<W: std::io::Write, Tz: chrono::TimeZone, I: Iterator<Item = Message>>(
+    out: W,
+    messages: impl Fn() -> I,
+    members: &[(String, String)],
+    since: Option<u64>,
+    cut: Option<Cut>,
+    room_name: &str,
+    now: &chrono::DateTime<Tz>,
+    stop: &AtomicBool,
+    mut before: impl FnMut(usize),
+) -> std::io::Result<(W, usize)>
+where
+    Tz::Offset: std::fmt::Display,
+{
     let too_old =
         |message: &Message| since.is_some_and(|since| message.sent_at.is_none_or(|at| at < since));
     let kept = || messages().skip_while(|message| too_old(message));
@@ -1342,18 +1373,19 @@ where
     }
     namesakes.learn_members(pairs(members));
     let entries = || {
-        kept().filter_map(|mut message| {
+        kept().enumerate().filter_map(|(at, mut message)| {
             namesakes.mark(&mut message);
-            collect::entry(&message)
+            collect::entry(&message).map(|entry| (at, entry))
         })
     };
     let given_up = || std::io::Error::other("given up");
     let mut writer = crate::archive::Writer::new(out, now.timezone());
     writer.header(room_name, now, first, last, cut)?;
-    for entry in entries() {
+    for (at, entry) in entries() {
         if stop.load(Ordering::Relaxed) {
             return Err(given_up());
         }
+        before(at);
         writer.entry(&entry)?;
     }
     let (out, count) = writer.finish();
@@ -1383,7 +1415,8 @@ where
     Ok((file.finish()?, count))
 }
 
-/// Writer into a `Vec<u8>` that stops before growing past `cap` bytes.
+/// Writer into a `Vec<u8>` that refuses to grow past `cap` bytes, in length or in what
+/// it allocates: it grows by doubling, as a `Vec` does, but never beyond `cap`.
 struct CappedVec<'a> {
     buf: Vec<u8>,
     cap: usize,
@@ -1392,9 +1425,20 @@ struct CappedVec<'a> {
 
 impl std::io::Write for CappedVec<'_> {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        if self.buf.len().saturating_add(bytes.len()) > self.cap {
+        let needed = self.buf.len().saturating_add(bytes.len());
+        if needed > self.cap {
             *self.overflowed = true;
             return Err(std::io::Error::other("archive byte limit reached"));
+        }
+        if needed > self.buf.capacity() {
+            // `needed` is within `cap`, so this is too.
+            let doubled = self.buf.capacity().saturating_mul(2);
+            let grown = if doubled >= self.cap {
+                self.cap
+            } else {
+                doubled.max(needed)
+            };
+            self.buf.reserve_exact(grown - self.buf.len());
         }
         self.buf.extend_from_slice(bytes);
         Ok(bytes.len())
@@ -1405,13 +1449,12 @@ impl std::io::Write for CappedVec<'_> {
     }
 }
 
-/// Writer that counts bytes without allocating.
-#[derive(Default)]
-struct CountWriter(usize);
+/// Writer that only counts the bytes, into a cell that can be read while it writes.
+struct CountWriter<'a>(&'a std::cell::Cell<usize>);
 
-impl std::io::Write for CountWriter {
+impl std::io::Write for CountWriter<'_> {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0 = self.0.saturating_add(bytes.len());
+        self.0.set(self.0.get().saturating_add(bytes.len()));
         Ok(bytes.len())
     }
 
@@ -1421,10 +1464,16 @@ impl std::io::Write for CountWriter {
 }
 
 /// Writes an in-memory archive of at most `cap` bytes ([`crate::files::LARGE_FILE`] in
-/// the browser). When all messages fit, returns them with `cut` unchanged; otherwise
-/// drops the oldest messages until the newest suffix fits within `cap` and marks the
-/// archive `Some(Cut::Limit)` so the header ("these are the newest") and popup stay
-/// accurate. Shrinks the returned buffer to fit its length.
+/// the browser). When all messages fit, it holds them with `cut` unchanged. Otherwise
+/// the oldest go until the newest that are left fit, and the archive says so
+/// ([`Cut::Size`], in its header and in the popup). No buffer is ever longer than `cap`
+/// or allocated larger.
+///
+/// Above `cap` it goes through the messages a few more times, not once per message
+/// dropped: once counting, for where each message's entry begins, which gives the
+/// newest that should fit; then once measuring that archive, dropping one more message
+/// while it is still too large (its header names other days, a day's heading moves);
+/// then once writing it.
 #[allow(clippy::too_many_arguments)]
 fn write_bytes<Tz: chrono::TimeZone, I: Iterator<Item = Message>>(
     cap: usize,
@@ -1439,6 +1488,8 @@ fn write_bytes<Tz: chrono::TimeZone, I: Iterator<Item = Message>>(
 where
     Tz::Offset: std::fmt::Display,
 {
+    use std::cell::Cell;
+
     let mut overflowed = false;
     let first_err = match write_to(
         CappedVec {
@@ -1465,56 +1516,76 @@ where
         return Err(first_err);
     }
 
-    // Over `cap`: find the smallest number of oldest kept messages to drop so the newest
-    // suffix (with `Cut::Limit` in its header) fits within `cap`, measuring without
-    // allocating.
+    // The messages `since` leaves in; from here on they are taken as they are.
     let too_old =
         |message: &Message| since.is_some_and(|since| message.sent_at.is_none_or(|at| at < since));
-    let total = messages().skip_while(|m| too_old(m)).count();
-    let measure = |skip: usize| -> std::io::Result<usize> {
-        let (counted, _) = write_to(
-            CountWriter::default(),
-            || messages().skip_while(|m| too_old(m)).skip(skip),
+    let kept = || messages().skip_while(|message| too_old(message));
+    let cut = Some(Cut::Size);
+    // Once through, counting: where each message's entry begins (where the one before
+    // it ends), under the header this archive gets.
+    let counted = Cell::new(0usize);
+    let mut starts: Vec<(usize, usize)> = Vec::new();
+    write_marked(
+        CountWriter(&counted),
+        kept,
+        members,
+        None,
+        cut,
+        room_name,
+        now,
+        stop,
+        |at| starts.push((at, counted.get())),
+    )?;
+    let whole = counted.get();
+    let header = starts.first().map_or(whole, |&(_, offset)| offset);
+    // The first entry from which the rest fits under that header. At least one message
+    // goes: with all of them it was too large.
+    let mut from = starts
+        .iter()
+        .skip(1)
+        .position(|&(_, offset)| header.saturating_add(whole - offset) <= cap)
+        .map_or(starts.len(), |position| position + 1);
+    let size_of = |skip: usize| -> std::io::Result<usize> {
+        let counted = Cell::new(0usize);
+        write_to(
+            CountWriter(&counted),
+            || kept().skip(skip),
             members,
             None,
-            Some(Cut::Limit),
+            cut,
             room_name,
             now,
             stop,
         )?;
-        Ok(counted.0)
+        Ok(counted.get())
     };
-    let mut lo = 1usize;
-    let mut hi = total;
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2;
-        if measure(mid)? <= cap {
-            hi = mid;
-        } else {
-            lo = mid + 1;
+    loop {
+        // Past the last entry: none of the messages is left.
+        let skip = starts.get(from).map_or(usize::MAX, |&(at, _)| at);
+        let size = size_of(skip)?;
+        if size <= cap {
+            let mut overflowed = false;
+            let (out, count) = write_to(
+                CappedVec {
+                    buf: Vec::with_capacity(size),
+                    cap,
+                    overflowed: &mut overflowed,
+                },
+                || kept().skip(skip),
+                members,
+                None,
+                cut,
+                room_name,
+                now,
+                stop,
+            )?;
+            return Ok((out.buf, count, cut));
         }
+        if from >= starts.len() {
+            return Err(std::io::Error::other("archive exceeds the browser limit"));
+        }
+        from += 1;
     }
-    let size = measure(lo)?;
-    if size > cap {
-        return Err(std::io::Error::other("archive exceeds the browser limit"));
-    }
-    let mut final_overflow = false;
-    let (mut out, count) = write_to(
-        CappedVec {
-            buf: Vec::with_capacity(size),
-            cap,
-            overflowed: &mut final_overflow,
-        },
-        || messages().skip_while(|m| too_old(m)).skip(lo),
-        members,
-        None,
-        Some(Cut::Limit),
-        room_name,
-        now,
-        stop,
-    )?;
-    out.buf.shrink_to_fit();
-    Ok((out.buf, count, Some(Cut::Limit)))
 }
 
 #[cfg(test)]
@@ -2231,50 +2302,82 @@ mod tests {
         );
         assert!(!text.contains("Not complete"), "{text}");
 
-        // Over the byte cap: drops oldest messages, keeps the newest within `cap`, and
-        // marks the archive `Cut::Limit` with a truthful header.
+        // Over the byte cap: the oldest go, as many of the newest as fit stay, and the
+        // archive says why it is not complete.
         let many: Vec<Message> = (0..20)
             .map(|i| said("Ann", &format!("entry-{i:02}: {}", "x".repeat(40))))
             .collect();
-        let (full, full_count, full_cut) = write_bytes(
-            100_000,
-            || many.clone().into_iter(),
-            &[],
-            None,
-            None,
-            "Plans",
-            &now,
-            &stop,
-        )
-        .unwrap();
-        assert_eq!(full_count, 20);
-        assert_eq!(full_cut, None);
-        let cap = full.len() / 2;
-        let (capped, capped_count, capped_cut) = write_bytes(
-            cap,
-            || many.clone().into_iter(),
-            &[],
-            None,
-            None,
-            "Plans",
-            &now,
-            &stop,
-        )
-        .unwrap();
-        assert!(
-            capped.len() <= cap,
-            "archive {} exceeded cap {cap}",
-            capped.len()
+        let bytes_of = |cap: usize, messages: &[Message]| {
+            write_bytes(
+                cap,
+                || messages.to_vec().into_iter(),
+                &[],
+                None,
+                None,
+                "Plans",
+                &now,
+                &stop,
+            )
+        };
+        // The newest `n` of `messages` under the header of an archive cut by its size.
+        let newest = |n: usize, messages: &[Message]| {
+            write_to(
+                Vec::new(),
+                || messages[messages.len() - n..].to_vec().into_iter(),
+                &[],
+                None,
+                Some(Cut::Size),
+                "Plans",
+                &now,
+                &stop,
+            )
+            .unwrap()
+            .0
+        };
+        let (full, full_count, full_cut) = bytes_of(100_000, &many).unwrap();
+        assert_eq!((full_count, full_cut), (20, None));
+        // Exactly as large as the limit: whole, and not marked.
+        let (exact, exact_count, exact_cut) = bytes_of(full.len(), &many).unwrap();
+        assert_eq!(
+            (exact.as_slice(), exact_count, exact_cut),
+            (full.as_slice(), 20, None)
         );
-        assert_eq!(capped_cut, Some(Cut::Limit));
-        assert!(capped_count > 0 && capped_count < 20, "{capped_count}");
-        let capped_text = String::from_utf8(capped).unwrap();
+        for cap in [full.len() - 1, full.len() / 2] {
+            let (capped, capped_count, capped_cut) = bytes_of(cap, &many).unwrap();
+            assert!(capped.len() <= cap, "{} over {cap}", capped.len());
+            assert!(capped.capacity() <= cap, "{} over {cap}", capped.capacity());
+            assert_eq!(capped_cut, Some(Cut::Size));
+            assert!((1..20).contains(&capped_count), "{capped_count}");
+            // The newest that fit, and no fewer: one more would not.
+            assert_eq!(capped, newest(capped_count, &many));
+            assert!(newest(capped_count + 1, &many).len() > cap, "{cap}");
+            let text = String::from_utf8(capped).unwrap();
+            assert!(
+                text.contains(
+                    "Not complete: an archive in the browser holds at most 100 MB; \
+                     these are the newest."
+                ),
+                "{text}"
+            );
+            assert!(
+                text.contains("entry-19:") && !text.contains("entry-00:"),
+                "{text}"
+            );
+        }
+        // The newest message alone is more than the limit: no message is left, and the
+        // archive says so.
+        let mut with_huge = many.clone();
+        with_huge.push(said("Bob", &"y".repeat(5_000)));
+        let cap = newest(0, &with_huge).len() + 100;
+        let (empty, empty_count, empty_cut) = bytes_of(cap, &with_huge).unwrap();
+        assert_eq!((empty_count, empty_cut), (0, Some(Cut::Size)));
+        let text = String::from_utf8(empty).unwrap();
         assert!(
-            capped_text.contains("Not complete") && capped_text.contains("these are the newest"),
-            "{capped_text}"
+            text.contains("No messages.") && text.contains("holds at most"),
+            "{text}"
         );
-        assert!(capped_text.contains("entry-19:"), "{capped_text}");
-        assert!(!capped_text.contains("entry-00:"), "{capped_text}");
+        // Not even the header fits: refused.
+        assert!(bytes_of(10, &many).is_err());
 
         stop.store(true, Ordering::Relaxed);
         assert!(
@@ -2290,6 +2393,31 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn an_archive_in_memory_never_allocates_past_its_limit() {
+        use std::io::Write;
+
+        let mut overflowed = false;
+        let mut out = CappedVec {
+            buf: Vec::new(),
+            cap: 1_000,
+            overflowed: &mut overflowed,
+        };
+        // A `Vec` that doubled freely would end with room for 1 280 bytes.
+        for _ in 0..99 {
+            out.write_all(b"0123456789").unwrap();
+            assert!(out.buf.capacity() <= 1_000, "{}", out.buf.capacity());
+        }
+        // 990 written: eleven more would be past the limit, ten are just at it.
+        assert!(out.write_all(b"0123456789a").is_err());
+        assert_eq!(out.buf.len(), 990);
+        out.write_all(b"0123456789").unwrap();
+        assert_eq!((out.buf.len(), out.buf.capacity()), (1_000, 1_000));
+        assert!(out.write_all(b"!").is_err());
+        drop(out);
+        assert!(overflowed);
     }
 
     #[test]
