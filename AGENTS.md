@@ -17,7 +17,7 @@ nix-shell --run scripts/check.sh
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-RUSTFLAGS="-D warnings" cargo check -p matrix-rat-engine --lib --target wasm32-unknown-unknown  # the core for the browser (docs/WEB-PHASE-1.md)
+cargo clippy --target wasm32-unknown-unknown -p matrix-rat-engine --lib -- -D warnings  # the engine for the browser (docs/WEB-PHASE-2.md)
 cargo deny check
 # Server-backed ignored tests (requires local dev homeserver):
 cargo test -- --ignored --test-threads=1
