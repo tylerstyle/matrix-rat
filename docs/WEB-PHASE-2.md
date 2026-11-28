@@ -346,7 +346,9 @@ a short feature list. From the test build, with what the review added:
   Reload and runs nothing more; the lock `mr.worker`, held while a worker runs, makes the
   page that took over wait for that worker to end (its last act saves the tokens) before
   it opens the stores. The demo takes no lock. Without Web Locks (an old browser, or plain
-  http, not a secure context) the page runs as before and the bar asks for one tab only.
+  http, not a secure context) the page runs as before and the bar asks for one tab only;
+  a lock request that fails stops the page. A start that fails lets go of the locks once
+  its worker has ended, and so does a panic.
   Also: a start never opens stores that are gone (`{prefix}::matrix-sdk-crypto` missing
   from `indexedDB.databases()`): an empty crypto store would give an old device new keys.
 - Password login: the login form, as in the terminal.
@@ -398,11 +400,18 @@ a short feature list. From the test build, with what the review added:
   store. After the answer, a `whoami` naming the same device keeps the store
   (`ReauthOutcome { kept_device: true }`); another device makes it a fresh login (new
   store, the old one deleted at the next start) with the native note ("Server issued a new
-  device ID; started a fresh local store.", `matrix/mod.rs:1865-1867`). The same device
-  whose stores are gone is refused (its tokens revoked): new stores would give it new
-  keys. The re-authenticate form has "Log out" (Esc offers it; asked once), on both
-  platforms: the session goes here only, and the note says its device stays listed on the
-  account (there is no token left to tell the server with).
+  device ID; started a fresh local store.", `matrix/mod.rs:1865-1867`). One rule for every
+  login again (`record::relogin`): the same device without its stores, their passphrase
+  or its record is refused and its tokens given back (new stores would give it new keys);
+  after a login by the browser the record goes too, and the login screen says the session
+  was ended; on the password form it says "log out, then log in". A saved session of
+  another version, a damaged one or another session's is never written over (tokens given
+  back). The re-authenticate form has "Log out", on both platforms: Esc shows what it
+  loses (the device's keys and the messages kept here; what cannot be decrypted elsewhere
+  stays unreadable without a key backup) and never moves the focus; logging out is an act
+  of its own, Tab to it and Enter (the footer then says "Enter log out") or a tap on it. The
+  session goes here only; its device stays listed on the account (there is no token left
+  to tell the server with).
 - Logout: remove the record and the passphrase (the stores are unreadable at once; the
   client holds its token in memory), then `client.logout()`, then `Reload`; the next start
   deletes the stores. A logout the server did not hear of says so after the reload (a code
