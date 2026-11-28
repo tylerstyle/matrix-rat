@@ -14,6 +14,8 @@ pub(crate) mod help;
 #[cfg(not(test))]
 mod help;
 pub mod hit;
+#[cfg(test)]
+mod html_cells;
 mod image;
 mod keybinds;
 mod keywords;
