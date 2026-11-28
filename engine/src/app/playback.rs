@@ -443,7 +443,7 @@ impl App {
     pub(crate) fn has_waiting_voice_note(&self) -> bool {
         self.attachments()
             .iter()
-            .any(|file| self.attach.voice(&file.path).is_some())
+            .any(|file| self.attach.voice(file).is_some())
     }
 
     /// Whether a waiting voice message in the open conversation can be played here.
@@ -473,7 +473,7 @@ impl App {
             .rev()
             .find_map(|file| {
                 self.attach
-                    .voice(&file.path)
+                    .voice(file)
                     .map(|voice| (voice.file_arc(), voice.duration))
             });
         match chosen {
@@ -491,25 +491,20 @@ impl App {
         let Some(scope) = self.attach_scope() else {
             return;
         };
-        let Some(path) = self
+        // Only a voice message recorded here plays (or is playing).
+        let Some((file, duration)) = self
             .attach
             .files(Some(&scope))
             .get(index)
-            .map(|file| file.path.clone())
-        else {
-            return;
-        };
-        if self.audio.is_draft_playing(&path) {
-            self.stop_audio();
-            return;
-        }
-        let Some((file, duration)) = self
-            .attach
-            .voice(&path)
+            .and_then(|file| self.attach.voice(file))
             .map(|voice| (voice.file_arc(), voice.duration))
         else {
             return;
         };
+        if self.audio.is_draft_playing(file.path()) {
+            self.stop_audio();
+            return;
+        }
         self.start_draft_audio(scope, file, duration);
     }
 
@@ -727,7 +722,7 @@ impl App {
                         .attach
                         .files(Some(scope))
                         .iter()
-                        .any(|file| file.path == *path)
+                        .any(|file| file.path() == Some(path.as_path()))
             }
         };
         if !still_here {

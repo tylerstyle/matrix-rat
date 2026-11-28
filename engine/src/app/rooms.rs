@@ -8,6 +8,7 @@ use super::{
     search_debounce_deadline, take_due_search_debounce, validate_avatar_path,
 };
 use crate::action::{Action, Pane};
+use crate::files::Source;
 use crate::input::{KeyCode, KeyModifiers};
 use crate::lineedit::{EditKeys, LineEdit};
 use crate::manage::{
@@ -3122,8 +3123,8 @@ impl App {
             Some(SettingSubview::Picture { path, .. }) => path.as_str().to_owned(),
             _ => return,
         };
-        let path = match validate_avatar_path(&raw, limit) {
-            Ok(path) => path,
+        let source = match validate_avatar_path(&raw, limit).map(Source::Path) {
+            Ok(source) => source,
             Err(err) => {
                 self.setting_view_error(err);
                 return;
@@ -3131,7 +3132,7 @@ impl App {
         };
         self.send_room_setting(
             Change::RoomAvatar,
-            ManageCmd::SetRoomAvatar { room_id, path },
+            ManageCmd::SetRoomAvatar { room_id, source },
             "Uploading picture…",
         );
     }
@@ -6544,7 +6545,7 @@ mod tests {
         app.on_event(key(KeyCode::Enter));
         assert!(matches!(
             sent(&mut commands).as_slice(),
-            [ManageCmd::SetRoomAvatar { room_id, path }]
+            [ManageCmd::SetRoomAvatar { room_id, source: Source::Path(path) }]
                 if room_id == ROOM && path == &pic_file
         ));
         app.on_matrix(MatrixEvent::Manage(ManageEvent::Done {

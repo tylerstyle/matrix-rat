@@ -4,6 +4,7 @@ use super::App;
 use super::rooms::NO_ACCOUNT;
 use crate::action::Pane;
 use crate::complete::MentionMark;
+use crate::files::Source;
 use crate::input::{KeyCode, KeyModifiers};
 use crate::lineedit::EditKeys;
 use crate::manage::{Confirm, InfoRow};
@@ -1202,8 +1203,8 @@ impl App {
             }
             _ => return,
         };
-        let path = match super::validate_avatar_path(&raw, limit) {
-            Ok(path) => path,
+        let source = match super::validate_avatar_path(&raw, limit).map(Source::Path) {
+            Ok(source) => source,
             Err(err) => {
                 if let Some(Modal::OwnProfile(form)) = &mut self.modal {
                     form.error = Some(err);
@@ -1225,7 +1226,7 @@ impl App {
             form.busy = Some("Uploading avatar…");
             form.pending = Some(OwnProfileAction::Avatar);
         }
-        self.send_matrix(MatrixCmd::SetOwnAvatar { path });
+        self.send_matrix(MatrixCmd::SetOwnAvatar { source });
     }
 
     fn submit_remove_avatar(&mut self) {
@@ -2018,7 +2019,7 @@ mod tests {
         app.on_event(key(KeyCode::Enter));
         assert!(matches!(
             drain_cmds(&mut commands).as_slice(),
-            [MatrixCmd::SetOwnAvatar { path }] if path == &img
+            [MatrixCmd::SetOwnAvatar { source: Source::Path(path) }] if path == &img
         ));
         app.on_matrix(MatrixEvent::OwnProfileResult {
             what: OwnProfileAction::Avatar,

@@ -111,6 +111,8 @@ mod watch;
 pub mod engine {
     pub use crate::app::{App, EnterHint, OsRequest, ReadyNotices, TextFocus, TextKind};
     pub use crate::config::Config;
+    // Where a file to send comes from: a path, or (the browser's) bytes in memory.
+    pub use crate::files::Source;
     pub use crate::input::{
         InputEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MediaKeyCode, ModifierKeyCode,
         MouseButton, MouseEvent, MouseEventKind, ShellCommand,

@@ -1,4 +1,5 @@
-//! Saving attachments to disk: where they go and under which name.
+//! Files: saving attachments to disk (where they go and under which name), and where a
+//! file to send comes from ([`Source`]).
 //!
 //! The names and the rules are here. The folders the user's environment points to
 //! (`HOME`, `user-dirs.dirs`) are found in [`home`]; the files are written in
@@ -61,7 +62,8 @@ mod write {
     }
 }
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 pub use home::{display, resolve_dir};
 pub use write::{NewFile, write_new};
@@ -71,6 +73,55 @@ use crate::text::sanitize_line;
 
 /// Asked about once before a download this large starts.
 pub const LARGE_FILE: u64 = 100 * 1000 * 1000;
+
+/// Where a file to send comes from: a path on this machine's disk (the terminal: typed,
+/// dropped, pasted, recorded), or its bytes in memory (the browser: its file picker, a
+/// paste or a drop, docs/WEB-PHASE-2.md §4). Either goes wherever a file is sent: the
+/// composer's chips, [`crate::matrix::OutgoingFile`] and the two avatar commands.
+#[derive(Clone, PartialEq, Eq)]
+pub enum Source {
+    /// A file on this machine's disk, read when it is sent.
+    Path(PathBuf),
+    /// A file's content, held in memory.
+    Bytes {
+        /// Its name as it was given (the browser's `File.name`): cleaned before it is
+        /// shown or sent ([`crate::upload::chosen`]).
+        name: String,
+        /// Its type as it was given (the browser's `File.type`), maybe empty: a hint
+        /// only, the content and the name come first.
+        mime: String,
+        /// Shared: the chip, the command and what waits for the worker's answer hold the
+        /// same bytes.
+        data: Arc<[u8]>,
+    },
+}
+
+/// Hand-written: a path or a name can say a lot about the user, and the content is
+/// theirs. The bytes as a length only.
+impl std::fmt::Debug for Source {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Path(_) => f.write_str("Path"),
+            Self::Bytes { data, .. } => write!(f, "Bytes({} bytes)", data.len()),
+        }
+    }
+}
+
+impl Source {
+    /// The file's path, if it is one on this machine's disk.
+    pub fn path(&self) -> Option<&Path> {
+        match self {
+            Self::Path(path) => Some(path),
+            Self::Bytes { .. } => None,
+        }
+    }
+}
+
+impl From<PathBuf> for Source {
+    fn from(path: PathBuf) -> Self {
+        Self::Path(path)
+    }
+}
 
 /// A file name that is safe to create inside the download folder. The name comes from
 /// whoever sent the file, so it may carry a path, control characters or a leading dot.

@@ -1,6 +1,7 @@
 //! Sending files, the part that needs no Matrix: recognising dropped paths, checking a
 //! chosen file, completing a path being typed, and getting a file ready for upload
-//! (its type, and for a picture its size and a small version).
+//! (its type, and for a picture its size and a small version), from a path or from
+//! bytes in memory ([`Source`]).
 //!
 //! The types, the limits, the words of a command or a paste and what a file's bytes
 //! are come from here; everything that looks at the disk or the home folder is in
@@ -9,7 +10,7 @@
 #[cfg(not(target_family = "wasm"))]
 mod disk;
 /// The browser has no disk to look at: no path names a file there, a paste is text,
-/// and nothing is read (phase 2 sends what the browser's file picker gives).
+/// and nothing is read (it sends what its file picker gives, as [`Source::Bytes`]).
 #[cfg(target_family = "wasm")]
 mod disk {
     use std::path::{Path, PathBuf};
@@ -47,34 +48,28 @@ mod disk {
     }
 }
 
-#[cfg(any(not(target_family = "wasm"), test))]
 use std::io::Cursor;
-#[cfg(any(not(target_family = "wasm"), test))]
 use std::path::Path;
-use std::path::PathBuf;
 
-#[cfg(any(not(target_family = "wasm"), test))]
 use image::{DynamicImage, ImageDecoder, ImageReader, Limits};
 
-use crate::images::human_size;
-#[cfg(any(not(target_family = "wasm"), test))]
-use crate::images::{MAX_DECODE_ALLOC, MAX_DECODE_SIDE};
-#[cfg(any(not(target_family = "wasm"), test))]
+use crate::files::LARGE_FILE;
+pub use crate::files::Source;
+use crate::images::{MAX_DECODE_ALLOC, MAX_DECODE_SIDE, human_size};
 use crate::text::sanitize_line;
 
 pub use disk::{check, command_files, complete, dropped_files, prepare, prepare_as};
 
 /// What is accepted when the server's own limit could not be asked for: the whole file
 /// passes through memory.
-pub const FALLBACK_LIMIT: u64 = crate::files::LARGE_FILE;
+pub const FALLBACK_LIMIT: u64 = LARGE_FILE;
 /// The box a picture's small version fits into, as other Matrix apps make them.
-#[cfg(any(not(target_family = "wasm"), test))]
 const THUMBNAIL: (u32, u32) = (800, 600);
 
 /// A file the user picked, as shown in the composer before it is sent.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Chosen {
-    pub path: PathBuf,
+    pub source: Source,
     /// Safe to show.
     pub name: String,
     pub size: u64,
@@ -84,6 +79,26 @@ pub struct Chosen {
 impl std::fmt::Debug for Chosen {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "Chosen({} bytes)", self.size)
+    }
+}
+
+impl Chosen {
+    /// The file's path, if it is one on this machine's disk.
+    pub fn path(&self) -> Option<&Path> {
+        self.source.path()
+    }
+}
+
+/// The name of a file given as bytes, safe to show and to send: what the browser says
+/// is only the file's own name, but nothing stops it from carrying a path or control
+/// characters.
+pub fn bytes_name(name: &str) -> String {
+    let name = sanitize_line(name);
+    let last = name.rsplit(['/', '\\']).next().unwrap_or_default().trim();
+    if last.is_empty() || last == "." || last == ".." {
+        "file".to_owned()
+    } else {
+        last.to_owned()
     }
 }
 
@@ -247,10 +262,83 @@ pub struct Thumbnail {
     pub height: u32,
 }
 
+/// [`prepare`] for a file given as its bytes, called `name` (as shown: see
+/// [`bytes_name`]); `hint` is the type it was given with, if any. Within `limit`, as
+/// a file read from disk. Slow for a large picture (decoding, a small version): not for
+/// the worker's loop natively.
+pub fn prepare_bytes(
+    name: String,
+    hint: &str,
+    data: &[u8],
+    limit: Option<u64>,
+) -> Result<Prepared, String> {
+    if let Some(reason) = too_large(&name, data.len() as u64, limit) {
+        return Err(reason);
+    }
+    Ok(prepared(name, data.to_vec(), Some(hint)))
+}
+
+/// [`prepare`] or [`prepare_bytes`], whichever `source` needs: under the name the file
+/// is shown with.
+pub fn prepare_source(source: &Source, limit: Option<u64>) -> Result<Prepared, String> {
+    match source {
+        Source::Path(path) => prepare(path, limit),
+        Source::Bytes { name, mime, data } => prepare_bytes(bytes_name(name), mime, data, limit),
+    }
+}
+
+/// [`prepare_source`] for a file that is called `name` whatever it was given as.
+pub fn prepare_source_as(
+    source: &Source,
+    name: String,
+    limit: Option<u64>,
+) -> Result<Prepared, String> {
+    match source {
+        Source::Path(path) => prepare_as(path, name, limit),
+        Source::Bytes { mime, data, .. } => prepare_bytes(name, mime, data, limit),
+    }
+}
+
+/// A file's bytes, read, with what the message about it will say: its type (for a
+/// picture this app can read, by its content; else by its name, then by `hint`, then
+/// by whether it looks like text), and for a picture its size and a small version.
+fn prepared(name: String, bytes: Vec<u8>, hint: Option<&str>) -> Prepared {
+    let format = image::guess_format(&bytes).ok();
+    let picture = format.and_then(|format| picture(&bytes, format, true));
+    let mime = match (&picture, format) {
+        (Some(_), Some(format)) => format.to_mime_type().to_owned(),
+        _ => mime_type(&name, &bytes, hint),
+    };
+    Prepared {
+        name,
+        bytes,
+        mime,
+        picture,
+    }
+}
+
+/// The type of a picture this app can read, by its content; `None` for anything else.
+/// What [`prepare`] makes a picture of, without the small version: the header only.
+pub fn picture_type(bytes: &[u8]) -> Option<&'static str> {
+    let format = image::guess_format(bytes).ok()?;
+    picture(bytes, format, false)?;
+    Some(format.to_mime_type()).filter(|mime| mime.starts_with("image/"))
+}
+
+/// Whether bytes called `name` can be an avatar, as a path is checked for one
+/// (`App`'s `validate_avatar_path`): within `limit`, and a picture this app can read,
+/// by its content (the file picker's `accept` and the type it was given are no check).
+/// Its type; or why not, as a sentence for the user.
+pub fn avatar_type(name: &str, data: &[u8], limit: Option<u64>) -> Result<&'static str, String> {
+    if let Some(reason) = too_large(name, data.len() as u64, limit) {
+        return Err(reason);
+    }
+    picture_type(data).ok_or_else(|| format!("{name} is not a supported image"))
+}
+
 /// `None` for anything this app cannot read as a picture; it is then sent as a file
-/// of its type like any other.
-#[cfg(any(not(target_family = "wasm"), test))]
-fn picture(bytes: &[u8], format: image::ImageFormat) -> Option<Picture> {
+/// of its type like any other. `small`: with a small version, when one is worth it.
+fn picture(bytes: &[u8], format: image::ImageFormat, small: bool) -> Option<Picture> {
     use image::metadata::Orientation::{Rotate90, Rotate90FlipH, Rotate270, Rotate270FlipH};
     // The same bounds as for pictures that are shown: beyond them a picture is sent
     // as the file it is, without a size in pixels or a small version.
@@ -283,7 +371,7 @@ fn picture(bytes: &[u8], format: image::ImageFormat) -> Option<Picture> {
         thumbnail: None,
     };
     // A picture that is small already is its own small version.
-    if shown_width <= THUMBNAIL.0 && shown_height <= THUMBNAIL.1 {
+    if !small || (shown_width <= THUMBNAIL.0 && shown_height <= THUMBNAIL.1) {
         return Some(picture);
     }
     // Whatever the file's own format, turning and scaling may need four bytes a pixel.
@@ -322,7 +410,6 @@ fn picture(bytes: &[u8], format: image::ImageFormat) -> Option<Picture> {
 }
 
 /// Types by the end of the file name, in alphabetical order (it is searched by halving).
-#[cfg(any(not(target_family = "wasm"), test))]
 const BY_EXTENSION: &[(&str, &str)] = &[
     ("7z", "application/x-7z-compressed"),
     ("aac", "audio/aac"),
@@ -389,9 +476,9 @@ const BY_EXTENSION: &[(&str, &str)] = &[
 ];
 
 /// The type of a file that is not a picture this app can read: by its name, else by
-/// whether it looks like text.
-#[cfg(any(not(target_family = "wasm"), test))]
-fn mime_type(name: &str, bytes: &[u8]) -> &'static str {
+/// `hint` (the type the browser gave it, when it names one), else by whether it looks
+/// like text.
+fn mime_type(name: &str, bytes: &[u8], hint: Option<&str>) -> String {
     let extension = Path::new(name)
         .extension()
         .and_then(|extension| extension.to_str())
@@ -399,7 +486,15 @@ fn mime_type(name: &str, bytes: &[u8]) -> &'static str {
     if let Some(extension) = extension
         && let Ok(at) = BY_EXTENSION.binary_search_by(|(known, _)| (*known).cmp(extension.as_str()))
     {
-        return BY_EXTENSION[at].1;
+        return BY_EXTENSION[at].1.to_owned();
+    }
+    // Only a type that says something: the browser gives "" for what it does not know,
+    // and some give the catch-all.
+    if let Some(given) = hint
+        .and_then(|hint| hint.trim().parse::<mime::Mime>().ok())
+        .filter(|given| *given != mime::APPLICATION_OCTET_STREAM)
+    {
+        return given.essence_str().to_owned();
     }
     // Text if the beginning reads as text. A cut through a character at the end of
     // the sample does not count against it.
@@ -417,10 +512,13 @@ fn mime_type(name: &str, bytes: &[u8]) -> &'static str {
         }
         _ => "application/octet-stream",
     }
+    .to_owned()
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use std::path::PathBuf;
+
     use super::*;
 
     /// A folder of its own for one test, removed when dropped.
@@ -473,5 +571,144 @@ pub(crate) mod tests {
         assert_eq!(command_argument("//upload x"), None);
         assert_eq!(command_argument("upload x"), None);
         assert_eq!(command_argument("/me uploads"), None);
+    }
+
+    pub(crate) fn png(width: u32, height: u32) -> Vec<u8> {
+        let mut png = Vec::new();
+        crate::images::demo_picture(width, height)
+            .write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        png
+    }
+
+    pub(crate) fn bytes(name: &str, mime: &str, data: &[u8]) -> Source {
+        Source::Bytes {
+            name: name.to_owned(),
+            mime: mime.to_owned(),
+            data: data.into(),
+        }
+    }
+
+    #[test]
+    fn names_of_files_given_as_bytes_are_made_safe() {
+        assert_eq!(bytes_name("holiday.jpg"), "holiday.jpg");
+        assert_eq!(bytes_name("../../etc/passwd"), "passwd");
+        assert_eq!(bytes_name("C:\\Users\\me\\plan.pdf"), "plan.pdf");
+        assert_eq!(bytes_name("a\u{1b}[31m\nb.txt"), "a[31m b.txt");
+        assert_eq!(bytes_name("  spaced.txt  "), "spaced.txt");
+        for nothing in ["", "   ", "dir/", "..", "."] {
+            assert_eq!(bytes_name(nothing), "file", "{nothing:?}");
+        }
+    }
+
+    #[test]
+    fn bytes_are_prepared_as_a_file_read_from_disk_is() {
+        let scratch = Scratch::new("bytes");
+        // A picture: its type and size by its content, and a small version.
+        let picture = png(1600, 900);
+        let prepared = prepare_bytes("large.dat".into(), "", &picture, None).unwrap();
+        assert_eq!(prepared.mime, "image/png");
+        assert_eq!(prepared.bytes, picture);
+        let size = prepared.picture.as_ref().unwrap();
+        assert_eq!((size.width, size.height), (1600, 900));
+        let small = size.thumbnail.as_ref().unwrap();
+        assert_eq!((small.width, small.height), (800, 450));
+        // Read from disk, the same file comes out the same.
+        let from_disk = prepare(&scratch.file("large.dat", &picture), None).unwrap();
+        assert_eq!(from_disk.mime, prepared.mime);
+        assert_eq!(
+            from_disk.picture.unwrap().thumbnail.unwrap().bytes,
+            small.bytes
+        );
+
+        let mime = |name: &str, hint: &str, content: &[u8]| {
+            let prepared = prepare_bytes(name.into(), hint, content, None).unwrap();
+            assert!(prepared.picture.is_none());
+            prepared.mime
+        };
+        // The name first, as for a file on disk; the type the browser gave only for
+        // names this app does not know; then the content.
+        assert_eq!(
+            mime("a.pdf", "application/x-whatever", b"%PDF"),
+            "application/pdf"
+        );
+        assert_eq!(
+            mime("app.js", "text/javascript", b"let a;"),
+            "text/javascript"
+        );
+        assert_eq!(
+            mime(
+                "data.bin",
+                "application/vnd.example+json; charset=utf-8",
+                b"{}"
+            ),
+            "application/vnd.example+json"
+        );
+        assert_eq!(mime("notes", "", b"plain words"), "text/plain");
+        assert_eq!(
+            mime("notes", "application/octet-stream", b"words"),
+            "text/plain"
+        );
+        assert_eq!(
+            mime("blob", "not a type", &[0, 159, 146]),
+            "application/octet-stream"
+        );
+        assert_eq!(mime("fake.png", "image/png", b"not a png"), "image/png");
+
+        // The server's limit, as for a file on disk.
+        assert_eq!(
+            prepare_bytes("big.bin".into(), "", &[0; 2000], Some(1999))
+                .err()
+                .unwrap(),
+            "big.bin is too large: 2.0 kB, the server takes up to 2.0 kB"
+        );
+        assert!(prepare_bytes("big.bin".into(), "", &[0; 2000], Some(2000)).is_ok());
+
+        // Either source, under the name it is shown with; or another.
+        let source = bytes("dir/song.ogg", "audio/ogg", b"OggS....");
+        assert_eq!(prepare_source(&source, None).unwrap().name, "song.ogg");
+        assert_eq!(
+            prepare_source_as(&source, "The voice message".into(), Some(3))
+                .err()
+                .unwrap(),
+            "The voice message is too large: 8 B, the server takes up to 3 B"
+        );
+        let path = scratch.file("x.txt", b"x");
+        assert_eq!(
+            prepare_source(&Source::Path(path), None).unwrap().name,
+            "x.txt"
+        );
+    }
+
+    /// An avatar from bytes is checked as one from a path is: a picture this app can
+    /// read, by its content, within the server's limit.
+    #[test]
+    fn avatars_from_bytes_must_be_readable_pictures_within_the_limit() {
+        let picture = png(64, 40);
+        assert_eq!(avatar_type("me.png", &picture, None), Ok("image/png"));
+        // Called a picture, typed as one, and none.
+        assert_eq!(
+            avatar_type("me.png", b"just some text", None).unwrap_err(),
+            "me.png is not a supported image"
+        );
+        // Begins as a picture, but its header does not decode.
+        let mut broken = picture[..8].to_vec();
+        broken.extend_from_slice(b"this is no header at all");
+        assert_eq!(picture_type(&broken), None);
+        assert_eq!(
+            avatar_type("cut.png", &broken, None).unwrap_err(),
+            "cut.png is not a supported image"
+        );
+        // Larger than the server takes.
+        assert_eq!(
+            avatar_type("me.png", &picture, Some(100)).unwrap_err(),
+            format!(
+                "me.png is too large: {}, the server takes up to 100 B",
+                human_size(picture.len() as u64)
+            )
+        );
+        // Wider than any picture this app decodes, as for a file to send.
+        let wide = png(MAX_DECODE_SIDE + 1, 2);
+        assert!(avatar_type("wide.png", &wide, None).is_err());
     }
 }

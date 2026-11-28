@@ -1046,7 +1046,7 @@ mod tests {
         }
         let files: Vec<OutgoingFile> = sent.expect("the files to be sent");
         assert_eq!(files.len(), 1);
-        assert_eq!(files[0].path, path);
+        assert_eq!(files[0].source.path(), Some(path.as_path()));
         assert_eq!(
             files[0].voice,
             Some(VoiceMeta {
