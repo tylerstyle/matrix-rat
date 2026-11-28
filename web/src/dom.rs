@@ -173,6 +173,48 @@ pub(crate) fn raise() {
     }
 }
 
+/// Asks the browser to allow notifications: `Notification.requestPermission()`, called
+/// while the key or the tap that asked is still being handled, as browsers want. The
+/// answer comes later.
+pub(crate) fn ask_notifications() {
+    let Some(window) = window() else {
+        return;
+    };
+    let notification = Reflect::get(&window, &JsValue::from_str("Notification"))
+        .ok()
+        .filter(|notification| notification.is_function());
+    let request = notification.as_ref().and_then(|notification| {
+        Reflect::get(notification, &JsValue::from_str("requestPermission"))
+            .ok()?
+            .dyn_into::<Function>()
+            .ok()
+    });
+    let (Some(notification), Some(request)) = (notification, request) else {
+        // iOS has them only for the app on the home screen.
+        log_kind("no notifications here");
+        return;
+    };
+    match request.call0(&notification) {
+        Ok(answer) => {
+            // `resolve`, in case a browser gives no promise back.
+            let answer = Promise::resolve(&answer);
+            wasm_bindgen_futures::spawn_local(async move {
+                match JsFuture::from(answer).await {
+                    // Step 18: the app hears the answer ("granted", "denied" or
+                    // "default"); the notices are shown only after a "granted".
+                    Ok(answer) => {
+                        if answer.as_string().as_deref() != Some("granted") {
+                            log_kind("notifications were not allowed");
+                        }
+                    }
+                    Err(_) => log_kind("the browser refused to ask about notifications"),
+                }
+            });
+        }
+        Err(_) => log_kind("the browser refused to ask about notifications"),
+    }
+}
+
 /// Puts `text` on the clipboard, inside the user's gesture. Best effort, as the
 /// terminal's: plain http has no clipboard (`navigator.clipboard` is missing), and the
 /// browser may refuse (step 18 says so with the engine's "could not copy").

@@ -329,10 +329,9 @@ impl Shell {
                 OsRequest::RaiseWindow(_) => dom::raise(),
                 // There is no cache of icon files in the browser.
                 OsRequest::ClearNoticeIcons => {}
-                // Step 18: `Notification.requestPermission()`, inside this gesture.
-                OsRequest::RequestNotificationPermission => {
-                    dom::log_kind("notifications are not asked for yet");
-                }
+                // "Allow notifications" in the settings: asked now, inside the key or
+                // the tap that chose it.
+                OsRequest::RequestNotificationPermission => dom::ask_notifications(),
             }
         }
         if let Some(text) = effects.copy {
