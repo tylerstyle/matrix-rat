@@ -2,49 +2,37 @@
 # A first headless look at the page (step 10): serves dist/ (after `trunk build`), starts
 # a headless Chromium of its own and drives it over the DevTools protocol
 # (check/smoke.mjs): the demo is drawn, a key and a click reach the app, a resize draws
-# the grid again, the title, the colour scheme, the frame check, the page without ?demo.
+# the grid again, the title, the colour scheme, the frame check, the page without ?demo;
+# the service worker (step 17): what the build wrote into it, registration, an offline
+# start, what it leaves alone, and with SMOKE_NEXT an update to a second build.
 # Step 12's headless check grows from it.
 #
 #   nix-shell --run 'trunk build --release --cargo-profile web'
 #   nix-shell --run 'check/smoke.sh [screenshot dir]'
 #
-# Ports: SMOKE_HTTP_PORT (8093) and SMOKE_DEBUG_PORT (9233), on 127.0.0.1 only.
+# The update from one build to the next: a second build of another version
+# (check/next-build.sh), served at the same address once the first one runs.
+#
+#   nix-shell --run 'check/next-build.sh /tmp/next'
+#   nix-shell --run 'SMOKE_NEXT=/tmp/next check/smoke.sh [screenshot dir]'
+#
+# Ports: SMOKE_HTTP_PORT (8093), SMOKE_OTHER_PORT (8094, another origin) and
+# SMOKE_DEBUG_PORT (9233), on 127.0.0.1 only.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 [ -f dist/index.html ] || { echo "smoke: build first (trunk build)" >&2; exit 2; }
 http_port="${SMOKE_HTTP_PORT:-8093}"
+other_port="${SMOKE_OTHER_PORT:-8094}"
 debug_port="${SMOKE_DEBUG_PORT:-9233}"
+next="${SMOKE_NEXT:-}"
+[ -z "$next" ] || [ -f "$next/sw.js" ] || { echo "smoke: SMOKE_NEXT has no build" >&2; exit 2; }
+[ -z "$next" ] || next="$(cd "$next" && pwd)"
 shots="${1:-}"
 [ -z "$shots" ] || mkdir -p "$shots"
 work="$(mktemp -d)"
 
-# dist/ as GitHub Pages serves it: static files, wasm as application/wasm. And for the
-# frame check, /frame-check: a page of the same origin, without the page's content
-# security policy, that puts the demo into a frame.
-python3 -I - "$PWD/dist" "$http_port" >/dev/null 2>&1 <<'EOF' &
-import functools, http.server, sys
-root, port = sys.argv[1], int(sys.argv[2])
-FRAME = (b'<!doctype html><link rel="icon" href="data:,">'
-         b'<iframe id="framed" src="/?demo" width="600" height="300"></iframe>')
-class Files(http.server.SimpleHTTPRequestHandler):
-    extensions_map = {
-        **http.server.SimpleHTTPRequestHandler.extensions_map,
-        ".wasm": "application/wasm",
-        ".js": "text/javascript",
-        ".woff2": "font/woff2",
-    }
-    def do_GET(self):
-        if self.path != "/frame-check":
-            return super().do_GET()
-        self.send_response(200)
-        self.send_header("Content-Type", "text/html; charset=utf-8")
-        self.send_header("Content-Length", str(len(FRAME)))
-        self.end_headers()
-        self.wfile.write(FRAME)
-http.server.ThreadingHTTPServer(
-    ("127.0.0.1", port), functools.partial(Files, directory=root)
-).serve_forever()
-EOF
+# dist/ as GitHub Pages serves it, and the addresses of the checks (check/serve.py).
+python3 -I check/serve.py "$PWD/dist" "$http_port" "$other_port" ${next:+"$next"} >/dev/null 2>&1 &
 server=$!
 
 chromium --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage \
@@ -72,4 +60,5 @@ for _ in $(seq 100); do
   fi
   sleep 0.2
 done
-node check/smoke.mjs "http://127.0.0.1:$http_port/" "$debug_port" "$shots"
+SMOKE_DIST="$PWD/dist" SMOKE_NEXT="$next" SMOKE_OTHER="http://127.0.0.1:$other_port/" \
+  node check/smoke.mjs "http://127.0.0.1:$http_port/" "$debug_port" "$shots"

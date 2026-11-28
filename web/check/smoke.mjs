@@ -6,12 +6,17 @@
 // Each part runs in a browser context of its own (its own storage). Prints only steps,
 // results and the page's console lines (which name kinds only).
 
-import { writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 
 const [pageUrl, debugPort, shots] = process.argv.slice(2);
 const DEBUG = `http://127.0.0.1:${debugPort}`;
 const results = [];
 const consoleLines = [];
+// Every response a page got: its session, its path and whether the service worker gave it.
+const responses = [];
+// Set while the network is cut on purpose: what fails then is marked as expected.
+let cut = false;
 
 function ok(step, pass, detail = "") {
   results.push({ step, pass });
@@ -23,9 +28,11 @@ function info(text) {
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 // A step that hangs (a frame that never loads) ends the check.
 setTimeout(() => {
-  console.log("FAIL  the check took more than 4 minutes");
+  console.log("FAIL  the check took more than 8 minutes");
+  console.log("console:");
+  for (const line of consoleLines) console.log(`  ${line}`);
   process.exit(1);
-}, 240000).unref();
+}, 480000).unref();
 
 // --- DevTools protocol -------------------------------------------------------------
 
@@ -39,27 +46,64 @@ let nextId = 1;
 const pending = new Map();
 ws.onmessage = (message) => {
   const data = JSON.parse(message.data);
+  const mark = cut ? "[offline] " : "";
+  const from = workers.has(data.sessionId) ? "[worker] " : "";
   if (data.id && pending.has(data.id)) {
     const { resolve, reject } = pending.get(data.id);
     pending.delete(data.id);
     data.error ? reject(new Error(data.error.message)) : resolve(data.result);
   } else if (data.method === "Runtime.consoleAPICalled") {
     const text = data.params.args.map((a) => a.value ?? a.description ?? "").join(" ");
-    consoleLines.push(`[${data.params.type}] ${text}`);
+    consoleLines.push(`${mark}${from}[${data.params.type}] ${text}`);
   } else if (data.method === "Runtime.exceptionThrown") {
-    consoleLines.push(`[exception] ${data.params.exceptionDetails.text}`);
+    const details = data.params.exceptionDetails;
+    consoleLines.push(`${mark}${from}[exception] ${details.text} ${details.exception?.description?.split("\n")[0] ?? ""}`);
   } else if (data.method === "Log.entryAdded") {
     // The page's own files only: their path says which one failed.
     const url = data.params.entry.url;
     const path = url?.startsWith("http") ? ` (${new URL(url).pathname})` : "";
-    consoleLines.push(`[browser ${data.params.entry.level}] ${data.params.entry.text}${path}`);
+    consoleLines.push(`${mark}[browser ${data.params.entry.level}] ${data.params.entry.text}${path}`);
+  } else if (data.method === "Network.responseReceived") {
+    const url = new URL(data.params.response.url);
+    responses.push({ session: data.sessionId, origin: url.origin, path: url.pathname,
+      fromWorker: data.params.response.fromServiceWorker === true });
+  } else if (data.method === "ServiceWorker.workerErrorReported") {
+    // The worker's own errors: its message and line only (the worker logs nothing).
+    const error = data.params.errorMessage;
+    consoleLines.push(`${mark}[worker error] ${error.errorMessage} (line ${error.lineNumber})`);
+  } else if (data.method === "ServiceWorker.workerVersionUpdated") {
+    for (const version of data.params.versions) {
+      const state = `${version.status}/${version.runningStatus}`;
+      if (versionStates.get(version.versionId) !== state) {
+        versionStates.set(version.versionId, state);
+        workerLog.push(`version ${version.versionId}: ${state}`);
+      }
+    }
+  } else if (data.method === "Target.targetCreated" && data.params.targetInfo.type === "service_worker") {
+    // The service worker's own console and exceptions, as the pages'.
+    send("Target.attachToTarget", { targetId: data.params.targetInfo.targetId, flatten: true })
+      .then(({ sessionId }) => {
+        workers.add(sessionId);
+        return send("Runtime.enable", {}, sessionId);
+      })
+      .catch(() => {});
   }
 };
+const workers = new Set();
+// The service worker's versions as DevTools reports them (ServiceWorker.enable), for when
+// a check of the worker fails.
+const versionStates = new Map();
+const workerLog = [];
+// SMOKE_ONLY=<part>: only that part (plain, demo, framed, scheme, worker).
+const only = process.env.SMOKE_ONLY || null;
+const part = (name) => !only || only === name;
 function send(method, params = {}, sessionId) {
   const id = nextId++;
   ws.send(JSON.stringify({ id, method, params, sessionId }));
   return new Promise((resolve, reject) => pending.set(id, { resolve, reject }));
 }
+
+await send("Target.setDiscoverTargets", { discover: true });
 
 // Every content security policy violation on the console: the directive and the kind of
 // what was blocked, never its address.
@@ -69,14 +113,20 @@ const CSP_WATCH = `document.addEventListener("securitypolicyviolation", (e) =>
 const GRID = "document.getElementById('term_ratzilla_grid')";
 
 class Page {
-  static async open(name, url, width = 1280, height = 800, scheme = "dark") {
-    const { browserContextId } = await send("Target.createBrowserContext");
-    const { targetId } = await send("Target.createTarget", { url: "about:blank", browserContextId });
+  // A tab in a browser context of its own (its own storage and service workers), or in
+  // the given one's.
+  static async open(name, url, width = 1280, height = 800, scheme = "dark", context = null) {
+    const browserContextId = context ?? (await send("Target.createBrowserContext")).browserContextId;
+    // A window of its own: a tab behind another one is hidden, and a hidden page draws no
+    // frames (and gives no screenshot).
+    const { targetId } = await send("Target.createTarget", { url: "about:blank", browserContextId, newWindow: true });
     const { sessionId } = await send("Target.attachToTarget", { targetId, flatten: true });
     const page = new Page(name, sessionId);
+    page.context = browserContextId;
     await page.cmd("Runtime.enable");
     await page.cmd("Log.enable");
     await page.cmd("Page.enable");
+    await page.cmd("Network.enable");
     await page.cmd("Page.addScriptToEvaluateOnNewDocument", { source: CSP_WATCH });
     await page.cmd("Emulation.setFocusEmulationEnabled", { enabled: true });
     await page.size(width, height);
@@ -191,6 +241,20 @@ class Page {
   bar() {
     return this.eval("document.getElementById('bar').textContent");
   }
+  // The bar's version and its update prompt (the words, and the button's if shown).
+  update() {
+    return this.eval(`(() => { const u = document.getElementById('bar-update');
+      const b = document.getElementById('bar-reload');
+      return { version: document.getElementById('bar-version').textContent,
+        shown: !!u && !u.hidden, text: document.getElementById('bar-update-text')?.textContent ?? '',
+        button: b && !b.hidden ? b.textContent : null }; })()`);
+  }
+  // The responses this tab got since the last call.
+  responses() {
+    const mine = responses.filter((r) => r.session === this.sessionId);
+    responses.splice(0, responses.length, ...responses.filter((r) => r.session !== this.sessionId));
+    return mine;
+  }
   // The background of a cell in the grid's middle.
   background() {
     return this.eval(`(() => { const g = ${GRID}; const row = g?.children[Math.floor(g.children.length / 2)];
@@ -216,7 +280,7 @@ const demoUrl = new URL("?demo", pageUrl).href;
 
 // --- 1. Without ?demo: a note and a link, no app --------------------------------
 
-{
+if (part("plain")) {
   const page = await Page.open("plain", pageUrl);
   let overlay;
   for (let i = 0; i < 100; i++) {
@@ -235,7 +299,7 @@ const demoUrl = new URL("?demo", pageUrl).href;
 
 // --- 2. The demo: drawn, keys, a click, the wheel, a resize, the title -------------
 
-{
+if (part("demo")) {
   const page = await Page.open("demo", demoUrl);
   const drawn = await page.waitText("Rooms");
   const g = await page.geometry();
@@ -354,7 +418,7 @@ const demoUrl = new URL("?demo", pageUrl).href;
 
 // --- 3. In a frame: refused ----------------------------------------------------------
 
-{
+if (part("framed")) {
   // A page of the same origin without the page's content security policy (smoke.sh's
   // /frame-check) holds the demo in a frame.
   const page = await Page.open("framed", new URL("frame-check", pageUrl).href);
@@ -373,7 +437,7 @@ const demoUrl = new URL("?demo", pageUrl).href;
 
 // --- 4. Stored settings and the colour scheme ----------------------------------------
 
-{
+if (part("scheme")) {
   // The settings come from the browser's storage (mr.config): a theme for a light system.
   const page = await Page.open("scheme", null, 1280, 800, "dark");
   await page.navigate(pageUrl);
@@ -398,9 +462,248 @@ const demoUrl = new URL("?demo", pageUrl).href;
   ok("and back to dark", again === dark, again);
 }
 
+// --- 5. The service worker -----------------------------------------------------------
+
+// A built worker's name, version and files (as tools/post_build.py wrote them).
+function workerOf(dir) {
+  const text = readFileSync(`${dir}/sw.js`, "utf8");
+  const build = JSON.parse(text.match(/const BUILD = (".*?");/)?.[1] ?? '""');
+  const files = JSON.parse(text.match(/const FILES = (\[[\s\S]*?\]);\n/)?.[1] ?? "[]");
+  return { build, files, version: build.slice(0, build.lastIndexOf("-")) };
+}
+// Every file of a build, as the worker names them.
+function filesOf(dir) {
+  return readdirSync(dir, { recursive: true })
+    .filter((file) => statSync(`${dir}/${file}`).isFile())
+    .map((file) => `./${file.split("\\").join("/")}`)
+    .sort();
+}
+const integrity = (file) => `sha384-${createHash("sha384").update(readFileSync(file)).digest("base64")}`;
+// The check's own addresses on the server (check/serve.py), asked from here, not the page.
+const server = async (what) => (await fetch(new URL(what, pageUrl))).json();
+// The paths asked of the server since the last call (each entry is "<path> <status>").
+const requests = async () => (await server("__requests")).map((entry) => entry.split(" ")[0]);
+// The worker's caches as a page sees them: each one's name and the addresses kept in it.
+const CACHES = `(async () => { const all = {}; for (const name of await caches.keys())
+  all[name] = (await (await caches.open(name)).keys()).map((r) => r.url).sort(); return all; })()`;
+const REGISTRATION = `navigator.serviceWorker.getRegistration().then((r) => r ? { scope: r.scope,
+  active: r.active?.state ?? null, waiting: !!r.waiting, installing: r.installing?.state ?? null,
+  viaCache: r.updateViaCache } : null)`;
+const prefix = `matrix-rat ${pageUrl} `;
+const addresses = (built) => built.files.map(([path]) => new URL(path, pageUrl).href).sort();
+const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+const origin = new URL(pageUrl).origin;
+const homeserver = new URL("_matrix/client/versions", pageUrl).href;
+const VERSIONS = `fetch(${JSON.stringify(homeserver)}, { cache: "no-store" }).then((r) => r.json()).then(() => "answered", () => "failed")`;
+
+if (part("worker")) {
+  const dist = process.env.SMOKE_DIST;
+  const next = process.env.SMOKE_NEXT || null;
+  const built = workerOf(dist);
+  const onDisk = filesOf(dist).filter((file) => file !== "./sw.js");
+  const listed = built.files.map(([path]) => path);
+  const wrong = built.files.filter(([path, sri]) => !onDisk.includes(path) || integrity(`${dist}/${path}`) !== sri);
+  ok("the build wrote its name and every file of it, with its integrity, into the worker",
+    /^\d+\.\d+\.\d+(-[\w.]+)?-[0-9a-f]{16}$/.test(built.build) && same(listed, onDisk) && wrong.length === 0,
+    `${built.build}: ${listed.join(" ")}`);
+  const own = new Set([new URL(pageUrl).pathname, ...built.files.map(([path]) => new URL(path, pageUrl).pathname)]);
+  const barText = (b) => `matrix-rat ${b.version}`;
+
+  const page = await Page.open("worker", demoUrl);
+  await page.cmd("ServiceWorker.enable");
+  await page.waitText("Rooms");
+  let registration = null;
+  for (let i = 0; i < 150 && registration?.active !== "activated"; i++) {
+    await sleep(100);
+    registration = await page.eval(REGISTRATION);
+  }
+  ok("the worker registers for the page's directory, its file never from the HTTP cache, and activates",
+    registration?.scope === pageUrl && registration.viaCache === "none" && registration.active === "activated",
+    JSON.stringify(registration));
+  ok("the first visit stays the network's: the worker does not take the page over",
+    (await page.eval("navigator.serviceWorker.controller === null")) === true);
+  let kept = await page.eval(CACHES);
+  ok("the build's files are kept in one cache named for the build, under their own addresses only",
+    same(Object.keys(kept), [prefix + built.build]) && same(kept[prefix + built.build], addresses(built)),
+    Object.entries(kept).map(([name, urls]) => `${name.slice(prefix.length)}: ${urls.length} files`).join(", "));
+
+  // Loaded again: the worker controls the page and gives it every file of the build.
+  await server("__requests");
+  page.responses();
+  await page.navigate(demoUrl);
+  const drawn = await page.waitText("Rooms");
+  const controlled = await page.eval("navigator.serviceWorker.controller !== null");
+  const got = page.responses().filter((r) => r.origin === origin && own.has(r.path));
+  const asked = (await requests()).filter((path) => own.has(path));
+  ok("loaded again, the page is the worker's: every file of the build from its cache, none from the server",
+    drawn && controlled && got.length >= 5 && got.every((r) => r.fromWorker) &&
+      got.some((r) => r.path.endsWith(".wasm")) && asked.length === 0,
+    `from the worker: ${got.filter((r) => r.fromWorker).map((r) => r.path).join(" ")}; ` +
+      `from the server: ${asked.join(" ") || "none"}`);
+
+  // The homeserver's address (here the server's /_matrix/, as behind trunk serve's proxy):
+  // the same origin, not a file of the build.
+  page.responses();
+  const twice = [await page.eval(VERSIONS), await page.eval(VERSIONS)];
+  const matrixGot = page.responses().filter((r) => r.path === new URL(homeserver).pathname);
+  const matrixAsked = (await requests()).filter((path) => path === new URL(homeserver).pathname);
+  ok("a request to the homeserver's address passes through the worker to the network",
+    same(twice, ["answered", "answered"]) && matrixGot.length === 2 && matrixGot.every((r) => !r.fromWorker) &&
+      matrixAsked.length === 2,
+    `${matrixAsked.length} of 2 reached the server, ${matrixGot.filter((r) => r.fromWorker).length} answered by the worker`);
+
+  // Another origin, from a page in the worker's scope that is not a file of the build
+  // (and has no content security policy, which would refuse the request before any worker
+  // saw it).
+  page.responses();
+  await page.navigate(new URL("passthrough-check", pageUrl).href);
+  const pageGot = page.responses().filter((r) => r.path === "/passthrough-check");
+  const inScope = await page.eval("navigator.serviceWorker.controller !== null");
+  const otherUrl = new URL("other", process.env.SMOKE_OTHER).href;
+  const otherAnswer = await page.eval(`fetch(${JSON.stringify(otherUrl)}, { cache: "no-store" }).then((r) => r.text(), () => "failed")`);
+  const otherGot = page.responses().filter((r) => r.origin === new URL(otherUrl).origin);
+  const otherAsked = await requests();
+  ok("a page that is not the build's, and a request to another origin, pass through the worker",
+    inScope && pageGot.length === 1 && !pageGot[0].fromWorker && otherAnswer === "from the other origin" &&
+      otherGot.length === 1 && !otherGot[0].fromWorker &&
+      otherAsked.includes("/passthrough-check") && otherAsked.includes("other:/other"),
+    `controlled: ${inScope}; the page and the other origin answered by the worker: ` +
+      `${pageGot.filter((r) => r.fromWorker).length + otherGot.filter((r) => r.fromWorker).length}`);
+
+  // A login's answer comes back as the page's address with ?code=…&state=…: the page loads
+  // from the cache, and no cache ever holds such an address.
+  page.responses();
+  await page.navigate(new URL("?code=x&state=y", pageUrl).href);
+  const answerGot = page.responses().filter((r) => r.path === new URL(pageUrl).pathname);
+  let answerBar = await page.update();
+  for (let i = 0; i < 100 && answerBar.version !== barText(built); i++) {
+    await sleep(100);
+    answerBar = await page.update();
+  }
+  kept = await page.eval(CACHES);
+  const keys = Object.values(kept).flat();
+  ok("the address of a login's answer loads the page from the cache, and no cache holds it",
+    answerGot.length === 1 && answerGot[0].fromWorker && answerBar.version === barText(built) &&
+      keys.length > 0 && keys.every((key) => !key.includes("code=") && !key.includes("?") && !key.includes("#")),
+    `${answerBar.version}; ${keys.length} kept addresses, none with a query`);
+
+  // Offline: the network cut for the page; it starts again from the cache. Matrix needs
+  // the network.
+  await server("__requests");
+  cut = true;
+  const network = (offline) => page.cmd("Network.emulateNetworkConditions",
+    { offline, latency: 0, downloadThroughput: -1, uploadThroughput: -1 });
+  await network(true);
+  await page.navigate(demoUrl);
+  const offlineDrawn = await page.waitText("Rooms");
+  const offlineBar = await page.update();
+  const offlineMatrix = await page.eval(VERSIONS);
+  const reached = await requests();
+  await page.screenshot("9-offline.png");
+  await network(false);
+  cut = false;
+  ok("offline, a reload starts the demo from the cache; the homeserver cannot be reached",
+    offlineDrawn && offlineBar.version === barText(built) && offlineMatrix === "failed" &&
+      reached.filter((path) => path !== "/sw.js").length === 0,
+    `${offlineBar.version}; the homeserver: ${offlineMatrix}; reached the server: ${reached.join(" ") || "nothing"}`);
+
+  // From one build to the next (check/next-build.sh): a second tab, then the next build at
+  // the same address.
+  if (next) {
+    const nextBuilt = workerOf(next);
+    const second = await Page.open("worker, second tab", demoUrl, 1280, 800, "dark", page.context);
+    const drawn = [await second.waitText("Rooms")];
+    await page.navigate(demoUrl);
+    drawn.push(await page.waitText("Rooms"));
+    await server("__requests");
+    await server("__swap");
+    // The next page load asks for the worker's file: the next build's.
+    await page.navigate(demoUrl);
+    drawn.push(await page.waitText("Rooms"));
+    const offered = async (tab) => {
+      let bar = await tab.update();
+      for (let i = 0; i < 300 && bar.button === null; i++) {
+        await sleep(100);
+        bar = await tab.update();
+      }
+      return bar;
+    };
+    const offer = await offered(page);
+    if (offer.button === null) {
+      info(`registration: ${JSON.stringify(await page.eval(REGISTRATION))}`);
+      info(`asked of the server since the swap: ${(await server("__requests")).join(" ")}`);
+      info(`the worker's versions: ${workerLog.join("; ")}`);
+    }
+    ok("the next build's worker installs and waits, and the bar offers it (both tabs drawn)",
+      offer.shown && offer.text === "Update available, reload?" && offer.button === "Reload" &&
+        offer.version === barText(built) && drawn.every(Boolean),
+      `${offer.version} | ${offer.text} [${offer.button}]`);
+    // Without an offer the rest cannot be checked.
+    if (offer.button !== null) {
+      await page.screenshot("10-update-offered.png");
+      // On a phone's width the version gives way; the prompt and its button stay whole.
+      await page.size(360, 640);
+      await sleep(300);
+      const narrow = await page.eval(`(() => { const b = document.getElementById('bar-reload').getBoundingClientRect();
+        const t = document.getElementById('bar-update-text').getBoundingClientRect();
+        return { left: t.left, right: b.right, width: innerWidth, height: b.height }; })()`);
+      ok("on a phone's width the prompt and its button fit in the bar",
+        narrow.left >= 0 && narrow.right <= narrow.width && narrow.height > 0, JSON.stringify(narrow));
+      await page.screenshot("10-update-phone.png");
+      await page.size(1280, 800);
+      const secondOffer = await offered(second);
+      ok("the other tab offers it too", secondOffer.button === "Reload" && secondOffer.version === barText(built),
+        `${secondOffer.version} | ${secondOffer.text}`);
+      kept = await page.eval(CACHES);
+      ok("while it waits, both builds are kept", same(Object.keys(kept).sort(), [prefix + built.build, prefix + nextBuilt.build].sort()) &&
+        same(kept[prefix + nextBuilt.build], addresses(nextBuilt)),
+        Object.keys(kept).map((name) => name.slice(prefix.length)).join(", "));
+
+      // Never by itself: loaded again without Reload, the page still runs the first build.
+      await sleep(1000);
+      await page.navigate(demoUrl);
+      const stillDrawn = await page.waitText("Rooms");
+      const still = await offered(page);
+      const waiting = (await page.eval(REGISTRATION))?.waiting === true;
+      ok("the new build never takes over by itself: loaded again, the page runs the first build and offers the next",
+        stillDrawn && still.version === barText(built) && still.button === "Reload" && waiting,
+        `${still.version} | waiting: ${waiting}`);
+
+      // Reload, in the bar: the page loads again in the next build, and so does the other tab.
+      const at = await page.eval(`(() => { const r = document.getElementById('bar-reload').getBoundingClientRect();
+        return [r.left + r.width / 2, r.top + r.height / 2]; })()`);
+      await page.click(at[0], at[1]);
+      const updated = async (tab) => {
+        let bar = null;
+        for (let i = 0; i < 300 && bar?.version !== barText(nextBuilt); i++) {
+          await sleep(100);
+          bar = await tab.update().catch(() => null);
+        }
+        return bar ?? { version: "none", shown: false };
+      };
+      const after = await updated(page);
+      const afterDrawn = await page.waitText("Rooms");
+      ok("Reload brings the next build: the bar's version changes, the prompt is gone",
+        after.version === barText(nextBuilt) && !after.shown && afterDrawn, `${offer.version} -> ${after.version}`);
+      await page.screenshot("11-updated.png");
+      const secondAfter = await updated(second);
+      ok("the other tab follows: it loads again in the next build", secondAfter.version === barText(nextBuilt) && !secondAfter.shown,
+        secondAfter.version);
+      kept = await page.eval(CACHES);
+      ok("the first build's cache is gone", same(Object.keys(kept), [prefix + nextBuilt.build]) &&
+        same(kept[prefix + nextBuilt.build], addresses(nextBuilt)),
+        Object.keys(kept).map((name) => name.slice(prefix.length)).join(", "));
+    }
+  } else {
+    info("no SMOKE_NEXT: the update from one build to the next is not checked");
+  }
+}
+
 // --- The console -----------------------------------------------------------------
 
-const bad = consoleLines.filter((line) => /exception|csp-violation|panic|\[error\]|browser error/i.test(line));
+// The network cut on purpose (section 5): the homeserver's request fails, as it should.
+const expected = (line) => line.startsWith("[offline] ") && /ERR_INTERNET_DISCONNECTED|Failed to fetch/i.test(line);
+const bad = consoleLines.filter((line) => !expected(line) && /exception|csp-violation|panic|\[error\]|browser error/i.test(line));
 ok("no exception, CSP violation, panic or error on the console", bad.length === 0);
 console.log("console:");
 for (const line of consoleLines) console.log(`  ${line}`);
