@@ -726,6 +726,216 @@ mod tests {
     }
 
     #[test]
+    fn a_browser_relogin_refuses_a_session_replaced_while_away() {
+        use super::super::oauth::{Pending, Return, take_return};
+
+        let reauth_pending = Pending {
+            homeserver: "https://matrix.example.org/".to_owned(),
+            issuer: "https://account.example.org/".to_owned(),
+            client_id: "01CLIENT".to_owned(),
+            token_endpoint: "https://account.example.org/oauth2/token".to_owned(),
+            revocation_endpoint: "https://account.example.org/oauth2/revoke".to_owned(),
+            redirect_uri: "https://app.example.org/matrix-rat/".to_owned(),
+            state: "S7aTe".to_owned(),
+            verifier: "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk".to_owned(),
+            device_id: "DEVICEA".to_owned(),
+            iss_required: false,
+            typed_homeserver: None,
+            reauth: true,
+            reauth_user: Some("@alice:example.org".to_owned()),
+            again: false,
+        };
+        let session = MemoryKv::default();
+        reauth_pending.write(&session).unwrap();
+        let Return::Answered {
+            pending: returned, ..
+        } = take_return(
+            &session,
+            Some(zeroize::Zeroizing::new("?code=c&state=S7aTe".to_owned())),
+        )
+        else {
+            panic!("the re-login under way was not read back");
+        };
+        assert_eq!(returned.reauth_user.as_deref(), Some("@alice:example.org"));
+
+        let local = MemoryKv::default();
+        let mut bob = oauth_record();
+        bob.user = "@bob:example.org".to_owned();
+        bob.device = "DEVICEB".to_owned();
+        bob.store = OTHER.to_owned();
+        write_new(&local, &bob, "bob-passphrase").unwrap();
+        let before_record = local.get(RECORD);
+        let before_pass = local.get(PASSPHRASE);
+
+        // Another tab logged in as another account while this tab was away:
+        // whatever the server returns, the re-login is not kept and bob's
+        // session stays untouched (tokens go back, RELOGIN_NOT_KEPT).
+        for new in [
+            ("@alice:example.org", "DEVICEA"),
+            ("@alice:example.org", "NEWDEV"),
+            ("@bob:example.org", "DEVICEB"),
+        ] {
+            let target = returned.relogin_target(new.0);
+            assert_eq!(relogin(&read(&local), target, new, true), Relogin::NotKept);
+        }
+        assert_eq!(local.get(RECORD), before_record);
+        assert_eq!(local.get(PASSPHRASE), before_pass);
+
+        // Another tab logged in as the same account on another device: not kept.
+        let mut alice_other = oauth_record();
+        alice_other.device = "DEVICEB".to_owned();
+        alice_other.store = OTHER.to_owned();
+        write_new(&local, &alice_other, "alice-b-passphrase").unwrap();
+        for new in [
+            ("@alice:example.org", "DEVICEA"),
+            ("@alice:example.org", "DEVICEB"),
+            ("@alice:example.org", "NEWDEV"),
+        ] {
+            let target = returned.relogin_target(new.0);
+            assert_eq!(relogin(&read(&local), target, new, true), Relogin::NotKept);
+        }
+
+        // Another account sharing the device id: `reauth_user` still catches it.
+        let mut bob_same_device = oauth_record();
+        bob_same_device.user = "@bob:example.org".to_owned();
+        bob_same_device.store = OTHER.to_owned();
+        write_new(&local, &bob_same_device, "bob-a-passphrase").unwrap();
+        for new in [
+            ("@alice:example.org", "DEVICEA"),
+            ("@bob:example.org", "DEVICEA"),
+        ] {
+            let target = returned.relogin_target(new.0);
+            assert_eq!(relogin(&read(&local), target, new, true), Relogin::NotKept);
+        }
+
+        // The record was removed while away: the old device's stores are gone
+        // (never fresh empty stores for DEVICEA); a server-issued new device is fresh.
+        remove(&local);
+        assert_eq!(
+            relogin(
+                &read(&local),
+                returned.relogin_target("@alice:example.org"),
+                ("@alice:example.org", "DEVICEA"),
+                false,
+            ),
+            Relogin::StoresGone
+        );
+        assert_eq!(
+            relogin(
+                &read(&local),
+                returned.relogin_target("@alice:example.org"),
+                ("@alice:example.org", "NEWDEV"),
+                false,
+            ),
+            Relogin::Fresh
+        );
+
+        // Another version's or damaged record: never written over.
+        local.set(RECORD, r#"{"version":99}"#).unwrap();
+        assert_eq!(
+            relogin(
+                &read(&local),
+                returned.relogin_target("@alice:example.org"),
+                ("@alice:example.org", "DEVICEA"),
+                true,
+            ),
+            Relogin::NotKept
+        );
+        local.set(RECORD, "not json").unwrap();
+        assert_eq!(
+            relogin(
+                &read(&local),
+                returned.relogin_target("@alice:example.org"),
+                ("@alice:example.org", "DEVICEA"),
+                true,
+            ),
+            Relogin::NotKept
+        );
+
+        // When the same session is still saved: same device with stores keeps them,
+        // without stores refuses empty stores, and a new device starts fresh.
+        write_new(&local, &oauth_record(), "alice-passphrase").unwrap();
+        assert_eq!(
+            relogin(
+                &read(&local),
+                returned.relogin_target("@alice:example.org"),
+                ("@alice:example.org", "DEVICEA"),
+                true,
+            ),
+            Relogin::Keep
+        );
+        assert_eq!(
+            relogin(
+                &read(&local),
+                returned.relogin_target("@alice:example.org"),
+                ("@alice:example.org", "DEVICEA"),
+                false,
+            ),
+            Relogin::StoresGone
+        );
+        assert_eq!(
+            relogin(
+                &read(&local),
+                returned.relogin_target("@alice:example.org"),
+                ("@alice:example.org", "NEWDEV"),
+                true,
+            ),
+            Relogin::Fresh
+        );
+
+        // An older `Pending` written before `reauth_user` existed still rejects a
+        // replaced session whose device differs, and guards against empty stores.
+        let legacy_json = r#"{"homeserver":"https://matrix.example.org/",
+            "issuer":"https://account.example.org/","client_id":"01CLIENT",
+            "token_endpoint":"https://account.example.org/oauth2/token",
+            "redirect_uri":"https://app.example.org/matrix-rat/",
+            "state":"S7aTe","verifier":"v","device_id":"DEVICEA","reauth":true}"#;
+        session
+            .set(super::super::oauth::PENDING, legacy_json)
+            .unwrap();
+        let Return::Answered {
+            pending: legacy, ..
+        } = take_return(
+            &session,
+            Some(zeroize::Zeroizing::new("?code=c&state=S7aTe".to_owned())),
+        )
+        else {
+            panic!("the legacy re-login under way was not read back");
+        };
+        assert_eq!(legacy.reauth_user, None);
+        write_new(&local, &bob, "bob-passphrase").unwrap();
+        assert_eq!(
+            relogin(
+                &read(&local),
+                legacy.relogin_target("@alice:example.org"),
+                ("@alice:example.org", "DEVICEA"),
+                true,
+            ),
+            Relogin::NotKept
+        );
+        write_new(&local, &alice_other, "alice-b-passphrase").unwrap();
+        assert_eq!(
+            relogin(
+                &read(&local),
+                legacy.relogin_target("@alice:example.org"),
+                ("@alice:example.org", "DEVICEA"),
+                true,
+            ),
+            Relogin::NotKept
+        );
+        remove(&local);
+        assert_eq!(
+            relogin(
+                &read(&local),
+                legacy.relogin_target("@alice:example.org"),
+                ("@alice:example.org", "DEVICEA"),
+                false,
+            ),
+            Relogin::StoresGone
+        );
+    }
+
+    #[test]
     fn the_stores_are_there_when_their_crypto_store_is() {
         let names: Vec<String> = [
             format!("{STORE}::matrix-sdk-state"),

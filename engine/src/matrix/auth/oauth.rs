@@ -153,6 +153,11 @@ pub(crate) struct Pending {
     /// A login again of the saved session's device and stores (`reauth_browser`).
     #[serde(default)]
     pub reauth: bool,
+    /// The account the login again was for, kept in this tab's `sessionStorage` only
+    /// (never in an address). None on a fresh login, or a login under way written
+    /// before it.
+    #[serde(default)]
+    pub reauth_user: Option<String>,
     /// The login started again by itself after the token endpoint's `invalid_client`:
     /// it does not start again a second time.
     #[serde(default)]
@@ -163,6 +168,16 @@ impl Pending {
     pub(crate) fn write(&self, kv: &dyn Kv) -> Result<(), Refused> {
         let text = Zeroizing::new(serde_json::to_string(self).map_err(|_| Refused)?);
         kv.set(PENDING, &text)
+    }
+
+    /// The account and device a login again was for: the account saved with the login
+    /// (`reauth_user`, falling back to `confirmed_user` for a login under way written
+    /// before it), paired with the device the login asked for.
+    pub(crate) fn relogin_target<'a>(&'a self, confirmed_user: &'a str) -> (&'a str, &'a str) {
+        (
+            self.reauth_user.as_deref().unwrap_or(confirmed_user),
+            self.device_id.as_str(),
+        )
     }
 }
 
@@ -551,6 +566,7 @@ mod tests {
             iss_required: false,
             typed_homeserver: Some("typed.example.net".to_owned()),
             reauth: false,
+            reauth_user: None,
             again: false,
         }
     }
@@ -640,11 +656,16 @@ mod tests {
         );
         assert_eq!(get("code_challenge_method"), ["S256"]);
         assert!(get("login_hint").is_empty());
-        // The verifier itself never leaves the tab, nor does the homeserver as typed.
+        // The verifier itself never leaves the tab, nor does the homeserver as typed,
+        // nor does `reauth_user` unless passed explicitly as `login_hint`.
         assert!(!url.as_str().contains(&login.verifier));
         assert!(!url.as_str().contains("typed.example.net"));
+        login.reauth_user = Some("@secret-target:example.org".to_owned());
+        let url_without_hint = authorization_url(&endpoint, &login, None);
+        assert!(!url_without_hint.as_str().contains("secret-target"));
 
         login.reauth = true;
+        login.reauth_user = Some("@alice:example.org".to_owned());
         let url = authorization_url(&endpoint, &login, Some("@alice:example.org"));
         let again = super::parameters(url.query().unwrap());
         assert_eq!(
@@ -961,7 +982,11 @@ mod tests {
             panic!("the older login under way was not read");
         };
         assert!(!read.again && !read.reauth && !read.iss_required);
-        assert!(read.revocation_endpoint.is_empty() && read.typed_homeserver.is_none());
+        assert!(
+            read.revocation_endpoint.is_empty()
+                && read.typed_homeserver.is_none()
+                && read.reauth_user.is_none()
+        );
         assert_eq!(after_invalid_client(&read), AfterInvalidClient::StartAgain);
     }
 

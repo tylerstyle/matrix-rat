@@ -868,19 +868,16 @@ async fn finish_redirect(
         })),
     };
     let committed = if pending.reauth {
-        // A login again of the saved session (its account and device), or, without a
-        // record, of the device this login asked for: by the one rule.
-        let target = match record::read(local) {
-            Saved::Record(saved) => (saved.user, saved.device),
-            Saved::None | Saved::OtherVersion | Saved::Damaged => {
-                (new.user.clone(), pending.device_id.clone())
-            }
-        };
+        // A login again of the account and device this login was started for (from the
+        // tab's `Pending`, not the current record, which another tab may have replaced
+        // while this tab was away): by the one rule.
+        let confirmed_user = new.user.clone();
+        let target = pending.relogin_target(&confirmed_user);
         let passphrase = local.get(record::PASSPHRASE).map(Zeroizing::new);
         finish_reauth(
             local,
             new,
-            (target.0.as_str(), target.1.as_str()),
+            target,
             passphrase.as_deref().map(String::as_str),
             Again::Redirect,
             options,
@@ -1221,6 +1218,8 @@ async fn start_redirect(
         // Kept in this tab only, never in an address.
         typed_homeserver: reauth.is_none().then(|| homeserver.to_owned()),
         reauth: reauth.is_some(),
+        // Kept in this tab only, never in an address.
+        reauth_user: reauth.map(|target| target.user_id.clone()),
         again,
     };
     let url = oauth::authorization_url(
