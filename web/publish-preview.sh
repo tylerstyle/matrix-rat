@@ -2,8 +2,9 @@
 # Builds a browser preview for GitHub Pages (default `/matrix-rat/`), runs the same
 # version checks, post-build step, SHA256SUMS generation and publish checks as
 # `.github/workflows/pages.yml`, and creates a LOCAL orphan commit on the `gh-pages`
-# worktree. It NEVER pushes and NEVER calls `gh`: it prints the exact fetch and
-# `--force-with-lease` push commands at the end (docs/WEB-PHASE-2.md §5).
+# linked worktree. It NEVER pushes and NEVER calls `gh`: it records `origin/gh-pages`'s
+# SHA at commit time and prints the exact `--force-with-lease` push command at the end
+# (docs/WEB-PHASE-2.md §5).
 #
 # Usage:
 #   web/publish-preview.sh                              # local build in web/shell.nix
@@ -12,11 +13,10 @@
 #   web/publish-preview.sh --from-dist <dir>            # check & commit an existing dist dir
 #
 # Options:
-#   --public-url URL    Public URL path (default: $PUBLIC_URL or /matrix-rat/)
-#   --worktree DIR      Target gh-pages worktree (default: $PAGES_WORKTREE or
+#   --public-url URL    Public URL path (default: $MR_PUBLIC_URL or /matrix-rat/)
+#   --worktree DIR      Target gh-pages linked worktree (default: $MR_PAGES_WORKTREE or
 #                       <main-repo>/.claude/worktrees/gh-pages)
-#   --branch NAME       Target branch name (default: gh-pages)
-#   --build-host HOST   Build on a remote SSH host (default: $BUILD_HOST if set)
+#   --build-host HOST   Build on a remote SSH host (default: $MR_BUILD_HOST if set)
 #   --dist-only DIR     Write and check built files in DIR; do not touch any worktree
 #   --from-dist DIR     Skip trunk build; verify and commit files from DIR
 #   --no-nix            Run trunk directly instead of wrapping in `nix-shell web/shell.nix`
@@ -24,17 +24,149 @@
 set -euo pipefail
 
 usage() {
-  sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//'
 }
 
-web="$(cd "$(dirname "$0")" && pwd)"
-repo="$(git -C "$web" rev-parse --show-toplevel)"
-main="$(cd "$(git -C "$web" rev-parse --path-format=absolute --git-common-dir)/.." && pwd)"
+reject_unsafe_tree() {
+  local dir="$1"
+  local label="$2"
+  if [ -L "$dir" ] || [ ! -d "$dir" ]; then
+    echo "publish-preview: refusing non-directory or symlink ${label}: $dir" >&2
+    exit 1
+  fi
+  if [ -n "$(find "$dir" -name .git -print -quit)" ]; then
+    echo "publish-preview: refusing ${label} containing a .git path" >&2
+    exit 1
+  fi
+  if [ -n "$(find "$dir" -mindepth 1 ! -type f ! -type d -print -quit)" ]; then
+    echo "publish-preview: refusing ${label} containing symlinks or non-regular files" >&2
+    exit 1
+  fi
+}
 
-public_url="${PUBLIC_URL:-/matrix-rat/}"
-pages="${PAGES_WORKTREE:-$main/.claude/worktrees/gh-pages}"
+validate_dist_only() {
+  local raw="$1"
+  if [ -L "$raw" ]; then
+    echo "publish-preview: --dist-only cannot be a symlink: $raw" >&2
+    exit 2
+  fi
+  local resolved
+  resolved="$(python3 -c 'import pathlib, sys; print(pathlib.Path(sys.argv[1]).resolve())' "$raw")"
+  if ! python3 -c '
+import os, pathlib, sys
+
+target = pathlib.Path(sys.argv[1])
+repo = pathlib.Path(sys.argv[2]).resolve()
+main = pathlib.Path(sys.argv[3]).resolve()
+web = pathlib.Path(sys.argv[4]).resolve()
+home = pathlib.Path(os.environ.get("HOME", "")).resolve() if os.environ.get("HOME") else None
+
+if target == pathlib.Path("/") or (home is not None and target == home):
+    sys.exit("refusing root or HOME as --dist-only")
+for protected in (repo, main):
+    if target == protected or target in protected.parents:
+        sys.exit(f"refusing repository or ancestor path as --dist-only: {target}")
+if target == web:
+    sys.exit("refusing web/ directory itself as --dist-only")
+if web in target.parents:
+    if target.parent != web or not target.name.startswith("dist"):
+        sys.exit("inside web/, --dist-only may only target web/dist*")
+' "$resolved" "$repo" "$main" "$web"; then
+    exit 2
+  fi
+
+  if [ -e "$resolved" ]; then
+    if [ ! -d "$resolved" ] || [ -L "$resolved" ]; then
+      echo "publish-preview: --dist-only exists and is not a regular directory: $resolved" >&2
+      exit 2
+    fi
+    if [ -n "$(find "$resolved" -name .git -print -quit)" ]; then
+      echo "publish-preview: refusing --dist-only directory containing .git: $resolved" >&2
+      exit 2
+    fi
+    if [ -n "$(find "$resolved" -mindepth 1 -maxdepth 1 -print -quit)" ]; then
+      if [ ! -f "$resolved/index.html" ] || [ ! -f "$resolved/SHA256SUMS" ]; then
+        echo "publish-preview: refusing non-empty --dist-only that is not a previous dist (missing index.html or SHA256SUMS): $resolved" >&2
+        exit 2
+      fi
+    fi
+  fi
+  printf '%s\n' "$resolved"
+}
+
+validate_pages_worktree() {
+  local raw="$1"
+  if [ -L "$raw" ] || [ ! -d "$raw" ]; then
+    echo "publish-preview: --worktree must be an existing linked gh-pages worktree: $raw" >&2
+    echo "  create it first with: git -C $main worktree add --orphan -b gh-pages $raw" >&2
+    exit 1
+  fi
+  local resolved
+  resolved="$(cd "$raw" && pwd -P)"
+  local porcelain
+  porcelain="$(git -C "$main" worktree list --porcelain)"
+  if ! printf '%s\n' "$porcelain" | python3 -c '
+import pathlib, subprocess, sys
+
+target = pathlib.Path(sys.argv[1]).resolve()
+repo = pathlib.Path(sys.argv[2]).resolve()
+main = pathlib.Path(sys.argv[3]).resolve()
+branch = "refs/heads/gh-pages"
+
+if target == main or target == repo:
+    sys.exit("refusing main checkout or current source worktree as --worktree")
+
+entries = []
+cur = {}
+for line in sys.stdin.read().splitlines():
+    if not line.strip():
+        if cur:
+            entries.append(cur)
+            cur = {}
+        continue
+    key, _, val = line.partition(" ")
+    cur[key] = val
+if cur:
+    entries.append(cur)
+
+# The first entry in git worktree list --porcelain is always the main checkout.
+linked = entries[1:]
+matched = None
+for entry in linked:
+    wt = entry.get("worktree")
+    if wt and pathlib.Path(wt).resolve() == target:
+        matched = entry
+        break
+
+if matched is None:
+    sys.exit("path is not a linked worktree of this repository")
+
+wt_branch = matched.get("branch", "")
+if not wt_branch:
+    # Unborn orphan worktree has no commit yet; check its symbolic HEAD directly.
+    res = subprocess.run(
+        ["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
+         "-C", str(target), "symbolic-ref", "-q", "HEAD"],
+        capture_output=True, text=True, check=False,
+    )
+    wt_branch = res.stdout.strip() if res.returncode == 0 else ""
+
+if wt_branch != branch:
+    sys.exit(f"linked worktree is on {wt_branch!r}, expected {branch!r}")
+' "$resolved" "$repo" "$main"; then
+    exit 1
+  fi
+  printf '%s\n' "$resolved"
+}
+
+web="$(cd "$(dirname "$0")" && pwd -P)"
+repo="$(git -C "$web" rev-parse --show-toplevel)"
+main="$(cd "$(git -C "$web" rev-parse --path-format=absolute --git-common-dir)/.." && pwd -P)"
+
+public_url="${MR_PUBLIC_URL:-/matrix-rat/}"
+pages="${MR_PAGES_WORKTREE:-$main/.claude/worktrees/gh-pages}"
 branch="gh-pages"
-build_host="${BUILD_HOST:-}"
+build_host="${MR_BUILD_HOST:-}"
 dist_only=""
 from_dist=""
 use_nix=1
@@ -47,9 +179,6 @@ while [ $# -gt 0 ]; do
     --worktree)
       [ $# -ge 2 ] || { echo "publish-preview: --worktree requires a path" >&2; exit 2; }
       pages="$2"; shift 2 ;;
-    --branch)
-      [ $# -ge 2 ] || { echo "publish-preview: --branch requires a name" >&2; exit 2; }
-      branch="$2"; shift 2 ;;
     --build-host)
       [ $# -ge 2 ] || { echo "publish-preview: --build-host requires a host" >&2; exit 2; }
       build_host="$2"; shift 2 ;;
@@ -75,14 +204,24 @@ if [ -n "$dist_only" ] && [ -n "$from_dist" ]; then
   exit 2
 fi
 
+if [[ ! "$public_url" =~ ^/([A-Za-z0-9._-]+/)*$ ]]; then
+  echo "publish-preview: --public-url must match ^/([A-Za-z0-9._-]+/)*$ (got: $public_url)" >&2
+  exit 2
+fi
 case "$public_url" in
-  /*) ;;
-  *) public_url="/$public_url" ;;
+  */./*|*/../*)
+    echo "publish-preview: --public-url cannot contain '.' or '..' segments: $public_url" >&2
+    exit 2 ;;
 esac
-case "$public_url" in
-  */) ;;
-  *) public_url="$public_url/" ;;
-esac
+
+# Validate target paths up front before doing any build work.
+validated_dist_only=""
+validated_pages=""
+if [ -n "$dist_only" ]; then
+  validated_dist_only="$(validate_dist_only "$dist_only")"
+else
+  validated_pages="$(validate_pages_worktree "$pages")"
+fi
 
 # 1. Check wasm-bindgen version pins before building.
 python3 "$web/tools/check_versions.py" --repo "$repo"
@@ -111,15 +250,16 @@ cleanup() {
 trap cleanup EXIT
 
 if [ -n "$from_dist" ]; then
-  [ -d "$from_dist" ] || { echo "publish-preview: --from-dist directory does not exist" >&2; exit 2; }
+  reject_unsafe_tree "$from_dist" "--from-dist"
   work_tmp="$(mktemp -d)"
   dist_dir="$work_tmp/dist"
+  mkdir -p "$dist_dir"
   cp -a "$from_dist/." "$dist_dir/"
 else
-  if [ -n "$dist_only" ]; then
-    mkdir -p "$dist_only"
-    dist_dir="$(cd "$dist_only" && pwd)"
-    rm -rf "${dist_dir:?}"/* "${dist_dir:?}"/.[!.]* "${dist_dir:?}"/..?* 2>/dev/null || true
+  if [ -n "$validated_dist_only" ]; then
+    dist_dir="$validated_dist_only"
+    mkdir -p "$dist_dir"
+    find "$dist_dir" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
   else
     work_tmp="$(mktemp -d)"
     dist_dir="$work_tmp/dist"
@@ -129,7 +269,9 @@ else
   if [ -n "$build_host" ]; then
     slot="preview-$(basename "$repo")"
     remote_dir="mr-check/$slot"
-    ssh -o BatchMode=yes -o ConnectTimeout=8 "$build_host" "mkdir -p $(printf %q "$remote_dir")"
+    printf -v q_remote_dir '%q' "$remote_dir"
+    # shellcheck disable=SC2029
+    ssh -o BatchMode=yes -o ConnectTimeout=8 "$build_host" "mkdir -p -- $q_remote_dir"
     rsync -a --delete \
       --exclude /target \
       --exclude /.git \
@@ -138,54 +280,86 @@ else
       --exclude '/web/dist*' \
       "$repo/" "$build_host:$remote_dir/"
 
-    ssh -o BatchMode=yes "$build_host" bash -s -- "$remote_dir" "$slot" "$public_url" "$source_rev" <<'REMOTE'
+    printf -v remote_args '%q ' "$remote_dir" "$slot" "$public_url" "$source_rev"
+    # shellcheck disable=SC2029
+    ssh -o BatchMode=yes "$build_host" "bash -s -- $remote_args" <<'REMOTE'
 set -euo pipefail
 remote_dir="$1"
 slot="$2"
 public_url="$3"
 source_rev="$4"
-cd "$HOME/$remote_dir/web"
+repo_root="$HOME/$remote_dir"
+cd "$repo_root/web"
 mkdir -p -m 700 "$HOME/mr-check/run-$slot"
 unset DBUS_SESSION_BUS_ADDRESS WAYLAND_DISPLAY DISPLAY
 export XDG_RUNTIME_DIR="$HOME/mr-check/run-$slot"
-export CARGO_TARGET_DIR="$HOME/mr-check/target-$slot"
-held=""
-for t in target-matrix-rat target-pool-2 target-pool-3; do
-  exec 9>"$HOME/mr-check/lock-$t"
-  if flock -n 9; then held="$t"; break; fi
-done
-if [ -z "$held" ]; then
-  held=target-pool-3
-  echo "publish-preview: waiting for build pool lock on remote host" >&2
+export CARGO_TARGET_DIR="$HOME/mr-check/target-preview"
+exec 9>"$HOME/mr-check/lock-preview"
+if ! flock -n 9; then
+  echo "publish-preview: waiting for preview build lock on remote host" >&2
   flock 9
 fi
 cargo_home="${CARGO_HOME:-$HOME/.cargo}"
-repo_root="$HOME/$remote_dir"
+trunk_cache="$(mktemp -d)"
+trap 'rm -rf "$trunk_cache"' EXIT
+export XDG_CACHE_HOME="$trunk_cache"
+export TRUNK_OFFLINE=true
+export TRUNK_SKIP_VERSION_CHECK=true
 export RUSTFLAGS="--remap-path-prefix=$HOME=/build --remap-path-prefix=$cargo_home=/cargo --remap-path-prefix=$repo_root=/src"
 export MATRIX_RAT_BUILD_COMMIT="$source_rev"
 export MATRIX_RAT_PREVIEW="$source_rev"
 rm -rf dist-preview
+printf -v q_public_url '%q' "$public_url"
+printf -v q_repo_root '%q' "$repo_root"
 nix-shell shell.nix --arg browser false --run \
-  "trunk build --release --cargo-profile web --locked --public-url $(printf %q "$public_url") --dist dist-preview"
+  "python3 tools/check_versions.py --repo $q_repo_root --check-installed-wasm-opt && cargo fetch --locked && trunk build --offline=true --skip-version-check --release --cargo-profile web --locked --public-url $q_public_url --dist dist-preview"
+if [ -n "$(find "$trunk_cache" -type f -print -quit)" ]; then
+  echo "publish-preview: trunk wrote unexpected downloaded files into cache" >&2
+  exit 1
+fi
 REMOTE
     rsync -a --delete "$build_host:$remote_dir/web/dist-preview/" "$dist_dir/"
   else
     unset DBUS_SESSION_BUS_ADDRESS WAYLAND_DISPLAY DISPLAY
     cargo_home="${CARGO_HOME:-$HOME/.cargo}"
+    trunk_cache="$(mktemp -d)"
+    if [ -n "$work_tmp" ]; then
+      rmdir "$trunk_cache"
+      trunk_cache="$work_tmp/trunk-cache"
+      mkdir -p "$trunk_cache"
+    else
+      work_tmp="$trunk_cache"
+    fi
+    export XDG_CACHE_HOME="$trunk_cache"
+    export TRUNK_OFFLINE=true
+    export TRUNK_SKIP_VERSION_CHECK=true
     export RUSTFLAGS="--remap-path-prefix=$HOME=/build --remap-path-prefix=$cargo_home=/cargo --remap-path-prefix=$repo=/src"
     export MATRIX_RAT_BUILD_COMMIT="$source_rev"
     export MATRIX_RAT_PREVIEW="$source_rev"
-    trunk_cmd=(trunk build --release --cargo-profile web --locked --public-url "$public_url" --dist "$dist_dir")
     if [ "$use_nix" -eq 1 ]; then
-      printf -v quoted_cmd '%q ' "${trunk_cmd[@]}"
-      (cd "$web" && nix-shell shell.nix --arg browser false --run "$quoted_cmd")
+      printf -v q_repo '%q' "$repo"
+      printf -v q_public_url '%q' "$public_url"
+      printf -v q_dist_dir '%q' "$dist_dir"
+      (cd "$web" && nix-shell shell.nix --arg browser false --run \
+        "python3 tools/check_versions.py --repo $q_repo --check-installed-wasm-opt && cargo fetch --locked && trunk build --offline=true --skip-version-check --release --cargo-profile web --locked --public-url $q_public_url --dist $q_dist_dir")
     else
-      (cd "$web" && "${trunk_cmd[@]}")
+      (
+        cd "$web"
+        python3 tools/check_versions.py --repo "$repo" --check-installed-wasm-opt
+        cargo fetch --locked
+        trunk build --offline=true --skip-version-check --release --cargo-profile web --locked --public-url "$public_url" --dist "$dist_dir"
+      )
+    fi
+    if [ -n "$(find "$trunk_cache" -type f -print -quit)" ]; then
+      echo "publish-preview: trunk wrote unexpected downloaded files into cache" >&2
+      exit 1
     fi
   fi
 fi
 
-# 3. Write .nojekyll + SHA256SUMS and run the exact publish checks shared with pages.yml.
+# 3. Verify dist has no .git/symlinks/non-regular files, write .nojekyll + SHA256SUMS, and
+# run the exact publish checks shared with pages.yml.
+reject_unsafe_tree "$dist_dir" "dist"
 python3 "$web/tools/check_dist.py" "$dist_dir" \
   --public-url "$public_url" \
   --expect-version "$version" \
@@ -195,47 +369,52 @@ python3 "$web/tools/check_dist.py" "$dist_dir" \
   --write-sums
 (cd "$dist_dir" && sha256sum -c --strict SHA256SUMS >/dev/null)
 
-if [ -n "$dist_only" ]; then
+if [ -n "$validated_dist_only" ]; then
   echo "Preview build verified in $dist_dir (no worktree touched)."
   exit 0
 fi
 
-# 4. Commit an orphan snapshot into the target gh-pages worktree (never pushes).
-if [ ! -e "$pages/.git" ]; then
-  if git -C "$main" show-ref --verify --quiet "refs/heads/$branch"; then
-    git -C "$main" worktree add "$pages" "$branch"
-  else
-    git -C "$main" worktree add --orphan -b "$branch" "$pages"
-  fi
-fi
+# 4. Commit an orphan snapshot into the validated gh-pages linked worktree (never pushes).
+reject_unsafe_tree "$dist_dir" "dist"
 
-current_branch="$(git -C "$pages" branch --show-current)"
-if [ "$current_branch" != "$branch" ]; then
-  echo "publish-preview: worktree is on branch '$current_branch', expected '$branch'" >&2
-  exit 1
-fi
+git_pages() {
+  git -c core.hooksPath=/dev/null -c core.fsmonitor=false -C "$validated_pages" "$@"
+}
 
-find "$pages" -mindepth 1 -maxdepth 1 ! -name .git -exec rm -rf {} +
-cp -a "$dist_dir/." "$pages/"
+find "$validated_pages" -mindepth 1 -maxdepth 1 ! -name .git -exec rm -rf -- {} +
+cp -a "$dist_dir/." "$validated_pages/"
 
-git -C "$pages" add -A
-new_tree="$(git -C "$pages" write-tree)"
-old_tree="$(git -C "$pages" rev-parse --verify -q 'HEAD^{tree}' 2>/dev/null || true)"
+git_pages add -A
+new_tree="$(git_pages write-tree)"
+old_tree="$(git_pages rev-parse --verify -q 'HEAD^{tree}' 2>/dev/null || true)"
 if [ -n "$old_tree" ] && [ "$old_tree" = "$new_tree" ]; then
   echo "$branch already has this exact build."
 else
   commit_msg="matrix-rat web preview ${version} from ${source_rev} (public URL ${public_url})"
-  new_commit="$(git -C "$pages" commit-tree "$new_tree" -m "$commit_msg")"
-  git -C "$pages" update-ref "refs/heads/$branch" "$new_commit"
-  git -C "$pages" reset -q --hard "$new_commit"
-  echo "Committed orphan snapshot on $branch: $(git -C "$pages" log --oneline -1)"
+  new_commit="$(git_pages commit-tree "$new_tree" -m "$commit_msg")"
+  git_pages update-ref "refs/heads/$branch" "$new_commit"
+  git_pages reset -q --hard "$new_commit"
+  echo "Committed orphan snapshot on $branch: $(git_pages log --oneline -1)"
+fi
+
+remote_status=0
+ls_remote_out="$(git -c core.hooksPath=/dev/null -c core.fsmonitor=false -C "$main" ls-remote --heads origin "refs/heads/$branch" 2>/dev/null)" || remote_status=$?
+remote_sha=""
+if [ "$remote_status" -eq 0 ] && [ -n "$ls_remote_out" ]; then
+  remote_sha="$(printf '%s\n' "$ls_remote_out" | awk '{print $1}')"
 fi
 
 echo
-echo "Not pushed. To publish after verifying:"
-echo "  git -C $main fetch origin $branch"
-echo "  old=\$(git -C $main rev-parse refs/remotes/origin/$branch)"
-echo "  git -C $main push --force-with-lease=refs/heads/$branch:\"\$old\" origin $branch"
-echo
-echo "On the very first push (before origin/$branch exists):"
-echo "  git -C $main push origin $branch"
+if [ "$remote_status" -ne 0 ]; then
+  echo "Not pushed (could not query origin/$branch right now)."
+  echo "Before pushing, inspect the remote SHA and use it in --force-with-lease:"
+  echo "  git -C $main ls-remote --heads origin refs/heads/$branch"
+  echo "  git -C $main push --force-with-lease=refs/heads/$branch:<verified-sha> origin $branch"
+elif [ -n "$remote_sha" ]; then
+  echo "Not pushed. Recorded origin/$branch at commit time: $remote_sha"
+  echo "To publish after verifying:"
+  echo "  git -C $main push --force-with-lease=refs/heads/$branch:$remote_sha origin $branch"
+else
+  echo "Not pushed. First push (origin/$branch was absent at commit time):"
+  echo "  git -C $main push origin $branch"
+fi

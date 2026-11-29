@@ -27,6 +27,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import sys
 from html.parser import HTMLParser
 from pathlib import Path
@@ -131,19 +132,44 @@ def normalize_public_url(raw: str) -> str:
 
 
 def collect_files(dist_dir: Path) -> tuple[list[str], list[str]]:
-    """Returns (sorted relative POSIX file paths, error messages). Skips `.git`."""
+    """Returns (sorted relative POSIX file paths, error messages).
+
+    Fails on any `.git` component, symlink (file or directory), or non-regular file.
+    """
     files: list[str] = []
     errors: list[str] = []
+    if dist_dir.is_symlink():
+        return [], ["dist root cannot be a symlink"]
     for root, dirnames, filenames in os.walk(dist_dir, followlinks=False):
-        dirnames[:] = sorted(d for d in dirnames if d != ".git")
         root_path = Path(root)
-        for name in sorted(filenames):
-            if name == ".git":
-                continue
+        keep_dirs: list[str] = []
+        for name in sorted(dirnames):
             full = root_path / name
             rel = full.relative_to(dist_dir).as_posix()
+            if name == ".git":
+                errors.append(f".git path is not allowed in dist: {rel}")
+                continue
             if full.is_symlink():
                 errors.append(f"symlink is not allowed in dist: {rel}")
+                continue
+            keep_dirs.append(name)
+        dirnames[:] = keep_dirs
+        for name in sorted(filenames):
+            full = root_path / name
+            rel = full.relative_to(dist_dir).as_posix()
+            if name == ".git":
+                errors.append(f".git path is not allowed in dist: {rel}")
+                continue
+            if full.is_symlink():
+                errors.append(f"symlink is not allowed in dist: {rel}")
+                continue
+            try:
+                mode = os.lstat(full).st_mode
+            except OSError:
+                errors.append(f"unreadable entry in dist: {rel}")
+                continue
+            if not stat.S_ISREG(mode):
+                errors.append(f"non-regular file is not allowed in dist: {rel}")
                 continue
             files.append(rel)
     files.sort()
@@ -218,12 +244,43 @@ class IndexInspector(HTMLParser):
             self._in_script["body"] = str(self._in_script["body"]) + data
 
 
-def resolve_local_ref(ref: str, public_url: str) -> str | None:
-    if ref.startswith(public_url):
-        return ref[len(public_url) :]
-    if ref.startswith("/") or ":" in ref.split("/", 1)[0]:
+def safe_rel_path(rel: str) -> str | None:
+    """Validates a relative POSIX path inside dist, rejecting absolute, `..`, and `\\`."""
+    if not rel or "\x00" in rel or "\\" in rel or rel.startswith("/"):
         return None
-    return ref
+    parts = Path(rel).parts
+    if not parts or any(part in ("..", "") for part in parts):
+        return None
+    if any(part == ".git" for part in parts):
+        return None
+    return "/".join(p for p in parts if p != ".") or None
+
+
+def resolve_inside_dist(dist_dir: Path, rel: str) -> Path | None:
+    """Resolves `rel` inside `dist_dir` only if it is safe and stays within `dist_dir`."""
+    cleaned = safe_rel_path(rel)
+    if cleaned is None:
+        return None
+    root = dist_dir.resolve()
+    candidate = (dist_dir / cleaned).resolve()
+    if not candidate.is_relative_to(root) or candidate == root:
+        return None
+    return candidate
+
+
+def resolve_local_ref(ref: str, public_url: str, dist_dir: Path | None = None) -> str | None:
+    if ref.startswith(public_url):
+        rel = ref[len(public_url) :]
+    elif ref.startswith("/") or ":" in ref.split("/", 1)[0]:
+        return None
+    else:
+        rel = ref
+    cleaned = safe_rel_path(rel)
+    if cleaned is None:
+        return None
+    if dist_dir is not None and resolve_inside_dist(dist_dir, cleaned) is None:
+        return None
+    return cleaned
 
 
 def check_service_worker(
@@ -287,7 +344,10 @@ def check_service_worker(
         if not raw_path.startswith("./"):
             errors.append(f"sw.js FILES path must be relative (./...): {raw_path}")
             continue
-        rel = raw_path[2:]
+        rel = safe_rel_path(raw_path[2:])
+        if rel is None:
+            errors.append(f"sw.js FILES path is unsafe: {raw_path}")
+            continue
         if rel in listed:
             errors.append(f"sw.js FILES lists duplicate path: {rel}")
             continue
@@ -299,8 +359,8 @@ def check_service_worker(
     for rel in sorted(set(listed) - expected_runtime):
         errors.append(f"sw.js FILES names unexpected file: {rel}")
     for rel, expected_sri in sorted(listed.items()):
-        target = dist_dir / rel
-        if target.is_file():
+        target = resolve_inside_dist(dist_dir, rel)
+        if target is not None and target.is_file():
             actual_sri = sri_sha384(target.read_bytes())
             if actual_sri != expected_sri:
                 errors.append(f"sw.js SRI mismatch for {rel}")
@@ -490,14 +550,15 @@ def check_dist(
             if not src.startswith(public_url):
                 errors.append(f"<script src> does not start with public URL {public_url}: {src}")
                 continue
-            rel = resolve_local_ref(src, public_url)
-            if not rel or not (dist_dir / rel).is_file():
-                errors.append(f"<script src> target missing from dist: {src}")
+            rel = resolve_local_ref(src, public_url, dist_dir)
+            target = resolve_inside_dist(dist_dir, rel) if rel else None
+            if not target or not target.is_file():
+                errors.append(f"<script src> target missing or unsafe in dist: {src}")
                 continue
             if not integrity or not integrity.startswith("sha384-"):
                 errors.append(f"<script src={src}> missing sha384 integrity attribute")
             else:
-                actual = sri_sha384((dist_dir / rel).read_bytes())
+                actual = sri_sha384(target.read_bytes())
                 if integrity != actual:
                     errors.append(f"<script src={src}> SRI mismatch")
 
@@ -516,13 +577,14 @@ def check_dist(
             if "apple-touch-icon" in rel_attr and href == "icons/apple-touch-icon.png":
                 found_apple_icon = True
             if href:
-                local = resolve_local_ref(href, public_url)
-                if local is None:
-                    errors.append(f"<link href> points outside public URL: {href}")
-                elif not (dist_dir / local).is_file():
+                local = resolve_local_ref(href, public_url, dist_dir)
+                target = resolve_inside_dist(dist_dir, local) if local else None
+                if local is None or target is None:
+                    errors.append(f"<link href> points outside dist/public URL: {href}")
+                elif not target.is_file():
                     errors.append(f"<link href> target missing from dist: {href}")
                 elif integrity and integrity.startswith("sha384-"):
-                    actual = sri_sha384((dist_dir / local).read_bytes())
+                    actual = sri_sha384(target.read_bytes())
                     if integrity != actual:
                         errors.append(f"<link href={href}> SRI mismatch")
 
@@ -560,8 +622,11 @@ def check_dist(
                     purpose = entry.get("purpose") if isinstance(entry, dict) else None
                     if purpose:
                         purposes.add(purpose)
-                    if not isinstance(src, str) or not (dist_dir / src).is_file():
-                        errors.append(f"manifest icon missing in dist: {src!r}")
+                    icon_target = (
+                        resolve_inside_dist(dist_dir, src) if isinstance(src, str) else None
+                    )
+                    if icon_target is None or not icon_target.is_file():
+                        errors.append(f"manifest icon missing or unsafe in dist: {src!r}")
                 if "any" not in purposes or "maskable" not in purposes:
                     errors.append("manifest.webmanifest must include both 'any' and 'maskable' icons")
 
@@ -615,7 +680,8 @@ def check_dist(
                     errors.append(f"SHA256SUMS line {lineno} has invalid format")
                     continue
                 digest, rel = m.group(1), m.group(2)
-                if rel.startswith("/") or ".." in Path(rel).parts:
+                cleaned_rel = safe_rel_path(rel)
+                if cleaned_rel is None or cleaned_rel != rel:
                     errors.append(f"SHA256SUMS line {lineno} has unsafe path: {rel}")
                     continue
                 if rel in seen:
@@ -631,8 +697,8 @@ def check_dist(
             for rel in extra_in_sums:
                 errors.append(f"SHA256SUMS names missing file: {rel}")
             for rel, expected_digest in sorted(seen.items()):
-                target = dist_dir / rel
-                if target.is_file():
+                target = resolve_inside_dist(dist_dir, rel)
+                if target is not None and target.is_file():
                     actual_digest = sha256_file(target)
                     if actual_digest != expected_digest:
                         errors.append(f"SHA256SUMS mismatch for {rel}")

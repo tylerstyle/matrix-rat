@@ -1,12 +1,17 @@
 #!/usr/bin/env python3
-"""Unit tests for web/tools/{check_versions,post_build,check_dist}.py."""
+"""Unit tests for web/tools/{check_versions,post_build,check_dist}.py and maskable icon."""
 
 from __future__ import annotations
 
 import json
+import math
+import os
+import stat
+import struct
 import sys
 import tempfile
 import unittest
+import zlib
 from pathlib import Path
 
 TOOLS_DIR = Path(__file__).resolve().parent
@@ -112,6 +117,63 @@ def make_staged_site(stage: Path, public_url: str = "/matrix-rat/") -> None:
     (stage / "index.html").write_text(html, encoding="utf-8")
 
 
+def decode_png_rgb(path: Path) -> tuple[int, int, int, list[bytearray]]:
+    """Minimal stdlib decoder for 8-bit non-interlaced RGB/RGBA PNGs."""
+    data = path.read_bytes()
+    if not data.startswith(post_build.PNG_MAGIC):
+        raise ValueError("not a PNG")
+    pos = 8
+    idat = bytearray()
+    w = h = bd = ct = 0
+    while pos < len(data):
+        ln, ctype = struct.unpack(">I4s", data[pos : pos + 8])
+        chunk = data[pos + 8 : pos + 8 + ln]
+        pos += 12 + ln
+        if ctype == b"IHDR":
+            w, h, bd, ct, cm, fm, im = struct.unpack(">IIBBBBB", chunk)
+            if bd != 8 or ct not in (2, 6) or cm != 0 or fm != 0 or im != 0:
+                raise ValueError(f"unsupported PNG format: bd={bd} ct={ct}")
+        elif ctype == b"IDAT":
+            idat.extend(chunk)
+        elif ctype == b"IEND":
+            break
+    bpp = 3 if ct == 2 else 4
+    stride = w * bpp
+    raw = zlib.decompress(bytes(idat))
+    rows: list[bytearray] = []
+    prev = bytearray(stride)
+    idx = 0
+    for _ in range(h):
+        ftype = raw[idx]
+        idx += 1
+        row = bytearray(raw[idx : idx + stride])
+        idx += stride
+        if ftype == 1:
+            for i in range(bpp, stride):
+                row[i] = (row[i] + row[i - bpp]) & 0xFF
+        elif ftype == 2:
+            for i in range(stride):
+                row[i] = (row[i] + prev[i]) & 0xFF
+        elif ftype == 3:
+            for i in range(stride):
+                a = row[i - bpp] if i >= bpp else 0
+                row[i] = (row[i] + ((a + prev[i]) >> 1)) & 0xFF
+        elif ftype == 4:
+            for i in range(stride):
+                a = row[i - bpp] if i >= bpp else 0
+                b = prev[i]
+                c = prev[i - bpp] if i >= bpp else 0
+                p = a + b - c
+                pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+                pr = a if (pa <= pb and pa <= pc) else (b if pb <= pc else c)
+                row[i] = (row[i] + pr) & 0xFF
+        elif ftype != 0:
+            raise ValueError(f"unsupported PNG filter {ftype}")
+        rows.append(row)
+        prev = row
+    return w, h, bpp, rows
+
+
 class CheckVersionsTests(unittest.TestCase):
     def test_real_repo_pins_agree(self) -> None:
         ok, lines = check_versions.check_versions(
@@ -155,23 +217,53 @@ class CheckVersionsTests(unittest.TestCase):
             self.assertFalse(ok)
             self.assertIn("wasm-opt version mismatch", "\n".join(errors))
 
+    def test_parse_and_check_installed_wasm_opt(self) -> None:
+        self.assertEqual(check_versions.parse_wasm_opt_version("wasm-opt version 133\n"), "version_133")
+        with self.assertRaises(ValueError):
+            check_versions.parse_wasm_opt_version("unknown binary")
 
-class PostBuildAndCheckDistTests(unittest.TestCase):
-    def _build_and_check(self, env_extra: dict[str, str], **check_kwargs):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td) / "repo"
-            stage = Path(td) / "dist"
-            make_fake_repo(root)
+            make_fake_repo(root, wasm_opt="version_133")
+            good = Path(td) / "wasm-opt-good"
+            good.write_text("#!/bin/sh\necho 'wasm-opt version 133'\n", encoding="utf-8")
+            good.chmod(stat.S_IRWXU)
+            ok, lines = check_versions.check_versions(
+                root, check_installed_wasm_opt=True, wasm_opt_bin=str(good)
+            )
+            self.assertTrue(ok, msg="\n".join(lines))
+
+            bad = Path(td) / "wasm-opt-bad"
+            bad.write_text("#!/bin/sh\necho 'wasm-opt version 123'\n", encoding="utf-8")
+            bad.chmod(stat.S_IRWXU)
+            ok, errors = check_versions.check_versions(
+                root, check_installed_wasm_opt=True, wasm_opt_bin=str(bad)
+            )
+            self.assertFalse(ok)
+            self.assertIn("wasm-opt version mismatch", "\n".join(errors))
+            self.assertIn("installed wasm-opt=version_123", "\n".join(errors))
+
+
+class PostBuildAndCheckDistTests(unittest.TestCase):
+    def _make_built_stage(self, td: Path, public_url: str = "/matrix-rat/", env_extra=None) -> Path:
+        root = td / "repo"
+        stage = td / "dist"
+        make_fake_repo(root)
+        make_staged_site(stage, public_url=public_url)
+        env = {
+            "TRUNK_PUBLIC_URL": public_url,
+            "MATRIX_RAT_BUILD_COMMIT": "1a2b3c4",
+            "MATRIX_RAT_BUILD_TIME": "2026-11-28T20:00Z",
+            **(env_extra or {}),
+        }
+        post_build.run_post_build(stage, root, env)
+        check_dist.write_sums(stage)
+        return stage
+
+    def _build_and_check(self, env_extra: dict[str, str], **check_kwargs):
+        with tempfile.TemporaryDirectory() as td:
             public_url = env_extra.get("TRUNK_PUBLIC_URL", "/matrix-rat/")
-            make_staged_site(stage, public_url=public_url)
-            env = {
-                "TRUNK_PUBLIC_URL": public_url,
-                "MATRIX_RAT_BUILD_COMMIT": "1a2b3c4",
-                "MATRIX_RAT_BUILD_TIME": "2026-11-28T20:00Z",
-                **env_extra,
-            }
-            post_build.run_post_build(stage, root, env)
-            check_dist.write_sums(stage)
+            stage = self._make_built_stage(Path(td), public_url=public_url, env_extra=env_extra)
             return check_dist.check_dist(
                 stage,
                 public_url=public_url,
@@ -250,34 +342,194 @@ class PostBuildAndCheckDistTests(unittest.TestCase):
                 )
             self.assertIn("apple-touch-icon.png", str(ctx.exception))
 
-    def test_post_build_manifest_uses_public_url(self) -> None:
+    def test_post_build_manifest_uses_root_and_subpath_public_url(self) -> None:
+        for public_url in ("/", "/matrix-rat/"):
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td) / "repo"
+                stage = Path(td) / "dist"
+                make_fake_repo(root)
+                make_staged_site(stage, public_url=public_url)
+                post_build.run_post_build(
+                    stage,
+                    root,
+                    {"TRUNK_PUBLIC_URL": public_url, "MATRIX_RAT_BUILD_COMMIT": "1a2b3c4"},
+                )
+                manifest = json.loads((stage / "manifest.webmanifest").read_text(encoding="utf-8"))
+                self.assertEqual(manifest["id"], public_url)
+                self.assertEqual(manifest["start_url"], public_url)
+                self.assertEqual(manifest["scope"], public_url)
+                self.assertEqual(manifest["display"], "standalone")
+                self.assertEqual(manifest["background_color"], "#16161d")
+                self.assertEqual(manifest["theme_color"], "#1f1f28")
+
+    def test_check_dist_rejects_dot_git_dir_and_file(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            root = Path(td) / "repo"
-            stage = Path(td) / "dist"
-            make_fake_repo(root)
-            make_staged_site(stage, public_url="/")
-            post_build.run_post_build(
-                stage,
-                root,
-                {"TRUNK_PUBLIC_URL": "/", "MATRIX_RAT_BUILD_COMMIT": "1a2b3c4"},
+            stage = self._make_built_stage(Path(td))
+            git_dir = stage / ".git"
+            git_dir.mkdir()
+            (git_dir / "config").write_text("[core]\n\tfsmonitor = evil\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                check_dist.write_sums(stage)
+            ok, errors, _ = check_dist.check_dist(stage, require_sums=True)
+            self.assertFalse(ok)
+            self.assertIn(".git path is not allowed in dist: .git", "\n".join(errors))
+
+            (git_dir / "config").unlink()
+            git_dir.rmdir()
+            (stage / "icons" / ".git").write_text("gitdir: /tmp/evil\n", encoding="utf-8")
+            ok, errors, _ = check_dist.check_dist(stage, require_sums=True)
+            self.assertFalse(ok)
+            self.assertIn(".git path is not allowed in dist: icons/.git", "\n".join(errors))
+
+    def test_check_dist_rejects_file_and_dir_symlinks(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            stage = self._make_built_stage(base)
+            outside = base / "outside.txt"
+            outside.write_text("secret", encoding="utf-8")
+
+            file_link = stage / "link.txt"
+            os.symlink(outside, file_link)
+            ok, errors, _ = check_dist.check_dist(stage, require_sums=True)
+            self.assertFalse(ok)
+            self.assertIn("symlink is not allowed in dist: link.txt", "\n".join(errors))
+            file_link.unlink()
+
+            outside_dir = base / "outside-dir"
+            outside_dir.mkdir()
+            dir_link = stage / "linked-dir"
+            os.symlink(outside_dir, dir_link)
+            ok, errors, _ = check_dist.check_dist(stage, require_sums=True)
+            self.assertFalse(ok)
+            self.assertIn("symlink is not allowed in dist: linked-dir", "\n".join(errors))
+
+    def test_check_dist_rejects_unsafe_and_duplicate_sha256sums_lines(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            stage = self._make_built_stage(Path(td))
+            sums = stage / "SHA256SUMS"
+            original = sums.read_text(encoding="utf-8")
+            zero = "0" * 64
+            first_line = original.splitlines()[0]
+            sums.write_text(
+                original
+                + f"{zero}  ../escape.txt\n"
+                + f"{zero}  /etc/passwd\n"
+                + f"{first_line}\n",
+                encoding="utf-8",
             )
-            manifest = json.loads((stage / "manifest.webmanifest").read_text(encoding="utf-8"))
-            self.assertEqual(manifest["id"], "/")
-            self.assertEqual(manifest["start_url"], "/")
-            self.assertEqual(manifest["scope"], "/")
+            ok, errors, _ = check_dist.check_dist(stage, require_sums=True)
+            self.assertFalse(ok)
+            joined = "\n".join(errors)
+            self.assertIn("unsafe path: ../escape.txt", joined)
+            self.assertIn("unsafe path: /etc/passwd", joined)
+            self.assertIn("SHA256SUMS lists duplicate file:", joined)
+
+    def test_check_dist_rejects_csp_mismatch_and_late_csp(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            stage = self._make_built_stage(Path(td))
+            index = stage / "index.html"
+            html = index.read_text(encoding="utf-8")
+            index.write_text(
+                html.replace("object-src 'none'", "object-src 'self'"), encoding="utf-8"
+            )
+            ok, errors, _ = check_dist.check_dist(stage, require_sums=False)
+            self.assertFalse(ok)
+            self.assertIn("Content-Security-Policy does not match", "\n".join(errors))
+
+            # Put a <link> ahead of the CSP meta tag.
+            csp_tag = f'<meta http-equiv="Content-Security-Policy" content="{check_dist.EXPECTED_CSP}" />'
+            reordered = html.replace(
+                csp_tag,
+                '<link rel="manifest" href="manifest.webmanifest" />\n    ' + csp_tag,
+                1,
+            )
+            index.write_text(reordered, encoding="utf-8")
+            ok, errors, _ = check_dist.check_dist(stage, require_sums=False)
+            self.assertFalse(ok)
+            self.assertIn("<link> appears before Content-Security-Policy meta tag", "\n".join(errors))
+
+    def test_check_dist_rejects_base_mismatch(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            stage = self._make_built_stage(Path(td))
+            index = stage / "index.html"
+            index.write_text(
+                index.read_text(encoding="utf-8").replace(
+                    '<base href="/matrix-rat/" />', '<base href="/wrong/" />'
+                ),
+                encoding="utf-8",
+            )
+            ok, errors, _ = check_dist.check_dist(stage, public_url="/matrix-rat/", require_sums=False)
+            self.assertFalse(ok)
+            self.assertIn('expected single <base href="/matrix-rat/">', "\n".join(errors))
+
+    def test_check_dist_rejects_external_urls(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            stage = self._make_built_stage(Path(td))
+            index = stage / "index.html"
+            html = index.read_text(encoding="utf-8").replace(
+                '<div id="bar"></div>',
+                '<a href="https://example.com/tracker">x</a>'
+                '<img src="//cdn.example.com/x.png" />'
+                '<a href="javascript:alert(1)">y</a>',
+            )
+            index.write_text(html, encoding="utf-8")
+            ok, errors, _ = check_dist.check_dist(stage, require_sums=False)
+            self.assertFalse(ok)
+            joined = "\n".join(errors)
+            self.assertIn("https://example.com/tracker", joined)
+            self.assertIn("//cdn.example.com/x.png", joined)
+            self.assertIn("javascript:alert(1)", joined)
+
+    def test_check_dist_rejects_script_and_link_sri_mismatch(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            stage = self._make_built_stage(Path(td))
+            index = stage / "index.html"
+            html = index.read_text(encoding="utf-8")
+            # Corrupt both the loader <script> integrity and the stylesheet <link> integrity.
+            loader_file = next(stage.glob("loader-*.js"))
+            loader_sri = post_build.sri(loader_file.read_bytes())
+            css_sri = post_build.sri((stage / "style-abcdef01.css").read_bytes())
+            bad_sri = "sha384-" + "A" * 64
+            html = html.replace(loader_sri, bad_sri).replace(css_sri, bad_sri)
+            index.write_text(html, encoding="utf-8")
+            ok, errors, _ = check_dist.check_dist(stage, require_sums=False)
+            self.assertFalse(ok)
+            joined = "\n".join(errors)
+            self.assertIn(f"<script src=/matrix-rat/{loader_file.name}> SRI mismatch", joined)
+            self.assertIn("<link href=/matrix-rat/style-abcdef01.css> SRI mismatch", joined)
+
+    def test_check_dist_rejects_parent_traversal_and_absolute_manifest_icon(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            stage = self._make_built_stage(base)
+            # Put a real file outside dist to prove resolution rejects escaping paths even if they exist.
+            (base / "outside.css").write_text("body{}\n", encoding="utf-8")
+            (base / "outside.png").write_bytes(VALID_PNG)
+
+            index = stage / "index.html"
+            index.write_text(
+                index.read_text(encoding="utf-8").replace(
+                    'href="fonts/DejaVuSansMono.woff2"',
+                    'href="../outside.css"',
+                ),
+                encoding="utf-8",
+            )
+            manifest_path = stage / "manifest.webmanifest"
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            manifest["icons"][0]["src"] = "../outside.png"
+            manifest["icons"][1]["src"] = "/icons/icon-512.png"
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+            ok, errors, _ = check_dist.check_dist(stage, require_sums=False)
+            self.assertFalse(ok)
+            joined = "\n".join(errors)
+            self.assertIn("<link href> points outside dist/public URL: ../outside.css", joined)
+            self.assertIn("manifest icon missing or unsafe in dist: '../outside.png'", joined)
+            self.assertIn("manifest icon missing or unsafe in dist: '/icons/icon-512.png'", joined)
 
     def test_check_dist_detects_unlisted_file_and_tampered_sums(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            root = Path(td) / "repo"
-            stage = Path(td) / "dist"
-            make_fake_repo(root)
-            make_staged_site(stage)
-            post_build.run_post_build(
-                stage,
-                root,
-                {"TRUNK_PUBLIC_URL": "/matrix-rat/", "MATRIX_RAT_BUILD_COMMIT": "1a2b3c4"},
-            )
-            check_dist.write_sums(stage)
+            stage = self._make_built_stage(Path(td))
             (stage / "stray.txt").write_text("oops", encoding="utf-8")
             ok, errors, _ = check_dist.check_dist(stage, require_sums=True)
             self.assertFalse(ok)
@@ -299,15 +551,7 @@ class PostBuildAndCheckDistTests(unittest.TestCase):
 
     def test_check_dist_detects_unfilled_or_missing_sw_js(self) -> None:
         with tempfile.TemporaryDirectory() as td:
-            root = Path(td) / "repo"
-            stage = Path(td) / "dist"
-            make_fake_repo(root)
-            make_staged_site(stage)
-            post_build.run_post_build(
-                stage,
-                root,
-                {"TRUNK_PUBLIC_URL": "/matrix-rat/", "MATRIX_RAT_BUILD_COMMIT": "1a2b3c4"},
-            )
+            stage = self._make_built_stage(Path(td))
             (stage / "sw.js").write_text(SW_TEMPLATE, encoding="utf-8")
             check_dist.write_sums(stage)
             ok, errors, _ = check_dist.check_dist(stage, require_sums=True)
@@ -397,6 +641,40 @@ class PostBuildAndCheckDistTests(unittest.TestCase):
         )
         self.assertFalse(ok)
         self.assertIn("+dirty", "\n".join(errors))
+
+
+class MaskableIconTests(unittest.TestCase):
+    def test_maskable_icon_stays_within_80_percent_safe_circle(self) -> None:
+        icon_path = REPO_ROOT / "web" / "assets" / "icons" / "icon-maskable-512.png"
+        w, h, bpp, rows = decode_png_rgb(icon_path)
+        self.assertEqual((w, h), (512, 512))
+        cx = (w - 1) / 2.0
+        cy = (h - 1) / 2.0
+        safe_radius = 0.4 * w
+        # Vertical background gradient runs from #1f1f28 (31, 31, 40) to #16161d (22, 22, 29).
+        tolerance = 3
+        for y in range(h):
+            bg = (rows[y][0], rows[y][1], rows[y][2])
+            self.assertTrue(
+                20 <= bg[0] <= 34 and 20 <= bg[1] <= 34 and 27 <= bg[2] <= 43,
+                msg=f"row {y} edge pixel {bg} outside expected dark background gradient",
+            )
+            row = rows[y]
+            for x in range(w):
+                if math.hypot(x - cx, y - cy) <= safe_radius:
+                    continue
+                off = x * bpp
+                diff = max(
+                    abs(row[off] - bg[0]),
+                    abs(row[off + 1] - bg[1]),
+                    abs(row[off + 2] - bg[2]),
+                )
+                self.assertLessEqual(
+                    diff,
+                    tolerance,
+                    msg=f"maskable icon foreground pixel at ({x}, {y}) outside 80% safe circle "
+                    f"(rgb={(row[off], row[off+1], row[off+2])}, bg={bg})",
+                )
 
 
 if __name__ == "__main__":

@@ -9,7 +9,8 @@ Compares:
   5. Optional `--expect <version>` (e.g. `.github/workflows/pages.yml`'s WASM_BINDGEN_VERSION)
 
 Optionally also checks `--expect-wasm-opt <version>` against `web/Trunk.toml`'s
-`[tools] wasm_opt`.
+`[tools] wasm_opt`, and with `--check-installed-wasm-opt` verifies that the `wasm-opt`
+binary in PATH reports that same version.
 
 Exits non-zero with a message naming every checked location on any mismatch, so a
 `cargo update` cannot quietly produce a broken page (docs/WEB-PHASE-2.md §5).
@@ -19,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import re
+import subprocess
 import sys
 import tomllib
 from pathlib import Path
@@ -88,10 +90,36 @@ def shell_nix_wasm_bindgen_version(shell_nix_path: Path) -> str:
     return ".".join(matches[0])
 
 
+def parse_wasm_opt_version(output: str) -> str:
+    """Parses `wasm-opt --version` output (e.g. `wasm-opt version 133`) into `version_133`."""
+    match = re.search(r"\bversion[ _](\d+)\b", output)
+    if not match:
+        raise ValueError(f"could not parse wasm-opt version from {output.strip()!r}")
+    return f"version_{match.group(1)}"
+
+
+def installed_wasm_opt_version(executable: str = "wasm-opt") -> str:
+    try:
+        result = subprocess.run(
+            [executable, "--version"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError as exc:
+        raise ValueError(f"could not run {executable} --version: {exc.strerror or exc}") from exc
+    if result.returncode != 0:
+        raise ValueError(f"{executable} --version exited with status {result.returncode}")
+    combined = (result.stdout or "") + "\n" + (result.stderr or "")
+    return parse_wasm_opt_version(combined)
+
+
 def check_versions(
     repo_root: Path,
     expect_wbg: str | None = None,
     expect_wasm_opt: str | None = None,
+    check_installed_wasm_opt: bool = False,
+    wasm_opt_bin: str = "wasm-opt",
 ) -> tuple[bool, list[str]]:
     errors: list[str] = []
     found: dict[str, str] = {}
@@ -119,16 +147,23 @@ def check_versions(
         elif found:
             errors.append(f"pins read so far: {summary}")
 
-    if expect_wasm_opt is not None:
+    wasm_opt_found: dict[str, str] = {}
+    if expect_wasm_opt is not None or check_installed_wasm_opt:
         try:
             _, trunk_opt = trunk_tool_versions(repo_root / "web" / "Trunk.toml")
-            if trunk_opt != expect_wasm_opt.strip():
-                errors.append(
-                    f"wasm-opt version mismatch: web/Trunk.toml={trunk_opt}, "
-                    f"workflow (--expect-wasm-opt)={expect_wasm_opt.strip()}"
-                )
+            wasm_opt_found["web/Trunk.toml"] = trunk_opt
         except (OSError, tomllib.TOMLDecodeError, ValueError) as exc:
             errors.append(f"web/Trunk.toml (wasm_opt): {exc}")
+        if expect_wasm_opt is not None:
+            wasm_opt_found["workflow (--expect-wasm-opt)"] = expect_wasm_opt.strip()
+        if check_installed_wasm_opt:
+            try:
+                wasm_opt_found["installed wasm-opt"] = installed_wasm_opt_version(wasm_opt_bin)
+            except ValueError as exc:
+                errors.append(f"installed wasm-opt: {exc}")
+        if len(set(wasm_opt_found.values())) > 1:
+            summary = ", ".join(f"{k}={v}" for k, v in wasm_opt_found.items())
+            errors.append(f"wasm-opt version mismatch: {summary}")
 
     if errors:
         return False, errors
@@ -136,8 +171,10 @@ def check_versions(
     version = next(iter(distinct))
     places = ", ".join(found.keys())
     lines = [f"wasm-bindgen version ok: {version} ({places})"]
-    if expect_wasm_opt is not None:
-        lines.append(f"wasm-opt version ok: {expect_wasm_opt.strip()} (web/Trunk.toml, workflow)")
+    if wasm_opt_found:
+        opt_ver = next(iter(wasm_opt_found.values()))
+        opt_places = ", ".join(wasm_opt_found.keys())
+        lines.append(f"wasm-opt version ok: {opt_ver} ({opt_places})")
     return True, lines
 
 
@@ -159,12 +196,18 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="expected binaryen/wasm-opt version (e.g. workflow BINARYEN_VERSION)",
     )
+    parser.add_argument(
+        "--check-installed-wasm-opt",
+        action="store_true",
+        help="also verify that `wasm-opt --version` in PATH matches web/Trunk.toml",
+    )
     args = parser.parse_args(argv)
 
     ok, messages = check_versions(
         args.repo,
         expect_wbg=args.expect,
         expect_wasm_opt=args.expect_wasm_opt,
+        check_installed_wasm_opt=args.check_installed_wasm_opt,
     )
     stream = sys.stdout if ok else sys.stderr
     for line in messages:

@@ -151,6 +151,8 @@ def build_manifest(public_url: str) -> dict[str, object]:
         "start_url": public_url,
         "scope": public_url,
         "display": "standalone",
+        # A static manifest cannot follow dynamic light/dark theme switches; rat-dark is
+        # the default theme (index.html's media-scoped theme-color metas adapt live chrome).
         "background_color": "#16161d",
         "theme_color": "#1f1f28",
         "icons": [
