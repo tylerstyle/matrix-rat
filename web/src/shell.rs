@@ -296,6 +296,8 @@ pub(crate) enum Work {
     OpenRefused,
     /// The text could not be put on the clipboard: the app says so.
     CopyFailed,
+    /// Text returned asynchronously by `OsRequest::ReadClipboard`: `App::on_clipboard_paste`.
+    ClipboardPaste(String),
     /// Reading text from the clipboard (`OsRequest::ReadClipboard`) failed or was refused.
     PasteFailed,
     /// The browser answered the question about notifications.
@@ -937,6 +939,7 @@ impl Shell {
                     Work::Files(files) => app.on_files(files),
                     Work::OpenRefused => app.on_open_refused(),
                     Work::CopyFailed => app.on_copy_failed(),
+                    Work::ClipboardPaste(text) => app.on_clipboard_paste(text),
                     Work::PasteFailed => app.on_paste_failed(),
                     Work::NotificationPermission(permission) => {
                         app.on_notification_permission(permission);
@@ -1141,7 +1144,7 @@ impl Shell {
                     let weak_err = Rc::downgrade(self);
                     dom::read_clipboard(
                         move |text| {
-                            run_from(&weak_ok, Work::Input(InputEvent::Paste(text)));
+                            run_from(&weak_ok, Work::ClipboardPaste(text));
                         },
                         move || {
                             run_from(&weak_err, Work::PasteFailed);

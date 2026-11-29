@@ -56,15 +56,93 @@ pub(crate) fn unsafe_char(c: char) -> bool {
         )
 }
 
+/// Whether a `split_word_bounds()` token consists purely of closing / trailing
+/// punctuation that must stay glued to the preceding non-whitespace word when wrapping
+/// (never orphaned at the start of the next line).
+pub(crate) fn is_closing_punct(token: &str) -> bool {
+    !token.is_empty()
+        && token.chars().all(|c| {
+            matches!(
+                c,
+                ',' | '.'
+                    | ';'
+                    | ':'
+                    | '!'
+                    | '?'
+                    | ')'
+                    | ']'
+                    | '}'
+                    | '>'
+                    | '%'
+                    | '"'
+                    | '\''
+                    | '…'
+                    | '’'
+                    | '”'
+                    | '»'
+                    | '›'
+                    | '′'
+                    | '″'
+                    | '°'
+                    | '、'
+                    | '。'
+                    | '，'
+                    | '．'
+                    | '；'
+                    | '：'
+                    | '！'
+                    | '？'
+                    | '）'
+                    | '］'
+                    | '｝'
+                    | '」'
+                    | '』'
+                    | '】'
+                    | '》'
+                    | '〉'
+            )
+        })
+}
+
+/// Groups `split_word_bounds()` pieces so any closing punctuation stays attached to its
+/// preceding non-whitespace word (e.g. `"restarts"` + `","` -> `"restarts,"`).
+fn wrap_tokens(paragraph: &str) -> Vec<&str> {
+    let mut tokens: Vec<&str> = Vec::new();
+    let mut start: Option<usize> = None;
+    let mut end: usize = 0;
+    for (idx, piece) in paragraph.split_word_bound_indices() {
+        let piece_end = idx + piece.len();
+        if piece.trim().is_empty() {
+            if let Some(s) = start.take() {
+                tokens.push(&paragraph[s..end]);
+            }
+            tokens.push(piece);
+        } else if is_closing_punct(piece) && start.is_some() {
+            end = piece_end;
+        } else {
+            if let Some(s) = start.take() {
+                tokens.push(&paragraph[s..end]);
+            }
+            start = Some(idx);
+            end = piece_end;
+        }
+    }
+    if let Some(s) = start.take() {
+        tokens.push(&paragraph[s..end]);
+    }
+    tokens
+}
+
 /// Word-wraps `text` to `max` columns. Explicit newlines are kept; words longer than a
-/// line are split. Always returns at least one line.
+/// line are split. Closing punctuation stays attached to its preceding word so a line
+/// never starts with orphaned punctuation. Always returns at least one line.
 pub fn wrap(text: &str, max: usize) -> Vec<String> {
     let max = max.max(1);
     let mut lines = Vec::new();
     for paragraph in text.split('\n') {
         let mut line = String::new();
         let mut line_width = 0;
-        for word in paragraph.split_word_bounds() {
+        for word in wrap_tokens(paragraph) {
             let word_width = width(word);
             if line_width + word_width <= max {
                 line.push_str(word);
@@ -294,5 +372,34 @@ mod tests {
         );
         assert_eq!(wrap_at_spaces("", 8), [""]);
         assert_eq!(wrap_at_spaces("a\nb", 8), ["a", "b"]);
+    }
+
+    #[test]
+    fn wrap_never_orphans_closing_punctuation_at_line_start() {
+        // Word ends at exact width 38; trailing comma / period must move with the word.
+        assert_eq!(
+            wrap(
+                "Back-pagination also survives restarts, which is a big deal",
+                38
+            ),
+            [
+                "Back-pagination also survives",
+                "restarts, which is a big deal",
+            ]
+        );
+        assert_eq!(
+            wrap("No, it is native in the homeserver now.", 38),
+            ["No, it is native in the homeserver", "now."]
+        );
+        // Every closing punctuation form moves with its word when the word fills `max`.
+        for p in [",", ".", ";", ":", "!", "?", ")", "]", "}", "…", "?!", ")."] {
+            let text = format!("hello world{p} next");
+            let lines = wrap(&text, 11); // "hello world" is exactly 11 columns
+            assert_eq!(lines[0], "hello", "punct {p:?}: {lines:?}");
+            assert!(
+                lines[1].starts_with(&format!("world{p}")),
+                "punct {p:?}: {lines:?}"
+            );
+        }
     }
 }

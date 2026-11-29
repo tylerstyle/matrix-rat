@@ -323,13 +323,26 @@ body {
   pointer-events: none;
   overflow: hidden;
 }
-/* Focused composer and secret overlays take pointer events so native long-press Paste
-   works inside them. One-line plain fields (`.mr-field-line`) keep `pointer-events: none`
-   even when focused so taps go through `#term` -> `LineEdit::place()` -> `setSelectionRange`
-   (matching the engine's horizontal `scroll_col` and leading `…` column); paste in those
-   fields comes from the key bar's Paste key and hardware Ctrl-V still works via DOM focus. */
+/* Focused composer and secret overlays keep `pointer-events: auto` so iOS Safari shows
+   its native long-press Paste callout inside them (for secret fields, tapping inside a
+   long horizontally scrolled secret therefore follows the native input's own scroll
+   rather than the engine's `…` view; accepted so native iOS Paste remains available).
+   One-line plain fields (`.mr-field-line`) keep `pointer-events: none` even when focused
+   so taps go through `#term` -> `LineEdit::place()` -> `setSelectionRange` (matching the
+   engine's horizontal `scroll_col` and leading `…` column); paste in those fields comes
+   from the key bar's Paste key and hardware Ctrl-V still works via DOM focus. */
 #field.mr-field-overlay.mr-field-focused:not(.mr-field-line) {
   pointer-events: auto;
+}
+#field.mr-field-overlay #field-text::placeholder,
+#field.mr-field-overlay #field-secret::placeholder {
+  color: transparent;
+  opacity: 0;
+}
+#field.mr-field-overlay #field-text::selection,
+#field.mr-field-overlay #field-secret::selection {
+  color: transparent;
+  background: transparent;
 }
 #field.mr-field-overlay #field-text,
 #field.mr-field-overlay #field-secret {

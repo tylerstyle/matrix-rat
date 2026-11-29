@@ -543,7 +543,7 @@ class Page {
       const afterPal = (cols.palette ?? pos) + 2;
       let scanFrom = afterPal;
       const tail = line.slice(scanFrom);
-      const pasteMatch = tail.match(/(?:^|\\s)(Paste|⎘)(?=\\s|$)/);
+      const pasteMatch = tail.match(/(?:^|\\s)(Paste|Pst)(?=\\s|$)/);
       if (pasteMatch) {
         const tok = pasteMatch[1];
         const pasteCol = scanFrom + pasteMatch.index + pasteMatch[0].indexOf(tok);

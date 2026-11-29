@@ -83,6 +83,11 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         .set_style(area, app.theme.style(Role::Text));
 
     let overlay_open = app.modal.is_some() || app.help_open || app.images.viewer_open();
+    // Anchored context menus (`Modal::Menu`) point at a fixed screen coordinate (e.g. a
+    // long-pressed message or composer cell): shrinking the composer would shift the
+    // timeline underneath the anchor and point the menu at another message.
+    let shrinks_composer =
+        overlay_open && !matches!(&app.modal, Some(crate::modal::Modal::Menu(_)));
     let narrow = one_pane(app, area.width);
     let chat_visible = !app.chat_closed() && (!narrow || app.focus != Pane::Sidebar);
     let status_h = status::height(app, area.width, area.height);
@@ -99,18 +104,25 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     let chat_fits_keybar = if show_keybar && chat_visible {
         let main_h = area.height.saturating_sub(status_h);
         let bar_h = rooms_bar::height(app, narrow, Rect::new(0, 0, chat_width, main_h));
-        // While a popup is open on a phone screen, shrink the composer to its 1-text-row
-        // minimum first; if the space left above the key bar is still < POPUP_MIN_HEIGHT
-        // (e.g. landscape + Gboard ~ 100x8), fall back to placing the key bar directly
-        // above the status line so the popup gets every remaining row.
-        let composer_h = if overlay_open {
+        // While a non-anchored popup is open on a phone screen, shrink the composer to its
+        // 1-text-row minimum first; if the space left above the key bar is still too small
+        // for the popup (e.g. landscape + Gboard ~ 100x8), fall back to placing the key
+        // bar directly above the status line so the popup gets every remaining row.
+        let composer_h = if shrinks_composer {
             COMPOSER_MIN_HEIGHT
         } else {
             composer::height(app, composer::box_width(chat_width, show_keybar))
         };
+        let min_overlay_h = if shrinks_composer {
+            POPUP_MIN_HEIGHT
+        } else if overlay_open {
+            3
+        } else {
+            0
+        };
         let space_above_bar = main_h.saturating_sub(composer_h + 1);
         main_h.saturating_sub(bar_h) > composer_h + 1
-            && (!overlay_open || space_above_bar >= POPUP_MIN_HEIGHT)
+            && (!overlay_open || space_above_bar >= min_overlay_h)
     } else {
         false
     };
@@ -166,7 +178,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         if bar > 0 {
             rooms_bar::draw(frame, app, bar_area);
         }
-        let composer_height = if overlay_open && show_keybar {
+        let composer_height = if shrinks_composer && show_keybar {
             COMPOSER_MIN_HEIGHT
         } else {
             composer::height(app, composer::box_width(area.width, show_keybar))
@@ -252,9 +264,8 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         if has_backdrop {
             app.hits.add(below, HitId::Backdrop);
         }
-        // Empty cells on the key bar row never fall through to `Backdrop` (so a stray
-        // tap right of ☰ cannot dismiss Help or a popup).
-        app.hits.add(kb, HitId::Overlay);
+        // `keybar::draw` covers the bar row with `HitId::Overlay` before chip hits so
+        // empty cells right of ☰ never fall through to `Backdrop`.
         keybar::draw(frame, app, kb);
     } else if reserve_bottom_keybar {
         keybar::draw(frame, app, bottom_keybar_area);
@@ -2766,9 +2777,27 @@ mod tests {
 
         let mut rec_36 = make_recovery_app();
         let rec_36_view = render(&mut rec_36, 36, 23);
-        assert!(rec_36_view.contains("⎘ Unlock"));
-        assert!(rec_36.hits.rect_of(HitId::KeyBar(BarKey::Paste)).is_some());
+        // At 36 cols, even "Pst" (3 cells) does not fit alongside the 9 fixed keys +
+        // "Unlock" (27 + 4 + 7 = 38 > 36), so Paste is omitted and long-press remains.
+        assert!(rec_36_view.contains("Unlock"));
+        assert!(!rec_36_view.contains('⎘'));
+        assert!(rec_36.hits.rect_of(HitId::KeyBar(BarKey::Paste)).is_none());
         insta::assert_snapshot!("phone_keybar_paste_recovery_36", rec_36_view);
+
+        // At 38 cols, narrow "Pst" fits alongside "Unlock" (27 + 1 + 3 + 1 + 6 = 38).
+        let mut rec_38 = make_recovery_app();
+        let rec_38_view = render(&mut rec_38, 38, 23);
+        assert!(rec_38_view.contains("Pst Unlock"));
+        assert!(rec_38.hits.rect_of(HitId::KeyBar(BarKey::Paste)).is_some());
+
+        // At 36 cols with Command palette ("Run", 3 cells), "Pst Run" fits (27 + 4 + 4 = 35).
+        let mut pal_36 = App::demo();
+        pal_36.set_platform(crate::platform::Platform::Browser);
+        pal_36.set_key_bar(true);
+        pal_36.perform(Action::OpenPalette);
+        let pal_36_view = render(&mut pal_36, 36, 23);
+        assert!(pal_36_view.contains("Pst Run"));
+        assert!(pal_36.hits.rect_of(HitId::KeyBar(BarKey::Paste)).is_some());
 
         // Tapping Paste emits OsRequest::ReadClipboard and InputEvent::Paste populates the
         // recovery key (secret) target.
@@ -3033,5 +3062,178 @@ mod tests {
         terminal.set_platform(crate::platform::Platform::Terminal);
         let _ = render(&mut terminal, 41, 23);
         assert!(terminal.hits.rect_of(HitId::ComposerSend).is_none());
+    }
+
+    #[test]
+    fn phone_round3_clipboard_guard_anchored_menu_and_paste_nits() {
+        use crate::input::{MouseButton, MouseEvent, MouseEventKind, ShellCommand};
+        use crate::modal::{LoginForm, Modal, RecoveryForm};
+        use crate::ui::hit::HitId;
+
+        // Task 147 item 1: async ReadClipboard records target (modal + field) and drops
+        // late clipboard paste with a toast when focus moved (password -> Tab, recovery -> Esc).
+        let mut login = App::demo();
+        login.set_platform(crate::platform::Platform::Browser);
+        login.set_key_bar(true);
+        let mut form = LoginForm::new(None);
+        form.focus = 2; // Password
+        login.modal = Some(Modal::Login(form));
+        login.on_event(InputEvent::Shell(ShellCommand::Paste));
+        assert_eq!(
+            login.take_os_requests(),
+            vec![crate::app::OsRequest::ReadClipboard]
+        );
+        // Move focus away from Password to Username (BackTab) before readText() resolves.
+        login.on_event(key(KeyCode::BackTab));
+        assert_eq!(
+            login.text_focus().expect("username field").label(),
+            "Username"
+        );
+        login.on_clipboard_paste("super-secret-password".into());
+        assert_eq!(
+            login.toast.as_ref().map(|(t, _)| t.as_str()),
+            Some("Paste cancelled: another field is active")
+        );
+        assert!(
+            login
+                .text_focus()
+                .expect("username field")
+                .text()
+                .is_empty(),
+            "password must never leak into Username"
+        );
+        // Also Tab from Password onto a non-text button -> dropped with toast.
+        login.on_event(key(KeyCode::Tab));
+        assert_eq!(
+            login.text_focus().expect("password field").label(),
+            "Password"
+        );
+        login.on_event(InputEvent::Shell(ShellCommand::Paste));
+        let _ = login.take_os_requests();
+        login.on_event(key(KeyCode::Tab));
+        login.on_clipboard_paste("super-secret-password".into());
+        assert_eq!(
+            login.toast.as_ref().map(|(t, _)| t.as_str()),
+            Some("Paste cancelled: another field is active")
+        );
+
+        // Recovery key -> Esc before clipboard read resolves -> dropped, composer stays empty.
+        let mut rec = App::demo();
+        rec.set_platform(crate::platform::Platform::Browser);
+        rec.set_key_bar(true);
+        rec.modal = Some(Modal::Recovery(RecoveryForm::default()));
+        rec.on_event(InputEvent::Shell(ShellCommand::Paste));
+        assert_eq!(
+            rec.take_os_requests(),
+            vec![crate::app::OsRequest::ReadClipboard]
+        );
+        rec.on_event(key(KeyCode::Esc));
+        assert!(rec.modal.is_none());
+        rec.on_clipboard_paste("EsTx 1234 ABCD EFGH".into());
+        assert_eq!(
+            rec.toast.as_ref().map(|(t, _)| t.as_str()),
+            Some("Paste cancelled: another field is active")
+        );
+        assert!(
+            rec.composer.is_empty(),
+            "recovery key must never leak into the composer draft"
+        );
+
+        // Empty clipboard toast + multi-line paste nits (Recovery joins all non-blank
+        // lines; one-line fields take the first non-blank line).
+        let mut rec_ok = App::demo();
+        rec_ok.set_platform(crate::platform::Platform::Browser);
+        rec_ok.set_key_bar(true);
+        rec_ok.modal = Some(Modal::Recovery(RecoveryForm::default()));
+        rec_ok.on_event(InputEvent::Shell(ShellCommand::Paste));
+        let _ = rec_ok.take_os_requests();
+        rec_ok.on_clipboard_paste("   \n  ".into());
+        assert_eq!(
+            rec_ok.toast.as_ref().map(|(t, _)| t.as_str()),
+            Some("The clipboard is empty")
+        );
+        rec_ok.on_event(InputEvent::Shell(ShellCommand::Paste));
+        let _ = rec_ok.take_os_requests();
+        rec_ok.on_clipboard_paste("\n  EsTx 1234\n  ABCD EFGH \n".into());
+        assert_eq!(rec_ok.text_focus().unwrap().text(), "EsTx 1234 ABCD EFGH");
+
+        let mut pal_paste = App::demo();
+        pal_paste.perform(Action::OpenPalette);
+        pal_paste.on_event(InputEvent::Paste("\n   \n  theme  \nignored".into()));
+        assert_eq!(pal_paste.text_focus().unwrap().text(), "theme");
+
+        // Task 147 item 2: 6-line draft + long-press (right-click) near the bottom of the
+        // timeline does NOT shrink the composer, so the timeline does not shift underneath
+        // the menu's fixed anchor and the menu stays on its message.
+        let mut app = App::demo();
+        app.set_platform(crate::platform::Platform::Browser);
+        app.set_key_bar(true);
+        app.composer.set_text("l1\nl2\nl3\nl4\nl5\nl6");
+        let _ = render(&mut app, 41, 23);
+        let box_before = app.hits.rect_of(HitId::Pane(Pane::Composer)).unwrap();
+        assert_eq!(
+            box_before.height, 8,
+            "6-line draft composer should be 8 rows"
+        );
+        // Find the bottom-most visible message hit row in the timeline.
+        let mut target_cell = None;
+        for row in (0..box_before.y).rev() {
+            for col in 2..38 {
+                if let Some(HitId::Message(idx)) = app.hits.at(col, row) {
+                    target_cell = Some((col, row, idx));
+                    break;
+                }
+            }
+            if target_cell.is_some() {
+                break;
+            }
+        }
+        let (col, row, msg_idx) = target_cell.expect("a visible message above composer");
+        // Right-click (long-press) that message to open its anchored context menu.
+        app.on_event(InputEvent::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Right),
+            column: col,
+            row,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(matches!(app.modal, Some(Modal::Menu(_))));
+        let _ = render(&mut app, 41, 23);
+        let box_after = app.hits.rect_of(HitId::Pane(Pane::Composer)).unwrap();
+        assert_eq!(
+            box_after, box_before,
+            "anchored context menu must not shrink or shift the composer"
+        );
+        // The anchored menu's anchor still sits at `row`, and the message at `(col, row)`
+        // (or its row) did not shift under the menu.
+        if let Some(Modal::Menu(menu)) = &app.modal {
+            assert_eq!(menu.anchor.top, row);
+            assert_eq!(menu.anchor.bottom, row);
+        }
+        // Close menu and verify the exact same message index is still at `(col, row)`.
+        app.modal = None;
+        let _ = render(&mut app, 41, 23);
+        assert_eq!(app.hits.at(col, row), Some(HitId::Message(msg_idx)));
+
+        // Task 147 item 6: at 43 cols (timeline body width 38, matching 390px phone),
+        // "restarts," and "now." move with their word instead of starting a line with
+        // orphaned punctuation.
+        let mut wrap_app = App::demo();
+        wrap_app.set_platform(crate::platform::Platform::Browser);
+        wrap_app.set_key_bar(true);
+        let wrap_view = render(&mut wrap_app, 43, 35);
+        for line in wrap_view.lines() {
+            let trimmed = line.trim_start_matches(['│', ' ']);
+            assert!(
+                !trimmed.starts_with(", ") && !trimmed.starts_with(".\""),
+                "line starts with orphaned punctuation: {line:?}"
+            );
+            assert!(
+                !trimmed.starts_with(". "),
+                "line starts with orphaned period: {line:?}"
+            );
+        }
+        assert!(wrap_view.contains("restarts, which"));
+        assert!(wrap_view.contains("now."));
+        insta::assert_snapshot!("phone_timeline_wrap_punct_43", wrap_view);
     }
 }

@@ -1644,7 +1644,7 @@ fn toast(frame: &mut Frame, app: &mut App, area: Rect, notice: &ToastPopup) {
     let lines = crate::text::wrap(&text, inner_width);
     let desired_h = u16::try_from(lines.len())
         .unwrap_or(u16::MAX)
-        .saturating_add(4)
+        .saturating_add(3)
         .max(5);
     let Some(rect) = centered(area, box_width, desired_h) else {
         return;

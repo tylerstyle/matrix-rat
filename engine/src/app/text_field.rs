@@ -151,6 +151,24 @@ enum Target {
     Line(LineTarget),
 }
 
+/// Identifies the exact text target (modal + field + composer room/thread) active when an
+/// asynchronous `OsRequest::ReadClipboard` was requested, so a late `readText()` answer
+/// cannot paste a secret into another field after Tab, Esc, or navigation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct PasteTarget {
+    modal: Option<std::mem::Discriminant<Modal>>,
+    target: Target,
+    label: &'static str,
+    room_id: Option<String>,
+    thread_open: bool,
+}
+
+impl PasteTarget {
+    pub(super) fn is_composer(&self) -> bool {
+        matches!(self.target, Target::Composer { .. })
+    }
+}
+
 /// The text target in focus, as [`App::focused_text`] finds it.
 enum Focused<'a> {
     Composer {
@@ -313,6 +331,44 @@ impl App {
             self.focused_text(),
             Some(Focused::Composer { focused: true, .. } | Focused::Line { .. })
         )
+    }
+
+    /// Snapshot of the currently active text target for guarding asynchronous clipboard
+    /// reads (`OsRequest::ReadClipboard`).
+    pub(super) fn current_paste_target(&self) -> Option<PasteTarget> {
+        let (target, label) = match self.focused_text()? {
+            Focused::Composer { focused: true, .. } => (
+                Target::Composer { focused: true },
+                if self.thread_open() {
+                    "Thread reply"
+                } else {
+                    "Message"
+                },
+            ),
+            Focused::Composer { focused: false, .. } => return None,
+            Focused::Line { target, label, .. } => (Target::Line(target), label),
+        };
+        let modal = self.modal.as_ref().map(std::mem::discriminant);
+        let (room_id, thread_open) = if matches!(target, Target::Composer { .. }) {
+            (self.room_id(), self.thread_open())
+        } else {
+            (None, false)
+        };
+        Some(PasteTarget {
+            modal,
+            target,
+            label,
+            room_id,
+            thread_open,
+        })
+    }
+
+    /// Records the active text target and pushes `OsRequest::ReadClipboard`.
+    pub(super) fn request_clipboard_paste(&mut self) {
+        if let Some(target) = self.current_paste_target() {
+            self.pending_paste = Some(target);
+            self.os_requests.push(super::OsRequest::ReadClipboard);
+        }
     }
 
     /// Whether a composer completion popup (mention, emoji, or slash command) is open
@@ -1196,9 +1252,7 @@ impl App {
             }
             ShellCommand::Palette => self.perform(Action::OpenPalette),
             ShellCommand::Paste => {
-                if self.text_paste_available() {
-                    self.os_requests.push(super::OsRequest::ReadClipboard);
-                }
+                self.request_clipboard_paste();
             }
             ShellCommand::SendComposer => {
                 if self.composer_send_available() {

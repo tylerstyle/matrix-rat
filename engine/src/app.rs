@@ -322,6 +322,9 @@ pub struct App {
     pub(crate) coarse_pointer: bool,
     /// Active `Ctrl`/`Alt` latch state for the phone key bar.
     pub(crate) key_bar_latch: crate::keybar::ModifierLatch,
+    /// Active text target when an async `OsRequest::ReadClipboard` was requested, so a
+    /// late clipboard read is dropped if focus moved to another field, modal, or room.
+    pending_paste: Option<text_field::PasteTarget>,
     pub(crate) rooms: Vec<Room>,
     pub(crate) active: usize,
     pub(crate) focus: Pane,
@@ -759,6 +762,7 @@ impl App {
             key_bar: false,
             coarse_pointer: false,
             key_bar_latch: crate::keybar::ModifierLatch::default(),
+            pending_paste: None,
             rooms: demo_rooms(),
             active: 0,
             focus: Pane::Composer,
@@ -1164,9 +1168,39 @@ impl App {
         self.dirty = true;
     }
 
+    /// Delivers text returned asynchronously by `OsRequest::ReadClipboard`. Drops the
+    /// paste (with a toast) if the active text target changed while the clipboard read
+    /// was in flight, or if the clipboard was empty.
+    pub fn on_clipboard_paste(&mut self, mut text: String) {
+        use zeroize::Zeroize;
+        let expected = self.pending_paste.take();
+        let current = self.current_paste_target();
+        if expected.is_none() || expected != current {
+            text.zeroize();
+            self.show_toast("Paste cancelled: another field is active");
+            self.dirty = true;
+            return;
+        }
+        let is_composer = current.as_ref().is_some_and(|t| t.is_composer());
+        let empty = if is_composer {
+            text.is_empty()
+        } else {
+            text.trim().is_empty()
+        };
+        if empty {
+            text.zeroize();
+            self.show_toast("The clipboard is empty");
+            self.dirty = true;
+            return;
+        }
+        self.on_paste(&text);
+        text.zeroize();
+    }
+
     /// The shell could not read text from the clipboard (`OsRequest::ReadClipboard`
     /// refused or unavailable on plain http).
     pub fn on_paste_failed(&mut self) {
+        self.pending_paste = None;
         self.show_toast("Could not read clipboard");
         self.dirty = true;
     }
@@ -5393,7 +5427,11 @@ impl App {
     fn on_paste(&mut self, text: &str) {
         self.dirty = true;
         let text = text.replace("\r\n", "\n").replace('\r', "\n");
-        let first_line = text.lines().next().unwrap_or("").trim();
+        let first_line = text
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .unwrap_or("");
         match &mut self.modal {
             Some(Modal::Login(form)) => {
                 if form.busy.is_none()
@@ -5405,7 +5443,15 @@ impl App {
             }
             Some(Modal::Recovery(form)) => {
                 if !form.busy {
-                    form.key.paste(first_line);
+                    // Whitespace is insignificant in recovery keys: join wrapped lines so
+                    // multi-line copied keys are never cut off at the first newline.
+                    let joined = text
+                        .lines()
+                        .map(str::trim)
+                        .filter(|line| !line.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    form.key.paste(&joined);
                 }
                 return;
             }
@@ -5473,12 +5519,7 @@ impl App {
         }
         match self.focus {
             Pane::Sidebar => {
-                if self
-                    .sidebar
-                    .filter
-                    .paste(text.lines().next().unwrap_or(""))
-                    .changed()
-                {
+                if self.sidebar.filter.paste(first_line).changed() {
                     self.sidebar.cursor = 0;
                     self.sidebar.reveal_cursor = true;
                 }

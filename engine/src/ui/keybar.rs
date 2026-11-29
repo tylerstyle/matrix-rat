@@ -75,11 +75,11 @@ const PAD_ARROWS_WIDTH: usize = 50;
 ///
 /// The nine fixed keys (`Esc Tab Ctrl Alt ← ↑ ↓ → ☰`, with `☰` width 2) occupy 27 columns
 /// unpadded and 35 columns when arrows are padded (`width >= 50`). When a text target is
-/// focused (`paste == true`), a `Paste` key (falling back to `⎘` where `"Paste"` does not
-/// fit alongside the fixed keys and Submit) sits immediately left of Submit at the right
-/// thumb edge. When the full Submit label would not fit even with compact `⎘`, Submit
-/// falls back to its first word (`"Start"`, `"Open"`, `"Create"`) rather than dropping
-/// any key; all 11 keys fit intact down to 36 columns for every label.
+/// focused (`paste == true`), a `Paste` key (falling back to `Pst` when `"Paste"` does
+/// not fit, and omitted if even `"Pst"` does not fit — long-press remains) sits
+/// immediately left of Submit at the right thumb edge. When a multi-word Submit label
+/// would not fit alongside the fixed keys, Submit falls back to its first word
+/// (`"Start"`, `"Open"`, `"Create"`) rather than dropping any fixed key.
 fn layout_keys(
     area: Rect,
     submit: Option<(&'static str, bool)>,
@@ -98,14 +98,14 @@ fn layout_keys(
         + BarKey::FIXED.len().saturating_sub(1);
     let padded_fixed_total = unpadded_fixed_total + 8;
 
-    let paste_min_reserve = if paste { 1 + width("⎘") } else { 0 };
+    let paste_narrow_reserve = if paste { 1 + width("Pst") } else { 0 };
     let paste_full_reserve = if paste { 1 + width("Paste") } else { 0 };
 
-    // Choose Submit text first against unpadded fixed keys (+ minimum Paste space), then
-    // pick full "Paste" vs compact "⎘", and only enable optional padding (arrows / Submit)
-    // when the full labels already fit.
+    // Choose Submit text first against unpadded fixed keys so short two-word labels such
+    // as "Log in" stay intact, then fit "Paste", else "Pst", else omit Paste (leaving
+    // long-press Paste available). Enable optional padding only once full labels fit.
     let chosen_submit = raw_submit.map(|label| {
-        if unpadded_fixed_total + paste_min_reserve + 1 + width(label) > avail {
+        if unpadded_fixed_total + 1 + width(label) > avail {
             label.split_whitespace().next().unwrap_or(label)
         } else {
             label
@@ -116,8 +116,10 @@ fn layout_keys(
     let paste_label: Option<&'static str> = if paste {
         if unpadded_fixed_total + paste_full_reserve + chosen_submit_w <= avail {
             Some("Paste")
+        } else if unpadded_fixed_total + paste_narrow_reserve + chosen_submit_w <= avail {
+            Some("Pst")
         } else {
-            Some("⎘")
+            None
         }
     } else {
         None

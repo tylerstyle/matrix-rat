@@ -20,5 +20,5 @@ expression: "render(&mut app, 36, 20)"
 "││ Use #name (your homeserver) o… ││"
 "│╰────────────────────── Esc back ╯│"
 "╰──────────────────────────────────╯"
-"Esc Tab Ctrl Alt ← ↑ ↓ → ☰ ⎘ Create" Hidden by multi-width symbols: [(26, " ")]
+"Esc Tab Ctrl Alt ← ↑ ↓ → ☰   Create" Hidden by multi-width symbols: [(26, " ")]
 " ● demo data  ↑↓ move   F3 rat-dark "
