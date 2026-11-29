@@ -397,7 +397,6 @@ impl App {
             request,
             room_id: popup.room_id.clone(),
             span: popup.span(),
-            held: popup.held.unwrap_or(0),
             to,
             room_name: popup.room_name.clone(),
         };
@@ -1141,7 +1140,6 @@ mod tests {
                 sent,
                 MatrixCmd::Collect(CollectCmd::Archive {
                     span: Span::Loaded,
-                    held: 2,
                     ..
                 })
             ),

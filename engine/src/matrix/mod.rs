@@ -3075,7 +3075,6 @@ mod tests {
             request: 6,
             room_id: "!room:example.org".into(),
             span: crate::collect::Span::Days(7),
-            held: 0,
             to: crate::files::SaveTo::Dir("/home/alice/secret-folder".into()),
             room_name: "Plans of example.org".into(),
         });
@@ -3091,7 +3090,6 @@ mod tests {
             request: 6,
             room_id: "!room:example.org".into(),
             span: crate::collect::Span::Days(7),
-            held: 0,
             to: crate::files::SaveTo::Download,
             room_name: "Plans of example.org".into(),
         });

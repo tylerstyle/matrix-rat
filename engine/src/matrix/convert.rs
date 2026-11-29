@@ -985,14 +985,14 @@ fn shield(event: &EventTimelineItem) -> Option<Shield> {
     }
 }
 
-fn media_source_key(source: &MediaSource) -> String {
+pub(super) fn media_source_key(source: &MediaSource) -> String {
     match source {
         MediaSource::Plain(uri) => uri.to_string(),
         MediaSource::Encrypted(file) => file.url.to_string(),
     }
 }
 
-fn parse_dimensions(width: Option<UInt>, height: Option<UInt>) -> Option<(u32, u32)> {
+pub(super) fn parse_dimensions(width: Option<UInt>, height: Option<UInt>) -> Option<(u32, u32)> {
     let width = u32::try_from(u64::from(width?)).ok()?;
     let height = u32::try_from(u64::from(height?)).ok()?;
     (width > 0 && height > 0).then_some((width, height))
@@ -1003,13 +1003,13 @@ fn format_duration(duration: std::time::Duration) -> String {
 }
 
 /// The line of bars under a voice message; `None` without a waveform.
-fn waveform_bars(waveform: &[u16]) -> Option<String> {
+pub(super) fn waveform_bars(waveform: &[u16]) -> Option<String> {
     (!waveform.is_empty()).then(|| crate::audio::bars(waveform))
 }
 
 /// What a voice or audio message says about its sound, bounded: a believable length,
 /// a short waveform, and its type (only ever used to pick a file ending).
-fn audio_meta(content: &AudioMessageEventContent) -> AudioMeta {
+pub(super) fn audio_meta(content: &AudioMessageEventContent) -> AudioMeta {
     let stated = content
         .info
         .as_ref()
@@ -1059,7 +1059,7 @@ pub(super) fn location_label(c: &LocationMessageEventContent) -> String {
     "Location".to_owned()
 }
 
-fn format_location(c: &LocationMessageEventContent) -> String {
+pub(super) fn format_location(c: &LocationMessageEventContent) -> String {
     let uri = sanitize_line(c.geo_uri());
     let safe_uri = crate::rich::safe_geo_uri(&uri);
     let desc = c
@@ -1083,7 +1083,7 @@ fn format_location(c: &LocationMessageEventContent) -> String {
 
 /// Marks a message as carrying a file or playable media and returns the summary text.
 #[allow(clippy::too_many_arguments)]
-fn attach_media(
+pub(super) fn attach_media(
     message: &mut Message,
     kind: MediaKind,
     icon: &str,
@@ -1137,7 +1137,7 @@ fn attach_media(
 }
 
 /// What the UI needs to show a picture. Everything in it comes from the sender.
-fn image_info(
+pub(super) fn image_info(
     source: MediaSource,
     filename: &str,
     caption: Option<&str>,
@@ -1177,7 +1177,7 @@ fn image_info(
 
 /// A sticker's picture, marked as one, and the line that stands for it where pictures
 /// are not drawn. Its name is the event's `body`, made safe like a file's name.
-fn sticker_parts(
+pub(super) fn sticker_parts(
     content: &matrix_sdk::ruma::events::sticker::StickerEventContent,
 ) -> (ImageInfo, String) {
     let mut image = image_info(
@@ -1192,7 +1192,7 @@ fn sticker_parts(
 }
 
 /// The text shown instead of a picture where pictures are not drawn.
-fn image_fallback(image: &ImageInfo) -> String {
+pub(super) fn image_fallback(image: &ImageInfo) -> String {
     match &image.caption {
         Some(caption) => format!("🖼  {}\n{caption}", image.name),
         None => format!("🖼  {}", image.name),
@@ -1242,7 +1242,7 @@ fn convert_poll(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn convert_poll_parts(
+pub(super) fn convert_poll_parts(
     message: &mut Message,
     raw_question: &str,
     disclosed: bool,
