@@ -1,7 +1,7 @@
 """The headless check's web server (check/smoke.sh): dist/ as GitHub Pages serves it, and
 a few addresses of its own for the checks. On 127.0.0.1 only.
 
-    python3 -I check/serve.py <dist> <port> <other port> [<next dist> [<download dist>]]
+    python3 -I check/serve.py <dist> <port> <other port> [<next dist>]
 
 - The build's files: wasm as application/wasm, each with the 10 minutes of caching
   GitHub Pages gives (`Cache-Control: max-age=600`) and an ETag of its content, which a
@@ -19,8 +19,6 @@ a few addresses of its own for the checks. On 127.0.0.1 only.
   next build (another version) is served at the same address. /__hold_wasm: the build's
   .wasm is not answered until /__release_wasm (at most 20 seconds), so a new worker is
   still installing for as long as the check wants.
-- /download-check/...: the build of the fifth argument (made with the smoke-download
-  feature and `--public-url /download-check/`), if there is one.
 - On the other port, /other: an answer for any origin (CORS), never cached.
 """
 
@@ -33,9 +31,8 @@ import threading
 from pathlib import Path
 
 root, port, other_port = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
-# Empty arguments stand for "none" (check/smoke.sh passes both places).
+# Empty argument stands for "none" (check/smoke.sh always passes the slot).
 next_root = (sys.argv[4] if len(sys.argv) > 4 else "") or None
-download_root = (sys.argv[5] if len(sys.argv) > 5 else "") or None
 
 ICON = b'<link rel="icon" href="data:,">'
 FRAME = (
@@ -117,10 +114,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if path == "/__release_wasm":
             wasm_open.set()
             return self.answer(b"{}", "application/json")
-        if download_root and (path == "/download-check" or path.startswith("/download-check/")):
-            # A build with the test hook, made for this prefix (`--public-url
-            # /download-check/`), next to the release build, which stays free of it.
-            return self.file(path[len("/download-check"):] or "/", Path(download_root))
         if path == "/frame-check":
             return self.answer(FRAME, "text/html; charset=utf-8")
         if path == "/passthrough-check":

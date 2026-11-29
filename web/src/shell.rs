@@ -494,8 +494,6 @@ impl Shell {
         shell.sync_theme();
         shell.sync_field(GestureFocus::None, true);
         let weak = Rc::downgrade(&shell);
-        #[cfg(feature = "smoke-download")]
-        SMOKE_SHELL.with(|slot| *slot.borrow_mut() = Some(weak.clone()));
         let _ = shell.on_frame.set(Closure::new(move || {
             if let Some(shell) = weak.upgrade() {
                 shell.frame();
@@ -1038,32 +1036,4 @@ fn run_from(shell: &Weak<Shell>, work: Work) -> bool {
     }
     shell.run(work);
     true
-}
-
-#[cfg(feature = "smoke-download")]
-thread_local! {
-    static SMOKE_SHELL: RefCell<Option<Weak<Shell>>> = const { RefCell::new(None) };
-}
-
-/// Off in release builds (`--features smoke-download` only): feeds an `OsRequest::Download`
-/// through the live shell's `carry_out` path so `check/smoke.mjs` can verify real Chromium
-/// downloads before step 11 merges logged-in sessions.
-#[cfg(feature = "smoke-download")]
-#[wasm_bindgen::prelude::wasm_bindgen]
-pub fn smoke_download(name: &str, mime: &str, bytes: &[u8]) {
-    let shell = SMOKE_SHELL.with(|slot| slot.borrow().as_ref().and_then(Weak::upgrade));
-    let Some(shell) = shell else {
-        return;
-    };
-    if shell.stopped() {
-        return;
-    }
-    shell.carry_out(Effects {
-        requests: vec![OsRequest::Download {
-            name: name.to_owned(),
-            mime: mime.to_owned(),
-            bytes: bytes.to_vec(),
-        }],
-        ..Effects::default()
-    });
 }
