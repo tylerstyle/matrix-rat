@@ -59,6 +59,7 @@ REQUIRED_EXACT = frozenset(
         "icons/icon-512.png",
         "icons/icon-maskable-512.png",
         "icons/apple-touch-icon.png",
+        "icons/badge-96.png",
     }
 )
 
@@ -67,6 +68,7 @@ ICON_FILES = (
     "icons/icon-512.png",
     "icons/icon-maskable-512.png",
     "icons/apple-touch-icon.png",
+    "icons/badge-96.png",
 )
 
 # Deployment metadata files added alongside the built app on GitHub Pages.

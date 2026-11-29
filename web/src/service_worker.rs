@@ -10,9 +10,10 @@
 
 use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use js_sys::Reflect;
-use matrix_rat_engine::engine::{MissedTickBehavior, interval};
+use matrix_rat_engine::engine::{MissedTickBehavior, interval, timeout};
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
@@ -35,8 +36,8 @@ thread_local! {
     static UPDATE: RefCell<Update> = RefCell::new(Update::default());
     /// What the bar says now.
     static SHOWN: Cell<Prompt> = const { Cell::new(Prompt::Nothing) };
-    /// The page's registration, once registered. (Step 18: `showNotification` goes
-    /// through it.)
+    /// The page's registration, once registered (`notify_dom` sends `showNotification`
+    /// through it).
     static REGISTRATION: RefCell<Option<ServiceWorkerRegistration>> = const { RefCell::new(None) };
     /// The installing worker whose `statechange` is followed, so that `watch` and an
     /// `updatefound` that both see it attach one listener.
@@ -48,6 +49,8 @@ thread_local! {
 static REGISTER_ALLOWED: AtomicBool = AtomicBool::new(false);
 /// [`register`] has run: it never runs twice (the panic hook may ask after the start did).
 static REGISTERED: AtomicBool = AtomicBool::new(false);
+/// `navigator.serviceWorker.register` rejected or failed.
+static REGISTER_FAILED: AtomicBool = AtomicBool::new(false);
 
 /// Lets [`on_stopped`] register the worker, from here on.
 pub(crate) fn allow_register() {
@@ -92,6 +95,7 @@ pub(crate) fn register() {
             .ok()
             .and_then(|registration| registration.dyn_into::<ServiceWorkerRegistration>().ok())
         else {
+            REGISTER_FAILED.store(true, Ordering::Relaxed);
             dom::log_kind("the service worker could not be registered");
             return;
         };
@@ -136,13 +140,107 @@ pub(crate) fn on_stopped() {
 
 /// `navigator.serviceWorker`, where there is one (a secure context; not every private
 /// window).
-fn container() -> Option<ServiceWorkerContainer> {
+pub(crate) fn container() -> Option<ServiceWorkerContainer> {
     let navigator = dom::window()?.navigator();
     let container = Reflect::get(&navigator, &JsValue::from_str("serviceWorker")).ok()?;
     if container.is_undefined() || container.is_null() {
         return None;
     }
     container.dyn_into().ok()
+}
+
+/// Whether this browser/context exposes `navigator.serviceWorker`.
+pub(crate) fn supported() -> bool {
+    container().is_some()
+}
+
+/// Whether `navigator.serviceWorker.register` already rejected.
+pub(crate) fn registration_failed() -> bool {
+    REGISTER_FAILED.load(Ordering::Relaxed)
+}
+
+fn has_active_worker(reg: &ServiceWorkerRegistration) -> bool {
+    Reflect::get(reg, &JsValue::from_str("active"))
+        .ok()
+        .is_some_and(|v| !v.is_null() && !v.is_undefined())
+}
+
+/// The page's service worker registration once its worker is active (for
+/// `ServiceWorkerRegistration.showNotification`). Returns `None` before registration
+/// completes or while the first worker is still installing.
+pub(crate) fn active_registration() -> Option<ServiceWorkerRegistration> {
+    REGISTRATION.with(|kept| {
+        kept.try_borrow()
+            .ok()
+            .and_then(|kept| kept.as_ref().filter(|reg| has_active_worker(reg)).cloned())
+    })
+}
+
+/// Waits up to `wait` for `navigator.serviceWorker.ready` to resolve to an active
+/// registration (e.g. Android Chrome's first visit while `sw.js` finishes installing).
+/// Returns `None` immediately if service workers are unsupported or registration failed.
+pub(crate) async fn wait_ready(wait: Duration) -> Option<ServiceWorkerRegistration> {
+    if let Some(reg) = active_registration() {
+        return Some(reg);
+    }
+    if registration_failed() {
+        return None;
+    }
+    let container = container()?;
+    let ready = container.ready().ok()?;
+    let reg = timeout(wait, JsFuture::from(ready))
+        .await
+        .ok()?
+        .ok()?
+        .dyn_into::<ServiceWorkerRegistration>()
+        .ok()?;
+    if !has_active_worker(&reg) {
+        return None;
+    }
+    REGISTRATION.with(|kept| {
+        if let Ok(mut kept) = kept.try_borrow_mut() {
+            *kept = Some(reg.clone());
+        }
+    });
+    Some(reg)
+}
+
+/// Whether `source` from a `navigator.serviceWorker` `message` event is our active
+/// service worker (the page's controller, the active worker of our registration, or — on
+/// an uncontrolled page during early startup before `register()` completes — a genuine
+/// `ServiceWorker` whose `scriptURL` matches our own `sw.js` URL).
+pub(crate) fn is_our_worker(source: &JsValue) -> bool {
+    let Ok(sw) = source.clone().dyn_into::<ServiceWorker>() else {
+        return false;
+    };
+    let controller = container().and_then(|container| container.controller());
+    if controller
+        .as_ref()
+        .is_some_and(|controller| js_sys::Object::is(controller.as_ref(), source))
+    {
+        return true;
+    }
+    let reg_active = REGISTRATION.with(|kept| {
+        kept.try_borrow()
+            .ok()
+            .and_then(|kept| kept.as_ref().and_then(ServiceWorkerRegistration::active))
+    });
+    if reg_active
+        .as_ref()
+        .is_some_and(|active| js_sys::Object::is(active.as_ref(), source))
+    {
+        return true;
+    }
+    if controller.is_none()
+        && reg_active.is_none()
+        && let Some(expected) = dom::document()
+            .and_then(|doc| doc.base_uri().ok().flatten())
+            .and_then(|base| web_sys::Url::new_with_base(SCRIPT, &base).ok())
+            .map(|url| url.href())
+    {
+        return sw.script_url() == expected;
+    }
+    false
 }
 
 /// Adds `handler` as the listener of `kind` on `target`, for the page's whole life.

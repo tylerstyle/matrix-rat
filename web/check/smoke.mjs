@@ -202,12 +202,20 @@ ws.onmessage = (message) => {
     }
   } else if (data.method === "Target.targetCreated" && data.params.targetInfo.type === "service_worker") {
     // The service worker's own console and exceptions, as the pages'.
-    send("Target.attachToTarget", { targetId: data.params.targetInfo.targetId, flatten: true })
+    const info = data.params.targetInfo;
+    send("Target.attachToTarget", { targetId: info.targetId, flatten: true })
       .then(({ sessionId }) => {
         workers.add(sessionId);
+        workerTargets.set(info.targetId, { sessionId, url: info.url, browserContextId: info.browserContextId });
         return send("Runtime.enable", {}, sessionId);
       })
       .catch(() => {});
+  } else if (data.method === "Target.targetDestroyed") {
+    const entry = workerTargets.get(data.params.targetId);
+    if (entry) {
+      workers.delete(entry.sessionId);
+      workerTargets.delete(data.params.targetId);
+    }
   }
   if (data.method) {
     for (let i = eventListeners.length - 1; i >= 0; i--) {
@@ -220,6 +228,26 @@ ws.onmessage = (message) => {
   }
 };
 const workers = new Set();
+const workerTargets = new Map();
+async function evalInWorker(browserContextId, urlPrefix, expression) {
+  const matches = (entry) =>
+    (!entry.browserContextId || entry.browserContextId === browserContextId) &&
+    entry.url.startsWith(urlPrefix);
+  let target = [...workerTargets.values()].find(matches);
+  if (!target) {
+    const { targetInfos } = await send("Target.getTargets");
+    const found = targetInfos.find((t) => t.type === "service_worker" && matches(t));
+    if (!found) throw new Error("service worker target not found");
+    const { sessionId } = await send("Target.attachToTarget", { targetId: found.targetId, flatten: true });
+    workers.add(sessionId);
+    target = { sessionId, url: found.url, browserContextId: found.browserContextId };
+    workerTargets.set(found.targetId, target);
+    await send("Runtime.enable", {}, sessionId);
+  }
+  const r = await send("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true }, target.sessionId);
+  if (r.exceptionDetails) throw new Error("worker evaluate failed");
+  return r.result.value;
+}
 // The service worker's versions as DevTools reports them (ServiceWorker.enable), for when
 // a check of the worker fails.
 const versionStates = new Map();
@@ -246,11 +274,12 @@ const GRID = "document.getElementById('term_ratzilla_grid')";
 class Page {
   // A tab in a browser context of its own (its own storage, Web Locks and service
   // workers), or in the given one's.
-  static async open(name, url, width = 1280, height = 800, scheme = "dark", context = null) {
+  static async open(name, url, width = 1280, height = 800, scheme = "dark", context = null, newWindow = true) {
     const browserContextId = context ?? (await send("Target.createBrowserContext")).browserContextId;
-    // A window of its own: a tab behind another one is hidden, and a hidden page draws no
-    // frames (and gives no screenshot).
-    const { targetId } = await send("Target.createTarget", { url: "about:blank", browserContextId, newWindow: true });
+    // A window of its own by default: a tab behind another one is hidden, and a hidden page
+    // draws no frames (and gives no screenshot). Pass newWindow=false when testing real
+    // single-window tab focus ordering.
+    const { targetId } = await send("Target.createTarget", { url: "about:blank", browserContextId, newWindow });
     const { sessionId } = await send("Target.attachToTarget", { targetId, flatten: true });
     const page = new Page(name, sessionId, browserContextId);
     page.context = browserContextId;
@@ -2720,6 +2749,1082 @@ if (sessionUrl && part("session")) {
   await page.navigate(sessionUrl);
   ok("back online the session syncs again", await page.waitFor(synced, "the sync after the network is back", 60000));
 
+  // Notifications through the active service worker (step 18 part 2):
+  // 1) Message in another room calls registration.showNotification with terminal title/body,
+  //    icon-192.png and badge-96.png.
+  // 2) Clicking the notification (real sw.js notificationclick) closes it, focuses and opens that room.
+  // 3) notification_preview = false hides sender, room and message text.
+  // 4) Without an active worker: falls back to new Notification (with onclick), and when
+  //    new Notification throws (Android Chrome) reports cleanly once without panicking.
+  {
+    const hsCall = async (method, path, token, body = undefined) => {
+      const headers = { "Content-Type": "application/json" };
+      if (token) headers.Authorization = `Bearer ${token}`;
+      const res = await fetch(`${homeserver}${path}`, {
+        method,
+        headers,
+        body: body === undefined ? undefined : JSON.stringify(body),
+      });
+      return { ok: res.ok, status: res.status, json: await res.json().catch(() => ({})) };
+    };
+    const currentToken = (await page.eval(read)).r?.tokens?.access;
+    const bobLogin = await hsCall("POST", "/_matrix/client/v3/login", null, {
+      type: "m.login.password",
+      identifier: { type: "m.id.user", user: "bob" },
+      password: "bobpass",
+      initial_device_display_name: "smoke notify sender",
+    });
+    const bobToken = bobLogin.json?.access_token;
+    const bobUserId = bobLogin.json?.user_id;
+    secret("bobpass");
+    if (bobToken) secret(bobToken);
+    let txn = 1;
+    const bobSend = (roomId, body) =>
+      hsCall(
+        "PUT",
+        `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/send/m.room.message/smoke-notify-${Date.now()}-${txn++}`,
+        bobToken,
+        { msgtype: "m.text", body },
+      );
+    let loungeId = null;
+    let awayId = null;
+    let secondId = null;
+    try {
+      const joined = await hsCall("GET", "/_matrix/client/v3/joined_rooms", currentToken);
+      for (const roomId of joined.json?.joined_rooms ?? []) {
+        const nameRes = await hsCall(
+          "GET",
+          `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/state/m.room.name`,
+          currentToken,
+        );
+        if (nameRes.json?.name === "Test Lounge") {
+          loungeId = roomId;
+          break;
+        }
+      }
+      if (loungeId && bobToken) {
+        await hsCall("POST", `/_matrix/client/v3/join/${encodeURIComponent(loungeId)}`, bobToken, {});
+      }
+      const awayRes = await hsCall("POST", "/_matrix/client/v3/createRoom", currentToken, {
+        name: "Notice Away",
+      });
+      awayId = awayRes.json?.room_id ?? null;
+      const secondRes = await hsCall("POST", "/_matrix/client/v3/createRoom", currentToken, {
+        name: "Notice Second",
+        invite: bobUserId ? [bobUserId] : [],
+      });
+      secondId = secondRes.json?.room_id ?? null;
+      if (secondId && bobToken) {
+        await hsCall("POST", `/_matrix/client/v3/join/${encodeURIComponent(secondId)}`, bobToken, {});
+      }
+
+      await send("Browser.grantPermissions", {
+        permissions: ["notifications"],
+        origin: homeserver,
+        browserContextId: page.browserContextId,
+      });
+
+      const openRoomOn = async (targetPage, roomName) => {
+        // Use the room filter (Ctrl-K) with a lowercase query so the filtered room sits
+        // at cursor 0 regardless of invites above joined rooms, then press Enter to open it.
+        await targetPage.key("k", "KeyK", 75, 2);
+        await targetPage.type(roomName.toLowerCase());
+        const listed = await targetPage.waitText(roomName, 30000);
+        if (listed) {
+          await targetPage.key("Enter", "Enter", 13);
+        }
+        const opened = await targetPage.waitFor(
+          (t) => t.split("\n")[0].includes(roomName),
+          `${roomName} header`,
+          15000,
+        );
+        // Clear the filter so the sidebar is back to normal.
+        await targetPage.key("k", "KeyK", 75, 2);
+        await targetPage.key("Escape", "Escape", 27);
+        return opened;
+      };
+      const openRoom = (roomName) => openRoomOn(page, roomName);
+      const clickActionLog = [];
+      const fireSwNoticeClick = async (extraCode = "") => {
+        const res = await evalInWorker(
+          page.browserContextId,
+          homeserver,
+          `(async () => {
+            const notes = await self.registration.getNotifications();
+            if (notes.length === 0) return { found: 0, remaining: 0, waited: 0, focusCalls: 0, openWindowCalls: 0 };
+            const n = notes[notes.length - 1];
+            const ev = new NotificationEvent("notificationclick", { notification: n });
+            // Script-constructed ExtendableEvents forbid native waitUntil; capture the
+            // promise sw.js hands to waitUntil and await it directly.
+            const waited = [];
+            ev.waitUntil = (p) => waited.push(Promise.resolve(p));
+            let focusCalls = 0;
+            let openWindowCalls = 0;
+            const origFocus = typeof WindowClient !== "undefined" ? WindowClient.prototype.focus : null;
+            const origOpen = self.clients.openWindow;
+            if (origFocus) {
+              WindowClient.prototype.focus = function () {
+                focusCalls++;
+                return origFocus.apply(this, arguments);
+              };
+            }
+            self.clients.openWindow = function () {
+              openWindowCalls++;
+              return origOpen.apply(this, arguments);
+            };
+            try {
+              ${extraCode}
+              self.dispatchEvent(ev);
+              await Promise.all(waited);
+            } finally {
+              if (origFocus) WindowClient.prototype.focus = origFocus;
+              self.clients.openWindow = origOpen;
+            }
+            const after = await self.registration.getNotifications();
+            return { found: notes.length, remaining: after.length, waited: waited.length, focusCalls, openWindowCalls };
+          })()`,
+        );
+        if (res && res.found > 0) {
+          clickActionLog.push({ focusCalls: res.focusCalls, openWindowCalls: res.openWindowCalls });
+        }
+        return res;
+      };
+      const installShowSpy = () =>
+        page.eval(`(() => {
+          window.__shown = [];
+          window.__shownDone = 0;
+          const origShow = ServiceWorkerRegistration.prototype.showNotification;
+          ServiceWorkerRegistration.prototype.showNotification = function (title, options) {
+            window.__shown.push({ title, options });
+            return Promise.resolve(origShow.apply(this, arguments)).finally(() => { window.__shownDone++; });
+          };
+          return true;
+        })()`);
+      const waitShown = async (count = 1, timeout = 25000) => {
+        const end = Date.now() + timeout;
+        while (Date.now() < end) {
+          const st = await page.eval("({ n: window.__shown?.length ?? 0, done: window.__shownDone ?? 0 })");
+          if (st.n >= count && st.done >= count) return page.eval("window.__shown");
+          await sleep(100);
+        }
+        return page.eval("window.__shown ?? []");
+      };
+
+      // Reload once with permission already granted and SW controlling so App starts with
+      // NotificationPermission::Granted and active registration ready.
+      await page.navigate(sessionUrl);
+      await page.waitFor(synced, "synced with notifications granted", 60000);
+      const swReady = await page.eval("navigator.serviceWorker.controller !== null");
+      await installShowSpy();
+      const onAway = await openRoom("Notice Away");
+      // Let OwnMembers finish if needed before Bob writes into Test Lounge.
+      await sleep(1500);
+      const bobProfile = bobUserId
+        ? await hsCall("GET", `/_matrix/client/v3/profile/${encodeURIComponent(bobUserId)}/displayname`, bobToken)
+        : { json: {} };
+      const bobName = bobProfile.json?.displayname || "bob";
+      const msg1 = "hello from another room";
+      await bobSend(loungeId, msg1);
+      const shown1 = await waitShown(1);
+      let lastLoungeNoticeAt = Date.now();
+      const first = shown1[0] ?? null;
+      const expectedIcon = new URL("icons/icon-192.png", sessionUrl).href;
+      const expectedBadge = new URL("icons/badge-96.png", sessionUrl).href;
+      const titleOk = first?.title === `${bobName} in Test Lounge`;
+      const bodyOk = first?.options?.body === msg1;
+      const iconsOk =
+        first?.options?.icon === expectedIcon && first?.options?.badge === expectedBadge;
+      const tag1 = first?.options?.tag ?? "";
+      const tagOk =
+        typeof tag1 === "string" &&
+        tag1.startsWith("mr-room-") &&
+        !tag1.includes(loungeId) &&
+        first?.options?.renotify === true;
+      const dataOk =
+        first?.options?.data?.room_id === loungeId && first?.options?.data?.kind === "notice";
+      const noticeKey1 = await page.eval("localStorage.getItem('mr.notice_key')");
+      const noticeKeyOk = typeof noticeKey1 === "string" && /^[0-9a-f]{64}$/.test(noticeKey1);
+      ok(
+        "notification in another room goes through active service worker with title, body, icon, badge, keyed opaque tag and renotify",
+        swReady && onAway && titleOk && bodyOk && iconsOk && tagOk && dataOk && noticeKeyOk,
+        first
+          ? `title=${JSON.stringify(first.title)}, tag=${tag1 ? "opaque" : "missing"}, keyLen=${noticeKey1?.length ?? 0}, renotify=${first.options?.renotify}`
+          : "no notification",
+      );
+
+      // Tag replacing & closing on room open: wait past App's 5 s per-room rate limit, then
+      // send a second message in the same room. It reuses the exact same opaque tag (replacing
+      // the first so getNotifications({ tag }).length === 1 with the new body), and opening
+      // the room directly in the app closes it (length -> 0).
+      const waitTagCooldown = 5500 - (Date.now() - lastLoungeNoticeAt);
+      if (waitTagCooldown > 0) await sleep(waitTagCooldown);
+      const msg1b = "second message replaces same-room tag";
+      await bobSend(loungeId, msg1b);
+      const shown2 = await waitShown(2);
+      lastLoungeNoticeAt = Date.now();
+      const secondNote = shown2[1] ?? null;
+      const sameTag = !!tag1 && secondNote?.options?.tag === tag1 && secondNote?.options?.renotify === true;
+      const liveBeforeOpen = tag1
+        ? await evalInWorker(
+            page.browserContextId,
+            homeserver,
+            `(async () => {
+              const list = await self.registration.getNotifications({ tag: ${JSON.stringify(tag1)} });
+              return { count: list.length, body: list[0]?.body ?? null };
+            })()`,
+          )
+        : { count: -1, body: null };
+      const openedLoungeDirect = await openRoom("Test Lounge");
+      let countAfterOpen = -1;
+      if (tag1) {
+        const endClose = Date.now() + 8000;
+        while (Date.now() < endClose) {
+          countAfterOpen = await evalInWorker(
+            page.browserContextId,
+            homeserver,
+            `(async () => (await self.registration.getNotifications({ tag: ${JSON.stringify(tag1)} })).length)()`,
+          );
+          if (countAfterOpen === 0) break;
+          await sleep(100);
+        }
+      }
+      ok(
+        "per-room opaque tag replaces earlier notices and opening the room closes them",
+        sameTag && liveBeforeOpen.count === 1 && liveBeforeOpen.body === msg1b && openedLoungeDirect && countAfterOpen === 0,
+        `sameTag=${sameTag}, beforeOpen=${liveBeforeOpen.count}/${JSON.stringify(liveBeforeOpen.body)}, opened=${openedLoungeDirect}, afterOpen=${countAfterOpen}`,
+      );
+
+      // Forged navigator.serviceWorker messages (null source, wrong origin, non-worker source)
+      // must be ignored by the page's listener, while the EXACT same payload from the real
+      // active service worker controller (positive control) DOES open the room.
+      await openRoom("Notice Away");
+      await sleep(500);
+      await page.eval(`(() => {
+        const payload = { type: "notice-click", kind: "notice", room_id: ${JSON.stringify(loungeId)}, event_id: null, thread: null };
+        navigator.serviceWorker.dispatchEvent(new MessageEvent("message", { data: payload, origin: location.origin, source: null }));
+        navigator.serviceWorker.dispatchEvent(new MessageEvent("message", { data: payload, origin: location.origin, source: new MessageChannel().port1 }));
+        navigator.serviceWorker.dispatchEvent(new MessageEvent("message", { data: payload, origin: "https://evil.example", source: navigator.serviceWorker.controller }));
+        return true;
+      })()`);
+      await sleep(500);
+      const stayedOnAwayAfterForge = (await page.text()).split("\n")[0].includes("Notice Away");
+      await page.eval(`(() => {
+        const payload = { type: "notice-click", kind: "notice", room_id: ${JSON.stringify(loungeId)}, event_id: null, thread: null };
+        navigator.serviceWorker.dispatchEvent(new MessageEvent("message", { data: payload, origin: location.origin, source: navigator.serviceWorker.controller }));
+        return true;
+      })()`);
+      const realSourceOpened = await page.waitFor(
+        (t) => t.split("\n")[0].includes("Test Lounge"),
+        "Test Lounge opened by real controller source (positive control)",
+        10000,
+      );
+      ok(
+        "forged serviceWorker message (null source, non-worker source, or wrong origin) is rejected while real controller source opens the room",
+        stayedOnAwayAfterForge && realSourceOpened,
+        `rejectedForged=${stayedOnAwayAfterForge}, positiveControlOpened=${realSourceOpened}`,
+      );
+      await openRoom("Notice Away");
+      await sleep(500);
+
+      // Multi-window routing (sw.js notice-probe over MessageChannel):
+      // 1) With ?demo and an "open elsewhere / Use here" window open alongside the owner `page`,
+      //    make a NON-owner (`elsewhereTab`) the focused window so the old focused/visible/first
+      //    rule would fail, and verify ONLY `page` receives the click (0 clicks to non-owners).
+      // 2) After `elsewhereTab` takes over ("Use here") and `page` stops, focus `?demo` and
+      //    verify a second click delivers ONLY to `elsewhereTab` (0 clicks to stopped/`?demo`).
+      // 3) Delay the live owner's probe reply past 1 s (1500 ms > PROBE_TIMEOUT_MS): verify
+      //    `sw.js` opens ZERO second windows and delivers the click once the owner responds.
+      let demoTab = null;
+      let elsewhereTab = null;
+      try {
+        // Open companion tabs in the SAME browser window (`newWindow = false`) so headless
+        // Chromium enforces exclusive single-tab focus (`document.hasFocus()` and
+        // `WindowClient.focused` / `clients.matchAll` ordering match a real multi-tab browser).
+        demoTab = await Page.open("notify-demo", `${sessionUrl}?demo`, 800, 600, "dark", page.context, false);
+        await demoTab.waitFor((t) => t.includes("Rooms") && t.includes("design"), "notify demo loaded", 30000);
+        elsewhereTab = await Page.open("notify-elsewhere", sessionUrl, 800, 600, "dark", page.context, false);
+        await elsewhereTab.waitOverlay((o) => o.shown && o.button !== null, "notify elsewhere overlay");
+
+        const installClickSpy = (tab, role) =>
+          tab.eval(`(() => {
+            window.__swNoticeClicks = 0;
+            window.__smokeRole = ${JSON.stringify(role)};
+            if (!window.__swClickSpyInstalled && navigator.serviceWorker) {
+              window.__swClickSpyInstalled = true;
+              navigator.serviceWorker.addEventListener("message", (ev) => {
+                if (ev.data && ev.data.type === "notice-click") window.__swNoticeClicks++;
+                if (ev.data && ev.data.type === "smoke-whoami" && ev.ports && ev.ports[0]) {
+                  ev.ports[0].postMessage(window.__smokeRole ?? null);
+                }
+              });
+            }
+            return true;
+          })()`);
+        await installClickSpy(demoTab, "demo");
+        await installClickSpy(elsewhereTab, "elsewhere");
+        await installClickSpy(page, "owner");
+
+        const activateOnly = async (target, allTabs) => {
+          for (const t of allTabs) {
+            if (t) await t.cmd("Emulation.setFocusEmulationEnabled", { enabled: false }).catch(() => {});
+          }
+          await send("Target.activateTarget", { targetId: target.targetId });
+          await target.cmd("Page.bringToFront");
+          await sleep(150);
+        };
+        const swWindowOrder = () =>
+          evalInWorker(
+            page.browserContextId,
+            homeserver,
+            `(async () => {
+              const list = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
+              const out = [];
+              for (const c of list) {
+                const role = await new Promise((resolve) => {
+                  const ch = new MessageChannel();
+                  const timer = setTimeout(() => resolve(null), 500);
+                  ch.port1.onmessage = (ev) => { clearTimeout(timer); resolve(ev.data); };
+                  try { c.postMessage({ type: "smoke-whoami" }, [ch.port2]); }
+                  catch { clearTimeout(timer); resolve(null); }
+                });
+                out.push({ role, focused: c.focused, vis: c.visibilityState });
+              }
+              return out;
+            })()`,
+          );
+
+        // Make non-owner `elsewhereTab` ("Use here") the ONLY focused tab so it sits BEFORE
+        // the unfocused owner `page` in `clients.matchAll` order.
+        await activateOnly(elsewhereTab, [page, demoTab, elsewhereTab]);
+        const elsewhereHasFocus1 = await elsewhereTab.eval("document.hasFocus()");
+        const ownerHasFocus1 = await page.eval("document.hasFocus()");
+        const demoHasFocus1 = await demoTab.eval("document.hasFocus()");
+        const swOrder1 = await swWindowOrder();
+        const swElsewhere1 = swOrder1.find((c) => c.role === "elsewhere");
+        const swOwner1 = swOrder1.find((c) => c.role === "owner");
+        const nonOwnerWasFocused1 =
+          elsewhereHasFocus1 === true &&
+          ownerHasFocus1 === false &&
+          demoHasFocus1 === false &&
+          swElsewhere1?.focused === true &&
+          swOwner1?.focused === false &&
+          swOrder1[0]?.role === "elsewhere";
+
+        const waitMultiCooldown = 5500 - (Date.now() - lastLoungeNoticeAt);
+        if (waitMultiCooldown > 0) await sleep(waitMultiCooldown);
+        const shownBeforeClick = await page.eval("window.__shown.length");
+        await bobSend(loungeId, "multi-window click to owner 1");
+        await waitShown(shownBeforeClick + 1);
+        lastLoungeNoticeAt = Date.now();
+        const clickResult = await fireSwNoticeClick();
+        // Mirror real WindowClient.focus() so the background owner tab paints its updated frame.
+        await activateOnly(page, [page, demoTab, elsewhereTab]);
+        const switchedToLounge = await page.waitFor(
+          (t) => t.split("\n")[0].includes("Test Lounge"),
+          "Test Lounge opened on live owner after notificationclick",
+          15000,
+        );
+        const elsewhereClicks1 = await elsewhereTab.eval("window.__swNoticeClicks");
+        const demoClicks1 = await demoTab.eval("window.__swNoticeClicks");
+        const ownerClicks1 = await page.eval("window.__swNoticeClicks");
+        ok(
+          "notificationclick probes top-level windows (Use-here tab focused before owner), skips ?demo and Use-here tabs, and opens the room on the live owner",
+          !!clickResult &&
+            clickResult.found >= 1 &&
+            clickResult.remaining === 0 &&
+            clickResult.focusCalls === 1 &&
+            clickResult.openWindowCalls === 0 &&
+            switchedToLounge &&
+            ownerClicks1 === 1 &&
+            elsewhereClicks1 === 0 &&
+            demoClicks1 === 0 &&
+            nonOwnerWasFocused1,
+          `found=${clickResult?.found}, remaining=${clickResult?.remaining}, actions(focus=${clickResult?.focusCalls},open=${clickResult?.openWindowCalls}), ownerOpened=${switchedToLounge}, clicks(owner=${ownerClicks1},elsewhere=${elsewhereClicks1},demo=${demoClicks1}), focus(elsewhere=${elsewhereHasFocus1},owner=${ownerHasFocus1},demo=${demoHasFocus1}), swFirst=${swOrder1[0]?.role}`,
+        );
+        await page.cmd("Emulation.setFocusEmulationEnabled", { enabled: true });
+        await page.screenshot("9b-notify-clicked.png");
+
+        // Now let elsewhereTab take over so `page` becomes stopped, focus `?demo`, then click
+        // a notice while both stopped `page` and focused `?demo` remain open.
+        await activateOnly(elsewhereTab, [page, demoTab, elsewhereTab]);
+        await elsewhereTab.clickOverlayButton();
+        const tookOverNotify = await elsewhereTab.waitFor(synced, "elsewhereTab synced for notify", 60000);
+        const pageStoppedNow = !!(await page.waitOverlay((o) => o.shown, "page stopped after notify takeover"))?.shown;
+        await openRoomOn(elsewhereTab, "Notice Away");
+        await sleep(1500);
+        await page.eval("window.__swNoticeClicks = 0");
+        await demoTab.eval("window.__swNoticeClicks = 0");
+        await elsewhereTab.eval("window.__swNoticeClicks = 0");
+        await activateOnly(demoTab, [page, demoTab, elsewhereTab]);
+        const demoHasFocus2 = await demoTab.eval("document.hasFocus()");
+        const owner2HasFocus2 = await elsewhereTab.eval("document.hasFocus()");
+        const stoppedHasFocus2 = await page.eval("document.hasFocus()");
+        const swOrder2 = await swWindowOrder();
+        const swDemo2 = swOrder2.find((c) => c.role === "demo");
+        const swOwner2 = swOrder2.find((c) => c.role === "elsewhere");
+        const swStopped2 = swOrder2.find((c) => c.role === "owner");
+        const nonOwnerWasFocused2 =
+          demoHasFocus2 === true &&
+          owner2HasFocus2 === false &&
+          stoppedHasFocus2 === false &&
+          swDemo2?.focused === true &&
+          swOwner2?.focused === false &&
+          swStopped2?.focused === false;
+        await bobSend(loungeId, "multi-window click after takeover");
+        // Wait for the real SW notification to appear for Test Lounge's tag.
+        const endWaitNote = Date.now() + 25000;
+        let noteReady = false;
+        while (Date.now() < endWaitNote && !noteReady) {
+          const n = await evalInWorker(
+            page.browserContextId,
+            homeserver,
+            `(async () => (await self.registration.getNotifications({ tag: ${JSON.stringify(tag1)} })).length)()`,
+          );
+          if (n >= 1) noteReady = true;
+          else await sleep(100);
+        }
+        const click2 = noteReady ? await fireSwNoticeClick() : null;
+        await activateOnly(elsewhereTab, [page, demoTab, elsewhereTab]);
+        const owner2Opened =
+          !!click2 &&
+          (await elsewhereTab.waitFor(
+            (t) => t.split("\n")[0].includes("Test Lounge"),
+            "Test Lounge opened on new owner after takeover",
+            15000,
+          ));
+        const pageClicks2 = await page.eval("window.__swNoticeClicks");
+        const demoClicks2 = await demoTab.eval("window.__swNoticeClicks");
+        const owner2Clicks = await elsewhereTab.eval("window.__swNoticeClicks");
+        ok(
+          "after takeover, notificationclick skips stopped and focused ?demo windows and delivers only to the new owner",
+          tookOverNotify &&
+            pageStoppedNow &&
+            noteReady &&
+            nonOwnerWasFocused2 &&
+            click2?.remaining === 0 &&
+            click2?.focusCalls === 1 &&
+            click2?.openWindowCalls === 0 &&
+            owner2Opened &&
+            owner2Clicks === 1 &&
+            pageClicks2 === 0 &&
+            demoClicks2 === 0,
+          `tookOver=${tookOverNotify}, noteReady=${noteReady}, focus(demo=${demoHasFocus2},owner2=${owner2HasFocus2},stopped=${stoppedHasFocus2}), swFocus(demo=${swDemo2?.focused},owner2=${swOwner2?.focused},stopped=${swStopped2?.focused}), actions(focus=${click2?.focusCalls},open=${click2?.openWindowCalls}), owner2Opened=${owner2Opened}, clicks(owner2=${owner2Clicks},stopped=${pageClicks2},demo=${demoClicks2})`,
+        );
+
+        // Late-owner case (Task 140/155 item 1): open a "Use here" tab (`staleUseHereTab`) and
+        // focus it BEFORE the live owner (`elsewhereTab`), while delaying `elsewhereTab`'s probe
+        // reply past PROBE_TIMEOUT_MS (1500 ms > 1000 ms). Because `staleUseHereTab` answers
+        // `{ owns: false }` immediately from start.rs, sw.js does NOT focus it or open a second
+        // window: it focuses ONLY the timed-out owner (1 focus, 0 openWindow) and delivers the click.
+        let staleUseHereTab = null;
+        try {
+          staleUseHereTab = await Page.open("notify-stale-use-here", sessionUrl, 800, 600, "dark", page.context, false);
+          await staleUseHereTab.waitOverlay((o) => o.shown && o.button !== null, "stale Use-here overlay");
+          await installClickSpy(staleUseHereTab, "stale");
+          await activateOnly(elsewhereTab, [page, demoTab, elsewhereTab, staleUseHereTab]);
+          await openRoomOn(elsewhereTab, "Notice Away");
+          await sleep(500);
+          await activateOnly(staleUseHereTab, [page, demoTab, elsewhereTab, staleUseHereTab]);
+          const staleHasFocus3 = await staleUseHereTab.eval("document.hasFocus()");
+          const owner2HasFocus3 = await elsewhereTab.eval("document.hasFocus()");
+          const swOrder3 = await swWindowOrder();
+          const useHereFocusedBeforeLate =
+            staleHasFocus3 === true &&
+            owner2HasFocus3 === false &&
+            swOrder3[0]?.role === "stale" &&
+            swOrder3[0]?.focused === true;
+          await elsewhereTab.eval(`(() => {
+            window.__swNoticeClicks = 0;
+            window.__lateDelayed = false;
+            window.__origPortPost = MessagePort.prototype.postMessage;
+            let delayedOnce = false;
+            MessagePort.prototype.postMessage = function(msg, transfer) {
+              if (!delayedOnce && msg && typeof msg === "object" && msg.owns === true) {
+                delayedOnce = true;
+                window.__lateDelayed = true;
+                const port = this;
+                setTimeout(() => {
+                  try { window.__origPortPost.call(port, msg); } catch {}
+                }, 1500);
+                return;
+              }
+              return window.__origPortPost.apply(this, arguments);
+            };
+            return true;
+          })()`);
+          try {
+            await evalInWorker(
+              page.browserContextId,
+              homeserver,
+              `(async () => {
+                await self.registration.showNotification("matrix-rat", {
+                  body: "late owner click check",
+                  tag: ${JSON.stringify(tag1)},
+                  renotify: true,
+                  data: { kind: "notice", room_id: ${JSON.stringify(loungeId)}, event_id: null, thread: null },
+                });
+                return true;
+              })()`,
+            );
+            const lateClick = await fireSwNoticeClick();
+            await activateOnly(elsewhereTab, [page, demoTab, elsewhereTab, staleUseHereTab]);
+            const lateOwnerOpened =
+              !!lateClick &&
+              (await elsewhereTab.waitFor(
+                (t) => t.split("\n")[0].includes("Test Lounge"),
+                "Test Lounge opened on late-answering owner",
+                15000,
+              ));
+            const lateDelayed = await elsewhereTab.eval("window.__lateDelayed === true");
+            const lateOwnerClicks = await elsewhereTab.eval("window.__swNoticeClicks");
+            const staleUseHereClicks1 = await staleUseHereTab.eval("window.__swNoticeClicks");
+            ok(
+              "late-answering owner (> 1 s probe delay) behind a focused Use-here tab receives the click with 1 focus and 0 openWindow calls",
+              !!lateClick &&
+                lateClick.remaining === 0 &&
+                useHereFocusedBeforeLate &&
+                lateDelayed &&
+                lateClick.focusCalls === 1 &&
+                lateClick.openWindowCalls === 0 &&
+                lateOwnerOpened &&
+                lateOwnerClicks === 1 &&
+                staleUseHereClicks1 === 0,
+              `useHereFocused=${useHereFocusedBeforeLate}, swFirst=${swOrder3[0]?.role}, delayed=${lateDelayed}, actions(focus=${lateClick?.focusCalls},open=${lateClick?.openWindowCalls}), ownerOpened=${lateOwnerOpened}, clicks(owner=${lateOwnerClicks},useHere=${staleUseHereClicks1})`,
+            );
+          } finally {
+            await elsewhereTab
+              .eval(`(() => { if (window.__origPortPost) { MessagePort.prototype.postMessage = window.__origPortPost; delete window.__origPortPost; } return true; })()`)
+              .catch(() => {});
+          }
+
+          // Stale "Use here" tab + owner closed (Task 155 item 1): close `elsewhereTab` (the
+          // owner) while keeping `staleUseHereTab` (stale "Use here" overlay, no shell) open
+          // and focused alongside `?demo`. Every candidate answers `{ owns: false }` from
+          // start.rs, so sw.js takes the single-action `openWindow(SCOPE)` path (0 focus calls,
+          // exactly 1 openWindow call) and opens Test Lounge in the new window.
+          await elsewhereTab.close();
+          elsewhereTab = null;
+          await activateOnly(page, [page, demoTab, staleUseHereTab]);
+          await page.navigate(`${sessionUrl}?demo`);
+          await page.waitFor((t) => t.includes("Rooms") && t.includes("design"), "page switched to ?demo for openWindow check", 30000);
+          await staleUseHereTab.eval("window.__swNoticeClicks = 0");
+          await activateOnly(staleUseHereTab, [page, demoTab, staleUseHereTab]);
+          let openedByTest = null;
+          try {
+            await evalInWorker(
+              page.browserContextId,
+              homeserver,
+              `(async () => {
+                self.__owUrls = [];
+                self.__owNative = null;
+                self.__owNeedCdp = null;
+                self.__owOrig = self.clients.openWindow.bind(self.clients);
+                self.clients.openWindow = async (url) => {
+                  self.__owUrls.push(url);
+                  try {
+                    const c = await self.__owOrig(url);
+                    if (c) { self.__owNative = true; return c; }
+                  } catch {
+                    // Headless Chromium rejects clients.openWindow without OS user activation.
+                  }
+                  self.__owNative = false;
+                  self.__owNeedCdp = url;
+                  const end = Date.now() + 10000;
+                  while (Date.now() < end) {
+                    const all = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
+                    const fresh = all.find((c) => c.url === url && !c.url.includes("?demo") && c.id !== self.__owStaleId);
+                    if (fresh) return fresh;
+                    await new Promise((r) => setTimeout(r, 100));
+                  }
+                  return null;
+                };
+                const existing = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
+                self.__owStaleId = existing.find((c) => c.url === self.registration.scope)?.id ?? null;
+                await self.registration.showNotification("Test Lounge", {
+                  body: "openWindow path",
+                  tag: ${JSON.stringify(tag1)},
+                  renotify: true,
+                  data: { kind: "notice", room_id: ${JSON.stringify(loungeId)}, event_id: null, thread: null },
+                });
+                return true;
+              })()`,
+            );
+            const clickPromise = fireSwNoticeClick();
+            const pollEnd = Date.now() + 6000;
+            while (Date.now() < pollEnd) {
+              const needUrl = await evalInWorker(page.browserContextId, homeserver, "self.__owNeedCdp ?? null");
+              if (needUrl) {
+                openedByTest = await Page.open("notify-opened", needUrl, 1280, 800, "dark", page.context);
+                break;
+              }
+              const nativeDone = await evalInWorker(page.browserContextId, homeserver, "self.__owNative === true");
+              if (nativeDone) break;
+              await sleep(100);
+            }
+            const owClick = await clickPromise;
+            const owInfo = await evalInWorker(
+              page.browserContextId,
+              homeserver,
+              `(() => {
+                if (self.__owOrig) self.clients.openWindow = self.__owOrig;
+                const info = { urls: self.__owUrls ?? [], native: self.__owNative, scope: self.registration.scope };
+                delete self.__owUrls; delete self.__owNative; delete self.__owNeedCdp; delete self.__owOrig; delete self.__owStaleId;
+                return info;
+              })()`,
+            );
+            const scopeOnly =
+              owInfo.urls.length === 1 &&
+              owInfo.urls[0] === owInfo.scope &&
+              !owInfo.urls[0].includes(loungeId);
+            const openedRoomAfterBoot = openedByTest
+              ? await openedByTest.waitFor(
+                  (t) => t.split("\n")[0].includes("Test Lounge"),
+                  "newly opened window opens Test Lounge after sw.js probe loop",
+                  25000,
+                )
+              : owInfo.native === true;
+            const staleUseHereClicks2 = await staleUseHereTab.eval("window.__swNoticeClicks");
+            ok(
+              "with a stale Use-here tab and owner closed, notificationclick calls openWindow(SCOPE) once (0 focus calls) and opens the room",
+              scopeOnly &&
+                owClick?.remaining === 0 &&
+                owClick?.focusCalls === 0 &&
+                owClick?.openWindowCalls === 1 &&
+                openedRoomAfterBoot &&
+                staleUseHereClicks2 === 0,
+              `scopeOnly=${scopeOnly}, actions(focus=${owClick?.focusCalls},open=${owClick?.openWindowCalls}), nativeOpenWindow=${owInfo.native}, openedRoom=${openedRoomAfterBoot}, staleClicks=${staleUseHereClicks2}`,
+            );
+          } finally {
+            if (openedByTest) {
+              await openedByTest.close().catch(() => {});
+              openedByTest = null;
+            }
+          }
+
+          // Starting owner held before attach_shell (Task 157 item 1): open a fresh session
+          // tab and hold its first `mr.page` lock request (after start.rs installs the early
+          // listener with `pending: true`, before `attach_shell()`). Even with a focused
+          // "Use here" tab in front, sw.js must NOT call `openWindow()`, must focus ONLY the
+          // pending owner, wait through `pending: true`, and deliver the click once ready.
+          let startingTab = null;
+          try {
+            startingTab = await Page.open("notify-starting", null, 1280, 800, "dark", page.context, false);
+            await startingTab.cmd("Page.addScriptToEvaluateOnNewDocument", {
+              source: `(() => {
+                window.__swNoticeClicks = 0;
+                window.__smokeRole = "starting";
+                if (navigator.serviceWorker) {
+                  navigator.serviceWorker.addEventListener("message", (ev) => {
+                    if (ev.data && ev.data.type === "notice-click") window.__swNoticeClicks++;
+                    if (ev.data && ev.data.type === "smoke-whoami" && ev.ports && ev.ports[0]) {
+                      ev.ports[0].postMessage("starting");
+                    }
+                  });
+                }
+                window.__holdingStartupLock = false;
+                let releaseGate = null;
+                const gate = new Promise((resolve) => { releaseGate = resolve; });
+                window.__releaseStartupLock = () => { if (releaseGate) releaseGate(); };
+                if (typeof LockManager !== "undefined" && LockManager.prototype && LockManager.prototype.request) {
+                  const orig = LockManager.prototype.request;
+                  let heldOnce = false;
+                  LockManager.prototype.request = function (name) {
+                    if (!heldOnce && name === "mr.page") {
+                      heldOnce = true;
+                      window.__holdingStartupLock = true;
+                      const selfLocks = this;
+                      const args = arguments;
+                      return gate.then(() => orig.apply(selfLocks, args));
+                    }
+                    return orig.apply(this, arguments);
+                  };
+                }
+              })()`,
+            });
+            await startingTab.navigate(sessionUrl);
+            const holdEnd = Date.now() + 15000;
+            let heldBeforeAttach = false;
+            while (Date.now() < holdEnd && !heldBeforeAttach) {
+              heldBeforeAttach = (await startingTab.eval("window.__holdingStartupLock === true").catch(() => false)) === true;
+              if (!heldBeforeAttach) await sleep(50);
+            }
+            // Verify the starting tab answers `{ owns: false, ready: false, pending: true }`.
+            const probeWhileStarting = await evalInWorker(
+              page.browserContextId,
+              homeserver,
+              `(async () => {
+                const list = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
+                for (const c of list) {
+                  const role = await new Promise((resolve) => {
+                    const ch = new MessageChannel();
+                    const t = setTimeout(() => resolve(null), 500);
+                    ch.port1.onmessage = (ev) => { clearTimeout(t); resolve(ev.data); };
+                    try { c.postMessage({ type: "smoke-whoami" }, [ch.port2]); }
+                    catch { clearTimeout(t); resolve(null); }
+                  });
+                  if (role === "starting") {
+                    return await new Promise((resolve) => {
+                      const ch = new MessageChannel();
+                      const t = setTimeout(() => resolve({ timedOut: true }), 1000);
+                      ch.port1.onmessage = (ev) => { clearTimeout(t); resolve(ev.data); };
+                      c.postMessage({ type: "notice-probe" }, [ch.port2]);
+                    });
+                  }
+                }
+                return null;
+              })()`,
+            );
+            await staleUseHereTab.eval("window.__swNoticeClicks = 0");
+            await activateOnly(staleUseHereTab, [page, demoTab, staleUseHereTab, startingTab]);
+            await evalInWorker(
+              page.browserContextId,
+              homeserver,
+              `(async () => {
+                await self.registration.showNotification("Test Lounge", {
+                  body: "starting owner pending check",
+                  tag: ${JSON.stringify(tag1)},
+                  renotify: true,
+                  data: { kind: "notice", room_id: ${JSON.stringify(loungeId)}, event_id: null, thread: null },
+                });
+                return true;
+              })()`,
+            );
+            const startingClickPromise = fireSwNoticeClick();
+            // Hold past PROBE_TIMEOUT_MS so sw.js must wait through `pending: true` without
+            // calling `openWindow()` or dropping the click.
+            await sleep(1500);
+            await startingTab.eval("window.__releaseStartupLock()");
+            const startingClick = await startingClickPromise;
+            await activateOnly(startingTab, [page, demoTab, staleUseHereTab, startingTab]);
+            const startingOpenedRoom =
+              !!startingClick &&
+              (await startingTab.waitFor(
+                (t) => t.split("\n")[0].includes("Test Lounge"),
+                "starting owner opens Test Lounge once ready",
+                25000,
+              ));
+            const startingClicks = await startingTab.eval("window.__swNoticeClicks");
+            const staleClicksDuringStart = await staleUseHereTab.eval("window.__swNoticeClicks");
+            ok(
+              "notificationclick while owner is still starting (before attach_shell) waits on pending without openWindow and delivers once ready",
+              heldBeforeAttach &&
+                probeWhileStarting?.owns === false &&
+                probeWhileStarting?.pending === true &&
+                startingClick?.remaining === 0 &&
+                startingClick?.focusCalls === 1 &&
+                startingClick?.openWindowCalls === 0 &&
+                startingOpenedRoom &&
+                startingClicks === 1 &&
+                staleClicksDuringStart === 0,
+              `held=${heldBeforeAttach}, probe=${JSON.stringify(probeWhileStarting)}, actions(focus=${startingClick?.focusCalls},open=${startingClick?.openWindowCalls}), opened=${startingOpenedRoom}, clicks(starting=${startingClicks},stale=${staleClicksDuringStart})`,
+            );
+            const noClickDoubleAction =
+              clickActionLog.length >= 5 &&
+              clickActionLog.every((c) => !(c.focusCalls > 0 && c.openWindowCalls > 0) && c.focusCalls + c.openWindowCalls <= 1);
+            ok(
+              "no notificationclick ever calls both focus() and openWindow() (at most one window action per click)",
+              noClickDoubleAction,
+              JSON.stringify(clickActionLog),
+            );
+          } finally {
+            if (startingTab) await startingTab.close().catch(() => {});
+          }
+        } finally {
+          if (staleUseHereTab) await staleUseHereTab.close().catch(() => {});
+        }
+      } finally {
+        if (elsewhereTab) await elsewhereTab.close().catch(() => {});
+        if (demoTab) await demoTab.close().catch(() => {});
+        await send("Target.activateTarget", { targetId: page.targetId }).catch(() => {});
+        await page.cmd("Page.bringToFront").catch(() => {});
+        await page.cmd("Emulation.setFocusEmulationEnabled", { enabled: true }).catch(() => {});
+      }
+
+      // Preview off (`notification_preview = false` in mr.config): hides sender, room and message text.
+      const hiddenText = "secret-preview-off-payload-99";
+      await page.eval(`localStorage.setItem('mr.config', 'notification_preview = false\\n')`);
+      await page.navigate(sessionUrl);
+      await page.waitFor(synced, "synced with preview off", 60000);
+      await installShowSpy();
+      await openRoom("Notice Away");
+      await sleep(1500);
+      await bobSend(loungeId, hiddenText);
+      const shownOff = await waitShown(1);
+      const offNote = shownOff[0] ?? null;
+      const noticeKeyAfterReload = await page.eval("localStorage.getItem('mr.notice_key')");
+      const previewHidden =
+        offNote?.title === "matrix-rat" &&
+        offNote?.options?.body === "New message" &&
+        !offNote.title.includes(bobName) &&
+        !offNote.title.includes("Test Lounge") &&
+        !offNote.options.body.includes(hiddenText) &&
+        offNote.options?.data?.room_id === loungeId &&
+        noticeKeyAfterReload === noticeKey1 &&
+        offNote?.options?.tag === tag1;
+      ok(
+        "notification preview off hides sender, room and message text (and keyed tag stays stable across reload)",
+        previewHidden,
+        offNote
+          ? `title=${JSON.stringify(offNote.title)}, body=${JSON.stringify(offNote.options?.body)}, keyStable=${noticeKeyAfterReload === noticeKey1}, tagStable=${offNote?.options?.tag === tag1}`
+          : "no notification",
+      );
+      // Close lingering notifications before next check and restore mr.config.
+      await evalInWorker(
+        page.browserContextId,
+        homeserver,
+        `(async () => { for (const n of await self.registration.getNotifications()) n.close(); return true; })()`,
+      ).catch(() => {});
+      await page.eval(`localStorage.removeItem('mr.config')`);
+
+      // Privacy: neither message body, room ID, opaque notification tag, nor notice key leaked onto the console.
+      const leakedNotice = [msg1, msg1b, hiddenText, loungeId, tag1, noticeKey1].filter((v) =>
+        v && consoleLines.some((line) => line.includes(v)),
+      );
+      ok("notification content, room IDs, tags and notice key never reach the console", leakedNotice.length === 0);
+
+      // WorkerPending path (Android Chrome first visit while sw.js is installing):
+      // waits on navigator.serviceWorker.ready and delivers through showNotification instead of
+      // dropping or falling back to throwing new Notification.
+      const pendingScript = await page.cmd("Page.addScriptToEvaluateOnNewDocument", {
+        source: `(() => {
+          window.__pendingShown = [];
+          window.__pendingThrows = 0;
+          let resolveReady = null;
+          const readyPromise = new Promise((r) => { resolveReady = r; });
+          const installingReg = Object.create(ServiceWorkerRegistration.prototype);
+          Object.defineProperty(installingReg, "active", { configurable: true, get: () => null });
+          Object.defineProperty(installingReg, "installing", { configurable: true, get: () => null });
+          Object.defineProperty(installingReg, "waiting", { configurable: true, get: () => null });
+          installingReg.update = () => Promise.resolve();
+          installingReg.addEventListener = () => {};
+          const activeReg = Object.create(ServiceWorkerRegistration.prototype);
+          Object.defineProperty(activeReg, "active", { configurable: true, get: () => ({ state: "activated" }) });
+          activeReg.showNotification = (title, options) => {
+            window.__pendingShown.push({ title, options });
+            return Promise.resolve();
+          };
+          activeReg.getNotifications = () => Promise.resolve([]);
+          window.__resolveSwReady = () => { if (resolveReady) resolveReady(activeReg); return true; };
+          Object.defineProperty(ServiceWorkerContainer.prototype, "controller", { configurable: true, get: () => null });
+          Object.defineProperty(ServiceWorkerContainer.prototype, "ready", { configurable: true, get: () => readyPromise });
+          ServiceWorkerContainer.prototype.register = () => Promise.resolve(installingReg);
+          function ThrowingNotification() {
+            window.__pendingThrows++;
+            throw new TypeError("Illegal constructor");
+          }
+          ThrowingNotification.permission = "granted";
+          ThrowingNotification.requestPermission = () => Promise.resolve("granted");
+          window.Notification = ThrowingNotification;
+        })();`,
+      });
+      try {
+        await page.navigate(sessionUrl);
+        await page.waitFor(synced, "synced with pending serviceWorker.ready", 60000);
+        await openRoom("Notice Away");
+        await sleep(1500);
+        const pendingMsg = "arrived while worker installing";
+        await bobSend(loungeId, pendingMsg);
+        // Give sync time to deliver the event to notify_dom while ready is still pending.
+        await sleep(1500);
+        const beforeReady = await page.eval("({ shown: window.__pendingShown.length, throws: window.__pendingThrows })");
+        await page.eval("window.__resolveSwReady()");
+        const endPending = Date.now() + 10000;
+        let pendingShown = [];
+        while (Date.now() < endPending) {
+          pendingShown = await page.eval("window.__pendingShown");
+          if (pendingShown.length >= 1) break;
+          await sleep(100);
+        }
+        const afterThrows = await page.eval("window.__pendingThrows");
+        const pendingToast = (await page.text()).includes("could not start the app's worker") ||
+          (await page.text()).includes("reload once ready");
+        ok(
+          "while service worker is installing, notification waits for serviceWorker.ready and shows through registration",
+          beforeReady.shown === 0 &&
+            beforeReady.throws === 0 &&
+            afterThrows === 0 &&
+            !pendingToast &&
+            pendingShown[0]?.options?.body === pendingMsg &&
+            pendingShown[0]?.options?.tag === tag1,
+          `before=${JSON.stringify(beforeReady)}, afterShown=${pendingShown.length}, afterThrows=${afterThrows}, toast=${pendingToast}`,
+        );
+      } finally {
+        await page.cmd("Page.removeScriptToEvaluateOnNewDocument", { identifier: pendingScript.identifier });
+      }
+
+      // Service worker register() failure + throwing new Notification: toasts truthful words once.
+      const regFailScript = await page.cmd("Page.addScriptToEvaluateOnNewDocument", {
+        source: `(() => {
+          window.__regFailThrows = 0;
+          Object.defineProperty(ServiceWorkerContainer.prototype, "controller", { configurable: true, get: () => null });
+          Object.defineProperty(ServiceWorkerContainer.prototype, "ready", { configurable: true, get: () => new Promise(() => {}) });
+          ServiceWorkerContainer.prototype.register = () => Promise.reject(new Error("sw-reg-secret-err"));
+          function ThrowingNotification() {
+            window.__regFailThrows++;
+            throw new TypeError("Illegal constructor");
+          }
+          ThrowingNotification.permission = "granted";
+          ThrowingNotification.requestPermission = () => Promise.resolve("granted");
+          window.Notification = ThrowingNotification;
+        })();`,
+      });
+      try {
+        await page.navigate(sessionUrl);
+        await page.waitFor(synced, "synced with rejected sw.register", 60000);
+        await openRoom("Notice Away");
+        await sleep(1500);
+        const logStart = consoleLines.length;
+        await bobSend(loungeId, "notice after sw register failed");
+        const endFail = Date.now() + 25000;
+        let failToast = false;
+        let failThrows = 0;
+        while (Date.now() < endFail && (!failToast || failThrows < 1)) {
+          failThrows = await page.eval("window.__regFailThrows");
+          if (!failToast && (await page.text()).includes("Notifications could not start the app's worker")) {
+            failToast = true;
+          }
+          if (!failToast || failThrows < 1) await sleep(100);
+        }
+        const failLogs = consoleLines.slice(logStart);
+        const kindLogged = failLogs.filter((l) =>
+          l.includes("matrix-rat: notifications could not start the app's service worker"),
+        ).length;
+        const secretLeaked = failLogs.some((l) => l.includes("sw-reg-secret-err"));
+        ok(
+          "when sw.register fails and new Notification throws, toasts truthful worker failure once",
+          failThrows >= 1 && failToast && kindLogged === 1 && !secretLeaked,
+          `throws=${failThrows}, toast=${failToast}, kindLogged=${kindLogged}, secretLeaked=${secretLeaked}`,
+        );
+      } finally {
+        await page.cmd("Page.removeScriptToEvaluateOnNewDocument", { identifier: regFailScript.identifier });
+      }
+
+      // Fallback 1: without navigator.serviceWorker, falls back to new Notification with ONE
+      // shared onclick handler across notifications (no per-notification closure leak).
+      const fallbackScript1 = await page.cmd("Page.addScriptToEvaluateOnNewDocument", {
+        source: `(() => {
+          Object.defineProperty(Navigator.prototype, "serviceWorker", { configurable: true, get: () => undefined });
+          window.__fallback = [];
+          function StubNotification(title, options) {
+            this.title = title;
+            this.options = options;
+            this.tag = options?.tag ?? "";
+            this.data = options?.data ?? null;
+            this.closed = false;
+            this.onclick = null;
+            this.onclose = null;
+            this.close = () => { this.closed = true; };
+            window.__fallback.push(this);
+          }
+          StubNotification.permission = "granted";
+          StubNotification.requestPermission = () => Promise.resolve("granted");
+          window.Notification = StubNotification;
+        })();`,
+      });
+      try {
+        await page.navigate(sessionUrl);
+        await page.waitFor(synced, "synced without serviceWorker (fallback)", 60000);
+        await openRoom("Notice Away");
+        await sleep(1500);
+        const fbMsg1 = "fallback without worker 1";
+        const fbMsg2 = "fallback without worker 2";
+        await bobSend(loungeId, fbMsg1);
+        await bobSend(secondId, fbMsg2);
+        const fbEnd = Date.now() + 25000;
+        let fbCount = 0;
+        while (Date.now() < fbEnd && fbCount < 2) {
+          fbCount = await page.eval("window.__fallback.length");
+          if (fbCount < 2) await sleep(100);
+        }
+        const fbShared = fbCount >= 2 && (await page.eval("window.__fallback[0].onclick === window.__fallback[1].onclick && typeof window.__fallback[0].onclick === 'function'"));
+        const fbNote = await page.eval(
+          "window.__fallback[0] ? { title: window.__fallback[0].title, body: window.__fallback[0].options?.body, room: window.__fallback[0].options?.data?.room_id, tag: window.__fallback[0].tag } : null",
+        );
+        if (fbCount >= 1) {
+          await page.eval("(() => { const n = window.__fallback[0]; n.onclick?.({ currentTarget: n, target: n }); return true; })()");
+        }
+        const fbOpened =
+          fbCount >= 1 &&
+          (await page.waitFor((t) => t.split("\n")[0].includes("Test Lounge"), "fallback onclick opens room", 15000));
+        const fbClosed = fbCount >= 1 && (await page.eval("window.__fallback[0].closed === true"));
+        ok(
+          "without a service worker, falls back to new Notification with a single shared onclick handler",
+          !!fbNote && fbShared && fbNote.body === fbMsg1 && fbNote.room === loungeId && fbNote.tag === tag1 && fbOpened && fbClosed,
+          fbNote ? `shared=${fbShared}, opened=${fbOpened}, closed=${fbClosed}` : "no fallback notification",
+        );
+      } finally {
+        await page.cmd("Page.removeScriptToEvaluateOnNewDocument", { identifier: fallbackScript1.identifier });
+      }
+
+      // Fallback 2 (Android Chrome Illegal constructor): no panic, logs and toasts ONCE across multiple notices.
+      const fallbackScript2 = await page.cmd("Page.addScriptToEvaluateOnNewDocument", {
+        source: `(() => {
+          Object.defineProperty(Navigator.prototype, "serviceWorker", { configurable: true, get: () => undefined });
+          window.__throws = 0;
+          function ThrowingNotification() {
+            window.__throws++;
+            throw new TypeError("Illegal constructor secret-notify-err");
+          }
+          ThrowingNotification.permission = "granted";
+          ThrowingNotification.requestPermission = () => Promise.resolve("granted");
+          window.Notification = ThrowingNotification;
+        })();`,
+      });
+      try {
+        await page.navigate(sessionUrl);
+        await page.waitFor(synced, "synced with throwing Notification", 60000);
+        await openRoom("Notice Away");
+        await sleep(1500);
+        const logStart = consoleLines.length;
+        await bobSend(loungeId, "first throwing notice");
+        await bobSend(secondId, "second throwing notice");
+        const endThrow = Date.now() + 25000;
+        let throws = 0;
+        let toastShown = false;
+        while (Date.now() < endThrow && (throws < 2 || !toastShown)) {
+          throws = await page.eval("window.__throws");
+          if (!toastShown && (await page.text()).includes("Notifications are not available in this browser")) {
+            toastShown = true;
+          }
+          if (throws < 2 || !toastShown) await sleep(100);
+        }
+        await sleep(400);
+        const newLogs = consoleLines.slice(logStart);
+        const onceLogs = newLogs.filter((line) =>
+          line.includes("matrix-rat: notifications are not available without a service worker"),
+        );
+        const rawErrLeaked = newLogs.some(
+          (line) => line.includes("Illegal constructor") || line.includes("secret-notify-err"),
+        );
+        const alive = !(await page.overlay()).shown && (await page.text()).includes("Rooms");
+        ok(
+          "throwing new Notification (Android Chrome) does not panic and logs/notes once",
+          throws >= 2 && toastShown && onceLogs.length === 1 && !rawErrLeaked && alive,
+          `throws=${throws}, logs=${onceLogs.length}, toast=${toastShown}, alive=${alive}`,
+        );
+      } finally {
+        await page.cmd("Page.removeScriptToEvaluateOnNewDocument", { identifier: fallbackScript2.identifier });
+      }
+    } finally {
+      for (const roomId of [awayId, secondId]) {
+        if (roomId && currentToken) {
+          await hsCall("POST", `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/leave`, currentToken, {}).catch(() => {});
+          await hsCall("POST", `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/forget`, currentToken, {}).catch(() => {});
+        }
+      }
+      if (secondId && bobToken) {
+        await hsCall("POST", `/_matrix/client/v3/rooms/${encodeURIComponent(secondId)}/leave`, bobToken, {}).catch(() => {});
+        await hsCall("POST", `/_matrix/client/v3/rooms/${encodeURIComponent(secondId)}/forget`, bobToken, {}).catch(() => {});
+      }
+      if (bobToken) {
+        await hsCall("POST", "/_matrix/client/v3/logout", bobToken, {}).catch(() => {});
+      }
+    }
+    // Reload cleanly with service worker restored before the rest of part 5.
+    await page.navigate(sessionUrl);
+    await page.waitFor(synced, "clean session reload after notification checks", 60000);
+  }
+
   // One page runs the session: a second page of the origin (the same browser) says so
   // and offers "Use here"; taking over stops the first page, which says so.
   const second = await Page.open("second", sessionUrl, 1280, 800, "dark", page.context);
@@ -2789,6 +3894,7 @@ if (sessionUrl && part("session")) {
     session: Object.keys(sessionStorage).sort(),
     mrSession: localStorage.getItem('mr.session'),
     mrPass: localStorage.getItem('mr.passphrase'),
+    mrNoticeKey: localStorage.getItem('mr.notice_key'),
     mrOauthPending: sessionStorage.getItem('mr.oauth.pending'),
     mrOauthClients: localStorage.getItem('mr.oauth.clients'),
     mrNote: sessionStorage.getItem('mr.note'),
@@ -2797,6 +3903,7 @@ if (sessionUrl && part("session")) {
   const accountKeysGone =
     afterLogout.mrSession === null &&
     afterLogout.mrPass === null &&
+    afterLogout.mrNoticeKey === null &&
     afterLogout.mrOauthPending === null &&
     afterLogout.mrOauthClients === null &&
     afterLogout.mrNote === null &&
@@ -5093,6 +6200,8 @@ if (part("worker")) {
   ok("the build wrote its name and every file of it, with its integrity, into the worker",
     /^\d+\.\d+\.\d+(-[\w.]+)?-[0-9a-f]{16}$/.test(built.build) && same(listed, onDisk) && wrong.length === 0,
     `${built.build}: ${listed.join(" ")}`);
+  ok("the worker's file list includes the notification icon and monochrome badge",
+    listed.includes("./icons/icon-192.png") && listed.includes("./icons/badge-96.png"));
   const own = new Set([new URL(pageUrl).pathname, ...built.files.map(([path]) => new URL(path, pageUrl).pathname)]);
   const barText = (b) => `matrix-rat ${b.version}`;
 

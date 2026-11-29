@@ -130,13 +130,17 @@ pub mod engine {
     // The browser's session: the account service's answer, at the page's start.
     #[cfg(target_family = "wasm")]
     pub use crate::matrix::{browser_login_offered, hand_over_oauth_answer, is_oauth_answer};
-    pub use crate::notify::{DueReminder, NotificationPermission, NotifyIcon, NotifyMode};
+    pub use crate::notify::{
+        DueReminder, NotificationFailure, NotificationPermission, NotifyIcon, NotifyMode,
+        reminder_title_and_text, title_and_text,
+    };
     pub use crate::paths::Paths;
     pub use crate::platform::Platform;
     pub use crate::probes::{NothingHere, Probes};
     // The app's clock, and the timers its shell waits with: a tick for
-    // `App::on_tick`, and the debounce deadlines it gives (`App::search_debounce_deadline`).
-    pub use crate::rt::{MissedTickBehavior, interval, sleep_until};
+    // `App::on_tick`, the debounce deadlines it gives (`App::search_debounce_deadline`),
+    // and bounded waits such as service worker readiness.
+    pub use crate::rt::{MissedTickBehavior, interval, sleep_until, timeout};
     pub use crate::storage::{Aside, Key, Listing, Removal, Storage};
     pub use crate::text::width as display_width;
     pub use crate::theme::{ColorScheme, PageColors};

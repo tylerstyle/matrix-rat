@@ -34,3 +34,11 @@ sed 's/translate(256 262) scale(0.84)/translate(256 254) scale(0.74)/' avatar.sv
   | rsvg-convert -w 512 -h 512 -o ../web/assets/icons/icon-maskable-512.png
 rsvg-convert -w 180 -h 180 avatar.svg -o ../web/assets/icons/apple-touch-icon.png
 ```
+
+The browser's notification icons (`web/assets/icons/`):
+
+```sh
+rsvg-convert -w 192 -h 192 icon.svg -o ../web/assets/icons/icon-192.png
+printf 'svg { color: #ffffff; }\n' > /tmp/badge-white.css
+rsvg-convert -w 96 -h 96 --stylesheet /tmp/badge-white.css icon-outline.svg -o ../web/assets/icons/badge-96.png
+```

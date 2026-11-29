@@ -1176,6 +1176,56 @@ impl App {
         self.dirty = true;
     }
 
+    /// The browser could not show a notification (either service worker registration failed,
+    /// `navigator.serviceWorker.ready` timed out while installing, or this browser has no
+    /// service worker and `new Notification` failed): reported once by the shell.
+    pub fn on_notification_failed(&mut self, failure: crate::notify::NotificationFailure) {
+        let text = match failure {
+            crate::notify::NotificationFailure::WorkerFailed => {
+                "Notifications could not start the app's worker"
+            }
+            crate::notify::NotificationFailure::WorkerNotReady => {
+                "Notifications are not available yet; try again in a moment"
+            }
+            crate::notify::NotificationFailure::Unavailable => {
+                "Notifications are not available in this browser"
+            }
+        };
+        self.show_toast(text);
+        self.dirty = true;
+    }
+
+    /// The room currently open in the chat pane, if any (used by the browser shell to
+    /// clear that room's notifications when the user opens it).
+    pub fn open_room_id(&self) -> Option<&str> {
+        self.room().map(|room| room.id.as_str())
+    }
+
+    /// The room currently open at the bottom of its main timeline (not scrolled up,
+    /// not detached, not viewing a thread, and not covered by a modal/help/viewer), so
+    /// returning to a visible tab clears notifications only when the newest main-timeline
+    /// messages are actually in view.
+    pub fn open_room_at_main_bottom(&self) -> Option<&str> {
+        if self.chat_closed
+            || self.modal.is_some()
+            || self.help_open
+            || self.images.viewer_open()
+            || self.timeline.scroll != 0
+            || self.timeline.detached
+            || self.thread_open()
+        {
+            return None;
+        }
+        self.room().map(|room| room.id.as_str())
+    }
+
+    /// Whether this session is ready to act on a clicked notification (either the room
+    /// list has arrived from store/sync, or the session is on the login screen / logged
+    /// out).
+    pub fn notice_click_ready(&self) -> bool {
+        self.rooms_received || self.logged_out || matches!(self.modal, Some(Modal::Login(_)))
+    }
+
     /// Delivers text returned asynchronously by `OsRequest::ReadClipboard { id }`. Matches
     /// `id` against `pending_pastes`: an unknown/evicted/cleared `id` is wiped and dropped
     /// silently; a matched `id` whose active text target changed shows a cancellation toast;

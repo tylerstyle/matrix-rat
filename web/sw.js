@@ -94,7 +94,6 @@ self.addEventListener("message", (event) => {
     case "activate":
       event.waitUntil(self.skipWaiting());
       break;
-    // Step 18 adds its messages here.
     default:
       break;
   }
@@ -123,6 +122,213 @@ self.addEventListener("fetch", (event) => {
   );
 });
 
-// Step 18, notifications while the app is open: the page shows them with
-// `registration.showNotification`; a "notificationclick" listener goes here, which
-// focuses the app's window and tells it the room to open (a message to the page).
+// Notifications while the app is open (docs/WEB-PHASE-2.md §2): a click closes the
+// notification, probes top-level in-scope windows to find the one owning the live session
+// (opening SCOPE if none owns it, with nothing of the room in the URL), focuses it, and
+// posts the target back to it. Same-origin windows of this scope only; nothing is logged.
+const PROBE_TIMEOUT_MS = 1000;
+const OPEN_POLL_MS = 500;
+const OPEN_WAIT_MS = 20000;
+
+function probeWindow(client, timeoutMs) {
+  return new Promise((resolve) => {
+    let channel;
+    try {
+      channel = new MessageChannel();
+    } catch {
+      resolve({ owns: false, ready: false, pending: false, answered: true });
+      return;
+    }
+    let settled = false;
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      channel.port1.onmessage = null;
+      try {
+        channel.port1.close();
+      } catch {
+        // Ignore close errors.
+      }
+      resolve(result);
+    };
+    const timer = setTimeout(
+      () => finish({ owns: false, ready: false, pending: false, answered: false }),
+      timeoutMs,
+    );
+    channel.port1.onmessage = (ev) => {
+      const d = ev.data;
+      const owns = !!(d && typeof d === "object" && d.owns === true);
+      const ready = owns && d.ready !== false;
+      const pending = !owns && !!(d && typeof d === "object" && d.pending === true);
+      finish({ owns, ready, pending, answered: true });
+    };
+    try {
+      client.postMessage({ type: "notice-probe" }, [channel.port2]);
+    } catch {
+      finish({ owns: false, ready: false, pending: false, answered: true });
+    }
+  });
+}
+
+function sleepMs(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+self.addEventListener("notificationclick", (event) => {
+  event.notification.close();
+  const data = event.notification.data;
+  if (!data || typeof data !== "object" || typeof data.room_id !== "string") {
+    return;
+  }
+  const message = {
+    type: "notice-click",
+    kind: typeof data.kind === "string" ? data.kind : "notice",
+    room_id: data.room_id,
+    event_id: typeof data.event_id === "string" ? data.event_id : null,
+    thread: typeof data.thread === "string" ? data.thread : null,
+  };
+  event.waitUntil(
+    (async () => {
+      const isTopLevelInScope = (client) => {
+        if (client.frameType !== "top-level") return false;
+        try {
+          return new URL(client.url).origin === self.location.origin && client.url.startsWith(SCOPE);
+        } catch {
+          return false;
+        }
+      };
+
+      const getCandidates = async () =>
+        (
+          await self.clients.matchAll({ type: "window", includeUncontrolled: true })
+        ).filter(isTopLevelInScope);
+
+      const probeAll = async (clients, timeoutMs) =>
+        Promise.all(
+          clients.map(async (client) => ({
+            client,
+            ...(await probeWindow(client, timeoutMs)),
+          })),
+        );
+
+      const pick = (entries) =>
+        entries.find((e) => e.client.focused) ??
+        entries.find((e) => e.client.visibilityState === "visible") ??
+        entries[0];
+
+      const focusClient = async (client) => {
+        if (client && typeof client.focus === "function") {
+          await client.focus().catch(() => {});
+        }
+      };
+
+      // Chromium (`service_worker_window_client.cc` / `service_worker_clients.cc`) allows
+      // at most ONE window interaction (`focus()` OR `openWindow()`) per notification
+      // click (`ConsumeWindowInteraction()`). Every top-level matrix-rat page answers
+      // `notice-probe` from the start of `start.rs`: pages still deciding session
+      // ownership (fonts, Web Locks, takeover, `Shell::start` before `attach_shell`)
+      // answer `{ owns: false, pending: true }`, while `?demo`, "Use here", and stopped
+      // pages answer `{ owns: false, pending: false }`. After one bounded first probe
+      // round (<= PROBE_TIMEOUT_MS) we choose ONE window action immediately and never call
+      // both `focus()` and `openWindow()` for the same click.
+      const candidates = await getCandidates();
+      const probed = await probeAll(candidates, PROBE_TIMEOUT_MS);
+      const owner = pick(probed.filter((entry) => entry.owns));
+      const unresolved = probed.filter((entry) => !entry.answered || entry.pending);
+
+      // 1 & 2. Known live owner: spend the single action on `focus()` immediately while
+      // user activation lasts; if still restoring, wait (<= 20 s) for ready and post.
+      if (owner) {
+        await focusClient(owner.client);
+        let current = owner.client;
+        if (!owner.ready) {
+          const deadline = Date.now() + OPEN_WAIT_MS;
+          let ready = false;
+          while (Date.now() < deadline) {
+            await sleepMs(OPEN_POLL_MS);
+            const refreshed =
+              typeof self.clients.get === "function"
+                ? await self.clients.get(current.id).catch(() => null)
+                : current;
+            if (!refreshed) return;
+            current = refreshed;
+            const ans = await probeWindow(current, PROBE_TIMEOUT_MS);
+            if (ans.answered && !ans.owns && !ans.pending) return;
+            if (ans.owns && ans.ready) {
+              ready = true;
+              break;
+            }
+          }
+          if (!ready) return;
+        }
+        current.postMessage(message);
+        return;
+      }
+
+      // 3. No owner and every candidate definitively answered `{ owns: false, pending: false }`
+      // (or none exist): spend the single action on `openWindow(SCOPE)`, then probe all
+      // in-scope top-level windows (including the opened one) until an owner is ready.
+      // Never call `focus()` after `openWindow()` because the single window interaction is
+      // already spent.
+      if (candidates.length === 0 || unresolved.length === 0) {
+        if (typeof self.clients.openWindow !== "function") return;
+        const opened = await self.clients.openWindow(SCOPE).catch(() => null);
+        if (!opened) return;
+        const deadline = Date.now() + OPEN_WAIT_MS;
+        while (Date.now() < deadline) {
+          const started = Date.now();
+          const live = await getCandidates();
+          // Include the handle returned by openWindow if it is still live and not yet in matchAll.
+          const pool = [...live];
+          if (opened.id && !pool.some((c) => c.id === opened.id)) {
+            const refreshed =
+              typeof self.clients.get === "function"
+                ? await self.clients.get(opened.id).catch(() => null)
+                : opened;
+            if (refreshed) pool.push(refreshed);
+          } else if (!opened.id && pool.length === 0) {
+            pool.push(opened);
+          }
+          const round = await probeAll(pool, PROBE_TIMEOUT_MS);
+          const readyOwner = pick(round.filter((e) => e.owns && e.ready));
+          if (readyOwner) {
+            readyOwner.client.postMessage(message);
+            return;
+          }
+          const remaining = OPEN_POLL_MS - (Date.now() - started);
+          if (remaining > 0) await sleepMs(remaining);
+        }
+        return;
+      }
+
+      // 4. Some candidates timed out (loading wasm / frozen) or answered `pending: true`
+      // (still starting / acquiring locks before `attach_shell`): spend the single window
+      // action on `focus()` for the most recently focused unresolved candidate (`matchAll`
+      // order), then wait for it to attach and become ready. If it definitively replies
+      // `{ owns: false, pending: false }` or closes, drop the click cleanly without a
+      // second window action (the single window interaction allowance was already consumed
+      // by `focus()`, so `openWindow()` or a second `focus()` would be refused).
+      let target = unresolved[0].client;
+      await focusClient(target);
+      const deadline = Date.now() + OPEN_WAIT_MS;
+      while (Date.now() < deadline) {
+        const started = Date.now();
+        const refreshed =
+          target.id && typeof self.clients.get === "function"
+            ? await self.clients.get(target.id).catch(() => null)
+            : target;
+        if (!refreshed) return;
+        target = refreshed;
+        const ans = await probeWindow(target, PROBE_TIMEOUT_MS);
+        if (ans.answered && !ans.owns && !ans.pending) return;
+        if (ans.owns && ans.ready) {
+          target.postMessage(message);
+          return;
+        }
+        const remaining = OPEN_POLL_MS - (Date.now() - started);
+        if (remaining > 0) await sleepMs(remaining);
+      }
+    })(),
+  );
+});

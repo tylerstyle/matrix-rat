@@ -32,7 +32,7 @@ use wasm_bindgen_futures::JsFuture;
 use matrix_rat_engine::engine::MatrixHandle;
 
 use crate::shell::{STOPPED, Shell};
-use crate::{dom, page, service_worker};
+use crate::{dom, notify_dom, page, service_worker};
 
 /// Held by the page that runs the session, for its whole life.
 const PAGE: &str = "mr.page";
@@ -225,6 +225,7 @@ pub(crate) async fn run_here() {
             let _ = start_shell(false);
         }
         Taken::Failed => {
+            notify_dom::set_ownership_pending(false);
             dom::show_stopped(page::NO_LOCK);
             service_worker::on_stopped();
         }
@@ -233,13 +234,16 @@ pub(crate) async fn run_here() {
 
 /// Another page runs the session: this one says so, and offers to take it over.
 fn offer() {
+    notify_dom::set_ownership_pending(false);
     dom::log_kind("matrix-rat is open in another tab or window");
     dom::show_choice(page::OPEN_ELSEWHERE, page::USE_HERE, || {
         wasm_bindgen_futures::spawn_local(async {
+            notify_dom::set_ownership_pending(true);
             dom::show_overlay(page::TAKING_OVER, None);
             match take(PAGE, Mode::Steal).await {
                 Taken::Held(page) => go(page).await,
                 Taken::Elsewhere | Taken::Unsupported | Taken::Failed => {
+                    notify_dom::set_ownership_pending(false);
                     dom::show_stopped(page::NOT_TAKEN_OVER);
                     service_worker::on_stopped();
                 }
@@ -269,12 +273,14 @@ async fn go(page: Held) {
     };
     // Taken away again meanwhile: the page that took it waits for this lock next.
     if here.lost.get() {
+        notify_dom::set_ownership_pending(false);
         if let Some(worker) = worker {
             worker.release();
         }
         return;
     }
     let Some(worker) = worker else {
+        notify_dom::set_ownership_pending(false);
         dom::show_stopped(page::NO_LOCK);
         service_worker::on_stopped();
         here.let_go_of_page();
@@ -313,6 +319,7 @@ async fn watch(page: Held, here: Rc<Here>) {
             shell.worker_stopped().await;
         }
         None => {
+            notify_dom::set_ownership_pending(false);
             dom::show_stopped(page::TAKEN_OVER);
             service_worker::on_stopped();
         }
@@ -330,6 +337,7 @@ pub(crate) fn start_shell(demo: bool) -> Result<Rc<Shell>, Option<MatrixHandle>>
     Shell::start(demo).map_err(|(kind, worker)| {
         // The listeners installed before it failed do nothing more.
         STOPPED.store(true, Ordering::Relaxed);
+        notify_dom::set_ownership_pending(false);
         dom::log_kind(kind);
         dom::show_stopped("matrix-rat could not start.");
         service_worker::on_stopped();

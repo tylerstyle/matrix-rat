@@ -25,6 +25,7 @@ use crate::dom;
 use crate::field::{BeforeInputAction, FieldKeyAction, GestureFocus};
 use crate::files_dom;
 use crate::keys::{self, KeyDown, ReloadButtonKey};
+use crate::notify_dom;
 use crate::pointer::{self, TouchEffect, TouchGesture, WheelScroll};
 use crate::shell::{Shell, Work};
 use crate::viewport;
@@ -434,8 +435,11 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
                 touch.borrow_mut().clear();
                 let _ = shell.clear_latched();
                 shell.run(Work::Input(InputEvent::FocusLost));
-            } else if document.has_focus().unwrap_or(false) {
-                shell.run(Work::Input(InputEvent::FocusGained));
+            } else {
+                shell.close_open_room_notifications();
+                if document.has_focus().unwrap_or(false) {
+                    shell.run(Work::Input(InputEvent::FocusGained));
+                }
             }
         }
     })?;
@@ -496,6 +500,10 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
             }
         }
     })?;
+
+    // Attach this shell to the page-wide `navigator.serviceWorker` `message` listener
+    // installed in `start.rs` so `sw.js`'s `notice-probe` and `notice-click` see it.
+    notify_dom::attach_shell(shell);
     Ok(())
 }
 

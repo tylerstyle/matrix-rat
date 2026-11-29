@@ -1859,6 +1859,64 @@ fn the_browser_shows_notices_only_once_it_allowed_them() {
 }
 
 #[test]
+fn notification_failure_reports_plain_toast() {
+    use crate::notify::NotificationFailure;
+
+    let mut app = browser_app(NotifyMode::Auto, NotificationPermission::Granted);
+    let _ = app.take_dirty();
+    app.on_notification_failed(NotificationFailure::WorkerFailed);
+    assert!(app.take_dirty());
+    assert_eq!(
+        toast(&app),
+        Some("Notifications could not start the app's worker")
+    );
+    app.on_notification_failed(NotificationFailure::WorkerNotReady);
+    assert!(app.take_dirty());
+    assert_eq!(
+        toast(&app),
+        Some("Notifications are not available yet; try again in a moment")
+    );
+    app.on_notification_failed(NotificationFailure::Unavailable);
+    assert!(app.take_dirty());
+    assert_eq!(
+        toast(&app),
+        Some("Notifications are not available in this browser")
+    );
+}
+
+#[test]
+fn open_room_at_main_bottom_requires_unscrolled_main_timeline() {
+    let mut app = browser_app(NotifyMode::Auto, NotificationPermission::Granted);
+    let room_id = app.open_room_id().expect("open room").to_owned();
+    assert_eq!(app.open_room_at_main_bottom(), Some(room_id.as_str()));
+
+    app.timeline.scroll = 3;
+    assert_eq!(app.open_room_at_main_bottom(), None);
+    app.timeline.scroll = 0;
+
+    app.timeline.detached = true;
+    assert_eq!(app.open_room_at_main_bottom(), None);
+    app.timeline.detached = false;
+
+    app.help_open = true;
+    assert_eq!(app.open_room_at_main_bottom(), None);
+    app.help_open = false;
+
+    app.chat_closed = true;
+    assert_eq!(app.open_room_at_main_bottom(), None);
+    app.chat_closed = false;
+
+    // Opening a thread view hides main-timeline bottom clearing.
+    app.perform(Action::SelectOlder);
+    app.perform(Action::OpenThread);
+    assert!(app.thread_open());
+    assert_eq!(app.open_room_at_main_bottom(), None);
+    app.perform(Action::Back);
+    assert!(!app.thread_open());
+    assert_eq!(app.open_room_at_main_bottom(), Some(room_id.as_str()));
+}
+
+#[test]
 fn browser_binds_matches_available_actions_and_active_context() {
     let ctrl = |c: char| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
     let alt = |c: char| KeyEvent::new(KeyCode::Char(c), KeyModifiers::ALT);

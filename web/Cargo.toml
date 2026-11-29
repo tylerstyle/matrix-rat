@@ -24,6 +24,9 @@ bench-pictures = ["matrix-rat-engine/bench-pictures"]
 matrix-rat-engine = { path = "../engine" }
 # The engine's `Storage` answers with anyhow's errors.
 anyhow.workspace = true
+# Keyed opaque notification tags (HMAC-SHA256); exact versions already in Cargo.lock.
+hmac = { version = "0.13", default-features = false }
+sha2 = { version = "0.11", default-features = false }
 
 # The page: its grid and the JS glue. Not built natively.
 [target.'cfg(target_family = "wasm")'.dependencies]
@@ -46,6 +49,7 @@ web-sys = { version = "0.3.107", features = [
   "CanvasRenderingContext2d",
   "Clipboard",
   "ClipboardEvent",
+  "Crypto",
   "CssStyleDeclaration",
   "DataTransfer",
   "DataTransferItem",
@@ -73,6 +77,7 @@ web-sys = { version = "0.3.107", features = [
   "KeyboardEvent",
   "Location",
   "MediaQueryList",
+  "MessageEvent",
   "MouseEvent",
   "Navigator",
   "Node",

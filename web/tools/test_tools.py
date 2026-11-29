@@ -345,6 +345,21 @@ class PostBuildAndCheckDistTests(unittest.TestCase):
                 )
             self.assertIn("apple-touch-icon.png", str(ctx.exception))
 
+    def test_post_build_rejects_missing_notification_badge(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "repo"
+            stage = Path(td) / "dist"
+            make_fake_repo(root)
+            make_staged_site(stage)
+            (stage / "icons" / "badge-96.png").unlink()
+            with self.assertRaises(post_build.PostBuildError) as ctx:
+                post_build.run_post_build(
+                    stage,
+                    root,
+                    {"TRUNK_PUBLIC_URL": "/matrix-rat/", "MATRIX_RAT_BUILD_COMMIT": "1a2b3c4"},
+                )
+            self.assertIn("badge-96.png", str(ctx.exception))
+
     def test_post_build_manifest_uses_root_and_subpath_public_url(self) -> None:
         for public_url in ("/", "/matrix-rat/"):
             with tempfile.TemporaryDirectory() as td:
