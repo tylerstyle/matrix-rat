@@ -19,7 +19,6 @@ const [pageUrl, debugPort, shotsArg, sessionUrl] = process.argv.slice(2);
 const shots = shotsArg || "";
 const fixturesDir = process.env.SMOKE_FIXTURES || "";
 const downloadsDir = process.env.SMOKE_DOWNLOADS || "";
-const downloadDemoUrl = process.env.SMOKE_DOWNLOAD_URL || "";
 const DEBUG = `http://127.0.0.1:${debugPort}`;
 const results = [];
 const consoleLines = [];
@@ -155,7 +154,7 @@ const workers = new Set();
 const versionStates = new Map();
 const workerLog = [];
 // SMOKE_ONLY=<part>: only that part (plain, leftovers, demo, touch, keybar, viewport,
-// field, framed, scheme, session, leftovers-live, links, files, download, worker).
+// field, framed, scheme, session, leftovers-live, links, files, worker).
 const only = process.env.SMOKE_ONLY || null;
 const part = (name) => !only || only === name;
 function send(method, params = {}, sessionId) {
@@ -2335,15 +2334,33 @@ if (sessionUrl && part("session")) {
   }
   ok("logout reloads the page", reloaded);
   ok("after the logout: the login screen", await page.waitText("Log in to Matrix", 60000));
-  const gone = await page.eval(KEPT);
-  ok("the record and the passphrase are gone", !gone.record && !gone.passphrase);
+  const afterLogout = await page.eval(`(() => ({
+    local: Object.keys(localStorage).sort(),
+    session: Object.keys(sessionStorage).sort(),
+    mrSession: localStorage.getItem('mr.session'),
+    mrPass: localStorage.getItem('mr.passphrase'),
+    mrOauthPending: sessionStorage.getItem('mr.oauth.pending'),
+    mrOauthClients: localStorage.getItem('mr.oauth.clients'),
+    mrNote: sessionStorage.getItem('mr.note'),
+    mrwKeys: [...Object.keys(localStorage), ...Object.keys(sessionStorage)].filter((k) => k.startsWith('mrw.')),
+  }))()`);
+  const accountKeysGone =
+    afterLogout.mrSession === null &&
+    afterLogout.mrPass === null &&
+    afterLogout.mrOauthPending === null &&
+    afterLogout.mrOauthClients === null &&
+    afterLogout.mrNote === null &&
+    afterLogout.mrwKeys.length === 0;
+  ok("all session/account mr.* and mrw.* storage keys are gone after logout", accountKeysGone,
+    `local=[${afterLogout.local.join(",")}], session=[${afterLogout.session.join(",")}]`);
   let left = [];
   for (let i = 0; i < 100; i++) {
-    left = (await page.eval(dbs)).filter((n) => n.startsWith("mr-"));
+    left = (await page.eval(dbs)).filter((n) =>
+      n.startsWith("mr-") || n.startsWith("mrw-") || n.startsWith("backup-mr-") || n.startsWith("backup-mrw-"));
     if (left.length === 0) break;
     await sleep(100);
   }
-  ok("the next start deleted the stores", left.length === 0, `${left.length} left`);
+  ok("the next start deleted every IndexedDB database of the account", left.length === 0, `${left.length} left`);
   await page.screenshot("9-logged-out.png");
 
   // The re-authenticate form's "Log out" (Esc shows what it loses): a session whose token the
@@ -2412,6 +2429,344 @@ if (sessionUrl && part("session")) {
   }
   ok("and the next start deleted its stores", left.length === 0, `${left.length} left`);
   await page.screenshot("11-logged-out.png");
+
+  // Step 12 live room checks (after reload/offline/reauth so Step 12 Check never sits above
+  // Test Lounge in IndexedDB during the offline check): pre-seed 65 messages, log in, open
+  // room, send with desktop keys, receive live from bob, Save file download + delayed revoke,
+  // scroll back via server back-pagination, resize keeping selected message visible, and
+  // log out cleanly leaving zero mr.*/mrw.* keys or IndexedDB databases behind.
+  const cs = async (method, path, token, body = undefined, contentType = "application/json") => {
+    const headers = {};
+    if (token) headers.Authorization = `Bearer ${token}`;
+    if (body !== undefined) headers["Content-Type"] = contentType;
+    const res = await fetch(`${homeserver}${path}`, {
+      method,
+      headers,
+      body: body === undefined ? undefined : (contentType === "application/json" ? JSON.stringify(body) : body),
+    });
+    const data = await res.json().catch(() => null);
+    return { status: res.status, ok: res.ok, data };
+  };
+  const bobLogin = await cs("POST", "/_matrix/client/v3/login", null, {
+    type: "m.login.password",
+    identifier: { type: "m.id.user", user: "bob" },
+    password: "bobpass",
+    initial_device_display_name: "step12-smoke-bob",
+  });
+  const bobToken = bobLogin.data?.access_token ?? "";
+  if (bobToken) secret(bobToken);
+  if (bobLogin.data?.device_id) secrets.push(bobLogin.data.device_id);
+  let step12Room = null;
+  let step12AliceToken = "";
+  try {
+    if (bobToken) {
+      const alicePre = await cs("POST", "/_matrix/client/v3/login", null, {
+        type: "m.login.password",
+        identifier: { type: "m.id.user", user: "alice" },
+        password: "alicepass",
+        initial_device_display_name: "step12-smoke-alice-seed",
+      });
+      const alicePreToken = alicePre.data?.access_token ?? "";
+      if (alicePreToken) secret(alicePreToken);
+      if (alicePre.data?.device_id) secrets.push(alicePre.data.device_id);
+      const created = await cs("POST", "/_matrix/client/v3/createRoom", bobToken, {
+        name: "Step 12 Check",
+        preset: "public_chat",
+      });
+      step12Room = created.data?.room_id ?? null;
+      if (step12Room && alicePreToken) {
+        const encRoom = encodeURIComponent(step12Room);
+        const seedTag = Date.now();
+        for (let start = 1; start <= 64; start += 10) {
+          const batch = [];
+          for (let i = start; i < Math.min(start + 10, 65); i++) {
+            const tag = String(i).padStart(2, "0");
+            batch.push(cs("PUT", `/_matrix/client/v3/rooms/${encRoom}/send/m.room.message/s12h-${seedTag}-${i}`, bobToken, {
+              msgtype: "m.text",
+              body: `step12-hist-${tag}`,
+            }));
+          }
+          await Promise.all(batch);
+        }
+        const joined = await cs("POST", `/_matrix/client/v3/join/${encRoom}`, alicePreToken, {});
+        if (!joined.ok) info(`step12 join failed: status=${joined.status}`);
+        await cs("PUT", `/_matrix/client/v3/rooms/${encRoom}/send/m.room.message/s12h-${seedTag}-65`, bobToken, {
+          msgtype: "m.text",
+          body: "step12-hist-65",
+        });
+      }
+      if (alicePreToken) {
+        await cs("POST", "/_matrix/client/v3/logout", alicePreToken, {}).catch(() => {});
+      }
+    }
+
+    await page.clearField();
+    await page.type(homeserver);
+    await page.key("Tab", "Tab", 9);
+    await page.type("alice");
+    await page.key("Tab", "Tab", 9);
+    await page.type("alicepass");
+    await page.key("Enter", "Enter", 13);
+    await page.waitFor(synced, "Step 12 live synced room list", 60000);
+    const s12Rec = (await page.eval(read)).r;
+    if (s12Rec) {
+      step12AliceToken = s12Rec.tokens?.access ?? "";
+      secret(s12Rec.store, s12Rec.tokens?.access, s12Rec.tokens?.refresh);
+      secrets.push(s12Rec.user, s12Rec.device);
+    }
+
+    // Filter the live room list via Ctrl-K (alice may hold many pending invites above Rooms)
+    // and open "Step 12 Check".
+    await page.key("k", "KeyK", 75, 2);
+    await sleep(100);
+    await page.type("Step 12 Check");
+    const roomInList = !!step12Room && (await page.waitFor(
+      (t) => t.split("\n").slice(2).some((l) => l.slice(0, 26).includes("Step 12 Check")),
+      "Step 12 Check in filtered room list",
+      30000,
+    ));
+    if (roomInList) {
+      await page.key("Enter", "Enter", 13);
+    }
+    const roomOpened = roomInList && (await page.waitFor(
+      (t) => t.split("\n")[0].includes("Step 12 Check") && t.includes("step12-hist-65"),
+      "Step 12 Check opened with newest seeded message",
+      30000,
+    ));
+    const oldestHiddenInitially = roomOpened && !(await page.text()).includes("step12-hist-01");
+    ok("live session: opening a room shows its newest messages", roomOpened && oldestHiddenInitially,
+      `opened=${roomOpened}, hist01NotYetLoaded=${oldestHiddenInitially}`);
+
+    // Send a message with desktop keys and verify it reaches both timeline (above composer) and server.
+    await page.key("3", "Digit3", 51, 1);
+    await sleep(50);
+    const sentText = `step12-sent-${Date.now()}`;
+    await page.type(sentText);
+    await page.key("Enter", "Enter", 13);
+    const sentInGrid = await page.waitFor(
+      (t) => {
+        const lines = t.split("\n");
+        const compIdx = lines.findIndex((l) => l.includes("3 Message"));
+        const timelineLines = compIdx > 0 ? lines.slice(0, compIdx) : lines;
+        return timelineLines.some((l) => l.includes(sentText));
+      },
+      "sent message in live timeline",
+      30000,
+    );
+    let sentOnServer = false;
+    if (step12Room && bobToken) {
+      const encRoom = encodeURIComponent(step12Room);
+      for (let i = 0; i < 30 && !sentOnServer; i++) {
+        const recent = await cs("GET", `/_matrix/client/v3/rooms/${encRoom}/messages?dir=b&limit=5`, bobToken);
+        sentOnServer = (recent.data?.chunk ?? []).some((e) => e.content?.body === sentText);
+        if (!sentOnServer) await sleep(200);
+      }
+    }
+    ok("live session: sending with desktop keys delivers message to timeline and server",
+      sentInGrid && sentOnServer,
+      `grid=${sentInGrid}, server=${sentOnServer}`);
+
+    // Receive a message posted by the second test account (bob) without a reload.
+    const recvText = `step12-recv-${Date.now()}`;
+    if (step12Room && bobToken) {
+      const encRoom = encodeURIComponent(step12Room);
+      await cs("PUT", `/_matrix/client/v3/rooms/${encRoom}/send/m.room.message/s12r-${Date.now()}`, bobToken, {
+        msgtype: "m.text",
+        body: recvText,
+      });
+    }
+    const receivedLive = await page.waitText(recvText, 30000);
+    ok("live session: receiving a message from another account appears without reload", receivedLive);
+
+    // Real file download (replaces smoke-download): bob uploads a small binary file and posts
+    // it; alice opens the message's context menu -> Save; CDP captures exact name and bytes.
+    if (downloadsDir && step12Room && bobToken) {
+      await send("Browser.setDownloadBehavior", {
+        behavior: "allow",
+        browserContextId: page.browserContextId,
+        downloadPath: downloadsDir,
+        eventsEnabled: true,
+      });
+      await page.eval(`(() => {
+        window.__dl = { created: [], revoked: [], timers: [], expectTimer: false };
+        window.__dlOrig = {
+          create: URL.createObjectURL.bind(URL),
+          revoke: URL.revokeObjectURL.bind(URL),
+          setTimeout: window.setTimeout.bind(window),
+        };
+        URL.createObjectURL = (blob) => {
+          const u = window.__dlOrig.create(blob);
+          window.__dl.created.push(u);
+          window.__dl.expectTimer = true;
+          return u;
+        };
+        URL.revokeObjectURL = (u) => {
+          window.__dl.revoked.push(u);
+          return window.__dlOrig.revoke(u);
+        };
+        window.setTimeout = (fn, ms, ...args) => {
+          if (window.__dl.expectTimer && typeof ms === 'number' && ms >= 50000) {
+            window.__dl.expectTimer = false;
+            window.__dl.timers.push({ fn: () => fn(...args), ms });
+            return 0;
+          }
+          return window.__dlOrig.setTimeout(fn, ms, ...args);
+        };
+        return true;
+      })()`);
+
+      const fileName = "live-check.bin";
+      const payload = Buffer.concat([
+        Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0xff, 0x42]),
+        Buffer.from("matrix-rat live browser download check\n", "utf8"),
+      ]);
+      const up = await cs(
+        "POST",
+        `/_matrix/media/v3/upload?filename=${encodeURIComponent(fileName)}`,
+        bobToken,
+        payload,
+        "application/octet-stream",
+      );
+      const mxc = up.data?.content_uri ?? "";
+      if (mxc) {
+        const encRoom = encodeURIComponent(step12Room);
+        await cs("PUT", `/_matrix/client/v3/rooms/${encRoom}/send/m.room.message/s12f-${Date.now()}`, bobToken, {
+          msgtype: "m.file",
+          body: fileName,
+          filename: fileName,
+          url: mxc,
+          info: { mimetype: "application/octet-stream", size: payload.length },
+        });
+      }
+      const fileShown = !!mxc && (await page.waitText(fileName, 30000));
+      const filePt = fileShown ? await page.find(fileName, 26) : null;
+      let willBegin = null;
+      let completed = null;
+      if (filePt) {
+        await page.click(filePt[0], filePt[1]);
+        await sleep(100);
+        await page.key("m", "KeyM", 77, 0, "m");
+        const menuUp = await page.waitFor((t) => t.includes("Reply") && t.includes("Save"), "file message menu", 5000);
+        const savePt = menuUp ? await page.find("Save", 26) : null;
+        if (savePt) {
+          const willBeginP = waitEvent("Browser.downloadWillBegin", () => true, 30000);
+          const completedP = waitEvent(
+            "Browser.downloadProgress",
+            (d) => d.params.state === "completed" || d.params.state === "canceled",
+            30000,
+          );
+          await page.click(savePt[0], savePt[1]);
+          willBegin = await willBeginP;
+          completed = await completedP;
+        }
+      }
+      const savedPath = join(downloadsDir, fileName);
+      const savedBytes = existsSync(savedPath) ? readFileSync(savedPath) : null;
+      const bytesMatch = savedBytes !== null && savedBytes.equals(payload);
+      const beforeRevoke = await page.eval(
+        "({ created: window.__dl.created.slice(), revoked: window.__dl.revoked.slice(), timerMs: window.__dl.timers.map(t => t.ms) })",
+      );
+      await page.eval(`(() => {
+        for (const t of window.__dl.timers) t.fn();
+        return true;
+      })()`);
+      await sleep(100);
+      const afterRevoke = await page.eval(`(() => {
+        const revoked = window.__dl.revoked.slice();
+        URL.createObjectURL = window.__dlOrig.create;
+        URL.revokeObjectURL = window.__dlOrig.revoke;
+        window.setTimeout = window.__dlOrig.setTimeout;
+        return revoked;
+      })()`);
+      const revokedSameUrl =
+        beforeRevoke.created.length === 1 &&
+        beforeRevoke.created[0].startsWith("blob:") &&
+        beforeRevoke.revoked.length === 0 &&
+        beforeRevoke.timerMs.length === 1 &&
+        afterRevoke.length === 1 &&
+        afterRevoke[0] === beforeRevoke.created[0];
+      ok("live session download (Save): Browser.setDownloadBehavior receives exact filename and binary bytes",
+        willBegin?.suggestedFilename === fileName && completed?.state === "completed" && bytesMatch,
+        `name=${willBegin?.suggestedFilename ?? "-"}, state=${completed?.state ?? "-"}, bytes=${savedBytes?.length ?? 0}/${payload.length}`);
+      ok("live session download (Save): blob URL stays valid until download starts and is revoked on timer",
+        revokedSameUrl,
+        `delay=${beforeRevoke.timerMs.join(",")}ms, revoked=${afterRevoke.length}`);
+    }
+
+    // Scroll back in the live room: older messages load from the server via back-pagination.
+    const recvPt = await page.find(recvText, 26);
+    if (recvPt) {
+      await page.click(recvPt[0], recvPt[1]);
+    }
+    let loadedOldest = false;
+    for (let step = 0; step < 25 && !loadedOldest; step++) {
+      await page.key("PageUp", "PageUp", 33);
+      await sleep(250);
+      loadedOldest = (await page.text()).includes("step12-hist-01");
+    }
+    ok("live session: scrolling back loads older messages from the server", loadedOldest);
+
+    // Resize while a message is selected: rows/cols follow and the selected message stays visible.
+    await page.key("End", "End", 35);
+    await page.waitText(recvText, 10000);
+    const selPt = await page.find(recvText, 26);
+    if (selPt) {
+      await page.click(selPt[0], selPt[1]);
+      await sleep(100);
+    }
+    const gBefore = await page.geometry();
+    await page.size(900, 520);
+    const gSmall = await page.waitGeometry((x) => x.columns < gBefore.columns && x.rows < gBefore.rows && fits(x));
+    await sleep(100);
+    const keptSmall = (await page.text()).includes(recvText);
+    await page.size(1280, 800);
+    const gRestored = await page.waitGeometry((x) => x.columns === gBefore.columns && x.rows === gBefore.rows && fits(x));
+    await sleep(100);
+    const keptRestored = (await page.text()).includes(recvText);
+    ok("live session: resize updates rows/cols and keeps the selected message visible",
+      gSmall.columns < gBefore.columns && gSmall.rows < gBefore.rows && fits(gSmall) && keptSmall &&
+      gRestored.columns === gBefore.columns && gRestored.rows === gBefore.rows && fits(gRestored) && keptRestored,
+      `${sizeNote(gBefore)} -> ${sizeNote(gSmall)} -> ${sizeNote(gRestored)}, kept=${keptSmall}/${keptRestored}`);
+    await page.screenshot("9b-step12-live.png");
+
+    // Leave & forget Step 12 Check before logging out so the token is still valid, then
+    // cleanly log out the Step 12 live session.
+    if (step12Room && step12AliceToken) {
+      const encRoom = encodeURIComponent(step12Room);
+      await cs("POST", `/_matrix/client/v3/rooms/${encRoom}/leave`, step12AliceToken, {}).catch(() => {});
+      await cs("POST", `/_matrix/client/v3/rooms/${encRoom}/forget`, step12AliceToken, {}).catch(() => {});
+      step12AliceToken = "";
+    }
+    await page.eval("window.__s12Logout = 1");
+    await page.key("p", "KeyP", 80, 2);
+    await page.waitText("Command palette");
+    await page.type("Log out");
+    await page.key("Enter", "Enter", 13);
+    await page.waitText("Log out?");
+    await page.key("y", "KeyY", 89, 0, "y");
+    for (let i = 0; i < 300; i++) {
+      await sleep(100);
+      if ((await page.eval("document.readyState === 'complete' && window.__s12Logout === undefined").catch(() => false)) === true) {
+        break;
+      }
+    }
+    await page.waitText("Log in to Matrix", 60000);
+  } finally {
+    if (step12Room) {
+      const encRoom = encodeURIComponent(step12Room);
+      if (step12AliceToken) {
+        await cs("POST", `/_matrix/client/v3/rooms/${encRoom}/leave`, step12AliceToken, {}).catch(() => {});
+        await cs("POST", `/_matrix/client/v3/rooms/${encRoom}/forget`, step12AliceToken, {}).catch(() => {});
+      }
+      if (bobToken) {
+        await cs("POST", `/_matrix/client/v3/rooms/${encRoom}/leave`, bobToken, {}).catch(() => {});
+        await cs("POST", `/_matrix/client/v3/rooms/${encRoom}/forget`, bobToken, {}).catch(() => {});
+      }
+    }
+    if (bobToken) {
+      await cs("POST", "/_matrix/client/v3/logout", bobToken, {}).catch(() => {});
+    }
+  }
 } else if (part("session")) {
   info("the session (part 5) needs a session page URL: skipped");
 }
@@ -3008,85 +3363,6 @@ if (fixturesDir && part("files")) {
   ok("too-large file (drop): named as too large and never read",
     giantToast && giantReads.length === 0,
     `reads=${giantReads.length}`);
-}
-
-// 6g. Download caught via CDP Browser.setDownloadBehavior: filename, exact binary bytes,
-// and delayed URL.revokeObjectURL after the download starts.
-if (downloadsDir && part("download")) {
-  const targetUrl = downloadDemoUrl || demoUrl;
-  const dlPage = await Page.open("download", targetUrl);
-  await dlPage.waitText("Rooms");
-  const hasHook = await dlPage.eval("typeof window.wasmBindings?.smoke_download === 'function'");
-  if (!hasHook) {
-    info("download headless case skipped: build has no smoke-download feature (set SMOKE_DOWNLOAD_DIST)");
-  } else {
-    await send("Browser.setDownloadBehavior", {
-      behavior: "allow",
-      browserContextId: dlPage.browserContextId,
-      downloadPath: downloadsDir,
-      eventsEnabled: true,
-    });
-    await dlPage.eval(`(() => {
-      window.__dl = { created: [], revoked: [], timers: [] };
-      const origCreate = URL.createObjectURL.bind(URL);
-      const origRevoke = URL.revokeObjectURL.bind(URL);
-      const origSetTimeout = window.setTimeout.bind(window);
-      URL.createObjectURL = (blob) => {
-        const u = origCreate(blob);
-        window.__dl.created.push(u);
-        return u;
-      };
-      URL.revokeObjectURL = (u) => {
-        window.__dl.revoked.push(u);
-        return origRevoke(u);
-      };
-      window.setTimeout = (fn, ms, ...args) => {
-        if (typeof ms === 'number' && ms >= 50000) {
-          window.__dl.timers.push({ fn: () => fn(...args), ms });
-          return 0;
-        }
-        return origSetTimeout(fn, ms, ...args);
-      };
-      return true;
-    })()`);
-
-    const payload = Buffer.concat([
-      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0xff, 0x42]),
-      Buffer.from("matrix-rat browser download check\n", "utf8"),
-    ]);
-    const fileName = "archive-demo.bin";
-    const willBeginP = waitEvent("Browser.downloadWillBegin");
-    const completedP = waitEvent(
-      "Browser.downloadProgress",
-      (d) => d.params.state === "completed" || d.params.state === "canceled",
-    );
-    await dlPage.eval(
-      `window.wasmBindings.smoke_download(${JSON.stringify(fileName)}, "application/octet-stream", new Uint8Array(${JSON.stringify([...payload])}))`,
-    );
-    const willBegin = await willBeginP;
-    const completed = await completedP;
-    const savedPath = join(downloadsDir, fileName);
-    const savedBytes = existsSync(savedPath) ? readFileSync(savedPath) : null;
-    const bytesMatch = savedBytes !== null && savedBytes.equals(payload);
-    const beforeRevoke = await dlPage.eval(
-      "({ created: window.__dl.created.slice(), revoked: window.__dl.revoked.slice(), timerMs: window.__dl.timers.map(t => t.ms) })",
-    );
-    await dlPage.eval("for (const t of window.__dl.timers) t.fn(); true");
-    const afterRevoke = await dlPage.eval("window.__dl.revoked.slice()");
-    const revokedSameUrl =
-      beforeRevoke.created.length === 1 &&
-      beforeRevoke.created[0].startsWith("blob:") &&
-      beforeRevoke.revoked.length === 0 &&
-      beforeRevoke.timerMs.length === 1 &&
-      afterRevoke.length === 1 &&
-      afterRevoke[0] === beforeRevoke.created[0];
-    ok("download: Browser.setDownloadBehavior receives exact filename and binary bytes",
-      willBegin.suggestedFilename === fileName && completed.state === "completed" && bytesMatch,
-      `name=${willBegin.suggestedFilename}, state=${completed.state}, bytes=${savedBytes?.length ?? 0}/${payload.length}`);
-    ok("download: blob URL stays valid until download starts and is revoked on timer",
-      revokedSameUrl,
-      `delay=${beforeRevoke.timerMs.join(",")}ms, revoked=${afterRevoke.length}`);
-  }
 }
 
 // --- 7. The service worker (step 17) -------------------------------------------------
