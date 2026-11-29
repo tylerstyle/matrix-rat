@@ -59,11 +59,12 @@ html {
   -webkit-text-size-adjust: 100%;
   text-size-adjust: 100%;
 }
-/* The bar on top, the grid in the middle, the key bar (and step 15's text field) under
-   it. Fixed to the visual viewport (--vv-width, --vv-height, --vv-top, --vv-left) at
-   normal scale so opening a phone's soft keyboard shrinks the grid and keeps the composer
-   and key bar in sight; while pinch-zoomed the properties are dropped and body keeps its
-   full layout size (docs/WEB-PHASE-2.md §3). */
+/* The bar on top, the grid in the middle, and step 15's text field below it when
+   `mr.text_field=always` (on phones by default `#field` is an invisible overlay over the
+   focused text cells and the key bar draws inside the grid). Fixed to the visual viewport
+   (--vv-width, --vv-height, --vv-top, --vv-left) at normal scale so opening a phone's soft
+   keyboard shrinks the grid and keeps the composer and key bar in sight; while pinch-zoomed
+   the properties are dropped and body keeps its full layout size (docs/WEB-PHASE-2.md §3). */
 body {
   position: fixed;
   left: var(--vv-left, 0px);
@@ -226,82 +227,9 @@ body {
   color: var(--mr-bg) !important;
   border-radius: 1px;
 }
-/* Fixed-height HTML key bar above step 15's text field (docs/WEB-PHASE-2.md §3). 44 px
-   gives a comfortable phone tap target without wrapping or changing height after ratzilla
-   measures #term. */
-#keybar {
-  flex: none;
-  display: flex;
-  align-items: stretch;
-  justify-content: center;
-  gap: 4px;
-  box-sizing: border-box;
-  height: 44px;
-  padding: 4px;
-  background: var(--mr-surface);
-  border-top: 1px solid var(--mr-surface-high);
-  touch-action: manipulation;
-  -webkit-user-select: none;
-  user-select: none;
-  -webkit-touch-callout: none;
-}
-#keybar[hidden] {
-  display: none;
-}
-#keybar button {
-  flex: 1 1 0;
-  min-width: 0;
-  max-width: 72px;
-  box-sizing: border-box;
-  padding: 0 2px;
-  margin: 0;
-  font-family: inherit;
-  font-size: 13px;
-  line-height: 1;
-  white-space: nowrap;
-  overflow: hidden;
-  color: var(--mr-fg);
-  background: var(--mr-surface-high);
-  border: 1px solid color-mix(in srgb, var(--mr-surface-high) 65%, var(--mr-outline));
-  border-radius: 4px;
-  -webkit-appearance: none;
-  appearance: none;
-  touch-action: manipulation;
-  -webkit-user-select: none;
-  user-select: none;
-  -webkit-touch-callout: none;
-}
-#keybar button:active {
-  background: color-mix(in srgb, var(--mr-surface-high) 65%, var(--mr-outline));
-}
-/* Latched for one key: drawn pressed. */
-#keybar button[data-state="latched"] {
-  color: var(--mr-on-primary);
-  background: var(--mr-primary);
-  border-color: var(--mr-primary);
-  font-weight: bold;
-}
-/* Locked until tapped again: distinct warm accent + underline. */
-#keybar button[data-state="locked"] {
-  color: var(--mr-on-primary);
-  background: var(--mr-accent);
-  border-color: var(--mr-accent);
-  font-weight: bold;
-  text-decoration: underline;
-}
-@media (max-width: 360px) {
-  #keybar {
-    gap: 3px;
-    padding: 4px 3px;
-  }
-  #keybar button {
-    font-size: 12px;
-  }
-}
-/* Fixed-height native text field and Send button below #keybar (docs/WEB-PHASE-2.md §3).
-   52 px total (44 px controls + 4 px top/bottom padding) stays constant so ratzilla does
-   not need to re-measure while typing. Font size is 16 px so iOS Safari never auto-zooms
-   on focus. */
+/* Visible 52 px native text field and Send button below #term (step 15; shown when
+   mr.text_field=always for desktop IME users / fallback). Font size is 16 px so iOS
+   Safari never auto-zooms on focus. */
 #field {
   flex: none;
   display: flex;
@@ -312,6 +240,48 @@ body {
   padding: 4px 8px;
   background: var(--mr-surface);
   border-top: 1px solid var(--mr-surface-high);
+}
+/* Phone default (Task 129): invisible native <textarea> / <input> placed right over the
+   focused text cells (--mr-field-*) so iOS/Android soft keyboards, autocorrect, dictation,
+   IME, and native Paste callouts land in the right spot while text and cursor draw in the
+   grid. Takes 0 px of flex layout height; pointer-events stay none until focused so taps
+   on "3 Message" hit #term and open the keyboard synchronously. */
+#field.mr-field-overlay {
+  position: fixed;
+  left: var(--mr-field-left, 0px);
+  top: var(--mr-field-top, 0px);
+  width: var(--mr-field-width, 1px);
+  height: var(--mr-field-height, 24px);
+  z-index: 2;
+  display: block;
+  padding: 0;
+  margin: 0;
+  border: 0;
+  background: transparent;
+  opacity: 0;
+  pointer-events: none;
+  overflow: hidden;
+}
+#field.mr-field-overlay.mr-field-focused {
+  pointer-events: auto;
+}
+#field.mr-field-overlay #field-text,
+#field.mr-field-overlay #field-secret {
+  width: 100%;
+  height: 100%;
+  padding: 0;
+  margin: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: transparent;
+  caret-color: transparent;
+  font-size: 16px;
+  line-height: 1.2;
+  outline: none;
+}
+#field.mr-field-overlay #field-send {
+  display: none;
 }
 #field[hidden],
 #field-text[hidden],
@@ -396,7 +366,7 @@ body {
 }
 /* Over the page under the bar (which keeps saying the version and update prompt) when the
    app cannot go on, or does not start. Absolute inside the fixed body (above #term and
-   #keybar) so it follows --bar-height and the visual viewport and never lets #keybar
+   #field) so it follows --bar-height and the visual viewport and never lets #field
    bleed through. */
 #overlay {
   position: absolute;
