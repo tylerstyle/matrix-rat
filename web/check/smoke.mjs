@@ -3522,6 +3522,94 @@ if (sessionUrl && part("session")) {
             if (startingTab) await startingTab.close().catch(() => {});
           }
 
+          const openHeldTab = async (name, role, opts = {}) => {
+            const tab = await Page.open(name, null, 1280, 800, "dark", page.context, false);
+            const holdRestoring = opts.holdRestoring === true;
+            const countReadyReplies = opts.countReadyReplies === true;
+            await tab.cmd("Page.addScriptToEvaluateOnNewDocument", {
+              source: `(() => {
+                window.__swNoticeClicks = 0;
+                window.__swProbeCount = 0;
+                window.__bgReadyReplies = 0;
+                window.__holdRestoring = ${holdRestoring};
+                window.__smokeRole = ${JSON.stringify(role)};
+                if ((${holdRestoring} || ${countReadyReplies}) && typeof MessagePort !== "undefined" && MessagePort.prototype && MessagePort.prototype.postMessage) {
+                  const origPortPost = MessagePort.prototype.postMessage;
+                  MessagePort.prototype.postMessage = function (msg) {
+                    if (msg && msg.owns === true && window.__holdRestoring) {
+                      return origPortPost.call(this, { ...msg, ready: false });
+                    }
+                    if (${countReadyReplies} && msg && msg.owns === true && msg.ready === true) {
+                      window.__bgReadyReplies++;
+                    }
+                    return origPortPost.apply(this, arguments);
+                  };
+                }
+                if (navigator.serviceWorker) {
+                  navigator.serviceWorker.addEventListener("message", (ev) => {
+                    if (ev.data && ev.data.type === "notice-click") window.__swNoticeClicks++;
+                    if (ev.data && ev.data.type === "notice-probe") window.__swProbeCount++;
+                    if (ev.data && ev.data.type === "smoke-whoami" && ev.ports && ev.ports[0]) {
+                      ev.ports[0].postMessage(${JSON.stringify(role)});
+                    }
+                  });
+                }
+                window.__holdingStartupLock = false;
+                let releaseGate = null;
+                const gate = new Promise((resolve) => { releaseGate = resolve; });
+                window.__releaseStartupLock = () => { if (releaseGate) releaseGate(); };
+                if (typeof LockManager !== "undefined" && LockManager.prototype && LockManager.prototype.request) {
+                  const orig = LockManager.prototype.request;
+                  let heldOnce = false;
+                  LockManager.prototype.request = function (lockName) {
+                    if (!heldOnce && lockName === "mr.page") {
+                      heldOnce = true;
+                      window.__holdingStartupLock = true;
+                      const selfLocks = this;
+                      const args = arguments;
+                      return gate.then(() => orig.apply(selfLocks, args));
+                    }
+                    return orig.apply(this, arguments);
+                  };
+                }
+              })()`,
+            });
+            await tab.navigate(sessionUrl);
+            const end = Date.now() + 15000;
+            let held = false;
+            while (Date.now() < end && !held) {
+              held = (await tab.eval("window.__holdingStartupLock === true").catch(() => false)) === true;
+              if (!held) await sleep(50);
+            }
+            return { tab, held };
+          };
+          const probeByRole = (role) =>
+            evalInWorker(
+              page.browserContextId,
+              homeserver,
+              `(async () => {
+                const list = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
+                for (const c of list) {
+                  const r = await new Promise((resolve) => {
+                    const ch = new MessageChannel();
+                    const t = setTimeout(() => resolve(null), 500);
+                    ch.port1.onmessage = (ev) => { clearTimeout(t); resolve(ev.data); };
+                    try { c.postMessage({ type: "smoke-whoami" }, [ch.port2]); }
+                    catch { clearTimeout(t); resolve(null); }
+                  });
+                  if (r === ${JSON.stringify(role)}) {
+                    return await new Promise((resolve) => {
+                      const ch = new MessageChannel();
+                      const t = setTimeout(() => resolve({ timedOut: true }), 1000);
+                      ch.port1.onmessage = (ev) => { clearTimeout(t); resolve(ev.data); };
+                      c.postMessage({ type: "notice-probe" }, [ch.port2]);
+                    });
+                  }
+                }
+                return null;
+              })()`,
+            );
+
           // Two pending starting tabs race (Task 159 item 1): hold two fresh session tabs
           // before `attach_shell`, with `raceLoserTab` focused (index 0 in matchAll) so sw.js
           // spends its single `focus()` on `raceLoserTab`. When `raceWinnerTab` acquires the
@@ -3531,75 +3619,6 @@ if (sessionUrl && part("session")) {
           let raceWinnerTab = null;
           let raceLoserTab = null;
           try {
-            const openHeldTab = async (name, role) => {
-              const tab = await Page.open(name, null, 1280, 800, "dark", page.context, false);
-              await tab.cmd("Page.addScriptToEvaluateOnNewDocument", {
-                source: `(() => {
-                  window.__swNoticeClicks = 0;
-                  window.__smokeRole = ${JSON.stringify(role)};
-                  if (navigator.serviceWorker) {
-                    navigator.serviceWorker.addEventListener("message", (ev) => {
-                      if (ev.data && ev.data.type === "notice-click") window.__swNoticeClicks++;
-                      if (ev.data && ev.data.type === "smoke-whoami" && ev.ports && ev.ports[0]) {
-                        ev.ports[0].postMessage(${JSON.stringify(role)});
-                      }
-                    });
-                  }
-                  window.__holdingStartupLock = false;
-                  let releaseGate = null;
-                  const gate = new Promise((resolve) => { releaseGate = resolve; });
-                  window.__releaseStartupLock = () => { if (releaseGate) releaseGate(); };
-                  if (typeof LockManager !== "undefined" && LockManager.prototype && LockManager.prototype.request) {
-                    const orig = LockManager.prototype.request;
-                    let heldOnce = false;
-                    LockManager.prototype.request = function (lockName) {
-                      if (!heldOnce && lockName === "mr.page") {
-                        heldOnce = true;
-                        window.__holdingStartupLock = true;
-                        const selfLocks = this;
-                        const args = arguments;
-                        return gate.then(() => orig.apply(selfLocks, args));
-                      }
-                      return orig.apply(this, arguments);
-                    };
-                  }
-                })()`,
-              });
-              await tab.navigate(sessionUrl);
-              const end = Date.now() + 15000;
-              let held = false;
-              while (Date.now() < end && !held) {
-                held = (await tab.eval("window.__holdingStartupLock === true").catch(() => false)) === true;
-                if (!held) await sleep(50);
-              }
-              return { tab, held };
-            };
-            const probeByRole = (role) =>
-              evalInWorker(
-                page.browserContextId,
-                homeserver,
-                `(async () => {
-                  const list = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
-                  for (const c of list) {
-                    const r = await new Promise((resolve) => {
-                      const ch = new MessageChannel();
-                      const t = setTimeout(() => resolve(null), 500);
-                      ch.port1.onmessage = (ev) => { clearTimeout(t); resolve(ev.data); };
-                      try { c.postMessage({ type: "smoke-whoami" }, [ch.port2]); }
-                      catch { clearTimeout(t); resolve(null); }
-                    });
-                    if (r === ${JSON.stringify(role)}) {
-                      return await new Promise((resolve) => {
-                        const ch = new MessageChannel();
-                        const t = setTimeout(() => resolve({ timedOut: true }), 1000);
-                        ch.port1.onmessage = (ev) => { clearTimeout(t); resolve(ev.data); };
-                        c.postMessage({ type: "notice-probe" }, [ch.port2]);
-                      });
-                    }
-                  }
-                  return null;
-                })()`,
-              );
 
             const wRes = await openHeldTab("notify-race-winner", "race-winner");
             raceWinnerTab = wRes.tab;
@@ -3677,18 +3696,198 @@ if (sessionUrl && part("session")) {
                 staleRaceClicks === 0,
               `held=(${wRes.held},${lRes.held}), loserFirst=${loserFirstAndFocused}, winnerOwned=${winnerOwned}, loserUseHere=${loserShowedUseHere}, actions(focus=${raceClick?.focusCalls},open=${raceClick?.openWindowCalls}), opened=${winnerOpenedRoom}, clicks(winner=${winnerClicks},loser=${loserClicks},stale=${staleRaceClicks})`,
             );
-            const noClickDoubleAction =
-              clickActionLog.length >= 6 &&
-              clickActionLog.every((c) => !(c.focusCalls > 0 && c.openWindowCalls > 0) && c.focusCalls + c.openWindowCalls <= 1);
-            ok(
-              "no notificationclick ever calls both focus() and openWindow() (at most one window action per click)",
-              noClickDoubleAction,
-              JSON.stringify(clickActionLog),
-            );
           } finally {
             if (raceLoserTab) await raceLoserTab.close().catch(() => {});
             if (raceWinnerTab) await raceWinnerTab.close().catch(() => {});
           }
+
+          // Task 162 nit 1: the focused loser initially answers `{ owns: false, pending: false }`
+          // and shows "Use here" while the winner is still restoring (`{ owns: true, ready: false }`);
+          // the user clicks "Use here" in the focused loser -> sw.js keeps probing ALL live windows
+          // (never shutting out the focused tab) and delivers the click once to the loser once ready.
+          let takeoverWinnerTab = null;
+          let takeoverLoserTab = null;
+          try {
+            const twRes = await openHeldTab("notify-takeover-winner", "takeover-winner", { holdRestoring: true });
+            takeoverWinnerTab = twRes.tab;
+            const tlRes = await openHeldTab("notify-takeover-loser", "takeover-loser");
+            takeoverLoserTab = tlRes.tab;
+            await staleUseHereTab.eval("window.__swNoticeClicks = 0");
+            await activateOnly(takeoverLoserTab, [page, demoTab, staleUseHereTab, takeoverWinnerTab, takeoverLoserTab]);
+            const tlFocused = await takeoverLoserTab.eval("document.hasFocus()");
+            const swTakeoverOrder = await swWindowOrder();
+            const twProbe0 = await probeByRole("takeover-winner");
+            const tlProbe0 = await probeByRole("takeover-loser");
+            const tlFirstPending =
+              tlFocused === true &&
+              swTakeoverOrder[0]?.role === "takeover-loser" &&
+              swTakeoverOrder[0]?.focused === true &&
+              twProbe0?.pending === true &&
+              tlProbe0?.pending === true;
+
+            await evalInWorker(
+              page.browserContextId,
+              homeserver,
+              `(async () => {
+                await self.registration.showNotification("Test Lounge", {
+                  body: "loser Use-here takeover while winner restores",
+                  tag: ${JSON.stringify(tag1)},
+                  renotify: true,
+                  data: { kind: "notice", room_id: ${JSON.stringify(loungeId)}, event_id: null, thread: null },
+                });
+                return true;
+              })()`,
+            );
+            const takeoverClickPromise = fireSwNoticeClick();
+            // Let sw.js run initial probe and spend its single focus() on takeoverLoserTab.
+            await sleep(300);
+            // Winner acquires the lock first and stays restoring (`owns: true, ready: false`).
+            await takeoverWinnerTab.eval("window.__releaseStartupLock()");
+            let winnerRestoring = false;
+            const twEnd = Date.now() + 15000;
+            while (Date.now() < twEnd && !winnerRestoring) {
+              const p = await probeByRole("takeover-winner");
+              if (p && p.owns === true && p.ready === false) winnerRestoring = true;
+              else await sleep(100);
+            }
+            // Loser now loses the lock, shows "Use here", and answers final `{ owns: false, pending: false }`.
+            await takeoverLoserTab.eval("window.__releaseStartupLock()");
+            const tlShowedUseHere = !!(await takeoverLoserTab.waitOverlay(
+              (o) => o.shown && o.button !== null,
+              "takeoverLoserTab Use-here overlay",
+            ))?.shown;
+            const tlProbeFalse = await probeByRole("takeover-loser");
+            const tlAnsweredFalse =
+              tlProbeFalse?.answered !== false && tlProbeFalse?.owns === false && tlProbeFalse?.pending === false;
+            // Let sw.js run at least one round seeing loser=false & winner=restoring.
+            await sleep(500);
+            // User taps "Use here" in the focused loser while winner is still restoring.
+            await takeoverLoserTab.eval("document.querySelector('#overlay button')?.click(); true");
+            const takeoverClick = await takeoverClickPromise;
+            const loserTookOverOpened =
+              !!takeoverClick &&
+              (await takeoverLoserTab.waitFor(
+                (t) => t.split("\n")[0].includes("Test Lounge"),
+                "takeoverLoserTab opens Test Lounge after Use here",
+                25000,
+              ));
+            const twClicks = await takeoverWinnerTab.eval("window.__swNoticeClicks");
+            const tlClicks = await takeoverLoserTab.eval("window.__swNoticeClicks");
+            const staleTakeoverClicks = await staleUseHereTab.eval("window.__swNoticeClicks");
+            ok(
+              "when focused loser loses lock then takes over via Use here while winner restores, sw.js delivers once to loser (focus=1, open=0)",
+              twRes.held &&
+                tlRes.held &&
+                tlFirstPending &&
+                winnerRestoring &&
+                tlShowedUseHere &&
+                tlAnsweredFalse &&
+                takeoverClick?.remaining === 0 &&
+                takeoverClick?.focusCalls === 1 &&
+                takeoverClick?.openWindowCalls === 0 &&
+                loserTookOverOpened &&
+                tlClicks === 1 &&
+                twClicks === 0 &&
+                staleTakeoverClicks === 0,
+              `held=(${twRes.held},${tlRes.held}), first=${tlFirstPending}, restoring=${winnerRestoring}, false=${tlAnsweredFalse}, actions(focus=${takeoverClick?.focusCalls},open=${takeoverClick?.openWindowCalls}), opened=${loserTookOverOpened}, clicks(loser=${tlClicks},winner=${twClicks},stale=${staleTakeoverClicks})`,
+            );
+          } finally {
+            if (takeoverLoserTab) await takeoverLoserTab.close().catch(() => {});
+            if (takeoverWinnerTab) await takeoverWinnerTab.close().catch(() => {});
+          }
+
+          // Task 162 nit 2: a ready owner in the background while the focused tab stays pending
+          // gets the click at once (<= 2 probe rounds) without waiting for the focused tab to settle.
+          let bgOwnerTab = null;
+          let stuckPendingTab = null;
+          try {
+            const bgRes = await openHeldTab("notify-bg-owner", "bg-owner", { countReadyReplies: true });
+            bgOwnerTab = bgRes.tab;
+            const stRes = await openHeldTab("notify-stuck-pending", "stuck-pending");
+            stuckPendingTab = stRes.tab;
+            await staleUseHereTab.eval("window.__swNoticeClicks = 0");
+            await activateOnly(stuckPendingTab, [page, demoTab, staleUseHereTab, bgOwnerTab, stuckPendingTab]);
+            const stFocused = await stuckPendingTab.eval("document.hasFocus()");
+            const swBgOrder = await swWindowOrder();
+            const bgProbe0 = await probeByRole("bg-owner");
+            const stProbe0 = await probeByRole("stuck-pending");
+            const stFirstPending =
+              stFocused === true &&
+              swBgOrder[0]?.role === "stuck-pending" &&
+              swBgOrder[0]?.focused === true &&
+              bgProbe0?.pending === true &&
+              stProbe0?.pending === true;
+            await stuckPendingTab.eval("window.__swProbeCount = 0");
+            await bgOwnerTab.eval("window.__bgReadyReplies = 0");
+
+            await evalInWorker(
+              page.browserContextId,
+              homeserver,
+              `(async () => {
+                await self.registration.showNotification("Test Lounge", {
+                  body: "background ready owner while focused tab stays pending",
+                  tag: ${JSON.stringify(tag1)},
+                  renotify: true,
+                  data: { kind: "notice", room_id: ${JSON.stringify(loungeId)}, event_id: null, thread: null },
+                });
+                return true;
+              })()`,
+            );
+            const bgClickPromise = fireSwNoticeClick();
+            // Wait until sw.js finishes its initial probe (1) + focusClient + first Branch 4 round (2).
+            const probeWaitEnd = Date.now() + 5000;
+            while (Date.now() < probeWaitEnd) {
+              const cnt = await stuckPendingTab.eval("window.__swProbeCount");
+              if (cnt >= 2) break;
+              await sleep(25);
+            }
+            // Release ONLY bgOwnerTab while stuckPendingTab stays pending indefinitely.
+            await bgOwnerTab.eval("window.__releaseStartupLock()");
+            const bgClick = await bgClickPromise;
+            const stuckStillPending = await probeByRole("stuck-pending");
+            const bgReadyReplies = await bgOwnerTab.eval("window.__bgReadyReplies");
+            await activateOnly(bgOwnerTab, [page, demoTab, staleUseHereTab, bgOwnerTab, stuckPendingTab]);
+            const bgOpenedRoom =
+              !!bgClick &&
+              (await bgOwnerTab.waitFor(
+                (t) => t.split("\n")[0].includes("Test Lounge"),
+                "bgOwnerTab opens Test Lounge while focused tab stays pending",
+                25000,
+              ));
+            const bgClicks = await bgOwnerTab.eval("window.__swNoticeClicks");
+            const stuckClicks = await stuckPendingTab.eval("window.__swNoticeClicks");
+            const staleBgClicks = await staleUseHereTab.eval("window.__swNoticeClicks");
+            ok(
+              "when a background owner becomes ready while the focused tab stays pending, sw.js delivers at once (<= 2 probe rounds, focus=1, open=0)",
+              bgRes.held &&
+                stRes.held &&
+                stFirstPending &&
+                stuckStillPending?.pending === true &&
+                stuckStillPending?.owns === false &&
+                bgReadyReplies >= 1 &&
+                bgReadyReplies <= 2 &&
+                bgClick?.remaining === 0 &&
+                bgClick?.focusCalls === 1 &&
+                bgClick?.openWindowCalls === 0 &&
+                bgOpenedRoom &&
+                bgClicks === 1 &&
+                stuckClicks === 0 &&
+                staleBgClicks === 0,
+              `held=(${bgRes.held},${stRes.held}), first=${stFirstPending}, stuckStillPending=${stuckStillPending?.pending}, readyRounds=${bgReadyReplies}, actions(focus=${bgClick?.focusCalls},open=${bgClick?.openWindowCalls}), opened=${bgOpenedRoom}, clicks(bg=${bgClicks},stuck=${stuckClicks},stale=${staleBgClicks})`,
+            );
+          } finally {
+            if (stuckPendingTab) await stuckPendingTab.close().catch(() => {});
+            if (bgOwnerTab) await bgOwnerTab.close().catch(() => {});
+          }
+
+          const noClickDoubleAction =
+            clickActionLog.length >= 8 &&
+            clickActionLog.every((c) => !(c.focusCalls > 0 && c.openWindowCalls > 0) && c.focusCalls + c.openWindowCalls <= 1);
+          ok(
+            "no notificationclick ever calls both focus() and openWindow() (at most one window action per click)",
+            noClickDoubleAction,
+            JSON.stringify(clickActionLog),
+          );
         } finally {
           if (staleUseHereTab) await staleUseHereTab.close().catch(() => {});
         }
