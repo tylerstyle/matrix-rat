@@ -1,0 +1,418 @@
+//! Visual viewport tracking and grid dimension geometry (docs/WEB-PHASE-2.md §3, "The
+//! grid follows the visual viewport", §6).
+//!
+//! Mobile browsers (especially iOS Safari) open the soft keyboard over the page and shrink
+//! only `window.visualViewport` without firing a `window` `resize`. Pinning `body` to
+//! `--vv-width`, `--vv-height`, `--vv-top`, and `--vv-left` at normal scale (and dropping
+//! them while pinch-zoomed) keeps the grid, composer, and key bar above the keyboard.
+
+/// Scale deviation from `1.0` beyond which the page counts as pinch-zoomed and keeps its
+/// full layout size instead of shrinking the grid to the zoomed window.
+pub const ZOOM_EPSILON: f64 = 0.01;
+
+/// Fixed chrome heights (in CSS pixels) around `#term` inside `body`.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct ChromeHeights {
+    /// Top version/status bar (`#bar`).
+    pub top_bar: f64,
+    /// Key bar (`#keybar`), `0.0` when hidden.
+    pub key_bar: f64,
+    /// Step 15: native text field row (`0.0` until step 15 adds it).
+    pub text_field: f64,
+}
+
+impl ChromeHeights {
+    /// Total non-grid vertical chrome in CSS pixels, with negative components clamped to
+    /// `0.0`.
+    pub fn total(self) -> f64 {
+        self.top_bar.max(0.0) + self.key_bar.max(0.0) + self.text_field.max(0.0)
+    }
+}
+
+/// Snapshot of `window.visualViewport` fields, in CSS pixels.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VisualViewportMetrics {
+    pub width: f64,
+    pub height: f64,
+    pub offset_top: f64,
+    pub offset_left: f64,
+    pub scale: f64,
+}
+
+/// CSS custom property values for pinning `body` to the visual viewport (`--vv-width`,
+/// `--vv-height`, `--vv-top`, `--vv-left`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ViewportPin {
+    pub width: f64,
+    pub height: f64,
+    pub top: f64,
+    pub left: f64,
+}
+
+/// Decides how `body` should be pinned to `viewport`.
+///
+/// Returns `Some(ViewportPin)` at normal scale (`|scale - 1.0| <= ZOOM_EPSILON`), or
+/// `None` while pinch-zoomed or when any metric is non-finite or `width`/`height <= 0.0`
+/// (in which case the CSS custom properties are removed so `body` keeps its full layout
+/// size). Negative rubber-band offsets are clamped to `0.0`.
+pub fn viewport_pin(viewport: VisualViewportMetrics) -> Option<ViewportPin> {
+    if !viewport.width.is_finite()
+        || !viewport.height.is_finite()
+        || !viewport.offset_top.is_finite()
+        || !viewport.offset_left.is_finite()
+        || !viewport.scale.is_finite()
+    {
+        return None;
+    }
+    if viewport.width <= 0.0 || viewport.height <= 0.0 {
+        return None;
+    }
+    if (viewport.scale - 1.0).abs() > ZOOM_EPSILON {
+        return None;
+    }
+    Some(ViewportPin {
+        width: viewport.width,
+        height: viewport.height,
+        top: viewport.offset_top.max(0.0),
+        left: viewport.offset_left.max(0.0),
+    })
+}
+
+/// Whether transitioning from `before` to `after` changes the pinned container's width or
+/// height (or enters/leaves pinch-zoom) and therefore requires dispatching a `window`
+/// `resize` event so ratzilla re-measures `#term`.
+///
+/// Offset-only pans (`top` / `left` changed while `width` and `height` stayed equal)
+/// return `false` so ratzilla does not tear down the grid unnecessarily.
+pub fn size_changed(before: Option<ViewportPin>, after: Option<ViewportPin>) -> bool {
+    match (before, after) {
+        (None, None) => false,
+        (Some(prev), Some(next)) => prev.width != next.width || prev.height != next.height,
+        (Some(_), None) | (None, Some(_)) => true,
+    }
+}
+
+/// Computes the terminal grid dimensions `(columns, rows)` that fit inside a visual
+/// viewport of `(viewport_width, viewport_height)` after subtracting `chrome`, given a
+/// single cell's `(cell_width, cell_height)` in CSS pixels.
+///
+/// Matches ratzilla's `DomBackend::calculate_size` (`floor(available / cell)`, clamped to
+/// `0..=u16::MAX`). Returns `(0, 0)` if any dimension or chrome height is non-finite or
+/// if the viewport or cell size is non-positive. When `chrome` consumes the entire
+/// viewport height, `rows` is `0`.
+pub fn grid_size(
+    viewport_width: f64,
+    viewport_height: f64,
+    chrome: ChromeHeights,
+    cell_width: f64,
+    cell_height: f64,
+) -> (u16, u16) {
+    if !viewport_width.is_finite()
+        || !viewport_height.is_finite()
+        || !cell_width.is_finite()
+        || !cell_height.is_finite()
+        || !chrome.top_bar.is_finite()
+        || !chrome.key_bar.is_finite()
+        || !chrome.text_field.is_finite()
+    {
+        return (0, 0);
+    }
+    if viewport_width <= 0.0 || viewport_height <= 0.0 || cell_width <= 0.0 || cell_height <= 0.0 {
+        return (0, 0);
+    }
+    let avail_height = (viewport_height - chrome.total()).max(0.0);
+    let cols = (viewport_width / cell_width).floor();
+    let rows = (avail_height / cell_height).floor();
+    (clamp_u16(cols), clamp_u16(rows))
+}
+
+fn clamp_u16(value: f64) -> u16 {
+    if !value.is_finite() || value <= 0.0 {
+        0
+    } else if value >= f64::from(u16::MAX) {
+        u16::MAX
+    } else {
+        value as u16
+    }
+}
+
+/// How a single terminal cell's glyph spans columns in ratzilla's DOM grid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CellSpanKind {
+    /// Ordinary 1-cell glyph (ASCII, box drawing, half-blocks, braille spinner, etc.).
+    Normal,
+    /// Full-width 2-cell glyph (`unicode-width == 2`: standard emoji, CJK). Ratzilla
+    /// empties the following cell `x + 1`.
+    Wide,
+    /// Single-width supplementary-plane pictograph/emoji (e.g. `🖼` U+1F5BC without
+    /// U+FE0F) that `unicode-width` measures as 1 cell while Apple Color Emoji renders at
+    /// full 2-cell emoji width. Drawn across 2 cells when followed by a blank space.
+    WideOverSpace,
+}
+
+/// Classifies a ratatui cell symbol for DOM grid column locking.
+pub fn cell_span_kind(symbol: &str) -> CellSpanKind {
+    if symbol.len() <= 1 {
+        return CellSpanKind::Normal;
+    }
+    if matrix_rat_engine::engine::display_width(symbol) == 2 {
+        return CellSpanKind::Wide;
+    }
+    if symbol.chars().next().is_some_and(|ch| ch >= '\u{1F000}') {
+        return CellSpanKind::WideOverSpace;
+    }
+    CellSpanKind::Normal
+}
+
+/// Scale factor (`0.5..=1.0`) applied to 2-cell emoji/wide spans (`--mr-wide-scale`) so
+/// fallback emoji fonts wider or taller than two `MatrixRatMono` cells (such as Apple
+/// Color Emoji on iOS) fit cleanly inside `2 * cell_w × cell_h` without overflowing.
+pub fn wide_glyph_scale(cell_w: f32, cell_h: f32, glyph_w: f32, glyph_h: f32) -> f32 {
+    if !(cell_w.is_finite()
+        && cell_h.is_finite()
+        && glyph_w.is_finite()
+        && glyph_h.is_finite()
+        && cell_w > 0.0
+        && cell_h > 0.0
+        && glyph_w > 0.0
+        && glyph_h > 0.0)
+    {
+        return 1.0;
+    }
+    let sx = (cell_w * 2.0) / glyph_w;
+    let sy = cell_h / glyph_h;
+    sx.min(sy).clamp(0.5, 1.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CELL_W: f64 = 9.0;
+    const CELL_H: f64 = 18.0;
+
+    fn vv(
+        width: f64,
+        height: f64,
+        offset_top: f64,
+        offset_left: f64,
+        scale: f64,
+    ) -> VisualViewportMetrics {
+        VisualViewportMetrics {
+            width,
+            height,
+            offset_top,
+            offset_left,
+            scale,
+        }
+    }
+
+    #[test]
+    fn grid_size_computes_columns_and_rows_with_and_without_chrome() {
+        let desktop = ChromeHeights {
+            top_bar: 20.0,
+            key_bar: 0.0,
+            text_field: 0.0,
+        };
+        // 1280 / 9 = 142.22 -> 142 cols; (800 - 20) / 18 = 43.33 -> 43 rows.
+        assert_eq!(grid_size(1280.0, 800.0, desktop, CELL_W, CELL_H), (142, 43));
+
+        // Phone portrait with top bar (20 px) + key bar (44 px).
+        let phone = ChromeHeights {
+            top_bar: 20.0,
+            key_bar: 44.0,
+            text_field: 0.0,
+        };
+        // 390 / 9 = 43.33 -> 43 cols; (844 - 64) / 18 = 43.33 -> 43 rows.
+        assert_eq!(grid_size(390.0, 844.0, phone, CELL_W, CELL_H), (43, 43));
+        // Soft keyboard opens, shrinking visual viewport height to 440 px:
+        // (440 - 64) / 18 = 20.88 -> 20 rows (fewer rows, still room for messages + composer).
+        assert_eq!(grid_size(390.0, 440.0, phone, CELL_W, CELL_H), (43, 20));
+
+        // With step 15's text field (52 px) added: (440 - 116) / 18 = 18.0 -> 18 rows.
+        let with_field = ChromeHeights {
+            text_field: 52.0,
+            ..phone
+        };
+        assert_eq!(
+            grid_size(390.0, 440.0, with_field, CELL_W, CELL_H),
+            (43, 18)
+        );
+    }
+
+    #[test]
+    fn grid_size_guards_invalid_and_extreme_dimensions() {
+        let chrome = ChromeHeights {
+            top_bar: 20.0,
+            key_bar: 44.0,
+            text_field: 0.0,
+        };
+        // Chrome taller than the viewport leaves 0 rows, not underflow or panic.
+        assert_eq!(grid_size(390.0, 50.0, chrome, CELL_W, CELL_H), (43, 0));
+        assert_eq!(grid_size(390.0, 64.0, chrome, CELL_W, CELL_H), (43, 0));
+
+        // Zero, negative, NaN and infinite viewport or cell sizes return (0, 0).
+        for (vw, vh, cw, ch) in [
+            (0.0, 800.0, CELL_W, CELL_H),
+            (800.0, 0.0, CELL_W, CELL_H),
+            (-10.0, 800.0, CELL_W, CELL_H),
+            (800.0, -10.0, CELL_W, CELL_H),
+            (800.0, 600.0, 0.0, CELL_H),
+            (800.0, 600.0, CELL_W, 0.0),
+            (800.0, 600.0, -1.0, CELL_H),
+            (f64::NAN, 600.0, CELL_W, CELL_H),
+            (800.0, f64::INFINITY, CELL_W, CELL_H),
+            (800.0, 600.0, f64::NAN, CELL_H),
+            (800.0, 600.0, CELL_W, f64::INFINITY),
+        ] {
+            assert_eq!(grid_size(vw, vh, chrome, cw, ch), (0, 0));
+        }
+
+        // Non-finite chrome heights return (0, 0); negative chrome components clamp to 0.
+        assert_eq!(
+            grid_size(
+                800.0,
+                600.0,
+                ChromeHeights {
+                    top_bar: f64::NAN,
+                    ..chrome
+                },
+                CELL_W,
+                CELL_H,
+            ),
+            (0, 0)
+        );
+        assert_eq!(
+            grid_size(
+                90.0,
+                180.0,
+                ChromeHeights {
+                    top_bar: -20.0,
+                    key_bar: 0.0,
+                    text_field: 0.0,
+                },
+                CELL_W,
+                CELL_H,
+            ),
+            (10, 10)
+        );
+
+        // Huge viewports saturate at u16::MAX rather than wrapping.
+        assert_eq!(
+            grid_size(1e9, 1e9, ChromeHeights::default(), 1.0, 1.0),
+            (u16::MAX, u16::MAX)
+        );
+    }
+
+    #[test]
+    fn viewport_pin_follows_normal_scale_and_drops_while_pinch_zoomed() {
+        let normal = viewport_pin(vv(390.0, 440.0, 24.0, 0.0, 1.0));
+        assert_eq!(
+            normal,
+            Some(ViewportPin {
+                width: 390.0,
+                height: 440.0,
+                top: 24.0,
+                left: 0.0,
+            })
+        );
+        // Tiny sub-percent scale jitter stays pinned.
+        assert!(viewport_pin(vv(390.0, 440.0, 0.0, 0.0, 1.005)).is_some());
+        assert!(viewport_pin(vv(390.0, 440.0, 0.0, 0.0, 0.995)).is_some());
+
+        // Pinch-zoomed in or out drops the pin so body keeps full layout size.
+        assert_eq!(viewport_pin(vv(195.0, 422.0, 100.0, 50.0, 2.0)), None);
+        assert_eq!(viewport_pin(vv(500.0, 900.0, 0.0, 0.0, 0.8)), None);
+
+        // Negative rubber-band offsets clamp to 0.
+        assert_eq!(
+            viewport_pin(vv(390.0, 844.0, -12.0, -4.0, 1.0)),
+            Some(ViewportPin {
+                width: 390.0,
+                height: 844.0,
+                top: 0.0,
+                left: 0.0,
+            })
+        );
+
+        // Non-finite or non-positive metrics drop the pin.
+        assert_eq!(viewport_pin(vv(0.0, 844.0, 0.0, 0.0, 1.0)), None);
+        assert_eq!(viewport_pin(vv(390.0, 0.0, 0.0, 0.0, 1.0)), None);
+        assert_eq!(viewport_pin(vv(390.0, f64::NAN, 0.0, 0.0, 1.0)), None);
+        assert_eq!(viewport_pin(vv(390.0, 844.0, 0.0, 0.0, f64::NAN)), None);
+    }
+
+    #[test]
+    fn size_changed_ignores_offset_only_scroll_and_flags_size_or_zoom_changes() {
+        let base = ViewportPin {
+            width: 390.0,
+            height: 844.0,
+            top: 0.0,
+            left: 0.0,
+        };
+        let full = Some(base);
+        let panned = Some(ViewportPin {
+            top: 40.0,
+            left: 10.0,
+            ..base
+        });
+        let keyboard_open = Some(ViewportPin {
+            height: 440.0,
+            ..base
+        });
+        let rotated = Some(ViewportPin {
+            width: 844.0,
+            height: 390.0,
+            top: 0.0,
+            left: 0.0,
+        });
+
+        assert!(!size_changed(full, panned));
+        assert!(size_changed(full, keyboard_open));
+        assert!(size_changed(full, rotated));
+        assert!(size_changed(full, None));
+        assert!(!size_changed(None, None));
+        assert!(size_changed(None, full));
+    }
+
+    #[test]
+    fn cell_span_kind_classifies_ascii_wide_braille_and_pictographs() {
+        assert_eq!(cell_span_kind(""), CellSpanKind::Normal);
+        assert_eq!(cell_span_kind(" "), CellSpanKind::Normal);
+        assert_eq!(cell_span_kind("a"), CellSpanKind::Normal);
+        assert_eq!(cell_span_kind("│"), CellSpanKind::Normal);
+        assert_eq!(cell_span_kind("▀"), CellSpanKind::Normal);
+        assert_eq!(cell_span_kind("⠋"), CellSpanKind::Normal);
+        assert_eq!(cell_span_kind("—"), CellSpanKind::Normal);
+        assert_eq!(cell_span_kind("←"), CellSpanKind::Normal);
+
+        assert_eq!(cell_span_kind("😀"), CellSpanKind::Wide);
+        assert_eq!(cell_span_kind("📎"), CellSpanKind::Wide);
+        assert_eq!(cell_span_kind("🙂"), CellSpanKind::Wide);
+        assert_eq!(cell_span_kind("🔒"), CellSpanKind::Wide);
+        assert_eq!(cell_span_kind("你"), CellSpanKind::Wide);
+        assert_eq!(cell_span_kind("好"), CellSpanKind::Wide);
+        assert_eq!(cell_span_kind("☰"), CellSpanKind::Wide);
+
+        // U+1F5BC FRAMED PICTURE (without U+FE0F): unicode-width is 1, while Apple Color
+        // Emoji renders it at full 2-cell emoji width.
+        assert_eq!(cell_span_kind("🖼"), CellSpanKind::WideOverSpace);
+    }
+
+    #[test]
+    fn wide_glyph_scale_fits_oversized_emoji_without_upscaling() {
+        // Emoji already fits inside 2 cells -> 1.0 (no shrink or upscale).
+        assert_eq!(wide_glyph_scale(9.0, 18.0, 18.0, 18.0), 1.0);
+        assert_eq!(wide_glyph_scale(9.0, 18.0, 14.0, 15.0), 1.0);
+
+        // Apple Color Emoji wider and taller than 2 cells (9.03x17.5 -> 20.5x21.0):
+        // min(18.06 / 20.5 = 0.881, 17.5 / 21.0 = 0.8333) -> 0.8333.
+        let ios = wide_glyph_scale(9.03, 17.5, 20.5, 21.0);
+        assert!((ios - (17.5 / 21.0)).abs() < 1e-4, "ios scale={ios}");
+
+        // Extreme outlier clamps at 0.5; invalid inputs return 1.0.
+        assert_eq!(wide_glyph_scale(9.0, 18.0, 60.0, 60.0), 0.5);
+        assert_eq!(wide_glyph_scale(0.0, 18.0, 20.0, 20.0), 1.0);
+        assert_eq!(wide_glyph_scale(9.0, f32::NAN, 20.0, 20.0), 1.0);
+    }
+}

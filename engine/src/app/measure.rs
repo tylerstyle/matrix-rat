@@ -64,7 +64,11 @@ fn parts(m: &Message) -> [(&'static str, usize); 12] {
             }
             _ => 0,
         };
-        s(&image.key) + s(&image.name) + image.caption.as_ref().map_or(0, s) + source
+        s(&image.key)
+            + s(&image.name)
+            + image.caption.as_ref().map_or(0, s)
+            + image.mime.as_ref().map_or(0, s)
+            + source
     });
     let file = m.file.as_ref().map_or(0, |file| {
         s(&file.key)

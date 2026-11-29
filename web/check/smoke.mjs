@@ -14,12 +14,12 @@
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { deflateSync } from "node:zlib";
 
 const [pageUrl, debugPort, shotsArg, sessionUrl] = process.argv.slice(2);
 const shots = shotsArg || "";
 const fixturesDir = process.env.SMOKE_FIXTURES || "";
 const downloadsDir = process.env.SMOKE_DOWNLOADS || "";
-const downloadDemoUrl = process.env.SMOKE_DOWNLOAD_URL || "";
 const DEBUG = `http://127.0.0.1:${debugPort}`;
 const results = [];
 const consoleLines = [];
@@ -31,10 +31,88 @@ let cut = false;
 // the addresses of all its requests, to look for secrets in.
 const networkLines = [];
 const networkUrls = [];
+// What must never appear on the console (`secrets`), nor in an address asked for
+// (`hidden`, secrets other than account/device IDs which Matrix API paths name).
+const secrets = [];
+const hidden = [];
+const secret = (...values) => {
+  secrets.push(...values);
+  hidden.push(...values);
+};
 
 function ok(step, pass, detail = "") {
   results.push({ step, pass });
   console.log(`${pass ? "PASS" : "FAIL"}  ${step}${detail ? "  (" + detail + ")" : ""}`);
+}
+// Redacts Matrix identifiers (user, room, alias, event, session, device, media IDs) from
+// browser network-error paths before they are logged or stored.
+function sanitizeNetworkPath(pathname) {
+  const parts = pathname.split("/");
+  let inMediaTail = false;
+  return parts
+    .map((seg, i) => {
+      if (!seg) return seg;
+      if (inMediaTail) return "…";
+      const prev = i >= 1 ? parts[i - 1] : "";
+      const prev2 = i >= 2 ? parts[i - 2] : "";
+      const prev3 = i >= 3 ? parts[i - 3] : "";
+      // Every segment after /media/<kind>/ or /media/<ver>/<kind>/ (server + media id + filename).
+      if (
+        (prev2 === "media" || prev3 === "media") &&
+        /^(thumbnail|download|preview_url)$/.test(prev)
+      ) {
+        inMediaTail = true;
+        return "…";
+      }
+      if (/^(user|rooms|profile|devices|join|event|context|relations|redact)$/.test(prev)) {
+        return "…";
+      }
+      if (
+        (prev2 === "directory" && prev === "room") ||
+        prev2 === "state" ||
+        (prev2 === "room_keys" && prev === "keys") ||
+        (prev3 === "room_keys" && prev2 === "keys") ||
+        prev2 === "receipt" ||
+        prev2 === "send"
+      ) {
+        return "…";
+      }
+      // Every segment containing Matrix sigils (@ ! # $ :) or their percent-encoded forms.
+      if (/[@!#$:]|%(?:40|21|23|24|3a)/i.test(seg)) {
+        return "…";
+      }
+      return seg;
+    })
+    .join("/");
+}
+// Self-test for `sanitizeNetworkPath`: representative Matrix paths must never print IDs.
+{
+  const cases = [
+    ["/_matrix/client/v3/join/!secretRoom:localhost", ["secretRoom", "localhost"]],
+    ["/_matrix/client/v3/join/%23secretAlias%3Alocalhost", ["secretAlias", "localhost"]],
+    ["/_matrix/client/v3/directory/room/%23pubAlias%3Alocalhost", ["pubAlias", "localhost"]],
+    ["/_matrix/client/v3/room_keys/keys/!secretRoom:localhost/sessKey999", ["secretRoom", "sessKey999"]],
+    ["/_matrix/client/v3/pushrules/global/room/!secretRoom:localhost", ["secretRoom", "localhost"]],
+    ["/_matrix/client/v3/rooms/!r1:localhost/event/$evSecret1", ["r1", "evSecret1"]],
+    ["/_matrix/client/v3/rooms/!r1:localhost/context/$evSecret2", ["r1", "evSecret2"]],
+    ["/_matrix/client/v3/rooms/!r1:localhost/relations/$evSecret3", ["r1", "evSecret3"]],
+    ["/_matrix/client/v3/rooms/!r1:localhost/receipt/m.read/$evSecret4", ["r1", "evSecret4"]],
+    ["/_matrix/client/v3/rooms/!r1:localhost/redact/$evSecret5/txnSecret", ["r1", "evSecret5"]],
+    ["/_matrix/client/v3/rooms/!r1:localhost/send/m.room.message/txnSecret6", ["r1", "txnSecret6"]],
+    ["/_matrix/client/v3/rooms/!r1:localhost/state/m.room.member/%40alice%3Alocalhost", ["r1", "alice"]],
+    ["/_matrix/client/v1/media/thumbnail/mediahost.test/secretMediaId42", ["mediahost.test", "secretMediaId42"]],
+    ["/_matrix/media/v3/download/mediahost.test/secretMediaId99/secret.png", ["mediahost.test", "secretMediaId99", "secret.png"]],
+  ];
+  const leaked = [];
+  for (const [input, forbidden] of cases) {
+    const cleaned = sanitizeNetworkPath(input);
+    for (const token of forbidden) {
+      if (cleaned.includes(token)) leaked.push(`${input} -> ${cleaned} (leaked ${token})`);
+    }
+  }
+  ok("network-log path sanitizer redacts Matrix user, room, alias, event, session and media IDs",
+    leaked.length === 0,
+    leaked.length ? leaked.join("; ") : `${cases.length} paths checked`);
 }
 function info(text) {
   console.log(`      ${text}`);
@@ -99,8 +177,8 @@ ws.onmessage = (message) => {
     const url = entry.url;
     const pathname = url?.startsWith("http") ? new URL(url).pathname : "";
     if (entry.source === "network") {
-      // The Matrix API's paths name the account, its rooms and devices: not printed.
-      const shown = pathname.replace(/\/(user|rooms|profile|devices)\/[^/]+/g, "/$1/…");
+      // Matrix API paths carry user, room, alias, event, session, device and media IDs: redact them.
+      const shown = sanitizeNetworkPath(pathname);
       networkLines.push({ level: entry.level, text: entry.text, path: shown, offline: cut });
       consoleLines.push(`${mark}[network ${entry.level}] ${entry.text} (${shown})`);
     } else {
@@ -174,8 +252,8 @@ async function evalInWorker(browserContextId, urlPrefix, expression) {
 // a check of the worker fails.
 const versionStates = new Map();
 const workerLog = [];
-// SMOKE_ONLY=<part>: only that part (plain, demo, touch, framed, scheme, session, links,
-// files, download, worker).
+// SMOKE_ONLY=<part>: only that part (plain, leftovers, demo, touch, keybar, viewport,
+// field, framed, scheme, session, leftovers-live, avatars, links, files, worker).
 const only = process.env.SMOKE_ONLY || null;
 const part = (name) => !only || only === name;
 function send(method, params = {}, sessionId) {
@@ -227,8 +305,8 @@ class Page {
   cmd(method, params = {}) {
     return send(method, params, this.sessionId);
   }
-  size(width, height) {
-    return this.cmd("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: false });
+  size(width, height, mobile = false) {
+    return this.cmd("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile });
   }
   scheme(value) {
     return this.cmd("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value }] });
@@ -274,12 +352,188 @@ class Page {
   geometry() {
     return this.eval(`(() => { const g = ${GRID}; const t = document.getElementById('term').getBoundingClientRect();
       const bar = document.getElementById('bar').getBoundingClientRect();
+      const body = document.body.getBoundingClientRect();
+      const fld = document.getElementById('field');
+      const fldVisible = !!fld && !fld.hidden;
+      const fldOverlay = fldVisible && fld.classList.contains('mr-field-overlay');
+      const fldRect = fldVisible ? fld.getBoundingClientRect() : null;
       const row = g?.firstElementChild; const cell = row?.firstElementChild?.getBoundingClientRect();
       const last = g?.lastElementChild?.getBoundingClientRect();
       return { rows: g ? g.children.length : 0, columns: row ? row.children.length : 0,
         cellW: cell?.width ?? 0, cellH: cell?.height ?? 0, lastBottom: last?.bottom ?? 0,
         rowRight: row ? row.lastElementChild.getBoundingClientRect().right : 0,
-        term: { top: t.top, bottom: t.bottom, left: t.left, right: t.right }, barBottom: bar.bottom }; })()`);
+        term: { top: t.top, bottom: t.bottom, left: t.left, right: t.right }, barBottom: bar.bottom,
+        bodyBottom: body.bottom,
+        hasHtmlKeybar: document.getElementById('keybar') !== null,
+        field: fldRect ? { top: fldRect.top, bottom: fldRect.bottom, left: fldRect.left,
+          width: fldRect.width, height: fldRect.height, overlay: fldOverlay } : null }; })()`);
+  }
+  fieldState() {
+    return this.eval(`(() => {
+      const f = document.getElementById('field');
+      const ta = document.getElementById('field-text');
+      const sec = document.getElementById('field-secret');
+      const send = document.getElementById('field-send');
+      const fs = f ? getComputedStyle(f) : null;
+      const fr = f && !f.hidden ? f.getBoundingClientRect() : null;
+      return {
+        visible: !!f && !f.hidden,
+        overlay: !!f && f.classList.contains('mr-field-overlay'),
+        overlayFocused: !!f && f.classList.contains('mr-field-focused'),
+        opacity: fs?.opacity ?? "",
+        pointerEvents: fs?.pointerEvents ?? "",
+        height: fr ? fr.height : 0,
+        rect: fr ? { left: fr.left, top: fr.top, right: fr.right, bottom: fr.bottom, width: fr.width, height: fr.height } : null,
+        activeId: document.activeElement?.id ?? "",
+        ta: ta ? {
+          hidden: ta.hidden,
+          disabled: ta.disabled,
+          value: ta.value,
+          placeholder: ta.getAttribute('placeholder'),
+          enterHint: ta.getAttribute('enterkeyhint'),
+          fontSize: getComputedStyle(ta).fontSize,
+        } : null,
+        sec: sec ? {
+          hidden: sec.hidden,
+          disabled: sec.disabled,
+          type: sec.type,
+          autocomplete: sec.getAttribute('autocomplete'),
+          autocorrect: sec.getAttribute('autocorrect'),
+          autocapitalize: sec.getAttribute('autocapitalize'),
+          spellcheck: sec.getAttribute('spellcheck'),
+          enterHint: sec.getAttribute('enterkeyhint'),
+          valueLen: sec.value.length,
+          fontSize: getComputedStyle(sec).fontSize,
+        } : null,
+        send: send ? {
+          text: send.textContent,
+          disabled: send.disabled,
+          visible: getComputedStyle(send).display !== 'none',
+        } : null,
+      };
+    })()`);
+  }
+  async pressSend(touchId = null) {
+    const pt = await this.eval(`(() => {
+      const b = document.getElementById('field-send');
+      if (!b || b.hidden || getComputedStyle(b).display === 'none') return null;
+      const r = b.getBoundingClientRect();
+      return r.width > 0 && r.height > 0 ? [r.left + r.width / 2, r.top + r.height / 2] : null;
+    })()`);
+    if (pt) {
+      if (touchId !== null) {
+        await this.tap(pt[0], pt[1], touchId);
+      } else {
+        await this.click(pt[0], pt[1]);
+      }
+      return;
+    }
+    await this.pressBar("submit", touchId);
+  }
+  gridCursor() {
+    return this.eval(`(() => {
+      const g = ${GRID}; if (!g) return null;
+      const marked = [...g.querySelectorAll('span.mr-cursor')];
+      if (marked.length !== 1) return { count: marked.length, x: -1, y: -1, text: '' };
+      const span = marked[0];
+      const row = span.parentElement;
+      const y = [...g.children].indexOf(row);
+      const x = [...row.children].indexOf(span);
+      return { count: 1, x, y, text: span.textContent || '' };
+    })()`);
+  }
+  keybarState() {
+    return this.eval(`(() => {
+      const g = ${GRID};
+      const hasHtml = document.getElementById('keybar') !== null;
+      if (!g) return { hasHtml, visible: false, row: -1, rows: 0, aboveComposer: false, aboveStatus: false, keys: {}, ctrl: null, alt: null, submit: null, line: '' };
+      const rows = [...g.children];
+      const rowText = (r) => [...rows[r].children].map(s => s.textContent || ' ').join('');
+      let found = -1;
+      let line = '';
+      for (let r = rows.length - 1; r >= 0; r--) {
+        const t = rowText(r);
+        if (t.includes('Esc') && t.includes('Tab') && t.includes('Ctrl') && t.includes('Alt') && t.includes('☰')) {
+          found = r;
+          line = t;
+          break;
+        }
+      }
+      if (found < 0) {
+        return { hasHtml, visible: false, row: -1, rows: rows.length, aboveComposer: false, aboveStatus: false, keys: {}, ctrl: null, alt: null, submit: null, line: '' };
+      }
+      const cells = [...rows[found].children];
+      const centerOf = (start, len) => {
+        const a = cells[start].getBoundingClientRect();
+        const b = cells[Math.min(start + len - 1, cells.length - 1)].getBoundingClientRect();
+        return [(a.left + b.right) / 2, (a.top + a.bottom) / 2];
+      };
+      const tokens = [
+        ['esc', 'Esc', 3], ['tab', 'Tab', 3], ['ctrl', 'Ctrl', 4], ['alt', 'Alt', 3],
+        ['left', '←', 1], ['up', '↑', 1], ['down', '↓', 1], ['right', '→', 1], ['palette', '☰', 2],
+      ];
+      const keys = {};
+      const cols = {};
+      let pos = 0;
+      for (const [id, tok, len] of tokens) {
+        const idx = line.indexOf(tok, pos);
+        if (idx >= 0) {
+          cols[id] = idx;
+          keys[id] = centerOf(idx, len);
+          pos = idx + len;
+        }
+      }
+      const styleAt = (c) => {
+        const st = getComputedStyle(cells[c]);
+        return { bg: st.backgroundColor, fg: st.color, dec: st.textDecorationLine };
+      };
+      const escStyle = cols.esc !== undefined ? styleAt(cols.esc) : null;
+      const classify = (c) => {
+        if (c === undefined || !escStyle) return null;
+        const st = styleAt(c);
+        if (st.dec.includes('underline')) return { state: 'locked', ...st };
+        if (st.bg !== escStyle.bg) return { state: 'latched', ...st };
+        return { state: 'off', ...st };
+      };
+      let submit = null;
+      const afterPal = (cols.palette ?? pos) + 2;
+      const rest = line.slice(afterPal).trim();
+      if (rest.length > 0) {
+        const subCol = line.indexOf(rest, afterPal);
+        if (subCol >= 0) {
+          keys.submit = centerOf(subCol, rest.length);
+          const subStyle = styleAt(subCol);
+          const gapCol = Math.min(afterPal, cells.length - 1);
+          const rowBg = styleAt(gapCol).bg;
+          submit = { label: rest, enabled: subStyle.bg !== rowBg, bg: subStyle.bg, fg: subStyle.fg, rowBg };
+        }
+      }
+      const nextLine = found + 1 < rows.length ? rowText(found + 1) : '';
+      return {
+        hasHtml,
+        visible: true,
+        row: found,
+        rows: rows.length,
+        aboveComposer: nextLine.includes('3 Message') || nextLine.includes('3 Thread reply'),
+        aboveStatus: found === rows.length - 2,
+        keys,
+        esc: escStyle,
+        ctrl: classify(cols.ctrl),
+        alt: classify(cols.alt),
+        submit,
+        line: line.trimEnd(),
+      };
+    })()`);
+  }
+  async pressBar(dataKey, touchId = null) {
+    const kb = await this.keybarState();
+    const pt = kb.keys?.[dataKey];
+    if (!pt) throw new Error(`grid keybar key ${dataKey} not visible (line=${JSON.stringify(kb.line)})`);
+    if (touchId !== null) {
+      await this.tap(pt[0], pt[1], touchId);
+    } else {
+      await this.click(pt[0], pt[1]);
+    }
   }
   async waitGeometry(predicate, timeout = 10000) {
     const end = Date.now() + timeout;
@@ -460,22 +714,24 @@ if (part("plain")) {
     iss_required: false, typed_homeserver: "typed.example.net" });
   const cache = JSON.stringify({
     [`https://account.example.org/ https://matrix.example.org/ ${redirect}`]: "01SMOKECLIENT" });
-  const underWay = async (query) => {
-    await page.eval(`(() => { sessionStorage.setItem('mr.oauth.pending', ${JSON.stringify(pending("5tate"))});
+  // Each case a login of its own, as real ones are: a login taken stays marked as such
+  // (mr.oauth.under_way), and an answer with its state finishes nothing.
+  const underWay = async (query, state) => {
+    await page.eval(`(() => { sessionStorage.setItem('mr.oauth.pending', ${JSON.stringify(pending(state))});
       localStorage.setItem('mr.oauth.clients', ${JSON.stringify(cache)}); return true; })()`);
     await page.navigate(new URL(query, pageUrl).href);
   };
 
   // The answer of another login (its state): refused, without a request.
-  await underWay("?code=c0de&state=0ther");
+  await underWay("?code=c0de&state=0ther", "5tate1");
   ok("an answer whose state is not the login's is refused",
     await page.waitText("is not for the login"));
   // The answer names another account service (RFC 9207's iss): refused, without a request.
-  await underWay(`?code=c0de&state=5tate&iss=${encodeURIComponent("https://other.example/")}`);
+  await underWay(`?code=c0de&state=5tate2&iss=${encodeURIComponent("https://other.example/")}`, "5tate2");
   ok("an answer from another account service (iss) is refused",
     await page.waitText("not from the"));
   // The account service said no (error=access_denied, the right state).
-  await underWay("?error=access_denied&state=5tate");
+  await underWay("?error=access_denied&state=5tate3", "5tate3");
   ok("error=access_denied is named", await page.waitText("not completed (access_denied)"));
   ok("the homeserver typed for it is on the login screen again",
     (await page.text()).includes("typed.example.net"));
@@ -483,11 +739,125 @@ if (part("plain")) {
   ok("the login under way is taken once; the client id stays", !after.pending && after.clients !== null);
   // No answer at all (Back, or a reload on the account service's page): the login did
   // not come back, and its client id goes.
-  await underWay("");
+  await underWay("", "5tate4");
   ok("a login that did not come back is named", await page.waitText("did not come back"));
   after = await page.eval(KEPT);
   ok("and its client id is dropped from the cache", !after.pending && after.clients === null);
   await page.screenshot("1-not-back.png");
+}
+
+// --- 1b. The test build's leftovers (step 19): offline / refused / corrupt ----------
+
+if (part("leftovers")) {
+  const openDb = (name) => `new Promise((resolve, reject) => {
+    const req = indexedDB.open(${JSON.stringify(name)}, 1);
+    req.onsuccess = () => { req.result.close(); resolve(true); };
+    req.onerror = () => reject(req.error);
+  })`;
+
+  // Seed on the origin via ?demo (which does not run session cleanup), then open plain pageUrl.
+  const page = await Page.open("leftovers", demoUrl);
+  await page.waitText("Rooms");
+
+  const refusedToken = "mrw-secret-refused-token-19";
+  const refusedPass = "mrw-secret-refused-passphrase-19";
+  const refusedOauth = "mrw-secret-refused-oauth-19";
+  const refusedStore = "mrw-leftover-test";
+  const refusedHost = "evil.leftover.invalid";
+  secret(refusedToken, refusedPass, refusedOauth, refusedStore, refusedHost);
+  secrets.push("OLDTESTDEV");
+
+  const seededSession = JSON.stringify({
+    homeserver: `http://${refusedHost}/`,
+    store: refusedStore,
+    auth: {
+      kind: "password",
+      session: {
+        user_id: "@old:evil.leftover.invalid",
+        device_id: "OLDTESTDEV",
+        access_token: refusedToken,
+      },
+    },
+  });
+  await page.eval(`(async () => {
+    localStorage.setItem('mrw.session', ${JSON.stringify(seededSession)});
+    localStorage.setItem('mrw.passphrase', ${JSON.stringify(refusedPass)});
+    localStorage.setItem('mrw.oauth', ${JSON.stringify(refusedOauth)});
+    sessionStorage.setItem('mrw.oauth', ${JSON.stringify(refusedOauth)});
+    localStorage.setItem('mr.config', 'theme = "default"\\n');
+    localStorage.setItem('mr.keep', 'sentinel-keep');
+    await ${openDb(refusedStore)};
+    await ${openDb(`${refusedStore}::matrix-sdk-crypto`)};
+    await ${openDb(`backup-${refusedStore}-1764300000000`)};
+    await ${openDb("mr-keep-test")};
+    return true;
+  })()`);
+
+  const urlsBefore = networkUrls.length;
+  await page.navigate(pageUrl);
+  const loginShown = await page.waitText("Log in to Matrix");
+  const afterRefused = await page.eval(`(async () => {
+    const dbs = (await indexedDB.databases()).map((d) => d.name);
+    return {
+      mrwSession: localStorage.getItem('mrw.session'),
+      mrwPass: localStorage.getItem('mrw.passphrase'),
+      mrwLocalOauth: localStorage.getItem('mrw.oauth'),
+      mrwSessionOauth: sessionStorage.getItem('mrw.oauth'),
+      mrConfig: localStorage.getItem('mr.config'),
+      mrKeep: localStorage.getItem('mr.keep'),
+      mrwDbs: dbs.filter((n) => n.startsWith('mrw-') || n.startsWith('backup-mrw-')),
+      hasMrKeepDb: dbs.includes('mr-keep-test'),
+    };
+  })()`);
+  const contactedRefused = networkUrls.slice(urlsBefore).some((u) => u.includes(refusedHost));
+  ok("test build leftovers (refused http homeserver): mrw.* and mrw-* deleted, mr.* and mr-* kept, no logout sent",
+    loginShown &&
+    afterRefused.mrwSession === null &&
+    afterRefused.mrwPass === null &&
+    afterRefused.mrwLocalOauth === null &&
+    afterRefused.mrwSessionOauth === null &&
+    afterRefused.mrwDbs.length === 0 &&
+    afterRefused.mrConfig === 'theme = "default"\n' &&
+    afterRefused.mrKeep === "sentinel-keep" &&
+    afterRefused.hasMrKeepDb &&
+    !contactedRefused &&
+    consoleLines.some((l) => l.includes("matrix-rat: skipped logging out the test build's device (homeserver refused)")) &&
+    consoleLines.some((l) => l.includes("matrix-rat: removed the test build's leftovers")),
+    `mrwDbs=${afterRefused.mrwDbs.length}, mrKeepDb=${afterRefused.hasMrKeepDb}, contacted=${contactedRefused}`);
+
+  // Corrupt mrw.session JSON: still deletes every mrw.* key and mrw-* database while keeping mr.*.
+  await page.eval(`(async () => {
+    localStorage.setItem('mrw.session', '{not valid json');
+    localStorage.setItem('mrw.passphrase', 'corrupt-pass');
+    sessionStorage.setItem('mrw.oauth', 'corrupt-oauth');
+    await ${openDb("mrw-corrupt-test")};
+    return true;
+  })()`);
+  await page.navigate(pageUrl);
+  const loginAfterCorrupt = await page.waitText("Log in to Matrix");
+  const afterCorrupt = await page.eval(`(async () => {
+    const dbs = (await indexedDB.databases()).map((d) => d.name);
+    return {
+      mrwSession: localStorage.getItem('mrw.session'),
+      mrwPass: localStorage.getItem('mrw.passphrase'),
+      mrwSessionOauth: sessionStorage.getItem('mrw.oauth'),
+      mrConfig: localStorage.getItem('mr.config'),
+      mrKeep: localStorage.getItem('mr.keep'),
+      mrwDbs: dbs.filter((n) => n.startsWith('mrw-') || n.startsWith('backup-mrw-')),
+      hasMrKeepDb: dbs.includes('mr-keep-test'),
+    };
+  })()`);
+  ok("test build leftovers (corrupt mrw.session): mrw.* and mrw-* deleted, mr.* and mr-* kept",
+    loginAfterCorrupt &&
+    afterCorrupt.mrwSession === null &&
+    afterCorrupt.mrwPass === null &&
+    afterCorrupt.mrwSessionOauth === null &&
+    afterCorrupt.mrwDbs.length === 0 &&
+    afterCorrupt.mrConfig === 'theme = "default"\n' &&
+    afterCorrupt.mrKeep === "sentinel-keep" &&
+    afterCorrupt.hasMrKeepDb,
+    `mrwDbs=${afterCorrupt.mrwDbs.length}, mrKeepDb=${afterCorrupt.hasMrKeepDb}`);
+  await page.close();
 }
 
 // --- 2. The demo: drawn, keys, a click, the wheel, a resize, the title -------------
@@ -501,8 +871,39 @@ if (part("demo")) {
   ok("?demo: the top bar names the version", /^matrix-rat \d+\.\d+\.\d+$/.test(bar), bar);
   const overlay = await page.overlay();
   ok("?demo: no overlay", !overlay.shown);
+  const desktopBar = await page.keybarState();
+  ok("?demo (fine pointer): no HTML #keybar and grid key bar hidden by default",
+    desktopBar.hasHtml === false && desktopBar.visible === false);
   const fontOk = await page.eval("document.fonts.check('15px MatrixRatMono') && document.fonts.check('bold 15px MatrixRatMono')");
   ok("the bundled font is loaded, regular and bold", fontOk === true);
+
+  // Visible text cursor in the browser grid (CSS class mr-cursor, moves with Left/Right,
+  // hides when Help has focus, shows in modal line fields).
+  await page.type("abcd");
+  await page.waitText("abcd");
+  await sleep(80);
+  const cEnd = await page.gridCursor();
+  await page.key("ArrowLeft", "ArrowLeft", 37);
+  await page.key("ArrowLeft", "ArrowLeft", 37);
+  await sleep(80);
+  const cLeft = await page.gridCursor();
+  await page.key("ArrowRight", "ArrowRight", 39);
+  await sleep(80);
+  const cRight = await page.gridCursor();
+  await page.key("F1", "F1", 112);
+  await page.waitText("This help");
+  await sleep(80);
+  const cHelp = await page.gridCursor();
+  await page.key("Escape", "Escape", 27);
+  await page.waitGone("This help");
+  await page.key("c", "KeyC", 67, 2);
+  await page.waitGone("abcd");
+  ok("visible text cursor (.mr-cursor) in grid follows Left/Right and hides in Help",
+    cEnd?.count === 1 && cLeft?.count === 1 && cRight?.count === 1 &&
+    cLeft.y === cEnd.y && cLeft.x === cEnd.x - 2 && cRight.x === cEnd.x - 1 &&
+    cHelp?.count === 0,
+    `end=(${cEnd?.x},${cEnd?.y}) left=(${cLeft?.x},${cLeft?.y}) right=(${cRight?.x},${cRight?.y}) help=${cHelp?.count}`);
+
   let title = await page.title();
   for (let i = 0; i < 50 && !/^matrix-rat \(\d+\)$/.test(title); i++) {
     await sleep(100);
@@ -731,6 +1132,118 @@ if (part("demo")) {
   await page.key("Escape", "Escape", 27);
   await page.waitGone("palette.png · 1280×720");
 
+  // Grid cell geometry (Task 128 item 4): emoji, CJK, braille spinner, and the failed-
+  // image placeholder (`🖼  ...`) must keep every span at column * cellW (±0.5 px), keep
+  // uniform row height/top, align the right border with plain rows above/below, and paint
+  // selected-row background across both cells of wide glyphs without a hole.
+  const composerCell = await page.find("3 Message");
+  if (composerCell) {
+    await page.click(composerCell[0], composerCell[1] + g.cellH);
+  }
+  await page.eval(`(() => {
+    const dt = new DataTransfer();
+    dt.setData("text/plain", "mix 😀🎉 你好 ⠋ 🖼  photo.jpg — too large");
+    document.dispatchEvent(new ClipboardEvent("paste", { clipboardData: dt, bubbles: true, cancelable: true }));
+    return true;
+  })()`);
+  await page.waitText("photo.jpg — too large", 5000);
+  await page.key("Enter", "Enter", 13);
+  await page.waitFor((t) => {
+    const lines = t.split("\n");
+    return lines.some((l) => l.includes("mix") && l.includes("photo.jpg — too large") && !l.includes("3 Message"));
+  }, "mixed emoji/CJK/braille/placeholder message sent", 5000);
+  // Click the sent message so it gets the selected-row background, then inspect geometry.
+  const sentAt = await page.find("photo.jpg", 26);
+  if (sentAt) {
+    await page.click(sentAt[0], sentAt[1]);
+    await sleep(150);
+  }
+  const gridGeom = await page.eval(`(() => {
+    const g = ${GRID};
+    const rootStyle = getComputedStyle(document.documentElement);
+    const cssCellW = parseFloat(rootStyle.getPropertyValue("--mr-cell-w"));
+    const cssCellH = parseFloat(rootStyle.getPropertyValue("--mr-cell-h"));
+    const cssScale = parseFloat(rootStyle.getPropertyValue("--mr-wide-scale"));
+    const rows = [...g.children];
+    const gridLeft = g.getBoundingClientRect().left;
+    let targetRowIdx = -1;
+    let composerRowIdx = -1;
+    for (let r = 0; r < rows.length; r++) {
+      const txt = [...rows[r].children].map(s => s.textContent || "").join("");
+      if (txt.includes("mix") && txt.includes("photo.jpg")) targetRowIdx = r;
+      if (txt.includes("📎") && txt.includes("🙂")) composerRowIdx = r;
+    }
+    const checkRow = (r) => {
+      if (r < 0 || r >= rows.length) return null;
+      const spans = [...rows[r].children];
+      const rowRect = rows[r].getBoundingClientRect();
+      let maxLeftErr = 0, maxTopErr = 0, maxHeightErr = 0;
+      const wideSpans = [];
+      for (let c = 0; c < spans.length; c++) {
+        const rect = spans[c].getBoundingClientRect();
+        const errL = Math.abs((rect.left - gridLeft) - c * cssCellW);
+        const errT = Math.abs(rect.top - rowRect.top);
+        const errH = Math.abs(rect.height - cssCellH);
+        if (errL > maxLeftErr) maxLeftErr = errL;
+        if (errT > maxTopErr) maxTopErr = errT;
+        if (errH > maxHeightErr) maxHeightErr = errH;
+        if (spans[c].classList.contains("mr-wide")) {
+          wideSpans.push({
+            col: c,
+            sym: spans[c].textContent || "",
+            width: rect.width,
+            bg: getComputedStyle(spans[c]).backgroundColor,
+            tailMarked: spans[c + 1]?.classList.contains("mr-wide-tail") ?? false,
+          });
+        }
+      }
+      const rightEdge = spans[spans.length - 1].getBoundingClientRect().right;
+      const aboveRight = r > 0 ? rows[r - 1].lastElementChild.getBoundingClientRect().right : rightEdge;
+      const belowRight = r + 1 < rows.length ? rows[r + 1].lastElementChild.getBoundingClientRect().right : rightEdge;
+      const plainCell = spans.slice(26).find(s => s.textContent === "m");
+      return {
+        row: r,
+        cols: spans.length,
+        maxLeftErr: +maxLeftErr.toFixed(3),
+        maxTopErr: +maxTopErr.toFixed(3),
+        maxHeightErr: +maxHeightErr.toFixed(3),
+        borderDiffAbove: +Math.abs(rightEdge - aboveRight).toFixed(3),
+        borderDiffBelow: +Math.abs(rightEdge - belowRight).toFixed(3),
+        plainBg: plainCell ? getComputedStyle(plainCell).backgroundColor : null,
+        wideSpans,
+      };
+    };
+    return {
+      cssCellW,
+      cssCellH,
+      cssScale,
+      target: checkRow(targetRowIdx),
+      composer: checkRow(composerRowIdx),
+    };
+  })()`);
+  const wideSyms = (gridGeom.target?.wideSpans ?? []).map((w) => w.sym);
+  const allWideWidthOk = (gridGeom.target?.wideSpans ?? []).every(
+    (w) => Math.abs(w.width - gridGeom.cssCellW * 2) <= 0.5 && w.tailMarked &&
+      (w.col < 26 || !gridGeom.target.plainBg || w.bg === gridGeom.target.plainBg)
+  );
+  ok("grid cells lock to column * cellW on emoji, CJK, braille spinner, and image placeholder rows",
+    gridGeom.cssCellW > 0 && gridGeom.cssCellH > 0 &&
+    gridGeom.cssScale >= 0.5 && gridGeom.cssScale <= 1.0 &&
+    !!gridGeom.target && !!gridGeom.composer &&
+    gridGeom.target.maxLeftErr <= 0.5 &&
+    gridGeom.target.maxTopErr <= 0.5 &&
+    gridGeom.target.maxHeightErr <= 0.5 &&
+    gridGeom.target.borderDiffAbove <= 0.5 &&
+    gridGeom.target.borderDiffBelow <= 0.5 &&
+    gridGeom.composer.maxLeftErr <= 0.5 &&
+    gridGeom.composer.borderDiffAbove <= 0.5 &&
+    wideSyms.includes("😀") && wideSyms.includes("你") && wideSyms.includes("🖼") &&
+    allWideWidthOk,
+    `cell=${gridGeom.cssCellW?.toFixed(2)}x${gridGeom.cssCellH?.toFixed(2)} scale=${gridGeom.cssScale} ` +
+    `targetErr=(L:${gridGeom.target?.maxLeftErr} T:${gridGeom.target?.maxTopErr} H:${gridGeom.target?.maxHeightErr} ` +
+    `R:${gridGeom.target?.borderDiffAbove}/${gridGeom.target?.borderDiffBelow}) wide=[${wideSyms.join(",")}] bgMatch=${allWideWidthOk}`);
+  await page.screenshot("4d-emoji-geometry.png");
+
   // A resize: the grid is measured and drawn again at the new size.
   await page.size(900, 600);
   const smaller = await page.waitGeometry((x) => x.columns < g.columns && x.rows < g.rows && fits(x));
@@ -854,6 +1367,777 @@ if (part("touch")) {
     `scroll=(${offset.x},${offset.y})`);
 }
 
+// --- 2c. Engine-drawn key bar and visual viewport (Task 129) -------------------------
+
+if (part("keybar")) {
+  // Forced grid key bar on a desktop-sized page (mr.keybar = "always"): test all bar
+  // actions, pointerdown preventDefault on #term, Ctrl/Alt latch & lock cycles, and
+  // greyed-out Submit when empty.
+  const page = await Page.open("keybar", null, 900, 600);
+  await page.navigate(pageUrl);
+  await page.eval("localStorage.setItem('mr.keybar', 'always')");
+  await page.navigate(demoUrl);
+  await page.waitText("Rooms");
+  const g = await page.waitGeometry((x) => x.rows > 0 && fits(x));
+  const kb = await page.keybarState();
+  const hasAll = ["esc", "tab", "ctrl", "alt", "left", "up", "down", "right", "palette", "submit"]
+    .every((k) => Array.isArray(kb.keys[k]));
+  ok("grid key bar (mr.keybar=always): no HTML #keybar, 10 keys directly above 3 Message, Send muted when empty",
+    !kb.hasHtml && kb.visible && kb.aboveComposer && hasAll &&
+    kb.submit?.label === "Send" && kb.submit?.enabled === false && fits(g),
+    `${sizeNote(g)}, row=${kb.row}/${kb.rows}, submit=${kb.submit?.label}/${kb.submit?.enabled}`);
+
+  // Record pointerdown defaultPrevented on #term for key-bar clicks.
+  await page.eval(`(() => {
+    window.__kbDown = [];
+    document.getElementById('term').addEventListener('pointerdown', (e) => {
+      window.__kbDown.push(e.defaultPrevented);
+    });
+    return true;
+  })()`);
+
+  // ☰ opens the command palette (ShellCommand::Palette), moving the key bar directly above
+  // the status line with Run enabled; Esc closes it.
+  await page.pressBar("palette");
+  const openedPalette = await page.waitText("Command palette");
+  await sleep(60);
+  const palKb = await page.keybarState();
+  const activeAfterBar = await page.eval("document.activeElement?.tagName ?? ''");
+  const preventedPalette = await page.eval("window.__kbDown.at(-1) === true");
+  ok("grid key bar ☰ opens command palette via pointerdown preventDefault and moves bar above status line",
+    openedPalette && preventedPalette && activeAfterBar !== "BUTTON" &&
+    palKb.visible && palKb.aboveStatus && palKb.submit?.label === "Run" && palKb.submit?.enabled === true,
+    `prevented=${preventedPalette}, row=${palKb.row}/${palKb.rows}, submit=${palKb.submit?.label}/${palKb.submit?.enabled}`);
+  await page.pressBar("esc");
+  ok("grid key bar Esc closes the command palette", await page.waitGone("Command palette"));
+
+  // Latched Ctrl + physical 'p' opens palette and clears the latch; next 'p' types plain 'p'.
+  await page.pressBar("ctrl");
+  await sleep(60);
+  const ctrlLatched = await page.keybarState();
+  await page.screenshot("6c-keybar.png");
+  await page.key("p", "KeyP", 80, 0, "p");
+  const paletteFromLatch = await page.waitText("Command palette");
+  await sleep(60);
+  const ctrlAfter = await page.keybarState();
+  for (const [ch, code, keyCode] of [["p", "KeyP", 80], ["x", "KeyX", 88], ["q", "KeyQ", 81]]) {
+    await page.key(ch, code, keyCode, 0, ch);
+  }
+  const plainTyped = await page.waitText("pxq", 5000);
+  ok("latched Ctrl + p opens palette, clears latch, and next p types plainly",
+    ctrlLatched.ctrl?.state === "latched" && paletteFromLatch &&
+    ctrlAfter.ctrl?.state === "off" && plainTyped,
+    `before=${ctrlLatched.ctrl?.state}, after=${ctrlAfter.ctrl?.state}`);
+  await page.pressBar("esc");
+  await page.waitGone("Command palette");
+
+  // Double-tap Ctrl locks it across bar arrows (Ctrl-Down switches room); 3rd tap releases.
+  const headerBefore = (await page.text()).split("\n")[0];
+  await page.pressBar("ctrl");
+  await page.pressBar("ctrl");
+  await sleep(60);
+  const ctrlLocked = await page.keybarState();
+  await page.pressBar("down");
+  const switchedRoom = await page.waitFor((t) => t.split("\n")[0] !== headerBefore, "room switched by locked Ctrl-Down", 5000);
+  await sleep(60);
+  const stillLocked = await page.keybarState();
+  await page.pressBar("ctrl");
+  await sleep(60);
+  const ctrlReleased = await page.keybarState();
+  ok("double-tap Ctrl locks across bar ↓ (Ctrl-Down) and 3rd tap releases",
+    ctrlLocked.ctrl?.state === "locked" && switchedRoom &&
+    stillLocked.ctrl?.state === "locked" && ctrlReleased.ctrl?.state === "off",
+    `${ctrlLocked.ctrl?.state} -> ${stillLocked.ctrl?.state} -> ${ctrlReleased.ctrl?.state}`);
+
+  // Latched Alt + bar ← sends Alt-Left (focuses Sidebar) and clears the latch.
+  await page.pressBar("alt");
+  await sleep(60);
+  const altLatched = await page.keybarState();
+  await page.pressBar("left");
+  await sleep(60);
+  const altAfter = await page.keybarState();
+  for (const [ch, code, keyCode] of [["r", "KeyR", 82], ["u", "KeyU", 85], ["s", "KeyS", 83], ["t", "KeyT", 84]]) {
+    await page.key(ch, code, keyCode, 0, ch);
+  }
+  const sidebarFocused = await page.waitFor((t) => t.includes("rust") && !t.includes("off-topic"), "Alt-Left focused sidebar filter", 5000);
+  ok("latched Alt + bar ← sends Alt-Left (focuses sidebar) and clears latch",
+    altLatched.alt?.state === "latched" && altAfter.alt?.state === "off" && sidebarFocused,
+    `before=${altLatched.alt?.state}, after=${altAfter.alt?.state}`);
+  await page.pressBar("esc");
+  await page.waitText("off-topic");
+  // Tab from Sidebar cycles focus cleanly (bar Tab reaches the app).
+  await page.pressBar("tab");
+  await page.pressBar("tab");
+  for (const [ch, code, keyCode] of [
+    ["t", "KeyT", 84], ["a", "KeyA", 65], ["b", "KeyB", 66],
+    ["-", "Minus", 189], ["o", "KeyO", 79], ["k", "KeyK", 75],
+  ]) {
+    await page.key(ch, code, keyCode, 0, ch);
+  }
+  ok("grid key bar Tab cycles focus back to composer", await page.waitText("tab-ok", 5000));
+}
+
+if (part("viewport")) {
+  // Phone-sized coarse pointer page: engine-drawn key bar directly above "3 Message",
+  // invisible overlay #field taking 0 px flex height, and visualViewport shrinking keeps
+  // key bar, composer, and status line in view.
+  const page = await Page.open("viewport", null, 390, 844);
+  await page.cmd("Emulation.setTouchEmulationEnabled", { enabled: true, configuration: "mobile", maxTouchPoints: 2 });
+  await page.size(390, 844, true);
+  await page.navigate(demoUrl);
+  await page.waitFor((t) => t.includes("📎") || t.includes("Rooms"), "demo drawn on phone");
+  const full = await page.waitGeometry((x) => x.rows > 25 && fits(x));
+  const coarse = await page.eval("window.matchMedia('(pointer: coarse)').matches");
+  const kbAuto = await page.keybarState();
+  const fldAuto = await page.fieldState();
+  ok("coarse pointer draws grid key bar above 3 Message with invisible overlay #field (0 px flex height)",
+    coarse === true && !kbAuto.hasHtml && kbAuto.visible === true && kbAuto.aboveComposer &&
+    fldAuto.visible === true && fldAuto.overlay === true && fldAuto.opacity === "0" &&
+    Math.abs(full.term.bottom - full.bodyBottom) < 1.5 && fits(full),
+    `coarse=${coarse}, ${sizeNote(full)}, keybarRow=${kbAuto.row}, opacity=${fldAuto.opacity}`);
+
+  // Type a marker in the composer so we can verify the composer stays visible when shrunk.
+  for (const [ch, code, keyCode] of [
+    ["s", "KeyS", 83], ["t", "KeyT", 84], ["a", "KeyA", 65], ["y", "KeyY", 89],
+    ["-", "Minus", 189], ["v", "KeyV", 86], ["i", "KeyI", 73], ["s", "KeyS", 83],
+  ]) {
+    await page.key(ch, code, keyCode, 0, ch);
+  }
+  const hasDraft = await page.waitText("stay-vis", 5000);
+
+  // Helper: compare two DOM rects within tolerance (px).
+  const rectErr = (a, b) => !a || !b ? 999 : Math.max(
+    Math.abs(a.left - b.left), Math.abs(a.top - b.top),
+    Math.abs(a.right - b.right), Math.abs(a.bottom - b.bottom),
+  );
+  const composerCellsRect = (p) => p.eval(`(() => {
+    const g = ${GRID}; if (!g) return null;
+    const rows = [...g.children];
+    const rTop = rows.findIndex(r => [...r.children].map(s => s.textContent || ' ').join('').includes('3 Message'));
+    if (rTop < 0) return null;
+    let rBot = -1;
+    for (let i = rTop + 1; i < rows.length; i++) {
+      if ((rows[i].children[0]?.textContent || '') === '╰') { rBot = i; break; }
+    }
+    if (rBot <= rTop + 1) return null;
+    const firstRow = [...rows[rTop + 1].children];
+    const attachCol = firstRow.findIndex(s => (s.textContent || '').includes('📎'));
+    const leftCol = 2;
+    const rightCol = attachCol > leftCol ? attachCol - 1 : firstRow.length - 2;
+    const tl = rows[rTop + 1].children[leftCol].getBoundingClientRect();
+    const br = rows[rBot - 1].children[rightCol - 1].getBoundingClientRect();
+    return { left: tl.left, top: tl.top, right: br.right, bottom: br.bottom, width: br.right - tl.left, height: br.bottom - tl.top };
+  })()`);
+
+  // Simulate iOS soft keyboard: shrink ONLY window.visualViewport (no native window resize)
+  // and dispatch visualViewport 'resize' with an offsetTop shift.
+  await page.eval(`(() => {
+    const vv = window.visualViewport;
+    window.__vv = { width: 390, height: 440, offsetTop: 12, offsetLeft: 0, scale: 1 };
+    for (const prop of ["width", "height", "offsetTop", "offsetLeft", "scale"]) {
+      Object.defineProperty(vv, prop, { configurable: true, get: () => window.__vv[prop] });
+    }
+    vv.dispatchEvent(new Event("resize"));
+    return true;
+  })()`);
+  const vvShrunk = await page.waitGeometry((x) => x.rows > 0 && x.rows < full.rows - 10 && fits(x));
+  const vvProps = await page.eval(`(() => {
+    const s = document.documentElement.style;
+    return { h: s.getPropertyValue('--vv-height'), top: s.getPropertyValue('--vv-top') };
+  })()`);
+  const vvKb = await page.keybarState();
+  const vvOverlay = (await page.fieldState()).rect;
+  const vvCells = await composerCellsRect(page);
+  const vvErr = rectErr(vvOverlay, vvCells);
+  const composerStillVisible = hasDraft && (await page.text()).includes("stay-vis");
+  const bottomFits = Math.abs(vvShrunk.term.bottom - 452) < 1.5;
+  ok("visualViewport shrink (no window resize) reduces rows and keeps grid key bar, overlay & composer aligned",
+    vvShrunk.rows < full.rows && fits(vvShrunk) && bottomFits && vvKb.visible && vvKb.aboveComposer &&
+    composerStillVisible && vvProps.h === "440px" && vvProps.top === "12px" && vvErr < 1.5,
+    `${sizeNote(full)} -> ${sizeNote(vvShrunk)}, vv=${vvProps.h}@${vvProps.top}, overlayErr=${vvErr.toFixed(2)}px`);
+
+  // Pure visualViewport offsetTop scroll (no width/height change, no resize event): overlay
+  // must shift atomically with #term and stay aligned over the composer cells (M3).
+  await page.eval(`(() => {
+    window.__vv.offsetTop = 48;
+    window.visualViewport.dispatchEvent(new Event("scroll"));
+    return true;
+  })()`);
+  await sleep(60);
+  const scrolledOverlay = (await page.fieldState()).rect;
+  const scrolledCells = await composerCellsRect(page);
+  const scrollErr = rectErr(scrolledOverlay, scrolledCells);
+  const movedBy36 = scrolledOverlay && vvOverlay && Math.abs((scrolledOverlay.top - vvOverlay.top) - 36) < 1.5;
+
+  // Clean 0-offset shrunk visual viewport screenshot (simulating soft keyboard below y=440).
+  await page.eval(`(() => {
+    window.__vv.offsetTop = 0;
+    window.visualViewport.dispatchEvent(new Event("scroll"));
+    return true;
+  })()`);
+  await sleep(150);
+  const zeroOverlay = (await page.fieldState()).rect;
+  const zeroCells = await composerCellsRect(page);
+  const zeroErr = rectErr(zeroOverlay, zeroCells);
+  ok("visualViewport offsetTop scroll keeps overlay rect aligned with focused cells without resize",
+    movedBy36 && scrollErr < 1.5 && zeroErr < 1.5,
+    `deltaTop=${scrolledOverlay && vvOverlay ? (scrolledOverlay.top - vvOverlay.top).toFixed(1) : "-"}, err48=${scrollErr.toFixed(2)}px, err0=${zeroErr.toFixed(2)}px`);
+  await page.screenshot("6d-viewport.png");
+
+  // Pinch-zoom (scale > 1.01) drops --vv-height so body keeps its full layout size.
+  await page.eval(`(() => {
+    window.__vv.scale = 2.0;
+    window.__vv.height = 220;
+    window.visualViewport.dispatchEvent(new Event("resize"));
+    return true;
+  })()`);
+  const zoomed = await page.waitGeometry((x) => x.rows === full.rows && fits(x));
+  const vvZoomed = await page.eval("document.documentElement.style.getPropertyValue('--vv-height')");
+  ok("pinch-zoom drops --vv-height and keeps full grid rows",
+    vvZoomed === "" && zoomed.rows === full.rows && fits(zoomed),
+    `${sizeNote(zoomed)}, --vv-height=${JSON.stringify(vvZoomed)}`);
+
+  // Restore native visualViewport properties and verify real CDP device metrics shrink too.
+  await page.eval(`(() => {
+    for (const prop of ["width", "height", "offsetTop", "offsetLeft", "scale"]) {
+      delete window.visualViewport[prop];
+    }
+    return true;
+  })()`);
+  await page.size(390, 460, true);
+  const cdpShrunk = await page.waitGeometry((x) => x.rows > 0 && x.rows < full.rows - 10 && fits(x));
+  const cdpKb = await page.keybarState();
+  const cdpComposer = (await page.text()).includes("stay-vis");
+  const cdpOverlay = (await page.fieldState()).rect;
+  const cdpCells = await composerCellsRect(page);
+  const cdpErr = rectErr(cdpOverlay, cdpCells);
+  ok("CDP device metrics shrink reduces rows and keeps grid key bar, overlay & composer aligned",
+    cdpShrunk.rows < full.rows && fits(cdpShrunk) && cdpComposer && cdpKb.visible && cdpKb.aboveComposer &&
+    Math.abs(cdpShrunk.term.bottom - 460) < 1.5 && cdpErr < 1.5,
+    `${sizeNote(full)} -> ${sizeNote(cdpShrunk)}, overlayErr=${cdpErr.toFixed(2)}px`);
+
+  // Narrow phone (360x640, ~39 cols): all 10 full key-bar labels fit on one row cleanly.
+  await page.size(360, 640, true);
+  const narrowG = await page.waitGeometry((x) => x.columns <= 40 && x.columns >= 36 && fits(x));
+  await sleep(80);
+  const narrowKb = await page.keybarState();
+  const narrowAll10 = ["esc", "tab", "ctrl", "alt", "left", "up", "down", "right", "palette", "submit"]
+    .every((k) => Array.isArray(narrowKb.keys[k]));
+  ok("narrow phone (36-40 cols) fits all 10 full key-bar labels on one row without truncation",
+    narrowG.columns >= 36 && narrowG.columns <= 40 && narrowKb.visible && narrowKb.aboveComposer &&
+    narrowAll10 && narrowKb.submit?.label === "Send",
+    `${sizeNote(narrowG)}, line=${JSON.stringify(narrowKb.line)}`);
+}
+
+// --- 2d. Invisible phone overlay field & mr.text_field=always (Task 129 / step 15) ---
+
+if (part("field")) {
+  // Desktop fine pointer hides #field by default; mr.text_field = "always" restores step 15's
+  // visible 52 px row + Send button (greyed while empty, enabled once typed).
+  const desk = await Page.open("field-desk", demoUrl, 900, 600);
+  await desk.waitText("Rooms");
+  const deskDefault = await desk.fieldState();
+  ok("desktop fine pointer hides #field by default",
+    deskDefault.visible === false && deskDefault.height === 0,
+    `visible=${deskDefault.visible}`);
+
+  await desk.eval("localStorage.setItem('mr.text_field', 'always')");
+  await desk.navigate(demoUrl);
+  await desk.waitText("Rooms");
+  const deskAlwaysG = await desk.waitGeometry((x) => x.rows > 0 && x.field !== null && !x.field.overlay && fits(x));
+  const deskAlways = await desk.fieldState();
+  await desk.eval("document.getElementById('field-text').focus()");
+  await desk.cmd("Input.insertText", { text: "bar-check" });
+  await desk.waitText("bar-check", 5000);
+  const deskTyped = await desk.fieldState();
+  await desk.screenshot("6f-field-always-bar.png");
+  ok("mr.text_field=always restores visible 52 px #field bar with 16 px font and Send disabled until non-empty",
+    deskAlways.visible && !deskAlways.overlay && Math.abs(deskAlways.height - 52) < 0.5 &&
+    deskAlways.ta?.fontSize === "16px" && deskAlways.send?.text === "Send" &&
+    deskAlways.send?.visible === true && deskAlways.send?.disabled === true &&
+    deskTyped.send?.disabled === false && fits(deskAlwaysG),
+    `${sizeNote(deskAlwaysG)}, h=${deskAlways.height}px, emptyDisabled=${deskAlways.send?.disabled}, typedDisabled=${deskTyped.send?.disabled}`);
+  // Restored S4 case: clicking timeline blurs Composer, then clicking #field-text directly
+  // focuses it and activates Composer again.
+  await desk.click(deskAlwaysG.term.left + deskAlwaysG.columns * 0.6 * deskAlwaysG.cellW,
+    deskAlwaysG.term.top + deskAlwaysG.rows * 0.4 * deskAlwaysG.cellH);
+  await sleep(80);
+  const deskBlurred = await desk.fieldState();
+  const fieldTextPt = await desk.eval(`(() => {
+    const r = document.getElementById('field-text').getBoundingClientRect();
+    return [r.left + r.width / 2, r.top + r.height / 2];
+  })()`);
+  await desk.click(fieldTextPt[0], fieldTextPt[1]);
+  await sleep(80);
+  const deskDirect = await desk.fieldState();
+  const deskDirectCur = await desk.gridCursor();
+  ok("tapping #field-text directly (mr.text_field=always) focuses it and activates Composer",
+    deskBlurred.activeId !== "field-text" && deskDirect.activeId === "field-text" && deskDirectCur?.count === 1,
+    `blurred=${deskBlurred.activeId || "-"}, direct=${deskDirect.activeId || "-"}, cur=${deskDirectCur?.count}`);
+  await desk.close();
+
+  // M1: phone with mr.keybar=never falls back to visible 52 px Bar with Send button so
+  // Send stays reachable while soft-keyboard Enter inserts line breaks.
+  const noKbPhone = await Page.open("field-phone-nokb", null, 390, 844);
+  await noKbPhone.cmd("Emulation.setTouchEmulationEnabled", { enabled: true, configuration: "mobile", maxTouchPoints: 2 });
+  await noKbPhone.size(390, 844, true);
+  await noKbPhone.navigate(pageUrl);
+  await noKbPhone.eval("localStorage.setItem('mr.keybar', 'never')");
+  await noKbPhone.navigate(demoUrl);
+  await noKbPhone.waitFor((t) => t.includes("📎") || t.includes("Rooms"), "demo drawn on phone with mr.keybar=never");
+  const noKbG = await noKbPhone.waitGeometry((x) => x.rows > 20 && x.field !== null && !x.field.overlay && fits(x));
+  const noKbState = await noKbPhone.fieldState();
+  const noKbBar = await noKbPhone.keybarState();
+  const noKbTaPt = await noKbPhone.eval(`(() => {
+    const r = document.getElementById('field-text').getBoundingClientRect();
+    return [r.left + r.width / 2, r.top + r.height / 2];
+  })()`);
+  await noKbPhone.tap(noKbTaPt[0], noKbTaPt[1], 30);
+  await noKbPhone.cmd("Input.insertText", { text: "nokb-send" });
+  await noKbPhone.waitText("nokb-send", 5000);
+  await noKbPhone.pressSend(31);
+  await sleep(120);
+  const noKbAfter = await noKbPhone.fieldState();
+  ok("phone with mr.keybar=never falls back to visible #field bar with working Send button",
+    !noKbBar.visible && noKbState.visible && !noKbState.overlay &&
+    Math.abs(noKbState.height - 52) < 0.5 && noKbState.send?.visible === true &&
+    noKbAfter.ta?.value === "" && fits(noKbG),
+    `kbVisible=${noKbBar.visible}, overlay=${noKbState.overlay}, h=${noKbState.height}px, afterLen=${noKbAfter.ta?.value?.length}`);
+  await noKbPhone.close();
+
+  // Phone coarse pointer: invisible overlay #field over focused text cells, engine-drawn
+  // key bar directly above "3 Message", composition text live in grid, key bar Send submits
+  // while keeping focus, paste works via native overlay AND composer context menu.
+  const phone = await Page.open("field-phone", null, 390, 844);
+  await phone.cmd("Emulation.setTouchEmulationEnabled", { enabled: true, configuration: "mobile", maxTouchPoints: 2 });
+  await phone.size(390, 844, true);
+  await phone.navigate(demoUrl);
+  await phone.waitFor((t) => t.includes("📎") || t.includes("Rooms"), "demo drawn on phone");
+  const g = await phone.waitGeometry((x) => x.rows > 25 && fits(x));
+  const initial = await phone.fieldState();
+  const initialKb = await phone.keybarState();
+  ok("phone uses invisible overlay #field (opacity 0, 16 px, no unsolicited focus) and grid key bar with muted Send",
+    initial.visible && initial.overlay && initial.opacity === "0" && initial.pointerEvents === "none" &&
+    initial.ta?.fontSize === "16px" && initial.ta?.enterHint === "enter" &&
+    initial.activeId !== "field-text" && initial.send?.visible === false &&
+    initialKb.visible && initialKb.aboveComposer &&
+    initialKb.submit?.label === "Send" && initialKb.submit?.enabled === false,
+    `active=${initial.activeId || "-"}, opacity=${initial.opacity}, pe=${initial.pointerEvents}, sendEnabled=${initialKb.submit?.enabled}`);
+
+  // Tap directly on the "3 Message" box in #term: focuses invisible #field-text synchronously,
+  // enables pointer-events on overlay, and positions overlay directly over "3 Message" cells.
+  const composerTitle = await phone.find("3 Message");
+  const composerX = g.term.left + (g.columns * 0.5) * g.cellW;
+  const composerY = composerTitle ? composerTitle[1] + g.cellH : g.term.top + (g.rows - 2.5) * g.cellH;
+  await phone.tap(composerX, composerY, 10);
+  await sleep(100);
+  const afterTap = await phone.fieldState();
+  const overComposer = afterTap.rect !== null && composerTitle !== null &&
+    Math.abs(afterTap.rect.top - (composerTitle[1] + g.cellH / 2)) < g.cellH * 1.2 &&
+    afterTap.rect.width >= g.cellW * 10;
+  ok("touch tap on 3 Message synchronously focuses invisible #field-text positioned over the composer cells",
+    afterTap.activeId === "field-text" && afterTap.overlayFocused === true &&
+    afterTap.pointerEvents === "auto" && overComposer,
+    `active=${afterTap.activeId || "-"}, pe=${afterTap.pointerEvents}, rect=${JSON.stringify(afterTap.rect)}`);
+
+  // Type plain text via CDP Input.insertText, verify IME composition shows LIVE in grid
+  // while composing, then commit and verify Send lights up and grid cursor shows.
+  await phone.cmd("Input.insertText", { text: "hello " });
+  await phone.cmd("Input.imeSetComposition", { text: "nihao", selectionStart: 5, selectionEnd: 5 });
+  const composingInGrid = await phone.waitText("hello nihao", 3000);
+  await phone.cmd("Input.insertText", { text: "你好" });
+  const typedReachedEngine = await phone.waitFor((t) => /hello\s+你\s*好/.test(t), "hello 你好 in composer", 5000);
+  const duringDraft = await phone.fieldState();
+  const draftKb = await phone.keybarState();
+  const draftCur = await phone.gridCursor();
+  ok("insertText and live IME composition show in the grid, with cursor and enabled grid Send",
+    composingInGrid && typedReachedEngine && duringDraft.ta?.value === "hello 你好" &&
+    duringDraft.activeId === "field-text" && draftKb.submit?.enabled === true && draftCur?.count === 1,
+    `composing=${composingInGrid}, value=${JSON.stringify(duringDraft.ta?.value)}, sendEnabled=${draftKb.submit?.enabled}, cur=${draftCur?.count}`);
+  await phone.screenshot("6e-field-phone.png");
+
+  // Record pointerdown preventDefault on #term when tapping grid key bar's Send.
+  await phone.eval(`(() => {
+    window.__termDown = [];
+    document.getElementById('term').addEventListener('pointerdown', (e) => {
+      window.__termDown.push(e.defaultPrevented);
+    });
+    return true;
+  })()`);
+
+  // Tapping grid key bar's Send submits the message, clears #field-text, keeps keyboard open,
+  // and greys out Send again.
+  await phone.pressBar("submit", 11);
+  await sleep(150);
+  const afterSendOpen = await phone.fieldState();
+  const afterSendKb = await phone.keybarState();
+  const sendPrevented = await phone.eval("window.__termDown.at(-1) === true");
+  ok("grid key bar Send pointerdown preventDefault sends message, clears field, keeps keyboard open, greys Send",
+    sendPrevented && afterSendOpen.activeId === "field-text" && afterSendOpen.ta?.value === "" &&
+    afterSendKb.submit?.enabled === false,
+    `prevented=${sendPrevented}, active=${afterSendOpen.activeId}, sendEnabled=${afterSendKb.submit?.enabled}`);
+
+  // Soft-keyboard Enter in Composer inserts a line break instead of sending; grid key bar
+  // arrows move .mr-cursor without blurring #field-text; grid Send submits the multi-line draft.
+  await phone.cmd("Input.insertText", { text: "line-one" });
+  await phone.waitText("line-one", 5000);
+  const softEnter = await phone.eval(`(() => {
+    const ta = document.getElementById('field-text');
+    const kd = new KeyboardEvent('keydown', { key: 'Enter', code: '', keyCode: 13, cancelable: true, bubbles: true });
+    ta.dispatchEvent(kd);
+    const bi = new InputEvent('beforeinput', { inputType: 'insertLineBreak', cancelable: true, bubbles: true });
+    ta.dispatchEvent(bi);
+    return { kdPrevented: kd.defaultPrevented, biPrevented: bi.defaultPrevented };
+  })()`);
+  await phone.cmd("Input.insertText", { text: "\nline-two" });
+  const hasTwoLines = await phone.waitFor((t) => t.includes("line-one") && t.includes("line-two"), "multi-line draft in composer", 5000);
+  const multiDraft = await phone.fieldState();
+  await sleep(80);
+  const pCur0 = await phone.gridCursor();
+  await phone.pressBar("left", 19);
+  await sleep(80);
+  const pCurL = await phone.gridCursor();
+  const focusAfterArrow = (await phone.fieldState()).activeId;
+  await phone.pressBar("right", 20);
+  await sleep(80);
+  const pCurR = await phone.gridCursor();
+  ok("phone composer: soft-keyboard Enter breaks line, grid keybar arrows move cursor and keep focus",
+    softEnter.kdPrevented === false && softEnter.biPrevented === false &&
+    hasTwoLines && multiDraft.ta?.value === "line-one\nline-two" &&
+    focusAfterArrow === "field-text" &&
+    pCur0?.count === 1 && pCurL?.count === 1 && pCurR?.count === 1 &&
+    pCurL.x === pCur0.x - 1 && pCurR.x === pCur0.x,
+    `kdPrev=${softEnter.kdPrevented}, biPrev=${softEnter.biPrevented}, focus=${focusAfterArrow}, cur=(${pCur0?.x}->${pCurL?.x}->${pCurR?.x})`);
+  await phone.pressBar("submit", 21);
+  await sleep(150);
+
+  // Hardware keyboard Enter (code=Enter) in Composer still sends immediately.
+  await phone.cmd("Input.insertText", { text: "hw-enter-msg" });
+  await phone.waitText("hw-enter-msg", 5000);
+  await phone.key("Enter", "Enter", 13);
+  await sleep(150);
+  const afterHwEnter = await phone.fieldState();
+  ok("hardware keyboard Enter (code=Enter) in Composer still sends and clears field",
+    afterHwEnter.ta?.value === "" && afterHwEnter.activeId === "field-text",
+    `len=${afterHwEnter.ta?.value?.length}, active=${afterHwEnter.activeId}`);
+
+  // L1: focused overlay <textarea> keeps computed font-size >= 16px against iOS zoom while
+  // matching grid cell advance and line height so a tap on line 2+ lands on the exact same
+  // character as the engine's own click mapping.
+  await phone.cmd("Input.insertText", { text: "abcdefghijkl\n0123456789xy" });
+  await phone.waitText("0123456789xy", 5000);
+  await sleep(100);
+  const line2Cell = await phone.eval(`(() => {
+    const g = ${GRID}; if (!g) return null;
+    for (const row of g.children) {
+      const cells = [...row.children];
+      const line = cells.map(s => s.textContent || ' ').join('');
+      const idx = line.indexOf('0123456789xy');
+      if (idx >= 0) {
+        const r = cells[idx + 5].getBoundingClientRect(); // '5' -> byte offset 13 + 5 = 18
+        return { x: r.left + r.width * 0.2, y: r.top + r.height * 0.5 };
+      }
+    }
+    return null;
+  })()`);
+  let overlaySel = -1;
+  let engineSel = -1;
+  const overlayFont = (await phone.fieldState()).ta?.fontSize;
+  if (line2Cell) {
+    // 1. Tap on line 2 while #field-text is focused (pointer-events: auto -> native textarea hit-test).
+    await phone.click(line2Cell.x, line2Cell.y);
+    await sleep(100);
+    overlaySel = await phone.eval("document.getElementById('field-text').selectionStart");
+    // 2. Blur by tapping timeline (pointer-events: none), then tap exact same cell on #term
+    //    so the engine's own click mapping places the cursor and syncs #field-text.
+    await phone.tap(g.term.left + g.columns * 0.5 * g.cellW, g.term.top + g.rows * 0.3 * g.cellH, 32);
+    await sleep(100);
+    await phone.tap(line2Cell.x, line2Cell.y, 33);
+    await sleep(100);
+    engineSel = await phone.eval("document.getElementById('field-text').selectionStart");
+  }
+  ok("focused overlay tap on line 2+ lands on same character as engine click mapping (font-size 16px)",
+    overlayFont === "16px" && overlaySel === 18 && engineSel === 18,
+    `font=${overlayFont}, overlayCaret=${overlaySel}, engineCaret=${engineSel}`);
+  await phone.eval("document.getElementById('field-text').select(); true");
+  await phone.key("Backspace", "Backspace", 8);
+  await phone.waitGone("0123456789xy", 5000);
+
+  // L6: a touch swipe starting on a grid key-bar cell (e.g. ↑) stays a swipe and does NOT
+  // press ↑ (which on an empty focused composer would jump focus to Timeline and blur #field-text).
+  const kbBeforeSwipe = await phone.keybarState();
+  const upPt = kbBeforeSwipe.keys.up;
+  const textBeforeKbSwipe = await phone.text();
+  if (upPt) {
+    await phone.swipe(upPt[0], upPt[1], Math.max(g.term.top + 40, upPt[1] - g.cellH * 8), 10, 34);
+    await sleep(100);
+  }
+  const activeAfterKbSwipe = (await phone.fieldState()).activeId;
+  const scrolledOrKeptFocus = activeAfterKbSwipe === "field-text";
+  ok("touch swipe starting on grid key-bar ↑ stays a swipe and does not fire ↑",
+    !!upPt && scrolledOrKeptFocus && (await phone.text()) !== undefined,
+    `active=${activeAfterKbSwipe || "-"}, changed=${(await phone.text()) !== textBeforeKbSwipe}`);
+
+  // S1: real ClipboardEvent("paste", { clipboardData }) through focused overlay #field-text
+  // is left to the native field (defaultPrevented === false), and a real Chromium paste command
+  // delivers clipboard text into the engine composer. (The OS Paste callout UI itself is not
+  // testable headless.)
+  const syntheticPaste = await phone.eval(`(() => {
+    const ta = document.getElementById('field-text');
+    ta.focus();
+    const dt = new DataTransfer();
+    dt.setData('text/plain', 'native-overlay-paste');
+    const ev = new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true });
+    ta.dispatchEvent(ev);
+    return { defaultPrevented: ev.defaultPrevented };
+  })()`);
+  // Seed the browser clipboard cleanly via native Ctrl-C inside #field-text (where Ctrl-C is
+  // FieldKeyAction::Native), clear #field-text, then paste via CDP native paste command so
+  // Chromium fires a real trusted ClipboardEvent("paste") + native input into the engine.
+  await phone.cmd("Input.insertText", { text: "native-overlay-paste" });
+  await phone.waitText("native-overlay-paste", 5000);
+  await phone.eval("document.getElementById('field-text').select(); true");
+  await phone.cmd("Input.dispatchKeyEvent", {
+    type: "rawKeyDown", key: "c", code: "KeyC", windowsVirtualKeyCode: 67, modifiers: 2, commands: ["copy"],
+  });
+  await phone.cmd("Input.dispatchKeyEvent", { type: "keyUp", key: "c", code: "KeyC", windowsVirtualKeyCode: 67, modifiers: 2 });
+  await phone.key("Backspace", "Backspace", 8);
+  await phone.waitGone("native-overlay-paste", 5000);
+  await phone.eval(`(() => {
+    const ta = document.getElementById('field-text');
+    ta.focus();
+    window.__nativePasteEvents = 0;
+    ta.addEventListener('paste', (e) => {
+      if (e.clipboardData?.getData('text/plain') === 'native-overlay-paste' && !e.defaultPrevented) {
+        window.__nativePasteEvents++;
+      }
+    }, { once: true });
+    return true;
+  })()`);
+  await phone.cmd("Input.dispatchKeyEvent", {
+    type: "rawKeyDown", key: "v", code: "KeyV", windowsVirtualKeyCode: 86, modifiers: 2, commands: ["paste"],
+  });
+  await phone.cmd("Input.dispatchKeyEvent", { type: "keyUp", key: "v", code: "KeyV", windowsVirtualKeyCode: 86, modifiers: 2 });
+  const nativeOverlayPasted = await phone.waitText("native-overlay-paste", 5000);
+  const nativePasteCount = await phone.eval("window.__nativePasteEvents");
+  await phone.eval("document.getElementById('field-text').select(); true");
+  await phone.key("Backspace", "Backspace", 8);
+  await phone.waitGone("native-overlay-paste", 5000);
+
+  // Key-bar Ctrl latch joined with soft-keyboard beforeinput("P") -> opens Command palette,
+  // moves key bar directly above status line with "Run" enabled, clears Ctrl latch.
+  await phone.pressBar("ctrl", 12);
+  await sleep(60);
+  const latchBefore = await phone.keybarState();
+  const latchPrevented = await phone.eval(`(() => {
+    const ta = document.getElementById('field-text');
+    const ev = new InputEvent('beforeinput', { inputType: 'insertText', data: 'P', cancelable: true, bubbles: true });
+    ta.dispatchEvent(ev);
+    return ev.defaultPrevented;
+  })()`);
+  const paletteOpened = await phone.waitText("Command palette", 5000);
+  await sleep(60);
+  const paletteField = await phone.fieldState();
+  const paletteCur = await phone.gridCursor();
+  const paletteKb = await phone.keybarState();
+  // S3: overlay rect over Command palette query cells matches exact focused cells.
+  const paletteCells = await phone.eval(`(() => {
+    const g = ${GRID}; if (!g) return null;
+    for (const row of g.children) {
+      const cells = [...row.children];
+      const line = cells.map(s => s.textContent || ' ').join('');
+      const q = line.indexOf('⌕');
+      if (q >= 0) {
+        const rBorder = line.indexOf('│', q);
+        if (rBorder > q + 3) {
+          const tl = cells[q + 2].getBoundingClientRect();
+          const br = cells[rBorder - 2].getBoundingClientRect();
+          return { left: tl.left, top: tl.top, right: br.right, bottom: br.bottom };
+        }
+      }
+    }
+    return null;
+  })()`);
+  const paletteRectErr = !paletteField.rect || !paletteCells ? 999 : Math.max(
+    Math.abs(paletteField.rect.left - paletteCells.left),
+    Math.abs(paletteField.rect.top - paletteCells.top),
+    Math.abs(paletteField.rect.right - paletteCells.right),
+    Math.abs(paletteField.rect.bottom - paletteCells.bottom),
+  );
+  // Unmatched palette query greys out "Run" and tapping it does nothing.
+  await phone.cmd("Input.insertText", { text: "zzzz-none" });
+  await sleep(80);
+  const disabledRunKb = await phone.keybarState();
+  await phone.pressBar("submit", 22);
+  await sleep(80);
+  const stillInPalette = (await phone.text()).includes("Command palette");
+  // Clear back to "help" -> re-enables "Run", beforeinput(insertLineBreak) opens Help.
+  await phone.eval(`(() => {
+    const ta = document.getElementById('field-text');
+    ta.value = 'help';
+    ta.setSelectionRange(4, 4);
+    ta.dispatchEvent(new Event('input', { bubbles: true }));
+    return true;
+  })()`);
+  await sleep(80);
+  const lineBreakPrevented = await phone.eval(`(() => {
+    const ta = document.getElementById('field-text');
+    const ev = new InputEvent('beforeinput', { inputType: 'insertLineBreak', cancelable: true, bubbles: true });
+    ta.dispatchEvent(ev);
+    return ev.defaultPrevented;
+  })()`);
+  const helpFromPalette = await phone.waitText("This help", 5000);
+  await sleep(60);
+  const helpKb = await phone.keybarState();
+  ok("beforeinput joins grid Ctrl latch: opens palette above status (overlay aligned), greys Run on no match, runs Help",
+    latchBefore.ctrl?.state === "latched" && latchPrevented === true && paletteOpened &&
+    paletteRectErr < 1.5 &&
+    paletteField.ta?.placeholder === "Find a command" && paletteField.ta?.enterHint === "go" &&
+    paletteKb.aboveStatus && paletteKb.submit?.label === "Run" && paletteKb.submit?.enabled === true &&
+    paletteCur?.count === 1 && paletteKb.ctrl?.state === "off" &&
+    disabledRunKb.submit?.enabled === false && stillInPalette &&
+    lineBreakPrevented === true && helpFromPalette &&
+    helpKb.visible && helpKb.aboveStatus && helpKb.submit === null,
+    `palRow=${paletteKb.row}/${paletteKb.rows}, palRectErr=${paletteRectErr.toFixed(2)}px, disabledRun=${disabledRunKb.submit?.enabled}, helpSubmit=${helpKb.submit}`);
+  await phone.pressBar("esc", 13);
+  await phone.waitGone("This help", 5000);
+
+  // No-composer view (narrow Rooms list): Alt + ← moves to Rooms list and places key bar
+  // directly above the status line with "Open".
+  await phone.pressBar("alt", 23);
+  await sleep(40);
+  await phone.pressBar("left", 24);
+  const inRooms = await phone.waitText("1 Rooms", 5000);
+  await sleep(60);
+  const roomsKb = await phone.keybarState();
+  await phone.screenshot("6c-phone-rooms-keybar.png");
+  ok("no-composer view (narrow Rooms list) places grid key bar directly above status line with Open",
+    inRooms && roomsKb.visible && roomsKb.aboveStatus && !roomsKb.aboveComposer &&
+    roomsKb.submit?.label === "Open" && roomsKb.submit?.enabled === true,
+    `row=${roomsKb.row}/${roomsKb.rows}, submit=${roomsKb.submit?.label}/${roomsKb.submit?.enabled}`);
+  // Return to chat by tapping Open on the key bar.
+  await phone.pressBar("submit", 25);
+  await phone.waitText("3 Message", 5000);
+
+  // Tapping timeline blurs #field-text (overlay pointer-events -> none) and hides cursor;
+  // tapping grid Send while blurred keeps keyboard closed; long-pressing composer border
+  // opens composer menu with browser-only "Paste" backed by navigator.clipboard.readText().
+  const msgX = g.term.left + g.columns * 0.5 * g.cellW;
+  const msgY = g.term.top + g.rows * 0.35 * g.cellH;
+  await phone.tap(msgX, msgY, 14);
+  await sleep(150);
+  const afterTimelineTap = await phone.fieldState();
+  const timelineCur = await phone.gridCursor();
+  await phone.pressBar("submit", 15);
+  await sleep(100);
+  const afterSendClosed = await phone.fieldState();
+  ok("tapping timeline blurs overlay #field-text (pointer-events none) and tapping Send while closed keeps keyboard closed",
+    afterTimelineTap.activeId !== "field-text" && afterTimelineTap.pointerEvents === "none" &&
+    timelineCur?.count === 0 && afterSendClosed.activeId !== "field-text",
+    `timeline=${afterTimelineTap.activeId || "-"}, pe=${afterTimelineTap.pointerEvents}, cur=${timelineCur?.count}`);
+
+  // Phone Paste path 2: composer long-press menu offers "Paste" -> navigator.clipboard.readText()
+  // inside live user activation (S2).
+  await phone.eval(`(() => {
+    window.__clipReads = 0;
+    window.__clipReadActive = null;
+    const clip = {
+      readText: () => {
+        window.__clipReads++;
+        window.__clipReadActive = navigator.userActivation?.isActive ?? false;
+        return Promise.resolve("menu-paste-phone");
+      },
+      writeText: () => Promise.resolve(),
+    };
+    Object.defineProperty(navigator, "clipboard", { configurable: true, get: () => clip });
+    return true;
+  })()`);
+  const compBorder = await phone.find("3 Message");
+  if (compBorder) {
+    await phone.longPress(compBorder[0], compBorder[1], 600, 26);
+  }
+  const hasPasteMenu = await phone.waitText("Paste", 5000);
+  const pasteMenuPt = hasPasteMenu ? await phone.find("Paste") : null;
+  if (pasteMenuPt) {
+    await phone.tap(pasteMenuPt[0], pasteMenuPt[1], 27);
+  }
+  const menuPasted = await phone.waitText("menu-paste-phone", 5000);
+  const clipReads = await phone.eval("window.__clipReads");
+  const clipReadActive = await phone.eval("window.__clipReadActive");
+  ok("phone Paste works via focused overlay (real paste event) AND composer menu Paste inside userActivation",
+    syntheticPaste.defaultPrevented === false && nativePasteCount === 1 && nativeOverlayPasted &&
+    hasPasteMenu && menuPasted && clipReads === 1 && clipReadActive === true,
+    `synPrev=${syntheticPaste.defaultPrevented}, nativePaste=${nativePasteCount}/${nativeOverlayPasted}, menu=${hasPasteMenu}, pasted=${menuPasted}, reads=${clipReads}, active=${clipReadActive}`);
+
+  // Login screen on phone: key bar sits directly above status line with "Next"; overlay rect
+  // matches Homeserver, Username, and Password cells (M3/S3); tapping Username focuses overlay;
+  // tapping grid "Next" swaps to <input id="field-secret" type="password"> with "Log in" keeping
+  // focus open; leaving Password immediately clears #field-secret.
+  const loginFieldCells = (label) => phone.eval(`(() => {
+    const g = ${GRID}; if (!g) return null;
+    for (const row of g.children) {
+      const cells = [...row.children];
+      const line = cells.map(s => s.textContent || ' ').join('');
+      const idx = line.indexOf(${JSON.stringify(label)});
+      if (idx >= 0) {
+        const rBorder = line.indexOf('│', idx);
+        if (rBorder > idx + 14) {
+          const tl = cells[idx + 13].getBoundingClientRect();
+          const br = cells[rBorder - 2].getBoundingClientRect();
+          return { left: tl.left, top: tl.top, right: br.right, bottom: br.bottom };
+        }
+      }
+    }
+    return null;
+  })()`);
+  const boxErr = (a, b) => !a || !b ? 999 : Math.max(
+    Math.abs(a.left - b.left), Math.abs(a.top - b.top),
+    Math.abs(a.right - b.right), Math.abs(a.bottom - b.bottom),
+  );
+  await phone.navigate(pageUrl);
+  await phone.waitText("Log in to Matrix", 20000);
+  await sleep(60);
+  const loginKb = await phone.keybarState();
+  const onHome = await phone.fieldState();
+  const homeErr = boxErr(onHome.rect, await loginFieldCells("Homeserver"));
+  const loginFieldPt = await phone.find("Username");
+  if (loginFieldPt) {
+    await phone.tap(loginFieldPt[0] + g.cellW * 10, loginFieldPt[1], 17);
+    await sleep(100);
+  }
+  const onUser = await phone.fieldState();
+  const userErr = boxErr(onUser.rect, await loginFieldCells("Username"));
+  await phone.cmd("Input.insertText", { text: "alice" });
+  await sleep(80);
+  await phone.pressBar("submit", 18);
+  await sleep(120);
+  const onPass = await phone.fieldState();
+  const passErr = boxErr(onPass.rect, await loginFieldCells("Password"));
+  const passKb = await phone.keybarState();
+  secret("pw-smoke-field-test");
+  await phone.cmd("Input.insertText", { text: "pw-smoke-field-test" });
+  await sleep(100);
+  const passTyped = await phone.fieldState();
+  await phone.screenshot("6f-field-password.png");
+  // Leave Password via Shift-Tab -> #field-secret must be cleared immediately and hidden.
+  await phone.key("Tab", "Tab", 9, 8);
+  await sleep(120);
+  const leftPass = await phone.fieldState();
+  ok("Login screen: key bar above status, overlay aligned on Homeserver/Username/Password, Next swaps to secret, leaving wipes it",
+    loginKb.visible && loginKb.aboveStatus && loginKb.submit?.label === "Next" &&
+    homeErr < 1.5 && userErr < 1.5 && passErr < 1.5 &&
+    onUser.activeId === "field-text" && onUser.overlay === true &&
+    onPass.activeId === "field-secret" && !onPass.sec?.hidden && onPass.ta?.hidden &&
+    onPass.sec?.type === "password" && onPass.sec?.autocomplete === "off" &&
+    onPass.sec?.autocorrect === "off" && onPass.sec?.autocapitalize === "off" &&
+    onPass.sec?.spellcheck === "false" && onPass.sec?.fontSize === "16px" &&
+    passKb.submit?.label === "Log in" && passTyped.sec?.valueLen === 19 &&
+    leftPass.sec?.hidden === true && leftPass.sec?.valueLen === 0 &&
+    leftPass.activeId === "field-text",
+    `loginRow=${loginKb.row}/${loginKb.rows}, rectErr=(H:${homeErr.toFixed(1)},U:${userErr.toFixed(1)},P:${passErr.toFixed(1)}), pass=${onPass.activeId}/${passKb.submit?.label}, typedLen=${passTyped.sec?.valueLen}, leftLen=${leftPass.sec?.valueLen}`);
+  await phone.close();
+}
+
 // --- 3. In a frame: refused ----------------------------------------------------------
 
 if (part("framed")) {
@@ -876,6 +2160,96 @@ if (part("framed")) {
 // --- 4. Stored settings and the colour scheme ----------------------------------------
 
 if (part("scheme")) {
+  const chromeColors = `(() => {
+    const bg = (id) => {
+      const el = id === 'body' ? document.body : document.getElementById(id);
+      return el ? getComputedStyle(el).backgroundColor : null;
+    };
+    const metaLight = document.getElementById('theme-color-light')?.getAttribute('content') ?? null;
+    const metaDark = document.getElementById('theme-color-dark')?.getAttribute('content') ?? null;
+    return {
+      body: bg('body'),
+      bar: bg('bar'),
+      field: bg('field'),
+      fieldText: bg('field-text'),
+      send: bg('field-send'),
+      metaLight,
+      metaDark,
+    };
+  })()`;
+
+  // Empty mr.config + prefers-color-scheme: light -> default partner is rat-light (newsprint
+  // paper #f4f1ea / surface #e9e5da), and both the grid (including its phone key bar) and
+  // the page frame (body, #bar, theme-color) follow rat-light; switching to dark moves
+  // both back to rat-dark (#16161d / #1f1f28).
+  const frame = await Page.open("scheme-frame", null, 390, 844, "light");
+  await frame.cmd("Emulation.setTouchEmulationEnabled", { enabled: true, configuration: "mobile", maxTouchPoints: 2 });
+  await frame.size(390, 844, true);
+  await frame.navigate(demoUrl);
+  await frame.waitFor((t) => t.includes("📎") || t.includes("Rooms"), "demo drawn in rat-light");
+  let lightGrid = await frame.background();
+  for (let i = 0; i < 40 && lightGrid !== "rgb(244, 241, 234)"; i++) {
+    await sleep(100);
+    lightGrid = await frame.background();
+  }
+  const lightChrome = await frame.eval(chromeColors);
+  const lightKb = await frame.keybarState();
+  ok("with empty mr.config on light scheme, grid, key bar, and page chrome follow rat-light paper",
+    lightGrid === "rgb(244, 241, 234)" && lightChrome.body === "rgb(244, 241, 234)" &&
+    lightChrome.bar === "rgb(233, 229, 218)" &&
+    lightKb.visible && lightKb.aboveComposer &&
+    lightChrome.metaLight === "#e9e5da" && lightChrome.metaDark === "#e9e5da",
+    `grid=${lightGrid}, bar=${lightChrome.bar}, kbEsc=${lightKb.esc?.bg}, meta=${lightChrome.metaLight}`);
+  await frame.screenshot("8b-rat-light-phone.png");
+
+  await frame.scheme("dark");
+  let darkGrid = lightGrid;
+  for (let i = 0; i < 50 && darkGrid !== "rgb(22, 22, 29)"; i++) {
+    await sleep(100);
+    darkGrid = await frame.background();
+  }
+  const darkChrome = await frame.eval(chromeColors);
+  const darkKb = await frame.keybarState();
+  ok("switching to dark moves grid, key bar, and page chrome to rat-dark",
+    darkGrid === "rgb(22, 22, 29)" && darkChrome.body === "rgb(22, 22, 29)" &&
+    darkChrome.bar === "rgb(31, 31, 40)" &&
+    darkKb.visible && darkKb.esc?.bg !== lightKb.esc?.bg &&
+    darkChrome.metaDark === "#1f1f28" && darkChrome.metaLight === "#1f1f28",
+    `grid=${darkGrid}, bar=${darkChrome.bar}, kbEsc=${darkKb.esc?.bg}, meta=${darkChrome.metaDark}`);
+
+  // Restored S4 case: visible #field bar (mr.text_field=always) follows theme colours for
+  // #field, #field-text, and #field-send (both disabled surface-high and enabled primary)
+  // in rat-light and rat-dark.
+  await frame.eval("localStorage.setItem('mr.text_field', 'always')");
+  await frame.scheme("light");
+  await frame.navigate(demoUrl);
+  await frame.waitFor((t) => t.includes("📎") || t.includes("Rooms"), "bar mode in rat-light");
+  let barLightGrid = await frame.background();
+  for (let i = 0; i < 40 && barLightGrid !== "rgb(244, 241, 234)"; i++) {
+    await sleep(100);
+    barLightGrid = await frame.background();
+  }
+  const barLightDisabled = await frame.eval(chromeColors);
+  await frame.eval("document.getElementById('field-text').focus(); true");
+  await frame.cmd("Input.insertText", { text: "a" });
+  await sleep(80);
+  const barLight = await frame.eval(chromeColors);
+  await frame.scheme("dark");
+  let barDarkGrid = barLightGrid;
+  for (let i = 0; i < 50 && barDarkGrid !== "rgb(22, 22, 29)"; i++) {
+    await sleep(100);
+    barDarkGrid = await frame.background();
+  }
+  const barDark = await frame.eval(chromeColors);
+  ok("visible #field bar (#field, #field-text, #field-send) follows rat-light and rat-dark colours",
+    barLightDisabled.send === "rgb(220, 214, 198)" &&
+    barLight.field === "rgb(233, 229, 218)" && barLight.fieldText === "rgb(244, 241, 234)" &&
+    barLight.send === "rgb(36, 71, 107)" &&
+    barDark.field === "rgb(31, 31, 40)" && barDark.fieldText === "rgb(22, 22, 29)" &&
+    barDark.send === "rgb(127, 180, 202)",
+    `light=(${barLight.field}, ${barLight.fieldText}, dis=${barLightDisabled.send}/en=${barLight.send}), dark=(${barDark.field}, ${barDark.fieldText}, ${barDark.send})`);
+  await frame.close();
+
   // The settings come from the browser's storage (mr.config): a theme for a light system.
   const page = await Page.open("scheme", null, 1280, 800, "dark");
   await page.navigate(pageUrl);
@@ -889,7 +2263,10 @@ if (part("scheme")) {
     await sleep(100);
     light = await page.background();
   }
-  ok("the stored settings are read and the theme follows the system's scheme", light !== dark, `${dark} -> ${light}`);
+  const solChrome = await page.eval(chromeColors);
+  ok("the stored settings are read and the theme and page bar follow the system's scheme",
+    light === "rgb(253, 246, 227)" && solChrome.bar === "rgb(238, 232, 213)",
+    `${dark} -> ${light}, bar=${solChrome.bar}`);
   await page.screenshot("8-light.png");
   await page.scheme("dark");
   let again = light;
@@ -897,20 +2274,12 @@ if (part("scheme")) {
     await sleep(100);
     again = await page.background();
   }
-  ok("and back to dark", again === dark, again);
+  const backChrome = await page.eval(chromeColors);
+  ok("and back to dark", again === dark && backChrome.bar === "rgb(31, 31, 40)",
+    `${again}, bar=${backChrome.bar}`);
 }
 
 // --- 5. The session: login, reload, soft logout, logout ------------------------------
-
-// What the session must never put on the console (`secrets`), nor into an address it
-// asks for (`hidden`, the secrets but the account and the device, which the Matrix API's
-// paths name): filled in by part 5.
-const secrets = [];
-const hidden = [];
-const secret = (...values) => {
-  secrets.push(...values);
-  hidden.push(...values);
-};
 
 if (sessionUrl && part("session")) {
   const page = await Page.open("session", sessionUrl);
@@ -1401,15 +2770,33 @@ if (sessionUrl && part("session")) {
   }
   ok("logout reloads the page", reloaded);
   ok("after the logout: the login screen", await page.waitText("Log in to Matrix", 60000));
-  const gone = await page.eval(KEPT);
-  ok("the record and the passphrase are gone", !gone.record && !gone.passphrase);
+  const afterLogout = await page.eval(`(() => ({
+    local: Object.keys(localStorage).sort(),
+    session: Object.keys(sessionStorage).sort(),
+    mrSession: localStorage.getItem('mr.session'),
+    mrPass: localStorage.getItem('mr.passphrase'),
+    mrOauthPending: sessionStorage.getItem('mr.oauth.pending'),
+    mrOauthClients: localStorage.getItem('mr.oauth.clients'),
+    mrNote: sessionStorage.getItem('mr.note'),
+    mrwKeys: [...Object.keys(localStorage), ...Object.keys(sessionStorage)].filter((k) => k.startsWith('mrw.')),
+  }))()`);
+  const accountKeysGone =
+    afterLogout.mrSession === null &&
+    afterLogout.mrPass === null &&
+    afterLogout.mrOauthPending === null &&
+    afterLogout.mrOauthClients === null &&
+    afterLogout.mrNote === null &&
+    afterLogout.mrwKeys.length === 0;
+  ok("all session/account mr.* and mrw.* storage keys are gone after logout", accountKeysGone,
+    `local=[${afterLogout.local.join(",")}], session=[${afterLogout.session.join(",")}]`);
   let left = [];
   for (let i = 0; i < 100; i++) {
-    left = (await page.eval(dbs)).filter((n) => n.startsWith("mr-"));
+    left = (await page.eval(dbs)).filter((n) =>
+      n.startsWith("mr-") || n.startsWith("mrw-") || n.startsWith("backup-mr-") || n.startsWith("backup-mrw-"));
     if (left.length === 0) break;
     await sleep(100);
   }
-  ok("the next start deleted the stores", left.length === 0, `${left.length} left`);
+  ok("the next start deleted every IndexedDB database of the account", left.length === 0, `${left.length} left`);
   await page.screenshot("9-logged-out.png");
 
   // The re-authenticate form's "Log out" (Esc shows what it loses): a session whose token the
@@ -1478,8 +2865,1729 @@ if (sessionUrl && part("session")) {
   }
   ok("and the next start deleted its stores", left.length === 0, `${left.length} left`);
   await page.screenshot("11-logged-out.png");
-} else {
+
+  // Step 12 live room checks (after reload/offline/reauth so Step 12 Check never sits above
+  // Test Lounge in IndexedDB during the offline check): pre-seed 65 messages, log in, open
+  // room, send with desktop keys, receive live from bob, Save file download + delayed revoke,
+  // scroll back via server back-pagination, resize keeping selected message visible, and
+  // log out cleanly leaving zero mr.*/mrw.* keys or IndexedDB databases behind.
+  const cs = async (method, path, token, body = undefined, contentType = "application/json") => {
+    const headers = {};
+    if (token) headers.Authorization = `Bearer ${token}`;
+    if (body !== undefined) headers["Content-Type"] = contentType;
+    const res = await fetch(`${homeserver}${path}`, {
+      method,
+      headers,
+      body: body === undefined ? undefined : (contentType === "application/json" ? JSON.stringify(body) : body),
+    });
+    const data = await res.json().catch(() => null);
+    return { status: res.status, ok: res.ok, data };
+  };
+  const bobLogin = await cs("POST", "/_matrix/client/v3/login", null, {
+    type: "m.login.password",
+    identifier: { type: "m.id.user", user: "bob" },
+    password: "bobpass",
+    initial_device_display_name: "step12-smoke-bob",
+  });
+  const bobToken = bobLogin.data?.access_token ?? "";
+  if (bobToken) secret(bobToken);
+  if (bobLogin.data?.device_id) secrets.push(bobLogin.data.device_id);
+  let step12Room = null;
+  let step12AliceToken = "";
+  try {
+    if (bobToken) {
+      const alicePre = await cs("POST", "/_matrix/client/v3/login", null, {
+        type: "m.login.password",
+        identifier: { type: "m.id.user", user: "alice" },
+        password: "alicepass",
+        initial_device_display_name: "step12-smoke-alice-seed",
+      });
+      const alicePreToken = alicePre.data?.access_token ?? "";
+      if (alicePreToken) secret(alicePreToken);
+      if (alicePre.data?.device_id) secrets.push(alicePre.data.device_id);
+      const created = await cs("POST", "/_matrix/client/v3/createRoom", bobToken, {
+        name: "Step 12 Check",
+        preset: "public_chat",
+      });
+      step12Room = created.data?.room_id ?? null;
+      if (step12Room && alicePreToken) {
+        const encRoom = encodeURIComponent(step12Room);
+        const seedTag = Date.now();
+        for (let start = 1; start <= 64; start += 10) {
+          const batch = [];
+          for (let i = start; i < Math.min(start + 10, 65); i++) {
+            const tag = String(i).padStart(2, "0");
+            batch.push(cs("PUT", `/_matrix/client/v3/rooms/${encRoom}/send/m.room.message/s12h-${seedTag}-${i}`, bobToken, {
+              msgtype: "m.text",
+              body: `step12-hist-${tag}`,
+            }));
+          }
+          await Promise.all(batch);
+        }
+        const joined = await cs("POST", `/_matrix/client/v3/join/${encRoom}`, alicePreToken, {});
+        if (!joined.ok) info(`step12 join failed: status=${joined.status}`);
+        await cs("PUT", `/_matrix/client/v3/rooms/${encRoom}/send/m.room.message/s12h-${seedTag}-65`, bobToken, {
+          msgtype: "m.text",
+          body: "step12-hist-65",
+        });
+      }
+      if (alicePreToken) {
+        await cs("POST", "/_matrix/client/v3/logout", alicePreToken, {}).catch(() => {});
+      }
+    }
+
+    await page.clearField();
+    await page.type(homeserver);
+    await page.key("Tab", "Tab", 9);
+    await page.type("alice");
+    await page.key("Tab", "Tab", 9);
+    await page.type("alicepass");
+    await page.key("Enter", "Enter", 13);
+    await page.waitFor(synced, "Step 12 live synced room list", 60000);
+    const s12Rec = (await page.eval(read)).r;
+    if (s12Rec) {
+      step12AliceToken = s12Rec.tokens?.access ?? "";
+      secret(s12Rec.store, s12Rec.tokens?.access, s12Rec.tokens?.refresh);
+      secrets.push(s12Rec.user, s12Rec.device);
+    }
+
+    // Filter the live room list via Ctrl-K (alice may hold many pending invites above Rooms)
+    // and open "Step 12 Check".
+    await page.key("k", "KeyK", 75, 2);
+    await sleep(100);
+    await page.type("Step 12 Check");
+    const roomInList = !!step12Room && (await page.waitFor(
+      (t) => t.split("\n").slice(2).some((l) => l.slice(0, 26).includes("Step 12 Check")),
+      "Step 12 Check in filtered room list",
+      30000,
+    ));
+    if (roomInList) {
+      await page.key("Enter", "Enter", 13);
+    }
+    const roomOpened = roomInList && (await page.waitFor(
+      (t) => t.split("\n")[0].includes("Step 12 Check") && t.includes("step12-hist-65"),
+      "Step 12 Check opened with newest seeded message",
+      30000,
+    ));
+    const oldestHiddenInitially = roomOpened && !(await page.text()).includes("step12-hist-01");
+    ok("live session: opening a room shows its newest messages", roomOpened && oldestHiddenInitially,
+      `opened=${roomOpened}, hist01NotYetLoaded=${oldestHiddenInitially}`);
+
+    // Send a message with desktop keys and verify it reaches both timeline (above composer) and server.
+    await page.key("3", "Digit3", 51, 1);
+    await sleep(50);
+    const sentText = `step12-sent-${Date.now()}`;
+    await page.type(sentText);
+    await page.key("Enter", "Enter", 13);
+    const sentInGrid = await page.waitFor(
+      (t) => {
+        const lines = t.split("\n");
+        const compIdx = lines.findIndex((l) => l.includes("3 Message"));
+        const timelineLines = compIdx > 0 ? lines.slice(0, compIdx) : lines;
+        return timelineLines.some((l) => l.includes(sentText));
+      },
+      "sent message in live timeline",
+      30000,
+    );
+    let sentOnServer = false;
+    if (step12Room && bobToken) {
+      const encRoom = encodeURIComponent(step12Room);
+      for (let i = 0; i < 30 && !sentOnServer; i++) {
+        const recent = await cs("GET", `/_matrix/client/v3/rooms/${encRoom}/messages?dir=b&limit=5`, bobToken);
+        sentOnServer = (recent.data?.chunk ?? []).some((e) => e.content?.body === sentText);
+        if (!sentOnServer) await sleep(200);
+      }
+    }
+    ok("live session: sending with desktop keys delivers message to timeline and server",
+      sentInGrid && sentOnServer,
+      `grid=${sentInGrid}, server=${sentOnServer}`);
+
+    // Receive a message posted by the second test account (bob) without a reload.
+    const recvText = `step12-recv-${Date.now()}`;
+    if (step12Room && bobToken) {
+      const encRoom = encodeURIComponent(step12Room);
+      await cs("PUT", `/_matrix/client/v3/rooms/${encRoom}/send/m.room.message/s12r-${Date.now()}`, bobToken, {
+        msgtype: "m.text",
+        body: recvText,
+      });
+    }
+    const receivedLive = await page.waitText(recvText, 30000);
+    ok("live session: receiving a message from another account appears without reload", receivedLive);
+
+    // Real file download (replaces smoke-download): bob uploads a small binary file and posts
+    // it; alice opens the message's context menu -> Save; CDP captures exact name and bytes.
+    if (downloadsDir && step12Room && bobToken) {
+      await send("Browser.setDownloadBehavior", {
+        behavior: "allow",
+        browserContextId: page.browserContextId,
+        downloadPath: downloadsDir,
+        eventsEnabled: true,
+      });
+      await page.eval(`(() => {
+        window.__dl = { created: [], revoked: [], timers: [], expectTimer: false };
+        window.__dlOrig = {
+          create: URL.createObjectURL.bind(URL),
+          revoke: URL.revokeObjectURL.bind(URL),
+          setTimeout: window.setTimeout.bind(window),
+        };
+        URL.createObjectURL = (blob) => {
+          const u = window.__dlOrig.create(blob);
+          window.__dl.created.push(u);
+          window.__dl.expectTimer = true;
+          return u;
+        };
+        URL.revokeObjectURL = (u) => {
+          window.__dl.revoked.push(u);
+          return window.__dlOrig.revoke(u);
+        };
+        window.setTimeout = (fn, ms, ...args) => {
+          if (window.__dl.expectTimer && typeof ms === 'number' && ms >= 50000) {
+            window.__dl.expectTimer = false;
+            window.__dl.timers.push({ fn: () => fn(...args), ms });
+            return 0;
+          }
+          return window.__dlOrig.setTimeout(fn, ms, ...args);
+        };
+        return true;
+      })()`);
+
+      const fileName = "live-check.bin";
+      const payload = Buffer.concat([
+        Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0xff, 0x42]),
+        Buffer.from("matrix-rat live browser download check\n", "utf8"),
+      ]);
+      const up = await cs(
+        "POST",
+        `/_matrix/media/v3/upload?filename=${encodeURIComponent(fileName)}`,
+        bobToken,
+        payload,
+        "application/octet-stream",
+      );
+      const mxc = up.data?.content_uri ?? "";
+      if (mxc) {
+        const encRoom = encodeURIComponent(step12Room);
+        await cs("PUT", `/_matrix/client/v3/rooms/${encRoom}/send/m.room.message/s12f-${Date.now()}`, bobToken, {
+          msgtype: "m.file",
+          body: fileName,
+          filename: fileName,
+          url: mxc,
+          info: { mimetype: "application/octet-stream", size: payload.length },
+        });
+      }
+      const fileShown = !!mxc && (await page.waitText(fileName, 30000));
+      const filePt = fileShown ? await page.find(fileName, 26) : null;
+      let willBegin = null;
+      let completed = null;
+      if (filePt) {
+        await page.click(filePt[0], filePt[1]);
+        await sleep(100);
+        await page.key("m", "KeyM", 77, 0, "m");
+        const menuUp = await page.waitFor((t) => t.includes("Reply") && t.includes("Save"), "file message menu", 5000);
+        const savePt = menuUp ? await page.find("Save", 26) : null;
+        if (savePt) {
+          const willBeginP = waitEvent("Browser.downloadWillBegin", () => true, 30000);
+          const completedP = waitEvent(
+            "Browser.downloadProgress",
+            (d) => d.params.state === "completed" || d.params.state === "canceled",
+            30000,
+          );
+          await page.click(savePt[0], savePt[1]);
+          willBegin = await willBeginP;
+          completed = await completedP;
+        }
+      }
+      const savedPath = join(downloadsDir, fileName);
+      const savedBytes = existsSync(savedPath) ? readFileSync(savedPath) : null;
+      const bytesMatch = savedBytes !== null && savedBytes.equals(payload);
+      const beforeRevoke = await page.eval(
+        "({ created: window.__dl.created.slice(), revoked: window.__dl.revoked.slice(), timerMs: window.__dl.timers.map(t => t.ms) })",
+      );
+      await page.eval(`(() => {
+        for (const t of window.__dl.timers) t.fn();
+        return true;
+      })()`);
+      await sleep(100);
+      const afterRevoke = await page.eval(`(() => {
+        const revoked = window.__dl.revoked.slice();
+        URL.createObjectURL = window.__dlOrig.create;
+        URL.revokeObjectURL = window.__dlOrig.revoke;
+        window.setTimeout = window.__dlOrig.setTimeout;
+        return revoked;
+      })()`);
+      const revokedSameUrl =
+        beforeRevoke.created.length === 1 &&
+        beforeRevoke.created[0].startsWith("blob:") &&
+        beforeRevoke.revoked.length === 0 &&
+        beforeRevoke.timerMs.length === 1 &&
+        afterRevoke.length === 1 &&
+        afterRevoke[0] === beforeRevoke.created[0];
+      ok("live session download (Save): Browser.setDownloadBehavior receives exact filename and binary bytes",
+        willBegin?.suggestedFilename === fileName && completed?.state === "completed" && bytesMatch,
+        `name=${willBegin?.suggestedFilename ?? "-"}, state=${completed?.state ?? "-"}, bytes=${savedBytes?.length ?? 0}/${payload.length}`);
+      ok("live session download (Save): blob URL stays valid until download starts and is revoked on timer",
+        revokedSameUrl,
+        `delay=${beforeRevoke.timerMs.join(",")}ms, revoked=${afterRevoke.length}`);
+    }
+
+    // Scroll back in the live room: older messages load from the server via back-pagination.
+    const recvPt = await page.find(recvText, 26);
+    if (recvPt) {
+      await page.click(recvPt[0], recvPt[1]);
+    }
+    let loadedOldest = false;
+    for (let step = 0; step < 25 && !loadedOldest; step++) {
+      await page.key("PageUp", "PageUp", 33);
+      await sleep(250);
+      loadedOldest = (await page.text()).includes("step12-hist-01");
+    }
+    ok("live session: scrolling back loads older messages from the server", loadedOldest);
+
+    // Resize while a message is selected: rows/cols follow and the selected message stays visible.
+    await page.key("End", "End", 35);
+    await page.waitText(recvText, 10000);
+    const selPt = await page.find(recvText, 26);
+    if (selPt) {
+      await page.click(selPt[0], selPt[1]);
+      await sleep(100);
+    }
+    const gBefore = await page.geometry();
+    await page.size(900, 520);
+    const gSmall = await page.waitGeometry((x) => x.columns < gBefore.columns && x.rows < gBefore.rows && fits(x));
+    await sleep(100);
+    const keptSmall = (await page.text()).includes(recvText);
+    await page.size(1280, 800);
+    const gRestored = await page.waitGeometry((x) => x.columns === gBefore.columns && x.rows === gBefore.rows && fits(x));
+    await sleep(100);
+    const keptRestored = (await page.text()).includes(recvText);
+    ok("live session: resize updates rows/cols and keeps the selected message visible",
+      gSmall.columns < gBefore.columns && gSmall.rows < gBefore.rows && fits(gSmall) && keptSmall &&
+      gRestored.columns === gBefore.columns && gRestored.rows === gBefore.rows && fits(gRestored) && keptRestored,
+      `${sizeNote(gBefore)} -> ${sizeNote(gSmall)} -> ${sizeNote(gRestored)}, kept=${keptSmall}/${keptRestored}`);
+    await page.screenshot("9b-step12-live.png");
+
+    // Leave & forget Step 12 Check before logging out so the token is still valid, then
+    // cleanly log out the Step 12 live session.
+    if (step12Room && step12AliceToken) {
+      const encRoom = encodeURIComponent(step12Room);
+      await cs("POST", `/_matrix/client/v3/rooms/${encRoom}/leave`, step12AliceToken, {}).catch(() => {});
+      await cs("POST", `/_matrix/client/v3/rooms/${encRoom}/forget`, step12AliceToken, {}).catch(() => {});
+      step12AliceToken = "";
+    }
+    await page.eval("window.__s12Logout = 1");
+    await page.key("p", "KeyP", 80, 2);
+    await page.waitText("Command palette");
+    await page.type("Log out");
+    await page.key("Enter", "Enter", 13);
+    await page.waitText("Log out?");
+    await page.key("y", "KeyY", 89, 0, "y");
+    for (let i = 0; i < 300; i++) {
+      await sleep(100);
+      if ((await page.eval("document.readyState === 'complete' && window.__s12Logout === undefined").catch(() => false)) === true) {
+        break;
+      }
+    }
+    await page.waitText("Log in to Matrix", 60000);
+  } finally {
+    if (step12Room) {
+      const encRoom = encodeURIComponent(step12Room);
+      if (step12AliceToken) {
+        await cs("POST", `/_matrix/client/v3/rooms/${encRoom}/leave`, step12AliceToken, {}).catch(() => {});
+        await cs("POST", `/_matrix/client/v3/rooms/${encRoom}/forget`, step12AliceToken, {}).catch(() => {});
+      }
+      if (bobToken) {
+        await cs("POST", `/_matrix/client/v3/rooms/${encRoom}/leave`, bobToken, {}).catch(() => {});
+        await cs("POST", `/_matrix/client/v3/rooms/${encRoom}/forget`, bobToken, {}).catch(() => {});
+      }
+    }
+    if (bobToken) {
+      await cs("POST", "/_matrix/client/v3/logout", bobToken, {}).catch(() => {});
+    }
+  }
+} else if (part("session")) {
   info("the session (part 5) needs a session page URL: skipped");
+}
+
+// --- 5c. OAuth by redirect against a real account service -------------------------
+// With SMOKE_OAUTH_HOMESERVER: check/oauth-servers.sh's Synapse, which delegates its logins
+// to MAS (as matrix.org does), each on an https origin of its own with a self-signed
+// certificate (smoke.sh starts Chromium with --ignore-certificate-errors then). The whole
+// login as a person does it: the button, MAS's login and consent pages, the way back, the
+// session; a reload; the logout revokes the tokens at MAS; a refused consent.
+
+const oauthHomeserver = process.env.SMOKE_OAUTH_HOMESERVER || "";
+// Requests a part makes fail on purpose (a dead token's 401): path and status.
+const expectedFailures = [];
+if (oauthHomeserver && part("oauth")) {
+  // MAS's pages ask for a favicon it does not have.
+  expectedFailures.push({ path: "/favicon.ico", status: 404 });
+  const page = await Page.open("oauth", pageUrl);
+  const pageOrigin = new URL(pageUrl).origin;
+  ok("oauth: the login screen", await page.waitText("Log in to Matrix", 60000));
+  const metadata = await page.eval(`fetch(${JSON.stringify(oauthHomeserver)} +
+    '/_matrix/client/v1/auth_metadata').then((r) => r.json())`);
+  const issuer = new URL(metadata.issuer).origin;
+  info(`account service: ${issuer}`);
+  // Where the tab is, also while it navigates (an evaluation then may fail).
+  const at = async (origin, timeout = 30000) => {
+    for (let i = 0; i < timeout / 100; i++) {
+      const here = await page.eval("location.origin + '|' + document.readyState").catch(() => "");
+      if (here === `${origin}|complete`) return true;
+      await sleep(100);
+    }
+    return false;
+  };
+  // MAS's pages: their forms' buttons (texts only).
+  const buttons = () => page.eval(`[...document.querySelectorAll('button, input[type=submit]')]
+    .map((b) => (b.textContent || b.value || '').trim()).filter(Boolean)`);
+  const press = (pattern) => page.eval(`(() => {
+    const b = [...document.querySelectorAll('button, input[type=submit], a')]
+      .find((b) => ${pattern}.test((b.textContent || b.value || '').trim()));
+    if (!b) return false; b.click(); return true; })()`);
+  const startBrowserLogin = async () => {
+    await page.clearField();
+    await page.type(oauthHomeserver);
+    const button = await page.find("Log in with browser");
+    if (!button) return false;
+    await page.click(button[0], button[1]);
+    return true;
+  };
+
+  ok("oauth: the login screen offers Log in with browser", await startBrowserLogin());
+  ok("oauth: the page goes to the account service", await at(issuer));
+  let form = false;
+  for (let i = 0; i < 100 && !form; i++) {
+    form = await page.eval("!!document.querySelector('input[name=username]')").catch(() => false);
+    if (!form) await sleep(100);
+  }
+  ok("oauth: MAS asks for the account", form);
+  secret("oauthpass");
+  await page.eval(`(() => {
+    const set = (name, value) => { const el = document.querySelector('input[name=' + name + ']');
+      el.value = value; el.dispatchEvent(new Event('input', { bubbles: true })); };
+    set('username', 'oauthuser'); set('password', 'oauthpass');
+    document.querySelector('input[name=username]').form.requestSubmit(); return true; })()`);
+  // The consent page (MAS asks before a new client gets the account).
+  let consent = [];
+  for (let i = 0; i < 100; i++) {
+    await sleep(100);
+    if (!(await at(issuer, 1000))) continue;
+    const pathname = await page.eval("location.pathname").catch(() => "");
+    if (pathname.startsWith("/login")) continue;
+    consent = await buttons().catch(() => []);
+    if (consent.length) break;
+  }
+  info(`consent page buttons: ${JSON.stringify(consent)}`);
+  await page.screenshot("13-oauth-consent.png");
+  ok("oauth: MAS asks for consent and it is given", await press("/^(continue|allow|consent)/i"));
+  ok("oauth: back at the page", await at(pageOrigin));
+  const synced = (t) => t.includes("● synced") && !t.includes("Log in to Matrix") &&
+    !t.includes("Re-authenticate");
+  ok("oauth: the session syncs", await page.waitFor(synced, "the OAuth session's sync", 60000));
+  await page.screenshot("13-oauth-synced.png");
+  const read = `(() => { let r = null; try { r = JSON.parse(localStorage.getItem('mr.session')); } catch (e) {}
+    return r; })()`;
+  const record = await page.eval(read);
+  if (record) {
+    secret(record.store, record.tokens?.access, record.tokens?.refresh);
+    secrets.push(record.user, record.device);
+  }
+  ok("oauth: the record says an OAuth login, the issuer, a client id, both tokens",
+    record?.login?.kind === "oauth" && record?.login?.issuer?.startsWith(issuer) &&
+    !!record?.login?.client_id && !!record?.tokens?.access && !!record?.tokens?.refresh);
+  const search = await page.eval("location.search");
+  ok("oauth: the answer (code, state) is out of the address", search === "");
+  const pendingLeft = await page.eval("sessionStorage.getItem('mr.oauth.pending') === null");
+  ok("oauth: the login under way is taken", pendingLeft);
+  // Its copy goes; a mark without the login's secrets stays for half an hour.
+  const underWay = `(() => { const text = localStorage.getItem('mr.oauth.under_way');
+    return text === null || Object.values(JSON.parse(text)).every((entry) => entry.pending == null); })()`;
+  ok("oauth: and its copy", (await page.eval(underWay)) === true);
+
+  await page.navigate(pageUrl);
+  let sawLogin = false;
+  const restored = await page.waitFor((t) => {
+    sawLogin ||= t.includes("Log in to Matrix");
+    return synced(t);
+  }, "the restored OAuth session", 60000);
+  ok("oauth: a reload restores the session", restored && !sawLogin);
+
+  // Logout: the palette's Log out, confirmed (as part 5). Then both tokens are dead at the
+  // servers: Synapse refuses the access token, MAS the refresh token.
+  const tokens = (await page.eval(read))?.tokens ?? record?.tokens ?? {};
+  secret(tokens.access, tokens.refresh);
+  await page.eval("window.__beforeLogout = 1");
+  await page.key("p", "KeyP", 80, 2);
+  await page.waitText("Command palette");
+  await page.type("log out");
+  for (const _ of [1, 2, 3]) {
+    await sleep(300);
+    await page.key("Enter", "Enter", 13);
+  }
+  let reloaded = false;
+  for (let i = 0; i < 300 && !reloaded; i++) {
+    await sleep(100);
+    reloaded = (await page.eval("document.readyState === 'complete' && window.__beforeLogout === undefined").catch(() => false)) === true;
+  }
+  ok("oauth: logout reloads to the login screen", reloaded && (await page.waitText("Log in to Matrix", 60000)));
+  expectedFailures.push({ path: "/_matrix/client/v3/account/whoami", status: 401 },
+    { path: "/oauth2/token", status: 400 }, { path: "/oauth2/token", status: 401 });
+  const whoami = await page.eval(`fetch(${JSON.stringify(oauthHomeserver)} + '/_matrix/client/v3/account/whoami',
+    { headers: { Authorization: 'Bearer ' + ${JSON.stringify(tokens.access ?? "")} } }).then((r) => r.status)`);
+  ok("oauth: after the logout Synapse refuses the old access token", whoami === 401, `HTTP ${whoami}`);
+  const refreshed = await page.eval(`fetch(${JSON.stringify(metadata.token_endpoint)}, { method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ grant_type: 'refresh_token', refresh_token: ${JSON.stringify(tokens.refresh ?? "")},
+      client_id: ${JSON.stringify(record?.login?.client_id ?? "")} }) }).then((r) => r.status)`);
+  ok("oauth: and MAS refuses the old refresh token", refreshed === 400 || refreshed === 401, `HTTP ${refreshed}`);
+  const kept = await page.eval(KEPT);
+  ok("oauth: the record and the passphrase are gone", !kept.record && !kept.passphrase);
+
+  // A refused consent: MAS still knows the browser (its own cookie), so it may go straight to
+  // the consent page; Cancel there comes back as error=access_denied. This second login
+  // also covers Chrome's back/forward cache, which then hands the page a stale
+  // sessionStorage holding the first login under way (oauth::UNDER_WAY): the answer must
+  // still find its own.
+  ok("oauth: Log in with browser again", await startBrowserLogin());
+  ok("oauth: at the account service again", await at(issuer));
+  let again = [];
+  for (let i = 0; i < 100; i++) {
+    await sleep(100);
+    if (!(await at(issuer, 1000))) continue;
+    const onLogin = await page.eval("!!document.querySelector('input[name=username]')").catch(() => false);
+    if (onLogin) {
+      await page.eval(`(() => {
+        const set = (name, value) => { const el = document.querySelector('input[name=' + name + ']');
+          el.value = value; el.dispatchEvent(new Event('input', { bubbles: true })); };
+        set('username', 'oauthuser'); set('password', 'oauthpass');
+        document.querySelector('input[name=username]').form.requestSubmit(); return true; })()`);
+      continue;
+    }
+    again = await buttons().catch(() => []);
+    if (again.some((b) => /^continue/i.test(b))) break;
+  }
+  info(`second consent page buttons: ${JSON.stringify(again)}`);
+  // Cancel is a link under the buttons.
+  ok("oauth: Cancel on the consent page", await press("/^cancel$/i"));
+  ok("oauth: back at the page after Cancel", await at(pageOrigin));
+  ok("oauth: the refusal is named", await page.waitText("not completed (access_denied)", 30000));
+  ok("oauth: the refused login's copy is taken", (await page.eval(underWay)) === true);
+  await page.screenshot("13-oauth-refused.png");
+} else if (oauthHomeserver === "" && only === "oauth") {
+  info("the OAuth part needs SMOKE_OAUTH_HOMESERVER (check/oauth-servers.sh): skipped");
+}
+
+// --- 5a. The test build's leftovers (step 19): live logout on dev homeserver --------
+
+if (sessionUrl && part("leftovers-live")) {
+  const homeserver = new URL(sessionUrl).origin;
+  const loginRes = await fetch(`${homeserver}/_matrix/client/v3/login`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      type: "m.login.password",
+      identifier: { type: "m.id.user", user: "alice" },
+      password: "alicepass",
+      initial_device_display_name: "matrix-rat web (test build)",
+    }),
+  });
+  const loginJson = loginRes.ok ? await loginRes.json() : null;
+  const oldToken = loginJson?.access_token ?? "";
+  const oldDevice = loginJson?.device_id ?? "";
+  const oldUser = loginJson?.user_id ?? "";
+  const oldStore = "mrw-0a1b2c3d4e5f";
+  const oldPass = "deadbeef".repeat(8);
+  const oldOauth = "mrw-live-oauth-secret-19";
+  if (oldToken) secret(oldToken, oldStore, oldPass, oldOauth);
+  if (oldDevice) secrets.push(oldDevice);
+
+  const beforeWhoami = oldToken
+    ? await fetch(`${homeserver}/_matrix/client/v3/account/whoami`, {
+        headers: { Authorization: `Bearer ${oldToken}` },
+      })
+    : null;
+
+  const openDb = (name) => `new Promise((resolve, reject) => {
+    const req = indexedDB.open(${JSON.stringify(name)}, 1);
+    req.onsuccess = () => { req.result.close(); resolve(true); };
+    req.onerror = () => reject(req.error);
+  })`;
+  const leftoverPage = await Page.open("leftover-live", new URL("?demo", sessionUrl).href);
+  await leftoverPage.waitText("Rooms", 60000);
+  const oldSaved = JSON.stringify({
+    homeserver,
+    store: oldStore,
+    auth: {
+      kind: "password",
+      session: {
+        user_id: oldUser,
+        device_id: oldDevice,
+        access_token: oldToken,
+      },
+    },
+  });
+  await leftoverPage.eval(`(async () => {
+    localStorage.setItem('mrw.session', ${JSON.stringify(oldSaved)});
+    localStorage.setItem('mrw.passphrase', ${JSON.stringify(oldPass)});
+    localStorage.setItem('mrw.oauth', ${JSON.stringify(oldOauth)});
+    sessionStorage.setItem('mrw.oauth', ${JSON.stringify(oldOauth)});
+    localStorage.setItem('mr.config', 'theme = "default"\\n');
+    await ${openDb(oldStore)};
+    await ${openDb(`${oldStore}::matrix-sdk-crypto`)};
+    await ${openDb("mr-live-keep")};
+    return true;
+  })()`);
+
+  await leftoverPage.navigate(sessionUrl);
+  const ready = await leftoverPage.waitText("Log in to Matrix", 60000);
+  const state = await leftoverPage.eval(`(async () => {
+    const dbs = (await indexedDB.databases()).map((d) => d.name);
+    return {
+      mrwSession: localStorage.getItem('mrw.session'),
+      mrwPass: localStorage.getItem('mrw.passphrase'),
+      mrwLocalOauth: localStorage.getItem('mrw.oauth'),
+      mrwSessionOauth: sessionStorage.getItem('mrw.oauth'),
+      mrConfig: localStorage.getItem('mr.config'),
+      mrwDbs: dbs.filter((n) => n.startsWith('mrw-') || n.startsWith('backup-mrw-')),
+      hasMrKeepDb: dbs.includes('mr-live-keep'),
+    };
+  })()`);
+
+  const afterWhoami = oldToken
+    ? await fetch(`${homeserver}/_matrix/client/v3/account/whoami`, {
+        headers: { Authorization: `Bearer ${oldToken}` },
+      })
+    : null;
+  const afterWhoamiJson = afterWhoami ? await afterWhoami.json().catch(() => null) : null;
+  const loggedOutOnServer =
+    beforeWhoami?.status === 200 &&
+    afterWhoami?.status === 401 &&
+    afterWhoamiJson?.errcode === "M_UNKNOWN_TOKEN";
+
+  ok("test build leftovers (live homeserver): mrw.* and mrw-* deleted and mr.* kept",
+    ready &&
+    state.mrwSession === null &&
+    state.mrwPass === null &&
+    state.mrwLocalOauth === null &&
+    state.mrwSessionOauth === null &&
+    state.mrwDbs.length === 0 &&
+    state.mrConfig === 'theme = "default"\n' &&
+    state.hasMrKeepDb &&
+    consoleLines.some((l) => l.includes("matrix-rat: logged out the test build's device")),
+    `mrwDbs=${state.mrwDbs.length}, mrKeepDb=${state.hasMrKeepDb}`);
+  ok("test build leftovers (live homeserver): old access_token revoked (whoami -> 401 M_UNKNOWN_TOKEN)",
+    loggedOutOnServer,
+    `before=${beforeWhoami?.status ?? "-"}, after=${afterWhoami?.status ?? "-"} ${afterWhoamiJson?.errcode ?? ""}`);
+  await leftoverPage.close();
+}
+
+// --- 5a-2. Browser picture avatars (Task 130): live dev homeserver ------------------
+
+if (sessionUrl && part("avatars")) {
+  const homeserver = new URL(sessionUrl).origin;
+  const crcTable = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+    crcTable[n] = c >>> 0;
+  }
+  const crc32 = (buf) => {
+    let c = 0xffffffff;
+    for (const b of buf) c = crcTable[(c ^ b) & 0xff] ^ (c >>> 8);
+    return (c ^ 0xffffffff) >>> 0;
+  };
+  const pngChunk = (type, data) => {
+    const t = Buffer.from(type, "ascii");
+    const len = Buffer.alloc(4);
+    len.writeUInt32BE(data.length, 0);
+    const body = Buffer.concat([t, data]);
+    const crc = Buffer.alloc(4);
+    crc.writeUInt32BE(crc32(body), 0);
+    return Buffer.concat([len, body, crc]);
+  };
+  const makePng = (w, h, fill, border) => {
+    const raw = Buffer.alloc((w * 4 + 1) * h);
+    for (let y = 0; y < h; y++) {
+      const row = y * (w * 4 + 1);
+      raw[row] = 0;
+      for (let x = 0; x < w; x++) {
+        const edge = x < 8 || y < 8 || x >= w - 8 || y >= h - 8;
+        const [r, g, b, a] = edge ? border : fill;
+        const p = row + 1 + x * 4;
+        raw[p] = r; raw[p + 1] = g; raw[p + 2] = b; raw[p + 3] = a;
+      }
+    }
+    const ihdr = Buffer.alloc(13);
+    ihdr.writeUInt32BE(w, 0);
+    ihdr.writeUInt32BE(h, 4);
+    ihdr[8] = 8; ihdr[9] = 6; // 8-bit RGBA
+    return Buffer.concat([
+      Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+      pngChunk("IHDR", ihdr),
+      pngChunk("IDAT", deflateSync(raw)),
+      pngChunk("IEND", Buffer.alloc(0)),
+    ]);
+  };
+  const cs = async (method, path, token, body, contentType = "application/json") => {
+    const headers = {};
+    if (token) headers.Authorization = `Bearer ${token}`;
+    if (body !== undefined) headers["Content-Type"] = contentType;
+    const res = await fetch(`${homeserver}${path}`, {
+      method,
+      headers,
+      body: body === undefined ? undefined : (Buffer.isBuffer(body) ? body : JSON.stringify(body)),
+    });
+    const json = await res.json().catch(() => null);
+    return { ok: res.ok, status: res.status, json };
+  };
+  const csLogin = async (user, password) => {
+    secret(password);
+    const r = await cs("POST", "/_matrix/client/v3/login", null, {
+      type: "m.login.password",
+      identifier: { type: "m.id.user", user },
+      password,
+      initial_device_display_name: "smoke avatars setup",
+    });
+    if (r.json?.access_token) secret(r.json.access_token);
+    if (r.json?.device_id) secrets.push(r.json.device_id);
+    return r.json;
+  };
+  const csUpload = async (token, name, bytes) => {
+    const r = await cs(
+      "POST",
+      `/_matrix/media/v3/upload?filename=${encodeURIComponent(name)}`,
+      token,
+      bytes,
+      "image/png",
+    );
+    return r.json?.content_uri ?? null;
+  };
+
+  let aliceAuth = null;
+  let bobAuth = null;
+  let prevAliceAvatar = null;
+  let prevBobAvatar = null;
+  let prevDirect = null;
+  let dirRoomId = null;
+  let l4Alias = null;
+  const createdRooms = [];
+  const avPage = await Page.open("avatars", sessionUrl, 1280, 800, "dark");
+  await avPage.cmd("Emulation.setDeviceMetricsOverride", {
+    width: 1280,
+    height: 800,
+    deviceScaleFactor: 2,
+    mobile: false,
+  });
+
+  try {
+    aliceAuth = await csLogin("alice", "alicepass");
+    bobAuth = await csLogin("bob", "bobpass");
+    const aliceToken = aliceAuth?.access_token;
+    const bobToken = bobAuth?.access_token;
+    const aliceId = aliceAuth?.user_id;
+    const bobId = bobAuth?.user_id;
+    if (aliceId) secrets.push(aliceId);
+    if (bobId) secrets.push(bobId);
+
+    prevAliceAvatar = (await cs("GET", `/_matrix/client/v3/profile/${encodeURIComponent(aliceId)}/avatar_url`, aliceToken)).json?.avatar_url ?? null;
+    prevBobAvatar = (await cs("GET", `/_matrix/client/v3/profile/${encodeURIComponent(bobId)}/avatar_url`, bobToken)).json?.avatar_url ?? null;
+    const bobDisplayRes = await cs("GET", `/_matrix/client/v3/profile/${encodeURIComponent(bobId)}/displayname`, bobToken);
+    const bobDisplayName = (bobDisplayRes.ok && typeof bobDisplayRes.json?.displayname === "string" && bobDisplayRes.json.displayname.trim())
+      ? bobDisplayRes.json.displayname.trim()
+      : "bob";
+    const prevDirectRes = await cs("GET", `/_matrix/client/v3/user/${encodeURIComponent(bobId)}/account_data/m.direct`, bobToken);
+    prevDirect = prevDirectRes.ok && prevDirectRes.json && !prevDirectRes.json.errcode ? prevDirectRes.json : {};
+
+    const roomPng = makePng(96, 96, [32, 104, 224, 255], [240, 200, 64, 255]);
+    const alicePng = makePng(96, 96, [224, 48, 84, 255], [248, 240, 220, 255]);
+    const bobPng = makePng(96, 96, [24, 168, 144, 255], [200, 248, 236, 255]);
+    const photoPng = makePng(120, 80, [224, 132, 48, 255], [48, 64, 128, 255]);
+
+    const roomMxc = await csUpload(bobToken, "room-avatar.png", roomPng);
+    const aliceMxc = await csUpload(aliceToken, "alice-avatar.png", alicePng);
+    const bobMxc = await csUpload(bobToken, "bob-avatar.png", bobPng);
+    const photoMxc = await csUpload(bobToken, "photo.png", photoPng);
+
+    await cs("PUT", `/_matrix/client/v3/profile/${encodeURIComponent(aliceId)}/avatar_url`, aliceToken, { avatar_url: aliceMxc });
+    await cs("PUT", `/_matrix/client/v3/profile/${encodeURIComponent(bobId)}/avatar_url`, bobToken, { avatar_url: bobMxc });
+
+    // Create 20 filler rooms with roomMxc so bob's sidebar overflows vertically even on a
+    // clean homeserver at 1280x800 (making scroll + clipped top/bottom halves deterministic).
+    for (let i = 1; i <= 20; i++) {
+      const r = await cs("POST", "/_matrix/client/v3/createRoom", bobToken, {
+        name: `Scroll Filler ${String(i).padStart(2, "0")}`,
+        preset: "private_chat",
+        initial_state: [{ type: "m.room.avatar", state_key: "", content: { url: roomMxc } }],
+      });
+      if (r.json?.room_id) createdRooms.push(r.json.room_id);
+    }
+
+    // Create a direct chat with alice so alice appears in bob's People list with her user
+    // avatar, and send an unread message from alice so the DM appears in the rooms bar.
+    const dmRoom = await cs("POST", "/_matrix/client/v3/createRoom", bobToken, {
+      is_direct: true,
+      preset: "trusted_private_chat",
+      invite: [aliceId],
+    });
+    const dmRoomId = dmRoom.json?.room_id;
+    if (dmRoomId) {
+      createdRooms.push(dmRoomId);
+      await cs("POST", `/_matrix/client/v3/rooms/${encodeURIComponent(dmRoomId)}/join`, aliceToken, {});
+      const nextDirect = { ...prevDirect, [aliceId]: [...(prevDirect[aliceId] ?? []), dmRoomId] };
+      await cs("PUT", `/_matrix/client/v3/user/${encodeURIComponent(bobId)}/account_data/m.direct`, bobToken, nextDirect);
+      await cs("PUT", `/_matrix/client/v3/rooms/${encodeURIComponent(dmRoomId)}/send/m.room.message/av-dm-1`, aliceToken, {
+        msgtype: "m.text",
+        body: "unread ping for rooms bar",
+      });
+    }
+
+    // Create a public room with alice so Continuwuity's user directory indexes alice (and
+    // her avatar_url) for the People search + User info popup checks. Unlisted & deleted in finally.
+    const dirRoom = await cs("POST", "/_matrix/client/v3/createRoom", bobToken, {
+      name: "Directory Room",
+      preset: "public_chat",
+      visibility: "public",
+      invite: [aliceId],
+      initial_state: [{ type: "m.room.avatar", state_key: "", content: { url: roomMxc } }],
+    });
+    if (dirRoom.json?.room_id) {
+      dirRoomId = dirRoom.json.room_id;
+      createdRooms.push(dirRoomId);
+      await cs("POST", `/_matrix/client/v3/rooms/${encodeURIComponent(dirRoomId)}/join`, aliceToken, {});
+    }
+
+    // Create a room with a unique random alias (`#g<6 base36>:localhost`) and matching name
+    // (so room completion keeps secondary empty -> 24-col popup width) for the L4 phone
+    // partial-overlap check; retry once on `M_ROOM_IN_USE`.
+    const randomBase36 = () => Math.random().toString(36).slice(2, 8).padEnd(6, "0");
+    let l4Local = `g${randomBase36()}`;
+    let l4Room = await cs("POST", "/_matrix/client/v3/createRoom", bobToken, {
+      name: `#${l4Local}:localhost`,
+      preset: "private_chat",
+      room_alias_name: l4Local,
+    });
+    if (l4Room.json?.errcode === "M_ROOM_IN_USE") {
+      l4Local = `g${randomBase36()}`;
+      l4Room = await cs("POST", "/_matrix/client/v3/createRoom", bobToken, {
+        name: `#${l4Local}:localhost`,
+        preset: "private_chat",
+        room_alias_name: l4Local,
+      });
+    }
+    if (l4Room.json?.room_id) {
+      createdRooms.push(l4Room.json.room_id);
+      l4Alias = `#${l4Local}:localhost`;
+    }
+
+    // Create "Avatar Room" (as bob alone) with room avatar + one image message (for viewer
+    // and Room picture popup checks; solo room so room.avatar_url() is unmistakably roomMxc).
+    const avRoom = await cs("POST", "/_matrix/client/v3/createRoom", bobToken, {
+      name: "Avatar Room",
+      preset: "private_chat",
+      initial_state: [{ type: "m.room.avatar", state_key: "", content: { url: roomMxc } }],
+    });
+    const avRoomId = avRoom.json?.room_id;
+    if (avRoomId) {
+      createdRooms.push(avRoomId);
+      await cs("PUT", `/_matrix/client/v3/rooms/${encodeURIComponent(avRoomId)}/send/m.room.message/av-photo-1`, bobToken, {
+        msgtype: "m.image",
+        body: "photo.png",
+        url: photoMxc,
+        info: { mimetype: "image/png", w: 120, h: 80, size: photoPng.length },
+      });
+    }
+
+    // Log in as bob in the browser (bob has far fewer pending invites than alice on the
+    // shared dev homeserver so sync settles in a single pass).
+    await avPage.waitText("Log in to Matrix", 60000);
+    await avPage.clearField();
+    await avPage.type(homeserver);
+    await avPage.key("Tab", "Tab", 9);
+    await avPage.type("bob");
+    await avPage.key("Tab", "Tab", 9);
+    await avPage.type("bobpass");
+    await avPage.key("Enter", "Enter", 13);
+
+    const syncedAv = await avPage.waitFor(
+      (t) => t.includes("● synced") && !t.includes("Log in to Matrix") && !t.includes("Re-authenticate"),
+      "synced session for avatars",
+      60000,
+    );
+    const avSess = await avPage.eval(`(() => {
+      let r = null; try { r = JSON.parse(localStorage.getItem('mr.session')); } catch (e) {}
+      return { r, p: localStorage.getItem('mr.passphrase') };
+    })()`);
+    if (avSess?.r) {
+      secret(avSess.r.store, avSess.r.tokens?.access, avSess.r.tokens?.refresh);
+      secrets.push(avSess.r.user, avSess.r.device);
+    }
+    if (avSess?.p) secret(avSess.p);
+
+    // Scroll the sidebar to People + Avatar Room (at top on a clean homeserver; scrolling
+    // past pending Invites if any exist on a shared homeserver).
+    const readSidebarPoint = () => avPage.eval(`(() => {
+      const r = document.getElementById('term').getBoundingClientRect();
+      return [r.left + Math.min(80, r.width * 0.25), r.top + r.height * 0.5];
+    })()`);
+    const sidebarPoint = await readSidebarPoint();
+    const readSidebarText = () => avPage.eval(`(() => {
+      const g = ${GRID};
+      if (!g) return "";
+      return [...g.children].map((pre) => (pre.textContent || "").slice(0, 26)).join("\\n");
+    })()`);
+    const scrollToTargetRooms = async (needPeople = true) => {
+      await avPage.key("1", "Digit1", 49, 1); // Alt-1 focus sidebar
+      await sleep(120);
+      const pt = await readSidebarPoint();
+      const ready = (st) => st.includes("Avatar Room") && (!needPeople || /^│ People\s*│/m.test(st));
+      // Scroll back up to the top of the room list first (mouseWheel works even while the
+      // sidebar filter field holds keyboard focus).
+      for (let up = 0; up < 15; up++) {
+        if (ready(await readSidebarText())) return true;
+        await avPage.cmd("Input.dispatchMouseEvent", {
+          type: "mouseWheel",
+          x: pt[0],
+          y: pt[1],
+          deltaX: 0,
+          deltaY: -600,
+        });
+        await sleep(60);
+      }
+      // On a DB with pending Invites above People, scroll down until People + Avatar Room show.
+      for (let step = 0; step < 25; step++) {
+        if (ready(await readSidebarText())) return true;
+        await avPage.cmd("Input.dispatchMouseEvent", {
+          type: "mouseWheel",
+          x: pt[0],
+          y: pt[1],
+          deltaX: 0,
+          deltaY: 120,
+        });
+        await sleep(80);
+      }
+      return ready(await readSidebarText());
+    };
+    let bothInSidebar = false;
+    for (let attempt = 0; attempt < 20; attempt++) {
+      if (await scrollToTargetRooms(true)) {
+        bothInSidebar = true;
+        break;
+      }
+      await sleep(300);
+    }
+    // Let initial sync finish settling all newly created rooms before measuring/clicking.
+    await sleep(600);
+
+    const readAvatars = () => avPage.eval(`(() => {
+      const box = document.getElementById('avatars');
+      const grid = ${GRID};
+      if (!box || !grid) return { count: 0, items: [], rows: [] };
+      const rows = [...grid.children].map((pre, y) => ({ y, text: pre.textContent || '' }));
+      const items = [...box.children].map((el) => {
+        const r = el.getBoundingClientRect();
+        const cs = getComputedStyle(el);
+        let px = null;
+        if (el.tagName === 'CANVAS' && el.width > 0 && el.height > 0) {
+          const ctx = el.getContext('2d');
+          const d = ctx.getImageData(Math.floor(el.width / 2), Math.floor(el.height / 2), 1, 1).data;
+          px = [d[0], d[1], d[2], d[3]];
+        }
+        return {
+          tag: el.tagName,
+          classes: [...el.classList],
+          width: el.width,
+          height: el.height,
+          rect: { left: r.left, top: r.top, right: r.right, bottom: r.bottom, w: r.width, h: r.height },
+          borderRadius: cs.borderRadius,
+          corners: {
+            tl: cs.borderTopLeftRadius,
+            tr: cs.borderTopRightRadius,
+            bl: cs.borderBottomLeftRadius,
+            br: cs.borderBottomRightRadius,
+          },
+          pointerEvents: cs.pointerEvents,
+          px,
+        };
+      });
+      const tileAtRow = (rowY, tileCols) => {
+        const tileCol = 2;
+        const tileRows = tileCols >= 4 ? 2 : 1;
+        const topPre = grid.children[rowY];
+        const botPre = grid.children[rowY + tileRows - 1];
+        if (!topPre || !botPre || tileCols < 2 || tileCol + tileCols - 1 >= topPre.children.length) return null;
+        const a = topPre.children[tileCol].getBoundingClientRect();
+        const b = botPre.children[tileCol + tileCols - 1].getBoundingClientRect();
+        return { y: rowY, col: tileCol, cols: tileCols, rows: tileRows, left: a.left, top: a.top, right: b.right, bottom: b.bottom };
+      };
+      const sidebarTileRectFor = (needle) => {
+        const hit = rows.find((row) => row.text.slice(0, 26).includes(needle));
+        if (!hit) return null;
+        const idx = hit.text.slice(0, 26).indexOf(needle);
+        return tileAtRow(hit.y, idx - 3);
+      };
+      const peopleTileRect = () => {
+        // The first DM row directly beneath the "People" section header (never confused with
+        // pending Invites above it). Count leading spaces before the name (cleared tile + 1
+        // gap space -> 3 spaces for 2x1, 5 spaces for 4x2) so names starting with a digit
+        // like "2 people" never misclassify as 4x2.
+        const hdr = rows.find((row) => /^│ People\\s*│/.test(row.text.slice(0, 26)));
+        if (!hdr || hdr.y + 1 >= rows.length) return null;
+        const rowText = rows[hdr.y + 1].text.slice(0, 26);
+        const leadSpaces = (rowText.slice(2).match(/^(\\s*)/)?.[1] ?? "").length;
+        const cols = leadSpaces >= 5 ? 4 : 2;
+        return tileAtRow(hdr.y + 1, cols);
+      };
+      return {
+        count: items.length,
+        items,
+        roomTile: sidebarTileRectFor('Avatar Room'),
+        peerTile: peopleTileRect(),
+      };
+    })()`);
+
+    // Wait for both the room avatar, alice's user avatar, and bob's composer avatar to render.
+    let snap = null;
+    for (let i = 0; i < 150; i++) {
+      snap = await readAvatars();
+      const hasRoom = snap.items.some((c) => c.classes.includes("mr-avatar-room") && c.px && c.px[2] > 180);
+      const hasPeer = snap.items.some((c) => c.classes.includes("mr-avatar-user") && c.px && c.px[0] > 180);
+      if (hasRoom && hasPeer) break;
+      await sleep(100);
+    }
+    const closeRect = (a, b) => !!a && !!b &&
+      Math.abs(a.left - b.left) <= 1.0 && Math.abs(a.top - b.top) <= 1.0 &&
+      Math.abs(a.right - b.right) <= 1.0 && Math.abs(a.bottom - b.bottom) <= 1.0;
+
+    // Open Avatar Room reliably (re-read its current row right before clicking and verify
+    // the chat title switches to "#Avatar Room").
+    for (let tries = 0; tries < 5; tries++) {
+      snap = await readAvatars();
+      if (snap?.roomTile) {
+        await avPage.click(snap.roomTile.right + 20, (snap.roomTile.top + snap.roomTile.bottom) / 2);
+      }
+      if (await avPage.waitText("#Avatar Room", 3000)) break;
+      await scrollToTargetRooms(true);
+      await sleep(150);
+    }
+    await sleep(250);
+    snap = await readAvatars();
+
+    const roomCanvas = snap?.items.find((c) => c.classes.includes("mr-avatar-room") && closeRect(c.rect, snap.roomTile));
+    const peerCanvas = snap?.items.find((c) => c.classes.includes("mr-avatar-user") && c.px && c.px[0] > 180 && closeRect(c.rect, snap.peerTile));
+    const ownCanvas = snap?.items.find((c) => c.classes.includes("mr-avatar-user") && c.px && c.px[1] > 130 && c.px[0] < 80);
+    const backingMatchesDpr = (c, dpr, maxH = 96) => {
+      if (!c) return false;
+      const expW = Math.min(96, Math.max(1, Math.round(c.rect.w * dpr)));
+      const expH = Math.min(maxH, Math.max(1, Math.round(c.rect.h * dpr)));
+      return Math.abs(c.width - expW) <= 2 && Math.abs(c.height - expH) <= 2;
+    };
+    ok("avatars: room list canvas (rounded square) aligns within 1 px and sizes to 2x device px",
+      syncedAv && bothInSidebar && !!roomCanvas && closeRect(roomCanvas.rect, snap.roomTile) &&
+        backingMatchesDpr(roomCanvas, 2) && roomCanvas.width < 96 &&
+        roomCanvas.pointerEvents === "none" && roomCanvas.borderRadius !== "0px" &&
+        roomCanvas.borderRadius !== "50%",
+      roomCanvas ? `backing=${roomCanvas.width}x${roomCanvas.height} rect=${JSON.stringify(roomCanvas.rect)} tile=${JSON.stringify(snap.roomTile)} r=${roomCanvas.borderRadius} px=${roomCanvas.px}` : `both=${bothInSidebar} count=${snap?.count ?? 0}`);
+    ok("avatars: people list canvas (circular) aligns within 1 px and sizes to 2x device px",
+      syncedAv && bothInSidebar && !!peerCanvas && closeRect(peerCanvas.rect, snap.peerTile) &&
+        backingMatchesDpr(peerCanvas, 2) && peerCanvas.width < 96 &&
+        peerCanvas.pointerEvents === "none" && peerCanvas.borderRadius === "50%",
+      peerCanvas ? `backing=${peerCanvas.width}x${peerCanvas.height} rect=${JSON.stringify(peerCanvas.rect)} tile=${JSON.stringify(snap.peerTile)} r=${peerCanvas.borderRadius} px=${peerCanvas.px}` : `both=${bothInSidebar} count=${snap?.count ?? 0}`);
+    ok("avatars: composer own-profile pill canvas (circular) renders at 2x device px",
+      !!ownCanvas && backingMatchesDpr(ownCanvas, 2) && ownCanvas.width < 50 &&
+        ownCanvas.borderRadius === "50%",
+      ownCanvas ? `backing=${ownCanvas.width}x${ownCanvas.height} r=${ownCanvas.borderRadius} px=${ownCanvas.px}` : `count=${snap?.count ?? 0}`);
+    await avPage.screenshot("14-avatars-sidebar.png");
+
+    // L3 + Task 136 #4: DPR-only changes (NO viewport resize) trigger `matchMedia("(resolution: ...)")`
+    // and repaint backing stores automatically (1x: 4x2 ~36px, 2x1 ~18px; 3x: 4x2 capped at 96px,
+    // 2x1 ~54px; back to 2x: 4x2 ~72px, 2x1 ~36px).
+    const setDprOnly = async (w, h, dpr, pred) => {
+      await avPage.cmd("Emulation.setDeviceMetricsOverride", { width: w, height: h, deviceScaleFactor: dpr, mobile: false });
+      let cur = null;
+      for (let i = 0; i < 40; i++) {
+        cur = await readAvatars();
+        if (pred(cur)) return cur;
+        await sleep(50);
+      }
+      return cur;
+    };
+    const snap1x = await setDprOnly(1280, 800, 1, (s) => {
+      const r = s.items.find((c) => c.classes.includes("mr-avatar-room") && closeRect(c.rect, s.roomTile));
+      const o = s.items.find((c) => c.classes.includes("mr-avatar-user") && c.px && c.px[1] > 130 && c.px[0] < 80);
+      return !!r && !!o && backingMatchesDpr(r, 1) && backingMatchesDpr(o, 1);
+    });
+    const room1x = snap1x.items.find((c) => c.classes.includes("mr-avatar-room") && closeRect(c.rect, snap1x.roomTile));
+    const own1x = snap1x.items.find((c) => c.classes.includes("mr-avatar-user") && c.px && c.px[1] > 130 && c.px[0] < 80);
+    await avPage.screenshot("14-avatars-dpr-1x.png");
+    ok("avatars: DPR-only change (no resize) to 1x shrinks backing stores to tile device px",
+      !!room1x && !!own1x && backingMatchesDpr(room1x, 1) && backingMatchesDpr(own1x, 1) &&
+        room1x.width <= 44 && own1x.width <= 24,
+      `room1x=${room1x?.width}x${room1x?.height}, own1x=${own1x?.width}x${own1x?.height}`);
+
+    const snap3x = await setDprOnly(1280, 800, 3, (s) => {
+      const r = s.items.find((c) => c.classes.includes("mr-avatar-room") && closeRect(c.rect, s.roomTile));
+      const o = s.items.find((c) => c.classes.includes("mr-avatar-user") && c.px && c.px[1] > 130 && c.px[0] < 80);
+      return !!r && !!o && r.width === 96 && backingMatchesDpr(o, 3);
+    });
+    const room3x = snap3x.items.find((c) => c.classes.includes("mr-avatar-room") && closeRect(c.rect, snap3x.roomTile));
+    const own3x = snap3x.items.find((c) => c.classes.includes("mr-avatar-user") && c.px && c.px[1] > 130 && c.px[0] < 80);
+    await avPage.screenshot("14-avatars-dpr-3x.png");
+    ok("avatars: DPR-only change (no resize) to 3x caps 4x2 at 96x96 and sizes 2x1 to ~54x54",
+      !!room3x && !!own3x && room3x.width === 96 && room3x.height === 96 &&
+        backingMatchesDpr(own3x, 3) && own3x.width < 96 && own3x.width >= 45,
+      `room3x=${room3x?.width}x${room3x?.height}, own3x=${own3x?.width}x${own3x?.height}`);
+
+    const snap2xAgain = await setDprOnly(1280, 800, 2, (s) => {
+      const r = s.items.find((c) => c.classes.includes("mr-avatar-room") && closeRect(c.rect, s.roomTile));
+      const o = s.items.find((c) => c.classes.includes("mr-avatar-user") && c.px && c.px[1] > 130 && c.px[0] < 80);
+      return !!r && !!o && backingMatchesDpr(r, 2) && backingMatchesDpr(o, 2);
+    });
+    const room2xAgain = snap2xAgain.items.find((c) => c.classes.includes("mr-avatar-room") && closeRect(c.rect, snap2xAgain.roomTile));
+    const own2xAgain = snap2xAgain.items.find((c) => c.classes.includes("mr-avatar-user") && c.px && c.px[1] > 130 && c.px[0] < 80);
+    ok("avatars: DPR-only change (no resize) repaints back to 2x (72x72 / 36x36)",
+      !!room2xAgain && !!own2xAgain && backingMatchesDpr(room2xAgain, 2) && backingMatchesDpr(own2xAgain, 2),
+      `room2x=${room2xAgain?.width}x${room2xAgain?.height}, own2x=${own2xAgain?.width}x${own2xAgain?.height}`);
+
+    // Clipped top and bottom halves in 4x2 preview mode: shrink height briefly so the
+    // 12+ avatar-bearing rooms overflow well past the top pending invites, then scroll
+    // down by odd wheel steps (3 rows) so both top and bottom edges clip 4x2 avatars.
+    let sawClipTop = null;
+    let sawClipBottom = null;
+    await avPage.cmd("Emulation.setDeviceMetricsOverride", { width: 1280, height: 500, deviceScaleFactor: 2, mobile: false });
+    await sleep(200);
+    await avPage.key("1", "Digit1", 49, 1);
+    await sleep(100);
+    await avPage.key("Home", "Home", 36);
+    await sleep(150);
+    const clipSidebarPt = await avPage.eval(`(() => {
+      const r = document.getElementById('term').getBoundingClientRect();
+      return [r.left + 80, r.top + r.height * 0.5];
+    })()`);
+    for (let step = 0; step < 18 && (!sawClipTop || !sawClipBottom); step++) {
+      await avPage.cmd("Input.dispatchMouseEvent", {
+        type: "mouseWheel",
+        x: clipSidebarPt[0],
+        y: clipSidebarPt[1],
+        deltaX: 0,
+        deltaY: 120,
+      });
+      await sleep(120);
+      const cur = await readAvatars();
+      if (!sawClipTop) sawClipTop = cur.items.find((c) => c.classes.includes("mr-avatar-clip-top")) ?? null;
+      if (!sawClipBottom) sawClipBottom = cur.items.find((c) => c.classes.includes("mr-avatar-clip-bottom")) ?? null;
+      if (sawClipTop && sawClipBottom) break;
+    }
+    if (!sawClipTop || !sawClipBottom) {
+      // Flip viewport height by 1 row (~18 px) to flip sidebar inner-height parity if needed.
+      await avPage.cmd("Emulation.setDeviceMetricsOverride", { width: 1280, height: 482, deviceScaleFactor: 2, mobile: false });
+      await sleep(180);
+      for (let step = 0; step < 10 && (!sawClipTop || !sawClipBottom); step++) {
+        await avPage.cmd("Input.dispatchMouseEvent", {
+          type: "mouseWheel",
+          x: clipSidebarPt[0],
+          y: clipSidebarPt[1],
+          deltaX: 0,
+          deltaY: step < 5 ? -120 : 120,
+        });
+        await sleep(120);
+        const cur = await readAvatars();
+        if (!sawClipTop) sawClipTop = cur.items.find((c) => c.classes.includes("mr-avatar-clip-top")) ?? null;
+        if (!sawClipBottom) sawClipBottom = cur.items.find((c) => c.classes.includes("mr-avatar-clip-bottom")) ?? null;
+      }
+    }
+    await avPage.screenshot("14-avatars-clipped.png");
+    await avPage.cmd("Emulation.setDeviceMetricsOverride", { width: 1280, height: 800, deviceScaleFactor: 2, mobile: false });
+    await sleep(200);
+    const topFlat = !!sawClipTop &&
+      sawClipTop.corners.tl === "0px" && sawClipTop.corners.tr === "0px" &&
+      sawClipTop.corners.bl !== "0px" && sawClipTop.corners.br !== "0px";
+    const bottomFlat = !!sawClipBottom &&
+      sawClipBottom.corners.bl === "0px" && sawClipBottom.corners.br === "0px" &&
+      sawClipBottom.corners.tl !== "0px" && sawClipBottom.corners.tr !== "0px";
+    ok("avatars: clipped top and bottom halves render with half height and flat clipped edge",
+      !!sawClipTop && !!sawClipBottom &&
+        backingMatchesDpr(sawClipTop, 2, 48) && backingMatchesDpr(sawClipBottom, 2, 48) &&
+        sawClipTop.height < sawClipTop.width && sawClipBottom.height < sawClipBottom.width &&
+        topFlat && bottomFlat,
+      `top=${sawClipTop ? `${sawClipTop.width}x${sawClipTop.height} corners=${JSON.stringify(sawClipTop.corners)}` : "none"}, bottom=${sawClipBottom ? `${sawClipBottom.width}x${sawClipBottom.height} corners=${JSON.stringify(sawClipBottom.corners)}` : "none"}`);
+
+    // Return sidebar to top so People DM and Avatar Room are visible again.
+    await scrollToTargetRooms(true);
+    await sleep(150);
+
+    // L1: Theme change to `terminal` (room_active uses REVERSED without bg): verify the open
+    // room's cleared avatar cells share the exact same blue effective background as the row's
+    // reversed gap cell (no page-dark square behind rounded corners).
+    const runPalette = async (query) => {
+      await avPage.key("p", "KeyP", 80, 2);
+      await avPage.waitText("Command palette");
+      await avPage.type(query);
+      await sleep(250);
+      await avPage.key("Enter", "Enter", 13);
+      await sleep(300);
+    };
+    await runPalette("Theme: terminal");
+    const termCheck = await avPage.eval(`(() => {
+      const grid = ${GRID};
+      if (!grid) return { ok: false, reason: "no grid" };
+      const rows = [...grid.children].map((pre, y) => ({ y, pre, text: (pre.textContent || "").slice(0, 26) }));
+      const hit = rows.find((r) => r.text.includes("Avatar Room"));
+      if (!hit) return { ok: false, reason: "Avatar Room not visible" };
+      const idx = hit.text.indexOf("Avatar Room");
+      const tileCols = idx - 3;
+      const gapSpan = hit.pre.children[2 + tileCols];
+      const tileSpan = hit.pre.children[2];
+      const tileSpan2 = hit.pre.children[2 + tileCols - 1];
+      const gapBg = getComputedStyle(gapSpan).backgroundColor;
+      const tileBg = getComputedStyle(tileSpan).backgroundColor;
+      const tileBg2 = getComputedStyle(tileSpan2).backgroundColor;
+      const pageBg = getComputedStyle(document.body).backgroundColor;
+      return {
+        ok: true,
+        tileCols,
+        gapBg,
+        tileBg,
+        tileBg2,
+        pageBg,
+        tileText: tileSpan.textContent,
+        sameAsRow: tileBg === gapBg && tileBg2 === gapBg && tileBg !== pageBg && tileBg !== "rgba(0, 0, 0, 0)",
+      };
+    })()`);
+    await avPage.screenshot("14-avatars-terminal-theme.png");
+    ok("avatars: terminal theme reversed active row clears avatar cells to row's effective blue bg (L1)",
+      !!termCheck?.ok && termCheck.sameAsRow && termCheck.tileText === " ",
+      JSON.stringify(termCheck));
+    await runPalette("Theme: rat-dark");
+
+    // 2x1 compact mode (`room_previews=false`): sidebar avatars shrink to 1 row tall and
+    // align within 1 px of their 2x1 tiles.
+    await runPalette("toggle room previews");
+    await scrollToTargetRooms(true);
+    await sleep(150);
+    const snap2x1 = await readAvatars();
+    const room2x1 = snap2x1.items.find((c) => c.classes.includes("mr-avatar-room") && closeRect(c.rect, snap2x1.roomTile));
+    const peer2x1 = snap2x1.items.find((c) => c.classes.includes("mr-avatar-user") && c.px && c.px[0] > 180 && closeRect(c.rect, snap2x1.peerTile));
+    await avPage.screenshot("14-avatars-2x1.png");
+    ok("avatars: 2x1 mode (room_previews off) renders 1-row canvases aligned within 1 px",
+      !!room2x1 && !!peer2x1 && snap2x1.roomTile?.cols === 2 && snap2x1.roomTile?.rows === 1 &&
+        backingMatchesDpr(room2x1, 2) && backingMatchesDpr(peer2x1, 2) &&
+        room2x1.height <= 44 && peer2x1.height <= 44,
+      `room2x1=${room2x1?.width}x${room2x1?.height} tile=${JSON.stringify(snap2x1.roomTile)}, peer2x1=${peer2x1?.width}x${peer2x1?.height}`);
+    // Toggle room previews back on for remaining desktop checks.
+    await runPalette("toggle room previews");
+    await scrollToTargetRooms(true);
+    await sleep(150);
+
+    const waitAvatarCount = async (pred, timeout = 10000) => {
+      const deadline = Date.now() + timeout;
+      let cur = 0;
+      while (Date.now() < deadline) {
+        cur = await avPage.eval("document.getElementById('avatars')?.children.length ?? -1");
+        if (pred(cur)) return { ok: true, count: cur };
+        await sleep(50);
+      }
+      return { ok: false, count: cur };
+    };
+
+    // Disappears under Help and comes back when closed.
+    await avPage.key("F1", "F1", 112);
+    const helpOpened = await avPage.waitText("This help");
+    const underHelp = await waitAvatarCount((n) => n === 0);
+    await avPage.screenshot("14-avatars-under-help.png");
+    await avPage.key("Escape", "Escape", 27);
+    await avPage.waitGone("This help");
+    const afterHelp = await waitAvatarCount((n) => n >= 3);
+    ok("avatars: disappear under Help and return when closed",
+      helpOpened && underHelp.ok && afterHelp.ok,
+      `under=${underHelp.count}, after=${afterHelp.count}`);
+
+    // Disappears under a modal (command palette) and comes back when closed.
+    await avPage.key("p", "KeyP", 80, 2);
+    await avPage.waitText("Command palette");
+    const underPalette = await waitAvatarCount((n) => n === 0);
+    await avPage.key("Escape", "Escape", 27);
+    await avPage.waitGone("Command palette");
+    const afterPalette = await waitAvatarCount((n) => n >= 3);
+    ok("avatars: disappear under a modal (command palette) and return when closed",
+      underPalette.ok && afterPalette.ok,
+      `under=${underPalette.count}, after=${afterPalette.count}`);
+
+    // Own profile modal hides background sidebar avatars while placing its own circular user avatar.
+    await runPalette("Profile");
+    const profileOpen = await avPage.waitText("Your profile");
+    let modalSnap = null;
+    for (let i = 0; i < 80; i++) {
+      modalSnap = await readAvatars();
+      if (modalSnap.count === 1 && modalSnap.items[0].classes.includes("mr-avatar-user")) break;
+      await sleep(100);
+    }
+    await avPage.screenshot("14-avatars-profile-modal.png");
+    await avPage.key("Escape", "Escape", 27);
+    await avPage.waitGone("Your profile");
+    const afterProfile = await waitAvatarCount((n) => n >= 3);
+    ok("avatars: profile modal suppresses background avatars and renders its own user avatar",
+      profileOpen && modalSnap?.count === 1 && modalSnap.items[0].classes.includes("mr-avatar-user") && afterProfile.ok,
+      `modalCount=${modalSnap?.count ?? 0}, after=${afterProfile.count}`);
+
+    // People search popup ("Start a direct chat") + User info popup (clicking " info " on alice).
+    await runPalette("Start a direct chat");
+    const searchOpen = await avPage.waitText("Start a direct chat", 8000);
+    await avPage.type("alice");
+    const foundAlice = await avPage.waitText("@alice:", 10000);
+    let peopleModalSnap = null;
+    for (let i = 0; i < 80; i++) {
+      peopleModalSnap = await readAvatars();
+      if (peopleModalSnap.items.some((c) => c.classes.includes("mr-avatar-user") && c.px && c.px[0] > 180)) break;
+      await sleep(100);
+    }
+    const searchAliceCanvas = peopleModalSnap?.items.find((c) => c.classes.includes("mr-avatar-user") && c.px && c.px[0] > 180);
+    await avPage.screenshot("14-avatars-people-search.png");
+    ok("avatars: people search popup suppresses background and renders alice's user avatar",
+      searchOpen && foundAlice && !!searchAliceCanvas && peopleModalSnap.count <= 4,
+      `open=${searchOpen}, found=${foundAlice}, count=${peopleModalSnap?.count ?? 0}, px=${searchAliceCanvas?.px}`);
+
+    // Select alice in people search and open her User info popup.
+    await avPage.key("ArrowDown", "ArrowDown", 40);
+    await sleep(250);
+    const infoBtn = await avPage.find(" info ");
+    if (infoBtn) {
+      await avPage.click(infoBtn[0], infoBtn[1]);
+    }
+    const userInfoOpen = !!infoBtn && (await avPage.waitText("Actions", 8000));
+    let userInfoSnap = null;
+    for (let i = 0; i < 80; i++) {
+      userInfoSnap = await readAvatars();
+      if (userInfoSnap.count === 1 && userInfoSnap.items[0].classes.includes("mr-avatar-user") && userInfoSnap.items[0].px?.[0] > 180) break;
+      await sleep(100);
+    }
+    await avPage.screenshot("14-avatars-userinfo.png");
+    // Close only the open modal(s), never closing #Avatar Room behind them.
+    if (userInfoOpen) {
+      await avPage.key("Escape", "Escape", 27);
+      await avPage.waitGone("Actions", 5000);
+    }
+    if ((await avPage.text()).includes("Start a direct chat")) {
+      await avPage.key("Escape", "Escape", 27);
+      await avPage.waitGone("Start a direct chat", 5000);
+    }
+    const afterUserInfo = await waitAvatarCount((n) => n >= 3);
+    ok("avatars: user info popup suppresses background and renders alice's circular user avatar",
+      userInfoOpen && userInfoSnap?.count === 1 && userInfoSnap.items[0].classes.includes("mr-avatar-user") &&
+        userInfoSnap.items[0].px?.[0] > 180 && afterUserInfo.ok,
+      `infoBtn=${!!infoBtn}, count=${userInfoSnap?.count ?? 0}, px=${userInfoSnap?.items?.[0]?.px}, after=${afterUserInfo.count}`);
+
+    // Room picture popup (Room info -> expand Room settings -> Room picture): renders Avatar Room's avatar.
+    await runPalette("Room info");
+    const roomInfoOpen = await avPage.waitText("Room info", 8000);
+    const settingsRow = await avPage.find("Room settings");
+    if (settingsRow) {
+      await avPage.click(settingsRow[0], settingsRow[1]);
+      await avPage.waitText("Room picture", 5000);
+    }
+    const picRow = await avPage.find("Room picture");
+    if (picRow) {
+      await avPage.click(picRow[0], picRow[1]);
+    }
+    const roomPicOpen = !!picRow && (await avPage.waitText("Picture set", 8000));
+    let roomPicSnap = null;
+    for (let i = 0; i < 80; i++) {
+      roomPicSnap = await readAvatars();
+      if (roomPicSnap.count === 1 && roomPicSnap.items[0].classes.includes("mr-avatar-room") && roomPicSnap.items[0].px?.[2] > 180) break;
+      await sleep(100);
+    }
+    await avPage.screenshot("14-avatars-room-picture.png");
+    if (roomPicOpen) {
+      await avPage.key("Escape", "Escape", 27);
+      await avPage.waitGone("Picture set", 5000);
+    }
+    if ((await avPage.text()).includes("Room info")) {
+      await avPage.key("Escape", "Escape", 27);
+      await avPage.waitGone("Room info", 5000);
+    }
+    const afterRoomPic = await waitAvatarCount((n) => n >= 3);
+    ok("avatars: room picture popup suppresses background and renders room's rounded-square avatar",
+      roomInfoOpen && roomPicOpen && roomPicSnap?.count === 1 &&
+        roomPicSnap.items[0].classes.includes("mr-avatar-room") && roomPicSnap.items[0].px?.[2] > 180 && afterRoomPic.ok,
+      `settingsRow=${!!settingsRow}, picRow=${!!picRow}, count=${roomPicSnap?.count ?? 0}, px=${roomPicSnap?.items?.[0]?.px}, after=${afterRoomPic.count}`);
+
+    // Open Avatar Room's photo in the full-window Picture Viewer: avatars vanish and return.
+    let picPos = null;
+    for (let i = 0; i < 150; i++) {
+      picPos = await avPage.eval(`(() => {
+        const grid = ${GRID};
+        if (!grid) return null;
+        for (const pre of grid.children) {
+          for (let col = 26; col < pre.children.length; col++) {
+            const t = pre.children[col].textContent || '';
+            if (t === '▀' || t === '▄') {
+              const r = pre.children[col].getBoundingClientRect();
+              return [r.left + r.width / 2, r.top + r.height / 2];
+            }
+          }
+        }
+        return null;
+      })()`);
+      if (picPos) break;
+      await sleep(100);
+    }
+    if (picPos) {
+      await avPage.click(picPos[0], picPos[1]);
+    }
+    const viewerOpened = await avPage.waitText("photo.png · 120×80", 10000);
+    const underViewer = await waitAvatarCount((n) => n === 0);
+    await avPage.screenshot("14-avatars-under-viewer.png");
+    await avPage.key("Escape", "Escape", 27);
+    await avPage.waitGone("photo.png · 120×80");
+    const afterViewer = await waitAvatarCount((n) => n >= 3);
+    ok("avatars: disappear under the picture viewer and return when closed",
+      !!picPos && viewerOpened && underViewer.ok && afterViewer.ok,
+      `pic=${!!picPos}, viewer=${viewerOpened}, under=${underViewer.count}, after=${afterViewer.count}`);
+
+    // Steady frame: typing in the composer redraws the grid without touching #avatars DOM.
+    await avPage.key("3", "Digit3", 51, 1); // Alt-3 composer
+    await sleep(150);
+    await avPage.eval(`(() => {
+      window.__steadyAvMut = 0;
+      window.__steadyAvObs = new MutationObserver((list) => { window.__steadyAvMut += list.length; });
+      window.__steadyAvObs.observe(document.getElementById('avatars'), { childList: true, attributes: true, subtree: true });
+      return true;
+    })()`);
+    await avPage.type("hi");
+    await sleep(150);
+    await avPage.key("Backspace", "Backspace", 8);
+    await avPage.key("Backspace", "Backspace", 8);
+    await sleep(150);
+    const steadyMut = await avPage.eval("(() => { window.__steadyAvObs.disconnect(); return window.__steadyAvMut; })()");
+    ok("avatars: zero DOM mutations in #avatars on steady redraws",
+      steadyMut === 0,
+      `mutations=${steadyMut}`);
+
+    // Scroll the sidebar and verify a tracked avatar canvas follows its tile row within 1 px
+    // and reuses the exact same DOM <canvas> node (no recreation / re-upload).
+    await scrollToTargetRooms(true);
+    const tracked = await avPage.eval(`(() => {
+      const box = document.getElementById('avatars');
+      const grid = ${GRID};
+      if (!box || !grid) return null;
+      const cellH = grid.children[0]?.getBoundingClientRect().height || 18;
+      // Pick a full 4x2 sidebar room avatar in the lower half so scrolling down 6 rows moves
+      // it up by ~108 px while keeping it fully visible inside the sidebar.
+      const candidates = [...box.children]
+        .filter((el) => el.classList.contains('mr-avatar-room') && !el.classList.contains('mr-avatar-clip-top') && !el.classList.contains('mr-avatar-clip-bottom'))
+        .map((el) => {
+          const r = el.getBoundingClientRect();
+          const rowY = [...grid.children].findIndex((pre) => Math.abs(pre.getBoundingClientRect().top - r.top) <= 1.5);
+          return { el, r, rowY };
+        })
+        .filter((c) => c.rowY >= 12 && c.rowY <= grid.children.length - 6);
+      const chosen = candidates[candidates.length - 1] || candidates[0];
+      if (!chosen) return null;
+      window.__trackedAvatarCanvas = chosen.el;
+      return { y: chosen.rowY, top: chosen.r.top, cellH };
+    })()`);
+    for (let s = 0; s < 2; s++) {
+      await avPage.cmd("Input.dispatchMouseEvent", {
+        type: "mouseWheel",
+        x: sidebarPoint[0],
+        y: sidebarPoint[1],
+        deltaX: 0,
+        deltaY: 120,
+      });
+      await sleep(80);
+    }
+    await sleep(250);
+    const afterScroll = await avPage.eval(`(() => {
+      const box = document.getElementById('avatars');
+      const grid = ${GRID};
+      const c = window.__trackedAvatarCanvas;
+      if (!box || !grid || !c) return { ok: false, hasCanvas: !!c };
+      const r = c.getBoundingClientRect();
+      const rowY = [...grid.children].findIndex((pre) => Math.abs(pre.getBoundingClientRect().top - r.top) <= 1.5);
+      if (rowY < 0 || rowY + 1 >= grid.children.length) return { ok: false, reused: c.parentElement === box, rowY, top: r.top };
+      const cellW = grid.children[rowY].children[2].getBoundingClientRect().width;
+      const tileCols = Math.round(r.width / cellW);
+      const tileRows = tileCols >= 4 ? 2 : 1;
+      const a = grid.children[rowY].children[2].getBoundingClientRect();
+      const b = grid.children[rowY + tileRows - 1].children[2 + tileCols - 1].getBoundingClientRect();
+      return {
+        ok: true,
+        reused: c.parentElement === box,
+        y: rowY,
+        top: r.top,
+        tile: { left: a.left, top: a.top, right: b.right, bottom: b.bottom },
+        rect: { left: r.left, top: r.top, right: r.right, bottom: r.bottom },
+      };
+    })()`);
+    await avPage.screenshot("14-avatars-scrolled.png");
+    const moved = !!tracked && !!afterScroll.ok && Math.abs(afterScroll.top - tracked.top) >= 15;
+    ok("avatars: follow sidebar scroll within 1 px of tile cells with keyed canvas reuse",
+      moved && afterScroll.reused && closeRect(afterScroll.rect, afterScroll.tile),
+      `beforeY=${tracked?.y} (${tracked?.top?.toFixed(1)}px), afterY=${afterScroll.y} (${afterScroll.top?.toFixed(1)}px), reused=${afterScroll.reused}`);
+
+    // Resize: shrink and restore viewport, checking alignment stays within 1 px.
+    await avPage.cmd("Emulation.setDeviceMetricsOverride", { width: 960, height: 640, deviceScaleFactor: 2, mobile: false });
+    await sleep(300);
+    await scrollToTargetRooms(true);
+    await sleep(150);
+    const resizedSnap = await readAvatars();
+    const resizedRoom = resizedSnap.items.find((c) => c.classes.includes("mr-avatar-room") && closeRect(c.rect, resizedSnap.roomTile));
+    const resizedPeer = resizedSnap.items.find((c) => c.classes.includes("mr-avatar-user") && c.px && c.px[0] > 180 && closeRect(c.rect, resizedSnap.peerTile));
+    ok("avatars: stay aligned within 1 px after viewport resize (1280x800 -> 960x640)",
+      !!resizedRoom && !!resizedPeer && closeRect(resizedRoom.rect, resizedSnap.roomTile) && closeRect(resizedPeer.rect, resizedSnap.peerTile),
+      `room=${!!resizedRoom}, peer=${!!resizedPeer}, count=${resizedSnap.count}`);
+    await avPage.cmd("Emulation.setDeviceMetricsOverride", { width: 1280, height: 800, deviceScaleFactor: 2, mobile: false });
+    await sleep(250);
+
+    // People quick-filter (Alt-D): isolates People list with alice's circular avatar aligned within 1 px.
+    await avPage.key("d", "KeyD", 68, 1);
+    await sleep(250);
+    const peopleOnly = await readAvatars();
+    const peerFiltered = peopleOnly.items.find((c) => c.classes.includes("mr-avatar-user") && c.px && c.px[0] > 180);
+    ok("avatars: People filter view keeps user avatar aligned within 1 px of tile",
+      !!peerFiltered && closeRect(peerFiltered.rect, peopleOnly.peerTile),
+      peerFiltered ? `rect=${JSON.stringify(peerFiltered.rect)} tile=${JSON.stringify(peopleOnly.peerTile)}` : `count=${peopleOnly.count}`);
+    await avPage.key("d", "KeyD", 68, 1);
+    await sleep(200);
+
+    // One-pane phone layout (390x700 coarse pointer):
+    //   1. Rooms bar (the "☰ Rooms" row) renders unread DM avatar aligned within 1 px.
+    //   2. Invisible `#field.mr-field-overlay` sits over composer cells within 1 px inside `#term-wrap`.
+    //   3. L4: 2-line draft completion popup over composer's own-profile pill occludes its canvas
+    //      cleanly (and restores it once dismissed).
+    //   4. One-pane Rooms list renders phone sidebar avatars aligned within 1 px.
+    if (dmRoomId) {
+      // Send a live DM message mentioning bob while #Avatar Room is open so dmRoom notifies
+      // and appears in the one-pane rooms bar with alice's circular avatar.
+      await cs("PUT", `/_matrix/client/v3/rooms/${encodeURIComponent(dmRoomId)}/send/m.room.message/av-dm-live`, aliceToken, {
+        msgtype: "m.text",
+        body: "bob ping for rooms bar",
+      });
+    }
+    await avPage.cmd("Emulation.setTouchEmulationEnabled", { enabled: true, configuration: "mobile", maxTouchPoints: 2 });
+    await avPage.cmd("Emulation.setDeviceMetricsOverride", { width: 390, height: 700, deviceScaleFactor: 2, mobile: true });
+    await sleep(350);
+    // Focus composer in #Avatar Room on phone chat view by tapping inside the "3 Message" box.
+    await avPage.key("3", "Digit3", 51, 1);
+    await sleep(200);
+    const compHdrPt = await avPage.find("3 Message");
+    if (compHdrPt) {
+      await avPage.tap(compHdrPt[0], compHdrPt[1] + 18, 40);
+      await sleep(150);
+    }
+    const readPhoneChat = () => avPage.eval(`(() => {
+      const box = document.getElementById('avatars');
+      const grid = ${GRID};
+      const field = document.getElementById('field');
+      if (!box || !grid || !field) return { ok: false };
+      const rows = [...grid.children].map((pre, y) => ({ y, pre, text: pre.textContent || '' }));
+      const barRow = rows.find((r) => r.text.includes('☰'));
+      const barRect = barRow ? barRow.pre.getBoundingClientRect() : null;
+      const items = [...box.children].map((el) => {
+        const r = el.getBoundingClientRect();
+        const ctx = el.getContext('2d');
+        const d = el.width > 0 && el.height > 0 ? ctx.getImageData(Math.floor(el.width / 2), Math.floor(el.height / 2), 1, 1).data : [0,0,0,0];
+        return { classes: [...el.classList], rect: { left: r.left, top: r.top, right: r.right, bottom: r.bottom, w: r.width, h: r.height }, px: [d[0], d[1], d[2], d[3]] };
+      });
+      const barCanvas = barRect ? items.find((c) => Math.abs(c.rect.top - barRect.top) <= 1.5) : null;
+      // Verify the rooms-bar canvas sits over a 2-cell tile on the rooms-bar row.
+      let barTile = null;
+      if (barCanvas && barRow) {
+        const col = Math.round((barCanvas.rect.left - barRect.left) / barRow.pre.children[0].getBoundingClientRect().width);
+        if (col >= 0 && col + 1 < barRow.pre.children.length) {
+          const a = barRow.pre.children[col].getBoundingClientRect();
+          const b = barRow.pre.children[col + 1].getBoundingClientRect();
+          barTile = { left: a.left, top: a.top, right: b.right, bottom: b.bottom };
+        }
+      }
+      // Verify #field.mr-field-overlay aligns over ComposerText (cols 2 .. before " 📎") inside #term-wrap.
+      const compHdr = rows.find((r) => r.text.includes('3 Message'));
+      let fieldTile = null;
+      if (compHdr && compHdr.y + 1 < rows.length) {
+        const innerPre = grid.children[compHdr.y + 1];
+        const spans = [...innerPre.children];
+        const clipCol = spans.findIndex((s) => (s.textContent || '').includes('📎'));
+        const a = spans[2].getBoundingClientRect();
+        const lastCol = clipCol > 3 ? clipCol - 2 : spans.length - 3;
+        const b = spans[lastCol].getBoundingClientRect();
+        fieldTile = { left: a.left, top: a.top, right: b.right, bottom: b.bottom };
+      }
+      const fr = field.getBoundingClientRect();
+      const compTop = compHdr ? compHdr.pre.getBoundingClientRect().top : -1;
+      const ownPill = compTop >= 0
+        ? items.find((c) => c.classes.includes('mr-avatar-user') && c.px[1] > 130 && c.px[0] < 80 && Math.abs(c.rect.top - compTop) <= 1.5)
+        : null;
+      const ownPillCol = (ownPill && compHdr && compHdr.pre.children.length > 0)
+        ? Math.round((ownPill.rect.left - compHdr.pre.getBoundingClientRect().left) / compHdr.pre.children[0].getBoundingClientRect().width)
+        : -1;
+      return {
+        ok: true,
+        barRowY: barRow?.y ?? -1,
+        barText: barRow?.text ?? '',
+        barCanvas,
+        barTile,
+        ownPill,
+        ownPillCol,
+        compHdrY: compHdr?.y ?? -1,
+        fieldOverlay: field.classList.contains('mr-field-overlay'),
+        fieldRect: { left: fr.left, top: fr.top, right: fr.right, bottom: fr.bottom },
+        fieldTile,
+      };
+    })()`);
+    let phoneChat = null;
+    for (let i = 0; i < 100; i++) {
+      phoneChat = await readPhoneChat();
+      if (phoneChat?.barCanvas && phoneChat?.ownPill) break;
+      await sleep(100);
+    }
+    await avPage.screenshot("14-avatars-phone-chat.png");
+    ok("avatars: phone one-pane rooms bar renders avatar aligned within 1 px",
+      !!phoneChat?.ok && !!phoneChat.barCanvas && closeRect(phoneChat.barCanvas.rect, phoneChat.barTile),
+      phoneChat?.barCanvas ? `bar=${JSON.stringify(phoneChat.barCanvas.rect)} tile=${JSON.stringify(phoneChat.barTile)} row=${phoneChat.barRowY}` : JSON.stringify(phoneChat));
+    ok("avatars: invisible phone #field.mr-field-overlay still aligns within 1 px inside #term-wrap",
+      !!phoneChat?.ok && phoneChat.fieldOverlay && closeRect(phoneChat.fieldRect, phoneChat.fieldTile),
+      `overlay=${phoneChat?.fieldOverlay}, field=${JSON.stringify(phoneChat?.fieldRect)}, tile=${JSON.stringify(phoneChat?.fieldTile)}`);
+
+    // L4: 2-line draft on phone opens the 24-col Rooms completion popup (`#g...`) partially
+    // over the 2-cell composer own-profile pill: own-profile avatar canvas is occluded, the
+    // UNCOVERED half of the 2-cell tile restores its coloured initial cell (not blank), and
+    // dismissing with Escape restores the avatar canvas.
+    let l4Check = null;
+    const basePad = phoneChat?.ownPillCol >= 0 ? Math.max(0, phoneChat.ownPillCol - 24) : 0;
+    const padCandidates = [...new Set([basePad, Math.max(0, basePad - 1), basePad + 1, Math.max(0, basePad - 2), basePad + 2])];
+    const makeL4Prefix = (pad) => (pad <= 0 ? "" : "a".repeat(pad - 1) + " ");
+    for (let pi = 0; pi < padCandidates.length; pi++) {
+      if (pi > 0) {
+        // Close the previous completion popup and clear the native phone text field cleanly.
+        await avPage.key("Escape", "Escape", 27);
+        await sleep(80);
+        await avPage.clearField();
+        await sleep(80);
+      }
+      await avPage.cmd("Input.insertText", { text: `line one\n${makeL4Prefix(padCandidates[pi])}#g` });
+      await sleep(250);
+      l4Check = await avPage.eval(`(() => {
+        const box = document.getElementById('avatars');
+        const grid = ${GRID};
+        const rows = [...grid.children].map((pre, y) => ({ y, pre, text: pre.textContent || '' }));
+        const hasPopup = rows.some((r) => r.text.includes('Rooms') && (r.text.includes('╭') || r.text.includes('┌')));
+        const barRow = rows.find((r) => r.text.includes('☰'));
+        const barBottom = barRow ? barRow.pre.getBoundingClientRect().bottom : 0;
+        const canvasesBelowRoomsBar = [...box.children].filter((el) => el.getBoundingClientRect().top >= barBottom - 1.5).length;
+        // Locate the composer top border via the LAST row naming bob's actual display name.
+        const bobLabel = ${JSON.stringify(bobDisplayName)};
+        const pillRow = rows.findLast((r) => r.text.includes(bobLabel) && r.text.includes('╮'));
+        const pageBg = getComputedStyle(document.body).backgroundColor;
+        let uncoveredCell = null;
+        let coveredByPopup = false;
+        if (pillRow) {
+          const nameCol = pillRow.text.lastIndexOf(bobLabel);
+          // Layout is " [tile0][tile1] <bobLabel> ": tile cells sit at nameCol-3 and nameCol-2.
+          const c0 = pillRow.pre.children[nameCol - 3];
+          const c1 = pillRow.pre.children[nameCol - 2];
+          if (c0 && c1) {
+            const t0 = c0.textContent || '';
+            const t1 = c1.textContent || '';
+            const cs0 = getComputedStyle(c0);
+            const cs1 = getComputedStyle(c1);
+            const bg0 = cs0.backgroundColor;
+            const bg1 = cs1.backgroundColor;
+            const bold = (cs) => cs.fontWeight === 'bold' || Number(cs.fontWeight) >= 700;
+            // Popup border/body covers one tile cell (e.g. '│' / '╯' or popup bg) while the
+            // uncovered half shows its restored coloured initial tile cell ("B " has bold
+            // user_color background on both cells, whereas a cleared cell has pageBg + normal).
+            const isTile = (cs, bg) => bold(cs) && bg !== pageBg && bg !== 'rgba(0, 0, 0, 0)';
+            const isPopupEdge = (t, cs, bg) => !isTile(cs, bg) && (t !== ' ' || bg === pageBg);
+            if (isPopupEdge(t0, cs0, bg0) && isTile(cs1, bg1)) {
+              coveredByPopup = true;
+              uncoveredCell = { col: nameCol - 2, text: t1, bg: bg1, weight: cs1.fontWeight, pageBg, coveredText: t0 };
+            } else if (isTile(cs0, bg0) && isPopupEdge(t1, cs1, bg1)) {
+              coveredByPopup = true;
+              uncoveredCell = { col: nameCol - 3, text: t0, bg: bg0, weight: cs0.fontWeight, pageBg, coveredText: t1 };
+            }
+          }
+        }
+        return { hasPopup, canvasesBelowRoomsBar, totalCanvases: box.children.length, coveredByPopup, uncoveredCell, pillRowText: pillRow?.text ?? '' };
+      })()`);
+      if (l4Check?.hasPopup && l4Check.coveredByPopup && l4Check.uncoveredCell) break;
+    }
+    await avPage.screenshot("14-avatars-phone-l4.png");
+    await avPage.key("Escape", "Escape", 27);
+    await sleep(250);
+    const afterL4 = await readPhoneChat();
+    ok("avatars: phone 2-line completion popup occludes own-profile canvas and restores uncovered tile cell (L4)",
+      !!phoneChat?.ownPill && !!l4Check?.hasPopup && l4Check.canvasesBelowRoomsBar === 0 &&
+        l4Check.coveredByPopup && !!l4Check.uncoveredCell && !!afterL4?.ownPill,
+      `before=${!!phoneChat?.ownPill}, during=${JSON.stringify(l4Check)}, restored=${!!afterL4?.ownPill}`);
+
+    // Switch to phone one-pane Rooms list and verify avatars align within 1 px.
+    await scrollToTargetRooms(false);
+    await sleep(150);
+    const phoneRooms = await readAvatars();
+    const phoneRoomCanvas = phoneRooms.items.find((c) => c.classes.includes("mr-avatar-room") && closeRect(c.rect, phoneRooms.roomTile));
+    await avPage.screenshot("14-avatars-phone-rooms.png");
+    ok("avatars: phone one-pane Rooms list renders avatars aligned within 1 px",
+      phoneRooms.count >= 2 && !!phoneRoomCanvas && closeRect(phoneRoomCanvas.rect, phoneRooms.roomTile),
+      `count=${phoneRooms.count}, room=${!!phoneRoomCanvas}`);
+
+    // Restore desktop metrics before logout check.
+    await avPage.cmd("Emulation.setTouchEmulationEnabled", { enabled: false });
+    await avPage.cmd("Emulation.setDeviceMetricsOverride", { width: 1280, height: 800, deviceScaleFactor: 2, mobile: false });
+    await sleep(250);
+
+    // Logout: reload returns to the login screen with ZERO avatar canvases left.
+    await avPage.eval("window.__beforeAvLogout = 1");
+    await avPage.key("p", "KeyP", 80, 2);
+    await avPage.waitText("Command palette");
+    await avPage.type("log out");
+    await sleep(250);
+    await avPage.key("Enter", "Enter", 13);
+    await sleep(250);
+    await avPage.key("Enter", "Enter", 13);
+    await sleep(250);
+    await avPage.key("Enter", "Enter", 13);
+    let avLoggedOut = false;
+    for (let i = 0; i < 300 && !avLoggedOut; i++) {
+      await sleep(100);
+      avLoggedOut = (await avPage.eval("document.readyState === 'complete' && window.__beforeAvLogout === undefined").catch(() => false)) === true;
+    }
+    const backToLogin = avLoggedOut && (await avPage.waitText("Log in to Matrix", 60000));
+    const canvasesAfterLogout = await avPage.eval("document.getElementById('avatars')?.children.length ?? -1");
+    ok("avatars: logout leaves zero avatar canvases behind",
+      backToLogin && canvasesAfterLogout === 0,
+      `reloaded=${avLoggedOut}, login=${backToLogin}, canvases=${canvasesAfterLogout}`);
+  } finally {
+    const aliceToken = aliceAuth?.access_token;
+    const bobToken = bobAuth?.access_token;
+    const aliceId = aliceAuth?.user_id;
+    const bobId = bobAuth?.user_id;
+    if (aliceToken && aliceId) {
+      await cs("PUT", `/_matrix/client/v3/profile/${encodeURIComponent(aliceId)}/avatar_url`, aliceToken, prevAliceAvatar ? { avatar_url: prevAliceAvatar } : {}).catch(() => {});
+      for (const roomId of createdRooms) {
+        await cs("POST", `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/leave`, aliceToken, {}).catch(() => {});
+        await cs("POST", `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/forget`, aliceToken, {}).catch(() => {});
+      }
+      await cs("POST", "/_matrix/client/v3/logout", aliceToken, {}).catch(() => {});
+    }
+    if (bobToken && bobId) {
+      await cs("PUT", `/_matrix/client/v3/profile/${encodeURIComponent(bobId)}/avatar_url`, bobToken, prevBobAvatar ? { avatar_url: prevBobAvatar } : {}).catch(() => {});
+      if (prevDirect) {
+        await cs("PUT", `/_matrix/client/v3/user/${encodeURIComponent(bobId)}/account_data/m.direct`, bobToken, prevDirect).catch(() => {});
+      }
+      if (dirRoomId) {
+        await cs("PUT", `/_matrix/client/v3/directory/list/room/${encodeURIComponent(dirRoomId)}`, bobToken, { visibility: "private" }).catch(() => {});
+      }
+      if (l4Alias) {
+        await cs("DELETE", `/_matrix/client/v3/directory/room/${encodeURIComponent(l4Alias)}`, bobToken).catch(() => {});
+      }
+      for (const roomId of createdRooms) {
+        await cs("POST", `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/leave`, bobToken, {}).catch(() => {});
+        await cs("POST", `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/forget`, bobToken, {}).catch(() => {});
+      }
+      await cs("POST", "/_matrix/client/v3/logout", bobToken, {}).catch(() => {});
+    }
+    await avPage.close().catch(() => {});
+  }
+} else if (part("avatars")) {
+  info("the avatars check (part 5a-2) needs a session page URL: skipped");
 }
 
 // --- 5b. The browser's answer about notifications, links and copy (step 18, part 1) --
@@ -1803,85 +4911,6 @@ if (fixturesDir && part("files")) {
     `reads=${giantReads.length}`);
 }
 
-// 6g. Download caught via CDP Browser.setDownloadBehavior: filename, exact binary bytes,
-// and delayed URL.revokeObjectURL after the download starts.
-if (downloadsDir && part("download")) {
-  const targetUrl = downloadDemoUrl || demoUrl;
-  const dlPage = await Page.open("download", targetUrl);
-  await dlPage.waitText("Rooms");
-  const hasHook = await dlPage.eval("typeof window.wasmBindings?.smoke_download === 'function'");
-  if (!hasHook) {
-    info("download headless case skipped: build has no smoke-download feature (set SMOKE_DOWNLOAD_DIST)");
-  } else {
-    await send("Browser.setDownloadBehavior", {
-      behavior: "allow",
-      browserContextId: dlPage.browserContextId,
-      downloadPath: downloadsDir,
-      eventsEnabled: true,
-    });
-    await dlPage.eval(`(() => {
-      window.__dl = { created: [], revoked: [], timers: [] };
-      const origCreate = URL.createObjectURL.bind(URL);
-      const origRevoke = URL.revokeObjectURL.bind(URL);
-      const origSetTimeout = window.setTimeout.bind(window);
-      URL.createObjectURL = (blob) => {
-        const u = origCreate(blob);
-        window.__dl.created.push(u);
-        return u;
-      };
-      URL.revokeObjectURL = (u) => {
-        window.__dl.revoked.push(u);
-        return origRevoke(u);
-      };
-      window.setTimeout = (fn, ms, ...args) => {
-        if (typeof ms === 'number' && ms >= 50000) {
-          window.__dl.timers.push({ fn: () => fn(...args), ms });
-          return 0;
-        }
-        return origSetTimeout(fn, ms, ...args);
-      };
-      return true;
-    })()`);
-
-    const payload = Buffer.concat([
-      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0xff, 0x42]),
-      Buffer.from("matrix-rat browser download check\n", "utf8"),
-    ]);
-    const fileName = "archive-demo.bin";
-    const willBeginP = waitEvent("Browser.downloadWillBegin");
-    const completedP = waitEvent(
-      "Browser.downloadProgress",
-      (d) => d.params.state === "completed" || d.params.state === "canceled",
-    );
-    await dlPage.eval(
-      `window.wasmBindings.smoke_download(${JSON.stringify(fileName)}, "application/octet-stream", new Uint8Array(${JSON.stringify([...payload])}))`,
-    );
-    const willBegin = await willBeginP;
-    const completed = await completedP;
-    const savedPath = join(downloadsDir, fileName);
-    const savedBytes = existsSync(savedPath) ? readFileSync(savedPath) : null;
-    const bytesMatch = savedBytes !== null && savedBytes.equals(payload);
-    const beforeRevoke = await dlPage.eval(
-      "({ created: window.__dl.created.slice(), revoked: window.__dl.revoked.slice(), timerMs: window.__dl.timers.map(t => t.ms) })",
-    );
-    await dlPage.eval("for (const t of window.__dl.timers) t.fn(); true");
-    const afterRevoke = await dlPage.eval("window.__dl.revoked.slice()");
-    const revokedSameUrl =
-      beforeRevoke.created.length === 1 &&
-      beforeRevoke.created[0].startsWith("blob:") &&
-      beforeRevoke.revoked.length === 0 &&
-      beforeRevoke.timerMs.length === 1 &&
-      afterRevoke.length === 1 &&
-      afterRevoke[0] === beforeRevoke.created[0];
-    ok("download: Browser.setDownloadBehavior receives exact filename and binary bytes",
-      willBegin.suggestedFilename === fileName && completed.state === "completed" && bytesMatch,
-      `name=${willBegin.suggestedFilename}, state=${completed.state}, bytes=${savedBytes?.length ?? 0}/${payload.length}`);
-    ok("download: blob URL stays valid until download starts and is revoked on timer",
-      revokedSameUrl,
-      `delay=${beforeRevoke.timerMs.join(",")}ms, revoked=${afterRevoke.length}`);
-  }
-}
-
 // --- 7. The service worker (step 17) -------------------------------------------------
 
 // A built worker's name, version and files (as tools/post_build.py wrote them).
@@ -2191,6 +5220,7 @@ ok("no exception, CSP violation, panic or error on the console", bad.length === 
 // (And, while the network is cut on purpose, its own failures.)
 const unexpected = networkLines.filter((line) => line.level === "error" &&
   !(line.text.includes("status of 404") && line.path.startsWith("/_matrix/client/")) &&
+  !expectedFailures.some((f) => line.path === f.path && line.text.includes(`status of ${f.status}`)) &&
   !(line.offline && /ERR_INTERNET_DISCONNECTED|Failed to fetch/i.test(line.text)));
 ok("failed requests: only the Matrix API's 404s", unexpected.length === 0,
   `${networkLines.length} line(s) of the browser's`);

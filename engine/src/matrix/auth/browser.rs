@@ -28,6 +28,7 @@ use url::Url;
 use zeroize::Zeroizing;
 
 use super::kv::{Kv, PageStorage};
+use super::leftovers::{self, LogoutDecision, LogoutPlan};
 use super::oauth::{
     self, AfterInvalidClient, Answer, Pending, Refusal, Registration, Return, Unusable,
 };
@@ -79,6 +80,9 @@ const NOT_CONFIRMED: &str = "The homeserver did not confirm the new login; try a
 /// How long a request of the login's own (the token request, `whoami`, giving tokens
 /// back) may take.
 const WAIT: Duration = Duration::from_secs(30);
+/// Total time budget for best-effort logout of the phase 1 test build's device at first
+/// start: short so an unreachable old homeserver never stalls startup.
+const LEFTOVER_LOGOUT_TIMEOUT: Duration = Duration::from_secs(6);
 
 thread_local! {
     /// The account service's answer (the page's query), from the shell, for the next
@@ -594,25 +598,42 @@ pub async fn restore(_paths: &Paths, options: &WorkerOptions) -> RestoreOutcome 
 async fn restore_here(options: &WorkerOptions) -> RestoreOutcome {
     let answer = take_answer();
     let kept = take_note().map(str::to_owned);
+    let session_storage = PageStorage::session();
     let Some(local) = PageStorage::local() else {
+        if let Some(session) = session_storage.as_ref() {
+            leftovers::remove_session_keys(session);
+        }
         page::log_kind("no localStorage here: no session can be kept");
         return RestoreOutcome::Blocked(NO_STORAGE.to_owned());
     };
+    let databases = page::database_names().await;
+    // Clean up any leftovers of the phase 1 test build (`mrw.*` and `mrw-*`), before any
+    // client opens a database and regardless of `mr.session`'s state.
+    clean_leftovers(&local, session_storage.as_ref(), databases.as_deref()).await;
     // Before any client opens a database.
     if let Some(keep) = record::read(&local).stores_in_use() {
-        delete_unused(keep).await;
+        delete_unused(keep, databases.as_deref()).await;
     }
 
-    let returned = match PageStorage::session() {
-        Some(session) => oauth::take_return(&session, answer),
+    let returned = match session_storage.as_ref() {
+        Some(session) => oauth::take_return(session, &local, answer, js_sys::Date::now()),
         None if answer.is_some() => Return::Orphan,
         None => Return::Nothing,
     };
     let note = match returned {
         Return::Nothing => kept,
+        Return::Stale => {
+            page::log_kind("a login under way this tab had finished already: left");
+            kept
+        }
         Return::Orphan => {
-            page::log_kind("an OAuth answer, but no login was started in this tab");
+            page::log_kind("an OAuth answer, but no login under way here for it");
             Some(join(kept, oauth::ORPHAN))
+        }
+        Return::TooLate { pending } => {
+            page::log_kind("an OAuth answer after its login had waited too long");
+            keep_typed(pending.reauth, pending.typed_homeserver.clone());
+            Some(join(kept, oauth::TOO_LATE))
         }
         Return::NotBack { pending } => {
             page::log_kind("a login by the browser did not come back");
@@ -710,13 +731,138 @@ async fn restore_record(
     }
 }
 
+/// Best-effort logout of the phase 1 test build's device, then unconditional deletion of
+/// `mrw.session`, `mrw.passphrase`, `mrw.oauth` and every `mrw-*` IndexedDB database.
+async fn clean_leftovers(
+    local: &PageStorage,
+    session: Option<&PageStorage>,
+    databases: Option<&[String]>,
+) {
+    let session_kv = session.map(|storage| storage as &dyn Kv);
+    let Some(found) = leftovers::inspect(local, session_kv, databases) else {
+        return;
+    };
+    match found.logout {
+        LogoutDecision::None => {}
+        LogoutDecision::RefusedHomeserver => {
+            page::log_kind("skipped logging out the test build's device (homeserver refused)");
+        }
+        LogoutDecision::Plan(plan) => {
+            let ok = logout_leftover(*plan).await;
+            page::log_kind(if ok {
+                "logged out the test build's device"
+            } else {
+                "could not log out the test build's device"
+            });
+        }
+    }
+    leftovers::remove_keys(local, session_kv);
+    for name in &found.databases {
+        page::delete_database(name).await;
+    }
+    page::log_kind("removed the test build's leftovers");
+}
+
+async fn logout_leftover(plan: LogoutPlan) -> bool {
+    let deadline = crate::time::Instant::now() + LEFTOVER_LOGOUT_TIMEOUT;
+    match plan {
+        LogoutPlan::Password {
+            logout_url,
+            access_token,
+        } => {
+            let bearer = Zeroizing::new(format!("Bearer {}", access_token.as_str()));
+            let ok = page::fetch_no_redirect(
+                "POST",
+                logout_url.as_str(),
+                &[
+                    ("Authorization", bearer.as_str()),
+                    ("Content-Type", "application/json"),
+                ],
+                Some("{}"),
+                deadline,
+            )
+            .await
+            .is_some_and(|response| (200..300).contains(&response.status));
+            drop(bearer);
+            drop(access_token);
+            ok
+        }
+        LogoutPlan::OAuth {
+            metadata_urls,
+            client_id,
+            access_token,
+            refresh_token,
+        } => {
+            let Some(endpoint) = discover_revocation_endpoint(&metadata_urls, deadline).await
+            else {
+                return false;
+            };
+            // Revoke the refresh token first (ends the grant even when the access token
+            // has expired), then the access token.
+            let mut any = false;
+            let mut all_ok = true;
+            for (token, hint) in [
+                (
+                    refresh_token.as_deref().map(String::as_str),
+                    "refresh_token",
+                ),
+                (access_token.as_deref().map(String::as_str), "access_token"),
+            ] {
+                let Some(token) = token else {
+                    continue;
+                };
+                any = true;
+                let body = oauth::revocation_request(token, hint, &client_id);
+                let ok = page::fetch_no_redirect(
+                    "POST",
+                    endpoint.as_str(),
+                    &[("Content-Type", "application/x-www-form-urlencoded")],
+                    Some(body.as_str()),
+                    deadline,
+                )
+                .await
+                .is_some_and(|response| (200..300).contains(&response.status));
+                drop(body);
+                all_ok &= ok;
+            }
+            drop(access_token);
+            drop(refresh_token);
+            any && all_ok
+        }
+    }
+}
+
+async fn discover_revocation_endpoint(
+    metadata_urls: &[Url; 2],
+    deadline: crate::time::Instant,
+) -> Option<Url> {
+    for (index, url) in metadata_urls.iter().enumerate() {
+        let response = page::fetch_no_redirect(
+            "GET",
+            url.as_str(),
+            &[("Accept", "application/json")],
+            None,
+            deadline,
+        )
+        .await?;
+        if (200..300).contains(&response.status) {
+            return leftovers::parse_revocation_endpoint(&response.body);
+        }
+        if index == 0 && response.status == 404 {
+            continue;
+        }
+        return None;
+    }
+    None
+}
+
 /// Deletes our databases that the saved session's stores (`keep`) are not.
-async fn delete_unused(keep: Option<&str>) {
-    let Some(names) = page::database_names().await else {
+async fn delete_unused(keep: Option<&str>, databases: Option<&[String]>) {
+    let Some(names) = databases else {
         page::log_kind("the databases could not be listed: none deleted");
         return;
     };
-    let unused = record::unused_databases(&names, keep);
+    let unused = record::unused_databases(names, keep);
     if unused.is_empty() {
         return;
     }
@@ -983,11 +1129,15 @@ pub fn save_tokens(
 /// the passphrase (the stores cannot be read from here on; the next start deletes
 /// them), and a login by the browser left under way.
 pub async fn forget(_paths: &Paths, _target: Option<&ReauthTarget>) {
-    if let Some(local) = PageStorage::local() {
-        record::remove(&local);
+    let local = PageStorage::local();
+    if let Some(local) = local.as_ref() {
+        record::remove(local);
     }
     if let Some(session) = PageStorage::session() {
-        session.remove(oauth::PENDING);
+        match local.as_ref() {
+            Some(local) => oauth::forget_under_way(&session, local, js_sys::Date::now()),
+            None => session.remove(oauth::PENDING),
+        }
     }
 }
 
@@ -1090,16 +1240,18 @@ pub async fn reauth_browser(
 }
 
 /// A login by the browser under way in this page. Dropped while the page is still here
-/// (Esc), the login was given up: it goes from this tab, if it is still the one under
-/// way there. Its client id stays: the account service never said it does not know it.
+/// (Esc), the login was given up: its copy goes, and it goes from this tab if it is
+/// still the one under way there. Its client id stays: the account service never said
+/// it does not know it.
 struct UnderWay {
     session: PageStorage,
+    local: PageStorage,
     state: String,
 }
 
 impl Drop for UnderWay {
     fn drop(&mut self) {
-        if oauth::give_up(&self.session, &self.state) {
+        if oauth::give_up(&self.session, &self.local, &self.state, js_sys::Date::now()) {
             page::log_kind("a login by the browser was given up");
         }
         zeroize::Zeroize::zeroize(&mut self.state);
@@ -1204,7 +1356,7 @@ async fn start_redirect(
         || DeviceId::new().to_string(),
         |target| target.device_id.clone(),
     );
-    let pending = Pending {
+    let mut pending = Pending {
         homeserver: resolved,
         issuer,
         client_id,
@@ -1215,21 +1367,30 @@ async fn start_redirect(
         verifier: oauth::verifier(&random()?),
         device_id,
         iss_required,
-        // Kept in this tab only, never in an address.
+        // Kept in the browser's storage only (this tab's, and the copy until the login is
+        // taken), never in an address.
         typed_homeserver: reauth.is_none().then(|| homeserver.to_owned()),
         reauth: reauth.is_some(),
-        // Kept in this tab only, never in an address.
+        // As the homeserver typed.
         reauth_user: reauth.map(|target| target.user_id.clone()),
         again,
+        copied: false,
     };
+    // For the answer to find this login even in a stale `sessionStorage` (oauth::UNDER_WAY).
+    pending.copied = oauth::keep_copy(&local, &pending, js_sys::Date::now());
     let url = oauth::authorization_url(
         &metadata.authorization_endpoint,
         &pending,
         reauth.map(|target| target.user_id.as_str()),
     );
-    pending.write(&session).map_err(|_| anyhow!(NO_STORAGE))?;
+    if pending.write(&session).is_err() {
+        // Its copy goes with it: no verifier is left behind without a login to answer.
+        oauth::give_up(&session, &local, &pending.state, js_sys::Date::now());
+        return Err(anyhow!(NO_STORAGE));
+    }
     let under_way = UnderWay {
         session,
+        local,
         state: pending.state.clone(),
     };
     page::log_kind("going to the account service");

@@ -175,9 +175,15 @@ pub fn bench_generate_bytes(width: u32, height: u32, png: bool) -> Vec<u8> {
 /// wasm linear memory size before/after.
 #[wasm_bindgen]
 pub fn bench_decode_raw(bytes: &[u8], capped: bool) -> String {
+    bench_decode_raw_for(bytes, capped, false)
+}
+
+/// As [`bench_decode_raw`], choosing between inline (`160x120`) and viewer (`480x360`).
+#[wasm_bindgen]
+pub fn bench_decode_raw_for(bytes: &[u8], capped: bool, viewer: bool) -> String {
     let mem_before = bench_wasm_memory_bytes();
     let t0 = now_ms();
-    let outcome = bench_pictures::decode_measured(bytes, capped);
+    let outcome = bench_pictures::decode_measured_for(bytes, capped, viewer);
     let ms = now_ms() - t0;
     let mem_after = bench_wasm_memory_bytes();
     match outcome {
@@ -188,4 +194,90 @@ pub fn bench_decode_raw(bytes: &[u8], capped: bool) -> String {
             "{{\"ok\":false,\"ms\":{ms:.3},\"memBefore\":{mem_before:.0},\"memAfter\":{mem_after:.0},\"error\":\"{reason}\"}}"
         ),
     }
+}
+
+/// Sets up a sidebar with `count` rooms (half direct chats, half group rooms), pre-encoding
+/// `count` realistic 96×96 JPEG avatars outside the measured window.
+#[wasm_bindgen]
+pub async fn bench_prepare_avatars(
+    count: usize,
+    avatars_enabled: bool,
+    room_previews: bool,
+) -> String {
+    let Some(shell) = shell_rc() else {
+        return "{\"error\":\"no shell\"}".to_owned();
+    };
+    let payloads: Vec<Vec<u8>> = (0..count).map(bench_pictures::synthetic_avatar).collect();
+    let urls = shell.with_app_mut(|app| {
+        bench_pictures::setup_avatar_rooms(app, count, avatars_enabled, room_previews)
+    });
+    KEYS.with(|slot| *slot.borrow_mut() = urls);
+    PAYLOADS.with(|slot| *slot.borrow_mut() = payloads);
+    shell.kick_frame();
+    next_animation_frame().await;
+    next_animation_frame().await;
+    DRAW_MS.with(|log| log.borrow_mut().clear());
+    format!("{{\"count\":{count},\"enabled\":{avatars_enabled},\"roomPreviews\":{room_previews}}}")
+}
+
+/// Current sidebar scroll offset (rows), used by `bench-pictures.mjs` to assert that every
+/// measured scroll step actually moved the list.
+#[wasm_bindgen]
+pub fn bench_sidebar_scroll() -> usize {
+    shell_rc().map_or(0, |shell| {
+        shell.with_app_mut(|app| bench_pictures::sidebar_scroll(app))
+    })
+}
+
+/// Decodes and delivers all prepared avatars through the real single-thread browser avatar
+/// path (`yield_turn` + `decode_avatar` + `MatrixEvent::Avatar` + `Shell::draw`).
+#[wasm_bindgen]
+pub async fn bench_decode_avatars() -> String {
+    let Some(shell) = shell_rc() else {
+        return "{\"error\":\"no shell\"}".to_owned();
+    };
+    let urls = KEYS.with(|slot| slot.borrow().clone());
+    let payloads = PAYLOADS.with(|slot| slot.borrow().clone());
+    DRAW_MS.with(|log| log.borrow_mut().clear());
+
+    let start = now_ms();
+    let mut decode_ms = Vec::with_capacity(payloads.len());
+    for (url, bytes) in urls.iter().zip(payloads.iter()) {
+        bench_pictures::yield_turn().await;
+        let t0 = now_ms();
+        let decoded = bench_pictures::decode_avatar_thumb(bytes);
+        let t1 = now_ms();
+        decode_ms.push(t1 - t0);
+        if let Ok(decoded) = decoded {
+            shell.with_app_mut(|app| bench_pictures::deliver_avatar(app, url, decoded));
+            shell.kick_frame();
+        }
+    }
+    next_animation_frame().await;
+    next_animation_frame().await;
+    let draw_ms = DRAW_MS.with(|log| std::mem::take(&mut *log.borrow_mut()));
+    let total_ms = now_ms() - start;
+    let canvases = dom::element("avatars").map_or(0, |el| el.children().length());
+    format!(
+        "{{\"totalMs\":{total_ms:.3},\"canvases\":{canvases},\"decodeMs\":{},\"drawMs\":{}}}",
+        fmt_f64_list(&decode_ms),
+        fmt_f64_list(&draw_ms),
+    )
+}
+
+/// Triggers `frames` steady redraws (marking `app` dirty without moving placements) and
+/// returns the recorded Rust+DOM draw durations in milliseconds.
+#[wasm_bindgen]
+pub async fn bench_steady_draws(frames: usize) -> String {
+    let Some(shell) = shell_rc() else {
+        return "[]".to_owned();
+    };
+    DRAW_MS.with(|log| log.borrow_mut().clear());
+    for _ in 0..frames {
+        shell.with_app_mut(|app| app.mark_dirty());
+        shell.kick_frame();
+        next_animation_frame().await;
+    }
+    let draw_ms = DRAW_MS.with(|log| std::mem::take(&mut *log.borrow_mut()));
+    fmt_f64_list(&draw_ms)
 }

@@ -1,0 +1,1018 @@
+//! Pure rules for the native HTML text field and Send button (docs/WEB-PHASE-2.md §3,
+//! "The composer as a native text field" and "The Send button").
+//!
+//! Built and tested natively in `cargo test --workspace`:
+//! - Visibility setting (`mr.text_field` = `"auto"` | `"always"` | `"never"`).
+//! - Caret conversions between DOM UTF-16 code units (`selectionStart`) and engine UTF-8
+//!   byte offsets on grapheme boundaries.
+//! - HTML control & attribute mapping (`<textarea>` vs `<input type=password|text>`).
+//! - Key routing inside the field: what edits natively vs what goes to the engine.
+//! - `beforeinput` interception for step 14's Ctrl/Alt latch and mobile soft-keyboard
+//!   Enter / Send / Next / Go submissions.
+//! - Synchronous gesture focus rules so mobile soft keyboards open reliably without
+//!   popping up unasked when browsing rooms or reading messages.
+
+use matrix_rat_engine::engine::{
+    EnterHint, KeyCode, KeyEvent, KeyModifiers, TextKind, floor_grapheme,
+};
+
+use crate::keybar::{self, ModifierLatch};
+use crate::keys::{self, KeyDown};
+
+/// `localStorage` key that overrides the native text field's presentation
+/// (`"auto"`, `"always"`, or `"never"`).
+pub const STORAGE_KEY: &str = "mr.text_field";
+
+/// How `#field` is presented in the page (Task 129 / step 15).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FieldPresentation {
+    /// Completely hidden (`hidden` attribute); input goes directly through `#term`.
+    Hidden,
+    /// Invisible (`opacity: 0`) overlay placed over the focused text's grid cells
+    /// (phone default: 0 px of flex layout height while keeping native soft keyboard,
+    /// autocorrect, dictation, IME, and Paste callout).
+    Overlay,
+    /// Step 15's visible 52 px row + Send button below `#term` (`mr.text_field=always`).
+    Bar,
+}
+
+impl FieldPresentation {
+    /// Whether the native `<textarea>` / `<input>` participates in input and focus.
+    pub const fn is_active(self) -> bool {
+        !matches!(self, Self::Hidden)
+    }
+
+    /// Whether `#field` occupies a visible flex row below `#term`.
+    pub const fn takes_layout_height(self) -> bool {
+        matches!(self, Self::Bar)
+    }
+}
+
+/// When and how the native HTML text field is shown (docs/WEB-PHASE-2.md §3, Task 129).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FieldMode {
+    /// On coarse pointers (phones), an invisible overlay over the focused text cells; on
+    /// fine pointers (desktop), hidden.
+    #[default]
+    Auto,
+    /// Always shows step 15's visible 52 px row and Send button (for desktop IME users /
+    /// fallback).
+    Always,
+    /// Never enabled, even on coarse pointers.
+    Never,
+}
+
+impl FieldMode {
+    /// Parses a stored setting (`"auto"`, `"always"`, `"never"`). Unknown or missing
+    /// values fall back to [`FieldMode::Auto`].
+    pub fn parse(raw: Option<&str>) -> Self {
+        let Some(value) = raw else {
+            return Self::Auto;
+        };
+        let trimmed = value.trim();
+        if trimmed.eq_ignore_ascii_case("always") {
+            Self::Always
+        } else if trimmed.eq_ignore_ascii_case("never") {
+            Self::Never
+        } else {
+            Self::Auto
+        }
+    }
+
+    /// Presentation of `#field` given `coarse_pointer` and whether the engine-drawn key bar
+    /// is visible.
+    ///
+    /// On a coarse pointer with the key bar disabled (`mr.keybar=never`), falls back to the
+    /// visible [`FieldPresentation::Bar`] so the Send/Submit button stays reachable even
+    /// though soft-keyboard Enter inserts a line break in the composer.
+    pub const fn presentation(
+        self,
+        coarse_pointer: bool,
+        keybar_visible: bool,
+    ) -> FieldPresentation {
+        match self {
+            Self::Auto => {
+                if coarse_pointer {
+                    if keybar_visible {
+                        FieldPresentation::Overlay
+                    } else {
+                        FieldPresentation::Bar
+                    }
+                } else {
+                    FieldPresentation::Hidden
+                }
+            }
+            Self::Always => FieldPresentation::Bar,
+            Self::Never => FieldPresentation::Hidden,
+        }
+    }
+}
+
+/// Converts a DOM UTF-16 code-unit offset (`selectionStart`) into a UTF-8 byte offset in
+/// `text`, floored to a grapheme cluster boundary.
+pub fn utf16_to_byte(text: &str, utf16_offset: u32) -> usize {
+    if utf16_offset == 0 || text.is_empty() {
+        return 0;
+    }
+    let mut units: u32 = 0;
+    let mut raw_byte = text.len();
+    for (idx, ch) in text.char_indices() {
+        let next = units.saturating_add(ch.len_utf16() as u32);
+        if next > utf16_offset {
+            // Offset fell in the middle of a surrogate pair: floor to this char's start.
+            raw_byte = idx;
+            break;
+        }
+        units = next;
+        if units == utf16_offset {
+            raw_byte = idx + ch.len_utf8();
+            break;
+        }
+    }
+    floor_grapheme(text, raw_byte)
+}
+
+/// Converts an engine UTF-8 byte offset in `text` into a DOM UTF-16 code-unit offset
+/// suitable for `setSelectionRange`.
+pub fn byte_to_utf16(text: &str, byte_offset: usize) -> u32 {
+    let mut end = byte_offset.min(text.len());
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut units: usize = 0;
+    for ch in text[..end].chars() {
+        units = units.saturating_add(ch.len_utf16());
+    }
+    u32::try_from(units).unwrap_or(u32::MAX)
+}
+
+/// Which DOM element represents the active text target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FieldElement {
+    /// `<textarea id="field-text">` for messages and plain one-line inputs.
+    TextArea,
+    /// `<input id="field-secret">` for passwords, passphrases, and recovery keys.
+    SecretInput,
+}
+
+/// Pure DOM attribute set derived from [`TextKind`] and [`EnterHint`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FieldAttrs {
+    pub element: FieldElement,
+    /// `"password"` or `"text"` for [`FieldElement::SecretInput`]; `""` for `TextArea`.
+    pub input_type: &'static str,
+    pub enter_key_hint: &'static str,
+    pub autocapitalize: &'static str,
+    pub autocorrect: &'static str,
+    pub spellcheck: &'static str,
+}
+
+/// Maps `kind` and `enter` to the native element and its attributes.
+pub const fn attrs_for(kind: TextKind, enter: EnterHint) -> FieldAttrs {
+    let enter_key_hint = match enter {
+        EnterHint::Done => "done",
+        EnterHint::Go => "go",
+        EnterHint::Next => "next",
+        EnterHint::Search => "search",
+        EnterHint::Send => "send",
+    };
+    match kind {
+        TextKind::Composer => FieldAttrs {
+            element: FieldElement::TextArea,
+            input_type: "",
+            // Soft keyboard Enter inserts a line break in the composer; only the Send
+            // button sends on a phone.
+            enter_key_hint: "enter",
+            autocapitalize: "sentences",
+            autocorrect: "on",
+            spellcheck: "true",
+        },
+        TextKind::Line => FieldAttrs {
+            element: FieldElement::TextArea,
+            input_type: "",
+            enter_key_hint,
+            autocapitalize: "off",
+            autocorrect: "off",
+            spellcheck: "false",
+        },
+        TextKind::Secret { masked } => FieldAttrs {
+            element: FieldElement::SecretInput,
+            input_type: if masked { "password" } else { "text" },
+            enter_key_hint,
+            autocapitalize: "off",
+            autocorrect: "off",
+            spellcheck: "false",
+        },
+    }
+}
+
+/// How a `keydown` inside the native text field should be handled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FieldKeyAction {
+    /// Let the browser's text field handle it natively (typing, IME composition,
+    /// Backspace/Delete, Left/Right/Home/End, copy/cut/paste/select-all/undo/word-moves).
+    Native,
+    /// Forward to the engine (caller still checks `keys::accepts(key, shell.binds(key))`).
+    Engine(KeyEvent),
+}
+
+/// Whether `event` is a platform-standard text-editing chord inside a native field
+/// (copy, cut, paste, select all, undo/redo, word move, word delete).
+fn is_native_field_editing_chord(event: KeyEvent) -> bool {
+    let ctrl = event.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = event.modifiers.contains(KeyModifiers::ALT);
+    let shift = event.modifiers.contains(KeyModifiers::SHIFT);
+    if event.code == KeyCode::Insert && shift && !ctrl && !alt {
+        // Shift-Insert paste.
+        return true;
+    }
+    if ctrl && !alt {
+        return matches!(
+            event.code,
+            KeyCode::Char('c' | 'C' | 'x' | 'X' | 'v' | 'V' | 'a' | 'A' | 'z' | 'Z' | 'y' | 'Y')
+                | KeyCode::Left
+                | KeyCode::Right
+                | KeyCode::Backspace
+                | KeyCode::Delete
+        );
+    }
+    if alt && !ctrl {
+        return matches!(event.code, KeyCode::Backspace | KeyCode::Delete);
+    }
+    false
+}
+
+/// Routes a `keydown` that occurred while the native text field has focus
+/// (docs/WEB-PHASE-2.md §3).
+///
+/// - While composing (IME) or when `keyCode == 229` / `"Unidentified"`, leaves the event
+///   native without consuming the key bar's latch so `beforeinput` can intercept soft
+///   keyboard characters when latched.
+/// - When the key bar's Ctrl/Alt latch is active, applies it and routes the resulting
+///   chord to the engine (even for letters like `a` or `c` that would otherwise be
+///   native editing chords).
+/// - Enter (unless composing), Esc, Tab, Shift-Tab, Up, Down, PageUp, PageDown, F-keys,
+///   and non-editing Ctrl/Alt chords route to the engine; plain typing and platform
+///   editing chords stay native.
+pub fn route_field_key(
+    down: &KeyDown<'_>,
+    latch: &mut ModifierLatch,
+    kind: TextKind,
+    composing: bool,
+) -> FieldKeyAction {
+    if composing
+        || down.composing
+        || down.meta
+        || down.key_code == 229
+        || matches!(down.key, "Process" | "Unidentified" | "")
+    {
+        return FieldKeyAction::Native;
+    }
+
+    if latch.is_active() {
+        return match keybar::apply_keydown(latch, *down) {
+            Some(ev) => FieldKeyAction::Engine(ev),
+            None => FieldKeyAction::Native,
+        };
+    }
+
+    let Some(ev) = keys::key_event(down) else {
+        return FieldKeyAction::Native;
+    };
+
+    if is_native_field_editing_chord(ev) {
+        return FieldKeyAction::Native;
+    }
+
+    match ev.code {
+        KeyCode::Enter => match kind {
+            // In the composer, a hardware keyboard's Enter (physical scan code `"Enter"`
+            // or `"NumpadEnter"`) routes to the engine (Enter sends, Shift-Enter breaks
+            // line, as in the terminal); a phone soft keyboard's Return key (empty/non-
+            // physical `code`, as iOS Safari/Firefox and Android Chrome emit) stays
+            // native so it inserts a line break instead of sending.
+            TextKind::Composer => {
+                if matches!(down.code, "Enter" | "NumpadEnter") {
+                    FieldKeyAction::Engine(ev)
+                } else {
+                    FieldKeyAction::Native
+                }
+            }
+            TextKind::Line | TextKind::Secret { .. } => {
+                FieldKeyAction::Engine(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            }
+        },
+        KeyCode::Esc
+        | KeyCode::Tab
+        | KeyCode::BackTab
+        | KeyCode::Up
+        | KeyCode::Down
+        | KeyCode::PageUp
+        | KeyCode::PageDown
+        | KeyCode::F(_) => FieldKeyAction::Engine(ev),
+        KeyCode::Backspace
+        | KeyCode::Left
+        | KeyCode::Right
+        | KeyCode::Home
+        | KeyCode::End
+        | KeyCode::Delete
+        | KeyCode::Insert
+        | KeyCode::Char(_)
+        | KeyCode::Null
+        | KeyCode::CapsLock
+        | KeyCode::ScrollLock
+        | KeyCode::NumLock
+        | KeyCode::PrintScreen
+        | KeyCode::Pause
+        | KeyCode::Menu
+        | KeyCode::KeypadBegin
+        | KeyCode::Media(_)
+        | KeyCode::Modifier(_) => {
+            if ev
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+            {
+                FieldKeyAction::Engine(ev)
+            } else {
+                FieldKeyAction::Native
+            }
+        }
+    }
+}
+
+/// How a `beforeinput` event on the native text field should be handled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BeforeInputAction {
+    /// Allow the browser's edit to proceed (followed by `input` -> `InputEvent::Edit`).
+    Allow,
+    /// Prevent insertion and send a latched modified key to the engine.
+    Key(KeyEvent),
+    /// Prevent inserting a line break and submit via `Enter` (handles mobile soft
+    /// keyboards whose Send/Go/Next key emits `insertLineBreak` instead of `keydown`
+    /// `"Enter"`).
+    Submit,
+}
+
+/// Decides how to handle `beforeinput` on the native text field:
+/// 1. When step 14's Ctrl/Alt latch is armed and a single character is inserted
+///    (`insertText` or `insertCompositionText`), consumes the latch via
+///    [`ModifierLatch::apply_text`] and returns [`BeforeInputAction::Key`].
+/// 2. In one-line and secret fields (login, filters, palette, search) when not composing,
+///    `insertLineBreak` / `insertParagraph` (or single-newline `insertText`) submits via
+///    [`BeforeInputAction::Submit`]. In the composer, soft-keyboard Enter is allowed
+///    natively so users can write multi-line messages (only the Send button sends).
+/// 3. Everything else (including `insertFromPaste`, autocorrect, dictation, deletions)
+///    is allowed natively.
+pub fn beforeinput_action(
+    input_type: &str,
+    data: Option<&str>,
+    latch: &mut ModifierLatch,
+    kind: TextKind,
+    composing: bool,
+) -> BeforeInputAction {
+    if latch.is_active()
+        && matches!(input_type, "insertText" | "insertCompositionText")
+        && let Some(text) = data
+        && let Some(key) = keybar::apply_text(latch, text)
+    {
+        return BeforeInputAction::Key(key);
+    }
+    if !composing
+        && !matches!(kind, TextKind::Composer)
+        && (matches!(input_type, "insertLineBreak" | "insertParagraph")
+            || (input_type == "insertText" && data == Some("\n")))
+    {
+        return BeforeInputAction::Submit;
+    }
+    BeforeInputAction::Allow
+}
+
+/// Lightweight identity of the engine's current text focus (carries no text or secrets).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FieldTarget {
+    pub kind: TextKind,
+    pub label: &'static str,
+    pub focused: bool,
+}
+
+/// How the current shell work relates to a user gesture for focusing the native field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GestureFocus {
+    /// Background work (tick, matrix event, frame, focus-loss): never open the keyboard.
+    #[default]
+    None,
+    /// Preserve existing keyboard state (`#field-send` button, soft-keyboard submit):
+    /// keep an open keyboard open across `<textarea>` <-> `<input>` swaps, and never
+    /// open a closed keyboard.
+    Preserve,
+    /// User gesture on the grid, key bar, or keyboard; `tapped_text_hit` is true when
+    /// the tap landed directly on a text input or the composer.
+    Gesture { tapped_text_hit: bool },
+}
+
+/// Whether the shell should synchronously call `.focus()` on the active native text field
+/// inside the current user gesture so mobile soft keyboards open (and stay open across
+/// `<textarea>` <-> `<input type=password>` swaps) without popping up unasked when
+/// tapping rooms, returning to the room list, closing a viewer, or tapping Send with the
+/// keyboard closed.
+pub fn should_focus_after_gesture(
+    before: Option<FieldTarget>,
+    after: Option<FieldTarget>,
+    gesture: GestureFocus,
+    was_dom_focused: bool,
+) -> bool {
+    let Some(after) = after else {
+        return false;
+    };
+    if !after.focused {
+        return false;
+    }
+    let after_el = attrs_for(after.kind, EnterHint::Done).element;
+    let element_swapped =
+        before.is_none_or(|b| attrs_for(b.kind, EnterHint::Done).element != after_el);
+    match gesture {
+        GestureFocus::None => false,
+        GestureFocus::Preserve => was_dom_focused && element_swapped,
+        GestureFocus::Gesture { tapped_text_hit } => {
+            if tapped_text_hit {
+                return true;
+            }
+            if was_dom_focused {
+                return element_swapped;
+            }
+            // Not previously focused and did not tap a text hit directly: focus only when
+            // a popup/modal text field (e.g. Command palette via ☰, Find in room, New
+            // room form) newly took focus — never for plain pane switches (tapping a room
+            // in the sidebar, going back to "Filter rooms", or closing Help / viewer).
+            let is_modal_input = after.kind != TextKind::Composer && after.label != "Filter rooms";
+            is_modal_input && before != Some(after)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::keybar::{BarKey, LatchState};
+
+    const NONE: KeyModifiers = KeyModifiers::NONE;
+    const SHIFT: KeyModifiers = KeyModifiers::SHIFT;
+    const CTRL: KeyModifiers = KeyModifiers::CONTROL;
+    const ALT: KeyModifiers = KeyModifiers::ALT;
+
+    fn down<'a>(key: &'a str, code: &'a str) -> KeyDown<'a> {
+        KeyDown {
+            key,
+            code,
+            ..KeyDown::default()
+        }
+    }
+
+    #[test]
+    fn field_mode_parses_setting_and_respects_coarse_pointer() {
+        assert_eq!(FieldMode::parse(None), FieldMode::Auto);
+        assert_eq!(FieldMode::parse(Some("")), FieldMode::Auto);
+        assert_eq!(FieldMode::parse(Some("auto")), FieldMode::Auto);
+        assert_eq!(FieldMode::parse(Some(" ALWAYS ")), FieldMode::Always);
+        assert_eq!(FieldMode::parse(Some("never")), FieldMode::Never);
+        assert_eq!(FieldMode::parse(Some("bogus")), FieldMode::Auto);
+
+        assert_eq!(
+            FieldMode::Auto.presentation(false, false),
+            FieldPresentation::Hidden
+        );
+        assert_eq!(
+            FieldMode::Auto.presentation(false, true),
+            FieldPresentation::Hidden
+        );
+        assert_eq!(
+            FieldMode::Auto.presentation(true, true),
+            FieldPresentation::Overlay
+        );
+        assert_eq!(
+            FieldMode::Auto.presentation(true, false),
+            FieldPresentation::Bar
+        );
+        assert_eq!(
+            FieldMode::Always.presentation(false, false),
+            FieldPresentation::Bar
+        );
+        assert_eq!(
+            FieldMode::Always.presentation(true, true),
+            FieldPresentation::Bar
+        );
+        assert_eq!(
+            FieldMode::Never.presentation(false, false),
+            FieldPresentation::Hidden
+        );
+        assert_eq!(
+            FieldMode::Never.presentation(true, false),
+            FieldPresentation::Hidden
+        );
+        assert_eq!(
+            FieldMode::Never.presentation(true, true),
+            FieldPresentation::Hidden
+        );
+        assert!(!FieldPresentation::Hidden.is_active());
+        assert!(FieldPresentation::Overlay.is_active());
+        assert!(FieldPresentation::Bar.is_active());
+        assert!(!FieldPresentation::Overlay.takes_layout_height());
+        assert!(FieldPresentation::Bar.takes_layout_height());
+    }
+
+    #[test]
+    fn utf16_and_byte_caret_round_trip_on_grapheme_boundaries() {
+        // ASCII
+        assert_eq!(utf16_to_byte("hello", 0), 0);
+        assert_eq!(utf16_to_byte("hello", 3), 3);
+        assert_eq!(utf16_to_byte("hello", 99), 5);
+        assert_eq!(byte_to_utf16("hello", 3), 3);
+        assert_eq!(byte_to_utf16("hello", 99), 5);
+
+        // Multi-byte BMP (ü = 2 UTF-8 bytes, 1 UTF-16 unit; 中 = 3 UTF-8 bytes, 1 UTF-16 unit)
+        let bmp = "aü中b";
+        assert_eq!(utf16_to_byte(bmp, 1), 1);
+        assert_eq!(utf16_to_byte(bmp, 2), 3);
+        assert_eq!(utf16_to_byte(bmp, 3), 6);
+        assert_eq!(utf16_to_byte(bmp, 4), 7);
+        assert_eq!(byte_to_utf16(bmp, 3), 2);
+        assert_eq!(byte_to_utf16(bmp, 6), 3);
+        // Mid-char byte offset floors cleanly instead of panicking.
+        assert_eq!(byte_to_utf16(bmp, 2), 1);
+
+        // Astral emoji: 😀 is 4 UTF-8 bytes and 2 UTF-16 code units (surrogate pair).
+        let emoji = "a😀b";
+        assert_eq!(utf16_to_byte(emoji, 1), 1);
+        // Mid-surrogate offset (2) floors to start of 😀 (byte 1).
+        assert_eq!(utf16_to_byte(emoji, 2), 1);
+        assert_eq!(utf16_to_byte(emoji, 3), 5);
+        assert_eq!(utf16_to_byte(emoji, 4), 6);
+        assert_eq!(byte_to_utf16(emoji, 5), 3);
+
+        // Combining mark: "e\u{0301}" is one grapheme (2 UTF-16 units, 3 UTF-8 bytes).
+        let combined = "e\u{0301}x";
+        assert_eq!(utf16_to_byte(combined, 1), 0); // floors inside grapheme
+        assert_eq!(utf16_to_byte(combined, 2), 3);
+        assert_eq!(byte_to_utf16(combined, 3), 2);
+
+        // ZWJ family emoji: single grapheme cluster across multiple code points.
+        let family = "x👨\u{200d}👩\u{200d}👧y";
+        let family_end = family.len() - 1;
+        // Mid-ZWJ UTF-16 offset floors to start of the grapheme (byte 1).
+        assert_eq!(utf16_to_byte(family, 3), 1);
+        assert_eq!(
+            utf16_to_byte(family, byte_to_utf16(family, family_end)),
+            family_end
+        );
+    }
+
+    #[test]
+    fn attrs_map_composer_line_and_secrets_without_autofill_leaks() {
+        let composer = attrs_for(TextKind::Composer, EnterHint::Send);
+        assert_eq!(composer.element, FieldElement::TextArea);
+        assert_eq!(composer.enter_key_hint, "enter");
+        assert_eq!(composer.autocapitalize, "sentences");
+        assert_eq!(composer.spellcheck, "true");
+
+        let line = attrs_for(TextKind::Line, EnterHint::Search);
+        assert_eq!(line.element, FieldElement::TextArea);
+        assert_eq!(line.enter_key_hint, "search");
+        assert_eq!(line.autocapitalize, "off");
+        assert_eq!(line.spellcheck, "false");
+
+        let password = attrs_for(TextKind::Secret { masked: true }, EnterHint::Go);
+        assert_eq!(password.element, FieldElement::SecretInput);
+        assert_eq!(password.input_type, "password");
+        assert_eq!(password.enter_key_hint, "go");
+        assert_eq!(password.autocapitalize, "off");
+        assert_eq!(password.autocorrect, "off");
+        assert_eq!(password.spellcheck, "false");
+
+        let recovery = attrs_for(TextKind::Secret { masked: false }, EnterHint::Go);
+        assert_eq!(recovery.element, FieldElement::SecretInput);
+        assert_eq!(recovery.input_type, "text");
+        assert_eq!(recovery.autocorrect, "off");
+        assert_eq!(recovery.spellcheck, "false");
+    }
+
+    #[test]
+    fn route_field_key_splits_native_editing_from_engine_actions() {
+        let mut latch = ModifierLatch::default();
+        let composer = TextKind::Composer;
+        let line = TextKind::Line;
+
+        // Plain typing, navigation, and deletions stay native in the field.
+        for ev in [
+            down("a", "KeyA"),
+            down(" ", "Space"),
+            down("Backspace", "Backspace"),
+            down("Delete", "Delete"),
+            down("ArrowLeft", "ArrowLeft"),
+            down("ArrowRight", "ArrowRight"),
+            down("Home", "Home"),
+            down("End", "End"),
+        ] {
+            assert_eq!(
+                route_field_key(&ev, &mut latch, composer, false),
+                FieldKeyAction::Native,
+                "{}",
+                ev.key
+            );
+        }
+
+        // Platform editing chords stay native.
+        for ev in [
+            KeyDown {
+                ctrl: true,
+                ..down("c", "KeyC")
+            },
+            KeyDown {
+                ctrl: true,
+                ..down("x", "KeyX")
+            },
+            KeyDown {
+                ctrl: true,
+                ..down("v", "KeyV")
+            },
+            KeyDown {
+                ctrl: true,
+                ..down("a", "KeyA")
+            },
+            KeyDown {
+                ctrl: true,
+                ..down("z", "KeyZ")
+            },
+            KeyDown {
+                ctrl: true,
+                ..down("ArrowLeft", "ArrowLeft")
+            },
+            KeyDown {
+                ctrl: true,
+                ..down("Backspace", "Backspace")
+            },
+            KeyDown {
+                alt: true,
+                ..down("Backspace", "Backspace")
+            },
+            KeyDown {
+                shift: true,
+                ..down("Insert", "Insert")
+            },
+            KeyDown {
+                meta: true,
+                ..down("v", "KeyV")
+            },
+        ] {
+            assert_eq!(
+                route_field_key(&ev, &mut latch, composer, false),
+                FieldKeyAction::Native,
+                "{}",
+                ev.key
+            );
+        }
+
+        // Enter while composing stays native; hardware Enter (code="Enter"/"NumpadEnter")
+        // routes to the engine; soft-keyboard Enter (empty code) stays native in Composer
+        // (inserts a line break) while still submitting in Line/Secret fields.
+        assert_eq!(
+            route_field_key(&down("Enter", "Enter"), &mut latch, composer, true),
+            FieldKeyAction::Native
+        );
+        assert_eq!(
+            route_field_key(&down("Enter", "Enter"), &mut latch, composer, false),
+            FieldKeyAction::Engine(KeyEvent::new(KeyCode::Enter, NONE))
+        );
+        assert_eq!(
+            route_field_key(&down("Enter", "NumpadEnter"), &mut latch, composer, false),
+            FieldKeyAction::Engine(KeyEvent::new(KeyCode::Enter, NONE))
+        );
+        assert_eq!(
+            route_field_key(&down("Enter", ""), &mut latch, composer, false),
+            FieldKeyAction::Native
+        );
+        assert_eq!(
+            route_field_key(&down("Enter", ""), &mut latch, line, false),
+            FieldKeyAction::Engine(KeyEvent::new(KeyCode::Enter, NONE))
+        );
+        assert_eq!(
+            route_field_key(
+                &down("Enter", ""),
+                &mut latch,
+                TextKind::Secret { masked: true },
+                false
+            ),
+            FieldKeyAction::Engine(KeyEvent::new(KeyCode::Enter, NONE))
+        );
+        // Shift-Enter keeps SHIFT in Composer (newline), collapses to plain Enter in Line.
+        let shift_enter = KeyDown {
+            shift: true,
+            ..down("Enter", "Enter")
+        };
+        assert_eq!(
+            route_field_key(&shift_enter, &mut latch, composer, false),
+            FieldKeyAction::Engine(KeyEvent::new(KeyCode::Enter, SHIFT))
+        );
+        assert_eq!(
+            route_field_key(&shift_enter, &mut latch, line, false),
+            FieldKeyAction::Engine(KeyEvent::new(KeyCode::Enter, NONE))
+        );
+
+        // Esc, Tab, Shift-Tab, Up, Down, PageUp, PageDown, F-keys, and app Ctrl/Alt chords
+        // route to the engine.
+        assert_eq!(
+            route_field_key(&down("Escape", "Escape"), &mut latch, composer, false),
+            FieldKeyAction::Engine(KeyEvent::new(KeyCode::Esc, NONE))
+        );
+        assert_eq!(
+            route_field_key(&down("Tab", "Tab"), &mut latch, composer, false),
+            FieldKeyAction::Engine(KeyEvent::new(KeyCode::Tab, NONE))
+        );
+        assert_eq!(
+            route_field_key(
+                &KeyDown {
+                    shift: true,
+                    ..down("Tab", "Tab")
+                },
+                &mut latch,
+                composer,
+                false
+            ),
+            FieldKeyAction::Engine(KeyEvent::new(KeyCode::BackTab, SHIFT))
+        );
+        assert_eq!(
+            route_field_key(&down("ArrowUp", "ArrowUp"), &mut latch, composer, false),
+            FieldKeyAction::Engine(KeyEvent::new(KeyCode::Up, NONE))
+        );
+        assert_eq!(
+            route_field_key(
+                &KeyDown {
+                    ctrl: true,
+                    ..down("p", "KeyP")
+                },
+                &mut latch,
+                composer,
+                false
+            ),
+            FieldKeyAction::Engine(KeyEvent::new(KeyCode::Char('p'), CTRL))
+        );
+        assert_eq!(
+            route_field_key(
+                &KeyDown {
+                    alt: true,
+                    ..down("ArrowLeft", "ArrowLeft")
+                },
+                &mut latch,
+                composer,
+                false
+            ),
+            FieldKeyAction::Engine(KeyEvent::new(KeyCode::Left, ALT))
+        );
+
+        // Key-bar latch: Android Unidentified / keyCode 229 leaves latch intact for beforeinput,
+        // while a real keydown 'p' consumes the latch and goes to the engine.
+        latch.press_bar(BarKey::Ctrl);
+        assert_eq!(
+            route_field_key(
+                &KeyDown {
+                    key_code: 229,
+                    ..down("Unidentified", "")
+                },
+                &mut latch,
+                composer,
+                false
+            ),
+            FieldKeyAction::Native
+        );
+        assert_eq!(latch.ctrl, LatchState::Latched);
+        assert_eq!(
+            route_field_key(&down("p", "KeyP"), &mut latch, composer, false),
+            FieldKeyAction::Engine(KeyEvent::new(KeyCode::Char('p'), CTRL))
+        );
+        assert_eq!(latch.ctrl, LatchState::Off);
+    }
+
+    #[test]
+    fn beforeinput_joins_latch_and_mobile_soft_enter() {
+        let mut latch = ModifierLatch::default();
+        let composer = TextKind::Composer;
+        let line = TextKind::Line;
+        let secret = TextKind::Secret { masked: true };
+
+        // Normal text insertion passes through.
+        assert_eq!(
+            beforeinput_action("insertText", Some("h"), &mut latch, composer, false),
+            BeforeInputAction::Allow
+        );
+
+        // Armed Ctrl latch intercepts soft-keyboard "P" (including auto-capitalized),
+        // returns Ctrl-P, and clears the one-shot latch.
+        latch.press_bar(BarKey::Ctrl);
+        assert_eq!(
+            beforeinput_action("insertText", Some("P"), &mut latch, composer, false),
+            BeforeInputAction::Key(KeyEvent::new(KeyCode::Char('p'), CTRL))
+        );
+        assert_eq!(latch.ctrl, LatchState::Off);
+
+        // Also works for Android Gboard `insertCompositionText` with latched Alt.
+        latch.press_bar(BarKey::Alt);
+        assert_eq!(
+            beforeinput_action(
+                "insertCompositionText",
+                Some("e"),
+                &mut latch,
+                composer,
+                true
+            ),
+            BeforeInputAction::Key(KeyEvent::new(KeyCode::Char('e'), ALT))
+        );
+        assert_eq!(latch.alt, LatchState::Off);
+
+        // In the Composer, soft-keyboard Enter (`insertLineBreak` / `insertParagraph` /
+        // `"\n"`) stays native so users can type multi-line messages; only Send sends.
+        assert_eq!(
+            beforeinput_action("insertLineBreak", None, &mut latch, composer, false),
+            BeforeInputAction::Allow
+        );
+        assert_eq!(
+            beforeinput_action("insertParagraph", None, &mut latch, composer, false),
+            BeforeInputAction::Allow
+        );
+        assert_eq!(
+            beforeinput_action("insertText", Some("\n"), &mut latch, composer, false),
+            BeforeInputAction::Allow
+        );
+
+        // In Line and Secret fields (login, filter, palette, search), soft-keyboard Enter
+        // still submits when not composing, and stays native while composing.
+        assert_eq!(
+            beforeinput_action("insertLineBreak", None, &mut latch, line, false),
+            BeforeInputAction::Submit
+        );
+        assert_eq!(
+            beforeinput_action("insertParagraph", None, &mut latch, line, false),
+            BeforeInputAction::Submit
+        );
+        assert_eq!(
+            beforeinput_action("insertText", Some("\n"), &mut latch, secret, false),
+            BeforeInputAction::Submit
+        );
+        assert_eq!(
+            beforeinput_action("insertLineBreak", None, &mut latch, line, true),
+            BeforeInputAction::Allow
+        );
+        // Multiline paste is never intercepted as Submit.
+        assert_eq!(
+            beforeinput_action("insertFromPaste", Some("a\nb"), &mut latch, line, false),
+            BeforeInputAction::Allow
+        );
+    }
+
+    #[test]
+    fn gesture_focus_opens_keyboard_on_text_taps_and_popups_but_not_room_switches() {
+        let composer_on = FieldTarget {
+            kind: TextKind::Composer,
+            label: "Message",
+            focused: true,
+        };
+        let composer_off = FieldTarget {
+            kind: TextKind::Composer,
+            label: "Message",
+            focused: false,
+        };
+        let filter = FieldTarget {
+            kind: TextKind::Line,
+            label: "Filter rooms",
+            focused: true,
+        };
+        let palette = FieldTarget {
+            kind: TextKind::Line,
+            label: "Find a command",
+            focused: true,
+        };
+        let login_user = FieldTarget {
+            kind: TextKind::Line,
+            label: "Username",
+            focused: true,
+        };
+        let login_pass = FieldTarget {
+            kind: TextKind::Secret { masked: true },
+            label: "Password",
+            focused: true,
+        };
+
+        let tap_text = GestureFocus::Gesture {
+            tapped_text_hit: true,
+        };
+        let tap_other = GestureFocus::Gesture {
+            tapped_text_hit: false,
+        };
+
+        // Background work never focuses.
+        assert!(!should_focus_after_gesture(
+            None,
+            Some(login_user),
+            GestureFocus::None,
+            false
+        ));
+
+        // Tapping an already-focused text hit (Login field, RoomFilter, or Composer after
+        // closing keyboard) always focuses synchronously so iOS/Android open the keyboard.
+        assert!(should_focus_after_gesture(
+            Some(login_user),
+            Some(login_user),
+            tap_text,
+            false
+        ));
+        assert!(should_focus_after_gesture(
+            Some(composer_on),
+            Some(composer_on),
+            tap_text,
+            false
+        ));
+        assert!(should_focus_after_gesture(
+            Some(filter),
+            Some(filter),
+            tap_text,
+            false
+        ));
+
+        // Tapping a room in the sidebar (Filter rooms -> Message), tapping ← back to the
+        // room list (Message -> Filter rooms), or closing Help/viewer (None -> Message)
+        // does NOT pop up the keyboard.
+        assert!(!should_focus_after_gesture(
+            Some(filter),
+            Some(composer_on),
+            tap_other,
+            false
+        ));
+        assert!(!should_focus_after_gesture(
+            Some(composer_on),
+            Some(filter),
+            tap_other,
+            false
+        ));
+        assert!(!should_focus_after_gesture(
+            None,
+            Some(composer_on),
+            tap_other,
+            false
+        ));
+
+        // Send button (`Preserve`): closed stays closed even when advancing Username ->
+        // Password; open stays open and refocuses when swapping textarea -> input[password].
+        assert!(!should_focus_after_gesture(
+            Some(composer_on),
+            Some(composer_on),
+            GestureFocus::Preserve,
+            false
+        ));
+        assert!(!should_focus_after_gesture(
+            Some(login_user),
+            Some(login_pass),
+            GestureFocus::Preserve,
+            false
+        ));
+        assert!(!should_focus_after_gesture(
+            Some(composer_on),
+            Some(composer_on),
+            GestureFocus::Preserve,
+            true
+        ));
+        assert!(should_focus_after_gesture(
+            Some(login_user),
+            Some(login_pass),
+            GestureFocus::Preserve,
+            true
+        ));
+
+        // Advancing Username -> Password via key/bar while focused also refocuses.
+        assert!(should_focus_after_gesture(
+            Some(login_user),
+            Some(login_pass),
+            tap_other,
+            true
+        ));
+
+        // Opening Palette (☰) opens the keyboard.
+        assert!(should_focus_after_gesture(
+            Some(composer_on),
+            Some(palette),
+            tap_other,
+            false
+        ));
+
+        // Moving to Timeline (`focused: false`) or a popup without text (`None`) never focuses.
+        assert!(!should_focus_after_gesture(
+            Some(composer_on),
+            Some(composer_off),
+            tap_other,
+            true
+        ));
+        assert!(!should_focus_after_gesture(
+            Some(login_pass),
+            None,
+            tap_text,
+            true
+        ));
+    }
+}

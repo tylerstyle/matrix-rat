@@ -40,6 +40,7 @@ mod format;
 mod highlight;
 mod images;
 mod input;
+mod keybar;
 mod keymap;
 mod keywords;
 mod lineedit;
@@ -110,16 +111,19 @@ mod watch;
 /// escape codes) stays the crate's.
 pub mod engine {
     pub use crate::app::{App, EnterHint, OsRequest, ReadyNotices, TextFocus, TextKind};
+    pub use crate::composer::floor_grapheme;
     pub use crate::config::Config;
     // Files the shell was given (the browser's picker, a paste, a drop), for
     // `App::on_files`; the browser reads none larger than `LARGE_FILE`.
     pub use crate::files::{LARGE_FILE, Picked, Source};
     #[cfg(feature = "bench-pictures")]
     pub use crate::images::bench as bench_pictures;
+    pub use crate::images::{AvatarKind, AvatarPlacement};
     pub use crate::input::{
         InputEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MediaKeyCode, ModifierKeyCode,
         MouseButton, MouseEvent, MouseEventKind, ShellCommand,
     };
+    pub use crate::keybar::{BarKey, LatchState, ModifierLatch};
     pub use crate::matrix::{
         MatrixEvent, MatrixHandle, Notice, SecretStoreMode, WorkerOptions, spawn_with,
     };
@@ -137,7 +141,8 @@ pub mod engine {
     // `App::on_tick`, and the debounce deadlines it gives (`App::search_debounce_deadline`).
     pub use crate::rt::{MissedTickBehavior, interval, sleep_until};
     pub use crate::storage::{Aside, Key, Listing, Removal, Storage};
-    pub use crate::theme::ColorScheme;
+    pub use crate::text::width as display_width;
+    pub use crate::theme::{ColorScheme, PageColors};
     pub use crate::time::Instant;
     pub use crate::ui::draw;
 }

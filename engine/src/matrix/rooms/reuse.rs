@@ -889,6 +889,7 @@ fn whole(message: &Message) -> String {
              caption,
              dimensions,
              size,
+             mime,
              sticker,
          }| {
             let source = match source {
@@ -898,7 +899,7 @@ fn whole(message: &Message) -> String {
                     format!("{full:?} {thumbnail:?}")
                 }
             };
-            format!("{key} {source} {name} {caption:?} {dimensions:?} {size:?} {sticker}")
+            format!("{key} {source} {name} {caption:?} {dimensions:?} {size:?} {mime:?} {sticker}")
         },
     );
     let file = file.as_ref().map(

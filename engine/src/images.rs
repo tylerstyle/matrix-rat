@@ -22,7 +22,10 @@ use std::io::Cursor;
 use std::sync::Arc;
 
 use image::imageops::FilterType;
-use image::{DynamicImage, ImageDecoder, ImageReader, Limits, Rgba, RgbaImage};
+use image::{
+    DynamicImage, GrayImage, ImageDecoder, ImageFormat, ImageReader, Limits, Luma, RgbImage, Rgba,
+    RgbaImage,
+};
 use matrix_sdk::ruma::events::room::MediaSource;
 
 use crate::model::{ImageInfo, ImageSource, MediaRef};
@@ -34,7 +37,10 @@ pub(crate) use detect::{in_multiplexer, placeholders_broken};
 pub use store::EncodeDone;
 #[cfg(target_family = "wasm")]
 pub use store::SlicedProtocol;
-pub use store::{BROWSER_ENCODE_PER_FRAME, Encoded, ImageStore, ViewerContent};
+pub use store::{
+    AvatarKind, AvatarPlacement, BROWSER_ENCODE_PER_FRAME, Encoded, ImageStore, ViewerContent,
+};
+pub(crate) use store::{BrowserAvatarGuard, SavedAvatarCell};
 
 /// The largest picture drawn between messages, in cells.
 pub const MAX_COLS: u16 = 40;
@@ -117,12 +123,13 @@ impl DecodeLimits {
 
 /// Returns the user-facing refusal reason (`"too large to show here"`) when `platform`
 /// is [`Platform::Browser`], `info` has no usable thumbnail, and its event-declared
-/// dimensions already exceed [`DecodeLimits::BROWSER`].
+/// dimensions already exceed [`DecodeLimits::BROWSER`] even after maximum JPEG DCT
+/// downscaling (1/8) when the image may be a JPEG.
 ///
 /// In that case the app skips downloading the image altogether (both inline and in the
 /// viewer) while keeping Save (`s`) working for the original file. The post-download
 /// header check in [`decode_with_limits`] still stays active because event-declared
-/// dimensions are optional and untrusted.
+/// dimensions and MIME types are optional and untrusted.
 pub fn browser_skip_download_reason(platform: Platform, info: &ImageInfo) -> Option<&'static str> {
     if !platform.is_browser() {
         return None;
@@ -141,9 +148,17 @@ pub fn browser_skip_download_reason(platform: Platform, info: &ImageInfo) -> Opt
     if has_usable_thumbnail {
         return None;
     }
-    DecodeLimits::BROWSER
-        .exceeds_dimensions(width, height)
-        .then_some(DecodeLimits::BROWSER.too_large_reason)
+    // JPEGs decode via 1/8 DCT scaling (e.g. a 12 MP 4032x3024 camera photo decodes at
+    // 504x378 = 0.19 MP), so only pre-skip JPEGs that exceed MAX_DECODE_SIDE or still
+    // exceed BROWSER limits at 1/8 scale. Non-JPEGs (PNG/WebP/GIF) cannot DCT-scale.
+    let too_large = if info.may_dct_scale() {
+        width > MAX_DECODE_SIDE
+            || height > MAX_DECODE_SIDE
+            || DecodeLimits::BROWSER.exceeds_dimensions(width.div_ceil(8), height.div_ceil(8))
+    } else {
+        DecodeLimits::BROWSER.exceeds_dimensions(width, height)
+    };
+    too_large.then_some(DecodeLimits::BROWSER.too_large_reason)
 }
 /// Room pictures are kept as squares of this size; they are shown in two cells (four
 /// by two in the room list with room previews), which is some 20 to 80 pixels each way.
@@ -240,6 +255,145 @@ pub fn decode(bytes: &[u8], max: (u32, u32)) -> Result<Decoded, String> {
     decode_with_limits(bytes, max, DecodeLimits::for_target())
 }
 
+/// Target dimensions fitting `original` inside `max` while keeping aspect ratio.
+fn fit_within(original: (u32, u32), max: (u32, u32)) -> (u32, u32) {
+    let (w, h) = (original.0.max(1), original.1.max(1));
+    let (mw, mh) = (max.0.max(1), max.1.max(1));
+    if w <= mw && h <= mh {
+        return (w, h);
+    }
+    if u64::from(w) * u64::from(mh) >= u64::from(h) * u64::from(mw) {
+        let scaled_h = ((u64::from(h) * u64::from(mw)) / u64::from(w)).max(1) as u32;
+        (mw, scaled_h)
+    } else {
+        let scaled_w = ((u64::from(w) * u64::from(mh)) / u64::from(h)).max(1) as u32;
+        (scaled_w, mh)
+    }
+}
+
+const fn orientation_swaps_axes(orientation: image::metadata::Orientation) -> bool {
+    matches!(
+        orientation,
+        image::metadata::Orientation::Rotate90
+            | image::metadata::Orientation::Rotate270
+            | image::metadata::Orientation::Rotate90FlipH
+            | image::metadata::Orientation::Rotate270FlipH
+    )
+}
+
+enum JpegScaledError {
+    TooLarge,
+    Damaged,
+    Fallback,
+}
+
+/// Decodes a large JPEG with IDCT downscaling (`1/2`, `1/4`, or `1/8` via
+/// [`jpeg_decoder::Decoder::scale`]) so a 12 MP phone camera photo decodes at ~0.19 MP
+/// (~570 KiB) instead of allocating a 48 MiB full-resolution buffer, while preserving
+/// EXIF orientation and true original dimensions.
+fn decode_jpeg_scaled(
+    bytes: &[u8],
+    max: (u32, u32),
+    decode_limits: DecodeLimits,
+) -> Result<Decoded, JpegScaledError> {
+    let mut decoder = jpeg_decoder::Decoder::new(Cursor::new(bytes));
+    decoder.read_info().map_err(|_| JpegScaledError::Fallback)?;
+    let info = decoder.info().ok_or(JpegScaledError::Damaged)?;
+    let (orig_w, orig_h) = (u32::from(info.width), u32::from(info.height));
+    if orig_w == 0 || orig_h == 0 {
+        return Err(JpegScaledError::Damaged);
+    }
+    if info.coding_process == jpeg_decoder::CodingProcess::Lossless {
+        return Err(JpegScaledError::Fallback);
+    }
+    if orig_w > MAX_DECODE_SIDE || orig_h > MAX_DECODE_SIDE {
+        return Err(JpegScaledError::TooLarge);
+    }
+    let orientation = image::codecs::jpeg::JpegDecoder::new(Cursor::new(bytes))
+        .ok()
+        .and_then(|mut d| d.orientation().ok())
+        .unwrap_or(image::metadata::Orientation::NoTransforms);
+    let req = if orientation_swaps_axes(orientation) {
+        (max.1, max.0)
+    } else {
+        max
+    };
+    let (fit_w, fit_h) = fit_within((orig_w, orig_h), req);
+    let (scaled_w, scaled_h) = decoder
+        .scale(
+            fit_w.min(u32::from(u16::MAX)) as u16,
+            fit_h.min(u32::from(u16::MAX)) as u16,
+        )
+        .map_err(|_| JpegScaledError::Fallback)?;
+    let (sw, sh) = (u32::from(scaled_w), u32::from(scaled_h));
+    if sw == 0 || sh == 0 {
+        return Err(JpegScaledError::Damaged);
+    }
+    if decode_limits.exceeds_dimensions(sw, sh) {
+        return Err(JpegScaledError::TooLarge);
+    }
+    if info.coding_process == jpeg_decoder::CodingProcess::DctProgressive {
+        // Progressive JPEGs accumulate full-resolution DCT coefficients across scans before
+        // running scaled IDCT; bound the worst-case i16 coefficient buffer against `max_alloc`.
+        let bytes_per_pixel = u64::try_from(info.pixel_format.pixel_bytes())
+            .unwrap_or(4)
+            .saturating_mul(2);
+        let approx_coeff_bytes = u64::from(orig_w)
+            .saturating_mul(u64::from(orig_h))
+            .saturating_mul(bytes_per_pixel);
+        if approx_coeff_bytes > decode_limits.max_alloc {
+            return Err(JpegScaledError::TooLarge);
+        }
+    }
+    decoder.set_max_decoding_buffer_size(
+        usize::try_from(decode_limits.max_alloc).unwrap_or(usize::MAX),
+    );
+    let pixels = decoder.decode().map_err(|_| JpegScaledError::Fallback)?;
+    let pixel_format = decoder.info().map_or(info.pixel_format, |i| i.pixel_format);
+    let mut image = match pixel_format {
+        jpeg_decoder::PixelFormat::L8 => {
+            GrayImage::from_raw(sw, sh, pixels).map(DynamicImage::ImageLuma8)
+        }
+        jpeg_decoder::PixelFormat::L16 => {
+            let samples: Vec<u16> = pixels
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| u16::from_be_bytes(*pair))
+                .collect();
+            image::ImageBuffer::<Luma<u16>, Vec<u16>>::from_raw(sw, sh, samples)
+                .map(DynamicImage::ImageLuma16)
+        }
+        jpeg_decoder::PixelFormat::RGB24 => {
+            RgbImage::from_raw(sw, sh, pixels).map(DynamicImage::ImageRgb8)
+        }
+        jpeg_decoder::PixelFormat::CMYK32 => {
+            let mut rgb = Vec::with_capacity((sw as usize).saturating_mul(sh as usize) * 3);
+            for cmyk in pixels.as_chunks::<4>().0 {
+                let k = u16::from(cmyk[3]);
+                rgb.push(((u16::from(cmyk[0]) * k) / 255) as u8);
+                rgb.push(((u16::from(cmyk[1]) * k) / 255) as u8);
+                rgb.push(((u16::from(cmyk[2]) * k) / 255) as u8);
+            }
+            RgbImage::from_raw(sw, sh, rgb).map(DynamicImage::ImageRgb8)
+        }
+    }
+    .ok_or(JpegScaledError::Damaged)?;
+    image.apply_orientation(orientation);
+    let image = if image.width() > max.0 || image.height() > max.1 {
+        image.thumbnail(max.0, max.1)
+    } else {
+        image
+    };
+    let original = if orientation_swaps_axes(orientation) {
+        (orig_h, orig_w)
+    } else {
+        (orig_w, orig_h)
+    };
+    let pixels = Arc::new(DynamicImage::ImageRgba8(image.into_rgba8()));
+    Ok(Decoded { pixels, original })
+}
+
 /// [`decode`] with explicit [`DecodeLimits`], so browser and native limits are both
 /// unit-tested natively.
 pub fn decode_with_limits(
@@ -254,8 +408,31 @@ pub fn decode_with_limits(
     let mut reader = ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .map_err(|_| "not a picture this app can read".to_owned())?;
-    reader.limits(limits);
     let too_large = decode_limits.too_large_reason;
+    if reader.format() == Some(ImageFormat::Jpeg) {
+        let mut probe = jpeg_decoder::Decoder::new(Cursor::new(bytes));
+        if probe.read_info().is_ok()
+            && let Some(info) = probe.info()
+        {
+            let (w, h) = (u32::from(info.width), u32::from(info.height));
+            if w > max.0.saturating_mul(2)
+                || h > max.1.saturating_mul(2)
+                || decode_limits.exceeds_dimensions(w, h)
+            {
+                match decode_jpeg_scaled(bytes, max, decode_limits) {
+                    Ok(decoded) => return Ok(decoded),
+                    Err(JpegScaledError::TooLarge) => return Err(too_large.to_owned()),
+                    Err(JpegScaledError::Damaged) => return Err("the file is damaged".to_owned()),
+                    Err(JpegScaledError::Fallback) => {
+                        if decode_limits.exceeds_dimensions(w, h) {
+                            return Err(too_large.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    reader.limits(limits);
     let reason = |err: image::ImageError| {
         #[expect(clippy::wildcard_enum_match_arm, reason = "foreign image::ImageError")]
         match err {
@@ -419,6 +596,7 @@ pub mod testing {
             caption: None,
             dimensions,
             size: Some(2048),
+            mime: Some("image/png".to_owned()),
             sticker: false,
         }
     }
@@ -880,6 +1058,81 @@ mod tests {
                 .as_deref(),
             Some("the file is damaged")
         );
+
+        // A 12 MP (4032x3024) camera JPEG decodes cleanly under browser limits via 1/8
+        // DCT scaling for both inline thumbnails (160x120) and the viewer (480x360),
+        // keeping the true original dimensions.
+        let mut cam_jpg = Vec::new();
+        DynamicImage::ImageRgb8(RgbImage::from_pixel(4032, 3024, image::Rgb([60, 140, 210])))
+            .write_to(&mut Cursor::new(&mut cam_jpg), ImageFormat::Jpeg)
+            .unwrap();
+        for ceiling in [BROWSER_THUMBNAIL_PIXELS, BROWSER_FULL_PIXELS] {
+            let decoded = decode_with_limits(&cam_jpg, ceiling, DecodeLimits::BROWSER).unwrap();
+            assert_eq!(decoded.original, (4032, 3024));
+            assert!(decoded.pixels.width() <= ceiling.0);
+            assert!(decoded.pixels.height() <= ceiling.1);
+            assert_eq!(decoded.pixels.width(), ceiling.0);
+            assert_eq!(decoded.pixels.height(), ceiling.1);
+        }
+
+        // Wide panorama JPEG (6000x600) also DCT-scales cleanly inside browser limits.
+        let mut pano_jpg = Vec::new();
+        DynamicImage::ImageRgb8(RgbImage::from_pixel(6000, 600, image::Rgb([180, 90, 40])))
+            .write_to(&mut Cursor::new(&mut pano_jpg), ImageFormat::Jpeg)
+            .unwrap();
+        let pano =
+            decode_with_limits(&pano_jpg, BROWSER_FULL_PIXELS, DecodeLimits::BROWSER).unwrap();
+        assert_eq!(pano.original, (6000, 600));
+        assert!(pano.pixels.width() <= BROWSER_FULL_PIXELS.0);
+        assert!(pano.pixels.height() <= BROWSER_FULL_PIXELS.1);
+
+        // Portrait phone camera JPEG (4032x3024 raw pixels + EXIF Orientation 6 = Rotate90):
+        // left half red, right half blue -> after Rotate90, top half is red, bottom half blue,
+        // and `original` swaps to (3024, 4032).
+        let mut raw_portrait = RgbImage::new(4032, 3024);
+        for (x, _, pixel) in raw_portrait.enumerate_pixels_mut() {
+            *pixel = if x < 2016 {
+                image::Rgb([220, 30, 30])
+            } else {
+                image::Rgb([30, 60, 220])
+            };
+        }
+        let mut portrait_jpg = Vec::new();
+        DynamicImage::ImageRgb8(raw_portrait)
+            .write_to(&mut Cursor::new(&mut portrait_jpg), ImageFormat::Jpeg)
+            .unwrap();
+        // Inject minimal big-endian TIFF EXIF APP1 segment with Orientation = 6 (Rotate90)
+        // right after SOI (FF D8).
+        let exif_app1: &[u8] = &[
+            0xFF, 0xE1, 0x00, 0x22, // APP1 marker + length (34)
+            b'E', b'x', b'i', b'f', 0x00, 0x00, // Exif\0\0
+            b'M', b'M', 0x00, 0x2A, // big-endian TIFF
+            0x00, 0x00, 0x00, 0x08, // IFD0 offset = 8
+            0x00, 0x01, // 1 IFD entry
+            0x01, 0x12, // Tag 0x0112 (Orientation)
+            0x00, 0x03, // Type SHORT
+            0x00, 0x00, 0x00, 0x01, // Count 1
+            0x00, 0x06, 0x00, 0x00, // Value 6 (Rotate90)
+            0x00, 0x00, 0x00, 0x00, // Next IFD offset = 0
+        ];
+        let mut oriented_jpg = Vec::with_capacity(portrait_jpg.len() + exif_app1.len());
+        oriented_jpg.extend_from_slice(&portrait_jpg[..2]);
+        oriented_jpg.extend_from_slice(exif_app1);
+        oriented_jpg.extend_from_slice(&portrait_jpg[2..]);
+
+        let portrait =
+            decode_with_limits(&oriented_jpg, BROWSER_FULL_PIXELS, DecodeLimits::BROWSER).unwrap();
+        assert_eq!(portrait.original, (3024, 4032));
+        assert_eq!(portrait.pixels.width(), 270);
+        assert_eq!(portrait.pixels.height(), 360);
+        let rgba = portrait.pixels.to_rgba8();
+        let top = rgba.get_pixel(135, 60);
+        let bottom = rgba.get_pixel(135, 300);
+        assert!(top[0] > 180 && top[2] < 80, "top should be red: {top:?}");
+        assert!(
+            bottom[2] > 180 && bottom[0] < 80,
+            "bottom should be blue: {bottom:?}"
+        );
     }
 
     #[test]
@@ -904,26 +1157,32 @@ mod tests {
         };
         let plain_source = |url: &str| MediaSource::Plain(<&MxcUri>::from(url).to_owned());
 
-        let make_info =
-            |full: MediaSource, thumbnail: Option<MediaSource>, dimensions: Option<(u32, u32)>| {
-                ImageInfo {
-                    key: "mxc://example.org/photo".into(),
-                    source: ImageSource::Matrix(Box::new(MediaRef {
-                        full,
-                        thumbnail: thumbnail.map(|src| (src, Some(90_000))),
-                    })),
-                    name: "photo.jpg".into(),
-                    caption: None,
-                    dimensions,
-                    size: Some(2_200_000),
-                    sticker: false,
-                }
-            };
+        let make_info = |full: MediaSource,
+                         thumbnail: Option<MediaSource>,
+                         name: &str,
+                         mime: Option<&str>,
+                         dimensions: Option<(u32, u32)>| {
+            ImageInfo {
+                key: "mxc://example.org/photo".into(),
+                source: ImageSource::Matrix(Box::new(MediaRef {
+                    full,
+                    thumbnail: thumbnail.map(|src| (src, Some(90_000))),
+                })),
+                name: name.into(),
+                caption: None,
+                dimensions,
+                size: Some(2_200_000),
+                mime: mime.map(str::to_owned),
+                sticker: false,
+            }
+        };
 
         // 1. Plain source with huge declared dimensions -> server thumbnail works: never skip.
         let plain_huge = make_info(
             plain_source("mxc://example.org/plain"),
             None,
+            "photo.png",
+            Some("image/png"),
             Some((4032, 3024)),
         );
         assert_eq!(
@@ -936,6 +1195,8 @@ mod tests {
         let enc_with_thumb = make_info(
             encrypted_source("mxc://example.org/enc-full"),
             Some(encrypted_source("mxc://example.org/enc-thumb")),
+            "photo.png",
+            Some("image/png"),
             Some((4032, 3024)),
         );
         assert_eq!(
@@ -943,23 +1204,22 @@ mod tests {
             None
         );
 
-        // 3. Encrypted source WITHOUT sender thumbnail and declared dimensions within the
-        //    browser limit -> does not skip.
+        // 3. Encrypted non-JPEG WITHOUT sender thumbnail within the browser limit -> allowed;
+        //    above 1.2 MP or 2048 px -> skips download immediately.
         for dims in [(800, 600), (1200, 1000), (1280, 720), (2048, 500)] {
             let ok = make_info(
                 encrypted_source("mxc://example.org/enc-ok"),
                 None,
+                "shot.png",
+                Some("image/png"),
                 Some(dims),
             );
             assert_eq!(
                 browser_skip_download_reason(Platform::Browser, &ok),
                 None,
-                "{dims:?} should be allowed"
+                "{dims:?} PNG should be allowed"
             );
         }
-
-        // 4. Encrypted source WITHOUT sender thumbnail and declared dimensions above the
-        //    browser pixel cap (1.2 MP) or side cap (2048 px) -> skips download immediately.
         for dims in [
             (4032, 3024),
             (1600, 1200),
@@ -970,14 +1230,15 @@ mod tests {
             let huge = make_info(
                 encrypted_source("mxc://example.org/enc-huge"),
                 None,
+                "shot.png",
+                Some("image/png"),
                 Some(dims),
             );
             assert_eq!(
                 browser_skip_download_reason(Platform::Browser, &huge),
                 Some("too large to show here"),
-                "{dims:?} should skip download in browser"
+                "{dims:?} PNG should skip download in browser"
             );
-            // Native terminal NEVER skips for browser limits.
             assert_eq!(
                 browser_skip_download_reason(Platform::Terminal, &huge),
                 None,
@@ -985,9 +1246,46 @@ mod tests {
             );
         }
 
+        // 4. Encrypted camera JPEG WITHOUT sender thumbnail: DCT 1/8 scaling covers up to
+        //    ~48+ MP, while colossal (>76 MP or >16384 px) JPEGs still pre-skip.
+        for dims in [(4032, 3024), (6000, 4000), (8064, 6048), (6000, 600)] {
+            let cam = make_info(
+                encrypted_source("mxc://example.org/enc-cam"),
+                None,
+                "IMG_1234.JPG",
+                Some("image/jpeg"),
+                Some(dims),
+            );
+            assert_eq!(
+                browser_skip_download_reason(Platform::Browser, &cam),
+                None,
+                "{dims:?} JPEG should be allowed via 1/8 DCT scaling"
+            );
+        }
+        for dims in [(12000, 9000), (20000, 1000)] {
+            let mega = make_info(
+                encrypted_source("mxc://example.org/enc-mega"),
+                None,
+                "mega.jpg",
+                Some("image/jpeg"),
+                Some(dims),
+            );
+            assert_eq!(
+                browser_skip_download_reason(Platform::Browser, &mega),
+                Some("too large to show here"),
+                "{dims:?} JPEG exceeds even 1/8 DCT browser limits"
+            );
+        }
+
         // 5. Encrypted source WITHOUT sender thumbnail and missing dimensions (`None`) ->
         //    does not skip (falls through to download + header check).
-        let enc_unknown = make_info(encrypted_source("mxc://example.org/enc-none"), None, None);
+        let enc_unknown = make_info(
+            encrypted_source("mxc://example.org/enc-none"),
+            None,
+            "unknown.png",
+            Some("image/png"),
+            None,
+        );
         assert_eq!(
             browser_skip_download_reason(Platform::Browser, &enc_unknown),
             None
@@ -1001,6 +1299,7 @@ mod tests {
             caption: None,
             dimensions: Some((4032, 3024)),
             size: None,
+            mime: Some("image/png".into()),
             sticker: false,
         };
         assert_eq!(browser_skip_download_reason(Platform::Browser, &demo), None);

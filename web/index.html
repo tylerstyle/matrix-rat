@@ -18,8 +18,9 @@
     <base data-trunk-public-url />
     <meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content" />
     <meta name="robots" content="noindex" />
-    <meta name="color-scheme" content="dark" />
-    <meta name="theme-color" content="#1f1f28" />
+    <meta name="color-scheme" content="dark light" />
+    <meta id="theme-color-dark" name="theme-color" media="(prefers-color-scheme: dark)" content="#1f1f28" />
+    <meta id="theme-color-light" name="theme-color" media="(prefers-color-scheme: light)" content="#e9e5da" />
     <!-- A preview build's commit, shown in the top bar ("· preview 1a2b3c4"); written by
          the build of a preview (step 21), empty in every other. -->
     <meta name="preview" content="" />
@@ -40,8 +41,26 @@
          at its end the update prompt ("Update available, reload?", src/service_worker.rs).
          HTML, so the engine's layout is untouched. -->
     <div id="bar"><span id="bar-version">matrix-rat</span><span id="bar-note"></span><span id="bar-update" hidden><span id="bar-update-text"></span><button id="bar-reload" type="button" hidden></button></span></div>
-    <!-- ratzilla builds the grid in here, one <pre> per row. -->
-    <div id="term"></div>
+    <!-- ratzilla builds the grid in #term (one <pre> per row); #avatars sits directly
+         over it for browser avatar canvases (pointer-events: none, below #overlay). On
+         phones (coarse pointer) or with mr.keybar=always, the engine draws the key bar
+         row directly inside the grid above the "3 Message" composer box (or above the
+         status line on full-screen views). -->
+    <div id="term-wrap"><div id="term"></div><div id="avatars" aria-hidden="true"></div></div>
+    <!-- Native text field (Task 129 / step 15): on phones (mr.text_field=auto) this stays
+         invisible (opacity 0, class mr-field-overlay) over the focused text's grid cells
+         so soft keyboards, autocorrect, dictation, IME, and paste callouts work while text
+         and cursor draw in the grid. With mr.text_field=always it shows step 15's visible
+         52 px row and Send button below #term-wrap. -->
+    <div id="field" hidden>
+      <textarea id="field-text" rows="1" autocomplete="off" autocapitalize="sentences"
+                autocorrect="on" spellcheck="true" enterkeyhint="enter"
+                placeholder="Message" aria-label="Message"></textarea>
+      <input id="field-secret" type="password" autocomplete="off" autocapitalize="off"
+             autocorrect="off" spellcheck="false" enterkeyhint="go"
+             placeholder="Password" aria-label="Password" hidden />
+      <button id="field-send" type="button" tabindex="-1" disabled>Send</button>
+    </div>
     <!-- Hidden file picker (step 16): clicked inside the user's gesture when the app asks
          to attach files or pick an avatar. Kept attached to the document so iOS Safari
          fires change and cancel reliably. -->

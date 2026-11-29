@@ -4,15 +4,17 @@
 //! whole account).
 
 use js_sys::{Array, Function, Promise, Reflect};
-use matrix_rat_engine::engine::{ColorScheme, NotificationPermission};
+use matrix_rat_engine::engine::{ColorScheme, NotificationPermission, PageColors};
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{
-    AddEventListenerOptions, Document, Element, Event, HtmlElement, PageTransitionEvent, Window,
+    AddEventListenerOptions, Document, Element, Event, HtmlElement, PageTransitionEvent,
+    VisualViewport, Window,
 };
 
 use crate::page;
+use crate::viewport::{self, ViewportPin, VisualViewportMetrics};
 
 pub(crate) fn window() -> Option<Window> {
     web_sys::window()
@@ -193,6 +195,240 @@ pub(crate) fn color_scheme() -> ColorScheme {
         ColorScheme::Light
     } else {
         ColorScheme::Dark
+    }
+}
+
+/// Reads a single key from `localStorage`, returning `None` when storage is missing,
+/// refused, or the key is unset.
+pub(crate) fn local_get(key: &str) -> Option<String> {
+    window()?
+        .local_storage()
+        .ok()??
+        .get_item(key)
+        .ok()
+        .flatten()
+}
+
+/// The media query of a coarse primary pointer (phone / tablet touch screen).
+pub(crate) fn coarse_query() -> Option<web_sys::MediaQueryList> {
+    window()?.match_media("(pointer: coarse)").ok().flatten()
+}
+
+/// Whether the primary pointer is coarse.
+pub(crate) fn coarse_pointer() -> bool {
+    coarse_query().is_some_and(|query| query.matches())
+}
+
+/// Positions the invisible phone text-field overlay (`#field.mr-field-overlay`) over the
+/// focused text's grid cells using CSSOM custom properties on `:root`.
+pub(crate) fn apply_field_rect(left: f64, top: f64, width: f64, height: f64) {
+    let Some(root) = document()
+        .and_then(|document| document.document_element())
+        .and_then(|element| element.dyn_into::<HtmlElement>().ok())
+    else {
+        return;
+    };
+    let style = root.style();
+    let _ = style.set_property("--mr-field-left", &format!("{left:.2}px"));
+    let _ = style.set_property("--mr-field-top", &format!("{top:.2}px"));
+    let _ = style.set_property("--mr-field-width", &format!("{width:.2}px"));
+    let _ = style.set_property("--mr-field-height", &format!("{height:.2}px"));
+}
+
+/// Reads the current `window.visualViewport` dimensions and offsets.
+pub(crate) fn visual_viewport_metrics(viewport: &VisualViewport) -> VisualViewportMetrics {
+    VisualViewportMetrics {
+        width: viewport.width(),
+        height: viewport.height(),
+        offset_top: viewport.offset_top(),
+        offset_left: viewport.offset_left(),
+        scale: viewport.scale(),
+    }
+}
+
+/// Pins `body` to the visual viewport via CSS custom properties on `:root`, or removes
+/// them while pinch-zoomed so `body` keeps its full layout size (docs/WEB-PHASE-2.md §3).
+pub(crate) fn apply_viewport_pin(pin: Option<ViewportPin>) {
+    let Some(root) = document()
+        .and_then(|document| document.document_element())
+        .and_then(|element| element.dyn_into::<HtmlElement>().ok())
+    else {
+        return;
+    };
+    let style = root.style();
+    match pin {
+        Some(pin) => {
+            let _ = style.set_property("--vv-width", &format!("{}px", pin.width));
+            let _ = style.set_property("--vv-height", &format!("{}px", pin.height));
+            let _ = style.set_property("--vv-top", &format!("{}px", pin.top));
+            let _ = style.set_property("--vv-left", &format!("{}px", pin.left));
+        }
+        None => {
+            let _ = style.remove_property("--vv-width");
+            let _ = style.remove_property("--vv-height");
+            let _ = style.remove_property("--vv-top");
+            let _ = style.remove_property("--vv-left");
+        }
+    }
+}
+
+/// Applies the active theme's palette colours to `:root` (`--mr-*`, `color-scheme`) and
+/// `<meta name="theme-color">`, removing any slot left as `Color::Reset` so CSS defaults
+/// take over.
+pub(crate) fn apply_page_colors(colors: PageColors) {
+    if let Some(root) = document()
+        .and_then(|document| document.document_element())
+        .and_then(|element| element.dyn_into::<HtmlElement>().ok())
+    {
+        let style = root.style();
+        let props: [(&str, Option<[u8; 3]>); 9] = [
+            ("--mr-bg", colors.bg),
+            ("--mr-surface", colors.surface),
+            ("--mr-surface-high", colors.surface_high),
+            ("--mr-fg", colors.fg),
+            ("--mr-muted", colors.muted),
+            ("--mr-outline", colors.outline),
+            ("--mr-primary", colors.primary),
+            ("--mr-on-primary", colors.on_primary),
+            ("--mr-accent", colors.accent),
+        ];
+        for (name, rgb) in props {
+            match rgb {
+                Some([r, g, b]) => {
+                    let _ = style.set_property(name, &format!("#{r:02x}{g:02x}{b:02x}"));
+                }
+                None => {
+                    let _ = style.remove_property(name);
+                }
+            }
+        }
+        match colors.is_light() {
+            Some(true) => {
+                let _ = style.set_property("color-scheme", "light");
+            }
+            Some(false) => {
+                let _ = style.set_property("color-scheme", "dark");
+            }
+            None => {
+                let _ = style.remove_property("color-scheme");
+            }
+        }
+    }
+    let meta_rgb = colors.surface.or(colors.bg);
+    for (id, fallback) in [
+        ("theme-color-dark", "#1f1f28"),
+        ("theme-color-light", "#e9e5da"),
+    ] {
+        if let Some(meta) = element(id) {
+            let value = match meta_rgb {
+                Some([r, g, b]) => format!("#{r:02x}{g:02x}{b:02x}"),
+                None => fallback.to_owned(),
+            };
+            let _ = meta.set_attribute("content", &value);
+        }
+    }
+}
+
+/// Returns the `<span>` at `(x, y)` in ratzilla's `#term_ratzilla_grid`, if present.
+pub(crate) fn grid_cell(grid: &Element, x: u16, y: u16) -> Option<Element> {
+    grid.children()
+        .item(u32::from(y))?
+        .children()
+        .item(u32::from(x))
+}
+
+/// Measures fallback emoji glyphs (`😀` and `🖼`) once against two terminal cells
+/// (`2 * cell_w × cell_h`) using a hidden CSS-classed probe inside `#term` (no inline
+/// styles) and publishes `--mr-cell-w`, `--mr-cell-h`, and `--mr-wide-scale` on `:root`.
+pub(crate) fn sync_grid_metrics(cell_w: f32, cell_h: f32) {
+    if !(cell_w.is_finite() && cell_h.is_finite() && cell_w > 0.0 && cell_h > 0.0) {
+        return;
+    }
+    let scale = measure_wide_scale(cell_w, cell_h);
+    if let Some(root) = document()
+        .and_then(|document| document.document_element())
+        .and_then(|element| element.dyn_into::<HtmlElement>().ok())
+    {
+        let style = root.style();
+        let _ = style.set_property("--mr-cell-w", &format!("{cell_w}px"));
+        let _ = style.set_property("--mr-cell-h", &format!("{cell_h}px"));
+        let _ = style.set_property("--mr-wide-scale", &format!("{scale:.4}"));
+    }
+}
+
+/// Current `window.devicePixelRatio`, defaulting to `1.0` if missing or non-positive.
+pub(crate) fn device_pixel_ratio() -> f64 {
+    window()
+        .map(|w| w.device_pixel_ratio())
+        .filter(|dpr| dpr.is_finite() && *dpr > 0.0)
+        .unwrap_or(1.0)
+}
+
+/// Media query watching for a change away from `dpr` (e.g. moving a window between
+/// monitors or changing browser zoom without resizing the viewport).
+pub(crate) fn resolution_query(dpr: f64) -> Option<web_sys::MediaQueryList> {
+    window()?
+        .match_media(&format!("(resolution: {dpr}dppx)"))
+        .ok()
+        .flatten()
+}
+
+fn measure_wide_scale(cell_w: f32, cell_h: f32) -> f32 {
+    let (Some(document), Some(term)) = (document(), element("term")) else {
+        return 1.0;
+    };
+    let Ok(pre) = document.create_element("pre") else {
+        return 1.0;
+    };
+    let _ = pre.class_list().add_1("mr-probe");
+    let mut max_w = 0.0f32;
+    let mut max_h = 0.0f32;
+    let mut spans = Vec::with_capacity(2);
+    for sample in ["😀", "🖼"] {
+        if let Ok(span) = document.create_element("span") {
+            span.set_text_content(Some(sample));
+            let _ = pre.append_child(&span);
+            spans.push(span);
+        }
+    }
+    if term.append_child(&pre).is_ok() {
+        for span in &spans {
+            let rect = span.get_bounding_client_rect();
+            max_w = max_w.max(rect.width() as f32);
+            max_h = max_h.max(rect.height() as f32);
+        }
+        let _ = term.remove_child(&pre);
+    }
+    viewport::wide_glyph_scale(cell_w, cell_h, max_w, max_h)
+}
+
+/// Marks the active cursor cell in ratzilla's DOM grid with the `mr-cursor` CSS class
+/// (and removes it from the previous cell). Uses a class rather than inline styles so it
+/// stays CSP-clean and follows the active theme (`--mr-fg` / `--mr-bg`).
+pub(crate) fn sync_grid_cursor(prev: &mut Option<Element>, pos: Option<(u16, u16)>) {
+    let next = pos.and_then(|(x, y)| {
+        let grid = element("term_ratzilla_grid")?;
+        grid_cell(&grid, x, y)
+    });
+    if prev.as_ref() == next.as_ref() {
+        return;
+    }
+    if let Some(old) = prev.take() {
+        let _ = old.class_list().remove_1("mr-cursor");
+    }
+    if let Some(el) = next {
+        let _ = el.class_list().add_1("mr-cursor");
+        *prev = Some(el);
+    }
+}
+
+/// Dispatches a `resize` event on `window` so ratzilla's `DomBackend` re-measures
+/// `#term` (docs/WEB-PHASE-2.md §3).
+pub(crate) fn dispatch_resize() {
+    if let Some(window) = window()
+        && let Ok(resize) = Event::new("resize")
+    {
+        let _ = window.dispatch_event(&resize);
     }
 }
 
@@ -403,6 +639,60 @@ pub(crate) fn copy(text: &str, on_failed: impl FnOnce() + 'static) {
         }
         Err(_) => {
             log_kind("the browser refused to copy");
+            on_failed();
+        }
+    }
+}
+
+/// Reads plain text from the browser clipboard (`navigator.clipboard.readText()`) inside
+/// a user tap gesture (the composer context menu's "Paste" fallback on mobile platforms).
+pub(crate) fn read_clipboard(
+    on_text: impl FnOnce(String) + 'static,
+    on_failed: impl FnOnce() + 'static,
+) {
+    let Some(window) = window() else {
+        on_failed();
+        return;
+    };
+    let navigator = window.navigator();
+    let clipboard = Reflect::get(&navigator, &JsValue::from_str("clipboard"))
+        .ok()
+        .filter(|clipboard| clipboard.is_object());
+    let read = clipboard.as_ref().and_then(|clipboard| {
+        Reflect::get(clipboard, &JsValue::from_str("readText"))
+            .ok()?
+            .dyn_into::<Function>()
+            .ok()
+    });
+    let (Some(clipboard), Some(read)) = (clipboard, read) else {
+        log_kind("no clipboard read here");
+        on_failed();
+        return;
+    };
+    match read.call0(&clipboard) {
+        Ok(promise) => {
+            let promise = Promise::resolve(&promise);
+            wasm_bindgen_futures::spawn_local(async move {
+                match JsFuture::from(promise).await {
+                    Ok(value) => {
+                        if let Some(text) = value.as_string() {
+                            if !text.is_empty() {
+                                on_text(text);
+                            }
+                        } else {
+                            log_kind("the browser refused to paste");
+                            on_failed();
+                        }
+                    }
+                    Err(_) => {
+                        log_kind("the browser refused to paste");
+                        on_failed();
+                    }
+                }
+            });
+        }
+        Err(_) => {
+            log_kind("the browser refused to paste");
             on_failed();
         }
     }

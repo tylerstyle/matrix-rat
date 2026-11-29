@@ -108,6 +108,7 @@ fn picture_message(id: &str) -> Message {
             caption: None,
             dimensions: Some((100, 100)),
             size: Some(2048),
+            mime: None,
             sticker: false,
             source: ImageSource::Matrix(Box::new(MediaRef {
                 full: source,
