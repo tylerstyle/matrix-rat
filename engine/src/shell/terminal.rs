@@ -428,7 +428,8 @@ fn carry_out(requests: Vec<OsRequest>, notice_icons: &icon_cache::IconCache) {
             // folder, and has no such permission.
             OsRequest::RequestNotificationPermission
             | OsRequest::PickFiles { .. }
-            | OsRequest::Download { .. } => {}
+            | OsRequest::Download { .. }
+            | OsRequest::ReadClipboard => {}
             // The browser's: the terminal's app never asks for them.
             OsRequest::Navigate(_) | OsRequest::Reload => {}
         }

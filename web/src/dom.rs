@@ -13,7 +13,6 @@ use web_sys::{
     VisualViewport, Window,
 };
 
-use crate::keybar::{LatchState, ModifierLatch};
 use crate::page;
 use crate::viewport::{self, ViewportPin, VisualViewportMetrics};
 
@@ -220,35 +219,20 @@ pub(crate) fn coarse_pointer() -> bool {
     coarse_query().is_some_and(|query| query.matches())
 }
 
-/// Shows or hides `#keybar`, returning `true` if its visibility changed.
-pub(crate) fn set_keybar_visible(visible: bool) -> bool {
-    let Some(bar) = element("keybar") else {
-        return false;
-    };
-    let was_hidden = bar.has_attribute("hidden");
-    if visible && was_hidden {
-        let _ = bar.remove_attribute("hidden");
-        true
-    } else if !visible && !was_hidden {
-        let _ = bar.set_attribute("hidden", "");
-        true
-    } else {
-        false
-    }
-}
-
-/// Mirrors the `Ctrl` and `Alt` latch state onto `#key-ctrl` and `#key-alt`.
-pub(crate) fn sync_keybar(latch: ModifierLatch) {
-    sync_modifier_button("key-ctrl", latch.ctrl);
-    sync_modifier_button("key-alt", latch.alt);
-}
-
-fn sync_modifier_button(id: &str, state: LatchState) {
-    let Some(button) = element(id) else {
+/// Positions the invisible phone text-field overlay (`#field.mr-field-overlay`) over the
+/// focused text's grid cells using CSSOM custom properties on `:root`.
+pub(crate) fn apply_field_rect(left: f64, top: f64, width: f64, height: f64) {
+    let Some(root) = document()
+        .and_then(|document| document.document_element())
+        .and_then(|element| element.dyn_into::<HtmlElement>().ok())
+    else {
         return;
     };
-    let _ = button.set_attribute("data-state", state.data_state());
-    let _ = button.set_attribute("aria-pressed", state.aria_pressed());
+    let style = root.style();
+    let _ = style.set_property("--mr-field-left", &format!("{left:.2}px"));
+    let _ = style.set_property("--mr-field-top", &format!("{top:.2}px"));
+    let _ = style.set_property("--mr-field-width", &format!("{width:.2}px"));
+    let _ = style.set_property("--mr-field-height", &format!("{height:.2}px"));
 }
 
 /// Reads the current `window.visualViewport` dimensions and offsets.
@@ -638,6 +622,60 @@ pub(crate) fn copy(text: &str, on_failed: impl FnOnce() + 'static) {
         }
         Err(_) => {
             log_kind("the browser refused to copy");
+            on_failed();
+        }
+    }
+}
+
+/// Reads plain text from the browser clipboard (`navigator.clipboard.readText()`) inside
+/// a user tap gesture (the composer context menu's "Paste" fallback on mobile platforms).
+pub(crate) fn read_clipboard(
+    on_text: impl FnOnce(String) + 'static,
+    on_failed: impl FnOnce() + 'static,
+) {
+    let Some(window) = window() else {
+        on_failed();
+        return;
+    };
+    let navigator = window.navigator();
+    let clipboard = Reflect::get(&navigator, &JsValue::from_str("clipboard"))
+        .ok()
+        .filter(|clipboard| clipboard.is_object());
+    let read = clipboard.as_ref().and_then(|clipboard| {
+        Reflect::get(clipboard, &JsValue::from_str("readText"))
+            .ok()?
+            .dyn_into::<Function>()
+            .ok()
+    });
+    let (Some(clipboard), Some(read)) = (clipboard, read) else {
+        log_kind("no clipboard read here");
+        on_failed();
+        return;
+    };
+    match read.call0(&clipboard) {
+        Ok(promise) => {
+            let promise = Promise::resolve(&promise);
+            wasm_bindgen_futures::spawn_local(async move {
+                match JsFuture::from(promise).await {
+                    Ok(value) => {
+                        if let Some(text) = value.as_string() {
+                            if !text.is_empty() {
+                                on_text(text);
+                            }
+                        } else {
+                            log_kind("the browser refused to paste");
+                            on_failed();
+                        }
+                    }
+                    Err(_) => {
+                        log_kind("the browser refused to paste");
+                        on_failed();
+                    }
+                }
+            });
+        }
+        Err(_) => {
+            log_kind("the browser refused to paste");
             on_failed();
         }
     }

@@ -1,0 +1,24 @@
+---
+source: engine/src/ui/mod.rs
+expression: "render(&mut app, 40, 20)"
+---
+"╭╭ Settings ──────────────────────────╮╮"
+"││ Appearance                         ││"
+"││ › Theme                 ◂ rat-d… ▸ ││"
+"││   Follow dark/light     ○ off      ││"
+"││   Room list width       ◂ 24 ▸     ││"
+"││   Room previews         ○ off      ││"
+"││   Rooms bar             ● on       ││"
+"││   Link previews         ◂ off ▸    ││"
+"││ Behaviour                          ││"
+"││   Esc closes the chat   ● on       ││"
+"││   Typing notices        ● on       ││"
+"││   Read receipts         ● on       ││"
+"││   Read markers          ● on       ││"
+"││   Notifications         ○ off    ▼ ││"
+"││ F3 cycles this, or the active      ││"
+"││ dark/light slot when paired;       ││"
+"│╰───────────────────────── Esc close ╯│"
+"╰──────────────────────────────────────╯"
+"Esc Tab Ctrl Alt ← ↑ ↓ → ☰             " Hidden by multi-width symbols: [(26, " ")]
+" ● demo data  ↑↓ move       F3 rat-dark "
