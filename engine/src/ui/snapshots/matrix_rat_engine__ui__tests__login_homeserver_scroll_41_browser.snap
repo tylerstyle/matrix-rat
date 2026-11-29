@@ -20,7 +20,7 @@ expression: login_web_view
 "│╰────────── Tab next · Enter continue ╯│"
 "│  this week 🐀                        ┃│" Hidden by multi-width symbols: [(14, " ")]
 "╰ carol is typing… ─────────────────────╯"
-"Esc Tab Ctrl Alt ← ↑ ↓ → ☰          Next" Hidden by multi-width symbols: [(26, " ")]
+"Esc Tab Ctrl Alt ← ↑ ↓ → ☰    Paste Next" Hidden by multi-width symbols: [(26, " ")]
 "╭ 3 Message ────────────────────────────╮"
 "│ Type a message…                 📎 🙂 │" Hidden by multi-width symbols: [(35, " "), (38, " ")]
 "╰───────────────────────────────────────╯"

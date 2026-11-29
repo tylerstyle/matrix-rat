@@ -271,6 +271,25 @@ impl App {
         self.text_submit().is_some_and(|(_, enabled)| enabled)
     }
 
+    /// Whether a text target is currently focused and accepts pasted text (composer,
+    /// one-line field, or secret field), without cloning any field text.
+    pub(crate) fn text_paste_available(&self) -> bool {
+        matches!(
+            self.focused_text(),
+            Some(Focused::Composer { focused: true, .. } | Focused::Line { .. })
+        )
+    }
+
+    /// Whether a composer completion popup (mention, emoji, or slash command) is open
+    /// and should receive `Enter` directly even on coarse pointers.
+    pub fn completion_open(&self) -> bool {
+        self.modal.is_none()
+            && !self.help_open
+            && !self.images.viewer_open()
+            && self.focus == Pane::Composer
+            && self.complete.active.is_some()
+    }
+
     /// Grid cell rectangle `(x, y, width, height)` of the currently focused text target
     /// from the last drawn frame, so a touch shell can position its invisible native
     /// `<textarea>` / `<input>` directly over the focused text cells.
@@ -717,7 +736,8 @@ impl App {
             | Modal::Pinned(_)
             | Modal::Details(_)
             | Modal::Doctor(_)
-            | Modal::Collect(_) => None,
+            | Modal::Collect(_)
+            | Modal::Toast(_) => None,
         }
     }
 
@@ -1137,6 +1157,11 @@ impl App {
                 }
             }
             ShellCommand::Palette => self.perform(Action::OpenPalette),
+            ShellCommand::Paste => {
+                if self.text_paste_available() {
+                    self.os_requests.push(super::OsRequest::ReadClipboard);
+                }
+            }
         }
     }
 }

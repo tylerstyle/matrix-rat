@@ -22,12 +22,13 @@ pub enum BarKey {
     Down,
     Right,
     Palette,
+    Paste,
     Submit,
 }
 
 impl BarKey {
-    /// The nine fixed keys shown on every view when the key bar is enabled; [`Self::Submit`]
-    /// is appended last only when there is an active text target.
+    /// The nine fixed keys shown on every view when the key bar is enabled; [`Self::Paste`]
+    /// and [`Self::Submit`] are appended at the right when a text target is active.
     pub const FIXED: [Self; 9] = [
         Self::Esc,
         Self::Tab,
@@ -40,8 +41,8 @@ impl BarKey {
         Self::Palette,
     ];
 
-    /// Display label for the nine fixed keys (empty for [`Self::Submit`], whose label comes
-    /// from [`crate::app::TextFocus::submit_label`]).
+    /// Display label for the fixed keys (empty for [`Self::Paste`] and [`Self::Submit`],
+    /// whose labels are chosen by `ui::keybar` for the active target and width).
     pub const fn fixed_label(self) -> &'static str {
         match self {
             Self::Esc => "Esc",
@@ -53,7 +54,7 @@ impl BarKey {
             Self::Down => "↓",
             Self::Right => "→",
             Self::Palette => "☰",
-            Self::Submit => "",
+            Self::Paste | Self::Submit => "",
         }
     }
 }
@@ -168,6 +169,10 @@ impl ModifierLatch {
             BarKey::Palette => {
                 self.clear_latched();
                 return Some(InputEvent::Shell(ShellCommand::Palette));
+            }
+            BarKey::Paste => {
+                self.clear_latched();
+                return Some(InputEvent::Shell(ShellCommand::Paste));
             }
             BarKey::Submit => {
                 self.clear_latched();

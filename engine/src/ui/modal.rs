@@ -16,6 +16,7 @@ use crate::matrix::ReauthKind;
 use crate::modal::{
     EMOJI_CELL, EmojiPicker, IgnoredUsersPopup, LoginForm, Modal, Pick, PinnedPopup,
     ReasonConfirmKind, ReasonConfirmPopup, RecoveryForm, ReportForm, Setting, SettingsMenu,
+    ToastPopup,
 };
 use crate::notify::NotificationPermission;
 use crate::text::{sanitize, sanitize_line, truncate, width};
@@ -59,6 +60,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
         Modal::Doctor(popup) => super::doctor::draw(frame, app, area, popup),
         Modal::Saved(popup) => super::saved::draw(frame, app, area, popup),
         Modal::Collect(popup) => super::collect::draw(frame, app, area, popup),
+        Modal::Toast(popup) => toast(frame, app, area, popup),
     }
     app.modal = Some(modal);
 }
@@ -905,7 +907,7 @@ fn emoji(frame: &mut Frame, app: &mut App, area: Rect, picker: &mut EmojiPicker)
     let anchor = app.composer_view.area;
     let width = 44.min(area.width.saturating_sub(2));
     let height = 15.min(area.height.saturating_sub(1));
-    if width < 12 || height < 6 {
+    if width < 12 || height < 5 {
         return;
     }
     let right = if anchor.width > 0 {
@@ -1527,7 +1529,7 @@ fn reason_confirm(frame: &mut Frame, app: &mut App, area: Rect, form: &mut Reaso
         "Tab move · Enter confirm · Esc cancel",
     );
     let theme = &app.theme;
-    if inner.width < 12 || inner.height < 5 {
+    if inner.width < 12 || inner.height < 3 {
         return;
     }
 
@@ -1538,16 +1540,24 @@ fn reason_confirm(frame: &mut Frame, app: &mut App, area: Rect, form: &mut Reaso
         )),
         row(inner, 0),
     );
-    let detail_line = sanitize_line(&detail);
-    frame.render_widget(
-        Line::from(Span::styled(
-            truncate(&detail_line, inner.width as usize),
-            theme.style(Role::Muted),
-        )),
-        row(inner, 1),
-    );
+    if inner.height >= 4 {
+        let detail_line = sanitize_line(&detail);
+        frame.render_widget(
+            Line::from(Span::styled(
+                truncate(&detail_line, inner.width as usize),
+                theme.style(Role::Muted),
+            )),
+            row(inner, 1),
+        );
+    }
 
-    let reason_y = if inner.height >= 7 { 3 } else { 2 };
+    let reason_y = if inner.height >= 7 {
+        3
+    } else if inner.height >= 4 {
+        2
+    } else {
+        1
+    };
     let reason_rect = row(inner, reason_y);
     app.hits
         .add(reason_rect, HitId::Field(ReasonConfirmPopup::REASON));
@@ -1625,6 +1635,35 @@ fn reason_confirm(frame: &mut Frame, app: &mut App, area: Rect, form: &mut Reaso
         app.hits.add(submit_rect, HitId::ReasonConfirmBtn(true));
         app.hits.add(cancel_rect, HitId::ReasonConfirmBtn(false));
     }
+}
+
+fn toast(frame: &mut Frame, app: &mut App, area: Rect, notice: &ToastPopup) {
+    let text = sanitize(&notice.text);
+    let box_width = 56u16.min(area.width.saturating_sub(2)).max(20);
+    let inner_width = box_width.saturating_sub(4).max(1) as usize;
+    let lines = crate::text::wrap(&text, inner_width);
+    let desired_h = u16::try_from(lines.len())
+        .unwrap_or(u16::MAX)
+        .saturating_add(4)
+        .max(5);
+    let Some(rect) = centered(area, box_width, desired_h) else {
+        return;
+    };
+    let inner = popup(frame, app, area, rect, "Notice", "Enter · Esc close");
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    let theme = &app.theme;
+    frame.render_widget(
+        Paragraph::new(Text::from(
+            lines
+                .into_iter()
+                .map(|line| Line::from(Span::styled(line, theme.style(Role::Text))))
+                .collect::<Vec<_>>(),
+        ))
+        .wrap(Wrap { trim: false }),
+        inner,
+    );
 }
 
 #[cfg(test)]

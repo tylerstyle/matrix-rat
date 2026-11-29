@@ -1595,6 +1595,7 @@ fn renumber_hit(id: HitId, to: usize) -> HitId {
         | HitId::PinnedUnpin(_)
         | HitId::ReasonConfirmBtn(_)
         | HitId::Toast
+        | HitId::ToastDetails
         | HitId::PollFormSlot(_)
         | HitId::PollFormRemove(_)
         | HitId::PollFormMaxStep(_)

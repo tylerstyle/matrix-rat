@@ -962,7 +962,7 @@ fn fact(theme: &Theme, label: &str, value: String, role: Role, room: usize) -> E
 }
 
 pub fn draw_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPopup) {
-    let Some(rect) = centered(area, 74, area.height.saturating_sub(2).min(40)) else {
+    let Some(rect) = centered(area, 74, area.height.saturating_sub(2).clamp(5, 40)) else {
         return;
     };
     let rows = info.rows();
@@ -1156,7 +1156,6 @@ pub fn draw_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPo
         Entry::Row(index, _) => !typing_blind && *index == info.selected,
         Entry::Text(_) => false,
     });
-    let initial_reveal = info.reveal;
     let mut status_rows = if has_status {
         let guess_page = info.page.max(1).min(
             (inner.height as usize)
@@ -1174,47 +1173,68 @@ pub fn draw_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPo
     } else {
         0
     };
-    let mut hint_lines: Vec<String> = Vec::new();
-    let mut more = "";
-    let mut page = (inner.height as usize)
+    let initial_page = (inner.height as usize)
         .saturating_sub(status_rows + prompt_rows)
         .max(1);
-    for _ in 0..3 {
-        page = (inner.height as usize)
-            .saturating_sub(status_rows + prompt_rows)
-            .max(1);
-        let reveal = initial_reveal || info.page != page;
-        let mut scroll = info.scroll;
+    // Decide once before the hint-height loop whether to scroll the selected row into view,
+    // so changing `status_rows` between passes cannot flip reveal on/off or leave `info.scroll`
+    // stale when the loop finishes its iterations.
+    let reveal = info.reveal || info.page != initial_page;
+    let compute_scroll = |base_scroll: usize, cur_page: usize| -> usize {
+        let mut scroll = base_scroll;
         if reveal && let Some(line) = selected_line {
-            if info.selected == 0 && line < page && !typing_blind {
+            if info.selected == 0 && line < cur_page && !typing_blind {
                 // The first row: show the description above it as well.
                 scroll = 0;
             } else if line < scroll + 1 {
                 // With the line above it, which may be the members' heading.
                 scroll = line.saturating_sub(1);
-            } else if line >= scroll + page {
-                scroll = line + 1 - page;
+            } else if line >= scroll + cur_page {
+                scroll = line + 1 - cur_page;
             }
         }
-        scroll = scroll.min(entries.len().saturating_sub(page));
-        more = if scroll + page < entries.len() {
+        scroll.min(entries.len().saturating_sub(cur_page))
+    };
+
+    let mut hint_lines: Vec<String> = Vec::new();
+    let mut last_scroll = info.scroll;
+    for _ in 0..3 {
+        let cur_page = (inner.height as usize)
+            .saturating_sub(status_rows + prompt_rows)
+            .max(1);
+        let scroll = compute_scroll(info.scroll, cur_page);
+        last_scroll = scroll;
+        let pass_more = if scroll + cur_page < entries.len() {
             " ↓ more"
         } else {
             ""
         };
         if !has_status {
-            info.scroll = scroll;
             break;
         }
-        let lines = wrap_hint_with_more(&hint_text, room, more, max_status_rows);
+        let lines = wrap_hint_with_more(&hint_text, room, pass_more, max_status_rows);
         let next_rows = lines.len().max(1);
         hint_lines = lines;
         if next_rows == status_rows {
-            info.scroll = scroll;
             break;
         }
         status_rows = next_rows;
     }
+    // Rebuild `page` from the final `status_rows` and always commit the final scroll so
+    // the hint can never overlap the last row even when the loop runs all three passes.
+    let page = (inner.height as usize)
+        .saturating_sub(status_rows + prompt_rows)
+        .max(1);
+    let final_scroll = compute_scroll(last_scroll, page);
+    let more = if final_scroll + page < entries.len() {
+        " ↓ more"
+    } else {
+        ""
+    };
+    if has_status {
+        hint_lines = wrap_hint_with_more(&hint_text, room, more, status_rows);
+    }
+    info.scroll = final_scroll;
     info.reveal = false;
     info.page = page;
 

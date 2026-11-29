@@ -159,6 +159,8 @@ pub enum HitId {
     ReasonConfirmBtn(bool),
     /// Clickable "Open ->" affordance on a forward-success toast.
     Toast,
+    /// Clickable truncated toast text on the phone status line (opens full text popup).
+    ToastDetails,
     /// Clickable poll answer row in the timeline (message index, answer index).
     PollAnswer(usize, usize),
     /// Focusable/clickable slot inside `PollFormPopup`.

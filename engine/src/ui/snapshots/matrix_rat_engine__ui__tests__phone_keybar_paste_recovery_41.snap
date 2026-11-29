@@ -1,0 +1,27 @@
+---
+source: engine/src/ui/mod.rs
+expression: rec_41_view
+---
+" ☰ Rooms B ² D ⁵ O ¹²                   " Hidden by multi-width symbols: [(2, " ")]
+"╭ 2 #rust ──────────────────────────────╮"
+"│╭ Unlock encrypted history ───────────╮│"
+"││                                     ││"
+"││ This is a new device. Enter your    ││"
+"││ recovery key (or passphrase) so it  ││"
+"││                                     ││"
+"││ Recovery key _____________________  ││"
+"││                                     ││"
+"││  Unlock    Later                    ││"
+"││                                     ││"
+"││                                     ││"
+"││                                     ││"
+"││                                     ││"
+"│╰─────────── Enter unlock · Esc later ╯│"
+"│  Shipping a TUI client on top of it  ┃│"
+"│  this week 🐀                        ┃│" Hidden by multi-width symbols: [(14, " ")]
+"╰ carol is typing… ─────────────────────╯"
+"Esc Tab Ctrl Alt ← ↑ ↓ → ☰  Paste Unlock" Hidden by multi-width symbols: [(26, " ")]
+"╭ 3 Message ────────────────────────────╮"
+"│ Type a message…                 📎 🙂 │" Hidden by multi-width symbols: [(35, " "), (38, " ")]
+"╰───────────────────────────────────────╯"
+" ● demo data  ☰ rooms       F3 rat-dark " Hidden by multi-width symbols: [(15, " ")]

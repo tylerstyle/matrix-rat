@@ -61,6 +61,13 @@ pub fn one_pane(app: &App, width: u16) -> bool {
 }
 pub const SIDEBAR_MIN: u16 = 16;
 
+/// Minimum vertical height (in rows) a popup needs above the key bar so `modal::centered`
+/// (`height >= 5` inside `area.height - 1`) draws visibly.
+const POPUP_MIN_HEIGHT: u16 = 6;
+/// Minimum height of the composer box (1 text row + top/bottom borders) when shrunk to
+/// make room for a popup above the phone key bar.
+const COMPOSER_MIN_HEIGHT: u16 = 3;
+
 pub fn draw(frame: &mut Frame, app: &mut App) {
     app.hits.clear();
     app.images.begin_frame();
@@ -92,8 +99,18 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     let chat_fits_keybar = if show_keybar && chat_visible {
         let main_h = area.height.saturating_sub(status_h);
         let bar_h = rooms_bar::height(app, narrow, Rect::new(0, 0, chat_width, main_h));
-        let composer_h = composer::height(app, chat_width);
+        // While a popup is open on a phone screen, shrink the composer to its 1-text-row
+        // minimum first; if the space left above the key bar is still < POPUP_MIN_HEIGHT
+        // (e.g. landscape + Gboard ~ 100x8), fall back to placing the key bar directly
+        // above the status line so the popup gets every remaining row.
+        let composer_h = if overlay_open {
+            COMPOSER_MIN_HEIGHT
+        } else {
+            composer::height(app, chat_width)
+        };
+        let space_above_bar = main_h.saturating_sub(composer_h + 1);
         main_h.saturating_sub(bar_h) > composer_h + 1
+            && (!overlay_open || space_above_bar >= POPUP_MIN_HEIGHT)
     } else {
         false
     };
@@ -149,7 +166,11 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         if bar > 0 {
             rooms_bar::draw(frame, app, bar_area);
         }
-        let composer_height = composer::height(app, area.width);
+        let composer_height = if overlay_open && show_keybar {
+            COMPOSER_MIN_HEIGHT
+        } else {
+            composer::height(app, area.width)
+        };
         let keybar_h = u16::from(chat_fits_keybar && area.height > composer_height + 1);
         let [timeline_area, keybar_area, composer_area] = Layout::vertical([
             Constraint::Fill(1),
@@ -231,6 +252,9 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         if has_backdrop {
             app.hits.add(below, HitId::Backdrop);
         }
+        // Empty cells on the key bar row never fall through to `Backdrop` (so a stray
+        // tap right of ☰ cannot dismiss Help or a popup).
+        app.hits.add(kb, HitId::Overlay);
         keybar::draw(frame, app, kb);
     } else if reserve_bottom_keybar {
         keybar::draw(frame, app, bottom_keybar_area);
@@ -2527,5 +2551,282 @@ mod tests {
         let login_web_view = render(&mut login_web, 41, 23);
         assert!(login_web_view.contains("…rver.example.org:443"));
         insta::assert_snapshot!("login_homeserver_scroll_41_browser", login_web_view);
+    }
+
+    #[test]
+    fn phone_round2_short_popups_keybar_paste_toast_popup_and_room_info_scroll() {
+        use super::HitId;
+        use crate::devices::{
+            ImportForm, KeysPopup, KeysStage, SessionStage, SessionsPopup, SignOut,
+        };
+        use crate::input::{
+            InputEvent, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+            ShellCommand,
+        };
+        use crate::keybar::BarKey;
+        use crate::manage::InfoPopup;
+        use crate::matrix::{RoomDetails, RoomMember};
+        use crate::modal::{LoginForm, Modal, RecoveryForm};
+
+        let click = |app: &mut App, x: u16, y: u16| {
+            app.on_event(InputEvent::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: x,
+                row: y,
+                modifiers: KeyModifiers::NONE,
+            }));
+            app.on_event(InputEvent::Mouse(MouseEvent {
+                kind: MouseEventKind::Up(MouseButton::Left),
+                column: x,
+                row: y,
+                modifiers: KeyModifiers::NONE,
+            }));
+        };
+
+        // Item 1: 100x8 landscape + Gboard (palette draws in rows 0..6, key bar directly
+        // above status line, message box hidden under popup) and 41x12 portrait + Gboard
+        // with a 6-line draft (composer shrinks to 3 rows so palette fits above key bar).
+        let mut pal_100x8 = App::demo();
+        pal_100x8.set_platform(crate::platform::Platform::Browser);
+        pal_100x8.set_key_bar(true);
+        pal_100x8.perform(Action::OpenPalette);
+        let view_100x8 = render(&mut pal_100x8, 100, 8);
+        assert!(
+            view_100x8.contains("Command palette"),
+            "palette must draw visibly at 100x8:\n{view_100x8}"
+        );
+        insta::assert_snapshot!("phone_keybar_palette_100x8", view_100x8);
+
+        let mut pal_41x12 = App::demo();
+        pal_41x12.set_platform(crate::platform::Platform::Browser);
+        pal_41x12.set_key_bar(true);
+        pal_41x12
+            .composer
+            .insert("row 1\nrow 2\nrow 3\nrow 4\nrow 5\nrow 6");
+        pal_41x12.perform(Action::OpenPalette);
+        let view_41x12 = render(&mut pal_41x12, 41, 12);
+        assert!(
+            view_41x12.contains("Command palette"),
+            "palette must draw visibly at 41x12 even with 6-line draft:\n{view_41x12}"
+        );
+        insta::assert_snapshot!("phone_keybar_palette_41x12", view_41x12);
+
+        // Item 4: Room info with members_loading while the last row is selected keeps the
+        // selected last row visible above the wrapped hint across repeated frames.
+        let mut ri_app = App::demo();
+        ri_app.set_platform(crate::platform::Platform::Browser);
+        ri_app.set_key_bar(true);
+        let room = ri_app.rooms[ri_app.active].clone();
+        let mut info = InfoPopup::new(&room.id, &room.name, room.kind);
+        info.details = Some(RoomDetails {
+            members_loading: true,
+            members: ["alice", "bob", "carol", "dave", "erin", "frank"]
+                .into_iter()
+                .map(|name| RoomMember {
+                    user_id: format!("@{name}:example.org"),
+                    name: name.to_owned(),
+                    ..RoomMember::default()
+                })
+                .collect(),
+            ..RoomDetails::default()
+        });
+        let last_idx = info.rows().len() - 1;
+        info.selected = last_idx;
+        info.reveal = true;
+        ri_app.modal = Some(Modal::RoomInfo(Box::new(info)));
+        for pass in 0..3 {
+            let rendered = render(&mut ri_app, 41, 16);
+            assert!(
+                rendered.contains("› frank"),
+                "pass {pass}: selected last row (frank) must not be covered by hint:\n{rendered}"
+            );
+            let Modal::RoomInfo(cur) = ri_app.modal.as_ref().unwrap() else {
+                unreachable!()
+            };
+            assert!(
+                cur.scroll > 0,
+                "pass {pass}: info.scroll must be stored and non-zero for last row"
+            );
+        }
+
+        // Item 5: completion popup open state is exposed for coarse-pointer Enter routing
+        // and Enter accepts the completion.
+        let mut comp_app = App::demo();
+        comp_app.set_platform(crate::platform::Platform::Browser);
+        assert!(!comp_app.completion_open());
+        comp_app.on_event(InputEvent::Edit {
+            text: "@al".into(),
+            cursor: 3,
+        });
+        assert!(
+            comp_app.completion_open(),
+            "typing @al in composer opens mention completion"
+        );
+        comp_app.on_event(InputEvent::Key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+        )));
+        assert!(!comp_app.completion_open());
+        assert!(
+            comp_app.composer.text().contains("alice"),
+            "Enter must accept completion, got {:?}",
+            comp_app.composer.text()
+        );
+
+        // Item 6: tapping empty space right of ☰ on the key bar row never closes Help.
+        let mut help_app = App::demo();
+        help_app.set_platform(crate::platform::Platform::Browser);
+        help_app.set_key_bar(true);
+        help_app.help_open = true;
+        let _ = render(&mut help_app, 41, 23);
+        let pal_rect = help_app
+            .hits
+            .rect_of(HitId::KeyBar(BarKey::Palette))
+            .expect("palette key rect");
+        let empty_x = 39;
+        assert!(empty_x > pal_rect.right() + 1);
+        assert_eq!(
+            help_app.hits.at(empty_x, pal_rect.y),
+            Some(HitId::Overlay),
+            "empty space on key bar row must be Overlay, not Backdrop"
+        );
+        click(&mut help_app, empty_x, pal_rect.y);
+        assert!(
+            help_app.help_open,
+            "tapping empty space on key bar row must not dismiss Help"
+        );
+
+        // Item 7: on phone layout (`key_bar = true`), an overflowing toast stays 1 row with
+        // trailing `…`, keeps the composer/keybar unshifted, and opens a full-text popup
+        // when tapped.
+        let long_toast = "Notifications: blocked by browser; allow them in site settings";
+        let mut toast_app = App::demo();
+        toast_app.set_platform(crate::platform::Platform::Browser);
+        toast_app.set_key_bar(true);
+        toast_app.toast = Some((long_toast.to_owned(), crate::time::Instant::now()));
+        let toast_view = render(&mut toast_app, 41, 23);
+        assert_eq!(super::status::height(&toast_app, 41, 23), 1);
+        assert!(
+            toast_view.contains('…'),
+            "overflowing phone toast must end with ellipsis:\n{toast_view}"
+        );
+        let td = toast_app
+            .hits
+            .rect_of(HitId::ToastDetails)
+            .expect("truncated phone toast must register ToastDetails hit");
+        click(&mut toast_app, td.x + 2, td.y);
+        assert!(
+            matches!(toast_app.modal, Some(Modal::Toast(_))),
+            "tapping truncated phone toast opens Modal::Toast"
+        );
+        let popup_view = render(&mut toast_app, 41, 23);
+        assert!(popup_view.contains("allow them in site settings"));
+        insta::assert_snapshot!("toast_popup_41_browser", popup_view);
+        toast_app.on_event(InputEvent::Key(KeyEvent::new(
+            KeyCode::Esc,
+            KeyModifiers::NONE,
+        )));
+        assert!(toast_app.modal.is_none());
+
+        // Item 8: Paste key on phone key bar at 41 cols ("Paste") and 36 cols ("⎘") for
+        // Recovery key (secret), plus clipboard read -> paste routing into all secret and
+        // text targets and error toast on failed read.
+        let make_recovery_app = || {
+            let mut app = App::demo();
+            app.set_platform(crate::platform::Platform::Browser);
+            app.set_key_bar(true);
+            app.modal = Some(Modal::Recovery(RecoveryForm::default()));
+            app
+        };
+        let mut rec_41 = make_recovery_app();
+        let rec_41_view = render(&mut rec_41, 41, 23);
+        assert!(rec_41_view.contains("Paste Unlock"));
+        assert!(rec_41.hits.rect_of(HitId::KeyBar(BarKey::Paste)).is_some());
+        insta::assert_snapshot!("phone_keybar_paste_recovery_41", rec_41_view);
+
+        let mut rec_36 = make_recovery_app();
+        let rec_36_view = render(&mut rec_36, 36, 23);
+        assert!(rec_36_view.contains("⎘ Unlock"));
+        assert!(rec_36.hits.rect_of(HitId::KeyBar(BarKey::Paste)).is_some());
+        insta::assert_snapshot!("phone_keybar_paste_recovery_36", rec_36_view);
+
+        // Tapping Paste emits OsRequest::ReadClipboard and InputEvent::Paste populates the
+        // recovery key (secret) target.
+        let paste_rect = rec_41
+            .hits
+            .rect_of(HitId::KeyBar(BarKey::Paste))
+            .expect("Paste key hit");
+        click(&mut rec_41, paste_rect.x, paste_rect.y);
+        assert_eq!(
+            rec_41.take_os_requests(),
+            vec![crate::app::OsRequest::ReadClipboard]
+        );
+        rec_41.on_event(InputEvent::Paste("EsTx 1234 ABCD EFGH".into()));
+        assert_eq!(
+            rec_41.text_focus().expect("recovery focus").text(),
+            "EsTx 1234 ABCD EFGH"
+        );
+        // Denied/failed clipboard read reports a toast.
+        rec_41.on_paste_failed();
+        assert_eq!(
+            rec_41.toast.as_ref().map(|(t, _)| t.as_str()),
+            Some("Could not read clipboard")
+        );
+
+        // Paste also routes cleanly into Login password, Keys import passphrase, and
+        // Sessions sign-out password (secret fields), and disappears when no text target
+        // is focused (Help or Timeline unfocused).
+        let mut login_pw = App::demo();
+        login_pw.set_key_bar(true);
+        let mut form = LoginForm::new(None);
+        form.focus = 2; // password
+        login_pw.modal = Some(Modal::Login(form));
+        login_pw.on_event(InputEvent::Shell(ShellCommand::Paste));
+        assert_eq!(
+            login_pw.take_os_requests(),
+            vec![crate::app::OsRequest::ReadClipboard]
+        );
+        login_pw.on_event(InputEvent::Paste("s3cret!".into()));
+        assert_eq!(login_pw.text_focus().unwrap().text(), "s3cret!");
+
+        let mut keys_imp = App::demo();
+        keys_imp.set_key_bar(true);
+        let mut imp = ImportForm::new();
+        imp.focus = 1; // passphrase
+        let kp = KeysPopup {
+            stage: KeysStage::Import(imp),
+            focus: None,
+        };
+        keys_imp.modal = Some(Modal::Keys(Box::new(kp)));
+        keys_imp.on_event(InputEvent::Paste("backup-pass".into()));
+        assert_eq!(keys_imp.text_focus().unwrap().text(), "backup-pass");
+
+        let mut sess_so = App::demo();
+        sess_so.set_key_bar(true);
+        let sp = SessionsPopup {
+            stage: SessionStage::SignOut(SignOut {
+                device_id: "DEV1".into(),
+                label: "Phone".into(),
+                request: None,
+                password: Some(crate::lineedit::LineEdit::secret()),
+                web: None,
+                error: None,
+                on_confirm: false,
+            }),
+            ..SessionsPopup::default()
+        };
+        sess_so.modal = Some(Modal::Sessions(Box::new(sp)));
+        sess_so.on_event(InputEvent::Paste("acct-pass".into()));
+        assert_eq!(sess_so.text_focus().unwrap().text(), "acct-pass");
+
+        // No Paste key when Timeline (unfocused composer) or Help is active.
+        let mut tl_app = App::demo();
+        tl_app.set_key_bar(true);
+        tl_app.focus = Pane::Timeline;
+        let _ = render(&mut tl_app, 41, 23);
+        assert!(
+            tl_app.hits.rect_of(HitId::KeyBar(BarKey::Paste)).is_none(),
+            "Paste key must not appear while browsing Timeline"
+        );
     }
 }

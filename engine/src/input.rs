@@ -59,6 +59,10 @@ pub enum ShellCommand {
     FocusText,
     /// The command palette, as its key (`Ctrl-P` unless rebound) opens it.
     Palette,
+    /// The phone key bar's Paste key: asks the shell to read the clipboard inside the tap
+    /// gesture (`OsRequest::ReadClipboard` -> `InputEvent::Paste` into the active text
+    /// target, secret fields included).
+    Paste,
 }
 
 /// Never prints what was pasted or typed: it may be a password or a recovery key.

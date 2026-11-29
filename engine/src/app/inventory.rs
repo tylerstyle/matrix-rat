@@ -413,6 +413,7 @@ fn modal_variant(modal: &Modal) -> &'static str {
         Modal::Doctor(_) => "Doctor",
         Modal::Saved(_) => "Saved",
         Modal::Collect(_) => "Collect",
+        Modal::Toast(_) => "Toast",
     }
 }
 
@@ -502,7 +503,8 @@ fn popup_state(app: &App) -> String {
                 | Modal::Stickers(_)
                 | Modal::Threads(_)
                 | Modal::Doctor(_)
-                | Modal::Collect(_) => String::new(),
+                | Modal::Collect(_)
+                | Modal::Toast(_) => String::new(),
             };
             format!("Some({tag}:{sub})")
         }
@@ -1233,6 +1235,16 @@ fn fixtures() -> Vec<Fixture> {
             has_esc_footer: true,
             backdrop_ignored: false,
         },
+        Fixture {
+            name: "toast details popup",
+            setup: |app| {
+                app.modal = Some(Modal::Toast(crate::modal::ToastPopup {
+                    text: "Notifications: blocked by browser; allow them in site settings".into(),
+                }));
+            },
+            has_esc_footer: true,
+            backdrop_ignored: false,
+        },
         // Non-modal overlays: Help (has Esc footer + backdrop) and Picture viewer
         // (backdrop covers the whole area).
         Fixture {
@@ -1479,6 +1491,7 @@ fn every_popup_escape_footer_tap_and_backdrop_agree_and_fit_narrow() {
         "Doctor",
         "Saved",
         "Collect",
+        "Toast",
     ]
     .into();
     assert_eq!(seen, all, "every Modal variant must have a fixture");
@@ -1680,4 +1693,80 @@ fn every_modal_chord_is_reported_by_app_binds() {
     assert!(!emoji.binds(ctrl('p')));
     assert!(!emoji.binds(ctrl('n')));
     assert!(emoji.binds(ctrl('u')));
+}
+
+/// Every popup kind (all `Modal` variants + sub-states, Help, and the Picture viewer)
+/// draws visibly (non-empty) at the smallest phone sizes (`100x8` landscape + Gboard,
+/// `41x12` portrait + Gboard with a 6-line draft, and `36x12` narrow portrait).
+#[test]
+fn every_popup_draws_non_empty_at_smallest_phone_sizes() {
+    let buffer_lines = |term: &Terminal<TestBackend>| -> Vec<String> {
+        let buf = term.backend().buffer();
+        let area = buf.area;
+        (area.y..area.bottom())
+            .map(|y| {
+                (area.x..area.right())
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect()
+    };
+    let mut seen_variants = BTreeSet::new();
+    let multi_line_draft = "line 1\nline 2\nline 3\nline 4\nline 5\nline 6";
+    for (w, h) in [(100u16, 8u16), (41, 12), (36, 12)] {
+        let mut base_app = App::demo();
+        base_app.set_platform(Platform::Browser);
+        base_app.set_key_bar(true);
+        base_app.composer.insert(multi_line_draft);
+        let base_lines = buffer_lines(&render(&mut base_app, w, h));
+
+        for fixture in fixtures() {
+            let mut app = App::demo();
+            app.set_platform(Platform::Browser);
+            app.set_key_bar(true);
+            app.composer.insert(multi_line_draft);
+            // Draw once beforehand so popups anchored to composer/message geometry (Menu,
+            // Emoji) have valid frame rects.
+            let _ = render(&mut app, w, h);
+
+            (fixture.setup)(&mut app);
+            if let Some(modal) = &app.modal {
+                seen_variants.insert(modal_variant(modal));
+            }
+            let drawn = buffer_lines(&render(&mut app, w, h));
+            let has_popup_hit = app.hits.rect_of(HitId::PopupEscape).is_some()
+                || app.hits.rect_of(HitId::Menu(0)).is_some()
+                || app
+                    .hits
+                    .rect_of(HitId::Input(crate::ui::hit::InputTarget::SearchQuery))
+                    .is_some()
+                || app
+                    .hits
+                    .rect_of(HitId::Overlay)
+                    .is_some_and(|r| r.height >= 2)
+                || app.images.viewer_open();
+            assert!(
+                drawn != base_lines && has_popup_hit,
+                "popup {:?} drew empty at {w}x{h}:\n{}",
+                fixture.name,
+                drawn.join("\n")
+            );
+            let top_changed = drawn[..(h as usize - 2)]
+                .iter()
+                .zip(base_lines[..(h as usize - 2)].iter())
+                .any(|(a, b)| a != b);
+            assert!(
+                top_changed,
+                "popup {:?} left rows above key bar unchanged at {w}x{h}:\n{}",
+                fixture.name,
+                drawn.join("\n")
+            );
+        }
+    }
+    assert_eq!(
+        seen_variants.len(),
+        30,
+        "expected all 30 Modal variants tested, got {}",
+        seen_variants.len()
+    );
 }

@@ -1,0 +1,12 @@
+---
+source: engine/src/ui/mod.rs
+expression: view_100x8
+---
+"╭ 1 Rooms ──────╭ Command palette ─────────────────────────────────────────────────╮───────────────╮"
+"│ Filter rooms… │ ⌕ type a command, room, or theme…                                │              ┃│"
+"│ ○ Unread  ○ Pe│ › Action   Emoji picker                                    Alt-E │───────────────╯"
+"│ Favourites    │   Action   Attach a file                                   Alt-A │───────────────╮"
+"│▌R  rust       ╰───────────────────────────────── ↑↓ move · Enter run · Esc close ╯         📎 🙂 │" Hidden by multi-width symbols: [(94, " "), (97, " ")]
+"╰──────────────────────╯╰──────────────────────────────────────────────────────────────────────────╯"
+"Esc Tab Ctrl Alt  ←   ↑   ↓   →  ☰                                                      Paste  Run " Hidden by multi-width symbols: [(34, " ")]
+" ● demo data  Enter send  Shift-Enter line break  Ctrl-P palette  F1 help  F2 settings  F3 rat-dark "

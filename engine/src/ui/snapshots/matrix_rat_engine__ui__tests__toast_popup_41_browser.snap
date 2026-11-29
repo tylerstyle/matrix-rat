@@ -1,0 +1,27 @@
+---
+source: engine/src/ui/mod.rs
+expression: popup_view
+---
+" ☰ Rooms B ² D ⁵ O ¹²                   " Hidden by multi-width symbols: [(2, " ")]
+"╭ 2 #rust ──────────────────────────────╮"
+"│● carol  09:12                        ││"
+"│  Morning! Is the sliding sync proxy  ││"
+"│  still needed?                       ││"
+"│                                      ││"
+"│╭ Notice ─────────────────────────────╮│"
+"││ Notifications: blocked by browser;  ││"
+"││ allow them in site settings         ││"
+"││                                     ││"
+"││                                     ││"
+"│╰────────────────── Enter · Esc close ╯│"
+"│  Good to know, thanks. (edited)      ┃│"
+"│                                      ┃│"
+"│● dave  10:02                         ┃│"
+"│  Shipping a TUI client on top of it  ┃│"
+"│  this week 🐀                        ┃│" Hidden by multi-width symbols: [(14, " ")]
+"╰ carol is typing… ─────────────────────╯"
+"Esc Tab Ctrl Alt ← ↑ ↓ → ☰              " Hidden by multi-width symbols: [(26, " ")]
+"╭ 3 Message ────────────────────────────╮"
+"│ Type a message…                 📎 🙂 │" Hidden by multi-width symbols: [(35, " "), (38, " ")]
+"╰───────────────────────────────────────╯"
+" Notifications: blocked by browser; all… "

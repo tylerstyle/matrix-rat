@@ -316,11 +316,19 @@ body {
   margin: 0;
   border: 0;
   background: transparent;
-  opacity: 0;
+  /* Non-zero opacity: iOS Safari suppresses the native long-press edit/Paste callout menu
+     on completely invisible (`opacity: 0`) inputs. Text, caret, and background stay
+     transparent so the overlay remains visually invisible on every theme. */
+  opacity: 0.01;
   pointer-events: none;
   overflow: hidden;
 }
-#field.mr-field-overlay.mr-field-focused {
+/* Focused composer and secret overlays take pointer events so native long-press Paste
+   works inside them. One-line plain fields (`.mr-field-line`) keep `pointer-events: none`
+   even when focused so taps go through `#term` -> `LineEdit::place()` -> `setSelectionRange`
+   (matching the engine's horizontal `scroll_col` and leading `…` column); paste in those
+   fields comes from the key bar's Paste key and hardware Ctrl-V still works via DOM focus. */
+#field.mr-field-overlay.mr-field-focused:not(.mr-field-line) {
   pointer-events: auto;
 }
 #field.mr-field-overlay #field-text,

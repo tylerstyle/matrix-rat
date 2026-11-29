@@ -2151,6 +2151,7 @@ impl App {
                     | Modal::Keywords(_)
                     | Modal::Saved(_)
                     | Modal::Collect(_)
+                    | Modal::Toast(_)
             )
         ) {
             self.modal = None;
@@ -4040,7 +4041,8 @@ impl App {
                 | Modal::PollVote(_)
                 | Modal::Stickers(_)
                 | Modal::Threads(_)
-                | Modal::Doctor(_),
+                | Modal::Doctor(_)
+                | Modal::Toast(_),
             ) => {
                 self.modal = None;
             }
@@ -4304,6 +4306,17 @@ impl App {
             Some(Modal::Saved(_)) => self.on_saved_key(code, mods),
             Some(Modal::Doctor(_)) => self.on_doctor_key(code, mods),
             Some(Modal::Collect(_)) => self.on_collect_key(code, mods),
+            Some(Modal::Toast(_)) => {
+                if matches!(
+                    (code, mods),
+                    (
+                        KeyCode::Esc | KeyCode::Enter | KeyCode::Char(' ' | 'q'),
+                        KeyModifiers::NONE
+                    )
+                ) {
+                    self.modal = None;
+                }
+            }
             None => {}
         }
     }
@@ -5068,7 +5081,8 @@ impl App {
                 | Modal::Details(_)
                 | Modal::Doctor(_)
                 | Modal::Saved(_)
-                | Modal::Collect(_) => false,
+                | Modal::Collect(_)
+                | Modal::Toast(_) => false,
             };
             if modal_chord {
                 return true;
@@ -5434,7 +5448,13 @@ impl App {
             Some(Modal::Sessions(_) | Modal::Keys(_)) => {
                 return self.on_devices_paste(&text, first_line);
             }
-            Some(Modal::Pinned(_) | Modal::Details(_) | Modal::Doctor(_) | Modal::Collect(_)) => {
+            Some(
+                Modal::Pinned(_)
+                | Modal::Details(_)
+                | Modal::Doctor(_)
+                | Modal::Collect(_)
+                | Modal::Toast(_),
+            ) => {
                 return;
             }
             Some(Modal::UserInfo(_)) => return self.on_user_info_paste(first_line),
@@ -5710,6 +5730,14 @@ impl App {
                     Some(HitId::ReasonConfirmBtn(true)) => self.submit_reason_confirm(),
                     Some(HitId::ReasonConfirmBtn(false)) => self.modal = None,
                     Some(HitId::Toast) => self.click_forward_toast(),
+                    Some(HitId::ToastDetails) => {
+                        if let Some((text, _)) = &self.toast {
+                            self.modal = Some(Modal::Toast(crate::modal::ToastPopup {
+                                text: text.clone(),
+                            }));
+                            self.dirty = true;
+                        }
+                    }
                     Some(HitId::PollAnswer(msg, ans)) => self.click_timeline_poll_answer(msg, ans),
                     Some(HitId::PollFormSlot(slot)) => self.click_poll_form_slot(slot),
                     Some(HitId::PollFormRemove(idx)) => self.remove_poll_answer(idx),

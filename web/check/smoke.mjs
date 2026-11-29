@@ -467,11 +467,22 @@ class Page {
         if (st.bg !== escStyle.bg) return { state: 'latched', ...st };
         return { state: 'off', ...st };
       };
+      let paste = null;
       let submit = null;
       const afterPal = (cols.palette ?? pos) + 2;
-      const rest = line.slice(afterPal).trim();
+      let scanFrom = afterPal;
+      const tail = line.slice(scanFrom);
+      const pasteMatch = tail.match(/(?:^|\\s)(Paste|⎘)(?=\\s|$)/);
+      if (pasteMatch) {
+        const tok = pasteMatch[1];
+        const pasteCol = scanFrom + pasteMatch.index + pasteMatch[0].indexOf(tok);
+        keys.paste = centerOf(pasteCol, tok.length);
+        paste = { label: tok };
+        scanFrom = pasteCol + tok.length;
+      }
+      const rest = line.slice(scanFrom).trim();
       if (rest.length > 0) {
-        const subCol = line.indexOf(rest, afterPal);
+        const subCol = line.indexOf(rest, scanFrom);
         if (subCol >= 0) {
           keys.submit = centerOf(subCol, rest.length);
           const subStyle = styleAt(subCol);
@@ -492,6 +503,7 @@ class Page {
         esc: escStyle,
         ctrl: classify(cols.ctrl),
         alt: classify(cols.alt),
+        paste,
         submit,
         line: line.trimEnd(),
       };
@@ -1470,7 +1482,7 @@ if (part("viewport")) {
   const fldAuto = await page.fieldState();
   ok("coarse pointer draws grid key bar above 3 Message with invisible overlay #field (0 px flex height)",
     coarse === true && !kbAuto.hasHtml && kbAuto.visible === true && kbAuto.aboveComposer &&
-    fldAuto.visible === true && fldAuto.overlay === true && fldAuto.opacity === "0" &&
+    fldAuto.visible === true && fldAuto.overlay === true && fldAuto.opacity === "0.01" &&
     Math.abs(full.term.bottom - full.bodyBottom) < 1.5 && fits(full),
     `coarse=${coarse}, ${sizeNote(full)}, keybarRow=${kbAuto.row}, opacity=${fldAuto.opacity}`);
 
@@ -1694,8 +1706,8 @@ if (part("field")) {
   const g = await phone.waitGeometry((x) => x.rows > 25 && fits(x));
   const initial = await phone.fieldState();
   const initialKb = await phone.keybarState();
-  ok("phone uses invisible overlay #field (opacity 0, 16 px, no unsolicited focus) and grid key bar with muted Send",
-    initial.visible && initial.overlay && initial.opacity === "0" && initial.pointerEvents === "none" &&
+  ok("phone uses invisible overlay #field (opacity 0.01, 16 px, no unsolicited focus) and grid key bar with muted Send",
+    initial.visible && initial.overlay && initial.opacity === "0.01" && initial.pointerEvents === "none" &&
     initial.ta?.fontSize === "16px" && initial.ta?.enterHint === "enter" &&
     initial.activeId !== "field-text" && initial.send?.visible === false &&
     initialKb.visible && initialKb.aboveComposer &&
@@ -2221,6 +2233,49 @@ if (part("field")) {
   ok("Login screen (phone): 40-char Homeserver scrolls with caret and shows leading ellipsis",
     longHome.hasEllipsis && longHome.showsEnd && longHome.hasLineClass,
     `row=${JSON.stringify(longHome.row)}, lineClass=${longHome.hasLineClass}`);
+
+  // Task 144 item 2 & 8(b): focused `.mr-field-line` keeps `pointer-events: none` (and
+  // `#field.mr-field-overlay` uses `opacity: 0.01` for iOS edit-menu visibility), so a tap
+  // past the leading `…` goes through `#term` -> `LineEdit::place()` -> `setSelectionRange`
+  // onto the exact tapped grapheme.
+  const fullAddr = "https://local-homeserver.example.org:443";
+  const tapSpec = await phone.eval(`(() => {
+    const f = document.getElementById('field');
+    const st = f ? getComputedStyle(f) : null;
+    const rows = [...document.querySelectorAll('#term_ratzilla_grid pre')];
+    const rowIdx = rows.findIndex((p) => p.textContent.includes('Homeserver') && p.textContent.includes('…'));
+    if (rowIdx < 0) return { ok: false };
+    const cells = [...rows[rowIdx].children];
+    const line = cells.map((s) => s.textContent || ' ').join('');
+    const ellCol = line.indexOf('…');
+    const targetSub = 'example.org';
+    const subCol = line.indexOf(targetSub, ellCol + 1);
+    if (ellCol < 0 || subCol < 0) return { ok: false, line };
+    // Tap the 'x' inside 'example.org' (subCol + 1).
+    const tapCol = subCol + 1;
+    const rect = cells[tapCol].getBoundingClientRect();
+    return {
+      ok: true,
+      pointerEvents: st?.pointerEvents ?? '',
+      opacity: st?.opacity ?? '',
+      x: (rect.left + rect.right) / 2,
+      y: (rect.top + rect.bottom) / 2,
+      tapCol,
+      ellCol,
+    };
+  })()`);
+  let tappedCaret = -1;
+  const expectedCaret = fullAddr.indexOf("example.org") + 1;
+  if (tapSpec.ok) {
+    await phone.tap(tapSpec.x, tapSpec.y, 26);
+    await sleep(120);
+    tappedCaret = await phone.eval("document.getElementById('field-text')?.selectionStart ?? -1");
+  }
+  ok("Login screen (phone): focused .mr-field-line keeps pointer-events:none, opacity 0.01, and tap past leading ellipsis lands on exact grapheme",
+    tapSpec.ok && tapSpec.pointerEvents === "none" && Number(tapSpec.opacity) > 0 &&
+    Math.abs(Number(tapSpec.opacity) - 0.01) < 0.005 && tappedCaret === expectedCaret,
+    `pe=${tapSpec.pointerEvents}, op=${tapSpec.opacity}, caret=${tappedCaret}/${expectedCaret}`);
+
   const loginFieldPt = await phone.find("Username");
   if (loginFieldPt) {
     await phone.tap(loginFieldPt[0] + g.cellW * 10, loginFieldPt[1], 17);
@@ -2235,6 +2290,23 @@ if (part("field")) {
   const onPass = await phone.fieldState();
   const passErr = boxErr(onPass.rect, await loginFieldCells("Password"));
   const passKb = await phone.keybarState();
+  // Task 144 item 8(a): Paste key on phone key bar reads clipboard inside the tap gesture
+  // and pastes into the focused secret field (#field-secret).
+  await send("Browser.grantPermissions", {
+    permissions: ["clipboardReadWrite", "clipboardSanitizedWrite"],
+    origin: new URL(pageUrl).origin,
+    browserContextId: phone.browserContextId,
+  });
+  secret("pw-bar-paste-smoke");
+  await phone.eval("navigator.clipboard.writeText('pw-bar-paste-smoke')");
+  await phone.pressBar("paste", 27);
+  await sleep(150);
+  const passPasted = await phone.eval("document.getElementById('field-secret')?.value ?? ''");
+  ok("Login screen (phone): key bar Paste key pastes clipboard text into Password secret field",
+    passKb.paste?.label === "Paste" && passPasted === "pw-bar-paste-smoke",
+    `pasteKey=${passKb.paste?.label}, matched=${passPasted === "pw-bar-paste-smoke"}`);
+  await phone.key("u", "KeyU", 85, 2); // Ctrl-U clears before existing typing check
+  await sleep(80);
   secret("pw-smoke-field-test");
   await phone.cmd("Input.insertText", { text: "pw-smoke-field-test" });
   await sleep(100);
@@ -2972,6 +3044,110 @@ if (sessionUrl && part("session")) {
       }
     }
     await page.waitText("Log in to Matrix", 60000);
+
+    // Task 144 item 8(a): Recovery key field on a phone — tapping the key bar's Paste key
+    // with clipboard permission granted pastes the recovery key into #field-secret.
+    const bobUserId = bobLogin.data?.user_id ?? "";
+    let setFakeRecKey = false;
+    if (bobToken && bobUserId) {
+      const encBob = encodeURIComponent(bobUserId);
+      const prevRec = await cs("GET", `/_matrix/client/v3/user/${encBob}/account_data/m.secret_storage.default_key`, bobToken);
+      if (!prevRec.data?.key) {
+        const putRes = await cs("PUT", `/_matrix/client/v3/user/${encBob}/account_data/m.secret_storage.default_key`, bobToken, {
+          key: "smoke-task144-rec-key",
+        });
+        setFakeRecKey = putRes.ok;
+      }
+    }
+    const recPhone = await Page.open("phone-recovery-paste", null, 390, 844);
+    try {
+      await recPhone.cmd("Emulation.setTouchEmulationEnabled", { enabled: true, configuration: "mobile", maxTouchPoints: 2 });
+      await recPhone.size(390, 844, true);
+      await send("Browser.grantPermissions", {
+        permissions: ["clipboardReadWrite", "clipboardSanitizedWrite"],
+        origin: new URL(sessionUrl).origin,
+        browserContextId: recPhone.browserContextId,
+      });
+      await recPhone.navigate(sessionUrl);
+      await recPhone.waitText("Log in to Matrix", 20000);
+      await recPhone.clearField();
+      await recPhone.type(homeserver);
+      await recPhone.key("Tab", "Tab", 9);
+      await recPhone.type("bob");
+      await recPhone.key("Tab", "Tab", 9);
+      await recPhone.type("bobpass");
+      await recPhone.key("Enter", "Enter", 13);
+      const bobReady = await recPhone.waitFor(
+        (t) => (t.includes("Unlock encrypted history") || t.includes("● synced"))
+          && !t.includes("Log in to Matrix") && !t.includes("Re-authenticate"),
+        "bob synced or recovery prompt on phone",
+        60000,
+      );
+      if (bobReady) {
+        let openedRecovery = await recPhone.waitFor(
+          (t) => t.includes("Unlock encrypted history") && t.includes("Recovery key"),
+          "recovery key modal",
+          15000,
+        );
+        if (!openedRecovery) {
+          await recPhone.pressBar("palette", 40);
+          await recPhone.waitText("Command palette", 10000);
+          await recPhone.type("Key backup");
+          await recPhone.key("Enter", "Enter", 13);
+          await recPhone.waitText("Key backup and recovery", 10000);
+          const enterKeyPt = await recPhone.find("Enter recovery key");
+          if (enterKeyPt) await recPhone.tap(enterKeyPt[0], enterKeyPt[1], 41);
+          openedRecovery = await recPhone.waitFor(
+            (t) => t.includes("Unlock encrypted history") && t.includes("Recovery key"),
+            "recovery key modal via Key backup",
+            5000,
+          );
+        }
+        const recKb = await recPhone.keybarState();
+        const sampleKey = "EsTx 1234 ABCD EFGH";
+        secret(sampleKey);
+        let pastedVal = "";
+        let gridHasKey = false;
+        if (openedRecovery && recKb.keys?.paste) {
+          await recPhone.eval(`navigator.clipboard.writeText(${JSON.stringify(sampleKey)})`);
+          await recPhone.pressBar("paste", 42);
+          await sleep(200);
+          pastedVal = await recPhone.eval("document.getElementById('field-secret')?.value ?? ''");
+          gridHasKey = (await recPhone.text()).includes("1234 ABCD EFGH");
+        }
+        ok("phone Recovery key (Task 144 item 8): Paste key reads clipboard and fills Recovery key field",
+          openedRecovery && recKb.paste?.label === "Paste" && pastedVal === sampleKey && gridHasKey,
+          `opened=${openedRecovery}, pasteKey=${recKb.paste?.label}, secretMatched=${pastedVal === sampleKey}, gridHasKey=${gridHasKey}`);
+        await recPhone.pressBar("esc", 43);
+        await sleep(150);
+        await recPhone.eval("window.__recLogout = 1");
+        await recPhone.pressBar("palette", 44);
+        await recPhone.waitText("Command palette", 10000);
+        await recPhone.type("log out");
+        await sleep(250);
+        await recPhone.pressBar("submit", 45);
+        await sleep(250);
+        await recPhone.key("Enter", "Enter", 13);
+        await sleep(250);
+        await recPhone.key("Enter", "Enter", 13);
+        for (let i = 0; i < 150; i++) {
+          await sleep(100);
+          if ((await recPhone.eval("document.readyState === 'complete' && window.__recLogout === undefined").catch(() => false)) === true) {
+            break;
+          }
+        }
+        await recPhone.waitText("Log in to Matrix", 30000);
+      } else {
+        ok("phone Recovery key (Task 144 item 8): Paste key reads clipboard and fills Recovery key field",
+          false, "bob failed to sync");
+      }
+    } finally {
+      await recPhone.close();
+      if (setFakeRecKey && bobToken && bobUserId) {
+        const encBob = encodeURIComponent(bobUserId);
+        await cs("PUT", `/_matrix/client/v3/user/${encBob}/account_data/m.secret_storage.default_key`, bobToken, {}).catch(() => {});
+      }
+    }
   } finally {
     if (step12Room) {
       const encRoom = encodeURIComponent(step12Room);

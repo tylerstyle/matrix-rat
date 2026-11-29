@@ -715,6 +715,7 @@ impl Shell {
         let mut latch = self.latch();
         let had_bar_modifier = latch.is_active();
         let kind = self.field.active_kind().unwrap_or(TextKind::Line);
+        let completion_open = self.app.try_borrow().is_ok_and(|app| app.completion_open());
         let mut hw = self.hardware_keyboard.get();
         let action = field::route_field_key(
             down,
@@ -722,6 +723,7 @@ impl Shell {
             kind,
             self.field.is_composing(),
             self.coarse_pointer.get(),
+            completion_open,
             &mut hw,
         );
         self.hardware_keyboard.set(hw);
@@ -731,7 +733,8 @@ impl Shell {
 
     /// Handles a `beforeinput` event inside `#field-text` or `#field-secret`: joins
     /// step 14's Ctrl/Alt latch and turns soft-keyboard line breaks into `Submit` on
-    /// single-line / secret fields. Returns `(action, had_bar_modifier)`.
+    /// single-line / secret fields (or `Enter` to accept an open completion popup).
+    /// Returns `(action, had_bar_modifier)`.
     pub(crate) fn handle_field_beforeinput(
         &self,
         input_type: &str,
@@ -740,12 +743,14 @@ impl Shell {
         let mut latch = self.latch();
         let had_bar_modifier = latch.is_active();
         let kind = self.field.active_kind().unwrap_or(TextKind::Line);
+        let completion_open = self.app.try_borrow().is_ok_and(|app| app.completion_open());
         let action = field::beforeinput_action(
             input_type,
             data,
             &mut latch,
             kind,
             self.field.is_composing(),
+            completion_open,
         );
         self.set_latch(latch);
         (action, had_bar_modifier)
@@ -826,7 +831,7 @@ impl Shell {
         let event = latch.press_bar(key);
         self.set_latch(latch);
         if let Some(event) = event {
-            let gesture = if key == BarKey::Submit {
+            let gesture = if matches!(key, BarKey::Submit | BarKey::Paste) {
                 GestureFocus::Preserve
             } else {
                 GestureFocus::Gesture {

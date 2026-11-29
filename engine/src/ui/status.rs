@@ -21,6 +21,8 @@ struct FullWidthToast {
     lines: Vec<String>,
     /// Row index (`0` or `1`) where the `" Open → "` pill is placed, if any.
     pill_row: Option<usize>,
+    /// Whether the toast text was truncated with `…` and should open a detail popup when tapped.
+    truncated: bool,
 }
 
 /// Layout for a status-line notice (verification/encryption alert, recording, DND, due
@@ -134,11 +136,14 @@ fn full_width_toast(app: &App, area_width: u16, max_rows: u16) -> Option<FullWid
         } else {
             0
         };
-        let line0 = truncate(text, full.saturating_sub(pad + pill_space).max(1));
+        let line_budget = full.saturating_sub(pad + pill_space).max(1);
+        let line0 = truncate(text, line_budget);
+        let truncated = width(text) > line_budget;
         let pill_row = (open_room && width(&line0) + pad + pill_w <= full).then_some(0);
         return Some(FullWidthToast {
             lines: vec![line0],
             pill_row,
+            truncated,
         });
     }
 
@@ -148,17 +153,20 @@ fn full_width_toast(app: &App, area_width: u16, max_rows: u16) -> Option<FullWid
             return Some(FullWidthToast {
                 lines: vec![line0],
                 pill_row: None,
+                truncated: false,
             });
         }
         if width(&line0) + pad + pill_w <= full {
             return Some(FullWidthToast {
                 lines: vec![line0],
                 pill_row: Some(0),
+                truncated: false,
             });
         }
         return Some(FullWidthToast {
             lines: vec![line0, String::new()],
             pill_row: Some(1),
+            truncated: false,
         });
     }
 
@@ -169,11 +177,14 @@ fn full_width_toast(app: &App, area_width: u16, max_rows: u16) -> Option<FullWid
     } else {
         0
     };
-    let line1 = truncate(&rest, full.saturating_sub(pad + row1_pill_space).max(1));
+    let line1_budget = full.saturating_sub(pad + row1_pill_space).max(1);
+    let line1 = truncate(&rest, line1_budget);
+    let truncated = width(&rest) > line1_budget;
     let pill_row = (open_room && width(&line1) + pad + pill_w <= full).then_some(1);
     Some(FullWidthToast {
         lines: vec![line0, line1],
         pill_row,
+        truncated,
     })
 }
 
@@ -301,9 +312,12 @@ fn full_width_notice(app: &App, area_width: u16, max_rows: u16) -> Option<FullWi
 }
 
 /// How many rows the status bar needs at `(area_width, area_height)`: normally `1`, or `2`
-/// when a toast or status-line notice does not fit on one full row and wraps to a second row.
+/// on desktop/terminal when a toast or status-line notice does not fit on one full row and
+/// wraps to a second row. On the phone layout (`app.key_bar`) the status line never grows,
+/// keeping the composer and Send thumb target stationary (overflowing toasts truncate with
+/// `…` and show the full text in a small popup when tapped).
 pub fn height(app: &App, area_width: u16, area_height: u16) -> u16 {
-    if area_height < 5 {
+    if app.key_bar || area_height < 5 {
         return 1;
     }
     if let Some(layout) = full_width_toast(app, area_width, 2) {
@@ -344,6 +358,11 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
                 };
                 used = width(&text) as u16;
                 spans.push(Span::styled(text, toast_style));
+                if layout.truncated && used > 0 {
+                    let hit_w = used.min(area.width);
+                    app.hits
+                        .add(Rect::new(area.x, y, hit_w, 1), HitId::ToastDetails);
+                }
             }
             if layout.pill_row == Some(idx) {
                 let gap = u16::from(used > 0);
