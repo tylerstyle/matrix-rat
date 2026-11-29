@@ -751,7 +751,7 @@ fn user_search_rows(frame: &mut Frame, app: &mut App, theme: &Theme, inner: Rect
             && let Some(url) = &person.avatar
         {
             let cells = Rect::new(r.x + 2, r.y, 2, 1);
-            let avatar = Avatar::whole(cells);
+            let avatar = Avatar::user(cells);
             draw_avatar(frame, &mut app.images, theme, url, avatar, false);
         }
     }
@@ -2639,7 +2639,9 @@ fn draw_picture_subview(
     if let Some(url) = avatar_url.as_deref()
         && tile_rect.width >= 2
     {
-        let avatar = Avatar::whole(tile_rect);
+        let direct = info.details.as_ref().is_some_and(|d| d.direct)
+            || info.kind == crate::model::RoomKind::Person;
+        let avatar = Avatar::whole(tile_rect, crate::images::AvatarKind::from_direct(direct));
         draw_avatar(frame, &mut app.images, theme, url, avatar, false);
     }
 

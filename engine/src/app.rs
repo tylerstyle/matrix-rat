@@ -1103,6 +1103,18 @@ impl App {
         self.pending_copy.take()
     }
 
+    /// Avatar pictures placed over cells during the last [`draw`](crate::ui::draw) frame
+    /// (browser graphics mode only; always empty on the terminal).
+    pub fn avatar_placements(&self) -> &[crate::images::AvatarPlacement] {
+        self.images.avatar_placements()
+    }
+
+    /// Decoded RGBA8 pixels `(width, height, rgba_bytes)` for an active browser avatar
+    /// `id` from [`Self::avatar_placements`], or `None` if evicted or unknown.
+    pub fn avatar_rgba(&self, id: u64) -> Option<(u32, u32, &[u8])> {
+        self.images.avatar_rgba(id)
+    }
+
     /// The shell could not open a link (the browser opens only web and mail links).
     pub fn on_open_refused(&mut self) {
         self.show_toast("This link cannot be opened here");

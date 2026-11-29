@@ -3,9 +3,7 @@
 
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Rect};
-#[cfg(not(target_family = "wasm"))]
-use ratatui::style::Color;
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear};
 #[cfg(not(target_family = "wasm"))]
@@ -13,7 +11,7 @@ use ratatui_image::sliced::{SignedPosition, SlicedImage, SlicedProtocol};
 
 use super::hit::HitId;
 use crate::app::App;
-use crate::images::{Encoded, ImageStore, ViewerContent, fit_cells, human_size};
+use crate::images::{AvatarKind, Encoded, ImageStore, ViewerContent, fit_cells, human_size};
 use crate::model::ImageInfo;
 use crate::text::{truncate, width};
 use crate::theme::{Role, Theme};
@@ -92,15 +90,72 @@ pub struct Avatar {
     pub skip: u16,
     /// Size of the whole picture in cells: it is made for that size.
     pub size: (u16, u16),
+    /// User (circular) vs room/space (rounded square) in the browser overlay.
+    pub kind: AvatarKind,
+    /// Explicit background colour to expose around rounded corners in the browser when
+    /// the adjacent cell is not the surrounding surface (e.g. an unread badge in the
+    /// rooms bar). `None` samples the gap cell next to `area`.
+    pub bg: Option<Color>,
 }
 
 impl Avatar {
     /// All of the picture, in `area`.
-    pub fn whole(area: Rect) -> Self {
+    pub fn whole(area: Rect, kind: AvatarKind) -> Self {
         Self {
             area,
             skip: 0,
             size: (area.width, area.height),
+            kind,
+            bg: None,
+        }
+    }
+
+    /// A whole user picture, in `area`.
+    pub fn user(area: Rect) -> Self {
+        Self::whole(area, AvatarKind::User)
+    }
+
+    /// Overrides the background colour exposed around rounded browser avatars.
+    pub fn with_bg(mut self, bg: Option<Color>) -> Self {
+        self.bg = bg;
+        self
+    }
+}
+
+/// Clears the coloured initial tile beneath a placed browser avatar so the row's,
+/// bar's, or modal's real background shows cleanly around rounded corners and behind
+/// transparent avatar pixels without leaving the bold initial letter visible.
+fn clear_browser_avatar_cells(
+    frame: &mut Frame,
+    theme: &Theme,
+    area: Rect,
+    explicit_bg: Option<Color>,
+) {
+    let frame_area = frame.area();
+    let fallback_bg = theme.style(Role::Text).bg;
+    let buffer = frame.buffer_mut();
+    for y in area.top()..area.bottom() {
+        let row_bg = explicit_bg
+            .or_else(|| {
+                if area.right() < frame_area.right() {
+                    buffer.cell((area.right(), y)).map(|c| c.bg)
+                } else if area.left() > frame_area.left() {
+                    buffer.cell((area.left() - 1, y)).map(|c| c.bg)
+                } else {
+                    fallback_bg
+                }
+            })
+            .or(fallback_bg);
+        let style = match row_bg {
+            Some(bg) => Style::new().bg(bg),
+            None => Style::new(),
+        };
+        for x in area.left()..area.right() {
+            if let Some(cell) = buffer.cell_mut((x, y)) {
+                cell.set_symbol(" ");
+                cell.set_style(style);
+                cell.modifier = Modifier::empty();
+            }
         }
     }
 }
@@ -115,7 +170,19 @@ pub fn draw_avatar(
     avatar: Avatar,
     covered: bool,
 ) {
-    let Avatar { area, skip, size } = avatar;
+    let Avatar {
+        area,
+        skip,
+        size,
+        kind,
+        bg,
+    } = avatar;
+    if images.browser_avatars() {
+        if images.place_avatar(url, area, skip, size.1, kind, covered) {
+            clear_browser_avatar_cells(frame, theme, area, bg);
+        }
+        return;
+    }
     let Some(encoded) = images.avatar(url, size, covered) else {
         return;
     };
@@ -467,5 +534,146 @@ mod tests {
             assert_eq!(draw_twice(&mut terminal, &mut images, &info, at), 0);
             assert!(images.cleanup_sequence(false).is_empty());
         }
+    }
+
+    #[test]
+    fn browser_draw_places_room_user_composer_modal_avatars_and_hides_under_overlays() {
+        use crate::action::Action;
+        use crate::images::AvatarKind;
+        use crate::matrix::{MatrixEvent, OwnProfile};
+        use crate::model::RoomKind;
+        use crate::platform::Platform;
+
+        let mut app = App::demo();
+        app.set_platform(Platform::Browser);
+
+        const ROOM_URL: &str = "mxc://example.org/group-room";
+        const USER_URL: &str = "mxc://example.org/dm-person";
+        const OWN_URL: &str = "mxc://example.org/own-avatar";
+
+        // Assign avatars to a group room, a direct chat (Person), and own profile.
+        let room_idx = app
+            .rooms
+            .iter()
+            .position(|r| !r.direct && r.kind != RoomKind::Person)
+            .expect("demo has a group room");
+        let dm_idx = app
+            .rooms
+            .iter()
+            .position(|r| r.direct || r.kind == RoomKind::Person)
+            .expect("demo has a direct chat");
+        app.rooms[room_idx].avatar = Some(ROOM_URL.into());
+        app.rooms[dm_idx].avatar = Some(USER_URL.into());
+        app.own_profile = Some(OwnProfile {
+            display_name: Some("Alice".into()),
+            avatar: Some(OWN_URL.into()),
+            ..OwnProfile::default()
+        });
+
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+
+        // First draw queues avatar downloads; initial tiles remain intact in the grid.
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        assert!(app.avatar_placements().is_empty());
+        let queued = app.images.take_avatar_requests();
+        assert!(queued.contains(&ROOM_URL.to_owned()), "{queued:?}");
+        assert!(queued.contains(&USER_URL.to_owned()), "{queued:?}");
+        assert!(queued.contains(&OWN_URL.to_owned()), "{queued:?}");
+
+        // Deliver decoded avatars through the normal MatrixEvent path.
+        for url in [ROOM_URL, USER_URL, OWN_URL] {
+            app.on_matrix(MatrixEvent::Avatar {
+                url: url.into(),
+                result: Ok(decoded(96, 96)),
+            });
+        }
+
+        // Second draw places all three avatars with the right shapes and clears their tiles.
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        let placements = app.avatar_placements().to_vec();
+        assert_eq!(placements.len(), 3, "{placements:?}");
+        let room_p = placements
+            .iter()
+            .find(|p| p.kind == AvatarKind::Room)
+            .expect("group room placement");
+        assert_eq!((room_p.width, room_p.height), (2, 1));
+        assert_eq!(
+            placements
+                .iter()
+                .filter(|p| p.kind == AvatarKind::User)
+                .count(),
+            2
+        );
+        // Placed tile cells are cleared to spaces so rounded corners do not show the bold
+        // initial underneath.
+        let buf = terminal.backend().buffer();
+        for p in &placements {
+            for x in p.x..p.x + p.width {
+                assert_eq!(buf[(x, p.y)].symbol(), " ");
+            }
+        }
+
+        // Help hides every background placement.
+        app.perform(Action::ToggleHelp);
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        assert!(app.avatar_placements().is_empty());
+        app.perform(Action::ToggleHelp);
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        assert_eq!(app.avatar_placements().len(), 3);
+
+        // Picture viewer hides every background placement and restores them when closed.
+        app.images.open_viewer(&remote_image(
+            "mxc://example.org/viewer-pic",
+            Some((64, 64)),
+        ));
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        assert!(app.avatar_placements().is_empty());
+        app.images.close_viewer();
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        assert_eq!(app.avatar_placements().len(), 3);
+
+        // Settings modal hides every background placement.
+        app.perform(Action::OpenSettings);
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        assert!(app.avatar_placements().is_empty());
+        app.modal = None;
+
+        // OwnProfile modal hides background placements but places its OWN user avatar.
+        app.perform(Action::Setting(crate::modal::Setting::Profile));
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        let modal_placements = app.avatar_placements().to_vec();
+        assert_eq!(modal_placements.len(), 1, "{modal_placements:?}");
+        assert_eq!(modal_placements[0].kind, AvatarKind::User);
+        app.modal = None;
+
+        // With room previews on, sidebar avatars span 4×2 cells.
+        app.room_previews = true;
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        let preview_room = app
+            .avatar_placements()
+            .iter()
+            .find(|p| p.kind == AvatarKind::Room)
+            .expect("room preview placement");
+        assert_eq!((preview_room.width, preview_room.height), (4, 2));
+        assert_eq!(preview_room.total_rows, 2);
+        assert_eq!(preview_room.skip, 0);
     }
 }

@@ -13,6 +13,7 @@ use image::DynamicImage;
 use image::RgbaImage;
 #[cfg(not(target_family = "wasm"))]
 use image::imageops::FilterType;
+use ratatui::layout::Rect;
 #[cfg(not(target_family = "wasm"))]
 use ratatui::layout::Size;
 #[cfg(not(target_family = "wasm"))]
@@ -391,6 +392,51 @@ fn retry_wait(failures: u32) -> Duration {
         .min(RETRY_MAX)
 }
 
+/// Shape of an avatar picture in the browser overlay: users are circular, rooms and
+/// spaces are rounded squares.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AvatarKind {
+    User,
+    Room,
+}
+
+impl AvatarKind {
+    /// `User` for direct chats (`m.direct` or `RoomKind::Person`), `Room` otherwise.
+    pub const fn from_direct(direct: bool) -> Self {
+        if direct { Self::User } else { Self::Room }
+    }
+}
+
+/// One avatar picture placed over ratatui cells during the current browser frame.
+/// Identifies the decoded picture by an opaque numeric `id` (never a `mxc://` URI).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AvatarPlacement {
+    /// Opaque monotonic identifier for the cached avatar entry; changes if evicted and
+    /// fetched again.
+    pub id: u64,
+    /// Leftmost column of the visible cell rectangle on the grid.
+    pub x: u16,
+    /// Topmost row of the visible cell rectangle on the grid.
+    pub y: u16,
+    /// Width of the visible cell rectangle in columns.
+    pub width: u16,
+    /// Height of the visible cell rectangle in rows.
+    pub height: u16,
+    /// Rows of the whole avatar scrolled out above `y` (0 unless vertically clipped).
+    pub skip: u16,
+    /// Height of the whole unclipped avatar in cells (1 for 2×1 tiles, 2 for 4×2 tiles).
+    pub total_rows: u16,
+    /// User (circular) vs room/space (rounded square).
+    pub kind: AvatarKind,
+}
+
+impl AvatarPlacement {
+    /// The visible cell rectangle as a ratatui [`Rect`].
+    pub(crate) const fn rect(self) -> Rect {
+        Rect::new(self.x, self.y, self.width, self.height)
+    }
+}
+
 enum SmallState {
     Loading {
         since: Instant,
@@ -401,6 +447,8 @@ enum SmallState {
         retry_at: Instant,
     },
     Ready {
+        /// Opaque monotonic identifier for browser avatar placements (`0` for emotes).
+        id: u64,
         pixels: Pixels,
         /// One for each size it is drawn at, the one drawn last at the end. A custom
         /// emoji has the one size; a room picture can have more.
@@ -435,6 +483,15 @@ pub struct ImageStore {
     /// limit, apart from the pictures in messages.
     avatars: HashMap<String, Small>,
     avatar_requests: Vec<String>,
+    /// Monotonic non-zero id assigned to each decoded avatar for browser placements.
+    next_avatar_id: u64,
+    /// Active decoded RGBA8 avatar pixels indexed by opaque `id`, cleared on eviction
+    /// and [`ImageStore::clear`].
+    avatar_by_id: HashMap<u64, Pixels>,
+    /// Browser avatar placements recorded during the current frame (empty on terminal).
+    avatar_placements: Vec<AvatarPlacement>,
+    /// Whether browser avatar placements are enabled when running on [`Platform::Browser`].
+    browser_avatars_enabled: bool,
     /// Custom emoji pictures by their `mxc://` address, with a limit of their own.
     emotes: HashMap<String, Small>,
     emote_requests: Vec<String>,
@@ -463,6 +520,7 @@ impl std::fmt::Debug for ImageStore {
         f.debug_struct("ImageStore")
             .field("graphics", &self.graphics)
             .field("entries", &self.entries.len())
+            .field("avatar_placements", &self.avatar_placements.len())
             .field("viewer", &self.viewer.is_some())
             .finish_non_exhaustive()
     }
@@ -497,6 +555,10 @@ impl ImageStore {
             encoder: None,
             avatars: HashMap::new(),
             avatar_requests: Vec::new(),
+            next_avatar_id: 1,
+            avatar_by_id: HashMap::new(),
+            avatar_placements: Vec::new(),
+            browser_avatars_enabled: true,
             emotes: HashMap::new(),
             emote_requests: Vec::new(),
             emote_rev: 0,
@@ -518,6 +580,25 @@ impl ImageStore {
 
     pub(crate) fn is_kitty(&self) -> bool {
         matches!(self.graphics.protocol, Some(Protocol::Kitty { .. }))
+    }
+
+    /// Whether avatars are placed for the browser's `<canvas>` overlay instead of encoded
+    /// as kitty escape sequences.
+    pub fn browser_avatars(&self) -> bool {
+        self.enabled()
+            && self.platform.is_browser()
+            && !self.is_kitty()
+            && self.browser_avatars_enabled
+    }
+
+    /// Enables or disables browser `<canvas>` avatar placements (default: enabled on
+    /// [`Platform::Browser`]). Used by tests and the CPU-throttled benchmark.
+    #[cfg(any(test, feature = "bench-pictures"))]
+    pub fn set_browser_avatars(&mut self, enabled: bool) {
+        self.browser_avatars_enabled = enabled;
+        if !enabled {
+            self.avatar_placements.clear();
+        }
     }
 
     /// Limits how many inline pictures may be encoded in a single frame (`None` for
@@ -594,6 +675,7 @@ impl ImageStore {
         self.animating = false;
         self.unverified.clear();
         self.encoded_this_frame = 0;
+        self.avatar_placements.clear();
     }
 
     /// Advances the loading indicator. True if one is on screen, so a redraw is due.
@@ -730,6 +812,8 @@ impl ImageStore {
         self.unverified.clear();
         self.avatars.clear();
         self.avatar_requests.clear();
+        self.avatar_by_id.clear();
+        self.avatar_placements.clear();
         self.emotes.clear();
         self.emote_requests.clear();
         self.emotes_painted_over.clear();
@@ -749,14 +833,20 @@ impl ImageStore {
             let state = SmallState::Loading {
                 since: Instant::now(),
             };
-            self.avatars.insert(
+            if let Some(Small {
+                state: SmallState::Ready { id, encoded, .. },
+                ..
+            }) = self.avatars.insert(
                 url.to_owned(),
                 Small {
                     state,
                     used: self.frame,
                     failures: 0,
                 },
-            );
+            ) {
+                self.avatar_by_id.remove(&id);
+                Self::discard(&mut self.garbage, encoded);
+            }
             self.avatar_requests.push(url.to_owned());
             self.evict_avatars();
         }
@@ -804,7 +894,10 @@ impl ImageStore {
         };
         let avatar = self.avatars.get_mut(url)?;
         avatar.used = frame;
-        let SmallState::Ready { pixels, encoded } = &mut avatar.state else {
+        let SmallState::Ready {
+            pixels, encoded, ..
+        } = &mut avatar.state
+        else {
             return None;
         };
         if missing {
@@ -833,6 +926,68 @@ impl ImageStore {
             .filter(|encoded| encoded.shown || !covered)
     }
 
+    /// Records an avatar placement for the current browser frame instead of encoding
+    /// kitty sequences, using the exact same download/decode/eviction path as kitty.
+    /// Returns `true` when the avatar is decoded and placed (not loading, failed, or
+    /// covered), so the caller can clear the underlying initial tile.
+    pub fn place_avatar(
+        &mut self,
+        url: &str,
+        area: Rect,
+        skip: u16,
+        total_rows: u16,
+        kind: AvatarKind,
+        covered: bool,
+    ) -> bool {
+        if !self.browser_avatars() || area.width == 0 || area.height == 0 {
+            return false;
+        }
+        let frame = self.frame;
+        if self.queue_avatar_if_needed(url) {
+            return false;
+        }
+        let Some(avatar) = self.avatars.get_mut(url) else {
+            return false;
+        };
+        avatar.used = frame;
+        if covered {
+            return false;
+        }
+        let SmallState::Ready { id, .. } = avatar.state else {
+            return false;
+        };
+        self.avatar_placements.push(AvatarPlacement {
+            id,
+            x: area.x,
+            y: area.y,
+            width: area.width,
+            height: area.height,
+            skip,
+            total_rows: total_rows.max(area.height),
+            kind,
+        });
+        true
+    }
+
+    /// Drops browser avatar placements intersecting `rect` (e.g. a completion popup drawn
+    /// over the sidebar or composer border later in the frame).
+    pub fn occlude_avatars(&mut self, rect: Rect) {
+        self.avatar_placements
+            .retain(|p| !p.rect().intersects(rect));
+    }
+
+    /// Browser avatar placements recorded during the last frame (empty on the terminal).
+    pub fn avatar_placements(&self) -> &[AvatarPlacement] {
+        &self.avatar_placements
+    }
+
+    /// Decoded RGBA8 pixels `(width, height, rgba_bytes)` for an active browser avatar
+    /// `id`, or `None` if evicted or unknown.
+    pub fn avatar_rgba(&self, id: u64) -> Option<(u32, u32, &[u8])> {
+        let img = self.avatar_by_id.get(&id)?.as_rgba8()?;
+        Some((img.width(), img.height(), img.as_raw()))
+    }
+
     /// The addresses asked for since the last call, for the worker.
     pub fn take_avatar_requests(&mut self) -> Vec<String> {
         std::mem::take(&mut self.avatar_requests)
@@ -849,11 +1004,21 @@ impl ImageStore {
         }
         match result {
             Ok(decoded) => {
+                // Keep one RGBA8 pixel format so browser `avatar_rgba()` is zero-copy.
+                let pixels = if decoded.pixels.as_rgba8().is_some() {
+                    decoded.pixels
+                } else {
+                    Arc::new(DynamicImage::ImageRgba8(decoded.pixels.to_rgba8()))
+                };
+                let id = self.next_avatar_id;
+                self.next_avatar_id = self.next_avatar_id.wrapping_add(1).max(1);
                 avatar.failures = 0;
                 avatar.state = SmallState::Ready {
-                    pixels: decoded.pixels,
+                    id,
+                    pixels: Arc::clone(&pixels),
                     encoded: Vec::new(),
                 };
+                self.avatar_by_id.insert(id, pixels);
             }
             Err(_) => avatar.fail(),
         }
@@ -877,10 +1042,11 @@ impl ImageStore {
                 .map(|(url, _)| url.clone());
             let Some(url) = oldest else { return };
             if let Some(Small {
-                state: SmallState::Ready { encoded, .. },
+                state: SmallState::Ready { id, encoded, .. },
                 ..
             }) = self.avatars.remove(&url)
             {
+                self.avatar_by_id.remove(&id);
                 Self::discard(&mut self.garbage, encoded);
             }
         }
@@ -993,6 +1159,7 @@ impl ImageStore {
                 self.emote_rev += 1;
                 small.failures = 0;
                 small.state = SmallState::Ready {
+                    id: 0,
                     pixels: decoded.pixels,
                     encoded: Vec::new(),
                 };
@@ -1021,7 +1188,10 @@ impl ImageStore {
         };
         let small = self.emotes.get_mut(url)?;
         small.used = frame;
-        let SmallState::Ready { pixels, encoded } = &mut small.state else {
+        let SmallState::Ready {
+            pixels, encoded, ..
+        } = &mut small.state
+        else {
             return None;
         };
         if missing {
@@ -2429,5 +2599,207 @@ mod tests {
         assert_eq!(terminal.take_requests().len(), 1);
         terminal.open_viewer(&huge_no_thumb);
         assert_eq!(terminal.take_requests().len(), 1);
+    }
+
+    #[test]
+    fn browser_avatars_queue_place_cover_evict_and_redact_debug() {
+        let mut store = ImageStore::new(Graphics::halfblocks());
+        // Terminal halfblocks never records browser avatar placements.
+        assert!(!store.browser_avatars());
+        store.begin_frame();
+        assert!(!store.place_avatar(
+            "mxc://example.org/secret-room-avatar",
+            Rect::new(2, 3, 2, 1),
+            0,
+            1,
+            AvatarKind::Room,
+            false,
+        ));
+        assert!(store.avatar_placements().is_empty());
+        assert!(store.take_avatar_requests().is_empty());
+
+        // Switching to Platform::Browser enables browser avatar placements.
+        store.set_platform(Platform::Browser);
+        assert!(store.browser_avatars());
+
+        let room_url = "mxc://example.org/secret-room-avatar";
+        let user_url = "mxc://example.org/secret-user-avatar";
+        let broken_url = "mxc://example.org/broken-avatar";
+
+        // First frame queues fetches and leaves tiles underneath (no placement yet).
+        store.begin_frame();
+        assert!(!store.place_avatar(
+            room_url,
+            Rect::new(2, 3, 2, 1),
+            0,
+            1,
+            AvatarKind::Room,
+            false,
+        ));
+        assert!(!store.place_avatar(
+            user_url,
+            Rect::new(2, 5, 2, 1),
+            0,
+            1,
+            AvatarKind::User,
+            false,
+        ));
+        assert!(!store.place_avatar(
+            broken_url,
+            Rect::new(2, 7, 2, 1),
+            0,
+            1,
+            AvatarKind::Room,
+            false,
+        ));
+        assert!(store.avatar_placements().is_empty());
+        assert_eq!(
+            store.take_avatar_requests(),
+            vec![
+                room_url.to_owned(),
+                user_url.to_owned(),
+                broken_url.to_owned()
+            ]
+        );
+
+        // Deliver two decoded avatars and one failure.
+        store.on_avatar(room_url, Ok(decoded(96, 96)));
+        store.on_avatar(user_url, Ok(decoded(64, 64)));
+        store.on_avatar(broken_url, Err("not found".into()));
+
+        // Next frame places the two ready avatars, never the failed one.
+        store.begin_frame();
+        assert!(store.place_avatar(
+            room_url,
+            Rect::new(2, 3, 2, 1),
+            0,
+            1,
+            AvatarKind::Room,
+            false,
+        ));
+        assert!(store.place_avatar(
+            user_url,
+            Rect::new(2, 5, 2, 1),
+            0,
+            1,
+            AvatarKind::User,
+            false,
+        ));
+        assert!(!store.place_avatar(
+            broken_url,
+            Rect::new(2, 7, 2, 1),
+            0,
+            1,
+            AvatarKind::Room,
+            false,
+        ));
+        assert_eq!(store.avatar_placements().len(), 2);
+        let p_room = store.avatar_placements()[0];
+        let p_user = store.avatar_placements()[1];
+        assert_eq!(p_room.rect(), Rect::new(2, 3, 2, 1));
+        assert_eq!(p_room.kind, AvatarKind::Room);
+        assert_eq!(p_room.skip, 0);
+        assert_eq!(p_room.total_rows, 1);
+        assert_eq!(p_user.rect(), Rect::new(2, 5, 2, 1));
+        assert_eq!(p_user.kind, AvatarKind::User);
+        assert_ne!(p_room.id, p_user.id);
+
+        let (rw, rh, rbytes) = store.avatar_rgba(p_room.id).unwrap();
+        assert_eq!((rw, rh, rbytes.len()), (96, 96, 96 * 96 * 4));
+        let (uw, uh, ubytes) = store.avatar_rgba(p_user.id).unwrap();
+        assert_eq!((uw, uh, ubytes.len()), (64, 64, 64 * 64 * 4));
+
+        // Privacy: Debug of both store and placements never reveals mxc:// URLs.
+        let debug_text = format!("{store:?} {:?}", store.avatar_placements());
+        assert!(!debug_text.contains("mxc://"), "{debug_text}");
+        assert!(!debug_text.contains("secret-"), "{debug_text}");
+
+        // Covered frame suppresses placement while keeping entries cached.
+        store.begin_frame();
+        assert!(!store.place_avatar(
+            room_url,
+            Rect::new(2, 3, 2, 1),
+            0,
+            1,
+            AvatarKind::Room,
+            true,
+        ));
+        assert!(store.avatar_placements().is_empty());
+        assert!(store.avatar_rgba(p_room.id).is_some());
+
+        // Occluding a rectangle drops only intersecting placements.
+        store.begin_frame();
+        assert!(store.place_avatar(
+            room_url,
+            Rect::new(2, 3, 2, 1),
+            0,
+            1,
+            AvatarKind::Room,
+            false,
+        ));
+        assert!(store.place_avatar(
+            user_url,
+            Rect::new(2, 5, 2, 1),
+            0,
+            1,
+            AvatarKind::User,
+            false,
+        ));
+        store.occlude_avatars(Rect::new(0, 2, 10, 2));
+        assert_eq!(store.avatar_placements(), &[p_user]);
+
+        // Eviction drops old entries from `avatar_by_id` too; re-fetching yields a fresh id.
+        let evicted_id = p_room.id;
+        for n in 0..AVATAR_ENTRIES + 10 {
+            store.begin_frame();
+            let filler = format!("mxc://example.org/filler-{n}");
+            let _ = store.place_avatar(
+                &filler,
+                Rect::new(2, 3, 2, 1),
+                0,
+                1,
+                AvatarKind::Room,
+                false,
+            );
+            store.on_avatar(&filler, Ok(decoded(16, 16)));
+        }
+        assert!(store.avatar_rgba(evicted_id).is_none());
+        assert!(store.avatar_by_id.len() <= AVATAR_ENTRIES);
+
+        // Re-fetching the evicted URL allocates a strictly newer id.
+        store.begin_frame();
+        assert!(!store.place_avatar(
+            room_url,
+            Rect::new(2, 3, 2, 1),
+            0,
+            1,
+            AvatarKind::Room,
+            false,
+        ));
+        store.on_avatar(room_url, Ok(decoded(96, 96)));
+        store.begin_frame();
+        assert!(store.place_avatar(
+            room_url,
+            Rect::new(2, 3, 2, 1),
+            0,
+            1,
+            AvatarKind::Room,
+            false,
+        ));
+        let new_id = store.avatar_placements()[0].id;
+        assert!(new_id > evicted_id);
+        assert!(store.avatar_rgba(new_id).is_some());
+
+        // Disabling browser avatars clears active placements immediately.
+        store.set_browser_avatars(false);
+        assert!(!store.browser_avatars());
+        assert!(store.avatar_placements().is_empty());
+        store.set_browser_avatars(true);
+        assert!(store.browser_avatars());
+
+        // `clear()` (logout) wipes placements and cached pixel handles.
+        store.clear();
+        assert!(store.avatar_placements().is_empty());
+        assert!(store.avatar_rgba(new_id).is_none());
     }
 }

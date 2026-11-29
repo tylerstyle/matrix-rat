@@ -37,7 +37,9 @@ pub(crate) use detect::{in_multiplexer, placeholders_broken};
 pub use store::EncodeDone;
 #[cfg(target_family = "wasm")]
 pub use store::SlicedProtocol;
-pub use store::{BROWSER_ENCODE_PER_FRAME, Encoded, ImageStore, ViewerContent};
+pub use store::{
+    AvatarKind, AvatarPlacement, BROWSER_ENCODE_PER_FRAME, Encoded, ImageStore, ViewerContent,
+};
 
 /// The largest picture drawn between messages, in cells.
 pub const MAX_COLS: u16 = 40;

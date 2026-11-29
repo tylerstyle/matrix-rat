@@ -203,7 +203,13 @@ fn draw_labelled(frame: &mut Frame, app: &mut App, area: Rect, label: &str) {
             && let Some(url) = &room.avatar
         {
             let cells = Rect::new(rect.x, rect.y, TILE, 1);
-            let avatar = super::image::Avatar::whole(cells);
+            let avatar = super::image::Avatar::whole(
+                cells,
+                crate::images::AvatarKind::from_direct(
+                    room.direct || room.kind == crate::model::RoomKind::Person,
+                ),
+            )
+            .with_bg(theme.style(Role::Status).bg);
             super::image::draw_avatar(frame, &mut app.images, theme, url, avatar, covered);
         }
         app.hits.add(rect, HitId::BarRoom(*index));

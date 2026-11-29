@@ -260,6 +260,10 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
                         area: Rect::new(rect.x + 1, rect.y, tile_cols, 1),
                         skip: 0,
                         size: (tile_cols, lines as u16),
+                        kind: crate::images::AvatarKind::from_direct(
+                            room.direct || room.kind == crate::model::RoomKind::Person,
+                        ),
+                        bg: None,
                     };
                     let covered = app.modal.is_some() || app.help_open || app.images.viewer_open();
                     super::image::draw_avatar(frame, &mut app.images, theme, url, avatar, covered);
@@ -345,6 +349,10 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
                         area: cells,
                         skip,
                         size: (tile_cols, lines as u16),
+                        kind: crate::images::AvatarKind::from_direct(
+                            room.direct || room.kind == crate::model::RoomKind::Person,
+                        ),
+                        bg: None,
                     };
                     let covered = app.modal.is_some() || app.help_open || app.images.viewer_open();
                     super::image::draw_avatar(frame, &mut app.images, theme, url, avatar, covered);

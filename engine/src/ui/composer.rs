@@ -345,7 +345,7 @@ fn draw_own_badge(frame: &mut Frame, app: &mut App, area: Rect, title: &str) {
     if let Some(url) = app.own_profile.as_ref().and_then(|p| p.avatar.as_deref()) {
         let cells = Rect::new(pill_x + 1, area.y, 2, 1);
         let covered = app.modal.is_some() || app.help_open || app.images.viewer_open();
-        let avatar = super::image::Avatar::whole(cells);
+        let avatar = super::image::Avatar::user(cells);
         super::image::draw_avatar(frame, &mut app.images, &theme, url, avatar, covered);
     }
 }

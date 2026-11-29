@@ -125,6 +125,9 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         let popup = complete::area(app, area, frame.area(), composer_area.y);
         timeline::draw(frame, app, timeline_area, popup);
         complete::draw(frame, app, area, composer_area.y);
+        if let Some(popup_rect) = popup {
+            app.images.occlude_avatars(popup_rect);
+        }
     }
     status::draw(frame, app, status_area);
     image::draw_viewer(frame, app, area);
