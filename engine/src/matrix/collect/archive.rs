@@ -105,6 +105,12 @@ static LAST_UTD_RETRY_ATTEMPTS: AtomicUsize = AtomicUsize::new(0);
 static LAST_KEY_STREAM_LAGS: AtomicUsize = AtomicUsize::new(0);
 
 #[cfg(test)]
+static LAST_WAITED_FOR_KEYS: AtomicBool = AtomicBool::new(false);
+
+#[cfg(test)]
+static LAST_PAGES_FETCHED: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(test)]
 pub(super) fn last_utd_retry_attempts() -> usize {
     LAST_UTD_RETRY_ATTEMPTS.load(Ordering::Relaxed)
 }
@@ -112,6 +118,16 @@ pub(super) fn last_utd_retry_attempts() -> usize {
 #[cfg(test)]
 pub(super) fn last_key_stream_lags() -> usize {
     LAST_KEY_STREAM_LAGS.load(Ordering::Relaxed)
+}
+
+#[cfg(test)]
+pub(super) fn last_waited_for_keys() -> bool {
+    LAST_WAITED_FOR_KEYS.load(Ordering::Relaxed)
+}
+
+#[cfg(test)]
+pub(super) fn last_pages_fetched() -> usize {
+    LAST_PAGES_FETCHED.load(Ordering::Relaxed)
 }
 
 /// Elapsed-time yield helper for `wasm32` (no-op on native).
@@ -199,6 +215,8 @@ pub(super) async fn archive_at(
     let rules = room.clone_info().room_version_rules_or_default();
     let since = span.since(u64::try_from(now.timestamp_millis()).unwrap_or(0));
     let mut yielder = Yielder::new();
+    #[cfg(test)]
+    LAST_PAGES_FETCHED.store(0, Ordering::Relaxed);
 
     // Always subscribe BEFORE paging so room keys arriving from ANY source (key backup
     // imports triggered by `room.messages`'s `AfterDecryptionFailure` AND to-device /
@@ -515,6 +533,8 @@ async fn wait_for_room_keys<S, E>(
     if needed_sessions.is_empty() {
         return;
     }
+    #[cfg(test)]
+    LAST_WAITED_FOR_KEYS.store(true, Ordering::Relaxed);
     let _ = drain_ready_keys(stream.as_mut(), room_id, arrived, lagged, lag_count);
     let total_needed = needed_sessions.len();
     let mut arrived_needed = needed_sessions
@@ -629,6 +649,7 @@ async fn retry_utd_events<S, E>(
     {
         LAST_UTD_RETRY_ATTEMPTS.store(0, Ordering::Relaxed);
         LAST_KEY_STREAM_LAGS.store(*stream_lag_count, Ordering::Relaxed);
+        LAST_WAITED_FOR_KEYS.store(false, Ordering::Relaxed);
     }
 
     let mut needed_sessions = collect_needed_utd_sessions(events);
@@ -702,19 +723,95 @@ async fn retry_utd_events<S, E>(
     decrypt_utd_indices(room, events, to_retry, yielder).await;
 }
 
+trait UtdDecrypter {
+    async fn decrypt(&mut self, event: &TimelineEvent) -> Option<TimelineEvent>;
+}
+
+struct RoomUtdDecrypter<'a>(&'a Room);
+
+impl UtdDecrypter for RoomUtdDecrypter<'_> {
+    async fn decrypt(&mut self, event: &TimelineEvent) -> Option<TimelineEvent> {
+        try_decrypt_utd(self.0, event).await
+    }
+}
+
 async fn decrypt_utd_indices(
     room: &Room,
     events: &mut [TimelineEvent],
     indices: Vec<usize>,
     yielder: &mut Yielder,
 ) {
-    for (step, idx) in indices.into_iter().enumerate() {
-        if step > 0 && step.is_multiple_of(YIELD_CHECK_STRIDE) {
+    let mut decrypter = RoomUtdDecrypter(room);
+    decrypt_utd_indices_with(events, indices, yielder, &mut decrypter).await;
+}
+
+/// Groups candidate UTD `indices` by Megolm `session_id` and probes ONE event per session
+/// first (the newest in chronological order, so forward-ratcheted keys still succeed);
+/// retries the rest of that session ONLY if the probe decrypted.
+///
+/// Keeps decryption attempts — and the SDK's per-UTD background download tasks — at
+/// O(sessions) when keys are missing, across every retry pass (Loaded/M3, lag, post-wait).
+async fn decrypt_utd_indices_with<D: UtdDecrypter>(
+    events: &mut [TimelineEvent],
+    indices: Vec<usize>,
+    yielder: &mut Yielder,
+    decrypter: &mut D,
+) {
+    let mut group_idx: HashMap<String, usize> = HashMap::new();
+    let mut by_session: Vec<Vec<usize>> = Vec::new();
+    let mut ungrouped: Vec<usize> = Vec::new();
+    for idx in indices {
+        if let Some(sid) = utd_session_id(&events[idx]) {
+            if let Some(&slot) = group_idx.get(&sid) {
+                by_session[slot].push(idx);
+            } else {
+                group_idx.insert(sid, by_session.len());
+                by_session.push(vec![idx]);
+            }
+        } else {
+            ungrouped.push(idx);
+        }
+    }
+
+    let mut attempts = 0usize;
+    for mut group in by_session {
+        let Some(probe_idx) = group.pop() else {
+            continue;
+        };
+        if attempts > 0 && attempts.is_multiple_of(YIELD_CHECK_STRIDE) {
             yielder.maybe_yield().await;
         }
+        attempts += 1;
         #[cfg(test)]
         LAST_UTD_RETRY_ATTEMPTS.fetch_add(1, Ordering::Relaxed);
-        let decrypted = try_decrypt_utd(room, &events[idx]).await;
+        let decrypted = decrypter.decrypt(&events[probe_idx]).await;
+        yielder.reset();
+        let Some(decrypted) = decrypted else {
+            continue;
+        };
+        events[probe_idx] = decrypted;
+        for idx in group.into_iter().rev() {
+            if attempts > 0 && attempts.is_multiple_of(YIELD_CHECK_STRIDE) {
+                yielder.maybe_yield().await;
+            }
+            attempts += 1;
+            #[cfg(test)]
+            LAST_UTD_RETRY_ATTEMPTS.fetch_add(1, Ordering::Relaxed);
+            let decrypted = decrypter.decrypt(&events[idx]).await;
+            yielder.reset();
+            if let Some(decrypted) = decrypted {
+                events[idx] = decrypted;
+            }
+        }
+    }
+    for idx in ungrouped {
+        if attempts > 0 && attempts.is_multiple_of(YIELD_CHECK_STRIDE) {
+            yielder.maybe_yield().await;
+        }
+        attempts += 1;
+        #[cfg(test)]
+        LAST_UTD_RETRY_ATTEMPTS.fetch_add(1, Ordering::Relaxed);
+        let decrypted = decrypter.decrypt(&events[idx]).await;
         yielder.reset();
         if let Some(decrypted) = decrypted {
             events[idx] = decrypted;
@@ -855,6 +952,8 @@ where
     S: Stream<Item = Result<Vec<RoomKeyInfo>, E>>,
 {
     async fn fetch(&mut self, from: Option<String>, limit: u32) -> Option<RawPage> {
+        #[cfg(test)]
+        LAST_PAGES_FETCHED.fetch_add(1, Ordering::Relaxed);
         let mut options = MessagesOptions::backward();
         options.limit = UInt::from(limit);
         options.from = from;
@@ -4376,5 +4475,83 @@ mod tests {
         assert_eq!(deduped[0].event_id().unwrap().as_str(), "$x");
         assert!(!deduped[0].kind.is_utd());
         assert_eq!(deduped[1].event_id().unwrap().as_str(), "$y");
+    }
+
+    #[tokio::test]
+    async fn grouped_utd_retry_probes_once_per_session_over_thousand_events() {
+        struct MockDecrypter {
+            good_session: &'static str,
+            attempts: usize,
+        }
+        impl UtdDecrypter for MockDecrypter {
+            async fn decrypt(&mut self, event: &TimelineEvent) -> Option<TimelineEvent> {
+                self.attempts += 1;
+                let sid = utd_session_id(event)?;
+                if sid == self.good_session {
+                    let id = event.event_id()?.to_string();
+                    Some(plain_ev(msg_json(&id, "@a:x", AT, "decrypted")))
+                } else {
+                    None
+                }
+            }
+        }
+
+        const TOTAL: usize = 1_000;
+        let sessions = ["sess-missing-a", "sess-good", "sess-missing-b"];
+        let mut events = Vec::with_capacity(TOTAL);
+        let mut good_count = 0usize;
+        for i in 0..TOTAL {
+            let sid = sessions[i % 3];
+            if sid == "sess-good" {
+                good_count += 1;
+            }
+            let raw: Raw<AnySyncTimelineEvent> = serde_json::from_value(json!({
+                "type": "m.room.encrypted",
+                "event_id": format!("$utd-{i}"),
+                "sender": "@a:x",
+                "origin_server_ts": AT + i as u64,
+                "content": {
+                    "algorithm": "m.megolm.v1.aes-sha2",
+                    "ciphertext": "abc",
+                    "sender_key": "key",
+                    "device_id": "DEV",
+                    "session_id": sid
+                }
+            }))
+            .unwrap();
+            events.push(TimelineEvent::from_utd(
+                raw,
+                UnableToDecryptInfo {
+                    session_id: Some(sid.to_owned()),
+                    reason: UnableToDecryptReason::MissingMegolmSession {
+                        withheld_code: None,
+                    },
+                },
+            ));
+        }
+        assert_eq!(good_count, 333);
+
+        LAST_UTD_RETRY_ATTEMPTS.store(0, Ordering::Relaxed);
+        let mut yielder = Yielder::new();
+        let mut mock = MockDecrypter {
+            good_session: "sess-good",
+            attempts: 0,
+        };
+        let all_indices: Vec<usize> = (0..TOTAL).collect();
+        decrypt_utd_indices_with(&mut events, all_indices, &mut yielder, &mut mock).await;
+
+        // 3 sessions probed once each, plus the decryptable session's remaining (good_count - 1)
+        // events; the two undecryptable sessions stop after their single probe.
+        let expected_attempts = 3 + (good_count - 1);
+        assert_eq!(mock.attempts, expected_attempts);
+        assert_eq!(last_utd_retry_attempts(), expected_attempts);
+        assert_eq!(
+            events.iter().filter(|e| !e.kind.is_utd()).count(),
+            good_count
+        );
+        assert_eq!(
+            events.iter().filter(|e| e.kind.is_utd()).count(),
+            TOTAL - good_count
+        );
     }
 }

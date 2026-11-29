@@ -6317,8 +6317,12 @@ mod tests {
         .expect("loaded archive");
         let elapsed_loaded = t_loaded.elapsed();
         assert!(
-            elapsed_loaded < Duration::from_millis(500),
-            "Span::Loaded must not wait for backup keys (took {elapsed_loaded:?})"
+            !archive::last_waited_for_keys(),
+            "Span::Loaded must never enter wait_for_room_keys"
+        );
+        assert!(
+            elapsed_loaded < Duration::from_secs(2),
+            "Span::Loaded took unexpectedly long ({elapsed_loaded:?})"
         );
         let md_loaded = markdown_bytes(&arch_loaded);
         assert!(md_loaded.contains(&backed_up_body), "{md_loaded}");
@@ -6487,6 +6491,10 @@ mod tests {
             "no UTDs should remain after to-device key arrival:\n{md}"
         );
         assert_eq!(archive::last_utd_retry_attempts(), 1);
+        assert!(
+            archive::last_waited_for_keys(),
+            "to-device key test must have entered wait_for_room_keys"
+        );
 
         let _ = client_a.matrix_auth().logout().await;
         let _ = client_b.matrix_auth().logout().await;
@@ -6565,15 +6573,32 @@ mod tests {
         let room_id = room_a.room_id().to_owned();
         dev_a.sync_once(SyncSettings::default()).await.unwrap();
 
-        const SESSIONS: usize = 15;
-        let mut bodies = Vec::with_capacity(SESSIONS);
-        for i in 0..SESSIONS {
-            room_a.discard_room_key().await.expect("discard session");
-            let body = format!("multi-sess-{i:02}-{suffix}");
+        // Archive 1: send 15 older messages (1 session) that land on Page 2, then 100 newer
+        // messages on Page 1 containing 15 distinct Megolm sessions (> broadcast capacity 10).
+        // When Device B archives `Span::Everything`, Page 1's 15 UTD sessions kick off 15
+        // per-session backup downloads whose `room_keys_received_stream` broadcasts arrive
+        // while Page 2 is fetching from `/messages`, exercising concurrent draining.
+        const PAGE2_MSGS: usize = 15;
+        const PAGE1_SESSIONS: usize = 15;
+        const PAGE1_MSGS: usize = 100;
+        let mut bodies = Vec::with_capacity(PAGE2_MSGS + PAGE1_MSGS);
+        for i in 0..PAGE2_MSGS {
+            let body = format!("page2-older-{i:02}-{suffix}");
             room_a
                 .send(RoomMessageEventContent::text_plain(&body))
                 .await
-                .expect("send encrypted msg");
+                .expect("send page2 msg");
+            bodies.push(body);
+        }
+        for i in 0..PAGE1_MSGS {
+            if i < PAGE1_SESSIONS {
+                room_a.discard_room_key().await.expect("discard session");
+            }
+            let body = format!("page1-sess-{i:03}-{suffix}");
+            room_a
+                .send(RoomMessageEventContent::text_plain(&body))
+                .await
+                .expect("send page1 msg");
             bodies.push(body);
         }
         dev_a
@@ -6626,9 +6651,17 @@ mod tests {
         .await
         .expect("archive 15-session room");
 
+        let pages = archive::last_pages_fetched();
         let lags = archive::last_key_stream_lags();
         let retries = archive::last_utd_retry_attempts();
-        println!("CONCURRENT_DRAIN_15_SESSIONS lags={lags} retries={retries}");
+        println!(
+            "CONCURRENT_DRAIN_MULTI_PAGE pages={pages} sessions=16 msgs={} lags={lags} retries={retries}",
+            bodies.len()
+        );
+        assert!(
+            pages >= 2,
+            "multi-page test must fetch >= 2 /messages pages (fetched {pages})"
+        );
         assert_eq!(lags, 0, "concurrent key draining must avoid broadcast lags");
 
         let md = markdown_bytes(&arch);
@@ -6693,8 +6726,16 @@ mod tests {
             .await
             .expect("send encrypted msg");
 
+        struct RemoveDirOnDrop(std::path::PathBuf);
+        impl Drop for RemoveDirOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
         let scratch = temp(&format!("archive-loaded-utd-{suffix}"));
         std::fs::create_dir_all(&scratch).expect("create scratch dir");
+        let _cleanup = RemoveDirOnDrop(scratch.clone());
         let key_file = scratch.join("keys.txt");
         let store_dir = scratch.join("store");
         dev_a
@@ -6778,8 +6819,12 @@ mod tests {
         .expect("Span::Loaded archive");
         let elapsed = t0.elapsed();
         assert!(
-            elapsed < Duration::from_millis(500),
-            "Span::Loaded must not wait (took {elapsed:?})"
+            !archive::last_waited_for_keys(),
+            "Span::Loaded must never enter wait_for_room_keys"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "Span::Loaded took unexpectedly long ({elapsed:?})"
         );
         assert_eq!(archive::last_utd_retry_attempts(), 1);
         let md = markdown_bytes(&arch);
@@ -6793,6 +6838,5 @@ mod tests {
         );
 
         let _ = dev_b2.matrix_auth().logout().await;
-        let _ = std::fs::remove_dir_all(&scratch);
     }
 }
