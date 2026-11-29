@@ -223,7 +223,8 @@ pub fn deliver_avatar(app: &mut App, url: &str, decoded: Decoded) {
     });
 }
 
-/// Yields a browser macrotask (`setTimeout(0)`) between decodes, matching `Media::fetch`.
+/// Yields a browser macrotask (`MessageChannel`, with `setTimeout(0)` fallback) between
+/// decodes, matching `Media::fetch`.
 #[cfg(target_family = "wasm")]
 pub async fn yield_turn() {
     crate::rt::yield_turn().await;
