@@ -219,120 +219,104 @@ self.addEventListener("notificationclick", (event) => {
         }
       };
 
+      // Chromium (`service_worker_window_client.cc` / `service_worker_clients.cc`) allows
+      // at most ONE window interaction (`focus()` OR `openWindow()`) per notification
+      // click (`ConsumeWindowInteraction()`). Every top-level matrix-rat page answers
+      // `notice-probe` from the start of `start.rs` (including starting pages and "Use
+      // here" overlays, which answer `{ owns: false }`), so after one bounded first probe
+      // round (<= PROBE_TIMEOUT_MS) we choose ONE window action immediately and never call
+      // both `focus()` and `openWindow()` for the same click.
       const candidates = await getCandidates();
       const probed = await probeAll(candidates, PROBE_TIMEOUT_MS);
-      let chosen = pick(probed.filter((entry) => entry.owns));
+      const owner = pick(probed.filter((entry) => entry.owns));
       const timedOut = probed.filter((entry) => !entry.answered);
 
-      if (chosen) {
-        // Focus first while the notification click's user activation is still valid.
-        await focusClient(chosen.client);
-        if (!chosen.ready) {
-          // The owning window is still restoring its session; wait until it is ready.
+      // 1 & 2. Known live owner: spend the single action on `focus()` immediately while
+      // user activation lasts; if still restoring, wait (<= 20 s) for ready and post.
+      if (owner) {
+        await focusClient(owner.client);
+        let current = owner.client;
+        if (!owner.ready) {
           const deadline = Date.now() + OPEN_WAIT_MS;
-          let current = chosen.client;
+          let ready = false;
           while (Date.now() < deadline) {
             await sleepMs(OPEN_POLL_MS);
             const refreshed =
               typeof self.clients.get === "function"
                 ? await self.clients.get(current.id).catch(() => null)
                 : current;
-            if (!refreshed) {
-              chosen = null;
-              break;
-            }
+            if (!refreshed) return;
             current = refreshed;
             const ans = await probeWindow(current, PROBE_TIMEOUT_MS);
+            if (ans.answered && !ans.owns) return;
             if (ans.owns && ans.ready) {
-              chosen = { client: current, ...ans };
+              ready = true;
               break;
             }
           }
-          if (!chosen || !chosen.ready) return;
+          if (!ready) return;
         }
-        chosen.client.postMessage(message);
+        current.postMessage(message);
         return;
       }
 
-      // If any existing candidate timed out (e.g. frozen/busy background tab or a page still
-      // starting), do NOT open a duplicate window: focus timed-out candidates to wake them
-      // and keep probing ALL in-scope top-level windows until an owner responds (or until
-      // every live candidate explicitly confirms `owns: false`).
-      let needOpen = candidates.length === 0 || timedOut.length === 0;
-      if (!needOpen) {
-        const focusedIds = new Set();
-        for (const entry of timedOut) {
-          await focusClient(entry.client);
-          if (entry.client.id) focusedIds.add(entry.client.id);
-        }
+      // 3. No owner and every candidate explicitly answered `owns: false` (or none exist):
+      // spend the single action on `openWindow(SCOPE)`, then probe all in-scope top-level
+      // windows (including the opened one) until an owner is ready. Never call `focus()`
+      // after `openWindow()` because the single window interaction is already spent.
+      if (candidates.length === 0 || timedOut.length === 0) {
+        if (typeof self.clients.openWindow !== "function") return;
+        const opened = await self.clients.openWindow(SCOPE).catch(() => null);
+        if (!opened) return;
         const deadline = Date.now() + OPEN_WAIT_MS;
         while (Date.now() < deadline) {
           const started = Date.now();
           const live = await getCandidates();
-          if (live.length === 0) {
-            needOpen = true;
-            break;
+          // Include the handle returned by openWindow if it is still live and not yet in matchAll.
+          const pool = [...live];
+          if (opened.id && !pool.some((c) => c.id === opened.id)) {
+            const refreshed =
+              typeof self.clients.get === "function"
+                ? await self.clients.get(opened.id).catch(() => null)
+                : opened;
+            if (refreshed) pool.push(refreshed);
+          } else if (!opened.id && pool.length === 0) {
+            pool.push(opened);
           }
-          const round = await probeAll(live, PROBE_TIMEOUT_MS);
+          const round = await probeAll(pool, PROBE_TIMEOUT_MS);
           const readyOwner = pick(round.filter((e) => e.owns && e.ready));
           if (readyOwner) {
-            if (!readyOwner.client.id || !focusedIds.has(readyOwner.client.id)) {
-              await focusClient(readyOwner.client);
-            }
             readyOwner.client.postMessage(message);
             return;
-          }
-          const pendingOwner = pick(round.filter((e) => e.owns));
-          if (pendingOwner && (!pendingOwner.client.id || !focusedIds.has(pendingOwner.client.id))) {
-            await focusClient(pendingOwner.client);
-            if (pendingOwner.client.id) focusedIds.add(pendingOwner.client.id);
-          }
-          if (round.every((e) => e.answered && !e.owns)) {
-            needOpen = true;
-            break;
           }
           const remaining = OPEN_POLL_MS - (Date.now() - started);
           if (remaining > 0) await sleepMs(remaining);
         }
-        if (!needOpen) return;
+        return;
       }
 
-      // Open SCOPE ONLY when there is no candidate window at all or every candidate
-      // explicitly answered `owns: false`, then probe ALL in-scope top-level windows
-      // (including the opened window) until an owner is ready.
-      if (typeof self.clients.openWindow !== "function") return;
-      const opened = await self.clients.openWindow(SCOPE).catch(() => null);
-      if (!opened) return;
-      const focusedIds = new Set();
-      if (opened.id) focusedIds.add(opened.id);
+      // 4. Some candidates timed out (frozen/busy tab): spend the single window action on
+      // `focus()` for the most recently focused timed-out candidate (`matchAll` order) to
+      // wake it, then wait for its answer. If it replies `owns: false` or closes, drop
+      // the click cleanly without a second window action (the single window interaction
+      // allowance was already consumed by `focus()`, so `openWindow()` or a second
+      // `focus()` would be refused).
+      let target = timedOut[0].client;
+      await focusClient(target);
       const deadline = Date.now() + OPEN_WAIT_MS;
       while (Date.now() < deadline) {
         const started = Date.now();
-        const live = await getCandidates();
-        // Include the handle returned by openWindow if it is still live and not yet in matchAll.
-        const pool = [...live];
-        if (opened.id && !pool.some((c) => c.id === opened.id)) {
-          const refreshed =
-            typeof self.clients.get === "function"
-              ? await self.clients.get(opened.id).catch(() => null)
-              : opened;
-          if (refreshed) pool.push(refreshed);
-        } else if (!opened.id && pool.length === 0) {
-          pool.push(opened);
-        }
-        const round = await probeAll(pool, PROBE_TIMEOUT_MS);
-        const readyOwner = pick(round.filter((e) => e.owns && e.ready));
-        if (readyOwner) {
-          if (!readyOwner.client.id || !focusedIds.has(readyOwner.client.id)) {
-            await focusClient(readyOwner.client);
-          }
-          readyOwner.client.postMessage(message);
+        const refreshed =
+          target.id && typeof self.clients.get === "function"
+            ? await self.clients.get(target.id).catch(() => null)
+            : target;
+        if (!refreshed) return;
+        target = refreshed;
+        const ans = await probeWindow(target, PROBE_TIMEOUT_MS);
+        if (ans.answered && !ans.owns) return;
+        if (ans.owns && ans.ready) {
+          target.postMessage(message);
           return;
-        }
-        const pendingOwner = pick(round.filter((e) => e.owns));
-        if (pendingOwner && (!pendingOwner.client.id || !focusedIds.has(pendingOwner.client.id))) {
-          await focusClient(pendingOwner.client);
-          if (pendingOwner.client.id) focusedIds.add(pendingOwner.client.id);
         }
         const remaining = OPEN_POLL_MS - (Date.now() - started);
         if (remaining > 0) await sleepMs(remaining);

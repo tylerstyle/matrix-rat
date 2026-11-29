@@ -274,11 +274,12 @@ const GRID = "document.getElementById('term_ratzilla_grid')";
 class Page {
   // A tab in a browser context of its own (its own storage, Web Locks and service
   // workers), or in the given one's.
-  static async open(name, url, width = 1280, height = 800, scheme = "dark", context = null) {
+  static async open(name, url, width = 1280, height = 800, scheme = "dark", context = null, newWindow = true) {
     const browserContextId = context ?? (await send("Target.createBrowserContext")).browserContextId;
-    // A window of its own: a tab behind another one is hidden, and a hidden page draws no
-    // frames (and gives no screenshot).
-    const { targetId } = await send("Target.createTarget", { url: "about:blank", browserContextId, newWindow: true });
+    // A window of its own by default: a tab behind another one is hidden, and a hidden page
+    // draws no frames (and gives no screenshot). Pass newWindow=false when testing real
+    // single-window tab focus ordering.
+    const { targetId } = await send("Target.createTarget", { url: "about:blank", browserContextId, newWindow });
     const { sessionId } = await send("Target.attachToTarget", { targetId, flatten: true });
     const page = new Page(name, sessionId, browserContextId);
     page.context = browserContextId;
@@ -2843,26 +2844,51 @@ if (sessionUrl && part("session")) {
         return opened;
       };
       const openRoom = (roomName) => openRoomOn(page, roomName);
-      const fireSwNoticeClick = (extraCode = "") =>
-        evalInWorker(
+      const clickActionLog = [];
+      const fireSwNoticeClick = async (extraCode = "") => {
+        const res = await evalInWorker(
           page.browserContextId,
           homeserver,
           `(async () => {
             const notes = await self.registration.getNotifications();
-            if (notes.length === 0) return { found: 0, remaining: 0, waited: 0 };
+            if (notes.length === 0) return { found: 0, remaining: 0, waited: 0, focusCalls: 0, openWindowCalls: 0 };
             const n = notes[notes.length - 1];
             const ev = new NotificationEvent("notificationclick", { notification: n });
             // Script-constructed ExtendableEvents forbid native waitUntil; capture the
             // promise sw.js hands to waitUntil and await it directly.
             const waited = [];
             ev.waitUntil = (p) => waited.push(Promise.resolve(p));
-            ${extraCode}
-            self.dispatchEvent(ev);
-            await Promise.all(waited);
+            let focusCalls = 0;
+            let openWindowCalls = 0;
+            const origFocus = typeof WindowClient !== "undefined" ? WindowClient.prototype.focus : null;
+            const origOpen = self.clients.openWindow;
+            if (origFocus) {
+              WindowClient.prototype.focus = function () {
+                focusCalls++;
+                return origFocus.apply(this, arguments);
+              };
+            }
+            self.clients.openWindow = function () {
+              openWindowCalls++;
+              return origOpen.apply(this, arguments);
+            };
+            try {
+              ${extraCode}
+              self.dispatchEvent(ev);
+              await Promise.all(waited);
+            } finally {
+              if (origFocus) WindowClient.prototype.focus = origFocus;
+              self.clients.openWindow = origOpen;
+            }
             const after = await self.registration.getNotifications();
-            return { found: notes.length, remaining: after.length, waited: waited.length };
+            return { found: notes.length, remaining: after.length, waited: waited.length, focusCalls, openWindowCalls };
           })()`,
         );
+        if (res && res.found > 0) {
+          clickActionLog.push({ focusCalls: res.focusCalls, openWindowCalls: res.openWindowCalls });
+        }
+        return res;
+      };
       const installShowSpy = () =>
         page.eval(`(() => {
           window.__shown = [];
@@ -3011,38 +3037,78 @@ if (sessionUrl && part("session")) {
       let demoTab = null;
       let elsewhereTab = null;
       try {
-        demoTab = await Page.open("notify-demo", `${sessionUrl}?demo`, 800, 600, "dark", page.context);
+        // Open companion tabs in the SAME browser window (`newWindow = false`) so headless
+        // Chromium enforces exclusive single-tab focus (`document.hasFocus()` and
+        // `WindowClient.focused` / `clients.matchAll` ordering match a real multi-tab browser).
+        demoTab = await Page.open("notify-demo", `${sessionUrl}?demo`, 800, 600, "dark", page.context, false);
         await demoTab.waitFor((t) => t.includes("Rooms") && t.includes("design"), "notify demo loaded", 30000);
-        elsewhereTab = await Page.open("notify-elsewhere", sessionUrl, 800, 600, "dark", page.context);
+        elsewhereTab = await Page.open("notify-elsewhere", sessionUrl, 800, 600, "dark", page.context, false);
         await elsewhereTab.waitOverlay((o) => o.shown && o.button !== null, "notify elsewhere overlay");
 
-        const installClickSpy = (tab) =>
+        const installClickSpy = (tab, role) =>
           tab.eval(`(() => {
             window.__swNoticeClicks = 0;
+            window.__smokeRole = ${JSON.stringify(role)};
             if (!window.__swClickSpyInstalled && navigator.serviceWorker) {
               window.__swClickSpyInstalled = true;
               navigator.serviceWorker.addEventListener("message", (ev) => {
                 if (ev.data && ev.data.type === "notice-click") window.__swNoticeClicks++;
+                if (ev.data && ev.data.type === "smoke-whoami" && ev.ports && ev.ports[0]) {
+                  ev.ports[0].postMessage(window.__smokeRole ?? null);
+                }
               });
             }
             return true;
           })()`);
-        await installClickSpy(demoTab);
-        await installClickSpy(elsewhereTab);
-        await installClickSpy(page);
+        await installClickSpy(demoTab, "demo");
+        await installClickSpy(elsewhereTab, "elsewhere");
+        await installClickSpy(page, "owner");
 
-        // Make non-owner `elsewhereTab` focused and unfocus owner `page`.
-        await page.cmd("Emulation.setFocusEmulationEnabled", { enabled: false });
-        await demoTab.cmd("Emulation.setFocusEmulationEnabled", { enabled: false });
-        await elsewhereTab.cmd("Page.bringToFront");
-        await elsewhereTab.cmd("Emulation.setFocusEmulationEnabled", { enabled: true });
-        await sleep(200);
-        const focusedSummary1 = await evalInWorker(
-          page.browserContextId,
-          homeserver,
-          `(async () => (await self.clients.matchAll({ type: "window", includeUncontrolled: true }))
-            .map((c) => ({ url: c.url, focused: c.focused, vis: c.visibilityState })))()`,
-        );
+        const activateOnly = async (target, allTabs) => {
+          for (const t of allTabs) {
+            if (t) await t.cmd("Emulation.setFocusEmulationEnabled", { enabled: false }).catch(() => {});
+          }
+          await send("Target.activateTarget", { targetId: target.targetId });
+          await target.cmd("Page.bringToFront");
+          await sleep(150);
+        };
+        const swWindowOrder = () =>
+          evalInWorker(
+            page.browserContextId,
+            homeserver,
+            `(async () => {
+              const list = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
+              const out = [];
+              for (const c of list) {
+                const role = await new Promise((resolve) => {
+                  const ch = new MessageChannel();
+                  const timer = setTimeout(() => resolve(null), 500);
+                  ch.port1.onmessage = (ev) => { clearTimeout(timer); resolve(ev.data); };
+                  try { c.postMessage({ type: "smoke-whoami" }, [ch.port2]); }
+                  catch { clearTimeout(timer); resolve(null); }
+                });
+                out.push({ role, focused: c.focused, vis: c.visibilityState });
+              }
+              return out;
+            })()`,
+          );
+
+        // Make non-owner `elsewhereTab` ("Use here") the ONLY focused tab so it sits BEFORE
+        // the unfocused owner `page` in `clients.matchAll` order.
+        await activateOnly(elsewhereTab, [page, demoTab, elsewhereTab]);
+        const elsewhereHasFocus1 = await elsewhereTab.eval("document.hasFocus()");
+        const ownerHasFocus1 = await page.eval("document.hasFocus()");
+        const demoHasFocus1 = await demoTab.eval("document.hasFocus()");
+        const swOrder1 = await swWindowOrder();
+        const swElsewhere1 = swOrder1.find((c) => c.role === "elsewhere");
+        const swOwner1 = swOrder1.find((c) => c.role === "owner");
+        const nonOwnerWasFocused1 =
+          elsewhereHasFocus1 === true &&
+          ownerHasFocus1 === false &&
+          demoHasFocus1 === false &&
+          swElsewhere1?.focused === true &&
+          swOwner1?.focused === false &&
+          swOrder1[0]?.role === "elsewhere";
 
         const waitMultiCooldown = 5500 - (Date.now() - lastLoungeNoticeAt);
         if (waitMultiCooldown > 0) await sleep(waitMultiCooldown);
@@ -3051,6 +3117,8 @@ if (sessionUrl && part("session")) {
         await waitShown(shownBeforeClick + 1);
         lastLoungeNoticeAt = Date.now();
         const clickResult = await fireSwNoticeClick();
+        // Mirror real WindowClient.focus() so the background owner tab paints its updated frame.
+        await activateOnly(page, [page, demoTab, elsewhereTab]);
         const switchedToLounge = await page.waitFor(
           (t) => t.split("\n")[0].includes("Test Lounge"),
           "Test Lounge opened on live owner after notificationclick",
@@ -3059,24 +3127,26 @@ if (sessionUrl && part("session")) {
         const elsewhereClicks1 = await elsewhereTab.eval("window.__swNoticeClicks");
         const demoClicks1 = await demoTab.eval("window.__swNoticeClicks");
         const ownerClicks1 = await page.eval("window.__swNoticeClicks");
-        const nonOwnerWasFocused1 = Array.isArray(focusedSummary1) && focusedSummary1.some((c) => c.focused);
         ok(
-          "notificationclick probes top-level windows (non-owner focused), skips ?demo and Use-here tabs, and opens the room on the live owner",
+          "notificationclick probes top-level windows (Use-here tab focused before owner), skips ?demo and Use-here tabs, and opens the room on the live owner",
           !!clickResult &&
             clickResult.found >= 1 &&
             clickResult.remaining === 0 &&
+            clickResult.focusCalls === 1 &&
+            clickResult.openWindowCalls === 0 &&
             switchedToLounge &&
             ownerClicks1 === 1 &&
             elsewhereClicks1 === 0 &&
             demoClicks1 === 0 &&
             nonOwnerWasFocused1,
-          `found=${clickResult?.found}, remaining=${clickResult?.remaining}, ownerOpened=${switchedToLounge}, clicks(owner=${ownerClicks1},elsewhere=${elsewhereClicks1},demo=${demoClicks1}), focusedSeen=${nonOwnerWasFocused1}`,
+          `found=${clickResult?.found}, remaining=${clickResult?.remaining}, actions(focus=${clickResult?.focusCalls},open=${clickResult?.openWindowCalls}), ownerOpened=${switchedToLounge}, clicks(owner=${ownerClicks1},elsewhere=${elsewhereClicks1},demo=${demoClicks1}), focus(elsewhere=${elsewhereHasFocus1},owner=${ownerHasFocus1},demo=${demoHasFocus1}), swFirst=${swOrder1[0]?.role}`,
         );
         await page.cmd("Emulation.setFocusEmulationEnabled", { enabled: true });
         await page.screenshot("9b-notify-clicked.png");
 
         // Now let elsewhereTab take over so `page` becomes stopped, focus `?demo`, then click
         // a notice while both stopped `page` and focused `?demo` remain open.
+        await activateOnly(elsewhereTab, [page, demoTab, elsewhereTab]);
         await elsewhereTab.clickOverlayButton();
         const tookOverNotify = await elsewhereTab.waitFor(synced, "elsewhereTab synced for notify", 60000);
         const pageStoppedNow = !!(await page.waitOverlay((o) => o.shown, "page stopped after notify takeover"))?.shown;
@@ -3085,11 +3155,21 @@ if (sessionUrl && part("session")) {
         await page.eval("window.__swNoticeClicks = 0");
         await demoTab.eval("window.__swNoticeClicks = 0");
         await elsewhereTab.eval("window.__swNoticeClicks = 0");
-        await elsewhereTab.cmd("Emulation.setFocusEmulationEnabled", { enabled: false });
-        await page.cmd("Emulation.setFocusEmulationEnabled", { enabled: false });
-        await demoTab.cmd("Page.bringToFront");
-        await demoTab.cmd("Emulation.setFocusEmulationEnabled", { enabled: true });
-        await sleep(200);
+        await activateOnly(demoTab, [page, demoTab, elsewhereTab]);
+        const demoHasFocus2 = await demoTab.eval("document.hasFocus()");
+        const owner2HasFocus2 = await elsewhereTab.eval("document.hasFocus()");
+        const stoppedHasFocus2 = await page.eval("document.hasFocus()");
+        const swOrder2 = await swWindowOrder();
+        const swDemo2 = swOrder2.find((c) => c.role === "demo");
+        const swOwner2 = swOrder2.find((c) => c.role === "elsewhere");
+        const swStopped2 = swOrder2.find((c) => c.role === "owner");
+        const nonOwnerWasFocused2 =
+          demoHasFocus2 === true &&
+          owner2HasFocus2 === false &&
+          stoppedHasFocus2 === false &&
+          swDemo2?.focused === true &&
+          swOwner2?.focused === false &&
+          swStopped2?.focused === false;
         await bobSend(loungeId, "multi-window click after takeover");
         // Wait for the real SW notification to appear for Test Lounge's tag.
         const endWaitNote = Date.now() + 25000;
@@ -3104,6 +3184,7 @@ if (sessionUrl && part("session")) {
           else await sleep(100);
         }
         const click2 = noteReady ? await fireSwNoticeClick() : null;
+        await activateOnly(elsewhereTab, [page, demoTab, elsewhereTab]);
         const owner2Opened =
           !!click2 &&
           (await elsewhereTab.waitFor(
@@ -3119,188 +3200,222 @@ if (sessionUrl && part("session")) {
           tookOverNotify &&
             pageStoppedNow &&
             noteReady &&
+            nonOwnerWasFocused2 &&
             click2?.remaining === 0 &&
+            click2?.focusCalls === 1 &&
+            click2?.openWindowCalls === 0 &&
             owner2Opened &&
             owner2Clicks === 1 &&
             pageClicks2 === 0 &&
             demoClicks2 === 0,
-          `tookOver=${tookOverNotify}, noteReady=${noteReady}, owner2Opened=${owner2Opened}, clicks(owner2=${owner2Clicks},stopped=${pageClicks2},demo=${demoClicks2})`,
+          `tookOver=${tookOverNotify}, noteReady=${noteReady}, focus(demo=${demoHasFocus2},owner2=${owner2HasFocus2},stopped=${stoppedHasFocus2}), swFocus(demo=${swDemo2?.focused},owner2=${swOwner2?.focused},stopped=${swStopped2?.focused}), actions(focus=${click2?.focusCalls},open=${click2?.openWindowCalls}), owner2Opened=${owner2Opened}, clicks(owner2=${owner2Clicks},stopped=${pageClicks2},demo=${demoClicks2})`,
         );
 
-        // Late-owner case (Task 140 item 1): delay the live owner's probe reply past
-        // PROBE_TIMEOUT_MS (1000 ms -> 1500 ms). sw.js must NOT call openWindow (0 new
-        // windows), must focus & re-probe, and must deliver the click to the late owner.
-        await elsewhereTab.cmd("Emulation.setFocusEmulationEnabled", { enabled: true });
-        await openRoomOn(elsewhereTab, "Notice Away");
-        await sleep(500);
-        await elsewhereTab.eval(`(() => {
-          window.__swNoticeClicks = 0;
-          window.__lateDelayed = false;
-          window.__origPortPost = MessagePort.prototype.postMessage;
-          let delayedOnce = false;
-          MessagePort.prototype.postMessage = function(msg, transfer) {
-            if (!delayedOnce && msg && typeof msg === "object" && msg.owns === true) {
-              delayedOnce = true;
-              window.__lateDelayed = true;
-              const port = this;
-              setTimeout(() => {
-                try { window.__origPortPost.call(port, msg); } catch {}
-              }, 1500);
-              return;
-            }
-            return window.__origPortPost.apply(this, arguments);
-          };
-          return true;
-        })()`);
-        await evalInWorker(
-          page.browserContextId,
-          homeserver,
-          `(() => {
-            self.__lateOpenCalls = 0;
-            self.__lateOrigOpen = self.clients.openWindow.bind(self.clients);
-            self.clients.openWindow = async (url) => {
-              self.__lateOpenCalls++;
-              return self.__lateOrigOpen(url);
+        // Late-owner case (Task 140/155 item 1): open a "Use here" tab (`staleUseHereTab`) and
+        // focus it BEFORE the live owner (`elsewhereTab`), while delaying `elsewhereTab`'s probe
+        // reply past PROBE_TIMEOUT_MS (1500 ms > 1000 ms). Because `staleUseHereTab` answers
+        // `{ owns: false }` immediately from start.rs, sw.js does NOT focus it or open a second
+        // window: it focuses ONLY the timed-out owner (1 focus, 0 openWindow) and delivers the click.
+        let staleUseHereTab = null;
+        try {
+          staleUseHereTab = await Page.open("notify-stale-use-here", sessionUrl, 800, 600, "dark", page.context, false);
+          await staleUseHereTab.waitOverlay((o) => o.shown && o.button !== null, "stale Use-here overlay");
+          await installClickSpy(staleUseHereTab, "stale");
+          await activateOnly(elsewhereTab, [page, demoTab, elsewhereTab, staleUseHereTab]);
+          await openRoomOn(elsewhereTab, "Notice Away");
+          await sleep(500);
+          await activateOnly(staleUseHereTab, [page, demoTab, elsewhereTab, staleUseHereTab]);
+          const staleHasFocus3 = await staleUseHereTab.eval("document.hasFocus()");
+          const owner2HasFocus3 = await elsewhereTab.eval("document.hasFocus()");
+          const swOrder3 = await swWindowOrder();
+          const useHereFocusedBeforeLate =
+            staleHasFocus3 === true &&
+            owner2HasFocus3 === false &&
+            swOrder3[0]?.role === "stale" &&
+            swOrder3[0]?.focused === true;
+          await elsewhereTab.eval(`(() => {
+            window.__swNoticeClicks = 0;
+            window.__lateDelayed = false;
+            window.__origPortPost = MessagePort.prototype.postMessage;
+            let delayedOnce = false;
+            MessagePort.prototype.postMessage = function(msg, transfer) {
+              if (!delayedOnce && msg && typeof msg === "object" && msg.owns === true) {
+                delayedOnce = true;
+                window.__lateDelayed = true;
+                const port = this;
+                setTimeout(() => {
+                  try { window.__origPortPost.call(port, msg); } catch {}
+                }, 1500);
+                return;
+              }
+              return window.__origPortPost.apply(this, arguments);
             };
             return true;
-          })()`,
-        );
-        try {
-          await evalInWorker(
-            page.browserContextId,
-            homeserver,
-            `(async () => {
-              await self.registration.showNotification("matrix-rat", {
-                body: "late owner click check",
-                tag: ${JSON.stringify(tag1)},
-                renotify: true,
-                data: { kind: "notice", room_id: ${JSON.stringify(loungeId)}, event_id: null, thread: null },
-              });
-              return true;
-            })()`,
-          );
-          const lateClick = await fireSwNoticeClick();
-          const lateOwnerOpened =
-            !!lateClick &&
-            (await elsewhereTab.waitFor(
-              (t) => t.split("\n")[0].includes("Test Lounge"),
-              "Test Lounge opened on late-answering owner",
-              15000,
-            ));
-          const lateOpenCalls = await evalInWorker(page.browserContextId, homeserver, "self.__lateOpenCalls");
-          const lateDelayed = await elsewhereTab.eval("window.__lateDelayed === true");
-          const lateOwnerClicks = await elsewhereTab.eval("window.__swNoticeClicks");
-          ok(
-            "late-answering owner (> 1 s probe delay) receives the click without openWindow opening a second tab",
-            !!lateClick && lateClick.remaining === 0 && lateDelayed && lateOpenCalls === 0 && lateOwnerOpened && lateOwnerClicks === 1,
-            `delayed=${lateDelayed}, openWindowCalls=${lateOpenCalls}, ownerOpened=${lateOwnerOpened}, clicks=${lateOwnerClicks}`,
-          );
-        } finally {
-          await elsewhereTab
-            .eval(`(() => { if (window.__origPortPost) { MessagePort.prototype.postMessage = window.__origPortPost; delete window.__origPortPost; } return true; })()`)
-            .catch(() => {});
-          await evalInWorker(
-            page.browserContextId,
-            homeserver,
-            `(() => { if (self.__lateOrigOpen) { self.clients.openWindow = self.__lateOrigOpen; delete self.__lateOrigOpen; } return true; })()`,
-          ).catch(() => {});
-          await page.cmd("Emulation.setFocusEmulationEnabled", { enabled: true }).catch(() => {});
-        }
-
-        // openWindow path (no window owns the live session): close elsewhereTab and put `page`
-        // on ?demo so zero windows own the session, show a real notification for Test Lounge,
-        // and fire notificationclick. If headless Chromium rejects native clients.openWindow
-        // without user activation, open the exact requested SCOPE URL via CDP and let sw.js's
-        // real 500 ms probe-until-ready loop drive the rest end-to-end.
-        await elsewhereTab.close();
-        elsewhereTab = null;
-        await page.navigate(`${sessionUrl}?demo`);
-        await page.waitFor((t) => t.includes("Rooms") && t.includes("design"), "page switched to ?demo for openWindow check", 30000);
-        let openedByTest = null;
-        try {
-          await evalInWorker(
-            page.browserContextId,
-            homeserver,
-            `(async () => {
-              self.__owUrls = [];
-              self.__owNative = null;
-              self.__owNeedCdp = null;
-              self.__owOrig = self.clients.openWindow.bind(self.clients);
-              self.clients.openWindow = async (url) => {
-                self.__owUrls.push(url);
-                try {
-                  const c = await self.__owOrig(url);
-                  if (c) { self.__owNative = true; return c; }
-                } catch {
-                  // Headless Chromium rejects clients.openWindow without OS user activation.
-                }
-                self.__owNative = false;
-                self.__owNeedCdp = url;
-                const end = Date.now() + 10000;
-                while (Date.now() < end) {
-                  const all = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
-                  const fresh = all.find((c) => c.url === url && !c.url.includes("?demo"));
-                  if (fresh) return fresh;
-                  await new Promise((r) => setTimeout(r, 100));
-                }
-                return null;
-              };
-              await self.registration.showNotification("Test Lounge", {
-                body: "openWindow path",
-                tag: ${JSON.stringify(tag1)},
-                renotify: true,
-                data: { kind: "notice", room_id: ${JSON.stringify(loungeId)}, event_id: null, thread: null },
-              });
-              return true;
-            })()`,
-          );
-          const clickPromise = fireSwNoticeClick();
-          const pollEnd = Date.now() + 6000;
-          while (Date.now() < pollEnd) {
-            const needUrl = await evalInWorker(page.browserContextId, homeserver, "self.__owNeedCdp ?? null");
-            if (needUrl) {
-              openedByTest = await Page.open("notify-opened", needUrl, 1280, 800, "dark", page.context);
-              break;
-            }
-            const nativeDone = await evalInWorker(page.browserContextId, homeserver, "self.__owNative === true");
-            if (nativeDone) break;
-            await sleep(100);
-          }
-          const owClick = await clickPromise;
-          const owInfo = await evalInWorker(
-            page.browserContextId,
-            homeserver,
-            `(() => {
-              if (self.__owOrig) self.clients.openWindow = self.__owOrig;
-              const info = { urls: self.__owUrls ?? [], native: self.__owNative, scope: self.registration.scope };
-              delete self.__owUrls; delete self.__owNative; delete self.__owNeedCdp; delete self.__owOrig;
-              return info;
-            })()`,
-          );
-          const scopeOnly =
-            owInfo.urls.length === 1 &&
-            owInfo.urls[0] === owInfo.scope &&
-            !owInfo.urls[0].includes(loungeId);
-          const openedRoomAfterBoot = openedByTest
-            ? await openedByTest.waitFor(
+          })()`);
+          try {
+            await evalInWorker(
+              page.browserContextId,
+              homeserver,
+              `(async () => {
+                await self.registration.showNotification("matrix-rat", {
+                  body: "late owner click check",
+                  tag: ${JSON.stringify(tag1)},
+                  renotify: true,
+                  data: { kind: "notice", room_id: ${JSON.stringify(loungeId)}, event_id: null, thread: null },
+                });
+                return true;
+              })()`,
+            );
+            const lateClick = await fireSwNoticeClick();
+            await activateOnly(elsewhereTab, [page, demoTab, elsewhereTab, staleUseHereTab]);
+            const lateOwnerOpened =
+              !!lateClick &&
+              (await elsewhereTab.waitFor(
                 (t) => t.split("\n")[0].includes("Test Lounge"),
-                "newly opened window opens Test Lounge after sw.js probe loop",
-                25000,
-              )
-            : owInfo.native === true;
-          ok(
-            "when no window owns the session, notificationclick calls openWindow(SCOPE) without room ID and probes until ready",
-            scopeOnly && owClick?.remaining === 0 && openedRoomAfterBoot,
-            `scopeOnly=${scopeOnly}, nativeOpenWindow=${owInfo.native}, openedRoom=${openedRoomAfterBoot}`,
-          );
-        } finally {
-          if (openedByTest) {
-            await openedByTest.close().catch(() => {});
+                "Test Lounge opened on late-answering owner",
+                15000,
+              ));
+            const lateDelayed = await elsewhereTab.eval("window.__lateDelayed === true");
+            const lateOwnerClicks = await elsewhereTab.eval("window.__swNoticeClicks");
+            const staleUseHereClicks1 = await staleUseHereTab.eval("window.__swNoticeClicks");
+            ok(
+              "late-answering owner (> 1 s probe delay) behind a focused Use-here tab receives the click with 1 focus and 0 openWindow calls",
+              !!lateClick &&
+                lateClick.remaining === 0 &&
+                useHereFocusedBeforeLate &&
+                lateDelayed &&
+                lateClick.focusCalls === 1 &&
+                lateClick.openWindowCalls === 0 &&
+                lateOwnerOpened &&
+                lateOwnerClicks === 1 &&
+                staleUseHereClicks1 === 0,
+              `useHereFocused=${useHereFocusedBeforeLate}, swFirst=${swOrder3[0]?.role}, delayed=${lateDelayed}, actions(focus=${lateClick?.focusCalls},open=${lateClick?.openWindowCalls}), ownerOpened=${lateOwnerOpened}, clicks(owner=${lateOwnerClicks},useHere=${staleUseHereClicks1})`,
+            );
+          } finally {
+            await elsewhereTab
+              .eval(`(() => { if (window.__origPortPost) { MessagePort.prototype.postMessage = window.__origPortPost; delete window.__origPortPost; } return true; })()`)
+              .catch(() => {});
           }
+
+          // Stale "Use here" tab + owner closed (Task 155 item 1): close `elsewhereTab` (the
+          // owner) while keeping `staleUseHereTab` (stale "Use here" overlay, no shell) open
+          // and focused alongside `?demo`. Every candidate answers `{ owns: false }` from
+          // start.rs, so sw.js takes the single-action `openWindow(SCOPE)` path (0 focus calls,
+          // exactly 1 openWindow call) and opens Test Lounge in the new window.
+          await elsewhereTab.close();
+          elsewhereTab = null;
+          await activateOnly(page, [page, demoTab, staleUseHereTab]);
+          await page.navigate(`${sessionUrl}?demo`);
+          await page.waitFor((t) => t.includes("Rooms") && t.includes("design"), "page switched to ?demo for openWindow check", 30000);
+          await staleUseHereTab.eval("window.__swNoticeClicks = 0");
+          await activateOnly(staleUseHereTab, [page, demoTab, staleUseHereTab]);
+          let openedByTest = null;
+          try {
+            await evalInWorker(
+              page.browserContextId,
+              homeserver,
+              `(async () => {
+                self.__owUrls = [];
+                self.__owNative = null;
+                self.__owNeedCdp = null;
+                self.__owOrig = self.clients.openWindow.bind(self.clients);
+                self.clients.openWindow = async (url) => {
+                  self.__owUrls.push(url);
+                  try {
+                    const c = await self.__owOrig(url);
+                    if (c) { self.__owNative = true; return c; }
+                  } catch {
+                    // Headless Chromium rejects clients.openWindow without OS user activation.
+                  }
+                  self.__owNative = false;
+                  self.__owNeedCdp = url;
+                  const end = Date.now() + 10000;
+                  while (Date.now() < end) {
+                    const all = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
+                    const fresh = all.find((c) => c.url === url && !c.url.includes("?demo") && c.id !== self.__owStaleId);
+                    if (fresh) return fresh;
+                    await new Promise((r) => setTimeout(r, 100));
+                  }
+                  return null;
+                };
+                const existing = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
+                self.__owStaleId = existing.find((c) => c.url === self.registration.scope)?.id ?? null;
+                await self.registration.showNotification("Test Lounge", {
+                  body: "openWindow path",
+                  tag: ${JSON.stringify(tag1)},
+                  renotify: true,
+                  data: { kind: "notice", room_id: ${JSON.stringify(loungeId)}, event_id: null, thread: null },
+                });
+                return true;
+              })()`,
+            );
+            const clickPromise = fireSwNoticeClick();
+            const pollEnd = Date.now() + 6000;
+            while (Date.now() < pollEnd) {
+              const needUrl = await evalInWorker(page.browserContextId, homeserver, "self.__owNeedCdp ?? null");
+              if (needUrl) {
+                openedByTest = await Page.open("notify-opened", needUrl, 1280, 800, "dark", page.context);
+                break;
+              }
+              const nativeDone = await evalInWorker(page.browserContextId, homeserver, "self.__owNative === true");
+              if (nativeDone) break;
+              await sleep(100);
+            }
+            const owClick = await clickPromise;
+            const owInfo = await evalInWorker(
+              page.browserContextId,
+              homeserver,
+              `(() => {
+                if (self.__owOrig) self.clients.openWindow = self.__owOrig;
+                const info = { urls: self.__owUrls ?? [], native: self.__owNative, scope: self.registration.scope };
+                delete self.__owUrls; delete self.__owNative; delete self.__owNeedCdp; delete self.__owOrig; delete self.__owStaleId;
+                return info;
+              })()`,
+            );
+            const scopeOnly =
+              owInfo.urls.length === 1 &&
+              owInfo.urls[0] === owInfo.scope &&
+              !owInfo.urls[0].includes(loungeId);
+            const openedRoomAfterBoot = openedByTest
+              ? await openedByTest.waitFor(
+                  (t) => t.split("\n")[0].includes("Test Lounge"),
+                  "newly opened window opens Test Lounge after sw.js probe loop",
+                  25000,
+                )
+              : owInfo.native === true;
+            const staleUseHereClicks2 = await staleUseHereTab.eval("window.__swNoticeClicks");
+            ok(
+              "with a stale Use-here tab and owner closed, notificationclick calls openWindow(SCOPE) once (0 focus calls) and opens the room",
+              scopeOnly &&
+                owClick?.remaining === 0 &&
+                owClick?.focusCalls === 0 &&
+                owClick?.openWindowCalls === 1 &&
+                openedRoomAfterBoot &&
+                staleUseHereClicks2 === 0,
+              `scopeOnly=${scopeOnly}, actions(focus=${owClick?.focusCalls},open=${owClick?.openWindowCalls}), nativeOpenWindow=${owInfo.native}, openedRoom=${openedRoomAfterBoot}, staleClicks=${staleUseHereClicks2}`,
+            );
+            const noClickDoubleAction =
+              clickActionLog.length >= 4 &&
+              clickActionLog.every((c) => !(c.focusCalls > 0 && c.openWindowCalls > 0) && c.focusCalls + c.openWindowCalls <= 1);
+            ok(
+              "no notificationclick ever calls both focus() and openWindow() (at most one window action per click)",
+              noClickDoubleAction,
+              JSON.stringify(clickActionLog),
+            );
+          } finally {
+            if (openedByTest) {
+              await openedByTest.close().catch(() => {});
+            }
+          }
+        } finally {
+          if (staleUseHereTab) await staleUseHereTab.close().catch(() => {});
         }
       } finally {
         if (elsewhereTab) await elsewhereTab.close().catch(() => {});
         if (demoTab) await demoTab.close().catch(() => {});
+        await send("Target.activateTarget", { targetId: page.targetId }).catch(() => {});
+        await page.cmd("Page.bringToFront").catch(() => {});
+        await page.cmd("Emulation.setFocusEmulationEnabled", { enabled: true }).catch(() => {});
       }
 
       // Preview off (`notification_preview = false` in mr.config): hides sender, room and message text.

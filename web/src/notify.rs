@@ -68,6 +68,114 @@ pub fn parse_notice_key(raw: &str) -> Option<[u8; NOTICE_KEY_BYTES]> {
     Some(out)
 }
 
+/// Outcome of reading `mr.notice_key` from `localStorage`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StorageRead {
+    /// Storage is readable and held a value.
+    Present(String),
+    /// Storage is readable and held no value (absent or removed on logout/session end).
+    Missing,
+    /// Storage is unavailable or threw (e.g. disabled storage / privacy restriction).
+    Refused,
+}
+
+/// Per-tab resolver for the HMAC-SHA256 notification tag key (`mr.notice_key`).
+///
+/// Always reads `localStorage` first so a session end (`SessionEnd::Expired` / logout)
+/// or external removal takes effect immediately without a page reload. Falls back to the
+/// in-tab memory cache ONLY when `localStorage` is refused/unwritable, and drops that
+/// cache on `LoggedOut` / `NeedLogin` / session stop. Never synthesizes a weak key when
+/// `crypto.getRandomValues` is unavailable: returns `None` so notifications are shown
+/// without tags.
+#[derive(Default)]
+pub struct NoticeKeyStore {
+    fallback_cache: Option<[u8; NOTICE_KEY_BYTES]>,
+    storage_refused: bool,
+}
+
+impl NoticeKeyStore {
+    /// Drops any in-tab fallback key (called on `LoggedOut`, `NeedLogin`, and shell stop).
+    pub fn clear(&mut self) {
+        self.fallback_cache = None;
+        self.storage_refused = false;
+    }
+
+    /// Reads an existing notification tag key without creating one.
+    /// Reads storage first; uses the in-tab cache only when storage is refused.
+    pub fn existing(
+        &mut self,
+        read: impl FnOnce() -> StorageRead,
+    ) -> Option<[u8; NOTICE_KEY_BYTES]> {
+        match read() {
+            StorageRead::Present(raw) => {
+                self.storage_refused = false;
+                self.fallback_cache = None;
+                parse_notice_key(&raw)
+            }
+            StorageRead::Missing => {
+                if self.storage_refused {
+                    self.fallback_cache
+                } else {
+                    self.fallback_cache = None;
+                    None
+                }
+            }
+            StorageRead::Refused => {
+                self.storage_refused = true;
+                self.fallback_cache
+            }
+        }
+    }
+
+    /// Reads the existing key from storage or creates a new 32-byte key from
+    /// `random_bytes` (`crypto.getRandomValues`). Returns `None` if cryptographic
+    /// randomness is unavailable so notifications are shown without tags (no weak key).
+    pub fn get_or_create(
+        &mut self,
+        read: impl FnOnce() -> StorageRead,
+        write: impl FnOnce(&str) -> bool,
+        random_bytes: impl FnOnce(&mut [u8; NOTICE_KEY_BYTES]) -> bool,
+    ) -> Option<[u8; NOTICE_KEY_BYTES]> {
+        match read() {
+            StorageRead::Present(raw) => {
+                if let Some(key) = parse_notice_key(&raw) {
+                    self.storage_refused = false;
+                    self.fallback_cache = None;
+                    return Some(key);
+                }
+                // Corrupt value in readable storage: replace with a fresh random key.
+                self.storage_refused = false;
+                self.fallback_cache = None;
+            }
+            StorageRead::Missing => {
+                if self.storage_refused
+                    && let Some(key) = self.fallback_cache
+                {
+                    return Some(key);
+                }
+                self.fallback_cache = None;
+            }
+            StorageRead::Refused => {
+                self.storage_refused = true;
+                if let Some(key) = self.fallback_cache {
+                    return Some(key);
+                }
+            }
+        }
+        let mut key = [0u8; NOTICE_KEY_BYTES];
+        if !random_bytes(&mut key) {
+            return None;
+        }
+        if !self.storage_refused && write(&encode_notice_key(&key)) {
+            self.fallback_cache = None;
+        } else {
+            self.storage_refused = true;
+            self.fallback_cache = Some(key);
+        }
+        Some(key)
+    }
+}
+
 /// Upper bound on Matrix room/event IDs per the Matrix spec (Common Identifier Format).
 const MAX_ID_BYTES: usize = 255;
 
@@ -133,9 +241,11 @@ impl fmt::Debug for NoticeData {
 pub struct PreparedNotice {
     pub title: String,
     pub body: String,
-    /// Opaque tag grouping notifications of one room (or one reminder) so later notices
-    /// replace earlier ones (`renotify: true`) and opening a room clears its notice.
-    pub tag: String,
+    /// Opaque keyed tag grouping notifications of one room (or one reminder) so later
+    /// notices replace earlier ones (`renotify: true`) and opening a room clears its
+    /// notice. `None` when `crypto.getRandomValues` is unavailable (no weak tag key:
+    /// notifications are shown without tags).
+    pub tag: Option<String>,
     pub data: NoticeData,
 }
 
@@ -145,7 +255,7 @@ impl fmt::Debug for PreparedNotice {
         f.debug_struct("PreparedNotice")
             .field("title_bytes", &self.title.len())
             .field("body_bytes", &self.body.len())
-            .field("has_tag", &!self.tag.is_empty())
+            .field("has_tag", &self.tag.is_some())
             .field("data", &self.data)
             .finish()
     }
@@ -190,8 +300,12 @@ pub fn reminder_tag(key: &[u8; NOTICE_KEY_BYTES], room_id: &str, event_id: Optio
 }
 
 /// Turns the engine's [`ReadyNotices`] into browser notifications, honouring `mode` and
-/// `preview`. Returns nothing when notifications are off.
-pub fn prepare_ready(key: &[u8; NOTICE_KEY_BYTES], ready: &ReadyNotices) -> Vec<PreparedNotice> {
+/// `preview`. Returns nothing when notifications are off. When `key` is `None` (no
+/// cryptographic randomness available), notifications are produced without tags.
+pub fn prepare_ready(
+    key: Option<&[u8; NOTICE_KEY_BYTES]>,
+    ready: &ReadyNotices,
+) -> Vec<PreparedNotice> {
     match ready.mode {
         NotifyMode::Off => return Vec::new(),
         // `NotifyMode::Terminal` is hidden in the browser's settings UI, so it can only
@@ -211,9 +325,9 @@ pub fn prepare_ready(key: &[u8; NOTICE_KEY_BYTES], ready: &ReadyNotices) -> Vec<
 
 /// Formats a room/DM message or invitation notice for browser notifications, matching
 /// the terminal's `title_and_text` (no HTML escaping: browser notifications take plain
-/// text).
+/// text). When `key` is `None`, the notification is shown without a tag.
 pub fn prepare_notice(
-    key: &[u8; NOTICE_KEY_BYTES],
+    key: Option<&[u8; NOTICE_KEY_BYTES]>,
     notice: &Notice,
     preview: bool,
 ) -> PreparedNotice {
@@ -221,7 +335,7 @@ pub fn prepare_notice(
     let (raw_title, raw_body) = title_and_text(&cleaned, preview);
     let title = clean_title(&raw_title);
     let body = sanitize_plain(&raw_body);
-    let tag = room_tag(key, &notice.room_id);
+    let tag = key.map(|k| room_tag(k, &notice.room_id));
     PreparedNotice {
         title,
         body,
@@ -236,9 +350,10 @@ pub fn prepare_notice(
 }
 
 /// Formats a due-reminder notice for browser notifications, matching the terminal's
-/// `reminder_title_and_text`.
+/// `reminder_title_and_text`. When `key` is `None`, the notification is shown without a
+/// tag.
 pub fn prepare_reminder(
-    key: &[u8; NOTICE_KEY_BYTES],
+    key: Option<&[u8; NOTICE_KEY_BYTES]>,
     due: &DueReminder,
     preview: bool,
 ) -> PreparedNotice {
@@ -252,7 +367,7 @@ pub fn prepare_reminder(
     let body = sanitize_plain(&raw_body);
     let (tag, data) = if due.count > 1 {
         (
-            REMINDERS_TAG.to_owned(),
+            key.map(|_| REMINDERS_TAG.to_owned()),
             NoticeData {
                 kind: NoticeKind::Reminders,
                 room_id: String::new(),
@@ -262,7 +377,7 @@ pub fn prepare_reminder(
         )
     } else {
         let event_id = due.event.as_ref().map(|(id, _)| id.clone());
-        let tag = reminder_tag(key, &due.notice.room_id, event_id.as_deref());
+        let tag = key.map(|k| reminder_tag(k, &due.notice.room_id, event_id.as_deref()));
         (
             tag,
             NoticeData {
@@ -539,13 +654,14 @@ mod tests {
     #[test]
     fn group_and_direct_notices_match_terminal_formatting() {
         let group = sample_notice("Rust", "ann", "hello <world> & friends", false);
-        let prepared = prepare_notice(&KEY_A, &group, true);
+        let prepared = prepare_notice(Some(&KEY_A), &group, true);
         assert_eq!(prepared.title, "ann in Rust");
         assert_eq!(prepared.body, "hello <world> & friends");
-        assert_eq!(prepared.tag, room_tag(&KEY_A, "!room:example.org"));
-        assert!(prepared.tag.starts_with("mr-room-"));
-        assert!(!prepared.tag.contains("!room"));
-        assert!(!prepared.tag.contains("example.org"));
+        let tag = prepared.tag.as_deref().expect("tag present");
+        assert_eq!(tag, room_tag(&KEY_A, "!room:example.org"));
+        assert!(tag.starts_with("mr-room-"));
+        assert!(!tag.contains("!room"));
+        assert!(!tag.contains("example.org"));
         assert_eq!(prepared.data.kind, NoticeKind::Notice);
         assert_eq!(prepared.data.room_id, "!room:example.org");
         assert_eq!(prepared.data.event_id, None);
@@ -553,19 +669,19 @@ mod tests {
 
         // Direct chat: room name equals sender -> no "ann in ann".
         let dm = sample_notice("ann", "ann", "direct hi", false);
-        let prepared = prepare_notice(&KEY_A, &dm, true);
+        let prepared = prepare_notice(Some(&KEY_A), &dm, true);
         assert_eq!(prepared.title, "ann");
         assert_eq!(prepared.body, "direct hi");
 
         // Invitation / empty sender: room name only.
         let invite = sample_notice("Lounge", "", "You are invited to this room", false);
-        assert_eq!(prepare_notice(&KEY_A, &invite, true).title, "Lounge");
+        assert_eq!(prepare_notice(Some(&KEY_A), &invite, true).title, "Lounge");
 
         // Thread root is carried in structured data.
         let mut threaded = sample_notice("Rust", "bob", "in thread", false);
         threaded.thread = Some("$root:example.org".to_owned());
         assert_eq!(
-            prepare_notice(&KEY_A, &threaded, true)
+            prepare_notice(Some(&KEY_A), &threaded, true)
                 .data
                 .thread
                 .as_deref(),
@@ -608,7 +724,7 @@ mod tests {
     #[test]
     fn preview_off_hides_sender_room_and_message_text() {
         let secret = sample_notice("Secret Room", "alice", "top secret payload", false);
-        let prepared = prepare_notice(&KEY_A, &secret, false);
+        let prepared = prepare_notice(Some(&KEY_A), &secret, false);
         assert_eq!(prepared.title, "matrix-rat");
         assert_eq!(prepared.body, "New message");
         assert!(!prepared.title.contains("Secret") && !prepared.title.contains("alice"));
@@ -617,7 +733,7 @@ mod tests {
         assert_eq!(prepared.data.room_id, "!room:example.org");
 
         let mention = sample_notice("Secret Room", "alice", "@you look", true);
-        let prepared = prepare_notice(&KEY_A, &mention, false);
+        let prepared = prepare_notice(Some(&KEY_A), &mention, false);
         assert_eq!(prepared.title, "matrix-rat");
         assert_eq!(prepared.body, "You were mentioned");
     }
@@ -625,12 +741,15 @@ mod tests {
     #[test]
     fn empty_whitespace_control_and_invisible_characters_are_sanitized() {
         let empty = sample_notice("   ", "  ", "   ", false);
-        let prepared = prepare_notice(&KEY_A, &empty, true);
+        let prepared = prepare_notice(Some(&KEY_A), &empty, true);
         assert_eq!(prepared.title, "matrix-rat");
         assert_eq!(prepared.body, "");
 
         let blank_sender = sample_notice("Rust", "   ", "hi", false);
-        assert_eq!(prepare_notice(&KEY_A, &blank_sender, true).title, "Rust");
+        assert_eq!(
+            prepare_notice(Some(&KEY_A), &blank_sender, true).title,
+            "Rust"
+        );
 
         let dirty = sample_notice(
             "Room\x1b[31m\u{202e}",
@@ -638,7 +757,7 @@ mod tests {
             "line1\nline2\x07\u{202e}",
             false,
         );
-        let prepared = prepare_notice(&KEY_A, &dirty, true);
+        let prepared = prepare_notice(Some(&KEY_A), &dirty, true);
         assert!(!prepared.title.contains('\x1b'));
         assert!(!prepared.title.contains('\u{202e}'));
         assert!(!prepared.title.contains('\n'));
@@ -667,20 +786,23 @@ mod tests {
             event: Some(("$ev1".to_owned(), Some("$th1".to_owned()))),
             count: 1,
         };
-        let shown = prepare_reminder(&KEY_A, &single, true);
+        let shown = prepare_reminder(Some(&KEY_A), &single, true);
         assert_eq!(shown.title, "Reminder: Rust");
         assert_eq!(shown.body, "ann: review PR");
         assert_eq!(
-            shown.tag,
-            reminder_tag(&KEY_A, "!room:example.org", Some("$ev1"))
+            shown.tag.as_deref(),
+            Some(reminder_tag(&KEY_A, "!room:example.org", Some("$ev1")).as_str())
         );
-        assert_ne!(shown.tag, room_tag(&KEY_A, "!room:example.org"));
+        assert_ne!(
+            shown.tag.as_deref(),
+            Some(room_tag(&KEY_A, "!room:example.org").as_str())
+        );
         assert_eq!(shown.data.kind, NoticeKind::Reminder);
         assert_eq!(shown.data.room_id, "!room:example.org");
         assert_eq!(shown.data.event_id.as_deref(), Some("$ev1"));
         assert_eq!(shown.data.thread.as_deref(), Some("$th1"));
 
-        let hidden = prepare_reminder(&KEY_A, &single, false);
+        let hidden = prepare_reminder(Some(&KEY_A), &single, false);
         assert_eq!(hidden.title, "matrix-rat");
         assert_eq!(hidden.body, "A reminder is due");
 
@@ -690,10 +812,10 @@ mod tests {
             count: 4,
         };
         for preview in [true, false] {
-            let prepared = prepare_reminder(&KEY_A, &many, preview);
+            let prepared = prepare_reminder(Some(&KEY_A), &many, preview);
             assert_eq!(prepared.title, "matrix-rat");
             assert_eq!(prepared.body, "4 reminders are due");
-            assert_eq!(prepared.tag, REMINDERS_TAG);
+            assert_eq!(prepared.tag.as_deref(), Some(REMINDERS_TAG));
             assert!(prepared.data.room_id.is_empty());
             assert_eq!(prepared.data.event_id, None);
         }
@@ -717,9 +839,15 @@ mod tests {
                 NotifyIcon::Generic,
             )],
         };
-        assert!(prepare_ready(&KEY_A, &make(NotifyMode::Off)).is_empty());
-        assert_eq!(prepare_ready(&KEY_A, &make(NotifyMode::Auto)).len(), 2);
-        assert_eq!(prepare_ready(&KEY_A, &make(NotifyMode::Desktop)).len(), 2);
+        assert!(prepare_ready(Some(&KEY_A), &make(NotifyMode::Off)).is_empty());
+        assert_eq!(
+            prepare_ready(Some(&KEY_A), &make(NotifyMode::Auto)).len(),
+            2
+        );
+        assert_eq!(
+            prepare_ready(Some(&KEY_A), &make(NotifyMode::Desktop)).len(),
+            2
+        );
     }
 
     #[test]
@@ -735,7 +863,7 @@ mod tests {
             preview: true,
             reminders: Vec::new(),
         };
-        let prepared = prepare_ready(&KEY_A, &ready);
+        let prepared = prepare_ready(Some(&KEY_A), &ready);
         assert_eq!(prepared.len(), 1);
         assert_eq!(prepared[0].title, "ann in Rust");
     }
@@ -980,17 +1108,114 @@ mod tests {
     #[test]
     fn debug_output_never_leaks_private_fields() {
         let notice = sample_notice("SecretRoom", "SecretSender", "SecretBody", false);
-        let prepared = prepare_notice(&KEY_A, &notice, true);
+        let prepared = prepare_notice(Some(&KEY_A), &notice, true);
         let click = click_from_data(&prepared.data).unwrap();
         let dumped = format!("{prepared:?} {click:?}");
+        let tag = prepared.tag.as_deref().expect("tag present");
         for secret in [
             "SecretRoom",
             "SecretSender",
             "SecretBody",
             "!room:example.org",
-            prepared.tag.as_str(),
+            tag,
         ] {
             assert!(!dumped.contains(secret), "{dumped}");
         }
+    }
+
+    #[test]
+    fn notice_key_store_reads_storage_first_clears_on_session_end_and_refuses_weak_keys() {
+        // 1. Storage-first: when storage is cleared without a page reload (e.g.
+        //    SessionEnd::Expired -> forget()), existing() returns None and get_or_create()
+        //    mints a fresh key into storage rather than reusing an old in-tab cache.
+        let mut store = NoticeKeyStore::default();
+        let backing = std::cell::RefCell::new(None::<String>);
+        let read_mem = || match backing.borrow().as_ref() {
+            Some(v) => StorageRead::Present(v.clone()),
+            None => StorageRead::Missing,
+        };
+        let k1 = store.get_or_create(
+            read_mem,
+            |v| {
+                *backing.borrow_mut() = Some(v.to_owned());
+                true
+            },
+            |buf| {
+                buf.copy_from_slice(&KEY_A);
+                true
+            },
+        );
+        assert_eq!(k1, Some(KEY_A));
+        assert_eq!(store.existing(read_mem), Some(KEY_A));
+
+        // Simulate SessionEnd::Expired deleting mr.notice_key without reloading the tab.
+        *backing.borrow_mut() = None;
+        assert_eq!(store.existing(read_mem), None);
+        store.clear();
+        let k2 = store.get_or_create(
+            read_mem,
+            |v| {
+                *backing.borrow_mut() = Some(v.to_owned());
+                true
+            },
+            |buf| {
+                buf.copy_from_slice(&KEY_B);
+                true
+            },
+        );
+        assert_eq!(k2, Some(KEY_B));
+        assert_eq!(
+            backing.borrow().as_deref(),
+            Some(encode_notice_key(&KEY_B).as_str())
+        );
+
+        // 2. Storage refused: falls back to in-tab cache for consistency within the
+        //    session, then drops it on clear() (LoggedOut / NeedLogin / stop).
+        let mut refused = NoticeKeyStore::default();
+        let rk1 = refused.get_or_create(
+            || StorageRead::Refused,
+            |_| false,
+            |buf| {
+                buf.copy_from_slice(&KEY_A);
+                true
+            },
+        );
+        assert_eq!(rk1, Some(KEY_A));
+        assert_eq!(refused.existing(|| StorageRead::Refused), Some(KEY_A));
+        refused.clear();
+        assert_eq!(refused.existing(|| StorageRead::Refused), None);
+
+        // Storage readable (Missing) but write throws (e.g. QuotaExceededError): keeps
+        // in-tab fallback until clear().
+        let mut write_refused = NoticeKeyStore::default();
+        let wk1 = write_refused.get_or_create(
+            || StorageRead::Missing,
+            |_| false,
+            |buf| {
+                buf.copy_from_slice(&KEY_A);
+                true
+            },
+        );
+        assert_eq!(wk1, Some(KEY_A));
+        assert_eq!(write_refused.existing(|| StorageRead::Missing), Some(KEY_A));
+        write_refused.clear();
+        assert_eq!(write_refused.existing(|| StorageRead::Missing), None);
+
+        // 3. Missing crypto.getRandomValues: returns None (no weak key) and notifications
+        //    are prepared without tags.
+        let mut no_rng = NoticeKeyStore::default();
+        assert_eq!(
+            no_rng.get_or_create(|| StorageRead::Missing, |_| true, |_| false),
+            None
+        );
+        let notice = sample_notice("Rust", "ann", "hi", false);
+        let untagged = prepare_notice(None, &notice, true);
+        assert_eq!(untagged.tag, None);
+        let due = DueReminder {
+            notice,
+            event: Some(("$ev1".to_owned(), None)),
+            count: 1,
+        };
+        assert_eq!(prepare_reminder(None, &due, true).tag, None);
     }
 }

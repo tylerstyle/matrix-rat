@@ -7,7 +7,7 @@ use matrix_rat_engine::engine::{hand_over_oauth_answer, is_oauth_answer};
 use wasm_bindgen::prelude::wasm_bindgen;
 
 use crate::shell::STOPPED;
-use crate::{dom, lock, page, service_worker};
+use crate::{dom, lock, notify_dom, page, service_worker};
 
 /// Called by wasm-bindgen's loader once the module is instantiated.
 #[wasm_bindgen(start)]
@@ -21,6 +21,10 @@ pub fn start() {
         );
         return;
     }
+    // Answer `sw.js`'s `notice-probe` from the very start (before fonts or Web Locks),
+    // so pages without a shell (starting, waiting on the lock, or sitting on "Use here")
+    // immediately reply `{ owns: false }` instead of looking frozen/timed out.
+    notify_dom::install_worker_message_listener();
     let version = env!("CARGO_PKG_VERSION");
     dom::set_text(
         "bar-version",

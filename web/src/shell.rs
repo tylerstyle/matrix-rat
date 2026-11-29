@@ -655,7 +655,7 @@ impl Shell {
 
     pub(crate) fn register_fallback_notification(
         self: &Rc<Self>,
-        tag: String,
+        tag: Option<String>,
         notification: wasm_bindgen::JsValue,
     ) {
         if let Ok(mut dom_state) = self.notify_dom.try_borrow_mut() {
@@ -663,7 +663,11 @@ impl Shell {
         }
     }
 
-    pub(crate) fn remove_fallback_notification(&self, tag: &str, target: &wasm_bindgen::JsValue) {
+    pub(crate) fn remove_fallback_notification(
+        &self,
+        tag: Option<&str>,
+        target: &wasm_bindgen::JsValue,
+    ) {
         if let Ok(mut dom_state) = self.notify_dom.try_borrow_mut() {
             dom_state.remove_fallback(tag, target);
         }
@@ -1001,6 +1005,13 @@ impl Shell {
             };
             let is_tick = matches!(work, Work::Tick);
             let logged_in = matches!(work, Work::Matrix(MatrixEvent::LoggedIn { .. }));
+            let session_ended = matches!(
+                work,
+                Work::Matrix(MatrixEvent::LoggedOut | MatrixEvent::NeedLogin { .. })
+            );
+            if session_ended {
+                notify_dom::clear_notice_key_cache();
+            }
             let force_sync = !matches!(
                 work,
                 Work::Input(InputEvent::Edit { .. })
@@ -1309,6 +1320,8 @@ impl Shell {
         if let Ok(mut notify_dom) = self.notify_dom.try_borrow_mut() {
             notify_dom.clear();
         }
+        notify_dom::detach_shell();
+        notify_dom::clear_notice_key_cache();
         if let Ok(mut avatars) = self.avatars.try_borrow_mut() {
             avatars.clear();
         }

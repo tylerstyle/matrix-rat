@@ -15,9 +15,9 @@
 //! closure pair owned by [`NotifyDom`] (dropped on `Shell::stop`, zero leaked closures
 //! per notification).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::time::Duration;
 
 use js_sys::{Array, Function, Object, Promise, Reflect};
@@ -25,49 +25,130 @@ use matrix_rat_engine::engine::{NotificationPermission, ReadyNotices};
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
-use web_sys::{MessageEvent, ServiceWorkerRegistration, Url};
+use web_sys::{Event, MessageEvent, ServiceWorkerRegistration, Url};
 
-use crate::notify::{self, NOTICE_KEY_BYTES, NOTICE_KEY_STORAGE, NoticeData, PreparedNotice};
+use crate::notify::{
+    self, NOTICE_KEY_BYTES, NOTICE_KEY_STORAGE, NoticeData, NoticeKeyStore, PreparedNotice,
+    StorageRead,
+};
 use crate::shell::{self, Shell, Work};
 use crate::{dom, service_worker};
 
 thread_local! {
-    /// Cached per-session 32-byte key for keyed notification tags, mirroring
-    /// `localStorage["mr.notice_key"]` so tags stay consistent even if storage is refused.
-    static NOTICE_KEY: RefCell<Option<[u8; NOTICE_KEY_BYTES]>> = const { RefCell::new(None) };
+    /// Per-tab resolver for `mr.notice_key` (reads storage first; uses in-tab cache only
+    /// when storage is refused; cleared on `LoggedOut` / `NeedLogin` / shell stop).
+    static NOTICE_KEY_STORE: RefCell<NoticeKeyStore> = RefCell::new(NoticeKeyStore::default());
+    /// Live shell attached to this page, if one is running. While `None` (during early
+    /// start, waiting on `mr.page` lock, sitting on "Open elsewhere / Use here", or after
+    /// `Shell::stop`), the page-wide `serviceWorker` listener still answers `notice-probe`
+    /// with `{ owns: false, ready: false }` immediately so `sw.js` never mistakes a
+    /// non-owning page for a frozen owner.
+    static ACTIVE_SHELL: RefCell<Option<Weak<Shell>>> = const { RefCell::new(None) };
+    /// Guard so the single page-wide `navigator.serviceWorker` `message` listener is
+    /// installed once from `start.rs`.
+    static WORKER_LISTENER_INSTALLED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Installs the page-wide `navigator.serviceWorker` `message` listener once, before fonts
+/// or Web Locks, so even pages without a running shell ("Use here" / starting / stopped)
+/// answer `notice-probe` immediately with `{ owns: false, ready: false }`.
+pub(crate) fn install_worker_message_listener() {
+    if WORKER_LISTENER_INSTALLED.replace(true) {
+        return;
+    }
+    let Some(container) = service_worker::container() else {
+        return;
+    };
+    let closure = Closure::<dyn FnMut(Event)>::new(move |event: Event| {
+        if let Some(msg) = event.dyn_ref::<MessageEvent>() {
+            on_worker_message(msg);
+        }
+    });
+    if container
+        .add_event_listener_with_callback("message", closure.as_ref().unchecked_ref())
+        .is_ok()
+    {
+        closure.forget();
+    }
+}
+
+/// Attaches the active `Shell` to the page-wide `serviceWorker` listener.
+pub(crate) fn attach_shell(shell: &Rc<Shell>) {
+    install_worker_message_listener();
+    ACTIVE_SHELL.with(|slot| {
+        if let Ok(mut slot) = slot.try_borrow_mut() {
+            *slot = Some(Rc::downgrade(shell));
+        }
+    });
+}
+
+/// Detaches the active `Shell` when it stops (the listener stays alive and answers
+/// `{ owns: false, ready: false }`).
+pub(crate) fn detach_shell() {
+    ACTIVE_SHELL.with(|slot| {
+        if let Ok(mut slot) = slot.try_borrow_mut() {
+            *slot = None;
+        }
+    });
+}
+
+/// Drops any in-tab fallback notification tag key on `LoggedOut`, `NeedLogin`, or session
+/// stop so a subsequent login in the same tab never reuses the previous session's key.
+pub(crate) fn clear_notice_key_cache() {
+    NOTICE_KEY_STORE.with(|store| {
+        if let Ok(mut store) = store.try_borrow_mut() {
+            store.clear();
+        }
+    });
+}
+
+fn read_storage_notice_key() -> StorageRead {
+    let Some(window) = dom::window() else {
+        return StorageRead::Refused;
+    };
+    let Ok(Some(storage)) = window.local_storage() else {
+        return StorageRead::Refused;
+    };
+    match storage.get_item(NOTICE_KEY_STORAGE) {
+        Ok(Some(raw)) => StorageRead::Present(raw),
+        Ok(None) => StorageRead::Missing,
+        Err(_) => StorageRead::Refused,
+    }
+}
+
+fn write_storage_notice_key(encoded: &str) -> bool {
+    dom::window()
+        .and_then(|w| w.local_storage().ok().flatten())
+        .is_some_and(|s| s.set_item(NOTICE_KEY_STORAGE, encoded).is_ok())
+}
+
+fn fill_crypto_random(buf: &mut [u8; NOTICE_KEY_BYTES]) -> bool {
+    // No `Math.random()` fallback: without cryptographic randomness from
+    // `crypto.getRandomValues`, notifications are shown without tags rather than with a
+    // weak tag key.
+    dom::window()
+        .and_then(|w| w.crypto().ok())
+        .and_then(|c| c.get_random_values_with_u8_array(buf).ok())
+        .is_some()
 }
 
 fn existing_notice_key() -> Option<[u8; NOTICE_KEY_BYTES]> {
-    if let Some(key) = NOTICE_KEY.with(|slot| *slot.borrow()) {
-        return Some(key);
-    }
-    let storage = dom::window()?.local_storage().ok().flatten()?;
-    let raw = storage.get_item(NOTICE_KEY_STORAGE).ok().flatten()?;
-    let key = notify::parse_notice_key(&raw)?;
-    NOTICE_KEY.with(|slot| *slot.borrow_mut() = Some(key));
-    Some(key)
+    NOTICE_KEY_STORE.with(|store| {
+        store
+            .try_borrow_mut()
+            .ok()?
+            .existing(read_storage_notice_key)
+    })
 }
 
-fn get_or_create_notice_key() -> [u8; NOTICE_KEY_BYTES] {
-    if let Some(key) = existing_notice_key() {
-        return key;
-    }
-    let mut key = [0u8; NOTICE_KEY_BYTES];
-    let filled = dom::window()
-        .and_then(|w| w.crypto().ok())
-        .and_then(|c| c.get_random_values_with_u8_array(&mut key).ok())
-        .is_some();
-    if !filled {
-        // Fallback entropy if `crypto.getRandomValues` is unavailable in an exotic runtime.
-        for (i, b) in key.iter_mut().enumerate() {
-            *b = ((js_sys::Math::random() * 256.0) as u8).wrapping_add(i as u8);
-        }
-    }
-    if let Some(storage) = dom::window().and_then(|w| w.local_storage().ok().flatten()) {
-        let _ = storage.set_item(NOTICE_KEY_STORAGE, &notify::encode_notice_key(&key));
-    }
-    NOTICE_KEY.with(|slot| *slot.borrow_mut() = Some(key));
-    key
+fn get_or_create_notice_key() -> Option<[u8; NOTICE_KEY_BYTES]> {
+    NOTICE_KEY_STORE.with(|store| {
+        store.try_borrow_mut().ok()?.get_or_create(
+            read_storage_notice_key,
+            write_storage_notice_key,
+            fill_crypto_random,
+        )
+    })
 }
 
 /// How long notification delivery waits for `navigator.serviceWorker.ready` while the
@@ -82,12 +163,18 @@ pub(crate) struct NotifyDom {
     on_click: Option<Closure<dyn FnMut(JsValue)>>,
     on_close: Option<Closure<dyn FnMut(JsValue)>>,
     fallback_by_tag: HashMap<String, JsValue>,
+    fallback_untagged: Vec<JsValue>,
 }
 
 impl NotifyDom {
     /// Drops the shared closures and closes/releases all tracked fallback notifications.
     pub(crate) fn clear(&mut self) {
-        let handles: Vec<JsValue> = self.fallback_by_tag.drain().map(|(_, v)| v).collect();
+        let handles: Vec<JsValue> = self
+            .fallback_by_tag
+            .drain()
+            .map(|(_, v)| v)
+            .chain(self.fallback_untagged.drain(..))
+            .collect();
         for notif in handles {
             detach_handlers(&notif);
             close_notification(&notif);
@@ -104,13 +191,11 @@ impl NotifyDom {
                 let Some(target) = target else {
                     return;
                 };
-                let tag = string_prop(&target, "tag");
+                let tag = string_prop(&target, "tag").filter(|t| !t.is_empty());
                 let click = click_from_js_notification(&target);
                 detach_handlers(&target);
-                if let Some(shell) = weak.upgrade()
-                    && let Some(tag) = tag.as_deref()
-                {
-                    shell.remove_fallback_notification(tag, &target);
+                if let Some(shell) = weak.upgrade() {
+                    shell.remove_fallback_notification(tag.as_deref(), &target);
                 }
                 close_notification(&target);
                 if let Some(click) = click {
@@ -125,12 +210,10 @@ impl NotifyDom {
                 let Some(target) = event_notification(&event) else {
                     return;
                 };
-                let tag = string_prop(&target, "tag");
+                let tag = string_prop(&target, "tag").filter(|t| !t.is_empty());
                 detach_handlers(&target);
-                if let Some(shell) = weak.upgrade()
-                    && let Some(tag) = tag.as_deref()
-                {
-                    shell.remove_fallback_notification(tag, &target);
+                if let Some(shell) = weak.upgrade() {
+                    shell.remove_fallback_notification(tag.as_deref(), &target);
                 }
             }));
         }
@@ -139,14 +222,18 @@ impl NotifyDom {
     pub(crate) fn register_fallback(
         &mut self,
         shell: &Rc<Shell>,
-        tag: String,
+        tag: Option<String>,
         notification: JsValue,
     ) {
         self.ensure_handlers(shell);
-        if let Some(prev) = self.fallback_by_tag.insert(tag, notification.clone())
-            && !Object::is(&prev, &notification)
-        {
-            detach_handlers(&prev);
+        if let Some(tag) = tag {
+            if let Some(prev) = self.fallback_by_tag.insert(tag, notification.clone())
+                && !Object::is(&prev, &notification)
+            {
+                detach_handlers(&prev);
+            }
+        } else {
+            self.fallback_untagged.push(notification.clone());
         }
         if let Some(handler) = &self.on_click {
             let _ = Reflect::set(
@@ -164,13 +251,18 @@ impl NotifyDom {
         }
     }
 
-    pub(crate) fn remove_fallback(&mut self, tag: &str, target: &JsValue) {
-        if self
-            .fallback_by_tag
-            .get(tag)
-            .is_some_and(|existing| Object::is(existing, target))
-        {
-            self.fallback_by_tag.remove(tag);
+    pub(crate) fn remove_fallback(&mut self, tag: Option<&str>, target: &JsValue) {
+        if let Some(tag) = tag {
+            if self
+                .fallback_by_tag
+                .get(tag)
+                .is_some_and(|existing| Object::is(existing, target))
+            {
+                self.fallback_by_tag.remove(tag);
+            }
+        } else {
+            self.fallback_untagged
+                .retain(|existing| !Object::is(existing, target));
         }
     }
 
@@ -193,7 +285,7 @@ pub(crate) fn deliver(shell: &Rc<Shell>, ready: ReadyNotices) {
         return;
     }
     let key = get_or_create_notice_key();
-    let prepared = notify::prepare_ready(&key, &ready);
+    let prepared = notify::prepare_ready(key.as_ref(), &ready);
     if prepared.is_empty() {
         return;
     }
@@ -287,9 +379,11 @@ pub(crate) fn close_room_notifications(shell: &Rc<Shell>, room_id: &str) {
 
 /// Handles a `message` event on `navigator.serviceWorker`: verifies same-origin and that
 /// `event.source` is our active service worker, answers `{ type: "notice-probe" }` over
-/// the transferred `MessageChannel` port with whether this page owns the live session,
-/// and routes `{ type: "notice-click", .. }` to `App` when this page owns the session.
-pub(crate) fn on_worker_message(shell: &Rc<Shell>, event: &MessageEvent) {
+/// the transferred `MessageChannel` port with whether this page owns the live session
+/// (answering `{ owns: false, ready: false }` even before a shell starts, while sitting
+/// on "Open elsewhere / Use here", or after stop), and routes `{ type: "notice-click", .. }`
+/// to `App` when this page owns the session.
+fn on_worker_message(event: &MessageEvent) {
     let Some(page_origin) = dom::window().and_then(|window| window.location().origin().ok()) else {
         return;
     };
@@ -308,10 +402,18 @@ pub(crate) fn on_worker_message(shell: &Rc<Shell>, event: &MessageEvent) {
         return;
     }
     let msg_type = string_prop(&data, "type");
+    let shell = ACTIVE_SHELL.with(|slot| {
+        slot.try_borrow()
+            .ok()
+            .and_then(|slot| slot.as_ref().and_then(Weak::upgrade))
+    });
     if msg_type.as_deref() == Some(notify::PROBE_MESSAGE_TYPE) {
-        reply_to_probe(shell, event);
+        reply_to_probe(shell.as_ref(), event);
         return;
     }
+    let Some(shell) = shell else {
+        return;
+    };
     if !shell.owns_session() {
         return;
     }
@@ -332,7 +434,7 @@ pub(crate) fn on_worker_message(shell: &Rc<Shell>, event: &MessageEvent) {
     shell.run(Work::NoticeClick(click));
 }
 
-fn reply_to_probe(shell: &Rc<Shell>, event: &MessageEvent) {
+fn reply_to_probe(shell: Option<&Rc<Shell>>, event: &MessageEvent) {
     let Ok(ports_val) = Reflect::get(event, &JsValue::from_str("ports")) else {
         return;
     };
@@ -350,8 +452,8 @@ fn reply_to_probe(shell: &Rc<Shell>, event: &MessageEvent) {
         return;
     };
     let reply = Object::new();
-    let owns = shell.owns_session();
-    let ready = owns && shell.notice_click_ready();
+    let owns = shell.is_some_and(|s| s.owns_session());
+    let ready = owns && shell.is_some_and(|s| s.notice_click_ready());
     let _ = Reflect::set(
         &reply,
         &JsValue::from_str("owns"),
@@ -489,8 +591,12 @@ fn build_options(item: &PreparedNotice, icon: &str, badge: &str) -> Object {
     set_str(&options, "body", &item.body);
     set_str(&options, "icon", icon);
     set_str(&options, "badge", badge);
-    set_str(&options, "tag", &item.tag);
-    let _ = Reflect::set(&options, &JsValue::from_str("renotify"), &JsValue::TRUE);
+    // Only set `tag` and `renotify` when a cryptographically keyed tag is present
+    // (`renotify: true` without `tag` throws `TypeError` per the Notifications spec).
+    if let Some(tag) = &item.tag {
+        set_str(&options, "tag", tag);
+        let _ = Reflect::set(&options, &JsValue::from_str("renotify"), &JsValue::TRUE);
+    }
     let _ = Reflect::set(
         &options,
         &JsValue::from_str("data"),

@@ -206,24 +206,41 @@ pub(crate) async fn wait_ready(wait: Duration) -> Option<ServiceWorkerRegistrati
 }
 
 /// Whether `source` from a `navigator.serviceWorker` `message` event is our active
-/// service worker (the page's controller or the active worker of our registration).
+/// service worker (the page's controller, the active worker of our registration, or — on
+/// an uncontrolled page during early startup before `register()` completes — a genuine
+/// `ServiceWorker` whose `scriptURL` matches our own `sw.js` URL).
 pub(crate) fn is_our_worker(source: &JsValue) -> bool {
-    if !source.is_instance_of::<ServiceWorker>() {
+    let Ok(sw) = source.clone().dyn_into::<ServiceWorker>() else {
         return false;
-    }
-    if container()
-        .and_then(|container| container.controller())
+    };
+    let controller = container().and_then(|container| container.controller());
+    if controller
+        .as_ref()
         .is_some_and(|controller| js_sys::Object::is(controller.as_ref(), source))
     {
         return true;
     }
-    REGISTRATION.with(|kept| {
-        kept.try_borrow().is_ok_and(|kept| {
-            kept.as_ref()
-                .and_then(ServiceWorkerRegistration::active)
-                .is_some_and(|active| js_sys::Object::is(active.as_ref(), source))
-        })
-    })
+    let reg_active = REGISTRATION.with(|kept| {
+        kept.try_borrow()
+            .ok()
+            .and_then(|kept| kept.as_ref().and_then(ServiceWorkerRegistration::active))
+    });
+    if reg_active
+        .as_ref()
+        .is_some_and(|active| js_sys::Object::is(active.as_ref(), source))
+    {
+        return true;
+    }
+    if controller.is_none()
+        && reg_active.is_none()
+        && let Some(expected) = dom::document()
+            .and_then(|doc| doc.base_uri().ok().flatten())
+            .and_then(|base| web_sys::Url::new_with_base(SCRIPT, &base).ok())
+            .map(|url| url.href())
+    {
+        return sw.script_url() == expected;
+    }
+    false
 }
 
 /// Adds `handler` as the listener of `kind` on `target`, for the page's whole life.
