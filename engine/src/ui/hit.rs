@@ -159,6 +159,8 @@ pub enum HitId {
     ReasonConfirmBtn(bool),
     /// Clickable "Open ->" affordance on a forward-success toast.
     Toast,
+    /// Clickable truncated toast text on the phone status line (opens full text popup).
+    ToastDetails,
     /// Clickable poll answer row in the timeline (message index, answer index).
     PollAnswer(usize, usize),
     /// Focusable/clickable slot inside `PollFormPopup`.
@@ -205,8 +207,10 @@ pub enum HitId {
     ReminderChoice(usize),
     /// "n reminders due" in the status line.
     ReminderDue,
-    /// A key on the phone grid key bar (`Esc`, `Tab`, `Ctrl`, `Alt`, arrows, `☰`, `Send`).
+    /// A key on the phone grid key bar (`Esc`, `Tab`, `Ctrl`, `Alt`, arrows, `☰`, `Paste`, submit).
     KeyBar(crate::keybar::BarKey),
+    /// The phone Send block beside the message box (`➤`).
+    ComposerSend,
 }
 
 #[derive(Debug, Default)]

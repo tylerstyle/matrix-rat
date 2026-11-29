@@ -676,9 +676,7 @@ pub(crate) fn read_clipboard(
                 match JsFuture::from(promise).await {
                     Ok(value) => {
                         if let Some(text) = value.as_string() {
-                            if !text.is_empty() {
-                                on_text(text);
-                            }
+                            on_text(text);
                         } else {
                             log_kind("the browser refused to paste");
                             on_failed();

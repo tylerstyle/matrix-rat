@@ -1,0 +1,16 @@
+---
+source: engine/src/ui/mod.rs
+expression: view
+---
+"╭╭ Log in to Matrix ──────────────╮╮"
+"││ Homeserver   matrix.org______  ││"
+"││ Username     ________________  ││"
+"││ Password     ________________  ││"
+"││                                ││"
+"││  Log in                        ││"
+"││  Log in with browser           ││"
+"││ Wrong username or password     ││"
+"│╰───── Tab next · Enter continue ╯│"
+"╰──────────────────────────────────╯"
+"Pst Esc Tab Ctrl Alt  ←  ↑  ↓  →   ≡"
+" ● demo data  ↑↓ move   F3 rat-dark "
