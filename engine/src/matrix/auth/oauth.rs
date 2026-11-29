@@ -5,7 +5,8 @@
 //! matrix-sdk keeps the PKCE verifier and the state of a started login only in memory,
 //! and the redirect loads the page anew; so the SDK discovers the server and registers
 //! the client, and this module keeps the login under way in `sessionStorage` (this tab
-//! only), reads the answer, and makes the token request's body; `browser` sends it and
+//! only) with a copy in `localStorage` by its state ([`UNDER_WAY`]), reads the answer,
+//! and makes the token request's body; `browser` sends it and
 //! hands the tokens to `Client::restore_session`, as the SDK's own login would. What is
 //! here is pure, tested natively.
 //!
@@ -29,6 +30,16 @@ use super::kv::{Kv, Refused};
 
 /// The login under way, in `sessionStorage`.
 pub(crate) const PENDING: &str = "mr.oauth.pending";
+/// Copies of the logins under way, in `localStorage` by their state. Chrome's
+/// back/forward cache may give a page that comes back from the account service a stale
+/// copy of the tab's `sessionStorage`: the one a page of the same process froze with
+/// when it went into that cache, holding an earlier login under way or none (seen with
+/// a login again after a Cancel or a logout, check/smoke.mjs part "oauth"). The answer
+/// finds its login here by its own state.
+pub(crate) const UNDER_WAY: &str = "mr.oauth.under_way";
+/// How long a copy waits for its answer (ms), and how many are kept at most.
+const COPY_MAX_AGE_MS: f64 = 3_600_000.0;
+const COPIES_MAX: usize = 8;
 /// The registered client ids, in `localStorage`, by account service and redirect address.
 pub(crate) const CLIENTS: &str = "mr.oauth.clients";
 /// The stable scope names (the SDK's since 0.20): the whole client-server API, and the
@@ -124,8 +135,9 @@ fn scope(device_id: &str) -> String {
     format!("{SCOPE_API} {SCOPE_DEVICE}{device_id}")
 }
 
-/// A login under way, kept over the redirect in this tab's `sessionStorage`.
-#[derive(Serialize, Deserialize)]
+/// A login under way, kept over the redirect in this tab's `sessionStorage` (and a copy
+/// in [`UNDER_WAY`]).
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Pending {
     pub homeserver: String,
     pub issuer: String,
@@ -162,6 +174,11 @@ pub(crate) struct Pending {
     /// it does not start again a second time.
     #[serde(default)]
     pub again: bool,
+    /// A copy was kept in [`UNDER_WAY`] ([`keep_copy`]). Without its copy there, this
+    /// tab's login under way was taken or given up already: a stale `sessionStorage`.
+    /// False in a login under way written before it.
+    #[serde(default)]
+    pub copied: bool,
 }
 
 impl Pending {
@@ -188,10 +205,78 @@ impl Drop for Pending {
     }
 }
 
-/// The login under way in `session` was given up in this page (Esc): it goes, if it is
-/// still the one whose state is `state` (another page of this tab may have started
-/// one since). Its client id stays: the account service never said it does not know it.
-pub(crate) fn give_up(session: &dyn Kv, state: &str) -> bool {
+/// A copy of a login under way in [`UNDER_WAY`]: when it was kept (ms since 1970).
+#[derive(Serialize, Deserialize)]
+struct Kept {
+    at: f64,
+    pending: Pending,
+}
+
+/// The copies in `local`; none if they cannot be read.
+fn copies(local: &dyn Kv) -> BTreeMap<String, Kept> {
+    local
+        .get(UNDER_WAY)
+        .map(Zeroizing::new)
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+/// Drops the copies older than [`COPY_MAX_AGE_MS`] (or as far ahead of `now`, a clock
+/// set back), then the oldest beyond [`COPIES_MAX`].
+fn prune(copies: &mut BTreeMap<String, Kept>, now: f64) {
+    copies.retain(|_, kept| (now - kept.at).abs() < COPY_MAX_AGE_MS);
+    while copies.len() > COPIES_MAX {
+        let oldest = copies
+            .iter()
+            .min_by(|a, b| a.1.at.total_cmp(&b.1.at))
+            .map(|(state, _)| state.clone());
+        match oldest {
+            Some(state) => copies.remove(&state),
+            None => break,
+        };
+    }
+}
+
+fn write_copies(local: &dyn Kv, copies: &BTreeMap<String, Kept>) -> Result<(), Refused> {
+    if copies.is_empty() {
+        local.remove(UNDER_WAY);
+        return Ok(());
+    }
+    let text = Zeroizing::new(serde_json::to_string(copies).map_err(|_| Refused)?);
+    local.set(UNDER_WAY, &text)
+}
+
+/// Keeps a copy of `pending` in `local` by its state, at `now` (ms since 1970), for its
+/// answer to find whatever the tab's `sessionStorage` holds then; old copies go.
+/// Whether it was kept (best effort: without it the answer reads this tab's).
+pub(crate) fn keep_copy(local: &dyn Kv, pending: &Pending, now: f64) -> bool {
+    let mut copies = copies(local);
+    copies.insert(
+        pending.state.clone(),
+        Kept {
+            at: now,
+            pending: pending.clone(),
+        },
+    );
+    prune(&mut copies, now);
+    copies.contains_key(&pending.state) && write_copies(local, &copies).is_ok()
+}
+
+/// Removes the copy whose state is `state`; whether there was one.
+fn drop_copy(local: &dyn Kv, state: &str) -> bool {
+    let mut copies = copies(local);
+    let dropped = copies.remove(state).is_some();
+    if dropped {
+        let _ = write_copies(local, &copies);
+    }
+    dropped
+}
+
+/// The login under way whose state is `state` was given up in this page (Esc): its copy
+/// goes, and this tab's login under way too if it is still that one (another page of
+/// this tab may have started one since). Its client id stays: the account service never
+/// said it does not know it. Whether anything went.
+pub(crate) fn give_up(session: &dyn Kv, local: &dyn Kv, state: &str) -> bool {
     let ours = session
         .get(PENDING)
         .map(Zeroizing::new)
@@ -200,7 +285,22 @@ pub(crate) fn give_up(session: &dyn Kv, state: &str) -> bool {
     if ours {
         session.remove(PENDING);
     }
-    ours
+    let copied = drop_copy(local, state);
+    ours || copied
+}
+
+/// A logout, or a session the server no longer accepts: this tab's login under way goes,
+/// with its copy.
+pub(crate) fn forget_under_way(session: &dyn Kv, local: &dyn Kv) {
+    let state = session
+        .get(PENDING)
+        .map(Zeroizing::new)
+        .and_then(|text| serde_json::from_str::<Pending>(&text).ok())
+        .map(|pending| pending.state.clone());
+    session.remove(PENDING);
+    if let Some(state) = state {
+        drop_copy(local, &state);
+    }
 }
 
 /// Where the browser is sent: the authorization endpoint with the login's parameters,
@@ -529,22 +629,61 @@ pub(crate) enum Return {
     /// A login under way, and no answer: the account service did not come back. It
     /// shows a client id it does not know on its own page, so that id goes.
     NotBack { pending: Pending },
+    /// A login under way in this tab, no answer, and its copy gone: it was taken or
+    /// given up already, and the tab's `sessionStorage` is a stale one ([`UNDER_WAY`]).
+    Stale,
 }
 
 /// Takes the login under way out of `session` (once: it is removed whether it can be
-/// read or not) and puts it with the answer the shell handed over, if any.
-pub(crate) fn take_return(session: &dyn Kv, answer: Option<Zeroizing<String>>) -> Return {
+/// read or not) and puts it with the answer the shell handed over, if any: the login
+/// whose copy in `local` has the answer's state, else this tab's. Copies older than an
+/// hour at `now` (ms since 1970) go.
+pub(crate) fn take_return(
+    session: &dyn Kv,
+    local: &dyn Kv,
+    answer: Option<Zeroizing<String>>,
+    now: f64,
+) -> Return {
     let pending = session
         .get(PENDING)
         .map(Zeroizing::new)
         .and_then(|text| serde_json::from_str::<Pending>(&text).ok());
     session.remove(PENDING);
-    match (pending, answer) {
-        (Some(pending), Some(search)) => Return::Answered { pending, search },
-        (None, Some(_)) => Return::Orphan,
-        (Some(pending), None) => Return::NotBack { pending },
-        (None, None) => Return::Nothing,
-    }
+    let mut copies = copies(local);
+    prune(&mut copies, now);
+    let returned = match answer {
+        Some(search) => {
+            let copy = {
+                let parameters = parameters(&search);
+                let states: Vec<&str> = values(&parameters, "state").collect();
+                match states.as_slice() {
+                    [state] => copies.remove(*state),
+                    _ => None,
+                }
+            };
+            // This tab's goes too: it is answered, or a stale one.
+            if let Some(pending) = pending.as_ref() {
+                copies.remove(&pending.state);
+            }
+            match (copy, pending) {
+                (Some(kept), _) => Return::Answered {
+                    pending: kept.pending,
+                    search,
+                },
+                (None, Some(pending)) => Return::Answered { pending, search },
+                (None, None) => Return::Orphan,
+            }
+        }
+        None => match pending {
+            Some(pending) if copies.remove(&pending.state).is_some() || !pending.copied => {
+                Return::NotBack { pending }
+            }
+            Some(_) => Return::Stale,
+            None => Return::Nothing,
+        },
+    };
+    let _ = write_copies(local, &copies);
+    returned
 }
 
 #[cfg(test)]
@@ -568,8 +707,12 @@ mod tests {
             reauth: false,
             reauth_user: None,
             again: false,
+            copied: false,
         }
     }
+
+    /// A page start's clock (ms since 1970).
+    const NOW: f64 = 1_764_000_000_000.0;
 
     #[test]
     fn pkce_s256_is_rfc_7636_appendix_b() {
@@ -827,7 +970,9 @@ mod tests {
         // existed requires nothing.
         let session = MemoryKv::default();
         login.write(&session).unwrap();
-        let Return::NotBack { pending: read } = take_return(&session, None) else {
+        let Return::NotBack { pending: read } =
+            take_return(&session, &MemoryKv::default(), None, NOW)
+        else {
             panic!("the login under way was not read back");
         };
         assert!(read.iss_required);
@@ -971,14 +1116,18 @@ mod tests {
         // it existed reads as a first one).
         let session = MemoryKv::default();
         again.write(&session).unwrap();
-        let Return::NotBack { pending: read } = take_return(&session, None) else {
+        let Return::NotBack { pending: read } =
+            take_return(&session, &MemoryKv::default(), None, NOW)
+        else {
             panic!("the login under way was not read back");
         };
         assert!(read.again);
         let old = r#"{"homeserver":"h","issuer":"i","client_id":"c","token_endpoint":"t",
             "redirect_uri":"r","state":"s","verifier":"v","device_id":"d"}"#;
         session.set(PENDING, old).unwrap();
-        let Return::NotBack { pending: read } = take_return(&session, None) else {
+        let Return::NotBack { pending: read } =
+            take_return(&session, &MemoryKv::default(), None, NOW)
+        else {
             panic!("the older login under way was not read");
         };
         assert!(!read.again && !read.reauth && !read.iss_required);
@@ -1058,14 +1207,17 @@ mod tests {
         let answer = || Some(Zeroizing::new("?code=c&state=S7aTe".to_owned()));
 
         // Nothing under way, nothing came.
-        assert!(matches!(take_return(&session, None), Return::Nothing));
+        assert!(matches!(
+            take_return(&session, &MemoryKv::default(), None, NOW),
+            Return::Nothing
+        ));
 
         // The answer to the login under way.
         pending().write(&session).unwrap();
         let Return::Answered {
             pending: got,
             search,
-        } = take_return(&session, answer())
+        } = take_return(&session, &MemoryKv::default(), answer(), NOW)
         else {
             panic!("answered");
         };
@@ -1073,14 +1225,19 @@ mod tests {
         assert_eq!(search.as_str(), "?code=c&state=S7aTe");
         // Single use: the same answer again is an orphan.
         assert_eq!(session.get(PENDING), None);
-        assert!(matches!(take_return(&session, answer()), Return::Orphan));
+        assert!(matches!(
+            take_return(&session, &MemoryKv::default(), answer(), NOW),
+            Return::Orphan
+        ));
 
         // A login under way that never came back: its client id goes from the cache.
         let local = MemoryKv::default();
         let login = pending();
         remember_client(&local, &login.registered(), &login.client_id).unwrap();
         login.write(&session).unwrap();
-        let Return::NotBack { pending: lost } = take_return(&session, None) else {
+        let Return::NotBack { pending: lost } =
+            take_return(&session, &MemoryKv::default(), None, NOW)
+        else {
             panic!("not back");
         };
         forget_client(&local, &lost.registered(), &lost.client_id);
@@ -1089,7 +1246,10 @@ mod tests {
 
         // One that cannot be read is removed all the same.
         session.set(PENDING, "{").unwrap();
-        assert!(matches!(take_return(&session, answer()), Return::Orphan));
+        assert!(matches!(
+            take_return(&session, &MemoryKv::default(), answer(), NOW),
+            Return::Orphan
+        ));
         assert_eq!(session.get(PENDING), None);
     }
 
@@ -1102,13 +1262,13 @@ mod tests {
         let login = pending();
         remember_client(&local, &login.registered(), &login.client_id).unwrap();
         // Nothing under way: nothing to take.
-        assert!(!give_up(&session, &login.state));
+        assert!(!give_up(&session, &local, &login.state));
         login.write(&session).unwrap();
         // Another login's state: it stays.
-        assert!(!give_up(&session, "0ther"));
+        assert!(!give_up(&session, &local, "0ther"));
         assert!(session.get(PENDING).is_some());
         // This login's: it goes; the client id stays.
-        assert!(give_up(&session, &login.state));
+        assert!(give_up(&session, &local, &login.state));
         assert_eq!(session.get(PENDING), None);
         assert_eq!(
             cached_client(&local, &login.registered()).as_deref(),
@@ -1116,7 +1276,196 @@ mod tests {
         );
         // One that cannot be read is not this login's.
         session.set(PENDING, "{").unwrap();
-        assert!(!give_up(&session, &login.state));
+        assert!(!give_up(&session, &local, &login.state));
         assert!(session.get(PENDING).is_some());
+    }
+
+    fn answer(search: &str) -> Option<Zeroizing<String>> {
+        Some(Zeroizing::new(search.to_owned()))
+    }
+
+    fn login(state: &str, local: &dyn Kv, at: f64) -> Pending {
+        let mut login = pending();
+        login.state = state.to_owned();
+        login.copied = keep_copy(local, &login, at);
+        login
+    }
+
+    /// Chrome's back/forward cache may give the page that comes back a stale
+    /// `sessionStorage`: an earlier login under way. The answer finds its own login by its
+    /// state among the copies, and a stale login under way with no answer is left
+    /// without a word (check/smoke.mjs part "oauth": a Cancel after a logout).
+    #[test]
+    fn the_answer_finds_its_login_whatever_a_stale_tab_holds() {
+        let session = MemoryKv::default();
+        let local = MemoryKv::default();
+        let first = login("F1rst", &local, NOW);
+        assert!(first.copied);
+        first.write(&session).unwrap();
+        let Return::Answered { pending: got, .. } =
+            take_return(&session, &local, answer("?code=c&state=F1rst"), NOW)
+        else {
+            panic!("the first login was not answered");
+        };
+        assert_eq!(got.state, "F1rst");
+        assert_eq!(local.get(UNDER_WAY), None);
+
+        // A second login; the tab comes back holding the first again.
+        let second = login("S3cond", &local, NOW + 1000.0);
+        first.write(&session).unwrap();
+        let Return::Answered {
+            pending: got,
+            search,
+        } = take_return(
+            &session,
+            &local,
+            answer("?error=access_denied&state=S3cond"),
+            NOW + 2000.0,
+        )
+        else {
+            panic!("the second login was not answered");
+        };
+        assert_eq!(got.state, second.state);
+        assert!(matches!(
+            read_answer(&search, &got),
+            Ok(Answer::Refused("access_denied"))
+        ));
+        assert_eq!(session.get(PENDING), None);
+        assert_eq!(local.get(UNDER_WAY), None);
+
+        // The stale tab once more, and no answer (a reload): nothing to tell.
+        first.write(&session).unwrap();
+        assert!(matches!(
+            take_return(&session, &local, None, NOW + 3000.0),
+            Return::Stale
+        ));
+        assert_eq!(session.get(PENDING), None);
+
+        // An answer whose state has no copy is read with this tab's login under way.
+        first.write(&session).unwrap();
+        let Return::Answered {
+            pending: got,
+            search,
+        } = take_return(&session, &local, answer("?code=c&state=0ther"), NOW)
+        else {
+            panic!("an answer with this tab's login under way");
+        };
+        assert!(matches!(
+            read_answer(&search, &got),
+            Err(Unusable::OtherLogin)
+        ));
+    }
+
+    /// A login that did not come back is told once, from its copy or from an older
+    /// version's login under way (which has none).
+    #[test]
+    fn a_login_that_did_not_come_back_is_told_once() {
+        let session = MemoryKv::default();
+        let local = MemoryKv::default();
+        login("S7aTe", &local, NOW).write(&session).unwrap();
+        assert!(matches!(
+            take_return(&session, &local, None, NOW),
+            Return::NotBack { .. }
+        ));
+        assert_eq!(local.get(UNDER_WAY), None);
+        pending().write(&session).unwrap();
+        assert!(matches!(
+            take_return(&session, &local, None, NOW),
+            Return::NotBack { .. }
+        ));
+    }
+
+    /// Copies wait an hour at most, eight at most; damaged ones are none and go.
+    #[test]
+    fn copies_go_after_an_hour_and_beyond_eight() {
+        let session = MemoryKv::default();
+        let local = MemoryKv::default();
+        for i in 0..10_u8 {
+            login(&format!("S{i}"), &local, NOW + f64::from(i));
+        }
+        let kept = copies(&local);
+        assert_eq!(kept.len(), COPIES_MAX);
+        assert!(!kept.contains_key("S0") && !kept.contains_key("S1"));
+        assert!(kept.contains_key("S2") && kept.contains_key("S9"));
+        // An hour on, a page start drops them all: the answer finds none.
+        assert!(matches!(
+            take_return(
+                &session,
+                &local,
+                answer("?code=c&state=S9"),
+                NOW + COPY_MAX_AGE_MS + 10.0
+            ),
+            Return::Orphan
+        ));
+        assert_eq!(local.get(UNDER_WAY), None);
+        // A clock set back an hour drops them too.
+        login("S7aTe", &local, NOW);
+        assert!(matches!(
+            take_return(&session, &local, None, NOW - COPY_MAX_AGE_MS - 10.0),
+            Return::Nothing
+        ));
+        assert_eq!(local.get(UNDER_WAY), None);
+        local.set(UNDER_WAY, "{").unwrap();
+        assert!(copies(&local).is_empty());
+        assert!(matches!(
+            take_return(&session, &local, None, NOW),
+            Return::Nothing
+        ));
+        assert_eq!(local.get(UNDER_WAY), None);
+    }
+
+    /// Esc takes that login's copy (and the tab's login under way only if it is that
+    /// one); a logout takes the tab's and its copy.
+    #[test]
+    fn giving_up_and_logging_out_take_the_copy() {
+        let session = MemoryKv::default();
+        let local = MemoryKv::default();
+        let given_up = login("G1ven", &local, NOW);
+        given_up.write(&session).unwrap();
+        let since = login("S1nce", &local, NOW);
+        since.write(&session).unwrap();
+        assert!(give_up(&session, &local, &given_up.state));
+        assert!(session.get(PENDING).is_some());
+        let kept = copies(&local);
+        assert!(!kept.contains_key("G1ven") && kept.contains_key("S1nce"));
+        forget_under_way(&session, &local);
+        assert_eq!(session.get(PENDING), None);
+        assert_eq!(local.get(UNDER_WAY), None);
+        // Nothing left: nothing to give up.
+        assert!(!give_up(&session, &local, &since.state));
+    }
+
+    /// A copy the browser refuses: the login is not marked copied, and its tab's login
+    /// under way is read as before.
+    #[test]
+    fn a_refused_copy_leaves_the_tab_s_login_under_way() {
+        struct Full;
+        impl Kv for Full {
+            fn get(&self, _: &str) -> Option<String> {
+                None
+            }
+            fn set(&self, _: &str, _: &str) -> Result<(), Refused> {
+                Err(Refused)
+            }
+            fn remove(&self, _: &str) {}
+        }
+        let session = MemoryKv::default();
+        let refused = login("S7aTe", &Full, NOW);
+        assert!(!refused.copied);
+        refused.write(&session).unwrap();
+        assert!(matches!(
+            take_return(&session, &Full, None, NOW),
+            Return::NotBack { .. }
+        ));
+    }
+
+    /// The copies are kept as the login under way is: its verifier only in storage.
+    #[test]
+    fn a_copy_holds_the_login_under_way() {
+        let local = MemoryKv::default();
+        let kept = login("S7aTe", &local, NOW);
+        let text = local.get(UNDER_WAY).unwrap();
+        assert!(text.contains(&kept.verifier) && text.contains("\"S7aTe\""));
+        assert!(text.contains("\"at\":1764000000000"));
     }
 }
