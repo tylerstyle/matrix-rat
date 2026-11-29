@@ -1963,6 +1963,173 @@ if (sessionUrl && part("session")) {
   info("the session (part 5) needs a session page URL: skipped");
 }
 
+// --- 5c. OAuth by redirect against a real account service -------------------------
+// With SMOKE_OAUTH_HOMESERVER: check/oauth-servers.sh's Synapse, which delegates its logins
+// to MAS (as matrix.org does), each on an https origin of its own with a self-signed
+// certificate (smoke.sh starts Chromium with --ignore-certificate-errors then). The whole
+// login as a person does it: the button, MAS's login and consent pages, the way back, the
+// session; a reload; the logout revokes the tokens at MAS; a refused consent.
+
+const oauthHomeserver = process.env.SMOKE_OAUTH_HOMESERVER || "";
+// Requests a part makes fail on purpose (a dead token's 401): path and status.
+const expectedFailures = [];
+if (oauthHomeserver && part("oauth")) {
+  // MAS's pages ask for a favicon it does not have.
+  expectedFailures.push({ path: "/favicon.ico", status: 404 });
+  const page = await Page.open("oauth", pageUrl);
+  const pageOrigin = new URL(pageUrl).origin;
+  ok("oauth: the login screen", await page.waitText("Log in to Matrix", 60000));
+  const metadata = await page.eval(`fetch(${JSON.stringify(oauthHomeserver)} +
+    '/_matrix/client/v1/auth_metadata').then((r) => r.json())`);
+  const issuer = new URL(metadata.issuer).origin;
+  info(`account service: ${issuer}`);
+  // Where the tab is, also while it navigates (an evaluation then may fail).
+  const at = async (origin, timeout = 30000) => {
+    for (let i = 0; i < timeout / 100; i++) {
+      const here = await page.eval("location.origin + '|' + document.readyState").catch(() => "");
+      if (here === `${origin}|complete`) return true;
+      await sleep(100);
+    }
+    return false;
+  };
+  // MAS's pages: their forms' buttons (texts only).
+  const buttons = () => page.eval(`[...document.querySelectorAll('button, input[type=submit]')]
+    .map((b) => (b.textContent || b.value || '').trim()).filter(Boolean)`);
+  const press = (pattern) => page.eval(`(() => {
+    const b = [...document.querySelectorAll('button, input[type=submit], a')]
+      .find((b) => ${pattern}.test((b.textContent || b.value || '').trim()));
+    if (!b) return false; b.click(); return true; })()`);
+  const startBrowserLogin = async () => {
+    await page.clearField();
+    await page.type(oauthHomeserver);
+    const button = await page.find("Log in with browser");
+    if (!button) return false;
+    await page.click(button[0], button[1]);
+    return true;
+  };
+
+  ok("oauth: the login screen offers Log in with browser", await startBrowserLogin());
+  ok("oauth: the page goes to the account service", await at(issuer));
+  let form = false;
+  for (let i = 0; i < 100 && !form; i++) {
+    form = await page.eval("!!document.querySelector('input[name=username]')").catch(() => false);
+    if (!form) await sleep(100);
+  }
+  ok("oauth: MAS asks for the account", form);
+  secret("oauthpass");
+  await page.eval(`(() => {
+    const set = (name, value) => { const el = document.querySelector('input[name=' + name + ']');
+      el.value = value; el.dispatchEvent(new Event('input', { bubbles: true })); };
+    set('username', 'oauthuser'); set('password', 'oauthpass');
+    document.querySelector('input[name=username]').form.requestSubmit(); return true; })()`);
+  // The consent page (MAS asks before a new client gets the account).
+  let consent = [];
+  for (let i = 0; i < 100; i++) {
+    await sleep(100);
+    if (!(await at(issuer, 1000))) continue;
+    const pathname = await page.eval("location.pathname").catch(() => "");
+    if (pathname.startsWith("/login")) continue;
+    consent = await buttons().catch(() => []);
+    if (consent.length) break;
+  }
+  info(`consent page buttons: ${JSON.stringify(consent)}`);
+  await page.screenshot("13-oauth-consent.png");
+  ok("oauth: MAS asks for consent and it is given", await press("/^(continue|allow|consent)/i"));
+  ok("oauth: back at the page", await at(pageOrigin));
+  const synced = (t) => t.includes("● synced") && !t.includes("Log in to Matrix") &&
+    !t.includes("Re-authenticate");
+  ok("oauth: the session syncs", await page.waitFor(synced, "the OAuth session's sync", 60000));
+  await page.screenshot("13-oauth-synced.png");
+  const read = `(() => { let r = null; try { r = JSON.parse(localStorage.getItem('mr.session')); } catch (e) {}
+    return r; })()`;
+  const record = await page.eval(read);
+  if (record) {
+    secret(record.store, record.tokens?.access, record.tokens?.refresh);
+    secrets.push(record.user, record.device);
+  }
+  ok("oauth: the record says an OAuth login, the issuer, a client id, both tokens",
+    record?.login?.kind === "oauth" && record?.login?.issuer?.startsWith(issuer) &&
+    !!record?.login?.client_id && !!record?.tokens?.access && !!record?.tokens?.refresh);
+  const search = await page.eval("location.search");
+  ok("oauth: the answer (code, state) is out of the address", search === "");
+  const pendingLeft = await page.eval("sessionStorage.getItem('mr.oauth.pending') === null");
+  ok("oauth: the login under way is taken", pendingLeft);
+  const underWay = "localStorage.getItem('mr.oauth.under_way') === null";
+  ok("oauth: and its copy", (await page.eval(underWay)) === true);
+
+  await page.navigate(pageUrl);
+  let sawLogin = false;
+  const restored = await page.waitFor((t) => {
+    sawLogin ||= t.includes("Log in to Matrix");
+    return synced(t);
+  }, "the restored OAuth session", 60000);
+  ok("oauth: a reload restores the session", restored && !sawLogin);
+
+  // Logout: the palette's Log out, confirmed (as part 5). Then both tokens are dead at the
+  // servers: Synapse refuses the access token, MAS the refresh token.
+  const tokens = (await page.eval(read))?.tokens ?? record?.tokens ?? {};
+  secret(tokens.access, tokens.refresh);
+  await page.eval("window.__beforeLogout = 1");
+  await page.key("p", "KeyP", 80, 2);
+  await page.waitText("Command palette");
+  await page.type("log out");
+  for (const _ of [1, 2, 3]) {
+    await sleep(300);
+    await page.key("Enter", "Enter", 13);
+  }
+  let reloaded = false;
+  for (let i = 0; i < 300 && !reloaded; i++) {
+    await sleep(100);
+    reloaded = (await page.eval("document.readyState === 'complete' && window.__beforeLogout === undefined").catch(() => false)) === true;
+  }
+  ok("oauth: logout reloads to the login screen", reloaded && (await page.waitText("Log in to Matrix", 60000)));
+  expectedFailures.push({ path: "/_matrix/client/v3/account/whoami", status: 401 },
+    { path: "/oauth2/token", status: 400 }, { path: "/oauth2/token", status: 401 });
+  const whoami = await page.eval(`fetch(${JSON.stringify(oauthHomeserver)} + '/_matrix/client/v3/account/whoami',
+    { headers: { Authorization: 'Bearer ' + ${JSON.stringify(tokens.access ?? "")} } }).then((r) => r.status)`);
+  ok("oauth: after the logout Synapse refuses the old access token", whoami === 401, `HTTP ${whoami}`);
+  const refreshed = await page.eval(`fetch(${JSON.stringify(metadata.token_endpoint)}, { method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ grant_type: 'refresh_token', refresh_token: ${JSON.stringify(tokens.refresh ?? "")},
+      client_id: ${JSON.stringify(record?.login?.client_id ?? "")} }) }).then((r) => r.status)`);
+  ok("oauth: and MAS refuses the old refresh token", refreshed === 400 || refreshed === 401, `HTTP ${refreshed}`);
+  const kept = await page.eval(KEPT);
+  ok("oauth: the record and the passphrase are gone", !kept.record && !kept.passphrase);
+
+  // A refused consent: MAS still knows the browser (its own cookie), so it may go straight to
+  // the consent page; Cancel there comes back as error=access_denied. This second login
+  // also covers Chrome's back/forward cache, which then hands the page a stale
+  // sessionStorage holding the first login under way (oauth::UNDER_WAY): the answer must
+  // still find its own.
+  ok("oauth: Log in with browser again", await startBrowserLogin());
+  ok("oauth: at the account service again", await at(issuer));
+  let again = [];
+  for (let i = 0; i < 100; i++) {
+    await sleep(100);
+    if (!(await at(issuer, 1000))) continue;
+    const onLogin = await page.eval("!!document.querySelector('input[name=username]')").catch(() => false);
+    if (onLogin) {
+      await page.eval(`(() => {
+        const set = (name, value) => { const el = document.querySelector('input[name=' + name + ']');
+          el.value = value; el.dispatchEvent(new Event('input', { bubbles: true })); };
+        set('username', 'oauthuser'); set('password', 'oauthpass');
+        document.querySelector('input[name=username]').form.requestSubmit(); return true; })()`);
+      continue;
+    }
+    again = await buttons().catch(() => []);
+    if (again.some((b) => /^continue/i.test(b))) break;
+  }
+  info(`second consent page buttons: ${JSON.stringify(again)}`);
+  // Cancel is a link under the buttons.
+  ok("oauth: Cancel on the consent page", await press("/^cancel$/i"));
+  ok("oauth: back at the page after Cancel", await at(pageOrigin));
+  ok("oauth: the refusal is named", await page.waitText("not completed (access_denied)", 30000));
+  ok("oauth: the refused login's copy is taken", (await page.eval(underWay)) === true);
+  await page.screenshot("13-oauth-refused.png");
+} else if (oauthHomeserver === "" && only === "oauth") {
+  info("the OAuth part needs SMOKE_OAUTH_HOMESERVER (check/oauth-servers.sh): skipped");
+}
+
 // --- 5a. The test build's leftovers (step 19): live logout on dev homeserver --------
 
 if (sessionUrl && part("leftovers-live")) {
@@ -2774,6 +2941,7 @@ ok("no exception, CSP violation, panic or error on the console", bad.length === 
 // (And, while the network is cut on purpose, its own failures.)
 const unexpected = networkLines.filter((line) => line.level === "error" &&
   !(line.text.includes("status of 404") && line.path.startsWith("/_matrix/client/")) &&
+  !expectedFailures.some((f) => line.path === f.path && line.text.includes(`status of ${f.status}`)) &&
   !(line.offline && /ERR_INTERNET_DISCONNECTED|Failed to fetch/i.test(line.text)));
 ok("failed requests: only the Matrix API's 404s", unexpected.length === 0,
   `${networkLines.length} line(s) of the browser's`);
