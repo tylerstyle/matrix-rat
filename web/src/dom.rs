@@ -364,6 +364,15 @@ pub(crate) fn device_pixel_ratio() -> f64 {
         .unwrap_or(1.0)
 }
 
+/// Media query watching for a change away from `dpr` (e.g. moving a window between
+/// monitors or changing browser zoom without resizing the viewport).
+pub(crate) fn resolution_query(dpr: f64) -> Option<web_sys::MediaQueryList> {
+    window()?
+        .match_media(&format!("(resolution: {dpr}dppx)"))
+        .ok()
+        .flatten()
+}
+
 fn measure_wide_scale(cell_w: f32, cell_h: f32) -> f32 {
     let (Some(document), Some(term)) = (document(), element("term")) else {
         return 1.0;

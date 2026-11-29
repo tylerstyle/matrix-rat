@@ -10,13 +10,13 @@
 //! tile stays visible during retry cooldown, and performs zero DOM work on frames where
 //! neither placements nor backing scale changed.
 
-use std::collections::{HashMap, HashSet};
-
-use matrix_rat_engine::engine::{App, AvatarPlacement};
+use matrix_rat_engine::engine::App;
 use wasm_bindgen::{Clamped, JsCast, JsValue};
 use web_sys::{CanvasRenderingContext2d, Element, HtmlCanvasElement, ImageData};
 
-use crate::avatars::{self, BackingScale, CanvasKey, SlotGeometry};
+use crate::avatars::{
+    self, AvatarHost, AvatarSlots, BackingScale, CanvasKey, SlotGeometry, SlotOps,
+};
 use crate::dom;
 
 struct CanvasSlot {
@@ -60,158 +60,34 @@ impl CanvasSlot {
     }
 }
 
-pub(crate) struct AvatarLayer {
-    container: Element,
-    /// Single reusable offscreen canvas staging the 96 px source slice before high-quality
-    /// downscaling into tile-sized `<canvas>` backing stores; zeroed on [`Self::clear`].
-    scratch: Option<HtmlCanvasElement>,
-    last_placements: Vec<AvatarPlacement>,
-    last_scale: Option<BackingScale>,
-    slots: HashMap<CanvasKey, CanvasSlot>,
+struct DomOps<'a> {
+    container: &'a Element,
+    scratch: &'a mut Option<HtmlCanvasElement>,
 }
 
-impl AvatarLayer {
-    pub(crate) fn new() -> Result<Self, &'static str> {
-        let container = dom::element("avatars").ok_or("no #avatars")?;
-        Ok(Self {
-            container,
-            scratch: None,
-            last_placements: Vec::new(),
-            last_scale: None,
-            slots: HashMap::new(),
-        })
+impl SlotOps<CanvasSlot> for DomOps<'_> {
+    fn geometry(slot: &CanvasSlot) -> SlotGeometry {
+        slot.geom
     }
 
-    /// Mirrors `app.avatar_placements()` into `#avatars` at the current `(cell_size, dpr)`,
-    /// skipping all DOM work when neither placements nor backing scale changed. Returns
-    /// any avatar ids whose `<canvas>` creation or backing-store paint failed so the
-    /// engine drops them from active placements and retries after a cooldown while showing
-    /// their initial tiles.
-    pub(crate) fn sync(&mut self, app: &App, cell_size: (f32, f32), dpr: f64) -> Vec<u64> {
-        let placements = app.avatar_placements();
-        let scale = BackingScale::new(cell_size.0, cell_size.1, dpr);
-        let scale_changed = self.last_scale != Some(scale);
-        let placements_same = self.last_placements == placements;
-        if placements_same && !scale_changed {
-            return Vec::new();
-        }
-
-        let mut failed: Vec<u64> = Vec::new();
-        let mut record_failed = |id: u64| {
-            if !failed.contains(&id) {
-                failed.push(id);
-            }
-        };
-
-        if placements_same {
-            // Only cell metrics or DPR changed: re-render any slot whose target backing
-            // pixel size actually changed, keeping existing DOM nodes in place.
-            let keys: Vec<CanvasKey> = self.slots.keys().copied().collect();
-            for key in keys {
-                let Some(slot) = self.slots.get(&key) else {
-                    continue;
-                };
-                if !needs_repaint(app, key, slot.geom, slot.backing, scale) {
-                    continue;
-                }
-                let geom = slot.geom;
-                let canvas = slot.canvas.clone();
-                match paint_canvas(&canvas, &mut self.scratch, app, key, geom, scale) {
-                    Some(backing) => {
-                        if let Some(slot) = self.slots.get_mut(&key) {
-                            slot.backing = backing;
-                        }
-                    }
-                    None => {
-                        if let Some(slot) = self.slots.remove(&key) {
-                            slot.destroy();
-                        }
-                        record_failed(key.avatar_id);
-                    }
-                }
-            }
-            self.last_scale = Some(scale);
-            if !failed.is_empty() {
-                self.last_placements = avatars::placed_without_failed(placements, &failed);
-            }
-            return failed;
-        }
-
-        let active: HashSet<CanvasKey> = self.slots.keys().copied().collect();
-        let Some(diff) = avatars::diff_placements(&self.last_placements, &active, placements)
-        else {
-            self.last_scale = Some(scale);
-            return Vec::new();
-        };
-
-        for key in diff.remove {
-            if let Some(slot) = self.slots.remove(&key) {
-                slot.destroy();
-            }
-        }
-        for (key, geom) in diff.update {
-            let needs_size_check = self.slots.get(&key).is_some_and(|slot| {
-                scale_changed || slot.geom.w != geom.w || slot.geom.h != geom.h
-            });
-            if let Some(slot) = self.slots.get_mut(&key) {
-                slot.apply_geometry(geom);
-            }
-            if needs_size_check
-                && let Some(slot) = self.slots.get(&key)
-                && needs_repaint(app, key, geom, slot.backing, scale)
-            {
-                let canvas = slot.canvas.clone();
-                match paint_canvas(&canvas, &mut self.scratch, app, key, geom, scale) {
-                    Some(backing) => {
-                        if let Some(slot) = self.slots.get_mut(&key) {
-                            slot.backing = backing;
-                        }
-                    }
-                    None => {
-                        if let Some(slot) = self.slots.remove(&key) {
-                            slot.destroy();
-                        }
-                        record_failed(key.avatar_id);
-                    }
-                }
-            }
-        }
-        for (key, geom) in diff.create {
-            if let Some(slot) = self.create_slot(app, key, geom, scale) {
-                self.slots.insert(key, slot);
-            } else {
-                record_failed(key.avatar_id);
-            }
-        }
-
-        self.last_scale = Some(scale);
-        self.last_placements = avatars::placed_without_failed(placements, &failed);
-        failed
+    fn backing(slot: &CanvasSlot) -> (u32, u32) {
+        slot.backing
     }
 
-    /// Removes every avatar `<canvas>` and releases all backing buffers (on shell stop).
-    pub(crate) fn clear(&mut self) {
-        for (_, slot) in self.slots.drain() {
-            slot.destroy();
-        }
-        if let Some(scratch) = self.scratch.take() {
-            scratch.set_width(0);
-            scratch.set_height(0);
-        }
-        self.last_placements.clear();
-        self.last_scale = None;
+    fn apply_geometry(&mut self, slot: &mut CanvasSlot, geom: SlotGeometry) {
+        slot.apply_geometry(geom);
     }
 
-    fn create_slot(
+    fn create<H: AvatarHost>(
         &mut self,
-        app: &App,
+        host: &H,
         key: CanvasKey,
         geom: SlotGeometry,
         scale: BackingScale,
     ) -> Option<CanvasSlot> {
         let document = dom::document()?;
         let canvas: HtmlCanvasElement = document.create_element("canvas").ok()?.dyn_into().ok()?;
-        let Some(backing) = paint_canvas(&canvas, &mut self.scratch, app, key, geom, scale) else {
+        let Some(backing) = paint_canvas(&canvas, self.scratch, host, key, geom, scale) else {
             canvas.set_width(0);
             canvas.set_height(0);
             return None;
@@ -241,36 +117,87 @@ impl AvatarLayer {
             backing,
         })
     }
+
+    fn repaint<H: AvatarHost>(
+        &mut self,
+        slot: &mut CanvasSlot,
+        host: &H,
+        key: CanvasKey,
+        geom: SlotGeometry,
+        scale: BackingScale,
+    ) -> bool {
+        match paint_canvas(&slot.canvas, self.scratch, host, key, geom, scale) {
+            Some(backing) => {
+                slot.backing = backing;
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn destroy(&mut self, slot: CanvasSlot) {
+        slot.destroy();
+    }
 }
 
-fn needs_repaint(
-    app: &App,
-    key: CanvasKey,
-    geom: SlotGeometry,
-    current: (u32, u32),
-    scale: BackingScale,
-) -> bool {
-    let Some((img_w, img_h, _)) = app.avatar_rgba(key.avatar_id) else {
-        return false;
-    };
-    let Some((_src_y, slice_h, _, _)) =
-        avatars::pixel_slice(img_w, img_h, key.skip, key.area_rows, key.total_rows)
-    else {
-        return false;
-    };
-    avatars::backing_size(img_w, slice_h, geom.w, geom.h, scale)
-        .is_some_and(|desired| desired != current)
+pub(crate) struct AvatarLayer {
+    container: Element,
+    /// Single reusable offscreen canvas staging the 96 px source slice before high-quality
+    /// downscaling into tile-sized `<canvas>` backing stores; zeroed on [`Self::clear`].
+    scratch: Option<HtmlCanvasElement>,
+    state: AvatarSlots<CanvasSlot>,
 }
 
-fn paint_canvas(
+impl AvatarLayer {
+    pub(crate) fn new() -> Result<Self, &'static str> {
+        let container = dom::element("avatars").ok_or("no #avatars")?;
+        Ok(Self {
+            container,
+            scratch: None,
+            state: AvatarSlots::default(),
+        })
+    }
+
+    /// Mirrors `app.avatar_placements()` into `#avatars` at the current `(cell_size, dpr)`,
+    /// skipping all DOM work when neither placements nor backing scale changed, destroying
+    /// every slot of any failed avatar id before updating `last_placements`, and reporting
+    /// failures and successes back to `app`.
+    pub(crate) fn sync(&mut self, app: &mut App, cell_size: (f32, f32), dpr: f64) {
+        let mut ops = DomOps {
+            container: &self.container,
+            scratch: &mut self.scratch,
+        };
+        let _ = self.state.sync_with_host(app, cell_size, dpr, &mut ops);
+    }
+
+    /// Whether `dpr` differs from the backing scale last synced while avatars are visible.
+    pub(crate) fn dpr_changed(&self, dpr: f64) -> bool {
+        self.state.dpr_changed(dpr)
+    }
+
+    /// Removes every avatar `<canvas>` and releases all backing buffers (on shell stop).
+    pub(crate) fn clear(&mut self) {
+        let mut ops = DomOps {
+            container: &self.container,
+            scratch: &mut self.scratch,
+        };
+        self.state.clear(&mut ops);
+        if let Some(scratch) = self.scratch.take() {
+            scratch.set_width(0);
+            scratch.set_height(0);
+        }
+    }
+}
+
+fn paint_canvas<H: AvatarHost>(
     canvas: &HtmlCanvasElement,
     scratch: &mut Option<HtmlCanvasElement>,
-    app: &App,
+    host: &H,
     key: CanvasKey,
     geom: SlotGeometry,
     scale: BackingScale,
 ) -> Option<(u32, u32)> {
-    let (img_w, img_h, rgba) = app.avatar_rgba(key.avatar_id)?;
+    let (img_w, img_h, rgba) = host.avatar_rgba(key.avatar_id)?;
     let (_src_y, slice_h, start, end) =
         avatars::pixel_slice(img_w, img_h, key.skip, key.area_rows, key.total_rows)?;
     let slice = rgba.get(start..end)?;

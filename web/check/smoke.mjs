@@ -44,6 +44,76 @@ function ok(step, pass, detail = "") {
   results.push({ step, pass });
   console.log(`${pass ? "PASS" : "FAIL"}  ${step}${detail ? "  (" + detail + ")" : ""}`);
 }
+// Redacts Matrix identifiers (user, room, alias, event, session, device, media IDs) from
+// browser network-error paths before they are logged or stored.
+function sanitizeNetworkPath(pathname) {
+  const parts = pathname.split("/");
+  let inMediaTail = false;
+  return parts
+    .map((seg, i) => {
+      if (!seg) return seg;
+      if (inMediaTail) return "…";
+      const prev = i >= 1 ? parts[i - 1] : "";
+      const prev2 = i >= 2 ? parts[i - 2] : "";
+      const prev3 = i >= 3 ? parts[i - 3] : "";
+      // Every segment after /media/<kind>/ or /media/<ver>/<kind>/ (server + media id + filename).
+      if (
+        (prev2 === "media" || prev3 === "media") &&
+        /^(thumbnail|download|preview_url)$/.test(prev)
+      ) {
+        inMediaTail = true;
+        return "…";
+      }
+      if (/^(user|rooms|profile|devices|join|event|context|relations|redact)$/.test(prev)) {
+        return "…";
+      }
+      if (
+        (prev2 === "directory" && prev === "room") ||
+        prev2 === "state" ||
+        (prev2 === "room_keys" && prev === "keys") ||
+        (prev3 === "room_keys" && prev2 === "keys") ||
+        prev2 === "receipt" ||
+        prev2 === "send"
+      ) {
+        return "…";
+      }
+      // Every segment containing Matrix sigils (@ ! # $ :) or their percent-encoded forms.
+      if (/[@!#$:]|%(?:40|21|23|24|3a)/i.test(seg)) {
+        return "…";
+      }
+      return seg;
+    })
+    .join("/");
+}
+// Self-test for `sanitizeNetworkPath`: representative Matrix paths must never print IDs.
+{
+  const cases = [
+    ["/_matrix/client/v3/join/!secretRoom:localhost", ["secretRoom", "localhost"]],
+    ["/_matrix/client/v3/join/%23secretAlias%3Alocalhost", ["secretAlias", "localhost"]],
+    ["/_matrix/client/v3/directory/room/%23pubAlias%3Alocalhost", ["pubAlias", "localhost"]],
+    ["/_matrix/client/v3/room_keys/keys/!secretRoom:localhost/sessKey999", ["secretRoom", "sessKey999"]],
+    ["/_matrix/client/v3/pushrules/global/room/!secretRoom:localhost", ["secretRoom", "localhost"]],
+    ["/_matrix/client/v3/rooms/!r1:localhost/event/$evSecret1", ["r1", "evSecret1"]],
+    ["/_matrix/client/v3/rooms/!r1:localhost/context/$evSecret2", ["r1", "evSecret2"]],
+    ["/_matrix/client/v3/rooms/!r1:localhost/relations/$evSecret3", ["r1", "evSecret3"]],
+    ["/_matrix/client/v3/rooms/!r1:localhost/receipt/m.read/$evSecret4", ["r1", "evSecret4"]],
+    ["/_matrix/client/v3/rooms/!r1:localhost/redact/$evSecret5/txnSecret", ["r1", "evSecret5"]],
+    ["/_matrix/client/v3/rooms/!r1:localhost/send/m.room.message/txnSecret6", ["r1", "txnSecret6"]],
+    ["/_matrix/client/v3/rooms/!r1:localhost/state/m.room.member/%40alice%3Alocalhost", ["r1", "alice"]],
+    ["/_matrix/client/v1/media/thumbnail/mediahost.test/secretMediaId42", ["mediahost.test", "secretMediaId42"]],
+    ["/_matrix/media/v3/download/mediahost.test/secretMediaId99/secret.png", ["mediahost.test", "secretMediaId99", "secret.png"]],
+  ];
+  const leaked = [];
+  for (const [input, forbidden] of cases) {
+    const cleaned = sanitizeNetworkPath(input);
+    for (const token of forbidden) {
+      if (cleaned.includes(token)) leaked.push(`${input} -> ${cleaned} (leaked ${token})`);
+    }
+  }
+  ok("network-log path sanitizer redacts Matrix user, room, alias, event, session and media IDs",
+    leaked.length === 0,
+    leaked.length ? leaked.join("; ") : `${cases.length} paths checked`);
+}
 function info(text) {
   console.log(`      ${text}`);
 }
@@ -107,10 +177,8 @@ ws.onmessage = (message) => {
     const url = entry.url;
     const pathname = url?.startsWith("http") ? new URL(url).pathname : "";
     if (entry.source === "network") {
-      // The Matrix API's paths name the account, its rooms, devices and member state keys: not printed.
-      const shown = pathname
-        .replace(/\/(user|rooms|profile|devices)\/[^/]+/g, "/$1/…")
-        .replace(/\/state\/([^/]+)\/[^/]+/g, "/state/$1/…");
+      // Matrix API paths carry user, room, alias, event, session, device and media IDs: redact them.
+      const shown = sanitizeNetworkPath(pathname);
       networkLines.push({ level: entry.level, text: entry.text, path: shown, offline: cut });
       consoleLines.push(`${mark}[network ${entry.level}] ${entry.text} (${shown})`);
     } else {
@@ -3134,6 +3202,8 @@ if (sessionUrl && part("avatars")) {
   let prevAliceAvatar = null;
   let prevBobAvatar = null;
   let prevDirect = null;
+  let dirRoomId = null;
+  let l4Alias = null;
   const createdRooms = [];
   const avPage = await Page.open("avatars", sessionUrl, 1280, 800, "dark");
   await avPage.cmd("Emulation.setDeviceMetricsOverride", {
@@ -3202,7 +3272,7 @@ if (sessionUrl && part("avatars")) {
     }
 
     // Create a public room with alice so Continuwuity's user directory indexes alice (and
-    // her avatar_url) for the People search + User info popup checks.
+    // her avatar_url) for the People search + User info popup checks. Unlisted & deleted in finally.
     const dirRoom = await cs("POST", "/_matrix/client/v3/createRoom", bobToken, {
       name: "Directory Room",
       preset: "public_chat",
@@ -3211,8 +3281,23 @@ if (sessionUrl && part("avatars")) {
       initial_state: [{ type: "m.room.avatar", state_key: "", content: { url: roomMxc } }],
     });
     if (dirRoom.json?.room_id) {
-      createdRooms.push(dirRoom.json.room_id);
-      await cs("POST", `/_matrix/client/v3/rooms/${encodeURIComponent(dirRoom.json.room_id)}/join`, aliceToken, {});
+      dirRoomId = dirRoom.json.room_id;
+      createdRooms.push(dirRoomId);
+      await cs("POST", `/_matrix/client/v3/rooms/${encodeURIComponent(dirRoomId)}/join`, aliceToken, {});
+    }
+
+    // Create a short-named room with a short canonical alias (`#g<n>:localhost`) so typing
+    // `#g` on a 43-col phone opens a 24-col Rooms completion popup that covers ONLY half of
+    // the 2-cell own-profile pill (verifying L4 restores the uncovered tile cell).
+    const l4Local = `g${Date.now() % 1000}`;
+    const l4Room = await cs("POST", "/_matrix/client/v3/createRoom", bobToken, {
+      name: "G",
+      preset: "private_chat",
+      room_alias_name: l4Local,
+    });
+    if (l4Room.json?.room_id) {
+      createdRooms.push(l4Room.json.room_id);
+      l4Alias = `#${l4Local}:localhost`;
     }
 
     // Create "Avatar Room" (as bob alone) with room avatar + one image message (for viewer
@@ -3335,6 +3420,12 @@ if (sessionUrl && part("avatars")) {
           height: el.height,
           rect: { left: r.left, top: r.top, right: r.right, bottom: r.bottom, w: r.width, h: r.height },
           borderRadius: cs.borderRadius,
+          corners: {
+            tl: cs.borderTopLeftRadius,
+            tr: cs.borderTopRightRadius,
+            bl: cs.borderBottomLeftRadius,
+            br: cs.borderBottomRightRadius,
+          },
           pointerEvents: cs.pointerEvents,
           px,
         };
@@ -3428,34 +3519,55 @@ if (sessionUrl && part("avatars")) {
       ownCanvas ? `backing=${ownCanvas.width}x${ownCanvas.height} r=${ownCanvas.borderRadius} px=${ownCanvas.px}` : `count=${snap?.count ?? 0}`);
     await avPage.screenshot("14-avatars-sidebar.png");
 
-    // L3: Backing store follows DPR at 1x (downscaled to tile device px) and 3x (4x2 capped
-    // at 96x96 source; 2x1 scaled to ~54x54 < 96). Capture 1x and 3x screenshots.
-    const setDprAndRedraw = async (w, h, dpr, mobile = false) => {
-      await avPage.cmd("Emulation.setDeviceMetricsOverride", { width: w, height: h - 1, deviceScaleFactor: dpr, mobile });
-      await sleep(80);
-      await avPage.cmd("Emulation.setDeviceMetricsOverride", { width: w, height: h, deviceScaleFactor: dpr, mobile });
-      await sleep(250);
+    // L3 + Task 136 #4: DPR-only changes (NO viewport resize) trigger `matchMedia("(resolution: ...)")`
+    // and repaint backing stores automatically (1x: 4x2 ~36px, 2x1 ~18px; 3x: 4x2 capped at 96px,
+    // 2x1 ~54px; back to 2x: 4x2 ~72px, 2x1 ~36px).
+    const setDprOnly = async (w, h, dpr, pred) => {
+      await avPage.cmd("Emulation.setDeviceMetricsOverride", { width: w, height: h, deviceScaleFactor: dpr, mobile: false });
+      let cur = null;
+      for (let i = 0; i < 40; i++) {
+        cur = await readAvatars();
+        if (pred(cur)) return cur;
+        await sleep(50);
+      }
+      return cur;
     };
-    await setDprAndRedraw(1280, 800, 1);
-    const snap1x = await readAvatars();
+    const snap1x = await setDprOnly(1280, 800, 1, (s) => {
+      const r = s.items.find((c) => c.classes.includes("mr-avatar-room") && closeRect(c.rect, s.roomTile));
+      const o = s.items.find((c) => c.classes.includes("mr-avatar-user") && c.px && c.px[1] > 130 && c.px[0] < 80);
+      return !!r && !!o && backingMatchesDpr(r, 1) && backingMatchesDpr(o, 1);
+    });
     const room1x = snap1x.items.find((c) => c.classes.includes("mr-avatar-room") && closeRect(c.rect, snap1x.roomTile));
     const own1x = snap1x.items.find((c) => c.classes.includes("mr-avatar-user") && c.px && c.px[1] > 130 && c.px[0] < 80);
     await avPage.screenshot("14-avatars-dpr-1x.png");
-    ok("avatars: at 1x DPR backing stores shrink to tile device pixels (4x2 ~36px, 2x1 ~18px)",
+    ok("avatars: DPR-only change (no resize) to 1x shrinks backing stores to tile device px",
       !!room1x && !!own1x && backingMatchesDpr(room1x, 1) && backingMatchesDpr(own1x, 1) &&
         room1x.width <= 44 && own1x.width <= 24,
       `room1x=${room1x?.width}x${room1x?.height}, own1x=${own1x?.width}x${own1x?.height}`);
 
-    await setDprAndRedraw(1280, 800, 3);
-    const snap3x = await readAvatars();
+    const snap3x = await setDprOnly(1280, 800, 3, (s) => {
+      const r = s.items.find((c) => c.classes.includes("mr-avatar-room") && closeRect(c.rect, s.roomTile));
+      const o = s.items.find((c) => c.classes.includes("mr-avatar-user") && c.px && c.px[1] > 130 && c.px[0] < 80);
+      return !!r && !!o && r.width === 96 && backingMatchesDpr(o, 3);
+    });
     const room3x = snap3x.items.find((c) => c.classes.includes("mr-avatar-room") && closeRect(c.rect, snap3x.roomTile));
     const own3x = snap3x.items.find((c) => c.classes.includes("mr-avatar-user") && c.px && c.px[1] > 130 && c.px[0] < 80);
     await avPage.screenshot("14-avatars-dpr-3x.png");
-    ok("avatars: at 3x DPR 4x2 caps at 96x96 source while 2x1 sizes to ~54x54 device px",
+    ok("avatars: DPR-only change (no resize) to 3x caps 4x2 at 96x96 and sizes 2x1 to ~54x54",
       !!room3x && !!own3x && room3x.width === 96 && room3x.height === 96 &&
         backingMatchesDpr(own3x, 3) && own3x.width < 96 && own3x.width >= 45,
       `room3x=${room3x?.width}x${room3x?.height}, own3x=${own3x?.width}x${own3x?.height}`);
-    await setDprAndRedraw(1280, 800, 2);
+
+    const snap2xAgain = await setDprOnly(1280, 800, 2, (s) => {
+      const r = s.items.find((c) => c.classes.includes("mr-avatar-room") && closeRect(c.rect, s.roomTile));
+      const o = s.items.find((c) => c.classes.includes("mr-avatar-user") && c.px && c.px[1] > 130 && c.px[0] < 80);
+      return !!r && !!o && backingMatchesDpr(r, 2) && backingMatchesDpr(o, 2);
+    });
+    const room2xAgain = snap2xAgain.items.find((c) => c.classes.includes("mr-avatar-room") && closeRect(c.rect, snap2xAgain.roomTile));
+    const own2xAgain = snap2xAgain.items.find((c) => c.classes.includes("mr-avatar-user") && c.px && c.px[1] > 130 && c.px[0] < 80);
+    ok("avatars: DPR-only change (no resize) re-arms listener back to 2x (72x72 / 36x36)",
+      !!room2xAgain && !!own2xAgain && backingMatchesDpr(room2xAgain, 2) && backingMatchesDpr(own2xAgain, 2),
+      `room2x=${room2xAgain?.width}x${room2xAgain?.height}, own2x=${own2xAgain?.width}x${own2xAgain?.height}`);
 
     // Clipped top and bottom halves in 4x2 preview mode: shrink height briefly so the
     // 12+ avatar-bearing rooms overflow well past the top pending invites, then scroll
@@ -3507,11 +3619,18 @@ if (sessionUrl && part("avatars")) {
     await avPage.screenshot("14-avatars-clipped.png");
     await avPage.cmd("Emulation.setDeviceMetricsOverride", { width: 1280, height: 800, deviceScaleFactor: 2, mobile: false });
     await sleep(200);
+    const topFlat = !!sawClipTop &&
+      sawClipTop.corners.tl === "0px" && sawClipTop.corners.tr === "0px" &&
+      sawClipTop.corners.bl !== "0px" && sawClipTop.corners.br !== "0px";
+    const bottomFlat = !!sawClipBottom &&
+      sawClipBottom.corners.bl === "0px" && sawClipBottom.corners.br === "0px" &&
+      sawClipBottom.corners.tl !== "0px" && sawClipBottom.corners.tr !== "0px";
     ok("avatars: clipped top and bottom halves render with half height and flat clipped edge",
       !!sawClipTop && !!sawClipBottom &&
         backingMatchesDpr(sawClipTop, 2, 48) && backingMatchesDpr(sawClipBottom, 2, 48) &&
-        sawClipTop.height < sawClipTop.width && sawClipBottom.height < sawClipBottom.width,
-      `top=${sawClipTop ? `${sawClipTop.width}x${sawClipTop.height} r=${sawClipTop.borderRadius}` : "none"}, bottom=${sawClipBottom ? `${sawClipBottom.width}x${sawClipBottom.height} r=${sawClipBottom.borderRadius}` : "none"}`);
+        sawClipTop.height < sawClipTop.width && sawClipBottom.height < sawClipBottom.width &&
+        topFlat && bottomFlat,
+      `top=${sawClipTop ? `${sawClipTop.width}x${sawClipTop.height} corners=${JSON.stringify(sawClipTop.corners)}` : "none"}, bottom=${sawClipBottom ? `${sawClipBottom.width}x${sawClipBottom.height} corners=${JSON.stringify(sawClipBottom.corners)}` : "none"}`);
 
     // Return sidebar to top so People DM and Avatar Room are visible again.
     await scrollToTargetRooms(true);
@@ -3945,26 +4064,74 @@ if (sessionUrl && part("avatars")) {
       !!phoneChat?.ok && phoneChat.fieldOverlay && closeRect(phoneChat.fieldRect, phoneChat.fieldTile),
       `overlay=${phoneChat?.fieldOverlay}, field=${JSON.stringify(phoneChat?.fieldRect)}, tile=${JSON.stringify(phoneChat?.fieldTile)}`);
 
-    // L4: 2-line draft on phone opens Emoji completion popup over the composer top border's
-    // own-profile pill: own-profile avatar canvas is occluded while popup is open, then returns.
-    await avPage.cmd("Input.insertText", { text: "line one\n12345 :smi" });
-    await sleep(300);
-    const l4Check = await avPage.eval(`(() => {
-      const box = document.getElementById('avatars');
-      const grid = ${GRID};
-      const rows = [...grid.children].map((pre, y) => ({ y, pre, text: pre.textContent || '' }));
-      const hasPopup = rows.some((r) => r.text.includes('Emoji'));
-      const barRow = rows.find((r) => r.text.includes('☰'));
-      const barBottom = barRow ? barRow.pre.getBoundingClientRect().bottom : 0;
-      const canvasesBelowRoomsBar = [...box.children].filter((el) => el.getBoundingClientRect().top >= barBottom - 1.5).length;
-      return { hasPopup, canvasesBelowRoomsBar, totalCanvases: box.children.length };
-    })()`);
+    // L4: 2-line draft on phone opens the 24-col Rooms completion popup (`#g...`) partially
+    // over the 2-cell composer own-profile pill: own-profile avatar canvas is occluded, the
+    // UNCOVERED half of the 2-cell tile restores its coloured initial cell (not blank), and
+    // dismissing with Escape restores the avatar canvas.
+    let l4Check = null;
+    const l4Prefixes = ["", "a ", "aa ", "aaa ", "aaaa "];
+    for (let pi = 0; pi < l4Prefixes.length; pi++) {
+      if (pi > 0) {
+        // Close the previous completion popup and clear the native phone text field cleanly.
+        await avPage.key("Escape", "Escape", 27);
+        await sleep(80);
+        await avPage.clearField();
+        await sleep(80);
+      }
+      await avPage.cmd("Input.insertText", { text: `line one\n${l4Prefixes[pi]}#g` });
+      await sleep(250);
+      l4Check = await avPage.eval(`(() => {
+        const box = document.getElementById('avatars');
+        const grid = ${GRID};
+        const rows = [...grid.children].map((pre, y) => ({ y, pre, text: pre.textContent || '' }));
+        const hasPopup = rows.some((r) => r.text.includes('Rooms') && (r.text.includes('╭') || r.text.includes('┌')));
+        const barRow = rows.find((r) => r.text.includes('☰'));
+        const barBottom = barRow ? barRow.pre.getBoundingClientRect().bottom : 0;
+        const canvasesBelowRoomsBar = [...box.children].filter((el) => el.getBoundingClientRect().top >= barBottom - 1.5).length;
+        // Locate the composer top border via the LAST row naming "Bobby Tables" (never the
+        // chat timeline's "Bobby Tables created the room" membership event above it).
+        const pillRow = rows.findLast((r) => r.text.includes('Bobby Tables'));
+        const pageBg = getComputedStyle(document.body).backgroundColor;
+        let uncoveredCell = null;
+        let coveredByPopup = false;
+        if (pillRow) {
+          const nameCol = pillRow.text.indexOf('Bobby Tables');
+          // Layout is " [tile0][tile1] Bobby Tables ": tile cells sit at nameCol-3 and nameCol-2.
+          const c0 = pillRow.pre.children[nameCol - 3];
+          const c1 = pillRow.pre.children[nameCol - 2];
+          if (c0 && c1) {
+            const t0 = c0.textContent || '';
+            const t1 = c1.textContent || '';
+            const cs0 = getComputedStyle(c0);
+            const cs1 = getComputedStyle(c1);
+            const bg0 = cs0.backgroundColor;
+            const bg1 = cs1.backgroundColor;
+            const bold = (cs) => cs.fontWeight === 'bold' || Number(cs.fontWeight) >= 700;
+            // Popup border/body covers one tile cell (e.g. '│' / '╯' or popup bg) while the
+            // uncovered half shows its restored coloured initial tile cell ("B " has bold
+            // user_color background on both cells, whereas a cleared cell has pageBg + normal).
+            const isTile = (cs, bg) => bold(cs) && bg !== pageBg && bg !== 'rgba(0, 0, 0, 0)';
+            const isPopupEdge = (t, cs, bg) => !isTile(cs, bg) && (t !== ' ' || bg === pageBg);
+            if (isPopupEdge(t0, cs0, bg0) && isTile(cs1, bg1)) {
+              coveredByPopup = true;
+              uncoveredCell = { col: nameCol - 2, text: t1, bg: bg1, weight: cs1.fontWeight, pageBg, coveredText: t0 };
+            } else if (isTile(cs0, bg0) && isPopupEdge(t1, cs1, bg1)) {
+              coveredByPopup = true;
+              uncoveredCell = { col: nameCol - 3, text: t0, bg: bg0, weight: cs0.fontWeight, pageBg, coveredText: t1 };
+            }
+          }
+        }
+        return { hasPopup, canvasesBelowRoomsBar, totalCanvases: box.children.length, coveredByPopup, uncoveredCell, pillRowText: pillRow?.text ?? '' };
+      })()`);
+      if (l4Check?.hasPopup && l4Check.coveredByPopup && l4Check.uncoveredCell) break;
+    }
     await avPage.screenshot("14-avatars-phone-l4.png");
     await avPage.key("Escape", "Escape", 27);
     await sleep(250);
     const afterL4 = await readPhoneChat();
-    ok("avatars: phone 2-line completion popup occludes composer own-profile avatar cleanly (L4)",
-      !!phoneChat?.ownPill && !!l4Check?.hasPopup && l4Check.canvasesBelowRoomsBar === 0 && !!afterL4?.ownPill,
+    ok("avatars: phone 2-line completion popup occludes own-profile canvas and restores uncovered tile cell (L4)",
+      !!phoneChat?.ownPill && !!l4Check?.hasPopup && l4Check.canvasesBelowRoomsBar === 0 &&
+        l4Check.coveredByPopup && !!l4Check.uncoveredCell && !!afterL4?.ownPill,
       `before=${!!phoneChat?.ownPill}, during=${JSON.stringify(l4Check)}, restored=${!!afterL4?.ownPill}`);
 
     // Switch to phone one-pane Rooms list and verify avatars align within 1 px.
@@ -4020,6 +4187,12 @@ if (sessionUrl && part("avatars")) {
       await cs("PUT", `/_matrix/client/v3/profile/${encodeURIComponent(bobId)}/avatar_url`, bobToken, prevBobAvatar ? { avatar_url: prevBobAvatar } : {}).catch(() => {});
       if (prevDirect) {
         await cs("PUT", `/_matrix/client/v3/user/${encodeURIComponent(bobId)}/account_data/m.direct`, bobToken, prevDirect).catch(() => {});
+      }
+      if (dirRoomId) {
+        await cs("PUT", `/_matrix/client/v3/directory/list/room/${encodeURIComponent(dirRoomId)}`, bobToken, { visibility: "private" }).catch(() => {});
+      }
+      if (l4Alias) {
+        await cs("DELETE", `/_matrix/client/v3/directory/room/${encodeURIComponent(l4Alias)}`, bobToken).catch(() => {});
       }
       for (const roomId of createdRooms) {
         await cs("POST", `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/leave`, bobToken, {}).catch(() => {});

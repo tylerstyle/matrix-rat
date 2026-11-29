@@ -12,7 +12,8 @@ use ratatui_image::sliced::{SignedPosition, SlicedImage, SlicedProtocol};
 use super::hit::HitId;
 use crate::app::App;
 use crate::images::{
-    AvatarKind, BrowserAvatarGuard, Encoded, ImageStore, ViewerContent, fit_cells, human_size,
+    AvatarKind, BrowserAvatarGuard, Encoded, ImageStore, SavedAvatarCell, ViewerContent, fit_cells,
+    human_size,
 };
 use crate::model::ImageInfo;
 use crate::text::{truncate, width};
@@ -135,32 +136,51 @@ fn effective_row_style(
 ) -> (Color, Color, Modifier) {
     let base_bg = theme.style(Role::Text).bg.unwrap_or(Color::Reset);
     let base_fg = theme.style(Role::Text).fg.unwrap_or(Color::Reset);
-    let (fg, bg, reversed) = if let Some(style) = surface {
+    let (fg, bg, reversed, from_surface) = if let Some(style) = surface {
         (
             style.fg.unwrap_or(Color::Reset),
             style.bg.unwrap_or(Color::Reset),
             style.add_modifier.contains(Modifier::REVERSED),
+            true,
         )
     } else if let Some(cell) = neighbour {
-        (cell.fg, cell.bg, cell.modifier.contains(Modifier::REVERSED))
+        (
+            cell.fg,
+            cell.bg,
+            cell.modifier.contains(Modifier::REVERSED),
+            false,
+        )
     } else {
         return (Color::Reset, base_bg, Modifier::empty());
     };
     if reversed {
         if fg != Color::Reset {
             (Color::Reset, fg, Modifier::empty())
-        } else if base_fg != Color::Reset {
+        } else if from_surface && base_fg != Color::Reset {
             (Color::Reset, base_fg, Modifier::empty())
         } else {
-            // Both fg and base fg are `Color::Reset` (e.g. reversed row on `terminal`
-            // or `NO_COLOR`): preserve `REVERSED` on `Reset` so the cleared cells paint
-            // with the same reversed background as the rest of the row.
+            // A sampled neighbour cell with `REVERSED` and `fg == Color::Reset` (or a
+            // reversed surface on `terminal` / `NO_COLOR`) is rendered by ratzilla with
+            // `(Reset, Reset, REVERSED)`: preserve that exact style so cleared cells match.
             (Color::Reset, Color::Reset, Modifier::REVERSED)
         }
     } else {
         let resolved = if bg == Color::Reset { base_bg } else { bg };
         (Color::Reset, resolved, Modifier::empty())
     }
+}
+
+fn is_cleared_avatar_cell(
+    buffer: &ratatui::buffer::Buffer,
+    x: u16,
+    y: u16,
+    fg: Color,
+    bg: Color,
+    modifier: Modifier,
+) -> bool {
+    buffer.cell((x, y)).is_some_and(|cell| {
+        cell.symbol() == " " && cell.fg == fg && cell.bg == bg && cell.modifier == modifier
+    })
 }
 
 /// Clears the coloured initial tile beneath a placed browser avatar so the row's,
@@ -178,8 +198,7 @@ fn clear_browser_avatar_cells(
     let buffer = frame.buffer_mut();
     let capacity = usize::from(area.width) * usize::from(area.height);
     let mut guard = BrowserAvatarGuard {
-        saved: Vec::with_capacity(capacity),
-        expected: Vec::with_capacity(capacity),
+        cells: Vec::with_capacity(capacity),
     };
     for y in area.top()..area.bottom() {
         let neighbour = if area.right() < frame_area.right() {
@@ -192,30 +211,46 @@ fn clear_browser_avatar_cells(
         let (fg, bg, modifier) = effective_row_style(neighbour, surface, theme);
         for x in area.left()..area.right() {
             if let Some(cell) = buffer.cell_mut((x, y)) {
-                guard.saved.push((x, y, cell.clone()));
+                let saved = cell.clone();
                 cell.set_symbol(" ");
                 cell.fg = fg;
                 cell.bg = bg;
                 cell.modifier = modifier;
-                guard.expected.push((x, y, fg, bg, modifier));
+                guard.cells.push(SavedAvatarCell {
+                    x,
+                    y,
+                    saved,
+                    expected_fg: fg,
+                    expected_bg: bg,
+                    expected_modifier: modifier,
+                });
             }
         }
     }
     guard
 }
 
-/// Drops browser avatar placements intersecting `rect` and restores their original
-/// coloured initial-tile cells before `rect` is drawn over them (e.g. a completion popup
-/// partly overlapping the composer's own-profile pill).
+/// Drops browser avatar placements intersecting `rect` and restores any cells that still
+/// hold the cleared sentinel back to their original coloured initial-tile cells before
+/// `rect` is drawn over them (e.g. a completion popup partly overlapping the composer's
+/// own-profile pill). Already-overwritten cells are left untouched.
 pub fn occlude_browser_avatars(frame: &mut Frame, app: &mut App, rect: Rect) {
     let restored = app.images.occlude_avatars_restoring(rect);
     if restored.is_empty() {
         return;
     }
     let buffer = frame.buffer_mut();
-    for (x, y, saved) in restored {
-        if let Some(cell) = buffer.cell_mut((x, y)) {
-            *cell = saved;
+    for entry in restored {
+        if is_cleared_avatar_cell(
+            buffer,
+            entry.x,
+            entry.y,
+            entry.expected_fg,
+            entry.expected_bg,
+            entry.expected_modifier,
+        ) && let Some(cell) = buffer.cell_mut((entry.x, entry.y))
+        {
+            *cell = entry.saved;
         }
     }
 }
@@ -525,11 +560,14 @@ pub fn verify(frame: &mut Frame, app: &mut App) {
             .cell((x, y))
             .is_some_and(|cell| cell.symbol().starts_with('\x1b'))
     });
-    app.images.verify_browser_avatars(|x, y, fg, bg, modifier| {
-        buffer.cell((x, y)).is_some_and(|cell| {
-            cell.symbol() == " " && cell.fg == fg && cell.bg == bg && cell.modifier == modifier
-        })
+    let restored = app.images.verify_browser_avatars(|x, y, fg, bg, modifier| {
+        is_cleared_avatar_cell(buffer, x, y, fg, bg, modifier)
     });
+    for entry in restored {
+        if let Some(cell) = buffer.cell_mut((entry.x, entry.y)) {
+            *cell = entry.saved;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -872,15 +910,48 @@ mod tests {
             "expected highlighted yellow={saw_yellow_bg} and cursor gray={saw_cursor_bg}"
         );
 
-        // 3. Reversed row with `Color::Reset` fg (NO_COLOR / `message_selected`): preserves REVERSED.
+        // 3. Reversed neighbour cell with `Color::Reset` fg stays `(Reset, Reset, REVERSED)`
+        //    even on a theme with coloured `base_fg` (ratzilla draws it reversed directly),
+        //    whereas an explicit `surface` style substitutes `base_fg` when non-Reset.
         let terminal_theme = Theme::builtin("terminal").expect("terminal theme exists");
-        let mut cell = ratatui::buffer::Cell::default();
-        cell.fg = Color::Reset;
-        cell.bg = Color::Reset;
-        cell.modifier = Modifier::REVERSED;
+        let dark_theme = Theme::builtin("rat-dark").expect("rat-dark theme exists");
+        let dark_base_bg = dark_theme.style(Role::Text).bg.unwrap();
+        let dark_base_fg = dark_theme.style(Role::Text).fg.unwrap();
+        assert_ne!(dark_base_bg, Color::Reset);
+        assert_ne!(dark_base_fg, Color::Reset);
+
+        let mut rev_cell = ratatui::buffer::Cell::default();
+        rev_cell.fg = Color::Reset;
+        rev_cell.bg = Color::Reset;
+        rev_cell.modifier = Modifier::REVERSED;
         assert_eq!(
-            effective_row_style(Some(&cell), None, &terminal_theme),
+            effective_row_style(Some(&rev_cell), None, &terminal_theme),
             (Color::Reset, Color::Reset, Modifier::REVERSED)
+        );
+        assert_eq!(
+            effective_row_style(Some(&rev_cell), None, &dark_theme),
+            (Color::Reset, Color::Reset, Modifier::REVERSED)
+        );
+        assert_eq!(
+            effective_row_style(
+                None,
+                Some(Style::default().add_modifier(Modifier::REVERSED)),
+                &dark_theme
+            ),
+            (Color::Reset, dark_base_fg, Modifier::empty())
+        );
+
+        // 4. Non-reversed cell with `bg == Color::Reset` resolves to the theme's base bg.
+        let mut reset_bg_cell = ratatui::buffer::Cell::default();
+        reset_bg_cell.fg = Color::White;
+        reset_bg_cell.bg = Color::Reset;
+        assert_eq!(
+            effective_row_style(Some(&reset_bg_cell), None, &dark_theme),
+            (Color::Reset, dark_base_bg, Modifier::empty())
+        );
+        assert_eq!(
+            effective_row_style(None, Some(Style::default().fg(Color::White)), &dark_theme),
+            (Color::Reset, dark_base_bg, Modifier::empty())
         );
     }
 
@@ -1055,12 +1126,22 @@ mod tests {
             });
         }
 
-        // Draw both placements, then simulate an unregistered overlay overwriting one cell of `url_a`.
+        // Draw both placements over coloured initial tiles, then simulate an unregistered
+        // overlay overwriting only (3, 2) of `url_a`. `verify` must drop `url_a`, restore its
+        // untouched cell (2, 2) back to the initial tile (never blank), and leave the
+        // overwritten cell (3, 2) intact.
+        let tile_bg = Color::Rgb(180, 60, 90);
         terminal
             .draw(|frame| {
                 app.images.begin_frame();
                 let area = frame.area();
                 frame.buffer_mut().set_style(area, theme.style(Role::Text));
+                for &(x, sym) in &[(2u16, "A"), (3u16, "B")] {
+                    let c = &mut frame.buffer_mut()[(x, 2)];
+                    c.set_symbol(sym);
+                    c.bg = tile_bg;
+                    c.modifier = Modifier::BOLD;
+                }
                 draw_avatar(
                     frame,
                     &mut app.images,
@@ -1085,5 +1166,74 @@ mod tests {
 
         assert_eq!(app.avatar_placements().len(), 1);
         assert_eq!(app.avatar_placements()[0].rect(), Rect::new(2, 4, 2, 1));
+        let buf = terminal.backend().buffer();
+        assert_eq!(buf[(2, 2)].symbol(), "A");
+        assert_eq!(buf[(2, 2)].bg, tile_bg);
+        assert!(buf[(2, 2)].modifier.contains(Modifier::BOLD));
+        assert_eq!(buf[(3, 2)].symbol(), "│");
+    }
+
+    #[test]
+    fn browser_occlude_restores_only_still_cleared_cells() {
+        use crate::matrix::MatrixEvent;
+        use crate::platform::Platform;
+
+        let mut app = App::demo();
+        app.set_platform(Platform::Browser);
+        let url = "mxc://example.org/occlude-partial";
+        let theme = app.theme.clone();
+        let tile_bg = Color::Rgb(40, 140, 180);
+
+        let mut terminal = Terminal::new(TestBackend::new(30, 8)).unwrap();
+        terminal
+            .draw(|frame| {
+                app.images.begin_frame();
+                draw_avatar(
+                    frame,
+                    &mut app.images,
+                    &theme,
+                    url,
+                    Avatar::user(Rect::new(4, 2, 2, 1)),
+                    false,
+                );
+            })
+            .unwrap();
+        app.on_matrix(MatrixEvent::Avatar {
+            url: url.into(),
+            result: Ok(decoded(64, 64)),
+        });
+
+        terminal
+            .draw(|frame| {
+                app.images.begin_frame();
+                let area = frame.area();
+                frame.buffer_mut().set_style(area, theme.style(Role::Text));
+                for &(x, sym) in &[(4u16, "C"), (5u16, "D")] {
+                    let c = &mut frame.buffer_mut()[(x, 2)];
+                    c.set_symbol(sym);
+                    c.bg = tile_bg;
+                    c.modifier = Modifier::BOLD;
+                }
+                draw_avatar(
+                    frame,
+                    &mut app.images,
+                    &theme,
+                    url,
+                    Avatar::user(Rect::new(4, 2, 2, 1)),
+                    false,
+                );
+                // Another widget already painted (5, 2) before occlusion runs.
+                frame.buffer_mut()[(5, 2)].set_symbol("X");
+                occlude_browser_avatars(frame, &mut app, Rect::new(4, 2, 1, 1));
+            })
+            .unwrap();
+
+        assert!(app.avatar_placements().is_empty());
+        let buf = terminal.backend().buffer();
+        // Untouched cleared cell (4, 2) restores its saved initial tile.
+        assert_eq!(buf[(4, 2)].symbol(), "C");
+        assert_eq!(buf[(4, 2)].bg, tile_bg);
+        // Already-overwritten cell (5, 2) is NOT clobbered.
+        assert_eq!(buf[(5, 2)].symbol(), "X");
     }
 }

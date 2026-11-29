@@ -1132,11 +1132,18 @@ impl App {
         self.images.avatar_rgba(id)
     }
 
-    /// The browser shell failed to create a `<canvas>` for `id`: drop it from active
-    /// placements, keep the initial tile visible during a ~1 s cooldown, and redraw.
+    /// The browser shell failed to create or paint a `<canvas>` for `id`: drop it from
+    /// active placements, keep the initial tile visible with exponential backoff
+    /// (1 s -> 60 s), and redraw.
     pub fn on_browser_avatar_failed(&mut self, id: u64) {
         self.images.on_browser_avatar_failed(id);
         self.dirty = true;
+    }
+
+    /// The browser shell successfully synced `<canvas>` placement(s) for `id`, resetting
+    /// any retry backoff from earlier failures.
+    pub fn on_browser_avatar_succeeded(&mut self, id: u64) {
+        self.images.on_browser_avatar_succeeded(id);
     }
 
     /// The shell could not open a link (the browser opens only web and mail links).

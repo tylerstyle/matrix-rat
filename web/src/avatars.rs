@@ -4,7 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use matrix_rat_engine::engine::{AvatarKind, AvatarPlacement};
+use matrix_rat_engine::engine::{App, AvatarKind, AvatarPlacement};
 
 /// Which vertical edge(s) of a multi-row avatar (4×2 room preview) are scrolled out of
 /// view, so CSS keeps visible outer corners rounded and cuts clipped edges flat.
@@ -138,12 +138,11 @@ impl BackingScale {
 }
 
 /// Backing-store dimensions `(dst_w, dst_h)` for a canvas covering `tile_cols × tile_rows`
-/// grid cells at `scale`, capped at the source pixel slice `(src_w, src_h)`.
+/// grid cells at `scale`, capped uniformly at the source pixel slice `(src_w, src_h)`.
 ///
-/// Below source size (e.g. a 2×1 tile at 1× DPR ≈ 18×18 px from a 96×96 avatar), the
-/// canvas is sized to the tile's device pixels and downscaled once with high smoothing.
-/// At or above source size (e.g. a 4×2 tile at 3× DPR ≈ 108×108 px from 96×96), the
-/// canvas stays at the source dimensions and the browser scales it.
+/// Both axes are scaled by the same cap factor (`min(src_w / dev_w, src_h / dev_h, 1.0)`)
+/// so the canvas preserves the tile's aspect ratio even when only one axis exceeds the
+/// source size — avoiding a double crop between `cover_crop` and CSS `object-fit: cover`.
 pub fn backing_size(
     src_w: u32,
     src_h: u32,
@@ -160,9 +159,14 @@ pub fn backing_size(
         return Some((src_w, src_h));
     }
     let dpr = scale.dpr();
-    let dev_w = (f64::from(tile_cols) * cw * dpr).round().max(1.0) as u32;
-    let dev_h = (f64::from(tile_rows) * ch * dpr).round().max(1.0) as u32;
-    Some((dev_w.min(src_w), dev_h.min(src_h)))
+    let dev_w = (f64::from(tile_cols) * cw * dpr).max(1.0);
+    let dev_h = (f64::from(tile_rows) * ch * dpr).max(1.0);
+    let cap = (f64::from(src_w) / dev_w)
+        .min(f64::from(src_h) / dev_h)
+        .min(1.0);
+    let dst_w = (dev_w * cap).round().max(1.0).min(f64::from(src_w)) as u32;
+    let dst_h = (dev_h * cap).round().max(1.0).min(f64::from(src_h)) as u32;
+    Some((dst_w, dst_h))
 }
 
 /// Center-crop source rectangle `(sx, sy, sw, sh)` inside `(src_w, src_h)` matching the
@@ -298,6 +302,282 @@ pub fn diff_placements(
         }
     }
     Some(diff)
+}
+
+/// Minimal view of the engine's [`App`] needed by [`AvatarSlots`] (implemented by [`App`]
+/// in production and by a lightweight mock in native unit tests without DOM or backend).
+pub trait AvatarHost {
+    fn avatar_placements(&self) -> &[AvatarPlacement];
+    fn avatar_rgba(&self, id: u64) -> Option<(u32, u32, &[u8])>;
+    fn on_browser_avatar_failed(&mut self, id: u64);
+    fn on_browser_avatar_succeeded(&mut self, id: u64);
+}
+
+impl AvatarHost for App {
+    fn avatar_placements(&self) -> &[AvatarPlacement] {
+        App::avatar_placements(self)
+    }
+
+    fn avatar_rgba(&self, id: u64) -> Option<(u32, u32, &[u8])> {
+        App::avatar_rgba(self, id)
+    }
+
+    fn on_browser_avatar_failed(&mut self, id: u64) {
+        App::on_browser_avatar_failed(self, id);
+    }
+
+    fn on_browser_avatar_succeeded(&mut self, id: u64) {
+        App::on_browser_avatar_succeeded(self, id);
+    }
+}
+
+/// Operations on concrete avatar slots (DOM `<canvas>` elements on wasm; fake slots in
+/// native unit tests).
+pub trait SlotOps<S> {
+    fn geometry(slot: &S) -> SlotGeometry;
+    fn backing(slot: &S) -> (u32, u32);
+    fn apply_geometry(&mut self, slot: &mut S, geom: SlotGeometry);
+    fn create<H: AvatarHost>(
+        &mut self,
+        host: &H,
+        key: CanvasKey,
+        geom: SlotGeometry,
+        scale: BackingScale,
+    ) -> Option<S>;
+    fn repaint<H: AvatarHost>(
+        &mut self,
+        slot: &mut S,
+        host: &H,
+        key: CanvasKey,
+        geom: SlotGeometry,
+        scale: BackingScale,
+    ) -> bool;
+    fn destroy(&mut self, slot: S);
+}
+
+/// Whether a slot's current backing dimensions differ from the desired backing dimensions
+/// for `(key, geom, scale)`.
+pub fn needs_repaint<H: AvatarHost>(
+    host: &H,
+    key: CanvasKey,
+    geom: SlotGeometry,
+    current: (u32, u32),
+    scale: BackingScale,
+) -> bool {
+    let Some((img_w, img_h, _)) = host.avatar_rgba(key.avatar_id) else {
+        return false;
+    };
+    let Some((_src_y, slice_h, _, _)) =
+        pixel_slice(img_w, img_h, key.skip, key.area_rows, key.total_rows)
+    else {
+        return false;
+    };
+    backing_size(img_w, slice_h, geom.w, geom.h, scale).is_some_and(|desired| desired != current)
+}
+
+/// Pure DOM-free slot bookkeeping shared between the browser's `AvatarLayer` and native
+/// unit tests: tracks active slots, reconciles placement diffs, destroys every slot of a
+/// failed `avatar_id` before updating `last_placements`, and notifies [`AvatarHost`] of
+/// failed and succeeded avatar ids.
+pub struct AvatarSlots<S> {
+    last_placements: Vec<AvatarPlacement>,
+    last_scale: Option<BackingScale>,
+    slots: HashMap<CanvasKey, S>,
+}
+
+impl<S> Default for AvatarSlots<S> {
+    fn default() -> Self {
+        Self {
+            last_placements: Vec::new(),
+            last_scale: None,
+            slots: HashMap::new(),
+        }
+    }
+}
+
+impl<S> AvatarSlots<S> {
+    pub fn clear<O: SlotOps<S>>(&mut self, ops: &mut O) {
+        for (_, slot) in self.slots.drain() {
+            ops.destroy(slot);
+        }
+        self.last_placements.clear();
+        self.last_scale = None;
+    }
+
+    /// Whether `dpr` differs from the backing scale last synced while at least one avatar
+    /// slot is active (used to detect DPR-only changes such as monitor moves or zoom).
+    pub fn dpr_changed(&self, dpr: f64) -> bool {
+        let dpr = BackingScale::new(1.0, 1.0, dpr).dpr();
+        !self.slots.is_empty()
+            && self
+                .last_scale
+                .is_some_and(|scale| scale.dpr().to_bits() != dpr.to_bits())
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.slots.len()
+    }
+
+    #[cfg(test)]
+    fn contains_avatar(&self, avatar_id: u64) -> bool {
+        self.slots.keys().any(|k| k.avatar_id == avatar_id)
+    }
+
+    fn destroy_failed_slots<O: SlotOps<S>>(&mut self, failed: &[u64], ops: &mut O) {
+        if failed.is_empty() {
+            return;
+        }
+        let doomed: Vec<CanvasKey> = self
+            .slots
+            .keys()
+            .copied()
+            .filter(|k| failed.contains(&k.avatar_id))
+            .collect();
+        for key in doomed {
+            if let Some(slot) = self.slots.remove(&key) {
+                ops.destroy(slot);
+            }
+        }
+    }
+
+    /// Reconciles `host.avatar_placements()` into `self.slots` and reports any failed or
+    /// succeeded avatar ids back to `host`.
+    pub fn sync_with_host<H: AvatarHost, O: SlotOps<S>>(
+        &mut self,
+        host: &mut H,
+        cell_size: (f32, f32),
+        dpr: f64,
+        ops: &mut O,
+    ) -> Vec<u64> {
+        let (changed, failed) = self.sync(host, cell_size, dpr, ops);
+        if changed {
+            for &id in &failed {
+                host.on_browser_avatar_failed(id);
+            }
+            for placement in &self.last_placements {
+                host.on_browser_avatar_succeeded(placement.id);
+            }
+        }
+        failed
+    }
+
+    /// Reconciles `host.avatar_placements()` against `self.slots`. Returns `(changed, failed_ids)`.
+    fn sync<H: AvatarHost, O: SlotOps<S>>(
+        &mut self,
+        host: &H,
+        cell_size: (f32, f32),
+        dpr: f64,
+        ops: &mut O,
+    ) -> (bool, Vec<u64>) {
+        let placements = host.avatar_placements();
+        let scale = BackingScale::new(cell_size.0, cell_size.1, dpr);
+        let scale_changed = self.last_scale != Some(scale);
+        let placements_same = self.last_placements == placements;
+        if placements_same && !scale_changed {
+            return (false, Vec::new());
+        }
+
+        let mut failed: Vec<u64> = Vec::new();
+        let record_failed = |failed: &mut Vec<u64>, id: u64| {
+            if !failed.contains(&id) {
+                failed.push(id);
+            }
+        };
+
+        if placements_same {
+            // Only cell metrics or DPR changed: re-render any slot whose target backing
+            // pixel size actually changed, keeping existing DOM nodes in place.
+            let keys: Vec<CanvasKey> = self.slots.keys().copied().collect();
+            for key in keys {
+                if failed.contains(&key.avatar_id) {
+                    continue;
+                }
+                let (geom, backing) = {
+                    let Some(slot) = self.slots.get(&key) else {
+                        continue;
+                    };
+                    (O::geometry(slot), O::backing(slot))
+                };
+                if !needs_repaint(host, key, geom, backing, scale) {
+                    continue;
+                }
+                let repainted = self
+                    .slots
+                    .get_mut(&key)
+                    .is_some_and(|slot| ops.repaint(slot, host, key, geom, scale));
+                if !repainted {
+                    record_failed(&mut failed, key.avatar_id);
+                }
+            }
+            // Destroy EVERY slot belonging to any failed avatar id before trimming
+            // `last_placements` so working sibling occurrences never leak over restored
+            // tiles or future modals during cooldown.
+            self.destroy_failed_slots(&failed, ops);
+            self.last_scale = Some(scale);
+            if !failed.is_empty() {
+                self.last_placements = placed_without_failed(placements, &failed);
+            }
+            return (true, failed);
+        }
+
+        let active: HashSet<CanvasKey> = self.slots.keys().copied().collect();
+        let Some(diff) = diff_placements(&self.last_placements, &active, placements) else {
+            self.last_scale = Some(scale);
+            return (true, Vec::new());
+        };
+
+        for key in diff.remove {
+            if let Some(slot) = self.slots.remove(&key) {
+                ops.destroy(slot);
+            }
+        }
+        for (key, geom) in diff.update {
+            if failed.contains(&key.avatar_id) {
+                continue;
+            }
+            let needs_size_check = self.slots.get(&key).is_some_and(|slot| {
+                let prev = O::geometry(slot);
+                scale_changed || prev.w != geom.w || prev.h != geom.h
+            });
+            if let Some(slot) = self.slots.get_mut(&key) {
+                ops.apply_geometry(slot, geom);
+            }
+            if needs_size_check {
+                let want_repaint = self
+                    .slots
+                    .get(&key)
+                    .is_some_and(|slot| needs_repaint(host, key, geom, O::backing(slot), scale));
+                if want_repaint {
+                    let repainted = self
+                        .slots
+                        .get_mut(&key)
+                        .is_some_and(|slot| ops.repaint(slot, host, key, geom, scale));
+                    if !repainted {
+                        record_failed(&mut failed, key.avatar_id);
+                    }
+                }
+            }
+        }
+        for (key, geom) in diff.create {
+            if failed.contains(&key.avatar_id) {
+                continue;
+            }
+            if let Some(slot) = ops.create(host, key, geom, scale) {
+                self.slots.insert(key, slot);
+            } else {
+                record_failed(&mut failed, key.avatar_id);
+            }
+        }
+
+        // Destroy EVERY slot belonging to any failed avatar id before updating
+        // `last_placements` so sibling occurrences cannot linger when the engine suppresses
+        // that picture on subsequent frames.
+        self.destroy_failed_slots(&failed, ops);
+        self.last_scale = Some(scale);
+        self.last_placements = placed_without_failed(placements, &failed);
+        (true, failed)
+    }
 }
 
 #[cfg(test)]
@@ -458,6 +738,14 @@ mod tests {
         assert_eq!(backing_size(96, 48, 4, 1, s2), Some((72, 36)));
         assert_eq!(backing_size(96, 48, 4, 1, s3), Some((96, 48)));
 
+        // One-axis-over-cap tiles scale both axes by ONE factor so aspect ratio is kept
+        // (no double crop between `cover_crop` and CSS `object-fit: cover`).
+        // 6×2 at 2× with 10×20 cells = 120×80 (3:2) into 96×96 -> capped by 96/120 = 0.8 -> 96×64.
+        let rect_scale = BackingScale::new(10.0, 20.0, 2.0);
+        assert_eq!(backing_size(96, 96, 6, 2, rect_scale), Some((96, 64)));
+        // Tall 4×3 at 2× with 10×20 cells = 80×120 (2:3) into 96×96 -> capped by 96/120 = 0.8 -> 64×96.
+        assert_eq!(backing_size(96, 96, 4, 3, rect_scale), Some((64, 96)));
+
         // Zero / non-finite edge cases fall back safely without panicking.
         assert_eq!(backing_size(0, 96, 2, 1, s1), None);
         assert_eq!(
@@ -501,5 +789,240 @@ mod tests {
         assert!(retry.remove.is_empty());
         assert_eq!(retry.create.len(), 1);
         assert_eq!(retry.create[0].0.avatar_id, 2);
+    }
+
+    #[derive(Debug, Clone)]
+    struct FakeSlot {
+        key: CanvasKey,
+        geom: SlotGeometry,
+        backing: (u32, u32),
+    }
+
+    #[derive(Default)]
+    struct FakeOps {
+        fail_create: HashSet<(u64, u16)>,
+        fail_repaint: HashSet<(u64, u16)>,
+        destroyed: Vec<CanvasKey>,
+    }
+
+    impl SlotOps<FakeSlot> for FakeOps {
+        fn geometry(slot: &FakeSlot) -> SlotGeometry {
+            slot.geom
+        }
+
+        fn backing(slot: &FakeSlot) -> (u32, u32) {
+            slot.backing
+        }
+
+        fn apply_geometry(&mut self, slot: &mut FakeSlot, geom: SlotGeometry) {
+            slot.geom = geom;
+        }
+
+        fn create<H: AvatarHost>(
+            &mut self,
+            host: &H,
+            key: CanvasKey,
+            geom: SlotGeometry,
+            scale: BackingScale,
+        ) -> Option<FakeSlot> {
+            if self.fail_create.contains(&(key.avatar_id, key.occurrence)) {
+                return None;
+            }
+            let (img_w, img_h, _) = host.avatar_rgba(key.avatar_id)?;
+            let (_, slice_h, _, _) =
+                pixel_slice(img_w, img_h, key.skip, key.area_rows, key.total_rows)?;
+            let backing = backing_size(img_w, slice_h, geom.w, geom.h, scale)?;
+            Some(FakeSlot { key, geom, backing })
+        }
+
+        fn repaint<H: AvatarHost>(
+            &mut self,
+            slot: &mut FakeSlot,
+            host: &H,
+            key: CanvasKey,
+            geom: SlotGeometry,
+            scale: BackingScale,
+        ) -> bool {
+            if self.fail_repaint.contains(&(key.avatar_id, key.occurrence)) {
+                return false;
+            }
+            let Some((img_w, img_h, _)) = host.avatar_rgba(key.avatar_id) else {
+                return false;
+            };
+            let Some((_, slice_h, _, _)) =
+                pixel_slice(img_w, img_h, key.skip, key.area_rows, key.total_rows)
+            else {
+                return false;
+            };
+            let Some(backing) = backing_size(img_w, slice_h, geom.w, geom.h, scale) else {
+                return false;
+            };
+            slot.backing = backing;
+            true
+        }
+
+        fn destroy(&mut self, slot: FakeSlot) {
+            self.destroyed.push(slot.key);
+        }
+    }
+
+    struct MockHost {
+        placements: Vec<AvatarPlacement>,
+        rgba: Vec<u8>,
+        failed: Vec<u64>,
+        succeeded: Vec<u64>,
+    }
+
+    impl MockHost {
+        fn new(placements: Vec<AvatarPlacement>) -> Self {
+            Self {
+                placements,
+                rgba: vec![255; 96 * 96 * 4],
+                failed: Vec::new(),
+                succeeded: Vec::new(),
+            }
+        }
+    }
+
+    impl AvatarHost for MockHost {
+        fn avatar_placements(&self) -> &[AvatarPlacement] {
+            &self.placements
+        }
+
+        fn avatar_rgba(&self, _id: u64) -> Option<(u32, u32, &[u8])> {
+            Some((96, 96, &self.rgba))
+        }
+
+        fn on_browser_avatar_failed(&mut self, id: u64) {
+            self.failed.push(id);
+            self.placements.retain(|p| p.id != id);
+        }
+
+        fn on_browser_avatar_succeeded(&mut self, id: u64) {
+            self.succeeded.push(id);
+        }
+    }
+
+    #[test]
+    fn failed_occurrence_destroys_sibling_slots_and_notifies_host() {
+        let id_x = 10;
+        let id_y = 20;
+        let mut host = MockHost::new(vec![
+            placement(id_x, 2, 3, AvatarKind::Room),
+            placement(id_x, 2, 5, AvatarKind::Room),
+            placement(id_y, 2, 7, AvatarKind::User),
+        ]);
+
+        // Create fails on occurrence 1 of X while occurrence 0 succeeded: occurrence 0 MUST
+        // also be destroyed before updating `last_placements`, leaving only Y active.
+        let mut state: AvatarSlots<FakeSlot> = AvatarSlots::default();
+        let mut ops = FakeOps::default();
+        ops.fail_create.insert((id_x, 1));
+        let failed = state.sync_with_host(&mut host, (9.03, 18.0), 2.0, &mut ops);
+        assert_eq!(failed, vec![id_x]);
+        assert_eq!(host.failed, vec![id_x]);
+        assert_eq!(host.succeeded, vec![id_y]);
+        assert!(!state.contains_avatar(id_x));
+        assert!(state.contains_avatar(id_y));
+        assert_eq!(state.len(), 1);
+        assert!(
+            ops.destroyed
+                .iter()
+                .any(|k| k.avatar_id == id_x && k.occurrence == 0),
+            "working sibling slot (X, occ 0) must be destroyed on failure"
+        );
+
+        // Next frame during cooldown: host emits only Y -> matches `last_placements`, zero
+        // X slots exist. Opening a modal (`[]`) removes Y cleanly -> 0 slots remain.
+        let failed2 = state.sync_with_host(&mut host, (9.03, 18.0), 2.0, &mut ops);
+        assert!(failed2.is_empty());
+        assert!(!state.contains_avatar(id_x));
+
+        host.placements.clear();
+        state.sync_with_host(&mut host, (9.03, 18.0), 2.0, &mut ops);
+        assert_eq!(state.len(), 0);
+    }
+
+    #[test]
+    fn repaint_failure_on_dpr_change_destroys_sibling_slots_when_only_picture() {
+        let id_x = 42;
+        let mut host = MockHost::new(vec![
+            placement(id_x, 2, 3, AvatarKind::Room),
+            placement(id_x, 2, 5, AvatarKind::Room),
+        ]);
+
+        // Frame 1 at 2× DPR: both occurrences of X succeed.
+        let mut state: AvatarSlots<FakeSlot> = AvatarSlots::default();
+        assert!(!state.dpr_changed(1.0));
+        let mut ops = FakeOps::default();
+        let failed = state.sync_with_host(&mut host, (9.03, 18.0), 2.0, &mut ops);
+        assert!(failed.is_empty());
+        assert_eq!(state.len(), 2);
+        assert_eq!(host.succeeded, vec![id_x, id_x]);
+        assert!(!state.dpr_changed(2.0));
+        assert!(state.dpr_changed(1.0));
+        assert!(state.dpr_changed(3.0));
+
+        // Frame 2: DPR-only change (2× -> 1×, identical placements), repaint fails for
+        // occurrence 1 -> BOTH occurrences of X are destroyed immediately (`state.len() == 0`),
+        // so opening a modal during cooldown leaves zero canvases above it.
+        ops.fail_repaint.insert((id_x, 1));
+        let failed = state.sync_with_host(&mut host, (9.03, 18.0), 1.0, &mut ops);
+        assert_eq!(failed, vec![id_x]);
+        assert_eq!(host.failed, vec![id_x]);
+        assert_eq!(state.len(), 0);
+        assert!(
+            ops.destroyed
+                .iter()
+                .any(|k| k.avatar_id == id_x && k.occurrence == 0)
+        );
+        assert!(
+            ops.destroyed
+                .iter()
+                .any(|k| k.avatar_id == id_x && k.occurrence == 1)
+        );
+        assert!(host.placements.is_empty());
+
+        // Frame 3: retry succeeds when X returns -> both slots recreated and success reported.
+        ops.fail_repaint.clear();
+        host.succeeded.clear();
+        host.placements = vec![
+            placement(id_x, 2, 3, AvatarKind::Room),
+            placement(id_x, 2, 5, AvatarKind::Room),
+        ];
+        let failed3 = state.sync_with_host(&mut host, (9.03, 18.0), 1.0, &mut ops);
+        assert!(failed3.is_empty());
+        assert_eq!(state.len(), 2);
+        assert_eq!(host.succeeded, vec![id_x, id_x]);
+    }
+
+    #[test]
+    fn real_app_host_marks_dirty_when_failed_id_is_reported() {
+        use matrix_rat_engine::engine::{ColorScheme, Config, NothingHere, Platform};
+
+        let storage = Box::new(crate::storage::BrowserStorage::new(
+            crate::storage::MemoryStore::default(),
+        ));
+        let mut app = App::new_in_scheme(
+            &Config::default(),
+            storage,
+            Box::new(NothingHere),
+            None,
+            ColorScheme::Dark,
+        );
+        app.set_platform(Platform::Browser);
+        let _ = app.take_dirty();
+
+        // Real `AvatarHost` impl on `App` marks the app dirty on failure and runs cleanly
+        // through `AvatarSlots::sync_with_host`.
+        app.on_browser_avatar_failed(7);
+        assert!(app.take_dirty());
+        let mut state: AvatarSlots<FakeSlot> = AvatarSlots::default();
+        let mut ops = FakeOps::default();
+        assert!(
+            state
+                .sync_with_host(&mut app, (9.03, 18.0), 2.0, &mut ops)
+                .is_empty()
+        );
     }
 }
