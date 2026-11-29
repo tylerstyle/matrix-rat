@@ -25,19 +25,255 @@ use std::time::Duration;
 use matrix_rat_engine::engine::{
     App, ColorScheme, Config, InputEvent, Instant, KeyEvent, MatrixEvent, MatrixHandle,
     MissedTickBehavior, NothingHere, NotificationPermission, OsRequest, Paths, Picked, Platform,
-    SecretStoreMode, Storage, WorkerOptions, browser_login_offered, draw, interval, sleep_until,
-    spawn_with,
+    SecretStoreMode, Storage, TextKind, WorkerOptions, browser_login_offered, draw, interval,
+    sleep_until, spawn_with,
 };
 use ratzilla::CellSized;
 use ratzilla::DomBackend;
 use ratzilla::ratatui::Terminal;
-use ratzilla::ratatui::layout::Size;
+use ratzilla::ratatui::backend::{Backend, ClearType, WindowSize};
+use ratzilla::ratatui::buffer::Cell as BufferCell;
+use ratzilla::ratatui::layout::{Position, Size};
 use wasm_bindgen::JsCast;
 use wasm_bindgen::closure::Closure;
 use web_sys::Element;
 
+/// Wide-span tracking state for one cell of ratzilla's DOM grid.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WideState {
+    None,
+    /// True width-2 glyph (`mr-wide` on `x`, `mr-wide-tail` on `x + 1`).
+    Wide,
+    /// Single-width pictograph (`🖼`) followed by `" "` (`mr-wide` on `x`, `mr-wide-tail` on `x + 1`).
+    PictographOverSpace,
+    /// Single-width pictograph (`🖼`) not followed by `" "` (stays 1 cell wide).
+    PictographSingle,
+}
+
+impl WideState {
+    const fn is_marked(self) -> bool {
+        matches!(self, Self::Wide | Self::PictographOverSpace)
+    }
+}
+
+/// Wraps ratzilla's [`DomBackend`] to track ratatui's cursor visibility/position and to
+/// mark wide cells (`mr-wide` / `mr-wide-tail`) for exact pixel column geometry.
+///
+/// Ratzilla's `DomBackend` defaults to `CursorShape::SteadyBlock`, whose DOM styling emits
+/// `text-decoration: none` (invisible) and leaves `cursor_position` populated on
+/// `hide_cursor()`. Tracking `show_cursor`/`hide_cursor`/`set_cursor_position` here lets
+/// [`Shell`] mark the exact cursor cell with the `mr-cursor` CSS class after each draw.
+struct GridBackend {
+    inner: DomBackend,
+    cursor: Option<Position>,
+    cursor_visible: bool,
+    grid_size: Size,
+    wide: Vec<WideState>,
+    pending_wide: Vec<(u16, u16, viewport::CellSpanKind, bool)>,
+}
+
+impl GridBackend {
+    fn new(inner: DomBackend) -> Self {
+        Self {
+            inner,
+            cursor: None,
+            cursor_visible: false,
+            grid_size: Size::new(0, 0),
+            wide: Vec::new(),
+            pending_wide: Vec::new(),
+        }
+    }
+
+    fn visible_cursor(&self) -> Option<(u16, u16)> {
+        self.cursor_visible
+            .then_some(self.cursor)
+            .flatten()
+            .map(|pos| (pos.x, pos.y))
+    }
+
+    fn cell_size_css_px(&self) -> (f32, f32) {
+        self.inner.cell_size_css_px()
+    }
+
+    fn set_wide_classes(grid: &Element, x: u16, y: u16, width: u16, marked: bool) {
+        if let Some(span) = dom::grid_cell(grid, x, y) {
+            let classes = span.class_list();
+            if marked {
+                let _ = classes.add_1("mr-wide");
+            } else {
+                let _ = classes.remove_1("mr-wide");
+            }
+        }
+        if x + 1 < width
+            && let Some(tail) = dom::grid_cell(grid, x + 1, y)
+        {
+            let classes = tail.class_list();
+            if marked {
+                let _ = classes.add_1("mr-wide-tail");
+            } else {
+                let _ = classes.remove_1("mr-wide-tail");
+            }
+        }
+    }
+
+    fn sync_wide_cells(&mut self) {
+        let Ok(size) = self.inner.size() else {
+            return;
+        };
+        let width = usize::from(size.width);
+        let total = width.saturating_mul(usize::from(size.height));
+        if self.grid_size != size {
+            self.grid_size = size;
+            self.wide.clear();
+            self.wide.resize(total, WideState::None);
+        }
+        if width == 0 || self.pending_wide.is_empty() {
+            return;
+        }
+        let needs_dom = self.pending_wide.iter().any(|&(x, y, kind, _)| {
+            let idx = usize::from(y) * width + usize::from(x);
+            kind != viewport::CellSpanKind::Normal
+                || self.wide.get(idx).copied().unwrap_or(WideState::None) != WideState::None
+                || (x > 0
+                    && matches!(
+                        self.wide.get(idx - 1).copied().unwrap_or(WideState::None),
+                        WideState::PictographOverSpace | WideState::PictographSingle
+                    ))
+        });
+        if !needs_dom {
+            return;
+        }
+        let Some(grid) = dom::element("term_ratzilla_grid") else {
+            return;
+        };
+        for &(x, y, kind, is_space) in &self.pending_wide {
+            let idx = usize::from(y) * width + usize::from(x);
+            if idx >= self.wide.len() {
+                continue;
+            }
+            let prev = self.wide[idx];
+            let next = match kind {
+                viewport::CellSpanKind::Normal => WideState::None,
+                viewport::CellSpanKind::Wide => {
+                    if x + 1 < size.width {
+                        WideState::Wide
+                    } else {
+                        WideState::None
+                    }
+                }
+                viewport::CellSpanKind::WideOverSpace => {
+                    if x + 1 < size.width
+                        && dom::grid_cell(&grid, x + 1, y)
+                            .and_then(|el| el.text_content())
+                            .as_deref()
+                            == Some(" ")
+                    {
+                        WideState::PictographOverSpace
+                    } else {
+                        WideState::PictographSingle
+                    }
+                }
+            };
+            if next.is_marked() != prev.is_marked() {
+                Self::set_wide_classes(&grid, x, y, size.width, next.is_marked());
+            }
+            self.wide[idx] = next;
+
+            // If a cell immediately to the right of a single-width pictograph changed
+            // between `" "` and non-space, update that pictograph's 2-cell span too.
+            if x > 0 {
+                let left_prev = self.wide[idx - 1];
+                if matches!(
+                    left_prev,
+                    WideState::PictographOverSpace | WideState::PictographSingle
+                ) {
+                    let left_next = if is_space {
+                        WideState::PictographOverSpace
+                    } else {
+                        WideState::PictographSingle
+                    };
+                    if left_next.is_marked() != left_prev.is_marked() {
+                        Self::set_wide_classes(&grid, x - 1, y, size.width, left_next.is_marked());
+                        self.wide[idx - 1] = left_next;
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Backend for GridBackend {
+    type Error = <DomBackend as Backend>::Error;
+
+    fn draw<'a, I>(&mut self, content: I) -> Result<(), Self::Error>
+    where
+        I: Iterator<Item = (u16, u16, &'a BufferCell)>,
+    {
+        let Self {
+            inner,
+            pending_wide,
+            ..
+        } = self;
+        pending_wide.clear();
+        let inspected = content.inspect(|&(x, y, cell)| {
+            let sym = cell.symbol();
+            pending_wide.push((x, y, viewport::cell_span_kind(sym), sym == " "));
+        });
+        inner.draw(inspected)?;
+        self.sync_wide_cells();
+        Ok(())
+    }
+
+    fn hide_cursor(&mut self) -> Result<(), Self::Error> {
+        self.cursor_visible = false;
+        Ok(())
+    }
+
+    fn show_cursor(&mut self) -> Result<(), Self::Error> {
+        self.cursor_visible = true;
+        Ok(())
+    }
+
+    fn get_cursor_position(&mut self) -> Result<Position, Self::Error> {
+        Ok(self.cursor.unwrap_or_default())
+    }
+
+    fn set_cursor_position<P: Into<Position>>(&mut self, position: P) -> Result<(), Self::Error> {
+        let pos = position.into();
+        self.cursor = Some(pos);
+        self.inner.set_cursor_position(pos)
+    }
+
+    fn clear(&mut self) -> Result<(), Self::Error> {
+        self.cursor = None;
+        self.cursor_visible = false;
+        self.inner.clear()
+    }
+
+    fn clear_region(&mut self, clear_type: ClearType) -> Result<(), Self::Error> {
+        self.inner.clear_region(clear_type)
+    }
+
+    fn size(&self) -> Result<Size, Self::Error> {
+        self.inner.size()
+    }
+
+    fn window_size(&mut self) -> Result<WindowSize, Self::Error> {
+        self.inner.window_size()
+    }
+
+    fn flush(&mut self) -> Result<(), Self::Error> {
+        self.inner.flush()
+    }
+}
+
+use crate::field::{self, BeforeInputAction, FieldKeyAction, GestureFocus};
+use crate::keybar::{self, BarKey, KeyBarMode, ModifierLatch};
+use crate::keys::KeyDown;
 use crate::storage::{BrowserStorage, LocalStore, MemoryStore};
-use crate::{dom, files_dom, listen, page, pointer, service_worker};
+use crate::{
+    avatars_dom, dom, field_dom, files_dom, listen, page, pointer, service_worker, viewport,
+};
 
 /// The module stopped: a panic ran its hook (the module runs no more after it, but a
 /// listener of the page may still call in). Nothing is done after it.
@@ -60,6 +296,8 @@ pub(crate) enum Work {
     OpenRefused,
     /// The text could not be put on the clipboard: the app says so.
     CopyFailed,
+    /// Reading text from the clipboard (`OsRequest::ReadClipboard`) failed or was refused.
+    PasteFailed,
     /// The browser answered the question about notifications.
     NotificationPermission(NotificationPermission),
 }
@@ -91,9 +329,14 @@ impl Effects {
 
 pub(crate) struct Shell {
     app: RefCell<App>,
-    terminal: RefCell<Terminal<DomBackend>>,
+    terminal: RefCell<Terminal<GridBackend>>,
+    /// The grid cell `<span>` currently carrying the `mr-cursor` CSS class.
+    cursor_el: RefCell<Option<Element>>,
+    /// Last measured `(cell_w, cell_h)` published to `:root` (`--mr-cell-w`, `--mr-cell-h`,
+    /// `--mr-wide-scale`).
+    cell_metrics: Cell<Option<(f32, f32)>>,
     /// Work that came while other work was under way.
-    queue: RefCell<VecDeque<Work>>,
+    queue: RefCell<VecDeque<(Work, GestureFocus)>>,
     /// Work is under way (a listener's, or a frame's): new work waits in the queue.
     busy: Cell<bool>,
     /// An animation frame is asked for.
@@ -104,8 +347,12 @@ pub(crate) struct Shell {
     told: Cell<Option<Size>>,
     /// The `window_title` setting as it was at the last frame.
     title_on: Cell<bool>,
+    /// Last `App::theme_rev()` mirrored to `:root`'s `--mr-*` CSS custom properties.
+    theme_rev: Cell<Option<u64>>,
     /// The search deadline a timer waits for.
     armed: Cell<Option<Instant>>,
+    /// Visibility setting for the engine-drawn key bar (`auto`, `always`, `never`).
+    keybar_mode: KeyBarMode,
     /// The app quit: the page shows so, and nothing more is done.
     closed: Cell<bool>,
     /// The browser was asked to keep the page's storage (once, at the first login).
@@ -114,6 +361,12 @@ pub(crate) struct Shell {
     worker: Option<MatrixHandle>,
     /// The hidden file picker and the sequential reader for picked/pasted/dropped files.
     files: files_dom::Files,
+    /// Native HTML text field (`#field-text`, `#field-secret`) and Send button (`#field-send`).
+    field: field_dom::TextField,
+    /// Browser picture avatar `<canvas>` overlay layer (`#avatars`).
+    avatars: RefCell<avatars_dom::AvatarLayer>,
+    /// `matchMedia("(resolution: <dpr>dppx)")` watcher for DPR-only changes.
+    dpr_watch: listen::DprWatch,
 }
 
 /// A start that failed: its kind (for the console), and the handle of the worker it had
@@ -204,29 +457,53 @@ impl Shell {
             // until its notifications and recordings come.
         }
 
+        let coarse = dom::coarse_pointer();
+        let keybar_mode = KeyBarMode::parse(dom::local_get(keybar::STORAGE_KEY).as_deref());
+        let bar_visible = keybar_mode.visible(coarse);
+        app.set_coarse_pointer(coarse);
+        app.set_key_bar(bar_visible);
+        let field = field_dom::TextField::new().map_err(|kind| failed(kind, worker.as_ref()))?;
+        field.update_visibility(coarse, bar_visible);
+        // Pin `body` to `visualViewport` and install the early `window` `resize` sync
+        // BEFORE `DomBackend::new_by_id("term")`, so ratzilla measures `#term` at the
+        // right visual-viewport and text-field height on startup and on every resize
+        // (docs/WEB-PHASE-2.md §3).
+        listen::install_viewport().map_err(|kind| failed(kind, worker.as_ref()))?;
+
         let backend = DomBackend::new_by_id("term")
             .map_err(|_| failed("the grid could not be made", worker.as_ref()))?;
-        let terminal = Terminal::new(backend)
+        let initial_cell = backend.cell_size_css_px();
+        dom::sync_grid_metrics(initial_cell.0, initial_cell.1);
+        let terminal = Terminal::new(GridBackend::new(backend))
             .map_err(|_| failed("the grid could not be made", worker.as_ref()))?;
         let files = files_dom::Files::new().map_err(|kind| failed(kind, worker.as_ref()))?;
+        let avatars =
+            avatars_dom::AvatarLayer::new().map_err(|kind| failed(kind, worker.as_ref()))?;
         let shell = Rc::new(Self {
             app: RefCell::new(app),
             terminal: RefCell::new(terminal),
+            cursor_el: RefCell::new(None),
+            cell_metrics: Cell::new(Some(initial_cell)),
             queue: RefCell::new(VecDeque::new()),
             busy: Cell::new(false),
             frame_asked: Cell::new(false),
             on_frame: OnceCell::new(),
             told: Cell::new(None),
             title_on: Cell::new(false),
+            theme_rev: Cell::new(None),
             armed: Cell::new(None),
+            keybar_mode,
             closed: Cell::new(false),
             storage_kept: Cell::new(false),
             worker,
             files,
+            field,
+            avatars: RefCell::new(avatars),
+            dpr_watch: listen::DprWatch::default(),
         });
+        shell.sync_theme();
+        shell.sync_field(GestureFocus::None, true);
         let weak = Rc::downgrade(&shell);
-        #[cfg(feature = "smoke-download")]
-        SMOKE_SHELL.with(|slot| *slot.borrow_mut() = Some(weak.clone()));
         let _ = shell.on_frame.set(Closure::new(move || {
             if let Some(shell) = weak.upgrade() {
                 shell.frame();
@@ -266,6 +543,26 @@ impl Shell {
         self.settle();
     }
 
+    /// Arms `matchMedia("(resolution: <dpr>dppx)")` for the current `devicePixelRatio`.
+    pub(crate) fn arm_dpr_watch(self: &Rc<Self>) {
+        self.dpr_watch.arm(self);
+    }
+
+    /// Called when the one-shot `matchMedia("(resolution: <dpr>dppx)")` listener fires:
+    /// marks the listener consumed before re-arming (so an `A -> B -> A` bounce never leaves
+    /// a dead listener) and schedules one frame to repaint avatars.
+    pub(crate) fn on_dpr_media_change(self: &Rc<Self>) {
+        self.dpr_watch.on_fired();
+        self.on_dpr_change();
+    }
+
+    /// Re-arms the DPR media-query watcher for the new `devicePixelRatio` and schedules
+    /// one frame so avatar canvases repaint at the new density without needing a resize.
+    pub(crate) fn on_dpr_change(self: &Rc<Self>) {
+        self.dpr_watch.arm(self);
+        self.ask_frame();
+    }
+
     /// A send was handed to the worker and not answered yet: leaving the page now
     /// would lose it, so the browser asks first (`beforeunload`).
     pub(crate) fn sends_out(&self) -> bool {
@@ -281,18 +578,247 @@ impl Shell {
         &self.files
     }
 
+    pub(crate) fn field(&self) -> &field_dom::TextField {
+        &self.field
+    }
+
+    pub(crate) fn is_busy(&self) -> bool {
+        self.busy.get()
+    }
+
+    /// Whether grid cell `(col, row)` sits on a text input or the composer pane.
+    pub(crate) fn is_text_hit(&self, col: u16, row: u16) -> bool {
+        self.app
+            .try_borrow()
+            .is_ok_and(|app| app.is_text_hit(col, row))
+    }
+
+    /// Returns the grid key-bar button at `(col, row)`, if any.
+    pub(crate) fn key_bar_hit(&self, col: u16, row: u16) -> Option<BarKey> {
+        self.app
+            .try_borrow()
+            .ok()
+            .and_then(|app| app.key_bar_hit(col, row))
+    }
+
+    /// Updates engine key-bar visibility and `#field` presentation when the primary
+    /// pointer coarseness changes (e.g. tablet docking/undocking a mouse).
+    pub(crate) fn update_coarse_pointer(&self, coarse: bool) {
+        if self.stopped() {
+            return;
+        }
+        let bar_visible = self.keybar_mode.visible(coarse);
+        let bar_changed = self.app.try_borrow_mut().is_ok_and(|mut app| {
+            let before = app.key_bar_visible();
+            app.set_coarse_pointer(coarse);
+            app.set_key_bar(bar_visible);
+            before != bar_visible
+        });
+        let was_overlay = self.field.is_overlay();
+        let field_layout_changed = self.field.update_visibility(coarse, bar_visible);
+        self.sync_field(GestureFocus::None, true);
+        if field_layout_changed {
+            dom::dispatch_resize();
+        } else if bar_changed || was_overlay != self.field.is_overlay() {
+            self.ask_frame();
+        }
+    }
+
+    /// Re-positions `#field.mr-field-overlay` over the active text target's grid cells
+    /// (relative to `body`, so it moves atomically with `--vv-top`/`--vv-left` and stays
+    /// exact after viewport offset changes or resizes).
+    pub(crate) fn sync_overlay_rect(&self) {
+        if self.stopped() || !self.field.is_overlay() {
+            return;
+        }
+        let Some(cell_size) = self.cell_metrics.get() else {
+            return;
+        };
+        let Ok(app) = self.app.try_borrow() else {
+            return;
+        };
+        self.sync_overlay_rect_for(app.text_focus_rect(), cell_size);
+    }
+
+    fn sync_overlay_rect_for(
+        &self,
+        focus_rect: Option<(u16, u16, u16, u16)>,
+        cell_size: (f32, f32),
+    ) {
+        if !self.field.is_overlay() {
+            return;
+        }
+        let Some(term) = dom::element("term") else {
+            return;
+        };
+        let Some(body) = dom::document().and_then(|d| d.body()) else {
+            return;
+        };
+        let tr = term.get_bounding_client_rect();
+        let br = body.get_bounding_client_rect();
+        let origin_x = tr.left() - br.left();
+        let origin_y = tr.top() - br.top();
+        let cw = f64::from(cell_size.0);
+        let ch = f64::from(cell_size.1);
+        let rect = match focus_rect {
+            Some((x, y, w, h)) if w > 0 && h > 0 => (
+                origin_x + f64::from(x) * cw,
+                origin_y + f64::from(y) * ch,
+                f64::from(w) * cw,
+                f64::from(h) * ch,
+            ),
+            _ => (
+                origin_x,
+                (tr.bottom() - br.top() - 1.0).max(origin_y),
+                1.0,
+                1.0,
+            ),
+        };
+        self.field.sync_overlay_rect(rect);
+    }
+
+    fn set_latch(&self, latch: ModifierLatch) {
+        let changed = self.app.try_borrow_mut().is_ok_and(|mut app| {
+            let before = app.key_bar_latch();
+            app.set_key_bar_latch(latch);
+            before != latch
+        });
+        if changed {
+            self.ask_frame();
+        }
+    }
+
+    /// Routes a `keydown` inside `#field-text` or `#field-secret` using the active text
+    /// kind, composition state, and key-bar latch. Returns `(action, had_bar_modifier)`.
+    pub(crate) fn route_field_key(&self, down: &KeyDown<'_>) -> (FieldKeyAction, bool) {
+        let mut latch = self.latch();
+        let had_bar_modifier = latch.is_active();
+        let kind = self.field.active_kind().unwrap_or(TextKind::Line);
+        let action = field::route_field_key(down, &mut latch, kind, self.field.is_composing());
+        self.set_latch(latch);
+        (action, had_bar_modifier)
+    }
+
+    /// Handles a `beforeinput` event inside `#field-text` or `#field-secret`: joins
+    /// step 14's Ctrl/Alt latch and turns soft-keyboard line breaks into `Submit` on
+    /// single-line / secret fields. Returns `(action, had_bar_modifier)`.
+    pub(crate) fn handle_field_beforeinput(
+        &self,
+        input_type: &str,
+        data: Option<&str>,
+    ) -> (BeforeInputAction, bool) {
+        let mut latch = self.latch();
+        let had_bar_modifier = latch.is_active();
+        let kind = self.field.active_kind().unwrap_or(TextKind::Line);
+        let action = field::beforeinput_action(
+            input_type,
+            data,
+            &mut latch,
+            kind,
+            self.field.is_composing(),
+        );
+        self.set_latch(latch);
+        (action, had_bar_modifier)
+    }
+
+    /// Mirrors the active theme's palette colours to `:root` if `App::theme_rev()` moved.
+    fn sync_theme(&self) {
+        let update = self.app.try_borrow().ok().and_then(|app| {
+            let rev = app.theme_rev();
+            (self.theme_rev.get() != Some(rev)).then(|| {
+                self.theme_rev.set(Some(rev));
+                app.page_colors()
+            })
+        });
+        if let Some(colors) = update {
+            dom::apply_page_colors(colors);
+        }
+    }
+
+    /// Mirrors `App::text_focus()` into `#field` without holding the `App` borrow while
+    /// touching the DOM (since `.focus()` may fire synchronous DOM listeners).
+    fn sync_field(&self, gesture: GestureFocus, force_sync: bool) {
+        let focus = self.app.try_borrow().ok().and_then(|app| app.text_focus());
+        self.field.sync(focus.as_ref(), gesture, force_sync);
+    }
+
     /// Whether the app handles `key` in its current screen (docs/WEB-PHASE-2.md §2).
     pub(crate) fn binds(&self, key: KeyEvent) -> bool {
         self.app.try_borrow().is_ok_and(|app| app.binds(key))
     }
 
-    /// Does `work` now, or, if other work is under way (a DOM call of its effects fired
-    /// this event), right after it.
-    pub(crate) fn run(self: &Rc<Self>, work: Work) {
+    /// Current `Ctrl`/`Alt` latch state of the grid key bar.
+    pub(crate) fn latch(&self) -> ModifierLatch {
+        self.app
+            .try_borrow()
+            .map(|app| app.key_bar_latch())
+            .unwrap_or_default()
+    }
+
+    /// Whether either key-bar modifier is currently latched or locked.
+    pub(crate) fn latch_active(&self) -> bool {
+        self.latch().is_active()
+    }
+
+    /// Translates `down` with any active key-bar modifiers and consumes one-shot latches
+    /// when a real key is produced.
+    pub(crate) fn apply_keydown(&self, down: KeyDown<'_>) -> Option<KeyEvent> {
+        let mut latch = self.latch();
+        let key = keybar::apply_keydown(&mut latch, down);
+        self.set_latch(latch);
+        key
+    }
+
+    /// Clears one-shot latches (`Latched -> Off`) while keeping locked modifiers.
+    pub(crate) fn clear_latched(&self) -> bool {
+        let mut latch = self.latch();
+        let changed = latch.clear_latched();
+        if changed {
+            self.set_latch(latch);
+        }
+        changed
+    }
+
+    /// Handles a tap on one of the engine-drawn key bar's cells in `#term`.
+    pub(crate) fn press_bar_key(self: &Rc<Self>, key: BarKey) {
         if self.stopped() {
             return;
         }
-        self.queue.borrow_mut().push_back(work);
+        if key == BarKey::Submit
+            && !self
+                .app
+                .try_borrow()
+                .is_ok_and(|app| app.text_submit_enabled())
+        {
+            return;
+        }
+        let mut latch = self.latch();
+        let event = latch.press_bar(key);
+        self.set_latch(latch);
+        if let Some(event) = event {
+            let gesture = if key == BarKey::Submit {
+                GestureFocus::Preserve
+            } else {
+                GestureFocus::Gesture {
+                    tapped_text_hit: false,
+                }
+            };
+            self.run_gesture(Work::Input(event), gesture);
+        }
+    }
+
+    /// Does `work` now, or, if other work is under way (a DOM call of its effects fired
+    /// this event), right after it.
+    pub(crate) fn run(self: &Rc<Self>, work: Work) {
+        self.run_gesture(work, GestureFocus::None);
+    }
+
+    /// As [`Self::run`], carrying gesture context for synchronous native field focus.
+    pub(crate) fn run_gesture(self: &Rc<Self>, work: Work, gesture: GestureFocus) {
+        if self.stopped() {
+            return;
+        }
+        self.queue.borrow_mut().push_back((work, gesture));
         if self.busy.replace(true) {
             return;
         }
@@ -309,10 +835,19 @@ impl Shell {
                 return;
             }
             let next = self.queue.borrow_mut().pop_front();
-            let Some(work) = next else {
+            let Some((work, gesture)) = next else {
                 return;
             };
+            let is_tick = matches!(work, Work::Tick);
             let logged_in = matches!(work, Work::Matrix(MatrixEvent::LoggedIn { .. }));
+            let force_sync = !matches!(
+                work,
+                Work::Input(InputEvent::Edit { .. })
+                    | Work::Tick
+                    | Work::Deadlines
+                    | Work::Matrix(_)
+                    | Work::Scheme(_)
+            );
             let effects = {
                 let mut app = self.app.borrow_mut();
                 match work {
@@ -337,6 +872,7 @@ impl Shell {
                     Work::Files(files) => app.on_files(files),
                     Work::OpenRefused => app.on_open_refused(),
                     Work::CopyFailed => app.on_copy_failed(),
+                    Work::PasteFailed => app.on_paste_failed(),
                     Work::NotificationPermission(permission) => {
                         app.on_notification_permission(permission);
                     }
@@ -348,7 +884,17 @@ impl Shell {
                 // A session is kept from here on: the browser is asked to keep it.
                 wasm_bindgen_futures::spawn_local(dom::keep_storage());
             }
-            // Step 15: the text field follows `App::text_focus()` here.
+            if is_tick
+                && self
+                    .avatars
+                    .try_borrow()
+                    .is_ok_and(|avatars| avatars.dpr_changed(dom::device_pixel_ratio()))
+            {
+                // Fallback for environments (such as Chromium CDP's DPR-only metric override)
+                // where `devicePixelRatio` changes without dispatching `MediaQueryList.change`.
+                self.on_dpr_change();
+            }
+            self.sync_field(gesture, force_sync);
         }
     }
 
@@ -358,7 +904,7 @@ impl Shell {
         if self.stopped() {
             return;
         }
-        let (dirty, deadline, sending) = {
+        let (dirty, deadline, sending, theme_update) = {
             let mut app = self.app.borrow_mut();
             let deadline = [
                 app.search_debounce_deadline(),
@@ -368,8 +914,16 @@ impl Shell {
             .into_iter()
             .flatten()
             .min();
-            (app.take_dirty(), deadline, app.sends_out())
+            let rev = app.theme_rev();
+            let theme_update = (self.theme_rev.get() != Some(rev)).then(|| {
+                self.theme_rev.set(Some(rev));
+                app.page_colors()
+            });
+            (app.take_dirty(), deadline, app.sends_out(), theme_update)
         };
+        if let Some(colors) = theme_update {
+            dom::apply_page_colors(colors);
+        }
         // An update waits while something is being sent.
         service_worker::sending(sending);
         if dirty {
@@ -445,6 +999,19 @@ impl Shell {
         if terminal.draw(|frame| draw(frame, &mut app)).is_err() {
             dom::log_kind("a frame could not be drawn");
         }
+        let cell_size = terminal.backend().cell_size_css_px();
+        if self.cell_metrics.get() != Some(cell_size) {
+            self.cell_metrics.set(Some(cell_size));
+            dom::sync_grid_metrics(cell_size.0, cell_size.1);
+        }
+        dom::sync_grid_cursor(
+            &mut self.cursor_el.borrow_mut(),
+            terminal.backend().visible_cursor(),
+        );
+        self.avatars
+            .borrow_mut()
+            .sync(&mut app, cell_size, dom::device_pixel_ratio());
+        self.sync_overlay_rect_for(app.text_focus_rect(), cell_size);
         #[cfg(feature = "bench-pictures")]
         crate::bench::record_draw(crate::bench::now_ms() - started);
         app.after_draw();
@@ -502,6 +1069,20 @@ impl Shell {
                 OsRequest::Download { name, mime, bytes } => {
                     files_dom::download(&name, &mime, &bytes);
                 }
+                // Composer menu "Paste" fallback on mobile: read plain text inside the
+                // user's tap gesture via `navigator.clipboard.readText()`.
+                OsRequest::ReadClipboard => {
+                    let weak_ok = Rc::downgrade(self);
+                    let weak_err = Rc::downgrade(self);
+                    dom::read_clipboard(
+                        move |text| {
+                            run_from(&weak_ok, Work::Input(InputEvent::Paste(text)));
+                        },
+                        move || {
+                            run_from(&weak_err, Work::PasteFailed);
+                        },
+                    );
+                }
             }
         }
         if let Some(text) = effects.copy {
@@ -534,7 +1115,14 @@ impl Shell {
         if self.closed.replace(true) {
             return;
         }
+        dom::sync_grid_cursor(&mut self.cursor_el.borrow_mut(), None);
+        self.dpr_watch.clear();
+        if let Ok(mut avatars) = self.avatars.try_borrow_mut() {
+            avatars.clear();
+        }
+        self.field.clear_on_stop();
         if let Ok(mut app) = self.app.try_borrow_mut() {
+            app.set_key_bar_latch(ModifierLatch::default());
             app.shut_down_worker();
         }
         // Also if the app was busy: the worker ends all the same.
@@ -615,32 +1203,4 @@ fn run_from(shell: &Weak<Shell>, work: Work) -> bool {
     }
     shell.run(work);
     true
-}
-
-#[cfg(feature = "smoke-download")]
-thread_local! {
-    static SMOKE_SHELL: RefCell<Option<Weak<Shell>>> = const { RefCell::new(None) };
-}
-
-/// Off in release builds (`--features smoke-download` only): feeds an `OsRequest::Download`
-/// through the live shell's `carry_out` path so `check/smoke.mjs` can verify real Chromium
-/// downloads before step 11 merges logged-in sessions.
-#[cfg(feature = "smoke-download")]
-#[wasm_bindgen::prelude::wasm_bindgen]
-pub fn smoke_download(name: &str, mime: &str, bytes: &[u8]) {
-    let shell = SMOKE_SHELL.with(|slot| slot.borrow().as_ref().and_then(Weak::upgrade));
-    let Some(shell) = shell else {
-        return;
-    };
-    if shell.stopped() {
-        return;
-    }
-    shell.carry_out(Effects {
-        requests: vec![OsRequest::Download {
-            name: name.to_owned(),
-            mime: mime.to_owned(),
-            bytes: bytes.to_vec(),
-        }],
-        ..Effects::default()
-    });
 }

@@ -78,7 +78,7 @@ use crate::model::{
 };
 use crate::probes::Probes;
 use crate::storage::{Key, Storage};
-use crate::theme::{ColorScheme, DEFAULT_THEME, Theme};
+use crate::theme::{ColorScheme, DEFAULT_LIGHT_THEME, DEFAULT_THEME, Theme};
 use crate::time::Instant;
 use crate::ui::hit::{Button, HitId, HitMap, InputTarget};
 use crate::ui::{SIDEBAR_MIN, max_sidebar};
@@ -142,6 +142,11 @@ pub enum OsRequest {
         mime: String,
         bytes: Vec<u8>,
     },
+    /// Read plain text from the browser clipboard (`navigator.clipboard.readText()`)
+    /// inside a user gesture (the composer menu's "Paste" entry on mobile browsers that
+    /// show no native callout over the invisible field). The shell delivers the text via
+    /// `InputEvent::Paste` or reports failure via `App::on_paste_failed`.
+    ReadClipboard,
 }
 
 /// Hand-written: a link, a file's path or name, its bytes and a command line are the
@@ -168,6 +173,7 @@ impl std::fmt::Debug for OsRequest {
             Self::Download { bytes, .. } => {
                 return write!(f, "Download({} bytes)", bytes.len());
             }
+            Self::ReadClipboard => "ReadClipboard",
         })
     }
 }
@@ -308,6 +314,14 @@ pub struct App {
     /// A login by the browser can be offered (not on a page on plain http elsewhere than
     /// this machine: see [`Self::set_browser_login_offered`]).
     browser_login: bool,
+    /// Whether the engine draws the one-row phone key bar (`ui::keybar`). Off in the
+    /// terminal and on desktop browsers so their layout stays byte-identical.
+    pub(crate) key_bar: bool,
+    /// Whether the browser reports a coarse primary pointer (phone/tablet touch screen).
+    /// Separate from `key_bar` (which can be forced on desktop via `mr.keybar=always`).
+    pub(crate) coarse_pointer: bool,
+    /// Active `Ctrl`/`Alt` latch state for the phone key bar.
+    pub(crate) key_bar_latch: crate::keybar::ModifierLatch,
     pub(crate) rooms: Vec<Room>,
     pub(crate) active: usize,
     pub(crate) focus: Pane,
@@ -742,6 +756,9 @@ impl App {
         Self {
             platform: crate::platform::Platform::Terminal,
             browser_login: true,
+            key_bar: false,
+            coarse_pointer: false,
+            key_bar_latch: crate::keybar::ModifierLatch::default(),
             rooms: demo_rooms(),
             active: 0,
             focus: Pane::Composer,
@@ -1103,6 +1120,32 @@ impl App {
         self.pending_copy.take()
     }
 
+    /// Avatar pictures placed over cells during the last [`draw`](crate::ui::draw) frame
+    /// (browser graphics mode only; always empty on the terminal).
+    pub fn avatar_placements(&self) -> &[crate::images::AvatarPlacement] {
+        self.images.avatar_placements()
+    }
+
+    /// Decoded RGBA8 pixels `(width, height, rgba_bytes)` for an active browser avatar
+    /// `id` from [`Self::avatar_placements`], or `None` if evicted or unknown.
+    pub fn avatar_rgba(&self, id: u64) -> Option<(u32, u32, &[u8])> {
+        self.images.avatar_rgba(id)
+    }
+
+    /// The browser shell failed to create or paint a `<canvas>` for `id`: drop it from
+    /// active placements, keep the initial tile visible with exponential backoff
+    /// (1 s -> 60 s), and redraw.
+    pub fn on_browser_avatar_failed(&mut self, id: u64) {
+        self.images.on_browser_avatar_failed(id);
+        self.dirty = true;
+    }
+
+    /// The browser shell successfully synced `<canvas>` placement(s) for `id`, resetting
+    /// any retry backoff from earlier failures.
+    pub fn on_browser_avatar_succeeded(&mut self, id: u64) {
+        self.images.on_browser_avatar_succeeded(id);
+    }
+
     /// The shell could not open a link (the browser opens only web and mail links).
     pub fn on_open_refused(&mut self) {
         self.show_toast("This link cannot be opened here");
@@ -1118,6 +1161,13 @@ impl App {
             popup.notice = None;
         }
         self.show_toast("Could not copy");
+        self.dirty = true;
+    }
+
+    /// The shell could not read text from the clipboard (`OsRequest::ReadClipboard`
+    /// refused or unavailable on plain http).
+    pub fn on_paste_failed(&mut self) {
+        self.show_toast("Could not read clipboard");
         self.dirty = true;
     }
 
@@ -1201,7 +1251,8 @@ impl App {
                 | OsRequest::Navigate(_)
                 | OsRequest::Reload
                 | OsRequest::PickFiles { .. }
-                | OsRequest::Download { .. } => None,
+                | OsRequest::Download { .. }
+                | OsRequest::ReadClipboard => None,
             })
             .collect()
     }
@@ -1272,13 +1323,31 @@ impl App {
 
     fn desired_theme(&self) -> String {
         let paired = match self.color_scheme {
-            ColorScheme::Dark => &self.theme_dark,
-            ColorScheme::Light => &self.theme_light,
+            ColorScheme::Dark => self.theme_dark.as_deref(),
+            ColorScheme::Light => self.theme_light.as_deref(),
         };
         paired
-            .as_deref()
+            .or_else(|| self.default_light_partner())
             .unwrap_or(self.base_theme.as_str())
             .to_owned()
+    }
+
+    /// `rat-dark` turns into `rat-light` in light mode, unless `theme_light` names a theme.
+    fn default_light_partner(&self) -> Option<&'static str> {
+        (self.color_scheme == ColorScheme::Light
+            && self.theme_light.is_none()
+            && self.base_theme == DEFAULT_THEME)
+            .then_some(DEFAULT_LIGHT_THEME)
+    }
+
+    /// Monotonic revision of the active theme: increments whenever the theme changes.
+    pub fn theme_rev(&self) -> u64 {
+        self.theme_rev
+    }
+
+    /// Palette colours of the active theme, for a browser shell's HTML chrome around the grid.
+    pub fn page_colors(&self) -> crate::theme::PageColors {
+        self.theme.page_colors()
     }
 
     /// Switches to the theme paired with `scheme` if a dark/light pair is configured.
@@ -1423,6 +1492,13 @@ impl App {
         } else {
             self.base_theme = name.clone();
             self.config_theme = name.clone();
+            // `rat-dark` chosen in light mode stays: without `theme_light` it would turn
+            // into its light partner at the next start or switch.
+            if self.color_scheme == ColorScheme::Light && name == DEFAULT_THEME {
+                self.theme_light = Some(name.clone());
+                self.config_theme_light = Some(name.clone());
+                self.save_setting("theme_light", name.clone());
+            }
             self.save_setting("theme", name);
         }
     }
@@ -5403,6 +5479,18 @@ impl App {
         {
             self.clear_held_mic();
         }
+        if let Some(HitId::KeyBar(key)) = hit
+            && matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
+        {
+            if key == crate::keybar::BarKey::Submit && !self.text_submit_enabled() {
+                return;
+            }
+            self.dirty = true;
+            if let Some(event) = self.key_bar_latch.press_bar(key) {
+                self.on_event(event);
+            }
+            return;
+        }
         if self.menu_mouse(&mouse, hit) {
             return;
         }
@@ -5645,7 +5733,7 @@ impl App {
                     Some(HitId::ReminderChoice(row)) => self.click_reminder_choice(row),
                     Some(HitId::ReminderDue) => self.click_due_reminder(),
                     // Between two marks: neither of them, and not the row.
-                    Some(HitId::SavedGap) => {}
+                    Some(HitId::SavedGap | HitId::KeyBar(_)) => {}
                 }
             }
             MouseEventKind::Drag(MouseButton::Left) if self.dragging_splitter => {
@@ -9234,7 +9322,82 @@ mod tests {
         let reloaded = Config::load(&gen_file).unwrap();
         assert_eq!(reloaded.theme, gen_app.wanted_theme);
         assert!(reloaded.theme_dark.is_none());
-        assert!(reloaded.theme_light.is_none());
+        // From a name not in the list, F3 lands on the first theme, rat-dark; chosen while
+        // light, it is kept with `theme_light` (else it would turn into rat-light).
+        assert_eq!(gen_app.wanted_theme, DEFAULT_THEME);
+        assert_eq!(reloaded.theme_light.as_deref(), Some(DEFAULT_THEME));
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn rat_dark_turns_into_rat_light_in_light_mode_unless_told_otherwise() {
+        let nanos = crate::time::SystemTime::now()
+            .duration_since(crate::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "matrix-rat-theme-default-pair-{}-{nanos}",
+            std::process::id()
+        ));
+        let themes_dir = dir.join("themes");
+        std::fs::create_dir_all(&themes_dir).unwrap();
+        let app_for = |config: &str, scheme: ColorScheme| {
+            let file = dir.join("config.toml");
+            std::fs::write(&file, config).unwrap();
+            let cfg = Config::load(&file).unwrap();
+            let mut app = App::new_in_scheme(
+                &cfg,
+                themes_in(themes_dir.clone()),
+                test_probes(),
+                None,
+                scheme,
+            );
+            app.set_config_file(&file);
+            (app, file)
+        };
+
+        // Nothing said: rat-dark, and rat-light while light, also when it changes live.
+        let (mut app, _) = app_for("", ColorScheme::Light);
+        assert_eq!(app.theme.name, "rat-light");
+        app.on_color_scheme(ColorScheme::Dark);
+        assert_eq!(app.theme.name, "rat-dark");
+        app.on_color_scheme(ColorScheme::Light);
+        assert_eq!(app.theme.name, "rat-light");
+
+        // rat-dark named: the same.
+        let (app, _) = app_for("theme = \"rat-dark\"\n", ColorScheme::Light);
+        assert_eq!(app.theme.name, "rat-light");
+
+        // Another theme, or `theme_light`, wins.
+        let (app, _) = app_for("theme = \"gruvbox-dark\"\n", ColorScheme::Light);
+        assert_eq!(app.theme.name, "gruvbox-dark");
+        let (app, _) = app_for("theme_light = \"solarized-light\"\n", ColorScheme::Light);
+        assert_eq!(app.theme.name, "solarized-light");
+
+        // rat-dark chosen while light stays, then and after a restart.
+        let (mut app, file) = app_for("theme = \"nord\"\n", ColorScheme::Light);
+        app.apply_theme("rat-dark".to_owned());
+        assert_eq!(app.theme.name, "rat-dark");
+        let saved = Config::load(&file).unwrap();
+        assert_eq!(saved.theme, "rat-dark");
+        assert_eq!(saved.theme_light.as_deref(), Some("rat-dark"));
+        let cfg = Config::load(&file).unwrap();
+        let again = App::new_in_scheme(
+            &cfg,
+            themes_in(themes_dir.clone()),
+            test_probes(),
+            None,
+            ColorScheme::Light,
+        );
+        assert_eq!(again.theme.name, "rat-dark");
+
+        // Chosen while dark, it pairs as before: nothing extra is saved.
+        let (mut app, file) = app_for("theme = \"nord\"\n", ColorScheme::Dark);
+        app.apply_theme("rat-dark".to_owned());
+        assert!(Config::load(&file).unwrap().theme_light.is_none());
+        app.on_color_scheme(ColorScheme::Light);
+        assert_eq!(app.theme.name, "rat-light");
 
         let _ = std::fs::remove_dir_all(dir);
     }

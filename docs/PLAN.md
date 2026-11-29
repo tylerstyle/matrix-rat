@@ -21,7 +21,7 @@ plans of 0.8 and 0.9 moved to [`docs/history/`](history/) on 2026-11-20, the roa
 | The mouse is a first-class way in; everything also works by keyboard | Done. Every click and every key resolves to the same actions. |
 | Few keys, none modal, all rebindable; a help overlay and a command palette | Done. A `vim` preset exists. |
 | Settings in the app, written back to the config file | Done. |
-| Themes: semantic theme files, built-in palettes, a theme that follows the terminal, dark/light pairing, live reload, templates for wallpaper-driven tools | Done: twelve built-in themes, templates for Noctalia, matugen, wallust, pywal. |
+| Themes: semantic theme files, built-in palettes, a theme that follows the terminal, dark/light pairing, live reload, templates for wallpaper-driven tools | Done: thirteen built-in themes, templates for Noctalia, matugen, wallust, pywal. |
 | Pictures in the terminal | Done for the kitty graphics protocol, with coloured blocks elsewhere. Other protocols: decided against for now (§5). |
 | Correct Matrix: encryption with verification and recovery, browser login, sliding sync, replies, edits, reactions, threads, spaces, receipts, typing | Done, with the limits listed in §7. |
 

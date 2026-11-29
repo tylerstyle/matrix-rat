@@ -35,6 +35,7 @@ pub struct TextFocus {
     text: Zeroizing<String>,
     cursor: usize,
     submit: &'static str,
+    submit_enabled: bool,
     enter: EnterHint,
     focused: bool,
 }
@@ -65,6 +66,13 @@ impl TextFocus {
         self.submit
     }
 
+    /// Whether [`ShellCommand::Submit`] currently does something for this target. When
+    /// `false`, the key bar's submit key and `mr.text_field=always`'s button are shown
+    /// greyed out and ignore taps.
+    pub fn submit_enabled(&self) -> bool {
+        self.submit_enabled
+    }
+
     /// What the Enter key of an on-screen keyboard says for the target.
     pub fn enter_hint(&self) -> EnterHint {
         self.enter
@@ -90,6 +98,7 @@ impl fmt::Debug for TextFocus {
                 .field("cursor", &self.cursor);
         }
         out.field("submit", &self.submit)
+            .field("submit_enabled", &self.submit_enabled)
             .field("enter", &self.enter)
             .field("focused", &self.focused)
             .finish()
@@ -146,12 +155,14 @@ enum Target {
 enum Focused<'a> {
     Composer {
         focused: bool,
+        submit_enabled: bool,
     },
     Line {
         target: LineTarget,
         field: &'a LineEdit,
         label: &'static str,
         submit: &'static str,
+        submit_enabled: bool,
         enter: EnterHint,
     },
 }
@@ -163,11 +174,23 @@ fn line<'a>(
     submit: &'static str,
     enter: EnterHint,
 ) -> Option<Focused<'a>> {
+    line_when(target, field, label, submit, true, enter)
+}
+
+fn line_when<'a>(
+    target: InputTarget,
+    field: &'a LineEdit,
+    label: &'static str,
+    submit: &'static str,
+    submit_enabled: bool,
+    enter: EnterHint,
+) -> Option<Focused<'a>> {
     Some(Focused::Line {
         target: LineTarget::Input(target),
         field,
         label,
         submit,
+        submit_enabled,
         enter,
     })
 }
@@ -180,7 +203,10 @@ impl App {
     /// composer with the composer and with the messages (not focused then).
     pub fn text_focus(&self) -> Option<TextFocus> {
         Some(match self.focused_text()? {
-            Focused::Composer { focused } => TextFocus {
+            Focused::Composer {
+                focused,
+                submit_enabled,
+            } => TextFocus {
                 kind: TextKind::Composer,
                 label: if self.thread_open() {
                     "Thread reply"
@@ -190,6 +216,7 @@ impl App {
                 text: Zeroizing::new(self.composer.text().to_owned()),
                 cursor: self.composer.cursor(),
                 submit: "Send",
+                submit_enabled,
                 enter: EnterHint::Send,
                 focused,
             },
@@ -198,6 +225,7 @@ impl App {
                 field,
                 label,
                 submit,
+                submit_enabled,
                 enter,
             } => TextFocus {
                 kind: if field.is_secret() {
@@ -211,6 +239,7 @@ impl App {
                 text: Zeroizing::new(field.as_str().to_owned()),
                 cursor: field.cursor(),
                 submit,
+                submit_enabled,
                 enter,
                 focused: true,
             },
@@ -221,6 +250,108 @@ impl App {
     /// (including secrets).
     pub(super) fn has_text_focus(&self) -> bool {
         self.focused_text().is_some()
+    }
+
+    /// Submit label and enabled state for the currently focused text target (`"Send"`,
+    /// `"Run"`, `"Log in"`, …), without cloning any draft or secret text. Used by
+    /// `ui::keybar` and `ShellCommand::Submit`.
+    pub(crate) fn text_submit(&self) -> Option<(&'static str, bool)> {
+        Some(match self.focused_text()? {
+            Focused::Composer { submit_enabled, .. } => ("Send", submit_enabled),
+            Focused::Line {
+                submit,
+                submit_enabled,
+                ..
+            } => (submit, submit_enabled),
+        })
+    }
+
+    /// Whether the active text target's Submit action would do something now.
+    pub fn text_submit_enabled(&self) -> bool {
+        self.text_submit().is_some_and(|(_, enabled)| enabled)
+    }
+
+    /// Grid cell rectangle `(x, y, width, height)` of the currently focused text target
+    /// from the last drawn frame, so a touch shell can position its invisible native
+    /// `<textarea>` / `<input>` directly over the focused text cells.
+    pub fn text_focus_rect(&self) -> Option<(u16, u16, u16, u16)> {
+        let rect = match self.text_target()? {
+            Target::Composer { .. } => self
+                .hits
+                .rect_of(crate::ui::hit::HitId::ComposerText)
+                .or_else(|| {
+                    self.hits
+                        .rect_of(crate::ui::hit::HitId::Pane(Pane::Composer))
+                })?,
+            Target::Line(LineTarget::RoomFilter) => {
+                self.hits.rect_of(crate::ui::hit::HitId::RoomFilter)?
+            }
+            Target::Line(LineTarget::Input(target)) => {
+                self.hits.rect_of(crate::ui::hit::HitId::Input(target))?
+            }
+        };
+        Some((rect.x, rect.y, rect.width, rect.height))
+    }
+
+    /// Tells the engine whether the browser reports a coarse primary pointer (phone/tablet).
+    /// Separate from [`Self::set_key_bar`] so forcing the key bar on desktop does not add
+    /// phone-only menu items such as Paste.
+    pub fn set_coarse_pointer(&mut self, coarse: bool) {
+        self.coarse_pointer = coarse;
+    }
+
+    /// Enables or disables the engine-drawn phone key bar row (`Esc Tab Ctrl Alt ← ↑ ↓ → ☰ [Send]`).
+    pub fn set_key_bar(&mut self, visible: bool) {
+        if self.key_bar != visible {
+            self.key_bar = visible;
+            if !visible {
+                self.key_bar_latch.clear_all();
+            }
+            self.dirty = true;
+        }
+    }
+
+    /// Whether the engine-drawn phone key bar row is currently enabled.
+    pub fn key_bar_visible(&self) -> bool {
+        self.key_bar
+    }
+
+    /// Current `Ctrl`/`Alt` latch state of the engine-drawn key bar.
+    pub fn key_bar_latch(&self) -> crate::keybar::ModifierLatch {
+        self.key_bar_latch
+    }
+
+    /// Updates the `Ctrl`/`Alt` latch state of the engine-drawn key bar (e.g. after a
+    /// keyboard or `beforeinput` event consumes a one-shot latch).
+    pub fn set_key_bar_latch(&mut self, latch: crate::keybar::ModifierLatch) {
+        if self.key_bar_latch != latch {
+            self.key_bar_latch = latch;
+            self.dirty = true;
+        }
+    }
+
+    /// Returns the key-bar button at grid cell `(col, row)`, if any.
+    pub fn key_bar_hit(&self, col: u16, row: u16) -> Option<crate::keybar::BarKey> {
+        if let Some((_, crate::ui::hit::HitId::KeyBar(key))) = self.hits.at_rect(col, row) {
+            Some(key)
+        } else {
+            None
+        }
+    }
+
+    /// Whether `(col, row)` sits on a text input or the composer pane, so a touch shell
+    /// can focus its native text field synchronously inside the tap gesture.
+    pub fn is_text_hit(&self, col: u16, row: u16) -> bool {
+        matches!(
+            self.hits.at_rect(col, row).map(|(_, id)| id),
+            Some(
+                crate::ui::hit::HitId::ComposerText
+                    | crate::ui::hit::HitId::Pane(Pane::Composer)
+                    | crate::ui::hit::HitId::RoomFilter
+                    | crate::ui::hit::HitId::Input(_)
+                    | crate::ui::hit::HitId::Field(_)
+            )
+        )
     }
 
     /// Where a typed key would go, with what the shell shows for it. A popup's field
@@ -241,10 +372,20 @@ impl App {
                     field: &self.sidebar.filter,
                     label: "Filter rooms",
                     submit: "Open",
+                    submit_enabled: self.cursor_room().is_some(),
                     enter: Go,
                 },
-                Pane::Composer => Focused::Composer { focused: true },
-                Pane::Timeline => Focused::Composer { focused: false },
+                Pane::Composer | Pane::Timeline => {
+                    let has_files = !matches!(self.compose_mode, super::ComposeMode::Edit(_))
+                        && !self.attachments().is_empty();
+                    let has_recording = self.recording_here().is_some();
+                    let submit_enabled = self.room().is_some()
+                        && (!self.composer.text().trim().is_empty() || has_files || has_recording);
+                    Focused::Composer {
+                        focused: self.focus == Pane::Composer,
+                        submit_enabled,
+                    }
+                }
             });
         };
         match modal {
@@ -270,29 +411,53 @@ impl App {
                 let field = menu.editing.as_ref()?;
                 line(T::DownloadDir, field, menu.current().label(), "Save", Done)
             }
-            Modal::Emoji(picker) => line(T::EmojiQuery, &picker.query, "Find emoji", "Pick", Done),
+            Modal::Emoji(picker) => line_when(
+                T::EmojiQuery,
+                &picker.query,
+                "Find emoji",
+                "Pick",
+                picker.selected().is_some(),
+                Done,
+            ),
             Modal::Palette(palette) => {
                 let query = &palette.query;
+                let enabled = !palette.filtered.is_empty();
                 // As a room or space picker, it is called what its title says and its
                 // button does what its footer's Enter does.
                 let Some(pick) = &palette.pick else {
-                    return line(T::PaletteQuery, query, "Find a command", "Run", Go);
+                    return line_when(T::PaletteQuery, query, "Find a command", "Run", enabled, Go);
                 };
                 let (title, ..) = pick.texts();
                 match pick {
-                    Pick::Forward(_) => line(T::PaletteQuery, query, title, "Forward", Send),
+                    Pick::Forward(_) => {
+                        line_when(T::PaletteQuery, query, title, "Forward", enabled, Send)
+                    }
                     Pick::IntoSpace { .. } | Pick::ToSpace { .. } => {
-                        line(T::PaletteQuery, query, title, "Add", Done)
+                        line_when(T::PaletteQuery, query, title, "Add", enabled, Done)
                     }
                 }
             }
-            Modal::Search(bar) => line(T::SearchQuery, &bar.query, "Find in room", "Find", Search),
+            Modal::Search(bar) => line_when(
+                T::SearchQuery,
+                &bar.query,
+                "Find in room",
+                "Find",
+                !bar.query.trim().is_empty(),
+                Search,
+            ),
             Modal::GlobalSearch(search) => {
                 let label = "Search messages";
                 if search.hits.is_empty() {
-                    line(T::GlobalSearchQuery, &search.query, label, "Search", Search)
+                    line_when(
+                        T::GlobalSearchQuery,
+                        &search.query,
+                        label,
+                        "Search",
+                        search.pending_at.is_some(),
+                        Search,
+                    )
                 } else {
-                    line(T::GlobalSearchQuery, &search.query, label, "Open", Go)
+                    line_when(T::GlobalSearchQuery, &search.query, label, "Open", true, Go)
                 }
             }
             Modal::Verify(popup) => {
@@ -327,11 +492,14 @@ impl App {
                         } else {
                             "Search"
                         };
-                        // Enter searches until there is something to preview.
+                        // Enter searches until there is something to preview (and does
+                        // nothing while a search is already in flight with no results).
                         if self.dir_search_debounce.is_some() || popup.dir_results.is_empty() {
-                            line(target, field, label, "Search", Search)
+                            let enabled =
+                                self.dir_search_debounce.is_some() || !popup.dir_searching;
+                            line_when(target, field, label, "Search", enabled, Search)
                         } else {
-                            line(target, field, label, "Preview", Go)
+                            line_when(target, field, label, "Preview", true, Go)
                         }
                     }
                     // Enter in these fields steps to the next slot (the knock's
@@ -398,7 +566,14 @@ impl App {
                 if let Some((row, field)) = &info.editing {
                     return line(T::InfoEdit(*row), field, row.edit_label(), "Save", Done);
                 }
-                line(T::InfoFilter, &info.filter, "Filter", "Select", Go)
+                line_when(
+                    T::InfoFilter,
+                    &info.filter,
+                    "Filter",
+                    "Select",
+                    !info.typing_blind() && info.current().is_some(),
+                    Go,
+                )
             }
             Modal::UserInfo(popup) => {
                 if popup.busy.is_some() {
@@ -430,9 +605,14 @@ impl App {
                     _ => None,
                 }
             }
-            Modal::IgnoredUsers(popup) => {
-                line(T::IgnoredFilter, &popup.filter, "Filter", "Unignore", Go)
-            }
+            Modal::IgnoredUsers(popup) => line_when(
+                T::IgnoredFilter,
+                &popup.filter,
+                "Filter",
+                "Unignore",
+                !popup.filtered.is_empty(),
+                Go,
+            ),
             // Its keys type only into the reason (a paste moves the focus there).
             Modal::Report(form) => {
                 if form.focus != ReportForm::REASON {
@@ -473,10 +653,25 @@ impl App {
                 | PollFormSlot::Submit
                 | PollFormSlot::Cancel => None,
             },
-            Modal::Stickers(picker) => {
-                line(T::StickerFilter, &picker.filter, "Filter", "Send", Send)
-            }
-            Modal::Threads(popup) => line(T::ThreadsFilter, &popup.filter, "Filter", "Open", Go),
+            Modal::Stickers(picker) => line_when(
+                T::StickerFilter,
+                &picker.filter,
+                "Filter",
+                "Send",
+                !picker.filtered.is_empty(),
+                Send,
+            ),
+            Modal::Threads(popup) => line_when(
+                T::ThreadsFilter,
+                &popup.filter,
+                "Filter",
+                "Open",
+                popup.thread_at(popup.selected).is_some()
+                    || (popup.selected == popup.shown.len()
+                        && popup.load == crate::modal::ThreadsLoad::More
+                        && popup.next.is_some()),
+                Go,
+            ),
             Modal::Keywords(popup) => line(T::Keyword, &popup.input, "Keyword", "Add", Done),
             // Typing anywhere in the reminder form types a time.
             Modal::Saved(popup) => match &popup.stage {
@@ -528,7 +723,7 @@ impl App {
 
     fn text_target(&self) -> Option<Target> {
         Some(match self.focused_text()? {
-            Focused::Composer { focused } => Target::Composer { focused },
+            Focused::Composer { focused, .. } => Target::Composer { focused },
             Focused::Line { target, .. } => Target::Line(target),
         })
     }
@@ -920,17 +1115,22 @@ impl App {
     /// One of the shell's own buttons; each goes the way of an action or key there is.
     pub(super) fn on_shell(&mut self, command: ShellCommand) {
         match command {
-            ShellCommand::Submit => match self.text_target() {
-                None => {}
-                Some(Target::Composer { .. }) => self.perform(Action::Send),
-                // The action the room list's Enter is bound to by default, so that the
-                // button does what it says (Open) however Enter is bound.
-                Some(Target::Line(LineTarget::RoomFilter)) => self.perform(Action::SidebarOpen),
-                // A popup's own Enter.
-                Some(Target::Line(LineTarget::Input(_))) => {
-                    self.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+            ShellCommand::Submit => {
+                if !self.text_submit().is_some_and(|(_, enabled)| enabled) {
+                    return;
                 }
-            },
+                match self.text_target() {
+                    None => {}
+                    Some(Target::Composer { .. }) => self.perform(Action::Send),
+                    // The action the room list's Enter is bound to by default, so that the
+                    // button does what it says (Open) however Enter is bound.
+                    Some(Target::Line(LineTarget::RoomFilter)) => self.perform(Action::SidebarOpen),
+                    // A popup's own Enter.
+                    Some(Target::Line(LineTarget::Input(_))) => {
+                        self.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+                    }
+                }
+            }
             ShellCommand::FocusText => {
                 if self.text_target() == Some(Target::Composer { focused: false }) {
                     self.perform(Action::Focus(Pane::Composer));
@@ -2330,6 +2530,7 @@ mod tests {
             caption: None,
             dimensions: Some((10, 10)),
             size: Some(10),
+            mime: None,
             sticker: false,
         });
         nothing(&mut app, "viewer");
@@ -2633,5 +2834,152 @@ mod tests {
             "{shown}"
         );
         assert!(!shown.contains('7'), "{shown}");
+    }
+
+    #[test]
+    fn is_text_hit_identifies_inputs_and_composer_not_rooms_or_messages() {
+        use crate::ui::hit::HitId;
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let (mut app, _commands) = demo();
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+
+        let mut saw_composer = false;
+        let mut saw_filter = false;
+        let mut saw_room = false;
+        let mut saw_message = false;
+        for row in 0..30u16 {
+            for col in 0..100u16 {
+                match app.hits.at(col, row) {
+                    Some(HitId::ComposerText | HitId::Pane(Pane::Composer)) => {
+                        assert!(app.is_text_hit(col, row));
+                        saw_composer = true;
+                    }
+                    Some(HitId::RoomFilter) => {
+                        assert!(app.is_text_hit(col, row));
+                        saw_filter = true;
+                    }
+                    Some(HitId::Room(_)) => {
+                        assert!(!app.is_text_hit(col, row));
+                        saw_room = true;
+                    }
+                    Some(HitId::Message(_)) => {
+                        assert!(!app.is_text_hit(col, row));
+                        saw_message = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(
+            saw_composer && saw_filter && saw_room && saw_message,
+            "composer={saw_composer} filter={saw_filter} room={saw_room} message={saw_message}"
+        );
+
+        app.modal = Some(Modal::Login(login(0)));
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        let mut saw_login_input = false;
+        for row in 0..30u16 {
+            for col in 0..100u16 {
+                if matches!(
+                    app.hits.at(col, row),
+                    Some(HitId::Input(InputTarget::Login(_)))
+                ) {
+                    assert!(app.is_text_hit(col, row));
+                    saw_login_input = true;
+                }
+            }
+        }
+        assert!(saw_login_input);
+    }
+
+    #[test]
+    fn submit_enabled_tracks_when_submit_acts() {
+        // Composer: empty or whitespace-only disables Submit; text enables it.
+        let (mut app, mut commands) = demo();
+        assert!(!app.text_focus().unwrap().submit_enabled());
+        edit(&mut app, "   ", 3);
+        assert!(!app.text_focus().unwrap().submit_enabled());
+        shell(&mut app, ShellCommand::Submit);
+        assert_eq!(sent(&mut commands), 0);
+        edit(&mut app, "hello", 5);
+        assert!(app.text_focus().unwrap().submit_enabled());
+        shell(&mut app, ShellCommand::Submit);
+        assert_eq!(sent(&mut commands), 1);
+        assert!(!app.text_focus().unwrap().submit_enabled());
+
+        // Room filter: matching rooms enable Open; unmatched filter disables Open.
+        app.focus = Pane::Sidebar;
+        assert!(app.text_focus().unwrap().submit_enabled());
+        edit(&mut app, "zzzz-no-room-matches", 20);
+        assert!(!app.text_focus().unwrap().submit_enabled());
+
+        // Global search: empty (no hits, nothing pending) disables Search; typing arms
+        // pending_at and enables Search; empty results disable Search; hits enable Open.
+        let mut app = App::demo();
+        app.modal = Some(Modal::GlobalSearch(
+            crate::app::global_search::GlobalSearch::new(1),
+        ));
+        let focus = app.text_focus().unwrap();
+        assert_eq!(focus.submit_label(), "Search");
+        assert!(!focus.submit_enabled());
+        edit(&mut app, "zzzz-missing", 12);
+        assert!(app.text_focus().unwrap().submit_enabled());
+        shell(&mut app, ShellCommand::Submit);
+        let focus = app.text_focus().unwrap();
+        assert_eq!(focus.submit_label(), "Search");
+        assert!(!focus.submit_enabled());
+        edit(&mut app, "event", 5);
+        shell(&mut app, ShellCommand::Submit);
+        let focus = app.text_focus().unwrap();
+        assert_eq!(focus.submit_label(), "Open");
+        assert!(focus.submit_enabled());
+
+        // In-room search: empty query disables Find; non-empty enables Find.
+        let (mut app, _commands) = demo();
+        app.screen = ratatui::layout::Rect::new(0, 0, 100, 30);
+        app.perform(Action::Search);
+        assert!(!app.text_focus().unwrap().submit_enabled());
+        edit(&mut app, "rust", 4);
+        assert!(app.text_focus().unwrap().submit_enabled());
+
+        // Command palette: matches enable Run; unmatched filter disables Run.
+        let (mut app, _commands) = demo();
+        app.perform(Action::OpenPalette);
+        assert!(app.text_focus().unwrap().submit_enabled());
+        edit(&mut app, "zzzz-no-command-matches", 23);
+        assert!(!app.text_focus().unwrap().submit_enabled());
+
+        // Emoji picker: empty results disable Pick.
+        let (mut app, _commands) = demo();
+        app.modal = Some(Modal::Emoji(EmojiPicker::for_reaction(
+            0,
+            "$event:example.org".into(),
+        )));
+        assert!(app.text_focus().unwrap().submit_enabled());
+        edit(&mut app, "zzzz-no-emoji-matches", 21);
+        assert!(!app.text_focus().unwrap().submit_enabled());
+
+        // RoomInfo filter: blind filter disables Select.
+        let (mut app, _commands) = demo();
+        let _ = info(&mut app);
+        assert!(app.text_focus().unwrap().submit_enabled());
+        edit(&mut app, "zzzz-no-member-matches", 22);
+        assert!(!app.text_focus().unwrap().submit_enabled());
+
+        // Ignored users filter: empty matches disable Unignore.
+        let (mut app, _commands) = demo();
+        app.modal = Some(Modal::IgnoredUsers(IgnoredUsersPopup::new(&[
+            "@ann:example.org".to_owned(),
+        ])));
+        assert!(app.text_focus().unwrap().submit_enabled());
+        edit(&mut app, "zzzz", 4);
+        assert!(!app.text_focus().unwrap().submit_enabled());
     }
 }

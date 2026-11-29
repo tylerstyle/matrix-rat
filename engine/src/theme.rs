@@ -15,6 +15,7 @@ use crate::storage::{Key, Listing, Storage};
 
 const BUILTIN: &[(&str, &str)] = &[
     ("rat-dark", include_str!("../../themes/rat-dark.toml")),
+    ("rat-light", include_str!("../../themes/rat-light.toml")),
     (
         "catppuccin-mocha",
         include_str!("../../themes/catppuccin-mocha.toml"),
@@ -47,6 +48,9 @@ const BUILTIN: &[(&str, &str)] = &[
 ];
 
 pub const DEFAULT_THEME: &str = "rat-dark";
+/// The default theme's light partner: while the theme is `rat-dark` and `theme_light` names
+/// no theme, a light terminal or browser gets this one.
+pub const DEFAULT_LIGHT_THEME: &str = "rat-light";
 
 /// Templates for theme generators, by the name used on the command line.
 #[cfg(any(not(target_family = "wasm"), test))]
@@ -139,9 +143,36 @@ struct Palette {
     success: Color,
 }
 
+/// Resolved sRGB palette colours of a [`Theme`] for a browser shell's HTML chrome around
+/// the grid (`--mr-*` custom properties and `<meta name="theme-color">`). A `None` slot
+/// means the theme left that colour as `Color::Reset` (such as the `terminal` theme), so
+/// the page keeps its CSS default for the system's colour scheme.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PageColors {
+    pub bg: Option<[u8; 3]>,
+    pub surface: Option<[u8; 3]>,
+    pub surface_high: Option<[u8; 3]>,
+    pub fg: Option<[u8; 3]>,
+    pub muted: Option<[u8; 3]>,
+    pub outline: Option<[u8; 3]>,
+    pub primary: Option<[u8; 3]>,
+    pub on_primary: Option<[u8; 3]>,
+    pub accent: Option<[u8; 3]>,
+}
+
+impl PageColors {
+    /// Whether the theme's background is light (`true`), dark (`false`), or unspecified
+    /// (`None`, when `bg` is `Color::Reset`).
+    pub fn is_light(&self) -> Option<bool> {
+        let [r, g, b] = self.bg?;
+        Some(luma((r, g, b)) > 1_275_000)
+    }
+}
+
 #[derive(Clone)]
 pub struct Theme {
     pub name: String,
+    palette: Palette,
     styles: Vec<Style>,
     users: Vec<Color>,
     /// Set when the terminal has no 24-bit colour.
@@ -206,6 +237,35 @@ enum StyleDef {
 impl Theme {
     pub fn style(&self, role: Role) -> Style {
         self.styles[role as usize]
+    }
+
+    /// Palette colours resolved to sRGB for a browser shell's HTML chrome around the grid.
+    pub fn page_colors(&self) -> PageColors {
+        if self.no_color {
+            return PageColors {
+                bg: None,
+                surface: None,
+                surface_high: None,
+                fg: None,
+                muted: None,
+                outline: None,
+                primary: None,
+                on_primary: None,
+                accent: None,
+            };
+        }
+        let p = &self.palette;
+        PageColors {
+            bg: color_to_rgb(p.bg),
+            surface: color_to_rgb(p.surface),
+            surface_high: color_to_rgb(p.surface_high),
+            fg: color_to_rgb(p.fg),
+            muted: color_to_rgb(p.muted),
+            outline: color_to_rgb(p.outline),
+            primary: color_to_rgb(p.primary),
+            on_primary: color_to_rgb(p.on_primary),
+            accent: color_to_rgb(p.accent),
+        }
     }
 
     /// A stable colour for a sender name.
@@ -405,6 +465,7 @@ impl Theme {
 
         Ok(Theme {
             name: file.name.unwrap_or_else(|| fallback_name.to_owned()),
+            palette,
             styles,
             users,
             low_color: false,
@@ -582,6 +643,55 @@ fn palette_256_rgb(index: u8) -> (u8, u8, u8) {
             CUBE_LEVELS[(n / 6) % 6],
             CUBE_LEVELS[n % 6],
         )
+    }
+}
+
+/// Standard 16-colour ANSI sRGB values (matching ratzilla's DOM palette).
+const ANSI_16_RGB: [[u8; 3]; 16] = [
+    [0x00, 0x00, 0x00],
+    [0x80, 0x00, 0x00],
+    [0x00, 0x80, 0x00],
+    [0x80, 0x80, 0x00],
+    [0x00, 0x00, 0x80],
+    [0x80, 0x00, 0x80],
+    [0x00, 0x80, 0x80],
+    [0xc0, 0xc0, 0xc0],
+    [0x80, 0x80, 0x80],
+    [0xff, 0x00, 0x00],
+    [0x00, 0xff, 0x00],
+    [0xff, 0xff, 0x00],
+    [0x00, 0x00, 0xff],
+    [0xff, 0x00, 0xff],
+    [0x00, 0xff, 0xff],
+    [0xff, 0xff, 0xff],
+];
+
+/// Converts a ratatui [`Color`] to sRGB, returning `None` for [`Color::Reset`].
+fn color_to_rgb(color: Color) -> Option<[u8; 3]> {
+    match color {
+        Color::Reset => None,
+        Color::Black => Some(ANSI_16_RGB[0]),
+        Color::Red => Some(ANSI_16_RGB[1]),
+        Color::Green => Some(ANSI_16_RGB[2]),
+        Color::Yellow => Some(ANSI_16_RGB[3]),
+        Color::Blue => Some(ANSI_16_RGB[4]),
+        Color::Magenta => Some(ANSI_16_RGB[5]),
+        Color::Cyan => Some(ANSI_16_RGB[6]),
+        Color::Gray => Some(ANSI_16_RGB[7]),
+        Color::DarkGray => Some(ANSI_16_RGB[8]),
+        Color::LightRed => Some(ANSI_16_RGB[9]),
+        Color::LightGreen => Some(ANSI_16_RGB[10]),
+        Color::LightYellow => Some(ANSI_16_RGB[11]),
+        Color::LightBlue => Some(ANSI_16_RGB[12]),
+        Color::LightMagenta => Some(ANSI_16_RGB[13]),
+        Color::LightCyan => Some(ANSI_16_RGB[14]),
+        Color::White => Some(ANSI_16_RGB[15]),
+        Color::Rgb(r, g, b) => Some([r, g, b]),
+        Color::Indexed(idx) if idx < 16 => Some(ANSI_16_RGB[usize::from(idx)]),
+        Color::Indexed(idx) => {
+            let (r, g, b) = palette_256_rgb(idx);
+            Some([r, g, b])
+        }
     }
 }
 
@@ -1119,5 +1229,33 @@ hover = "primary"
         .unwrap();
         same.downgrade_to_256();
         assert_eq!(same.style(Role::Text).bg, same.style(Role::RoomCursor).bg);
+    }
+
+    #[test]
+    fn page_colors_match_rat_dark_rat_light_and_terminal() {
+        let dark = Theme::builtin("rat-dark").unwrap().page_colors();
+        assert_eq!(dark.bg, Some([0x16, 0x16, 0x1d]));
+        assert_eq!(dark.surface, Some([0x1f, 0x1f, 0x28]));
+        assert_eq!(dark.surface_high, Some([0x2a, 0x2a, 0x37]));
+        assert_eq!(dark.fg, Some([0xdc, 0xd7, 0xba]));
+        assert_eq!(dark.primary, Some([0x7f, 0xb4, 0xca]));
+        assert_eq!(dark.on_primary, Some([0x16, 0x16, 0x1d]));
+        assert_eq!(dark.is_light(), Some(false));
+
+        let light = Theme::builtin("rat-light").unwrap().page_colors();
+        assert_eq!(light.bg, Some([0xf4, 0xf1, 0xea]));
+        assert_eq!(light.surface, Some([0xe9, 0xe5, 0xda]));
+        assert_eq!(light.surface_high, Some([0xdc, 0xd6, 0xc6]));
+        assert_eq!(light.fg, Some([0x00, 0x00, 0x00]));
+        assert_eq!(light.primary, Some([0x24, 0x47, 0x6b]));
+        assert_eq!(light.on_primary, Some([0xf4, 0xf1, 0xea]));
+        assert_eq!(light.is_light(), Some(true));
+
+        let term = Theme::builtin("terminal").unwrap().page_colors();
+        assert_eq!(term.bg, None);
+        assert_eq!(term.surface, None);
+        assert_eq!(term.fg, None);
+        assert_eq!(term.is_light(), None);
+        assert!(term.primary.is_some());
     }
 }

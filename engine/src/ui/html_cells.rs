@@ -847,6 +847,7 @@ fn a_half_block_picture_and_its_viewer() {
         caption: Some("<b>caption</b> <!-- comment --> <?pi?>".to_owned()),
         dimensions: Some((160, 100)),
         size: Some(4096),
+        mime: None,
         sticker: false,
     };
     let mut pic_msg = message(200, "🖼  <script>pic</script>.png");

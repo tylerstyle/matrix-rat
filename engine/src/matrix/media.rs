@@ -414,32 +414,31 @@ enum ThumbnailPlan {
 ///
 /// - Native inline (`!browser, !full`): sender thumbnail, else server thumbnail for plain media.
 /// - Native viewer (`!browser, full`): always the full original (kitty/native viewer).
-/// - Browser inline (`browser, !full`): sender thumbnail, else small 160×120 server thumbnail.
-/// - Browser viewer (`browser, full`): 480×360 server thumbnail for plain media; sender
-///   thumbnail for encrypted media when present (plenty for half blocks at `BROWSER_FULL_PIXELS`,
-///   avoiding decoding a 12 MP original on the page thread); whole file only when none exists.
+/// - Browser unencrypted (`browser, !encrypted`): bounded server thumbnail first (160×120
+///   inline, 480×360 viewer) so the browser never downloads an oversized sender thumbnail;
+///   `download_for` still falls back to any sender thumbnail if server thumbnailing fails.
+/// - Browser encrypted (`browser, encrypted`): sender thumbnail when present (for both
+///   inline and viewer), else `media.full` (which DCT-scales JPEGs at 1/2..1/8).
 fn thumbnail_plan(
     browser: bool,
     full: bool,
     has_sender_thumb: bool,
     encrypted: bool,
 ) -> ThumbnailPlan {
-    if !full {
-        if has_sender_thumb {
-            ThumbnailPlan::SenderThumbnail
-        } else if !encrypted {
-            ThumbnailPlan::ServerThumbnail(pixel_limit(browser, false))
+    if !encrypted {
+        if browser {
+            ThumbnailPlan::ServerThumbnail(pixel_limit(true, full))
+        } else if !full {
+            if has_sender_thumb {
+                ThumbnailPlan::SenderThumbnail
+            } else {
+                ThumbnailPlan::ServerThumbnail(pixel_limit(false, false))
+            }
         } else {
             ThumbnailPlan::FullOnly
         }
-    } else if browser {
-        if !encrypted {
-            ThumbnailPlan::ServerThumbnail(pixel_limit(true, true))
-        } else if has_sender_thumb {
-            ThumbnailPlan::SenderThumbnail
-        } else {
-            ThumbnailPlan::FullOnly
-        }
+    } else if has_sender_thumb && (!full || browser) {
+        ThumbnailPlan::SenderThumbnail
     } else {
         ThumbnailPlan::FullOnly
     }
@@ -808,10 +807,28 @@ async fn download_for(
             {
                 return Ok(bytes);
             }
+            if !encrypted
+                && !full
+                && let Ok(bytes) = get(
+                    client,
+                    &media.full,
+                    Some(Thumb::scale(pixel_limit(browser, false))),
+                    MAX_DOWNLOAD,
+                )
+                .await
+            {
+                return Ok(bytes);
+            }
         }
         ThumbnailPlan::ServerThumbnail(target) => {
             let pixels = Some(Thumb::scale(target));
             if let Ok(bytes) = get(client, &media.full, pixels, MAX_DOWNLOAD).await {
+                return Ok(bytes);
+            }
+            if (!full || browser)
+                && let Some((thumbnail, _)) = &media.thumbnail
+                && let Ok(bytes) = get(client, thumbnail, None, MAX_DOWNLOAD).await
+            {
                 return Ok(bytes);
             }
         }
@@ -1387,10 +1404,15 @@ mod tests {
             thumbnail_plan(false, true, false, false),
             ThumbnailPlan::FullOnly
         );
-        // Browser inline prefers sender thumbnail, else small 160x120 server thumbnail.
+        // Browser inline: encrypted uses sender thumbnail, unencrypted prefers small
+        // 160x120 server thumbnail even when a sender thumbnail exists.
         assert_eq!(
             thumbnail_plan(true, false, true, true),
             ThumbnailPlan::SenderThumbnail
+        );
+        assert_eq!(
+            thumbnail_plan(true, false, true, false),
+            ThumbnailPlan::ServerThumbnail(BROWSER_THUMBNAIL_PIXELS)
         );
         assert_eq!(
             thumbnail_plan(true, false, false, false),

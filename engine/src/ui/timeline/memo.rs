@@ -776,9 +776,11 @@ fn hash_image(image: &ImageInfo, h: &mut impl Hasher) {
         caption,
         dimensions,
         size,
+        mime,
         sticker,
     } = image;
     key.hash(h);
+    mime.hash(h);
     match source {
         ImageSource::Demo => 0u8.hash(h),
         ImageSource::Matrix(media) => {
