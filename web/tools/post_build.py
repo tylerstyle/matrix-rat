@@ -40,6 +40,8 @@ REQUIRED_ICONS = (
     "icons/icon-512.png",
     "icons/icon-maskable-512.png",
     "icons/apple-touch-icon.png",
+    # The notification badge (web/src/notify.rs BADGE_PATH): white on transparent.
+    "icons/badge-96.png",
 )
 # Paths whose uncommitted edits mark a local build "+dirty".
 BUILD_INPUTS = (
