@@ -166,6 +166,26 @@ impl Yielder {
     }
 }
 
+/// Resolves the output archive file name: prefers the dialog's pre-computed `explicit`
+/// name (sanitized via [`crate::files::safe_name`]) so a minute or date rollover between
+/// opening the dialog and starting the worker cannot change the file name.
+fn resolve_archive_name(
+    explicit: Option<&str>,
+    room_name: &str,
+    to: &crate::files::SaveTo,
+    now: DateTime<Local>,
+) -> String {
+    if let Some(name) = explicit.filter(|name| !name.is_empty()) {
+        return crate::files::safe_name(name);
+    }
+    match to {
+        crate::files::SaveTo::Dir(_) => crate::archive::file_name(room_name, now.date_naive()),
+        crate::files::SaveTo::Download => crate::files::safe_name(
+            &crate::archive::file_name_with_time(room_name, now.naive_local()),
+        ),
+    }
+}
+
 /// Loads the messages of `room` as far back as `span` asks (without touching the open
 /// room's live timeline) and writes them as Markdown into a new file or into memory.
 pub(super) async fn archive(
@@ -173,15 +193,17 @@ pub(super) async fn archive(
     span: Span,
     to: crate::files::SaveTo,
     room_name: String,
+    file_name: Option<String>,
     ignored: &watch::Receiver<IgnoredSet>,
     progress: &Progress<'_>,
 ) -> Result<Archived> {
     let now = Local::now();
-    archive_at(room, span, to, room_name, ignored, progress, now).await
+    archive_with_name_at(room, span, to, room_name, file_name, ignored, progress, now).await
 }
 
 /// [`archive`] with an explicit `now` timestamp (used by tests to compare Markdown
 /// byte-for-byte against the legacy `Timeline` path).
+#[cfg(test)]
 pub(super) async fn archive_at(
     room: &Room,
     span: Span,
@@ -191,7 +213,21 @@ pub(super) async fn archive_at(
     progress: &Progress<'_>,
     now: DateTime<Local>,
 ) -> Result<Archived> {
-    let name = crate::archive::file_name(&room_name, now.date_naive());
+    archive_with_name_at(room, span, to, room_name, None, ignored, progress, now).await
+}
+
+#[expect(clippy::too_many_arguments)]
+async fn archive_with_name_at(
+    room: &Room,
+    span: Span,
+    to: crate::files::SaveTo,
+    room_name: String,
+    file_name: Option<String>,
+    ignored: &watch::Receiver<IgnoredSet>,
+    progress: &Progress<'_>,
+    now: DateTime<Local>,
+) -> Result<Archived> {
+    let name = resolve_archive_name(file_name.as_deref(), &room_name, &to, now);
     let target = match to {
         crate::files::SaveTo::Dir(dir) => {
             // The file first: a folder that cannot be written to is reported at once, not
@@ -207,9 +243,7 @@ pub(super) async fn archive_at(
                 .map_err(|err| anyhow!("could not write to the folder: {err}"))?;
             ArchiveTarget::File(file)
         }
-        crate::files::SaveTo::Download => ArchiveTarget::Bytes {
-            name: crate::files::safe_name(&name),
-        },
+        crate::files::SaveTo::Download => ArchiveTarget::Bytes { name },
     };
 
     let rules = room.clone_info().room_version_rules_or_default();
@@ -4552,6 +4586,46 @@ mod tests {
         assert_eq!(
             events.iter().filter(|e| e.kind.is_utd()).count(),
             TOTAL - good_count
+        );
+    }
+
+    #[test]
+    fn explicit_dialog_file_name_overrides_worker_clock() {
+        use chrono::TimeZone;
+
+        let later = Local.with_ymd_and_hms(2026, 11, 29, 14, 6, 30).unwrap();
+        let dialog_name = "Test-Lounge-2026-11-29-1405.md";
+        assert_eq!(
+            resolve_archive_name(
+                Some(dialog_name),
+                "Test Lounge",
+                &crate::files::SaveTo::Download,
+                later,
+            ),
+            dialog_name
+        );
+        assert_eq!(
+            resolve_archive_name(
+                Some("Test-Lounge-2026-11-28.md"),
+                "Test Lounge",
+                &crate::files::SaveTo::Dir("/tmp".into()),
+                later,
+            ),
+            "Test-Lounge-2026-11-28.md"
+        );
+        assert_eq!(
+            resolve_archive_name(
+                Some("../Test-Lounge-2026-11-29-1405.md"),
+                "Test Lounge",
+                &crate::files::SaveTo::Download,
+                later,
+            ),
+            dialog_name
+        );
+        // Without an explicit name (legacy test path), falls back to `now`.
+        assert_eq!(
+            resolve_archive_name(None, "Test Lounge", &crate::files::SaveTo::Download, later),
+            "Test-Lounge-2026-11-29-1406.md"
         );
     }
 }

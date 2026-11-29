@@ -90,13 +90,12 @@ fn draw_archive(frame: &mut Frame, app: &mut App, area: Rect, archive: &ArchiveP
                 } else {
                     theme.style(Role::Text)
                 };
-                rows.push((
-                    Line::from(Span::styled(
-                        truncate(&format!("{mark}{label}"), room),
-                        style,
-                    )),
-                    Some(at as u8),
-                ));
+                for (prefix, part) in super::wrap_choice(mark, &label, room) {
+                    rows.push((
+                        Line::from(Span::styled(format!("{prefix}{part}"), style)),
+                        Some(at as u8),
+                    ));
+                }
             }
             rows.push(blank());
             rows.extend(sentences(

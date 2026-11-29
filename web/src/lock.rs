@@ -264,7 +264,20 @@ async fn go(page: Held) {
         Taken::Elsewhere if !here.lost.get() => {
             dom::log_kind("waiting for the other page's worker to stop");
             dom::show_overlay(page::WAITING, None);
-            match take(WORKER, Mode::Wait).await {
+            let still_waiting = Rc::new(Cell::new(true));
+            {
+                let still_waiting = still_waiting.clone();
+                let here = here.clone();
+                wasm_bindgen_futures::spawn_local(async move {
+                    sleep_until(Instant::now() + Duration::from_secs(3)).await;
+                    if still_waiting.get() && !here.lost.get() {
+                        dom::show_overlay(page::WAITING_LONG, None);
+                    }
+                });
+            }
+            let taken = take(WORKER, Mode::Wait).await;
+            still_waiting.set(false);
+            match taken {
                 Taken::Held(worker) => Some(worker),
                 Taken::Elsewhere | Taken::Unsupported | Taken::Failed => None,
             }

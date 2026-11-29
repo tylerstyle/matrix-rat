@@ -1,0 +1,28 @@
+---
+source: engine/src/ui/mod.rs
+expression: v
+---
+" ╭ Keys ──────────────────────────╮ "
+"╭│ Everywhere                     │╮"
+"││  Tab         Next pane         ││"
+"││  Shift-Tab   Previous pane     ││"
+"││  Alt-←       Go to the room li ││"
+"││  Alt-→       Go back to the ch ││"
+"││  Alt-↑       Go to the message ││"
+"││  Alt-↓       Go to the compose ││"
+"││  Alt-1       Room list         ││"
+"││  Alt-2       Messages          ││"
+"││  Alt-3       Composer          ││"
+"││  Alt-R       Filter rooms      ││"
+"││  PgUp        Scroll messages u ││"
+"││  PgDn        Scroll messages d ││"
+"││  Esc         Close, cancel or  ││"
+"││  Alt-E       Emoji picker      ││"
+"││ Ctrl/Alt: tap = next key, hold ││"
+"││ = lock, tap = release          ││"
+"╰╰────── ↑↓ scroll · Esc to close ╯╯"
+"Pst Esc Tab Ctrl Alt  ←  ↑  ↓  →   ≡"
+"╭ 3 Message ───────────────╮        "
+"│ Type a message…    📎 🙂 │    ➤   " Hidden by multi-width symbols: [(22, " "), (25, " ")]
+"╰──────────────────────────╯        "
+" ● demo data  ☰ rooms  F3 rat-dark " Hidden by multi-width symbols: [(15, " ")]

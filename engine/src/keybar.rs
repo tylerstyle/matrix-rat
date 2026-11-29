@@ -3,10 +3,10 @@
 //! Drawn by the engine (`ui::keybar`) only when the shell turns it on (`App::set_key_bar`);
 //! the terminal app and desktop browsers leave it off so their layout is byte-identical.
 //!
-//! `Ctrl` and `Alt` follow a three-state cycle:
-//! - one tap latches the modifier for the next key (clears once delivered);
-//! - a second tap locks it across keys;
-//! - a third tap releases it.
+//! `Ctrl` and `Alt` follow Termux-style latch/lock rules:
+//! - a tap toggles `Off <-> Latched` (armed for the next key only; clears once delivered);
+//! - a long-press (>= 450 ms) locks the modifier across keys;
+//! - a tap on a locked key releases it back to `Off`.
 
 use crate::input::{InputEvent, KeyCode, KeyEvent, KeyModifiers, ShellCommand};
 
@@ -71,13 +71,17 @@ pub enum LatchState {
 }
 
 impl LatchState {
-    /// Advances the three-state cycle on a tap: `Off -> Latched -> Locked -> Off`.
+    /// Toggles on a short tap: `Off -> Latched`, `Latched -> Off`, `Locked -> Off`.
     pub const fn tap(self) -> Self {
         match self {
             Self::Off => Self::Latched,
-            Self::Latched => Self::Locked,
-            Self::Locked => Self::Off,
+            Self::Latched | Self::Locked => Self::Off,
         }
+    }
+
+    /// Locks the modifier across keys on a long-press (>= 450 ms).
+    pub const fn lock(self) -> Self {
+        Self::Locked
     }
 
     /// Whether this modifier applies to the next key.
@@ -149,6 +153,31 @@ impl ModifierLatch {
         self.alt = LatchState::Off;
     }
 
+    /// Handles a long-press (>= 450 ms) on `Ctrl` or `Alt`, locking that modifier across
+    /// keys. Returns `true` when the modifier transitioned into [`LatchState::Locked`].
+    pub fn long_press_bar(&mut self, key: BarKey) -> bool {
+        match key {
+            BarKey::Ctrl => {
+                let newly_locked = self.ctrl != LatchState::Locked;
+                self.ctrl = self.ctrl.lock();
+                newly_locked
+            }
+            BarKey::Alt => {
+                let newly_locked = self.alt != LatchState::Locked;
+                self.alt = self.alt.lock();
+                newly_locked
+            }
+            BarKey::Paste
+            | BarKey::Esc
+            | BarKey::Tab
+            | BarKey::Left
+            | BarKey::Up
+            | BarKey::Down
+            | BarKey::Right
+            | BarKey::Palette => false,
+        }
+    }
+
     /// Handles a tap on one of the key bar's keys.
     ///
     /// - `Ctrl` and `Alt` advance their latch/lock state and emit no input event.
@@ -192,8 +221,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn latch_cycles_and_consumes_latched_not_locked() {
+    fn tap_toggles_latched_and_long_press_locks_until_tapped_off() {
         let mut latch = ModifierLatch::default();
+        assert_eq!(latch.ctrl, LatchState::Off);
+        // Tap toggles Off <-> Latched (never accidentally locks).
+        assert_eq!(latch.press_bar(BarKey::Ctrl), None);
+        assert_eq!(latch.ctrl, LatchState::Latched);
+        assert_eq!(latch.press_bar(BarKey::Ctrl), None);
         assert_eq!(latch.ctrl, LatchState::Off);
         assert_eq!(latch.press_bar(BarKey::Ctrl), None);
         assert_eq!(latch.ctrl, LatchState::Latched);
@@ -206,10 +240,12 @@ mod tests {
         );
         assert_eq!(latch.ctrl, LatchState::Off);
 
-        // Double tap locks across keys; third tap releases.
-        latch.press_bar(BarKey::Alt);
-        latch.press_bar(BarKey::Alt);
+        // Long-press locks across keys (returning true once on entry); tap releases.
+        assert!(latch.long_press_bar(BarKey::Alt));
         assert_eq!(latch.alt, LatchState::Locked);
+        assert!(!latch.long_press_bar(BarKey::Alt));
+        assert_eq!(latch.alt, LatchState::Locked);
+        assert!(!latch.long_press_bar(BarKey::Esc));
         assert_eq!(
             latch.press_bar(BarKey::Right),
             Some(InputEvent::Key(KeyEvent::new(
@@ -230,5 +266,13 @@ mod tests {
         assert_eq!(latch.alt, LatchState::Locked);
         latch.press_bar(BarKey::Alt);
         assert_eq!(latch.alt, LatchState::Off);
+
+        // Long-press from Latched also transitions cleanly to Locked.
+        latch.press_bar(BarKey::Ctrl);
+        assert_eq!(latch.ctrl, LatchState::Latched);
+        assert!(latch.long_press_bar(BarKey::Ctrl));
+        assert_eq!(latch.ctrl, LatchState::Locked);
+        latch.press_bar(BarKey::Ctrl);
+        assert_eq!(latch.ctrl, LatchState::Off);
     }
 }

@@ -13,7 +13,7 @@
 use std::fmt;
 use std::io::{self, Write};
 
-use chrono::{DateTime, NaiveDate, TimeZone};
+use chrono::{DateTime, NaiveDate, NaiveDateTime, TimeZone};
 
 use crate::collect::{Cut, Entry, Kind, local};
 use crate::text::sanitize_line;
@@ -21,8 +21,7 @@ use crate::text::sanitize_line;
 /// The longest language word kept after a code fence.
 const INFO_MAX: usize = 20;
 
-/// The file name for the archive of a room called `room`, written on `day`.
-pub fn file_name(room: &str, day: NaiveDate) -> String {
+fn room_slug(room: &str) -> String {
     let room: String = sanitize_line(room)
         .chars()
         .map(|c| {
@@ -39,12 +38,24 @@ pub fn file_name(room: &str, day: NaiveDate) -> String {
         .collect::<Vec<_>>()
         .join("-");
     let room: String = room.chars().take(60).collect();
-    let room = if room.is_empty() {
-        "room"
+    if room.is_empty() {
+        "room".to_owned()
     } else {
-        room.as_str()
-    };
-    format!("{room}-{}.md", day.format("%Y-%m-%d"))
+        room
+    }
+}
+
+/// The file name for the archive of a room called `room`, written on `day` (terminal
+/// downloads, where existing files get a ` (1)` suffix).
+pub fn file_name(room: &str, day: NaiveDate) -> String {
+    format!("{}-{}.md", room_slug(room), day.format("%Y-%m-%d"))
+}
+
+/// The file name for a browser archive download of a room called `room`, written at local
+/// time `at` (`<room>-<YYYY-MM-DD>-<HHMM>.md`), so repeated archives on the same day do
+/// not collide in the browser's download prompt.
+pub fn file_name_with_time(room: &str, at: NaiveDateTime) -> String {
+    format!("{}-{}.md", room_slug(room), at.format("%Y-%m-%d-%H%M"))
 }
 
 /// One line of someone's text, made unable to be anything but text in Markdown.
@@ -621,5 +632,16 @@ mod tests {
         assert_eq!(file_name("🙂", day), "room-2026-11-20.md");
         assert_eq!(file_name("Küche", day), "Küche-2026-11-20.md");
         assert!(file_name(&"x".repeat(500), day).len() < 80);
+
+        let at = day.and_hms_opt(9, 5, 42).unwrap();
+        assert_eq!(
+            file_name_with_time("Plans & Ideas", at),
+            "Plans-Ideas-2026-11-20-0905.md"
+        );
+        assert_eq!(
+            file_name_with_time("", day.and_hms_opt(23, 59, 0).unwrap()),
+            "room-2026-11-20-2359.md"
+        );
+        assert!(file_name_with_time(&"x".repeat(500), at).len() < 85);
     }
 }

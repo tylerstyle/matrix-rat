@@ -2,7 +2,7 @@
 
 use ratatui::Frame;
 use ratatui::layout::{Position, Rect};
-use ratatui::style::Modifier;
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
@@ -292,10 +292,31 @@ pub(super) fn draw_vote(
     popup_state: &mut PollVotePopup,
 ) {
     let w = area.width.saturating_sub(4).clamp(32, 64);
-    let q_lines = wrap(&popup_state.question, w.saturating_sub(6) as usize)
-        .len()
-        .clamp(1, 2);
-    let desired_h = (q_lines + popup_state.answers.len() + 6) as u16;
+    let est_inner_w = w.saturating_sub(4).max(12) as usize;
+    let q_lines = wrap(&popup_state.question, est_inner_w).len().clamp(1, 2);
+    let mark_w = if popup_state.is_multi() { 4 } else { 2 };
+    let est_answer_rows: usize = popup_state
+        .answers
+        .iter()
+        .map(|ans| {
+            let parts =
+                crate::text::wrap_at_spaces(&ans.text, est_inner_w.saturating_sub(mark_w).max(1));
+            let extra_suffix = if popup_state.shows_counts() {
+                let pct = if popup_state.total_voters > 0 {
+                    ((u64::from(ans.votes) * 100) / u64::from(popup_state.total_voters)).min(100)
+                } else {
+                    0
+                };
+                let suffix = format!(" · {} ({pct}%)", ans.votes);
+                let last_w = parts.last().map_or(0, |p| width(p));
+                usize::from(mark_w + last_w + width(&suffix) > est_inner_w)
+            } else {
+                0
+            };
+            parts.len() + extra_suffix
+        })
+        .sum();
+    let desired_h = (q_lines + est_answer_rows + 6) as u16;
     let h = desired_h.clamp(10, area.height.saturating_sub(2).max(10));
     let Some(rect) = centered(area, w, h) else {
         return;
@@ -352,23 +373,11 @@ pub(super) fn draw_vote(
     let list_top = if compact { q_show } else { q_show + 2 };
     let bottom_rows = if compact { 1 } else { 2 };
     let list_h = (inner.height as usize).saturating_sub(list_top + bottom_rows);
-    if list_h > 0 && !popup_state.answers.is_empty() {
-        if popup_state.cursor < popup_state.scroll {
-            popup_state.scroll = popup_state.cursor;
-        } else if popup_state.cursor >= popup_state.scroll + list_h {
-            popup_state.scroll = popup_state.cursor + 1 - list_h;
-        }
-    }
-    popup_state.scroll = popup_state
-        .scroll
-        .min(popup_state.answers.len().saturating_sub(list_h));
 
-    for row_offset in 0..list_h {
-        let idx = popup_state.scroll + row_offset;
-        let Some(ans) = popup_state.answers.get(idx) else {
-            break;
-        };
-        let r = row(inner, (list_top + row_offset) as u16);
+    let mut visual_rows: Vec<(usize, Line<'static>, Style)> = Vec::new();
+    let mut cursor_span: Option<(usize, usize)> = None;
+    let room = inner.width as usize;
+    for (idx, ans) in popup_state.answers.iter().enumerate() {
         let picked = popup_state.is_selected(&ans.id);
         let cursor_here = popup_state.cursor == idx;
         let mark = match (popup_state.is_multi(), picked) {
@@ -387,8 +396,6 @@ pub(super) fn draw_vote(
         } else {
             String::new()
         };
-        let text_avail = (r.width as usize).saturating_sub(width(mark) + width(&suffix));
-        let label = truncate(&ans.text, text_avail);
         let line_style = if cursor_here {
             theme.style(Role::MessageSelected)
         } else {
@@ -399,15 +406,79 @@ pub(super) fn draw_vote(
         } else {
             line_style
         };
-        frame.render_widget(
-            Paragraph::new(Line::from(vec![
-                Span::styled(mark, mark_style),
-                Span::styled(label, line_style),
-                Span::styled(suffix, theme.style(Role::Muted)),
-            ]))
-            .style(line_style),
-            r,
-        );
+        let muted = theme.style(Role::Muted);
+        let wrapped = super::wrap_choice(mark, &ans.text, room);
+        let start = visual_rows.len();
+        let last_idx = wrapped.len().saturating_sub(1);
+        for (line_i, (prefix, part)) in wrapped.into_iter().enumerate() {
+            let p_style = if line_i == 0 { mark_style } else { line_style };
+            if line_i == last_idx && !suffix.is_empty() {
+                if width(&prefix) + width(&part) + width(&suffix) <= room {
+                    visual_rows.push((
+                        idx,
+                        Line::from(vec![
+                            Span::styled(prefix, p_style),
+                            Span::styled(part, line_style),
+                            Span::styled(suffix.clone(), muted),
+                        ]),
+                        line_style,
+                    ));
+                } else {
+                    let indent = " ".repeat(width(mark));
+                    visual_rows.push((
+                        idx,
+                        Line::from(vec![
+                            Span::styled(prefix, p_style),
+                            Span::styled(part, line_style),
+                        ]),
+                        line_style,
+                    ));
+                    visual_rows.push((
+                        idx,
+                        Line::from(vec![
+                            Span::styled(indent, line_style),
+                            Span::styled(suffix.trim_start().to_owned(), muted),
+                        ]),
+                        line_style,
+                    ));
+                }
+            } else {
+                visual_rows.push((
+                    idx,
+                    Line::from(vec![
+                        Span::styled(prefix, p_style),
+                        Span::styled(part, line_style),
+                    ]),
+                    line_style,
+                ));
+            }
+        }
+        if cursor_here {
+            cursor_span = Some((start, visual_rows.len() - start));
+        }
+    }
+
+    if list_h > 0
+        && let Some((start, len)) = cursor_span
+    {
+        if start < popup_state.scroll {
+            popup_state.scroll = start;
+        } else if start + len > popup_state.scroll + list_h {
+            popup_state.scroll = (start + len).saturating_sub(list_h).min(start);
+        }
+    }
+    popup_state.scroll = popup_state
+        .scroll
+        .min(visual_rows.len().saturating_sub(list_h));
+
+    for (row_offset, (idx, line, line_style)) in visual_rows
+        .into_iter()
+        .skip(popup_state.scroll)
+        .take(list_h)
+        .enumerate()
+    {
+        let r = row(inner, (list_top + row_offset) as u16);
+        frame.render_widget(Paragraph::new(line).style(line_style), r);
         app.hits.add(r, HitId::PollVoteAnswer(idx));
     }
 

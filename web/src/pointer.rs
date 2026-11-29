@@ -13,6 +13,8 @@ pub const DELTA_PAGE: u32 = 2;
 
 /// How long a finger must stay still to count as a long press (right click).
 pub const LONG_PRESS_MS: u64 = 500;
+/// How long `Ctrl` or `Alt` on the key bar must be held to lock across keys (Termux-style).
+pub const KEYBAR_LONG_PRESS_MS: u64 = 450;
 /// Maximum finger travel (CSS pixels) before a touch stops being a tap / long press and
 /// becomes a swipe.
 pub const MOVE_TOLERANCE_PX: f64 = 10.0;

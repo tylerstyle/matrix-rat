@@ -1385,8 +1385,29 @@ fn push_poll_rows(
             text_style
         };
 
-        let mut spans = vec![Span::raw(INDENT), Span::styled(mark, mark_style)];
-        let mut used = width(mark);
+        let push_answer_row = |rows: &mut Vec<Row>, spans: Vec<Span<'static>>, used: usize| {
+            let start_col = INDENT.len() as u16;
+            let end_col = (INDENT.len() + used).min(max_width) as u16;
+            let hits = if clickable && end_col > start_col {
+                vec![(start_col, end_col, HitId::PollAnswer(i, a_idx))]
+            } else {
+                Vec::new()
+            };
+            rows.push(Row {
+                line: Line::from(spans),
+                msg: Some(i),
+                source: i,
+                hits,
+                image: None,
+                emotes: Vec::new(),
+                audio: None,
+                free: Free::End,
+            });
+        };
+
+        let mark_w = width(mark);
+        let wrapped = super::wrap_choice(mark, &answer.text, body_width);
+        let last_idx = wrapped.len().saturating_sub(1);
         if shows_counts {
             let pct = if poll.total_voters > 0 {
                 ((u64::from(answer.votes) * 100) / u64::from(poll.total_voters)).min(100)
@@ -1400,14 +1421,7 @@ fn push_poll_rows(
             } else {
                 0
             };
-            let bar_total_w = if bar_w > 0 { bar_w + 1 } else { 0 };
-            let label_budget = body_width
-                .saturating_sub(used + bar_total_w + width(&count_str))
-                .max(1);
-            let label = truncate(&answer.text, label_budget);
-            used += width(&label);
-            spans.push(Span::styled(label, text_role));
-            if bar_w > 0 {
+            let bar = if bar_w > 0 {
                 let mut filled = if poll.total_voters > 0 {
                     ((u64::from(answer.votes) * bar_w as u64 + u64::from(poll.total_voters) / 2)
                         / u64::from(poll.total_voters))
@@ -1418,49 +1432,71 @@ fn push_poll_rows(
                 if answer.votes > 0 && filled == 0 {
                     filled = 1;
                 }
-                let bar = format!(
+                format!(
                     " {}{}",
                     "█".repeat(filled),
                     "░".repeat(bar_w.saturating_sub(filled))
-                );
-                used += width(&bar);
-                spans.push(Span::styled(
-                    bar,
-                    if is_winner || answer.own {
-                        accent
+                )
+            } else {
+                String::new()
+            };
+            let bar_style = if is_winner || answer.own {
+                accent
+            } else {
+                fg_only(Role::Link)
+            };
+            let count_style = if is_winner { accent } else { muted };
+            let suffix_w = width(&bar) + width(&count_str);
+            for (line_i, (prefix, part)) in wrapped.into_iter().enumerate() {
+                let p_style = if line_i == 0 { mark_style } else { text_role };
+                let mut used = width(&prefix) + width(&part);
+                let mut spans = vec![
+                    Span::raw(INDENT),
+                    Span::styled(prefix, p_style),
+                    Span::styled(part, text_role),
+                ];
+                if line_i == last_idx {
+                    if used + suffix_w <= body_width {
+                        if !bar.is_empty() {
+                            spans.push(Span::styled(bar.clone(), bar_style));
+                        }
+                        spans.push(Span::styled(count_str.clone(), count_style));
+                        used += suffix_w;
+                        push_answer_row(rows, spans, used);
                     } else {
-                        fg_only(Role::Link)
-                    },
-                ));
+                        push_answer_row(rows, spans, used);
+                        let indent = " ".repeat(mark_w);
+                        let mut stats_spans = vec![Span::raw(INDENT), Span::raw(indent)];
+                        let mut stats_used = mark_w;
+                        if !bar.is_empty() {
+                            let trimmed_bar = bar.trim_start().to_owned();
+                            stats_used += width(&trimmed_bar);
+                            stats_spans.push(Span::styled(trimmed_bar, bar_style));
+                            stats_used += width(&count_str);
+                            stats_spans.push(Span::styled(count_str.clone(), count_style));
+                        } else {
+                            let trimmed_count = count_str.trim_start().to_owned();
+                            stats_used += width(&trimmed_count);
+                            stats_spans.push(Span::styled(trimmed_count, count_style));
+                        }
+                        push_answer_row(rows, stats_spans, stats_used);
+                    }
+                } else {
+                    push_answer_row(rows, spans, used);
+                }
             }
-            used += width(&count_str);
-            spans.push(Span::styled(
-                count_str,
-                if is_winner { accent } else { muted },
-            ));
         } else {
-            let label = truncate(&answer.text, body_width.saturating_sub(used).max(1));
-            used += width(&label);
-            spans.push(Span::styled(label, text_role));
+            for (line_i, (prefix, part)) in wrapped.into_iter().enumerate() {
+                let p_style = if line_i == 0 { mark_style } else { text_role };
+                let used = width(&prefix) + width(&part);
+                let spans = vec![
+                    Span::raw(INDENT),
+                    Span::styled(prefix, p_style),
+                    Span::styled(part, text_role),
+                ];
+                push_answer_row(rows, spans, used);
+            }
         }
-
-        let start_col = INDENT.len() as u16;
-        let end_col = (INDENT.len() + used).min(max_width) as u16;
-        let hits = if clickable && end_col > start_col {
-            vec![(start_col, end_col, HitId::PollAnswer(i, a_idx))]
-        } else {
-            Vec::new()
-        };
-        rows.push(Row {
-            line: Line::from(spans),
-            msg: Some(i),
-            source: i,
-            hits,
-            image: None,
-            emotes: Vec::new(),
-            audio: None,
-            free: Free::End,
-        });
     }
 
     // Footer metadata line: visibility, choice cap, voter count (when disclosed/ended), and marker.

@@ -671,6 +671,7 @@ impl App {
             });
         let now = Instant::now();
         self.toast = Some((format!("Forwarded to {name}"), now));
+        self.toast_truncated = false;
         self.toast_room = Some((room_id, now));
     }
 
@@ -679,6 +680,7 @@ impl App {
             return;
         };
         self.toast = None;
+        self.toast_truncated = false;
         let Some(index) = self.find_joined_room(&room_id) else {
             self.show_toast("That room is no longer available");
             return;
