@@ -16,22 +16,49 @@ use matrix_rat_engine::engine::{
     EnterHint, KeyCode, KeyEvent, KeyModifiers, TextKind, floor_grapheme,
 };
 
-use crate::keybar::ModifierLatch;
+use crate::keybar::{self, ModifierLatch};
 use crate::keys::{self, KeyDown};
 
-/// `localStorage` key that overrides the native text field's pointer-coarse auto
-/// visibility (`"auto"`, `"always"`, or `"never"`).
+/// `localStorage` key that overrides the native text field's presentation
+/// (`"auto"`, `"always"`, or `"never"`).
 pub const STORAGE_KEY: &str = "mr.text_field";
 
-/// When the native HTML text field and Send button are shown (docs/WEB-PHASE-2.md §3).
+/// How `#field` is presented in the page (Task 129 / step 15).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FieldPresentation {
+    /// Completely hidden (`hidden` attribute); input goes directly through `#term`.
+    Hidden,
+    /// Invisible (`opacity: 0`) overlay placed over the focused text's grid cells
+    /// (phone default: 0 px of flex layout height while keeping native soft keyboard,
+    /// autocorrect, dictation, IME, and Paste callout).
+    Overlay,
+    /// Step 15's visible 52 px row + Send button below `#term` (`mr.text_field=always`).
+    Bar,
+}
+
+impl FieldPresentation {
+    /// Whether the native `<textarea>` / `<input>` participates in input and focus.
+    pub const fn is_active(self) -> bool {
+        !matches!(self, Self::Hidden)
+    }
+
+    /// Whether `#field` occupies a visible flex row below `#term`.
+    pub const fn takes_layout_height(self) -> bool {
+        matches!(self, Self::Bar)
+    }
+}
+
+/// When and how the native HTML text field is shown (docs/WEB-PHASE-2.md §3, Task 129).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum FieldMode {
-    /// Shown when the primary pointer is coarse (`matchMedia("(pointer: coarse)")`).
+    /// On coarse pointers (phones), an invisible overlay over the focused text cells; on
+    /// fine pointers (desktop), hidden.
     #[default]
     Auto,
-    /// Always shown, including on desktop (for CJK/IME input methods).
+    /// Always shows step 15's visible 52 px row and Send button (for desktop IME users /
+    /// fallback).
     Always,
-    /// Never shown, even on coarse pointers.
+    /// Never enabled, even on coarse pointers.
     Never,
 }
 
@@ -52,12 +79,31 @@ impl FieldMode {
         }
     }
 
-    /// Whether the native text field should be visible given `coarse_pointer`.
-    pub const fn visible(self, coarse_pointer: bool) -> bool {
+    /// Presentation of `#field` given `coarse_pointer` and whether the engine-drawn key bar
+    /// is visible.
+    ///
+    /// On a coarse pointer with the key bar disabled (`mr.keybar=never`), falls back to the
+    /// visible [`FieldPresentation::Bar`] so the Send/Submit button stays reachable even
+    /// though soft-keyboard Enter inserts a line break in the composer.
+    pub const fn presentation(
+        self,
+        coarse_pointer: bool,
+        keybar_visible: bool,
+    ) -> FieldPresentation {
         match self {
-            Self::Auto => coarse_pointer,
-            Self::Always => true,
-            Self::Never => false,
+            Self::Auto => {
+                if coarse_pointer {
+                    if keybar_visible {
+                        FieldPresentation::Overlay
+                    } else {
+                        FieldPresentation::Bar
+                    }
+                } else {
+                    FieldPresentation::Hidden
+                }
+            }
+            Self::Always => FieldPresentation::Bar,
+            Self::Never => FieldPresentation::Hidden,
         }
     }
 }
@@ -224,7 +270,7 @@ pub fn route_field_key(
     }
 
     if latch.is_active() {
-        return match latch.apply_keydown(*down) {
+        return match keybar::apply_keydown(latch, *down) {
             Some(ev) => FieldKeyAction::Engine(ev),
             None => FieldKeyAction::Native,
         };
@@ -327,7 +373,7 @@ pub fn beforeinput_action(
     if latch.is_active()
         && matches!(input_type, "insertText" | "insertCompositionText")
         && let Some(text) = data
-        && let Some(key) = latch.apply_text(text)
+        && let Some(key) = keybar::apply_text(latch, text)
     {
         return BeforeInputAction::Key(key);
     }
@@ -431,12 +477,47 @@ mod tests {
         assert_eq!(FieldMode::parse(Some("never")), FieldMode::Never);
         assert_eq!(FieldMode::parse(Some("bogus")), FieldMode::Auto);
 
-        assert!(!FieldMode::Auto.visible(false));
-        assert!(FieldMode::Auto.visible(true));
-        assert!(FieldMode::Always.visible(false));
-        assert!(FieldMode::Always.visible(true));
-        assert!(!FieldMode::Never.visible(false));
-        assert!(!FieldMode::Never.visible(true));
+        assert_eq!(
+            FieldMode::Auto.presentation(false, false),
+            FieldPresentation::Hidden
+        );
+        assert_eq!(
+            FieldMode::Auto.presentation(false, true),
+            FieldPresentation::Hidden
+        );
+        assert_eq!(
+            FieldMode::Auto.presentation(true, true),
+            FieldPresentation::Overlay
+        );
+        assert_eq!(
+            FieldMode::Auto.presentation(true, false),
+            FieldPresentation::Bar
+        );
+        assert_eq!(
+            FieldMode::Always.presentation(false, false),
+            FieldPresentation::Bar
+        );
+        assert_eq!(
+            FieldMode::Always.presentation(true, true),
+            FieldPresentation::Bar
+        );
+        assert_eq!(
+            FieldMode::Never.presentation(false, false),
+            FieldPresentation::Hidden
+        );
+        assert_eq!(
+            FieldMode::Never.presentation(true, false),
+            FieldPresentation::Hidden
+        );
+        assert_eq!(
+            FieldMode::Never.presentation(true, true),
+            FieldPresentation::Hidden
+        );
+        assert!(!FieldPresentation::Hidden.is_active());
+        assert!(FieldPresentation::Overlay.is_active());
+        assert!(FieldPresentation::Bar.is_active());
+        assert!(!FieldPresentation::Overlay.takes_layout_height());
+        assert!(FieldPresentation::Bar.takes_layout_height());
     }
 
     #[test]

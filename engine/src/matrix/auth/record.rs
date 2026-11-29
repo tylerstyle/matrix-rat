@@ -744,6 +744,7 @@ mod tests {
             reauth: true,
             reauth_user: Some("@alice:example.org".to_owned()),
             again: false,
+            copied: false,
         };
         let session = MemoryKv::default();
         reauth_pending.write(&session).unwrap();
@@ -751,7 +752,9 @@ mod tests {
             pending: returned, ..
         } = take_return(
             &session,
+            &MemoryKv::default(),
             Some(zeroize::Zeroizing::new("?code=c&state=S7aTe".to_owned())),
+            0.0,
         )
         else {
             panic!("the re-login under way was not read back");
@@ -897,7 +900,9 @@ mod tests {
             pending: legacy, ..
         } = take_return(
             &session,
+            &MemoryKv::default(),
             Some(zeroize::Zeroizing::new("?code=c&state=S7aTe".to_owned())),
+            0.0,
         )
         else {
             panic!("the legacy re-login under way was not read back");

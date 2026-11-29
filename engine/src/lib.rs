@@ -40,6 +40,7 @@ mod format;
 mod highlight;
 mod images;
 mod input;
+mod keybar;
 mod keymap;
 mod keywords;
 mod lineedit;
@@ -122,6 +123,7 @@ pub mod engine {
         InputEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MediaKeyCode, ModifierKeyCode,
         MouseButton, MouseEvent, MouseEventKind, ShellCommand,
     };
+    pub use crate::keybar::{BarKey, LatchState, ModifierLatch};
     pub use crate::matrix::{
         MatrixEvent, MatrixHandle, Notice, SecretStoreMode, WorkerOptions, spawn_with,
     };

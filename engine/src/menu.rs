@@ -120,6 +120,9 @@ pub enum Run {
     /// The room's notification setting, in its room info.
     Notifications,
     ClearDraft,
+    /// Read text from the browser clipboard (`OsRequest::ReadClipboard`) and paste into
+    /// the composer (browser-only fallback when a platform shows no native Paste callout).
+    Paste,
     /// Ignore the message's sender (`m.ignored_user_list`).
     IgnoreUser,
     /// Remove the message's sender from `m.ignored_user_list`.
@@ -156,7 +159,7 @@ impl std::fmt::Debug for Item {
 }
 
 impl Item {
-    fn new(label: &str, hint: &str, run: Run) -> Self {
+    pub(crate) fn new(label: &str, hint: &str, run: Run) -> Self {
         Self {
             label: label.to_owned(),
             hint: hint.to_owned(),
@@ -897,6 +900,7 @@ pub fn composer_items(
 pub fn filter_for_platform(items: &mut Vec<Item>, platform: Platform) {
     items.retain(|item| match item.run {
         Some(Run::Do(action)) => action.available_on(platform),
+        Some(Run::Paste) => platform.is_browser(),
         None
         | Some(
             Run::CopyPermalink

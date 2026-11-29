@@ -17,6 +17,7 @@ pub mod hit;
 #[cfg(test)]
 mod html_cells;
 mod image;
+mod keybar;
 mod keybinds;
 mod keywords;
 mod menu;
@@ -74,10 +75,41 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         .buffer_mut()
         .set_style(area, app.theme.style(Role::Text));
 
-    let [main, status_area] =
-        Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(area);
-
+    let overlay_open = app.modal.is_some() || app.help_open || app.images.viewer_open();
     let narrow = one_pane(app, area.width);
+    let chat_visible = !app.chat_closed() && (!narrow || app.focus != Pane::Sidebar);
+    let show_keybar = app.key_bar && area.height >= 4;
+    let chat_width = if narrow {
+        area.width
+    } else {
+        let width = app
+            .sidebar
+            .width
+            .clamp(SIDEBAR_MIN, max_sidebar(area.width));
+        area.width.saturating_sub(width)
+    };
+    let chat_fits_keybar = if show_keybar && chat_visible {
+        let main_h = area.height.saturating_sub(1);
+        let bar_h = rooms_bar::height(app, narrow, Rect::new(0, 0, chat_width, main_h));
+        let composer_h = composer::height(app, chat_width);
+        main_h.saturating_sub(bar_h) > composer_h + 1
+    } else {
+        false
+    };
+    // Reserve the row above the status line when no chat composer fits the key bar (room
+    // list, no chat, or a short viewport like landscape + soft keyboard + multi-line draft).
+    // Do not shrink `main` when a popup opens over a chat that fits the bar, so the composer
+    // and timeline do not jump underneath the backdrop.
+    let reserve_bottom_keybar = show_keybar && !chat_fits_keybar;
+    let keybar_above_status = show_keybar && (overlay_open || reserve_bottom_keybar);
+
+    let [main, bottom_keybar_area, status_area] = Layout::vertical([
+        Constraint::Fill(1),
+        Constraint::Length(u16::from(reserve_bottom_keybar)),
+        Constraint::Length(1),
+    ])
+    .areas(area);
+
     let (sidebar_area, chat_area) = if narrow {
         // With no chat open the room list is the one pane there is.
         if app.focus == Pane::Sidebar || app.chat_closed() {
@@ -116,25 +148,79 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             rooms_bar::draw(frame, app, bar_area);
         }
         let composer_height = composer::height(app, area.width);
-        let [timeline_area, composer_area] =
-            Layout::vertical([Constraint::Fill(1), Constraint::Length(composer_height)])
-                .areas(area);
+        let keybar_h = u16::from(chat_fits_keybar && area.height > composer_height + 1);
+        let [timeline_area, keybar_area, composer_area] = Layout::vertical([
+            Constraint::Fill(1),
+            Constraint::Length(keybar_h),
+            Constraint::Length(composer_height),
+        ])
+        .areas(area);
         // The composer first: where its cursor is decides where the completion popup
         // goes over the timeline, and the timeline's pictures keep clear of it.
         composer::draw(frame, app, composer_area);
-        let popup = complete::area(app, area, frame.area(), composer_area.y);
+        let anchor_y = if keybar_h > 0 {
+            keybar_area.y
+        } else {
+            composer_area.y
+        };
+        let popup = complete::area(app, area, frame.area(), anchor_y);
         timeline::draw(frame, app, timeline_area, popup);
-        complete::draw(frame, app, area, composer_area.y);
+        if keybar_h > 0 && !overlay_open {
+            keybar::draw(frame, app, keybar_area);
+        }
+        complete::draw(frame, app, area, anchor_y);
         if let Some(popup_rect) = popup {
             app.images.occlude_avatars(popup_rect);
         }
     }
     status::draw(frame, app, status_area);
-    image::draw_viewer(frame, app, area);
+    let overlay_area = if keybar_above_status {
+        Rect::new(area.x, area.y, area.width, area.height.saturating_sub(2))
+    } else {
+        area
+    };
+    image::draw_viewer(frame, app, overlay_area);
     if app.help_open {
-        help::draw(frame, app, area);
+        help::draw(frame, app, overlay_area);
     }
-    modal::draw(frame, app, area);
+    modal::draw(frame, app, overlay_area);
+    if overlay_open && keybar_above_status {
+        // Cover the status line with the same backdrop as desktop (dimmed and non-live) so
+        // tapping status buttons cannot act under a popup, while keeping the key-bar row
+        // above it bright and tappable.
+        let has_backdrop = app.images.viewer_open()
+            || app.help_open
+            || matches!(
+                &app.modal,
+                Some(modal) if !matches!(modal, crate::modal::Modal::Menu(_))
+            );
+        let dims_backdrop = app.images.viewer_open()
+            || app.help_open
+            || matches!(
+                &app.modal,
+                Some(modal) if !matches!(
+                    modal,
+                    crate::modal::Modal::Menu(_) | crate::modal::Modal::Search(_)
+                )
+            );
+        if dims_backdrop {
+            frame.buffer_mut().set_style(
+                status_area,
+                ratatui::style::Style::new().add_modifier(ratatui::style::Modifier::DIM),
+            );
+        }
+        if has_backdrop {
+            app.hits.add(status_area, HitId::Backdrop);
+        }
+    }
+    if keybar_above_status {
+        let bar_row = if reserve_bottom_keybar {
+            bottom_keybar_area
+        } else {
+            Rect::new(area.x, status_area.y.saturating_sub(1), area.width, 1)
+        };
+        keybar::draw(frame, app, bar_row);
+    }
     image::verify(frame, app);
 }
 
@@ -1881,5 +1967,305 @@ mod tests {
         // back to the off-screen selection.
         let _ = render(&mut app, 100, 10);
         assert!(app.hits.rect_of(HitId::Message(selected)).is_none());
+    }
+
+    #[test]
+    fn phone_keybar_snapshots() {
+        use crate::lineedit::LineEdit;
+        use crate::manage::{InfoPopup, NewPopup, SettingSubview, Stage as NewStage};
+        use crate::matrix::{RoomDetails, RoomSettingsPower, UserMatch};
+        use crate::modal::Modal;
+
+        let mut app = App::demo();
+        app.set_platform(crate::platform::Platform::Browser);
+        app.set_key_bar(true);
+        insta::assert_snapshot!("phone_keybar_chat", render(&mut app, 40, 20));
+        insta::assert_snapshot!("phone_keybar_narrow_36", render(&mut app, 36, 20));
+
+        // Short chat viewport (landscape + keyboard + multi-line draft): key bar does not
+        // fit above the composer and falls back cleanly above the status line (M2).
+        app.composer.set_text("line 1\nline 2\nline 3\nline 4");
+        insta::assert_snapshot!("phone_keybar_short_40x8", render(&mut app, 40, 8));
+        app.composer.take();
+
+        // No-composer view (narrow room list): key bar sits directly above the status line.
+        app.perform(Action::Focus(Pane::Sidebar));
+        insta::assert_snapshot!("phone_keybar_rooms", render(&mut app, 40, 20));
+
+        // Settings overlay (no text focus): key bar sits directly above the status line
+        // with the 9 fixed keys and no Submit button.
+        app.perform(Action::OpenSettings);
+        insta::assert_snapshot!("phone_keybar_settings", render(&mut app, 40, 20));
+        app.modal = None;
+
+        // Narrow 36-col phone with long Submit labels ("Start chat", "Open profile",
+        // "Create local"): Submit shortens to its first word so no key is ever dropped (L2).
+        let start_chat = NewPopup::new(NewStage::Direct);
+        app.modal = Some(Modal::New(Box::new(start_chat)));
+        insta::assert_snapshot!("phone_keybar_long_start_chat_36", render(&mut app, 36, 20));
+
+        let mut open_profile = NewPopup::new(NewStage::Direct);
+        open_profile.user.set("@bo");
+        open_profile.user_results.push(UserMatch {
+            user_id: "@bob:example.org".into(),
+            display_name: Some("Bob".into()),
+            avatar: None,
+        });
+        open_profile.step_user_search(1);
+        app.modal = Some(Modal::New(Box::new(open_profile)));
+        insta::assert_snapshot!(
+            "phone_keybar_long_open_profile_36",
+            render(&mut app, 36, 20)
+        );
+
+        let room = app.rooms[0].clone();
+        let mut info = InfoPopup::new(&room.id, &room.name, room.kind);
+        info.details = Some(RoomDetails {
+            settings_power: RoomSettingsPower {
+                can_aliases: true,
+                ..RoomSettingsPower::default()
+            },
+            ..RoomDetails::default()
+        });
+        info.setting_view = Some(SettingSubview::Addresses {
+            input: LineEdit::new(),
+            focus: 0,
+            selected: 0,
+            confirm_delete: None,
+            error: None,
+            notice: None,
+        });
+        app.modal = Some(Modal::RoomInfo(Box::new(info)));
+        insta::assert_snapshot!(
+            "phone_keybar_long_create_local_36",
+            render(&mut app, 36, 20)
+        );
+    }
+
+    #[test]
+    fn phone_keybar_hits_latch_submit_and_browser_paste() {
+        use crate::input::{MouseButton, MouseEvent, MouseEventKind};
+        use crate::keybar::{BarKey, LatchState};
+        use crate::ui::hit::HitId;
+
+        let click_at = |app: &mut App, x: u16, y: u16| {
+            app.on_event(InputEvent::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: x,
+                row: y,
+                modifiers: KeyModifiers::NONE,
+            }));
+        };
+
+        let mut app = App::demo();
+        app.set_platform(crate::platform::Platform::Browser);
+        app.set_key_bar(true);
+        let _ = render(&mut app, 40, 20);
+
+        // Key bar sits directly above the composer box, and all 10 keys are hittable.
+        let composer_rect = app.hits.rect_of(HitId::Pane(Pane::Composer)).unwrap();
+        let text_rect = app.text_focus_rect().unwrap();
+        assert!(text_rect.1 >= composer_rect.y && text_rect.1 < composer_rect.bottom());
+        for key in BarKey::FIXED.into_iter().chain([BarKey::Submit]) {
+            let r = app
+                .hits
+                .rect_of(HitId::KeyBar(key))
+                .unwrap_or_else(|| panic!("missing HitId::KeyBar({key:?}) at 40 cols"));
+            assert_eq!(
+                r.y + 1,
+                composer_rect.y,
+                "{key:?} should sit directly above the composer box"
+            );
+            assert_eq!(app.key_bar_hit(r.x, r.y), Some(key));
+        }
+
+        // Ctrl cycles Off -> Latched -> Locked -> Off via grid taps.
+        let ctrl_r = app.hits.rect_of(HitId::KeyBar(BarKey::Ctrl)).unwrap();
+        click_at(&mut app, ctrl_r.x, ctrl_r.y);
+        assert_eq!(app.key_bar_latch().ctrl, LatchState::Latched);
+        click_at(&mut app, ctrl_r.x, ctrl_r.y);
+        assert_eq!(app.key_bar_latch().ctrl, LatchState::Locked);
+        click_at(&mut app, ctrl_r.x, ctrl_r.y);
+        assert_eq!(app.key_bar_latch().ctrl, LatchState::Off);
+
+        // Send button submits the composer draft.
+        app.composer.insert("hello phone");
+        let _ = render(&mut app, 40, 20);
+        let send_r = app.hits.rect_of(HitId::KeyBar(BarKey::Submit)).unwrap();
+        click_at(&mut app, send_r.x, send_r.y);
+        assert!(app.composer.is_empty());
+
+        // ☰ opens the command palette, moves key bar above status line with "Run",
+        // keeps composer at the same row (no jump), dims & backdrops the status line (M4),
+        // updates text_focus_rect, and Esc on the key bar closes it.
+        let _ = render(&mut app, 40, 20);
+        let composer_before_popup = app.hits.rect_of(HitId::Pane(Pane::Composer)).unwrap();
+        let pal_r = app.hits.rect_of(HitId::KeyBar(BarKey::Palette)).unwrap();
+        click_at(&mut app, pal_r.x, pal_r.y);
+        assert!(matches!(app.modal, Some(crate::modal::Modal::Palette(_))));
+        {
+            let mut terminal = Terminal::new(TestBackend::new(40, 20)).unwrap();
+            terminal.draw(|frame| super::draw(frame, &mut app)).unwrap();
+            // Status line is dimmed and covered by HitId::Backdrop while a popup is open.
+            assert!(
+                terminal.backend().buffer()[(0, 19)]
+                    .modifier
+                    .contains(ratatui::style::Modifier::DIM),
+                "status line must be dimmed under a popup"
+            );
+            assert_eq!(app.hits.at(35, 19), Some(HitId::Backdrop));
+            // Composer stayed at the exact same y coordinate (no jump).
+            assert_eq!(
+                app.composer_view.area.y,
+                composer_before_popup.y + 1,
+                "composer must not jump when a popup opens"
+            );
+        }
+        let esc_r = app.hits.rect_of(HitId::KeyBar(BarKey::Esc)).unwrap();
+        assert_eq!(
+            esc_r.y, 18,
+            "overlay key bar sits directly above status line"
+        );
+        assert!(app.hits.rect_of(HitId::KeyBar(BarKey::Submit)).is_some());
+        assert!(app.text_focus_rect().is_some());
+
+        // Tapping the status line ("F3 rat-dark") closes the palette via Backdrop and
+        // never cycles the theme underneath (M4).
+        let theme_before = app.theme.name.clone();
+        click_at(&mut app, 35, 19);
+        assert!(
+            app.modal.is_none(),
+            "status-line backdrop tap closes palette"
+        );
+        assert_eq!(
+            app.theme.name, theme_before,
+            "status-line tap under popup must not trigger F3 theme cycle"
+        );
+
+        // With Login open, tapping the status line neither closes Login nor triggers F3.
+        app.modal = Some(crate::modal::Modal::Login(crate::modal::LoginForm::new(
+            None,
+        )));
+        let _ = render(&mut app, 40, 20);
+        assert_eq!(app.hits.at(35, 19), Some(HitId::Backdrop));
+        click_at(&mut app, 35, 19);
+        assert!(matches!(app.modal, Some(crate::modal::Modal::Login(_))));
+        assert_eq!(app.theme.name, theme_before);
+        app.modal = None;
+
+        // Tapping a disabled Submit key does not consume a one-shot Ctrl/Alt latch (N3).
+        let _ = render(&mut app, 40, 20);
+        let ctrl_r = app.hits.rect_of(HitId::KeyBar(BarKey::Ctrl)).unwrap();
+        let send_r = app.hits.rect_of(HitId::KeyBar(BarKey::Submit)).unwrap();
+        click_at(&mut app, ctrl_r.x, ctrl_r.y);
+        assert_eq!(app.key_bar_latch().ctrl, LatchState::Latched);
+        click_at(&mut app, send_r.x, send_r.y);
+        assert_eq!(
+            app.key_bar_latch().ctrl,
+            LatchState::Latched,
+            "disabled Submit must not consume a one-shot Ctrl latch"
+        );
+        app.set_key_bar_latch(crate::keybar::ModifierLatch::default());
+
+        // Submit key is drawn muted when the composer is empty (doing nothing on click)
+        // and highlighted with Pill once there is text to send.
+        {
+            let mut terminal = Terminal::new(TestBackend::new(40, 20)).unwrap();
+            terminal.draw(|frame| super::draw(frame, &mut app)).unwrap();
+            let send_r = app.hits.rect_of(HitId::KeyBar(BarKey::Submit)).unwrap();
+            let send_col = send_r.right().saturating_sub(2);
+            let muted = app.theme.style(crate::theme::Role::Muted);
+            assert_eq!(
+                terminal.backend().buffer()[(send_col, send_r.y)].fg,
+                muted.fg.unwrap()
+            );
+            app.composer.set_text("hi");
+            terminal.draw(|frame| super::draw(frame, &mut app)).unwrap();
+            let send_r = app.hits.rect_of(HitId::KeyBar(BarKey::Submit)).unwrap();
+            let send_col = send_r.right().saturating_sub(2);
+            let pill = app.theme.style(crate::theme::Role::Pill);
+            assert_eq!(
+                terminal.backend().buffer()[(send_col, send_r.y)].bg,
+                pill.bg.unwrap()
+            );
+            app.composer.take();
+        }
+
+        // Releasing a splitter drag over a key-bar cell must not be swallowed (L5).
+        let _ = render(&mut app, 100, 24);
+        let split_r = app.hits.rect_of(HitId::Splitter).unwrap();
+        let kb_r = app.hits.rect_of(HitId::KeyBar(BarKey::Esc)).unwrap();
+        let width_before = app.sidebar.width;
+        click_at(&mut app, split_r.x, split_r.y);
+        app.on_event(InputEvent::Mouse(MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: split_r.x + 4,
+            row: split_r.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        let width_dragged = app.sidebar.width;
+        assert_ne!(
+            width_dragged, width_before,
+            "splitter drag should resize sidebar"
+        );
+        app.on_event(InputEvent::Mouse(MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: kb_r.x,
+            row: kb_r.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        app.on_event(InputEvent::Mouse(MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: split_r.x + 12,
+            row: split_r.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert_eq!(
+            app.sidebar.width, width_dragged,
+            "MouseUp over a key-bar cell must still end a splitter drag"
+        );
+
+        // Composer menu Paste is offered only on coarse-pointer browsers (phones), never on
+        // desktop browsers even when mr.keybar=always (L3).
+        let _ = render(&mut app, 40, 20);
+        let c = app.hits.rect_of(HitId::ComposerText).unwrap();
+        app.on_event(InputEvent::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Right),
+            column: c.x,
+            row: c.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        let has_paste_desktop = matches!(
+            &app.modal,
+            Some(crate::modal::Modal::Menu(m)) if m.items.iter().any(|i| i.label == "Paste")
+        );
+        assert!(
+            !has_paste_desktop,
+            "desktop browser composer menu must not include Paste"
+        );
+        app.modal = None;
+
+        app.set_coarse_pointer(true);
+        let _ = render(&mut app, 40, 20);
+        let c = app.hits.rect_of(HitId::ComposerText).unwrap();
+        app.on_event(InputEvent::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Right),
+            column: c.x,
+            row: c.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        let has_paste_phone = matches!(
+            &app.modal,
+            Some(crate::modal::Modal::Menu(m)) if m.items.iter().any(|i| i.label == "Paste")
+        );
+        assert!(
+            has_paste_phone,
+            "coarse-pointer browser composer menu must include Paste"
+        );
+        app.on_event(key(KeyCode::Enter));
+        assert!(
+            app.take_os_requests()
+                .contains(&crate::app::OsRequest::ReadClipboard)
+        );
     }
 }

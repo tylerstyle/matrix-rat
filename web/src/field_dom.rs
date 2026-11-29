@@ -15,19 +15,21 @@ use web_sys::{
 };
 
 use crate::dom;
-use crate::field::{self, FieldElement, FieldMode, FieldTarget, GestureFocus};
+use crate::field::{self, FieldElement, FieldMode, FieldPresentation, FieldTarget, GestureFocus};
 
-/// Live DOM handles and state for the native text field row.
+/// Live DOM handles and state for the native text field (`Overlay` on phones by default,
+/// or visible `Bar` with `mr.text_field=always`).
 pub(crate) struct TextField {
     container: Element,
     textarea: HtmlTextAreaElement,
     secret: HtmlInputElement,
     send: HtmlButtonElement,
     mode: FieldMode,
-    visible: Cell<bool>,
+    presentation: Cell<FieldPresentation>,
     composing: Cell<bool>,
     last_target: Cell<Option<FieldTarget>>,
     active_kind: Cell<Option<TextKind>>,
+    last_overlay_rect: Cell<Option<(f64, f64, f64, f64)>>,
 }
 
 impl TextField {
@@ -52,10 +54,11 @@ impl TextField {
             secret,
             send,
             mode,
-            visible: Cell::new(false),
+            presentation: Cell::new(FieldPresentation::Hidden),
             composing: Cell::new(false),
             last_target: Cell::new(None),
             active_kind: Cell::new(None),
+            last_overlay_rect: Cell::new(None),
         })
     }
 
@@ -71,8 +74,12 @@ impl TextField {
         &self.send
     }
 
-    pub(crate) fn visible(&self) -> bool {
-        self.visible.get()
+    pub(crate) fn active(&self) -> bool {
+        self.presentation.get().is_active()
+    }
+
+    pub(crate) fn is_overlay(&self) -> bool {
+        self.presentation.get() == FieldPresentation::Overlay
     }
 
     pub(crate) fn is_composing(&self) -> bool {
@@ -87,23 +94,60 @@ impl TextField {
         self.active_kind.get()
     }
 
-    /// Shows or hides `#field` according to `mode` and `coarse_pointer`.
-    /// Returns `true` if visibility changed (caller should dispatch `window` `resize`).
-    pub(crate) fn update_visibility(&self, coarse_pointer: bool) -> bool {
-        let show = self.mode.visible(coarse_pointer);
-        let was_hidden = self.container.has_attribute("hidden");
-        self.visible.set(show);
-        if show && was_hidden {
-            let _ = self.container.remove_attribute("hidden");
-            true
-        } else if !show && !was_hidden {
-            self.wipe_secret();
-            self.blur_active();
-            let _ = self.container.set_attribute("hidden", "");
-            true
-        } else {
-            false
+    /// Updates `#field`'s presentation (`Hidden`, `Overlay`, or visible `Bar`) for
+    /// `coarse_pointer` and `keybar_visible`. Returns `true` when `#field` entered or left
+    /// flex layout height (caller should dispatch `window` `resize`).
+    pub(crate) fn update_visibility(&self, coarse_pointer: bool, keybar_visible: bool) -> bool {
+        let prev = self.presentation.get();
+        let next = self.mode.presentation(coarse_pointer, keybar_visible);
+        self.presentation.set(next);
+        let classes = self.container.class_list();
+        match next {
+            FieldPresentation::Hidden => {
+                self.wipe_secret();
+                self.blur_active();
+                let _ = classes.remove_1("mr-field-overlay");
+                let _ = classes.remove_1("mr-field-focused");
+                let _ = self.container.set_attribute("hidden", "");
+            }
+            FieldPresentation::Overlay => {
+                let _ = self.container.remove_attribute("hidden");
+                let _ = classes.add_1("mr-field-overlay");
+                if self.is_dom_focused() {
+                    let _ = classes.add_1("mr-field-focused");
+                } else {
+                    let _ = classes.remove_1("mr-field-focused");
+                }
+            }
+            FieldPresentation::Bar => {
+                let _ = classes.remove_1("mr-field-overlay");
+                let _ = classes.remove_1("mr-field-focused");
+                let _ = self.container.remove_attribute("hidden");
+            }
         }
+        prev.takes_layout_height() != next.takes_layout_height()
+    }
+
+    /// Toggles `pointer-events` on the invisible phone overlay when `#field-text` or
+    /// `#field-secret` gains or loses DOM focus so native long-press Paste works while
+    /// focused and taps hit `#term` when unfocused.
+    pub(crate) fn set_overlay_focused(&self, focused: bool) {
+        let classes = self.container.class_list();
+        if focused && self.is_overlay() {
+            let _ = classes.add_1("mr-field-focused");
+        } else {
+            let _ = classes.remove_1("mr-field-focused");
+        }
+    }
+
+    /// Moves the invisible phone overlay (`--mr-field-*`) over the focused text's grid
+    /// cells (no-op in `Hidden` or `Bar` mode or when unchanged).
+    pub(crate) fn sync_overlay_rect(&self, rect: (f64, f64, f64, f64)) {
+        if !self.is_overlay() || self.last_overlay_rect.get() == Some(rect) {
+            return;
+        }
+        self.last_overlay_rect.set(Some(rect));
+        dom::apply_field_rect(rect.0, rect.1, rect.2, rect.3);
     }
 
     /// Whether `target` is `#field-text` or `#field-secret`.
@@ -123,7 +167,7 @@ impl TextField {
     /// Reads the current value and UTF-8 grapheme-boundary caret offset from whichever
     /// field control is active.
     pub(crate) fn read_value_and_cursor(&self) -> Option<(String, usize)> {
-        if !self.visible.get() {
+        if !self.active() {
             return None;
         }
         let kind = self.active_kind.get()?;
@@ -172,7 +216,7 @@ impl TextField {
         self.last_target.set(after);
         self.active_kind.set(focus.map(TextFocus::kind));
 
-        if !self.visible.get() {
+        if !self.active() {
             if !matches!(focus.map(TextFocus::kind), Some(TextKind::Secret { .. })) {
                 self.wipe_secret();
             }
@@ -194,12 +238,13 @@ impl TextField {
             if was_dom_focused {
                 self.blur_active();
             }
+            self.set_overlay_focused(false);
             return;
         };
 
         let attrs = field::attrs_for(focus.kind(), focus.enter_hint());
         self.send.set_text_content(Some(focus.submit_label()));
-        self.send.set_disabled(false);
+        self.send.set_disabled(!focus.submit_enabled());
 
         let target_changed =
             before.map(|b| (b.kind, b.label)) != Some((focus.kind(), focus.label()));
@@ -257,6 +302,7 @@ impl TextField {
             if was_dom_focused {
                 self.blur_active();
             }
+            self.set_overlay_focused(false);
             return;
         }
 
@@ -274,6 +320,7 @@ impl TextField {
                 }
             }
         }
+        self.set_overlay_focused(self.is_dom_focused());
     }
 
     /// Wipes any secret value, disables controls, and blurs on `Shell::stop`.
@@ -284,6 +331,7 @@ impl TextField {
         self.secret.set_disabled(true);
         self.send.set_disabled(true);
         self.blur_active();
+        self.set_overlay_focused(false);
     }
 
     fn wipe_secret(&self) {

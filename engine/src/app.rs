@@ -142,6 +142,11 @@ pub enum OsRequest {
         mime: String,
         bytes: Vec<u8>,
     },
+    /// Read plain text from the browser clipboard (`navigator.clipboard.readText()`)
+    /// inside a user gesture (the composer menu's "Paste" entry on mobile browsers that
+    /// show no native callout over the invisible field). The shell delivers the text via
+    /// `InputEvent::Paste` or reports failure via `App::on_paste_failed`.
+    ReadClipboard,
 }
 
 /// Hand-written: a link, a file's path or name, its bytes and a command line are the
@@ -168,6 +173,7 @@ impl std::fmt::Debug for OsRequest {
             Self::Download { bytes, .. } => {
                 return write!(f, "Download({} bytes)", bytes.len());
             }
+            Self::ReadClipboard => "ReadClipboard",
         })
     }
 }
@@ -308,6 +314,14 @@ pub struct App {
     /// A login by the browser can be offered (not on a page on plain http elsewhere than
     /// this machine: see [`Self::set_browser_login_offered`]).
     browser_login: bool,
+    /// Whether the engine draws the one-row phone key bar (`ui::keybar`). Off in the
+    /// terminal and on desktop browsers so their layout stays byte-identical.
+    pub(crate) key_bar: bool,
+    /// Whether the browser reports a coarse primary pointer (phone/tablet touch screen).
+    /// Separate from `key_bar` (which can be forced on desktop via `mr.keybar=always`).
+    pub(crate) coarse_pointer: bool,
+    /// Active `Ctrl`/`Alt` latch state for the phone key bar.
+    pub(crate) key_bar_latch: crate::keybar::ModifierLatch,
     pub(crate) rooms: Vec<Room>,
     pub(crate) active: usize,
     pub(crate) focus: Pane,
@@ -742,6 +756,9 @@ impl App {
         Self {
             platform: crate::platform::Platform::Terminal,
             browser_login: true,
+            key_bar: false,
+            coarse_pointer: false,
+            key_bar_latch: crate::keybar::ModifierLatch::default(),
             rooms: demo_rooms(),
             active: 0,
             focus: Pane::Composer,
@@ -1133,6 +1150,13 @@ impl App {
         self.dirty = true;
     }
 
+    /// The shell could not read text from the clipboard (`OsRequest::ReadClipboard`
+    /// refused or unavailable on plain http).
+    pub fn on_paste_failed(&mut self) {
+        self.show_toast("Could not read clipboard");
+        self.dirty = true;
+    }
+
     /// What the browser says about notifications now (at start, when the window gets
     /// the focus, and as the answer to the permission it was asked for). Only
     /// [`Platform::Browser`](crate::platform::Platform::Browser) asks: what waits to be
@@ -1213,7 +1237,8 @@ impl App {
                 | OsRequest::Navigate(_)
                 | OsRequest::Reload
                 | OsRequest::PickFiles { .. }
-                | OsRequest::Download { .. } => None,
+                | OsRequest::Download { .. }
+                | OsRequest::ReadClipboard => None,
             })
             .collect()
     }
@@ -5440,6 +5465,18 @@ impl App {
         {
             self.clear_held_mic();
         }
+        if let Some(HitId::KeyBar(key)) = hit
+            && matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
+        {
+            if key == crate::keybar::BarKey::Submit && !self.text_submit_enabled() {
+                return;
+            }
+            self.dirty = true;
+            if let Some(event) = self.key_bar_latch.press_bar(key) {
+                self.on_event(event);
+            }
+            return;
+        }
         if self.menu_mouse(&mouse, hit) {
             return;
         }
@@ -5682,7 +5719,7 @@ impl App {
                     Some(HitId::ReminderChoice(row)) => self.click_reminder_choice(row),
                     Some(HitId::ReminderDue) => self.click_due_reminder(),
                     // Between two marks: neither of them, and not the row.
-                    Some(HitId::SavedGap) => {}
+                    Some(HitId::SavedGap | HitId::KeyBar(_)) => {}
                 }
             }
             MouseEventKind::Drag(MouseButton::Left) if self.dragging_splitter => {
