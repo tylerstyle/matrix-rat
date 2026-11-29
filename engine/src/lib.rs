@@ -138,8 +138,9 @@ pub mod engine {
     pub use crate::platform::Platform;
     pub use crate::probes::{NothingHere, Probes};
     // The app's clock, and the timers its shell waits with: a tick for
-    // `App::on_tick`, and the debounce deadlines it gives (`App::search_debounce_deadline`).
-    pub use crate::rt::{MissedTickBehavior, interval, sleep_until};
+    // `App::on_tick`, the debounce deadlines it gives (`App::search_debounce_deadline`),
+    // and bounded waits such as service worker readiness.
+    pub use crate::rt::{MissedTickBehavior, interval, sleep_until, timeout};
     pub use crate::storage::{Aside, Key, Listing, Removal, Storage};
     pub use crate::text::width as display_width;
     pub use crate::theme::{ColorScheme, PageColors};

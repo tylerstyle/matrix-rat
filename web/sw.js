@@ -94,7 +94,6 @@ self.addEventListener("message", (event) => {
     case "activate":
       event.waitUntil(self.skipWaiting());
       break;
-    // Step 18 adds its messages here.
     default:
       break;
   }
@@ -124,8 +123,54 @@ self.addEventListener("fetch", (event) => {
 });
 
 // Notifications while the app is open (docs/WEB-PHASE-2.md §2): a click closes the
-// notification, focuses an open window of this app and tells it which room (or saved
-// reminder) to open. Same-origin windows of this scope only; nothing is logged.
+// notification, probes top-level in-scope windows to find the one owning the live session
+// (opening SCOPE if none owns it, with nothing of the room in the URL), focuses it, and
+// posts the target back to it. Same-origin windows of this scope only; nothing is logged.
+const PROBE_TIMEOUT_MS = 1000;
+const OPEN_POLL_MS = 500;
+const OPEN_WAIT_MS = 20000;
+
+function probeWindow(client, timeoutMs) {
+  return new Promise((resolve) => {
+    let channel;
+    try {
+      channel = new MessageChannel();
+    } catch {
+      resolve({ owns: false, ready: false });
+      return;
+    }
+    let settled = false;
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      channel.port1.onmessage = null;
+      try {
+        channel.port1.close();
+      } catch {
+        // Ignore close errors.
+      }
+      resolve(result);
+    };
+    const timer = setTimeout(() => finish({ owns: false, ready: false }), timeoutMs);
+    channel.port1.onmessage = (ev) => {
+      const d = ev.data;
+      const owns = !!(d && typeof d === "object" && d.owns === true);
+      const ready = owns && d.ready !== false;
+      finish({ owns, ready });
+    };
+    try {
+      client.postMessage({ type: "notice-probe" }, [channel.port2]);
+    } catch {
+      finish({ owns: false, ready: false });
+    }
+  });
+}
+
+function sleepMs(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 self.addEventListener("notificationclick", (event) => {
   event.notification.close();
   const data = event.notification.data;
@@ -141,33 +186,102 @@ self.addEventListener("notificationclick", (event) => {
   };
   event.waitUntil(
     (async () => {
-      const inScope = (list) =>
-        list.filter((client) => {
-          try {
-            return new URL(client.url).origin === self.location.origin && client.url.startsWith(SCOPE);
-          } catch {
-            return false;
-          }
-        });
-      let list = inScope(
-        await self.clients.matchAll({ type: "window", includeUncontrolled: false }),
+      const isTopLevelInScope = (client) => {
+        if (client.frameType !== "top-level") return false;
+        try {
+          return new URL(client.url).origin === self.location.origin && client.url.startsWith(SCOPE);
+        } catch {
+          return false;
+        }
+      };
+
+      const candidates = (
+        await self.clients.matchAll({ type: "window", includeUncontrolled: true })
+      ).filter(isTopLevelInScope);
+
+      const probed = await Promise.all(
+        candidates.map(async (client) => ({
+          client,
+          ...(await probeWindow(client, PROBE_TIMEOUT_MS)),
+        })),
       );
-      if (list.length === 0) {
-        // First visit before reload: the worker is active and showed the notification,
-        // while the page itself is not yet controlled.
-        list = inScope(
-          await self.clients.matchAll({ type: "window", includeUncontrolled: true }),
-        );
+      const owners = probed.filter((entry) => entry.owns);
+      const pick = (entries) =>
+        entries.find((e) => e.client.focused) ??
+        entries.find((e) => e.client.visibilityState === "visible") ??
+        entries[0];
+
+      let chosen = pick(owners);
+
+      if (chosen && !chosen.ready) {
+        // The owning window is still restoring its session; wait until it is ready.
+        const deadline = Date.now() + OPEN_WAIT_MS;
+        let current = chosen.client;
+        while (Date.now() < deadline) {
+          await sleepMs(OPEN_POLL_MS);
+          const refreshed =
+            (typeof self.clients.get === "function"
+              ? await self.clients.get(current.id).catch(() => null)
+              : null) ?? current;
+          if (!refreshed) {
+            chosen = null;
+            break;
+          }
+          current = refreshed;
+          const ans = await probeWindow(current, OPEN_POLL_MS);
+          if (ans.owns && ans.ready) {
+            chosen = { client: current, ...ans };
+            break;
+          }
+        }
+        if (chosen && !chosen.ready) return;
       }
-      const target =
-        list.find((client) => client.focused) ??
-        list.find((client) => client.visibilityState === "visible") ??
-        list[0];
-      if (!target) return;
-      if (typeof target.focus === "function") {
-        await target.focus().catch(() => {});
+
+      if (!chosen) {
+        // No open window owns the live session (tab closed or discarded, or only stopped /
+        // "Use here" / demo / framed tabs exist): open SCOPE cleanly and probe until ready.
+        if (typeof self.clients.openWindow !== "function") return;
+        const opened = await self.clients.openWindow(SCOPE).catch(() => null);
+        if (!opened) return;
+        const deadline = Date.now() + OPEN_WAIT_MS;
+        let current = opened;
+        while (Date.now() < deadline) {
+          const started = Date.now();
+          let target =
+            typeof self.clients.get === "function"
+              ? await self.clients.get(current.id).catch(() => null)
+              : current;
+          if (!target) {
+            // The new window may have navigated and received a fresh client ID.
+            const live = (
+              await self.clients.matchAll({ type: "window", includeUncontrolled: true })
+            ).filter(isTopLevelInScope);
+            const round = await Promise.all(
+              live.map(async (c) => ({ client: c, ...(await probeWindow(c, OPEN_POLL_MS)) })),
+            );
+            const readyOwner = pick(round.filter((e) => e.owns && e.ready));
+            if (readyOwner) {
+              chosen = readyOwner;
+              break;
+            }
+          } else {
+            current = target;
+            const ans = await probeWindow(current, OPEN_POLL_MS);
+            if (ans.owns && ans.ready) {
+              chosen = { client: current, ...ans };
+              break;
+            }
+          }
+          const remaining = OPEN_POLL_MS - (Date.now() - started);
+          if (remaining > 0) await sleepMs(remaining);
+        }
+        if (!chosen) return;
       }
-      target.postMessage(message);
+
+      if (typeof chosen.client.focus === "function") {
+        await chosen.client.focus().catch(() => {});
+      }
+      chosen.client.postMessage(message);
     })(),
   );
 });

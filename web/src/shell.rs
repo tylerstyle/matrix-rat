@@ -304,9 +304,9 @@ pub(crate) enum Work {
     NotificationPermission(NotificationPermission),
     /// The user clicked a browser notification (via `sw.js` or the fallback `Notification`).
     NoticeClick(NoticeClick),
-    /// Notifications could not be shown without an active service worker (reported once).
+    /// Notifications could not be shown (after any worker wait and fallback attempt).
     NotificationFailed {
-        worker_pending: bool,
+        worker_failed: bool,
     },
 }
 
@@ -316,6 +316,7 @@ pub(crate) enum Work {
 struct Effects {
     requests: Vec<OsRequest>,
     notices: Option<ReadyNotices>,
+    open_room: Option<String>,
     copy: Option<String>,
     title: Option<String>,
     quit: bool,
@@ -328,6 +329,7 @@ impl Effects {
         Self {
             requests: app.take_os_requests(),
             notices,
+            open_room: app.open_room_id().map(str::to_owned),
             copy: app.take_pending_copy(),
             title: None,
             quit: app.should_quit(),
@@ -361,6 +363,8 @@ pub(crate) struct Shell {
     armed: Cell<Option<Instant>>,
     /// Visibility setting for the engine-drawn key bar (`auto`, `always`, `never`).
     keybar_mode: KeyBarMode,
+    /// Whether this shell runs the `?demo` room instead of a real Matrix session.
+    demo: bool,
     /// The app quit: the page shows so, and nothing more is done.
     closed: Cell<bool>,
     /// The browser was asked to keep the page's storage (once, at the first login).
@@ -371,6 +375,10 @@ pub(crate) struct Shell {
     files: files_dom::Files,
     /// Once-guards for notification delivery failures.
     notify: RefCell<DeliveryState>,
+    /// Shared fallback notification closures and active fallback handles by opaque tag.
+    notify_dom: RefCell<notify_dom::NotifyDom>,
+    /// Last room ID observed open in the chat pane (for clearing room notifications).
+    last_open_room: RefCell<Option<String>>,
     /// Native HTML text field (`#field-text`, `#field-secret`) and Send button (`#field-send`).
     field: field_dom::TextField,
     /// Browser picture avatar `<canvas>` overlay layer (`#avatars`).
@@ -503,11 +511,14 @@ impl Shell {
             theme_rev: Cell::new(None),
             armed: Cell::new(None),
             keybar_mode,
+            demo,
             closed: Cell::new(false),
             storage_kept: Cell::new(false),
             worker,
             files,
             notify: RefCell::new(DeliveryState::default()),
+            notify_dom: RefCell::new(notify_dom::NotifyDom::default()),
+            last_open_room: RefCell::new(None),
             field,
             avatars: RefCell::new(avatars),
             dpr_watch: listen::DprWatch::default(),
@@ -585,6 +596,20 @@ impl Shell {
         self.closed.get() || STOPPED.load(Ordering::Relaxed)
     }
 
+    /// Whether this shell currently owns a live Matrix session (started, not stopped, not
+    /// `?demo`, not framed). Used to answer `sw.js`'s `notice-probe`.
+    pub(crate) fn owns_session(&self) -> bool {
+        !self.demo && !self.stopped() && self.worker.is_some() && !dom::is_framed()
+    }
+
+    /// Whether the session is ready to act on a clicked notification (room list arrived,
+    /// or on the login screen / logged out).
+    pub(crate) fn notice_click_ready(&self) -> bool {
+        self.app
+            .try_borrow()
+            .is_ok_and(|app| app.notice_click_ready())
+    }
+
     pub(crate) fn files(&self) -> &files_dom::Files {
         &self.files
     }
@@ -605,6 +630,45 @@ impl Shell {
     pub(crate) fn notify_worker_shown(&self) {
         if let Ok(mut state) = self.notify.try_borrow_mut() {
             state.on_worker_shown();
+        }
+    }
+
+    pub(crate) fn register_fallback_notification(
+        self: &Rc<Self>,
+        tag: String,
+        notification: wasm_bindgen::JsValue,
+    ) {
+        if let Ok(mut dom_state) = self.notify_dom.try_borrow_mut() {
+            dom_state.register_fallback(self, tag, notification);
+        }
+    }
+
+    pub(crate) fn remove_fallback_notification(&self, tag: &str, target: &wasm_bindgen::JsValue) {
+        if let Ok(mut dom_state) = self.notify_dom.try_borrow_mut() {
+            dom_state.remove_fallback(tag, target);
+        }
+    }
+
+    pub(crate) fn take_fallback_notification(&self, tag: &str) -> Option<wasm_bindgen::JsValue> {
+        self.notify_dom
+            .try_borrow_mut()
+            .ok()?
+            .take_fallback_for_tag(tag)
+    }
+
+    /// Clears browser notifications for whichever room is currently open in the chat pane
+    /// (called when the tab returns to visibility or focus).
+    pub(crate) fn close_open_room_notifications(self: &Rc<Self>) {
+        if self.stopped() {
+            return;
+        }
+        let open = self
+            .last_open_room
+            .try_borrow()
+            .ok()
+            .and_then(|room| room.clone());
+        if let Some(room_id) = open {
+            notify_dom::close_room_notifications(self, &room_id);
         }
     }
 
@@ -912,8 +976,8 @@ impl Shell {
                             event: click.event,
                         });
                     }
-                    Work::NotificationFailed { worker_pending } => {
-                        app.on_notification_failed(worker_pending);
+                    Work::NotificationFailed { worker_failed } => {
+                        app.on_notification_failed(worker_failed);
                     }
                 }
                 Effects::take(&mut app)
@@ -1127,6 +1191,21 @@ impl Shell {
         if let Some(ready) = effects.notices {
             notify_dom::deliver(self, ready);
         }
+        let opened_now = self
+            .last_open_room
+            .try_borrow_mut()
+            .ok()
+            .and_then(|mut prev| {
+                if *prev != effects.open_room {
+                    *prev = effects.open_room.clone();
+                    effects.open_room
+                } else {
+                    None
+                }
+            });
+        if let Some(room_id) = opened_now {
+            notify_dom::close_room_notifications(self, &room_id);
+        }
         if let Some(text) = effects.copy {
             let weak = Rc::downgrade(self);
             dom::copy(&text, move || {
@@ -1159,6 +1238,9 @@ impl Shell {
         }
         dom::sync_grid_cursor(&mut self.cursor_el.borrow_mut(), None);
         self.dpr_watch.clear();
+        if let Ok(mut notify_dom) = self.notify_dom.try_borrow_mut() {
+            notify_dom.clear();
+        }
         if let Ok(mut avatars) = self.avatars.try_borrow_mut() {
             avatars.clear();
         }

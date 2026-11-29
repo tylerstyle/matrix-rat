@@ -1164,17 +1164,30 @@ impl App {
         self.dirty = true;
     }
 
-    /// The browser could not show a notification without an active service worker (for
-    /// instance Android Chrome, which refuses `new Notification` in a page): reported once
+    /// The browser could not show a notification (either the service worker failed to
+    /// start or this browser does not support notifications without one): reported once
     /// by the shell.
-    pub fn on_notification_failed(&mut self, worker_pending: bool) {
-        let text = if worker_pending {
-            "Notifications need the service worker; reload once ready"
+    pub fn on_notification_failed(&mut self, worker_failed: bool) {
+        let text = if worker_failed {
+            "Notifications could not start the app's worker"
         } else {
             "Notifications are not available in this browser"
         };
         self.show_toast(text);
         self.dirty = true;
+    }
+
+    /// The room currently open in the chat pane, if any (used by the browser shell to
+    /// clear that room's notifications when the user opens it).
+    pub fn open_room_id(&self) -> Option<&str> {
+        self.room().map(|room| room.id.as_str())
+    }
+
+    /// Whether this session is ready to act on a clicked notification (either the room
+    /// list has arrived from store/sync, or the session is on the login screen / logged
+    /// out).
+    pub fn notice_click_ready(&self) -> bool {
+        self.rooms_received || self.logged_out || matches!(self.modal, Some(Modal::Login(_)))
     }
 
     /// The shell could not read text from the clipboard (`OsRequest::ReadClipboard`

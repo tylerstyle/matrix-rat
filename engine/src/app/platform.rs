@@ -1866,7 +1866,7 @@ fn notification_failure_reports_plain_toast() {
     assert!(app.take_dirty());
     assert_eq!(
         toast(&app),
-        Some("Notifications need the service worker; reload once ready")
+        Some("Notifications could not start the app's worker")
     );
     app.on_notification_failed(false);
     assert!(app.take_dirty());

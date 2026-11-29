@@ -307,9 +307,10 @@ open"). The setting's `auto` and `desktop` mean the browser's notifications, `te
 not offered, `off` stays. Permission is asked from a tap ("Allow notifications" in the
 settings), never at start. They are shown with `ServiceWorkerRegistration.showNotification`,
 since Android's Chrome refuses `new Notification` in a page, with the title and text the
-terminal shows (the preview setting holds). A click focuses the app and opens the room (the
-service worker's `notificationclick`, a message to the page, then the path a startup target
-takes). iOS shows them only for the home-screen app and suspends a page soon after it goes
+terminal shows (the preview setting holds). A click probes open top-level windows to find
+the one running the live session (opening the app if none owns it), focuses it, posts the
+target back to the page, and routes through `MatrixEvent::NoticeClicked` (an unknown room
+is never previewed or joined, unlike the startup-target path). iOS shows them only for the
 to the background, so in practice they come on desktops and Android.
 
 **`Storage` in `localStorage`.** The trait is synchronous, as `localStorage` is. Keys:

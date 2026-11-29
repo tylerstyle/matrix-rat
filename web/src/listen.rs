@@ -428,8 +428,11 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
                 touch.borrow_mut().clear();
                 let _ = shell.clear_latched();
                 shell.run(Work::Input(InputEvent::FocusLost));
-            } else if document.has_focus().unwrap_or(false) {
-                shell.run(Work::Input(InputEvent::FocusGained));
+            } else {
+                shell.close_open_room_notifications();
+                if document.has_focus().unwrap_or(false) {
+                    shell.run(Work::Input(InputEvent::FocusGained));
+                }
             }
         }
     })?;
