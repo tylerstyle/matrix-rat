@@ -4520,8 +4520,8 @@ mod tests {
                         )
                     } else if first_line.contains("/messages") {
                         (
-                            "500 Internal Server Error",
-                            r#"{"errcode":"M_UNKNOWN","error":"boom"}"#.to_owned(),
+                            "403 Forbidden",
+                            r#"{"errcode":"M_FORBIDDEN","error":"forbidden"}"#.to_owned(),
                         )
                     } else {
                         ("200 OK", "{}".to_owned())
@@ -4562,6 +4562,7 @@ mod tests {
         let (_ignored_tx, ignored_rx) = watch::channel(IgnoredSet::default());
         let (ev_tx, _ev_rx) = tokio::sync::mpsc::unbounded_channel();
         let progress = Progress::new(&ev_tx, 1);
+        let started = Instant::now();
         let err = archive::archive_at(
             &room,
             Span::Everything,
@@ -4573,6 +4574,11 @@ mod tests {
         )
         .await
         .expect_err("empty cache after first-page failure must error through archive_at");
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "first-page M3 failure test must finish in < 5 s, took {elapsed:?}"
+        );
         assert!(!err.to_string().is_empty());
         assert_eq!(
             std::fs::read_dir(&dir).unwrap().count(),
@@ -6293,6 +6299,185 @@ mod tests {
             "second archive waited too long ({elapsed2:?}, expected ~1 s idle stop, not 5 s)"
         );
 
+        // Archive 3 (`Span::Loaded`): cached UTDs with NO server page fetch must NOT wait
+        // at all (returns far below the 1 s idle timeout, with 0 retries).
+        let t_loaded = Instant::now();
+        let arch_loaded = archive::archive_at(
+            &room_b,
+            Span::Loaded,
+            crate::files::SaveTo::Download,
+            "Missing Backup Keys Room".to_owned(),
+            &ignored_rx,
+            &progress,
+            chrono::Local::now(),
+        )
+        .await
+        .expect("loaded archive");
+        let elapsed_loaded = t_loaded.elapsed();
+        assert!(
+            elapsed_loaded < Duration::from_millis(500),
+            "Span::Loaded must not wait for backup keys (took {elapsed_loaded:?})"
+        );
+        assert_eq!(archive::last_utd_retry_attempts(), 0);
+        let md_loaded = markdown_bytes(&arch_loaded);
+        assert!(
+            md_loaded.contains("*(could not be decrypted)*"),
+            "{md_loaded}"
+        );
+
         let _ = dev_b.matrix_auth().logout().await;
+    }
+
+    /// Server-backed test for Task 150 item 1(e): a room key arriving via to-device
+    /// (`m.room_key`, NOT from key backup) while `archive_at` is waiting on
+    /// `room_keys_received_stream()` wakes the wait early and decrypts the UTD event.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs a local homeserver"]
+    async fn archive_decrypts_utd_from_todevice_key_during_wait() {
+        use matrix_sdk::Client;
+        use matrix_sdk::config::SyncSettings;
+        use matrix_sdk::encryption::{BackupDownloadStrategy, EncryptionSettings};
+        use matrix_sdk::ruma::api::client::room::create_room::v3::Request as CreateRoom;
+        use matrix_sdk::ruma::api::client::uiaa::{
+            AuthData, MatrixUserIdentifier, Password, UserIdentifier,
+        };
+        use matrix_sdk::ruma::events::InitialStateEvent;
+        use matrix_sdk::ruma::events::room::encryption::RoomEncryptionEventContent;
+        use matrix_sdk::ruma::events::room::message::RoomMessageEventContent;
+
+        let homeserver = std::env::var("MATRIX_RAT_TEST_HOMESERVER")
+            .unwrap_or_else(|_| "http://127.0.0.1:6167".into());
+        let reg_token =
+            std::env::var("MATRIX_RAT_TEST_REG_TOKEN").unwrap_or_else(|_| "devtoken".into());
+        let suffix = format!(
+            "todev_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis()
+        );
+        let user_a = format!("usera_{suffix}");
+        let user_b = format!("userb_{suffix}");
+        let password = "pass1234";
+
+        let client_a =
+            register_and_login_test_user(&homeserver, &user_a, password, &reg_token, false).await;
+        client_a.sync_once(SyncSettings::default()).await.unwrap();
+
+        let client_b = Client::builder()
+            .homeserver_url(&homeserver)
+            .with_encryption_settings(EncryptionSettings {
+                backup_download_strategy: BackupDownloadStrategy::AfterDecryptionFailure,
+                ..Default::default()
+            })
+            .build()
+            .await
+            .expect("client B");
+        let _ =
+            register_and_login_test_user(&homeserver, &user_b, password, &reg_token, false).await;
+        client_b
+            .matrix_auth()
+            .login_username(&user_b, password)
+            .initial_device_display_name("todevice B")
+            .send()
+            .await
+            .expect("login B");
+        client_b.sync_once(SyncSettings::default()).await.unwrap();
+        // Enable key backup on B (empty for A's upcoming message) so archive_at waits up to
+        // the idle budget while B receives A's to-device key via sync_once.
+        if let Some(info) = client_b
+            .encryption()
+            .bootstrap_cross_signing(None)
+            .await
+            .err()
+            .and_then(|e| e.as_uiaa_response().cloned())
+        {
+            let uid = client_b.user_id().unwrap().to_string();
+            let mut uiaa = Password::new(
+                UserIdentifier::Matrix(MatrixUserIdentifier::new(uid)),
+                password.into(),
+            );
+            uiaa.session = info.session;
+            client_b
+                .encryption()
+                .bootstrap_cross_signing(Some(AuthData::Password(uiaa)))
+                .await
+                .expect("bootstrap cross-signing B");
+        }
+        let _rk = client_b
+            .encryption()
+            .recovery()
+            .enable()
+            .await
+            .expect("enable backup on B");
+        assert!(client_b.encryption().backups().are_enabled().await);
+
+        let mut create = CreateRoom::new();
+        create.name = Some("ToDevice Key Wait Room".to_owned());
+        create.invite = vec![client_b.user_id().unwrap().to_owned()];
+        create.initial_state = vec![
+            InitialStateEvent::with_empty_state_key(
+                RoomEncryptionEventContent::with_recommended_defaults(),
+            )
+            .to_raw_any(),
+        ];
+        let room_a = client_a.create_room(create).await.expect("create enc room");
+        let room_id = room_a.room_id().to_owned();
+        client_b.sync_once(SyncSettings::default()).await.unwrap();
+        client_b
+            .join_room_by_id(&room_id)
+            .await
+            .expect("B join room");
+        client_b.sync_once(SyncSettings::default()).await.unwrap();
+        client_a.sync_once(SyncSettings::default()).await.unwrap();
+        let room_b = client_b.get_room(&room_id).expect("room on B");
+
+        // A sends an encrypted message; its Megolm session key sits in B's to-device queue
+        // on the server (NOT in B's backup, and NOT yet synced by B).
+        let secret_body = format!("todevice-secret-{suffix}");
+        room_a
+            .send(RoomMessageEventContent::text_plain(&secret_body))
+            .await
+            .expect("A send encrypted msg");
+
+        // Spawn a delayed sync_once on B so the to-device m.room_key arrives DURING archive_at's
+        // wait window (after room_b.messages() has already returned the event as UTD).
+        let sync_client = client_b.clone();
+        let sync_task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let _ = sync_client.sync_once(SyncSettings::default()).await;
+        });
+
+        let (_tx, ignored_rx) = watch::channel(IgnoredSet::default());
+        let (ev_tx, _ev_rx) = tokio::sync::mpsc::unbounded_channel();
+        let progress = Progress::new(&ev_tx, 1);
+
+        let arch = archive::archive_at(
+            &room_b,
+            Span::Everything,
+            crate::files::SaveTo::Download,
+            "ToDevice Key Wait Room".to_owned(),
+            &ignored_rx,
+            &progress,
+            chrono::Local::now(),
+        )
+        .await
+        .expect("archive with to-device key arrival");
+        let _ = sync_task.await;
+
+        let md = markdown_bytes(&arch);
+        assert!(
+            md.contains(&secret_body),
+            "to-device room key arriving during wait must decrypt UTD:\n{md}"
+        );
+        assert!(
+            !md.contains("*(could not be decrypted)*"),
+            "no UTDs should remain after to-device key arrival:\n{md}"
+        );
+        assert_eq!(archive::last_utd_retry_attempts(), 1);
+
+        let _ = client_a.matrix_auth().logout().await;
+        let _ = client_b.matrix_auth().logout().await;
     }
 }

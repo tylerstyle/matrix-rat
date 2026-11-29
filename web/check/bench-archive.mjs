@@ -335,10 +335,23 @@ class Page {
         rafCount: 0,
         maxRafGap: 0,
         lastRaf: performance.now(),
+        timerTicks: 0,
+        maxTimerLateness: 0,
+        expectedTimer: performance.now() + 50,
         peakWasm: 0,
         progressValues: new Set(),
         running: true,
       };
+      window.__benchTimer = setInterval(() => {
+        if (!window.__bench.running) return;
+        const now = performance.now();
+        const late = Math.max(0, now - window.__bench.expectedTimer);
+        if (late > window.__bench.maxTimerLateness) {
+          window.__bench.maxTimerLateness = late;
+        }
+        window.__bench.timerTicks++;
+        window.__bench.expectedTimer = now + 50;
+      }, 50);
       const sampleMem = () => {
         let total = 0;
         for (const m of window.__wasmMemories || []) {
@@ -379,6 +392,7 @@ class Page {
   async stopProbe() {
     return this.eval(`(() => {
       window.__bench.running = false;
+      try { clearInterval(window.__benchTimer); } catch {}
       try { window.__benchObs.disconnect(); } catch {}
       let cur = 0;
       for (const m of window.__wasmMemories || []) {
@@ -393,6 +407,8 @@ class Page {
         totalLongTasks: tasks.length,
         rafCount: window.__bench.rafCount,
         maxRafGapMs: window.__bench.maxRafGap,
+        timerTicks: window.__bench.timerTicks,
+        maxTimerLatenessMs: window.__bench.maxTimerLateness,
         peakWasmMiB: window.__bench.peakWasm / (1024 * 1024),
         afterWasmMiB: cur / (1024 * 1024),
         progressTicks: window.__bench.progressValues.size,
@@ -502,6 +518,8 @@ async function runArchive(page, downloadDir, { spanSteps, rate, label, expectCou
     afterHeapMiB: +afterHeapMiB.toFixed(2),
     rafCount: probe.rafCount,
     maxRafGapMs: +probe.maxRafGapMs.toFixed(1),
+    timerTicks: probe.timerTicks,
+    maxTimerLatenessMs: +probe.maxTimerLatenessMs.toFixed(1),
     progressTicks: probe.progressTicks,
     fileBytes: bytes,
     reportedMsgs,
@@ -633,11 +651,11 @@ try {
   ws.close();
 }
 
-console.log("\n| Run | CPU | Wall (s) | Longest task (ms) | Tasks >= 200ms | Tasks >= 500ms | Wasm MiB (before->peak->after) | JS heap (before->after) | File B (msgs) | rAFs (maxGap ms) | Progress ticks | Open room (before->after) |");
-console.log("| --- | ---: | ---: | ---: | ---: | ---: | --- | --- | --- | --- | ---: | --- |");
+console.log("\n| Run | CPU | Wall (s) | Longest task (ms) | Tasks >= 200ms | Tasks >= 500ms | Max 50ms timer late (ms) | Wasm MiB (before->peak->after) | JS heap (before->after) | File B (msgs) | rAFs (maxGap ms) | Progress ticks | Open room (before->after) |");
+console.log("| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- | --- | --- | ---: | --- |");
 for (const r of results) {
   console.log(
-    `| ${r.label} | ${r.rate}x | ${r.wallSec} | ${r.longestTaskMs} | ${r.tasksGe200} | ${r.tasksGe500} | ${r.beforeWasmMiB}->${r.peakWasmMiB}->${r.afterWasmMiB} | ${r.beforeHeapMiB}->${r.afterHeapMiB} | ${r.fileBytes} (${r.reportedMsgs}) | ${r.rafCount} (${r.maxRafGapMs}) | ${r.progressTicks} | ${r.loadedBefore}->${r.loadedAfter} |`,
+    `| ${r.label} | ${r.rate}x | ${r.wallSec} | ${r.longestTaskMs} | ${r.tasksGe200} | ${r.tasksGe500} | ${r.maxTimerLatenessMs} (${r.timerTicks}) | ${r.beforeWasmMiB}->${r.peakWasmMiB}->${r.afterWasmMiB} | ${r.beforeHeapMiB}->${r.afterHeapMiB} | ${r.fileBytes} (${r.reportedMsgs}) | ${r.rafCount} (${r.maxRafGapMs}) | ${r.progressTicks} | ${r.loadedBefore}->${r.loadedAfter} |`,
   );
 }
 console.log("\nBENCH_ARCHIVE_JSON=" + JSON.stringify({ results, escCancelResult, timelineGrew }));

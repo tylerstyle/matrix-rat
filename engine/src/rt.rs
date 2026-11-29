@@ -133,27 +133,17 @@ mod browser {
         local::interval(period)
     }
 
-    /// Yields a turn to the browser's event loop so painting and user input (such as
-    /// `Esc` cancel) can run between heavy synchronous steps.
+    /// Yields a turn to the browser's event loop so queued timers, network/sync fetch
+    /// callbacks, painting, and user input (such as `Esc` cancel) run fairly between heavy
+    /// synchronous steps.
     ///
-    /// Prefers `scheduler.yield()` when supported, otherwise schedules an unthrottled
-    /// macrotask via `MessageChannel` (avoiding `setTimeout(0)`'s >= 1 s throttling in
-    /// hidden tabs). Falls back to `TimeoutFuture::new(0)` only if neither API exists.
+    /// Schedules an unthrottled macrotask via `MessageChannel` (avoiding both
+    /// `setTimeout(0)`'s >= 1 s throttling in hidden tabs and `scheduler.yield()`
+    /// continuations running ahead of queued timers/fetch callbacks). Falls back to
+    /// `TimeoutFuture::new(0)` only if `MessageChannel` is unavailable.
     pub async fn yield_turn() {
         use wasm_bindgen::JsCast;
         use wasm_bindgen::closure::Closure;
-
-        if let Ok(scheduler) = js_sys::Reflect::get(&js_sys::global(), &"scheduler".into())
-            && !scheduler.is_undefined()
-            && !scheduler.is_null()
-            && let Ok(yield_val) = js_sys::Reflect::get(&scheduler, &"yield".into())
-            && let Ok(yield_fn) = yield_val.dyn_into::<js_sys::Function>()
-            && let Ok(promise_val) = yield_fn.call0(&scheduler)
-            && let Ok(promise) = promise_val.dyn_into::<js_sys::Promise>()
-        {
-            let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
-            return;
-        }
 
         if let Ok(channel) = web_sys::MessageChannel::new() {
             struct PortGuard {

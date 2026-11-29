@@ -15,13 +15,14 @@
 //!   archive finishes or is cancelled.
 //!
 //! On `wasm32` (single-threaded browser page), work yields to the browser event loop via
-//! `Yielder` (backed by `scheduler.yield()` or `MessageChannel`, never throttled
-//! `setTimeout(0)`) whenever [`YIELD_INTERVAL`] (~30 ms) has elapsed since the previous
+//! `Yielder` (backed by `MessageChannel`, never throttled `setTimeout(0)` or
+//! `scheduler.yield()`) whenever [`YIELD_INTERVAL`] (~30 ms) has elapsed since the previous
 //! yield or awaited fetch across paging, UTD decryption retries, deduplication,
-//! aggregation, profile/member loading, message conversion, and writing so progress
-//! paints and `Esc` cancellation stays responsive without hidden-tab throttling stalls.
+//! aggregation, profile/member loading, message conversion, and writing so queued timers,
+//! sync fetches, progress paints, and `Esc` cancellation stay responsive without hidden-tab
+//! throttling stalls.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -57,8 +58,11 @@ use matrix_sdk::ruma::events::{
 use matrix_sdk::ruma::html::{HtmlSanitizerMode, RemoveReplyFallback};
 use matrix_sdk::ruma::room_version_rules::RoomVersionRules;
 use matrix_sdk::ruma::serde::Raw;
-use matrix_sdk::ruma::{MilliSecondsSinceUnixEpoch, OwnedEventId, OwnedUserId, UInt, UserId};
+use matrix_sdk::ruma::{
+    MilliSecondsSinceUnixEpoch, OwnedEventId, OwnedUserId, RoomId, UInt, UserId,
+};
 use matrix_sdk::{Room, check_validity_of_replacement_events};
+use matrix_sdk_base::crypto::store::types::RoomKeyInfo;
 use matrix_sdk_ui::timeline::{MembershipChange, Profile, TimelineDetails, default_event_filter};
 use tokio::sync::watch;
 
@@ -189,20 +193,27 @@ pub(super) async fn archive_at(
     let since = span.since(u64::try_from(now.timestamp_millis()).unwrap_or(0));
     let mut yielder = Yielder::new();
 
-    // Subscribe to per-session backup key arrivals BEFORE paging so `room.messages`'s
-    // `AfterDecryptionFailure` downloads (with SDK dedupe and failures cache) feed this
-    // stream directly. Skip completely when key backups are disabled.
-    let backups = room.client().encryption().backups();
-    let backup_enabled = backups.are_enabled().await;
+    // Always subscribe BEFORE paging so room keys arriving from ANY source (key backup
+    // imports triggered by `room.messages`'s `AfterDecryptionFailure` AND to-device /
+    // forwarded room keys) are observed. Verified in `matrix-sdk =0.20.0`:
+    // `backups::handle_downloaded_room_keys` calls `olm_machine.store().import_room_keys`
+    // -> `CryptoStoreWrapper::save_inbound_group_sessions` -> `room_keys_received_sender`,
+    // and to-device keys go through `CryptoStoreWrapper::save_changes` -> the same sender.
+    let mut key_stream = room
+        .client()
+        .encryption()
+        .room_keys_received_stream()
+        .await
+        .map(Box::pin);
     yielder.reset();
-    let mut key_stream =
-        backup_enabled.then(|| Box::pin(backups.room_keys_for_room_stream(room.room_id())));
     let mut arrived_sessions: HashSet<String> = HashSet::new();
+    let mut stream_lagged = false;
+    let room_id = room.room_id().to_owned();
 
-    let (mut raw_events, cut) = match span {
+    let (mut raw_events, cut, fetched_any_page, last_page_fetch) = match span {
         Span::Loaded => {
             let (events, cut, _counted) = load_cached(room, &rules, progress, &mut yielder).await?;
-            (events, cut)
+            (events, cut, false, None)
         }
         Span::Days(_) | Span::Everything => {
             let fetched = fetch_backward(
@@ -214,25 +225,38 @@ pub(super) async fn archive_at(
                 &mut yielder,
                 || {
                     if let Some(stream) = key_stream.as_mut() {
-                        drain_ready_keys(stream.as_mut(), &mut arrived_sessions);
+                        let _ = drain_ready_keys(
+                            stream.as_mut(),
+                            &room_id,
+                            &mut arrived_sessions,
+                            &mut stream_lagged,
+                        );
                     }
                 },
             )
             .await;
-            resolve_fetched_or_cached(fetched, || async {
+            let fetched_any_page = fetched.fetched_any_page;
+            let last_page_fetch = fetched.last_page_fetch;
+            let (events, cut) = resolve_fetched_or_cached(fetched, || async {
                 load_cached(room, &rules, progress, &mut yielder).await
             })
-            .await?
+            .await?;
+            (events, cut, fetched_any_page, last_page_fetch)
         }
     };
 
-    // Wait (bounded <= 5 s, early stop once all UTD sessions arrived or after ~1 s idle,
-    // Esc-cancellable) and retry ONLY UTD events whose session key actually arrived.
+    // Wait (ONLY when at least one page was fetched from the server and backups are enabled
+    // right now; bounded <= 5 s, stopping early once all needed UTD sessions arrive or after
+    // ~1 s idle measured from the last page fetch, Esc-cancellable) and retry UTD events
+    // whose session key arrived (or all remaining UTDs after a broadcast lag).
     retry_utd_events(
         room,
         &mut raw_events,
+        fetched_any_page,
+        last_page_fetch,
         key_stream.as_mut().map(Pin::as_mut),
         &mut arrived_sessions,
+        &mut stream_lagged,
         &mut yielder,
     )
     .await;
@@ -385,53 +409,63 @@ fn utd_session_id(ev: &TimelineEvent) -> Option<String> {
 }
 
 fn record_room_keys(
-    map: BTreeMap<String, BTreeSet<String>>,
+    room_id: &RoomId,
+    keys: Vec<RoomKeyInfo>,
     arrived: &mut HashSet<String>,
 ) -> usize {
     let mut added = 0usize;
-    for sessions in map.into_values() {
-        for sid in sessions {
-            if arrived.insert(sid) {
-                added += 1;
-            }
+    for info in keys {
+        if info.room_id == room_id && arrived.insert(info.session_id) {
+            added += 1;
         }
     }
     added
 }
 
-fn drain_ready_keys<S, E>(mut stream: Pin<&mut S>, arrived: &mut HashSet<String>) -> usize
+fn drain_ready_keys<S, E>(
+    mut stream: Pin<&mut S>,
+    room_id: &RoomId,
+    arrived: &mut HashSet<String>,
+    lagged: &mut bool,
+) -> usize
 where
-    S: Stream<Item = Result<BTreeMap<String, BTreeSet<String>>, E>>,
+    S: Stream<Item = Result<Vec<RoomKeyInfo>, E>>,
 {
     let mut added = 0usize;
     while let Some(item) = stream.as_mut().next().now_or_never() {
         match item {
-            Some(Ok(map)) => added += record_room_keys(map, arrived),
-            Some(Err(_)) => {}
+            Some(Ok(keys)) => added += record_room_keys(room_id, keys, arrived),
+            Some(Err(_)) => *lagged = true,
             None => break,
         }
     }
     added
 }
 
-/// Waits on `stream` for per-session room keys matching `needed_sessions`, capped at
-/// `max_wait` total and stopping early as soon as every needed session has arrived or no
-/// needed session arrives for `idle_wait`. Yields between rapid stream bursts and honours
-/// task cancellation (`Esc`) at every `.await`.
-async fn wait_for_backup_keys<S, E>(
+/// Waits on `stream` (`room_keys_received_stream`, filtered to `room_id`) for room keys
+/// matching `needed_sessions` from any source (backup downloads or to-device shares),
+/// capped at `max_wait` total and stopping early as soon as every needed session has
+/// arrived or no needed session arrives for `idle_wait` measured from `last_page_fetch`.
+/// Marks `*lagged = true` on broadcast lag so callers fall back to retrying remaining UTDs.
+/// Yields between rapid stream bursts and honours task cancellation (`Esc`) at every `.await`.
+#[allow(clippy::too_many_arguments)]
+async fn wait_for_room_keys<S, E>(
     mut stream: Pin<&mut S>,
+    room_id: &RoomId,
     needed_sessions: &HashSet<String>,
     arrived: &mut HashSet<String>,
+    lagged: &mut bool,
+    last_page_fetch: crate::time::Instant,
     max_wait: Duration,
     idle_wait: Duration,
     yielder: &mut Yielder,
 ) where
-    S: Stream<Item = Result<BTreeMap<String, BTreeSet<String>>, E>>,
+    S: Stream<Item = Result<Vec<RoomKeyInfo>, E>>,
 {
     if needed_sessions.is_empty() {
         return;
     }
-    let _ = drain_ready_keys(stream.as_mut(), arrived);
+    let _ = drain_ready_keys(stream.as_mut(), room_id, arrived, lagged);
     let all_arrived =
         |arrived: &HashSet<String>| needed_sessions.iter().all(|sid| arrived.contains(sid));
     if all_arrived(arrived) {
@@ -439,7 +473,7 @@ async fn wait_for_backup_keys<S, E>(
     }
 
     let started = crate::time::Instant::now();
-    let mut last_activity = started;
+    let mut last_activity = last_page_fetch;
     loop {
         if all_arrived(arrived) {
             break;
@@ -452,7 +486,7 @@ async fn wait_for_backup_keys<S, E>(
         }
         let before_await = crate::time::Instant::now();
         match rt::timeout(step, stream.as_mut().next()).await {
-            Ok(Some(Ok(map))) => {
+            Ok(Some(Ok(keys))) => {
                 if before_await.elapsed() >= Duration::from_millis(1) {
                     yielder.reset();
                 } else {
@@ -462,7 +496,7 @@ async fn wait_for_backup_keys<S, E>(
                     .iter()
                     .filter(|sid| arrived.contains(*sid))
                     .count();
-                let _ = record_room_keys(map, arrived);
+                let _ = record_room_keys(room_id, keys, arrived);
                 let after_needed = needed_sessions
                     .iter()
                     .filter(|sid| arrived.contains(*sid))
@@ -471,7 +505,8 @@ async fn wait_for_backup_keys<S, E>(
                     last_activity = crate::time::Instant::now();
                 }
             }
-            Ok(Some(Err(_lagged))) => {
+            Ok(Some(Err(_lag))) => {
+                *lagged = true;
                 if before_await.elapsed() >= Duration::from_millis(1) {
                     yielder.reset();
                 } else {
@@ -486,12 +521,15 @@ async fn wait_for_backup_keys<S, E>(
     }
 }
 
-/// Selects the indices of UTD events whose `session_id` is in `arrived_sessions`.
+/// Selects the indices of UTD events to retry: every remaining UTD when the key broadcast
+/// stream lagged (so dropped notifications never skip a decryptable event), otherwise ONLY
+/// UTD events whose `session_id` arrived in `arrived_sessions`.
 fn utd_indices_to_retry(
     events: &[TimelineEvent],
     arrived_sessions: &HashSet<String>,
+    lagged: bool,
 ) -> Vec<usize> {
-    if arrived_sessions.is_empty() {
+    if !lagged && arrived_sessions.is_empty() {
         return Vec::new();
     }
     events
@@ -501,52 +539,106 @@ fn utd_indices_to_retry(
             if !ev.kind.is_utd() {
                 return None;
             }
+            if lagged {
+                return Some(idx);
+            }
             let sid = utd_session_id(ev)?;
             arrived_sessions.contains(&sid).then_some(idx)
         })
         .collect()
 }
 
-/// Retries decryption ONLY for UTD events in `events` whose Megolm session key arrived on
-/// the room's backup key stream (triggered per-session by `AfterDecryptionFailure` during
-/// paging). Skipped completely when key backups are disabled (`key_stream` is `None`).
+fn collect_needed_utd_sessions(events: &[TimelineEvent]) -> HashSet<String> {
+    events
+        .iter()
+        .filter(|ev| ev.kind.is_utd())
+        .filter_map(utd_session_id)
+        .collect()
+}
+
+/// Retries decryption for UTD events in `events` whose Megolm session key arrived on
+/// `room_keys_received_stream()` (from either backup downloads or to-device shares),
+/// falling back to retrying all remaining UTDs if the broadcast stream lagged.
+///
+/// Waits ONLY when at least one page was fetched from the server (`fetched_any_page`) and
+/// key backups are enabled after paging (`Span::Loaded` and cache fallbacks never wait).
+#[allow(clippy::too_many_arguments)]
 async fn retry_utd_events<S, E>(
     room: &Room,
     events: &mut [TimelineEvent],
-    key_stream: Option<Pin<&mut S>>,
+    fetched_any_page: bool,
+    last_page_fetch: Option<crate::time::Instant>,
+    mut key_stream: Option<Pin<&mut S>>,
     arrived_sessions: &mut HashSet<String>,
+    stream_lagged: &mut bool,
     yielder: &mut Yielder,
 ) where
-    S: Stream<Item = Result<BTreeMap<String, BTreeSet<String>>, E>>,
+    S: Stream<Item = Result<Vec<RoomKeyInfo>, E>>,
 {
     #[cfg(test)]
     LAST_UTD_RETRY_ATTEMPTS.store(0, Ordering::Relaxed);
 
-    let Some(key_stream) = key_stream else {
-        return;
-    };
-
-    let needed_sessions: HashSet<String> = events
-        .iter()
-        .filter(|ev| ev.kind.is_utd())
-        .filter_map(utd_session_id)
-        .collect();
+    let mut needed_sessions = collect_needed_utd_sessions(events);
     if needed_sessions.is_empty() {
         return;
     }
 
-    wait_for_backup_keys(
-        key_stream,
-        &needed_sessions,
-        arrived_sessions,
-        BACKUP_RETRY_BUDGET,
-        BACKUP_IDLE_TIMEOUT,
-        yielder,
-    )
-    .await;
+    let room_id = room.room_id();
+    if let Some(stream) = key_stream.as_mut() {
+        let _ = drain_ready_keys(stream.as_mut(), room_id, arrived_sessions, stream_lagged);
+    }
 
-    let to_retry = utd_indices_to_retry(events, arrived_sessions);
-    for (step, idx) in to_retry.into_iter().enumerate() {
+    // If the broadcast stream lagged during paging, retry every UTD now so any dropped key
+    // arrival decrypts immediately without waiting unnecessarily.
+    if *stream_lagged {
+        let lagged_indices = utd_indices_to_retry(events, arrived_sessions, true);
+        decrypt_utd_indices(room, events, lagged_indices, yielder).await;
+        needed_sessions = collect_needed_utd_sessions(events);
+        if needed_sessions.is_empty() {
+            return;
+        }
+        *stream_lagged = false;
+    }
+
+    // Wait ONLY if at least one page was fetched from the server (not `Span::Loaded` or the
+    // M3 cache fallback), some needed sessions are still missing, and backups are enabled
+    // right now (re-checked after paging so backups still resuming at start are caught).
+    let missing_any = needed_sessions
+        .iter()
+        .any(|sid| !arrived_sessions.contains(sid));
+    if fetched_any_page
+        && missing_any
+        && let Some(stream) = key_stream
+    {
+        let backup_enabled = room.client().encryption().backups().are_enabled().await;
+        yielder.reset();
+        if backup_enabled {
+            wait_for_room_keys(
+                stream,
+                room_id,
+                &needed_sessions,
+                arrived_sessions,
+                stream_lagged,
+                last_page_fetch.unwrap_or_else(crate::time::Instant::now),
+                BACKUP_RETRY_BUDGET,
+                BACKUP_IDLE_TIMEOUT,
+                yielder,
+            )
+            .await;
+        }
+    }
+
+    let to_retry = utd_indices_to_retry(events, arrived_sessions, *stream_lagged);
+    decrypt_utd_indices(room, events, to_retry, yielder).await;
+}
+
+async fn decrypt_utd_indices(
+    room: &Room,
+    events: &mut [TimelineEvent],
+    indices: Vec<usize>,
+    yielder: &mut Yielder,
+) {
+    for (step, idx) in indices.into_iter().enumerate() {
         if step > 0 && step.is_multiple_of(YIELD_CHECK_STRIDE) {
             yielder.maybe_yield().await;
         }
@@ -659,6 +751,8 @@ struct PagedBackward {
     events: Vec<TimelineEvent>,
     cut: Option<Cut>,
     first_page_failed: bool,
+    fetched_any_page: bool,
+    last_page_fetch: Option<crate::time::Instant>,
 }
 
 /// Pages `room.messages(MessagesOptions::backward())` back to `since` or `most`
@@ -728,6 +822,7 @@ where
     let mut empty_pages = 0usize;
     let mut pages_fetched = 0usize;
     let mut first_page_failed = false;
+    let mut last_page_fetch: Option<crate::time::Instant> = None;
 
     let cut = loop {
         on_progress(counted_ts.len());
@@ -740,6 +835,7 @@ where
             break Some(Cut::LoadFailed);
         };
         pages_fetched += 1;
+        last_page_fetch = Some(crate::time::Instant::now());
 
         if page.chunk.is_empty() {
             empty_pages += 1;
@@ -800,6 +896,8 @@ where
         events: raw,
         cut,
         first_page_failed,
+        fetched_any_page: pages_fetched > 0,
+        last_page_fetch,
     }
 }
 
@@ -910,10 +1008,16 @@ struct StoredEdit {
 struct ValidEdits {
     by_seq: BTreeMap<usize, StoredEdit>,
     seq_by_id: HashMap<OwnedEventId, usize>,
+    #[cfg(test)]
+    lookup_steps: usize,
 }
 
 impl ValidEdits {
     fn insert(&mut self, seq: usize, edit: StoredEdit) {
+        #[cfg(test)]
+        {
+            self.lookup_steps += 1;
+        }
         let id = edit.event_id.clone();
         if let Some(old_seq) = self.seq_by_id.insert(id, seq) {
             self.by_seq.remove(&old_seq);
@@ -922,6 +1026,10 @@ impl ValidEdits {
     }
 
     fn remove_by_id(&mut self, event_id: &OwnedEventId) -> bool {
+        #[cfg(test)]
+        {
+            self.lookup_steps += 1;
+        }
         if let Some(seq) = self.seq_by_id.remove(event_id) {
             self.by_seq.remove(&seq);
             true
@@ -932,6 +1040,58 @@ impl ValidEdits {
 
     fn latest(&self) -> Option<&StoredEdit> {
         self.by_seq.last_key_value().map(|(_, edit)| edit)
+    }
+}
+
+/// Per-target event-ID index (`HashMap` lookup/remove without linear `Vec::retain` scans).
+#[derive(Clone)]
+struct TargetIndex<V> {
+    map: HashMap<OwnedEventId, V>,
+    #[cfg(test)]
+    lookup_steps: usize,
+}
+
+impl<V> Default for TargetIndex<V> {
+    fn default() -> Self {
+        Self {
+            map: HashMap::new(),
+            #[cfg(test)]
+            lookup_steps: 0,
+        }
+    }
+}
+
+impl<V> TargetIndex<V> {
+    fn insert(&mut self, id: OwnedEventId, value: V) -> Option<V> {
+        #[cfg(test)]
+        {
+            self.lookup_steps += 1;
+        }
+        self.map.insert(id, value)
+    }
+
+    fn remove(&mut self, id: &OwnedEventId) -> Option<V> {
+        #[cfg(test)]
+        {
+            self.lookup_steps += 1;
+        }
+        self.map.remove(id)
+    }
+
+    fn values(&self) -> impl Iterator<Item = &V> {
+        self.map.values()
+    }
+
+    fn into_values(self) -> impl Iterator<Item = V> {
+        self.map.into_values()
+    }
+
+    fn extend_from(&mut self, other: Self) {
+        #[cfg(test)]
+        {
+            self.lookup_steps += other.lookup_steps;
+        }
+        self.map.extend(other.map);
     }
 }
 
@@ -949,13 +1109,19 @@ enum AggRefKind {
     PollResponse,
 }
 
-type PollResponseRecord = (OwnedUserId, MilliSecondsSinceUnixEpoch, Vec<String>);
+#[derive(Clone)]
+struct StoredPollResponse {
+    seq: usize,
+    sender: OwnedUserId,
+    timestamp: MilliSecondsSinceUnixEpoch,
+    answers: Vec<String>,
+}
 
 #[derive(Clone)]
 struct AggPoll {
     poll_start: UnstablePollStartContentBlock,
     fallback_text: Option<String>,
-    responses: HashMap<OwnedEventId, PollResponseRecord>,
+    responses: TargetIndex<StoredPollResponse>,
     end_time: Option<MilliSecondsSinceUnixEpoch>,
     has_been_edited: bool,
 }
@@ -965,7 +1131,7 @@ impl AggPoll {
         Self {
             poll_start,
             fallback_text,
-            responses: HashMap::new(),
+            responses: TargetIndex::default(),
             end_time: None,
             has_been_edited: false,
         }
@@ -1010,6 +1176,62 @@ struct AggThreadSummary {
     latest_body: Option<String>,
 }
 
+/// Active reactions on an item with O(1) lookup/insert/remove and exact
+/// `IndexMap::swap_remove` key order matching `matrix-sdk-ui`'s `aggregations.rs`:
+/// removing the last sender of an earlier key moves the last key into its slot.
+#[derive(Default)]
+struct ReactionOrder {
+    entries: Vec<(String, HashSet<OwnedUserId>)>,
+    index_by_key: HashMap<String, usize>,
+    #[cfg(test)]
+    lookup_steps: usize,
+}
+
+impl ReactionOrder {
+    fn add(&mut self, key: &str, sender: &OwnedUserId) {
+        #[cfg(test)]
+        {
+            self.lookup_steps += 1;
+        }
+        if let Some(&pos) = self.index_by_key.get(key) {
+            self.entries[pos].1.insert(sender.clone());
+        } else {
+            let pos = self.entries.len();
+            let mut senders = HashSet::with_capacity(1);
+            senders.insert(sender.clone());
+            self.entries.push((key.to_owned(), senders));
+            self.index_by_key.insert(key.to_owned(), pos);
+        }
+    }
+
+    fn remove(&mut self, key: &str, sender: &UserId) {
+        #[cfg(test)]
+        {
+            self.lookup_steps += 1;
+        }
+        let Some(&pos) = self.index_by_key.get(key) else {
+            return;
+        };
+        let empty = {
+            let senders = &mut self.entries[pos].1;
+            senders.remove(sender);
+            senders.is_empty()
+        };
+        if empty {
+            self.entries.swap_remove(pos);
+            self.index_by_key.remove(key);
+            if let Some((moved_key, _)) = self.entries.get(pos) {
+                self.index_by_key.insert(moved_key.clone(), pos);
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.index_by_key.clear();
+    }
+}
+
 struct AggItem {
     event_id: OwnedEventId,
     sender: OwnedUserId,
@@ -1021,9 +1243,8 @@ struct AggItem {
     unedited_kind: Option<Box<AggKind>>,
     in_reply_to: Option<OwnedEventId>,
     edited: bool,
-    /// Active reactions keyed by emoji/key -> `(first_seen_seq, unique_senders)` so inserts
-    /// and redactions stay O(1) while preserving first-seen key order on conversion.
-    reactions: HashMap<String, (usize, HashSet<OwnedUserId>)>,
+    /// Active reactions in `IndexMap::swap_remove` key order with O(1) updates.
+    reactions: ReactionOrder,
     /// User who deleted this event (from `unsigned.redacted_because.sender` or a live
     /// `m.room.redaction` event), so namesake disambiguation learns their ID as before.
     redacted_by: Option<OwnedUserId>,
@@ -1051,7 +1272,7 @@ impl AggItem {
             unedited_kind: None,
             in_reply_to: None,
             edited: false,
-            reactions: HashMap::new(),
+            reactions: ReactionOrder::default(),
             redacted_by: None,
             thread_summary: None,
         }
@@ -1096,26 +1317,15 @@ impl AggItem {
         }
     }
 
-    fn add_reaction(&mut self, key: &str, sender: &OwnedUserId, seq: usize) {
+    fn add_reaction(&mut self, key: &str, sender: &OwnedUserId) {
         if matches!(self.kind, AggKind::Redacted) {
             return;
         }
-        if let Some((_, senders)) = self.reactions.get_mut(key) {
-            senders.insert(sender.clone());
-        } else {
-            let mut senders = HashSet::with_capacity(1);
-            senders.insert(sender.clone());
-            self.reactions.insert(key.to_owned(), (seq, senders));
-        }
+        self.reactions.add(key, sender);
     }
 
     fn remove_reaction(&mut self, key: &str, sender: &UserId) {
-        if let Some((_, senders)) = self.reactions.get_mut(key) {
-            senders.remove(sender);
-            if senders.is_empty() {
-                self.reactions.remove(key);
-            }
-        }
+        self.reactions.remove(key, sender);
     }
 
     fn redact(&mut self, by: Option<OwnedUserId>) {
@@ -1149,8 +1359,11 @@ impl AggItem {
 struct Aggregated {
     items: Vec<AggItem>,
     index_by_id: HashMap<OwnedEventId, usize>,
+    /// Total per-target lookup/scan steps counted inside the indexed maps (`TargetIndex`,
+    /// `ValidEdits`, `ReactionOrder`) during aggregation. Stays O(N) for indexed lookups and
+    /// would explode to O(N^2) if any per-target `Vec::retain` / `Vec::position` scan returned.
     #[cfg(test)]
-    agg_ops: usize,
+    lookup_steps: usize,
 }
 
 /// Deduplicates `raw_events` by `event_id` keeping the first copy's position and preferring
@@ -1228,15 +1441,14 @@ async fn aggregate_events_with(
     let mut index_by_id: HashMap<OwnedEventId, usize> = HashMap::with_capacity(raw_events.len());
     // Pending edits whose target event has not arrived yet, keyed by edit event ID for
     // O(1) redaction; validated once when target arrives.
-    let mut pending_edits: HashMap<OwnedEventId, HashMap<OwnedEventId, (usize, StoredEdit)>> =
-        HashMap::new();
+    let mut pending_edits: HashMap<OwnedEventId, TargetIndex<(usize, StoredEdit)>> = HashMap::new();
     // Already-validated standalone edits whose target event is in `items`, indexed by
     // chronological sequence and event ID.
     let mut valid_edits: HashMap<OwnedEventId, ValidEdits> = HashMap::new();
     // Already-validated bundled edit per target event.
     let mut valid_bundled_edits: HashMap<OwnedEventId, StoredEdit> = HashMap::new();
     // Active reaction events keyed by target event ID -> reaction event ID for O(1) redaction.
-    let mut reactions_by_target: HashMap<OwnedEventId, HashMap<OwnedEventId, StoredReaction>> =
+    let mut reactions_by_target: HashMap<OwnedEventId, TargetIndex<StoredReaction>> =
         HashMap::new();
     // Reference count of active reaction events per `(target_id, key, sender)` so removing
     // one duplicate reaction never scans the target's other reactions.
@@ -1244,15 +1456,13 @@ async fn aggregate_events_with(
     let mut agg_target: HashMap<OwnedEventId, (OwnedEventId, AggRefKind)> = HashMap::new();
     let mut redacted_ids: HashSet<OwnedEventId> = HashSet::new();
     let mut redacted_by: HashMap<OwnedEventId, OwnedUserId> = HashMap::new();
-    let mut pending_poll_responses: HashMap<
-        OwnedEventId,
-        HashMap<OwnedEventId, PollResponseRecord>,
-    > = HashMap::new();
+    let mut pending_poll_responses: HashMap<OwnedEventId, TargetIndex<StoredPollResponse>> =
+        HashMap::new();
     let mut pending_poll_ends: HashMap<OwnedEventId, MilliSecondsSinceUnixEpoch> = HashMap::new();
     let mut pending_threads: HashMap<OwnedEventId, Vec<(OwnedUserId, Option<String>)>> =
         HashMap::new();
     #[cfg(test)]
-    let mut agg_ops = 0usize;
+    let mut retired_lookup_steps = 0usize;
 
     for (step, ev) in raw_events.into_iter().enumerate() {
         if step > 0 && step.is_multiple_of(YIELD_CHECK_STRIDE) {
@@ -1317,7 +1527,7 @@ async fn aggregate_events_with(
                 let mut ordered: Vec<&StoredReaction> = rxns.values().collect();
                 ordered.sort_unstable_by_key(|r| r.seq);
                 for r in ordered {
-                    item.add_reaction(&r.key, &r.sender, r.seq);
+                    item.add_reaction(&r.key, &r.sender);
                 }
             }
             items.push(item);
@@ -1332,10 +1542,6 @@ async fn aggregate_events_with(
                         .entry(target_id.clone())
                         .or_insert_with(|| sender.clone());
                     if let Some((parent_id, ref_kind)) = agg_target.remove(&target_id) {
-                        #[cfg(test)]
-                        {
-                            agg_ops += 1;
-                        }
                         match ref_kind {
                             AggRefKind::Reaction => {
                                 let removed_rxn = reactions_by_target
@@ -1456,10 +1662,6 @@ async fn aggregate_events_with(
                         let target_id = c.relates_to.event_id;
                         let key = c.relates_to.key;
                         if !redacted_ids.contains(&event_id) {
-                            #[cfg(test)]
-                            {
-                                agg_ops += 1;
-                            }
                             agg_target.insert(
                                 event_id.clone(),
                                 (target_id.clone(), AggRefKind::Reaction),
@@ -1482,7 +1684,7 @@ async fn aggregate_events_with(
                                     .or_insert(0) += 1;
                             }
                             if let Some(&idx) = index_by_id.get(&target_id) {
-                                items[idx].add_reaction(&key, &sender, step);
+                                items[idx].add_reaction(&key, &sender);
                             }
                         }
                     }
@@ -1493,10 +1695,6 @@ async fn aggregate_events_with(
                     }) => {
                         let target_id = re.event_id;
                         if !redacted_ids.contains(&event_id) {
-                            #[cfg(test)]
-                            {
-                                agg_ops += 1;
-                            }
                             let stored = StoredEdit {
                                 event_id: event_id.clone(),
                                 timestamp,
@@ -1536,10 +1734,6 @@ async fn aggregate_events_with(
                     ) => {
                         let target_id = re.relates_to.event_id;
                         if !redacted_ids.contains(&event_id) {
-                            #[cfg(test)]
-                            {
-                                agg_ops += 1;
-                            }
                             let stored = StoredEdit {
                                 event_id: event_id.clone(),
                                 timestamp,
@@ -1577,15 +1771,16 @@ async fn aggregate_events_with(
                     AnyMessageLikeEventContent::UnstablePollResponse(c) => {
                         let target_id = c.relates_to.event_id;
                         if !redacted_ids.contains(&event_id) {
-                            #[cfg(test)]
-                            {
-                                agg_ops += 1;
-                            }
                             agg_target.insert(
                                 event_id.clone(),
                                 (target_id.clone(), AggRefKind::PollResponse),
                             );
-                            let resp = (sender, timestamp, c.poll_response.answers);
+                            let resp = StoredPollResponse {
+                                seq: step,
+                                sender,
+                                timestamp,
+                                answers: c.poll_response.answers,
+                            };
                             if let Some(&idx) = index_by_id.get(&target_id) {
                                 if let AggKind::Poll(poll) = &mut items[idx].kind {
                                     poll.responses.insert(event_id, resp);
@@ -1686,6 +1881,8 @@ async fn aggregate_events_with(
                             &mut agg_target,
                             &mut pending_threads,
                             &mut validate_edit,
+                            #[cfg(test)]
+                            &mut retired_lookup_steps,
                             yielder,
                         )
                         .await;
@@ -1732,6 +1929,8 @@ async fn aggregate_events_with(
                             &mut agg_target,
                             &mut pending_threads,
                             &mut validate_edit,
+                            #[cfg(test)]
+                            &mut retired_lookup_steps,
                             yielder,
                         )
                         .await;
@@ -1757,7 +1956,7 @@ async fn aggregate_events_with(
                         let bundled_thread = extract_bundled_thread_summary(&raw);
                         let mut poll = AggPoll::new(c.poll_start, c.text);
                         if let Some(resps) = pending_poll_responses.remove(&event_id) {
-                            poll.responses.extend(resps);
+                            poll.responses.extend_from(resps);
                         }
                         if let Some(end_ts) = pending_poll_ends.remove(&event_id) {
                             poll.end_time = Some(end_ts);
@@ -1787,6 +1986,8 @@ async fn aggregate_events_with(
                             &mut agg_target,
                             &mut pending_threads,
                             &mut validate_edit,
+                            #[cfg(test)]
+                            &mut retired_lookup_steps,
                             yielder,
                         )
                         .await;
@@ -1835,6 +2036,8 @@ async fn aggregate_events_with(
                             &mut agg_target,
                             &mut pending_threads,
                             &mut validate_edit,
+                            #[cfg(test)]
+                            &mut retired_lookup_steps,
                             yielder,
                         )
                         .await;
@@ -1949,11 +2152,38 @@ async fn aggregate_events_with(
         }
     }
 
+    #[cfg(test)]
+    let lookup_steps = retired_lookup_steps
+        + items
+            .iter()
+            .map(|i| i.reactions.lookup_steps)
+            .sum::<usize>()
+        + items
+            .iter()
+            .filter_map(|i| match &i.kind {
+                AggKind::Poll(p) => Some(p.responses.lookup_steps),
+                _ => None,
+            })
+            .sum::<usize>()
+        + valid_edits.values().map(|v| v.lookup_steps).sum::<usize>()
+        + reactions_by_target
+            .values()
+            .map(|v| v.lookup_steps)
+            .sum::<usize>()
+        + pending_edits
+            .values()
+            .map(|v| v.lookup_steps)
+            .sum::<usize>()
+        + pending_poll_responses
+            .values()
+            .map(|v| v.lookup_steps)
+            .sum::<usize>();
+
     Aggregated {
         items,
         index_by_id,
         #[cfg(test)]
-        agg_ops,
+        lookup_steps,
     }
 }
 
@@ -1964,13 +2194,14 @@ async fn apply_pending_on_insert(
     bundled: Option<StoredEdit>,
     redacted_ids: &HashSet<OwnedEventId>,
     redacted_by: &HashMap<OwnedEventId, OwnedUserId>,
-    reactions_by_target: &HashMap<OwnedEventId, HashMap<OwnedEventId, StoredReaction>>,
-    pending_edits: &mut HashMap<OwnedEventId, HashMap<OwnedEventId, (usize, StoredEdit)>>,
+    reactions_by_target: &HashMap<OwnedEventId, TargetIndex<StoredReaction>>,
+    pending_edits: &mut HashMap<OwnedEventId, TargetIndex<(usize, StoredEdit)>>,
     valid_edits: &mut HashMap<OwnedEventId, ValidEdits>,
     valid_bundled_edits: &mut HashMap<OwnedEventId, StoredEdit>,
     agg_target: &mut HashMap<OwnedEventId, (OwnedEventId, AggRefKind)>,
     pending_threads: &mut HashMap<OwnedEventId, Vec<(OwnedUserId, Option<String>)>>,
     validate_edit: &mut impl FnMut(&AggItem, &StoredEdit) -> bool,
+    #[cfg(test)] retired_lookup_steps: &mut usize,
     yielder: &mut Yielder,
 ) {
     if let Some(replies) = pending_threads.remove(event_id) {
@@ -1979,7 +2210,13 @@ async fn apply_pending_on_insert(
         }
     }
     if redacted_ids.contains(event_id) {
-        pending_edits.remove(event_id);
+        if let Some(pending) = pending_edits.remove(event_id) {
+            #[cfg(test)]
+            {
+                *retired_lookup_steps += pending.lookup_steps;
+            }
+            let _ = pending;
+        }
         item.redact(redacted_by.get(event_id).cloned());
         return;
     }
@@ -1987,10 +2224,14 @@ async fn apply_pending_on_insert(
         let mut ordered: Vec<&StoredReaction> = rxns.values().collect();
         ordered.sort_unstable_by_key(|r| r.seq);
         for r in ordered {
-            item.add_reaction(&r.key, &r.sender, r.seq);
+            item.add_reaction(&r.key, &r.sender);
         }
     }
     if let Some(pending) = pending_edits.remove(event_id) {
+        #[cfg(test)]
+        {
+            *retired_lookup_steps += pending.lookup_steps;
+        }
         let mut ordered: Vec<(usize, StoredEdit)> = pending.into_values().collect();
         ordered.sort_unstable_by_key(|(seq, _)| *seq);
         let mut accepted = Vec::new();
@@ -2316,15 +2557,11 @@ fn convert_agg_item(
     };
 
     if item.is_msg_like() {
-        let mut sorted: Vec<(&String, usize, &HashSet<OwnedUserId>)> = item
+        message.reactions = item
             .reactions
+            .entries
             .iter()
-            .map(|(key, (seq, senders))| (key, *seq, senders))
-            .collect();
-        sorted.sort_unstable_by_key(|&(_, seq, _)| seq);
-        message.reactions = sorted
-            .into_iter()
-            .filter_map(|(key, _, senders)| {
+            .filter_map(|(key, senders)| {
                 let count = senders.iter().filter(|u| !ignored.contains(*u)).count() as u32;
                 let ours = senders.contains(own);
                 (count > 0).then(|| Reaction {
@@ -2520,15 +2757,15 @@ fn convert_agg_item(
         }
 
         AggKind::Poll(poll) => {
+            let mut ordered: Vec<&StoredPollResponse> = poll.responses.values().collect();
+            ordered.sort_unstable_by_key(|r| r.seq);
             let compiled = compile_unstable_poll_results(
                 &poll.poll_start,
-                poll.responses
-                    .values()
-                    .map(|(sender, ts, answers)| PollResponseData {
-                        sender,
-                        origin_server_ts: *ts,
-                        selections: answers,
-                    }),
+                ordered.into_iter().map(|r| PollResponseData {
+                    sender: &r.sender,
+                    origin_server_ts: r.timestamp,
+                    selections: &r.answers,
+                }),
                 poll.end_time,
             );
             let votes: HashMap<String, Vec<OwnedUserId>> = compiled
@@ -3495,137 +3732,278 @@ mod tests {
 
     #[tokio::test]
     async fn reaction_and_edit_redaction_floods_run_linearly() {
-        const N: usize = 25_000;
         let own = user_id!("@alice:example.org");
         let ignored = HashSet::new();
         let profiles = HashMap::new();
         let now = Local::now();
         let mut yielder = Yielder::new();
 
-        // 1. 25,000 reactions + 25,000 redactions (same key + unique keys) on one target.
-        let mut rxn_events = Vec::with_capacity(2 * N + 2);
-        rxn_events.push(plain_ev(msg_json(
-            "$target",
-            "@alice:example.org",
-            AT,
-            "flood target",
-        )));
-        for i in 0..N {
-            let key = if i % 2 == 0 {
-                "👍".to_owned()
-            } else {
-                format!("k{i}")
-            };
-            rxn_events.push(plain_ev(json!({
+        let build_rxn_flood = |n: usize| {
+            let mut evs = Vec::with_capacity(2 * n + 2);
+            evs.push(plain_ev(msg_json(
+                "$target",
+                "@alice:example.org",
+                AT,
+                "flood target",
+            )));
+            for i in 0..n {
+                let key = if i % 2 == 0 {
+                    "👍".to_owned()
+                } else {
+                    format!("k{i}")
+                };
+                evs.push(plain_ev(json!({
+                    "type": "m.reaction",
+                    "event_id": format!("$r_{i}"),
+                    "sender": format!("@u{i}:example.org"),
+                    "origin_server_ts": AT + 1 + i as u64,
+                    "content": { "m.relates_to": { "rel_type": "m.annotation", "event_id": "$target", "key": key } }
+                })));
+            }
+            evs.push(plain_ev(json!({
                 "type": "m.reaction",
-                "event_id": format!("$r_{i}"),
-                "sender": format!("@u{i}:example.org"),
-                "origin_server_ts": AT + 1 + i as u64,
-                "content": { "m.relates_to": { "rel_type": "m.annotation", "event_id": "$target", "key": key } }
+                "event_id": "$r_keep",
+                "sender": "@bob:example.org",
+                "origin_server_ts": AT + 1 + n as u64,
+                "content": { "m.relates_to": { "rel_type": "m.annotation", "event_id": "$target", "key": "⭐" } }
             })));
-        }
-        // Keep one surviving reaction after all N redactions.
-        rxn_events.push(plain_ev(json!({
-            "type": "m.reaction",
-            "event_id": "$r_keep",
-            "sender": "@bob:example.org",
-            "origin_server_ts": AT + 1 + N as u64,
-            "content": { "m.relates_to": { "rel_type": "m.annotation", "event_id": "$target", "key": "⭐" } }
-        })));
-        for i in 0..N {
-            rxn_events.push(plain_ev(json!({
-                "type": "m.room.redaction",
-                "event_id": format!("$red_r_{i}"),
-                "sender": format!("@u{i}:example.org"),
-                "origin_server_ts": AT + 2 + (N + i) as u64,
-                "redacts": format!("$r_{i}"),
-                "content": { "redacts": format!("$r_{i}") }
-            })));
-        }
+            for i in 0..n {
+                evs.push(plain_ev(json!({
+                    "type": "m.room.redaction",
+                    "event_id": format!("$red_r_{i}"),
+                    "sender": format!("@u{i}:example.org"),
+                    "origin_server_ts": AT + 2 + (n + i) as u64,
+                    "redacts": format!("$r_{i}"),
+                    "content": { "redacts": format!("$r_{i}") }
+                })));
+            }
+            evs
+        };
 
-        let agg = aggregate_events(rxn_events, &rules(), &mut yielder).await;
-        assert_eq!(
-            agg.agg_ops,
-            2 * N + 1,
-            "expected strictly O(1) work per reaction/redaction (2*N+1={}), got {}",
-            2 * N + 1,
-            agg.agg_ops
+        let build_edit_flood = |n: usize| {
+            let mut evs = Vec::with_capacity(2 * n + 2);
+            evs.push(plain_ev(msg_json(
+                "$m_edit",
+                "@alice:example.org",
+                AT,
+                "original body",
+            )));
+            evs.push(plain_ev(json!({
+                "type": "m.room.message",
+                "event_id": "$e_keep",
+                "sender": "@alice:example.org",
+                "origin_server_ts": AT + 1,
+                "content": {
+                    "msgtype": "m.text",
+                    "body": "* surviving edit",
+                    "m.new_content": { "msgtype": "m.text", "body": "surviving edit" },
+                    "m.relates_to": { "rel_type": "m.replace", "event_id": "$m_edit" }
+                }
+            })));
+            for i in 0..n {
+                evs.push(plain_ev(json!({
+                    "type": "m.room.message",
+                    "event_id": format!("$e_{i}"),
+                    "sender": "@alice:example.org",
+                    "origin_server_ts": AT + 2 + i as u64,
+                    "content": {
+                        "msgtype": "m.text",
+                        "body": format!("* v{i}"),
+                        "m.new_content": { "msgtype": "m.text", "body": format!("v{i}") },
+                        "m.relates_to": { "rel_type": "m.replace", "event_id": "$m_edit" }
+                    }
+                })));
+            }
+            for i in (0..n).rev() {
+                evs.push(plain_ev(json!({
+                    "type": "m.room.redaction",
+                    "event_id": format!("$red_e_{i}"),
+                    "sender": "@alice:example.org",
+                    "origin_server_ts": AT + 2 + (n + (n - 1 - i)) as u64,
+                    "redacts": format!("$e_{i}"),
+                    "content": { "redacts": format!("$e_{i}") }
+                })));
+            }
+            evs
+        };
+
+        const N_SMALL: usize = 1_000;
+        const N_LARGE: usize = 25_000;
+
+        // 1. Reaction + redaction flood: measure real per-target lookup/scan steps inside
+        //    `TargetIndex` and `ReactionOrder` at 1k vs 25k. Linear scaling gives ratio ~25x
+        //    and exact `2 * (2*N + 1)` steps (whereas quadratic Vec::retain/position scans in
+        //    9375042 would visit ~N*(N+1)/2 > 3e8 entries with ratio ~625x).
+        let rxn_small = aggregate_events(build_rxn_flood(N_SMALL), &rules(), &mut yielder).await;
+        let rxn_large = aggregate_events(build_rxn_flood(N_LARGE), &rules(), &mut yielder).await;
+        assert_eq!(rxn_small.lookup_steps, 2 * (2 * N_SMALL + 1));
+        assert_eq!(rxn_large.lookup_steps, 2 * (2 * N_LARGE + 1));
+        assert!(
+            rxn_large.lookup_steps <= 30 * rxn_small.lookup_steps,
+            "reaction flood must scale linearly (1k={}, 25k={})",
+            rxn_small.lookup_steps,
+            rxn_large.lookup_steps
         );
-        let msgs = build_messages(&agg, &profiles, own, &ignored, &now, &mut yielder).await;
+        let msgs = build_messages(&rxn_large, &profiles, own, &ignored, &now, &mut yielder).await;
         assert_eq!(msgs.len(), 1);
         assert_eq!(msgs[0].reactions.len(), 1);
         assert_eq!(msgs[0].reactions[0].key, "⭐");
         assert_eq!(msgs[0].reactions[0].count, 1);
 
-        // 2. 25,000 valid edits + 25,000 redactions (reverse order so every redaction
-        //    removes the current winning edit) on one target.
-        let mut edit_events = Vec::with_capacity(2 * N + 2);
-        edit_events.push(plain_ev(msg_json(
-            "$m_edit",
-            "@alice:example.org",
-            AT,
-            "original body",
-        )));
-        edit_events.push(plain_ev(json!({
-            "type": "m.room.message",
-            "event_id": "$e_keep",
-            "sender": "@alice:example.org",
-            "origin_server_ts": AT + 1,
-            "content": {
-                "msgtype": "m.text",
-                "body": "* surviving edit",
-                "m.new_content": { "msgtype": "m.text", "body": "surviving edit" },
-                "m.relates_to": { "rel_type": "m.replace", "event_id": "$m_edit" }
-            }
-        })));
-        for i in 0..N {
-            edit_events.push(plain_ev(json!({
-                "type": "m.room.message",
-                "event_id": format!("$e_{i}"),
-                "sender": "@alice:example.org",
-                "origin_server_ts": AT + 2 + i as u64,
-                "content": {
-                    "msgtype": "m.text",
-                    "body": format!("* v{i}"),
-                    "m.new_content": { "msgtype": "m.text", "body": format!("v{i}") },
-                    "m.relates_to": { "rel_type": "m.replace", "event_id": "$m_edit" }
-                }
-            })));
-        }
-        for i in (0..N).rev() {
-            edit_events.push(plain_ev(json!({
-                "type": "m.room.redaction",
-                "event_id": format!("$red_e_{i}"),
-                "sender": "@alice:example.org",
-                "origin_server_ts": AT + 2 + (N + (N - 1 - i)) as u64,
-                "redacts": format!("$e_{i}"),
-                "content": { "redacts": format!("$e_{i}") }
-            })));
-        }
-
+        // 2. Edit + redaction flood (reverse order so every redaction removes the winner):
+        //    exact `2*N + 1` indexed lookup steps in `ValidEdits` and linear 1k -> 25k ratio.
+        let edit_small = aggregate_events(build_edit_flood(N_SMALL), &rules(), &mut yielder).await;
         let mut checks = 0usize;
-        let agg_edits = aggregate_events_with(edit_events, &rules(), &mut yielder, |orig, edit| {
-            checks += 1;
-            default_edit_valid(orig, edit)
-        })
+        let edit_large = aggregate_events_with(
+            build_edit_flood(N_LARGE),
+            &rules(),
+            &mut yielder,
+            |orig, edit| {
+                checks += 1;
+                default_edit_valid(orig, edit)
+            },
+        )
         .await;
-        assert_eq!(checks, N + 1);
-        assert_eq!(
-            agg_edits.agg_ops,
-            2 * N + 1,
-            "expected strictly linear edit+redaction work (2*N+1={}), got {}",
-            2 * N + 1,
-            agg_edits.agg_ops
+        assert_eq!(checks, N_LARGE + 1);
+        assert_eq!(edit_small.lookup_steps, 2 * N_SMALL + 1);
+        assert_eq!(edit_large.lookup_steps, 2 * N_LARGE + 1);
+        assert!(
+            edit_large.lookup_steps <= 30 * edit_small.lookup_steps,
+            "edit flood must scale linearly (1k={}, 25k={})",
+            edit_small.lookup_steps,
+            edit_large.lookup_steps
         );
-        let msgs = build_messages(&agg_edits, &profiles, own, &ignored, &now, &mut yielder).await;
+        let msgs = build_messages(&edit_large, &profiles, own, &ignored, &now, &mut yielder).await;
         assert_eq!(msgs.len(), 1);
         assert_eq!(msgs[0].body, "surviving edit");
         assert!(msgs[0].edited);
     }
 
     #[tokio::test]
-    async fn wait_for_backup_keys_stops_early_and_retries_only_arrived_sessions() {
+    async fn reaction_full_removal_uses_swap_remove_order() {
+        let own = user_id!("@alice:example.org");
+        let ignored = HashSet::new();
+        let profiles = HashMap::new();
+        let now = Local::now();
         let mut yielder = Yielder::new();
+
+        // Add 👍, ❤️, 😂 then redact 👍 -> `IndexMap::swap_remove` moves 😂 into slot 0: [😂, ❤️].
+        let events = vec![
+            plain_ev(msg_json("$m", "@alice:example.org", AT, "hi")),
+            plain_ev(json!({
+                "type": "m.reaction",
+                "event_id": "$r1",
+                "sender": "@bob:example.org",
+                "origin_server_ts": AT + 1,
+                "content": { "m.relates_to": { "rel_type": "m.annotation", "event_id": "$m", "key": "👍" } }
+            })),
+            plain_ev(json!({
+                "type": "m.reaction",
+                "event_id": "$r2",
+                "sender": "@bob:example.org",
+                "origin_server_ts": AT + 2,
+                "content": { "m.relates_to": { "rel_type": "m.annotation", "event_id": "$m", "key": "❤️" } }
+            })),
+            plain_ev(json!({
+                "type": "m.reaction",
+                "event_id": "$r3",
+                "sender": "@bob:example.org",
+                "origin_server_ts": AT + 3,
+                "content": { "m.relates_to": { "rel_type": "m.annotation", "event_id": "$m", "key": "😂" } }
+            })),
+            plain_ev(json!({
+                "type": "m.room.redaction",
+                "event_id": "$red1",
+                "sender": "@bob:example.org",
+                "origin_server_ts": AT + 4,
+                "redacts": "$r1",
+                "content": { "redacts": "$r1" }
+            })),
+        ];
+
+        let agg = aggregate_events(events, &rules(), &mut yielder).await;
+        let msgs = build_messages(&agg, &profiles, own, &ignored, &now, &mut yielder).await;
+        let keys: Vec<&str> = msgs[0].reactions.iter().map(|r| r.key.as_str()).collect();
+        assert_eq!(keys, ["😂", "❤️"]);
+    }
+
+    #[tokio::test]
+    async fn poll_responses_with_equal_timestamps_follow_chronological_seq_deterministically() {
+        let own = user_id!("@alice:example.org");
+        let ignored = HashSet::new();
+        let profiles = HashMap::new();
+        let now = Local::now();
+        let mut yielder = Yielder::new();
+
+        // Run with many distinct event-ID pairs so HashMap iteration order varies across
+        // trials: with equal origin_server_ts, ruma keeps the first response in iterator
+        // order, which must always be the chronologically earlier `seq` ("opt-a").
+        for trial in 0..20 {
+            let events = vec![
+                plain_ev(json!({
+                    "type": "org.matrix.msc3381.poll.start",
+                    "event_id": "$poll",
+                    "sender": "@alice:example.org",
+                    "origin_server_ts": AT,
+                    "content": {
+                        "org.matrix.msc3381.poll.start": {
+                            "question": { "org.matrix.msc1767.text": "Lunch?" },
+                            "kind": "org.matrix.msc3381.poll.disclosed",
+                            "max_selections": 1,
+                            "answers": [
+                                { "id": "opt-a", "org.matrix.msc1767.text": "Pizza" },
+                                { "id": "opt-b", "org.matrix.msc1767.text": "Tacos" }
+                            ]
+                        }
+                    }
+                })),
+                plain_ev(json!({
+                    "type": "org.matrix.msc3381.poll.response",
+                    "event_id": format!("$vote_first_{trial}_zzz"),
+                    "sender": "@bob:example.org",
+                    "origin_server_ts": AT + 100,
+                    "content": {
+                        "m.relates_to": { "rel_type": "m.reference", "event_id": "$poll" },
+                        "org.matrix.msc3381.poll.response": { "answers": ["opt-a"] }
+                    }
+                })),
+                plain_ev(json!({
+                    "type": "org.matrix.msc3381.poll.response",
+                    "event_id": format!("$vote_second_{trial}_aaa"),
+                    "sender": "@bob:example.org",
+                    "origin_server_ts": AT + 100,
+                    "content": {
+                        "m.relates_to": { "rel_type": "m.reference", "event_id": "$poll" },
+                        "org.matrix.msc3381.poll.response": { "answers": ["opt-b"] }
+                    }
+                })),
+            ];
+            let agg = aggregate_events(events, &rules(), &mut yielder).await;
+            let msgs = build_messages(&agg, &profiles, own, &ignored, &now, &mut yielder).await;
+            let poll = msgs[0].poll.as_ref().expect("poll message");
+            assert_eq!(
+                poll.answers[0].votes, 1,
+                "trial {trial}: chronologically first equal-ts response must win deterministically"
+            );
+            assert_eq!(poll.answers[1].votes, 0, "trial {trial}");
+        }
+    }
+
+    #[tokio::test]
+    async fn wait_for_room_keys_handles_lag_idle_from_last_fetch_no_wait_and_room_filter() {
+        use matrix_sdk_base::crypto::types::EventEncryptionAlgorithm;
+        use matrix_sdk_base::crypto::vodozemac::Curve25519PublicKey;
+
+        let mut yielder = Yielder::new();
+        let target_room = matrix_sdk::ruma::room_id!("!target:example.org");
+        let other_room = matrix_sdk::ruma::room_id!("!other:example.org");
+        let sender_key = Curve25519PublicKey::from_bytes([7u8; 32]);
+        let key_info = |room_id: &RoomId, sid: &str| RoomKeyInfo {
+            algorithm: EventEncryptionAlgorithm::MegolmV1AesSha2,
+            room_id: room_id.to_owned(),
+            sender_key,
+            session_id: sid.to_owned(),
+        };
         let make_utd = |id: &str, sid: &str| {
             let raw: Raw<AnySyncTimelineEvent> = serde_json::from_value(json!({
                 "type": "m.room.encrypted",
@@ -3651,20 +4029,28 @@ mod tests {
                 },
             )
         };
+        let evs = vec![
+            make_utd("$u1", "missing-sess"),
+            make_utd("$u2", "arrived-sess"),
+        ];
 
-        // 1. Missing keys: stops at idle_wait (far below max_wait) and retries 0 UTDs.
-        let (_tx1, mut rx1) = tokio::sync::mpsc::unbounded_channel::<
-            Result<BTreeMap<String, BTreeSet<String>>, ()>,
-        >();
+        // 1. Missing keys: keys for ANOTHER room are ignored and do NOT reset the idle timer;
+        //    stops at idle_wait (far below max_wait) and retries 0 UTDs.
+        let (tx1, mut rx1) = tokio::sync::mpsc::unbounded_channel::<Result<Vec<RoomKeyInfo>, ()>>();
         let stream1 = futures::stream::poll_fn(move |cx| rx1.poll_recv(cx));
         futures::pin_mut!(stream1);
+        let _ = tx1.send(Ok(vec![key_info(other_room, "missing-sess")]));
         let needed1: HashSet<String> = ["missing-sess".to_owned()].into_iter().collect();
         let mut arrived1 = HashSet::new();
+        let mut lagged1 = false;
         let t0 = crate::time::Instant::now();
-        wait_for_backup_keys(
+        wait_for_room_keys(
             stream1,
+            target_room,
             &needed1,
             &mut arrived1,
+            &mut lagged1,
+            t0,
             Duration::from_secs(5),
             Duration::from_millis(80),
             &mut yielder,
@@ -3676,36 +4062,99 @@ mod tests {
             "missing key must stop at idle_wait, not 5 s (took {elapsed1:?})"
         );
         assert!(arrived1.is_empty());
-        let evs = vec![
-            make_utd("$u1", "missing-sess"),
-            make_utd("$u2", "arrived-sess"),
-        ];
-        assert!(utd_indices_to_retry(&evs, &arrived1).is_empty());
+        assert!(!lagged1);
+        assert!(utd_indices_to_retry(&evs, &arrived1, lagged1).is_empty());
 
-        // 2. Arrived key: stops immediately once needed session arrives (well before idle_wait)
-        //    and selects ONLY the UTD whose session arrived.
-        let (tx2, mut rx2) = tokio::sync::mpsc::unbounded_channel::<
-            Result<BTreeMap<String, BTreeSet<String>>, ()>,
-        >();
+        // 2. (a) Broadcast lag: stream yields Err(()) without delivering the session ID ->
+        //    `lagged` becomes true and `utd_indices_to_retry` falls back to ALL UTDs.
+        let (tx_lag, mut rx_lag) =
+            tokio::sync::mpsc::unbounded_channel::<Result<Vec<RoomKeyInfo>, ()>>();
+        let stream_lag = futures::stream::poll_fn(move |cx| rx_lag.poll_recv(cx));
+        futures::pin_mut!(stream_lag);
+        let _ = tx_lag.send(Err(()));
+        drop(tx_lag);
+        let mut arrived_lag = HashSet::new();
+        let mut lagged = false;
+        wait_for_room_keys(
+            stream_lag,
+            target_room,
+            &needed1,
+            &mut arrived_lag,
+            &mut lagged,
+            crate::time::Instant::now(),
+            Duration::from_secs(5),
+            Duration::from_millis(80),
+            &mut yielder,
+        )
+        .await;
+        assert!(lagged, "Lagged stream error must flip lagged=true");
+        assert_eq!(utd_indices_to_retry(&evs, &arrived_lag, lagged), vec![0, 1]);
+
+        // 3. (b) Idle clock starts at `last_page_fetch`: if `last_page_fetch` is already
+        //    older than `idle_wait`, `wait_for_room_keys` returns immediately (0 wait).
+        let (_tx_old, mut rx_old) =
+            tokio::sync::mpsc::unbounded_channel::<Result<Vec<RoomKeyInfo>, ()>>();
+        let stream_old = futures::stream::poll_fn(move |cx| rx_old.poll_recv(cx));
+        futures::pin_mut!(stream_old);
+        let old_fetch = crate::time::Instant::now();
+        tokio::time::sleep(Duration::from_millis(90)).await;
+        let mut arrived_old = HashSet::new();
+        let mut lagged_old = false;
+        let t_old = crate::time::Instant::now();
+        wait_for_room_keys(
+            stream_old,
+            target_room,
+            &needed1,
+            &mut arrived_old,
+            &mut lagged_old,
+            old_fetch,
+            Duration::from_secs(5),
+            Duration::from_millis(60),
+            &mut yielder,
+        )
+        .await;
+        assert!(
+            t_old.elapsed() < Duration::from_millis(40),
+            "expired idle window from last_page_fetch must return immediately (took {:?})",
+            t_old.elapsed()
+        );
+
+        // 4. (c) M3 fallback (`first_page_failed`) sets `fetched_any_page = false` so no
+        //    server-key wait is triggered at all.
+        let failed = page_backward_from(
+            &rules(),
+            100,
+            None,
+            &mut yielder,
+            |_| {},
+            |_, _| async { None },
+        )
+        .await;
+        assert!(failed.first_page_failed);
+        assert!(!failed.fetched_any_page);
+        assert!(failed.last_page_fetch.is_none());
+
+        // 5. (e) Arrived key for `target_room` (backup OR to-device): stops immediately well
+        //    before idle_wait and selects ONLY the UTD whose session arrived.
+        let (tx2, mut rx2) = tokio::sync::mpsc::unbounded_channel::<Result<Vec<RoomKeyInfo>, ()>>();
         let stream2 = futures::stream::poll_fn(move |cx| rx2.poll_recv(cx));
         futures::pin_mut!(stream2);
+        let info2 = key_info(target_room, "arrived-sess");
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(20)).await;
-            let _ = tx2.send(Err(())); // simulate Lagged error without crashing
-            let mut m = BTreeMap::new();
-            m.insert(
-                "sender_key".to_owned(),
-                ["arrived-sess".to_owned()].into_iter().collect(),
-            );
-            let _ = tx2.send(Ok(m));
+            let _ = tx2.send(Ok(vec![info2]));
         });
         let needed2: HashSet<String> = ["arrived-sess".to_owned()].into_iter().collect();
         let mut arrived2 = HashSet::new();
+        let mut lagged2 = false;
         let t1 = crate::time::Instant::now();
-        wait_for_backup_keys(
+        wait_for_room_keys(
             stream2,
+            target_room,
             &needed2,
             &mut arrived2,
+            &mut lagged2,
+            t1,
             Duration::from_secs(5),
             Duration::from_secs(1),
             &mut yielder,
@@ -3715,7 +4164,8 @@ mod tests {
             t1.elapsed() < Duration::from_millis(400),
             "must stop immediately once all needed sessions arrive"
         );
-        assert_eq!(utd_indices_to_retry(&evs, &arrived2), vec![1]);
+        assert!(!lagged2);
+        assert_eq!(utd_indices_to_retry(&evs, &arrived2, lagged2), vec![1]);
     }
 
     #[tokio::test]

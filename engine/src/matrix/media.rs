@@ -450,8 +450,9 @@ where
     F: FnOnce() -> Result<Decoded, String>,
 {
     let _permit = decode_slot.acquire().await.map_err(|_| FAILED.to_owned())?;
-    // Yield a macrotask (`setTimeout(0)`) so the browser can paint and process input
-    // between decodes when multiple thumbnails arrive together or from IndexedDB.
+    // Yield a macrotask (`MessageChannel`, with `setTimeout(0)` fallback) so the browser
+    // can paint, process input, and run queued timers/fetches between decodes when
+    // multiple thumbnails arrive together or from IndexedDB.
     rt::yield_turn().await;
     f()
 }
