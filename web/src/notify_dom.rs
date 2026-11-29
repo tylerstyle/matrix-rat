@@ -16,8 +16,9 @@
 //! per notification).
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::rc::{Rc, Weak};
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use js_sys::{Array, Function, Object, Promise, Reflect};
@@ -31,27 +32,36 @@ use crate::notify::{
     self, NOTICE_KEY_BYTES, NOTICE_KEY_STORAGE, NoticeData, NoticeKeyStore, PreparedNotice,
     StorageRead,
 };
-use crate::shell::{self, Shell, Work};
+use crate::shell::{self, STOPPED, Shell, Work};
 use crate::{dom, service_worker};
 
 thread_local! {
     /// Per-tab resolver for `mr.notice_key` (reads storage first; uses in-tab cache only
     /// when storage is refused; cleared on `LoggedOut` / `NeedLogin` / shell stop).
     static NOTICE_KEY_STORE: RefCell<NoticeKeyStore> = RefCell::new(NoticeKeyStore::default());
-    /// Live shell attached to this page, if one is running. While `None` (during early
-    /// start, waiting on `mr.page` lock, sitting on "Open elsewhere / Use here", or after
-    /// `Shell::stop`), the page-wide `serviceWorker` listener still answers `notice-probe`
-    /// with `{ owns: false, ready: false }` immediately so `sw.js` never mistakes a
-    /// non-owning page for a frozen owner.
+    /// Live shell attached to this page, if one is running. While `None`, the page-wide
+    /// `serviceWorker` listener still answers `notice-probe` immediately: with
+    /// `{ owns: false, ready: false, pending: true }` while startup/lock/takeover has not
+    /// yet decided ownership, and `{ owns: false, ready: false, pending: false }` for
+    /// `?demo`, "Open elsewhere / Use here", or stopped pages.
     static ACTIVE_SHELL: RefCell<Option<Weak<Shell>>> = const { RefCell::new(None) };
+    /// `true` from `start()` (non-demo) or "Use here" click until this page either attaches
+    /// a shell or learns it will not own the session (lock held elsewhere / stopped).
+    static OWNERSHIP_PENDING: Cell<bool> = const { Cell::new(false) };
     /// Guard so the single page-wide `navigator.serviceWorker` `message` listener is
     /// installed once from `start.rs`.
     static WORKER_LISTENER_INSTALLED: Cell<bool> = const { Cell::new(false) };
 }
 
+/// Marks whether this page is still deciding session ownership (fonts, Web Locks, waiting
+/// for a previous page's worker, or `Shell::start` before `attach_shell`).
+pub(crate) fn set_ownership_pending(pending: bool) {
+    OWNERSHIP_PENDING.set(pending);
+}
+
 /// Installs the page-wide `navigator.serviceWorker` `message` listener once, before fonts
 /// or Web Locks, so even pages without a running shell ("Use here" / starting / stopped)
-/// answer `notice-probe` immediately with `{ owns: false, ready: false }`.
+/// answer `notice-probe` immediately instead of timing out.
 pub(crate) fn install_worker_message_listener() {
     if WORKER_LISTENER_INSTALLED.replace(true) {
         return;
@@ -75,6 +85,7 @@ pub(crate) fn install_worker_message_listener() {
 /// Attaches the active `Shell` to the page-wide `serviceWorker` listener.
 pub(crate) fn attach_shell(shell: &Rc<Shell>) {
     install_worker_message_listener();
+    OWNERSHIP_PENDING.set(false);
     ACTIVE_SHELL.with(|slot| {
         if let Ok(mut slot) = slot.try_borrow_mut() {
             *slot = Some(Rc::downgrade(shell));
@@ -83,8 +94,9 @@ pub(crate) fn attach_shell(shell: &Rc<Shell>) {
 }
 
 /// Detaches the active `Shell` when it stops (the listener stays alive and answers
-/// `{ owns: false, ready: false }`).
+/// `{ owns: false, ready: false, pending: false }`).
 pub(crate) fn detach_shell() {
+    OWNERSHIP_PENDING.set(false);
     ACTIVE_SHELL.with(|slot| {
         if let Ok(mut slot) = slot.try_borrow_mut() {
             *slot = None;
@@ -155,6 +167,10 @@ fn get_or_create_notice_key() -> Option<[u8; NOTICE_KEY_BYTES]> {
 /// worker is still installing (e.g. Android Chrome's first visit).
 const WORKER_READY_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Maximum untagged fallback `Notification` handles kept when `crypto.getRandomValues`
+/// is unavailable; older ones are closed so the queue never grows without bound.
+const MAX_FALLBACK_UNTAGGED: usize = 20;
+
 /// Per-shell DOM state for fallback `Notification` instances: one shared click handler,
 /// one shared close handler, and active fallback handles keyed by opaque tag so nothing
 /// grows per notification and every closure drops cleanly when the shell stops.
@@ -163,7 +179,7 @@ pub(crate) struct NotifyDom {
     on_click: Option<Closure<dyn FnMut(JsValue)>>,
     on_close: Option<Closure<dyn FnMut(JsValue)>>,
     fallback_by_tag: HashMap<String, JsValue>,
-    fallback_untagged: Vec<JsValue>,
+    fallback_untagged: VecDeque<JsValue>,
 }
 
 impl NotifyDom {
@@ -233,7 +249,13 @@ impl NotifyDom {
                 detach_handlers(&prev);
             }
         } else {
-            self.fallback_untagged.push(notification.clone());
+            while self.fallback_untagged.len() >= MAX_FALLBACK_UNTAGGED {
+                if let Some(oldest) = self.fallback_untagged.pop_front() {
+                    detach_handlers(&oldest);
+                    close_notification(&oldest);
+                }
+            }
+            self.fallback_untagged.push_back(notification.clone());
         }
         if let Some(handler) = &self.on_click {
             let _ = Reflect::set(
@@ -452,8 +474,10 @@ fn reply_to_probe(shell: Option<&Rc<Shell>>, event: &MessageEvent) {
         return;
     };
     let reply = Object::new();
-    let owns = shell.is_some_and(|s| s.owns_session());
+    let stopped = STOPPED.load(Ordering::Relaxed);
+    let owns = !stopped && shell.is_some_and(|s| s.owns_session());
     let ready = owns && shell.is_some_and(|s| s.notice_click_ready());
+    let pending = !stopped && !owns && OWNERSHIP_PENDING.get();
     let _ = Reflect::set(
         &reply,
         &JsValue::from_str("owns"),
@@ -463,6 +487,11 @@ fn reply_to_probe(shell: Option<&Rc<Shell>>, event: &MessageEvent) {
         &reply,
         &JsValue::from_str("ready"),
         &JsValue::from_bool(ready),
+    );
+    let _ = Reflect::set(
+        &reply,
+        &JsValue::from_str("pending"),
+        &JsValue::from_bool(pending),
     );
     let _ = post.call1(&port, &reply);
 }

@@ -3394,8 +3394,132 @@ if (sessionUrl && part("session")) {
                 staleUseHereClicks2 === 0,
               `scopeOnly=${scopeOnly}, actions(focus=${owClick?.focusCalls},open=${owClick?.openWindowCalls}), nativeOpenWindow=${owInfo.native}, openedRoom=${openedRoomAfterBoot}, staleClicks=${staleUseHereClicks2}`,
             );
+          } finally {
+            if (openedByTest) {
+              await openedByTest.close().catch(() => {});
+              openedByTest = null;
+            }
+          }
+
+          // Starting owner held before attach_shell (Task 157 item 1): open a fresh session
+          // tab and hold its first `mr.page` lock request (after start.rs installs the early
+          // listener with `pending: true`, before `attach_shell()`). Even with a focused
+          // "Use here" tab in front, sw.js must NOT call `openWindow()`, must focus ONLY the
+          // pending owner, wait through `pending: true`, and deliver the click once ready.
+          let startingTab = null;
+          try {
+            startingTab = await Page.open("notify-starting", null, 1280, 800, "dark", page.context, false);
+            await startingTab.cmd("Page.addScriptToEvaluateOnNewDocument", {
+              source: `(() => {
+                window.__swNoticeClicks = 0;
+                window.__smokeRole = "starting";
+                if (navigator.serviceWorker) {
+                  navigator.serviceWorker.addEventListener("message", (ev) => {
+                    if (ev.data && ev.data.type === "notice-click") window.__swNoticeClicks++;
+                    if (ev.data && ev.data.type === "smoke-whoami" && ev.ports && ev.ports[0]) {
+                      ev.ports[0].postMessage("starting");
+                    }
+                  });
+                }
+                window.__holdingStartupLock = false;
+                let releaseGate = null;
+                const gate = new Promise((resolve) => { releaseGate = resolve; });
+                window.__releaseStartupLock = () => { if (releaseGate) releaseGate(); };
+                if (typeof LockManager !== "undefined" && LockManager.prototype && LockManager.prototype.request) {
+                  const orig = LockManager.prototype.request;
+                  let heldOnce = false;
+                  LockManager.prototype.request = function (name) {
+                    if (!heldOnce && name === "mr.page") {
+                      heldOnce = true;
+                      window.__holdingStartupLock = true;
+                      const selfLocks = this;
+                      const args = arguments;
+                      return gate.then(() => orig.apply(selfLocks, args));
+                    }
+                    return orig.apply(this, arguments);
+                  };
+                }
+              })()`,
+            });
+            await startingTab.navigate(sessionUrl);
+            const holdEnd = Date.now() + 15000;
+            let heldBeforeAttach = false;
+            while (Date.now() < holdEnd && !heldBeforeAttach) {
+              heldBeforeAttach = (await startingTab.eval("window.__holdingStartupLock === true").catch(() => false)) === true;
+              if (!heldBeforeAttach) await sleep(50);
+            }
+            // Verify the starting tab answers `{ owns: false, ready: false, pending: true }`.
+            const probeWhileStarting = await evalInWorker(
+              page.browserContextId,
+              homeserver,
+              `(async () => {
+                const list = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
+                for (const c of list) {
+                  const role = await new Promise((resolve) => {
+                    const ch = new MessageChannel();
+                    const t = setTimeout(() => resolve(null), 500);
+                    ch.port1.onmessage = (ev) => { clearTimeout(t); resolve(ev.data); };
+                    try { c.postMessage({ type: "smoke-whoami" }, [ch.port2]); }
+                    catch { clearTimeout(t); resolve(null); }
+                  });
+                  if (role === "starting") {
+                    return await new Promise((resolve) => {
+                      const ch = new MessageChannel();
+                      const t = setTimeout(() => resolve({ timedOut: true }), 1000);
+                      ch.port1.onmessage = (ev) => { clearTimeout(t); resolve(ev.data); };
+                      c.postMessage({ type: "notice-probe" }, [ch.port2]);
+                    });
+                  }
+                }
+                return null;
+              })()`,
+            );
+            await staleUseHereTab.eval("window.__swNoticeClicks = 0");
+            await activateOnly(staleUseHereTab, [page, demoTab, staleUseHereTab, startingTab]);
+            await evalInWorker(
+              page.browserContextId,
+              homeserver,
+              `(async () => {
+                await self.registration.showNotification("Test Lounge", {
+                  body: "starting owner pending check",
+                  tag: ${JSON.stringify(tag1)},
+                  renotify: true,
+                  data: { kind: "notice", room_id: ${JSON.stringify(loungeId)}, event_id: null, thread: null },
+                });
+                return true;
+              })()`,
+            );
+            const startingClickPromise = fireSwNoticeClick();
+            // Hold past PROBE_TIMEOUT_MS so sw.js must wait through `pending: true` without
+            // calling `openWindow()` or dropping the click.
+            await sleep(1500);
+            await startingTab.eval("window.__releaseStartupLock()");
+            const startingClick = await startingClickPromise;
+            await activateOnly(startingTab, [page, demoTab, staleUseHereTab, startingTab]);
+            const startingOpenedRoom =
+              !!startingClick &&
+              (await startingTab.waitFor(
+                (t) => t.split("\n")[0].includes("Test Lounge"),
+                "starting owner opens Test Lounge once ready",
+                25000,
+              ));
+            const startingClicks = await startingTab.eval("window.__swNoticeClicks");
+            const staleClicksDuringStart = await staleUseHereTab.eval("window.__swNoticeClicks");
+            ok(
+              "notificationclick while owner is still starting (before attach_shell) waits on pending without openWindow and delivers once ready",
+              heldBeforeAttach &&
+                probeWhileStarting?.owns === false &&
+                probeWhileStarting?.pending === true &&
+                startingClick?.remaining === 0 &&
+                startingClick?.focusCalls === 1 &&
+                startingClick?.openWindowCalls === 0 &&
+                startingOpenedRoom &&
+                startingClicks === 1 &&
+                staleClicksDuringStart === 0,
+              `held=${heldBeforeAttach}, probe=${JSON.stringify(probeWhileStarting)}, actions(focus=${startingClick?.focusCalls},open=${startingClick?.openWindowCalls}), opened=${startingOpenedRoom}, clicks(starting=${startingClicks},stale=${staleClicksDuringStart})`,
+            );
             const noClickDoubleAction =
-              clickActionLog.length >= 4 &&
+              clickActionLog.length >= 5 &&
               clickActionLog.every((c) => !(c.focusCalls > 0 && c.openWindowCalls > 0) && c.focusCalls + c.openWindowCalls <= 1);
             ok(
               "no notificationclick ever calls both focus() and openWindow() (at most one window action per click)",
@@ -3403,9 +3527,7 @@ if (sessionUrl && part("session")) {
               JSON.stringify(clickActionLog),
             );
           } finally {
-            if (openedByTest) {
-              await openedByTest.close().catch(() => {});
-            }
+            if (startingTab) await startingTab.close().catch(() => {});
           }
         } finally {
           if (staleUseHereTab) await staleUseHereTab.close().catch(() => {});

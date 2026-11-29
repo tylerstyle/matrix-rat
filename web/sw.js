@@ -136,7 +136,7 @@ function probeWindow(client, timeoutMs) {
     try {
       channel = new MessageChannel();
     } catch {
-      resolve({ owns: false, ready: false, answered: true });
+      resolve({ owns: false, ready: false, pending: false, answered: true });
       return;
     }
     let settled = false;
@@ -152,17 +152,21 @@ function probeWindow(client, timeoutMs) {
       }
       resolve(result);
     };
-    const timer = setTimeout(() => finish({ owns: false, ready: false, answered: false }), timeoutMs);
+    const timer = setTimeout(
+      () => finish({ owns: false, ready: false, pending: false, answered: false }),
+      timeoutMs,
+    );
     channel.port1.onmessage = (ev) => {
       const d = ev.data;
       const owns = !!(d && typeof d === "object" && d.owns === true);
       const ready = owns && d.ready !== false;
-      finish({ owns, ready, answered: true });
+      const pending = !owns && !!(d && typeof d === "object" && d.pending === true);
+      finish({ owns, ready, pending, answered: true });
     };
     try {
       client.postMessage({ type: "notice-probe" }, [channel.port2]);
     } catch {
-      finish({ owns: false, ready: false, answered: true });
+      finish({ owns: false, ready: false, pending: false, answered: true });
     }
   });
 }
@@ -222,14 +226,16 @@ self.addEventListener("notificationclick", (event) => {
       // Chromium (`service_worker_window_client.cc` / `service_worker_clients.cc`) allows
       // at most ONE window interaction (`focus()` OR `openWindow()`) per notification
       // click (`ConsumeWindowInteraction()`). Every top-level matrix-rat page answers
-      // `notice-probe` from the start of `start.rs` (including starting pages and "Use
-      // here" overlays, which answer `{ owns: false }`), so after one bounded first probe
+      // `notice-probe` from the start of `start.rs`: pages still deciding session
+      // ownership (fonts, Web Locks, takeover, `Shell::start` before `attach_shell`)
+      // answer `{ owns: false, pending: true }`, while `?demo`, "Use here", and stopped
+      // pages answer `{ owns: false, pending: false }`. After one bounded first probe
       // round (<= PROBE_TIMEOUT_MS) we choose ONE window action immediately and never call
       // both `focus()` and `openWindow()` for the same click.
       const candidates = await getCandidates();
       const probed = await probeAll(candidates, PROBE_TIMEOUT_MS);
       const owner = pick(probed.filter((entry) => entry.owns));
-      const timedOut = probed.filter((entry) => !entry.answered);
+      const unresolved = probed.filter((entry) => !entry.answered || entry.pending);
 
       // 1 & 2. Known live owner: spend the single action on `focus()` immediately while
       // user activation lasts; if still restoring, wait (<= 20 s) for ready and post.
@@ -248,7 +254,7 @@ self.addEventListener("notificationclick", (event) => {
             if (!refreshed) return;
             current = refreshed;
             const ans = await probeWindow(current, PROBE_TIMEOUT_MS);
-            if (ans.answered && !ans.owns) return;
+            if (ans.answered && !ans.owns && !ans.pending) return;
             if (ans.owns && ans.ready) {
               ready = true;
               break;
@@ -260,11 +266,12 @@ self.addEventListener("notificationclick", (event) => {
         return;
       }
 
-      // 3. No owner and every candidate explicitly answered `owns: false` (or none exist):
-      // spend the single action on `openWindow(SCOPE)`, then probe all in-scope top-level
-      // windows (including the opened one) until an owner is ready. Never call `focus()`
-      // after `openWindow()` because the single window interaction is already spent.
-      if (candidates.length === 0 || timedOut.length === 0) {
+      // 3. No owner and every candidate definitively answered `{ owns: false, pending: false }`
+      // (or none exist): spend the single action on `openWindow(SCOPE)`, then probe all
+      // in-scope top-level windows (including the opened one) until an owner is ready.
+      // Never call `focus()` after `openWindow()` because the single window interaction is
+      // already spent.
+      if (candidates.length === 0 || unresolved.length === 0) {
         if (typeof self.clients.openWindow !== "function") return;
         const opened = await self.clients.openWindow(SCOPE).catch(() => null);
         if (!opened) return;
@@ -295,13 +302,14 @@ self.addEventListener("notificationclick", (event) => {
         return;
       }
 
-      // 4. Some candidates timed out (frozen/busy tab): spend the single window action on
-      // `focus()` for the most recently focused timed-out candidate (`matchAll` order) to
-      // wake it, then wait for its answer. If it replies `owns: false` or closes, drop
-      // the click cleanly without a second window action (the single window interaction
-      // allowance was already consumed by `focus()`, so `openWindow()` or a second
-      // `focus()` would be refused).
-      let target = timedOut[0].client;
+      // 4. Some candidates timed out (loading wasm / frozen) or answered `pending: true`
+      // (still starting / acquiring locks before `attach_shell`): spend the single window
+      // action on `focus()` for the most recently focused unresolved candidate (`matchAll`
+      // order), then wait for it to attach and become ready. If it definitively replies
+      // `{ owns: false, pending: false }` or closes, drop the click cleanly without a
+      // second window action (the single window interaction allowance was already consumed
+      // by `focus()`, so `openWindow()` or a second `focus()` would be refused).
+      let target = unresolved[0].client;
       await focusClient(target);
       const deadline = Date.now() + OPEN_WAIT_MS;
       while (Date.now() < deadline) {
@@ -313,7 +321,7 @@ self.addEventListener("notificationclick", (event) => {
         if (!refreshed) return;
         target = refreshed;
         const ans = await probeWindow(target, PROBE_TIMEOUT_MS);
-        if (ans.answered && !ans.owns) return;
+        if (ans.answered && !ans.owns && !ans.pending) return;
         if (ans.owns && ans.ready) {
           target.postMessage(message);
           return;

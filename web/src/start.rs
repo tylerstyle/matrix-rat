@@ -21,9 +21,16 @@ pub fn start() {
         );
         return;
     }
-    // Answer `sw.js`'s `notice-probe` from the very start (before fonts or Web Locks),
-    // so pages without a shell (starting, waiting on the lock, or sitting on "Use here")
-    // immediately reply `{ owns: false }` instead of looking frozen/timed out.
+    let search = dom::search();
+    #[cfg(feature = "bench-pictures")]
+    let demo = page::wants_demo(&search) || search.contains("bench-pictures");
+    #[cfg(not(feature = "bench-pictures"))]
+    let demo = page::wants_demo(&search);
+    // Answer `sw.js`'s `notice-probe` from the very start (before fonts or Web Locks):
+    // non-demo pages report `{ owns: false, pending: true }` until the Web Lock / shell
+    // startup decides ownership (so `sw.js` focuses and waits instead of opening a
+    // duplicate window), while `?demo` reports `{ owns: false, pending: false }` at once.
+    notify_dom::set_ownership_pending(!demo);
     notify_dom::install_worker_message_listener();
     let version = env!("CARGO_PKG_VERSION");
     dom::set_text(
@@ -34,11 +41,6 @@ pub fn start() {
     // the origin may have run since, and a login by the browser it sent away did not come
     // back. It loads anew, and its start finds out.
     dom::reload_when_shown_again();
-    let search = dom::search();
-    #[cfg(feature = "bench-pictures")]
-    let demo = page::wants_demo(&search) || search.contains("bench-pictures");
-    #[cfg(not(feature = "bench-pictures"))]
-    let demo = page::wants_demo(&search);
     if !demo && is_oauth_answer(&search) {
         // An account service's answer (a login by the browser, or what is left of
         // one): to the worker's start, which checks it against the login under way in
