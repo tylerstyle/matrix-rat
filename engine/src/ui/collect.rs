@@ -319,7 +319,11 @@ fn draw_catch_up(frame: &mut Frame, app: &mut App, area: Rect, catch_up: &mut Ca
     let height = u16::try_from(head.len() + body.len())
         .unwrap_or(u16::MAX)
         .saturating_add(4);
-    let Some(rect) = centered(area, WIDTH, height.min(area.height.saturating_sub(2))) else {
+    let Some(rect) = centered(
+        area,
+        WIDTH,
+        height.min(area.height.saturating_sub(2).max(5)),
+    ) else {
         return;
     };
     // The summary's rows: what the head and the buttons leave.

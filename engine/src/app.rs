@@ -143,11 +143,15 @@ pub enum OsRequest {
         bytes: Vec<u8>,
     },
     /// Read plain text from the browser clipboard (`navigator.clipboard.readText()`)
-    /// inside a user gesture (the composer menu's "Paste" entry on mobile browsers that
-    /// show no native callout over the invisible field). The shell delivers the text via
-    /// `InputEvent::Paste` or reports failure via `App::on_paste_failed`.
-    ReadClipboard,
+    /// inside a user gesture (the composer menu's or key bar's "Paste" entry on mobile
+    /// browsers that show no native callout over the invisible field). The shell echoes
+    /// `id` back via `App::on_clipboard_paste(id, text)` or `App::on_paste_failed(id)`.
+    ReadClipboard { id: u64 },
 }
+
+/// Maximum number of concurrent in-flight `OsRequest::ReadClipboard` requests remembered
+/// before the oldest entry is evicted.
+pub(super) const MAX_PENDING_PASTES: usize = 4;
 
 /// Hand-written: a link, a file's path or name, its bytes and a command line are the
 /// user's.
@@ -173,7 +177,7 @@ impl std::fmt::Debug for OsRequest {
             Self::Download { bytes, .. } => {
                 return write!(f, "Download({} bytes)", bytes.len());
             }
-            Self::ReadClipboard => "ReadClipboard",
+            Self::ReadClipboard { .. } => "ReadClipboard",
         })
     }
 }
@@ -322,6 +326,12 @@ pub struct App {
     pub(crate) coarse_pointer: bool,
     /// Active `Ctrl`/`Alt` latch state for the phone key bar.
     pub(crate) key_bar_latch: crate::keybar::ModifierLatch,
+    /// Bounded queue of `(request_id, active text target)` pairs recorded when async
+    /// `OsRequest::ReadClipboard { id }` calls were issued, so late or out-of-order
+    /// clipboard reads are matched by ID, never mis-paired after a dropped/hung read,
+    /// and cleared when the asking modal closes or the user logs out.
+    pending_pastes: std::collections::VecDeque<(u64, text_field::PasteTarget)>,
+    next_paste_id: u64,
     pub(crate) rooms: Vec<Room>,
     pub(crate) active: usize,
     pub(crate) focus: Pane,
@@ -759,6 +769,8 @@ impl App {
             key_bar: false,
             coarse_pointer: false,
             key_bar_latch: crate::keybar::ModifierLatch::default(),
+            pending_pastes: std::collections::VecDeque::new(),
+            next_paste_id: 1,
             rooms: demo_rooms(),
             active: 0,
             focus: Pane::Composer,
@@ -1214,11 +1226,71 @@ impl App {
         self.rooms_received || self.logged_out || matches!(self.modal, Some(Modal::Login(_)))
     }
 
-    /// The shell could not read text from the clipboard (`OsRequest::ReadClipboard`
-    /// refused or unavailable on plain http).
-    pub fn on_paste_failed(&mut self) {
+    /// Delivers text returned asynchronously by `OsRequest::ReadClipboard { id }`. Matches
+    /// `id` against `pending_pastes`: an unknown/evicted/cleared `id` is wiped and dropped
+    /// silently; a matched `id` whose active text target changed shows a cancellation toast;
+    /// an empty clipboard shows an empty toast.
+    pub fn on_clipboard_paste(&mut self, id: u64, text: String) {
+        let text = zeroize::Zeroizing::new(text);
+        let Some(pos) = self
+            .pending_pastes
+            .iter()
+            .position(|(req_id, _)| *req_id == id)
+        else {
+            return;
+        };
+        let Some((_, expected)) = self.pending_pastes.remove(pos) else {
+            return;
+        };
+        let current = self.current_paste_target();
+        if current.as_ref() != Some(&expected) {
+            self.show_toast("Paste cancelled: another field is active");
+            self.dirty = true;
+            return;
+        }
+        let is_composer = current.as_ref().is_some_and(|t| t.is_composer());
+        let empty = if is_composer {
+            text.is_empty()
+        } else {
+            text.trim().is_empty()
+        };
+        if empty {
+            self.show_toast("The clipboard is empty");
+            self.dirty = true;
+            return;
+        }
+        self.on_paste(&text);
+    }
+
+    /// The shell could not read text from the clipboard (`OsRequest::ReadClipboard { id }`
+    /// refused or unavailable on plain http). Drops silently if `id` is no longer pending.
+    pub fn on_paste_failed(&mut self, id: u64) {
+        let Some(pos) = self
+            .pending_pastes
+            .iter()
+            .position(|(req_id, _)| *req_id == id)
+        else {
+            return;
+        };
+        let _ = self.pending_pastes.remove(pos);
         self.show_toast("Could not read clipboard");
         self.dirty = true;
+    }
+
+    /// Clears all pending clipboard reads if a modal that asked for one has closed or
+    /// changed to a different modal.
+    fn prune_pending_pastes(&mut self) {
+        if self.pending_pastes.is_empty() {
+            return;
+        }
+        let current_modal = self.modal.as_ref().map(std::mem::discriminant);
+        let modal_closed = self
+            .pending_pastes
+            .iter()
+            .any(|(_, target)| target.modal().is_some() && target.modal() != current_modal);
+        if modal_closed {
+            self.pending_pastes.clear();
+        }
     }
 
     /// What the browser says about notifications now (at start, when the window gets
@@ -1302,7 +1374,7 @@ impl App {
                 | OsRequest::Reload
                 | OsRequest::PickFiles { .. }
                 | OsRequest::Download { .. }
-                | OsRequest::ReadClipboard => None,
+                | OsRequest::ReadClipboard { .. } => None,
             })
             .collect()
     }
@@ -1893,6 +1965,7 @@ impl App {
             tracing::warn!(why = %crate::logsafe::kind_any(&err), "could not remove the saved messages");
         }
         self.remove_all_notes();
+        self.pending_pastes.clear();
     }
 
     /// A message that deserves a notification arrived. It is shown unless the user is
@@ -2156,6 +2229,7 @@ impl App {
         self.complete.reset_session();
         self.manage = Default::default();
         self.own_profile = None;
+        self.pending_pastes.clear();
         self.pending_jump = None;
         self.rooms_received = false;
         self.search_gen += 1;
@@ -2201,6 +2275,7 @@ impl App {
                     | Modal::Keywords(_)
                     | Modal::Saved(_)
                     | Modal::Collect(_)
+                    | Modal::Toast(_)
             )
         ) {
             self.modal = None;
@@ -3947,6 +4022,7 @@ impl App {
             | Action::InviteUser
             | Action::Manage(_) => self.perform_manage(action),
         }
+        self.prune_pending_pastes();
     }
 
     // ----- popups --------------------------------------------------------------------
@@ -3958,6 +4034,7 @@ impl App {
         }
         self.help_open = false;
         self.modal = Some(modal);
+        self.prune_pending_pastes();
     }
 
     fn send_matrix(&self, command: MatrixCmd) {
@@ -4090,7 +4167,8 @@ impl App {
                 | Modal::PollVote(_)
                 | Modal::Stickers(_)
                 | Modal::Threads(_)
-                | Modal::Doctor(_),
+                | Modal::Doctor(_)
+                | Modal::Toast(_),
             ) => {
                 self.modal = None;
             }
@@ -4111,6 +4189,7 @@ impl App {
             Some(Modal::Saved(_)) => self.saved_escape(),
             None => {}
         }
+        self.prune_pending_pastes();
     }
 
     /// Result `at` of the picker was chosen: react with it, or put it in the draft.
@@ -4354,6 +4433,17 @@ impl App {
             Some(Modal::Saved(_)) => self.on_saved_key(code, mods),
             Some(Modal::Doctor(_)) => self.on_doctor_key(code, mods),
             Some(Modal::Collect(_)) => self.on_collect_key(code, mods),
+            Some(Modal::Toast(_)) => {
+                if matches!(
+                    (code, mods),
+                    (
+                        KeyCode::Esc | KeyCode::Enter | KeyCode::Char(' ' | 'q'),
+                        KeyModifiers::NONE
+                    )
+                ) {
+                    self.modal = None;
+                }
+            }
             None => {}
         }
     }
@@ -4715,6 +4805,7 @@ impl App {
         }
         // A menu about something that is gone closes.
         self.menu_follow();
+        self.prune_pending_pastes();
     }
 
     /// Replaces the room list with the server's, keeping what belongs to the UI (drafts,
@@ -5031,6 +5122,7 @@ impl App {
             // A key coming up: only presses (and their repeats) count.
             InputEvent::Key(_) => {}
         }
+        self.prune_pending_pastes();
     }
 
     /// Whether this key has a meaning in the current screen on [`self.platform`], so the
@@ -5118,7 +5210,8 @@ impl App {
                 | Modal::Details(_)
                 | Modal::Doctor(_)
                 | Modal::Saved(_)
-                | Modal::Collect(_) => false,
+                | Modal::Collect(_)
+                | Modal::Toast(_) => false,
             };
             if modal_chord {
                 return true;
@@ -5426,10 +5519,27 @@ impl App {
         }
     }
 
-    fn on_paste(&mut self, text: &str) {
+    fn on_paste(&mut self, raw: &str) {
         self.dirty = true;
-        let text = text.replace("\r\n", "\n").replace('\r', "\n");
-        let first_line = text.lines().next().unwrap_or("").trim();
+        // Single-pass newline normalization into a zeroized buffer so pasted passwords,
+        // passphrases, and recovery keys never leave unzeroized copies on the heap.
+        let mut text = zeroize::Zeroizing::new(String::with_capacity(raw.len()));
+        let mut chars = raw.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch == '\r' {
+                if chars.peek() == Some(&'\n') {
+                    let _ = chars.next();
+                }
+                text.push('\n');
+            } else {
+                text.push(ch);
+            }
+        }
+        let first_line = text
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .unwrap_or("");
         match &mut self.modal {
             Some(Modal::Login(form)) => {
                 if form.busy.is_none()
@@ -5441,7 +5551,17 @@ impl App {
             }
             Some(Modal::Recovery(form)) => {
                 if !form.busy {
-                    form.key.paste(first_line);
+                    // Whitespace is insignificant in recovery keys: join wrapped lines into
+                    // a zeroized buffer so multi-line copied keys are never cut off at the
+                    // first newline and leave no unzeroized copy on the heap.
+                    let mut joined = zeroize::Zeroizing::new(String::with_capacity(text.len()));
+                    for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
+                        if !joined.is_empty() {
+                            joined.push(' ');
+                        }
+                        joined.push_str(line);
+                    }
+                    form.key.paste(&joined);
                 }
                 return;
             }
@@ -5484,7 +5604,13 @@ impl App {
             Some(Modal::Sessions(_) | Modal::Keys(_)) => {
                 return self.on_devices_paste(&text, first_line);
             }
-            Some(Modal::Pinned(_) | Modal::Details(_) | Modal::Doctor(_) | Modal::Collect(_)) => {
+            Some(
+                Modal::Pinned(_)
+                | Modal::Details(_)
+                | Modal::Doctor(_)
+                | Modal::Collect(_)
+                | Modal::Toast(_),
+            ) => {
                 return;
             }
             Some(Modal::UserInfo(_)) => return self.on_user_info_paste(first_line),
@@ -5503,12 +5629,7 @@ impl App {
         }
         match self.focus {
             Pane::Sidebar => {
-                if self
-                    .sidebar
-                    .filter
-                    .paste(text.lines().next().unwrap_or(""))
-                    .changed()
-                {
+                if self.sidebar.filter.paste(first_line).changed() {
                     self.sidebar.cursor = 0;
                     self.sidebar.reveal_cursor = true;
                 }
@@ -5532,9 +5653,6 @@ impl App {
         if let Some(HitId::KeyBar(key)) = hit
             && matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
         {
-            if key == crate::keybar::BarKey::Submit && !self.text_submit_enabled() {
-                return;
-            }
             self.dirty = true;
             if let Some(event) = self.key_bar_latch.press_bar(key) {
                 self.on_event(event);
@@ -5760,6 +5878,14 @@ impl App {
                     Some(HitId::ReasonConfirmBtn(true)) => self.submit_reason_confirm(),
                     Some(HitId::ReasonConfirmBtn(false)) => self.modal = None,
                     Some(HitId::Toast) => self.click_forward_toast(),
+                    Some(HitId::ToastDetails) => {
+                        if let Some((text, _)) = &self.toast {
+                            self.modal = Some(Modal::Toast(crate::modal::ToastPopup {
+                                text: text.clone(),
+                            }));
+                            self.dirty = true;
+                        }
+                    }
                     Some(HitId::PollAnswer(msg, ans)) => self.click_timeline_poll_answer(msg, ans),
                     Some(HitId::PollFormSlot(slot)) => self.click_poll_form_slot(slot),
                     Some(HitId::PollFormRemove(idx)) => self.remove_poll_answer(idx),
@@ -5784,6 +5910,12 @@ impl App {
                     Some(HitId::ReminderDue) => self.click_due_reminder(),
                     // Between two marks: neither of them, and not the row.
                     Some(HitId::SavedGap | HitId::KeyBar(_)) => {}
+                    Some(HitId::ComposerSend) => {
+                        if self.composer_send_available() {
+                            self.key_bar_latch.clear_latched();
+                            self.on_shell(crate::input::ShellCommand::SendComposer);
+                        }
+                    }
                 }
             }
             MouseEventKind::Drag(MouseButton::Left) if self.dragging_splitter => {

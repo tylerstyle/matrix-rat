@@ -298,8 +298,15 @@ pub(crate) enum Work {
     OpenRefused,
     /// The text could not be put on the clipboard: the app says so.
     CopyFailed,
+    /// Text returned asynchronously by `OsRequest::ReadClipboard`: `App::on_clipboard_paste`.
+    ClipboardPaste {
+        id: u64,
+        text: String,
+    },
     /// Reading text from the clipboard (`OsRequest::ReadClipboard`) failed or was refused.
-    PasteFailed,
+    PasteFailed {
+        id: u64,
+    },
     /// The browser answered the question about notifications.
     NotificationPermission(NotificationPermission),
     /// The user clicked a browser notification (via `sw.js` or the fallback `Notification`).
@@ -361,6 +368,10 @@ pub(crate) struct Shell {
     armed: Cell<Option<Instant>>,
     /// Visibility setting for the engine-drawn key bar (`auto`, `always`, `never`).
     keybar_mode: KeyBarMode,
+    /// Current primary pointer coarseness (`matchMedia("(pointer: coarse)")`).
+    coarse_pointer: Cell<bool>,
+    /// Hardware-keyboard observation state for coarse-pointer composer Enter handling.
+    hardware_keyboard: Cell<field::HardwareKeyboard>,
     /// Whether this shell runs the `?demo` room instead of a real Matrix session.
     demo: bool,
     /// The app quit: the page shows so, and nothing more is done.
@@ -495,6 +506,11 @@ impl Shell {
         let files = files_dom::Files::new().map_err(|kind| failed(kind, worker.as_ref()))?;
         let avatars =
             avatars_dom::AvatarLayer::new().map_err(|kind| failed(kind, worker.as_ref()))?;
+        let mut initial_hw = field::HardwareKeyboard::default();
+        if let Some(viewport) = dom::window().and_then(|w| w.visual_viewport()) {
+            let m = dom::visual_viewport_metrics(&viewport);
+            initial_hw.observe_viewport(m.width, m.height, m.scale);
+        }
         let shell = Rc::new(Self {
             app: RefCell::new(app),
             terminal: RefCell::new(terminal),
@@ -509,6 +525,8 @@ impl Shell {
             theme_rev: Cell::new(None),
             armed: Cell::new(None),
             keybar_mode,
+            coarse_pointer: Cell::new(coarse),
+            hardware_keyboard: Cell::new(initial_hw),
             demo,
             closed: Cell::new(false),
             storage_kept: Cell::new(false),
@@ -698,12 +716,20 @@ impl Shell {
             .and_then(|app| app.key_bar_hit(col, row))
     }
 
+    /// Whether grid cell `(col, row)` sits on the phone Send block beside the message box.
+    pub(crate) fn is_composer_send_hit(&self, col: u16, row: u16) -> bool {
+        self.app
+            .try_borrow()
+            .is_ok_and(|app| app.is_composer_send_hit(col, row))
+    }
+
     /// Updates engine key-bar visibility and `#field` presentation when the primary
     /// pointer coarseness changes (e.g. tablet docking/undocking a mouse).
     pub(crate) fn update_coarse_pointer(&self, coarse: bool) {
         if self.stopped() {
             return;
         }
+        self.coarse_pointer.set(coarse);
         let bar_visible = self.keybar_mode.visible(coarse);
         let bar_changed = self.app.try_borrow_mut().is_ok_and(|mut app| {
             let before = app.key_bar_visible();
@@ -785,20 +811,41 @@ impl Shell {
         }
     }
 
+    /// Feeds a `visualViewport` size sample into the hardware-keyboard tracker so a
+    /// returning soft-keyboard shrink resets coarse-pointer Enter back to newline.
+    pub(crate) fn observe_visual_viewport(&self, metrics: viewport::VisualViewportMetrics) {
+        let mut hw = self.hardware_keyboard.get();
+        hw.observe_viewport(metrics.width, metrics.height, metrics.scale);
+        self.hardware_keyboard.set(hw);
+    }
+
     /// Routes a `keydown` inside `#field-text` or `#field-secret` using the active text
-    /// kind, composition state, and key-bar latch. Returns `(action, had_bar_modifier)`.
+    /// kind, composition state, key-bar latch, pointer coarseness, and hardware-keyboard
+    /// tracker. Returns `(action, had_bar_modifier)`.
     pub(crate) fn route_field_key(&self, down: &KeyDown<'_>) -> (FieldKeyAction, bool) {
         let mut latch = self.latch();
         let had_bar_modifier = latch.is_active();
         let kind = self.field.active_kind().unwrap_or(TextKind::Line);
-        let action = field::route_field_key(down, &mut latch, kind, self.field.is_composing());
+        let completion_open = self.app.try_borrow().is_ok_and(|app| app.completion_open());
+        let mut hw = self.hardware_keyboard.get();
+        let action = field::route_field_key(
+            down,
+            &mut latch,
+            kind,
+            self.field.is_composing(),
+            self.coarse_pointer.get(),
+            completion_open,
+            &mut hw,
+        );
+        self.hardware_keyboard.set(hw);
         self.set_latch(latch);
         (action, had_bar_modifier)
     }
 
     /// Handles a `beforeinput` event inside `#field-text` or `#field-secret`: joins
     /// step 14's Ctrl/Alt latch and turns soft-keyboard line breaks into `Submit` on
-    /// single-line / secret fields. Returns `(action, had_bar_modifier)`.
+    /// single-line / secret fields (or `Enter` to accept an open completion popup).
+    /// Returns `(action, had_bar_modifier)`.
     pub(crate) fn handle_field_beforeinput(
         &self,
         input_type: &str,
@@ -807,12 +854,14 @@ impl Shell {
         let mut latch = self.latch();
         let had_bar_modifier = latch.is_active();
         let kind = self.field.active_kind().unwrap_or(TextKind::Line);
+        let completion_open = self.app.try_borrow().is_ok_and(|app| app.completion_open());
         let action = field::beforeinput_action(
             input_type,
             data,
             &mut latch,
             kind,
             self.field.is_composing(),
+            completion_open,
         );
         self.set_latch(latch);
         (action, had_bar_modifier)
@@ -881,19 +930,11 @@ impl Shell {
         if self.stopped() {
             return;
         }
-        if key == BarKey::Submit
-            && !self
-                .app
-                .try_borrow()
-                .is_ok_and(|app| app.text_submit_enabled())
-        {
-            return;
-        }
         let mut latch = self.latch();
         let event = latch.press_bar(key);
         self.set_latch(latch);
         if let Some(event) = event {
-            let gesture = if key == BarKey::Submit {
+            let gesture = if key == BarKey::Paste {
                 GestureFocus::Preserve
             } else {
                 GestureFocus::Gesture {
@@ -902,6 +943,29 @@ impl Shell {
             };
             self.run_gesture(Work::Input(event), gesture);
         }
+    }
+
+    /// Handles a tap on the phone Send block beside the message box: submits the composer
+    /// when enabled while preserving soft-keyboard focus state (no blur if open, no
+    /// unsolicited open if the timeline was focused).
+    pub(crate) fn press_composer_send(self: &Rc<Self>) {
+        if self.stopped() {
+            return;
+        }
+        if !self
+            .app
+            .try_borrow()
+            .is_ok_and(|app| app.composer_send_available())
+        {
+            return;
+        }
+        self.clear_latched();
+        self.run_gesture(
+            Work::Input(InputEvent::Shell(
+                matrix_rat_engine::engine::ShellCommand::SendComposer,
+            )),
+            GestureFocus::Preserve,
+        );
     }
 
     /// Does `work` now, or, if other work is under way (a DOM call of its effects fired
@@ -969,7 +1033,8 @@ impl Shell {
                     Work::Files(files) => app.on_files(files),
                     Work::OpenRefused => app.on_open_refused(),
                     Work::CopyFailed => app.on_copy_failed(),
-                    Work::PasteFailed => app.on_paste_failed(),
+                    Work::ClipboardPaste { id, text } => app.on_clipboard_paste(id, text),
+                    Work::PasteFailed { id } => app.on_paste_failed(id),
                     Work::NotificationPermission(permission) => {
                         app.on_notification_permission(permission);
                     }
@@ -1177,15 +1242,15 @@ impl Shell {
                 }
                 // Composer menu "Paste" fallback on mobile: read plain text inside the
                 // user's tap gesture via `navigator.clipboard.readText()`.
-                OsRequest::ReadClipboard => {
+                OsRequest::ReadClipboard { id } => {
                     let weak_ok = Rc::downgrade(self);
                     let weak_err = Rc::downgrade(self);
                     dom::read_clipboard(
                         move |text| {
-                            run_from(&weak_ok, Work::Input(InputEvent::Paste(text)));
+                            run_from(&weak_ok, Work::ClipboardPaste { id, text });
                         },
                         move || {
-                            run_from(&weak_err, Work::PasteFailed);
+                            run_from(&weak_err, Work::PasteFailed { id });
                         },
                     );
                 }

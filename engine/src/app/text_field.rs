@@ -151,6 +151,41 @@ enum Target {
     Line(LineTarget),
 }
 
+/// Identifies the exact text target (modal + field + composer room/thread) active when an
+/// asynchronous `OsRequest::ReadClipboard` was requested, so a late `readText()` answer
+/// cannot paste a secret into another field after Tab, Esc, or navigation.
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct PasteTarget {
+    modal: Option<std::mem::Discriminant<Modal>>,
+    target: Target,
+    label: &'static str,
+    room_id: Option<String>,
+    thread_open: bool,
+}
+
+/// Hand-written: the room ID stays out of `Debug` output.
+impl std::fmt::Debug for PasteTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PasteTarget")
+            .field("has_modal", &self.modal.is_some())
+            .field("target", &self.target)
+            .field("label", &self.label)
+            .field("has_room", &self.room_id.is_some())
+            .field("thread_open", &self.thread_open)
+            .finish()
+    }
+}
+
+impl PasteTarget {
+    pub(super) fn is_composer(&self) -> bool {
+        matches!(self.target, Target::Composer { .. })
+    }
+
+    pub(super) fn modal(&self) -> Option<std::mem::Discriminant<Modal>> {
+        self.modal
+    }
+}
+
 /// The text target in focus, as [`App::focused_text`] finds it.
 enum Focused<'a> {
     Composer {
@@ -252,9 +287,31 @@ impl App {
         self.focused_text().is_some()
     }
 
+    /// Whether the composer itself has something to send right now (draft text or waiting
+    /// files when not editing, in an open room, and not blocked by an active or saving
+    /// recording).
+    pub fn composer_submit_enabled(&self) -> bool {
+        if self.room().is_none() || self.recording_here().is_some() {
+            return false;
+        }
+        let has_files = !matches!(self.compose_mode, super::ComposeMode::Edit(_))
+            && !self.attachments().is_empty();
+        !self.composer.text().trim().is_empty() || has_files
+    }
+
+    /// Whether the phone Send block beside the message box can submit right now (no
+    /// overlay covers the composer, a room chat is open, and the composer can submit).
+    pub fn composer_send_available(&self) -> bool {
+        self.modal.is_none()
+            && !self.help_open
+            && !self.images.viewer_open()
+            && !self.chat_closed()
+            && self.composer_submit_enabled()
+    }
+
     /// Submit label and enabled state for the currently focused text target (`"Send"`,
     /// `"Run"`, `"Log in"`, …), without cloning any draft or secret text. Used by
-    /// `ui::keybar` and `ShellCommand::Submit`.
+    /// `ShellCommand::Submit` and `#field-send`.
     pub(crate) fn text_submit(&self) -> Option<(&'static str, bool)> {
         Some(match self.focused_text()? {
             Focused::Composer { submit_enabled, .. } => ("Send", submit_enabled),
@@ -269,6 +326,71 @@ impl App {
     /// Whether the active text target's Submit action would do something now.
     pub fn text_submit_enabled(&self) -> bool {
         self.text_submit().is_some_and(|(_, enabled)| enabled)
+    }
+
+    /// Whether a text target is currently focused and accepts pasted text (composer,
+    /// one-line field, or secret field), without cloning any field text.
+    pub(crate) fn text_paste_available(&self) -> bool {
+        matches!(
+            self.focused_text(),
+            Some(Focused::Composer { focused: true, .. } | Focused::Line { .. })
+        )
+    }
+
+    /// Snapshot of the currently active text target for guarding asynchronous clipboard
+    /// reads (`OsRequest::ReadClipboard`).
+    pub(super) fn current_paste_target(&self) -> Option<PasteTarget> {
+        let (target, label) = match self.focused_text()? {
+            Focused::Composer { focused: true, .. } => (
+                Target::Composer { focused: true },
+                if self.thread_open() {
+                    "Thread reply"
+                } else {
+                    "Message"
+                },
+            ),
+            Focused::Composer { focused: false, .. } => return None,
+            Focused::Line { target, label, .. } => (Target::Line(target), label),
+        };
+        let modal = self.modal.as_ref().map(std::mem::discriminant);
+        let (room_id, thread_open) = if matches!(target, Target::Composer { .. }) {
+            (self.room_id(), self.thread_open())
+        } else {
+            (None, false)
+        };
+        Some(PasteTarget {
+            modal,
+            target,
+            label,
+            room_id,
+            thread_open,
+        })
+    }
+
+    /// Records the active text target with a fresh request ID and pushes
+    /// `OsRequest::ReadClipboard { id }`, evicting the oldest pending entry if the cap
+    /// (`MAX_PENDING_PASTES`) is already full.
+    pub(super) fn request_clipboard_paste(&mut self) {
+        if let Some(target) = self.current_paste_target() {
+            while self.pending_pastes.len() >= super::MAX_PENDING_PASTES {
+                self.pending_pastes.pop_front();
+            }
+            let id = self.next_paste_id;
+            self.next_paste_id = self.next_paste_id.wrapping_add(1).max(1);
+            self.pending_pastes.push_back((id, target));
+            self.os_requests
+                .push(super::OsRequest::ReadClipboard { id });
+        }
+    }
+
+    /// Whether a composer completion popup (mention, emoji, or slash command) is open
+    /// and should receive `Enter` directly even on coarse pointers.
+    pub fn completion_open(&self) -> bool {
+        self.modal.is_none()
+            && !self.help_open
+            && !self.images.viewer_open()
+            && self.focus == Pane::Composer
+            && self.complete.active.is_some()
     }
 
     /// Grid cell rectangle `(x, y, width, height)` of the currently focused text target
@@ -339,6 +461,16 @@ impl App {
         }
     }
 
+    /// Whether `(col, row)` sits on the phone Send block beside the message box (and no
+    /// overlay covers it).
+    pub fn is_composer_send_hit(&self, col: u16, row: u16) -> bool {
+        self.modal.is_none()
+            && !self.help_open
+            && !self.images.viewer_open()
+            && self.hits.at_rect(col, row).map(|(_, id)| id)
+                == Some(crate::ui::hit::HitId::ComposerSend)
+    }
+
     /// Whether `(col, row)` sits on a text input or the composer pane, so a touch shell
     /// can focus its native text field synchronously inside the tap gesture.
     pub fn is_text_hit(&self, col: u16, row: u16) -> bool {
@@ -375,17 +507,10 @@ impl App {
                     submit_enabled: self.cursor_room().is_some(),
                     enter: Go,
                 },
-                Pane::Composer | Pane::Timeline => {
-                    let has_files = !matches!(self.compose_mode, super::ComposeMode::Edit(_))
-                        && !self.attachments().is_empty();
-                    let has_recording = self.recording_here().is_some();
-                    let submit_enabled = self.room().is_some()
-                        && (!self.composer.text().trim().is_empty() || has_files || has_recording);
-                    Focused::Composer {
-                        focused: self.focus == Pane::Composer,
-                        submit_enabled,
-                    }
-                }
+                Pane::Composer | Pane::Timeline => Focused::Composer {
+                    focused: self.focus == Pane::Composer,
+                    submit_enabled: self.composer_submit_enabled(),
+                },
             });
         };
         match modal {
@@ -717,7 +842,8 @@ impl App {
             | Modal::Pinned(_)
             | Modal::Details(_)
             | Modal::Doctor(_)
-            | Modal::Collect(_) => None,
+            | Modal::Collect(_)
+            | Modal::Toast(_) => None,
         }
     }
 
@@ -1137,6 +1263,14 @@ impl App {
                 }
             }
             ShellCommand::Palette => self.perform(Action::OpenPalette),
+            ShellCommand::Paste => {
+                self.request_clipboard_paste();
+            }
+            ShellCommand::SendComposer => {
+                if self.composer_send_available() {
+                    self.perform(Action::Send);
+                }
+            }
         }
     }
 }
@@ -2981,5 +3115,22 @@ mod tests {
         assert!(app.text_focus().unwrap().submit_enabled());
         edit(&mut app, "zzzz", 4);
         assert!(!app.text_focus().unwrap().submit_enabled());
+    }
+
+    #[test]
+    fn paste_target_debug_omits_room_id() {
+        let (mut app, _commands) = demo();
+        app.set_platform(crate::platform::Platform::Browser);
+        app.set_key_bar(true);
+        let secret_room = "!secret_room_id_999:example.org";
+        app.rooms[0].id = secret_room.to_owned();
+        app.focus = Pane::Composer;
+        let target = app.current_paste_target().expect("composer paste target");
+        let dbg = format!("{target:?}");
+        assert!(
+            !dbg.contains(secret_room),
+            "PasteTarget Debug must never contain room_id: {dbg}"
+        );
+        assert!(dbg.contains("has_room: true"), "{dbg}");
     }
 }

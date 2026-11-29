@@ -1,0 +1,27 @@
+---
+source: engine/src/ui/mod.rs
+expression: v_thr
+---
+" ☰ Rooms B ² D ⁵ O ¹²              " Hidden by multi-width symbols: [(2, " ")]
+"╭ 2 Thread · #rust ─────── ← back ─╮"
+"│                                  │"
+"│                                  │"
+"│                                  │"
+"│                                  │"
+"│                                  │"
+"│                                  │"
+"│                                  │"
+"│                                  │"
+"│                                  │"
+"│                                  │"
+"│                                  │"
+"│───────────── Today ───────────── │"
+"│● dave  10:02                     │"
+"│  Shipping a TUI client on top of │"
+"│  it this week 🐀                 │" Hidden by multi-width symbols: [(17, " ")]
+"╰ carol is typing… ────────────────╯"
+"Pst Esc Tab Ctrl Alt  ←  ↑  ↓  →   ≡"
+"╭ 3 Thread reply ──────────╮        "
+"│ Reply in thread…   📎 🙂 │    ➤   " Hidden by multi-width symbols: [(22, " "), (25, " ")]
+"╰──────────────────────────╯        "
+" ● demo data            F3 rat-dark "

@@ -429,7 +429,7 @@ fn carry_out(requests: Vec<OsRequest>, notice_icons: &icon_cache::IconCache) {
             OsRequest::RequestNotificationPermission
             | OsRequest::PickFiles { .. }
             | OsRequest::Download { .. }
-            | OsRequest::ReadClipboard => {}
+            | OsRequest::ReadClipboard { .. } => {}
             // The browser's: the terminal's app never asks for them.
             OsRequest::Navigate(_) | OsRequest::Reload => {}
         }

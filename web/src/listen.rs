@@ -390,19 +390,27 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
     // ratzilla measures the grid again on a window resize (its own listener, added
     // before this one) and builds it in its next draw.
     on(&window, "resize", {
-        let shell = shell.clone();
+        let (shell, window) = (shell.clone(), window.clone());
         move |_| {
+            if let Some(viewport) = window.visual_viewport() {
+                shell.observe_visual_viewport(dom::visual_viewport_metrics(&viewport));
+            }
             shell.sync_overlay_rect();
             shell.ask_frame();
         }
     })?;
     if let Some(viewport) = window.visual_viewport() {
-        for kind in ["resize", "scroll"] {
-            on(&viewport, kind, {
-                let shell = shell.clone();
-                move |_| shell.sync_overlay_rect()
-            })?;
-        }
+        on(&viewport, "resize", {
+            let (shell, viewport) = (shell.clone(), viewport.clone());
+            move |_| {
+                shell.observe_visual_viewport(dom::visual_viewport_metrics(&viewport));
+                shell.sync_overlay_rect();
+            }
+        })?;
+        on(&viewport, "scroll", {
+            let shell = shell.clone();
+            move |_| shell.sync_overlay_rect()
+        })?;
     }
 
     // The window's focus, for the engine's notices and read receipts.
@@ -737,6 +745,10 @@ fn emit_touch(shell: &Rc<Shell>, effect: TouchEffect) {
                 shell.press_bar_key(key);
                 return;
             }
+            if shell.is_composer_send_hit(cell.0, cell.1) {
+                shell.press_composer_send();
+                return;
+            }
             let tapped_text_hit = shell.is_text_hit(cell.0, cell.1);
             shell.run_gesture(
                 touch_mouse(MouseEventKind::Down(MouseButton::Left), cell),
@@ -745,7 +757,9 @@ fn emit_touch(shell: &Rc<Shell>, effect: TouchEffect) {
             shell.run(touch_mouse(MouseEventKind::Up(MouseButton::Left), cell));
         }
         TouchEffect::LongPress { cell } => {
-            if shell.key_bar_hit(cell.0, cell.1).is_some() {
+            if shell.key_bar_hit(cell.0, cell.1).is_some()
+                || shell.is_composer_send_hit(cell.0, cell.1)
+            {
                 return;
             }
             shell.run(touch_mouse(MouseEventKind::Down(MouseButton::Right), cell));
@@ -839,6 +853,11 @@ fn pointer_down(
     {
         event.prevent_default();
         shell.press_bar_key(key);
+        return;
+    }
+    if button == MouseButton::Left && shell.is_composer_send_hit(cell.0, cell.1) {
+        event.prevent_default();
+        shell.press_composer_send();
         return;
     }
     // No selection of the grid's text, no focus moved; the drag stays ours when the

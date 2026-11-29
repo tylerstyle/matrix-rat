@@ -101,6 +101,8 @@ pub struct LineEdit {
     secret: bool,
     /// First display column shown in the last rendered viewport (in cells).
     scroll_col: usize,
+    /// Whether the last rendered viewport began with a leading `…` overflow marker.
+    leading_ellipsis: bool,
 }
 
 /// Bytes a secret field has room for from the start.
@@ -196,6 +198,7 @@ impl LineEdit {
             max_bytes: None,
             secret: false,
             scroll_col: 0,
+            leading_ellipsis: false,
         }
     }
 
@@ -217,12 +220,14 @@ impl LineEdit {
         self.clip_to_limit();
         self.cursor = self.text.len();
         self.scroll_col = 0;
+        self.leading_ellipsis = false;
     }
 
     /// Takes the edited string out, clearing the buffer while preserving limit and secret flags.
     pub fn take_string(&mut self) -> String {
         self.cursor = 0;
         self.scroll_col = 0;
+        self.leading_ellipsis = false;
         let taken = std::mem::take(&mut self.text);
         if self.secret {
             // For what is typed next (a second try at a password).
@@ -475,6 +480,7 @@ impl LineEdit {
         self.wipe_erased();
         self.cursor = 0;
         self.scroll_col = 0;
+        self.leading_ellipsis = false;
         EditOutcome::Changed
     }
 
@@ -576,7 +582,7 @@ impl LineEdit {
     /// Places the cursor at `rel_col` columns from the start of the last rendered
     /// viewport, snapping to a grapheme cluster boundary.
     pub fn place(&mut self, rel_col: usize, masked: bool) -> EditOutcome {
-        let target = self.scroll_col + rel_col;
+        let target = self.scroll_col + rel_col.saturating_sub(usize::from(self.leading_ellipsis));
         let mut used = 0;
         let mut at = self.text.len();
         for (i, g) in self.text.grapheme_indices(true) {
@@ -628,7 +634,10 @@ impl LineEdit {
     /// Computes the horizontal viewport of at most `max_cols` display columns that keeps
     /// the cursor visible, updating internal scroll state for subsequent draws and clicks.
     ///
-    /// When `masked` is `true`, each grapheme cluster is rendered as one `•` column.
+    /// When the text overflows `max_cols`, a `…` marker is placed on each side that has
+    /// hidden text (provided the viewport is wide enough to show the cursor's grapheme
+    /// alongside it). When `masked` is `true`, each grapheme cluster is rendered as one
+    /// `•` column.
     pub fn view(&mut self, max_cols: usize, masked: bool) -> LineView {
         struct GraphemeSpan {
             byte_start: usize,
@@ -638,13 +647,11 @@ impl LineEdit {
 
         let mut spans: Vec<GraphemeSpan> = Vec::new();
         let mut col = 0;
-        let mut cursor_col = None;
-        let mut next_gw = 0;
+        let mut cursor_idx = None;
         for (byte_start, g) in self.text.grapheme_indices(true) {
             let gw = if masked { 1 } else { width(g) };
             if byte_start == self.cursor {
-                cursor_col = Some(col);
-                next_gw = gw;
+                cursor_idx = Some(spans.len());
             }
             spans.push(GraphemeSpan {
                 byte_start,
@@ -654,70 +661,171 @@ impl LineEdit {
             col += gw;
         }
         let total_cols = col;
-        let cursor_col = cursor_col.unwrap_or(total_cols);
+        let cursor_idx = cursor_idx.unwrap_or(spans.len());
+        let col_of = |idx: usize| spans.get(idx).map_or(total_cols, |g| g.col_start);
+        let cursor_col = col_of(cursor_idx);
+        let next_gw = spans.get(cursor_idx).map_or(0, |g| g.cols);
 
         if max_cols == 0 {
             self.scroll_col = cursor_col;
+            self.leading_ellipsis = false;
             return LineView {
                 text: String::new(),
                 cursor_col: 0,
             };
         }
 
-        // Pull scroll left if deletions shrank the tail so available space isn't wasted.
-        let max_scroll = spans
-            .iter()
-            .find(|g| total_cols - g.col_start <= max_cols)
-            .map_or(total_cols, |g| g.col_start);
-        let mut scroll = self.scroll_col.min(max_scroll);
-        scroll = spans
-            .iter()
-            .rfind(|g| g.col_start <= scroll)
-            .map_or(0, |g| g.col_start);
-
-        if cursor_col < scroll {
-            scroll = cursor_col;
+        if total_cols <= max_cols {
+            self.scroll_col = 0;
+            self.leading_ellipsis = false;
+            let visible = if masked {
+                "•".repeat(spans.len())
+            } else {
+                self.text.clone()
+            };
+            return LineView {
+                text: visible,
+                cursor_col: cursor_col.min(max_cols),
+            };
         }
-        let target_right = if self.cursor < self.text.len() && next_gw > 0 && next_gw <= max_cols {
-            cursor_col + next_gw
-        } else {
-            cursor_col
-        };
-        if target_right > scroll + max_cols {
-            let need = target_right - max_cols;
+
+        // Ultra-narrow fallback: if the viewport cannot fit a leading `…` plus the
+        // grapheme under the cursor, show the text without ellipsis markers so the caret
+        // grapheme is never dropped.
+        if max_cols < 2 || (cursor_idx > 0 && next_gw + 1 > max_cols) {
+            let max_scroll = spans
+                .iter()
+                .find(|g| total_cols - g.col_start <= max_cols)
+                .map_or(total_cols, |g| g.col_start);
+            let mut scroll = self.scroll_col.min(max_scroll);
             scroll = spans
                 .iter()
-                .find(|g| g.col_start >= need)
-                .map_or(cursor_col, |g| g.col_start);
-            scroll = scroll.min(cursor_col);
-        }
-        self.scroll_col = scroll;
-
-        let start_idx = spans.partition_point(|g| g.col_start < scroll);
-        let mut end_idx = start_idx;
-        let mut used = 0;
-        while end_idx < spans.len() {
-            let gw = spans[end_idx].cols;
-            if used + gw > max_cols {
-                break;
+                .rfind(|g| g.col_start <= scroll)
+                .map_or(0, |g| g.col_start);
+            if cursor_col < scroll {
+                scroll = cursor_col;
             }
-            used += gw;
-            end_idx += 1;
+            let target_right = if cursor_idx < spans.len() && next_gw > 0 && next_gw <= max_cols {
+                cursor_col + next_gw
+            } else {
+                cursor_col
+            };
+            if target_right > scroll + max_cols {
+                let need = target_right - max_cols;
+                scroll = spans
+                    .iter()
+                    .find(|g| g.col_start >= need)
+                    .map_or(cursor_col, |g| g.col_start)
+                    .min(cursor_col);
+            }
+            self.scroll_col = scroll;
+            self.leading_ellipsis = false;
+
+            let start_idx = spans.partition_point(|g| g.col_start < scroll);
+            let mut end_idx = start_idx;
+            let mut used = 0;
+            while end_idx < spans.len() {
+                let gw = spans[end_idx].cols;
+                if used + gw > max_cols {
+                    break;
+                }
+                used += gw;
+                end_idx += 1;
+            }
+            let visible = if masked {
+                "•".repeat(end_idx - start_idx)
+            } else if start_idx == end_idx {
+                String::new()
+            } else {
+                let byte_start = spans[start_idx].byte_start;
+                let byte_end = spans.get(end_idx).map_or(self.text.len(), |g| g.byte_start);
+                self.text[byte_start..byte_end].to_owned()
+            };
+            return LineView {
+                text: visible,
+                cursor_col: cursor_col.saturating_sub(scroll).min(max_cols),
+            };
         }
 
-        let visible = if masked {
-            "•".repeat(end_idx - start_idx)
-        } else if start_idx == end_idx {
-            String::new()
-        } else {
-            let byte_start = spans[start_idx].byte_start;
-            let byte_end = spans.get(end_idx).map_or(self.text.len(), |g| g.byte_start);
-            self.text[byte_start..byte_end].to_owned()
+        // Smallest start index whose tail fits with its leading `…` (no right ellipsis).
+        let max_start_idx = (1..=spans.len())
+            .find(|&i| total_cols - col_of(i) < max_cols)
+            .unwrap_or(spans.len());
+
+        let window_from = |start_idx: usize| -> (bool, usize, bool) {
+            let has_left = start_idx > 0;
+            let left_w = usize::from(has_left);
+            let start_col = col_of(start_idx);
+            if left_w + (total_cols - start_col) <= max_cols {
+                return (has_left, spans.len(), false);
+            }
+            let min_need = spans.get(start_idx).map_or(1, |g| g.cols.max(1));
+            let has_right = max_cols > left_w + min_need;
+            let budget = max_cols.saturating_sub(left_w + usize::from(has_right));
+            let mut end_idx = start_idx;
+            let mut used = 0;
+            while end_idx < spans.len() {
+                let gw = spans[end_idx].cols;
+                if used + gw > budget {
+                    break;
+                }
+                used += gw;
+                end_idx += 1;
+            }
+            (has_left, end_idx, has_right)
         };
 
+        // Start from the previous scroll column (snapped to a grapheme boundary), pulled
+        // left if deletions shrank the tail.
+        let mut start_idx = spans
+            .iter()
+            .rposition(|g| g.col_start <= self.scroll_col)
+            .unwrap_or(0)
+            .min(max_start_idx);
+
+        if cursor_idx < start_idx {
+            start_idx = cursor_idx;
+        }
+
+        if cursor_idx == spans.len() {
+            // Caret at end: show the tail with no trailing ellipsis.
+            start_idx = max_start_idx;
+        } else {
+            let (_, end_idx, _) = window_from(start_idx);
+            if cursor_idx >= end_idx {
+                let cursor_end_col = cursor_col + next_gw;
+                let has_right_both = max_cols >= 2 + next_gw.max(1);
+                let budget_both = max_cols - 1 - usize::from(has_right_both);
+                let need = cursor_end_col.saturating_sub(budget_both);
+                let cand = 1 + spans[1..=cursor_idx].partition_point(|g| g.col_start < need);
+                start_idx = cand.min(max_start_idx).min(cursor_idx);
+            }
+        }
+
+        let (has_left, end_idx, has_right) = window_from(start_idx);
+        let scroll = col_of(start_idx);
+        self.scroll_col = scroll;
+        self.leading_ellipsis = has_left;
+
+        let mut visible = String::new();
+        if has_left {
+            visible.push('…');
+        }
+        if masked {
+            visible.extend(std::iter::repeat_n('•', end_idx - start_idx));
+        } else if start_idx < end_idx {
+            let byte_start = spans[start_idx].byte_start;
+            let byte_end = spans.get(end_idx).map_or(self.text.len(), |g| g.byte_start);
+            visible.push_str(&self.text[byte_start..byte_end]);
+        }
+        if has_right {
+            visible.push('…');
+        }
+
+        let cursor_col = (usize::from(has_left) + cursor_col.saturating_sub(scroll)).min(max_cols);
         LineView {
             text: visible,
-            cursor_col: cursor_col.saturating_sub(scroll).min(max_cols),
+            cursor_col,
         }
     }
 }
@@ -1077,32 +1185,109 @@ mod tests {
     fn horizontal_scroll_wide_chars_and_click_placement() {
         let mut e = LineEdit::with_text("aあいうb");
         // Widths: a(1), あ(2), い(2), う(2), b(1) = 8 cols. Viewport = 4 cols.
+        // Caret at end: leading `…` (1) + "うb" (3) = 4 cols, cursor at col 4.
         let v = e.view(4, false);
-        assert_eq!(v.text, "うb");
-        assert_eq!(v.cursor_col, 3);
+        assert_eq!(v.text, "…うb");
+        assert_eq!(v.cursor_col, 4);
 
-        // Move left onto 'う' (col 5), then 'い' (col 3), then 'あ' (col 1), then 'a' (col 0).
+        // Move left onto 'b' (col 7), 'う' (col 5), 'い' (col 3), 'あ' (col 1), 'a' (col 0).
         e.left(); // on 'b' (col 7)
         let v = e.view(4, false);
-        assert_eq!((v.text.as_str(), v.cursor_col), ("うb", 2));
+        assert_eq!((v.text.as_str(), v.cursor_col), ("…うb", 3));
         e.left(); // on 'う' (col 5)
         let v = e.view(4, false);
-        assert_eq!((v.text.as_str(), v.cursor_col), ("うb", 0));
-        e.left(); // on 'い' (col 3) -> cursor < scroll(5), scrolls left to col 3 ('い' + 'b'? No: "い" 2 cols + "う" 2 cols = 4 cols!)
+        assert_eq!((v.text.as_str(), v.cursor_col), ("…うb", 1));
+        e.left(); // on 'い' (col 3) -> "…い…" (1 + 2 + 1 = 4 cols)
         let v = e.view(4, false);
-        assert_eq!((v.text.as_str(), v.cursor_col), ("いう", 0));
-        e.left(); // on 'あ' (col 1) -> "あい" (4 cols)
+        assert_eq!((v.text.as_str(), v.cursor_col), ("…い…", 1));
+        e.left(); // on 'あ' (col 1) -> "…あ…" (1 + 2 + 1 = 4 cols)
         let v = e.view(4, false);
-        assert_eq!((v.text.as_str(), v.cursor_col), ("あい", 0));
+        assert_eq!((v.text.as_str(), v.cursor_col), ("…あ…", 1));
+        e.left(); // on 'a' (col 0) -> "aあ…" (1 + 2 + 1 = 4 cols)
+        let v = e.view(4, false);
+        assert_eq!((v.text.as_str(), v.cursor_col), ("aあ…", 0));
 
-        // Click on 'い' (at rel_col 2 of "あい" starting at scroll_col=1 => col 3).
-        assert_eq!(e.place(2, false), EditOutcome::Moved);
+        // Click on the trailing `…` (rel_col 3 of "aあ…" at scroll_col=0 => col 3, before 'い').
+        assert_eq!(e.place(3, false), EditOutcome::Moved);
         e.insert("X");
         assert_eq!(e.as_str(), "aあXいうb");
 
         // Zero-width viewport never panics.
         let v0 = e.view(0, false);
         assert_eq!((v0.text.as_str(), v0.cursor_col), ("", 0));
+    }
+
+    #[test]
+    fn horizontal_scroll_ellipsis_start_middle_end_wide_and_emoji() {
+        // 40-char ASCII address in a 21-col viewport (matches the 41-col login form).
+        let addr = "https://local-homeserver.example.org:443";
+        assert_eq!(addr.len(), 40);
+        let mut e = LineEdit::with_text(addr);
+
+        // Caret at end: leading `…` + last 20 chars, no trailing `…`.
+        let v = e.view(21, false);
+        assert_eq!(v.text, "…rver.example.org:443");
+        assert_eq!(v.text, format!("…{}", &addr[20..]));
+        assert_eq!(crate::text::width(&v.text), 21);
+        assert_eq!(v.cursor_col, 21);
+
+        // Caret at start: first 20 chars + trailing `…`, no leading `…`.
+        e.home();
+        let v = e.view(21, false);
+        assert_eq!(v.text, format!("{}…", &addr[..20]));
+        assert_eq!(crate::text::width(&v.text), 21);
+        assert_eq!(v.cursor_col, 0);
+
+        // Caret in the middle (byte 20): both leading and trailing `…`.
+        for _ in 0..20 {
+            e.right();
+        }
+        let v = e.view(21, false);
+        assert!(v.text.starts_with('…') && v.text.ends_with('…'));
+        assert_eq!(crate::text::width(&v.text), 21);
+        assert_eq!(v.text, format!("…{}…", &addr[2..21]));
+        assert_eq!(v.cursor_col, 19);
+
+        // Clicking inside a leading-ellipsis view maps past the `…` column.
+        // rel_col 1 is byte 2 ('t'), rel_col 3 is byte 4 ('s').
+        assert_eq!(e.place(3, false), EditOutcome::Moved);
+        assert_eq!(e.cursor(), 4);
+
+        // Multi-codepoint emoji and CJK wide graphemes keep the full grapheme visible.
+        let mut emoji = LineEdit::with_text("a👍🏽b👨‍👩‍👧‍👦cあd");
+        // Widths: a(1), 👍🏽(2), b(1), 👨‍👩‍👧‍👦(2), c(1), あ(2), d(1) = 10 cols.
+        // Viewport = 5 cols:
+        // At end (col 10): max_start_idx at 'c' (col 6, tail 4 -> 1+4=5) -> "…cあd"
+        let v = emoji.view(5, false);
+        assert_eq!(v.text, "…cあd");
+        assert_eq!(v.cursor_col, 5);
+        assert!(crate::text::width(&v.text) <= 5);
+
+        // Caret at start (col 0): budget 4 -> "a👍🏽b…" (1+2+1+1 = 5 cols).
+        emoji.home();
+        let v = emoji.view(5, false);
+        assert_eq!(v.text, "a👍🏽b…");
+        assert_eq!(v.cursor_col, 0);
+
+        // Move right onto 👨‍👩‍👧‍👦 (idx 3, col 4, width 2): must keep the whole ZWJ emoji visible
+        // between `…` markers ("…b👨‍👩‍👧‍👦…", widths 1+1+2+1 = 5 cols, cursor_col = 2).
+        emoji.right(); // 👍🏽
+        emoji.right(); // b
+        emoji.right(); // 👨‍👩‍👧‍👦
+        let v = emoji.view(5, false);
+        assert_eq!(v.text, "…b👨‍👩‍👧‍👦…");
+        assert_eq!(v.cursor_col, 2);
+        assert_eq!(crate::text::width(&v.text), 5);
+
+        // Ultra-narrow viewports (1, 2, 3 cols) never drop the wide grapheme under the caret.
+        let v3 = emoji.view(3, false);
+        assert_eq!(v3.text, "…👨‍👩‍👧‍👦");
+        assert_eq!(v3.cursor_col, 1);
+        let v2 = emoji.view(2, false);
+        assert_eq!(v2.text, "👨‍👩‍👧‍👦");
+        assert_eq!(v2.cursor_col, 0);
+        let v1 = emoji.view(1, false);
+        assert!(crate::text::width(&v1.text) <= 1);
     }
 
     #[test]
@@ -1116,18 +1301,20 @@ mod tests {
         let plain = LineEdit::with_text("#secret:example.org");
         assert_eq!(format!("{plain:?}"), "LineEdit(19 bytes)");
 
+        // 5 graphemes in a 3-col viewport: leading `…` + 2 bullets ("👍🏽", 'w').
         let v = s.view(3, true);
-        assert_eq!(v.text, "•••");
+        assert_eq!(v.text, "…••");
         assert_eq!(v.cursor_col, 3);
 
         s.left();
         s.left(); // on "👍🏽" (grapheme index 3)
         let v = s.view(3, true);
-        assert_eq!(v.text, "•••");
+        assert_eq!(v.text, "…••");
         assert_eq!(v.cursor_col, 1);
 
-        // Click on the 0th bullet of current viewport (scroll_col = 2) -> before "👍🏽" -> no move.
-        // Click on the 2nd bullet (col 4) -> before 'w' -> moves.
+        // Click on the 0th bullet after leading `…` (rel_col = 1, scroll_col = 3) -> before "👍🏽" -> no move.
+        // Click on the 2nd bullet (rel_col = 2, col 4) -> before 'w' -> moves.
+        assert_eq!(s.place(1, true), EditOutcome::Ignored);
         assert_eq!(s.place(2, true), EditOutcome::Moved);
         s.insert("!");
         assert_eq!(s.as_str(), "paß👍🏽!w");

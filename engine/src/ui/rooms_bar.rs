@@ -35,13 +35,22 @@ const MESSAGE_ROWS: u16 = 3;
 
 /// How many lines the bar takes from the chat area: one, or none where it is not
 /// shown (the setting is off, the room list is in view, or the window is too low).
-pub fn height(app: &App, one_pane: bool, chat: Rect) -> u16 {
+pub fn height(
+    app: &App,
+    one_pane: bool,
+    chat: Rect,
+    show_keybar: bool,
+    keybar_in_chat: bool,
+) -> u16 {
     if !app.rooms_bar || !one_pane || chat.width == 0 {
         return 0;
     }
-    // Under the bar: the messages in their frame of two lines, and the composer
-    // as high as it is right now.
-    let needed = super::composer::height(app, chat.width)
+    // Under the bar: the messages in their frame of two lines, the composer measured at
+    // its actual box width (narrower beside the phone Send block), and the key bar row
+    // when it sits inside `chat`.
+    let box_w = super::composer::box_width(chat.width, show_keybar);
+    let needed = super::composer::height(app, box_w)
+        .saturating_add(u16::from(keybar_in_chat))
         .saturating_add(2)
         .saturating_add(MESSAGE_ROWS);
     u16::from(chat.height > needed)
@@ -866,5 +875,34 @@ mod tests {
             assert_eq!(frame(&mut app, Pane::Sidebar), (0, String::new()));
             assert_eq!(frame(&mut app, Pane::Timeline), (0, String::new()));
         }
+    }
+
+    #[test]
+    fn phone_rooms_bar_measures_composer_at_box_width_and_keeps_three_message_rows() {
+        let mut app = App::demo();
+        app.set_platform(crate::platform::Platform::Browser);
+        app.set_key_bar(true);
+        // At 41 cols, full width has text_width = 41 - 10 = 31 cols, while phone box_width
+        // (beside the 7-col Send block + 1-col gap) is 33 cols -> text_width = 23 cols.
+        // A 28-char draft fits on 1 line at full width (composer height 3) but wraps to 2
+        // lines at phone box_width (composer height 4).
+        app.composer.set_text("hello world this wraps onbox");
+        let full_h = super::super::composer::height(&app, 41);
+        let box_w = super::super::composer::box_width(41, true);
+        let phone_h = super::super::composer::height(&app, box_w);
+        assert_eq!(full_h, 3);
+        assert_eq!(phone_h, 4);
+
+        // Total screen height 11 -> main_h = 10 (after 1-row status):
+        // With composer=4 + keybar=1 + timeline borders=2 + MESSAGE_ROWS=3 -> needed = 10.
+        // So at height 11 the rooms bar must hide (keeping 3 message rows); at height 12 it shows.
+        assert!(
+            !top(&mut app, 41, 11, 1).contains(ICON),
+            "rooms bar must hide when wrapped phone draft leaves only 3 message rows"
+        );
+        assert!(
+            top(&mut app, 41, 12, 1).contains(ICON),
+            "rooms bar shows once a row is spare above the 3 message rows"
+        );
     }
 }

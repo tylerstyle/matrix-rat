@@ -567,7 +567,7 @@ impl App {
                         self.clear_draft();
                     }
                     Run::Paste => {
-                        self.os_requests.push(super::OsRequest::ReadClipboard);
+                        self.request_clipboard_paste();
                     }
                     Run::CopyPermalink
                     | Run::ReadBy
