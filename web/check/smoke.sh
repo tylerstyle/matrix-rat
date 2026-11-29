@@ -23,6 +23,8 @@
 #
 # Ports: SMOKE_HTTP_PORT (8093), SMOKE_OTHER_PORT (8094, another origin) and
 # SMOKE_DEBUG_PORT (9233), on 127.0.0.1 only.
+# Optional: SMOKE_OAUTH_HOMESERVER=https://127.0.0.1:8448 runs the OAuth login against
+# check/oauth-servers.sh (Synapse + MAS, started separately), e.g. with SMOKE_ONLY=oauth.
 # Optional: SMOKE_DOWNLOAD_DIST points to a build made with `--features smoke-download
 # --public-url /download-check/` so the release dist/ stays free of test hooks while the
 # download case still runs in the same Chromium session.
@@ -69,7 +71,11 @@ server=$!
 
 # `plain.test` is this same server under a name that is not localhost: a page on plain
 # http there is not a secure context, so `navigator.clipboard` is missing (the copy check).
-chromium --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage \
+# The OAuth part (SMOKE_OAUTH_HOMESERVER, check/oauth-servers.sh) talks to two https origins
+# on 127.0.0.1 with a self-signed certificate: only then are certificate errors ignored.
+tls_flags=()
+[ -z "${SMOKE_OAUTH_HOMESERVER:-}" ] || tls_flags=(--ignore-certificate-errors)
+chromium --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage "${tls_flags[@]}" \
   --host-resolver-rules="MAP plain.test 127.0.0.1" \
   --remote-debugging-address=127.0.0.1 --remote-debugging-port="$debug_port" \
   --user-data-dir="$work/profile" about:blank >/dev/null 2>&1 &

@@ -616,15 +616,24 @@ async fn restore_here(options: &WorkerOptions) -> RestoreOutcome {
     }
 
     let returned = match session_storage.as_ref() {
-        Some(session) => oauth::take_return(session, answer),
+        Some(session) => oauth::take_return(session, &local, answer, js_sys::Date::now()),
         None if answer.is_some() => Return::Orphan,
         None => Return::Nothing,
     };
     let note = match returned {
         Return::Nothing => kept,
+        Return::Stale => {
+            page::log_kind("a login under way this tab had finished already: left");
+            kept
+        }
         Return::Orphan => {
-            page::log_kind("an OAuth answer, but no login was started in this tab");
+            page::log_kind("an OAuth answer, but no login under way here for it");
             Some(join(kept, oauth::ORPHAN))
+        }
+        Return::TooLate { pending } => {
+            page::log_kind("an OAuth answer after its login had waited too long");
+            keep_typed(pending.reauth, pending.typed_homeserver.clone());
+            Some(join(kept, oauth::TOO_LATE))
         }
         Return::NotBack { pending } => {
             page::log_kind("a login by the browser did not come back");
@@ -1120,11 +1129,15 @@ pub fn save_tokens(
 /// the passphrase (the stores cannot be read from here on; the next start deletes
 /// them), and a login by the browser left under way.
 pub async fn forget(_paths: &Paths, _target: Option<&ReauthTarget>) {
-    if let Some(local) = PageStorage::local() {
-        record::remove(&local);
+    let local = PageStorage::local();
+    if let Some(local) = local.as_ref() {
+        record::remove(local);
     }
     if let Some(session) = PageStorage::session() {
-        session.remove(oauth::PENDING);
+        match local.as_ref() {
+            Some(local) => oauth::forget_under_way(&session, local, js_sys::Date::now()),
+            None => session.remove(oauth::PENDING),
+        }
     }
 }
 
@@ -1227,16 +1240,18 @@ pub async fn reauth_browser(
 }
 
 /// A login by the browser under way in this page. Dropped while the page is still here
-/// (Esc), the login was given up: it goes from this tab, if it is still the one under
-/// way there. Its client id stays: the account service never said it does not know it.
+/// (Esc), the login was given up: its copy goes, and it goes from this tab if it is
+/// still the one under way there. Its client id stays: the account service never said
+/// it does not know it.
 struct UnderWay {
     session: PageStorage,
+    local: PageStorage,
     state: String,
 }
 
 impl Drop for UnderWay {
     fn drop(&mut self) {
-        if oauth::give_up(&self.session, &self.state) {
+        if oauth::give_up(&self.session, &self.local, &self.state, js_sys::Date::now()) {
             page::log_kind("a login by the browser was given up");
         }
         zeroize::Zeroize::zeroize(&mut self.state);
@@ -1341,7 +1356,7 @@ async fn start_redirect(
         || DeviceId::new().to_string(),
         |target| target.device_id.clone(),
     );
-    let pending = Pending {
+    let mut pending = Pending {
         homeserver: resolved,
         issuer,
         client_id,
@@ -1352,21 +1367,30 @@ async fn start_redirect(
         verifier: oauth::verifier(&random()?),
         device_id,
         iss_required,
-        // Kept in this tab only, never in an address.
+        // Kept in the browser's storage only (this tab's, and the copy until the login is
+        // taken), never in an address.
         typed_homeserver: reauth.is_none().then(|| homeserver.to_owned()),
         reauth: reauth.is_some(),
-        // Kept in this tab only, never in an address.
+        // As the homeserver typed.
         reauth_user: reauth.map(|target| target.user_id.clone()),
         again,
+        copied: false,
     };
+    // For the answer to find this login even in a stale `sessionStorage` (oauth::UNDER_WAY).
+    pending.copied = oauth::keep_copy(&local, &pending, js_sys::Date::now());
     let url = oauth::authorization_url(
         &metadata.authorization_endpoint,
         &pending,
         reauth.map(|target| target.user_id.as_str()),
     );
-    pending.write(&session).map_err(|_| anyhow!(NO_STORAGE))?;
+    if pending.write(&session).is_err() {
+        // Its copy goes with it: no verifier is left behind without a login to answer.
+        oauth::give_up(&session, &local, &pending.state, js_sys::Date::now());
+        return Err(anyhow!(NO_STORAGE));
+    }
     let under_way = UnderWay {
         session,
+        local,
         state: pending.state.clone(),
     };
     page::log_kind("going to the account service");
