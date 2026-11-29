@@ -135,6 +135,7 @@ pub mod engine {
     // `App::on_tick`, and the debounce deadlines it gives (`App::search_debounce_deadline`).
     pub use crate::rt::{MissedTickBehavior, interval, sleep_until};
     pub use crate::storage::{Aside, Key, Listing, Removal, Storage};
+    pub use crate::text::width as display_width;
     pub use crate::theme::{ColorScheme, PageColors};
     pub use crate::time::Instant;
     pub use crate::ui::draw;

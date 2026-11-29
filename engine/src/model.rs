@@ -706,11 +706,13 @@ pub struct ImageInfo {
     pub dimensions: Option<(u32, u32)>,
     /// File size in bytes, as stated by the sender.
     pub size: Option<u64>,
+    /// MIME type as stated by the sender (e.g. `"image/jpeg"`), untrusted.
+    pub mime: Option<String>,
     /// Whether this picture is an `m.sticker` (small size, no caption line).
     pub sticker: bool,
 }
 
-/// Hand-written: its address, its name and the caption stay out of logs.
+/// Hand-written: its address, its name, its mime type and the caption stay out of logs.
 impl fmt::Debug for ImageInfo {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ImageInfo")
@@ -718,6 +720,7 @@ impl fmt::Debug for ImageInfo {
             .field("caption", &self.caption.is_some())
             .field("dimensions", &self.dimensions)
             .field("size", &self.size)
+            .field("mime", &self.mime.is_some())
             .field("sticker", &self.sticker)
             .finish_non_exhaustive()
     }
@@ -749,6 +752,25 @@ impl std::fmt::Debug for ImageSource {
 }
 
 impl ImageInfo {
+    /// Whether this picture may be a JPEG that can be DCT-scaled (down to 1/8) during
+    /// decoding. Uses the sender's declared MIME type when present, otherwise falls back
+    /// to the file extension (returning `false` only for known non-JPEG formats).
+    pub fn may_dct_scale(&self) -> bool {
+        if let Some(mime) = self.mime.as_deref() {
+            let base = mime.split(';').next().unwrap_or(mime).trim();
+            return base.eq_ignore_ascii_case("image/jpeg")
+                || base.eq_ignore_ascii_case("image/jpg");
+        }
+        let ext = self
+            .name
+            .rsplit_once('.')
+            .map(|(_, ext)| ext.to_ascii_lowercase());
+        !matches!(
+            ext.as_deref(),
+            Some("png" | "webp" | "gif" | "bmp" | "svg" | "avif" | "heic" | "heif")
+        )
+    }
+
     /// The original file of the picture, for saving. The demo picture has none.
     pub fn attachment(&self) -> Option<Attachment> {
         match &self.source {
@@ -1579,6 +1601,7 @@ pub fn demo_rooms() -> Vec<Room> {
         caption: Some("Warm to cool, light at the top.".into()),
         dimensions: Some((480, 270)),
         size: None,
+        mime: Some("image/png".into()),
         sticker: false,
     });
 

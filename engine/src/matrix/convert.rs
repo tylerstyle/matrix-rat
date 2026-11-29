@@ -754,6 +754,7 @@ pub(super) fn event_message(
                                     caption: None,
                                     dimensions,
                                     size,
+                                    mime: thumb_info.and_then(|ti| ti.mimetype.clone()),
                                     sticker: false,
                                 });
                             }
@@ -1169,6 +1170,7 @@ fn image_info(
             .filter(|caption| !caption.trim().is_empty()),
         dimensions,
         size: info.and_then(|info| info.size).map(u64::from),
+        mime: info.and_then(|info| info.mimetype.clone()),
         sticker: false,
     }
 }

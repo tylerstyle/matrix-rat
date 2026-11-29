@@ -2370,10 +2370,11 @@ mod tests {
                 full: encrypted("mxc://example.org/huge"),
                 thumbnail: None,
             })),
-            name: "photo.jpg".into(),
+            name: "photo.png".into(),
             caption: None,
             dimensions: Some((4032, 3024)),
             size: Some(2_200_000),
+            mime: Some("image/png".into()),
             sticker: false,
         };
         let huge_with_thumb = ImageInfo {

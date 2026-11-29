@@ -31,16 +31,247 @@ use matrix_rat_engine::engine::{
 use ratzilla::CellSized;
 use ratzilla::DomBackend;
 use ratzilla::ratatui::Terminal;
-use ratzilla::ratatui::layout::Size;
+use ratzilla::ratatui::backend::{Backend, ClearType, WindowSize};
+use ratzilla::ratatui::buffer::Cell as BufferCell;
+use ratzilla::ratatui::layout::{Position, Size};
 use wasm_bindgen::JsCast;
 use wasm_bindgen::closure::Closure;
 use web_sys::Element;
+
+/// Wide-span tracking state for one cell of ratzilla's DOM grid.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WideState {
+    None,
+    /// True width-2 glyph (`mr-wide` on `x`, `mr-wide-tail` on `x + 1`).
+    Wide,
+    /// Single-width pictograph (`🖼`) followed by `" "` (`mr-wide` on `x`, `mr-wide-tail` on `x + 1`).
+    PictographOverSpace,
+    /// Single-width pictograph (`🖼`) not followed by `" "` (stays 1 cell wide).
+    PictographSingle,
+}
+
+impl WideState {
+    const fn is_marked(self) -> bool {
+        matches!(self, Self::Wide | Self::PictographOverSpace)
+    }
+}
+
+/// Wraps ratzilla's [`DomBackend`] to track ratatui's cursor visibility/position and to
+/// mark wide cells (`mr-wide` / `mr-wide-tail`) for exact pixel column geometry.
+///
+/// Ratzilla's `DomBackend` defaults to `CursorShape::SteadyBlock`, whose DOM styling emits
+/// `text-decoration: none` (invisible) and leaves `cursor_position` populated on
+/// `hide_cursor()`. Tracking `show_cursor`/`hide_cursor`/`set_cursor_position` here lets
+/// [`Shell`] mark the exact cursor cell with the `mr-cursor` CSS class after each draw.
+struct GridBackend {
+    inner: DomBackend,
+    cursor: Option<Position>,
+    cursor_visible: bool,
+    grid_size: Size,
+    wide: Vec<WideState>,
+    pending_wide: Vec<(u16, u16, viewport::CellSpanKind, bool)>,
+}
+
+impl GridBackend {
+    fn new(inner: DomBackend) -> Self {
+        Self {
+            inner,
+            cursor: None,
+            cursor_visible: false,
+            grid_size: Size::new(0, 0),
+            wide: Vec::new(),
+            pending_wide: Vec::new(),
+        }
+    }
+
+    fn visible_cursor(&self) -> Option<(u16, u16)> {
+        self.cursor_visible
+            .then_some(self.cursor)
+            .flatten()
+            .map(|pos| (pos.x, pos.y))
+    }
+
+    fn cell_size_css_px(&self) -> (f32, f32) {
+        self.inner.cell_size_css_px()
+    }
+
+    fn set_wide_classes(grid: &Element, x: u16, y: u16, width: u16, marked: bool) {
+        if let Some(span) = dom::grid_cell(grid, x, y) {
+            let classes = span.class_list();
+            if marked {
+                let _ = classes.add_1("mr-wide");
+            } else {
+                let _ = classes.remove_1("mr-wide");
+            }
+        }
+        if x + 1 < width
+            && let Some(tail) = dom::grid_cell(grid, x + 1, y)
+        {
+            let classes = tail.class_list();
+            if marked {
+                let _ = classes.add_1("mr-wide-tail");
+            } else {
+                let _ = classes.remove_1("mr-wide-tail");
+            }
+        }
+    }
+
+    fn sync_wide_cells(&mut self) {
+        let Ok(size) = self.inner.size() else {
+            return;
+        };
+        let width = usize::from(size.width);
+        let total = width.saturating_mul(usize::from(size.height));
+        if self.grid_size != size {
+            self.grid_size = size;
+            self.wide.clear();
+            self.wide.resize(total, WideState::None);
+        }
+        if width == 0 || self.pending_wide.is_empty() {
+            return;
+        }
+        let needs_dom = self.pending_wide.iter().any(|&(x, y, kind, _)| {
+            let idx = usize::from(y) * width + usize::from(x);
+            kind != viewport::CellSpanKind::Normal
+                || self.wide.get(idx).copied().unwrap_or(WideState::None) != WideState::None
+                || (x > 0
+                    && matches!(
+                        self.wide.get(idx - 1).copied().unwrap_or(WideState::None),
+                        WideState::PictographOverSpace | WideState::PictographSingle
+                    ))
+        });
+        if !needs_dom {
+            return;
+        }
+        let Some(grid) = dom::element("term_ratzilla_grid") else {
+            return;
+        };
+        for &(x, y, kind, is_space) in &self.pending_wide {
+            let idx = usize::from(y) * width + usize::from(x);
+            if idx >= self.wide.len() {
+                continue;
+            }
+            let prev = self.wide[idx];
+            let next = match kind {
+                viewport::CellSpanKind::Normal => WideState::None,
+                viewport::CellSpanKind::Wide => {
+                    if x + 1 < size.width {
+                        WideState::Wide
+                    } else {
+                        WideState::None
+                    }
+                }
+                viewport::CellSpanKind::WideOverSpace => {
+                    if x + 1 < size.width
+                        && dom::grid_cell(&grid, x + 1, y)
+                            .and_then(|el| el.text_content())
+                            .as_deref()
+                            == Some(" ")
+                    {
+                        WideState::PictographOverSpace
+                    } else {
+                        WideState::PictographSingle
+                    }
+                }
+            };
+            if next.is_marked() != prev.is_marked() {
+                Self::set_wide_classes(&grid, x, y, size.width, next.is_marked());
+            }
+            self.wide[idx] = next;
+
+            // If a cell immediately to the right of a single-width pictograph changed
+            // between `" "` and non-space, update that pictograph's 2-cell span too.
+            if x > 0 {
+                let left_prev = self.wide[idx - 1];
+                if matches!(
+                    left_prev,
+                    WideState::PictographOverSpace | WideState::PictographSingle
+                ) {
+                    let left_next = if is_space {
+                        WideState::PictographOverSpace
+                    } else {
+                        WideState::PictographSingle
+                    };
+                    if left_next.is_marked() != left_prev.is_marked() {
+                        Self::set_wide_classes(&grid, x - 1, y, size.width, left_next.is_marked());
+                        self.wide[idx - 1] = left_next;
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Backend for GridBackend {
+    type Error = <DomBackend as Backend>::Error;
+
+    fn draw<'a, I>(&mut self, content: I) -> Result<(), Self::Error>
+    where
+        I: Iterator<Item = (u16, u16, &'a BufferCell)>,
+    {
+        let Self {
+            inner,
+            pending_wide,
+            ..
+        } = self;
+        pending_wide.clear();
+        let inspected = content.inspect(|&(x, y, cell)| {
+            let sym = cell.symbol();
+            pending_wide.push((x, y, viewport::cell_span_kind(sym), sym == " "));
+        });
+        inner.draw(inspected)?;
+        self.sync_wide_cells();
+        Ok(())
+    }
+
+    fn hide_cursor(&mut self) -> Result<(), Self::Error> {
+        self.cursor_visible = false;
+        Ok(())
+    }
+
+    fn show_cursor(&mut self) -> Result<(), Self::Error> {
+        self.cursor_visible = true;
+        Ok(())
+    }
+
+    fn get_cursor_position(&mut self) -> Result<Position, Self::Error> {
+        Ok(self.cursor.unwrap_or_default())
+    }
+
+    fn set_cursor_position<P: Into<Position>>(&mut self, position: P) -> Result<(), Self::Error> {
+        let pos = position.into();
+        self.cursor = Some(pos);
+        self.inner.set_cursor_position(pos)
+    }
+
+    fn clear(&mut self) -> Result<(), Self::Error> {
+        self.cursor = None;
+        self.cursor_visible = false;
+        self.inner.clear()
+    }
+
+    fn clear_region(&mut self, clear_type: ClearType) -> Result<(), Self::Error> {
+        self.inner.clear_region(clear_type)
+    }
+
+    fn size(&self) -> Result<Size, Self::Error> {
+        self.inner.size()
+    }
+
+    fn window_size(&mut self) -> Result<WindowSize, Self::Error> {
+        self.inner.window_size()
+    }
+
+    fn flush(&mut self) -> Result<(), Self::Error> {
+        self.inner.flush()
+    }
+}
 
 use crate::field::{self, BeforeInputAction, FieldKeyAction, GestureFocus};
 use crate::keybar::{self, BarKey, KeyBarMode, ModifierLatch};
 use crate::keys::KeyDown;
 use crate::storage::{BrowserStorage, LocalStore, MemoryStore};
-use crate::{dom, field_dom, files_dom, listen, page, pointer, service_worker};
+use crate::{dom, field_dom, files_dom, listen, page, pointer, service_worker, viewport};
 
 /// The module stopped: a panic ran its hook (the module runs no more after it, but a
 /// listener of the page may still call in). Nothing is done after it.
@@ -94,7 +325,12 @@ impl Effects {
 
 pub(crate) struct Shell {
     app: RefCell<App>,
-    terminal: RefCell<Terminal<DomBackend>>,
+    terminal: RefCell<Terminal<GridBackend>>,
+    /// The grid cell `<span>` currently carrying the `mr-cursor` CSS class.
+    cursor_el: RefCell<Option<Element>>,
+    /// Last measured `(cell_w, cell_h)` published to `:root` (`--mr-cell-w`, `--mr-cell-h`,
+    /// `--mr-wide-scale`).
+    cell_metrics: Cell<Option<(f32, f32)>>,
     /// Work that came while other work was under way.
     queue: RefCell<VecDeque<(Work, GestureFocus)>>,
     /// Work is under way (a listener's, or a frame's): new work waits in the queue.
@@ -229,12 +465,16 @@ impl Shell {
 
         let backend = DomBackend::new_by_id("term")
             .map_err(|_| failed("the grid could not be made", worker.as_ref()))?;
-        let terminal = Terminal::new(backend)
+        let initial_cell = backend.cell_size_css_px();
+        dom::sync_grid_metrics(initial_cell.0, initial_cell.1);
+        let terminal = Terminal::new(GridBackend::new(backend))
             .map_err(|_| failed("the grid could not be made", worker.as_ref()))?;
         let files = files_dom::Files::new().map_err(|kind| failed(kind, worker.as_ref()))?;
         let shell = Rc::new(Self {
             app: RefCell::new(app),
             terminal: RefCell::new(terminal),
+            cursor_el: RefCell::new(None),
+            cell_metrics: Cell::new(Some(initial_cell)),
             queue: RefCell::new(VecDeque::new()),
             busy: Cell::new(false),
             frame_asked: Cell::new(false),
@@ -346,8 +586,14 @@ impl Shell {
     ) -> (BeforeInputAction, bool) {
         let mut latch = self.latch.get();
         let had_bar_modifier = latch.is_active();
-        let action =
-            field::beforeinput_action(input_type, data, &mut latch, self.field.is_composing());
+        let kind = self.field.active_kind().unwrap_or(TextKind::Line);
+        let action = field::beforeinput_action(
+            input_type,
+            data,
+            &mut latch,
+            kind,
+            self.field.is_composing(),
+        );
         self.latch.set(latch);
         (action, had_bar_modifier)
     }
@@ -609,6 +855,15 @@ impl Shell {
         if terminal.draw(|frame| draw(frame, &mut app)).is_err() {
             dom::log_kind("a frame could not be drawn");
         }
+        let cell_size = terminal.backend().cell_size_css_px();
+        if self.cell_metrics.get() != Some(cell_size) {
+            self.cell_metrics.set(Some(cell_size));
+            dom::sync_grid_metrics(cell_size.0, cell_size.1);
+        }
+        dom::sync_grid_cursor(
+            &mut self.cursor_el.borrow_mut(),
+            terminal.backend().visible_cursor(),
+        );
         #[cfg(feature = "bench-pictures")]
         crate::bench::record_draw(crate::bench::now_ms() - started);
         app.after_draw();
@@ -700,6 +955,7 @@ impl Shell {
         }
         self.latch.set(ModifierLatch::default());
         dom::sync_keybar(ModifierLatch::default());
+        dom::sync_grid_cursor(&mut self.cursor_el.borrow_mut(), None);
         self.field.clear_on_stop();
         if let Ok(mut app) = self.app.try_borrow_mut() {
             app.shut_down_worker();

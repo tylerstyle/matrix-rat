@@ -1242,6 +1242,7 @@ mod tests {
             caption: None,
             dimensions: None,
             size: None,
+            mime: None,
             sticker: false,
         });
         let items = message_items(&picture, CONNECTED, &keys());

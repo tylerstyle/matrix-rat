@@ -1401,6 +1401,7 @@ mod tests {
             caption: None,
             dimensions: Some((10, 10)),
             size: Some(10),
+            mime: None,
             sticker: false,
         });
         assert!(app.images.viewer_open());

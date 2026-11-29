@@ -318,6 +318,18 @@ class Page {
       await this.click(pt[0], pt[1]);
     }
   }
+  gridCursor() {
+    return this.eval(`(() => {
+      const g = ${GRID}; if (!g) return null;
+      const marked = [...g.querySelectorAll('span.mr-cursor')];
+      if (marked.length !== 1) return { count: marked.length, x: -1, y: -1, text: '' };
+      const span = marked[0];
+      const row = span.parentElement;
+      const y = [...g.children].indexOf(row);
+      const x = [...row.children].indexOf(span);
+      return { count: 1, x, y, text: span.textContent || '' };
+    })()`);
+  }
   keybarState() {
     return this.eval(`(() => {
       const kb = document.getElementById('keybar');
@@ -687,6 +699,34 @@ if (part("demo")) {
   ok("?demo (fine pointer): key bar is hidden by default", desktopBar.visible === false);
   const fontOk = await page.eval("document.fonts.check('15px MatrixRatMono') && document.fonts.check('bold 15px MatrixRatMono')");
   ok("the bundled font is loaded, regular and bold", fontOk === true);
+
+  // Visible text cursor in the browser grid (CSS class mr-cursor, moves with Left/Right,
+  // hides when Help has focus, shows in modal line fields).
+  await page.type("abcd");
+  await page.waitText("abcd");
+  await sleep(80);
+  const cEnd = await page.gridCursor();
+  await page.key("ArrowLeft", "ArrowLeft", 37);
+  await page.key("ArrowLeft", "ArrowLeft", 37);
+  await sleep(80);
+  const cLeft = await page.gridCursor();
+  await page.key("ArrowRight", "ArrowRight", 39);
+  await sleep(80);
+  const cRight = await page.gridCursor();
+  await page.key("F1", "F1", 112);
+  await page.waitText("This help");
+  await sleep(80);
+  const cHelp = await page.gridCursor();
+  await page.key("Escape", "Escape", 27);
+  await page.waitGone("This help");
+  await page.key("c", "KeyC", 67, 2);
+  await page.waitGone("abcd");
+  ok("visible text cursor (.mr-cursor) in grid follows Left/Right and hides in Help",
+    cEnd?.count === 1 && cLeft?.count === 1 && cRight?.count === 1 &&
+    cLeft.y === cEnd.y && cLeft.x === cEnd.x - 2 && cRight.x === cEnd.x - 1 &&
+    cHelp?.count === 0,
+    `end=(${cEnd?.x},${cEnd?.y}) left=(${cLeft?.x},${cLeft?.y}) right=(${cRight?.x},${cRight?.y}) help=${cHelp?.count}`);
+
   let title = await page.title();
   for (let i = 0; i < 50 && !/^matrix-rat \(\d+\)$/.test(title); i++) {
     await sleep(100);
@@ -914,6 +954,118 @@ if (part("demo")) {
   await page.screenshot("4c-viewer.png");
   await page.key("Escape", "Escape", 27);
   await page.waitGone("palette.png · 1280×720");
+
+  // Grid cell geometry (Task 128 item 4): emoji, CJK, braille spinner, and the failed-
+  // image placeholder (`🖼  ...`) must keep every span at column * cellW (±0.5 px), keep
+  // uniform row height/top, align the right border with plain rows above/below, and paint
+  // selected-row background across both cells of wide glyphs without a hole.
+  const composerCell = await page.find("3 Message");
+  if (composerCell) {
+    await page.click(composerCell[0], composerCell[1] + g.cellH);
+  }
+  await page.eval(`(() => {
+    const dt = new DataTransfer();
+    dt.setData("text/plain", "mix 😀🎉 你好 ⠋ 🖼  photo.jpg — too large");
+    document.dispatchEvent(new ClipboardEvent("paste", { clipboardData: dt, bubbles: true, cancelable: true }));
+    return true;
+  })()`);
+  await page.waitText("photo.jpg — too large", 5000);
+  await page.key("Enter", "Enter", 13);
+  await page.waitFor((t) => {
+    const lines = t.split("\n");
+    return lines.some((l) => l.includes("mix") && l.includes("photo.jpg — too large") && !l.includes("3 Message"));
+  }, "mixed emoji/CJK/braille/placeholder message sent", 5000);
+  // Click the sent message so it gets the selected-row background, then inspect geometry.
+  const sentAt = await page.find("photo.jpg", 26);
+  if (sentAt) {
+    await page.click(sentAt[0], sentAt[1]);
+    await sleep(150);
+  }
+  const gridGeom = await page.eval(`(() => {
+    const g = ${GRID};
+    const rootStyle = getComputedStyle(document.documentElement);
+    const cssCellW = parseFloat(rootStyle.getPropertyValue("--mr-cell-w"));
+    const cssCellH = parseFloat(rootStyle.getPropertyValue("--mr-cell-h"));
+    const cssScale = parseFloat(rootStyle.getPropertyValue("--mr-wide-scale"));
+    const rows = [...g.children];
+    const gridLeft = g.getBoundingClientRect().left;
+    let targetRowIdx = -1;
+    let composerRowIdx = -1;
+    for (let r = 0; r < rows.length; r++) {
+      const txt = [...rows[r].children].map(s => s.textContent || "").join("");
+      if (txt.includes("mix") && txt.includes("photo.jpg")) targetRowIdx = r;
+      if (txt.includes("📎") && txt.includes("🙂")) composerRowIdx = r;
+    }
+    const checkRow = (r) => {
+      if (r < 0 || r >= rows.length) return null;
+      const spans = [...rows[r].children];
+      const rowRect = rows[r].getBoundingClientRect();
+      let maxLeftErr = 0, maxTopErr = 0, maxHeightErr = 0;
+      const wideSpans = [];
+      for (let c = 0; c < spans.length; c++) {
+        const rect = spans[c].getBoundingClientRect();
+        const errL = Math.abs((rect.left - gridLeft) - c * cssCellW);
+        const errT = Math.abs(rect.top - rowRect.top);
+        const errH = Math.abs(rect.height - cssCellH);
+        if (errL > maxLeftErr) maxLeftErr = errL;
+        if (errT > maxTopErr) maxTopErr = errT;
+        if (errH > maxHeightErr) maxHeightErr = errH;
+        if (spans[c].classList.contains("mr-wide")) {
+          wideSpans.push({
+            col: c,
+            sym: spans[c].textContent || "",
+            width: rect.width,
+            bg: getComputedStyle(spans[c]).backgroundColor,
+            tailMarked: spans[c + 1]?.classList.contains("mr-wide-tail") ?? false,
+          });
+        }
+      }
+      const rightEdge = spans[spans.length - 1].getBoundingClientRect().right;
+      const aboveRight = r > 0 ? rows[r - 1].lastElementChild.getBoundingClientRect().right : rightEdge;
+      const belowRight = r + 1 < rows.length ? rows[r + 1].lastElementChild.getBoundingClientRect().right : rightEdge;
+      const plainCell = spans.slice(26).find(s => s.textContent === "m");
+      return {
+        row: r,
+        cols: spans.length,
+        maxLeftErr: +maxLeftErr.toFixed(3),
+        maxTopErr: +maxTopErr.toFixed(3),
+        maxHeightErr: +maxHeightErr.toFixed(3),
+        borderDiffAbove: +Math.abs(rightEdge - aboveRight).toFixed(3),
+        borderDiffBelow: +Math.abs(rightEdge - belowRight).toFixed(3),
+        plainBg: plainCell ? getComputedStyle(plainCell).backgroundColor : null,
+        wideSpans,
+      };
+    };
+    return {
+      cssCellW,
+      cssCellH,
+      cssScale,
+      target: checkRow(targetRowIdx),
+      composer: checkRow(composerRowIdx),
+    };
+  })()`);
+  const wideSyms = (gridGeom.target?.wideSpans ?? []).map((w) => w.sym);
+  const allWideWidthOk = (gridGeom.target?.wideSpans ?? []).every(
+    (w) => Math.abs(w.width - gridGeom.cssCellW * 2) <= 0.5 && w.tailMarked &&
+      (w.col < 26 || !gridGeom.target.plainBg || w.bg === gridGeom.target.plainBg)
+  );
+  ok("grid cells lock to column * cellW on emoji, CJK, braille spinner, and image placeholder rows",
+    gridGeom.cssCellW > 0 && gridGeom.cssCellH > 0 &&
+    gridGeom.cssScale >= 0.5 && gridGeom.cssScale <= 1.0 &&
+    !!gridGeom.target && !!gridGeom.composer &&
+    gridGeom.target.maxLeftErr <= 0.5 &&
+    gridGeom.target.maxTopErr <= 0.5 &&
+    gridGeom.target.maxHeightErr <= 0.5 &&
+    gridGeom.target.borderDiffAbove <= 0.5 &&
+    gridGeom.target.borderDiffBelow <= 0.5 &&
+    gridGeom.composer.maxLeftErr <= 0.5 &&
+    gridGeom.composer.borderDiffAbove <= 0.5 &&
+    wideSyms.includes("😀") && wideSyms.includes("你") && wideSyms.includes("🖼") &&
+    allWideWidthOk,
+    `cell=${gridGeom.cssCellW?.toFixed(2)}x${gridGeom.cssCellH?.toFixed(2)} scale=${gridGeom.cssScale} ` +
+    `targetErr=(L:${gridGeom.target?.maxLeftErr} T:${gridGeom.target?.maxTopErr} H:${gridGeom.target?.maxHeightErr} ` +
+    `R:${gridGeom.target?.borderDiffAbove}/${gridGeom.target?.borderDiffBelow}) wide=[${wideSyms.join(",")}] bgMatch=${allWideWidthOk}`);
+  await page.screenshot("4d-emoji-geometry.png");
 
   // A resize: the grid is measured and drawn again at the new size.
   await page.size(900, 600);
@@ -1268,9 +1420,10 @@ if (part("field")) {
   const initial = await phone.fieldState();
   ok("phone shows #field automatically without unsolicited initial focus",
     initial.visible && Math.abs(initial.height - 52) < 0.5 &&
-    initial.ta?.fontSize === "16px" && initial.activeId !== "field-text" &&
+    initial.ta?.fontSize === "16px" && initial.ta?.enterHint === "enter" &&
+    initial.activeId !== "field-text" &&
     initial.send?.text === "Send" && initial.send?.disabled === false,
-    `active=${initial.activeId || "-"}, send=${initial.send?.text}`);
+    `active=${initial.activeId || "-"}, enterHint=${initial.ta?.enterHint}, send=${initial.send?.text}`);
 
   // Tap directly on the composer area at the bottom of #term: must focus #field-text synchronously.
   const composerY = g.term.top + (g.rows - 1.5) * g.cellH;
@@ -1314,20 +1467,50 @@ if (part("field")) {
     sendPrevented && afterSendOpen.activeId === "field-text" && afterSendOpen.ta?.value === "",
     `prevented=${sendPrevented}, active=${afterSendOpen.activeId}, len=${afterSendOpen.ta?.value?.length}`);
 
-  // Soft-keyboard beforeinput(insertLineBreak) submits instead of inserting a raw newline.
-  await phone.cmd("Input.insertText", { text: "soft-enter-msg" });
-  await phone.waitText("soft-enter-msg", 5000);
-  const breakPrevented = await phone.eval(`(() => {
+  // Soft-keyboard Enter in Composer inserts a line break instead of sending (both
+  // beforeinput insertLineBreak and virtual-keyboard keydown Enter with empty code);
+  // only Send sends; hardware keyboard Enter (code="Enter") still sends as in terminal.
+  await phone.cmd("Input.insertText", { text: "line-one" });
+  await phone.waitText("line-one", 5000);
+  const softEnter = await phone.eval(`(() => {
     const ta = document.getElementById('field-text');
-    const ev = new InputEvent('beforeinput', { inputType: 'insertLineBreak', cancelable: true, bubbles: true });
-    ta.dispatchEvent(ev);
-    return ev.defaultPrevented;
+    const kd = new KeyboardEvent('keydown', { key: 'Enter', code: '', keyCode: 13, cancelable: true, bubbles: true });
+    ta.dispatchEvent(kd);
+    const bi = new InputEvent('beforeinput', { inputType: 'insertLineBreak', cancelable: true, bubbles: true });
+    ta.dispatchEvent(bi);
+    return { kdPrevented: kd.defaultPrevented, biPrevented: bi.defaultPrevented };
   })()`);
+  await phone.cmd("Input.insertText", { text: "\nline-two" });
+  const hasTwoLines = await phone.waitFor((t) => t.includes("line-one") && t.includes("line-two"), "multi-line draft in composer", 5000);
+  const multiDraft = await phone.fieldState();
+  // Keybar arrows move the visible grid cursor on phone too.
+  await sleep(80);
+  const pCur0 = await phone.gridCursor();
+  await phone.pressBar("left", 19);
+  await sleep(80);
+  const pCurL = await phone.gridCursor();
+  await phone.pressBar("right", 20);
+  await sleep(80);
+  const pCurR = await phone.gridCursor();
+  ok("phone composer: soft-keyboard Enter allows line breaks and keybar arrows move grid cursor",
+    softEnter.kdPrevented === false && softEnter.biPrevented === false &&
+    hasTwoLines && multiDraft.ta?.value === "line-one\nline-two" &&
+    pCur0?.count === 1 && pCurL?.count === 1 && pCurR?.count === 1 &&
+    pCurL.x === pCur0.x - 1 && pCurR.x === pCur0.x,
+    `kdPrev=${softEnter.kdPrevented}, biPrev=${softEnter.biPrevented}, cur=(${pCur0?.x}->${pCurL?.x}->${pCurR?.x})`);
+  // Send button sends the multi-line message and clears the field.
+  await phone.pressSend(21);
   await sleep(150);
-  const afterSoftEnter = await phone.fieldState();
-  ok("soft-keyboard beforeinput(insertLineBreak) submits and clears field",
-    breakPrevented === true && afterSoftEnter.ta?.value === "" && afterSoftEnter.activeId === "field-text",
-    `prevented=${breakPrevented}, len=${afterSoftEnter.ta?.value?.length}`);
+
+  // Hardware keyboard Enter (code="Enter") in Composer still sends immediately.
+  await phone.cmd("Input.insertText", { text: "hw-enter-msg" });
+  await phone.waitText("hw-enter-msg", 5000);
+  await phone.key("Enter", "Enter", 13);
+  await sleep(150);
+  const afterHwEnter = await phone.fieldState();
+  ok("hardware keyboard Enter (code=Enter) in Composer still sends and clears field",
+    afterHwEnter.ta?.value === "" && afterHwEnter.activeId === "field-text",
+    `len=${afterHwEnter.ta?.value?.length}, active=${afterHwEnter.activeId}`);
 
   // Key-bar Ctrl latch joined with soft-keyboard beforeinput("P") -> opens Command palette,
   // does not insert 'P', updates Send label to "Run", clears Ctrl latch.
@@ -1341,27 +1524,47 @@ if (part("field")) {
   })()`);
   const paletteOpened = await phone.waitText("Command palette", 5000);
   const paletteField = await phone.fieldState();
+  const paletteCur = await phone.gridCursor();
   const latchAfter = await phone.keybarState();
   ok("beforeinput joins keybar Ctrl latch: cancels 'P', opens palette, updates Send to Run",
     latchBefore.ctrl?.state === "latched" && latchPrevented === true && paletteOpened &&
     paletteField.ta?.value === "" && paletteField.ta?.placeholder === "Find a command" &&
-    paletteField.send?.text === "Run" && latchAfter.ctrl?.state === "off",
-    `prevented=${latchPrevented}, send=${paletteField.send?.text}, latch=${latchAfter.ctrl?.state}`);
-  await phone.pressBar("esc", 13);
-  await phone.waitGone("Command palette", 5000);
+    paletteField.ta?.enterHint === "go" && paletteField.send?.text === "Run" &&
+    paletteCur?.count === 1 && latchAfter.ctrl?.state === "off",
+    `prevented=${latchPrevented}, send=${paletteField.send?.text}, cur=${paletteCur?.count}, latch=${latchAfter.ctrl?.state}`);
 
-  // Tapping a message in the timeline blurs #field-text; tapping Send while blurred keeps it blurred.
+  // In a Line field (Command palette), soft-keyboard beforeinput(insertLineBreak) DOES
+  // prevent newline and submits (selecting the top command).
+  await phone.cmd("Input.insertText", { text: "help" });
+  await sleep(80);
+  const lineBreakPrevented = await phone.eval(`(() => {
+    const ta = document.getElementById('field-text');
+    const ev = new InputEvent('beforeinput', { inputType: 'insertLineBreak', cancelable: true, bubbles: true });
+    ta.dispatchEvent(ev);
+    return ev.defaultPrevented;
+  })()`);
+  const helpFromPalette = await phone.waitText("This help", 5000);
+  ok("Line field (palette): soft-keyboard beforeinput(insertLineBreak) submits",
+    lineBreakPrevented === true && helpFromPalette,
+    `prevented=${lineBreakPrevented}`);
+  await phone.pressBar("esc", 13);
+  await phone.waitGone("This help", 5000);
+
+  // Tapping a message in the timeline blurs #field-text and hides grid cursor; tapping Send
+  // while blurred keeps it blurred.
   const msgX = g.term.left + g.columns * 0.5 * g.cellW;
   const msgY = g.term.top + g.rows * 0.4 * g.cellH;
   await phone.tap(msgX, msgY, 14);
   await sleep(150);
   const afterTimelineTap = await phone.fieldState();
+  const timelineCur = await phone.gridCursor();
   await phone.pressSend(15);
   await sleep(100);
   const afterSendClosed = await phone.fieldState();
-  ok("tapping timeline blurs #field-text, and tapping Send while closed keeps keyboard closed",
-    afterTimelineTap.activeId !== "field-text" && afterSendClosed.activeId !== "field-text",
-    `timeline=${afterTimelineTap.activeId || "-"}, sendClosed=${afterSendClosed.activeId || "-"}`);
+  ok("tapping timeline blurs #field-text and hides cursor, and tapping Send while closed keeps keyboard closed",
+    afterTimelineTap.activeId !== "field-text" && timelineCur?.count === 0 &&
+    afterSendClosed.activeId !== "field-text",
+    `timeline=${afterTimelineTap.activeId || "-"}, cur=${timelineCur?.count}, sendClosed=${afterSendClosed.activeId || "-"}`);
 
   // Tapping #field-text directly refocuses Composer (ShellCommand::FocusText).
   const fieldCenter = await phone.eval(`(() => {

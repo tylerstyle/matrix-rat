@@ -1571,19 +1571,23 @@ mod tests {
                 keys.hashes,
             )))
         };
-        let make_encrypted =
-            |key: &str, name: &str, dims: Option<(u32, u32)>, has_thumb: bool| ImageInfo {
-                key: key.into(),
-                source: crate::model::ImageSource::Matrix(Box::new(crate::model::MediaRef {
-                    full: encrypted(key),
-                    thumbnail: has_thumb.then(|| (encrypted(&format!("{key}-t")), Some(90_000))),
-                })),
-                name: name.into(),
-                caption: None,
-                dimensions: dims,
-                size: Some(2_200_000),
-                sticker: false,
-            };
+        let make_encrypted = |key: &str,
+                              name: &str,
+                              mime: Option<&str>,
+                              dims: Option<(u32, u32)>,
+                              has_thumb: bool| ImageInfo {
+            key: key.into(),
+            source: crate::model::ImageSource::Matrix(Box::new(crate::model::MediaRef {
+                full: encrypted(key),
+                thumbnail: has_thumb.then(|| (encrypted(&format!("{key}-t")), Some(90_000))),
+            })),
+            name: name.into(),
+            caption: None,
+            dimensions: dims,
+            size: Some(2_200_000),
+            mime: mime.map(str::to_owned),
+            sticker: false,
+        };
         let app_on_platform = |platform: crate::platform::Platform, messages: Vec<Message>| {
             let mut app = App::demo();
             let (handle, commands) = MatrixHandle::for_test();
@@ -1600,11 +1604,13 @@ mod tests {
             (app, terminal, commands)
         };
 
-        // 1. Browser: encrypted 12 MP photo without thumbnail skips download immediately,
-        //    shows "too large to show here" inline and in the viewer, and Save still works.
+        // 1. Browser: encrypted 12 MP PNG without thumbnail (cannot DCT-scale) skips
+        //    download immediately, shows "too large to show here" inline and in the
+        //    viewer, and Save still works.
         let huge = make_encrypted(
             "mxc://example.org/huge",
-            "phone-photo.jpg",
+            "screenshot.png",
+            Some("image/png"),
             Some((4032, 3024)),
             false,
         );
@@ -1614,10 +1620,10 @@ mod tests {
         );
         assert!(
             fetches(&mut commands).is_empty(),
-            "browser must not download oversized encrypted picture without thumbnail"
+            "browser must not download oversized encrypted PNG without thumbnail"
         );
         assert!(
-            screen(&terminal).contains("phone-photo.jpg — too large to show here"),
+            screen(&terminal).contains("screenshot.png — too large to show here"),
             "{}",
             screen(&terminal)
         );
@@ -1631,10 +1637,10 @@ mod tests {
         frame(&mut app, &mut terminal);
         assert!(
             fetches(&mut commands).is_empty(),
-            "opening viewer must not download oversized encrypted picture without thumbnail"
+            "opening viewer must not download oversized encrypted PNG without thumbnail"
         );
         assert!(
-            screen(&terminal).contains("phone-photo.jpg: too large to show here"),
+            screen(&terminal).contains("screenshot.png: too large to show here"),
             "{}",
             screen(&terminal)
         );
@@ -1658,35 +1664,53 @@ mod tests {
             "Save from timeline must still download original"
         );
 
-        // 2. Browser: encrypted side-cap breach (3000x100) without thumbnail also skips.
-        let wide = make_encrypted(
-            "mxc://example.org/wide",
-            "pano.jpg",
-            Some((3000, 100)),
+        // 2. Browser: colossal 100 MP encrypted JPEG without thumbnail (exceeds even 1/8
+        //    DCT scaling) also skips.
+        let mega = make_encrypted(
+            "mxc://example.org/mega",
+            "mega.jpg",
+            Some("image/jpeg"),
+            Some((12000, 9000)),
             false,
         );
         let (_, terminal, mut commands) =
-            app_on_platform(crate::platform::Platform::Browser, vec![picture("1", wide)]);
+            app_on_platform(crate::platform::Platform::Browser, vec![picture("1", mega)]);
         assert!(fetches(&mut commands).is_empty());
-        assert!(screen(&terminal).contains("pano.jpg — too large to show here"));
+        assert!(screen(&terminal).contains("mega.jpg — too large to show here"));
 
-        // 3. Browser: cases that MUST still download (plain huge, encrypted with sender thumb,
-        //    encrypted within limit, encrypted with missing dimensions).
+        // 3. Browser: cases that MUST still download (plain huge, encrypted 12 MP camera
+        //    JPEG without thumbnail via 1/8 DCT scaling, encrypted with sender thumb,
+        //    encrypted PNG within limit, encrypted with missing dimensions).
         let cases = vec![
             remote_image("mxc://example.org/plain-huge", Some((4032, 3024))),
             make_encrypted(
+                "mxc://example.org/enc-cam",
+                "phone-photo.jpg",
+                Some("image/jpeg"),
+                Some((4032, 3024)),
+                false,
+            ),
+            make_encrypted(
                 "mxc://example.org/enc-thumb",
-                "with-thumb.jpg",
+                "with-thumb.png",
+                Some("image/png"),
                 Some((4032, 3024)),
                 true,
             ),
             make_encrypted(
                 "mxc://example.org/enc-cap",
-                "cap.jpg",
+                "cap.png",
+                Some("image/png"),
                 Some((1200, 1000)),
                 false,
             ),
-            make_encrypted("mxc://example.org/enc-none", "unknown.jpg", None, false),
+            make_encrypted(
+                "mxc://example.org/enc-none",
+                "unknown.png",
+                Some("image/png"),
+                None,
+                false,
+            ),
         ];
         for info in cases {
             let name = info.name.clone();

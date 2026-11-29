@@ -175,9 +175,15 @@ pub fn bench_generate_bytes(width: u32, height: u32, png: bool) -> Vec<u8> {
 /// wasm linear memory size before/after.
 #[wasm_bindgen]
 pub fn bench_decode_raw(bytes: &[u8], capped: bool) -> String {
+    bench_decode_raw_for(bytes, capped, false)
+}
+
+/// As [`bench_decode_raw`], choosing between inline (`160x120`) and viewer (`480x360`).
+#[wasm_bindgen]
+pub fn bench_decode_raw_for(bytes: &[u8], capped: bool, viewer: bool) -> String {
     let mem_before = bench_wasm_memory_bytes();
     let t0 = now_ms();
-    let outcome = bench_pictures::decode_measured(bytes, capped);
+    let outcome = bench_pictures::decode_measured_for(bytes, capped, viewer);
     let ms = now_ms() - t0;
     let mem_after = bench_wasm_memory_bytes();
     match outcome {
