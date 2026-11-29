@@ -1,0 +1,381 @@
+# Builds the browser app (web/) when a release is published and deploys it to GitHub Pages
+# (the `gh-pages` branch), attaching its SHA256SUMS to the release as
+# `matrix-rat-web-<version>.sha256`. Run by hand (Actions -> Pages -> Run workflow) it only
+# builds, runs the publish checks, and keeps the built files as a workflow artifact without
+# touching `gh-pages` or any release.
+#
+# The actions are pinned to exact commits: a tag can be moved, a commit cannot.
+# Building and publishing are separate jobs: the build runs code from many crates (build
+# scripts, proc-macros) and never holds a token that can write. Build tools (trunk,
+# wasm-bindgen-cli, binaryen) are fetched from official release archives verified by sha256,
+# and trunk runs offline so it downloads nothing itself (docs/WEB-PHASE-2.md §5).
+# Before pushing, the publish job refuses to replace a newer live version and refuses a
+# malformed <meta name="build"> on `gh-pages` (which must be fixed by hand). A live
+# preview's version also binds releases on purpose (e.g. a 1.2.1 hotfix is refused while a
+# 1.3.0 preview is live, because a newer client store schema may already be on devices):
+# take the preview down before publishing an older hotfix, or bump the release version.
+name: Pages
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  PUBLIC_URL: /matrix-rat/
+  TRUNK_VERSION: "0.21.14"
+  TRUNK_SHA256: "f2b4680cd239693a646a2795e4633c625328d7b2a044fbe749fa3a2fe9e7036b"
+  WASM_BINDGEN_VERSION: "0.2.130"
+  WASM_BINDGEN_SHA256: "9687f3bb551b9f66f37ed32a40d7913a00f7962db653054e56857bc306c3227f"
+  BINARYEN_VERSION: "version_133"
+  BINARYEN_SHA256: "2dc9c7813f5375db93d96ead4b78222fcc3e2677bbb832297af4797782a37489"
+
+jobs:
+  build:
+    name: Build browser app
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      commit: ${{ steps.meta.outputs.commit }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Verify Cargo.lock, web/Cargo.toml (= pin), web/Trunk.toml, web/shell.nix, and this
+      # workflow all agree before installing tools or compiling.
+      - name: Check tool version pins
+        run: >-
+          python3 web/tools/check_versions.py
+          --expect "$WASM_BINDGEN_VERSION"
+          --expect-wasm-opt "$BINARYEN_VERSION"
+
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: "1.99.0"
+          targets: wasm32-unknown-unknown
+
+      - name: Version and commit
+        id: meta
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 | python3 -c '
+          import json, sys
+          data = json.load(sys.stdin)
+          for pkg in data["packages"]:
+              if pkg["name"] == "matrix-rat":
+                  print(pkg["version"])
+                  sys.exit(0)
+          sys.exit(1)
+          ')
+          [ -n "$version" ] || { echo "cargo metadata names no version for matrix-rat" >&2; exit 1; }
+          commit=$(git rev-parse --short=7 HEAD)
+          [ -n "$commit" ] || { echo "git rev-parse returned no commit" >&2; exit 1; }
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+
+      # A release whose tag and Cargo.toml disagree would publish mismatched checksums.
+      - name: The tag is this version
+        if: github.event_name == 'release'
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          [ "$TAG" = "v$VERSION" ] || { echo "tag $TAG, but Cargo.toml says $VERSION" >&2; exit 1; }
+
+      - name: Install pinned web build tools
+        run: |
+          set -euo pipefail
+          tools="$RUNNER_TEMP/web-tools"
+          bin="$tools/bin"
+          mkdir -p "$bin"
+
+          fetch() {
+            local url="$1" sha="$2" out="$3"
+            curl -fsSL --proto '=https' --tlsv1.2 -o "$out" "$url"
+            printf '%s  %s\n' "$sha" "$out" | sha256sum -c -
+          }
+
+          fetch \
+            "https://github.com/trunk-rs/trunk/releases/download/v${TRUNK_VERSION}/trunk-x86_64-unknown-linux-gnu.tar.gz" \
+            "$TRUNK_SHA256" \
+            "$tools/trunk.tar.gz"
+          tar -xzf "$tools/trunk.tar.gz" -C "$bin" trunk
+
+          fetch \
+            "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/${WASM_BINDGEN_VERSION}/wasm-bindgen-${WASM_BINDGEN_VERSION}-x86_64-unknown-linux-musl.tar.gz" \
+            "$WASM_BINDGEN_SHA256" \
+            "$tools/wasm-bindgen.tar.gz"
+          tar -xzf "$tools/wasm-bindgen.tar.gz" -C "$tools"
+          cp "$tools/wasm-bindgen-${WASM_BINDGEN_VERSION}-x86_64-unknown-linux-musl/wasm-bindgen" "$bin/wasm-bindgen"
+
+          fetch \
+            "https://github.com/WebAssembly/binaryen/releases/download/${BINARYEN_VERSION}/binaryen-${BINARYEN_VERSION}-x86_64-linux.tar.gz" \
+            "$BINARYEN_SHA256" \
+            "$tools/binaryen.tar.gz"
+          tar -xzf "$tools/binaryen.tar.gz" -C "$tools"
+          cp "$tools/binaryen-${BINARYEN_VERSION}/bin/wasm-opt" "$bin/wasm-opt"
+
+          chmod +x "$bin/trunk" "$bin/wasm-bindgen" "$bin/wasm-opt"
+          echo "$bin" >> "$GITHUB_PATH"
+          export PATH="$bin:$PATH"
+          trunk --version
+          wasm-bindgen --version
+          wasm-opt --version
+          python3 web/tools/check_versions.py \
+            --expect "$WASM_BINDGEN_VERSION" \
+            --expect-wasm-opt "$BINARYEN_VERSION" \
+            --check-installed-wasm-opt
+
+      # Fetch crates up front, then build with trunk --offline so trunk can never silently
+      # download tools; also verify its cache directory stays empty. Remap runner/home/cargo
+      # paths so no build-machine path leaks into the published wasm.
+      - name: Build with trunk
+        env:
+          COMMIT: ${{ steps.meta.outputs.commit }}
+        run: |
+          set -euo pipefail
+          cargo fetch --locked
+          cargo_home="${CARGO_HOME:-$HOME/.cargo}"
+          trunk_cache="$RUNNER_TEMP/trunk-cache"
+          rm -rf "$trunk_cache"
+          mkdir -p "$trunk_cache"
+          export XDG_CACHE_HOME="$trunk_cache"
+          export TRUNK_OFFLINE=true
+          export TRUNK_SKIP_VERSION_CHECK=true
+          export RUSTFLAGS="--remap-path-prefix=$HOME=/build --remap-path-prefix=$cargo_home=/cargo --remap-path-prefix=$GITHUB_WORKSPACE=/src"
+          export MATRIX_RAT_BUILD_COMMIT="$COMMIT"
+          (cd web && trunk build --offline=true --skip-version-check --release --cargo-profile web --locked --public-url "$PUBLIC_URL" --dist dist)
+          if [ -n "$(find "$trunk_cache" -type f -print -quit)" ]; then
+            echo "trunk wrote unexpected downloaded files into cache" >&2
+            exit 1
+          fi
+
+      - name: Publish checks and SHA256SUMS
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          COMMIT: ${{ steps.meta.outputs.commit }}
+        run: |
+          set -euo pipefail
+          python3 web/tools/check_dist.py web/dist \
+            --public-url "$PUBLIC_URL" \
+            --expect-version "$VERSION" \
+            --expect-commit "$COMMIT" \
+            --no-preview \
+            --forbid-path "$GITHUB_WORKSPACE" \
+            --write-sums
+          (cd web/dist && sha256sum -c --strict SHA256SUMS >/dev/null)
+
+      # include-hidden-files keeps `.nojekyll` in the artifact so SHA256SUMS verifies cleanly
+      # in the publish and checksum jobs.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: matrix-rat-web
+          path: web/dist
+          include-hidden-files: true
+          if-no-files-found: error
+
+  publish:
+    name: Publish to GitHub Pages
+    # Prereleases never go live on gh-pages; their checksums are still attached by the
+    # separate `checksums` job below.
+    if: github.event_name == 'release' && !github.event.release.prerelease
+    needs: build
+    runs-on: ubuntu-24.04
+    concurrency:
+      group: pages-publish
+      cancel-in-progress: false
+    permissions:
+      # Used only in the final push step; the external --git-dir outside `site/` is what
+      # keeps git config and the push token isolated from artifact contents, and splitting
+      # commit from push is extra defence in depth.
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: tools-checkout
+          sparse-checkout: |
+            web/tools/check_live_version.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: matrix-rat-web
+          path: site
+
+      - name: Verify artifact safety and checksums
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+          VERSION: ${{ needs.build.outputs.version }}
+          COMMIT: ${{ needs.build.outputs.commit }}
+        run: |
+          set -euo pipefail
+          case "$VERSION" in
+            ""|*[!0-9A-Za-z.+-]*) echo "invalid version output" >&2; exit 1 ;;
+          esac
+          case "$COMMIT" in
+            ""|*[!0-9a-f]*) echo "invalid commit output" >&2; exit 1 ;;
+          esac
+          [ "$TAG" = "v$VERSION" ] || { echo "tag $TAG disagrees with version $VERSION" >&2; exit 1; }
+          [ ! -L site ] && [ -d site ] || { echo "artifact root is not a regular directory" >&2; exit 1; }
+          if [ -n "$(find site \( -name .git -o -name .gitattributes -o -name .gitignore -o -name .gitmodules -o -name .lfsconfig \) -print -quit)" ]; then
+            echo "refusing artifact containing a git control path" >&2
+            exit 1
+          fi
+          if [ -n "$(find site -mindepth 1 ! -type f ! -type d -print -quit)" ]; then
+            echo "refusing artifact containing symlinks or non-regular files" >&2
+            exit 1
+          fi
+          [ -f site/.nojekyll ] || { echo "missing .nojekyll in artifact" >&2; exit 1; }
+          [ -f site/SHA256SUMS ] || { echo "missing SHA256SUMS in artifact" >&2; exit 1; }
+          (cd site && sha256sum -c --strict SHA256SUMS >/dev/null)
+          diff -u \
+            <(cd site && find . -type f ! -path ./SHA256SUMS -printf '%P\n' | LC_ALL=C sort) \
+            <(sed -E 's/^[0-9a-f]{64}  //' site/SHA256SUMS | LC_ALL=C sort)
+
+      # The external --git-dir outside `site/` isolates git config and the push token from
+      # artifact contents; running commit (without GH_TOKEN) and push in separate steps is
+      # extra defence in depth.
+      - name: Check live version and create orphan commit
+        id: prepare
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+          COMMIT: ${{ needs.build.outputs.commit }}
+        run: |
+          set -euo pipefail
+          git_dir="$RUNNER_TEMP/pages.git"
+          rm -rf "$git_dir"
+          export GIT_TERMINAL_PROMPT=0
+
+          g() {
+            git -c core.hooksPath=/dev/null -c core.fsmonitor=false --git-dir="$git_dir" "$@"
+          }
+
+          git -c core.hooksPath=/dev/null -c core.fsmonitor=false init --bare -q "$git_dir"
+          g remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+
+          ls_out=$(g ls-remote --heads origin refs/heads/gh-pages)
+          old_rev=""
+          if [ -n "$ls_out" ]; then
+            g fetch --depth=1 origin refs/heads/gh-pages:refs/remotes/origin/gh-pages
+            old_rev=$(g rev-parse refs/remotes/origin/gh-pages)
+            if live_html=$(g show refs/remotes/origin/gh-pages:index.html 2>/dev/null); then
+              printf '%s' "$live_html" | python3 -I tools-checkout/web/tools/check_live_version.py --mode release "$VERSION"
+            fi
+          fi
+
+          g -c core.bare=false --work-tree=site add -A
+          tree=$(g -c core.bare=false write-tree)
+          new_commit=$(g -c core.bare=false \
+            -c user.name="github-actions[bot]" \
+            -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            commit-tree "$tree" -m "matrix-rat web ${VERSION} (from ${COMMIT})")
+          g update-ref refs/heads/gh-pages "$new_commit"
+
+          echo "old_rev=$old_rev" >> "$GITHUB_OUTPUT"
+          echo "new_commit=$new_commit" >> "$GITHUB_OUTPUT"
+
+      - name: Push orphan commit to gh-pages
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OLD_REV: ${{ steps.prepare.outputs.old_rev }}
+          NEW_COMMIT: ${{ steps.prepare.outputs.new_commit }}
+        run: |
+          set -euo pipefail
+          case "$NEW_COMMIT" in
+            ""|*[!0-9a-f]*) echo "invalid new_commit output" >&2; exit 1 ;;
+          esac
+          if [ -n "$OLD_REV" ]; then
+            case "$OLD_REV" in
+              *[!0-9a-f]*) echo "invalid old_rev output" >&2; exit 1 ;;
+            esac
+          fi
+
+          git_dir="$RUNNER_TEMP/pages.git"
+          askpass="$RUNNER_TEMP/askpass.sh"
+          install -m 700 /dev/null "$askpass"
+          cat > "$askpass" <<'EOF'
+          #!/usr/bin/env sh
+          case "$1" in
+            *Username*) printf '%s\n' "x-access-token" ;;
+            *) printf '%s\n' "$GH_TOKEN" ;;
+          esac
+          EOF
+          trap 'rm -rf "$askpass" "$git_dir"' EXIT
+
+          export GIT_ASKPASS="$askpass"
+          export GIT_TERMINAL_PROMPT=0
+
+          if [ -n "$OLD_REV" ]; then
+            git -c core.hooksPath=/dev/null -c core.fsmonitor=false --git-dir="$git_dir" \
+              push "--force-with-lease=refs/heads/gh-pages:${OLD_REV}" origin "${NEW_COMMIT}:refs/heads/gh-pages"
+          else
+            git -c core.hooksPath=/dev/null -c core.fsmonitor=false --git-dir="$git_dir" \
+              push origin "${NEW_COMMIT}:refs/heads/gh-pages"
+          fi
+
+      - name: Clean up temporary git dir
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/pages.git"
+
+  checksums:
+    name: Attach release checksums
+    # Outside the `pages-publish` concurrency group and runs for every release (including
+    # prereleases and older point releases) so no release misses its `.sha256` asset.
+    if: github.event_name == 'release'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: matrix-rat-web
+          path: site
+
+      - name: Verify artifact safety and checksums
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+          VERSION: ${{ needs.build.outputs.version }}
+          COMMIT: ${{ needs.build.outputs.commit }}
+        run: |
+          set -euo pipefail
+          case "$VERSION" in
+            ""|*[!0-9A-Za-z.+-]*) echo "invalid version output" >&2; exit 1 ;;
+          esac
+          case "$COMMIT" in
+            ""|*[!0-9a-f]*) echo "invalid commit output" >&2; exit 1 ;;
+          esac
+          [ "$TAG" = "v$VERSION" ] || { echo "tag $TAG disagrees with version $VERSION" >&2; exit 1; }
+          [ ! -L site ] && [ -d site ] || { echo "artifact root is not a regular directory" >&2; exit 1; }
+          if [ -n "$(find site \( -name .git -o -name .gitattributes -o -name .gitignore -o -name .gitmodules -o -name .lfsconfig \) -print -quit)" ]; then
+            echo "refusing artifact containing a git control path" >&2
+            exit 1
+          fi
+          if [ -n "$(find site -mindepth 1 ! -type f ! -type d -print -quit)" ]; then
+            echo "refusing artifact containing symlinks or non-regular files" >&2
+            exit 1
+          fi
+          [ -f site/.nojekyll ] || { echo "missing .nojekyll in artifact" >&2; exit 1; }
+          [ -f site/SHA256SUMS ] || { echo "missing SHA256SUMS in artifact" >&2; exit 1; }
+          (cd site && sha256sum -c --strict SHA256SUMS >/dev/null)
+          diff -u \
+            <(cd site && find . -type f ! -path ./SHA256SUMS -printf '%P\n' | LC_ALL=C sort) \
+            <(sed -E 's/^[0-9a-f]{64}  //' site/SHA256SUMS | LC_ALL=C sort)
+
+      - name: Attach checksums to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.event.release.tag_name }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/matrix-rat-web-${VERSION}.sha256"
+          cp site/SHA256SUMS "$out"
+          gh release upload "$TAG" "$out" --clobber

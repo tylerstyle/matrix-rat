@@ -46,6 +46,8 @@ TYPES = {
     ".css": "text/css",
     ".wasm": "application/wasm",
     ".woff2": "font/woff2",
+    ".webmanifest": "application/manifest+json",
+    ".png": "image/png",
 }
 
 state = {"root": Path(root), "requests": []}

@@ -26,4 +26,11 @@ The PNG files are made with librsvg:
 for s in 64 128 256 512; do rsvg-convert -w $s -h $s icon.svg -o icon-$s.png; done
 rsvg-convert -w 512 -h 512 avatar.svg -o avatar-512.png
 rsvg-convert social-preview.svg -o social-preview.png
+# Browser home-screen and tab icons (committed under web/assets/icons/ so CI needs no librsvg):
+rsvg-convert -w 192 -h 192 icon.svg -o ../web/assets/icons/icon-192.png
+rsvg-convert -w 512 -h 512 icon.svg -o ../web/assets/icons/icon-512.png
+# Maskable icon scales the foreground into the W3C 80% safe circle (radius 0.4 * 512 = 204.8 px):
+sed 's/translate(256 262) scale(0.84)/translate(256 254) scale(0.74)/' avatar.svg \
+  | rsvg-convert -w 512 -h 512 -o ../web/assets/icons/icon-maskable-512.png
+rsvg-convert -w 180 -h 180 avatar.svg -o ../web/assets/icons/apple-touch-icon.png
 ```

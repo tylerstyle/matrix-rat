@@ -2,3 +2,4 @@
 *.log
 .claude/
 /web/dist
+/web/dist-*
