@@ -386,7 +386,9 @@ cleanup_build() {
   if [ -f "$pgid_file" ]; then
     pgid="$(tr -dc "0-9" <"$pgid_file" || true)"
     my_pgid="$(ps -o pgid= -p $$ | tr -d " " || true)"
-    if [ -n "$pgid" ] && [ "$pgid" != "$my_pgid" ]; then
+    # Never 0 (our own group) or 1 (kill -- -1 = every process of this user), never
+    # an overlong value; only a real group that is not ours.
+    if [ -n "$pgid" ] && [ "${#pgid}" -le 9 ] && [ "$pgid" -gt 1 ] && [ "$pgid" != "$my_pgid" ]; then
       kill -TERM -- "-$pgid" 2>/dev/null || true
       for _ in $(seq 1 20); do
         kill -0 -- "-$pgid" 2>/dev/null || break
