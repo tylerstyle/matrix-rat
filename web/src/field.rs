@@ -79,12 +79,25 @@ impl FieldMode {
         }
     }
 
-    /// Presentation of `#field` given `coarse_pointer`.
-    pub const fn presentation(self, coarse_pointer: bool) -> FieldPresentation {
+    /// Presentation of `#field` given `coarse_pointer` and whether the engine-drawn key bar
+    /// is visible.
+    ///
+    /// On a coarse pointer with the key bar disabled (`mr.keybar=never`), falls back to the
+    /// visible [`FieldPresentation::Bar`] so the Send/Submit button stays reachable even
+    /// though soft-keyboard Enter inserts a line break in the composer.
+    pub const fn presentation(
+        self,
+        coarse_pointer: bool,
+        keybar_visible: bool,
+    ) -> FieldPresentation {
         match self {
             Self::Auto => {
                 if coarse_pointer {
-                    FieldPresentation::Overlay
+                    if keybar_visible {
+                        FieldPresentation::Overlay
+                    } else {
+                        FieldPresentation::Bar
+                    }
                 } else {
                     FieldPresentation::Hidden
                 }
@@ -465,24 +478,39 @@ mod tests {
         assert_eq!(FieldMode::parse(Some("bogus")), FieldMode::Auto);
 
         assert_eq!(
-            FieldMode::Auto.presentation(false),
+            FieldMode::Auto.presentation(false, false),
             FieldPresentation::Hidden
         );
         assert_eq!(
-            FieldMode::Auto.presentation(true),
+            FieldMode::Auto.presentation(false, true),
+            FieldPresentation::Hidden
+        );
+        assert_eq!(
+            FieldMode::Auto.presentation(true, true),
             FieldPresentation::Overlay
         );
         assert_eq!(
-            FieldMode::Always.presentation(false),
+            FieldMode::Auto.presentation(true, false),
             FieldPresentation::Bar
         );
-        assert_eq!(FieldMode::Always.presentation(true), FieldPresentation::Bar);
         assert_eq!(
-            FieldMode::Never.presentation(false),
+            FieldMode::Always.presentation(false, false),
+            FieldPresentation::Bar
+        );
+        assert_eq!(
+            FieldMode::Always.presentation(true, true),
+            FieldPresentation::Bar
+        );
+        assert_eq!(
+            FieldMode::Never.presentation(false, false),
             FieldPresentation::Hidden
         );
         assert_eq!(
-            FieldMode::Never.presentation(true),
+            FieldMode::Never.presentation(true, false),
+            FieldPresentation::Hidden
+        );
+        assert_eq!(
+            FieldMode::Never.presentation(true, true),
             FieldPresentation::Hidden
         );
         assert!(!FieldPresentation::Hidden.is_active());

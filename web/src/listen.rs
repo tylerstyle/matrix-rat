@@ -253,10 +253,6 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
                 }
             }
         })?;
-        on(&target, "compositionupdate", {
-            let shell = shell.clone();
-            move |_| field_input(&shell)
-        })?;
         on(&target, "compositionend", {
             let shell = shell.clone();
             move |_| {
@@ -314,8 +310,19 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
     // before this one) and builds it in its next draw.
     on(&window, "resize", {
         let shell = shell.clone();
-        move |_| shell.ask_frame()
+        move |_| {
+            shell.sync_overlay_rect();
+            shell.ask_frame();
+        }
     })?;
+    if let Some(viewport) = window.visual_viewport() {
+        for kind in ["resize", "scroll"] {
+            on(&viewport, kind, {
+                let shell = shell.clone();
+                move |_| shell.sync_overlay_rect()
+            })?;
+        }
+    }
 
     // The window's focus, for the engine's notices and read receipts.
     on(&window, "focus", {
@@ -630,6 +637,10 @@ fn touch_mouse(kind: MouseEventKind, (column, row): (u16, u16)) -> Work {
 fn emit_touch(shell: &Rc<Shell>, effect: TouchEffect) {
     match effect {
         TouchEffect::Tap { cell } => {
+            if let Some(key) = shell.key_bar_hit(cell.0, cell.1) {
+                shell.press_bar_key(key);
+                return;
+            }
             let tapped_text_hit = shell.is_text_hit(cell.0, cell.1);
             shell.run_gesture(
                 touch_mouse(MouseEventKind::Down(MouseButton::Left), cell),
@@ -638,6 +649,9 @@ fn emit_touch(shell: &Rc<Shell>, effect: TouchEffect) {
             shell.run(touch_mouse(MouseEventKind::Up(MouseButton::Left), cell));
         }
         TouchEffect::LongPress { cell } => {
+            if shell.key_bar_hit(cell.0, cell.1).is_some() {
+                return;
+            }
             shell.run(touch_mouse(MouseEventKind::Down(MouseButton::Right), cell));
             shell.run(touch_mouse(MouseEventKind::Up(MouseButton::Right), cell));
         }
@@ -677,15 +691,6 @@ fn pointer_down(
         let Some(grid) = shell.grid(term) else {
             return;
         };
-        if let Some(cell) = grid.cell_at(f64::from(event.client_x()), f64::from(event.client_y()))
-            && let Some(key) = shell.key_bar_hit(cell.0, cell.1)
-        {
-            // Prevent default blur so tapping a grid key-bar cell never closes the phone
-            // soft keyboard or triggers a normal tap / long press.
-            event.prevent_default();
-            shell.press_bar_key(key);
-            return;
-        }
         let pointer = event.pointer_id();
         let Some(generation) = touch.borrow_mut().down(
             pointer,

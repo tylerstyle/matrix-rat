@@ -95,11 +95,11 @@ impl TextField {
     }
 
     /// Updates `#field`'s presentation (`Hidden`, `Overlay`, or visible `Bar`) for
-    /// `coarse_pointer`. Returns `true` when `#field` entered or left flex layout height
-    /// (caller should dispatch `window` `resize`).
-    pub(crate) fn update_visibility(&self, coarse_pointer: bool) -> bool {
+    /// `coarse_pointer` and `keybar_visible`. Returns `true` when `#field` entered or left
+    /// flex layout height (caller should dispatch `window` `resize`).
+    pub(crate) fn update_visibility(&self, coarse_pointer: bool, keybar_visible: bool) -> bool {
         let prev = self.presentation.get();
-        let next = self.mode.presentation(coarse_pointer);
+        let next = self.mode.presentation(coarse_pointer, keybar_visible);
         self.presentation.set(next);
         let classes = self.container.class_list();
         match next {

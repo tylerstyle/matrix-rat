@@ -1407,6 +1407,30 @@ if (part("viewport")) {
   }
   const hasDraft = await page.waitText("stay-vis", 5000);
 
+  // Helper: compare two DOM rects within tolerance (px).
+  const rectErr = (a, b) => !a || !b ? 999 : Math.max(
+    Math.abs(a.left - b.left), Math.abs(a.top - b.top),
+    Math.abs(a.right - b.right), Math.abs(a.bottom - b.bottom),
+  );
+  const composerCellsRect = (p) => p.eval(`(() => {
+    const g = ${GRID}; if (!g) return null;
+    const rows = [...g.children];
+    const rTop = rows.findIndex(r => [...r.children].map(s => s.textContent || ' ').join('').includes('3 Message'));
+    if (rTop < 0) return null;
+    let rBot = -1;
+    for (let i = rTop + 1; i < rows.length; i++) {
+      if ((rows[i].children[0]?.textContent || '') === '╰') { rBot = i; break; }
+    }
+    if (rBot <= rTop + 1) return null;
+    const firstRow = [...rows[rTop + 1].children];
+    const attachCol = firstRow.findIndex(s => (s.textContent || '').includes('📎'));
+    const leftCol = 2;
+    const rightCol = attachCol > leftCol ? attachCol - 1 : firstRow.length - 2;
+    const tl = rows[rTop + 1].children[leftCol].getBoundingClientRect();
+    const br = rows[rBot - 1].children[rightCol - 1].getBoundingClientRect();
+    return { left: tl.left, top: tl.top, right: br.right, bottom: br.bottom, width: br.right - tl.left, height: br.bottom - tl.top };
+  })()`);
+
   // Simulate iOS soft keyboard: shrink ONLY window.visualViewport (no native window resize)
   // and dispatch visualViewport 'resize' with an offsetTop shift.
   await page.eval(`(() => {
@@ -1424,12 +1448,28 @@ if (part("viewport")) {
     return { h: s.getPropertyValue('--vv-height'), top: s.getPropertyValue('--vv-top') };
   })()`);
   const vvKb = await page.keybarState();
+  const vvOverlay = (await page.fieldState()).rect;
+  const vvCells = await composerCellsRect(page);
+  const vvErr = rectErr(vvOverlay, vvCells);
   const composerStillVisible = hasDraft && (await page.text()).includes("stay-vis");
   const bottomFits = Math.abs(vvShrunk.term.bottom - 452) < 1.5;
-  ok("visualViewport shrink (no window resize) reduces rows and keeps grid key bar & composer visible",
+  ok("visualViewport shrink (no window resize) reduces rows and keeps grid key bar, overlay & composer aligned",
     vvShrunk.rows < full.rows && fits(vvShrunk) && bottomFits && vvKb.visible && vvKb.aboveComposer &&
-    composerStillVisible && vvProps.h === "440px" && vvProps.top === "12px",
-    `${sizeNote(full)} -> ${sizeNote(vvShrunk)}, vv=${vvProps.h}@${vvProps.top}`);
+    composerStillVisible && vvProps.h === "440px" && vvProps.top === "12px" && vvErr < 1.5,
+    `${sizeNote(full)} -> ${sizeNote(vvShrunk)}, vv=${vvProps.h}@${vvProps.top}, overlayErr=${vvErr.toFixed(2)}px`);
+
+  // Pure visualViewport offsetTop scroll (no width/height change, no resize event): overlay
+  // must shift atomically with #term and stay aligned over the composer cells (M3).
+  await page.eval(`(() => {
+    window.__vv.offsetTop = 48;
+    window.visualViewport.dispatchEvent(new Event("scroll"));
+    return true;
+  })()`);
+  await sleep(60);
+  const scrolledOverlay = (await page.fieldState()).rect;
+  const scrolledCells = await composerCellsRect(page);
+  const scrollErr = rectErr(scrolledOverlay, scrolledCells);
+  const movedBy36 = scrolledOverlay && vvOverlay && Math.abs((scrolledOverlay.top - vvOverlay.top) - 36) < 1.5;
 
   // Clean 0-offset shrunk visual viewport screenshot (simulating soft keyboard below y=440).
   await page.eval(`(() => {
@@ -1438,6 +1478,12 @@ if (part("viewport")) {
     return true;
   })()`);
   await sleep(150);
+  const zeroOverlay = (await page.fieldState()).rect;
+  const zeroCells = await composerCellsRect(page);
+  const zeroErr = rectErr(zeroOverlay, zeroCells);
+  ok("visualViewport offsetTop scroll keeps overlay rect aligned with focused cells without resize",
+    movedBy36 && scrollErr < 1.5 && zeroErr < 1.5,
+    `deltaTop=${scrolledOverlay && vvOverlay ? (scrolledOverlay.top - vvOverlay.top).toFixed(1) : "-"}, err48=${scrollErr.toFixed(2)}px, err0=${zeroErr.toFixed(2)}px`);
   await page.screenshot("6d-viewport.png");
 
   // Pinch-zoom (scale > 1.01) drops --vv-height so body keeps its full layout size.
@@ -1464,10 +1510,13 @@ if (part("viewport")) {
   const cdpShrunk = await page.waitGeometry((x) => x.rows > 0 && x.rows < full.rows - 10 && fits(x));
   const cdpKb = await page.keybarState();
   const cdpComposer = (await page.text()).includes("stay-vis");
-  ok("CDP device metrics shrink reduces rows and keeps grid key bar & composer visible",
+  const cdpOverlay = (await page.fieldState()).rect;
+  const cdpCells = await composerCellsRect(page);
+  const cdpErr = rectErr(cdpOverlay, cdpCells);
+  ok("CDP device metrics shrink reduces rows and keeps grid key bar, overlay & composer aligned",
     cdpShrunk.rows < full.rows && fits(cdpShrunk) && cdpComposer && cdpKb.visible && cdpKb.aboveComposer &&
-    Math.abs(cdpShrunk.term.bottom - 460) < 1.5,
-    `${sizeNote(full)} -> ${sizeNote(cdpShrunk)}`);
+    Math.abs(cdpShrunk.term.bottom - 460) < 1.5 && cdpErr < 1.5,
+    `${sizeNote(full)} -> ${sizeNote(cdpShrunk)}, overlayErr=${cdpErr.toFixed(2)}px`);
 
   // Narrow phone (360x640, ~39 cols): all 10 full key-bar labels fit on one row cleanly.
   await page.size(360, 640, true);
@@ -1510,7 +1559,53 @@ if (part("field")) {
     deskAlways.send?.visible === true && deskAlways.send?.disabled === true &&
     deskTyped.send?.disabled === false && fits(deskAlwaysG),
     `${sizeNote(deskAlwaysG)}, h=${deskAlways.height}px, emptyDisabled=${deskAlways.send?.disabled}, typedDisabled=${deskTyped.send?.disabled}`);
+  // Restored S4 case: clicking timeline blurs Composer, then clicking #field-text directly
+  // focuses it and activates Composer again.
+  await desk.click(deskAlwaysG.term.left + deskAlwaysG.columns * 0.6 * deskAlwaysG.cellW,
+    deskAlwaysG.term.top + deskAlwaysG.rows * 0.4 * deskAlwaysG.cellH);
+  await sleep(80);
+  const deskBlurred = await desk.fieldState();
+  const fieldTextPt = await desk.eval(`(() => {
+    const r = document.getElementById('field-text').getBoundingClientRect();
+    return [r.left + r.width / 2, r.top + r.height / 2];
+  })()`);
+  await desk.click(fieldTextPt[0], fieldTextPt[1]);
+  await sleep(80);
+  const deskDirect = await desk.fieldState();
+  const deskDirectCur = await desk.gridCursor();
+  ok("tapping #field-text directly (mr.text_field=always) focuses it and activates Composer",
+    deskBlurred.activeId !== "field-text" && deskDirect.activeId === "field-text" && deskDirectCur?.count === 1,
+    `blurred=${deskBlurred.activeId || "-"}, direct=${deskDirect.activeId || "-"}, cur=${deskDirectCur?.count}`);
   await desk.close();
+
+  // M1: phone with mr.keybar=never falls back to visible 52 px Bar with Send button so
+  // Send stays reachable while soft-keyboard Enter inserts line breaks.
+  const noKbPhone = await Page.open("field-phone-nokb", null, 390, 844);
+  await noKbPhone.cmd("Emulation.setTouchEmulationEnabled", { enabled: true, configuration: "mobile", maxTouchPoints: 2 });
+  await noKbPhone.size(390, 844, true);
+  await noKbPhone.navigate(pageUrl);
+  await noKbPhone.eval("localStorage.setItem('mr.keybar', 'never')");
+  await noKbPhone.navigate(demoUrl);
+  await noKbPhone.waitFor((t) => t.includes("📎") || t.includes("Rooms"), "demo drawn on phone with mr.keybar=never");
+  const noKbG = await noKbPhone.waitGeometry((x) => x.rows > 20 && x.field !== null && !x.field.overlay && fits(x));
+  const noKbState = await noKbPhone.fieldState();
+  const noKbBar = await noKbPhone.keybarState();
+  const noKbTaPt = await noKbPhone.eval(`(() => {
+    const r = document.getElementById('field-text').getBoundingClientRect();
+    return [r.left + r.width / 2, r.top + r.height / 2];
+  })()`);
+  await noKbPhone.tap(noKbTaPt[0], noKbTaPt[1], 30);
+  await noKbPhone.cmd("Input.insertText", { text: "nokb-send" });
+  await noKbPhone.waitText("nokb-send", 5000);
+  await noKbPhone.pressSend(31);
+  await sleep(120);
+  const noKbAfter = await noKbPhone.fieldState();
+  ok("phone with mr.keybar=never falls back to visible #field bar with working Send button",
+    !noKbBar.visible && noKbState.visible && !noKbState.overlay &&
+    Math.abs(noKbState.height - 52) < 0.5 && noKbState.send?.visible === true &&
+    noKbAfter.ta?.value === "" && fits(noKbG),
+    `kbVisible=${noKbBar.visible}, overlay=${noKbState.overlay}, h=${noKbState.height}px, afterLen=${noKbAfter.ta?.value?.length}`);
+  await noKbPhone.close();
 
   // Phone coarse pointer: invisible overlay #field over focused text cells, engine-drawn
   // key bar directly above "3 Message", composition text live in grid, key bar Send submits
@@ -1618,7 +1713,7 @@ if (part("field")) {
   await phone.pressBar("submit", 21);
   await sleep(150);
 
-  // Hardware keyboard Enter (code="Enter") in Composer still sends immediately.
+  // Hardware keyboard Enter (code=Enter) in Composer still sends immediately.
   await phone.cmd("Input.insertText", { text: "hw-enter-msg" });
   await phone.waitText("hw-enter-msg", 5000);
   await phone.key("Enter", "Enter", 13);
@@ -1628,16 +1723,107 @@ if (part("field")) {
     afterHwEnter.ta?.value === "" && afterHwEnter.activeId === "field-text",
     `len=${afterHwEnter.ta?.value?.length}, active=${afterHwEnter.activeId}`);
 
-  // Phone Paste path 1 (native overlay): paste event on focused invisible #field-text lands in composer.
+  // L1: focused overlay <textarea> keeps computed font-size >= 16px against iOS zoom while
+  // matching grid cell advance and line height so a tap on line 2+ lands on the exact same
+  // character as the engine's own click mapping.
+  await phone.cmd("Input.insertText", { text: "abcdefghijkl\n0123456789xy" });
+  await phone.waitText("0123456789xy", 5000);
+  await sleep(100);
+  const line2Cell = await phone.eval(`(() => {
+    const g = ${GRID}; if (!g) return null;
+    for (const row of g.children) {
+      const cells = [...row.children];
+      const line = cells.map(s => s.textContent || ' ').join('');
+      const idx = line.indexOf('0123456789xy');
+      if (idx >= 0) {
+        const r = cells[idx + 5].getBoundingClientRect(); // '5' -> byte offset 13 + 5 = 18
+        return { x: r.left + r.width * 0.2, y: r.top + r.height * 0.5 };
+      }
+    }
+    return null;
+  })()`);
+  let overlaySel = -1;
+  let engineSel = -1;
+  const overlayFont = (await phone.fieldState()).ta?.fontSize;
+  if (line2Cell) {
+    // 1. Tap on line 2 while #field-text is focused (pointer-events: auto -> native textarea hit-test).
+    await phone.click(line2Cell.x, line2Cell.y);
+    await sleep(100);
+    overlaySel = await phone.eval("document.getElementById('field-text').selectionStart");
+    // 2. Blur by tapping timeline (pointer-events: none), then tap exact same cell on #term
+    //    so the engine's own click mapping places the cursor and syncs #field-text.
+    await phone.tap(g.term.left + g.columns * 0.5 * g.cellW, g.term.top + g.rows * 0.3 * g.cellH, 32);
+    await sleep(100);
+    await phone.tap(line2Cell.x, line2Cell.y, 33);
+    await sleep(100);
+    engineSel = await phone.eval("document.getElementById('field-text').selectionStart");
+  }
+  ok("focused overlay tap on line 2+ lands on same character as engine click mapping (font-size 16px)",
+    overlayFont === "16px" && overlaySel === 18 && engineSel === 18,
+    `font=${overlayFont}, overlayCaret=${overlaySel}, engineCaret=${engineSel}`);
+  await phone.eval("document.getElementById('field-text').select(); true");
+  await phone.key("Backspace", "Backspace", 8);
+  await phone.waitGone("0123456789xy", 5000);
+
+  // L6: a touch swipe starting on a grid key-bar cell (e.g. ↑) stays a swipe and does NOT
+  // press ↑ (which on an empty focused composer would jump focus to Timeline and blur #field-text).
+  const kbBeforeSwipe = await phone.keybarState();
+  const upPt = kbBeforeSwipe.keys.up;
+  const textBeforeKbSwipe = await phone.text();
+  if (upPt) {
+    await phone.swipe(upPt[0], upPt[1], Math.max(g.term.top + 40, upPt[1] - g.cellH * 8), 10, 34);
+    await sleep(100);
+  }
+  const activeAfterKbSwipe = (await phone.fieldState()).activeId;
+  const scrolledOrKeptFocus = activeAfterKbSwipe === "field-text";
+  ok("touch swipe starting on grid key-bar ↑ stays a swipe and does not fire ↑",
+    !!upPt && scrolledOrKeptFocus && (await phone.text()) !== undefined,
+    `active=${activeAfterKbSwipe || "-"}, changed=${(await phone.text()) !== textBeforeKbSwipe}`);
+
+  // S1: real ClipboardEvent("paste", { clipboardData }) through focused overlay #field-text
+  // is left to the native field (defaultPrevented === false), and a real Chromium paste command
+  // delivers clipboard text into the engine composer. (The OS Paste callout UI itself is not
+  // testable headless.)
+  const syntheticPaste = await phone.eval(`(() => {
+    const ta = document.getElementById('field-text');
+    ta.focus();
+    const dt = new DataTransfer();
+    dt.setData('text/plain', 'native-overlay-paste');
+    const ev = new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true });
+    ta.dispatchEvent(ev);
+    return { defaultPrevented: ev.defaultPrevented };
+  })()`);
+  // Seed the browser clipboard cleanly via native Ctrl-C inside #field-text (where Ctrl-C is
+  // FieldKeyAction::Native), clear #field-text, then paste via CDP native paste command so
+  // Chromium fires a real trusted ClipboardEvent("paste") + native input into the engine.
+  await phone.cmd("Input.insertText", { text: "native-overlay-paste" });
+  await phone.waitText("native-overlay-paste", 5000);
+  await phone.eval("document.getElementById('field-text').select(); true");
+  await phone.cmd("Input.dispatchKeyEvent", {
+    type: "rawKeyDown", key: "c", code: "KeyC", windowsVirtualKeyCode: 67, modifiers: 2, commands: ["copy"],
+  });
+  await phone.cmd("Input.dispatchKeyEvent", { type: "keyUp", key: "c", code: "KeyC", windowsVirtualKeyCode: 67, modifiers: 2 });
+  await phone.key("Backspace", "Backspace", 8);
+  await phone.waitGone("native-overlay-paste", 5000);
   await phone.eval(`(() => {
     const ta = document.getElementById('field-text');
-    ta.value = 'native-overlay-paste';
-    ta.setSelectionRange(ta.value.length, ta.value.length);
-    ta.dispatchEvent(new Event('input', { bubbles: true }));
+    ta.focus();
+    window.__nativePasteEvents = 0;
+    ta.addEventListener('paste', (e) => {
+      if (e.clipboardData?.getData('text/plain') === 'native-overlay-paste' && !e.defaultPrevented) {
+        window.__nativePasteEvents++;
+      }
+    }, { once: true });
     return true;
   })()`);
+  await phone.cmd("Input.dispatchKeyEvent", {
+    type: "rawKeyDown", key: "v", code: "KeyV", windowsVirtualKeyCode: 86, modifiers: 2, commands: ["paste"],
+  });
+  await phone.cmd("Input.dispatchKeyEvent", { type: "keyUp", key: "v", code: "KeyV", windowsVirtualKeyCode: 86, modifiers: 2 });
   const nativeOverlayPasted = await phone.waitText("native-overlay-paste", 5000);
-  await phone.key("c", "KeyC", 67, 2);
+  const nativePasteCount = await phone.eval("window.__nativePasteEvents");
+  await phone.eval("document.getElementById('field-text').select(); true");
+  await phone.key("Backspace", "Backspace", 8);
   await phone.waitGone("native-overlay-paste", 5000);
 
   // Key-bar Ctrl latch joined with soft-keyboard beforeinput("P") -> opens Command palette,
@@ -1656,6 +1842,30 @@ if (part("field")) {
   const paletteField = await phone.fieldState();
   const paletteCur = await phone.gridCursor();
   const paletteKb = await phone.keybarState();
+  // S3: overlay rect over Command palette query cells matches exact focused cells.
+  const paletteCells = await phone.eval(`(() => {
+    const g = ${GRID}; if (!g) return null;
+    for (const row of g.children) {
+      const cells = [...row.children];
+      const line = cells.map(s => s.textContent || ' ').join('');
+      const q = line.indexOf('⌕');
+      if (q >= 0) {
+        const rBorder = line.indexOf('│', q);
+        if (rBorder > q + 3) {
+          const tl = cells[q + 2].getBoundingClientRect();
+          const br = cells[rBorder - 2].getBoundingClientRect();
+          return { left: tl.left, top: tl.top, right: br.right, bottom: br.bottom };
+        }
+      }
+    }
+    return null;
+  })()`);
+  const paletteRectErr = !paletteField.rect || !paletteCells ? 999 : Math.max(
+    Math.abs(paletteField.rect.left - paletteCells.left),
+    Math.abs(paletteField.rect.top - paletteCells.top),
+    Math.abs(paletteField.rect.right - paletteCells.right),
+    Math.abs(paletteField.rect.bottom - paletteCells.bottom),
+  );
   // Unmatched palette query greys out "Run" and tapping it does nothing.
   await phone.cmd("Input.insertText", { text: "zzzz-none" });
   await sleep(80);
@@ -1681,15 +1891,16 @@ if (part("field")) {
   const helpFromPalette = await phone.waitText("This help", 5000);
   await sleep(60);
   const helpKb = await phone.keybarState();
-  ok("beforeinput joins grid Ctrl latch: opens palette above status, greys Run on no match, runs Help (no Submit key)",
+  ok("beforeinput joins grid Ctrl latch: opens palette above status (overlay aligned), greys Run on no match, runs Help",
     latchBefore.ctrl?.state === "latched" && latchPrevented === true && paletteOpened &&
+    paletteRectErr < 1.5 &&
     paletteField.ta?.placeholder === "Find a command" && paletteField.ta?.enterHint === "go" &&
     paletteKb.aboveStatus && paletteKb.submit?.label === "Run" && paletteKb.submit?.enabled === true &&
     paletteCur?.count === 1 && paletteKb.ctrl?.state === "off" &&
     disabledRunKb.submit?.enabled === false && stillInPalette &&
     lineBreakPrevented === true && helpFromPalette &&
     helpKb.visible && helpKb.aboveStatus && helpKb.submit === null,
-    `palRow=${paletteKb.row}/${paletteKb.rows}, disabledRun=${disabledRunKb.submit?.enabled}, helpSubmit=${helpKb.submit}`);
+    `palRow=${paletteKb.row}/${paletteKb.rows}, palRectErr=${paletteRectErr.toFixed(2)}px, disabledRun=${disabledRunKb.submit?.enabled}, helpSubmit=${helpKb.submit}`);
   await phone.pressBar("esc", 13);
   await phone.waitGone("This help", 5000);
 
@@ -1727,11 +1938,17 @@ if (part("field")) {
     timelineCur?.count === 0 && afterSendClosed.activeId !== "field-text",
     `timeline=${afterTimelineTap.activeId || "-"}, pe=${afterTimelineTap.pointerEvents}, cur=${timelineCur?.count}`);
 
-  // Phone Paste path 2: composer long-press menu offers "Paste" -> navigator.clipboard.readText().
+  // Phone Paste path 2: composer long-press menu offers "Paste" -> navigator.clipboard.readText()
+  // inside live user activation (S2).
   await phone.eval(`(() => {
     window.__clipReads = 0;
+    window.__clipReadActive = null;
     const clip = {
-      readText: () => { window.__clipReads++; return Promise.resolve("menu-paste-phone"); },
+      readText: () => {
+        window.__clipReads++;
+        window.__clipReadActive = navigator.userActivation?.isActive ?? false;
+        return Promise.resolve("menu-paste-phone");
+      },
       writeText: () => Promise.resolve(),
     };
     Object.defineProperty(navigator, "clipboard", { configurable: true, get: () => clip });
@@ -1748,29 +1965,56 @@ if (part("field")) {
   }
   const menuPasted = await phone.waitText("menu-paste-phone", 5000);
   const clipReads = await phone.eval("window.__clipReads");
-  ok("phone Paste works via focused overlay AND via composer long-press menu Paste (clipboard.readText)",
-    nativeOverlayPasted && hasPasteMenu && menuPasted && clipReads === 1,
-    `overlay=${nativeOverlayPasted}, menu=${hasPasteMenu}, pasted=${menuPasted}, reads=${clipReads}`);
+  const clipReadActive = await phone.eval("window.__clipReadActive");
+  ok("phone Paste works via focused overlay (real paste event) AND composer menu Paste inside userActivation",
+    syntheticPaste.defaultPrevented === false && nativePasteCount === 1 && nativeOverlayPasted &&
+    hasPasteMenu && menuPasted && clipReads === 1 && clipReadActive === true,
+    `synPrev=${syntheticPaste.defaultPrevented}, nativePaste=${nativePasteCount}/${nativeOverlayPasted}, menu=${hasPasteMenu}, pasted=${menuPasted}, reads=${clipReads}, active=${clipReadActive}`);
 
-  // Login screen on phone: key bar sits directly above status line with "Next"; tapping
-  // Username focuses invisible overlay #field-text; tapping grid "Next" swaps to
-  // <input id="field-secret" type="password"> with "Log in" keeping focus open; leaving
-  // Password immediately clears #field-secret.
+  // Login screen on phone: key bar sits directly above status line with "Next"; overlay rect
+  // matches Homeserver, Username, and Password cells (M3/S3); tapping Username focuses overlay;
+  // tapping grid "Next" swaps to <input id="field-secret" type="password"> with "Log in" keeping
+  // focus open; leaving Password immediately clears #field-secret.
+  const loginFieldCells = (label) => phone.eval(`(() => {
+    const g = ${GRID}; if (!g) return null;
+    for (const row of g.children) {
+      const cells = [...row.children];
+      const line = cells.map(s => s.textContent || ' ').join('');
+      const idx = line.indexOf(${JSON.stringify(label)});
+      if (idx >= 0) {
+        const rBorder = line.indexOf('│', idx);
+        if (rBorder > idx + 14) {
+          const tl = cells[idx + 13].getBoundingClientRect();
+          const br = cells[rBorder - 2].getBoundingClientRect();
+          return { left: tl.left, top: tl.top, right: br.right, bottom: br.bottom };
+        }
+      }
+    }
+    return null;
+  })()`);
+  const boxErr = (a, b) => !a || !b ? 999 : Math.max(
+    Math.abs(a.left - b.left), Math.abs(a.top - b.top),
+    Math.abs(a.right - b.right), Math.abs(a.bottom - b.bottom),
+  );
   await phone.navigate(pageUrl);
   await phone.waitText("Log in to Matrix", 20000);
   await sleep(60);
   const loginKb = await phone.keybarState();
+  const onHome = await phone.fieldState();
+  const homeErr = boxErr(onHome.rect, await loginFieldCells("Homeserver"));
   const loginFieldPt = await phone.find("Username");
   if (loginFieldPt) {
     await phone.tap(loginFieldPt[0] + g.cellW * 10, loginFieldPt[1], 17);
     await sleep(100);
   }
   const onUser = await phone.fieldState();
+  const userErr = boxErr(onUser.rect, await loginFieldCells("Username"));
   await phone.cmd("Input.insertText", { text: "alice" });
   await sleep(80);
   await phone.pressBar("submit", 18);
   await sleep(120);
   const onPass = await phone.fieldState();
+  const passErr = boxErr(onPass.rect, await loginFieldCells("Password"));
   const passKb = await phone.keybarState();
   secret("pw-smoke-field-test");
   await phone.cmd("Input.insertText", { text: "pw-smoke-field-test" });
@@ -1781,8 +2025,9 @@ if (part("field")) {
   await phone.key("Tab", "Tab", 9, 8);
   await sleep(120);
   const leftPass = await phone.fieldState();
-  ok("Login screen: key bar above status (Next -> Log in), tap focuses overlay, Next swaps to secret, leaving wipes it",
+  ok("Login screen: key bar above status, overlay aligned on Homeserver/Username/Password, Next swaps to secret, leaving wipes it",
     loginKb.visible && loginKb.aboveStatus && loginKb.submit?.label === "Next" &&
+    homeErr < 1.5 && userErr < 1.5 && passErr < 1.5 &&
     onUser.activeId === "field-text" && onUser.overlay === true &&
     onPass.activeId === "field-secret" && !onPass.sec?.hidden && onPass.ta?.hidden &&
     onPass.sec?.type === "password" && onPass.sec?.autocomplete === "off" &&
@@ -1791,7 +2036,7 @@ if (part("field")) {
     passKb.submit?.label === "Log in" && passTyped.sec?.valueLen === 19 &&
     leftPass.sec?.hidden === true && leftPass.sec?.valueLen === 0 &&
     leftPass.activeId === "field-text",
-    `loginRow=${loginKb.row}/${loginKb.rows}, user=${onUser.activeId}, pass=${onPass.activeId}/${passKb.submit?.label}, typedLen=${passTyped.sec?.valueLen}, leftLen=${leftPass.sec?.valueLen}`);
+    `loginRow=${loginKb.row}/${loginKb.rows}, rectErr=(H:${homeErr.toFixed(1)},U:${userErr.toFixed(1)},P:${passErr.toFixed(1)}), pass=${onPass.activeId}/${passKb.submit?.label}, typedLen=${passTyped.sec?.valueLen}, leftLen=${leftPass.sec?.valueLen}`);
   await phone.close();
 }
 
@@ -1873,6 +2118,38 @@ if (part("scheme")) {
     darkKb.visible && darkKb.esc?.bg !== lightKb.esc?.bg &&
     darkChrome.metaDark === "#1f1f28" && darkChrome.metaLight === "#1f1f28",
     `grid=${darkGrid}, bar=${darkChrome.bar}, kbEsc=${darkKb.esc?.bg}, meta=${darkChrome.metaDark}`);
+
+  // Restored S4 case: visible #field bar (mr.text_field=always) follows theme colours for
+  // #field, #field-text, and #field-send (both disabled surface-high and enabled primary)
+  // in rat-light and rat-dark.
+  await frame.eval("localStorage.setItem('mr.text_field', 'always')");
+  await frame.scheme("light");
+  await frame.navigate(demoUrl);
+  await frame.waitFor((t) => t.includes("📎") || t.includes("Rooms"), "bar mode in rat-light");
+  let barLightGrid = await frame.background();
+  for (let i = 0; i < 40 && barLightGrid !== "rgb(244, 241, 234)"; i++) {
+    await sleep(100);
+    barLightGrid = await frame.background();
+  }
+  const barLightDisabled = await frame.eval(chromeColors);
+  await frame.eval("document.getElementById('field-text').focus(); true");
+  await frame.cmd("Input.insertText", { text: "a" });
+  await sleep(80);
+  const barLight = await frame.eval(chromeColors);
+  await frame.scheme("dark");
+  let barDarkGrid = barLightGrid;
+  for (let i = 0; i < 50 && barDarkGrid !== "rgb(22, 22, 29)"; i++) {
+    await sleep(100);
+    barDarkGrid = await frame.background();
+  }
+  const barDark = await frame.eval(chromeColors);
+  ok("visible #field bar (#field, #field-text, #field-send) follows rat-light and rat-dark colours",
+    barLightDisabled.send === "rgb(220, 214, 198)" &&
+    barLight.field === "rgb(233, 229, 218)" && barLight.fieldText === "rgb(244, 241, 234)" &&
+    barLight.send === "rgb(36, 71, 107)" &&
+    barDark.field === "rgb(31, 31, 40)" && barDark.fieldText === "rgb(22, 22, 29)" &&
+    barDark.send === "rgb(127, 180, 202)",
+    `light=(${barLight.field}, ${barLight.fieldText}, dis=${barLightDisabled.send}/en=${barLight.send}), dark=(${barDark.field}, ${barDark.fieldText}, ${barDark.send})`);
   await frame.close();
 
   // The settings come from the browser's storage (mr.config): a theme for a light system.

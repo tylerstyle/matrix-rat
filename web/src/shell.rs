@@ -453,9 +453,11 @@ impl Shell {
 
         let coarse = dom::coarse_pointer();
         let keybar_mode = KeyBarMode::parse(dom::local_get(keybar::STORAGE_KEY).as_deref());
-        app.set_key_bar(keybar_mode.visible(coarse));
+        let bar_visible = keybar_mode.visible(coarse);
+        app.set_coarse_pointer(coarse);
+        app.set_key_bar(bar_visible);
         let field = field_dom::TextField::new().map_err(|kind| failed(kind, worker.as_ref()))?;
-        field.update_visibility(coarse);
+        field.update_visibility(coarse, bar_visible);
         // Pin `body` to `visualViewport` and install the early `window` `resize` sync
         // BEFORE `DomBackend::new_by_id("term")`, so ratzilla measures `#term` at the
         // right visual-viewport and text-field height on startup and on every resize
@@ -580,17 +582,71 @@ impl Shell {
         let bar_visible = self.keybar_mode.visible(coarse);
         let bar_changed = self.app.try_borrow_mut().is_ok_and(|mut app| {
             let before = app.key_bar_visible();
+            app.set_coarse_pointer(coarse);
             app.set_key_bar(bar_visible);
             before != bar_visible
         });
         let was_overlay = self.field.is_overlay();
-        let field_layout_changed = self.field.update_visibility(coarse);
+        let field_layout_changed = self.field.update_visibility(coarse, bar_visible);
         self.sync_field(GestureFocus::None, true);
         if field_layout_changed {
             dom::dispatch_resize();
         } else if bar_changed || was_overlay != self.field.is_overlay() {
             self.ask_frame();
         }
+    }
+
+    /// Re-positions `#field.mr-field-overlay` over the active text target's grid cells
+    /// (relative to `body`, so it moves atomically with `--vv-top`/`--vv-left` and stays
+    /// exact after viewport offset changes or resizes).
+    pub(crate) fn sync_overlay_rect(&self) {
+        if self.stopped() || !self.field.is_overlay() {
+            return;
+        }
+        let Some(cell_size) = self.cell_metrics.get() else {
+            return;
+        };
+        let Ok(app) = self.app.try_borrow() else {
+            return;
+        };
+        self.sync_overlay_rect_for(app.text_focus_rect(), cell_size);
+    }
+
+    fn sync_overlay_rect_for(
+        &self,
+        focus_rect: Option<(u16, u16, u16, u16)>,
+        cell_size: (f32, f32),
+    ) {
+        if !self.field.is_overlay() {
+            return;
+        }
+        let Some(term) = dom::element("term") else {
+            return;
+        };
+        let Some(body) = dom::document().and_then(|d| d.body()) else {
+            return;
+        };
+        let tr = term.get_bounding_client_rect();
+        let br = body.get_bounding_client_rect();
+        let origin_x = tr.left() - br.left();
+        let origin_y = tr.top() - br.top();
+        let cw = f64::from(cell_size.0);
+        let ch = f64::from(cell_size.1);
+        let rect = match focus_rect {
+            Some((x, y, w, h)) if w > 0 && h > 0 => (
+                origin_x + f64::from(x) * cw,
+                origin_y + f64::from(y) * ch,
+                f64::from(w) * cw,
+                f64::from(h) * ch,
+            ),
+            _ => (
+                origin_x,
+                (tr.bottom() - br.top() - 1.0).max(origin_y),
+                1.0,
+                1.0,
+            ),
+        };
+        self.field.sync_overlay_rect(rect);
     }
 
     fn set_latch(&self, latch: ModifierLatch) {
@@ -698,6 +754,14 @@ impl Shell {
     /// Handles a tap on one of the engine-drawn key bar's cells in `#term`.
     pub(crate) fn press_bar_key(self: &Rc<Self>, key: BarKey) {
         if self.stopped() {
+            return;
+        }
+        if key == BarKey::Submit
+            && !self
+                .app
+                .try_borrow()
+                .is_ok_and(|app| app.text_submit_enabled())
+        {
             return;
         }
         let mut latch = self.latch();
@@ -905,23 +969,7 @@ impl Shell {
             &mut self.cursor_el.borrow_mut(),
             terminal.backend().visible_cursor(),
         );
-        if self.field.is_overlay()
-            && let Some(term) = dom::element("term")
-        {
-            let tr = term.get_bounding_client_rect();
-            let cw = f64::from(cell_size.0);
-            let ch = f64::from(cell_size.1);
-            let rect = match app.text_focus_rect() {
-                Some((x, y, w, h)) if w > 0 && h > 0 => (
-                    tr.left() + f64::from(x) * cw,
-                    tr.top() + f64::from(y) * ch,
-                    (f64::from(w) * cw).max(24.0),
-                    (f64::from(h) * ch).max(24.0),
-                ),
-                _ => (tr.left(), (tr.bottom() - 24.0).max(tr.top()), 1.0, 24.0),
-            };
-            self.field.sync_overlay_rect(rect);
-        }
+        self.sync_overlay_rect_for(app.text_focus_rect(), cell_size);
         #[cfg(feature = "bench-pictures")]
         crate::bench::record_draw(crate::bench::now_ms() - started);
         app.after_draw();

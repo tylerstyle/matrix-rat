@@ -247,11 +247,11 @@ body {
    grid. Takes 0 px of flex layout height; pointer-events stay none until focused so taps
    on "3 Message" hit #term and open the keyboard synchronously. */
 #field.mr-field-overlay {
-  position: fixed;
+  position: absolute;
   left: var(--mr-field-left, 0px);
   top: var(--mr-field-top, 0px);
   width: var(--mr-field-width, 1px);
-  height: var(--mr-field-height, 24px);
+  height: var(--mr-field-height, 1px);
   z-index: 2;
   display: block;
   padding: 0;
@@ -267,8 +267,12 @@ body {
 }
 #field.mr-field-overlay #field-text,
 #field.mr-field-overlay #field-secret {
-  width: 100%;
-  height: 100%;
+  display: block;
+  box-sizing: border-box;
+  /* Keep computed font-size >= 16px against iOS Safari auto-zoom, while scaling 15/16 so
+     horizontal advance and line height match the 15px MatrixRatMono grid cells. */
+  width: calc(100% * 16 / 15);
+  height: calc(100% * 16 / 15);
   padding: 0;
   margin: 0;
   border: 0;
@@ -276,8 +280,14 @@ body {
   background: transparent;
   color: transparent;
   caret-color: transparent;
+  font-family: "MatrixRatMono", monospace;
   font-size: 16px;
-  line-height: 1.2;
+  line-height: calc(var(--mr-cell-h, 18px) * 16 / 15);
+  transform: scale(0.9375);
+  transform-origin: top left;
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+  overflow: hidden;
   outline: none;
 }
 #field.mr-field-overlay #field-send {
