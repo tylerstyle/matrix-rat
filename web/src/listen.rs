@@ -20,6 +20,7 @@ use web_sys::{
     PointerEvent, WheelEvent,
 };
 
+use crate::avatars::DprWatchState;
 use crate::dom;
 use crate::field::{BeforeInputAction, FieldKeyAction, GestureFocus};
 use crate::files_dom;
@@ -78,33 +79,37 @@ fn on_active(
 }
 
 struct DprListener {
-    dpr: f64,
     query: MediaQueryList,
     closure: Closure<dyn FnMut(Event)>,
 }
 
 /// Watches `matchMedia("(resolution: <dpr>dppx)")` with a one-shot `change` listener and
-/// re-arms with the new DPR whenever it changes, removing and dropping each old
-/// `(MediaQueryList, Closure)` pair so moving across displays or stopping the shell never
-/// leaks listeners.
+/// re-arms with the new DPR whenever it changes (including when a `change` fires after an
+/// `A -> B -> A` transition), removing and dropping each old `(MediaQueryList, Closure)`
+/// pair so moving across displays or stopping the shell never leaks listeners.
 #[derive(Default)]
 pub(crate) struct DprWatch {
+    state: Cell<DprWatchState>,
     active: RefCell<Option<DprListener>>,
 }
 
 impl DprWatch {
+    /// Marks the active one-shot listener as consumed when its `change` event fires so
+    /// [`Self::arm`] always registers a fresh listener even if `dpr` bounced back to its
+    /// previous value.
+    pub(crate) fn on_fired(&self) {
+        let mut state = self.state.get();
+        state.on_fired();
+        self.state.set(state);
+    }
+
     pub(crate) fn arm(&self, shell: &Rc<Shell>) {
         if shell.stopped() {
             self.clear();
             return;
         }
         let dpr = dom::device_pixel_ratio();
-        if self
-            .active
-            .borrow()
-            .as_ref()
-            .is_some_and(|listener| listener.dpr.to_bits() == dpr.to_bits())
-        {
+        if !self.state.get().needs_arm(dpr) {
             return;
         }
         self.clear();
@@ -116,7 +121,7 @@ impl DprWatch {
         let weak = Rc::downgrade(shell);
         let closure = Closure::<dyn FnMut(Event)>::new(move |_| {
             if let Some(shell) = weak.upgrade() {
-                shell.on_dpr_change();
+                shell.on_dpr_media_change();
             }
         });
         if query
@@ -127,15 +132,17 @@ impl DprWatch {
             )
             .is_ok()
         {
-            *self.active.borrow_mut() = Some(DprListener {
-                dpr,
-                query,
-                closure,
-            });
+            let mut state = self.state.get();
+            state.mark_armed(dpr);
+            self.state.set(state);
+            *self.active.borrow_mut() = Some(DprListener { query, closure });
         }
     }
 
     pub(crate) fn clear(&self) {
+        let mut state = self.state.get();
+        state.clear();
+        self.state.set(state);
         if let Some(listener) = self.active.borrow_mut().take() {
             let _ = listener.query.remove_event_listener_with_callback(
                 "change",

@@ -548,6 +548,14 @@ impl Shell {
         self.dpr_watch.arm(self);
     }
 
+    /// Called when the one-shot `matchMedia("(resolution: <dpr>dppx)")` listener fires:
+    /// marks the listener consumed before re-arming (so an `A -> B -> A` bounce never leaves
+    /// a dead listener) and schedules one frame to repaint avatars.
+    pub(crate) fn on_dpr_media_change(self: &Rc<Self>) {
+        self.dpr_watch.on_fired();
+        self.on_dpr_change();
+    }
+
     /// Re-arms the DPR media-query watcher for the new `devicePixelRatio` and schedules
     /// one frame so avatar canvases repaint at the new density without needing a resize.
     pub(crate) fn on_dpr_change(self: &Rc<Self>) {

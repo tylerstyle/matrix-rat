@@ -170,6 +170,16 @@ fn effective_row_style(
     }
 }
 
+/// Sentinel `underline_color` stamped on cells cleared for browser picture avatars.
+///
+/// Ratzilla's DOM backend never reads `underline_color`, the app never sets it, and
+/// ratatui's `Clear` / `Cell::reset()` resets it to `Color::Reset`. Requiring this
+/// sentinel in [`is_cleared_avatar_cell`] distinguishes a cleared avatar cell on
+/// `terminal`/`NO_COLOR` (`" "`, `Reset`, `Reset`, empty modifiers) from a `Clear`ed
+/// popup interior so `verify` / `occlude_browser_avatars` never restore tile letters
+/// inside an overlapping popup.
+const BROWSER_AVATAR_SENTINEL: Color = Color::Rgb(1, 2, 3);
+
 fn is_cleared_avatar_cell(
     buffer: &ratatui::buffer::Buffer,
     x: u16,
@@ -179,7 +189,11 @@ fn is_cleared_avatar_cell(
     modifier: Modifier,
 ) -> bool {
     buffer.cell((x, y)).is_some_and(|cell| {
-        cell.symbol() == " " && cell.fg == fg && cell.bg == bg && cell.modifier == modifier
+        cell.symbol() == " "
+            && cell.fg == fg
+            && cell.bg == bg
+            && cell.modifier == modifier
+            && cell.underline_color == BROWSER_AVATAR_SENTINEL
     })
 }
 
@@ -216,6 +230,7 @@ fn clear_browser_avatar_cells(
                 cell.fg = fg;
                 cell.bg = bg;
                 cell.modifier = modifier;
+                cell.underline_color = BROWSER_AVATAR_SENTINEL;
                 guard.cells.push(SavedAvatarCell {
                     x,
                     y,
@@ -1235,5 +1250,96 @@ mod tests {
         assert_eq!(buf[(4, 2)].bg, tile_bg);
         // Already-overwritten cell (5, 2) is NOT clobbered.
         assert_eq!(buf[(5, 2)].symbol(), "X");
+    }
+
+    #[test]
+    fn browser_verify_does_not_restore_cells_cleared_by_reset_popup_on_terminal_theme() {
+        use crate::matrix::MatrixEvent;
+        use crate::platform::Platform;
+
+        let mut app = App::demo();
+        app.set_platform(Platform::Browser);
+        let theme = Theme::builtin("terminal").expect("terminal theme exists");
+        assert_eq!(
+            theme.style(Role::Text).bg.unwrap_or(Color::Reset),
+            Color::Reset
+        );
+        let url = "mxc://example.org/terminal-popup";
+        let tile_bg = Color::Cyan;
+
+        let mut terminal = Terminal::new(TestBackend::new(30, 10)).unwrap();
+        terminal
+            .draw(|frame| {
+                app.images.begin_frame();
+                draw_avatar(
+                    frame,
+                    &mut app.images,
+                    &theme,
+                    url,
+                    Avatar::whole(Rect::new(2, 2, 4, 2), AvatarKind::Room),
+                    false,
+                );
+            })
+            .unwrap();
+        app.on_matrix(MatrixEvent::Avatar {
+            url: url.into(),
+            result: Ok(decoded(64, 64)),
+        });
+
+        terminal
+            .draw(|frame| {
+                app.images.begin_frame();
+                // Plain `terminal` row: Reset fg/bg, empty modifiers.
+                let area = frame.area();
+                frame.buffer_mut().set_style(area, Style::default());
+                for y in 2..4 {
+                    for x in 2..6 {
+                        let c = &mut frame.buffer_mut()[(x, y)];
+                        c.set_symbol(if x == 2 && y == 2 { "A" } else { " " });
+                        c.bg = tile_bg;
+                        c.modifier = Modifier::BOLD;
+                    }
+                }
+                draw_avatar(
+                    frame,
+                    &mut app.images,
+                    &theme,
+                    url,
+                    Avatar::whole(Rect::new(2, 2, 4, 2), AvatarKind::Room),
+                    false,
+                );
+                // Cleared cells carry the sentinel underline_color on browser path.
+                assert_eq!(
+                    frame.buffer_mut()[(2, 2)].underline_color,
+                    BROWSER_AVATAR_SENTINEL
+                );
+                // Half-cover the 4×2 avatar with a `Clear` + Reset-styled bordered popup
+                // at x=4..14, y=1..5: (4, 2) gets `│`, (5, 2) gets `(" ", Reset, Reset, empty)`
+                // with `underline_color == Color::Reset`.
+                let popup = Rect::new(4, 1, 10, 4);
+                frame.render_widget(Clear, popup);
+                frame.render_widget(Block::bordered().style(Style::default()), popup);
+                verify(frame, &mut app);
+            })
+            .unwrap();
+
+        assert!(app.avatar_placements().is_empty());
+        let buf = terminal.backend().buffer();
+        // Uncovered left half (cols 2..4, rows 2..4) is restored to its initial tile.
+        assert_eq!(buf[(2, 2)].symbol(), "A");
+        assert_eq!(buf[(2, 2)].bg, tile_bg);
+        assert!(buf[(2, 2)].modifier.contains(Modifier::BOLD));
+        assert_eq!(buf[(2, 2)].underline_color, Color::Reset);
+        assert_eq!(buf[(3, 2)].bg, tile_bg);
+        assert_eq!(buf[(2, 3)].bg, tile_bg);
+        assert_eq!(buf[(3, 3)].bg, tile_bg);
+        // Popup border (col 4) and Reset-styled interior (col 5) are NOT restored.
+        assert_eq!(buf[(4, 2)].symbol(), "│");
+        assert_eq!(buf[(5, 2)].symbol(), " ");
+        assert_eq!(buf[(5, 2)].bg, Color::Reset);
+        assert!(!buf[(5, 2)].modifier.contains(Modifier::BOLD));
+        assert_eq!(buf[(5, 3)].symbol(), " ");
+        assert_eq!(buf[(5, 3)].bg, Color::Reset);
+        assert!(!buf[(5, 3)].modifier.contains(Modifier::BOLD));
     }
 }

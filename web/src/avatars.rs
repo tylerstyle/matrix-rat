@@ -137,6 +137,43 @@ impl BackingScale {
     }
 }
 
+/// Pure state for `listen::DprWatch`: tracks which `devicePixelRatio` the active one-shot
+/// `matchMedia("(resolution: <dpr>dppx)")` listener is armed for and whether its `change`
+/// event has already consumed it.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct DprWatchState {
+    armed_dpr_bits: Option<u64>,
+    consumed: bool,
+}
+
+impl DprWatchState {
+    /// Marks the active one-shot listener as consumed when its `change` event fires.
+    pub fn on_fired(&mut self) {
+        self.consumed = true;
+    }
+
+    /// Clears the watched state (on shell stop or before removing the listener).
+    pub fn clear(&mut self) {
+        self.armed_dpr_bits = None;
+        self.consumed = false;
+    }
+
+    /// Returns `true` if a fresh `matchMedia` listener must be armed for `dpr`: whenever
+    /// none is armed, `dpr` changed, or the previous one-shot listener was consumed (even
+    /// if DPR moved `A -> B -> A` before the handler ran).
+    pub fn needs_arm(&self, dpr: f64) -> bool {
+        let dpr = BackingScale::new(1.0, 1.0, dpr).dpr();
+        self.consumed || self.armed_dpr_bits != Some(dpr.to_bits())
+    }
+
+    /// Records that a fresh one-shot listener is now armed for `dpr`.
+    pub fn mark_armed(&mut self, dpr: f64) {
+        let dpr = BackingScale::new(1.0, 1.0, dpr).dpr();
+        self.armed_dpr_bits = Some(dpr.to_bits());
+        self.consumed = false;
+    }
+}
+
 /// Backing-store dimensions `(dst_w, dst_h)` for a canvas covering `tile_cols × tile_rows`
 /// grid cells at `scale`, capped uniformly at the source pixel slice `(src_w, src_h)`.
 ///
@@ -1024,5 +1061,28 @@ mod tests {
                 .sync_with_host(&mut app, (9.03, 18.0), 2.0, &mut ops)
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn dpr_watch_state_rearms_after_consumed_even_on_a_b_a_transition() {
+        let mut watch = DprWatchState::default();
+        assert!(watch.needs_arm(2.0));
+        watch.mark_armed(2.0);
+        // Same DPR while listener is still live: no need to re-arm.
+        assert!(!watch.needs_arm(2.0));
+        // Different DPR (e.g. tick fallback): must re-arm.
+        assert!(watch.needs_arm(1.0));
+
+        // Once the one-shot `change` event fires, DPR might bounce 2.0 -> 1.0 -> 2.0 before
+        // the callback runs: `needs_arm(2.0)` MUST still return true because the one-shot
+        // listener has been consumed.
+        watch.on_fired();
+        assert!(watch.needs_arm(2.0));
+        watch.mark_armed(2.0);
+        assert!(!watch.needs_arm(2.0));
+
+        // Clearing resets to unarmed.
+        watch.clear();
+        assert!(watch.needs_arm(2.0));
     }
 }

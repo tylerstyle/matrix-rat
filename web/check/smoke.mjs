@@ -3225,6 +3225,10 @@ if (sessionUrl && part("avatars")) {
 
     prevAliceAvatar = (await cs("GET", `/_matrix/client/v3/profile/${encodeURIComponent(aliceId)}/avatar_url`, aliceToken)).json?.avatar_url ?? null;
     prevBobAvatar = (await cs("GET", `/_matrix/client/v3/profile/${encodeURIComponent(bobId)}/avatar_url`, bobToken)).json?.avatar_url ?? null;
+    const bobDisplayRes = await cs("GET", `/_matrix/client/v3/profile/${encodeURIComponent(bobId)}/displayname`, bobToken);
+    const bobDisplayName = (bobDisplayRes.ok && typeof bobDisplayRes.json?.displayname === "string" && bobDisplayRes.json.displayname.trim())
+      ? bobDisplayRes.json.displayname.trim()
+      : "bob";
     const prevDirectRes = await cs("GET", `/_matrix/client/v3/user/${encodeURIComponent(bobId)}/account_data/m.direct`, bobToken);
     prevDirect = prevDirectRes.ok && prevDirectRes.json && !prevDirectRes.json.errcode ? prevDirectRes.json : {};
 
@@ -3286,15 +3290,24 @@ if (sessionUrl && part("avatars")) {
       await cs("POST", `/_matrix/client/v3/rooms/${encodeURIComponent(dirRoomId)}/join`, aliceToken, {});
     }
 
-    // Create a short-named room with a short canonical alias (`#g<n>:localhost`) so typing
-    // `#g` on a 43-col phone opens a 24-col Rooms completion popup that covers ONLY half of
-    // the 2-cell own-profile pill (verifying L4 restores the uncovered tile cell).
-    const l4Local = `g${Date.now() % 1000}`;
-    const l4Room = await cs("POST", "/_matrix/client/v3/createRoom", bobToken, {
-      name: "G",
+    // Create a room with a unique random alias (`#g<6 base36>:localhost`) and matching name
+    // (so room completion keeps secondary empty -> 24-col popup width) for the L4 phone
+    // partial-overlap check; retry once on `M_ROOM_IN_USE`.
+    const randomBase36 = () => Math.random().toString(36).slice(2, 8).padEnd(6, "0");
+    let l4Local = `g${randomBase36()}`;
+    let l4Room = await cs("POST", "/_matrix/client/v3/createRoom", bobToken, {
+      name: `#${l4Local}:localhost`,
       preset: "private_chat",
       room_alias_name: l4Local,
     });
+    if (l4Room.json?.errcode === "M_ROOM_IN_USE") {
+      l4Local = `g${randomBase36()}`;
+      l4Room = await cs("POST", "/_matrix/client/v3/createRoom", bobToken, {
+        name: `#${l4Local}:localhost`,
+        preset: "private_chat",
+        room_alias_name: l4Local,
+      });
+    }
     if (l4Room.json?.room_id) {
       createdRooms.push(l4Room.json.room_id);
       l4Alias = `#${l4Local}:localhost`;
@@ -3565,7 +3578,7 @@ if (sessionUrl && part("avatars")) {
     });
     const room2xAgain = snap2xAgain.items.find((c) => c.classes.includes("mr-avatar-room") && closeRect(c.rect, snap2xAgain.roomTile));
     const own2xAgain = snap2xAgain.items.find((c) => c.classes.includes("mr-avatar-user") && c.px && c.px[1] > 130 && c.px[0] < 80);
-    ok("avatars: DPR-only change (no resize) re-arms listener back to 2x (72x72 / 36x36)",
+    ok("avatars: DPR-only change (no resize) repaints back to 2x (72x72 / 36x36)",
       !!room2xAgain && !!own2xAgain && backingMatchesDpr(room2xAgain, 2) && backingMatchesDpr(own2xAgain, 2),
       `room2x=${room2xAgain?.width}x${room2xAgain?.height}, own2x=${own2xAgain?.width}x${own2xAgain?.height}`);
 
@@ -4037,6 +4050,9 @@ if (sessionUrl && part("avatars")) {
       const ownPill = compTop >= 0
         ? items.find((c) => c.classes.includes('mr-avatar-user') && c.px[1] > 130 && c.px[0] < 80 && Math.abs(c.rect.top - compTop) <= 1.5)
         : null;
+      const ownPillCol = (ownPill && compHdr && compHdr.pre.children.length > 0)
+        ? Math.round((ownPill.rect.left - compHdr.pre.getBoundingClientRect().left) / compHdr.pre.children[0].getBoundingClientRect().width)
+        : -1;
       return {
         ok: true,
         barRowY: barRow?.y ?? -1,
@@ -4044,6 +4060,7 @@ if (sessionUrl && part("avatars")) {
         barCanvas,
         barTile,
         ownPill,
+        ownPillCol,
         compHdrY: compHdr?.y ?? -1,
         fieldOverlay: field.classList.contains('mr-field-overlay'),
         fieldRect: { left: fr.left, top: fr.top, right: fr.right, bottom: fr.bottom },
@@ -4069,8 +4086,10 @@ if (sessionUrl && part("avatars")) {
     // UNCOVERED half of the 2-cell tile restores its coloured initial cell (not blank), and
     // dismissing with Escape restores the avatar canvas.
     let l4Check = null;
-    const l4Prefixes = ["", "a ", "aa ", "aaa ", "aaaa "];
-    for (let pi = 0; pi < l4Prefixes.length; pi++) {
+    const basePad = phoneChat?.ownPillCol >= 0 ? Math.max(0, phoneChat.ownPillCol - 24) : 0;
+    const padCandidates = [...new Set([basePad, Math.max(0, basePad - 1), basePad + 1, Math.max(0, basePad - 2), basePad + 2])];
+    const makeL4Prefix = (pad) => (pad <= 0 ? "" : "a".repeat(pad - 1) + " ");
+    for (let pi = 0; pi < padCandidates.length; pi++) {
       if (pi > 0) {
         // Close the previous completion popup and clear the native phone text field cleanly.
         await avPage.key("Escape", "Escape", 27);
@@ -4078,7 +4097,7 @@ if (sessionUrl && part("avatars")) {
         await avPage.clearField();
         await sleep(80);
       }
-      await avPage.cmd("Input.insertText", { text: `line one\n${l4Prefixes[pi]}#g` });
+      await avPage.cmd("Input.insertText", { text: `line one\n${makeL4Prefix(padCandidates[pi])}#g` });
       await sleep(250);
       l4Check = await avPage.eval(`(() => {
         const box = document.getElementById('avatars');
@@ -4088,15 +4107,15 @@ if (sessionUrl && part("avatars")) {
         const barRow = rows.find((r) => r.text.includes('☰'));
         const barBottom = barRow ? barRow.pre.getBoundingClientRect().bottom : 0;
         const canvasesBelowRoomsBar = [...box.children].filter((el) => el.getBoundingClientRect().top >= barBottom - 1.5).length;
-        // Locate the composer top border via the LAST row naming "Bobby Tables" (never the
-        // chat timeline's "Bobby Tables created the room" membership event above it).
-        const pillRow = rows.findLast((r) => r.text.includes('Bobby Tables'));
+        // Locate the composer top border via the LAST row naming bob's actual display name.
+        const bobLabel = ${JSON.stringify(bobDisplayName)};
+        const pillRow = rows.findLast((r) => r.text.includes(bobLabel) && r.text.includes('╮'));
         const pageBg = getComputedStyle(document.body).backgroundColor;
         let uncoveredCell = null;
         let coveredByPopup = false;
         if (pillRow) {
-          const nameCol = pillRow.text.indexOf('Bobby Tables');
-          // Layout is " [tile0][tile1] Bobby Tables ": tile cells sit at nameCol-3 and nameCol-2.
+          const nameCol = pillRow.text.lastIndexOf(bobLabel);
+          // Layout is " [tile0][tile1] <bobLabel> ": tile cells sit at nameCol-3 and nameCol-2.
           const c0 = pillRow.pre.children[nameCol - 3];
           const c1 = pillRow.pre.children[nameCol - 2];
           if (c0 && c1) {
