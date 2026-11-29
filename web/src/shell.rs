@@ -271,7 +271,9 @@ use crate::field::{self, BeforeInputAction, FieldKeyAction, GestureFocus};
 use crate::keybar::{self, BarKey, KeyBarMode, ModifierLatch};
 use crate::keys::KeyDown;
 use crate::storage::{BrowserStorage, LocalStore, MemoryStore};
-use crate::{dom, field_dom, files_dom, listen, page, pointer, service_worker, viewport};
+use crate::{
+    avatars_dom, dom, field_dom, files_dom, listen, page, pointer, service_worker, viewport,
+};
 
 /// The module stopped: a panic ran its hook (the module runs no more after it, but a
 /// listener of the page may still call in). Nothing is done after it.
@@ -361,6 +363,8 @@ pub(crate) struct Shell {
     files: files_dom::Files,
     /// Native HTML text field (`#field-text`, `#field-secret`) and Send button (`#field-send`).
     field: field_dom::TextField,
+    /// Browser picture avatar `<canvas>` overlay layer (`#avatars`).
+    avatars: RefCell<avatars_dom::AvatarLayer>,
 }
 
 /// A start that failed: its kind (for the console), and the handle of the worker it had
@@ -470,6 +474,8 @@ impl Shell {
         let terminal = Terminal::new(GridBackend::new(backend))
             .map_err(|_| failed("the grid could not be made", worker.as_ref()))?;
         let files = files_dom::Files::new().map_err(|kind| failed(kind, worker.as_ref()))?;
+        let avatars =
+            avatars_dom::AvatarLayer::new().map_err(|kind| failed(kind, worker.as_ref()))?;
         let shell = Rc::new(Self {
             app: RefCell::new(app),
             terminal: RefCell::new(terminal),
@@ -490,6 +496,7 @@ impl Shell {
             worker,
             files,
             field,
+            avatars: RefCell::new(avatars),
         });
         shell.sync_theme();
         shell.sync_field(GestureFocus::None, true);
@@ -864,6 +871,7 @@ impl Shell {
             &mut self.cursor_el.borrow_mut(),
             terminal.backend().visible_cursor(),
         );
+        self.avatars.borrow_mut().sync(&app);
         #[cfg(feature = "bench-pictures")]
         crate::bench::record_draw(crate::bench::now_ms() - started);
         app.after_draw();
@@ -956,6 +964,9 @@ impl Shell {
         self.latch.set(ModifierLatch::default());
         dom::sync_keybar(ModifierLatch::default());
         dom::sync_grid_cursor(&mut self.cursor_el.borrow_mut(), None);
+        if let Ok(mut avatars) = self.avatars.try_borrow_mut() {
+            avatars.clear();
+        }
         self.field.clear_on_stop();
         if let Ok(mut app) = self.app.try_borrow_mut() {
             app.shut_down_worker();

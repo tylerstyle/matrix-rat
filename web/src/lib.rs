@@ -28,6 +28,7 @@
 #![warn(clippy::wildcard_enum_match_arm)]
 #![cfg_attr(test, allow(clippy::wildcard_enum_match_arm))]
 
+pub mod avatars;
 pub mod field;
 pub mod files;
 pub mod keybar;
@@ -38,6 +39,8 @@ pub mod storage;
 pub mod update;
 pub mod viewport;
 
+#[cfg(target_family = "wasm")]
+mod avatars_dom;
 #[cfg(all(target_family = "wasm", feature = "bench-pictures"))]
 mod bench;
 #[cfg(target_family = "wasm")]
