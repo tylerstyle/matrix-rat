@@ -3,9 +3,7 @@
 
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Rect};
-#[cfg(not(target_family = "wasm"))]
-use ratatui::style::Color;
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear};
 #[cfg(not(target_family = "wasm"))]
@@ -13,7 +11,10 @@ use ratatui_image::sliced::{SignedPosition, SlicedImage, SlicedProtocol};
 
 use super::hit::HitId;
 use crate::app::App;
-use crate::images::{Encoded, ImageStore, ViewerContent, fit_cells, human_size};
+use crate::images::{
+    AvatarKind, BrowserAvatarGuard, Encoded, ImageStore, SavedAvatarCell, ViewerContent, fit_cells,
+    human_size,
+};
 use crate::model::ImageInfo;
 use crate::text::{truncate, width};
 use crate::theme::{Role, Theme};
@@ -92,15 +93,179 @@ pub struct Avatar {
     pub skip: u16,
     /// Size of the whole picture in cells: it is made for that size.
     pub size: (u16, u16),
+    /// User (circular) vs room/space (rounded square) in the browser overlay.
+    pub kind: AvatarKind,
+    /// Explicit surface style whose effective background is exposed around rounded
+    /// corners in the browser when the adjacent cell is not the surrounding surface
+    /// (e.g. an unread badge in the rooms bar). `None` samples the gap cell next to `area`.
+    pub surface: Option<Style>,
 }
 
 impl Avatar {
     /// All of the picture, in `area`.
-    pub fn whole(area: Rect) -> Self {
+    pub fn whole(area: Rect, kind: AvatarKind) -> Self {
         Self {
             area,
             skip: 0,
             size: (area.width, area.height),
+            kind,
+            surface: None,
+        }
+    }
+
+    /// A whole user picture, in `area`.
+    pub fn user(area: Rect) -> Self {
+        Self::whole(area, AvatarKind::User)
+    }
+
+    /// Overrides the surrounding surface style whose effective background is exposed
+    /// around rounded browser avatars.
+    pub fn with_surface(mut self, surface: Style) -> Self {
+        self.surface = Some(surface);
+        self
+    }
+}
+
+/// Resolves the effective background of a surrounding row/bar cell so cleared browser
+/// avatar cells match every row style — including `REVERSED` rows without an explicit
+/// `bg` (such as `themes/terminal.toml`'s `room_active`) and `Color::Reset` cells.
+fn effective_row_style(
+    neighbour: Option<&ratatui::buffer::Cell>,
+    surface: Option<Style>,
+    theme: &Theme,
+) -> (Color, Color, Modifier) {
+    let base_bg = theme.style(Role::Text).bg.unwrap_or(Color::Reset);
+    let base_fg = theme.style(Role::Text).fg.unwrap_or(Color::Reset);
+    let (fg, bg, reversed, from_surface) = if let Some(style) = surface {
+        (
+            style.fg.unwrap_or(Color::Reset),
+            style.bg.unwrap_or(Color::Reset),
+            style.add_modifier.contains(Modifier::REVERSED),
+            true,
+        )
+    } else if let Some(cell) = neighbour {
+        (
+            cell.fg,
+            cell.bg,
+            cell.modifier.contains(Modifier::REVERSED),
+            false,
+        )
+    } else {
+        return (Color::Reset, base_bg, Modifier::empty());
+    };
+    if reversed {
+        if fg != Color::Reset {
+            (Color::Reset, fg, Modifier::empty())
+        } else if from_surface && base_fg != Color::Reset {
+            (Color::Reset, base_fg, Modifier::empty())
+        } else {
+            // A sampled neighbour cell with `REVERSED` and `fg == Color::Reset` (or a
+            // reversed surface on `terminal` / `NO_COLOR`) is rendered by ratzilla with
+            // `(Reset, Reset, REVERSED)`: preserve that exact style so cleared cells match.
+            (Color::Reset, Color::Reset, Modifier::REVERSED)
+        }
+    } else {
+        let resolved = if bg == Color::Reset { base_bg } else { bg };
+        (Color::Reset, resolved, Modifier::empty())
+    }
+}
+
+/// Sentinel `underline_color` stamped on cells cleared for browser picture avatars.
+///
+/// Ratzilla's DOM backend never reads `underline_color`, the app never sets it, and
+/// ratatui's `Clear` / `Cell::reset()` resets it to `Color::Reset`. Requiring this
+/// sentinel in [`is_cleared_avatar_cell`] distinguishes a cleared avatar cell on
+/// `terminal`/`NO_COLOR` (`" "`, `Reset`, `Reset`, empty modifiers) from a `Clear`ed
+/// popup interior so `verify` / `occlude_browser_avatars` never restore tile letters
+/// inside an overlapping popup.
+const BROWSER_AVATAR_SENTINEL: Color = Color::Rgb(1, 2, 3);
+
+fn is_cleared_avatar_cell(
+    buffer: &ratatui::buffer::Buffer,
+    x: u16,
+    y: u16,
+    fg: Color,
+    bg: Color,
+    modifier: Modifier,
+) -> bool {
+    buffer.cell((x, y)).is_some_and(|cell| {
+        cell.symbol() == " "
+            && cell.fg == fg
+            && cell.bg == bg
+            && cell.modifier == modifier
+            && cell.underline_color == BROWSER_AVATAR_SENTINEL
+    })
+}
+
+/// Clears the coloured initial tile beneath a placed browser avatar so the row's,
+/// bar's, or modal's real effective background shows cleanly around rounded corners and
+/// behind transparent avatar pixels without leaving the bold initial letter visible.
+/// Returns the saved pre-clear cells and expected cleared cells for occlusion restore
+/// and end-of-frame verification.
+fn clear_browser_avatar_cells(
+    frame: &mut Frame,
+    theme: &Theme,
+    area: Rect,
+    surface: Option<Style>,
+) -> BrowserAvatarGuard {
+    let frame_area = frame.area();
+    let buffer = frame.buffer_mut();
+    let capacity = usize::from(area.width) * usize::from(area.height);
+    let mut guard = BrowserAvatarGuard {
+        cells: Vec::with_capacity(capacity),
+    };
+    for y in area.top()..area.bottom() {
+        let neighbour = if area.right() < frame_area.right() {
+            buffer.cell((area.right(), y))
+        } else if area.left() > frame_area.left() {
+            buffer.cell((area.left() - 1, y))
+        } else {
+            None
+        };
+        let (fg, bg, modifier) = effective_row_style(neighbour, surface, theme);
+        for x in area.left()..area.right() {
+            if let Some(cell) = buffer.cell_mut((x, y)) {
+                let saved = cell.clone();
+                cell.set_symbol(" ");
+                cell.fg = fg;
+                cell.bg = bg;
+                cell.modifier = modifier;
+                cell.underline_color = BROWSER_AVATAR_SENTINEL;
+                guard.cells.push(SavedAvatarCell {
+                    x,
+                    y,
+                    saved,
+                    expected_fg: fg,
+                    expected_bg: bg,
+                    expected_modifier: modifier,
+                });
+            }
+        }
+    }
+    guard
+}
+
+/// Drops browser avatar placements intersecting `rect` and restores any cells that still
+/// hold the cleared sentinel back to their original coloured initial-tile cells before
+/// `rect` is drawn over them (e.g. a completion popup partly overlapping the composer's
+/// own-profile pill). Already-overwritten cells are left untouched.
+pub fn occlude_browser_avatars(frame: &mut Frame, app: &mut App, rect: Rect) {
+    let restored = app.images.occlude_avatars_restoring(rect);
+    if restored.is_empty() {
+        return;
+    }
+    let buffer = frame.buffer_mut();
+    for entry in restored {
+        if is_cleared_avatar_cell(
+            buffer,
+            entry.x,
+            entry.y,
+            entry.expected_fg,
+            entry.expected_bg,
+            entry.expected_modifier,
+        ) && let Some(cell) = buffer.cell_mut((entry.x, entry.y))
+        {
+            *cell = entry.saved;
         }
     }
 }
@@ -115,7 +280,20 @@ pub fn draw_avatar(
     avatar: Avatar,
     covered: bool,
 ) {
-    let Avatar { area, skip, size } = avatar;
+    let Avatar {
+        area,
+        skip,
+        size,
+        kind,
+        surface,
+    } = avatar;
+    if images.browser_avatars() {
+        if images.place_avatar(url, area, skip, size.1, kind, covered) {
+            let guard = clear_browser_avatar_cells(frame, theme, area, surface);
+            images.set_last_avatar_guard(guard);
+        }
+        return;
+    }
     let Some(encoded) = images.avatar(url, size, covered) else {
         return;
     };
@@ -388,8 +566,8 @@ pub fn draw_viewer(frame: &mut Frame, app: &mut App, area: Rect) {
     }
 }
 
-/// Runs last in a frame: checks which picture transmissions survived whatever was drawn
-/// after them.
+/// Runs last in a frame: checks which picture transmissions and cleared browser avatar
+/// cells survived whatever was drawn after them.
 pub fn verify(frame: &mut Frame, app: &mut App) {
     let buffer = frame.buffer_mut();
     app.images.verify(|x, y| {
@@ -397,6 +575,14 @@ pub fn verify(frame: &mut Frame, app: &mut App) {
             .cell((x, y))
             .is_some_and(|cell| cell.symbol().starts_with('\x1b'))
     });
+    let restored = app.images.verify_browser_avatars(|x, y, fg, bg, modifier| {
+        is_cleared_avatar_cell(buffer, x, y, fg, bg, modifier)
+    });
+    for entry in restored {
+        if let Some(cell) = buffer.cell_mut((entry.x, entry.y)) {
+            *cell = entry.saved;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -467,5 +653,693 @@ mod tests {
             assert_eq!(draw_twice(&mut terminal, &mut images, &info, at), 0);
             assert!(images.cleanup_sequence(false).is_empty());
         }
+    }
+
+    #[test]
+    fn browser_draw_places_room_user_composer_modal_avatars_and_hides_under_overlays() {
+        use crate::action::Action;
+        use crate::images::AvatarKind;
+        use crate::matrix::{MatrixEvent, OwnProfile};
+        use crate::model::RoomKind;
+        use crate::platform::Platform;
+
+        let mut app = App::demo();
+        app.set_platform(Platform::Browser);
+
+        const ROOM_URL: &str = "mxc://example.org/group-room";
+        const USER_URL: &str = "mxc://example.org/dm-person";
+        const OWN_URL: &str = "mxc://example.org/own-avatar";
+
+        // Assign avatars to a group room, a direct chat (Person), and own profile.
+        let room_idx = app
+            .rooms
+            .iter()
+            .position(|r| !r.direct && r.kind != RoomKind::Person)
+            .expect("demo has a group room");
+        let dm_idx = app
+            .rooms
+            .iter()
+            .position(|r| r.direct || r.kind == RoomKind::Person)
+            .expect("demo has a direct chat");
+        app.rooms[room_idx].avatar = Some(ROOM_URL.into());
+        app.rooms[dm_idx].avatar = Some(USER_URL.into());
+        app.own_profile = Some(OwnProfile {
+            display_name: Some("Alice".into()),
+            avatar: Some(OWN_URL.into()),
+            ..OwnProfile::default()
+        });
+
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+
+        // First draw queues avatar downloads; initial tiles remain intact in the grid.
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        assert!(app.avatar_placements().is_empty());
+        let queued = app.images.take_avatar_requests();
+        assert!(queued.contains(&ROOM_URL.to_owned()), "{queued:?}");
+        assert!(queued.contains(&USER_URL.to_owned()), "{queued:?}");
+        assert!(queued.contains(&OWN_URL.to_owned()), "{queued:?}");
+
+        // Deliver decoded avatars through the normal MatrixEvent path.
+        for url in [ROOM_URL, USER_URL, OWN_URL] {
+            app.on_matrix(MatrixEvent::Avatar {
+                url: url.into(),
+                result: Ok(decoded(96, 96)),
+            });
+        }
+
+        // Second draw places all three avatars with the right shapes and clears their tiles.
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        let placements = app.avatar_placements().to_vec();
+        assert_eq!(placements.len(), 3, "{placements:?}");
+        let room_p = placements
+            .iter()
+            .find(|p| p.kind == AvatarKind::Room)
+            .expect("group room placement");
+        assert_eq!((room_p.width, room_p.height), (2, 1));
+        assert_eq!(
+            placements
+                .iter()
+                .filter(|p| p.kind == AvatarKind::User)
+                .count(),
+            2
+        );
+        // Placed tile cells are cleared to spaces so rounded corners do not show the bold
+        // initial underneath.
+        let buf = terminal.backend().buffer();
+        for p in &placements {
+            for x in p.x..p.x + p.width {
+                assert_eq!(buf[(x, p.y)].symbol(), " ");
+            }
+        }
+
+        // Help hides every background placement.
+        app.perform(Action::ToggleHelp);
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        assert!(app.avatar_placements().is_empty());
+        app.perform(Action::ToggleHelp);
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        assert_eq!(app.avatar_placements().len(), 3);
+
+        // Picture viewer hides every background placement and restores them when closed.
+        app.images.open_viewer(&remote_image(
+            "mxc://example.org/viewer-pic",
+            Some((64, 64)),
+        ));
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        assert!(app.avatar_placements().is_empty());
+        app.images.close_viewer();
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        assert_eq!(app.avatar_placements().len(), 3);
+
+        // Settings modal hides every background placement.
+        app.perform(Action::OpenSettings);
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        assert!(app.avatar_placements().is_empty());
+        app.modal = None;
+
+        // OwnProfile modal hides background placements but places its OWN user avatar.
+        app.perform(Action::Setting(crate::modal::Setting::Profile));
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        let modal_placements = app.avatar_placements().to_vec();
+        assert_eq!(modal_placements.len(), 1, "{modal_placements:?}");
+        assert_eq!(modal_placements[0].kind, AvatarKind::User);
+        app.modal = None;
+
+        // With room previews on, sidebar avatars span 4×2 cells.
+        app.room_previews = true;
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        let preview_room = app
+            .avatar_placements()
+            .iter()
+            .find(|p| p.kind == AvatarKind::Room)
+            .expect("room preview placement");
+        assert_eq!((preview_room.width, preview_room.height), (4, 2));
+        assert_eq!(preview_room.total_rows, 2);
+        assert_eq!(preview_room.skip, 0);
+    }
+
+    #[test]
+    fn browser_avatar_clear_uses_effective_background_for_highlighted_reversed_and_underlined_rows()
+    {
+        use crate::action::Pane;
+        use crate::matrix::MatrixEvent;
+        use crate::platform::Platform;
+
+        // 1. `themes/terminal.toml`: `room_active` is `{ fg = blue, bold, reversed }` (no bg)
+        //    and `room_cursor` is `{ bold, underline }` (no bg).
+        let mut app = App::demo();
+        app.set_platform(Platform::Browser);
+        app.theme = Theme::builtin("terminal").expect("terminal theme exists");
+        app.room_previews = false;
+        app.focus = Pane::Sidebar;
+
+        let active_idx = app.active;
+        let other_idx = (active_idx + 1) % app.rooms.len();
+        let third_idx = (active_idx + 2) % app.rooms.len();
+        let urls = [
+            "mxc://example.org/term-active",
+            "mxc://example.org/term-cursor",
+            "mxc://example.org/term-plain",
+        ];
+        app.rooms[active_idx].avatar = Some(urls[0].into());
+        app.rooms[other_idx].avatar = Some(urls[1].into());
+        app.rooms[third_idx].avatar = Some(urls[2].into());
+        // Put cursor on `other_idx` so `active_idx` is reversed, `other_idx` is underlined,
+        // and `third_idx` is plain.
+        app.sidebar.cursor = other_idx;
+
+        let mut terminal = Terminal::new(TestBackend::new(90, 24)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        for url in urls {
+            app.on_matrix(MatrixEvent::Avatar {
+                url: url.into(),
+                result: Ok(decoded(64, 64)),
+            });
+        }
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        let placements = app.avatar_placements().to_vec();
+        assert_eq!(placements.len(), 3, "{placements:?}");
+
+        let buf = terminal.backend().buffer();
+        // Identify each placed row by its neighbour cell's style.
+        let mut saw_reversed_blue = false;
+        let mut saw_underlined = false;
+        let mut saw_plain = false;
+        for p in &placements {
+            let neighbour = &buf[(p.x + p.width, p.y)];
+            for x in p.x..p.x + p.width {
+                let cell = &buf[(x, p.y)];
+                assert_eq!(cell.symbol(), " ");
+                if neighbour.modifier.contains(Modifier::REVERSED) {
+                    assert_eq!(
+                        cell.bg,
+                        Color::Blue,
+                        "reversed room_active row must clear to effective bg Blue, not page Reset"
+                    );
+                    assert_eq!(cell.modifier, Modifier::empty());
+                    saw_reversed_blue = true;
+                } else if neighbour.modifier.contains(Modifier::UNDERLINED) {
+                    assert_eq!(cell.bg, Color::Reset);
+                    assert_eq!(cell.modifier, Modifier::empty());
+                    saw_underlined = true;
+                } else {
+                    assert_eq!(cell.bg, Color::Reset);
+                    assert_eq!(cell.modifier, Modifier::empty());
+                    saw_plain = true;
+                }
+            }
+        }
+        assert!(
+            saw_reversed_blue && saw_underlined && saw_plain,
+            "expected reversed={saw_reversed_blue}, underlined={saw_underlined}, plain={saw_plain}"
+        );
+
+        // Also when cursor rests ON the open room (`REVERSED | UNDERLINED`): effective bg is still Blue.
+        app.sidebar.cursor = active_idx;
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        let active_p = app
+            .avatar_placements()
+            .iter()
+            .find(|p| {
+                let n = &buf[(p.x + p.width, p.y)];
+                n.modifier.contains(Modifier::REVERSED) && n.modifier.contains(Modifier::UNDERLINED)
+            })
+            .expect("reversed + underlined active room placement");
+        for x in active_p.x..active_p.x + active_p.width {
+            assert_eq!(buf[(x, active_p.y)].bg, Color::Blue);
+            assert_eq!(buf[(x, active_p.y)].modifier, Modifier::empty());
+        }
+
+        // 2. Highlighted + underlined rows (`themes/high-contrast.toml`):
+        //    `room_active` has `bg = #ffff00`, `room_cursor` has `bg = #3a3a3a, underline`.
+        app.theme = Theme::builtin("high-contrast").expect("high-contrast theme exists");
+        app.sidebar.cursor = other_idx;
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        let mut saw_yellow_bg = false;
+        let mut saw_cursor_bg = false;
+        for p in app.avatar_placements() {
+            let neighbour = &buf[(p.x + p.width, p.y)];
+            for x in p.x..p.x + p.width {
+                let cell = &buf[(x, p.y)];
+                assert_eq!(cell.symbol(), " ");
+                assert_eq!(cell.modifier, Modifier::empty());
+                if neighbour.bg == Color::Rgb(0xff, 0xff, 0x00) {
+                    assert_eq!(cell.bg, Color::Rgb(0xff, 0xff, 0x00));
+                    saw_yellow_bg = true;
+                } else if neighbour.bg == Color::Rgb(0x3a, 0x3a, 0x3a) {
+                    assert_eq!(cell.bg, Color::Rgb(0x3a, 0x3a, 0x3a));
+                    saw_cursor_bg = true;
+                }
+            }
+        }
+        assert!(
+            saw_yellow_bg && saw_cursor_bg,
+            "expected highlighted yellow={saw_yellow_bg} and cursor gray={saw_cursor_bg}"
+        );
+
+        // 3. Reversed neighbour cell with `Color::Reset` fg stays `(Reset, Reset, REVERSED)`
+        //    even on a theme with coloured `base_fg` (ratzilla draws it reversed directly),
+        //    whereas an explicit `surface` style substitutes `base_fg` when non-Reset.
+        let terminal_theme = Theme::builtin("terminal").expect("terminal theme exists");
+        let dark_theme = Theme::builtin("rat-dark").expect("rat-dark theme exists");
+        let dark_base_bg = dark_theme.style(Role::Text).bg.unwrap();
+        let dark_base_fg = dark_theme.style(Role::Text).fg.unwrap();
+        assert_ne!(dark_base_bg, Color::Reset);
+        assert_ne!(dark_base_fg, Color::Reset);
+
+        let mut rev_cell = ratatui::buffer::Cell::default();
+        rev_cell.fg = Color::Reset;
+        rev_cell.bg = Color::Reset;
+        rev_cell.modifier = Modifier::REVERSED;
+        assert_eq!(
+            effective_row_style(Some(&rev_cell), None, &terminal_theme),
+            (Color::Reset, Color::Reset, Modifier::REVERSED)
+        );
+        assert_eq!(
+            effective_row_style(Some(&rev_cell), None, &dark_theme),
+            (Color::Reset, Color::Reset, Modifier::REVERSED)
+        );
+        assert_eq!(
+            effective_row_style(
+                None,
+                Some(Style::default().add_modifier(Modifier::REVERSED)),
+                &dark_theme
+            ),
+            (Color::Reset, dark_base_fg, Modifier::empty())
+        );
+
+        // 4. Non-reversed cell with `bg == Color::Reset` resolves to the theme's base bg.
+        let mut reset_bg_cell = ratatui::buffer::Cell::default();
+        reset_bg_cell.fg = Color::White;
+        reset_bg_cell.bg = Color::Reset;
+        assert_eq!(
+            effective_row_style(Some(&reset_bg_cell), None, &dark_theme),
+            (Color::Reset, dark_base_bg, Modifier::empty())
+        );
+        assert_eq!(
+            effective_row_style(None, Some(Style::default().fg(Color::White)), &dark_theme),
+            (Color::Reset, dark_base_bg, Modifier::empty())
+        );
+    }
+
+    #[test]
+    fn browser_completion_popup_over_composer_pill_restores_initial_tile() {
+        use crate::action::Pane;
+        use crate::input::{InputEvent, KeyCode, KeyEvent, KeyModifiers};
+        use crate::matrix::{MatrixEvent, OwnProfile};
+        use crate::platform::Platform;
+
+        let mut app = App::demo();
+        app.set_platform(Platform::Browser);
+        app.focus = Pane::Composer;
+        app.own_profile = Some(OwnProfile {
+            display_name: Some("Alice".into()),
+            avatar: Some("mxc://example.org/own-pill".into()),
+            ..OwnProfile::default()
+        });
+
+        // Phone viewport (`44×20`, `< NARROW_WIDTH`, one-pane chat) so the composer's
+        // own-profile pill sits on the top border near the right side while a 2-line draft's
+        // 24-col room completion popup anchors above line 2 and overlaps exactly one cell
+        // of the 2-cell pill.
+        const W: u16 = 44;
+        const H: u16 = 20;
+        app.rooms[0].alias = Some("#gen:x.org".into());
+        let mut terminal = Terminal::new(TestBackend::new(W, H)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        app.on_matrix(MatrixEvent::Avatar {
+            url: "mxc://example.org/own-pill".into(),
+            result: Ok(decoded(96, 96)),
+        });
+
+        // Without completion, the composer's own-profile avatar is placed at `(pill_x+1, y)`.
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        assert_eq!(app.avatar_placements().len(), 1);
+        let pill_av = app.avatar_placements()[0];
+
+        // Type a 2-line draft whose line 2 triggers room completion partially overlapping
+        // the 2-cell own-profile pill (1 cell covered by popup, 1 cell uncovered).
+        let send_str = |app: &mut App, s: &str| {
+            for ch in s.chars() {
+                app.on_event(InputEvent::Key(KeyEvent::new(
+                    KeyCode::Char(ch),
+                    KeyModifiers::NONE,
+                )));
+            }
+        };
+        let mut partial_popup = None;
+        let mut last_seen = None;
+        for pad in 0..24 {
+            app.composer.set_text("");
+            app.complete.active = None;
+            send_str(&mut app, "first line");
+            app.on_event(InputEvent::Key(KeyEvent::new(
+                KeyCode::Enter,
+                KeyModifiers::SHIFT,
+            )));
+            if pad > 0 {
+                for _ in 0..pad {
+                    app.on_event(InputEvent::Key(KeyEvent::new(
+                        KeyCode::Char('a'),
+                        KeyModifiers::NONE,
+                    )));
+                }
+                send_str(&mut app, " ");
+            }
+            send_str(&mut app, "#gen");
+            assert!(
+                app.complete.active.is_some(),
+                "expected active room completion popup"
+            );
+            terminal
+                .draw(|frame| crate::ui::draw(frame, &mut app))
+                .unwrap();
+            // The own-profile pill sits on the composer's top border, one row above
+            // `app.composer_view.area` (`text_area`).
+            let composer_top = app.composer_view.area.y.saturating_sub(1);
+            let bar = crate::ui::rooms_bar::height(&app, true, Rect::new(0, 0, W, H - 1));
+            let chat_area = Rect::new(0, bar, W, H - 1 - bar);
+            let p = crate::ui::complete::area(&app, chat_area, Rect::new(0, 0, W, H), composer_top);
+            last_seen = p;
+            if let Some(p) = p
+                && p.top() <= composer_top
+                && p.bottom() > composer_top
+                && ((p.left() <= pill_av.x && p.right() == pill_av.x + 1)
+                    || (p.left() == pill_av.x + 1 && p.right() > pill_av.x + 1))
+            {
+                partial_popup = Some(p);
+                break;
+            }
+        }
+        let popup_rect = partial_popup.unwrap_or_else(|| {
+            panic!("no partial overlap found: pill={pill_av:?}, last_popup={last_seen:?}")
+        });
+        let composer_y = app.composer_view.area.y.saturating_sub(1);
+        let expected_tile_x = pill_av.x;
+        let expected_tile_bg = app
+            .theme
+            .user_color(app.user_id.as_deref().unwrap_or("Alice"));
+
+        // The composer pill's avatar placement must be occluded so no canvas floats over the popup.
+        assert!(
+            app.avatar_placements()
+                .iter()
+                .all(|p| p.y != composer_y || p.x != expected_tile_x),
+            "composer pill avatar must be occluded by overlapping completion popup: {:?}",
+            app.avatar_placements()
+        );
+
+        // The half of the 2-cell initial tile left OUTSIDE `popup_rect` must be restored to
+        // its coloured initial tile (never a blank cleared space!).
+        let uncovered_x = if popup_rect.right() == expected_tile_x + 1 {
+            expected_tile_x + 1
+        } else {
+            expected_tile_x
+        };
+        let buf = terminal.backend().buffer();
+        let uncovered = &buf[(uncovered_x, composer_y)];
+        assert_eq!(
+            uncovered.bg, expected_tile_bg,
+            "uncovered tile cell ({uncovered_x}, {composer_y}) must restore its initial tile bg, got {uncovered:?}"
+        );
+        assert!(
+            uncovered.modifier.contains(Modifier::BOLD),
+            "uncovered tile cell must restore its initial tile style, got {uncovered:?}"
+        );
+    }
+
+    #[test]
+    fn browser_verify_drops_placement_overwritten_after_draw() {
+        use crate::matrix::MatrixEvent;
+        use crate::platform::Platform;
+
+        let mut app = App::demo();
+        app.set_platform(Platform::Browser);
+        let url_a = "mxc://example.org/verify-a";
+        let url_b = "mxc://example.org/verify-b";
+        let theme = app.theme.clone();
+
+        let mut terminal = Terminal::new(TestBackend::new(40, 10)).unwrap();
+        // Queue and load both avatars.
+        terminal
+            .draw(|frame| {
+                app.images.begin_frame();
+                draw_avatar(
+                    frame,
+                    &mut app.images,
+                    &theme,
+                    url_a,
+                    Avatar::user(Rect::new(2, 2, 2, 1)),
+                    false,
+                );
+                draw_avatar(
+                    frame,
+                    &mut app.images,
+                    &theme,
+                    url_b,
+                    Avatar::user(Rect::new(2, 4, 2, 1)),
+                    false,
+                );
+            })
+            .unwrap();
+        for url in [url_a, url_b] {
+            app.on_matrix(MatrixEvent::Avatar {
+                url: url.into(),
+                result: Ok(decoded(64, 64)),
+            });
+        }
+
+        // Draw both placements over coloured initial tiles, then simulate an unregistered
+        // overlay overwriting only (3, 2) of `url_a`. `verify` must drop `url_a`, restore its
+        // untouched cell (2, 2) back to the initial tile (never blank), and leave the
+        // overwritten cell (3, 2) intact.
+        let tile_bg = Color::Rgb(180, 60, 90);
+        terminal
+            .draw(|frame| {
+                app.images.begin_frame();
+                let area = frame.area();
+                frame.buffer_mut().set_style(area, theme.style(Role::Text));
+                for &(x, sym) in &[(2u16, "A"), (3u16, "B")] {
+                    let c = &mut frame.buffer_mut()[(x, 2)];
+                    c.set_symbol(sym);
+                    c.bg = tile_bg;
+                    c.modifier = Modifier::BOLD;
+                }
+                draw_avatar(
+                    frame,
+                    &mut app.images,
+                    &theme,
+                    url_a,
+                    Avatar::user(Rect::new(2, 2, 2, 1)),
+                    false,
+                );
+                draw_avatar(
+                    frame,
+                    &mut app.images,
+                    &theme,
+                    url_b,
+                    Avatar::user(Rect::new(2, 4, 2, 1)),
+                    false,
+                );
+                // Future overlay outside `app.modal` paints over (3, 2).
+                frame.buffer_mut()[(3, 2)].set_symbol("│");
+                verify(frame, &mut app);
+            })
+            .unwrap();
+
+        assert_eq!(app.avatar_placements().len(), 1);
+        assert_eq!(app.avatar_placements()[0].rect(), Rect::new(2, 4, 2, 1));
+        let buf = terminal.backend().buffer();
+        assert_eq!(buf[(2, 2)].symbol(), "A");
+        assert_eq!(buf[(2, 2)].bg, tile_bg);
+        assert!(buf[(2, 2)].modifier.contains(Modifier::BOLD));
+        assert_eq!(buf[(3, 2)].symbol(), "│");
+    }
+
+    #[test]
+    fn browser_occlude_restores_only_still_cleared_cells() {
+        use crate::matrix::MatrixEvent;
+        use crate::platform::Platform;
+
+        let mut app = App::demo();
+        app.set_platform(Platform::Browser);
+        let url = "mxc://example.org/occlude-partial";
+        let theme = app.theme.clone();
+        let tile_bg = Color::Rgb(40, 140, 180);
+
+        let mut terminal = Terminal::new(TestBackend::new(30, 8)).unwrap();
+        terminal
+            .draw(|frame| {
+                app.images.begin_frame();
+                draw_avatar(
+                    frame,
+                    &mut app.images,
+                    &theme,
+                    url,
+                    Avatar::user(Rect::new(4, 2, 2, 1)),
+                    false,
+                );
+            })
+            .unwrap();
+        app.on_matrix(MatrixEvent::Avatar {
+            url: url.into(),
+            result: Ok(decoded(64, 64)),
+        });
+
+        terminal
+            .draw(|frame| {
+                app.images.begin_frame();
+                let area = frame.area();
+                frame.buffer_mut().set_style(area, theme.style(Role::Text));
+                for &(x, sym) in &[(4u16, "C"), (5u16, "D")] {
+                    let c = &mut frame.buffer_mut()[(x, 2)];
+                    c.set_symbol(sym);
+                    c.bg = tile_bg;
+                    c.modifier = Modifier::BOLD;
+                }
+                draw_avatar(
+                    frame,
+                    &mut app.images,
+                    &theme,
+                    url,
+                    Avatar::user(Rect::new(4, 2, 2, 1)),
+                    false,
+                );
+                // Another widget already painted (5, 2) before occlusion runs.
+                frame.buffer_mut()[(5, 2)].set_symbol("X");
+                occlude_browser_avatars(frame, &mut app, Rect::new(4, 2, 1, 1));
+            })
+            .unwrap();
+
+        assert!(app.avatar_placements().is_empty());
+        let buf = terminal.backend().buffer();
+        // Untouched cleared cell (4, 2) restores its saved initial tile.
+        assert_eq!(buf[(4, 2)].symbol(), "C");
+        assert_eq!(buf[(4, 2)].bg, tile_bg);
+        // Already-overwritten cell (5, 2) is NOT clobbered.
+        assert_eq!(buf[(5, 2)].symbol(), "X");
+    }
+
+    #[test]
+    fn browser_verify_does_not_restore_cells_cleared_by_reset_popup_on_terminal_theme() {
+        use crate::matrix::MatrixEvent;
+        use crate::platform::Platform;
+
+        let mut app = App::demo();
+        app.set_platform(Platform::Browser);
+        let theme = Theme::builtin("terminal").expect("terminal theme exists");
+        assert_eq!(
+            theme.style(Role::Text).bg.unwrap_or(Color::Reset),
+            Color::Reset
+        );
+        let url = "mxc://example.org/terminal-popup";
+        let tile_bg = Color::Cyan;
+
+        let mut terminal = Terminal::new(TestBackend::new(30, 10)).unwrap();
+        terminal
+            .draw(|frame| {
+                app.images.begin_frame();
+                draw_avatar(
+                    frame,
+                    &mut app.images,
+                    &theme,
+                    url,
+                    Avatar::whole(Rect::new(2, 2, 4, 2), AvatarKind::Room),
+                    false,
+                );
+            })
+            .unwrap();
+        app.on_matrix(MatrixEvent::Avatar {
+            url: url.into(),
+            result: Ok(decoded(64, 64)),
+        });
+
+        terminal
+            .draw(|frame| {
+                app.images.begin_frame();
+                // Plain `terminal` row: Reset fg/bg, empty modifiers.
+                let area = frame.area();
+                frame.buffer_mut().set_style(area, Style::default());
+                for y in 2..4 {
+                    for x in 2..6 {
+                        let c = &mut frame.buffer_mut()[(x, y)];
+                        c.set_symbol(if x == 2 && y == 2 { "A" } else { " " });
+                        c.bg = tile_bg;
+                        c.modifier = Modifier::BOLD;
+                    }
+                }
+                draw_avatar(
+                    frame,
+                    &mut app.images,
+                    &theme,
+                    url,
+                    Avatar::whole(Rect::new(2, 2, 4, 2), AvatarKind::Room),
+                    false,
+                );
+                // Cleared cells carry the sentinel underline_color on browser path.
+                assert_eq!(
+                    frame.buffer_mut()[(2, 2)].underline_color,
+                    BROWSER_AVATAR_SENTINEL
+                );
+                // Half-cover the 4×2 avatar with a `Clear` + Reset-styled bordered popup
+                // at x=4..14, y=1..5: (4, 2) gets `│`, (5, 2) gets `(" ", Reset, Reset, empty)`
+                // with `underline_color == Color::Reset`.
+                let popup = Rect::new(4, 1, 10, 4);
+                frame.render_widget(Clear, popup);
+                frame.render_widget(Block::bordered().style(Style::default()), popup);
+                verify(frame, &mut app);
+            })
+            .unwrap();
+
+        assert!(app.avatar_placements().is_empty());
+        let buf = terminal.backend().buffer();
+        // Uncovered left half (cols 2..4, rows 2..4) is restored to its initial tile.
+        assert_eq!(buf[(2, 2)].symbol(), "A");
+        assert_eq!(buf[(2, 2)].bg, tile_bg);
+        assert!(buf[(2, 2)].modifier.contains(Modifier::BOLD));
+        assert_eq!(buf[(2, 2)].underline_color, Color::Reset);
+        assert_eq!(buf[(3, 2)].bg, tile_bg);
+        assert_eq!(buf[(2, 3)].bg, tile_bg);
+        assert_eq!(buf[(3, 3)].bg, tile_bg);
+        // Popup border (col 4) and Reset-styled interior (col 5) are NOT restored.
+        assert_eq!(buf[(4, 2)].symbol(), "│");
+        assert_eq!(buf[(5, 2)].symbol(), " ");
+        assert_eq!(buf[(5, 2)].bg, Color::Reset);
+        assert!(!buf[(5, 2)].modifier.contains(Modifier::BOLD));
+        assert_eq!(buf[(5, 3)].symbol(), " ");
+        assert_eq!(buf[(5, 3)].bg, Color::Reset);
+        assert!(!buf[(5, 3)].modifier.contains(Modifier::BOLD));
     }
 }

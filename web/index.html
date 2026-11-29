@@ -40,16 +40,17 @@
          at its end the update prompt ("Update available, reload?", src/service_worker.rs).
          HTML, so the engine's layout is untouched. -->
     <div id="bar"><span id="bar-version">matrix-rat</span><span id="bar-note"></span><span id="bar-update" hidden><span id="bar-update-text"></span><button id="bar-reload" type="button" hidden></button></span></div>
-    <!-- ratzilla builds the grid in here, one <pre> per row. On phones (coarse pointer)
-         or with mr.keybar=always, the engine draws the key bar row directly inside the
-         grid above the "3 Message" composer box (or above the status line on full-screen
-         views). -->
-    <div id="term"></div>
+    <!-- ratzilla builds the grid in #term (one <pre> per row); #avatars sits directly
+         over it for browser avatar canvases (pointer-events: none, below #overlay). On
+         phones (coarse pointer) or with mr.keybar=always, the engine draws the key bar
+         row directly inside the grid above the "3 Message" composer box (or above the
+         status line on full-screen views). -->
+    <div id="term-wrap"><div id="term"></div><div id="avatars" aria-hidden="true"></div></div>
     <!-- Native text field (Task 129 / step 15): on phones (mr.text_field=auto) this stays
          invisible (opacity 0, class mr-field-overlay) over the focused text's grid cells
          so soft keyboards, autocorrect, dictation, IME, and paste callouts work while text
          and cursor draw in the grid. With mr.text_field=always it shows step 15's visible
-         52 px row and Send button below #term. -->
+         52 px row and Send button below #term-wrap. -->
     <div id="field" hidden>
       <textarea id="field-text" rows="1" autocomplete="off" autocapitalize="sentences"
                 autocorrect="on" spellcheck="true" enterkeyhint="enter"

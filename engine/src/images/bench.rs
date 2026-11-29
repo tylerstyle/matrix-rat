@@ -11,8 +11,8 @@ use matrix_sdk::ruma::events::room::MediaSource;
 use crate::action::Pane;
 use crate::app::App;
 use crate::images::{
-    BROWSER_FULL_PIXELS, BROWSER_THUMBNAIL_PIXELS, DecodeLimits, Decoded, decode,
-    decode_with_limits,
+    AVATAR_PIXELS, BROWSER_FULL_PIXELS, BROWSER_THUMBNAIL_PIXELS, DecodeLimits, Decoded, decode,
+    decode_avatar, decode_with_limits,
 };
 use crate::matrix::MatrixEvent;
 use crate::model::{ImageInfo, ImageSource, ItemRef, MediaRef, Message, Room, RoomKind, SendState};
@@ -140,6 +140,85 @@ pub fn deliver_thumbnail(app: &mut App, key: &str, decoded: Decoded) {
     app.on_matrix(MatrixEvent::Image {
         key: key.to_owned(),
         full: false,
+        result: Ok(decoded),
+    });
+}
+
+/// Decodes a synthetic room/user avatar with the real browser avatar pipeline (`96×96`).
+pub fn decode_avatar_thumb(bytes: &[u8]) -> Result<Decoded, String> {
+    decode_avatar(bytes)
+}
+
+/// Replaces `app`'s room list with `count` rooms (half direct chats, half group rooms),
+/// each with its own avatar URL and preview text, focused on the sidebar so CPU-throttled
+/// steady and scroll frame times can be measured with `avatars_enabled` off (before) vs
+/// on (after) and with `room_previews` off (`2×1` tiles) vs on (`4×2` tiles + clipped halves).
+pub fn setup_avatar_rooms(
+    app: &mut App,
+    count: usize,
+    avatars_enabled: bool,
+    room_previews: bool,
+) -> Vec<String> {
+    app.images.clear();
+    app.images.set_browser_avatars(avatars_enabled);
+    let mut rooms = Vec::with_capacity(count);
+    let mut urls = Vec::with_capacity(count);
+    for i in 0..count {
+        let direct = i % 2 == 0;
+        let kind = if direct {
+            RoomKind::Person
+        } else {
+            RoomKind::Room
+        };
+        let id = format!("!bench-av-{i:03}:example.org");
+        let name = if direct {
+            format!("Person {i:03}")
+        } else {
+            format!("Avatar Room {i:03}")
+        };
+        let url = format!("mxc://bench.local/avatar-{i:03}");
+        let mut room = Room::new(&id, &name, kind);
+        room.avatar = Some(url.clone());
+        room.preview = Some(format!("Latest message preview in room {i:03}"));
+        rooms.push(room);
+        urls.push(url);
+    }
+    app.rooms = rooms;
+    app.active = 0;
+    app.focus = Pane::Sidebar;
+    app.sidebar.hidden = false;
+    app.sidebar.cursor = 0;
+    app.sidebar.scroll = 0;
+    app.sidebar.filter.clear();
+    app.sidebar.unread_only = false;
+    app.sidebar.people_only = false;
+    app.room_previews = room_previews;
+    app.modal = None;
+    app.help_open = false;
+    app.mark_dirty();
+    urls
+}
+
+/// Current sidebar scroll offset (in rows) so scroll benchmarks can verify every step moves.
+pub fn sidebar_scroll(app: &App) -> usize {
+    app.sidebar.scroll
+}
+
+/// Generates one synthetic `AVATAR_PIXELS` (96×96) JPEG avatar payload.
+pub fn synthetic_avatar(index: usize) -> Vec<u8> {
+    synthetic_thumbnail(index, AVATAR_PIXELS.0, AVATAR_PIXELS.1, false)
+}
+
+/// Feeds a decoded avatar into `app` through the normal `MatrixEvent::Avatar` path.
+pub fn deliver_avatar(app: &mut App, url: &str, decoded: Decoded) {
+    if app.images.browser_avatars() {
+        // Ensure off-screen rooms in the scrollable list are also in `Loading` state so
+        // `on_avatar` caches every room's avatar before the scroll benchmark runs.
+        let _ = app.images.request_avatar(url);
+        let _ = app.images.take_avatar_requests();
+    }
+    app.on_matrix(MatrixEvent::Avatar {
+        url: url.to_owned(),
         result: Ok(decoded),
     });
 }

@@ -155,16 +155,74 @@ body {
     line-height: 26px;
   }
 }
-/* ratzilla's grid: one <pre> per row, one <span> per cell. */
-#term {
+/* Wrapper pairing ratzilla's grid (#term) with the browser avatar canvas layer (#avatars)
+   so ratzilla owns #term exclusively while #avatars stays pixel-aligned over it through
+   resizes, key-bar/field toggles, and visual-viewport changes. */
+#term-wrap {
   flex: 1;
   min-height: 0;
+  position: relative;
+  overflow: hidden;
+}
+/* ratzilla's grid: one <pre> per row, one <span> per cell. */
+#term {
+  width: 100%;
+  height: 100%;
   overflow: hidden;
   cursor: default;
   touch-action: pinch-zoom;
   -webkit-user-select: none;
   user-select: none;
   -webkit-touch-callout: none;
+}
+/* Browser picture avatars over ratzilla's grid tiles (one <canvas> per active placement).
+   Pointer events pass straight through to #term; sits above wide cells (z-index: 1) and
+   below #overlay (z-index: 10). */
+#avatars {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  pointer-events: none;
+  overflow: hidden;
+}
+#avatars canvas.mr-avatar {
+  position: absolute;
+  left: 0;
+  top: 0;
+  display: block;
+  width: calc(var(--mr-cell-w, 1ch) * var(--mr-av-w, 2));
+  height: calc(var(--mr-cell-h, 1.2em) * var(--mr-av-h, 1));
+  transform: translate(
+    calc(var(--mr-cell-w, 1ch) * var(--mr-av-x, 0)),
+    calc(var(--mr-cell-h, 1.2em) * var(--mr-av-y, 0))
+  );
+  object-fit: cover;
+  pointer-events: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
+#avatars canvas.mr-avatar-user {
+  border-radius: 50%;
+}
+#avatars canvas.mr-avatar-room {
+  border-radius: 22%;
+}
+/* Vertically clipped 2-line room preview avatars: keep the visible outer corners rounded
+   and cut the scrolled-out edge flat. */
+#avatars canvas.mr-avatar-user.mr-avatar-clip-bottom {
+  border-radius: 50% 50% 0 0 / 100% 100% 0 0;
+}
+#avatars canvas.mr-avatar-room.mr-avatar-clip-bottom {
+  border-radius: 22% 22% 0 0 / 44% 44% 0 0;
+}
+#avatars canvas.mr-avatar-user.mr-avatar-clip-top {
+  border-radius: 0 0 50% 50% / 0 0 100% 100%;
+}
+#avatars canvas.mr-avatar-room.mr-avatar-clip-top {
+  border-radius: 0 0 22% 22% / 0 0 44% 44%;
+}
+#avatars canvas.mr-avatar.mr-avatar-clip-both {
+  border-radius: 0;
 }
 #term pre {
   margin: 0;
@@ -252,7 +310,7 @@ body {
   top: var(--mr-field-top, 0px);
   width: var(--mr-field-width, 1px);
   height: var(--mr-field-height, 1px);
-  z-index: 2;
+  z-index: 3;
   display: block;
   padding: 0;
   margin: 0;

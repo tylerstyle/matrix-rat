@@ -16,9 +16,11 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen::closure::Closure;
 use web_sys::{
     AddEventListenerOptions, BeforeUnloadEvent, ClipboardEvent, DragEvent, Element, Event,
-    EventTarget, HtmlElement, InputEvent as DomInputEvent, KeyboardEvent, PointerEvent, WheelEvent,
+    EventTarget, HtmlElement, InputEvent as DomInputEvent, KeyboardEvent, MediaQueryList,
+    PointerEvent, WheelEvent,
 };
 
+use crate::avatars::DprWatchState;
 use crate::dom;
 use crate::field::{BeforeInputAction, FieldKeyAction, GestureFocus};
 use crate::files_dom;
@@ -74,6 +76,80 @@ fn on_active(
         .map_err(|_| "a listener could not be added")?;
     closure.forget();
     Ok(())
+}
+
+struct DprListener {
+    query: MediaQueryList,
+    closure: Closure<dyn FnMut(Event)>,
+}
+
+/// Watches `matchMedia("(resolution: <dpr>dppx)")` with a one-shot `change` listener and
+/// re-arms with the new DPR whenever it changes (including when a `change` fires after an
+/// `A -> B -> A` transition), removing and dropping each old `(MediaQueryList, Closure)`
+/// pair so moving across displays or stopping the shell never leaks listeners.
+#[derive(Default)]
+pub(crate) struct DprWatch {
+    state: Cell<DprWatchState>,
+    active: RefCell<Option<DprListener>>,
+}
+
+impl DprWatch {
+    /// Marks the active one-shot listener as consumed when its `change` event fires so
+    /// [`Self::arm`] always registers a fresh listener even if `dpr` bounced back to its
+    /// previous value.
+    pub(crate) fn on_fired(&self) {
+        let mut state = self.state.get();
+        state.on_fired();
+        self.state.set(state);
+    }
+
+    pub(crate) fn arm(&self, shell: &Rc<Shell>) {
+        if shell.stopped() {
+            self.clear();
+            return;
+        }
+        let dpr = dom::device_pixel_ratio();
+        if !self.state.get().needs_arm(dpr) {
+            return;
+        }
+        self.clear();
+        let Some(query) = dom::resolution_query(dpr) else {
+            return;
+        };
+        let options = AddEventListenerOptions::new();
+        options.set_once(true);
+        let weak = Rc::downgrade(shell);
+        let closure = Closure::<dyn FnMut(Event)>::new(move |_| {
+            if let Some(shell) = weak.upgrade() {
+                shell.on_dpr_media_change();
+            }
+        });
+        if query
+            .add_event_listener_with_callback_and_add_event_listener_options(
+                "change",
+                closure.as_ref().unchecked_ref(),
+                &options,
+            )
+            .is_ok()
+        {
+            let mut state = self.state.get();
+            state.mark_armed(dpr);
+            self.state.set(state);
+            *self.active.borrow_mut() = Some(DprListener { query, closure });
+        }
+    }
+
+    pub(crate) fn clear(&self) {
+        let mut state = self.state.get();
+        state.clear();
+        self.state.set(state);
+        if let Some(listener) = self.active.borrow_mut().take() {
+            let _ = listener.query.remove_event_listener_with_callback(
+                "change",
+                listener.closure.as_ref().unchecked_ref(),
+            );
+        }
+    }
 }
 
 /// Tracks `window.visualViewport` so `body` (and therefore `#term` and `#field`)
@@ -225,6 +301,9 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
             move |_| shell.update_coarse_pointer(dom::coarse_pointer())
         })?;
     }
+    // Repaint avatar canvases when `devicePixelRatio` changes without a viewport resize
+    // (window dragged to another monitor, or browser zoom).
+    shell.arm_dpr_watch();
 
     // Native text field (#field-text, #field-secret) and Send button (#field-send)
     // (step 15 / Task 129, docs/WEB-PHASE-2.md §3).

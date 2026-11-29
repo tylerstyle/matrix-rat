@@ -219,7 +219,7 @@ pub fn draw_user_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut U
                     && let Some(url) = avatar
                 {
                     let cells = Rect::new(r.x, r.y, 2, 1);
-                    let avatar = Avatar::whole(cells);
+                    let avatar = Avatar::user(cells);
                     draw_avatar(frame, &mut app.images, &theme, url, avatar, false);
                 }
             }
@@ -472,7 +472,7 @@ pub fn draw_own_profile(frame: &mut Frame, app: &mut App, area: Rect, form: &mut
             && let Some(url) = &form.current_avatar
         {
             let cells = Rect::new(r0.x, r0.y, 2, 1);
-            let avatar = Avatar::whole(cells);
+            let avatar = Avatar::user(cells);
             draw_avatar(frame, &mut app.images, &theme, url, avatar, false);
         }
     }

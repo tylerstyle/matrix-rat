@@ -1120,6 +1120,32 @@ impl App {
         self.pending_copy.take()
     }
 
+    /// Avatar pictures placed over cells during the last [`draw`](crate::ui::draw) frame
+    /// (browser graphics mode only; always empty on the terminal).
+    pub fn avatar_placements(&self) -> &[crate::images::AvatarPlacement] {
+        self.images.avatar_placements()
+    }
+
+    /// Decoded RGBA8 pixels `(width, height, rgba_bytes)` for an active browser avatar
+    /// `id` from [`Self::avatar_placements`], or `None` if evicted or unknown.
+    pub fn avatar_rgba(&self, id: u64) -> Option<(u32, u32, &[u8])> {
+        self.images.avatar_rgba(id)
+    }
+
+    /// The browser shell failed to create or paint a `<canvas>` for `id`: drop it from
+    /// active placements, keep the initial tile visible with exponential backoff
+    /// (1 s -> 60 s), and redraw.
+    pub fn on_browser_avatar_failed(&mut self, id: u64) {
+        self.images.on_browser_avatar_failed(id);
+        self.dirty = true;
+    }
+
+    /// The browser shell successfully synced `<canvas>` placement(s) for `id`, resetting
+    /// any retry backoff from earlier failures.
+    pub fn on_browser_avatar_succeeded(&mut self, id: u64) {
+        self.images.on_browser_avatar_succeeded(id);
+    }
+
     /// The shell could not open a link (the browser opens only web and mail links).
     pub fn on_open_refused(&mut self) {
         self.show_toast("This link cannot be opened here");

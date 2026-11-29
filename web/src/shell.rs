@@ -271,7 +271,9 @@ use crate::field::{self, BeforeInputAction, FieldKeyAction, GestureFocus};
 use crate::keybar::{self, BarKey, KeyBarMode, ModifierLatch};
 use crate::keys::KeyDown;
 use crate::storage::{BrowserStorage, LocalStore, MemoryStore};
-use crate::{dom, field_dom, files_dom, listen, page, pointer, service_worker, viewport};
+use crate::{
+    avatars_dom, dom, field_dom, files_dom, listen, page, pointer, service_worker, viewport,
+};
 
 /// The module stopped: a panic ran its hook (the module runs no more after it, but a
 /// listener of the page may still call in). Nothing is done after it.
@@ -361,6 +363,10 @@ pub(crate) struct Shell {
     files: files_dom::Files,
     /// Native HTML text field (`#field-text`, `#field-secret`) and Send button (`#field-send`).
     field: field_dom::TextField,
+    /// Browser picture avatar `<canvas>` overlay layer (`#avatars`).
+    avatars: RefCell<avatars_dom::AvatarLayer>,
+    /// `matchMedia("(resolution: <dpr>dppx)")` watcher for DPR-only changes.
+    dpr_watch: listen::DprWatch,
 }
 
 /// A start that failed: its kind (for the console), and the handle of the worker it had
@@ -471,6 +477,8 @@ impl Shell {
         let terminal = Terminal::new(GridBackend::new(backend))
             .map_err(|_| failed("the grid could not be made", worker.as_ref()))?;
         let files = files_dom::Files::new().map_err(|kind| failed(kind, worker.as_ref()))?;
+        let avatars =
+            avatars_dom::AvatarLayer::new().map_err(|kind| failed(kind, worker.as_ref()))?;
         let shell = Rc::new(Self {
             app: RefCell::new(app),
             terminal: RefCell::new(terminal),
@@ -490,6 +498,8 @@ impl Shell {
             worker,
             files,
             field,
+            avatars: RefCell::new(avatars),
+            dpr_watch: listen::DprWatch::default(),
         });
         shell.sync_theme();
         shell.sync_field(GestureFocus::None, true);
@@ -531,6 +541,26 @@ impl Shell {
     #[cfg(feature = "bench-pictures")]
     pub(crate) fn kick_frame(self: &Rc<Self>) {
         self.settle();
+    }
+
+    /// Arms `matchMedia("(resolution: <dpr>dppx)")` for the current `devicePixelRatio`.
+    pub(crate) fn arm_dpr_watch(self: &Rc<Self>) {
+        self.dpr_watch.arm(self);
+    }
+
+    /// Called when the one-shot `matchMedia("(resolution: <dpr>dppx)")` listener fires:
+    /// marks the listener consumed before re-arming (so an `A -> B -> A` bounce never leaves
+    /// a dead listener) and schedules one frame to repaint avatars.
+    pub(crate) fn on_dpr_media_change(self: &Rc<Self>) {
+        self.dpr_watch.on_fired();
+        self.on_dpr_change();
+    }
+
+    /// Re-arms the DPR media-query watcher for the new `devicePixelRatio` and schedules
+    /// one frame so avatar canvases repaint at the new density without needing a resize.
+    pub(crate) fn on_dpr_change(self: &Rc<Self>) {
+        self.dpr_watch.arm(self);
+        self.ask_frame();
     }
 
     /// A send was handed to the worker and not answered yet: leaving the page now
@@ -808,6 +838,7 @@ impl Shell {
             let Some((work, gesture)) = next else {
                 return;
             };
+            let is_tick = matches!(work, Work::Tick);
             let logged_in = matches!(work, Work::Matrix(MatrixEvent::LoggedIn { .. }));
             let force_sync = !matches!(
                 work,
@@ -852,6 +883,16 @@ impl Shell {
             if logged_in && !self.storage_kept.replace(true) {
                 // A session is kept from here on: the browser is asked to keep it.
                 wasm_bindgen_futures::spawn_local(dom::keep_storage());
+            }
+            if is_tick
+                && self
+                    .avatars
+                    .try_borrow()
+                    .is_ok_and(|avatars| avatars.dpr_changed(dom::device_pixel_ratio()))
+            {
+                // Fallback for environments (such as Chromium CDP's DPR-only metric override)
+                // where `devicePixelRatio` changes without dispatching `MediaQueryList.change`.
+                self.on_dpr_change();
             }
             self.sync_field(gesture, force_sync);
         }
@@ -967,6 +1008,9 @@ impl Shell {
             &mut self.cursor_el.borrow_mut(),
             terminal.backend().visible_cursor(),
         );
+        self.avatars
+            .borrow_mut()
+            .sync(&mut app, cell_size, dom::device_pixel_ratio());
         self.sync_overlay_rect_for(app.text_focus_rect(), cell_size);
         #[cfg(feature = "bench-pictures")]
         crate::bench::record_draw(crate::bench::now_ms() - started);
@@ -1072,6 +1116,10 @@ impl Shell {
             return;
         }
         dom::sync_grid_cursor(&mut self.cursor_el.borrow_mut(), None);
+        self.dpr_watch.clear();
+        if let Ok(mut avatars) = self.avatars.try_borrow_mut() {
+            avatars.clear();
+        }
         self.field.clear_on_stop();
         if let Ok(mut app) = self.app.try_borrow_mut() {
             app.set_key_bar_latch(ModifierLatch::default());

@@ -118,6 +118,7 @@ pub mod engine {
     pub use crate::files::{LARGE_FILE, Picked, Source};
     #[cfg(feature = "bench-pictures")]
     pub use crate::images::bench as bench_pictures;
+    pub use crate::images::{AvatarKind, AvatarPlacement};
     pub use crate::input::{
         InputEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MediaKeyCode, ModifierKeyCode,
         MouseButton, MouseEvent, MouseEventKind, ShellCommand,
