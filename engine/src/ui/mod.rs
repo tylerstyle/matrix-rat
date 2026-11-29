@@ -2367,7 +2367,8 @@ mod tests {
         app.on_event(key(KeyCode::Enter));
         assert!(
             app.take_os_requests()
-                .contains(&crate::app::OsRequest::ReadClipboard)
+                .iter()
+                .any(|r| matches!(r, crate::app::OsRequest::ReadClipboard { .. }))
         );
     }
 
@@ -2817,17 +2818,18 @@ mod tests {
             .rect_of(HitId::KeyBar(BarKey::Paste))
             .expect("Paste key hit");
         click(&mut rec_41, paste_rect.x, paste_rect.y);
-        assert_eq!(
-            rec_41.take_os_requests(),
-            vec![crate::app::OsRequest::ReadClipboard]
-        );
+        let reqs = rec_41.take_os_requests();
+        assert_eq!(reqs.len(), 1);
+        let crate::app::OsRequest::ReadClipboard { id: rec_paste_id } = reqs[0] else {
+            panic!("expected ReadClipboard, got {reqs:?}");
+        };
         rec_41.on_event(InputEvent::Paste("EsTx 1234 ABCD EFGH".into()));
         assert_eq!(
             rec_41.text_focus().expect("recovery focus").text(),
             "EsTx 1234 ABCD EFGH"
         );
-        // Denied/failed clipboard read reports a toast.
-        rec_41.on_paste_failed();
+        // Denied/failed clipboard read reports a toast when carrying the pending id.
+        rec_41.on_paste_failed(rec_paste_id);
         assert_eq!(
             rec_41.toast.as_ref().map(|(t, _)| t.as_str()),
             Some("Could not read clipboard")
@@ -2842,10 +2844,10 @@ mod tests {
         form.focus = 2; // password
         login_pw.modal = Some(Modal::Login(form));
         login_pw.on_event(InputEvent::Shell(ShellCommand::Paste));
-        assert_eq!(
-            login_pw.take_os_requests(),
-            vec![crate::app::OsRequest::ReadClipboard]
-        );
+        assert!(matches!(
+            login_pw.take_os_requests().as_slice(),
+            [crate::app::OsRequest::ReadClipboard { .. }]
+        ));
         login_pw.on_event(InputEvent::Paste("s3cret!".into()));
         assert_eq!(login_pw.text_focus().unwrap().text(), "s3cret!");
 
@@ -3089,17 +3091,18 @@ mod tests {
         form.focus = 2; // Password
         login.modal = Some(Modal::Login(form));
         login.on_event(InputEvent::Shell(ShellCommand::Paste));
-        assert_eq!(
-            login.take_os_requests(),
-            vec![crate::app::OsRequest::ReadClipboard]
-        );
+        let &[crate::app::OsRequest::ReadClipboard { id: pw_id1 }] =
+            login.take_os_requests().as_slice()
+        else {
+            panic!("expected single ReadClipboard request");
+        };
         // Move focus away from Password to Username (BackTab) before readText() resolves.
         login.on_event(key(KeyCode::BackTab));
         assert_eq!(
             login.text_focus().expect("username field").label(),
             "Username"
         );
-        login.on_clipboard_paste("super-secret-password".into());
+        login.on_clipboard_paste(pw_id1, "super-secret-password".into());
         assert_eq!(
             login.toast.as_ref().map(|(t, _)| t.as_str()),
             Some("Paste cancelled: another field is active")
@@ -3119,30 +3122,37 @@ mod tests {
             "Password"
         );
         login.on_event(InputEvent::Shell(ShellCommand::Paste));
-        let _ = login.take_os_requests();
+        let &[crate::app::OsRequest::ReadClipboard { id: pw_id2 }] =
+            login.take_os_requests().as_slice()
+        else {
+            panic!("expected single ReadClipboard request");
+        };
         login.on_event(key(KeyCode::Tab));
-        login.on_clipboard_paste("super-secret-password".into());
+        login.on_clipboard_paste(pw_id2, "super-secret-password".into());
         assert_eq!(
             login.toast.as_ref().map(|(t, _)| t.as_str()),
             Some("Paste cancelled: another field is active")
         );
 
-        // Recovery key -> Esc before clipboard read resolves -> dropped, composer stays empty.
+        // Recovery key -> Esc clears pending modal pastes -> late answer is wiped and
+        // dropped silently, composer stays empty.
         let mut rec = App::demo();
         rec.set_platform(crate::platform::Platform::Browser);
         rec.set_key_bar(true);
         rec.modal = Some(Modal::Recovery(RecoveryForm::default()));
         rec.on_event(InputEvent::Shell(ShellCommand::Paste));
-        assert_eq!(
-            rec.take_os_requests(),
-            vec![crate::app::OsRequest::ReadClipboard]
-        );
+        let &[crate::app::OsRequest::ReadClipboard { id: rec_id }] =
+            rec.take_os_requests().as_slice()
+        else {
+            panic!("expected single ReadClipboard request");
+        };
         rec.on_event(key(KeyCode::Esc));
         assert!(rec.modal.is_none());
-        rec.on_clipboard_paste("EsTx 1234 ABCD EFGH".into());
-        assert_eq!(
-            rec.toast.as_ref().map(|(t, _)| t.as_str()),
-            Some("Paste cancelled: another field is active")
+        rec.toast = None;
+        rec.on_clipboard_paste(rec_id, "EsTx 1234 ABCD EFGH".into());
+        assert!(
+            rec.toast.is_none(),
+            "closed modal clears pending pastes so late result drops silently"
         );
         assert!(
             rec.composer.is_empty(),
@@ -3156,15 +3166,23 @@ mod tests {
         rec_ok.set_key_bar(true);
         rec_ok.modal = Some(Modal::Recovery(RecoveryForm::default()));
         rec_ok.on_event(InputEvent::Shell(ShellCommand::Paste));
-        let _ = rec_ok.take_os_requests();
-        rec_ok.on_clipboard_paste("   \n  ".into());
+        let &[crate::app::OsRequest::ReadClipboard { id: rec_empty_id }] =
+            rec_ok.take_os_requests().as_slice()
+        else {
+            panic!("expected ReadClipboard");
+        };
+        rec_ok.on_clipboard_paste(rec_empty_id, "   \n  ".into());
         assert_eq!(
             rec_ok.toast.as_ref().map(|(t, _)| t.as_str()),
             Some("The clipboard is empty")
         );
         rec_ok.on_event(InputEvent::Shell(ShellCommand::Paste));
-        let _ = rec_ok.take_os_requests();
-        rec_ok.on_clipboard_paste("\n  EsTx 1234\n  ABCD EFGH \n".into());
+        let &[crate::app::OsRequest::ReadClipboard { id: rec_multi_id }] =
+            rec_ok.take_os_requests().as_slice()
+        else {
+            panic!("expected ReadClipboard");
+        };
+        rec_ok.on_clipboard_paste(rec_multi_id, "\n  EsTx 1234\n  ABCD EFGH \n".into());
         assert_eq!(rec_ok.text_focus().unwrap().text(), "EsTx 1234 ABCD EFGH");
 
         let mut pal_paste = App::demo();
@@ -3342,10 +3360,10 @@ mod tests {
                 matches!(app.modal, Some(Modal::Recovery(_))),
                 "tapping Paste's side of Paste-Esc gap must not close Recovery at {width}"
             );
-            assert_eq!(
-                app.take_os_requests(),
-                vec![crate::app::OsRequest::ReadClipboard]
-            );
+            assert!(matches!(
+                app.take_os_requests().as_slice(),
+                [crate::app::OsRequest::ReadClipboard { .. }]
+            ));
             // Clicking Esc closes the Recovery dialog.
             click(&mut app, esc_r.x, esc_r.y);
             assert!(
@@ -3437,8 +3455,12 @@ mod tests {
         let mut p_app = make_phone();
         p_app.modal = Some(Modal::Recovery(RecoveryForm::default()));
         p_app.on_event(InputEvent::Shell(ShellCommand::Paste));
-        let _ = p_app.take_os_requests();
-        p_app.on_clipboard_paste(String::new());
+        let &[crate::app::OsRequest::ReadClipboard { id: empty_id }] =
+            p_app.take_os_requests().as_slice()
+        else {
+            panic!("expected ReadClipboard");
+        };
+        p_app.on_clipboard_paste(empty_id, String::new());
         assert_eq!(
             p_app.toast.as_ref().map(|(t, _)| t.as_str()),
             Some("The clipboard is empty")
@@ -3446,17 +3468,18 @@ mod tests {
         // Tap Paste twice on Recovery before either promise resolves.
         p_app.on_event(InputEvent::Shell(ShellCommand::Paste));
         p_app.on_event(InputEvent::Shell(ShellCommand::Paste));
-        assert_eq!(
-            p_app.take_os_requests(),
-            vec![
-                crate::app::OsRequest::ReadClipboard,
-                crate::app::OsRequest::ReadClipboard,
-            ]
-        );
+        let &[
+            crate::app::OsRequest::ReadClipboard { id: dbl_1 },
+            crate::app::OsRequest::ReadClipboard { id: dbl_2 },
+        ] = p_app.take_os_requests().as_slice()
+        else {
+            panic!("expected two ReadClipboard requests");
+        };
+        assert_ne!(dbl_1, dbl_2);
         p_app.toast = None;
-        p_app.on_clipboard_paste("EsTx 1111 ".into());
+        p_app.on_clipboard_paste(dbl_1, "EsTx 1111 ".into());
         assert!(p_app.toast.is_none());
-        p_app.on_clipboard_paste("2222".into());
+        p_app.on_clipboard_paste(dbl_2, "2222".into());
         assert!(p_app.toast.is_none());
         assert_eq!(p_app.text_focus().unwrap().text(), "EsTx 11112222");
 
@@ -3468,15 +3491,21 @@ mod tests {
         login.on_event(InputEvent::Shell(ShellCommand::Paste));
         login.on_event(key(KeyCode::BackTab)); // Username
         login.on_event(InputEvent::Shell(ShellCommand::Paste));
-        let _ = login.take_os_requests();
-        login.on_clipboard_paste("pw-secret".into());
+        let &[
+            crate::app::OsRequest::ReadClipboard { id: lg_1 },
+            crate::app::OsRequest::ReadClipboard { id: lg_2 },
+        ] = login.take_os_requests().as_slice()
+        else {
+            panic!("expected two ReadClipboard requests");
+        };
+        login.on_clipboard_paste(lg_1, "pw-secret".into());
         assert_eq!(
             login.toast.as_ref().map(|(t, _)| t.as_str()),
             Some("Paste cancelled: another field is active")
         );
         assert!(login.text_focus().unwrap().text().is_empty());
         login.toast = None;
-        login.on_clipboard_paste("alice".into());
+        login.on_clipboard_paste(lg_2, "alice".into());
         assert!(login.toast.is_none());
         assert_eq!(login.text_focus().unwrap().text(), "alice");
 
@@ -3610,5 +3639,271 @@ mod tests {
             login_v.contains("listed on your account."),
             "full logout offer must wrap at 36 cols:\n{login_v}"
         );
+    }
+
+    #[test]
+    fn phone_round5_paste_request_ids_short_login_and_popup_nits() {
+        use crate::input::ShellCommand;
+        use crate::manage::{NewPopup, Stage};
+        use crate::matrix::{MatrixEvent, ReauthKind, ReauthTarget, UserMatch};
+        use crate::modal::{LoginForm, Modal, RecoveryForm, ReportForm};
+
+        let make_phone = || {
+            let mut app = App::demo();
+            app.set_platform(crate::platform::Platform::Browser);
+            app.set_key_bar(true);
+            app.set_coarse_pointer(true);
+            app
+        };
+
+        let paste_id = |app: &mut App| -> u64 {
+            let reqs = app.take_os_requests();
+            assert_eq!(reqs.len(), 1, "expected 1 ReadClipboard, got {reqs:?}");
+            match reqs[0] {
+                crate::app::OsRequest::ReadClipboard { id } => id,
+                ref other => panic!("expected ReadClipboard, got {other:?}"),
+            }
+        };
+
+        // Item 1a: Out-of-order completion (read 2 resolves before read 1).
+        let mut ooo = make_phone();
+        let mut form = LoginForm::new(None);
+        form.focus = 2; // Password
+        ooo.modal = Some(Modal::Login(form));
+        ooo.on_event(InputEvent::Shell(ShellCommand::Paste));
+        let id1 = paste_id(&mut ooo);
+        ooo.on_event(key(KeyCode::BackTab)); // Username
+        assert_eq!(ooo.text_focus().unwrap().label(), "Username");
+        ooo.on_event(InputEvent::Shell(ShellCommand::Paste));
+        let id2 = paste_id(&mut ooo);
+        assert_ne!(id1, id2);
+        // Read 2 resolves first -> pastes into Username cleanly.
+        ooo.on_clipboard_paste(id2, "alice".into());
+        assert!(ooo.toast.is_none());
+        assert_eq!(ooo.text_focus().unwrap().text(), "alice");
+        // Read 1 (Password) resolves second -> cancelled with toast, does NOT append to Username.
+        ooo.on_clipboard_paste(id1, "pw-secret".into());
+        assert_eq!(
+            ooo.toast.as_ref().map(|(t, _)| t.as_str()),
+            Some("Paste cancelled: another field is active")
+        );
+        assert_eq!(ooo.text_focus().unwrap().text(), "alice");
+
+        // Item 1b: A never-resolving read (Username) followed by two more (Password -> Tab
+        // back to Username -> Username): the password read must NOT match the stale Username
+        // entry and leak into Username!
+        let mut hung = make_phone();
+        let mut form = LoginForm::new(None);
+        form.focus = 1; // Username
+        hung.modal = Some(Modal::Login(form));
+        hung.on_event(InputEvent::Shell(ShellCommand::Paste));
+        let _hung_user_id = paste_id(&mut hung); // never resolves
+        hung.on_event(key(KeyCode::Tab)); // Password
+        assert_eq!(hung.text_focus().unwrap().label(), "Password");
+        hung.on_event(InputEvent::Shell(ShellCommand::Paste));
+        let pw_id = paste_id(&mut hung);
+        hung.on_event(key(KeyCode::BackTab)); // back to Username
+        assert_eq!(hung.text_focus().unwrap().label(), "Username");
+        hung.on_event(InputEvent::Shell(ShellCommand::Paste));
+        let user_id2 = paste_id(&mut hung);
+        // Password read resolves while Username is focused -> cancelled, never leaks!
+        hung.on_clipboard_paste(pw_id, "s3cret-pw".into());
+        assert_eq!(
+            hung.toast.as_ref().map(|(t, _)| t.as_str()),
+            Some("Paste cancelled: another field is active")
+        );
+        assert!(
+            hung.text_focus().unwrap().text().is_empty(),
+            "password must never paste into Username after a hung read"
+        );
+        // Read 3 (Username) resolves -> pastes into Username.
+        hung.toast = None;
+        hung.on_clipboard_paste(user_id2, "bob".into());
+        assert!(hung.toast.is_none());
+        assert_eq!(hung.text_focus().unwrap().text(), "bob");
+
+        // Item 1c: Bounded at 4 pending (oldest evicted silently).
+        let mut evict = make_phone();
+        evict.modal = Some(Modal::Recovery(RecoveryForm::default()));
+        let mut ids = Vec::new();
+        for _ in 0..5 {
+            evict.on_event(InputEvent::Shell(ShellCommand::Paste));
+            ids.push(paste_id(&mut evict));
+        }
+        // Oldest (ids[0]) was evicted -> wiped and dropped silently with NO toast.
+        evict.on_clipboard_paste(ids[0], "evicted-secret".into());
+        assert!(evict.toast.is_none());
+        assert!(evict.text_focus().unwrap().text().is_empty());
+        // Newest (ids[4]) is still pending -> pastes cleanly.
+        evict.on_clipboard_paste(ids[4], "EsTx 9999".into());
+        assert!(evict.toast.is_none());
+        assert_eq!(evict.text_focus().unwrap().text(), "EsTx 9999");
+
+        // Item 1d: Failure carries request id (removes only that id; unknown id is silent).
+        let mut fail_app = make_phone();
+        fail_app.modal = Some(Modal::Recovery(RecoveryForm::default()));
+        fail_app.on_event(InputEvent::Shell(ShellCommand::Paste));
+        let f_id1 = paste_id(&mut fail_app);
+        fail_app.on_event(InputEvent::Shell(ShellCommand::Paste));
+        let f_id2 = paste_id(&mut fail_app);
+        fail_app.on_paste_failed(f_id1);
+        assert_eq!(
+            fail_app.toast.as_ref().map(|(t, _)| t.as_str()),
+            Some("Could not read clipboard")
+        );
+        fail_app.toast = None;
+        // Second failure for already-removed id is ignored silently.
+        fail_app.on_paste_failed(f_id1);
+        assert!(fail_app.toast.is_none());
+        // Pending f_id2 still resolves and pastes cleanly.
+        fail_app.on_clipboard_paste(f_id2, "EsTx 4242".into());
+        assert!(fail_app.toast.is_none());
+        assert_eq!(fail_app.text_focus().unwrap().text(), "EsTx 4242");
+
+        // Item 1e: Closing the asking modal (even if reopened) and logging out clear all
+        // pending pastes so late results drop silently.
+        let mut close_app = make_phone();
+        close_app.modal = Some(Modal::Recovery(RecoveryForm::default()));
+        close_app.on_event(InputEvent::Shell(ShellCommand::Paste));
+        let stale_rec_id = paste_id(&mut close_app);
+        close_app.on_event(key(KeyCode::Esc));
+        assert!(close_app.modal.is_none());
+        close_app.modal = Some(Modal::Recovery(RecoveryForm::default()));
+        close_app.toast = None;
+        close_app.on_clipboard_paste(stale_rec_id, "stale-key".into());
+        assert!(close_app.toast.is_none());
+        assert!(close_app.text_focus().unwrap().text().is_empty());
+
+        let mut logout_app = make_phone();
+        logout_app.focus = Pane::Composer;
+        logout_app.on_event(InputEvent::Shell(ShellCommand::Paste));
+        let pre_logout_id = paste_id(&mut logout_app);
+        logout_app.on_matrix(MatrixEvent::LoggedOut);
+        logout_app.toast = None;
+        logout_app.on_clipboard_paste(pre_logout_id, "post-logout-text".into());
+        assert!(logout_app.toast.is_none());
+        assert!(logout_app.composer.is_empty());
+
+        // Item 2: Short-screen Login snapshots at 41x12 and 36x12 (no chat / sidebar focus,
+        // inner height 7, Password focused, wrong-password error).
+        for width in [41u16, 36] {
+            let mut app = make_phone();
+            app.rooms.clear();
+            app.focus = Pane::Sidebar;
+            let mut form = LoginForm::new(None);
+            form.focus = 2; // Password
+            form.error = Some("Wrong username or password".into());
+            app.modal = Some(Modal::Login(form));
+            let view = render(&mut app, width, 12);
+            assert!(
+                view.contains("Homeserver")
+                    && view.contains("Username")
+                    && view.contains("Password"),
+                "all fields must be visible at {width}x12 (inner height 7):\n{view}"
+            );
+            assert!(
+                view.contains("Log in"),
+                "primary Log in button must be visible at {width}x12:\n{view}"
+            );
+            assert!(
+                view.contains("Wrong username or password"),
+                "error must be visible at {width}x12:\n{view}"
+            );
+            insta::assert_snapshot!(format!("phone_login_error_{width}x12"), view);
+        }
+
+        // Item 2: Login at inner height 4 (41x12 & 36x12 with chat + message box visible
+        // behind Login) keeps focused Password field, error, and primary Log in button visible.
+        for width in [41u16, 36] {
+            let mut app = make_phone();
+            let mut form = LoginForm::new(None);
+            form.focus = 2; // Password
+            form.error = Some("Wrong username or password".into());
+            app.modal = Some(Modal::Login(form));
+            let view = render(&mut app, width, 12);
+            assert!(
+                view.contains("Password"),
+                "Password must stay visible at inner height 4 ({width}x12):\n{view}"
+            );
+            assert!(
+                view.contains("Log in"),
+                "Log in button must stay visible at inner height 4 ({width}x12):\n{view}"
+            );
+            assert!(
+                view.contains("Wrong username or password"),
+                "error must stay visible at inner height 4 ({width}x12):\n{view}"
+            );
+        }
+        // Also verify Reauth Password at inner height 4 keeps Password, error, and Log in.
+        let mut reauth_app = make_phone();
+        let mut rform = LoginForm::reauth(
+            ReauthTarget {
+                homeserver: "https://matrix.example.org".into(),
+                user_id: "@alice:example.org".into(),
+                device_id: "DEV1".into(),
+                kind: ReauthKind::Password,
+                client_id: None,
+            },
+            String::new(),
+        );
+        rform.focus = 2;
+        rform.error = Some("Invalid password".into());
+        reauth_app.modal = Some(Modal::Login(rform));
+        let reauth_v = render(&mut reauth_app, 41, 12);
+        assert!(reauth_v.contains("Password"), "{reauth_v}");
+        assert!(reauth_v.contains("Log in"), "{reauth_v}");
+        assert!(reauth_v.contains("Invalid password"), "{reauth_v}");
+
+        // Item 3: Report short branch at 100x8 (inner height 3) with "Also ignore" toggle +
+        // error drops the toggle row before the error so Reason, Send report, and the error
+        // all stay visible.
+        let mut rep = App::demo();
+        let mut rform = ReportForm::new(
+            "!r:example.org".into(),
+            "$e".into(),
+            Some("@bob:example.org".into()),
+            "Bob".into(),
+            true,
+        );
+        rform.error = Some("Server refused report".into());
+        rep.modal = Some(Modal::Report(rform));
+        let rep_v = render(&mut rep, 100, 8);
+        assert!(rep_v.contains("Reason"), "{rep_v}");
+        assert!(rep_v.contains("Send report"), "{rep_v}");
+        assert!(
+            rep_v.contains("Server refused report"),
+            "error must not be cut at inner height 3:\n{rep_v}"
+        );
+        assert!(
+            !rep_v.contains("Also ignore"),
+            "toggle must give way before the error at inner height 3:\n{rep_v}"
+        );
+
+        // Item 4: roominfo one_field short branch at inner height 4 with >= 2 search results
+        // caps result rows so Start chat / Invite button and any error stay visible.
+        for (stage, btn) in [(Stage::Direct, "Start chat"), (Stage::Invite, "Invite")] {
+            let mut app = make_phone();
+            let mut np = NewPopup::new(stage);
+            np.user = crate::lineedit::LineEdit::from("bob");
+            np.user_results = (0..4)
+                .map(|i| UserMatch {
+                    user_id: format!("@bob{i}:example.org"),
+                    display_name: Some(format!("Bob {i}")),
+                    avatar: None,
+                })
+                .collect();
+            np.error = Some("User not found".into());
+            app.modal = Some(Modal::New(Box::new(np)));
+            let v = render(&mut app, 41, 12);
+            assert!(v.contains("User ID"), "{stage:?}:\n{v}");
+            assert!(
+                v.contains(btn),
+                "{btn} must stay visible at inner height 4 with 4 search hits:\n{v}"
+            );
+            assert!(
+                v.contains("User not found"),
+                "error must stay visible at inner height 4 with 4 search hits:\n{v}"
+            );
+        }
     }
 }

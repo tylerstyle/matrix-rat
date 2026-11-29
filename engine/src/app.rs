@@ -143,11 +143,15 @@ pub enum OsRequest {
         bytes: Vec<u8>,
     },
     /// Read plain text from the browser clipboard (`navigator.clipboard.readText()`)
-    /// inside a user gesture (the composer menu's "Paste" entry on mobile browsers that
-    /// show no native callout over the invisible field). The shell delivers the text via
-    /// `InputEvent::Paste` or reports failure via `App::on_paste_failed`.
-    ReadClipboard,
+    /// inside a user gesture (the composer menu's or key bar's "Paste" entry on mobile
+    /// browsers that show no native callout over the invisible field). The shell echoes
+    /// `id` back via `App::on_clipboard_paste(id, text)` or `App::on_paste_failed(id)`.
+    ReadClipboard { id: u64 },
 }
+
+/// Maximum number of concurrent in-flight `OsRequest::ReadClipboard` requests remembered
+/// before the oldest entry is evicted.
+pub(super) const MAX_PENDING_PASTES: usize = 4;
 
 /// Hand-written: a link, a file's path or name, its bytes and a command line are the
 /// user's.
@@ -173,7 +177,7 @@ impl std::fmt::Debug for OsRequest {
             Self::Download { bytes, .. } => {
                 return write!(f, "Download({} bytes)", bytes.len());
             }
-            Self::ReadClipboard => "ReadClipboard",
+            Self::ReadClipboard { .. } => "ReadClipboard",
         })
     }
 }
@@ -322,10 +326,12 @@ pub struct App {
     pub(crate) coarse_pointer: bool,
     /// Active `Ctrl`/`Alt` latch state for the phone key bar.
     pub(crate) key_bar_latch: crate::keybar::ModifierLatch,
-    /// FIFO queue of active text targets recorded when async `OsRequest::ReadClipboard`
-    /// calls were requested, so late clipboard reads are dropped if focus moved to another
-    /// field, modal, or room, while rapid repeated Paste taps on the same field both work.
-    pending_pastes: std::collections::VecDeque<text_field::PasteTarget>,
+    /// Bounded queue of `(request_id, active text target)` pairs recorded when async
+    /// `OsRequest::ReadClipboard { id }` calls were issued, so late or out-of-order
+    /// clipboard reads are matched by ID, never mis-paired after a dropped/hung read,
+    /// and cleared when the asking modal closes or the user logs out.
+    pending_pastes: std::collections::VecDeque<(u64, text_field::PasteTarget)>,
+    next_paste_id: u64,
     pub(crate) rooms: Vec<Room>,
     pub(crate) active: usize,
     pub(crate) focus: Pane,
@@ -764,6 +770,7 @@ impl App {
             coarse_pointer: false,
             key_bar_latch: crate::keybar::ModifierLatch::default(),
             pending_pastes: std::collections::VecDeque::new(),
+            next_paste_id: 1,
             rooms: demo_rooms(),
             active: 0,
             focus: Pane::Composer,
@@ -1169,14 +1176,24 @@ impl App {
         self.dirty = true;
     }
 
-    /// Delivers text returned asynchronously by `OsRequest::ReadClipboard`. Drops the
-    /// paste (with a toast) if the active text target changed while the clipboard read
-    /// was in flight, or if the clipboard was empty.
-    pub fn on_clipboard_paste(&mut self, text: String) {
+    /// Delivers text returned asynchronously by `OsRequest::ReadClipboard { id }`. Matches
+    /// `id` against `pending_pastes`: an unknown/evicted/cleared `id` is wiped and dropped
+    /// silently; a matched `id` whose active text target changed shows a cancellation toast;
+    /// an empty clipboard shows an empty toast.
+    pub fn on_clipboard_paste(&mut self, id: u64, text: String) {
         let text = zeroize::Zeroizing::new(text);
-        let expected = self.pending_pastes.pop_front();
+        let Some(pos) = self
+            .pending_pastes
+            .iter()
+            .position(|(req_id, _)| *req_id == id)
+        else {
+            return;
+        };
+        let Some((_, expected)) = self.pending_pastes.remove(pos) else {
+            return;
+        };
         let current = self.current_paste_target();
-        if expected.is_none() || expected != current {
+        if current.as_ref() != Some(&expected) {
             self.show_toast("Paste cancelled: another field is active");
             self.dirty = true;
             return;
@@ -1195,12 +1212,35 @@ impl App {
         self.on_paste(&text);
     }
 
-    /// The shell could not read text from the clipboard (`OsRequest::ReadClipboard`
-    /// refused or unavailable on plain http).
-    pub fn on_paste_failed(&mut self) {
-        let _ = self.pending_pastes.pop_front();
+    /// The shell could not read text from the clipboard (`OsRequest::ReadClipboard { id }`
+    /// refused or unavailable on plain http). Drops silently if `id` is no longer pending.
+    pub fn on_paste_failed(&mut self, id: u64) {
+        let Some(pos) = self
+            .pending_pastes
+            .iter()
+            .position(|(req_id, _)| *req_id == id)
+        else {
+            return;
+        };
+        let _ = self.pending_pastes.remove(pos);
         self.show_toast("Could not read clipboard");
         self.dirty = true;
+    }
+
+    /// Clears all pending clipboard reads if a modal that asked for one has closed or
+    /// changed to a different modal.
+    fn prune_pending_pastes(&mut self) {
+        if self.pending_pastes.is_empty() {
+            return;
+        }
+        let current_modal = self.modal.as_ref().map(std::mem::discriminant);
+        let modal_closed = self
+            .pending_pastes
+            .iter()
+            .any(|(_, target)| target.modal().is_some() && target.modal() != current_modal);
+        if modal_closed {
+            self.pending_pastes.clear();
+        }
     }
 
     /// What the browser says about notifications now (at start, when the window gets
@@ -1284,7 +1324,7 @@ impl App {
                 | OsRequest::Reload
                 | OsRequest::PickFiles { .. }
                 | OsRequest::Download { .. }
-                | OsRequest::ReadClipboard => None,
+                | OsRequest::ReadClipboard { .. } => None,
             })
             .collect()
     }
@@ -1875,6 +1915,7 @@ impl App {
             tracing::warn!(why = %crate::logsafe::kind_any(&err), "could not remove the saved messages");
         }
         self.remove_all_notes();
+        self.pending_pastes.clear();
     }
 
     /// A message that deserves a notification arrived. It is shown unless the user is
@@ -2138,6 +2179,7 @@ impl App {
         self.complete.reset_session();
         self.manage = Default::default();
         self.own_profile = None;
+        self.pending_pastes.clear();
         self.pending_jump = None;
         self.rooms_received = false;
         self.search_gen += 1;
@@ -3930,6 +3972,7 @@ impl App {
             | Action::InviteUser
             | Action::Manage(_) => self.perform_manage(action),
         }
+        self.prune_pending_pastes();
     }
 
     // ----- popups --------------------------------------------------------------------
@@ -3941,6 +3984,7 @@ impl App {
         }
         self.help_open = false;
         self.modal = Some(modal);
+        self.prune_pending_pastes();
     }
 
     fn send_matrix(&self, command: MatrixCmd) {
@@ -4095,6 +4139,7 @@ impl App {
             Some(Modal::Saved(_)) => self.saved_escape(),
             None => {}
         }
+        self.prune_pending_pastes();
     }
 
     /// Result `at` of the picker was chosen: react with it, or put it in the draft.
@@ -4710,6 +4755,7 @@ impl App {
         }
         // A menu about something that is gone closes.
         self.menu_follow();
+        self.prune_pending_pastes();
     }
 
     /// Replaces the room list with the server's, keeping what belongs to the UI (drafts,
@@ -5026,6 +5072,7 @@ impl App {
             // A key coming up: only presses (and their repeats) count.
             InputEvent::Key(_) => {}
         }
+        self.prune_pending_pastes();
     }
 
     /// Whether this key has a meaning in the current screen on [`self.platform`], so the

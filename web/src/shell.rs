@@ -297,9 +297,14 @@ pub(crate) enum Work {
     /// The text could not be put on the clipboard: the app says so.
     CopyFailed,
     /// Text returned asynchronously by `OsRequest::ReadClipboard`: `App::on_clipboard_paste`.
-    ClipboardPaste(String),
+    ClipboardPaste {
+        id: u64,
+        text: String,
+    },
     /// Reading text from the clipboard (`OsRequest::ReadClipboard`) failed or was refused.
-    PasteFailed,
+    PasteFailed {
+        id: u64,
+    },
     /// The browser answered the question about notifications.
     NotificationPermission(NotificationPermission),
 }
@@ -931,8 +936,8 @@ impl Shell {
                     Work::Files(files) => app.on_files(files),
                     Work::OpenRefused => app.on_open_refused(),
                     Work::CopyFailed => app.on_copy_failed(),
-                    Work::ClipboardPaste(text) => app.on_clipboard_paste(text),
-                    Work::PasteFailed => app.on_paste_failed(),
+                    Work::ClipboardPaste { id, text } => app.on_clipboard_paste(id, text),
+                    Work::PasteFailed { id } => app.on_paste_failed(id),
                     Work::NotificationPermission(permission) => {
                         app.on_notification_permission(permission);
                     }
@@ -1131,15 +1136,15 @@ impl Shell {
                 }
                 // Composer menu "Paste" fallback on mobile: read plain text inside the
                 // user's tap gesture via `navigator.clipboard.readText()`.
-                OsRequest::ReadClipboard => {
+                OsRequest::ReadClipboard { id } => {
                     let weak_ok = Rc::downgrade(self);
                     let weak_err = Rc::downgrade(self);
                     dom::read_clipboard(
                         move |text| {
-                            run_from(&weak_ok, Work::ClipboardPaste(text));
+                            run_from(&weak_ok, Work::ClipboardPaste { id, text });
                         },
                         move || {
-                            run_from(&weak_err, Work::PasteFailed);
+                            run_from(&weak_err, Work::PasteFailed { id });
                         },
                     );
                 }

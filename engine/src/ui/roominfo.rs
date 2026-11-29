@@ -224,16 +224,17 @@ fn one_field(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) 
     let busy = form.busy.is_some();
     let has_msg = busy || form.error.is_some();
 
-    let (hint_h, input_y, btn_row, msg_row) =
+    let (hint_h, input_y, shown_list_rows, btn_row, msg_row) =
         if inner.height >= hint_slot.saturating_add(controls_full) {
             let iy = hint_slot;
             let by = iy + if show_search { 2 + list_rows } else { 2 };
-            (full_hint, iy, by, by + 2)
+            (full_hint, iy, list_rows, by, by + 2)
         } else {
-            // Short screen: explanation gives way first so the input, search hits, button,
-            // and any error/status remain visible.
+            // Short screen: explanation gives way first, and search result rows are capped
+            // so the input, action button, and any error/status always stay visible.
             let msg_min = u16::from(has_msg);
-            let min_controls = 1 + list_rows + 1 + msg_min;
+            let shown_list_rows = list_rows.min(inner.height.saturating_sub(2 + msg_min));
+            let min_controls = 1 + shown_list_rows + 1 + msg_min;
             let ib_gap = u16::from(inner.height > min_controls);
             let bm_gap = u16::from(has_msg && inner.height >= min_controls + 2);
             let controls = min_controls + ib_gap + bm_gap;
@@ -244,9 +245,9 @@ fn one_field(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) 
                 (0, 0)
             };
             let iy = hh + hgap;
-            let by = iy + 1 + list_rows + ib_gap;
+            let by = iy + 1 + shown_list_rows + ib_gap;
             let my = by + 1 + bm_gap;
-            (hh, iy, by, my)
+            (hh, iy, shown_list_rows, by, my)
         };
 
     for (i, line) in hint_lines.into_iter().take(usize::from(hint_h)).enumerate() {
@@ -272,8 +273,16 @@ fn one_field(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) 
         app.hits
             .add(value_rect, HitId::Input(InputTarget::NewField(0)));
     }
-    if show_search {
-        user_search_rows(frame, app, &theme, inner, input_y + 1, form);
+    if show_search && shown_list_rows > 0 {
+        user_search_rows(
+            frame,
+            app,
+            &theme,
+            inner,
+            input_y + 1,
+            usize::from(shown_list_rows),
+            form,
+        );
     }
     let buttons = row(inner, btn_row);
     if !busy && buttons.width > 0 {
@@ -717,8 +726,12 @@ fn user_search_rows(
     theme: &Theme,
     inner: Rect,
     start_row: u16,
+    max_rows: usize,
     form: &NewPopup,
 ) {
+    if max_rows == 0 {
+        return;
+    }
     if form.user_results.is_empty() {
         let r = row(inner, start_row);
         if r.width > 0 {
@@ -732,7 +745,7 @@ fn user_search_rows(
     for (i, person) in form
         .user_results
         .iter()
-        .take(USER_SEARCH_MAX_ROWS)
+        .take(max_rows.min(USER_SEARCH_MAX_ROWS))
         .enumerate()
     {
         let r = row(inner, start_row + i as u16);

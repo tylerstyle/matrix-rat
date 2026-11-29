@@ -628,7 +628,7 @@ fn logout_button(frame: &mut Frame, app: &mut App, buttons: Rect, x: u16, form: 
 }
 
 fn login(frame: &mut Frame, app: &mut App, area: Rect, form: &mut LoginForm) {
-    let mut msg_lines = match (&form.browser_url, &form.busy) {
+    let mut urgent_lines = match (&form.browser_url, &form.busy) {
         (Some(url), _) => vec![(
             format!("Approve the login in your browser. If it did not open, visit:\n{url}"),
             Role::Muted,
@@ -637,22 +637,27 @@ fn login(frame: &mut Frame, app: &mut App, area: Rect, form: &mut LoginForm) {
         (None, None) if form.logout_offered => {
             vec![(LoginForm::LOGOUT_OFFER.to_owned(), Role::Error)]
         }
-        (None, None) => match (&form.error, &form.note) {
-            (Some(error), _) => vec![(sanitize(error), Role::Error)],
-            (None, Some(note)) => vec![(sanitize(note), Role::Muted)],
-            (None, None) => Vec::new(),
+        (None, None) => match &form.error {
+            Some(error) => vec![(sanitize(error), Role::Error)],
+            None => Vec::new(),
         },
     };
+    let mut note_lines = Vec::new();
+    if urgent_lines.is_empty()
+        && let Some(note) = &form.note
+    {
+        note_lines.push((sanitize(note), Role::Muted));
+    }
     // Why there is no login by the browser here goes with whatever else is said.
     if form.busy.is_none()
         && form.browser_url.is_none()
         && !form.logout_offered
         && let Some(why) = form.no_browser
     {
-        msg_lines.push((why.to_owned(), Role::Muted));
+        note_lines.push((why.to_owned(), Role::Muted));
     }
-    if msg_lines.is_empty() {
-        msg_lines.push((
+    if urgent_lines.is_empty() && note_lines.is_empty() {
+        note_lines.push((
             "Use the browser login for matrix.org and other servers with single sign-on."
                 .to_owned(),
             Role::Muted,
@@ -664,15 +669,20 @@ fn login(frame: &mut Frame, app: &mut App, area: Rect, form: &mut LoginForm) {
     };
     let box_w = 64u16.min(area.width.saturating_sub(2));
     let inner_w = box_w.saturating_sub(4).max(1) as usize;
-    let wrapped_msg: Vec<(String, Role)> = msg_lines
-        .into_iter()
-        .flat_map(|(text, role)| {
-            crate::text::wrap_at_spaces(&text, inner_w)
-                .into_iter()
-                .map(move |line| (line, role))
-        })
-        .collect();
-    let msg_rows = u16::try_from(wrapped_msg.len()).unwrap_or(u16::MAX);
+    let wrap_lines = |lines: Vec<(String, Role)>| -> Vec<(String, Role)> {
+        lines
+            .into_iter()
+            .flat_map(|(text, role)| {
+                crate::text::wrap_at_spaces(&text, inner_w)
+                    .into_iter()
+                    .map(move |line| (line, role))
+            })
+            .collect()
+    };
+    let wrapped_urgent = wrap_lines(std::mem::take(&mut urgent_lines));
+    let wrapped_notes = wrap_lines(note_lines);
+    let msg_rows =
+        u16::try_from(wrapped_urgent.len().saturating_add(wrapped_notes.len())).unwrap_or(u16::MAX);
     let desired_h = msg_start_est
         .saturating_add(msg_rows)
         .saturating_add(2)
@@ -717,6 +727,11 @@ fn login(frame: &mut Frame, app: &mut App, area: Rect, form: &mut LoginForm) {
     };
     let inner = popup(frame, app, area, rect, title, &footer);
     let busy = form.busy.is_some();
+
+    if inner.height < msg_start_est.saturating_add(msg_rows) {
+        login_short(frame, app, inner, form, wrapped_urgent, wrapped_notes);
+        return;
+    }
 
     let mut cursor = None;
     let msg_start = if let Some(reauth) = &form.reauth {
@@ -826,11 +841,297 @@ fn login(frame: &mut Frame, app: &mut App, area: Rect, form: &mut LoginForm) {
     let theme = &app.theme;
 
     let avail_msg = usize::from(inner.height.saturating_sub(msg_start));
-    for (i, (line, role)) in wrapped_msg.into_iter().take(avail_msg).enumerate() {
+    for (i, (line, role)) in wrapped_urgent
+        .into_iter()
+        .chain(wrapped_notes)
+        .take(avail_msg)
+        .enumerate()
+    {
         frame.render_widget(
             Line::from(Span::styled(line, theme.style(role))),
             row(inner, msg_start + i as u16),
         );
+    }
+    if let Some(cursor) = cursor {
+        frame.set_cursor_position(cursor);
+    }
+}
+
+/// Priority-based short-screen layout for [`login`]: keeps the focused field (never
+/// hidden), then errors/status, then the primary button, then the other fields, then the
+/// secondary button and notes.
+fn login_short(
+    frame: &mut Frame,
+    app: &mut App,
+    inner: Rect,
+    form: &mut LoginForm,
+    wrapped_urgent: Vec<(String, Role)>,
+    wrapped_notes: Vec<(String, Role)>,
+) {
+    #[derive(Clone, Copy)]
+    enum FieldSlot {
+        HomeserverEdit,
+        UsernameEdit,
+        PasswordEdit,
+        HomeserverFixed,
+        AccountFixed,
+    }
+    impl FieldSlot {
+        fn focus_slot(self) -> Option<usize> {
+            match self {
+                Self::HomeserverEdit => Some(0),
+                Self::UsernameEdit => Some(1),
+                Self::PasswordEdit => Some(2),
+                Self::HomeserverFixed | Self::AccountFixed => None,
+            }
+        }
+    }
+
+    if inner.height == 0 || inner.width == 0 {
+        return;
+    }
+
+    type LoginBtn = (&'static str, usize, Action);
+
+    let busy = form.busy.is_some();
+    let (fields, primary, secondary): (Vec<FieldSlot>, LoginBtn, Option<LoginBtn>) =
+        if let Some(reauth) = &form.reauth {
+            match reauth.kind {
+                ReauthKind::Password => (
+                    vec![
+                        FieldSlot::HomeserverFixed,
+                        FieldSlot::AccountFixed,
+                        FieldSlot::PasswordEdit,
+                    ],
+                    (" Log in ", LoginForm::PASSWORD_BUTTON, Action::LoginSubmit),
+                    Some((" Log out ", LoginForm::LOGOUT_BUTTON, Action::LoginLogout)),
+                ),
+                ReauthKind::Browser => (
+                    vec![FieldSlot::HomeserverFixed, FieldSlot::AccountFixed],
+                    (
+                        " Log in with browser ",
+                        LoginForm::BROWSER_BUTTON,
+                        Action::LoginBrowser,
+                    ),
+                    Some((" Log out ", LoginForm::LOGOUT_BUTTON, Action::LoginLogout)),
+                ),
+            }
+        } else {
+            (
+                vec![
+                    FieldSlot::HomeserverEdit,
+                    FieldSlot::UsernameEdit,
+                    FieldSlot::PasswordEdit,
+                ],
+                (" Log in ", LoginForm::PASSWORD_BUTTON, Action::LoginSubmit),
+                form.no_browser.is_none().then_some((
+                    " Log in with browser ",
+                    LoginForm::BROWSER_BUTTON,
+                    Action::LoginBrowser,
+                )),
+            )
+        };
+
+    let buttons_same_row = secondary
+        .is_some_and(|(sec, _, _)| width(primary.0) + 2 + width(sec) <= usize::from(inner.width));
+
+    let mut rem = usize::from(inner.height);
+    let mut show_field = vec![false; fields.len()];
+    let mut show_primary = false;
+    let mut show_secondary = false;
+    let mut show_urgent = 0usize;
+
+    // 1. Focused control (the focused field is never hidden).
+    let focused_field_idx = if busy {
+        None
+    } else {
+        fields
+            .iter()
+            .position(|f| f.focus_slot() == Some(form.focus))
+    };
+    if let Some(idx) = focused_field_idx {
+        show_field[idx] = true;
+        rem -= 1;
+    } else if !busy && form.focus == primary.1 {
+        show_primary = true;
+        rem -= 1;
+    } else if !busy && secondary.is_some_and(|(_, slot, _)| form.focus == slot) {
+        show_secondary = true;
+        rem -= 1;
+    } else if !busy && let Some(idx) = fields.iter().position(|f| f.focus_slot().is_some()) {
+        show_field[idx] = true;
+        rem -= 1;
+    }
+
+    // 2. First line of any error / active status ahead of the primary button.
+    if !wrapped_urgent.is_empty() && rem > 0 {
+        show_urgent = 1;
+        rem -= 1;
+    }
+
+    // 3. Primary button.
+    if !show_primary {
+        if show_secondary && buttons_same_row {
+            show_primary = true;
+        } else if rem > 0 {
+            show_primary = true;
+            rem -= 1;
+        }
+    }
+
+    // 4. Remaining lines of error / active status.
+    let extra_urgent = wrapped_urgent.len().saturating_sub(show_urgent).min(rem);
+    show_urgent += extra_urgent;
+    rem -= extra_urgent;
+
+    // 5. Other fields (ordered by proximity to the focused field so e.g. Username stays
+    //    above Password when only one extra field fits, while rendering in natural order).
+    let anchor = focused_field_idx.unwrap_or(fields.len().saturating_sub(1));
+    let mut other_indices: Vec<usize> = (0..fields.len()).filter(|&i| !show_field[i]).collect();
+    other_indices.sort_by_key(|&i| (i.abs_diff(anchor), i));
+    for idx in other_indices {
+        if rem == 0 {
+            break;
+        }
+        show_field[idx] = true;
+        rem -= 1;
+    }
+
+    // 6. Secondary button (free if it fits beside primary on the same row).
+    if secondary.is_some() && !show_secondary {
+        if show_primary && buttons_same_row {
+            show_secondary = true;
+        } else if rem > 0 {
+            show_secondary = true;
+            rem -= 1;
+        }
+    }
+
+    // 7. Muted notes if room remains.
+    let show_notes = wrapped_notes.len().min(rem);
+    rem -= show_notes;
+
+    // 8. Optional blank breathing rows from any remaining slack.
+    let has_fields = show_field.iter().any(|&b| b);
+    let has_buttons = show_primary || show_secondary;
+    let has_msg = show_urgent + show_notes > 0;
+    let gap_fb = usize::from(has_fields && has_buttons && rem > 0);
+    rem -= gap_fb;
+    let gap_bm = usize::from((has_fields || has_buttons) && has_msg && rem > 0);
+
+    let mut y = 0u16;
+    let mut cursor = None;
+    for (idx, slot) in fields.into_iter().enumerate() {
+        if !show_field[idx] {
+            continue;
+        }
+        let rect = row(inner, y);
+        y += 1;
+        match slot {
+            FieldSlot::HomeserverEdit => {
+                let (at, value_rect) = field(
+                    frame,
+                    &app.theme,
+                    rect,
+                    "Homeserver",
+                    &mut form.homeserver,
+                    false,
+                    !busy && form.focus == 0,
+                );
+                cursor = cursor.or(at);
+                app.hits.add(rect, HitId::Field(0));
+                if !busy {
+                    app.hits
+                        .add(value_rect, HitId::Input(InputTarget::Login(0)));
+                }
+            }
+            FieldSlot::UsernameEdit => {
+                let (at, value_rect) = field(
+                    frame,
+                    &app.theme,
+                    rect,
+                    "Username",
+                    &mut form.username,
+                    false,
+                    !busy && form.focus == 1,
+                );
+                cursor = cursor.or(at);
+                app.hits.add(rect, HitId::Field(1));
+                if !busy {
+                    app.hits
+                        .add(value_rect, HitId::Input(InputTarget::Login(1)));
+                }
+            }
+            FieldSlot::PasswordEdit => {
+                let (at, value_rect) = field(
+                    frame,
+                    &app.theme,
+                    rect,
+                    "Password",
+                    &mut form.password,
+                    true,
+                    !busy && form.focus == 2,
+                );
+                cursor = cursor.or(at);
+                app.hits.add(rect, HitId::Field(2));
+                if !busy {
+                    app.hits
+                        .add(value_rect, HitId::Input(InputTarget::Login(2)));
+                }
+            }
+            FieldSlot::HomeserverFixed => {
+                fixed_field(frame, &app.theme, rect, "Homeserver", &form.homeserver);
+            }
+            FieldSlot::AccountFixed => {
+                if let Some(reauth) = &form.reauth {
+                    fixed_field(frame, &app.theme, rect, "Account", &reauth.user_id);
+                }
+            }
+        }
+    }
+
+    y += gap_fb as u16;
+    if show_primary && show_secondary && buttons_same_row {
+        let buttons = row(inner, y);
+        y += 1;
+        let x = login_button(frame, app, buttons, primary.0, primary.1, primary.2, form);
+        if let Some((sec_label, sec_slot, sec_action)) = secondary {
+            let slice = Rect::new(
+                x,
+                buttons.y,
+                buttons.right().saturating_sub(x),
+                buttons.height,
+            );
+            login_button(frame, app, slice, sec_label, sec_slot, sec_action, form);
+        }
+    } else {
+        if show_primary {
+            let buttons = row(inner, y);
+            y += 1;
+            login_button(frame, app, buttons, primary.0, primary.1, primary.2, form);
+        }
+        if show_secondary && let Some((sec_label, sec_slot, sec_action)) = secondary {
+            let buttons = row(inner, y);
+            y += 1;
+            login_button(frame, app, buttons, sec_label, sec_slot, sec_action, form);
+        }
+    }
+
+    y += gap_bm as u16;
+    let theme = &app.theme;
+    for (line, role) in wrapped_urgent
+        .into_iter()
+        .take(show_urgent)
+        .chain(wrapped_notes.into_iter().take(show_notes))
+    {
+        if y >= inner.height {
+            break;
+        }
+        frame.render_widget(
+            Line::from(Span::styled(line, theme.style(role))),
+            row(inner, y),
+        );
+        y += 1;
     }
     if let Some(cursor) = cursor {
         frame.set_cursor_position(cursor);
@@ -1292,19 +1593,21 @@ fn report(frame: &mut Frame, app: &mut App, area: Rect, form: &mut ReportForm) {
     let theme = app.theme.clone();
 
     let has_err = form.error.is_some();
-    let (prompt_h, reason_y, toggle_y, submit_row) =
+    let (prompt_h, reason_y, show_toggle, toggle_y, submit_row) =
         if inner.height >= prompt_slot.saturating_add(controls_full) {
             let ry = prompt_slot;
             let ty = ry + 2;
             let sy = if form.can_ignore { ry + 4 } else { ry + 2 };
-            (full_prompt, ry, ty, sy)
+            (full_prompt, ry, form.can_ignore, ty, sy)
         } else {
-            // Short screen: explanation gives way first so Reason, toggle, button, and
-            // any error stay visible.
+            // Short screen: explanation gives way first; if even the controls + error
+            // exceed `inner.height` (e.g. inner height 3 with toggle + error), drop the
+            // toggle row before the error so Reason, Send report, and the error stay visible.
             let err_rows = u16::from(has_err);
-            let min_controls = if form.can_ignore { 3 } else { 2 } + err_rows;
+            let show_toggle = form.can_ignore && inner.height >= 3 + err_rows;
+            let min_controls = if show_toggle { 3 } else { 2 } + err_rows;
             let gap_rt = u16::from(inner.height > min_controls);
-            let gap_tb = u16::from(form.can_ignore && inner.height >= min_controls + 2);
+            let gap_tb = u16::from(show_toggle && inner.height >= min_controls + 2);
             let controls = min_controls + gap_rt + gap_tb;
             let spare = inner.height.saturating_sub(controls);
             let (ph, pgap) = if spare >= 2 {
@@ -1314,12 +1617,12 @@ fn report(frame: &mut Frame, app: &mut App, area: Rect, form: &mut ReportForm) {
             };
             let ry = ph + pgap;
             let ty = ry + 1 + gap_rt;
-            let sy = if form.can_ignore {
+            let sy = if show_toggle {
                 ty + 1 + gap_tb
             } else {
                 ry + 1 + gap_rt
             };
-            (ph, ry, ty, sy)
+            (ph, ry, show_toggle, ty, sy)
         };
 
     for (i, line) in prompt_lines
@@ -1347,7 +1650,7 @@ fn report(frame: &mut Frame, app: &mut App, area: Rect, form: &mut ReportForm) {
     app.hits
         .add(value_rect, HitId::Input(InputTarget::ReportReason));
 
-    if let Some(toggle_slot) = form.toggle_slot() {
+    if show_toggle && let Some(toggle_slot) = form.toggle_slot() {
         let rect = row(inner, toggle_y);
         if rect.width > 0 {
             let focused = form.focus == toggle_slot;

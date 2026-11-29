@@ -154,7 +154,7 @@ enum Target {
 /// Identifies the exact text target (modal + field + composer room/thread) active when an
 /// asynchronous `OsRequest::ReadClipboard` was requested, so a late `readText()` answer
 /// cannot paste a secret into another field after Tab, Esc, or navigation.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub(super) struct PasteTarget {
     modal: Option<std::mem::Discriminant<Modal>>,
     target: Target,
@@ -163,9 +163,26 @@ pub(super) struct PasteTarget {
     thread_open: bool,
 }
 
+/// Hand-written: the room ID stays out of `Debug` output.
+impl std::fmt::Debug for PasteTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PasteTarget")
+            .field("has_modal", &self.modal.is_some())
+            .field("target", &self.target)
+            .field("label", &self.label)
+            .field("has_room", &self.room_id.is_some())
+            .field("thread_open", &self.thread_open)
+            .finish()
+    }
+}
+
 impl PasteTarget {
     pub(super) fn is_composer(&self) -> bool {
         matches!(self.target, Target::Composer { .. })
+    }
+
+    pub(super) fn modal(&self) -> Option<std::mem::Discriminant<Modal>> {
+        self.modal
     }
 }
 
@@ -350,11 +367,19 @@ impl App {
         })
     }
 
-    /// Records the active text target and pushes `OsRequest::ReadClipboard`.
+    /// Records the active text target with a fresh request ID and pushes
+    /// `OsRequest::ReadClipboard { id }`, evicting the oldest pending entry if the cap
+    /// (`MAX_PENDING_PASTES`) is already full.
     pub(super) fn request_clipboard_paste(&mut self) {
         if let Some(target) = self.current_paste_target() {
-            self.pending_pastes.push_back(target);
-            self.os_requests.push(super::OsRequest::ReadClipboard);
+            while self.pending_pastes.len() >= super::MAX_PENDING_PASTES {
+                self.pending_pastes.pop_front();
+            }
+            let id = self.next_paste_id;
+            self.next_paste_id = self.next_paste_id.wrapping_add(1).max(1);
+            self.pending_pastes.push_back((id, target));
+            self.os_requests
+                .push(super::OsRequest::ReadClipboard { id });
         }
     }
 
@@ -3090,5 +3115,22 @@ mod tests {
         assert!(app.text_focus().unwrap().submit_enabled());
         edit(&mut app, "zzzz", 4);
         assert!(!app.text_focus().unwrap().submit_enabled());
+    }
+
+    #[test]
+    fn paste_target_debug_omits_room_id() {
+        let (mut app, _commands) = demo();
+        app.set_platform(crate::platform::Platform::Browser);
+        app.set_key_bar(true);
+        let secret_room = "!secret_room_id_999:example.org";
+        app.rooms[0].id = secret_room.to_owned();
+        app.focus = Pane::Composer;
+        let target = app.current_paste_target().expect("composer paste target");
+        let dbg = format!("{target:?}");
+        assert!(
+            !dbg.contains(secret_room),
+            "PasteTarget Debug must never contain room_id: {dbg}"
+        );
+        assert!(dbg.contains("has_room: true"), "{dbg}");
     }
 }
