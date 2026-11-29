@@ -265,7 +265,12 @@ cleanup_dirs=()
 lock_ssh_pid=""
 lock_in_fd_open=0
 lock_out_fd_open=0
+lock_acquired=0
 remote_cache_size=""
+
+sh_quote() {
+  printf "'%s'" "${1//\'/\'\\\'\'}"
+}
 
 release_remote_lock() {
   local abort="${1:-0}"
@@ -278,11 +283,23 @@ release_remote_lock() {
     lock_out_fd_open=0
   fi
   if [ -n "$lock_ssh_pid" ]; then
-    if [ "$abort" -eq 1 ]; then
-      kill "$lock_ssh_pid" 2>/dev/null || true
+    if [ "$abort" -eq 1 ] && [ "$lock_acquired" -eq 0 ]; then
+      kill -KILL "$lock_ssh_pid" 2>/dev/null || true
+    elif [ "$abort" -eq 1 ] && [ "$lock_acquired" -eq 1 ]; then
+      # Give the remote lock holder up to 15 s after stdin EOF to TERM/KILL the build
+      # process group (build.pgid) and release ~/mr-preview/lock cleanly.
+      local waited=0
+      while kill -0 "$lock_ssh_pid" 2>/dev/null && [ "$waited" -lt 30 ]; do
+        sleep 0.5
+        waited=$((waited + 1))
+      done
+      if kill -0 "$lock_ssh_pid" 2>/dev/null; then
+        kill -KILL "$lock_ssh_pid" 2>/dev/null || true
+      fi
     fi
     wait "$lock_ssh_pid" 2>/dev/null || true
     lock_ssh_pid=""
+    lock_acquired=0
   fi
 }
 
@@ -336,19 +353,71 @@ else
     slot="$(basename "$repo")"
     remote_dir="mr-preview/src/$slot"
     remote_run="mr-preview/run/$slot"
+    lock_wait_secs=900
+    lock_read_timeout=$((lock_wait_secs + 15))
 
     # Acquire ~/mr-preview/lock before uploading sources and hold it until after
     # dist-preview has been copied back so concurrent preview runs cannot race on
-    # the same remote slot or shared target directory.
+    # the same remote slot or shared target directory. When stdin closes (normal
+    # release, Ctrl-C, or dropped connection), the lock holder terminates any
+    # surviving remote build process group (build.pgid: TERM, KILL after 10 s)
+    # before releasing the lock.
     lock_tmp="$(mktemp -d)"
     cleanup_dirs+=("$lock_tmp")
     mkfifo "$lock_tmp/in" "$lock_tmp/out"
     # shellcheck disable=SC2016
+    lock_script='
+set -euo pipefail
+remote_run="$1"
+lock_wait="$2"
+pgid_file="$HOME/$remote_run/build.pgid"
+mkdir -p "$HOME/mr-preview"
+mkdir -p -m 700 "$HOME/$remote_run"
+exec 9>"$HOME/mr-preview/lock"
+if ! flock -n 9; then
+  echo "publish-preview: waiting up to ${lock_wait}s for preview build lock on remote host" >&2
+  if ! flock -w "$lock_wait" 9; then
+    echo TIMEOUT
+    exit 1
+  fi
+fi
+rm -f "$pgid_file"
+cleanup_build() {
+  if [ -f "$pgid_file" ]; then
+    pgid="$(tr -dc "0-9" <"$pgid_file" || true)"
+    my_pgid="$(ps -o pgid= -p $$ | tr -d " " || true)"
+    if [ -n "$pgid" ] && [ "$pgid" != "$my_pgid" ]; then
+      kill -TERM -- "-$pgid" 2>/dev/null || true
+      for _ in $(seq 1 20); do
+        kill -0 -- "-$pgid" 2>/dev/null || break
+        sleep 0.5
+      done
+      if kill -0 -- "-$pgid" 2>/dev/null; then
+        kill -KILL -- "-$pgid" 2>/dev/null || true
+        sleep 0.2
+      fi
+    fi
+    rm -f "$pgid_file"
+  fi
+}
+trap cleanup_build EXIT
+trap "exit 0" HUP TERM INT
+echo LOCKED
+cat >/dev/null || true
+'
+    q_lock_script="$(sh_quote "$lock_script")"
+    q_remote_run="$(sh_quote "$remote_run")"
+    q_lock_wait="$(sh_quote "$lock_wait_secs")"
     (
+      # Ignore SIGINT/SIGTERM in the lock-holder SSH so Ctrl-C or group TERM lets
+      # cleanup() send clean stdin EOF and wait for the remote holder to kill build.pgid
+      # and release the lock.
+      trap '' INT TERM
+      # shellcheck disable=SC2029
       exec ssh -o BatchMode=yes -o ConnectTimeout=8 \
         -o ServerAliveInterval=30 -o ServerAliveCountMax=3 \
         "$build_host" \
-        'set -euo pipefail; mkdir -p "$HOME/mr-preview"; exec 9>"$HOME/mr-preview/lock"; if ! flock -n 9; then echo "publish-preview: waiting for preview build lock on remote host" >&2; flock 9; fi; echo LOCKED; cat >/dev/null'
+        "bash -c $q_lock_script -- $q_remote_run $q_lock_wait"
     ) <"$lock_tmp/in" >"$lock_tmp/out" &
     lock_ssh_pid=$!
     exec 7>"$lock_tmp/in"
@@ -356,11 +425,17 @@ else
     exec 6<"$lock_tmp/out"
     lock_out_fd_open=1
     lock_ack=""
-    read -r -u 6 lock_ack || true
+    read_rc=0
+    read -r -t "$lock_read_timeout" -u 6 lock_ack || read_rc=$?
+    if [ "$lock_ack" = "TIMEOUT" ] || [ "$read_rc" -gt 128 ]; then
+      echo "publish-preview: another preview build holds ~/mr-preview/lock on $build_host for 15 min; if none runs, check 'ssh $build_host \"pgrep -u \\\$USER -a cargo\"' or kill the stale lock holder" >&2
+      exit 1
+    fi
     if [ "$lock_ack" != "LOCKED" ]; then
       echo "publish-preview: failed to acquire preview build lock on $build_host" >&2
       exit 1
     fi
+    lock_acquired=1
 
     printf -v q_remote_dir '%q' "$remote_dir"
     # shellcheck disable=SC2029
@@ -385,12 +460,16 @@ source_rev="$4"
 repo_root="$HOME/$remote_dir"
 cd "$repo_root/web"
 mkdir -p -m 700 "$HOME/$remote_run"
+pgid_file="$HOME/$remote_run/build.pgid"
+my_pgid="$(ps -o pgid= -p $$ | tr -d ' ')"
+printf '%s\n' "$my_pgid" > "$pgid_file.tmp"
+mv -f "$pgid_file.tmp" "$pgid_file"
 unset DBUS_SESSION_BUS_ADDRESS WAYLAND_DISPLAY DISPLAY
 export XDG_RUNTIME_DIR="$HOME/$remote_run"
 export CARGO_TARGET_DIR="$HOME/mr-preview/target"
 cargo_home="${CARGO_HOME:-$HOME/.cargo}"
 trunk_cache="$(mktemp -d)"
-trap 'rm -rf "$trunk_cache"' EXIT
+trap 'rm -rf "$trunk_cache" "$pgid_file"' EXIT
 export TRUNK_OFFLINE=true
 export TRUNK_SKIP_VERSION_CHECK=true
 export RUSTFLAGS="--remap-path-prefix=$HOME=/build --remap-path-prefix=$cargo_home=/cargo --remap-path-prefix=$repo_root=/src"
