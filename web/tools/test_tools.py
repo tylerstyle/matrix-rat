@@ -1005,6 +1005,120 @@ class PublishPreviewScriptTests(unittest.TestCase):
             self.assertEqual(r.returncode, 0)
             self.assertIn("rm -rf ~/mr-preview", r.stdout)
 
+    def test_remote_holder_token_and_pgid_starttime_guards(self) -> None:
+        if not Path("/proc/self/stat").is_file():
+            self.skipTest("/proc/<pid>/stat unavailable on this platform")
+        text = (REPO_ROOT / "web" / "publish-preview.sh").read_text(encoding="utf-8")
+        lock_m = re.search(r"lock_script='\n(.*?)\n'\n", text, re.S)
+        self.assertIsNotNone(lock_m, "lock_script not found in publish-preview.sh")
+        lock_script = lock_m.group(1)
+        remote_m = re.search(r"<<'REMOTE'\n(.*?)\nREMOTE\n", text, re.S)
+        self.assertIsNotNone(remote_m, "REMOTE build script not found in publish-preview.sh")
+        remote_script = remote_m.group(1)
+
+        def proc_starttime(pid: int) -> str:
+            stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+            return stat.rsplit(") ", 1)[1].split()[19]
+
+        with tempfile.TemporaryDirectory() as td_str:
+            td = Path(td_str)
+            fake_home = td / "home"
+            fake_home.mkdir()
+            remote_run = "mr-preview/run/slot"
+            run_dir = fake_home / remote_run
+            pgid_file = run_dir / "build.pgid"
+            token_file = run_dir / "holder.token"
+            env = {**os.environ, "HOME": str(fake_home)}
+
+            def start_holder() -> tuple[subprocess.Popen[str], str]:
+                proc = subprocess.Popen(
+                    ["bash", "-c", lock_script, "--", remote_run, "10"],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    env=env,
+                )
+                assert proc.stdout is not None
+                line = proc.stdout.readline().strip()
+                parts = line.split()
+                self.assertEqual(len(parts), 2, msg=f"unexpected holder ack: {line!r}")
+                self.assertEqual(parts[0], "LOCKED")
+                self.assertRegex(parts[1], r"^[0-9a-f]{32}$")
+                self.assertEqual(token_file.read_text(encoding="utf-8").strip(), parts[1])
+                return proc, parts[1]
+
+            # 1. Reused PGID guard: wrong starttime in build.pgid must NOT signal the group.
+            bystander = subprocess.Popen(["sleep", "30"], start_new_session=True)
+            try:
+                holder, _ = start_holder()
+                real_start = proc_starttime(bystander.pid)
+                wrong_start = str(int(real_start) + 1)
+                pgid_file.write_text(f"{bystander.pid} {wrong_start}\n", encoding="utf-8")
+                holder.communicate(timeout=5)
+                self.assertFalse(token_file.exists())
+                self.assertFalse(pgid_file.exists())
+                self.assertIsNone(
+                    bystander.poll(),
+                    "holder must not signal a process group whose leader starttime differs",
+                )
+
+                # 2. Matching PGID + starttime MUST terminate the build process group.
+                holder2, _ = start_holder()
+                pgid_file.write_text(f"{bystander.pid} {real_start}\n", encoding="utf-8")
+                assert holder2.stdin is not None
+                holder2.stdin.close()
+                # Reap bystander as soon as holder2 signals it so it does not linger as a zombie.
+                bystander.wait(timeout=5)
+                self.assertIsNotNone(bystander.poll())
+                holder2.communicate(timeout=5)
+                self.assertFalse(token_file.exists())
+                self.assertFalse(pgid_file.exists())
+            finally:
+                if bystander.poll() is None:
+                    bystander.kill()
+                    bystander.wait(timeout=5)
+
+            # 3. Holder token race guard: remote build exits before nix-shell if token is missing
+            #    or mismatched, and never leaves a stale build.pgid behind.
+            remote_dir = "mr-preview/src/slot"
+            (fake_home / remote_dir / "web").mkdir(parents=True)
+            fake_bin = td / "bin"
+            fake_bin.mkdir()
+            marker = td / "nix-shell-called"
+            fake_nix = fake_bin / "nix-shell"
+            fake_nix.write_text(f"#!/usr/bin/env bash\ntouch {marker}\n", encoding="utf-8")
+            fake_nix.chmod(0o755)
+            build_env = {**env, "PATH": f"{fake_bin}:{env.get('PATH', '')}"}
+
+            # Missing token file -> fails immediately, no nix-shell, no build.pgid.
+            r_missing = subprocess.run(
+                ["bash", "-s", "--", remote_dir, remote_run, "/matrix-rat/", "abc1234", "a" * 32],
+                input=remote_script,
+                capture_output=True,
+                text=True,
+                env=build_env,
+                check=False,
+            )
+            self.assertNotEqual(r_missing.returncode, 0)
+            self.assertFalse(marker.exists(), "build must not start when holder.token is missing")
+            self.assertFalse(pgid_file.exists())
+
+            # Mismatched token (e.g. a later run owns the lock) -> fails and preserves newer pgid.
+            token_file.write_text("b" * 32 + "\n", encoding="utf-8")
+            pgid_file.write_text("999999 42\n", encoding="utf-8")
+            r_mismatch = subprocess.run(
+                ["bash", "-s", "--", remote_dir, remote_run, "/matrix-rat/", "abc1234", "a" * 32],
+                input=remote_script,
+                capture_output=True,
+                text=True,
+                env=build_env,
+                check=False,
+            )
+            self.assertNotEqual(r_mismatch.returncode, 0)
+            self.assertFalse(marker.exists(), "build must not start when holder.token mismatches")
+            self.assertEqual(pgid_file.read_text(encoding="utf-8").strip(), "999999 42")
+
 
 class MaskableIconTests(unittest.TestCase):
     def test_maskable_icon_stays_within_80_percent_safe_circle(self) -> None:

@@ -358,10 +358,12 @@ else
 
     # Acquire ~/mr-preview/lock before uploading sources and hold it until after
     # dist-preview has been copied back so concurrent preview runs cannot race on
-    # the same remote slot or shared target directory. When stdin closes (normal
-    # release, Ctrl-C, or dropped connection), the lock holder terminates any
-    # surviving remote build process group (build.pgid: TERM, KILL after 10 s)
-    # before releasing the lock.
+    # the same remote slot or shared target directory. Once locked, the holder writes
+    # a random run/<slot>/holder.token; the remote build session writes build.pgid
+    # (`<pgid> <starttime>`) and re-checks holder.token before building. On cleanup
+    # (normal release, Ctrl-C, or dropped connection), the holder FIRST removes
+    # holder.token, THEN verifies the recorded leader start time in /proc/<pgid>/stat
+    # before signaling any surviving build process group (TERM, KILL after 10 s).
     lock_tmp="$(mktemp -d)"
     cleanup_dirs+=("$lock_tmp")
     mkfifo "$lock_tmp/in" "$lock_tmp/out"
@@ -371,6 +373,20 @@ set -euo pipefail
 remote_run="$1"
 lock_wait="$2"
 pgid_file="$HOME/$remote_run/build.pgid"
+token_file="$HOME/$remote_run/holder.token"
+proc_starttime() {
+  local pid="$1" stat rest
+  [[ "$pid" =~ ^[0-9]+$ ]] || return 1
+  [ -r "/proc/$pid/stat" ] || return 1
+  IFS= read -r stat <"/proc/$pid/stat" || return 1
+  rest="${stat##*) }"
+  [ "$rest" != "$stat" ] || return 1
+  local -a fields
+  read -r -a fields <<< "$rest"
+  local st="${fields[19]:-}"
+  [[ "$st" =~ ^[0-9]+$ ]] && [ "${#st}" -le 20 ] || return 1
+  printf "%s\n" "$st"
+}
 mkdir -p "$HOME/mr-preview"
 mkdir -p -m 700 "$HOME/$remote_run"
 exec 9>"$HOME/mr-preview/lock"
@@ -381,22 +397,39 @@ if ! flock -n 9; then
     exit 1
   fi
 fi
-rm -f "$pgid_file"
+rm -f "$pgid_file" "$token_file" "$token_file.tmp"
 cleanup_build() {
+  # Remove holder.token FIRST so a build session starting before writing build.pgid
+  # sees no matching token after writing build.pgid and exits without building.
+  rm -f "$token_file" "$token_file.tmp"
   if [ -f "$pgid_file" ]; then
-    pgid="$(tr -dc "0-9" <"$pgid_file" || true)"
+    pgid=""
+    start_time=""
+    read -r pgid start_time _ <"$pgid_file" || true
     my_pgid="$(ps -o pgid= -p $$ | tr -d " " || true)"
     # Never 0 (our own group) or 1 (kill -- -1 = every process of this user), never
-    # an overlong value; only a real group that is not ours.
-    if [ -n "$pgid" ] && [ "${#pgid}" -le 9 ] && [ "$pgid" -gt 1 ] && [ "$pgid" != "$my_pgid" ]; then
-      kill -TERM -- "-$pgid" 2>/dev/null || true
-      for _ in $(seq 1 20); do
-        kill -0 -- "-$pgid" 2>/dev/null || break
-        sleep 0.5
-      done
-      if kill -0 -- "-$pgid" 2>/dev/null; then
-        kill -KILL -- "-$pgid" 2>/dev/null || true
-        sleep 0.2
+    # an overlong or non-numeric value; only signal if the recorded group leader
+    # still has the exact /proc/<pgid>/stat field-22 start time.
+    if [[ "$pgid" =~ ^[0-9]+$ ]] && [ "${#pgid}" -le 9 ] && [ "$pgid" -gt 1 ] \
+      && [ "$pgid" != "$my_pgid" ] \
+      && [[ "$start_time" =~ ^[0-9]+$ ]] && [ "${#start_time}" -le 20 ]; then
+      cur_start="$(proc_starttime "$pgid" || true)"
+      if [ -n "$cur_start" ] && [ "$cur_start" = "$start_time" ]; then
+        kill -TERM -- "-$pgid" 2>/dev/null || true
+        for _ in $(seq 1 20); do
+          cur_start="$(proc_starttime "$pgid" || true)"
+          if [ -n "$cur_start" ] && [ "$cur_start" != "$start_time" ]; then
+            break
+          fi
+          kill -0 -- "-$pgid" 2>/dev/null || break
+          sleep 0.5
+        done
+        cur_start="$(proc_starttime "$pgid" || true)"
+        if { [ -z "$cur_start" ] || [ "$cur_start" = "$start_time" ]; } \
+          && kill -0 -- "-$pgid" 2>/dev/null; then
+          kill -KILL -- "-$pgid" 2>/dev/null || true
+          sleep 0.2
+        fi
       fi
     fi
     rm -f "$pgid_file"
@@ -404,7 +437,14 @@ cleanup_build() {
 }
 trap cleanup_build EXIT
 trap "exit 0" HUP TERM INT
-echo LOCKED
+holder_token="$(od -An -tx1 -N16 /dev/urandom | tr -d "[:space:]")"
+if [[ ! "$holder_token" =~ ^[0-9a-f]{32}$ ]]; then
+  echo "publish-preview: failed to generate preview lock token" >&2
+  exit 1
+fi
+printf "%s\n" "$holder_token" > "$token_file.tmp"
+mv -f "$token_file.tmp" "$token_file"
+printf "LOCKED %s\n" "$holder_token"
 cat >/dev/null || true
 '
     q_lock_script="$(sh_quote "$lock_script")"
@@ -427,13 +467,14 @@ cat >/dev/null || true
     exec 6<"$lock_tmp/out"
     lock_out_fd_open=1
     lock_ack=""
+    holder_token=""
     read_rc=0
-    read -r -t "$lock_read_timeout" -u 6 lock_ack || read_rc=$?
+    read -r -t "$lock_read_timeout" -u 6 lock_ack holder_token || read_rc=$?
     if [ "$lock_ack" = "TIMEOUT" ] || [ "$read_rc" -gt 128 ]; then
       echo "publish-preview: another preview build holds ~/mr-preview/lock on $build_host for 15 min; if none runs, check 'ssh $build_host \"pgrep -u \\\$USER -a cargo\"' or kill the stale lock holder" >&2
       exit 1
     fi
-    if [ "$lock_ack" != "LOCKED" ]; then
+    if [ "$lock_ack" != "LOCKED" ] || [[ ! "$holder_token" =~ ^[0-9a-f]{32}$ ]]; then
       echo "publish-preview: failed to acquire preview build lock on $build_host" >&2
       exit 1
     fi
@@ -451,7 +492,7 @@ cat >/dev/null || true
       --exclude '/web/dist-*' \
       "$repo/" "$build_host:$remote_dir/" 6<&- 7>&-
 
-    printf -v remote_args '%q ' "$remote_dir" "$remote_run" "$public_url" "$source_rev"
+    printf -v remote_args '%q ' "$remote_dir" "$remote_run" "$public_url" "$source_rev" "$holder_token"
     # shellcheck disable=SC2029
     ssh -o BatchMode=yes "$build_host" "bash -s -- $remote_args" 6<&- 7>&- <<'REMOTE'
 set -euo pipefail
@@ -459,19 +500,51 @@ remote_dir="$1"
 remote_run="$2"
 public_url="$3"
 source_rev="$4"
+expected_token="$5"
+proc_starttime() {
+  local pid="$1" stat rest
+  [[ "$pid" =~ ^[0-9]+$ ]] || return 1
+  [ -r "/proc/$pid/stat" ] || return 1
+  IFS= read -r stat <"/proc/$pid/stat" || return 1
+  rest="${stat##*) }"
+  [ "$rest" != "$stat" ] || return 1
+  local -a fields
+  read -r -a fields <<< "$rest"
+  local st="${fields[19]:-}"
+  [[ "$st" =~ ^[0-9]+$ ]] && [ "${#st}" -le 20 ] || return 1
+  printf '%s\n' "$st"
+}
 repo_root="$HOME/$remote_dir"
 cd "$repo_root/web"
 mkdir -p -m 700 "$HOME/$remote_run"
 pgid_file="$HOME/$remote_run/build.pgid"
+token_file="$HOME/$remote_run/holder.token"
 my_pgid="$(ps -o pgid= -p $$ | tr -d ' ')"
-printf '%s\n' "$my_pgid" > "$pgid_file.tmp"
-mv -f "$pgid_file.tmp" "$pgid_file"
+my_start="$(proc_starttime "$my_pgid")"
+my_record="$my_pgid $my_start"
+if [ ! -f "$token_file" ] || [ "$(cat "$token_file" 2>/dev/null || true)" != "$expected_token" ]; then
+  exit 1
+fi
+printf '%s\n' "$my_record" > "$pgid_file.tmp.$$"
+mv -f "$pgid_file.tmp.$$" "$pgid_file"
+if [ ! -f "$token_file" ] || [ "$(cat "$token_file" 2>/dev/null || true)" != "$expected_token" ]; then
+  if [ -f "$pgid_file" ] && [ "$(cat "$pgid_file" 2>/dev/null || true)" = "$my_record" ]; then
+    rm -f "$pgid_file"
+  fi
+  exit 1
+fi
 unset DBUS_SESSION_BUS_ADDRESS WAYLAND_DISPLAY DISPLAY
 export XDG_RUNTIME_DIR="$HOME/$remote_run"
 export CARGO_TARGET_DIR="$HOME/mr-preview/target"
 cargo_home="${CARGO_HOME:-$HOME/.cargo}"
 trunk_cache="$(mktemp -d)"
-trap 'rm -rf "$trunk_cache" "$pgid_file"' EXIT
+cleanup_remote_build() {
+  rm -rf "$trunk_cache"
+  if [ -f "$pgid_file" ] && [ "$(cat "$pgid_file" 2>/dev/null || true)" = "$my_record" ]; then
+    rm -f "$pgid_file"
+  fi
+}
+trap cleanup_remote_build EXIT
 export TRUNK_OFFLINE=true
 export TRUNK_SKIP_VERSION_CHECK=true
 export RUSTFLAGS="--remap-path-prefix=$HOME=/build --remap-path-prefix=$cargo_home=/cargo --remap-path-prefix=$repo_root=/src"
