@@ -1,0 +1,28 @@
+---
+source: engine/src/ui/mod.rs
+expression: v
+---
+" ☰ Rooms B ² D ⁵ O ¹²                   " Hidden by multi-width symbols: [(2, " ")]
+"╭╭ Archive Test Lounge ────────────────╮╮"
+"││ How far back?                       ││"
+"││ ○ What is loaded now                ││"
+"││ ○ The last 7 days                   ││"
+"││ ○ The last 30 days                  ││"
+"││ ● As far back as it goes, at most   ││"
+"││   5,000 messages                    ││"
+"││                                     ││"
+"││ Text only: pictures, files and      ││"
+"││ voice messages are named, not       ││"
+"││ included.                           ││"
+"││ Downloaded as Markdown              ││"
+"││ (Test-Lounge-2026-11-29-1405.md).   ││"
+"││                                     ││"
+"││  Download archive    Cancel         ││"
+"│╰───────────────────────── Esc cancel ╯│"
+"│  this week 🐀                        ┃│" Hidden by multi-width symbols: [(14, " ")]
+"╰ carol is typing… ─────────────────────╯"
+"Pst  Esc Tab Ctrl Alt  ←   ↑   ↓   →   ☰" Hidden by multi-width symbols: [(40, " ")]
+"╭ 3 Message ────────────────────╮        "
+"│ Type a message…         📎 🙂 │    ➤   " Hidden by multi-width symbols: [(27, " "), (30, " ")]
+"╰───────────────────────────────╯        "
+" ● demo data  ☰ rooms       F3 rat-dark " Hidden by multi-width symbols: [(15, " ")]

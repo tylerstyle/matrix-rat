@@ -359,13 +359,19 @@ impl App {
                 .count()
         });
         let room = &self.rooms[index];
+        let now = chrono::Local::now();
+        let file_name = if self.platform.is_browser() {
+            crate::archive::file_name_with_time(&room.name, now.naive_local())
+        } else {
+            crate::archive::file_name(&room.name, now.date_naive())
+        };
         let popup = ArchivePopup {
             room_id: room.id.clone(),
             room_name: room.name.clone(),
             held,
             selected: 0,
             dir: self.download_dir(),
-            file_name: crate::archive::file_name(&room.name, chrono::Local::now().date_naive()),
+            file_name,
             stage: ArchiveStage::Asking,
         };
         self.open_modal(Modal::Collect(Popup::Archive(popup)));
@@ -1254,6 +1260,30 @@ mod tests {
         assert!(shown.contains("Downloaded as Markdown"), "{shown}");
         assert!(shown.contains("Download archive"), "{shown}");
         assert!(!shown.contains("readable only by you"), "{shown}");
+        // Browser download names include local HHMM (`<room>-<YYYY-MM-DD>-<HHMM>.md`),
+        // whereas terminal archives keep `<room>-<YYYY-MM-DD>.md` (with ` (1)` dedup).
+        let browser_name = match &app.modal {
+            Some(Modal::Collect(Popup::Archive(p))) => p.file_name.clone(),
+            other => panic!("expected archive popup, got {other:?}"),
+        };
+        assert!(
+            browser_name.starts_with("Alpha-Plans-")
+                && browser_name.ends_with(".md")
+                && browser_name.len() == "Alpha-Plans-2026-11-28-1405.md".len(),
+            "browser archive name must include -HHMM: {browser_name}"
+        );
+        let (mut term_app, _) = self::app();
+        term_app.perform(Action::ArchiveRoom);
+        let term_name = match &term_app.modal {
+            Some(Modal::Collect(Popup::Archive(p))) => p.file_name.clone(),
+            other => panic!("expected terminal archive popup, got {other:?}"),
+        };
+        assert!(
+            term_name.starts_with("Alpha-Plans-")
+                && term_name.ends_with(".md")
+                && term_name.len() == "Alpha-Plans-2026-11-28.md".len(),
+            "terminal archive name must keep YYYY-MM-DD: {term_name}"
+        );
 
         app.on_event(key(KeyCode::Enter));
         let sent = commands.try_recv().unwrap();

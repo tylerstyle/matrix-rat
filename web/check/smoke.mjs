@@ -604,7 +604,7 @@ class Page {
         if (c === undefined || !escStyle) return null;
         const st = styleAt(c);
         if (st.dec.includes('underline')) return { state: 'locked', ...st };
-        if (st.bg !== escStyle.bg) return { state: 'latched', ...st };
+        if (st.bg !== escStyle.bg || st.fg !== escStyle.fg) return { state: 'latched', ...st };
         return { state: 'off', ...st };
       };
       const nextLine = found + 1 < rows.length ? rowText(found + 1) : '';
@@ -638,6 +638,19 @@ class Page {
       await this.tap(pt[0], pt[1], touchId);
     } else {
       await this.click(pt[0], pt[1]);
+    }
+  }
+  async holdBar(dataKey, holdMs = 550, touchId = null) {
+    const kb = await this.keybarState();
+    const pt = kb.keys?.[dataKey];
+    if (!pt) throw new Error(`grid keybar key ${dataKey} not visible (line=${JSON.stringify(kb.line)})`);
+    if (touchId !== null) {
+      await this.longPress(pt[0], pt[1], holdMs, touchId);
+    } else {
+      await this.cmd("Input.dispatchMouseEvent", { type: "mouseMoved", x: pt[0], y: pt[1] });
+      await this.mouse("mousePressed", pt[0], pt[1]);
+      await sleep(holdMs);
+      await this.mouse("mouseReleased", pt[0], pt[1]);
     }
   }
   async waitGeometry(predicate, timeout = 10000) {
@@ -1543,12 +1556,19 @@ if (part("keybar")) {
   await page.pressBar("esc");
   await page.waitGone("Command palette");
 
-  // Double-tap Ctrl locks it across bar arrows (Ctrl-Down switches room); 3rd tap releases.
+  // Task 160 item 2 (Termux-style latch/lock): tap toggles Off <-> Latched (never locks),
+  // long-press (>= 450 ms) locks across keys with a toast, and a tap releases it.
   const headerBefore = (await page.text()).split("\n")[0];
   await page.pressBar("ctrl");
+  await sleep(60);
+  const ctrlTap1 = await page.keybarState();
   await page.pressBar("ctrl");
   await sleep(60);
+  const ctrlTap2 = await page.keybarState();
+  await page.holdBar("ctrl", 550);
+  await sleep(60);
   const ctrlLocked = await page.keybarState();
+  const ctrlLockToast = await page.waitText("Ctrl is locked: tap Ctrl to release", 3000);
   await page.pressBar("down");
   const switchedRoom = await page.waitFor((t) => t.split("\n")[0] !== headerBefore, "room switched by locked Ctrl-Down", 5000);
   await sleep(60);
@@ -1556,10 +1576,12 @@ if (part("keybar")) {
   await page.pressBar("ctrl");
   await sleep(60);
   const ctrlReleased = await page.keybarState();
-  ok("double-tap Ctrl locks across bar ↓ (Ctrl-Down) and 3rd tap releases",
-    ctrlLocked.ctrl?.state === "locked" && switchedRoom &&
-    stillLocked.ctrl?.state === "locked" && ctrlReleased.ctrl?.state === "off",
-    `${ctrlLocked.ctrl?.state} -> ${stillLocked.ctrl?.state} -> ${ctrlReleased.ctrl?.state}`);
+  ok("Ctrl tap toggles Off <-> Latched, long-press (>= 450 ms) locks with toast across bar ↓, and tap releases",
+    ctrlTap1.ctrl?.state === "latched" && ctrlTap2.ctrl?.state === "off" &&
+    ctrlLocked.ctrl?.state === "locked" && ctrlLockToast && switchedRoom &&
+    stillLocked.ctrl?.state === "locked" && ctrlReleased.ctrl?.state === "off" &&
+    ctrlTap1.ctrl?.bg !== ctrlLocked.ctrl?.bg,
+    `${ctrlTap1.ctrl?.state} -> ${ctrlTap2.ctrl?.state} -> hold=${ctrlLocked.ctrl?.state}(toast=${ctrlLockToast}) -> ${stillLocked.ctrl?.state} -> ${ctrlReleased.ctrl?.state}`);
 
   // Latched Alt + bar ← sends Alt-Left (focuses Sidebar) and clears the latch.
   await page.pressBar("alt");
@@ -2349,6 +2371,141 @@ if (part("field")) {
     syntheticPaste.defaultPrevented === false && nativePasteCount === 1 && nativeOverlayPasted &&
     emptyClipToast && hasPasteMenu && menuPasted && clipReads === 2 && clipReadActive === true,
     `synPrev=${syntheticPaste.defaultPrevented}, nativePaste=${nativePasteCount}/${nativeOverlayPasted}, emptyToast=${emptyClipToast}, menu=${hasPasteMenu}, pasted=${menuPasted}, reads=${clipReads}, active=${clipReadActive}`);
+
+  // Task 160 item 2 (touch): Alt tap toggles Off <-> Latched (never locks), touch
+  // long-press (>= 450 ms) locks with toast "Alt is locked: tap Alt to release" and
+  // distinct inverted+underlined style, and a tap releases it.
+  await phone.pressBar("alt", 271);
+  await sleep(60);
+  const phoneAltTap1 = await phone.keybarState();
+  await phone.pressBar("alt", 272);
+  await sleep(60);
+  const phoneAltTap2 = await phone.keybarState();
+  await phone.holdBar("alt", 550, 273);
+  await sleep(80);
+  const phoneAltLocked = await phone.keybarState();
+  const altLockToast = await phone.waitText("Alt is locked: tap Alt to release", 3000);
+  await phone.pressBar("alt", 274);
+  await sleep(60);
+  const phoneAltReleased = await phone.keybarState();
+  ok("phone touch Alt: tap toggles Off <-> Latched, long-press (>= 450 ms) locks with toast, tap releases",
+    phoneAltTap1.alt?.state === "latched" && phoneAltTap2.alt?.state === "off" &&
+    phoneAltLocked.alt?.state === "locked" && altLockToast &&
+    phoneAltReleased.alt?.state === "off" &&
+    phoneAltTap1.alt?.bg !== phoneAltLocked.alt?.bg,
+    `${phoneAltTap1.alt?.state} -> ${phoneAltTap2.alt?.state} -> hold=${phoneAltLocked.alt?.state}(toast=${altLockToast}) -> ${phoneAltReleased.alt?.state}`);
+
+  // Task 160 item 3: first-tap Paste survives Chrome's clipboard permission prompt:
+  // (a) readText resolves after 1.5 s with blur, visibilitychange (hidden->visible), and
+  //     focus in between -> lands once in the composer;
+  // (b) Android Chrome NotAllowedError ("Document is not focused") while unfocused with
+  //     clipboard-read permission granted -> retries once on focus and lands on first tap.
+  await phone.pressSendBlock(2745); // sends prior draft and leaves composer empty & focused
+  await sleep(100);
+  if (compBorder) {
+    await phone.tap(composerX, compBorder[1] + g.cellH, 275);
+    await sleep(80);
+  }
+  await phone.eval(`(() => {
+    window.__origHidden = Object.getOwnPropertyDescriptor(Document.prototype, 'hidden');
+    window.__origVis = Object.getOwnPropertyDescriptor(Document.prototype, 'visibilityState');
+    window.__origHasFocus = Document.prototype.hasFocus;
+    window.__origPerm = navigator.permissions;
+    let fakeHidden = false;
+    let fakeFocused = true;
+    Object.defineProperty(document, 'hidden', { configurable: true, get: () => fakeHidden });
+    Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => fakeHidden ? 'hidden' : 'visible' });
+    document.hasFocus = () => fakeFocused;
+    window.__promptReads = 0;
+    const clip = {
+      readText: () => {
+        window.__promptReads++;
+        return new Promise((resolve) => {
+          setTimeout(() => {
+            fakeFocused = false;
+            document.getElementById('field-text')?.blur();
+            window.dispatchEvent(new Event('blur'));
+            fakeHidden = true;
+            document.dispatchEvent(new Event('visibilitychange'));
+          }, 250);
+          setTimeout(() => {
+            fakeHidden = false;
+            fakeFocused = true;
+            document.dispatchEvent(new Event('visibilitychange'));
+            window.dispatchEvent(new Event('focus'));
+          }, 800);
+          setTimeout(() => resolve('delayed-prompt-paste-1'), 1500);
+        });
+      },
+      writeText: () => Promise.resolve(),
+    };
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, get: () => clip });
+    return true;
+  })()`);
+  await phone.pressBar("paste", 276);
+  const delayedLanded = await phone.waitText("delayed-prompt-paste-1", 5000);
+  await sleep(150);
+  const delayedVal = await phone.eval("document.getElementById('field-text')?.value ?? ''");
+  const delayedReads = await phone.eval("window.__promptReads");
+  const delayedCount = delayedVal.split("delayed-prompt-paste-1").length - 1;
+  ok("phone Paste (delayed 1.5 s across blur + visibilitychange + focus): lands once on first tap",
+    delayedLanded && delayedCount === 1 && delayedReads === 1,
+    `landed=${delayedLanded}, count=${delayedCount}, reads=${delayedReads}`);
+
+  // (b) NotAllowedError while blurred right after Allow -> retries once when focus returns.
+  await phone.pressSendBlock(2765);
+  await sleep(100);
+  if (compBorder) {
+    await phone.tap(composerX, compBorder[1] + g.cellH, 277);
+    await sleep(80);
+  }
+  await phone.eval(`(() => {
+    let fakeFocused = true;
+    document.hasFocus = () => fakeFocused;
+    window.__retryReads = 0;
+    Object.defineProperty(navigator, 'permissions', {
+      configurable: true,
+      get: () => ({ query: () => Promise.resolve({ state: 'granted' }) }),
+    });
+    const clip = {
+      readText: () => {
+        window.__retryReads++;
+        if (window.__retryReads === 1) {
+          return new Promise((_, reject) => {
+            setTimeout(() => {
+              fakeFocused = false;
+              window.dispatchEvent(new Event('blur'));
+              reject(new DOMException('Document is not focused.', 'NotAllowedError'));
+              setTimeout(() => {
+                fakeFocused = true;
+                window.dispatchEvent(new Event('focus'));
+              }, 200);
+            }, 100);
+          });
+        }
+        return Promise.resolve('focus-retry-paste-2');
+      },
+      writeText: () => Promise.resolve(),
+    };
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, get: () => clip });
+    return true;
+  })()`);
+  await phone.pressBar("paste", 278);
+  const retryLanded = await phone.waitText("focus-retry-paste-2", 5000);
+  await sleep(150);
+  const retryVal = await phone.eval("document.getElementById('field-text')?.value ?? ''");
+  const retryReads = await phone.eval("window.__retryReads");
+  const retryCount = retryVal.split("focus-retry-paste-2").length - 1;
+  await phone.eval(`(() => {
+    delete document.hidden;
+    delete document.visibilityState;
+    if (window.__origHasFocus) document.hasFocus = window.__origHasFocus;
+    if (window.__origPerm) Object.defineProperty(navigator, 'permissions', { configurable: true, get: () => window.__origPerm });
+    return true;
+  })()`);
+  ok("phone Paste (Android Chrome NotAllowedError while blurred after Allow): retries on focus and lands once on first tap",
+    retryLanded && retryCount === 1 && retryReads === 2,
+    `landed=${retryLanded}, count=${retryCount}, reads=${retryReads}`);
 
   // Login screen on phone: key bar sits directly above status line with "Next"; overlay rect
   // matches Homeserver, Username, and Password cells (M3/S3); tapping Username focuses overlay;
@@ -3895,11 +4052,15 @@ if (sessionUrl && part("session")) {
     mrSession: localStorage.getItem('mr.session'),
     mrPass: localStorage.getItem('mr.passphrase'),
     mrNoticeKey: localStorage.getItem('mr.notice_key'),
+    mrHomeserver: localStorage.getItem('mr.homeserver'),
     mrOauthPending: sessionStorage.getItem('mr.oauth.pending'),
     mrOauthClients: localStorage.getItem('mr.oauth.clients'),
     mrNote: sessionStorage.getItem('mr.note'),
     mrwKeys: [...Object.keys(localStorage), ...Object.keys(sessionStorage)].filter((k) => k.startsWith('mrw.')),
   }))()`);
+  const expectedHomeserver = homeserver.replace(/\/$/, "");
+  const prefilledAfterLogout = await page.waitText(expectedHomeserver, 5000);
+  const loginTextAfterLogout = await page.text();
   const accountKeysGone =
     afterLogout.mrSession === null &&
     afterLogout.mrPass === null &&
@@ -3908,8 +4069,10 @@ if (sessionUrl && part("session")) {
     afterLogout.mrOauthClients === null &&
     afterLogout.mrNote === null &&
     afterLogout.mrwKeys.length === 0;
-  ok("all session/account mr.* and mrw.* storage keys are gone after logout", accountKeysGone,
-    `local=[${afterLogout.local.join(",")}], session=[${afterLogout.session.join(",")}]`);
+  ok("all session/account mr.* and mrw.* storage keys are gone after logout (only mr.homeserver URL kept & prefilled)",
+    accountKeysGone && afterLogout.mrHomeserver === expectedHomeserver &&
+    prefilledAfterLogout && !loginTextAfterLogout.includes("Homeserver   matrix.org"),
+    `local=[${afterLogout.local.join(",")}], session=[${afterLogout.session.join(",")}], prefilled=${prefilledAfterLogout}`);
   let left = [];
   for (let i = 0; i < 100; i++) {
     left = (await page.eval(dbs)).filter((n) =>

@@ -61,9 +61,78 @@ pub fn box_width(area_width: u16, show_send_block: bool) -> u16 {
     .width
 }
 
+/// Picks a clearly muted-yet-legible foreground colour for the disabled Send block (`➤`)
+/// on `bg`, guaranteeing WCAG contrast `>= 3.0` against `bg` in every RGB and 256-colour
+/// theme while keeping it visually softer ("off") than the enabled `Role::Pill` accent.
+pub(super) fn disabled_send_fg(theme: &Theme, bg: Color) -> Option<Color> {
+    let bg_rgb = crate::theme::color_to_rgb(bg)?;
+    let meets = |c: Color| {
+        c != bg
+            && crate::theme::color_to_rgb(c)
+                .is_some_and(|fg_rgb| crate::theme::contrast_ratio(fg_rgb, bg_rgb) >= 3.0)
+    };
+    if let Some(muted) = theme.style(Role::Muted).fg.filter(|&c| c != Color::Reset)
+        && meets(muted)
+    {
+        return Some(muted);
+    }
+    let start = theme
+        .style(Role::Muted)
+        .fg
+        .and_then(crate::theme::color_to_rgb)
+        .unwrap_or(bg_rgb);
+    // Aim toward Role::Text.fg when it has >= 3:1 contrast against `bg`, otherwise toward
+    // white or black (whichever has stronger contrast against `bg`).
+    let text_rgb = theme
+        .style(Role::Text)
+        .fg
+        .and_then(crate::theme::color_to_rgb)
+        .filter(|&rgb| crate::theme::contrast_ratio(rgb, bg_rgb) >= 3.0);
+    let target = text_rgb.unwrap_or_else(|| {
+        if crate::theme::contrast_ratio([255, 255, 255], bg_rgb)
+            >= crate::theme::contrast_ratio([0, 0, 0], bg_rgb)
+        {
+            [255, 255, 255]
+        } else {
+            [0, 0, 0]
+        }
+    });
+    // Step from `muted` toward `target` until the rendered colour (including 256-colour
+    // quantization via `theme.color`) reaches >= 3.3:1 (comfortably >= 3.0:1, still softer
+    // than full text).
+    for step in 1u16..=20 {
+        let blend = |a: u8, b: u8| -> u8 {
+            let num = u16::from(a) * (20 - step) + u16::from(b) * step;
+            ((num + 10) / 20) as u8
+        };
+        let r = blend(start[0], target[0]);
+        let g = blend(start[1], target[1]);
+        let b = blend(start[2], target[2]);
+        let candidate = theme.color(r, g, b);
+        if let Some(fg_rgb) = crate::theme::color_to_rgb(candidate)
+            && candidate != bg
+            && crate::theme::contrast_ratio(fg_rgb, bg_rgb) >= 3.3
+        {
+            return Some(candidate);
+        }
+    }
+    let fallback = theme.color(target[0], target[1], target[2]);
+    if meets(fallback) {
+        return Some(fallback);
+    }
+    let extreme = if crate::theme::contrast_ratio([255, 255, 255], bg_rgb)
+        >= crate::theme::contrast_ratio([0, 0, 0], bg_rgb)
+    {
+        Color::White
+    } else {
+        Color::Black
+    };
+    Some(extreme)
+}
+
 /// Filled-rectangle style for the phone Send block: accent fill + on-accent bold glyph when
-/// enabled (`Role::Pill`), muted fill + legible glyph when disabled (never `fg == bg`,
-/// including `terminal`, 256-colour, and `NO_COLOR`).
+/// enabled (`Role::Pill`), muted fill + legible (`>= 3:1`) glyph when disabled (never
+/// `fg == bg`, including `terminal`, 256-colour, and `NO_COLOR`).
 pub(super) fn send_block_style(theme: &Theme, enabled: bool) -> Style {
     if enabled {
         theme.style(Role::Pill)
@@ -72,11 +141,7 @@ pub(super) fn send_block_style(theme: &Theme, enabled: bool) -> Style {
         .bg
         .filter(|&c| c != Color::Reset)
     {
-        if let Some(fg) = theme
-            .style(Role::Muted)
-            .fg
-            .filter(|&c| c != bg && c != Color::Reset)
-        {
+        if let Some(fg) = disabled_send_fg(theme, bg) {
             Style::new().fg(fg).bg(bg)
         } else {
             let fg = theme
@@ -649,6 +714,16 @@ mod tests {
             check_style(&format!("{label} send enabled"), enabled);
             check_style(&format!("{label} send disabled"), disabled);
             check_style(&format!("{label} paste disabled"), paste_off);
+            if let (Some(fg), Some(bg)) = (
+                disabled.fg.and_then(crate::theme::color_to_rgb),
+                disabled.bg.and_then(crate::theme::color_to_rgb),
+            ) {
+                let ratio = crate::theme::contrast_ratio(fg, bg);
+                assert!(
+                    ratio >= 3.0,
+                    "{label}: disabled Send block contrast {ratio:.2} < 3.0 (fg={fg:?}, bg={bg:?})"
+                );
+            }
             assert_ne!(
                 enabled, disabled,
                 "{label}: enabled and disabled Send block must look distinct"

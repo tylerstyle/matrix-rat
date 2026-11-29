@@ -303,7 +303,9 @@ notifications (§3), `PickFiles { images_only, multiple }` and
 `Download { name, mime, bytes }` (§4).
 
 **Notifications while the app is open** (PLAN: "Until then: notifications while the app is
-open"). The setting's `auto` and `desktop` mean the browser's notifications, `terminal` is
+open"). Notifications need the page running (no Web Push in 1.2): a closed tab gets none,
+and Android may pause a background tab for a while. The setting's `auto` and `desktop` mean
+the browser's notifications, `terminal` is
 not offered, `off` stays. Permission is asked from a tap ("Allow notifications" in the
 settings), never at start. They are shown with `ServiceWorkerRegistration.showNotification`,
 since Android's Chrome refuses `new Notification` in a page, with the title and text the
@@ -311,7 +313,8 @@ terminal shows (the preview setting holds). A click probes open top-level window
 the one running the live session (opening the app if none owns it), focuses it, posts the
 target back to the page, and routes through `MatrixEvent::NoticeClicked` (an unknown room
 is never previewed or joined, unlike the startup-target path). iOS shows them only for the
-to the background, so in practice they come on desktops and Android.
+home-screen app and stops background tabs quickly, so in practice they come on desktops and
+Android.
 
 **`Storage` in `localStorage`.** The trait is synchronous, as `localStorage` is. Keys:
 `mr.config`, `mr.theme.<name>`, `mr.notes`, `mr.saved`; `set_aside` writes
@@ -335,6 +338,10 @@ a short feature list. From the test build, with what the review added:
   mark. Refreshed tokens are saved at once (`TokensRefreshed` from
   `subscribe_to_session_changes`); else the next start would offer a refresh token that was
   already used.
+- The notification tag key `mr.notice_key` (random 32-byte hex key per session for HMAC
+  notification tags, removed on logout) and the last logged-in homeserver `mr.homeserver`
+  (URL only, never user, device, or tokens; kept across logout so the login screen prefills
+  the last server instead of `matrix.org`).
 - At start, before any client opens a database: delete our databases that do not belong to
   the saved session (`delete_unused_databases`, test build `web.rs:159`; after a logout the
   SDK keeps its connections open, so deleting has to wait for the next page). Then restore,
@@ -464,11 +471,13 @@ a fitting composer (room list, login, popups, short landscape+keyboard viewports
 the popup backdrop over the status line. Shown when the pointer is coarse (`matchMedia`);
 `mr.keybar=always|never` overrides it. Touch presses `preventDefault` on `pointerdown` so the
 text field keeps its focus and the soft keyboard stays open, and act on tap completion (so a
-swipe starting on the row stays a swipe). Ctrl and Alt latch for the next key (drawn pressed);
-a second tap locks, a third lets go; tapping a disabled Submit does not consume a latch. The
-next key, a letter typed on the phone keyboard (caught in the field's `beforeinput` and not
-inserted) or another key of the bar, goes to the engine with the modifier. ☰ sends
-`ShellCommand::Palette`, not Ctrl-P, since the palette can be bound to another key.
+swipe starting on the row stays a swipe). Ctrl and Alt follow Termux-style latch/lock:
+a tap toggles `Off <-> Latched` (one key only, bold accent chip); a long-press (≥ 450 ms)
+locks across keys (inverted + underlined, showing a toast once with how to release); a tap
+on a locked key releases it. The next key, a letter typed on the phone keyboard (caught in
+the field's `beforeinput` and not inserted) or another key of the bar, goes to the engine
+with the modifier. ☰ sends `ShellCommand::Palette`, not Ctrl-P, since the palette can be
+bound to another key.
 
 **The inventory: every action without Esc, Ctrl, Alt or a key phones lack.** From
 `keymap.rs`'s `DEFAULT` (`keymap.rs:280-874`) and the popups. A default key counts only if it

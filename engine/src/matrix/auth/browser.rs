@@ -106,15 +106,21 @@ struct Restart {
     reauth: bool,
 }
 
-/// The browser's: what the login screen gets back of a login by the browser that came
-/// back to this page's start without a session: the homeserver as typed (a new
-/// login's, for the login screen, `reauth` false), and the login that starts again by
+/// The browser's: what the login screen gets back at a page start or after logout: the
+/// homeserver typed for a login by the browser that came back without a session (or,
+/// failing that, the last homeserver that logged in successfully from `mr.homeserver`,
+/// for a fresh login screen where `reauth` is false), and the login that starts again by
 /// itself after `invalid_client` (once), as the command the user would give:
 /// `LoginBrowser` on the login screen, `ReauthBrowser` when asked to log in again.
 pub fn take_back(reauth: bool) -> (Option<String>, Option<MatrixCmd>) {
     let typed = TYPED
         .with(|typed| typed.borrow_mut().take())
         .filter(|_| !reauth);
+    let homeserver = if reauth {
+        None
+    } else {
+        typed.or_else(|| PageStorage::local().and_then(|local| record::last_homeserver(&local)))
+    };
     let restart = RESTART
         .with(|restart| restart.borrow_mut().take())
         .filter(|restart| restart.reauth == reauth);
@@ -129,7 +135,7 @@ pub fn take_back(reauth: bool) -> (Option<String>, Option<MatrixCmd>) {
             }
         }
     });
-    (typed, command)
+    (homeserver, command)
 }
 
 /// What a page start left for the login screen goes: a start that has a session (or a
@@ -438,6 +444,7 @@ async fn commit_new_stores(
     })?;
     // Both or neither: the old record never pairs with the new stores' passphrase.
     record::write_new(local, &record, &passphrase).map_err(|_| anyhow!(NO_STORAGE))?;
+    record::remember_homeserver(local, &record.homeserver);
     page::log_kind("logged in: new stores");
     Ok(ActiveSession {
         client,
@@ -476,6 +483,7 @@ async fn commit_kept(
         bail!(NOT_RESTORED);
     }
     saved.write(local).map_err(|_| anyhow!(NO_STORAGE))?;
+    record::remember_homeserver(local, &saved.homeserver);
     page::log_kind("logged in again: the stores were kept");
     Ok(ActiveSession {
         client,
@@ -715,6 +723,7 @@ async fn restore_record(
         page::log_kind("the saved session could not be restored");
         return RestoreOutcome::Blocked(join(note, NOT_RESTORED));
     }
+    record::remember_homeserver(local, &saved.homeserver);
     page::log_kind("session restored");
     let session = ActiveSession {
         client,

@@ -452,6 +452,28 @@ impl App {
         }
     }
 
+    /// Handles a long-press (>= 450 ms) on `Ctrl` or `Alt` on the key bar: locks the
+    /// modifier across keys and shows a reminder toast when entering the locked state.
+    pub fn long_press_bar_key(&mut self, key: crate::keybar::BarKey) {
+        use crate::keybar::BarKey;
+        if self.key_bar_latch.long_press_bar(key) {
+            let note = match key {
+                BarKey::Ctrl => "Ctrl is locked: tap Ctrl to release",
+                BarKey::Alt => "Alt is locked: tap Alt to release",
+                BarKey::Paste
+                | BarKey::Esc
+                | BarKey::Tab
+                | BarKey::Left
+                | BarKey::Up
+                | BarKey::Down
+                | BarKey::Right
+                | BarKey::Palette => return,
+            };
+            self.show_toast(note);
+            self.dirty = true;
+        }
+    }
+
     /// Returns the key-bar button at grid cell `(col, row)`, if any.
     pub fn key_bar_hit(&self, col: u16, row: u16) -> Option<crate::keybar::BarKey> {
         if let Some((_, crate::ui::hit::HitId::KeyBar(key))) = self.hits.at_rect(col, row) {

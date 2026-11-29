@@ -15,6 +15,11 @@ pub const OPEN_ELSEWHERE: &str = "matrix-rat is open in another tab or window. O
 pub const USE_HERE: &str = "Use here";
 pub const TAKING_OVER: &str = "Taking over from the other tab or window…";
 pub const WAITING: &str = "Waiting for matrix-rat in the other tab or window to stop…";
+/// Shown after a few seconds of waiting when the other page may have been frozen in the
+/// background (e.g. an installed app on Android).
+pub const WAITING_LONG: &str = "matrix-rat is still open in another tab or in the installed \
+     app, which may be asleep in the background. Switch to it once, or close it, and this \
+     page goes on.";
 /// Said by the page that was taken over from, which runs nothing more.
 pub const TAKEN_OVER: &str = "matrix-rat was opened in another tab or window; this page \
      stopped.";
@@ -106,6 +111,7 @@ mod tests {
             USE_HERE,
             TAKING_OVER,
             WAITING,
+            WAITING_LONG,
             TAKEN_OVER,
             NOT_TAKEN_OVER,
             NO_LOCK,

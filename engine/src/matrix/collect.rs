@@ -4602,7 +4602,6 @@ mod tests {
         progress: &Progress<'_>,
         now: chrono::DateTime<chrono::Local>,
     ) -> Result<Archived> {
-        let name = crate::archive::file_name(&room_name, now.date_naive());
         let timeline = open(room).await?;
         let since = span.since(u64::try_from(now.timestamp_millis()).unwrap_or(0));
         let (items, cut) = load(&timeline, ARCHIVE_EVENTS, progress, |items| match span {
@@ -4619,6 +4618,7 @@ mod tests {
         let stop = Arc::new(AtomicBool::new(false));
         let (saved, count, cut) = match to {
             crate::files::SaveTo::Dir(dir) => {
+                let name = crate::archive::file_name(&room_name, now.date_naive());
                 let file = crate::files::NewFile::create(&dir, &name)?;
                 let (path, count) = legacy_write(
                     file,
@@ -4633,6 +4633,7 @@ mod tests {
                 (crate::files::Saved::Path(path), count, cut)
             }
             crate::files::SaveTo::Download => {
+                let name = crate::archive::file_name_with_time(&room_name, now.naive_local());
                 let cap = usize::try_from(crate::files::LARGE_FILE).unwrap_or(usize::MAX);
                 let (data, count, cut) = legacy_write_bytes(
                     cap,

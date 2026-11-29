@@ -335,12 +335,10 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
     if area.width == 0 || area.height == 0 {
         return;
     }
-    let theme = &app.theme;
-    let status = theme.style(Role::Status);
-    let key = theme.style(Role::StatusKey);
 
     if let Some(layout) = full_width_toast(app, area.width, area.height) {
-        let toast_style = theme.style(Role::Toast);
+        app.toast_truncated = layout.truncated;
+        let toast_style = app.theme.style(Role::Toast);
         let pad = area.width >= 3;
         for (idx, line) in layout.lines.iter().enumerate() {
             let y = area.y + idx as u16;
@@ -372,7 +370,8 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
                     if gap > 0 {
                         spans.push(Span::raw(" "));
                     }
-                    let pill_style = theme
+                    let pill_style = app
+                        .theme
                         .style(Role::Pill)
                         .add_modifier(ratatui::style::Modifier::BOLD);
                     spans.push(Span::styled(OPEN_PILL, pill_style));
@@ -383,6 +382,12 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
         }
         return;
     }
+    if app.toast.is_some() {
+        app.toast_truncated = false;
+    }
+    let theme = &app.theme;
+    let status = theme.style(Role::Status);
+    let key = theme.style(Role::StatusKey);
 
     let notice_layout = full_width_notice(app, area.width, area.height);
     if let Some(FullWidthNotice::Wrapped {

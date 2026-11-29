@@ -12,6 +12,8 @@ use crate::theme::{Role, Theme};
 
 const MOUSE_HINT: &str =
     "Mouse: click to focus · right click for a menu · wheel scrolls · drag the room list's edge";
+const KEYBAR_HINT: &str =
+    "Key bar: tap Ctrl/Alt for one key · hold to lock (tap to release) · long-press for a menu";
 
 /// The heading and the bindings of one context.
 fn section(
@@ -190,9 +192,14 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
         let rect = Rect::new(keys.x + n as u16 * column, keys.y, column, keys.height);
         frame.render_widget(Paragraph::new(lines).scroll(scroll), rect);
     }
+    let hint_text = if app.key_bar_visible() {
+        KEYBAR_HINT
+    } else {
+        MOUSE_HINT
+    };
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
-            MOUSE_HINT,
+            hint_text,
             theme.style(Role::Muted),
         ))),
         hint,

@@ -21,6 +21,10 @@ pub(crate) const RECORD: &str = "mr.session";
 pub(crate) const PASSPHRASE: &str = "mr.passphrase";
 /// Per-session random 32-byte key (hex) for keyed notification tags in `localStorage`.
 pub(crate) const NOTICE_KEY: &str = "mr.notice_key";
+/// The last homeserver URL that logged in successfully, kept in `localStorage` across
+/// logouts so the login form prefills it instead of falling back to `matrix.org`. Stores
+/// only the homeserver URL (never user, device, or tokens).
+pub(crate) const LAST_HOMESERVER: &str = "mr.homeserver";
 /// What the next start of this tab says on the login screen, in `sessionStorage`: a code
 /// of [`NOTES`], never text (the page reloads after a logout).
 pub(crate) const NOTE: &str = "mr.note";
@@ -295,11 +299,42 @@ pub(crate) fn write_new(kv: &dyn Kv, record: &Record, passphrase: &str) -> Resul
 }
 
 /// Removes the record, the passphrase, and the notification tag key: the stores cannot
-/// be read from here on, and the next start deletes them.
+/// be read from here on, and the next start deletes them. Leaves [`LAST_HOMESERVER`] in
+/// place so the login screen prefills the previous server URL after logout.
 pub(crate) fn remove(kv: &dyn Kv) {
     kv.remove(RECORD);
     kv.remove(PASSPHRASE);
     kv.remove(NOTICE_KEY);
+}
+
+/// Normalises a homeserver URL for [`LAST_HOMESERVER`]: trims surrounding whitespace,
+/// rejects anything that is not a valid URL, and strips a lone root trailing slash so
+/// `https://matrix.example.org/` prefills cleanly as `https://matrix.example.org`.
+fn normalise_homeserver(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let parsed = url::Url::parse(trimmed).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") || !parsed.has_host() {
+        return None;
+    }
+    if parsed.path() == "/" && parsed.query().is_none() && parsed.fragment().is_none() {
+        Some(trimmed.trim_end_matches('/').to_owned())
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+/// Remembers the last homeserver URL that logged in successfully (best-effort; only the
+/// URL, never the username, device, or tokens).
+pub(crate) fn remember_homeserver(kv: &dyn Kv, homeserver: &str) {
+    if let Some(url) = normalise_homeserver(homeserver) {
+        let _ = kv.set(LAST_HOMESERVER, &url);
+    }
+}
+
+/// Reads the last homeserver URL that logged in successfully, if stored and valid.
+pub(crate) fn last_homeserver(kv: &dyn Kv) -> Option<String> {
+    kv.get(LAST_HOMESERVER)
+        .and_then(|raw| normalise_homeserver(&raw))
 }
 
 /// The notes a start may say after the page reloaded itself, by their codes in
@@ -981,12 +1016,33 @@ mod tests {
         oauth_record().write(&kv).unwrap();
         kv.set(PASSPHRASE, "secret").unwrap();
         kv.set(NOTICE_KEY, "00112233").unwrap();
+        remember_homeserver(&kv, "https://matrix.example.org/");
         kv.set("mr.config", "kept").unwrap();
         remove(&kv);
         assert!(matches!(read(&kv), Saved::None));
         assert_eq!(kv.get(PASSPHRASE), None);
         assert_eq!(kv.get(NOTICE_KEY), None);
+        assert_eq!(
+            last_homeserver(&kv).as_deref(),
+            Some("https://matrix.example.org")
+        );
         assert_eq!(kv.get("mr.config").as_deref(), Some("kept"));
+
+        // Preserves non-root paths and rejects non-URLs or non-http(s) schemes.
+        remember_homeserver(&kv, "http://127.0.0.1:6167/");
+        assert_eq!(
+            last_homeserver(&kv).as_deref(),
+            Some("http://127.0.0.1:6167")
+        );
+        remember_homeserver(&kv, "https://example.org/matrix");
+        assert_eq!(
+            last_homeserver(&kv).as_deref(),
+            Some("https://example.org/matrix")
+        );
+        kv.set(LAST_HOMESERVER, "javascript:alert(1)").unwrap();
+        assert_eq!(last_homeserver(&kv), None);
+        kv.set(LAST_HOMESERVER, "not a url").unwrap();
+        assert_eq!(last_homeserver(&kv), None);
     }
 
     #[test]

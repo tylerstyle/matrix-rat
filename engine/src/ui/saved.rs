@@ -211,9 +211,53 @@ fn draw_form(frame: &mut Frame, app: &mut App, area: Rect, state: &mut SavedPopu
     let Stage::Remind(form) = &mut state.stage else {
         return;
     };
-    // The question, the choices, the hint under the typed time, the line for what
-    // went wrong.
-    let height = 2 + 1 + form.rows() + 1 + 1;
+    let clock = app.bookmarks.clock;
+    let now = clock.now_local();
+    let est_room = FORM_WIDTH
+        .min(area.width.saturating_sub(2))
+        .saturating_sub(4)
+        .max(10) as usize;
+    let preset_whens: Vec<String> = Preset::ALL
+        .iter()
+        .map(|preset| {
+            preset
+                .when(now)
+                .and_then(|when| clock.resolve(when).ok())
+                .and_then(|secs| clock.local_of(secs))
+                .map(|when| format!("  {}", when_label(when, now)))
+                .unwrap_or_default()
+        })
+        .collect();
+    let preset_line_count = |label: &str, when: &str, room: usize| -> usize {
+        if 2 + width(label) + width(when) <= room {
+            1
+        } else {
+            let parts = super::wrap_choice("  ", label, room);
+            let when_trimmed = when.trim_start();
+            let extra = if !when_trimmed.is_empty()
+                && parts
+                    .last()
+                    .is_none_or(|(p, t)| width(p) + width(t) + 2 + width(when_trimmed) > room)
+            {
+                super::wrap_choice("  ", when_trimmed, room).len()
+            } else {
+                0
+            };
+            parts.len() + extra
+        }
+    };
+    let est_presets: usize = Preset::ALL
+        .iter()
+        .zip(&preset_whens)
+        .map(|(preset, when)| preset_line_count(preset.label(), when, est_room))
+        .sum();
+    let clear_rows = if form.has_reminder {
+        super::wrap_choice("  ", "no reminder", est_room).len()
+    } else {
+        0
+    };
+    // Borders (2), question (1), wrapped presets, typed input (1), hint (1), optional clear, error (1).
+    let height = 2 + 1 + est_presets + 1 + 1 + clear_rows + 1;
     let Some(rect) = centered(area, FORM_WIDTH, height as u16) else {
         return;
     };
@@ -222,8 +266,7 @@ fn draw_form(frame: &mut Frame, app: &mut App, area: Rect, state: &mut SavedPopu
     if inner.width < 10 || inner.height < 3 {
         return;
     }
-    let clock = app.bookmarks.clock;
-    let now = clock.now_local();
+    let room = inner.width as usize;
     frame.render_widget(
         Line::from(Span::styled(
             "Remind me of this message:",
@@ -245,68 +288,128 @@ fn draw_form(frame: &mut Frame, app: &mut App, area: Rect, state: &mut SavedPopu
         }
     };
     let mut y = 1u16;
-    for (index, preset) in Preset::ALL.iter().enumerate() {
-        let at = row(inner, y);
+    for (index, (preset, when)) in Preset::ALL.iter().zip(&preset_whens).enumerate() {
         let selected = form.selected == index;
-        let when = preset
-            .when(now)
-            .and_then(|when| clock.resolve(when).ok())
-            .and_then(|secs| clock.local_of(secs))
-            .map(|when| format!("  {}", when_label(when, now)))
-            .unwrap_or_default();
-        frame.render_widget(
-            Line::from(vec![
-                mark(selected),
-                Span::styled(preset.label(), choice_style(selected)),
-                Span::styled(when, theme.style(Role::Muted)),
-            ]),
-            at,
-        );
-        app.hits.add(at, HitId::ReminderChoice(index));
-        y += 1;
+        if 2 + width(preset.label()) + width(when) <= room {
+            if y >= inner.height {
+                break;
+            }
+            let at = row(inner, y);
+            frame.render_widget(
+                Line::from(vec![
+                    mark(selected),
+                    Span::styled(preset.label(), choice_style(selected)),
+                    Span::styled(when.as_str(), theme.style(Role::Muted)),
+                ]),
+                at,
+            );
+            app.hits.add(at, HitId::ReminderChoice(index));
+            y += 1;
+        } else {
+            let prefix_str = if selected { "› " } else { "  " };
+            let wrapped = super::wrap_choice(prefix_str, preset.label(), room);
+            let when_trimmed = when.trim_start();
+            let last_idx = wrapped.len().saturating_sub(1);
+            let mut when_placed = when_trimmed.is_empty();
+            for (line_i, (prefix, part)) in wrapped.into_iter().enumerate() {
+                if y >= inner.height {
+                    break;
+                }
+                let at = row(inner, y);
+                let mut spans = vec![
+                    Span::styled(prefix.clone(), theme.style(Role::TitleFocused)),
+                    Span::styled(part.clone(), choice_style(selected)),
+                ];
+                if line_i == last_idx
+                    && !when_placed
+                    && width(&prefix) + width(&part) + 2 + width(when_trimmed) <= room
+                {
+                    spans.push(Span::styled(
+                        format!("  {when_trimmed}"),
+                        theme.style(Role::Muted),
+                    ));
+                    when_placed = true;
+                }
+                frame.render_widget(Line::from(spans), at);
+                app.hits.add(at, HitId::ReminderChoice(index));
+                y += 1;
+            }
+            if !when_placed {
+                for (prefix, part) in super::wrap_choice("  ", when_trimmed, room) {
+                    if y >= inner.height {
+                        break;
+                    }
+                    let at = row(inner, y);
+                    frame.render_widget(
+                        Line::from(vec![
+                            Span::raw(prefix),
+                            Span::styled(part, theme.style(Role::Muted)),
+                        ]),
+                        at,
+                    );
+                    app.hits.add(at, HitId::ReminderChoice(index));
+                    y += 1;
+                }
+            }
+        }
     }
 
     let typed = form.selected == RemindForm::TYPED;
-    let at = row(inner, y);
-    frame.render_widget(Line::from(mark(typed)), at);
-    app.hits.add(at, HitId::ReminderChoice(RemindForm::TYPED));
-    let (cursor, input) = field(
-        frame,
-        &theme,
-        Rect::new(at.x + 2, at.y, at.width.saturating_sub(2), at.height),
-        "At",
-        &mut form.input,
-        false,
-        typed,
-    );
-    app.hits.add(input, HitId::Input(InputTarget::Reminder));
-    y += 1;
-    frame.render_widget(
-        Line::from(Span::styled(
-            truncate(&format!("  e.g. {WHEN_FORMS}"), inner.width as usize),
-            theme.style(Role::Muted),
-        )),
-        row(inner, y),
-    );
-    y += 1;
-
-    if form.has_reminder {
+    let cursor = if y < inner.height {
         let at = row(inner, y);
-        let selected = form.selected == RemindForm::CLEAR;
-        frame.render_widget(
-            Line::from(vec![
-                mark(selected),
-                Span::styled("no reminder", choice_style(selected)),
-            ]),
-            at,
+        frame.render_widget(Line::from(mark(typed)), at);
+        app.hits.add(at, HitId::ReminderChoice(RemindForm::TYPED));
+        let (cursor, input) = field(
+            frame,
+            &theme,
+            Rect::new(at.x + 2, at.y, at.width.saturating_sub(2), at.height),
+            "At",
+            &mut form.input,
+            false,
+            typed,
         );
-        app.hits.add(at, HitId::ReminderChoice(RemindForm::CLEAR));
+        app.hits.add(input, HitId::Input(InputTarget::Reminder));
         y += 1;
-    }
-    if let Some(error) = &form.error {
+        cursor
+    } else {
+        None
+    };
+    if y < inner.height {
         frame.render_widget(
             Line::from(Span::styled(
-                truncate(&sanitize_line(error), inner.width as usize),
+                truncate(&format!("  e.g. {WHEN_FORMS}"), room),
+                theme.style(Role::Muted),
+            )),
+            row(inner, y),
+        );
+        y += 1;
+    }
+
+    if form.has_reminder {
+        let selected = form.selected == RemindForm::CLEAR;
+        let prefix_str = if selected { "› " } else { "  " };
+        for (prefix, part) in super::wrap_choice(prefix_str, "no reminder", room) {
+            if y >= inner.height {
+                break;
+            }
+            let at = row(inner, y);
+            frame.render_widget(
+                Line::from(vec![
+                    Span::styled(prefix, theme.style(Role::TitleFocused)),
+                    Span::styled(part, choice_style(selected)),
+                ]),
+                at,
+            );
+            app.hits.add(at, HitId::ReminderChoice(RemindForm::CLEAR));
+            y += 1;
+        }
+    }
+    if let Some(error) = &form.error
+        && y < inner.height
+    {
+        frame.render_widget(
+            Line::from(Span::styled(
+                truncate(&sanitize_line(error), room),
                 theme.style(Role::Error),
             )),
             row(inner, y),

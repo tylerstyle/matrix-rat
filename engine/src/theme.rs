@@ -667,7 +667,7 @@ const ANSI_16_RGB: [[u8; 3]; 16] = [
 ];
 
 /// Converts a ratatui [`Color`] to sRGB, returning `None` for [`Color::Reset`].
-fn color_to_rgb(color: Color) -> Option<[u8; 3]> {
+pub(crate) fn color_to_rgb(color: Color) -> Option<[u8; 3]> {
     match color {
         Color::Reset => None,
         Color::Black => Some(ANSI_16_RGB[0]),
@@ -707,6 +707,27 @@ fn redmean_distance(a: (u8, u8, u8), b: (u8, u8, u8)) -> u32 {
 /// Relative Rec. 709 brightness, scaled to integers (`0..=2_550_000`).
 fn luma((r, g, b): (u8, u8, u8)) -> u32 {
     2126 * u32::from(r) + 7152 * u32::from(g) + 722 * u32::from(b)
+}
+
+/// WCAG 2.x relative luminance of an sRGB colour (`0.0..=1.0`).
+pub(crate) fn relative_luminance(rgb: [u8; 3]) -> f32 {
+    let channel = |c: u8| {
+        let s = f32::from(c) / 255.0;
+        if s <= 0.03928 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * channel(rgb[0]) + 0.7152 * channel(rgb[1]) + 0.0722 * channel(rgb[2])
+}
+
+/// WCAG 2.x contrast ratio between two sRGB colours (`1.0..=21.0`).
+pub(crate) fn contrast_ratio(a: [u8; 3], b: [u8; 3]) -> f32 {
+    let la = relative_luminance(a);
+    let lb = relative_luminance(b);
+    let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+    (hi + 0.05) / (lo + 0.05)
 }
 
 /// The nearest of the 240 fixed colours by [`redmean_distance`] (the lower index on a

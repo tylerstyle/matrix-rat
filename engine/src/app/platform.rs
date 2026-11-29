@@ -646,7 +646,12 @@ fn hidden_settings_absent_and_three_rows_reworded_in_browser() {
     assert!(
         Setting::Notifications
             .hint_for(Platform::Browser)
-            .contains("Choose Allow (or →)")
+            .contains("Needs this page running")
+    );
+    assert!(
+        Setting::Notifications
+            .hint_for(Platform::Browser)
+            .contains("Allow asks")
     );
     assert!(
         Setting::WindowTitle
@@ -1737,7 +1742,7 @@ fn allow_is_offered_only_until_the_browser_has_answered() {
             if width == 90 {
                 // The state, and a word of the hint under the rows.
                 let (state, hint) = match permission {
-                    NotificationPermission::Default => ("browser", "Choose"),
+                    NotificationPermission::Default => ("browser", "Needs this page running"),
                     NotificationPermission::Granted => ("allowed", "Allowed"),
                     NotificationPermission::Denied => ("blocked", "browser's"),
                     NotificationPermission::Unavailable => ("not available", "iPhone,"),

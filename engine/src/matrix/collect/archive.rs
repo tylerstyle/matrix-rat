@@ -191,9 +191,9 @@ pub(super) async fn archive_at(
     progress: &Progress<'_>,
     now: DateTime<Local>,
 ) -> Result<Archived> {
-    let name = crate::archive::file_name(&room_name, now.date_naive());
     let target = match to {
         crate::files::SaveTo::Dir(dir) => {
+            let name = crate::archive::file_name(&room_name, now.date_naive());
             // The file first: a folder that cannot be written to is reported at once, not
             // after the whole room was loaded. Nothing of it stays if this is given up.
             #[cfg(not(target_family = "wasm"))]
@@ -207,9 +207,12 @@ pub(super) async fn archive_at(
                 .map_err(|err| anyhow!("could not write to the folder: {err}"))?;
             ArchiveTarget::File(file)
         }
-        crate::files::SaveTo::Download => ArchiveTarget::Bytes {
-            name: crate::files::safe_name(&name),
-        },
+        crate::files::SaveTo::Download => {
+            let name = crate::archive::file_name_with_time(&room_name, now.naive_local());
+            ArchiveTarget::Bytes {
+                name: crate::files::safe_name(&name),
+            }
+        }
     };
 
     let rules = room.clone_info().room_version_rules_or_default();
