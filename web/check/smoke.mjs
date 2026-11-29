@@ -540,22 +540,24 @@ if (part("plain")) {
     iss_required: false, typed_homeserver: "typed.example.net" });
   const cache = JSON.stringify({
     [`https://account.example.org/ https://matrix.example.org/ ${redirect}`]: "01SMOKECLIENT" });
-  const underWay = async (query) => {
-    await page.eval(`(() => { sessionStorage.setItem('mr.oauth.pending', ${JSON.stringify(pending("5tate"))});
+  // Each case a login of its own, as real ones are: a login taken stays marked as such
+  // (mr.oauth.under_way), and an answer with its state finishes nothing.
+  const underWay = async (query, state) => {
+    await page.eval(`(() => { sessionStorage.setItem('mr.oauth.pending', ${JSON.stringify(pending(state))});
       localStorage.setItem('mr.oauth.clients', ${JSON.stringify(cache)}); return true; })()`);
     await page.navigate(new URL(query, pageUrl).href);
   };
 
   // The answer of another login (its state): refused, without a request.
-  await underWay("?code=c0de&state=0ther");
+  await underWay("?code=c0de&state=0ther", "5tate1");
   ok("an answer whose state is not the login's is refused",
     await page.waitText("is not for the login"));
   // The answer names another account service (RFC 9207's iss): refused, without a request.
-  await underWay(`?code=c0de&state=5tate&iss=${encodeURIComponent("https://other.example/")}`);
+  await underWay(`?code=c0de&state=5tate2&iss=${encodeURIComponent("https://other.example/")}`, "5tate2");
   ok("an answer from another account service (iss) is refused",
     await page.waitText("not from the"));
   // The account service said no (error=access_denied, the right state).
-  await underWay("?error=access_denied&state=5tate");
+  await underWay("?error=access_denied&state=5tate3", "5tate3");
   ok("error=access_denied is named", await page.waitText("not completed (access_denied)"));
   ok("the homeserver typed for it is on the login screen again",
     (await page.text()).includes("typed.example.net"));
@@ -563,7 +565,7 @@ if (part("plain")) {
   ok("the login under way is taken once; the client id stays", !after.pending && after.clients !== null);
   // No answer at all (Back, or a reload on the account service's page): the login did
   // not come back, and its client id goes.
-  await underWay("");
+  await underWay("", "5tate4");
   ok("a login that did not come back is named", await page.waitText("did not come back"));
   after = await page.eval(KEPT);
   ok("and its client id is dropped from the cache", !after.pending && after.clients === null);
@@ -2054,7 +2056,9 @@ if (oauthHomeserver && part("oauth")) {
   ok("oauth: the answer (code, state) is out of the address", search === "");
   const pendingLeft = await page.eval("sessionStorage.getItem('mr.oauth.pending') === null");
   ok("oauth: the login under way is taken", pendingLeft);
-  const underWay = "localStorage.getItem('mr.oauth.under_way') === null";
+  // Its copy goes; a mark without the login's secrets stays for half an hour.
+  const underWay = `(() => { const text = localStorage.getItem('mr.oauth.under_way');
+    return text === null || Object.values(JSON.parse(text)).every((entry) => entry.pending == null); })()`;
   ok("oauth: and its copy", (await page.eval(underWay)) === true);
 
   await page.navigate(pageUrl);
