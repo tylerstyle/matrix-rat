@@ -1193,8 +1193,12 @@ async fn member_names_yielding(
     yielder: &mut archive::Yielder,
 ) -> Vec<(String, String)> {
     let members = match room.members_no_sync(RoomMemberships::JOIN).await {
-        Ok(members) => members,
+        Ok(members) => {
+            yielder.reset();
+            members
+        }
         Err(err) => {
+            yielder.reset();
             tracing::debug!(why = %logsafe::kind(&err), "could not load the room's members");
             return Vec::new();
         }
@@ -4090,9 +4094,11 @@ mod tests {
             .join("\n");
         for forbidden in [
             "TimelineFocus::",
+            "TimelineBuilder",
             "super::open(",
             "collect::open(",
             "room.timeline(",
+            ".timeline(",
             "timeline_builder",
             ".pagination(",
             ".subscribe(",
@@ -4102,6 +4108,479 @@ mod tests {
                 "archive.rs must not contain `{forbidden}`"
             );
         }
+    }
+
+    // ----- Pre-change writers (verbatim from c176815) for differential verification -----
+
+    #[allow(clippy::too_many_arguments)]
+    fn legacy_write_to<W: std::io::Write, Tz: chrono::TimeZone, I: Iterator<Item = Message>>(
+        out: W,
+        messages: impl Fn() -> I,
+        members: &[(String, String)],
+        since: Option<u64>,
+        cut: Option<Cut>,
+        room_name: &str,
+        now: &chrono::DateTime<Tz>,
+        stop: &AtomicBool,
+    ) -> std::io::Result<(W, usize)>
+    where
+        Tz::Offset: std::fmt::Display,
+    {
+        legacy_write_marked(
+            out,
+            messages,
+            members,
+            since,
+            cut,
+            room_name,
+            now,
+            stop,
+            |_| {},
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn legacy_write_marked<W: std::io::Write, Tz: chrono::TimeZone, I: Iterator<Item = Message>>(
+        out: W,
+        messages: impl Fn() -> I,
+        members: &[(String, String)],
+        since: Option<u64>,
+        cut: Option<Cut>,
+        room_name: &str,
+        now: &chrono::DateTime<Tz>,
+        stop: &AtomicBool,
+        mut before: impl FnMut(usize),
+    ) -> std::io::Result<(W, usize)>
+    where
+        Tz::Offset: std::fmt::Display,
+    {
+        let too_old = |message: &Message| {
+            since.is_some_and(|since| message.sent_at.is_none_or(|at| at < since))
+        };
+        let kept = || messages().skip_while(|message| too_old(message));
+        let (mut first, mut last) = (None, None);
+        let mut namesakes = Namesakes::default();
+        for message in kept() {
+            namesakes.learn(&message);
+            if let Some(at) = collect::entry(&message).and_then(|entry| entry.at) {
+                first = Some(first.map_or(at, |first: u64| first.min(at)));
+                last = Some(last.map_or(at, |last: u64| last.max(at)));
+            }
+        }
+        namesakes.learn_members(pairs(members));
+        let entries = || {
+            kept().enumerate().filter_map(|(at, mut message)| {
+                namesakes.mark(&mut message);
+                collect::entry(&message).map(|entry| (at, entry))
+            })
+        };
+        let given_up = || std::io::Error::other("given up");
+        let mut writer = crate::archive::Writer::new(out, now.timezone());
+        writer.header(room_name, now, first, last, cut)?;
+        for (at, entry) in entries() {
+            if stop.load(Ordering::Relaxed) {
+                return Err(given_up());
+            }
+            before(at);
+            writer.entry(&entry)?;
+        }
+        let (out, count) = writer.finish();
+        if stop.load(Ordering::Relaxed) {
+            return Err(given_up());
+        }
+        Ok((out, count))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn legacy_write<Tz: chrono::TimeZone, I: Iterator<Item = Message>>(
+        file: crate::files::NewFile,
+        messages: impl Fn() -> I,
+        members: &[(String, String)],
+        since: Option<u64>,
+        cut: Option<Cut>,
+        room_name: &str,
+        now: &chrono::DateTime<Tz>,
+        stop: &AtomicBool,
+    ) -> std::io::Result<(std::path::PathBuf, usize)>
+    where
+        Tz::Offset: std::fmt::Display,
+    {
+        let (file, count) =
+            legacy_write_to(file, messages, members, since, cut, room_name, now, stop)?;
+        Ok((file.finish()?, count))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn legacy_write_bytes<Tz: chrono::TimeZone, I: Iterator<Item = Message>>(
+        cap: usize,
+        messages: impl Fn() -> I,
+        members: &[(String, String)],
+        since: Option<u64>,
+        cut: Option<Cut>,
+        room_name: &str,
+        now: &chrono::DateTime<Tz>,
+        stop: &AtomicBool,
+    ) -> std::io::Result<(Vec<u8>, usize, Option<Cut>)>
+    where
+        Tz::Offset: std::fmt::Display,
+    {
+        use std::cell::Cell;
+
+        let mut overflowed = false;
+        let first_err = match legacy_write_to(
+            CappedVec {
+                buf: Vec::new(),
+                cap,
+                overflowed: &mut overflowed,
+            },
+            &messages,
+            members,
+            since,
+            cut,
+            room_name,
+            now,
+            stop,
+        ) {
+            Ok((out, count)) => {
+                let mut buf = out.buf;
+                buf.shrink_to_fit();
+                return Ok((buf, count, cut));
+            }
+            Err(err) => err,
+        };
+        if !overflowed {
+            return Err(first_err);
+        }
+
+        let too_old = |message: &Message| {
+            since.is_some_and(|since| message.sent_at.is_none_or(|at| at < since))
+        };
+        let kept = || messages().skip_while(|message| too_old(message));
+        let cut = Some(Cut::Size);
+        let counted = Cell::new(0usize);
+        let mut starts: Vec<(usize, usize)> = Vec::new();
+        legacy_write_marked(
+            CountWriter(&counted),
+            kept,
+            members,
+            None,
+            cut,
+            room_name,
+            now,
+            stop,
+            |at| starts.push((at, counted.get())),
+        )?;
+        let whole = counted.get();
+        let header = starts.first().map_or(whole, |&(_, offset)| offset);
+        let mut from = starts
+            .iter()
+            .skip(1)
+            .position(|&(_, offset)| header.saturating_add(whole - offset) <= cap)
+            .map_or(starts.len(), |position| position + 1);
+        let size_of = |skip: usize| -> std::io::Result<usize> {
+            let counted = Cell::new(0usize);
+            legacy_write_to(
+                CountWriter(&counted),
+                || kept().skip(skip),
+                members,
+                None,
+                cut,
+                room_name,
+                now,
+                stop,
+            )?;
+            Ok(counted.get())
+        };
+        loop {
+            let skip = starts.get(from).map_or(usize::MAX, |&(at, _)| at);
+            let size = size_of(skip)?;
+            if size <= cap {
+                let mut overflowed = false;
+                let (out, count) = legacy_write_to(
+                    CappedVec {
+                        buf: Vec::with_capacity(size),
+                        cap,
+                        overflowed: &mut overflowed,
+                    },
+                    || kept().skip(skip),
+                    members,
+                    None,
+                    cut,
+                    room_name,
+                    now,
+                    stop,
+                )?;
+                return Ok((out.buf, count, cut));
+            }
+            if from >= starts.len() {
+                return Err(std::io::Error::other("archive exceeds the browser limit"));
+            }
+            from += 1;
+        }
+    }
+
+    #[test]
+    fn slice_writers_match_pre_change_writers_byte_for_byte() {
+        use chrono::TimeZone;
+
+        let now = chrono::FixedOffset::east_opt(0)
+            .unwrap()
+            .with_ymd_and_hms(2026, 4, 15, 12, 0, 0)
+            .unwrap();
+        let day_ms = 86_400_000u64;
+        let base_ts = 1_776_000_000_000u64;
+        let members = vec![
+            ("Alice".to_owned(), "@alice1:example.org".to_owned()),
+            ("Alice".to_owned(), "@alice2:example.org".to_owned()),
+            ("Bob".to_owned(), "@bob:example.org".to_owned()),
+        ];
+
+        let mut msgs: Vec<Message> = Vec::new();
+        // Leading older message dropped by `since`, plus a newer message followed by a
+        // forged old timestamp (which must stay!).
+        for i in 0..16u64 {
+            let (sender, sender_id) = match i % 3 {
+                0 => ("Alice", "@alice1:example.org"),
+                1 => ("Alice", "@alice2:example.org"),
+                _ => ("Bob", "@bob:example.org"),
+            };
+            let ts = match i {
+                0 | 1 => base_ts - 10 * day_ms + i * 1000,
+                5 => 10_000, // forged old timestamp after newer messages
+                _ => base_ts + (i / 4) * day_ms + i * 60_000,
+            };
+            let mut m = Message {
+                id: format!("$m{i}"),
+                sender: sender.to_owned(),
+                sender_id: Some(sender_id.to_owned()),
+                sent_at: Some(ts),
+                body: format!(
+                    "Message #{i}: verifying identical Markdown bytes across slice and pre-change writers."
+                ),
+                edited: i % 4 == 0,
+                ..Message::default()
+            };
+            if i == 3 {
+                m.kind = crate::model::MsgKind::ReadMarker;
+            }
+            msgs.push(m);
+        }
+
+        let stop = AtomicBool::new(false);
+        let since = Some(base_ts - day_ms);
+
+        // 1. File writer (`write_slice` vs `legacy_write`) for multiple `Cut` values.
+        let dir = temp("writer-diff");
+        for (idx, cut) in [None, Some(Cut::Limit), Some(Cut::LoadFailed)]
+            .into_iter()
+            .enumerate()
+        {
+            let f_old = crate::files::NewFile::create(&dir, &format!("old-{idx}.md")).unwrap();
+            let f_new = crate::files::NewFile::create(&dir, &format!("new-{idx}.md")).unwrap();
+            let (p_old, c_old) = legacy_write(
+                f_old,
+                || msgs.iter().cloned(),
+                &members,
+                since,
+                cut,
+                "Writer Diff",
+                &now,
+                &stop,
+            )
+            .unwrap();
+            let (p_new, c_new) = write_slice(
+                f_new,
+                msgs.clone(),
+                &members,
+                since,
+                cut,
+                "Writer Diff",
+                &now,
+                &stop,
+            )
+            .unwrap();
+            assert_eq!(c_new, c_old, "count mismatch for cut={cut:?}");
+            assert_eq!(
+                std::fs::read(&p_new).unwrap(),
+                std::fs::read(&p_old).unwrap(),
+                "file bytes mismatch for cut={cut:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // 2. Bytes writer (`write_bytes_slice` vs `legacy_write_bytes`) both fitting and
+        //    under tight caps that trigger `Cut::Size` trimming across day boundaries.
+        let (full_old, full_c_old, full_cut_old) = legacy_write_bytes(
+            1_000_000,
+            || msgs.iter().cloned(),
+            &members,
+            since,
+            None,
+            "Writer Diff",
+            &now,
+            &stop,
+        )
+        .unwrap();
+        let (full_new, full_c_new, full_cut_new) = write_bytes_slice(
+            1_000_000,
+            msgs.clone(),
+            &members,
+            since,
+            None,
+            "Writer Diff",
+            &now,
+            &stop,
+        )
+        .unwrap();
+        assert_eq!((full_c_new, full_cut_new), (full_c_old, full_cut_old));
+        assert_eq!(full_new, full_old);
+
+        for cap in [
+            full_old.len() - 1,
+            full_old.len() * 2 / 3,
+            full_old.len() / 2,
+            550,
+        ] {
+            let old = legacy_write_bytes(
+                cap,
+                || msgs.iter().cloned(),
+                &members,
+                since,
+                None,
+                "Writer Diff",
+                &now,
+                &stop,
+            )
+            .unwrap();
+            let new = write_bytes_slice(
+                cap,
+                msgs.clone(),
+                &members,
+                since,
+                None,
+                "Writer Diff",
+                &now,
+                &stop,
+            )
+            .unwrap();
+            assert_eq!(old.2, Some(Cut::Size), "cap={cap} should trigger Cut::Size");
+            assert_eq!(new.1, old.1, "trimmed count mismatch at cap={cap}");
+            assert_eq!(new.2, old.2, "trimmed cut mismatch at cap={cap}");
+            assert_eq!(new.0, old.0, "trimmed bytes mismatch at cap={cap}");
+            assert!(new.0.len() <= cap);
+        }
+    }
+
+    /// End-to-end M3 test through `archive::archive_at`: when `/messages` fails on the
+    /// first page and the room's event cache is empty, `archive_at` returns an error and
+    /// leaves ZERO files in the target directory.
+    #[tokio::test]
+    async fn first_page_failure_empty_cache_through_archive_at_leaves_no_file() {
+        use matrix_sdk::authentication::matrix::MatrixSession;
+        use matrix_sdk::config::SyncSettings;
+        use matrix_sdk::ruma::{device_id, room_id, user_id};
+        use matrix_sdk::{AuthSession, Client, SessionMeta, SessionTokens};
+        use serde_json::json;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let (status, body) = if first_line.contains("/versions") {
+                        ("200 OK", r#"{"versions":["v1.11"]}"#.to_owned())
+                    } else if first_line.contains("/sync") {
+                        (
+                            "200 OK",
+                            json!({
+                                "next_batch": "b1",
+                                "rooms": {
+                                    "join": {
+                                        "!empty:localhost": {
+                                            "state": { "events": [] },
+                                            "timeline": {
+                                                "events": [],
+                                                "limited": false,
+                                                "prev_batch": "p1"
+                                            }
+                                        }
+                                    }
+                                }
+                            })
+                            .to_string(),
+                        )
+                    } else if first_line.contains("/messages") {
+                        (
+                            "500 Internal Server Error",
+                            r#"{"errcode":"M_UNKNOWN","error":"boom"}"#.to_owned(),
+                        )
+                    } else {
+                        ("200 OK", "{}".to_owned())
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let client = Client::builder()
+            .homeserver_url(format!("http://{addr}"))
+            .build()
+            .await
+            .unwrap();
+        client
+            .restore_session(AuthSession::Matrix(MatrixSession {
+                meta: SessionMeta {
+                    user_id: user_id!("@alice:localhost").to_owned(),
+                    device_id: device_id!("TESTDEV").to_owned(),
+                },
+                tokens: SessionTokens {
+                    access_token: "tok".to_owned(),
+                    refresh_token: None,
+                },
+            }))
+            .await
+            .unwrap();
+        client.sync_once(SyncSettings::default()).await.unwrap();
+        let room = client
+            .get_room(room_id!("!empty:localhost"))
+            .expect("synced empty room");
+
+        let dir = temp("archive-m3-empty");
+        let (_ignored_tx, ignored_rx) = watch::channel(IgnoredSet::default());
+        let (ev_tx, _ev_rx) = tokio::sync::mpsc::unbounded_channel();
+        let progress = Progress::new(&ev_tx, 1);
+        let err = archive::archive_at(
+            &room,
+            Span::Everything,
+            crate::files::SaveTo::Dir(dir.clone()),
+            "Empty".to_owned(),
+            &ignored_rx,
+            &progress,
+            chrono::Local::now(),
+        )
+        .await
+        .expect_err("empty cache after first-page failure must error through archive_at");
+        assert!(!err.to_string().is_empty());
+        assert_eq!(
+            std::fs::read_dir(&dir).unwrap().count(),
+            0,
+            "failed archive_at must leave no file on disk"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        server.abort();
     }
 
     /// Legacy `TimelineFocus::Live` archive path kept ONLY in `cfg(test)` for the
@@ -4135,7 +4614,7 @@ mod tests {
         let (saved, count, cut) = match to {
             crate::files::SaveTo::Dir(dir) => {
                 let file = crate::files::NewFile::create(&dir, &name)?;
-                let (path, count) = write(
+                let (path, count) = legacy_write(
                     file,
                     || messages_of(&items, &own, &ignored),
                     &members,
@@ -4149,7 +4628,7 @@ mod tests {
             }
             crate::files::SaveTo::Download => {
                 let cap = usize::try_from(crate::files::LARGE_FILE).unwrap_or(usize::MAX);
-                let (data, count, cut) = write_bytes(
+                let (data, count, cut) = legacy_write_bytes(
                     cap,
                     || messages_of(&items, &own, &ignored),
                     &members,
@@ -4822,11 +5301,15 @@ mod tests {
         .await
         .expect("new option A archive (plain)");
 
-        // Compare Span::Loaded BEFORE legacy Everything paginates RoomEventCache.
+        // Compare Span::Loaded BEFORE legacy Everything paginates RoomEventCache, passing
+        // non-zero `held` matching what the room currently holds, and again after one
+        // backward pagination into the live cache so multi-page `held` is also verified.
+        let held_initial = new_loaded.messages;
+        assert!(held_initial > 0 && held_initial < 100);
         let old_loaded = archive_via_legacy_timeline(
             &alice_room,
             Span::Loaded,
-            0,
+            held_initial,
             crate::files::SaveTo::Download,
             plain_name.clone(),
             &ignored_rx,
@@ -4834,16 +5317,61 @@ mod tests {
             now,
         )
         .await
-        .expect("old legacy timeline archive (Span::Loaded)");
+        .expect("old legacy timeline archive (Span::Loaded initial)");
         let new_loaded_md = markdown_bytes(&new_loaded);
         let old_loaded_md = markdown_bytes(&old_loaded);
         assert_eq!(
             new_loaded_md,
             old_loaded_md,
-            "Span::Loaded archive diverged:\n{}",
+            "Span::Loaded archive (held={held_initial}) diverged:\n{}",
             first_diff(&old_loaded_md, &new_loaded_md)
         );
-        assert!(new_loaded.messages > 0 && new_loaded.messages < 100);
+
+        // Compare `Span::Loaded` with a larger multi-page non-zero `held` (keeping an open
+        // live timeline alive so the in-memory `RoomEventCache` keeps its grown slice): the
+        // legacy path paginates to satisfy `held = 50`, and Option A's `Span::Loaded` must
+        // then produce the exact same Markdown from `RoomEventCache` without touching the
+        // server.
+        let open_tl = open(&alice_room)
+            .await
+            .expect("open live timeline to keep cache");
+        let old_loaded_more = archive_via_legacy_timeline(
+            &alice_room,
+            Span::Loaded,
+            50,
+            crate::files::SaveTo::Download,
+            plain_name.clone(),
+            &ignored_rx,
+            &progress,
+            now,
+        )
+        .await
+        .expect("old legacy timeline archive (Span::Loaded grown)");
+        let new_loaded_more = archive::archive_at(
+            &alice_room,
+            Span::Loaded,
+            crate::files::SaveTo::Download,
+            plain_name.clone(),
+            &ignored_rx,
+            &progress,
+            now,
+        )
+        .await
+        .expect("new option A archive (Span::Loaded grown)");
+        drop(open_tl);
+        let held_more = new_loaded_more.messages;
+        assert!(
+            held_more >= 50 && held_more > held_initial && held_more < 200,
+            "expected grown cache {held_more} >= 50 and > initial {held_initial}"
+        );
+        let new_loaded_more_md = markdown_bytes(&new_loaded_more);
+        let old_loaded_more_md = markdown_bytes(&old_loaded_more);
+        assert_eq!(
+            new_loaded_more_md,
+            old_loaded_more_md,
+            "Span::Loaded archive (held={held_more}) diverged:\n{}",
+            first_diff(&old_loaded_more_md, &new_loaded_more_md)
+        );
 
         let old_days = archive_via_legacy_timeline(
             &alice_room,
@@ -5552,6 +6080,217 @@ mod tests {
         assert!(
             !md.contains("*(could not be decrypted)*"),
             "archive must not leave backup-backed message as UTD:\n{md}"
+        );
+        assert!(
+            archive::last_utd_retry_attempts() >= 1,
+            "expected at least one targeted retry after backup key arrival"
+        );
+
+        let _ = dev_b.matrix_auth().logout().await;
+    }
+
+    /// Server-backed N1 test: with backups enabled, a room containing UTD events whose
+    /// session keys are NOT in the server backup stops at the ~1 s idle timeout (never
+    /// waiting 5 s per archive) and attempts ZERO decryption retries on each archive.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs a local homeserver"]
+    async fn archive_missing_backup_keys_stops_early_without_retrying() {
+        use matrix_sdk::Client;
+        use matrix_sdk::config::SyncSettings;
+        use matrix_sdk::encryption::{BackupDownloadStrategy, EncryptionSettings};
+        use matrix_sdk::ruma::api::client::room::create_room::v3::Request as CreateRoom;
+        use matrix_sdk::ruma::api::client::uiaa::{
+            AuthData, MatrixUserIdentifier, Password, UserIdentifier,
+        };
+        use matrix_sdk::ruma::events::InitialStateEvent;
+        use matrix_sdk::ruma::events::room::encryption::RoomEncryptionEventContent;
+        use matrix_sdk::ruma::events::room::message::RoomMessageEventContent;
+        use serde_json::json;
+
+        let homeserver = std::env::var("MATRIX_RAT_TEST_HOMESERVER")
+            .unwrap_or_else(|_| "http://127.0.0.1:6167".into());
+        let reg_token =
+            std::env::var("MATRIX_RAT_TEST_REG_TOKEN").unwrap_or_else(|_| "devtoken".into());
+        let suffix = format!(
+            "bkmiss_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis()
+        );
+        let username = format!("user_{suffix}");
+        let password = "pass1234";
+
+        let dev_a =
+            register_and_login_test_user(&homeserver, &username, password, &reg_token, false).await;
+        dev_a.sync_once(SyncSettings::default()).await.unwrap();
+        if let Some(info) = dev_a
+            .encryption()
+            .bootstrap_cross_signing(None)
+            .await
+            .err()
+            .and_then(|e| e.as_uiaa_response().cloned())
+        {
+            let uid = dev_a.user_id().unwrap().to_string();
+            let mut uiaa = Password::new(
+                UserIdentifier::Matrix(MatrixUserIdentifier::new(uid)),
+                password.into(),
+            );
+            uiaa.session = info.session;
+            dev_a
+                .encryption()
+                .bootstrap_cross_signing(Some(AuthData::Password(uiaa)))
+                .await
+                .expect("bootstrap cross-signing");
+        }
+        let recovery_key = dev_a
+            .encryption()
+            .recovery()
+            .enable()
+            .await
+            .expect("enable recovery + key backup");
+
+        let mut create = CreateRoom::new();
+        create.name = Some("Missing Backup Keys Room".to_owned());
+        create.initial_state = vec![
+            InitialStateEvent::with_empty_state_key(
+                RoomEncryptionEventContent::with_recommended_defaults(),
+            )
+            .to_raw_any(),
+        ];
+        let room_a = dev_a.create_room(create).await.expect("create enc room");
+        let room_id = room_a.room_id().to_owned();
+        let backed_up_body = format!("backed-up-{suffix}");
+        room_a
+            .send(RoomMessageEventContent::text_plain(&backed_up_body))
+            .await
+            .expect("send real encrypted message");
+        // Send two genuine UTD raw events whose session IDs do NOT exist in backup.
+        for i in 0..2 {
+            let utd_raw = matrix_sdk::ruma::serde::Raw::from_json(
+                serde_json::value::RawValue::from_string(
+                    json!({
+                        "algorithm": "m.megolm.v1.aes-sha2",
+                        "ciphertext": "AwgBEpACundecryptable",
+                        "device_id": "GHOSTDEV",
+                        "sender_key": "ghost_sender_key_43_chars_padded_0000000000",
+                        "session_id": format!("no-backup-session-{suffix}-{i}")
+                    })
+                    .to_string(),
+                )
+                .expect("raw utd json"),
+            );
+            let req =
+                matrix_sdk::ruma::api::client::message::send_message_event::v3::Request::new_raw(
+                    room_id.clone(),
+                    matrix_sdk::ruma::TransactionId::new(),
+                    "m.room.encrypted".into(),
+                    utd_raw,
+                );
+            dev_a.send(req).await.expect("send raw UTD");
+        }
+        dev_a
+            .encryption()
+            .backups()
+            .wait_for_steady_state()
+            .await
+            .expect("backup steady state");
+        dev_a.matrix_auth().logout().await.expect("logout A");
+        drop(dev_a);
+
+        let dev_b = Client::builder()
+            .homeserver_url(&homeserver)
+            .with_encryption_settings(EncryptionSettings {
+                backup_download_strategy: BackupDownloadStrategy::AfterDecryptionFailure,
+                ..Default::default()
+            })
+            .build()
+            .await
+            .expect("client B");
+        dev_b
+            .matrix_auth()
+            .login_username(&username, password)
+            .initial_device_display_name("backup missing device B")
+            .send()
+            .await
+            .expect("login B");
+        dev_b.sync_once(SyncSettings::default()).await.unwrap();
+        dev_b
+            .encryption()
+            .recovery()
+            .recover(&recovery_key)
+            .await
+            .expect("recover on B");
+        assert!(dev_b.encryption().backups().are_enabled().await);
+        let room_b = dev_b.get_room(&room_id).expect("room on B");
+
+        let (_tx, ignored_rx) = watch::channel(IgnoredSet::default());
+        let (ev_tx, _ev_rx) = tokio::sync::mpsc::unbounded_channel();
+        let progress = Progress::new(&ev_tx, 1);
+
+        // Archive 1: backed-up message decrypts via targeted retry (1 retry attempt),
+        // missing-key UTDs stop at the ~1 s idle timeout (well below 5 s) and are NOT retried.
+        let t1 = Instant::now();
+        let arch1 = archive::archive_at(
+            &room_b,
+            Span::Everything,
+            crate::files::SaveTo::Download,
+            "Missing Backup Keys Room".to_owned(),
+            &ignored_rx,
+            &progress,
+            chrono::Local::now(),
+        )
+        .await
+        .expect("first archive");
+        let elapsed1 = t1.elapsed();
+        let md1 = markdown_bytes(&arch1);
+        assert!(md1.contains(&backed_up_body), "{md1}");
+        assert_eq!(
+            md1.matches("*(could not be decrypted)*").count(),
+            2,
+            "{md1}"
+        );
+        assert_eq!(
+            archive::last_utd_retry_attempts(),
+            1,
+            "only the 1 arrived session may be retried, never the 2 missing-backup UTDs"
+        );
+        assert!(
+            elapsed1 < Duration::from_millis(3500),
+            "first archive waited too long ({elapsed1:?}, expected ~1 s idle stop, not 5 s)"
+        );
+
+        // Archive 2: backed-up key is now local, only the 2 missing-backup UTDs remain ->
+        // still stops at ~1 s idle (never 5 s) and attempts ZERO decryption retries.
+        let t2 = Instant::now();
+        let arch2 = archive::archive_at(
+            &room_b,
+            Span::Everything,
+            crate::files::SaveTo::Download,
+            "Missing Backup Keys Room".to_owned(),
+            &ignored_rx,
+            &progress,
+            chrono::Local::now(),
+        )
+        .await
+        .expect("second archive");
+        let elapsed2 = t2.elapsed();
+        let md2 = markdown_bytes(&arch2);
+        assert!(md2.contains(&backed_up_body), "{md2}");
+        assert_eq!(
+            md2.matches("*(could not be decrypted)*").count(),
+            2,
+            "{md2}"
+        );
+        assert_eq!(
+            archive::last_utd_retry_attempts(),
+            0,
+            "missing-backup UTDs must attempt ZERO decryption retries"
+        );
+        assert!(
+            elapsed2 < Duration::from_millis(3500),
+            "second archive waited too long ({elapsed2:?}, expected ~1 s idle stop, not 5 s)"
         );
 
         let _ = dev_b.matrix_auth().logout().await;

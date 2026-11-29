@@ -133,10 +133,67 @@ mod browser {
         local::interval(period)
     }
 
-    /// Yields to the browser's event loop via `setTimeout(0)` so painting and user input
-    /// can run between heavy synchronous steps (such as decoding thumbnails). Unlike
-    /// `sleep(Duration::ZERO)`, this always schedules a macrotask.
+    /// Yields a turn to the browser's event loop so painting and user input (such as
+    /// `Esc` cancel) can run between heavy synchronous steps.
+    ///
+    /// Prefers `scheduler.yield()` when supported, otherwise schedules an unthrottled
+    /// macrotask via `MessageChannel` (avoiding `setTimeout(0)`'s >= 1 s throttling in
+    /// hidden tabs). Falls back to `TimeoutFuture::new(0)` only if neither API exists.
     pub async fn yield_turn() {
+        use wasm_bindgen::JsCast;
+        use wasm_bindgen::closure::Closure;
+
+        if let Ok(scheduler) = js_sys::Reflect::get(&js_sys::global(), &"scheduler".into())
+            && !scheduler.is_undefined()
+            && !scheduler.is_null()
+            && let Ok(yield_val) = js_sys::Reflect::get(&scheduler, &"yield".into())
+            && let Ok(yield_fn) = yield_val.dyn_into::<js_sys::Function>()
+            && let Ok(promise_val) = yield_fn.call0(&scheduler)
+            && let Ok(promise) = promise_val.dyn_into::<js_sys::Promise>()
+        {
+            let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
+            return;
+        }
+
+        if let Ok(channel) = web_sys::MessageChannel::new() {
+            struct PortGuard {
+                port1: web_sys::MessagePort,
+                port2: web_sys::MessagePort,
+                _cb: Closure<dyn FnMut()>,
+            }
+            impl Drop for PortGuard {
+                fn drop(&mut self) {
+                    self.port1.set_onmessage(None);
+                    self.port1.close();
+                    self.port2.close();
+                }
+            }
+
+            let port1 = channel.port1();
+            let port2 = channel.port2();
+            let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+            let mut tx = Some(tx);
+            let cb = Closure::<dyn FnMut()>::new(move || {
+                if let Some(tx) = tx.take() {
+                    let _ = tx.send(());
+                }
+            });
+            port1.set_onmessage(Some(cb.as_ref().unchecked_ref()));
+            let guard = PortGuard {
+                port1,
+                port2,
+                _cb: cb,
+            };
+            if guard
+                .port2
+                .post_message(&wasm_bindgen::JsValue::UNDEFINED)
+                .is_ok()
+            {
+                let _ = rx.await;
+                return;
+            }
+        }
+
         gloo_timers::future::TimeoutFuture::new(0).await;
     }
 }

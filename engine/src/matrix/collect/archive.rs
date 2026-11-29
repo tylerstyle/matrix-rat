@@ -15,24 +15,27 @@
 //!   archive finishes or is cancelled.
 //!
 //! On `wasm32` (single-threaded browser page), work yields to the browser event loop via
-//! `Yielder` whenever [`YIELD_INTERVAL`] (~30 ms) has elapsed since the previous yield
-//! across paging, UTD decryption retries, deduplication, aggregation, profile/member
-//! loading, message conversion, and writing so progress paints and `Esc` cancellation
-//! stays responsive without counted `setTimeout(0)` storms in background tabs.
+//! `Yielder` (backed by `scheduler.yield()` or `MessageChannel`, never throttled
+//! `setTimeout(0)`) whenever [`YIELD_INTERVAL`] (~30 ms) has elapsed since the previous
+//! yield or awaited fetch across paging, UTD decryption retries, deduplication,
+//! aggregation, profile/member loading, message conversion, and writing so progress
+//! paints and `Esc` cancellation stays responsive without hidden-tab throttling stalls.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use anyhow::{Result, anyhow};
 use chrono::{DateTime, Local};
-use futures::StreamExt;
+use futures::{FutureExt, Stream, StreamExt};
 use matrix_sdk::deserialized_responses::{
     EncryptionInfo, TimelineEvent, TimelineEventKind, UnsignedDecryptionResult,
     UnsignedEventLocation,
 };
-use matrix_sdk::encryption::backups::BackupState;
 use matrix_sdk::room::MessagesOptions;
 use matrix_sdk::ruma::events::poll::start::PollKind;
 use matrix_sdk::ruma::events::poll::unstable_start::{
@@ -81,19 +84,29 @@ const PAGE_LIMIT: u32 = 100;
 const MAX_RAW_EVENTS: usize = ARCHIVE_EVENTS * 10;
 /// Maximum consecutive empty `/messages` pages with changing tokens before stopping.
 const MAX_EMPTY_PAGES: usize = 20;
-/// Maximum time to wait for server-side key backup downloads before retrying UTDs once.
+/// Maximum total time to wait after paging for per-session key backup downloads.
 const BACKUP_RETRY_BUDGET: Duration = Duration::from_secs(5);
+/// Stop waiting early if no needed room key arrives within this idle window.
+const BACKUP_IDLE_TIMEOUT: Duration = Duration::from_secs(1);
 /// Elapsed wall time between browser event-loop yields on `wasm32`.
 #[cfg(target_family = "wasm")]
 const YIELD_INTERVAL: Duration = Duration::from_millis(30);
 /// Tight-loop iteration stride between elapsed-time yield checks.
 pub(super) const YIELD_CHECK_STRIDE: usize = 64;
 
+#[cfg(test)]
+static LAST_UTD_RETRY_ATTEMPTS: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(test)]
+pub(super) fn last_utd_retry_attempts() -> usize {
+    LAST_UTD_RETRY_ATTEMPTS.load(Ordering::Relaxed)
+}
+
 /// Elapsed-time yield helper for `wasm32` (no-op on native).
 ///
-/// Yields only when [`YIELD_INTERVAL`] (~30 ms) has passed since the last yield so
-/// foreground frames stay responsive while background tabs (where `setTimeout(0)`
-/// throttles to >= 1 s) do not suffer counted-yield storms.
+/// Yields via [`rt::yield_turn`] (`scheduler.yield()` or `MessageChannel`) only when
+/// [`YIELD_INTERVAL`] (~30 ms) of synchronous work has passed since the last yield or
+/// awaited fetch.
 pub(super) struct Yielder {
     #[cfg(target_family = "wasm")]
     last: crate::time::Instant,
@@ -104,6 +117,15 @@ impl Yielder {
         Self {
             #[cfg(target_family = "wasm")]
             last: crate::time::Instant::now(),
+        }
+    }
+
+    /// Resets the synchronous work timer after an awaited fetch/I/O call that already
+    /// returned control to the event loop.
+    pub(super) fn reset(&mut self) {
+        #[cfg(target_family = "wasm")]
+        {
+            self.last = crate::time::Instant::now();
         }
     }
 
@@ -167,14 +189,36 @@ pub(super) async fn archive_at(
     let since = span.since(u64::try_from(now.timestamp_millis()).unwrap_or(0));
     let mut yielder = Yielder::new();
 
+    // Subscribe to per-session backup key arrivals BEFORE paging so `room.messages`'s
+    // `AfterDecryptionFailure` downloads (with SDK dedupe and failures cache) feed this
+    // stream directly. Skip completely when key backups are disabled.
+    let backups = room.client().encryption().backups();
+    let backup_enabled = backups.are_enabled().await;
+    yielder.reset();
+    let mut key_stream =
+        backup_enabled.then(|| Box::pin(backups.room_keys_for_room_stream(room.room_id())));
+    let mut arrived_sessions: HashSet<String> = HashSet::new();
+
     let (mut raw_events, cut) = match span {
         Span::Loaded => {
             let (events, cut, _counted) = load_cached(room, &rules, progress, &mut yielder).await?;
             (events, cut)
         }
         Span::Days(_) | Span::Everything => {
-            let fetched =
-                fetch_backward(room, &rules, ARCHIVE_EVENTS, since, progress, &mut yielder).await;
+            let fetched = fetch_backward(
+                room,
+                &rules,
+                ARCHIVE_EVENTS,
+                since,
+                progress,
+                &mut yielder,
+                || {
+                    if let Some(stream) = key_stream.as_mut() {
+                        drain_ready_keys(stream.as_mut(), &mut arrived_sessions);
+                    }
+                },
+            )
+            .await;
             resolve_fetched_or_cached(fetched, || async {
                 load_cached(room, &rules, progress, &mut yielder).await
             })
@@ -182,9 +226,16 @@ pub(super) async fn archive_at(
         }
     };
 
-    // Retry any UTD events once after waiting (bounded <= 5 s, Esc-cancellable) for
-    // server-side key backup downloads triggered during paging.
-    retry_utd_events(room, &mut raw_events, &mut yielder).await;
+    // Wait (bounded <= 5 s, early stop once all UTD sessions arrived or after ~1 s idle,
+    // Esc-cancellable) and retry ONLY UTD events whose session key actually arrived.
+    retry_utd_events(
+        room,
+        &mut raw_events,
+        key_stream.as_mut().map(Pin::as_mut),
+        &mut arrived_sessions,
+        &mut yielder,
+    )
+    .await;
 
     // Aggregate raw events into compact items, yielding by elapsed time on wasm, then drop
     // `raw_events` before profile loading and Markdown rendering.
@@ -315,73 +366,195 @@ where
     }
 }
 
-/// Retries decryption once for any UTD events in `events` after giving server-side key
-/// backup a bounded window (<= [`BACKUP_RETRY_BUDGET`]) to download this room's keys.
-/// Because all `.await` points run inside the collector task, cancelling via `Esc`
-/// aborts the wait immediately.
-async fn retry_utd_events(room: &Room, events: &mut [TimelineEvent], yielder: &mut Yielder) {
-    let utd_indices: Vec<usize> = events
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, ev)| ev.kind.is_utd().then_some(idx))
-        .collect();
-    if utd_indices.is_empty() {
+fn utd_session_id(ev: &TimelineEvent) -> Option<String> {
+    if let TimelineEventKind::UnableToDecrypt { utd_info, .. } = &ev.kind
+        && let Some(id) = &utd_info.session_id
+    {
+        return Some(id.clone());
+    }
+    #[derive(serde::Deserialize)]
+    struct Content {
+        session_id: Option<String>,
+    }
+    ev.kind
+        .raw()
+        .get_field::<Content>("content")
+        .ok()
+        .flatten()
+        .and_then(|c| c.session_id)
+}
+
+fn record_room_keys(
+    map: BTreeMap<String, BTreeSet<String>>,
+    arrived: &mut HashSet<String>,
+) -> usize {
+    let mut added = 0usize;
+    for sessions in map.into_values() {
+        for sid in sessions {
+            if arrived.insert(sid) {
+                added += 1;
+            }
+        }
+    }
+    added
+}
+
+fn drain_ready_keys<S, E>(mut stream: Pin<&mut S>, arrived: &mut HashSet<String>) -> usize
+where
+    S: Stream<Item = Result<BTreeMap<String, BTreeSet<String>>, E>>,
+{
+    let mut added = 0usize;
+    while let Some(item) = stream.as_mut().next().now_or_never() {
+        match item {
+            Some(Ok(map)) => added += record_room_keys(map, arrived),
+            Some(Err(_)) => {}
+            None => break,
+        }
+    }
+    added
+}
+
+/// Waits on `stream` for per-session room keys matching `needed_sessions`, capped at
+/// `max_wait` total and stopping early as soon as every needed session has arrived or no
+/// needed session arrives for `idle_wait`. Yields between rapid stream bursts and honours
+/// task cancellation (`Esc`) at every `.await`.
+async fn wait_for_backup_keys<S, E>(
+    mut stream: Pin<&mut S>,
+    needed_sessions: &HashSet<String>,
+    arrived: &mut HashSet<String>,
+    max_wait: Duration,
+    idle_wait: Duration,
+    yielder: &mut Yielder,
+) where
+    S: Stream<Item = Result<BTreeMap<String, BTreeSet<String>>, E>>,
+{
+    if needed_sessions.is_empty() {
+        return;
+    }
+    let _ = drain_ready_keys(stream.as_mut(), arrived);
+    let all_arrived =
+        |arrived: &HashSet<String>| needed_sessions.iter().all(|sid| arrived.contains(sid));
+    if all_arrived(arrived) {
         return;
     }
 
     let started = crate::time::Instant::now();
-    let backups = room.client().encryption().backups();
-
-    if matches!(
-        backups.state(),
-        BackupState::Enabling | BackupState::Resuming
-    ) {
-        let remaining = BACKUP_RETRY_BUDGET.saturating_sub(started.elapsed());
-        if !remaining.is_zero() {
-            let states = backups.state_stream();
-            futures::pin_mut!(states);
-            let _ = rt::timeout(remaining, async {
-                while let Some(Ok(state)) = states.next().await {
-                    if matches!(
-                        state,
-                        BackupState::Enabled | BackupState::Disabling | BackupState::Unknown
-                    ) {
-                        break;
-                    }
-                }
-            })
-            .await;
+    let mut last_activity = started;
+    loop {
+        if all_arrived(arrived) {
+            break;
         }
-    }
-
-    if backups.are_enabled().await {
-        let remaining = BACKUP_RETRY_BUDGET.saturating_sub(started.elapsed());
-        if !remaining.is_zero() {
-            match rt::timeout(
-                remaining,
-                backups.download_room_keys_for_room(room.room_id()),
-            )
-            .await
-            {
-                Ok(Ok(())) => {}
-                Ok(Err(err)) => {
-                    tracing::debug!(
-                        why = %logsafe::kind(&err),
-                        "archive: could not download room keys from backup"
-                    );
+        let total_rem = max_wait.saturating_sub(started.elapsed());
+        let idle_rem = idle_wait.saturating_sub(last_activity.elapsed());
+        let step = total_rem.min(idle_rem);
+        if step.is_zero() {
+            break;
+        }
+        let before_await = crate::time::Instant::now();
+        match rt::timeout(step, stream.as_mut().next()).await {
+            Ok(Some(Ok(map))) => {
+                if before_await.elapsed() >= Duration::from_millis(1) {
+                    yielder.reset();
+                } else {
+                    yielder.maybe_yield().await;
                 }
-                Err(_) => {
-                    tracing::debug!("archive: timed out waiting for backup room keys");
+                let before_needed = needed_sessions
+                    .iter()
+                    .filter(|sid| arrived.contains(*sid))
+                    .count();
+                let _ = record_room_keys(map, arrived);
+                let after_needed = needed_sessions
+                    .iter()
+                    .filter(|sid| arrived.contains(*sid))
+                    .count();
+                if after_needed > before_needed {
+                    last_activity = crate::time::Instant::now();
                 }
+            }
+            Ok(Some(Err(_lagged))) => {
+                if before_await.elapsed() >= Duration::from_millis(1) {
+                    yielder.reset();
+                } else {
+                    yielder.maybe_yield().await;
+                }
+            }
+            Ok(None) | Err(_) => {
+                yielder.reset();
+                break;
             }
         }
     }
+}
 
-    for (step, idx) in utd_indices.into_iter().enumerate() {
+/// Selects the indices of UTD events whose `session_id` is in `arrived_sessions`.
+fn utd_indices_to_retry(
+    events: &[TimelineEvent],
+    arrived_sessions: &HashSet<String>,
+) -> Vec<usize> {
+    if arrived_sessions.is_empty() {
+        return Vec::new();
+    }
+    events
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, ev)| {
+            if !ev.kind.is_utd() {
+                return None;
+            }
+            let sid = utd_session_id(ev)?;
+            arrived_sessions.contains(&sid).then_some(idx)
+        })
+        .collect()
+}
+
+/// Retries decryption ONLY for UTD events in `events` whose Megolm session key arrived on
+/// the room's backup key stream (triggered per-session by `AfterDecryptionFailure` during
+/// paging). Skipped completely when key backups are disabled (`key_stream` is `None`).
+async fn retry_utd_events<S, E>(
+    room: &Room,
+    events: &mut [TimelineEvent],
+    key_stream: Option<Pin<&mut S>>,
+    arrived_sessions: &mut HashSet<String>,
+    yielder: &mut Yielder,
+) where
+    S: Stream<Item = Result<BTreeMap<String, BTreeSet<String>>, E>>,
+{
+    #[cfg(test)]
+    LAST_UTD_RETRY_ATTEMPTS.store(0, Ordering::Relaxed);
+
+    let Some(key_stream) = key_stream else {
+        return;
+    };
+
+    let needed_sessions: HashSet<String> = events
+        .iter()
+        .filter(|ev| ev.kind.is_utd())
+        .filter_map(utd_session_id)
+        .collect();
+    if needed_sessions.is_empty() {
+        return;
+    }
+
+    wait_for_backup_keys(
+        key_stream,
+        &needed_sessions,
+        arrived_sessions,
+        BACKUP_RETRY_BUDGET,
+        BACKUP_IDLE_TIMEOUT,
+        yielder,
+    )
+    .await;
+
+    let to_retry = utd_indices_to_retry(events, arrived_sessions);
+    for (step, idx) in to_retry.into_iter().enumerate() {
         if step > 0 && step.is_multiple_of(YIELD_CHECK_STRIDE) {
             yielder.maybe_yield().await;
         }
-        if let Some(decrypted) = try_decrypt_utd(room, &events[idx]).await {
+        #[cfg(test)]
+        LAST_UTD_RETRY_ATTEMPTS.fetch_add(1, Ordering::Relaxed);
+        let decrypted = try_decrypt_utd(room, &events[idx]).await;
+        yielder.reset();
+        if let Some(decrypted) = decrypted {
             events[idx] = decrypted;
         }
     }
@@ -419,12 +592,15 @@ async fn load_cached(
     yielder: &mut Yielder,
 ) -> Result<(Vec<TimelineEvent>, Option<Cut>, usize)> {
     let Some((cache, _drops)) = super::super::cache::room(room).await else {
+        yielder.reset();
         return Err(anyhow!("could not read the room's loaded messages"));
     };
+    yielder.reset();
     let events = cache
         .events()
         .await
         .map_err(|_| anyhow!("could not read the room's loaded messages"))?;
+    yielder.reset();
     let (kept, cut, counted) = cap_cached_events(events, rules, ARCHIVE_EVENTS, yielder).await;
     progress.tell(counted);
     yielder.maybe_yield().await;
@@ -494,13 +670,17 @@ async fn fetch_backward(
     since: Option<u64>,
     progress: &Progress<'_>,
     yielder: &mut Yielder,
+    mut on_page: impl FnMut(),
 ) -> PagedBackward {
     page_backward_from(
         rules,
         most,
         since,
         yielder,
-        |loaded| progress.tell(loaded),
+        |loaded| {
+            on_page();
+            progress.tell(loaded);
+        },
         |from, limit| async move {
             let mut options = MessagesOptions::backward();
             options.limit = UInt::from(limit);
@@ -551,7 +731,9 @@ where
 
     let cut = loop {
         on_progress(counted_ts.len());
-        let Some(page) = fetch_page(from.clone(), PAGE_LIMIT).await else {
+        let fetched = fetch_page(from.clone(), PAGE_LIMIT).await;
+        yielder.reset();
+        let Some(page) = fetched else {
             if pages_fetched == 0 {
                 first_page_failed = true;
             }
@@ -691,10 +873,15 @@ async fn load_profiles(
     }
     let mut profiles = HashMap::with_capacity(unique.len());
     for uid in unique {
+        let before = crate::time::Instant::now();
         if let Some(profile) = Profile::load(room, &uid).await {
             profiles.insert(uid, profile);
         }
-        yielder.maybe_yield().await;
+        if before.elapsed() >= Duration::from_millis(1) {
+            yielder.reset();
+        } else {
+            yielder.maybe_yield().await;
+        }
     }
     profiles
 }
@@ -716,9 +903,41 @@ struct StoredEdit {
     encryption_info: Option<Arc<EncryptionInfo>>,
 }
 
+/// Already-validated standalone edits for a single target event, indexed both by
+/// chronological sequence (for O(log N) winning-edit lookup) and by event ID (for
+/// O(1)+O(log N) redaction without linear scans).
+#[derive(Default)]
+struct ValidEdits {
+    by_seq: BTreeMap<usize, StoredEdit>,
+    seq_by_id: HashMap<OwnedEventId, usize>,
+}
+
+impl ValidEdits {
+    fn insert(&mut self, seq: usize, edit: StoredEdit) {
+        let id = edit.event_id.clone();
+        if let Some(old_seq) = self.seq_by_id.insert(id, seq) {
+            self.by_seq.remove(&old_seq);
+        }
+        self.by_seq.insert(seq, edit);
+    }
+
+    fn remove_by_id(&mut self, event_id: &OwnedEventId) -> bool {
+        if let Some(seq) = self.seq_by_id.remove(event_id) {
+            self.by_seq.remove(&seq);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn latest(&self) -> Option<&StoredEdit> {
+        self.by_seq.last_key_value().map(|(_, edit)| edit)
+    }
+}
+
 #[derive(Clone)]
 struct StoredReaction {
-    event_id: OwnedEventId,
+    seq: usize,
     key: String,
     sender: OwnedUserId,
 }
@@ -730,18 +949,13 @@ enum AggRefKind {
     PollResponse,
 }
 
-type PollResponseRecord = (
-    OwnedEventId,
-    OwnedUserId,
-    MilliSecondsSinceUnixEpoch,
-    Vec<String>,
-);
+type PollResponseRecord = (OwnedUserId, MilliSecondsSinceUnixEpoch, Vec<String>);
 
 #[derive(Clone)]
 struct AggPoll {
     poll_start: UnstablePollStartContentBlock,
     fallback_text: Option<String>,
-    responses: Vec<PollResponseRecord>,
+    responses: HashMap<OwnedEventId, PollResponseRecord>,
     end_time: Option<MilliSecondsSinceUnixEpoch>,
     has_been_edited: bool,
 }
@@ -751,7 +965,7 @@ impl AggPoll {
         Self {
             poll_start,
             fallback_text,
-            responses: Vec::new(),
+            responses: HashMap::new(),
             end_time: None,
             has_been_edited: false,
         }
@@ -807,8 +1021,9 @@ struct AggItem {
     unedited_kind: Option<Box<AggKind>>,
     in_reply_to: Option<OwnedEventId>,
     edited: bool,
-    /// Active reactions in first-seen key order (`Vec` + `swap_remove` mirrors `IndexMap`).
-    reactions: Vec<(String, Vec<OwnedUserId>)>,
+    /// Active reactions keyed by emoji/key -> `(first_seen_seq, unique_senders)` so inserts
+    /// and redactions stay O(1) while preserving first-seen key order on conversion.
+    reactions: HashMap<String, (usize, HashSet<OwnedUserId>)>,
     /// User who deleted this event (from `unsigned.redacted_because.sender` or a live
     /// `m.room.redaction` event), so namesake disambiguation learns their ID as before.
     redacted_by: Option<OwnedUserId>,
@@ -836,7 +1051,7 @@ impl AggItem {
             unedited_kind: None,
             in_reply_to: None,
             edited: false,
-            reactions: Vec::new(),
+            reactions: HashMap::new(),
             redacted_by: None,
             thread_summary: None,
         }
@@ -881,27 +1096,24 @@ impl AggItem {
         }
     }
 
-    fn add_reaction(&mut self, key: &str, sender: &OwnedUserId) {
+    fn add_reaction(&mut self, key: &str, sender: &OwnedUserId, seq: usize) {
         if matches!(self.kind, AggKind::Redacted) {
             return;
         }
-        if let Some((_, senders)) = self.reactions.iter_mut().find(|(k, _)| k == key) {
-            if !senders.iter().any(|s| s == sender) {
-                senders.push(sender.clone());
-            }
+        if let Some((_, senders)) = self.reactions.get_mut(key) {
+            senders.insert(sender.clone());
         } else {
-            self.reactions.push((key.to_owned(), vec![sender.clone()]));
+            let mut senders = HashSet::with_capacity(1);
+            senders.insert(sender.clone());
+            self.reactions.insert(key.to_owned(), (seq, senders));
         }
     }
 
     fn remove_reaction(&mut self, key: &str, sender: &UserId) {
-        if let Some(pos) = self.reactions.iter().position(|(k, _)| k == key) {
-            let senders = &mut self.reactions[pos].1;
-            if let Some(s_pos) = senders.iter().position(|s| s == sender) {
-                senders.swap_remove(s_pos);
-            }
+        if let Some((_, senders)) = self.reactions.get_mut(key) {
+            senders.remove(sender);
             if senders.is_empty() {
-                self.reactions.swap_remove(pos);
+                self.reactions.remove(key);
             }
         }
     }
@@ -937,6 +1149,8 @@ impl AggItem {
 struct Aggregated {
     items: Vec<AggItem>,
     index_by_id: HashMap<OwnedEventId, usize>,
+    #[cfg(test)]
+    agg_ops: usize,
 }
 
 /// Deduplicates `raw_events` by `event_id` keeping the first copy's position and preferring
@@ -1012,20 +1226,33 @@ async fn aggregate_events_with(
 
     let mut items: Vec<AggItem> = Vec::with_capacity(raw_events.len());
     let mut index_by_id: HashMap<OwnedEventId, usize> = HashMap::with_capacity(raw_events.len());
-    // Pending edits whose target event has not arrived yet; validated once when target arrives.
-    let mut pending_edits: HashMap<OwnedEventId, Vec<StoredEdit>> = HashMap::new();
-    // Already-validated standalone edits whose target event is in `items`.
-    let mut valid_edits: HashMap<OwnedEventId, Vec<StoredEdit>> = HashMap::new();
+    // Pending edits whose target event has not arrived yet, keyed by edit event ID for
+    // O(1) redaction; validated once when target arrives.
+    let mut pending_edits: HashMap<OwnedEventId, HashMap<OwnedEventId, (usize, StoredEdit)>> =
+        HashMap::new();
+    // Already-validated standalone edits whose target event is in `items`, indexed by
+    // chronological sequence and event ID.
+    let mut valid_edits: HashMap<OwnedEventId, ValidEdits> = HashMap::new();
     // Already-validated bundled edit per target event.
     let mut valid_bundled_edits: HashMap<OwnedEventId, StoredEdit> = HashMap::new();
-    let mut reactions_by_target: HashMap<OwnedEventId, Vec<StoredReaction>> = HashMap::new();
+    // Active reaction events keyed by target event ID -> reaction event ID for O(1) redaction.
+    let mut reactions_by_target: HashMap<OwnedEventId, HashMap<OwnedEventId, StoredReaction>> =
+        HashMap::new();
+    // Reference count of active reaction events per `(target_id, key, sender)` so removing
+    // one duplicate reaction never scans the target's other reactions.
+    let mut reaction_counts: HashMap<(OwnedEventId, String, OwnedUserId), usize> = HashMap::new();
     let mut agg_target: HashMap<OwnedEventId, (OwnedEventId, AggRefKind)> = HashMap::new();
     let mut redacted_ids: HashSet<OwnedEventId> = HashSet::new();
     let mut redacted_by: HashMap<OwnedEventId, OwnedUserId> = HashMap::new();
-    let mut pending_poll_responses: HashMap<OwnedEventId, Vec<PollResponseRecord>> = HashMap::new();
+    let mut pending_poll_responses: HashMap<
+        OwnedEventId,
+        HashMap<OwnedEventId, PollResponseRecord>,
+    > = HashMap::new();
     let mut pending_poll_ends: HashMap<OwnedEventId, MilliSecondsSinceUnixEpoch> = HashMap::new();
     let mut pending_threads: HashMap<OwnedEventId, Vec<(OwnedUserId, Option<String>)>> =
         HashMap::new();
+    #[cfg(test)]
+    let mut agg_ops = 0usize;
 
     for (step, ev) in raw_events.into_iter().enumerate() {
         if step > 0 && step.is_multiple_of(YIELD_CHECK_STRIDE) {
@@ -1087,8 +1314,10 @@ async fn aggregate_events_with(
             if redacted_ids.contains(&event_id) {
                 item.redact(redacted_by.get(&event_id).cloned());
             } else if let Some(rxns) = reactions_by_target.get(&event_id) {
-                for r in rxns {
-                    item.add_reaction(&r.key, &r.sender);
+                let mut ordered: Vec<&StoredReaction> = rxns.values().collect();
+                ordered.sort_unstable_by_key(|r| r.seq);
+                for r in ordered {
+                    item.add_reaction(&r.key, &r.sender, r.seq);
                 }
             }
             items.push(item);
@@ -1103,57 +1332,74 @@ async fn aggregate_events_with(
                         .entry(target_id.clone())
                         .or_insert_with(|| sender.clone());
                     if let Some((parent_id, ref_kind)) = agg_target.remove(&target_id) {
+                        #[cfg(test)]
+                        {
+                            agg_ops += 1;
+                        }
                         match ref_kind {
                             AggRefKind::Reaction => {
-                                let mut removed_rxn = None;
-                                if let Some(list) = reactions_by_target.get_mut(&parent_id)
-                                    && let Some(pos) =
-                                        list.iter().position(|r| r.event_id == target_id)
-                                {
-                                    removed_rxn = Some(list.remove(pos));
-                                }
-                                if let (Some(rxn), Some(&parent_idx)) =
-                                    (removed_rxn, index_by_id.get(&parent_id))
-                                {
-                                    let still_has =
-                                        reactions_by_target.get(&parent_id).is_some_and(|list| {
-                                            list.iter()
-                                                .any(|r| r.key == rxn.key && r.sender == rxn.sender)
-                                        });
-                                    if !still_has {
+                                let removed_rxn = reactions_by_target
+                                    .get_mut(&parent_id)
+                                    .and_then(|map| map.remove(&target_id));
+                                if let Some(rxn) = removed_rxn {
+                                    let count_key =
+                                        (parent_id.clone(), rxn.key.clone(), rxn.sender.clone());
+                                    let remaining = match reaction_counts.get_mut(&count_key) {
+                                        Some(c) if *c > 1 => {
+                                            *c -= 1;
+                                            *c
+                                        }
+                                        Some(_) => {
+                                            reaction_counts.remove(&count_key);
+                                            0
+                                        }
+                                        None => 0,
+                                    };
+                                    if remaining == 0
+                                        && let Some(&parent_idx) = index_by_id.get(&parent_id)
+                                    {
                                         items[parent_idx].remove_reaction(&rxn.key, &rxn.sender);
                                     }
                                 }
                             }
                             AggRefKind::Edit => {
-                                if let Some(list) = pending_edits.get_mut(&parent_id) {
-                                    list.retain(|e| e.event_id != target_id);
+                                if let Some(pending) = pending_edits.get_mut(&parent_id) {
+                                    pending.remove(&target_id);
                                 }
-                                if let Some(list) = valid_edits.get_mut(&parent_id) {
-                                    list.retain(|e| e.event_id != target_id);
-                                }
-                                if valid_bundled_edits
+                                let prev_latest_id = valid_edits
                                     .get(&parent_id)
-                                    .is_some_and(|b| b.event_id == target_id)
-                                {
+                                    .and_then(ValidEdits::latest)
+                                    .map(|e| e.event_id.clone());
+                                let removed_valid = valid_edits
+                                    .get_mut(&parent_id)
+                                    .is_some_and(|e| e.remove_by_id(&target_id));
+                                let removed_bundled = valid_bundled_edits
+                                    .get(&parent_id)
+                                    .is_some_and(|b| b.event_id == target_id);
+                                if removed_bundled {
                                     valid_bundled_edits.remove(&parent_id);
                                 }
-                                if let Some(&parent_idx) = index_by_id.get(&parent_id) {
+                                let winner_changed = removed_bundled
+                                    || (removed_valid
+                                        && prev_latest_id.as_ref() == Some(&target_id));
+                                if winner_changed
+                                    && let Some(&parent_idx) = index_by_id.get(&parent_id)
+                                {
                                     apply_winning_edit(
                                         &mut items[parent_idx],
-                                        valid_edits
-                                            .get(&parent_id)
-                                            .map(Vec::as_slice)
-                                            .unwrap_or(&[]),
+                                        valid_edits.get(&parent_id).and_then(ValidEdits::latest),
                                         valid_bundled_edits.get(&parent_id),
                                     );
                                 }
                             }
                             AggRefKind::PollResponse => {
+                                if let Some(pending) = pending_poll_responses.get_mut(&parent_id) {
+                                    pending.remove(&target_id);
+                                }
                                 if let Some(&parent_idx) = index_by_id.get(&parent_id)
                                     && let AggKind::Poll(poll) = &mut items[parent_idx].kind
                                 {
-                                    poll.responses.retain(|(id, _, _, _)| id != &target_id);
+                                    poll.responses.remove(&target_id);
                                 }
                             }
                         }
@@ -1210,20 +1456,33 @@ async fn aggregate_events_with(
                         let target_id = c.relates_to.event_id;
                         let key = c.relates_to.key;
                         if !redacted_ids.contains(&event_id) {
+                            #[cfg(test)]
+                            {
+                                agg_ops += 1;
+                            }
                             agg_target.insert(
                                 event_id.clone(),
                                 (target_id.clone(), AggRefKind::Reaction),
                             );
-                            reactions_by_target
+                            let inserted = reactions_by_target
                                 .entry(target_id.clone())
                                 .or_default()
-                                .push(StoredReaction {
+                                .insert(
                                     event_id,
-                                    key: key.clone(),
-                                    sender: sender.clone(),
-                                });
+                                    StoredReaction {
+                                        seq: step,
+                                        key: key.clone(),
+                                        sender: sender.clone(),
+                                    },
+                                )
+                                .is_none();
+                            if inserted {
+                                *reaction_counts
+                                    .entry((target_id.clone(), key.clone(), sender.clone()))
+                                    .or_insert(0) += 1;
+                            }
                             if let Some(&idx) = index_by_id.get(&target_id) {
-                                items[idx].add_reaction(&key, &sender);
+                                items[idx].add_reaction(&key, &sender, step);
                             }
                         }
                     }
@@ -1234,6 +1493,10 @@ async fn aggregate_events_with(
                     }) => {
                         let target_id = re.event_id;
                         if !redacted_ids.contains(&event_id) {
+                            #[cfg(test)]
+                            {
+                                agg_ops += 1;
+                            }
                             let stored = StoredEdit {
                                 event_id: event_id.clone(),
                                 timestamp,
@@ -1248,16 +1511,22 @@ async fn aggregate_events_with(
                                     agg_target
                                         .insert(event_id, (target_id.clone(), AggRefKind::Edit));
                                     let entry = valid_edits.entry(target_id.clone()).or_default();
-                                    entry.push(stored);
+                                    entry.insert(step, stored);
                                     apply_winning_edit(
                                         &mut items[idx],
-                                        entry.as_slice(),
+                                        entry.latest(),
                                         valid_bundled_edits.get(&target_id),
                                     );
                                 }
                             } else {
-                                agg_target.insert(event_id, (target_id.clone(), AggRefKind::Edit));
-                                pending_edits.entry(target_id).or_default().push(stored);
+                                agg_target.insert(
+                                    event_id.clone(),
+                                    (target_id.clone(), AggRefKind::Edit),
+                                );
+                                pending_edits
+                                    .entry(target_id)
+                                    .or_default()
+                                    .insert(event_id, (step, stored));
                             }
                         }
                     }
@@ -1267,6 +1536,10 @@ async fn aggregate_events_with(
                     ) => {
                         let target_id = re.relates_to.event_id;
                         if !redacted_ids.contains(&event_id) {
+                            #[cfg(test)]
+                            {
+                                agg_ops += 1;
+                            }
                             let stored = StoredEdit {
                                 event_id: event_id.clone(),
                                 timestamp,
@@ -1281,16 +1554,22 @@ async fn aggregate_events_with(
                                     agg_target
                                         .insert(event_id, (target_id.clone(), AggRefKind::Edit));
                                     let entry = valid_edits.entry(target_id.clone()).or_default();
-                                    entry.push(stored);
+                                    entry.insert(step, stored);
                                     apply_winning_edit(
                                         &mut items[idx],
-                                        entry.as_slice(),
+                                        entry.latest(),
                                         valid_bundled_edits.get(&target_id),
                                     );
                                 }
                             } else {
-                                agg_target.insert(event_id, (target_id.clone(), AggRefKind::Edit));
-                                pending_edits.entry(target_id).or_default().push(stored);
+                                agg_target.insert(
+                                    event_id.clone(),
+                                    (target_id.clone(), AggRefKind::Edit),
+                                );
+                                pending_edits
+                                    .entry(target_id)
+                                    .or_default()
+                                    .insert(event_id, (step, stored));
                             }
                         }
                     }
@@ -1298,20 +1577,24 @@ async fn aggregate_events_with(
                     AnyMessageLikeEventContent::UnstablePollResponse(c) => {
                         let target_id = c.relates_to.event_id;
                         if !redacted_ids.contains(&event_id) {
+                            #[cfg(test)]
+                            {
+                                agg_ops += 1;
+                            }
                             agg_target.insert(
                                 event_id.clone(),
                                 (target_id.clone(), AggRefKind::PollResponse),
                             );
-                            let resp = (event_id, sender, timestamp, c.poll_response.answers);
+                            let resp = (sender, timestamp, c.poll_response.answers);
                             if let Some(&idx) = index_by_id.get(&target_id) {
                                 if let AggKind::Poll(poll) = &mut items[idx].kind {
-                                    poll.responses.push(resp);
+                                    poll.responses.insert(event_id, resp);
                                 }
                             } else {
                                 pending_poll_responses
                                     .entry(target_id)
                                     .or_default()
-                                    .push(resp);
+                                    .insert(event_id, resp);
                             }
                         }
                     }
@@ -1666,7 +1949,12 @@ async fn aggregate_events_with(
         }
     }
 
-    Aggregated { items, index_by_id }
+    Aggregated {
+        items,
+        index_by_id,
+        #[cfg(test)]
+        agg_ops,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1676,9 +1964,9 @@ async fn apply_pending_on_insert(
     bundled: Option<StoredEdit>,
     redacted_ids: &HashSet<OwnedEventId>,
     redacted_by: &HashMap<OwnedEventId, OwnedUserId>,
-    reactions_by_target: &HashMap<OwnedEventId, Vec<StoredReaction>>,
-    pending_edits: &mut HashMap<OwnedEventId, Vec<StoredEdit>>,
-    valid_edits: &mut HashMap<OwnedEventId, Vec<StoredEdit>>,
+    reactions_by_target: &HashMap<OwnedEventId, HashMap<OwnedEventId, StoredReaction>>,
+    pending_edits: &mut HashMap<OwnedEventId, HashMap<OwnedEventId, (usize, StoredEdit)>>,
+    valid_edits: &mut HashMap<OwnedEventId, ValidEdits>,
     valid_bundled_edits: &mut HashMap<OwnedEventId, StoredEdit>,
     agg_target: &mut HashMap<OwnedEventId, (OwnedEventId, AggRefKind)>,
     pending_threads: &mut HashMap<OwnedEventId, Vec<(OwnedUserId, Option<String>)>>,
@@ -1696,25 +1984,29 @@ async fn apply_pending_on_insert(
         return;
     }
     if let Some(rxns) = reactions_by_target.get(event_id) {
-        for r in rxns {
-            item.add_reaction(&r.key, &r.sender);
+        let mut ordered: Vec<&StoredReaction> = rxns.values().collect();
+        ordered.sort_unstable_by_key(|r| r.seq);
+        for r in ordered {
+            item.add_reaction(&r.key, &r.sender, r.seq);
         }
     }
     if let Some(pending) = pending_edits.remove(event_id) {
+        let mut ordered: Vec<(usize, StoredEdit)> = pending.into_values().collect();
+        ordered.sort_unstable_by_key(|(seq, _)| *seq);
         let mut accepted = Vec::new();
-        for (i, edit) in pending.into_iter().enumerate() {
+        for (i, (seq, edit)) in ordered.into_iter().enumerate() {
             if i > 0 && i.is_multiple_of(YIELD_CHECK_STRIDE) {
                 yielder.maybe_yield().await;
             }
             if !redacted_ids.contains(&edit.event_id) && validate_edit(item, &edit) {
-                accepted.push(edit);
+                accepted.push((seq, edit));
             }
         }
         if !accepted.is_empty() {
-            valid_edits
-                .entry(event_id.clone())
-                .or_default()
-                .extend(accepted);
+            let entry = valid_edits.entry(event_id.clone()).or_default();
+            for (seq, edit) in accepted {
+                entry.insert(seq, edit);
+            }
         }
     }
     if let Some(bundled) = bundled
@@ -1726,10 +2018,10 @@ async fn apply_pending_on_insert(
             .or_insert((event_id.clone(), AggRefKind::Edit));
         valid_bundled_edits.insert(event_id.clone(), bundled);
     }
-    let edits = valid_edits.get(event_id).map(Vec::as_slice).unwrap_or(&[]);
+    let best_standalone = valid_edits.get(event_id).and_then(ValidEdits::latest);
     let bundled = valid_bundled_edits.get(event_id);
-    if !edits.is_empty() || bundled.is_some() {
-        apply_winning_edit(item, edits, bundled);
+    if best_standalone.is_some() || bundled.is_some() {
+        apply_winning_edit(item, best_standalone, bundled);
     }
 }
 
@@ -1737,7 +2029,7 @@ async fn apply_pending_on_insert(
 /// cleanly to `unedited_kind` when all edits were redacted.
 fn apply_winning_edit(
     item: &mut AggItem,
-    valid_standalone: &[StoredEdit],
+    best_standalone: Option<&StoredEdit>,
     valid_bundled: Option<&StoredEdit>,
 ) {
     if matches!(item.kind, AggKind::Redacted) {
@@ -1758,7 +2050,6 @@ fn apply_winning_edit(
         item.edited = false;
     }
 
-    let best_standalone = valid_standalone.last();
     let winner = match (best_standalone, valid_bundled) {
         (Some(s), Some(b)) => {
             if b.timestamp > s.timestamp {
@@ -2025,12 +2316,17 @@ fn convert_agg_item(
     };
 
     if item.is_msg_like() {
-        message.reactions = item
+        let mut sorted: Vec<(&String, usize, &HashSet<OwnedUserId>)> = item
             .reactions
             .iter()
-            .filter_map(|(key, senders)| {
+            .map(|(key, (seq, senders))| (key, *seq, senders))
+            .collect();
+        sorted.sort_unstable_by_key(|&(_, seq, _)| seq);
+        message.reactions = sorted
+            .into_iter()
+            .filter_map(|(key, _, senders)| {
                 let count = senders.iter().filter(|u| !ignored.contains(*u)).count() as u32;
-                let ours = senders.iter().any(|u| u == own);
+                let ours = senders.contains(own);
                 (count > 0).then(|| Reaction {
                     key: key.clone(),
                     count,
@@ -2227,8 +2523,8 @@ fn convert_agg_item(
             let compiled = compile_unstable_poll_results(
                 &poll.poll_start,
                 poll.responses
-                    .iter()
-                    .map(|(_, sender, ts, answers)| PollResponseData {
+                    .values()
+                    .map(|(sender, ts, answers)| PollResponseData {
                         sender,
                         origin_server_ts: *ts,
                         selections: answers,
@@ -3187,24 +3483,239 @@ mod tests {
         assert_eq!(cut, Some(Cut::LoadFailed));
         assert_eq!(evs.len(), 1);
 
-        // Case B: local cache is empty -> returns Err and leaves no file in target dir.
+        // Case B: local cache is empty -> returns Err (end-to-end "no file written" through
+        // `archive_at` is covered in `collect::tests::first_page_failure_empty_cache_through_archive_at_leaves_no_file`).
         let failed2 =
             page_backward_from(&r, 100, None, &mut yielder, |_| {}, |_, _| async { None }).await;
-        let dir = std::env::temp_dir().join(format!("mr-archive-m3-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let file = crate::files::NewFile::create(&dir, "room.md").unwrap();
         let err = resolve_fetched_or_cached(failed2, || async { Ok((Vec::new(), None, 0)) })
             .await
             .expect_err("empty cache after first-page failure must error");
-        drop(file);
         assert!(!err.to_string().is_empty());
+    }
+
+    #[tokio::test]
+    async fn reaction_and_edit_redaction_floods_run_linearly() {
+        const N: usize = 25_000;
+        let own = user_id!("@alice:example.org");
+        let ignored = HashSet::new();
+        let profiles = HashMap::new();
+        let now = Local::now();
+        let mut yielder = Yielder::new();
+
+        // 1. 25,000 reactions + 25,000 redactions (same key + unique keys) on one target.
+        let mut rxn_events = Vec::with_capacity(2 * N + 2);
+        rxn_events.push(plain_ev(msg_json(
+            "$target",
+            "@alice:example.org",
+            AT,
+            "flood target",
+        )));
+        for i in 0..N {
+            let key = if i % 2 == 0 {
+                "👍".to_owned()
+            } else {
+                format!("k{i}")
+            };
+            rxn_events.push(plain_ev(json!({
+                "type": "m.reaction",
+                "event_id": format!("$r_{i}"),
+                "sender": format!("@u{i}:example.org"),
+                "origin_server_ts": AT + 1 + i as u64,
+                "content": { "m.relates_to": { "rel_type": "m.annotation", "event_id": "$target", "key": key } }
+            })));
+        }
+        // Keep one surviving reaction after all N redactions.
+        rxn_events.push(plain_ev(json!({
+            "type": "m.reaction",
+            "event_id": "$r_keep",
+            "sender": "@bob:example.org",
+            "origin_server_ts": AT + 1 + N as u64,
+            "content": { "m.relates_to": { "rel_type": "m.annotation", "event_id": "$target", "key": "⭐" } }
+        })));
+        for i in 0..N {
+            rxn_events.push(plain_ev(json!({
+                "type": "m.room.redaction",
+                "event_id": format!("$red_r_{i}"),
+                "sender": format!("@u{i}:example.org"),
+                "origin_server_ts": AT + 2 + (N + i) as u64,
+                "redacts": format!("$r_{i}"),
+                "content": { "redacts": format!("$r_{i}") }
+            })));
+        }
+
+        let agg = aggregate_events(rxn_events, &rules(), &mut yielder).await;
         assert_eq!(
-            std::fs::read_dir(&dir).unwrap().count(),
-            0,
-            "failed archive must leave no file on disk"
+            agg.agg_ops,
+            2 * N + 1,
+            "expected strictly O(1) work per reaction/redaction (2*N+1={}), got {}",
+            2 * N + 1,
+            agg.agg_ops
         );
-        let _ = std::fs::remove_dir_all(&dir);
+        let msgs = build_messages(&agg, &profiles, own, &ignored, &now, &mut yielder).await;
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].reactions.len(), 1);
+        assert_eq!(msgs[0].reactions[0].key, "⭐");
+        assert_eq!(msgs[0].reactions[0].count, 1);
+
+        // 2. 25,000 valid edits + 25,000 redactions (reverse order so every redaction
+        //    removes the current winning edit) on one target.
+        let mut edit_events = Vec::with_capacity(2 * N + 2);
+        edit_events.push(plain_ev(msg_json(
+            "$m_edit",
+            "@alice:example.org",
+            AT,
+            "original body",
+        )));
+        edit_events.push(plain_ev(json!({
+            "type": "m.room.message",
+            "event_id": "$e_keep",
+            "sender": "@alice:example.org",
+            "origin_server_ts": AT + 1,
+            "content": {
+                "msgtype": "m.text",
+                "body": "* surviving edit",
+                "m.new_content": { "msgtype": "m.text", "body": "surviving edit" },
+                "m.relates_to": { "rel_type": "m.replace", "event_id": "$m_edit" }
+            }
+        })));
+        for i in 0..N {
+            edit_events.push(plain_ev(json!({
+                "type": "m.room.message",
+                "event_id": format!("$e_{i}"),
+                "sender": "@alice:example.org",
+                "origin_server_ts": AT + 2 + i as u64,
+                "content": {
+                    "msgtype": "m.text",
+                    "body": format!("* v{i}"),
+                    "m.new_content": { "msgtype": "m.text", "body": format!("v{i}") },
+                    "m.relates_to": { "rel_type": "m.replace", "event_id": "$m_edit" }
+                }
+            })));
+        }
+        for i in (0..N).rev() {
+            edit_events.push(plain_ev(json!({
+                "type": "m.room.redaction",
+                "event_id": format!("$red_e_{i}"),
+                "sender": "@alice:example.org",
+                "origin_server_ts": AT + 2 + (N + (N - 1 - i)) as u64,
+                "redacts": format!("$e_{i}"),
+                "content": { "redacts": format!("$e_{i}") }
+            })));
+        }
+
+        let mut checks = 0usize;
+        let agg_edits = aggregate_events_with(edit_events, &rules(), &mut yielder, |orig, edit| {
+            checks += 1;
+            default_edit_valid(orig, edit)
+        })
+        .await;
+        assert_eq!(checks, N + 1);
+        assert_eq!(
+            agg_edits.agg_ops,
+            2 * N + 1,
+            "expected strictly linear edit+redaction work (2*N+1={}), got {}",
+            2 * N + 1,
+            agg_edits.agg_ops
+        );
+        let msgs = build_messages(&agg_edits, &profiles, own, &ignored, &now, &mut yielder).await;
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].body, "surviving edit");
+        assert!(msgs[0].edited);
+    }
+
+    #[tokio::test]
+    async fn wait_for_backup_keys_stops_early_and_retries_only_arrived_sessions() {
+        let mut yielder = Yielder::new();
+        let make_utd = |id: &str, sid: &str| {
+            let raw: Raw<AnySyncTimelineEvent> = serde_json::from_value(json!({
+                "type": "m.room.encrypted",
+                "event_id": id,
+                "sender": "@bob:example.org",
+                "origin_server_ts": AT,
+                "content": {
+                    "algorithm": "m.megolm.v1.aes-sha2",
+                    "ciphertext": "abc",
+                    "sender_key": "k",
+                    "device_id": "D",
+                    "session_id": sid
+                }
+            }))
+            .unwrap();
+            TimelineEvent::from_utd(
+                raw,
+                UnableToDecryptInfo {
+                    session_id: Some(sid.to_owned()),
+                    reason: UnableToDecryptReason::MissingMegolmSession {
+                        withheld_code: None,
+                    },
+                },
+            )
+        };
+
+        // 1. Missing keys: stops at idle_wait (far below max_wait) and retries 0 UTDs.
+        let (_tx1, mut rx1) = tokio::sync::mpsc::unbounded_channel::<
+            Result<BTreeMap<String, BTreeSet<String>>, ()>,
+        >();
+        let stream1 = futures::stream::poll_fn(move |cx| rx1.poll_recv(cx));
+        futures::pin_mut!(stream1);
+        let needed1: HashSet<String> = ["missing-sess".to_owned()].into_iter().collect();
+        let mut arrived1 = HashSet::new();
+        let t0 = crate::time::Instant::now();
+        wait_for_backup_keys(
+            stream1,
+            &needed1,
+            &mut arrived1,
+            Duration::from_secs(5),
+            Duration::from_millis(80),
+            &mut yielder,
+        )
+        .await;
+        let elapsed1 = t0.elapsed();
+        assert!(
+            elapsed1 < Duration::from_millis(800),
+            "missing key must stop at idle_wait, not 5 s (took {elapsed1:?})"
+        );
+        assert!(arrived1.is_empty());
+        let evs = vec![
+            make_utd("$u1", "missing-sess"),
+            make_utd("$u2", "arrived-sess"),
+        ];
+        assert!(utd_indices_to_retry(&evs, &arrived1).is_empty());
+
+        // 2. Arrived key: stops immediately once needed session arrives (well before idle_wait)
+        //    and selects ONLY the UTD whose session arrived.
+        let (tx2, mut rx2) = tokio::sync::mpsc::unbounded_channel::<
+            Result<BTreeMap<String, BTreeSet<String>>, ()>,
+        >();
+        let stream2 = futures::stream::poll_fn(move |cx| rx2.poll_recv(cx));
+        futures::pin_mut!(stream2);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let _ = tx2.send(Err(())); // simulate Lagged error without crashing
+            let mut m = BTreeMap::new();
+            m.insert(
+                "sender_key".to_owned(),
+                ["arrived-sess".to_owned()].into_iter().collect(),
+            );
+            let _ = tx2.send(Ok(m));
+        });
+        let needed2: HashSet<String> = ["arrived-sess".to_owned()].into_iter().collect();
+        let mut arrived2 = HashSet::new();
+        let t1 = crate::time::Instant::now();
+        wait_for_backup_keys(
+            stream2,
+            &needed2,
+            &mut arrived2,
+            Duration::from_secs(5),
+            Duration::from_secs(1),
+            &mut yielder,
+        )
+        .await;
+        assert!(
+            t1.elapsed() < Duration::from_millis(400),
+            "must stop immediately once all needed sessions arrive"
+        );
+        assert_eq!(utd_indices_to_retry(&evs, &arrived2), vec![1]);
     }
 
     #[tokio::test]
