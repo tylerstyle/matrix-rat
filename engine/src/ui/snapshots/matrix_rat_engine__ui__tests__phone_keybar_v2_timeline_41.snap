@@ -20,8 +20,8 @@ expression: tl_view
 "│  Shipping a TUI client on top of it  ┃│"
 "│  this week 🐀                        ┃│" Hidden by multi-width symbols: [(14, " ")]
 "╰ carol is typing… ─────────────────────╯"
-"Esc Tab Ctrl Alt  ←   ↑   ↓   →        ☰" Hidden by multi-width symbols: [(40, " ")]
+"Pst  Esc Tab Ctrl Alt  ←   ↑   ↓   →   ☰" Hidden by multi-width symbols: [(40, " ")]
 "╭ 3 Message ────────────────────╮        "
-"│ Click here or press Alt 📎 🙂 │    ➤   " Hidden by multi-width symbols: [(27, " "), (30, " ")]
+"│ Tap to write            📎 🙂 │    ➤   " Hidden by multi-width symbols: [(27, " "), (30, " ")]
 "╰───────────────────────────────╯        "
 " ● demo data  ☰ rooms       F3 rat-dark " Hidden by multi-width symbols: [(15, " ")]

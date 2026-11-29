@@ -3,11 +3,12 @@ source: engine/src/ui/mod.rs
 expression: rec_36_view
 ---
 " ☰ Rooms B ² D ⁵ O ¹²              " Hidden by multi-width symbols: [(2, " ")]
-"╭ 2 #rust ─────────────────────────╮"
-"│╭ Unlock encrypted history ──────╮│"
+"╭╭ Unlock encrypted history ──────╮╮"
 "││                                ││"
 "││ This is a new device. Enter    ││"
 "││ your recovery key (or          ││"
+"││ passphrase) so it can read     ││"
+"││ your encrypted messages.       ││"
 "││                                ││"
 "││ Recovery key ________________  ││"
 "││                                ││"
@@ -17,7 +18,6 @@ expression: rec_36_view
 "││                                ││"
 "││                                ││"
 "│╰────── Enter unlock · Esc later ╯│"
-"│  Shipping a TUI client on top of┃│"
 "│  it this week 🐀                ┃│" Hidden by multi-width symbols: [(17, " ")]
 "╰ carol is typing… ────────────────╯"
 "Pst Esc Tab Ctrl Alt  ←  ↑  ↓  →   ≡"

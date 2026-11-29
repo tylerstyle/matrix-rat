@@ -1058,9 +1058,20 @@ pub fn wrap(rich: &Rich, max: usize) -> Vec<WrappedRow> {
                         }
                         used = ww;
                     } else {
+                        // Grouped token wider than the row: fall back to its individual parts
+                        // (so a fitting word moves whole to a fresh row instead of splitting
+                        // on the current row; only a bare overlong word splits by grapheme).
                         for (text, format, is_emote) in parts {
-                            if is_emote {
-                                if used + emote_width > room && used > 0 {
+                            let pw = if is_emote { emote_width } else { width(text) };
+                            if used + pw <= room {
+                                push(&mut row, text, format);
+                                used += pw;
+                            } else if pw <= room {
+                                next_row(&mut row, &mut rows, &mut used);
+                                push(&mut row, text, format);
+                                used = pw;
+                            } else if is_emote {
+                                if used > 0 {
                                     next_row(&mut row, &mut rows, &mut used);
                                 }
                                 push(&mut row, text, format);
@@ -1606,5 +1617,27 @@ mod tests {
             ),
             ["No, it is native in the homeserver", "now."]
         );
+    }
+
+    #[test]
+    fn wrap_overlong_grouped_word_plus_punct_falls_back_to_parts() {
+        // Word fits exact row width (11) but word + `.` is 12 > 11.
+        assert_eq!(
+            rows("see abcdefghijk. x", 11),
+            ["see", "abcdefghijk", ". x"]
+        );
+        assert_eq!(
+            rows("see <strong>abcdefghijk</strong>. x", 11),
+            ["see", "abcdefghijk", ". x"]
+        );
+        assert_eq!(rows("abcdefghijk. x", 11), ["abcdefghijk", ". x"]);
+        assert_eq!(rows("abcdefghij?! x", 11), ["abcdefghij?", "! x"]);
+        assert_eq!(
+            rows("see abcdefghij?! x", 11),
+            ["see", "abcdefghij?", "! x"]
+        );
+        // Bare overlong word (12 > 11): unchanged grapheme-split behaviour.
+        assert_eq!(rows("see abcdefghijkl", 11), ["see abcdefg", "hijkl"]);
+        assert_eq!(rows("abcdefghijkl", 11), ["abcdefghijk", "l"]);
     }
 }

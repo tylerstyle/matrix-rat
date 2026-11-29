@@ -270,14 +270,16 @@ impl App {
         self.focused_text().is_some()
     }
 
-    /// Whether the composer itself has something to send right now (draft text, waiting
-    /// files when not editing, or an active recording in an open room).
+    /// Whether the composer itself has something to send right now (draft text or waiting
+    /// files when not editing, in an open room, and not blocked by an active or saving
+    /// recording).
     pub fn composer_submit_enabled(&self) -> bool {
+        if self.room().is_none() || self.recording_here().is_some() {
+            return false;
+        }
         let has_files = !matches!(self.compose_mode, super::ComposeMode::Edit(_))
             && !self.attachments().is_empty();
-        let has_recording = self.recording_here().is_some();
-        self.room().is_some()
-            && (!self.composer.text().trim().is_empty() || has_files || has_recording)
+        !self.composer.text().trim().is_empty() || has_files
     }
 
     /// Whether the phone Send block beside the message box can submit right now (no
@@ -351,7 +353,7 @@ impl App {
     /// Records the active text target and pushes `OsRequest::ReadClipboard`.
     pub(super) fn request_clipboard_paste(&mut self) {
         if let Some(target) = self.current_paste_target() {
-            self.pending_paste = Some(target);
+            self.pending_pastes.push_back(target);
             self.os_requests.push(super::OsRequest::ReadClipboard);
         }
     }

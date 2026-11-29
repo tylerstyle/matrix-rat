@@ -68,6 +68,11 @@ const POPUP_MIN_HEIGHT: u16 = 6;
 /// make room for a popup above the phone key bar.
 const COMPOSER_MIN_HEIGHT: u16 = 3;
 
+/// Whether the phone key bar (and its companion composer Send block) is shown on `screen`.
+pub(super) fn show_keybar(app: &App, screen: Rect) -> bool {
+    app.key_bar && screen.height >= status::height(app, screen.width, screen.height) + 3
+}
+
 pub fn draw(frame: &mut Frame, app: &mut App) {
     app.hits.clear();
     app.images.begin_frame();
@@ -91,7 +96,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     let narrow = one_pane(app, area.width);
     let chat_visible = !app.chat_closed() && (!narrow || app.focus != Pane::Sidebar);
     let status_h = status::height(app, area.width, area.height);
-    let show_keybar = app.key_bar && area.height >= status_h + 3;
+    let show_keybar = show_keybar(app, area);
     let chat_width = if narrow {
         area.width
     } else {
@@ -103,7 +108,13 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     };
     let chat_fits_keybar = if show_keybar && chat_visible {
         let main_h = area.height.saturating_sub(status_h);
-        let bar_h = rooms_bar::height(app, narrow, Rect::new(0, 0, chat_width, main_h));
+        let bar_h = rooms_bar::height(
+            app,
+            narrow,
+            Rect::new(0, 0, chat_width, main_h),
+            show_keybar,
+            show_keybar,
+        );
         // While a non-anchored popup is open on a phone screen, shrink the composer to its
         // 1-text-row minimum first; if the space left above the key bar is still too small
         // for the popup (e.g. landscape + Gboard ~ 100x8), fall back to placing the key
@@ -172,7 +183,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         nochat::draw(frame, app, area);
     } else if let Some(area) = chat_area {
         // With the room list out of sight, the first line is the way back to it.
-        let bar = rooms_bar::height(app, narrow, area);
+        let bar = rooms_bar::height(app, narrow, area, show_keybar, chat_fits_keybar);
         let [bar_area, area] =
             Layout::vertical([Constraint::Length(bar), Constraint::Fill(1)]).areas(area);
         if bar > 0 {
@@ -2700,12 +2711,23 @@ mod tests {
             comp_app.composer.text()
         );
 
-        // Item 6: tapping empty space on the key bar row never closes Help.
+        // Item 6: tapping empty space or dimmed Paste on the key bar row never closes Help.
         let mut help_app = App::demo();
         help_app.set_platform(crate::platform::Platform::Browser);
         help_app.set_key_bar(true);
         help_app.help_open = true;
+        // At 41 cols, tapping the inert dimmed Pst on the left must be Overlay and not close Help.
         let _ = render(&mut help_app, 41, 23);
+        let esc_r41 = help_app
+            .hits
+            .rect_of(HitId::KeyBar(BarKey::Esc))
+            .expect("esc key rect");
+        assert_eq!(help_app.hits.at(0, esc_r41.y), Some(HitId::Overlay));
+        click(&mut help_app, 0, esc_r41.y);
+        assert!(help_app.help_open);
+        // At 48 cols (wider than the 42-col full bar), tapping empty space between → and ☰
+        // must also be Overlay and never close Help.
+        let _ = render(&mut help_app, 48, 23);
         let right_rect = help_app
             .hits
             .rect_of(HitId::KeyBar(BarKey::Right))
@@ -3351,5 +3373,242 @@ mod tests {
                 "Down moved to line 2 at {width}"
             );
         }
+    }
+
+    #[test]
+    fn phone_round4_dimmed_paste_placeholders_paste_queue_and_dynamic_popups() {
+        use std::sync::Arc;
+
+        use crate::files::{Picked, Source};
+        use crate::input::{MouseButton, MouseEvent, MouseEventKind, ShellCommand};
+        use crate::keybar::BarKey;
+        use crate::manage::{NewPopup, Stage};
+        use crate::modal::{LoginForm, Modal, RecoveryForm, ReportForm, Setting};
+        use crate::ui::hit::HitId;
+
+        let click = |app: &mut App, col: u16, row: u16| {
+            app.on_event(InputEvent::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: col,
+                row,
+                modifiers: KeyModifiers::NONE,
+            }));
+        };
+        let make_phone = || {
+            let mut app = App::demo();
+            app.set_platform(crate::platform::Platform::Browser);
+            app.set_key_bar(true);
+            app
+        };
+
+        // Item 3: dimmed Paste on Timeline focus is drawn at the exact same x as enabled
+        // Paste, leaves Esc..☰ unshifted, and tapping it is completely inert (HitId::Overlay,
+        // no clipboard read, no toast).
+        let mut comp = make_phone();
+        let _ = render(&mut comp, 41, 23);
+        let paste_rect_enabled = comp.hits.rect_of(HitId::KeyBar(BarKey::Paste)).unwrap();
+        let esc_rect_enabled = comp.hits.rect_of(HitId::KeyBar(BarKey::Esc)).unwrap();
+
+        let mut tl = make_phone();
+        tl.focus = Pane::Timeline;
+        let tl_view = render(&mut tl, 41, 23);
+        assert!(
+            tl_view.contains("Pst  Esc"),
+            "dimmed Pst must be drawn:\n{tl_view}"
+        );
+        assert_eq!(
+            tl.hits.rect_of(HitId::KeyBar(BarKey::Esc)),
+            Some(esc_rect_enabled),
+            "Esc hit rect must stay identical when Paste dims"
+        );
+        assert!(tl.hits.rect_of(HitId::KeyBar(BarKey::Paste)).is_none());
+        assert_eq!(
+            tl.hits.at(paste_rect_enabled.x, paste_rect_enabled.y),
+            Some(HitId::Overlay)
+        );
+        click(&mut tl, paste_rect_enabled.x, paste_rect_enabled.y);
+        assert!(tl.take_os_requests().is_empty());
+        assert!(tl.toast.is_none());
+
+        // Item 5 & Item 9: empty "" clipboard paste consumes pending target and toasts
+        // "The clipboard is empty"; double-tapping Paste on the same field allows both
+        // reads to paste cleanly; tapping Paste on Password -> switching to Username ->
+        // tapping Paste on Username cancels the first read and pastes the second.
+        let mut p_app = make_phone();
+        p_app.modal = Some(Modal::Recovery(RecoveryForm::default()));
+        p_app.on_event(InputEvent::Shell(ShellCommand::Paste));
+        let _ = p_app.take_os_requests();
+        p_app.on_clipboard_paste(String::new());
+        assert_eq!(
+            p_app.toast.as_ref().map(|(t, _)| t.as_str()),
+            Some("The clipboard is empty")
+        );
+        // Tap Paste twice on Recovery before either promise resolves.
+        p_app.on_event(InputEvent::Shell(ShellCommand::Paste));
+        p_app.on_event(InputEvent::Shell(ShellCommand::Paste));
+        assert_eq!(
+            p_app.take_os_requests(),
+            vec![
+                crate::app::OsRequest::ReadClipboard,
+                crate::app::OsRequest::ReadClipboard,
+            ]
+        );
+        p_app.toast = None;
+        p_app.on_clipboard_paste("EsTx 1111 ".into());
+        assert!(p_app.toast.is_none());
+        p_app.on_clipboard_paste("2222".into());
+        assert!(p_app.toast.is_none());
+        assert_eq!(p_app.text_focus().unwrap().text(), "EsTx 11112222");
+
+        // Tap on Password -> move to Username -> tap on Username: read 1 cancels, read 2 pastes.
+        let mut login = make_phone();
+        let mut form = LoginForm::new(None);
+        form.focus = 2; // Password
+        login.modal = Some(Modal::Login(form));
+        login.on_event(InputEvent::Shell(ShellCommand::Paste));
+        login.on_event(key(KeyCode::BackTab)); // Username
+        login.on_event(InputEvent::Shell(ShellCommand::Paste));
+        let _ = login.take_os_requests();
+        login.on_clipboard_paste("pw-secret".into());
+        assert_eq!(
+            login.toast.as_ref().map(|(t, _)| t.as_str()),
+            Some("Paste cancelled: another field is active")
+        );
+        assert!(login.text_focus().unwrap().text().is_empty());
+        login.toast = None;
+        login.on_clipboard_paste("alice".into());
+        assert!(login.toast.is_none());
+        assert_eq!(login.text_focus().unwrap().text(), "alice");
+
+        // Item 6: phone placeholders at 36 & 41 cols (unfocused "Tap to write", with files
+        // "Add a caption", in thread "Reply in thread…") plus terminal truncation with `…`.
+        for width in [36u16, 41] {
+            let mut unfocused = make_phone();
+            unfocused.focus = Pane::Timeline;
+            let v_unf = render(&mut unfocused, width, 23);
+            assert!(v_unf.contains("Tap to write"), "{width}:\n{v_unf}");
+            assert!(!v_unf.contains("Alt-3"), "{width}:\n{v_unf}");
+            insta::assert_snapshot!(format!("phone_placeholder_unfocused_{width}"), v_unf);
+
+            let mut with_file = make_phone();
+            with_file.on_files(vec![Picked::Read(Source::Bytes {
+                name: "photo.png".into(),
+                mime: "image/png".into(),
+                data: Arc::from(&b"png"[..]),
+            })]);
+            let v_file = render(&mut with_file, width, 23);
+            assert!(v_file.contains("Add a caption"), "{width}:\n{v_file}");
+            assert!(!v_file.contains("press Enter"), "{width}:\n{v_file}");
+            insta::assert_snapshot!(format!("phone_placeholder_files_{width}"), v_file);
+
+            let mut in_thread = make_phone();
+            let _ = render(&mut in_thread, width, 23);
+            in_thread.perform(Action::SelectOlder);
+            in_thread.perform(Action::OpenThread);
+            assert!(in_thread.thread_open(), "demo message should open a thread");
+            in_thread.perform(Action::Focus(Pane::Composer));
+            let v_thr = render(&mut in_thread, width, 23);
+            assert!(v_thr.contains("Reply in thread…"), "{width}:\n{v_thr}");
+            insta::assert_snapshot!(format!("phone_placeholder_thread_{width}"), v_thr);
+        }
+        // Terminal narrow unfocused composer truncates placeholder with `…` (never mid-word bare cut).
+        let mut narrow_term = App::demo();
+        narrow_term.focus = Pane::Timeline;
+        let term_v = render(&mut narrow_term, 30, 15);
+        assert!(
+            term_v.contains("Click here or press…") || term_v.contains('…'),
+            "narrow terminal placeholder must truncate with ellipsis:\n{term_v}"
+        );
+
+        // Item 10: Unlock encrypted history wraps its full explanation at 36 & 41 cols
+        // and lets the explanation give way first on short screens; the same holds for
+        // Report, Join/Invite/Direct, Settings hint, and Login.
+        for width in [36u16, 41] {
+            let mut rec = make_phone();
+            rec.modal = Some(Modal::Recovery(RecoveryForm::default()));
+            let rec_v = render(&mut rec, width, 23);
+            assert!(
+                rec_v.contains("your encrypted messages."),
+                "full recovery explanation must be visible at {width} cols:\n{rec_v}"
+            );
+            assert!(rec_v.contains("Recovery key"));
+            assert!(rec_v.contains("Unlock") && rec_v.contains("Later"));
+            insta::assert_snapshot!(format!("phone_unlock_dialog_{width}"), rec_v);
+        }
+
+        // Short screen: explanation gives way first while Recovery key field & buttons remain.
+        let mut short_rec = make_phone();
+        let rform = RecoveryForm {
+            error: Some("Wrong recovery key".into()),
+            ..RecoveryForm::default()
+        };
+        short_rec.modal = Some(Modal::Recovery(rform));
+        let short_rec_v = render(&mut short_rec, 36, 12);
+        assert!(short_rec_v.contains("Recovery key"), "{short_rec_v}");
+        assert!(short_rec_v.contains("Unlock"), "{short_rec_v}");
+        assert!(short_rec_v.contains("Wrong recovery key"), "{short_rec_v}");
+
+        // Report message with long sender name wraps fully on 36 cols and preserves controls on short screen.
+        let mut rep = make_phone();
+        rep.modal = Some(Modal::Report(ReportForm::new(
+            "!r:example.org".into(),
+            "$e".into(),
+            Some("@a_very_long_matrix_username:example.org".into()),
+            "@a_very_long_matrix_username:example.org".into(),
+            false,
+        )));
+        let rep_v = render(&mut rep, 36, 23);
+        assert!(
+            rep_v.contains("administrators."),
+            "full report prompt must wrap at 36 cols:\n{rep_v}"
+        );
+        assert!(rep_v.contains("Reason") && rep_v.contains("Send report"));
+        let rep_short = render(&mut rep, 36, 12);
+        assert!(
+            rep_short.contains("Reason") && rep_short.contains("Send report"),
+            "{rep_short}"
+        );
+
+        // Join / Direct chat (one_field) wraps full hint at 36 cols and keeps input + button on short screen.
+        let mut direct = make_phone();
+        direct.modal = Some(Modal::New(Box::new(NewPopup::new(Stage::Direct))));
+        let direct_v = render(&mut direct, 36, 23);
+        assert!(
+            direct_v.contains("existing chat is opened."),
+            "full Direct hint must wrap at 36 cols:\n{direct_v}"
+        );
+        assert!(direct_v.contains("User ID") && direct_v.contains("Start chat"));
+        let direct_short = render(&mut direct, 36, 12);
+        assert!(
+            direct_short.contains("User ID") && direct_short.contains("Start chat"),
+            "{direct_short}"
+        );
+
+        // Settings hint at 36 cols wraps to > 2 lines without clipping the end of the hint.
+        let mut settings = make_phone();
+        settings.notification_permission = crate::notify::NotificationPermission::Unavailable;
+        settings.perform(Action::OpenSettings);
+        if let Some(Modal::Settings(menu)) = &mut settings.modal {
+            menu.selected = Setting::ALL
+                .iter()
+                .position(|&s| s == Setting::Notifications)
+                .unwrap();
+        }
+        let settings_v = render(&mut settings, 36, 23);
+        assert!(
+            settings_v.contains("add the app to the Home") && settings_v.contains("Screen)."),
+            "full wrapped settings hint must be visible at 36 cols:\n{settings_v}"
+        );
+
+        // Login with LOGOUT_OFFER grows to show the full warning on 36x25.
+        let mut login_warn = make_phone();
+        let mut lform = LoginForm::new(None);
+        lform.logout_offered = true;
+        login_warn.modal = Some(Modal::Login(lform));
+        let login_v = render(&mut login_warn, 36, 25);
+        assert!(
+            login_v.contains("listed on your account."),
+            "full logout offer must wrap at 36 cols:\n{login_v}"
+        );
     }
 }

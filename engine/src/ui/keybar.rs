@@ -6,16 +6,17 @@
 //! above the status line on views without a composer (room list, login, no chat, or tiny
 //! landscape screens).
 //!
-//! Order left to right: optional `Paste` (when a text target is focused, far left away
-//! from the right-hand Send block), a 2-cell safety gap before `Esc Tab Ctrl Alt`, the
-//! four arrow keys (each 3 cells wide with 1 blank cell between neighbours), and `☰`
-//! anchored at the right edge. There is no Submit key on the phone bar: the composer uses
-//! its dedicated Send block, one-line/secret fields submit on soft-keyboard Enter, and
-//! dialogs keep their own buttons.
+//! Order left to right: `Paste` (far left away from the right-hand Send block; dimmed
+//! and inert when no text target is focused so the remaining keys never shift horizontally
+//! on focus changes), a 2-cell safety gap before `Esc Tab Ctrl Alt`, the four arrow keys
+//! (each 3 cells wide with 1 blank cell between neighbours), and `☰` anchored at the right
+//! edge. There is no Submit key on the phone bar: the composer uses its dedicated Send
+//! block, one-line/secret fields submit on soft-keyboard Enter, and dialogs keep their own
+//! buttons.
 
 use ratatui::Frame;
 use ratatui::layout::Rect;
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
 use super::hit::HitId;
@@ -36,12 +37,45 @@ struct PlacedKey {
     x: u16,
     w: u16,
     style: Style,
+    interactive: bool,
 }
 
-fn key_style(theme: &Theme, key: BarKey, latch: crate::keybar::ModifierLatch) -> Style {
+/// Dimmed style for the inert `Paste` key when no text target is focused: matches the
+/// other key-bar chips' surface background where present, avoids `fg == bg` in every
+/// theme (including `terminal`, 256-colour, and `NO_COLOR`), and carries `Modifier::DIM`.
+pub(super) fn disabled_paste_style(theme: &Theme) -> Style {
+    let base = theme.style(Role::Reaction);
+    if let Some(bg) = base.bg.filter(|&c| c != Color::Reset) {
+        let fg = theme
+            .style(Role::Muted)
+            .fg
+            .filter(|&c| c != bg && c != Color::Reset)
+            .or_else(|| theme.style(Role::Text).fg.filter(|&c| c != bg))
+            .unwrap_or(Color::Reset);
+        Style::new().fg(fg).bg(bg).add_modifier(Modifier::DIM)
+    } else if base.add_modifier.contains(Modifier::REVERSED) {
+        Style::new().add_modifier(Modifier::REVERSED | Modifier::DIM)
+    } else {
+        let text_bg = theme.style(Role::Text).bg;
+        let fg = theme
+            .style(Role::Muted)
+            .fg
+            .filter(|&c| Some(c) != text_bg)
+            .unwrap_or(Color::Reset);
+        Style::new().fg(fg).add_modifier(Modifier::DIM)
+    }
+}
+
+fn key_style(
+    theme: &Theme,
+    key: BarKey,
+    latch: crate::keybar::ModifierLatch,
+    paste_enabled: bool,
+) -> Style {
     match key {
         BarKey::Ctrl => modifier_style(theme, latch.ctrl),
         BarKey::Alt => modifier_style(theme, latch.alt),
+        BarKey::Paste if !paste_enabled => disabled_paste_style(theme),
         BarKey::Paste
         | BarKey::Esc
         | BarKey::Tab
@@ -75,25 +109,30 @@ fn arrow_text(key: BarKey, arrow_w: usize) -> String {
 
 /// Computes horizontal placement for all visible keys inside `area` (`width` columns).
 ///
-/// Full layout width (with `Paste`):
+/// The layout and shrink cascade always assume `Paste` is present so keys never shift
+/// horizontally when a text target gains or loses focus (`paste_enabled` affects only
+/// `Paste`'s style and interactivity).
+///
+/// Full layout width:
 /// - `Paste` (5) + 2-cell gap + `Esc Tab Ctrl Alt` (16) + 1-cell gap + 4×3-cell arrows
-///   with 1-cell gaps (15) + 1-cell gap + `☰` (2) = **42 columns** (**35 columns** without
-///   `Paste`).
+///   with 1-cell gaps (15) + 1-cell gap + `☰` (2) = **42 columns**.
 ///
 /// When `area.width` is narrower, shrinks strictly in this order and stops as soon as it
 /// fits:
 /// 1. `Paste` -> `Pst` (5 -> 3 cells; kicks in at `<= 41` cols -> 40 cols).
-/// 2. `☰` (2 cells) -> `≡` (1 cell; kicks in at `<= 39` cols with Paste -> 39 cols, or
-///    `<= 34` cols without Paste -> 34 cols).
-/// 3. `Paste`–`Esc` gap 2 -> 1 cell (kicks in at `<= 38` cols with Paste -> 38 cols).
+/// 2. `☰` (2 cells) -> `≡` (1 cell; kicks in at `<= 39` cols -> 39 cols).
+/// 3. `Paste`–`Esc` gap 2 -> 1 cell (kicks in at `<= 38` cols -> 38 cols).
 /// 4. Arrow chips 3 -> 2 cells, keeping 1 blank cell between neighbouring arrows (kicks
-///    in at `<= 37` cols with Paste -> 34 cols, or `<= 33` cols without Paste -> 30 cols).
+///    in at `<= 37` cols -> 34 cols).
+/// 5. Drop `Paste` completely in both enabled and disabled states (long-press paste
+///    remains; kicks in at `<= 33` cols -> 30 cols) so all four arrows and `≡` stay
+///    visible whenever the bar without `Paste` fits.
 ///
 /// Arrow chips never shrink below 2 cells. `☰`/`≡` sits flush at the right edge when room
 /// allows.
 fn layout_keys(
     area: Rect,
-    paste: bool,
+    paste_enabled: bool,
     theme: &Theme,
     latch: crate::keybar::ModifierLatch,
 ) -> Vec<PlacedKey> {
@@ -105,8 +144,8 @@ fn layout_keys(
     // Core `Esc Tab Ctrl Alt` = 3 + 1 + 3 + 1 + 4 + 1 + 3 = 16 columns.
     const CORE_WIDTH: usize = 16;
 
-    let mut paste_label: Option<&'static str> = paste.then_some("Paste");
-    let mut paste_esc_gap: usize = if paste { 2 } else { 0 };
+    let mut paste_label: Option<&'static str> = Some("Paste");
+    let mut paste_esc_gap: usize = 2;
     let mut palette_label: &'static str = BarKey::Palette.fixed_label(); // "☰" (width 2)
     let mut arrow_w: usize = 3;
 
@@ -117,9 +156,7 @@ fn layout_keys(
     };
 
     // Step 1: Paste -> Pst
-    if needed(paste_label, paste_esc_gap, arrow_w, palette_label) > avail
-        && paste_label == Some("Paste")
-    {
+    if needed(paste_label, paste_esc_gap, arrow_w, palette_label) > avail {
         paste_label = Some("Pst");
     }
     // Step 2: ☰ (2 cells) -> ≡ (1 cell)
@@ -127,12 +164,17 @@ fn layout_keys(
         palette_label = COMPACT_PALETTE_GLYPH;
     }
     // Step 3: Paste–Esc gap 2 -> 1
-    if needed(paste_label, paste_esc_gap, arrow_w, palette_label) > avail && paste_esc_gap > 1 {
+    if needed(paste_label, paste_esc_gap, arrow_w, palette_label) > avail {
         paste_esc_gap = 1;
     }
     // Step 4: Arrow keys 3 -> 2 cells (still 1 blank cell between them; never < 2)
     if needed(paste_label, paste_esc_gap, arrow_w, palette_label) > avail {
         arrow_w = 2;
+    }
+    // Step 5: Drop Paste before any arrow (both enabled & disabled states).
+    if needed(paste_label, paste_esc_gap, arrow_w, palette_label) > avail {
+        paste_label = None;
+        paste_esc_gap = 0;
     }
 
     let palette_w = width(palette_label);
@@ -173,7 +215,8 @@ fn layout_keys(
             text,
             x: area.x + x as u16,
             w: w as u16,
-            style: key_style(theme, key, latch),
+            style: key_style(theme, key, latch, paste_enabled),
+            interactive: key != BarKey::Paste || paste_enabled,
         });
         x += w;
     }
@@ -187,22 +230,27 @@ fn layout_keys(
             text: palette_label.to_owned(),
             x: pal_x,
             w: palette_w as u16,
-            style: key_style(theme, BarKey::Palette, latch),
+            style: key_style(theme, BarKey::Palette, latch, paste_enabled),
+            interactive: true,
         });
     }
 
     placed
 }
 
-/// Computes non-overlapping hit rectangles for `placed` keys on row `area.y`.
+/// Computes non-overlapping hit rectangles for interactive `placed` keys on row `area.y`.
 ///
 /// Adjacent gaps of 1 or 2 cells are split between their neighbours (`prev_right +
-/// gap.div_ceil(2)`) so there is neither a dead zone nor an overlap; wider empty spans
-/// (such as between `→` and flush-right `☰` on wide viewports) give each side at most 1
-/// cell of overhang and leave the middle empty space as `HitId::Overlay`.
+/// gap.div_ceil(2)`) using the full `placed` layout so `Esc`'s hit edge never shifts when
+/// `Paste` is dimmed and inert (its omitted cells stay `HitId::Overlay`). Wider empty
+/// spans (such as between `→` and flush-right `☰` on wide viewports) give each side at
+/// most 1 cell of overhang and leave the middle empty space as `HitId::Overlay`.
 fn hit_rects(area: Rect, placed: &[PlacedKey]) -> Vec<(Rect, BarKey)> {
     let mut out = Vec::with_capacity(placed.len());
     for (idx, item) in placed.iter().enumerate() {
+        if !item.interactive {
+            continue;
+        }
         let left = if idx == 0 {
             item.x
         } else {
@@ -322,14 +370,13 @@ mod tests {
         assert_eq!(by_key(&p38, BarKey::Left).w, 3);
         assert_eq!(by_key(&p38, BarKey::Palette).w, 1);
 
-        // 37 & 36 cols with Paste: Step 4 (arrows -> 2 cells, still 1 blank cell between them).
+        // 37..=34 cols: Step 4 (arrows -> 2 cells, still 1 blank cell between them; Pst stays).
         for w in [37u16, 36, 34] {
             let p = layout_keys(Rect::new(0, 0, w, 1), true, &theme, latch);
             assert_eq!(p.len(), 10, "all 10 keys must fit at {w} cols");
             for a in [BarKey::Left, BarKey::Up, BarKey::Down, BarKey::Right] {
                 assert_eq!(by_key(&p, a).w, 2, "{a:?} at {w} cols");
             }
-            // Still 1 blank cell between neighbouring arrows.
             let arrows = [BarKey::Left, BarKey::Up, BarKey::Down, BarKey::Right];
             for pair in arrows.windows(2) {
                 let a = by_key(&p, pair[0]);
@@ -338,21 +385,88 @@ mod tests {
             }
         }
 
-        // Without Paste: full 3-cell arrows and 2-cell ☰ fit at both 41 and 36 cols!
-        for w in [41u16, 36, 35] {
-            let p = layout_keys(Rect::new(0, 0, w, 1), false, &theme, latch);
-            assert_eq!(p.len(), 9);
-            assert!(p.iter().all(|k| k.key != BarKey::Paste));
-            assert_eq!(by_key(&p, BarKey::Left).w, 3);
-            assert_eq!(by_key(&p, BarKey::Palette).text, "☰");
+        // 33..=30 cols: Step 5 drops Paste in BOTH enabled & disabled states BEFORE any
+        // arrow; all four 2-cell arrows and `≡` stay intact.
+        for w in [33u16, 32, 31, 30] {
+            for paste_enabled in [true, false] {
+                let p = layout_keys(Rect::new(0, 0, w, 1), paste_enabled, &theme, latch);
+                assert_eq!(
+                    p.len(),
+                    9,
+                    "all 9 non-Paste keys must fit at {w} cols (paste={paste_enabled})"
+                );
+                assert!(p.iter().all(|k| k.key != BarKey::Paste));
+                assert_eq!(by_key(&p, BarKey::Esc).x, 0);
+                for a in [BarKey::Left, BarKey::Up, BarKey::Down, BarKey::Right] {
+                    assert_eq!(by_key(&p, a).w, 2, "{a:?} at {w} cols");
+                }
+                assert_eq!(by_key(&p, BarKey::Palette).text, COMPACT_PALETTE_GLYPH);
+            }
         }
-        // Without Paste at 34 cols: Step 2 (≡ 1 cell), arrows still 3.
-        let np34 = layout_keys(Rect::new(0, 0, 34, 1), false, &theme, latch);
-        assert_eq!(by_key(&np34, BarKey::Palette).w, 1);
-        assert_eq!(by_key(&np34, BarKey::Left).w, 3);
-        // Without Paste at 33 cols: Step 4 (arrows 2 cells, never < 2).
-        let np33 = layout_keys(Rect::new(0, 0, 33, 1), false, &theme, latch);
-        assert_eq!(by_key(&np33, BarKey::Left).w, 2);
+
+        // 29 & 28 cols: Paste stays dropped and palette still anchors flush right without
+        // overlapping left-flowed keys.
+        for w in [29u16, 28] {
+            let p = layout_keys(Rect::new(0, 0, w, 1), true, &theme, latch);
+            assert!(p.iter().all(|k| k.key != BarKey::Paste));
+            assert_eq!(by_key(&p, BarKey::Palette).text, COMPACT_PALETTE_GLYPH);
+            assert_eq!(by_key(&p, BarKey::Palette).x, w - 1);
+            for pair in p.windows(2) {
+                assert!(
+                    pair[0].x + pair[0].w < pair[1].x,
+                    "overlap at {w}: {:?} vs {:?}",
+                    pair[0],
+                    pair[1]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn key_positions_and_non_paste_hits_are_identical_with_and_without_text_target() {
+        let theme = Theme::builtin("rat-dark").unwrap();
+        let latch = ModifierLatch::default();
+
+        for w in 28u16..=60 {
+            let area = Rect::new(0, 5, w, 1);
+            let with_text = layout_keys(area, true, &theme, latch);
+            let without_text = layout_keys(area, false, &theme, latch);
+            assert_eq!(with_text.len(), without_text.len(), "key count at {w} cols");
+            for (a, b) in with_text.iter().zip(without_text.iter()) {
+                assert_eq!(a.key, b.key, "key order at {w} cols");
+                assert_eq!(a.text, b.text, "label for {:?} at {w} cols", a.key);
+                assert_eq!(a.x, b.x, "x for {:?} at {w} cols", a.key);
+                assert_eq!(a.w, b.w, "w for {:?} at {w} cols", a.key);
+                if a.key == BarKey::Paste {
+                    assert!(a.interactive);
+                    assert!(!b.interactive);
+                    assert!(
+                        b.style.add_modifier.contains(Modifier::DIM),
+                        "disabled Paste must be dimmed at {w} cols"
+                    );
+                } else {
+                    assert_eq!(a.style, b.style, "style for {:?} at {w} cols", a.key);
+                    assert!(a.interactive && b.interactive);
+                }
+            }
+
+            // Every non-Paste hit rect is byte-identical in both states, and disabled
+            // Paste emits no hit rect (leaving its cells as inert HitId::Overlay).
+            let hits_with = hit_rects(area, &with_text);
+            let hits_without = hit_rects(area, &without_text);
+            assert!(
+                hits_without.iter().all(|(_, k)| *k != BarKey::Paste),
+                "disabled Paste must be inert at {w} cols"
+            );
+            let non_paste_with: Vec<_> = hits_with
+                .into_iter()
+                .filter(|(_, k)| *k != BarKey::Paste)
+                .collect();
+            assert_eq!(
+                non_paste_with, hits_without,
+                "non-Paste hit rects shifted at {w} cols"
+            );
+        }
     }
 
     #[test]

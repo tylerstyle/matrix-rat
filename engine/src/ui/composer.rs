@@ -62,15 +62,38 @@ pub fn box_width(area_width: u16, show_send_block: bool) -> u16 {
 }
 
 /// Filled-rectangle style for the phone Send block: accent fill + on-accent bold glyph when
-/// enabled (`Role::Pill`), muted fill + muted glyph when disabled (matching `#field-send`).
-fn send_block_style(theme: &Theme, enabled: bool) -> Style {
+/// enabled (`Role::Pill`), muted fill + legible glyph when disabled (never `fg == bg`,
+/// including `terminal`, 256-colour, and `NO_COLOR`).
+pub(super) fn send_block_style(theme: &Theme, enabled: bool) -> Style {
     if enabled {
         theme.style(Role::Pill)
-    } else if let Some(bg) = theme.style(Role::MessageSelected).bg {
-        let muted = theme.style(Role::Muted);
-        Style::new().fg(muted.fg.unwrap_or(Color::Reset)).bg(bg)
+    } else if let Some(bg) = theme
+        .style(Role::MessageSelected)
+        .bg
+        .filter(|&c| c != Color::Reset)
+    {
+        if let Some(fg) = theme
+            .style(Role::Muted)
+            .fg
+            .filter(|&c| c != bg && c != Color::Reset)
+        {
+            Style::new().fg(fg).bg(bg)
+        } else {
+            let fg = theme
+                .style(Role::Text)
+                .fg
+                .filter(|&c| c != bg)
+                .unwrap_or(Color::Reset);
+            Style::new().fg(fg).bg(bg).add_modifier(Modifier::DIM)
+        }
+    } else if theme
+        .style(Role::MessageSelected)
+        .add_modifier
+        .contains(Modifier::REVERSED)
+    {
+        Style::new().add_modifier(Modifier::REVERSED | Modifier::DIM)
     } else {
-        theme.style(Role::Pill).add_modifier(Modifier::DIM)
+        theme.style(Role::Muted).add_modifier(Modifier::DIM)
     }
 }
 
@@ -209,7 +232,8 @@ fn recording_line(app: &App, view: crate::app::RecordingView, width: usize) -> S
 }
 
 pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
-    let (area, send_rect) = split_send_block(area, app.key_bar);
+    let keybar = super::show_keybar(app, frame.area());
+    let (area, send_rect) = split_send_block(area, keybar);
     if let Some(send_rect) = send_rect {
         draw_send_block(frame, app, send_rect);
     }
@@ -346,17 +370,23 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
 
     if app.composer.is_empty() {
         let hint = if has_files && focused {
-            match app.keymap.label_in(
-                crate::keymap::Context::Composer,
-                crate::action::Action::Send,
-            ) {
-                Some(k) => format!("Add a caption, or press {k} to send"),
-                None => "Add a caption".to_owned(),
+            if keybar {
+                "Add a caption".to_owned()
+            } else {
+                match app.keymap.label_in(
+                    crate::keymap::Context::Composer,
+                    crate::action::Action::Send,
+                ) {
+                    Some(k) => format!("Add a caption, or press {k} to send"),
+                    None => "Add a caption".to_owned(),
+                }
             }
         } else if focused && in_thread {
             "Reply in thread…".to_owned()
         } else if focused {
             "Type a message…".to_owned()
+        } else if keybar {
+            "Tap to write".to_owned()
         } else {
             match app
                 .keymap
@@ -366,6 +396,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
                 None => "Click here to write".to_owned(),
             }
         };
+        let hint = truncate(&hint, text_area.width as usize);
         frame.render_widget(
             Line::from(Span::styled(hint, theme.style(Role::Placeholder))),
             text_area,
@@ -574,5 +605,81 @@ mod tests {
         let buffer = terminal.backend().buffer();
         assert!(!buffer.content().iter().any(|c| c.symbol().contains('\x1b')));
         assert!(app.images.cleanup_sequence(false).is_empty());
+    }
+
+    #[test]
+    fn send_block_and_disabled_paste_keep_contrast_across_every_theme_and_no_color() {
+        let check_style = |label: &str, style: Style| {
+            if let (Some(fg), Some(bg)) = (style.fg, style.bg)
+                && fg != Color::Reset
+                && bg != Color::Reset
+            {
+                assert_ne!(
+                    fg, bg,
+                    "{label}: foreground and background collapsed to {fg:?}"
+                );
+            }
+        };
+
+        let mut themes: Vec<(String, Theme)> = Vec::new();
+        for name in Theme::builtin_names() {
+            let base = Theme::builtin(&name).unwrap();
+            let mut c256 = base.clone();
+            c256.downgrade_to_256();
+            let mut no_color = base.clone();
+            no_color.strip_colors();
+            themes.push((name.clone(), base));
+            themes.push((format!("{name} (256)"), c256));
+            themes.push((format!("{name} (NO_COLOR)"), no_color));
+        }
+        // Custom theme where muted == surface_high == darkgray without a message_selected override.
+        let custom = Theme::parse(
+            "[palette]\nbg = \"black\"\nfg = \"white\"\nsurface = \"black\"\n\
+             surface_high = \"darkgray\"\nmuted = \"darkgray\"\nprimary = \"blue\"\n\
+             on_primary = \"white\"\n",
+            "same-gray",
+        )
+        .unwrap();
+        themes.push(("same-gray".to_owned(), custom));
+
+        for (label, theme) in &themes {
+            let enabled = send_block_style(theme, true);
+            let disabled = send_block_style(theme, false);
+            let paste_off = super::super::keybar::disabled_paste_style(theme);
+            check_style(&format!("{label} send enabled"), enabled);
+            check_style(&format!("{label} send disabled"), disabled);
+            check_style(&format!("{label} paste disabled"), paste_off);
+            assert_ne!(
+                enabled, disabled,
+                "{label}: enabled and disabled Send block must look distinct"
+            );
+            assert!(
+                paste_off.add_modifier.contains(Modifier::DIM),
+                "{label}: disabled Paste must be dimmed"
+            );
+        }
+
+        // Terminal theme and NO_COLOR keep REVERSED | DIM for disabled Send vs REVERSED | BOLD
+        // (or coloured Pill) for enabled Send.
+        let term = Theme::builtin("terminal").unwrap();
+        let term_dis = send_block_style(&term, false);
+        assert!(term_dis.add_modifier.contains(Modifier::REVERSED));
+        assert!(term_dis.add_modifier.contains(Modifier::DIM));
+
+        let mut nc = Theme::builtin("rat-dark").unwrap();
+        nc.strip_colors();
+        let nc_en = send_block_style(&nc, true);
+        let nc_dis = send_block_style(&nc, false);
+        assert!(
+            nc_en
+                .add_modifier
+                .contains(Modifier::REVERSED | Modifier::BOLD)
+        );
+        assert!(
+            nc_dis
+                .add_modifier
+                .contains(Modifier::REVERSED | Modifier::DIM)
+        );
+        assert!(!nc_dis.add_modifier.contains(Modifier::BOLD));
     }
 }

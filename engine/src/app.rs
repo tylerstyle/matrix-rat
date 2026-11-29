@@ -322,9 +322,10 @@ pub struct App {
     pub(crate) coarse_pointer: bool,
     /// Active `Ctrl`/`Alt` latch state for the phone key bar.
     pub(crate) key_bar_latch: crate::keybar::ModifierLatch,
-    /// Active text target when an async `OsRequest::ReadClipboard` was requested, so a
-    /// late clipboard read is dropped if focus moved to another field, modal, or room.
-    pending_paste: Option<text_field::PasteTarget>,
+    /// FIFO queue of active text targets recorded when async `OsRequest::ReadClipboard`
+    /// calls were requested, so late clipboard reads are dropped if focus moved to another
+    /// field, modal, or room, while rapid repeated Paste taps on the same field both work.
+    pending_pastes: std::collections::VecDeque<text_field::PasteTarget>,
     pub(crate) rooms: Vec<Room>,
     pub(crate) active: usize,
     pub(crate) focus: Pane,
@@ -762,7 +763,7 @@ impl App {
             key_bar: false,
             coarse_pointer: false,
             key_bar_latch: crate::keybar::ModifierLatch::default(),
-            pending_paste: None,
+            pending_pastes: std::collections::VecDeque::new(),
             rooms: demo_rooms(),
             active: 0,
             focus: Pane::Composer,
@@ -1171,12 +1172,11 @@ impl App {
     /// Delivers text returned asynchronously by `OsRequest::ReadClipboard`. Drops the
     /// paste (with a toast) if the active text target changed while the clipboard read
     /// was in flight, or if the clipboard was empty.
-    pub fn on_clipboard_paste(&mut self, mut text: String) {
-        use zeroize::Zeroize;
-        let expected = self.pending_paste.take();
+    pub fn on_clipboard_paste(&mut self, text: String) {
+        let text = zeroize::Zeroizing::new(text);
+        let expected = self.pending_pastes.pop_front();
         let current = self.current_paste_target();
         if expected.is_none() || expected != current {
-            text.zeroize();
             self.show_toast("Paste cancelled: another field is active");
             self.dirty = true;
             return;
@@ -1188,19 +1188,17 @@ impl App {
             text.trim().is_empty()
         };
         if empty {
-            text.zeroize();
             self.show_toast("The clipboard is empty");
             self.dirty = true;
             return;
         }
         self.on_paste(&text);
-        text.zeroize();
     }
 
     /// The shell could not read text from the clipboard (`OsRequest::ReadClipboard`
     /// refused or unavailable on plain http).
     pub fn on_paste_failed(&mut self) {
-        self.pending_paste = None;
+        let _ = self.pending_pastes.pop_front();
         self.show_toast("Could not read clipboard");
         self.dirty = true;
     }
@@ -5424,9 +5422,22 @@ impl App {
         }
     }
 
-    fn on_paste(&mut self, text: &str) {
+    fn on_paste(&mut self, raw: &str) {
         self.dirty = true;
-        let text = text.replace("\r\n", "\n").replace('\r', "\n");
+        // Single-pass newline normalization into a zeroized buffer so pasted passwords,
+        // passphrases, and recovery keys never leave unzeroized copies on the heap.
+        let mut text = zeroize::Zeroizing::new(String::with_capacity(raw.len()));
+        let mut chars = raw.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch == '\r' {
+                if chars.peek() == Some(&'\n') {
+                    let _ = chars.next();
+                }
+                text.push('\n');
+            } else {
+                text.push(ch);
+            }
+        }
         let first_line = text
             .lines()
             .map(str::trim)
@@ -5443,14 +5454,16 @@ impl App {
             }
             Some(Modal::Recovery(form)) => {
                 if !form.busy {
-                    // Whitespace is insignificant in recovery keys: join wrapped lines so
-                    // multi-line copied keys are never cut off at the first newline.
-                    let joined = text
-                        .lines()
-                        .map(str::trim)
-                        .filter(|line| !line.is_empty())
-                        .collect::<Vec<_>>()
-                        .join(" ");
+                    // Whitespace is insignificant in recovery keys: join wrapped lines into
+                    // a zeroized buffer so multi-line copied keys are never cut off at the
+                    // first newline and leave no unzeroized copy on the heap.
+                    let mut joined = zeroize::Zeroizing::new(String::with_capacity(text.len()));
+                    for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
+                        if !joined.is_empty() {
+                            joined.push(' ');
+                        }
+                        joined.push_str(line);
+                    }
                     form.key.paste(&joined);
                 }
                 return;

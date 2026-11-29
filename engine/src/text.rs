@@ -104,72 +104,114 @@ pub(crate) fn is_closing_punct(token: &str) -> bool {
         })
 }
 
+enum WrapToken<'a> {
+    Whitespace(&'a str),
+    /// A non-whitespace word together with any trailing closing punctuation pieces kept as
+    /// separate parts so a grouped token wider than the row can fall back to its parts.
+    Word {
+        parts: Vec<&'a str>,
+        width: usize,
+    },
+}
+
 /// Groups `split_word_bounds()` pieces so any closing punctuation stays attached to its
-/// preceding non-whitespace word (e.g. `"restarts"` + `","` -> `"restarts,"`).
-fn wrap_tokens(paragraph: &str) -> Vec<&str> {
-    let mut tokens: Vec<&str> = Vec::new();
-    let mut start: Option<usize> = None;
-    let mut end: usize = 0;
-    for (idx, piece) in paragraph.split_word_bound_indices() {
-        let piece_end = idx + piece.len();
+/// preceding non-whitespace word (e.g. `"restarts"` + `","` -> `["restarts", ","]`).
+fn wrap_tokens(paragraph: &str) -> Vec<WrapToken<'_>> {
+    let mut tokens: Vec<WrapToken<'_>> = Vec::new();
+    for piece in paragraph.split_word_bounds() {
         if piece.trim().is_empty() {
-            if let Some(s) = start.take() {
-                tokens.push(&paragraph[s..end]);
-            }
-            tokens.push(piece);
-        } else if is_closing_punct(piece) && start.is_some() {
-            end = piece_end;
+            tokens.push(WrapToken::Whitespace(piece));
+        } else if is_closing_punct(piece)
+            && let Some(WrapToken::Word { parts, width: ww }) = tokens.last_mut()
+        {
+            *ww += width(piece);
+            parts.push(piece);
         } else {
-            if let Some(s) = start.take() {
-                tokens.push(&paragraph[s..end]);
-            }
-            start = Some(idx);
-            end = piece_end;
+            tokens.push(WrapToken::Word {
+                width: width(piece),
+                parts: vec![piece],
+            });
         }
-    }
-    if let Some(s) = start.take() {
-        tokens.push(&paragraph[s..end]);
     }
     tokens
 }
 
-/// Word-wraps `text` to `max` columns. Explicit newlines are kept; words longer than a
-/// line are split. Closing punctuation stays attached to its preceding word so a line
-/// never starts with orphaned punctuation. Always returns at least one line.
+fn push_wrap_part(
+    part: &str,
+    max: usize,
+    line: &mut String,
+    line_width: &mut usize,
+    lines: &mut Vec<String>,
+) {
+    let part_width = width(part);
+    if *line_width + part_width <= max {
+        line.push_str(part);
+        *line_width += part_width;
+        return;
+    }
+    if part_width <= max {
+        lines.push(std::mem::take(line).trim_end().to_owned());
+        line.push_str(part);
+        *line_width = part_width;
+        return;
+    }
+    // A single bare word wider than the line: split by grapheme.
+    for g in part.graphemes(true) {
+        let gw = width(g);
+        if *line_width + gw > max && !line.is_empty() {
+            lines.push(std::mem::take(line));
+            *line_width = 0;
+        }
+        line.push_str(g);
+        *line_width += gw;
+    }
+}
+
+/// Word-wraps `text` to `max` columns. Explicit newlines are kept; bare words longer than
+/// a line are split by grapheme. Closing punctuation stays attached to its preceding word
+/// whenever the combined token fits on a line; if a grouped word+punctuation exceeds `max`
+/// on its own, it falls back to its individual parts rather than splitting the word mid-row.
+/// Always returns at least one line.
 pub fn wrap(text: &str, max: usize) -> Vec<String> {
     let max = max.max(1);
     let mut lines = Vec::new();
     for paragraph in text.split('\n') {
         let mut line = String::new();
         let mut line_width = 0;
-        for word in wrap_tokens(paragraph) {
-            let word_width = width(word);
-            if line_width + word_width <= max {
-                line.push_str(word);
-                line_width += word_width;
-                continue;
-            }
-            if word.trim().is_empty() {
-                // Whitespace at a wrap point is dropped.
-                lines.push(std::mem::take(&mut line));
-                line_width = 0;
-                continue;
-            }
-            if word_width <= max {
-                lines.push(std::mem::take(&mut line).trim_end().to_owned());
-                line.push_str(word);
-                line_width = word_width;
-                continue;
-            }
-            // A single word wider than the line: split by grapheme.
-            for g in word.graphemes(true) {
-                let gw = width(g);
-                if line_width + gw > max && !line.is_empty() {
-                    lines.push(std::mem::take(&mut line));
-                    line_width = 0;
+        for token in wrap_tokens(paragraph) {
+            match token {
+                WrapToken::Whitespace(ws) => {
+                    let ww = width(ws);
+                    if line_width + ww <= max {
+                        line.push_str(ws);
+                        line_width += ww;
+                    } else {
+                        // Whitespace at a wrap point is dropped.
+                        lines.push(std::mem::take(&mut line));
+                        line_width = 0;
+                    }
                 }
-                line.push_str(g);
-                line_width += gw;
+                WrapToken::Word { parts, width: ww } => {
+                    if line_width + ww <= max {
+                        for part in parts {
+                            line.push_str(part);
+                        }
+                        line_width += ww;
+                    } else if ww <= max {
+                        lines.push(std::mem::take(&mut line).trim_end().to_owned());
+                        for part in parts {
+                            line.push_str(part);
+                        }
+                        line_width = ww;
+                    } else {
+                        // Grouped token wider than the row: fall back to individual parts
+                        // (so a fitting word moves to a fresh row instead of grapheme-splitting
+                        // on the current row; a bare overlong word splits by grapheme as before).
+                        for part in parts {
+                            push_wrap_part(part, max, &mut line, &mut line_width, &mut lines);
+                        }
+                    }
+                }
             }
         }
         lines.push(line.trim_end().to_owned());
@@ -401,5 +443,26 @@ mod tests {
                 "punct {p:?}: {lines:?}"
             );
         }
+    }
+
+    #[test]
+    fn wrap_overlong_grouped_word_plus_punct_falls_back_to_parts() {
+        // Word fits exact row width (11) but word + `.` is 12 > 11: after other text,
+        // the word moves whole to a fresh row instead of grapheme-splitting mid-row.
+        assert_eq!(
+            wrap("see abcdefghijk. x", 11),
+            ["see", "abcdefghijk", ". x"]
+        );
+        // Same at the start of a row.
+        assert_eq!(wrap("abcdefghijk. x", 11), ["abcdefghijk", ". x"]);
+        // Word fits (10) + multi-char punct `?!` (2) = 12 > 11, both start and after text.
+        assert_eq!(wrap("abcdefghij?! x", 11), ["abcdefghij?", "! x"]);
+        assert_eq!(
+            wrap("see abcdefghij?! x", 11),
+            ["see", "abcdefghij?", "! x"]
+        );
+        // Bare overlong word (12 > 11): unchanged grapheme-split behaviour filling current row.
+        assert_eq!(wrap("see abcdefghijkl", 11), ["see abcdefg", "hijkl"]);
+        assert_eq!(wrap("abcdefghijkl", 11), ["abcdefghijk", "l"]);
     }
 }

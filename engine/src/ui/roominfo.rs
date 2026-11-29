@@ -178,13 +178,6 @@ fn one_field(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) 
     } else {
         0
     };
-    let height = 11 + list_rows + u16::from(show_search);
-    let Some(rect) = centered(area, 66, height) else {
-        return;
-    };
-    let inner = popup(frame, app, area, rect, form.stage.title(), footer(form));
-    let theme = app.theme.clone();
-    let busy = form.busy.is_some();
     let (hint, label, action) = match form.stage {
         Stage::Join => (
             "An address like #room:server or !id:server, or a matrix.to link pasted as it is."
@@ -212,14 +205,57 @@ fn one_field(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) 
             " Start chat ",
         ),
     };
-    let hint_height = 2.min(inner.height);
-    frame.render_widget(
-        Paragraph::new(hint)
-            .style(theme.style(Role::Muted))
-            .wrap(Wrap { trim: true }),
-        Rect::new(inner.x, inner.y, inner.width, hint_height),
-    );
-    let input = row(inner, 3);
+    let box_w = 66u16.min(area.width.saturating_sub(2));
+    let inner_w = box_w.saturating_sub(4).max(1) as usize;
+    let hint_lines = crate::text::wrap_at_spaces(&hint, inner_w);
+    let full_hint = u16::try_from(hint_lines.len()).unwrap_or(u16::MAX);
+    // Keep desktop identical when the hint fits in 1–2 rows (`hint_slot = 3`,
+    // `height = 11 + list_rows + show_search`), and grow when narrow widths wrap further.
+    let hint_slot = full_hint.max(2).saturating_add(1);
+    let controls_full = 6u16
+        .saturating_add(list_rows)
+        .saturating_add(u16::from(show_search));
+    let height = hint_slot.saturating_add(controls_full).saturating_add(2);
+    let Some(rect) = centered(area, 66, height) else {
+        return;
+    };
+    let inner = popup(frame, app, area, rect, form.stage.title(), footer(form));
+    let theme = app.theme.clone();
+    let busy = form.busy.is_some();
+    let has_msg = busy || form.error.is_some();
+
+    let (hint_h, input_y, btn_row, msg_row) =
+        if inner.height >= hint_slot.saturating_add(controls_full) {
+            let iy = hint_slot;
+            let by = iy + if show_search { 2 + list_rows } else { 2 };
+            (full_hint, iy, by, by + 2)
+        } else {
+            // Short screen: explanation gives way first so the input, search hits, button,
+            // and any error/status remain visible.
+            let msg_min = u16::from(has_msg);
+            let min_controls = 1 + list_rows + 1 + msg_min;
+            let ib_gap = u16::from(inner.height > min_controls);
+            let bm_gap = u16::from(has_msg && inner.height >= min_controls + 2);
+            let controls = min_controls + ib_gap + bm_gap;
+            let spare = inner.height.saturating_sub(controls);
+            let (hh, hgap) = if spare >= 2 {
+                (full_hint.min(spare - 1), 1)
+            } else {
+                (0, 0)
+            };
+            let iy = hh + hgap;
+            let by = iy + 1 + list_rows + ib_gap;
+            let my = by + 1 + bm_gap;
+            (hh, iy, by, my)
+        };
+
+    for (i, line) in hint_lines.into_iter().take(usize::from(hint_h)).enumerate() {
+        frame.render_widget(
+            Line::from(Span::styled(line, theme.style(Role::Muted))),
+            row(inner, i as u16),
+        );
+    }
+    let input = row(inner, input_y);
     app.hits.add(input, hit(Click::Slot(0)));
     let value = match form.stage {
         Stage::Join => &mut form.address,
@@ -237,9 +273,8 @@ fn one_field(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) 
             .add(value_rect, HitId::Input(InputTarget::NewField(0)));
     }
     if show_search {
-        user_search_rows(frame, app, &theme, inner, form);
+        user_search_rows(frame, app, &theme, inner, input_y + 1, form);
     }
-    let btn_row = if show_search { 5 + list_rows } else { 5 };
     let buttons = row(inner, btn_row);
     if !busy && buttons.width > 0 {
         let w = (width(action) as u16).min(buttons.width);
@@ -247,7 +282,7 @@ fn one_field(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) 
         button(frame, &theme, rect, action, true);
         app.hits.add(rect, hit(Click::Submit));
     }
-    message(frame, &theme, form, inner, btn_row + 2);
+    message(frame, &theme, form, inner, msg_row);
     if let Some(cursor) = cursor {
         frame.set_cursor_position(cursor);
     }
@@ -676,9 +711,16 @@ fn preview(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) {
     }
 }
 
-fn user_search_rows(frame: &mut Frame, app: &mut App, theme: &Theme, inner: Rect, form: &NewPopup) {
+fn user_search_rows(
+    frame: &mut Frame,
+    app: &mut App,
+    theme: &Theme,
+    inner: Rect,
+    start_row: u16,
+    form: &NewPopup,
+) {
     if form.user_results.is_empty() {
-        let r = row(inner, 4);
+        let r = row(inner, start_row);
         if r.width > 0 {
             frame.render_widget(
                 Line::from(Span::styled("  Searching…", theme.style(Role::Muted))),
@@ -693,7 +735,7 @@ fn user_search_rows(frame: &mut Frame, app: &mut App, theme: &Theme, inner: Rect
         .take(USER_SEARCH_MAX_ROWS)
         .enumerate()
     {
-        let r = row(inner, 4 + i as u16);
+        let r = row(inner, start_row + i as u16);
         if r.width == 0 {
             continue;
         }

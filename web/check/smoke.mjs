@@ -513,25 +513,18 @@ class Page {
       };
       const styleAt = (c) => {
         const st = getComputedStyle(cells[c]);
-        return { bg: st.backgroundColor, fg: st.color, dec: st.textDecorationLine };
+        return {
+          bg: st.backgroundColor,
+          fg: st.color,
+          dec: st.textDecorationLine,
+          opacity: parseFloat(st.opacity),
+        };
       };
       const keys = {};
       const cols = {};
       let paste = null;
       let pasteEscGap = -1;
       const escIdx = line.indexOf('Esc');
-      if (escIdx > 0) {
-        const head = line.slice(0, escIdx);
-        const pasteMatch = head.match(/(?:^|\\s|│)(Paste|Pst)(?=\\s|$)/);
-        if (pasteMatch) {
-          const tok = pasteMatch[1];
-          const pasteCol = pasteMatch.index + pasteMatch[0].indexOf(tok);
-          cols.paste = pasteCol;
-          keys.paste = centerOf(pasteCol, tok.length);
-          paste = { label: tok, width: tok.length };
-          pasteEscGap = escIdx - (pasteCol + tok.length);
-        }
-      }
       const palTok = line.includes('☰') ? ['☰', 2] : ['≡', 1];
       const tokens = [
         ['esc', 'Esc', 3], ['tab', 'Tab', 3], ['ctrl', 'Ctrl', 4], ['alt', 'Alt', 3],
@@ -548,6 +541,20 @@ class Page {
         }
       }
       const escStyle = cols.esc !== undefined ? styleAt(cols.esc) : null;
+      if (escIdx > 0) {
+        const head = line.slice(0, escIdx);
+        const pasteMatch = head.match(/(?:^|\\s|│)(Paste|Pst)(?=\\s|$)/);
+        if (pasteMatch) {
+          const tok = pasteMatch[1];
+          const pasteCol = pasteMatch.index + pasteMatch[0].indexOf(tok);
+          cols.paste = pasteCol;
+          keys.paste = centerOf(pasteCol, tok.length);
+          const pStyle = styleAt(pasteCol);
+          const dimmed = pStyle.opacity < 0.75 || (escStyle !== null && pStyle.fg !== escStyle.fg);
+          paste = { label: tok, width: tok.length, enabled: !dimmed, dimmed, ...pStyle };
+          pasteEscGap = escIdx - (pasteCol + tok.length);
+        }
+      }
       // Measure contiguous chip span around each arrow glyph and gaps between arrows.
       const arrowChip = (symCol) => {
         if (symCol === undefined || !escStyle) return null;
@@ -2154,12 +2161,14 @@ if (part("field")) {
     latchBefore.ctrl?.state === "latched" && latchPrevented === true && paletteOpened &&
     paletteRectErr < 1.5 &&
     paletteField.ta?.placeholder === "Find a command" && paletteField.ta?.enterHint === "go" &&
-    paletteKb.aboveComposer && paletteKb.paste?.label === "Paste" && paletteKb.pasteEscGap >= 2 &&
+    paletteKb.aboveComposer && paletteKb.paste?.label === "Paste" && paletteKb.paste?.enabled === true && paletteKb.pasteEscGap >= 2 &&
     paletteCur?.count === 1 && paletteKb.ctrl?.state === "off" &&
     stillInPalette &&
     lineBreakPrevented === true && helpFromPalette &&
-    helpKb.visible && helpKb.aboveComposer && helpKb.paste === null,
-    `palRow=${paletteKb.row}/${paletteKb.rows}, aboveComposer=${paletteKb.aboveComposer}/${helpKb.aboveComposer}, palRectErr=${paletteRectErr.toFixed(2)}px, helpPaste=${helpKb.paste}`);
+    helpKb.visible && helpKb.aboveComposer &&
+    helpKb.paste?.label === "Paste" && helpKb.paste?.enabled === false && helpKb.paste?.dimmed === true &&
+    helpKb.cols.esc === paletteKb.cols.esc,
+    `palRow=${paletteKb.row}/${paletteKb.rows}, aboveComposer=${paletteKb.aboveComposer}/${helpKb.aboveComposer}, palRectErr=${paletteRectErr.toFixed(2)}px, helpPaste=${helpKb.paste?.label}/${helpKb.paste?.enabled}, escCols=${paletteKb.cols.esc}/${helpKb.cols.esc}`);
   await phone.pressBar("esc", 13);
   await phone.waitGone("This help", 5000);
 
@@ -2248,6 +2257,21 @@ if (part("field")) {
   await sleep(150);
   const afterTimelineTap = await phone.fieldState();
   const timelineCur = await phone.gridCursor();
+  const timelineKb = await phone.keybarState();
+  await phone.screenshot("6h-phone-timeline-dimmed-paste.png");
+  // Task 149 item 3: tapping dimmed Paste on Timeline focus is completely inert (no toast, no paste).
+  const textBeforeDimPaste = await phone.text();
+  if (timelineKb.keys?.paste) {
+    await phone.tap(timelineKb.keys.paste[0], timelineKb.keys.paste[1], 141);
+    await sleep(120);
+  }
+  const textAfterDimPaste = await phone.text();
+  ok("phone Timeline focus (Task 149): Paste is dimmed and inert at identical column while Esc..☰ stay put",
+    timelineKb.paste?.label === "Paste" && timelineKb.paste?.enabled === false && timelineKb.paste?.dimmed === true &&
+    timelineKb.cols.esc === draftKb.cols.esc && timelineKb.cols.palette === draftKb.cols.palette &&
+    textAfterDimPaste === textBeforeDimPaste &&
+    !textAfterDimPaste.includes("Paste cancelled") && !textAfterDimPaste.includes("clipboard"),
+    `paste=${timelineKb.paste?.label}/${timelineKb.paste?.enabled}/${timelineKb.paste?.dimmed}, escCol=${timelineKb.cols.esc}/${draftKb.cols.esc}, unchanged=${textAfterDimPaste === textBeforeDimPaste}`);
   await phone.pressSendBlock(15);
   await sleep(150);
   const afterSendClosed = await phone.fieldState();
@@ -2258,15 +2282,16 @@ if (part("field")) {
     `timeline=${afterTimelineTap.activeId || "-"}, pe=${afterTimelineTap.pointerEvents}, cur=${timelineCur?.count}, sent=${sentFromTimeline}`);
 
   // Phone Paste path 2: composer long-press menu offers "Paste" -> navigator.clipboard.readText()
-  // inside live user activation (S2).
+  // inside live user activation (S2), plus Task 149 item 5 empty "" clipboard toast.
   await phone.eval(`(() => {
     window.__clipReads = 0;
     window.__clipReadActive = null;
+    window.__clipQueue = ["", "menu-paste-phone"];
     const clip = {
       readText: () => {
         window.__clipReads++;
         window.__clipReadActive = navigator.userActivation?.isActive ?? false;
-        return Promise.resolve("menu-paste-phone");
+        return Promise.resolve(window.__clipQueue.shift() ?? "");
       },
       writeText: () => Promise.resolve(),
     };
@@ -2274,6 +2299,12 @@ if (part("field")) {
     return true;
   })()`);
   const compBorder = await phone.find("3 Message");
+  if (compBorder) {
+    await phone.tap(composerX, compBorder[1] + g.cellH, 25);
+    await sleep(100);
+  }
+  await phone.pressBar("paste", 251);
+  const emptyClipToast = await phone.waitText("The clipboard is empty", 5000);
   if (compBorder) {
     await phone.longPress(compBorder[0], compBorder[1], 600, 26);
   }
@@ -2285,10 +2316,10 @@ if (part("field")) {
   const menuPasted = await phone.waitText("menu-paste-phone", 5000);
   const clipReads = await phone.eval("window.__clipReads");
   const clipReadActive = await phone.eval("window.__clipReadActive");
-  ok("phone Paste works via focused overlay (real paste event) AND composer menu Paste inside userActivation",
+  ok("phone Paste works via focused overlay (real paste event), empty clipboard toast, AND composer menu Paste inside userActivation",
     syntheticPaste.defaultPrevented === false && nativePasteCount === 1 && nativeOverlayPasted &&
-    hasPasteMenu && menuPasted && clipReads === 1 && clipReadActive === true,
-    `synPrev=${syntheticPaste.defaultPrevented}, nativePaste=${nativePasteCount}/${nativeOverlayPasted}, menu=${hasPasteMenu}, pasted=${menuPasted}, reads=${clipReads}, active=${clipReadActive}`);
+    emptyClipToast && hasPasteMenu && menuPasted && clipReads === 2 && clipReadActive === true,
+    `synPrev=${syntheticPaste.defaultPrevented}, nativePaste=${nativePasteCount}/${nativeOverlayPasted}, emptyToast=${emptyClipToast}, menu=${hasPasteMenu}, pasted=${menuPasted}, reads=${clipReads}, active=${clipReadActive}`);
 
   // Login screen on phone: key bar sits directly above status line with "Next"; overlay rect
   // matches Homeserver, Username, and Password cells (M3/S3); tapping Username focuses overlay;
@@ -4541,9 +4572,20 @@ if (sessionUrl && part("avatars")) {
     // L4: 2-line draft on phone opens the 24-col Rooms completion popup (`#g...`) partially
     // over the 2-cell composer own-profile pill: own-profile avatar canvas is occluded, the
     // UNCOVERED half of the 2-cell tile restores its coloured initial cell (not blank), and
-    // dismissing with Escape restores the avatar canvas.
+    // dismissing with Escape restores the avatar canvas. If bob's display name is long enough
+    // that the pill starts left of col 25 (e.g. Continuwuity's default emoji suffix), widen
+    // slightly (still one-pane phone < 60 cols) so the 24-col popup can straddle 1 tile cell.
+    let l4PhoneChat = phoneChat;
+    let l4Widened = false;
+    if (l4PhoneChat?.ownPillCol >= 0 && l4PhoneChat.ownPillCol < 25) {
+      const l4Width = Math.min(500, 390 + (26 - l4PhoneChat.ownPillCol) * 10);
+      await avPage.cmd("Emulation.setDeviceMetricsOverride", { width: l4Width, height: 700, deviceScaleFactor: 2, mobile: true });
+      await sleep(250);
+      l4PhoneChat = await readPhoneChat();
+      l4Widened = true;
+    }
     let l4Check = null;
-    const basePad = phoneChat?.ownPillCol >= 0 ? Math.max(0, phoneChat.ownPillCol - 24) : 0;
+    const basePad = l4PhoneChat?.ownPillCol >= 0 ? Math.max(0, l4PhoneChat.ownPillCol - 24) : 0;
     const padCandidates = [...new Set([basePad, Math.max(0, basePad - 1), basePad + 1, Math.max(0, basePad - 2), basePad + 2])];
     const makeL4Prefix = (pad) => (pad <= 0 ? "" : "a".repeat(pad - 1) + " ");
     for (let pi = 0; pi < padCandidates.length; pi++) {
@@ -4605,6 +4647,10 @@ if (sessionUrl && part("avatars")) {
     await avPage.key("Escape", "Escape", 27);
     await sleep(250);
     const afterL4 = await readPhoneChat();
+    if (l4Widened) {
+      await avPage.cmd("Emulation.setDeviceMetricsOverride", { width: 390, height: 700, deviceScaleFactor: 2, mobile: true });
+      await sleep(200);
+    }
     ok("avatars: phone 2-line completion popup occludes own-profile canvas and restores uncovered tile cell (L4)",
       !!phoneChat?.ownPill && !!l4Check?.hasPopup && l4Check.canvasesBelowRoomsBar === 0 &&
         l4Check.coveredByPopup && !!l4Check.uncoveredCell && !!afterL4?.ownPill,

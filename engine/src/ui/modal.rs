@@ -335,10 +335,20 @@ fn settings(frame: &mut Frame, app: &mut App, area: Rect, menu: &mut SettingsMen
     let theme = app.theme.clone();
     // The last lines belong to what the selected row does: they are kept free also
     // where the rows alone would fill the popup, and the rows scroll instead.
+    let hint_wrapped = crate::text::wrap_at_spaces(
+        settings_hint(app, menu.current()),
+        inner.width.max(1) as usize,
+    );
+    let needed_hint = u16::try_from(hint_wrapped.len()).unwrap_or(u16::MAX);
     let hint_lines: u16 = match inner.height {
         0..=5 => 0,
-        6..=9 => 1,
-        _ => 2,
+        6..=9 => needed_hint.min(inner.height.saturating_sub(5)).max(1),
+        _ => {
+            // Keep at least 4 visible list rows on short screens while giving long wrapped
+            // hints at narrow phone widths the rows they need.
+            let max_hint = inner.height.saturating_sub(4);
+            needed_hint.max(2).min(max_hint)
+        }
     };
     let fits = lines.len() as u16 + hint_lines <= inner.height;
     let visible = if fits {
@@ -555,18 +565,13 @@ fn settings(frame: &mut Frame, app: &mut App, area: Rect, menu: &mut SettingsMen
     // What the selected row does, at the bottom.
     let hint_top = if airy && fits { y + 1 } else { y };
     if hint_top < inner.height {
-        let hint = Rect::new(
-            inner.x,
-            inner.y + hint_top,
-            inner.width,
-            (inner.height - hint_top).min(2),
-        );
-        frame.render_widget(
-            Paragraph::new(settings_hint(app, menu.current()))
-                .style(theme.style(Role::Muted))
-                .wrap(Wrap { trim: true }),
-            hint,
-        );
+        let avail = usize::from(inner.height - hint_top);
+        for (i, line) in hint_wrapped.into_iter().take(avail).enumerate() {
+            frame.render_widget(
+                Line::from(Span::styled(line, theme.style(Role::Muted))),
+                row(inner, hint_top + i as u16),
+            );
+        }
     }
 }
 
@@ -623,7 +628,56 @@ fn logout_button(frame: &mut Frame, app: &mut App, buttons: Rect, x: u16, form: 
 }
 
 fn login(frame: &mut Frame, app: &mut App, area: Rect, form: &mut LoginForm) {
-    let Some(rect) = centered(area, 64, 15) else {
+    let mut msg_lines = match (&form.browser_url, &form.busy) {
+        (Some(url), _) => vec![(
+            format!("Approve the login in your browser. If it did not open, visit:\n{url}"),
+            Role::Muted,
+        )],
+        (None, Some(busy)) => vec![(sanitize(busy), Role::Muted)],
+        (None, None) if form.logout_offered => {
+            vec![(LoginForm::LOGOUT_OFFER.to_owned(), Role::Error)]
+        }
+        (None, None) => match (&form.error, &form.note) {
+            (Some(error), _) => vec![(sanitize(error), Role::Error)],
+            (None, Some(note)) => vec![(sanitize(note), Role::Muted)],
+            (None, None) => Vec::new(),
+        },
+    };
+    // Why there is no login by the browser here goes with whatever else is said.
+    if form.busy.is_none()
+        && form.browser_url.is_none()
+        && !form.logout_offered
+        && let Some(why) = form.no_browser
+    {
+        msg_lines.push((why.to_owned(), Role::Muted));
+    }
+    if msg_lines.is_empty() {
+        msg_lines.push((
+            "Use the browser login for matrix.org and other servers with single sign-on."
+                .to_owned(),
+            Role::Muted,
+        ));
+    }
+    let msg_start_est: u16 = match &form.reauth {
+        Some(reauth) if matches!(reauth.kind, ReauthKind::Browser) => 7,
+        _ => 9,
+    };
+    let box_w = 64u16.min(area.width.saturating_sub(2));
+    let inner_w = box_w.saturating_sub(4).max(1) as usize;
+    let wrapped_msg: Vec<(String, Role)> = msg_lines
+        .into_iter()
+        .flat_map(|(text, role)| {
+            crate::text::wrap_at_spaces(&text, inner_w)
+                .into_iter()
+                .map(move |line| (line, role))
+        })
+        .collect();
+    let msg_rows = u16::try_from(wrapped_msg.len()).unwrap_or(u16::MAX);
+    let desired_h = msg_start_est
+        .saturating_add(msg_rows)
+        .saturating_add(2)
+        .max(15);
+    let Some(rect) = centered(area, 64, desired_h) else {
         return;
     };
     let quit = Action::Quit.available_on(app.platform).then(|| {
@@ -771,64 +825,29 @@ fn login(frame: &mut Frame, app: &mut App, area: Rect, form: &mut LoginForm) {
 
     let theme = &app.theme;
 
-    let message_area = Rect::new(
-        inner.x,
-        inner.y + msg_start.min(inner.height),
-        inner.width,
-        inner.height.saturating_sub(msg_start),
-    );
-    let mut lines = match (&form.browser_url, &form.busy) {
-        (Some(url), _) => vec![(
-            format!("Approve the login in your browser. If it did not open, visit:\n{url}"),
-            Role::Muted,
-        )],
-        (None, Some(busy)) => vec![(sanitize(busy), Role::Muted)],
-        (None, None) if form.logout_offered => {
-            vec![(LoginForm::LOGOUT_OFFER.to_owned(), Role::Error)]
-        }
-        (None, None) => match (&form.error, &form.note) {
-            (Some(error), _) => vec![(sanitize(error), Role::Error)],
-            (None, Some(note)) => vec![(sanitize(note), Role::Muted)],
-            (None, None) => Vec::new(),
-        },
-    };
-    // Why there is no login by the browser here goes with whatever else is said.
-    if form.busy.is_none()
-        && form.browser_url.is_none()
-        && !form.logout_offered
-        && let Some(why) = form.no_browser
-    {
-        lines.push((why.to_owned(), Role::Muted));
+    let avail_msg = usize::from(inner.height.saturating_sub(msg_start));
+    for (i, (line, role)) in wrapped_msg.into_iter().take(avail_msg).enumerate() {
+        frame.render_widget(
+            Line::from(Span::styled(line, theme.style(role))),
+            row(inner, msg_start + i as u16),
+        );
     }
-    if lines.is_empty() {
-        lines.push((
-            "Use the browser login for matrix.org and other servers with single sign-on."
-                .to_owned(),
-            Role::Muted,
-        ));
-    }
-    let text = Text::from(
-        lines
-            .into_iter()
-            .flat_map(|(text, role)| {
-                let style = theme.style(role);
-                text.split('\n')
-                    .map(|line| Line::styled(line.to_owned(), style))
-                    .collect::<Vec<_>>()
-            })
-            .collect::<Vec<_>>(),
-    );
-    frame.render_widget(
-        Paragraph::new(text).wrap(Wrap { trim: false }),
-        message_area,
-    );
     if let Some(cursor) = cursor {
         frame.set_cursor_position(cursor);
     }
 }
 
 fn recovery(frame: &mut Frame, app: &mut App, area: Rect, form: &mut RecoveryForm) {
-    let Some(rect) = centered(area, 70, 13) else {
+    const EXPLANATION: &str = "This is a new device. Enter your recovery key (or passphrase) \
+        so it can read your encrypted messages.";
+    let box_w = 70u16.min(area.width.saturating_sub(2));
+    let inner_w = box_w.saturating_sub(4).max(1) as usize;
+    let expl_lines = crate::text::wrap_at_spaces(EXPLANATION, inner_w);
+    let full_expl = u16::try_from(expl_lines.len()).unwrap_or(u16::MAX);
+    // Spacious layout: top blank(1) + explanation + blank(1) + field(1) + blank(1) +
+    // buttons(1) + blank(1) + status(3) + 2 borders = 11 + full_expl (13 on desktop).
+    let desired_h = full_expl.saturating_add(11);
+    let Some(rect) = centered(area, 70, desired_h) else {
         return;
     };
     let inner = popup(
@@ -840,24 +859,38 @@ fn recovery(frame: &mut Frame, app: &mut App, area: Rect, form: &mut RecoveryFor
         "Enter unlock · Esc later",
     );
     let theme = &app.theme;
-    frame.render_widget(
-        Paragraph::new(
-            "This is a new device. Enter your recovery key (or passphrase) so it can read \
-             your encrypted messages.",
-        )
-        .style(theme.style(Role::Muted))
-        .wrap(Wrap { trim: false }),
-        Rect::new(
-            inner.x,
-            inner.y + 1.min(inner.height),
-            inner.width,
-            2.min(inner.height.saturating_sub(1)),
-        ),
-    );
+    let has_status = form.busy || form.error.is_some();
+    // On short screens, the explanation gives way first so the field, buttons, and any
+    // error/status remain visible.
+    let (top_pad, expl_h, field_y, btn_y, err_y) = if inner.height >= full_expl.saturating_add(9) {
+        let fy = 1 + full_expl + 1;
+        (1u16, full_expl, fy, fy + 2, fy + 4)
+    } else {
+        let status_min = u16::from(has_status);
+        let fb_gap = u16::from(inner.height >= 4 + status_min);
+        let bs_gap = u16::from(has_status && inner.height >= 5);
+        let controls = 1 + fb_gap + 1 + bs_gap + status_min;
+        let spare = inner.height.saturating_sub(controls);
+        let (eh, egap) = if spare >= 2 {
+            (full_expl.min(spare - 1), 1)
+        } else {
+            (0, 0)
+        };
+        let fy = eh + egap;
+        let by = fy + 1 + fb_gap;
+        let ey = by + 1 + bs_gap;
+        (0u16, eh, fy, by, ey)
+    };
+    for (i, line) in expl_lines.into_iter().take(usize::from(expl_h)).enumerate() {
+        frame.render_widget(
+            Line::from(Span::styled(line, theme.style(Role::Muted))),
+            row(inner, top_pad + i as u16),
+        );
+    }
     let (cursor, value_rect) = field(
         frame,
         theme,
-        row(inner, 4),
+        row(inner, field_y),
         "Recovery key",
         &mut form.key,
         false,
@@ -867,7 +900,7 @@ fn recovery(frame: &mut Frame, app: &mut App, area: Rect, form: &mut RecoveryFor
         app.hits
             .add(value_rect, HitId::Input(InputTarget::Recovery));
     }
-    let buttons = row(inner, 6);
+    let buttons = row(inner, btn_y);
     if !form.busy {
         let mut x = buttons.x;
         for (label, action, primary) in [
@@ -892,9 +925,9 @@ fn recovery(frame: &mut Frame, app: &mut App, area: Rect, form: &mut RecoveryFor
             .wrap(Wrap { trim: false }),
         Rect::new(
             inner.x,
-            inner.y + 8.min(inner.height),
+            inner.y + err_y.min(inner.height),
             inner.width,
-            inner.height.saturating_sub(8),
+            inner.height.saturating_sub(err_y),
         ),
     );
     if let Some(cursor) = cursor {
@@ -1230,7 +1263,23 @@ fn ignored_users(
 }
 
 fn report(frame: &mut Frame, app: &mut App, area: Rect, form: &mut ReportForm) {
-    let height = if form.can_ignore { 11 } else { 9 };
+    let prompt = format!(
+        "Report {}'s message to the homeserver administrators.",
+        sanitize_line(&form.sender_name)
+    );
+    let box_w = 64u16.min(area.width.saturating_sub(2));
+    let inner_w = box_w.saturating_sub(4).max(1) as usize;
+    let prompt_lines = crate::text::wrap_at_spaces(&prompt, inner_w);
+    let full_prompt = u16::try_from(prompt_lines.len()).unwrap_or(u16::MAX);
+    // Keep desktop identical when the prompt fits in 1–2 rows (`prompt_slot = 2`,
+    // `height = 11` or `9`), and grow cleanly when a narrow viewport wraps to 3+ rows.
+    let prompt_slot = if full_prompt <= 2 {
+        2
+    } else {
+        full_prompt.saturating_add(1)
+    };
+    let controls_full = if form.can_ignore { 7u16 } else { 5u16 };
+    let height = prompt_slot.saturating_add(controls_full).saturating_add(2);
     let Some(rect) = centered(area, 64, height) else {
         return;
     };
@@ -1242,18 +1291,49 @@ fn report(frame: &mut Frame, app: &mut App, area: Rect, form: &mut ReportForm) {
     let inner = popup(frame, app, area, rect, "Report message", footer);
     let theme = app.theme.clone();
 
-    let prompt = format!(
-        "Report {}'s message to the homeserver administrators.",
-        sanitize_line(&form.sender_name)
-    );
-    frame.render_widget(
-        Paragraph::new(prompt)
-            .style(theme.style(Role::Muted))
-            .wrap(Wrap { trim: true }),
-        Rect::new(inner.x, inner.y, inner.width, 2.min(inner.height)),
-    );
+    let has_err = form.error.is_some();
+    let (prompt_h, reason_y, toggle_y, submit_row) =
+        if inner.height >= prompt_slot.saturating_add(controls_full) {
+            let ry = prompt_slot;
+            let ty = ry + 2;
+            let sy = if form.can_ignore { ry + 4 } else { ry + 2 };
+            (full_prompt, ry, ty, sy)
+        } else {
+            // Short screen: explanation gives way first so Reason, toggle, button, and
+            // any error stay visible.
+            let err_rows = u16::from(has_err);
+            let min_controls = if form.can_ignore { 3 } else { 2 } + err_rows;
+            let gap_rt = u16::from(inner.height > min_controls);
+            let gap_tb = u16::from(form.can_ignore && inner.height >= min_controls + 2);
+            let controls = min_controls + gap_rt + gap_tb;
+            let spare = inner.height.saturating_sub(controls);
+            let (ph, pgap) = if spare >= 2 {
+                (full_prompt.min(spare - 1), 1)
+            } else {
+                (full_prompt.min(spare), 0)
+            };
+            let ry = ph + pgap;
+            let ty = ry + 1 + gap_rt;
+            let sy = if form.can_ignore {
+                ty + 1 + gap_tb
+            } else {
+                ry + 1 + gap_rt
+            };
+            (ph, ry, ty, sy)
+        };
 
-    let reason_rect = row(inner, 2);
+    for (i, line) in prompt_lines
+        .into_iter()
+        .take(usize::from(prompt_h))
+        .enumerate()
+    {
+        frame.render_widget(
+            Line::from(Span::styled(line, theme.style(Role::Muted))),
+            row(inner, i as u16),
+        );
+    }
+
+    let reason_rect = row(inner, reason_y);
     app.hits.add(reason_rect, HitId::Field(ReportForm::REASON));
     let (cursor, value_rect) = field(
         frame,
@@ -1267,8 +1347,8 @@ fn report(frame: &mut Frame, app: &mut App, area: Rect, form: &mut ReportForm) {
     app.hits
         .add(value_rect, HitId::Input(InputTarget::ReportReason));
 
-    let submit_row = if let Some(toggle_slot) = form.toggle_slot() {
-        let rect = row(inner, 4);
+    if let Some(toggle_slot) = form.toggle_slot() {
+        let rect = row(inner, toggle_y);
         if rect.width > 0 {
             let focused = form.focus == toggle_slot;
             let mark = if form.also_ignore { "[x]" } else { "[ ]" };
@@ -1293,10 +1373,7 @@ fn report(frame: &mut Frame, app: &mut App, area: Rect, form: &mut ReportForm) {
             );
             app.hits.add(rect, HitId::ReportIgnoreToggle);
         }
-        6
-    } else {
-        4
-    };
+    }
 
     let btn_row = row(inner, submit_row);
     let label = " Send report ";
