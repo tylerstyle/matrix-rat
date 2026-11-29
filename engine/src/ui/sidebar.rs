@@ -263,7 +263,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
                         kind: crate::images::AvatarKind::from_direct(
                             room.direct || room.kind == crate::model::RoomKind::Person,
                         ),
-                        bg: None,
+                        surface: None,
                     };
                     let covered = app.modal.is_some() || app.help_open || app.images.viewer_open();
                     super::image::draw_avatar(frame, &mut app.images, theme, url, avatar, covered);
@@ -352,7 +352,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
                         kind: crate::images::AvatarKind::from_direct(
                             room.direct || room.kind == crate::model::RoomKind::Person,
                         ),
-                        bg: None,
+                        surface: None,
                     };
                     let covered = app.modal.is_some() || app.help_open || app.images.viewer_open();
                     super::image::draw_avatar(frame, &mut app.images, theme, url, avatar, covered);

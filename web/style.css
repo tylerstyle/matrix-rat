@@ -190,11 +190,11 @@ body {
   left: 0;
   top: 0;
   display: block;
-  width: calc(var(--mr-cell-w) * var(--mr-av-w, 2));
-  height: calc(var(--mr-cell-h) * var(--mr-av-h, 1));
+  width: calc(var(--mr-cell-w, 1ch) * var(--mr-av-w, 2));
+  height: calc(var(--mr-cell-h, 1.2em) * var(--mr-av-h, 1));
   transform: translate(
-    calc(var(--mr-cell-w) * var(--mr-av-x, 0)),
-    calc(var(--mr-cell-h) * var(--mr-av-y, 0))
+    calc(var(--mr-cell-w, 1ch) * var(--mr-av-x, 0)),
+    calc(var(--mr-cell-h, 1.2em) * var(--mr-av-y, 0))
   );
   object-fit: cover;
   pointer-events: none;
@@ -310,7 +310,7 @@ body {
   top: var(--mr-field-top, 0px);
   width: var(--mr-field-width, 1px);
   height: var(--mr-field-height, 1px);
-  z-index: 2;
+  z-index: 3;
   display: block;
   padding: 0;
   margin: 0;

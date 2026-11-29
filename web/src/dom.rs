@@ -356,6 +356,14 @@ pub(crate) fn sync_grid_metrics(cell_w: f32, cell_h: f32) {
     }
 }
 
+/// Current `window.devicePixelRatio`, defaulting to `1.0` if missing or non-positive.
+pub(crate) fn device_pixel_ratio() -> f64 {
+    window()
+        .map(|w| w.device_pixel_ratio())
+        .filter(|dpr| dpr.is_finite() && *dpr > 0.0)
+        .unwrap_or(1.0)
+}
+
 fn measure_wide_scale(cell_w: f32, cell_h: f32) -> f32 {
     let (Some(document), Some(term)) = (document(), element("term")) else {
         return 1.0;

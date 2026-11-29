@@ -974,7 +974,13 @@ impl Shell {
             &mut self.cursor_el.borrow_mut(),
             terminal.backend().visible_cursor(),
         );
-        self.avatars.borrow_mut().sync(&app);
+        let failed_avatars =
+            self.avatars
+                .borrow_mut()
+                .sync(&app, cell_size, dom::device_pixel_ratio());
+        for id in failed_avatars {
+            app.on_browser_avatar_failed(id);
+        }
         self.sync_overlay_rect_for(app.text_focus_rect(), cell_size);
         #[cfg(feature = "bench-pictures")]
         crate::bench::record_draw(crate::bench::now_ms() - started);

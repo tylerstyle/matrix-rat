@@ -164,14 +164,14 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             composer_area.y
         };
         let popup = complete::area(app, area, frame.area(), anchor_y);
+        if let Some(popup_rect) = popup {
+            image::occlude_browser_avatars(frame, app, popup_rect);
+        }
         timeline::draw(frame, app, timeline_area, popup);
         if keybar_h > 0 && !overlay_open {
             keybar::draw(frame, app, keybar_area);
         }
         complete::draw(frame, app, area, anchor_y);
-        if let Some(popup_rect) = popup {
-            app.images.occlude_avatars(popup_rect);
-        }
     }
     status::draw(frame, app, status_area);
     let overlay_area = if keybar_above_status {

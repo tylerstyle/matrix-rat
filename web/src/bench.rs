@@ -199,20 +199,34 @@ pub fn bench_decode_raw_for(bytes: &[u8], capped: bool, viewer: bool) -> String 
 /// Sets up a sidebar with `count` rooms (half direct chats, half group rooms), pre-encoding
 /// `count` realistic 96×96 JPEG avatars outside the measured window.
 #[wasm_bindgen]
-pub async fn bench_prepare_avatars(count: usize, avatars_enabled: bool) -> String {
+pub async fn bench_prepare_avatars(
+    count: usize,
+    avatars_enabled: bool,
+    room_previews: bool,
+) -> String {
     let Some(shell) = shell_rc() else {
         return "{\"error\":\"no shell\"}".to_owned();
     };
     let payloads: Vec<Vec<u8>> = (0..count).map(bench_pictures::synthetic_avatar).collect();
-    let urls =
-        shell.with_app_mut(|app| bench_pictures::setup_avatar_rooms(app, count, avatars_enabled));
+    let urls = shell.with_app_mut(|app| {
+        bench_pictures::setup_avatar_rooms(app, count, avatars_enabled, room_previews)
+    });
     KEYS.with(|slot| *slot.borrow_mut() = urls);
     PAYLOADS.with(|slot| *slot.borrow_mut() = payloads);
     shell.kick_frame();
     next_animation_frame().await;
     next_animation_frame().await;
     DRAW_MS.with(|log| log.borrow_mut().clear());
-    format!("{{\"count\":{count},\"enabled\":{avatars_enabled}}}")
+    format!("{{\"count\":{count},\"enabled\":{avatars_enabled},\"roomPreviews\":{room_previews}}}")
+}
+
+/// Current sidebar scroll offset (rows), used by `bench-pictures.mjs` to assert that every
+/// measured scroll step actually moved the list.
+#[wasm_bindgen]
+pub fn bench_sidebar_scroll() -> usize {
+    shell_rc().map_or(0, |shell| {
+        shell.with_app_mut(|app| bench_pictures::sidebar_scroll(app))
+    })
 }
 
 /// Decodes and delivers all prepared avatars through the real single-thread browser avatar

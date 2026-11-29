@@ -33,6 +33,7 @@ use crate::platform::Platform;
 
 #[cfg(not(target_family = "wasm"))]
 pub(crate) use detect::{in_multiplexer, placeholders_broken};
+pub(crate) use store::BrowserAvatarGuard;
 #[cfg(not(target_family = "wasm"))]
 pub use store::EncodeDone;
 #[cfg(target_family = "wasm")]

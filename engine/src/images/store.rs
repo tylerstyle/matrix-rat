@@ -13,9 +13,11 @@ use image::DynamicImage;
 use image::RgbaImage;
 #[cfg(not(target_family = "wasm"))]
 use image::imageops::FilterType;
+use ratatui::buffer::Cell;
 use ratatui::layout::Rect;
 #[cfg(not(target_family = "wasm"))]
 use ratatui::layout::Size;
+use ratatui::style::{Color, Modifier};
 #[cfg(not(target_family = "wasm"))]
 use ratatui_image::protocol::halfblocks::Halfblocks;
 #[cfg(not(target_family = "wasm"))]
@@ -72,6 +74,9 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(90);
 /// this long; each failure in a row doubles it, up to [`RETRY_MAX`].
 const RETRY_FIRST: Duration = Duration::from_secs(60);
 const RETRY_MAX: Duration = Duration::from_secs(30 * 60);
+/// Cooldown before retrying a browser `<canvas>` avatar whose DOM creation failed, so
+/// the initial tile stays visible meanwhile instead of thrashing every frame.
+const BROWSER_AVATAR_RETRY: Duration = Duration::from_secs(1);
 /// Above this many pixels a kitty transmission is compressed, if the terminal can.
 #[cfg(any(not(target_family = "wasm"), test))]
 const COMPRESS_ABOVE: u32 = 512 * 512;
@@ -437,6 +442,15 @@ impl AvatarPlacement {
     }
 }
 
+/// Pre-clear tile cells and expected cleared cell appearance for one placed browser
+/// avatar in the current frame: lets occlusion restore initial tiles and end-of-frame
+/// verification drop placements overwritten by later overlays.
+#[derive(Default)]
+pub(crate) struct BrowserAvatarGuard {
+    pub(crate) saved: Vec<(u16, u16, Cell)>,
+    pub(crate) expected: Vec<(u16, u16, Color, Color, Modifier)>,
+}
+
 enum SmallState {
     Loading {
         since: Instant,
@@ -490,6 +504,10 @@ pub struct ImageStore {
     avatar_by_id: HashMap<u64, Pixels>,
     /// Browser avatar placements recorded during the current frame (empty on terminal).
     avatar_placements: Vec<AvatarPlacement>,
+    /// Per-placement tile backup and expected cleared cells (1-to-1 with `avatar_placements`).
+    avatar_guards: Vec<BrowserAvatarGuard>,
+    /// Browser avatar ids temporarily suppressed after a DOM `<canvas>` creation failure.
+    avatar_retry_after: HashMap<u64, Instant>,
     /// Whether browser avatar placements are enabled when running on [`Platform::Browser`].
     browser_avatars_enabled: bool,
     /// Custom emoji pictures by their `mxc://` address, with a limit of their own.
@@ -558,6 +576,8 @@ impl ImageStore {
             next_avatar_id: 1,
             avatar_by_id: HashMap::new(),
             avatar_placements: Vec::new(),
+            avatar_guards: Vec::new(),
+            avatar_retry_after: HashMap::new(),
             browser_avatars_enabled: true,
             emotes: HashMap::new(),
             emote_requests: Vec::new(),
@@ -598,6 +618,8 @@ impl ImageStore {
         self.browser_avatars_enabled = enabled;
         if !enabled {
             self.avatar_placements.clear();
+            self.avatar_guards.clear();
+            self.avatar_retry_after.clear();
         }
     }
 
@@ -613,6 +635,12 @@ impl ImageStore {
         if self.platform != platform {
             self.platform = platform;
             self.layout_rev += 1;
+            if !platform.is_browser() {
+                self.avatar_by_id.clear();
+                self.avatar_placements.clear();
+                self.avatar_guards.clear();
+                self.avatar_retry_after.clear();
+            }
         }
     }
 
@@ -676,12 +704,23 @@ impl ImageStore {
         self.unverified.clear();
         self.encoded_this_frame = 0;
         self.avatar_placements.clear();
+        self.avatar_guards.clear();
     }
 
-    /// Advances the loading indicator. True if one is on screen, so a redraw is due.
+    /// Advances the loading indicator and releases any browser avatar retry cooldowns that
+    /// have elapsed. True if a redraw is due.
     pub fn tick(&mut self) -> bool {
         self.spinner = (self.spinner + 1) % SPINNER.len();
-        self.animating
+        let retry_due = if self.avatar_retry_after.is_empty() {
+            false
+        } else {
+            let now = Instant::now();
+            let before = self.avatar_retry_after.len();
+            self.avatar_retry_after
+                .retain(|_, retry_at| *retry_at > now);
+            self.avatar_retry_after.len() != before
+        };
+        self.animating || retry_due
     }
 
     /// The current frame of the loading indicator; calling this means it is on screen.
@@ -814,6 +853,8 @@ impl ImageStore {
         self.avatar_requests.clear();
         self.avatar_by_id.clear();
         self.avatar_placements.clear();
+        self.avatar_guards.clear();
+        self.avatar_retry_after.clear();
         self.emotes.clear();
         self.emote_requests.clear();
         self.emotes_painted_over.clear();
@@ -830,23 +871,16 @@ impl ImageStore {
             _ => false,
         };
         if wanted {
-            let state = SmallState::Loading {
-                since: Instant::now(),
-            };
-            if let Some(Small {
-                state: SmallState::Ready { id, encoded, .. },
-                ..
-            }) = self.avatars.insert(
+            self.avatars.insert(
                 url.to_owned(),
                 Small {
-                    state,
+                    state: SmallState::Loading {
+                        since: Instant::now(),
+                    },
                     used: self.frame,
                     failures: 0,
                 },
-            ) {
-                self.avatar_by_id.remove(&id);
-                Self::discard(&mut self.garbage, encoded);
-            }
+            );
             self.avatar_requests.push(url.to_owned());
             self.evict_avatars();
         }
@@ -928,8 +962,9 @@ impl ImageStore {
 
     /// Records an avatar placement for the current browser frame instead of encoding
     /// kitty sequences, using the exact same download/decode/eviction path as kitty.
-    /// Returns `true` when the avatar is decoded and placed (not loading, failed, or
-    /// covered), so the caller can clear the underlying initial tile.
+    /// Returns `true` when the avatar is decoded and placed (not loading, failed,
+    /// covered, or in canvas-creation retry cooldown), so the caller can clear the
+    /// underlying initial tile.
     pub fn place_avatar(
         &mut self,
         url: &str,
@@ -956,6 +991,15 @@ impl ImageStore {
         let SmallState::Ready { id, .. } = avatar.state else {
             return false;
         };
+        if id == 0 {
+            return false;
+        }
+        if let Some(&retry_at) = self.avatar_retry_after.get(&id) {
+            if Instant::now() < retry_at {
+                return false;
+            }
+            self.avatar_retry_after.remove(&id);
+        }
         self.avatar_placements.push(AvatarPlacement {
             id,
             x: area.x,
@@ -966,14 +1010,99 @@ impl ImageStore {
             total_rows: total_rows.max(area.height),
             kind,
         });
+        self.avatar_guards.push(BrowserAvatarGuard::default());
         true
     }
 
-    /// Drops browser avatar placements intersecting `rect` (e.g. a completion popup drawn
-    /// over the sidebar or composer border later in the frame).
-    pub fn occlude_avatars(&mut self, rect: Rect) {
-        self.avatar_placements
-            .retain(|p| !p.rect().intersects(rect));
+    /// Attaches pre-clear tile cells and expected cleared cells to the placement just
+    /// recorded by [`Self::place_avatar`].
+    pub(crate) fn set_last_avatar_guard(&mut self, guard: BrowserAvatarGuard) {
+        if let Some(slot) = self.avatar_guards.last_mut() {
+            *slot = guard;
+        }
+    }
+
+    /// Drops browser avatar placements intersecting `rect` and returns their saved
+    /// pre-clear tile cells so the caller can restore any uncovered portion of the
+    /// coloured initial tile before painting the overlay (e.g. a completion popup).
+    pub(crate) fn occlude_avatars_restoring(&mut self, rect: Rect) -> Vec<(u16, u16, Cell)> {
+        let mut restore = Vec::new();
+        let mut kept_placements = Vec::with_capacity(self.avatar_placements.len());
+        let mut kept_guards = Vec::with_capacity(self.avatar_guards.len());
+        for (placement, guard) in self
+            .avatar_placements
+            .drain(..)
+            .zip(self.avatar_guards.drain(..))
+        {
+            if placement.rect().intersects(rect) {
+                restore.extend(guard.saved);
+            } else {
+                kept_placements.push(placement);
+                kept_guards.push(guard);
+            }
+        }
+        self.avatar_placements = kept_placements;
+        self.avatar_guards = kept_guards;
+        restore
+    }
+
+    /// End-of-frame verification for browser avatar placements (mirroring kitty's
+    /// [`Self::verify`]): drops any placement whose cleared cells were overwritten by
+    /// something drawn later in the frame so overlays outside `app.modal` cannot have
+    /// avatar canvases poke through.
+    pub(crate) fn verify_browser_avatars(
+        &mut self,
+        intact: impl Fn(u16, u16, Color, Color, Modifier) -> bool,
+    ) {
+        if self.avatar_placements.is_empty() {
+            return;
+        }
+        let mut kept_placements = Vec::with_capacity(self.avatar_placements.len());
+        let mut kept_guards = Vec::with_capacity(self.avatar_guards.len());
+        for (placement, guard) in self
+            .avatar_placements
+            .drain(..)
+            .zip(self.avatar_guards.drain(..))
+        {
+            let still_clear = guard
+                .expected
+                .iter()
+                .all(|&(x, y, fg, bg, modifier)| intact(x, y, fg, bg, modifier));
+            if still_clear {
+                kept_placements.push(placement);
+                kept_guards.push(guard);
+            }
+        }
+        self.avatar_placements = kept_placements;
+        self.avatar_guards = kept_guards;
+    }
+
+    /// Records that the browser could not create a `<canvas>` for `id`: drops it from the
+    /// current frame's placements and suppresses placement for [`BROWSER_AVATAR_RETRY`]
+    /// (~1 s) so the coloured initial tile is shown meanwhile instead of blank cells.
+    pub fn on_browser_avatar_failed(&mut self, id: u64) {
+        self.suppress_avatar_until(id, Instant::now() + BROWSER_AVATAR_RETRY);
+    }
+
+    fn suppress_avatar_until(&mut self, id: u64, retry_at: Instant) {
+        if id == 0 {
+            return;
+        }
+        self.avatar_retry_after.insert(id, retry_at);
+        let mut kept_placements = Vec::with_capacity(self.avatar_placements.len());
+        let mut kept_guards = Vec::with_capacity(self.avatar_guards.len());
+        for (placement, guard) in self
+            .avatar_placements
+            .drain(..)
+            .zip(self.avatar_guards.drain(..))
+        {
+            if placement.id != id {
+                kept_placements.push(placement);
+                kept_guards.push(guard);
+            }
+        }
+        self.avatar_placements = kept_placements;
+        self.avatar_guards = kept_guards;
     }
 
     /// Browser avatar placements recorded during the last frame (empty on the terminal).
@@ -1004,21 +1133,29 @@ impl ImageStore {
         }
         match result {
             Ok(decoded) => {
-                // Keep one RGBA8 pixel format so browser `avatar_rgba()` is zero-copy.
-                let pixels = if decoded.pixels.as_rgba8().is_some() {
-                    decoded.pixels
-                } else {
-                    Arc::new(DynamicImage::ImageRgba8(decoded.pixels.to_rgba8()))
-                };
-                let id = self.next_avatar_id;
-                self.next_avatar_id = self.next_avatar_id.wrapping_add(1).max(1);
                 avatar.failures = 0;
-                avatar.state = SmallState::Ready {
-                    id,
-                    pixels: Arc::clone(&pixels),
-                    encoded: Vec::new(),
-                };
-                self.avatar_by_id.insert(id, pixels);
+                if self.platform.is_browser() {
+                    // Keep one RGBA8 pixel format on the browser so `avatar_rgba()` is zero-copy.
+                    let pixels = if decoded.pixels.as_rgba8().is_some() {
+                        decoded.pixels
+                    } else {
+                        Arc::new(DynamicImage::ImageRgba8(decoded.pixels.to_rgba8()))
+                    };
+                    let id = self.next_avatar_id;
+                    self.next_avatar_id = self.next_avatar_id.wrapping_add(1).max(1);
+                    avatar.state = SmallState::Ready {
+                        id,
+                        pixels: Arc::clone(&pixels),
+                        encoded: Vec::new(),
+                    };
+                    self.avatar_by_id.insert(id, pixels);
+                } else {
+                    avatar.state = SmallState::Ready {
+                        id: 0,
+                        pixels: decoded.pixels,
+                        encoded: Vec::new(),
+                    };
+                }
             }
             Err(_) => avatar.fail(),
         }
@@ -1046,7 +1183,10 @@ impl ImageStore {
                 ..
             }) = self.avatars.remove(&url)
             {
-                self.avatar_by_id.remove(&id);
+                if id != 0 {
+                    self.avatar_by_id.remove(&id);
+                    self.avatar_retry_after.remove(&id);
+                }
                 Self::discard(&mut self.garbage, encoded);
             }
         }
@@ -2745,7 +2885,7 @@ mod tests {
             AvatarKind::User,
             false,
         ));
-        store.occlude_avatars(Rect::new(0, 2, 10, 2));
+        let _ = store.occlude_avatars_restoring(Rect::new(0, 2, 10, 2));
         assert_eq!(store.avatar_placements(), &[p_user]);
 
         // Eviction drops old entries from `avatar_by_id` too; re-fetching yields a fresh id.
@@ -2801,5 +2941,82 @@ mod tests {
         store.clear();
         assert!(store.avatar_placements().is_empty());
         assert!(store.avatar_rgba(new_id).is_none());
+    }
+
+    #[test]
+    fn terminal_avatar_path_keeps_original_pixel_format_and_empty_browser_index() {
+        let rgb = image::RgbImage::from_pixel(32, 32, image::Rgb([12, 34, 56]));
+        let rgb_decoded = || Decoded {
+            pixels: Arc::new(DynamicImage::ImageRgb8(rgb.clone())),
+            original: (32, 32),
+        };
+        let url = "mxc://example.org/terminal-avatar";
+
+        // Terminal kitty path: RGB8 stays RGB8 (no alpha added, no browser id map populated).
+        let mut kitty_store = ImageStore::new(kitty());
+        kitty_store.set_platform(Platform::Terminal);
+        kitty_store.begin_frame();
+        assert!(kitty_store.request_avatar(url).is_none());
+        kitty_store.on_avatar(url, Ok(rgb_decoded()));
+        let pixels = kitty_store
+            .request_avatar(url)
+            .expect("avatar cached on terminal");
+        assert!(
+            pixels.as_rgb8().is_some(),
+            "terminal avatar must not be converted to RGBA8"
+        );
+        assert!(pixels.as_rgba8().is_none());
+        assert!(kitty_store.avatar_by_id.is_empty());
+        assert!(kitty_store.avatar_placements().is_empty());
+
+        // Browser path: converts RGB8 to RGBA8 once and indexes it in `avatar_by_id`.
+        let mut web_store = ImageStore::new(Graphics::halfblocks());
+        web_store.set_platform(Platform::Browser);
+        web_store.begin_frame();
+        assert!(!web_store.place_avatar(url, Rect::new(2, 3, 2, 1), 0, 1, AvatarKind::Room, false));
+        web_store.on_avatar(url, Ok(rgb_decoded()));
+        web_store.begin_frame();
+        assert!(web_store.place_avatar(url, Rect::new(2, 3, 2, 1), 0, 1, AvatarKind::Room, false));
+        let id = web_store.avatar_placements()[0].id;
+        assert_ne!(id, 0);
+        assert_eq!(web_store.avatar_by_id.len(), 1);
+        let (w, h, rgba) = web_store.avatar_rgba(id).expect("browser RGBA8 lookup");
+        assert_eq!((w, h, rgba.len()), (32, 32, 32 * 32 * 4));
+    }
+
+    #[test]
+    fn browser_avatar_canvas_failure_suppresses_until_cooldown_and_retries_on_tick() {
+        let mut store = ImageStore::new(Graphics::halfblocks());
+        store.set_platform(Platform::Browser);
+        let url = "mxc://example.org/flaky-canvas";
+
+        store.begin_frame();
+        assert!(!store.place_avatar(url, Rect::new(2, 3, 2, 1), 0, 1, AvatarKind::Room, false));
+        store.on_avatar(url, Ok(decoded(64, 64)));
+
+        // First draw places it.
+        store.begin_frame();
+        assert!(store.place_avatar(url, Rect::new(2, 3, 2, 1), 0, 1, AvatarKind::Room, false));
+        let id = store.avatar_placements()[0].id;
+
+        // Browser reports canvas creation failure: dropped immediately and suppressed.
+        store.on_browser_avatar_failed(id);
+        assert!(store.avatar_placements().is_empty());
+
+        // Next frame during the 1 s cooldown refuses placement so the initial tile stays visible.
+        store.begin_frame();
+        assert!(!store.place_avatar(url, Rect::new(2, 3, 2, 1), 0, 1, AvatarKind::Room, false));
+        assert!(store.avatar_placements().is_empty());
+        // Tick before cooldown expires does not ask for a redraw.
+        assert!(!store.tick());
+
+        // Simulate cooldown elapsing: tick releases the entry and requests a redraw.
+        store.suppress_avatar_until(id, Instant::now());
+        assert!(store.tick());
+
+        // Next frame retries placement cleanly.
+        store.begin_frame();
+        assert!(store.place_avatar(url, Rect::new(2, 3, 2, 1), 0, 1, AvatarKind::Room, false));
+        assert_eq!(store.avatar_placements().len(), 1);
     }
 }

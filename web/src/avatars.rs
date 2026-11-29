@@ -91,6 +91,117 @@ impl SlotGeometry {
     }
 }
 
+/// Quantized cell-metric and DPR snapshot used to skip steady-frame DOM work when
+/// neither placements nor backing pixel density changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BackingScale {
+    cell_w_bits: u32,
+    cell_h_bits: u32,
+    dpr_bits: u64,
+}
+
+impl BackingScale {
+    pub fn new(cell_w: f32, cell_h: f32, dpr: f64) -> Self {
+        let cw = if cell_w.is_finite() && cell_w > 0.0 {
+            cell_w
+        } else {
+            0.0
+        };
+        let ch = if cell_h.is_finite() && cell_h > 0.0 {
+            cell_h
+        } else {
+            0.0
+        };
+        let dpr = if dpr.is_finite() && dpr > 0.0 {
+            dpr
+        } else {
+            1.0
+        };
+        Self {
+            cell_w_bits: cw.to_bits(),
+            cell_h_bits: ch.to_bits(),
+            dpr_bits: dpr.to_bits(),
+        }
+    }
+
+    pub fn cell_w(self) -> f32 {
+        f32::from_bits(self.cell_w_bits)
+    }
+
+    pub fn cell_h(self) -> f32 {
+        f32::from_bits(self.cell_h_bits)
+    }
+
+    pub fn dpr(self) -> f64 {
+        f64::from_bits(self.dpr_bits)
+    }
+}
+
+/// Backing-store dimensions `(dst_w, dst_h)` for a canvas covering `tile_cols × tile_rows`
+/// grid cells at `scale`, capped at the source pixel slice `(src_w, src_h)`.
+///
+/// Below source size (e.g. a 2×1 tile at 1× DPR ≈ 18×18 px from a 96×96 avatar), the
+/// canvas is sized to the tile's device pixels and downscaled once with high smoothing.
+/// At or above source size (e.g. a 4×2 tile at 3× DPR ≈ 108×108 px from 96×96), the
+/// canvas stays at the source dimensions and the browser scales it.
+pub fn backing_size(
+    src_w: u32,
+    src_h: u32,
+    tile_cols: u16,
+    tile_rows: u16,
+    scale: BackingScale,
+) -> Option<(u32, u32)> {
+    if src_w == 0 || src_h == 0 || tile_cols == 0 || tile_rows == 0 {
+        return None;
+    }
+    let cw = f64::from(scale.cell_w());
+    let ch = f64::from(scale.cell_h());
+    if cw <= 0.0 || ch <= 0.0 {
+        return Some((src_w, src_h));
+    }
+    let dpr = scale.dpr();
+    let dev_w = (f64::from(tile_cols) * cw * dpr).round().max(1.0) as u32;
+    let dev_h = (f64::from(tile_rows) * ch * dpr).round().max(1.0) as u32;
+    Some((dev_w.min(src_w), dev_h.min(src_h)))
+}
+
+/// Center-crop source rectangle `(sx, sy, sw, sh)` inside `(src_w, src_h)` matching the
+/// aspect ratio of `(dst_w, dst_h)` (equivalent to CSS `object-fit: cover`).
+pub fn cover_crop(src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> (f64, f64, f64, f64) {
+    let sw = f64::from(src_w);
+    let sh = f64::from(src_h);
+    let dw = f64::from(dst_w.max(1));
+    let dh = f64::from(dst_h.max(1));
+    let src_aspect = sw / sh;
+    let dst_aspect = dw / dh;
+    if (src_aspect - dst_aspect).abs() < 1e-6 {
+        (0.0, 0.0, sw, sh)
+    } else if src_aspect > dst_aspect {
+        let crop_w = sh * dst_aspect;
+        ((sw - crop_w) * 0.5, 0.0, crop_w, sh)
+    } else {
+        let crop_h = sw / dst_aspect;
+        (0.0, (sh - crop_h) * 0.5, sw, crop_h)
+    }
+}
+
+/// Filters `placements` to those whose ids did not fail canvas creation, so failed
+/// avatars are never counted as placed in `last_placements`.
+pub fn placed_without_failed(
+    placements: &[AvatarPlacement],
+    failed_ids: &[u64],
+) -> Vec<AvatarPlacement> {
+    if failed_ids.is_empty() {
+        placements.to_vec()
+    } else {
+        placements
+            .iter()
+            .copied()
+            .filter(|p| !failed_ids.contains(&p.id))
+            .collect()
+    }
+}
+
 /// Visible pixel slice `(src_y, slice_h, byte_start, byte_end)` inside a packed RGBA8
 /// buffer of `img_w × img_h` pixels for a placement with `(skip, area_rows, total_rows)`.
 ///
@@ -323,5 +434,72 @@ mod tests {
     fn kind_classes_distinguish_users_and_rooms() {
         assert_eq!(kind_class(AvatarKind::User), "mr-avatar-user");
         assert_eq!(kind_class(AvatarKind::Room), "mr-avatar-room");
+    }
+
+    #[test]
+    fn backing_size_matches_device_pixels_capped_at_source() {
+        // Typical DejaVu Sans Mono 15px cell size: ~9.03 × 18.0 CSS px.
+        let s1 = BackingScale::new(9.03, 18.0, 1.0);
+        let s2 = BackingScale::new(9.03, 18.0, 2.0);
+        let s3 = BackingScale::new(9.03, 18.0, 3.0);
+
+        // 2×1 tile from 96×96 source: shrinks to tile device pixels at 1×, 2×, 3×.
+        assert_eq!(backing_size(96, 96, 2, 1, s1), Some((18, 18)));
+        assert_eq!(backing_size(96, 96, 2, 1, s2), Some((36, 36)));
+        assert_eq!(backing_size(96, 96, 2, 1, s3), Some((54, 54)));
+
+        // 4×2 tile from 96×96 source: 36×36 at 1×, 72×72 at 2×, capped at 96×96 at 3× (108 > 96).
+        assert_eq!(backing_size(96, 96, 4, 2, s1), Some((36, 36)));
+        assert_eq!(backing_size(96, 96, 4, 2, s2), Some((72, 72)));
+        assert_eq!(backing_size(96, 96, 4, 2, s3), Some((96, 96)));
+
+        // Clipped 4×1 half from 96×48 slice: 36×18 at 1×, 72×36 at 2×, capped at 96×48 at 3×.
+        assert_eq!(backing_size(96, 48, 4, 1, s1), Some((36, 18)));
+        assert_eq!(backing_size(96, 48, 4, 1, s2), Some((72, 36)));
+        assert_eq!(backing_size(96, 48, 4, 1, s3), Some((96, 48)));
+
+        // Zero / non-finite edge cases fall back safely without panicking.
+        assert_eq!(backing_size(0, 96, 2, 1, s1), None);
+        assert_eq!(
+            backing_size(96, 96, 2, 1, BackingScale::new(0.0, 0.0, 2.0)),
+            Some((96, 96))
+        );
+        assert_eq!(
+            backing_size(96, 96, 2, 1, BackingScale::new(9.03, 18.0, f64::NAN)),
+            Some((18, 18))
+        );
+    }
+
+    #[test]
+    fn cover_crop_preserves_aspect_ratio() {
+        assert_eq!(cover_crop(96, 96, 36, 36), (0.0, 0.0, 96.0, 96.0));
+        // Wide source (96×48) into square dst (36×36): trims left & right equally.
+        let (sx, sy, sw, sh) = cover_crop(96, 48, 36, 36);
+        assert_eq!((sx, sy, sw, sh), (24.0, 0.0, 48.0, 48.0));
+        // Tall source (48×96) into square dst (36×36): trims top & bottom equally.
+        let (sx, sy, sw, sh) = cover_crop(48, 96, 36, 36);
+        assert_eq!((sx, sy, sw, sh), (0.0, 24.0, 48.0, 48.0));
+    }
+
+    #[test]
+    fn failed_canvas_creation_is_excluded_from_placed_and_retried() {
+        let wanted = vec![
+            placement(1, 2, 3, AvatarKind::Room),
+            placement(2, 2, 4, AvatarKind::User),
+        ];
+        // Suppose id 2 failed canvas creation: only id 1 is recorded as placed.
+        let placed = placed_without_failed(&wanted, &[2]);
+        assert_eq!(placed.len(), 1);
+        assert_eq!(placed[0].id, 1);
+        let active: HashSet<_> = keyed_slots(&placed).into_iter().map(|(k, _)| k).collect();
+
+        // While engine suppresses id 2 during cooldown, placements == [1] -> no DOM work.
+        assert_eq!(diff_placements(&placed, &active, &placed), None);
+
+        // After cooldown elapses, engine places [1, 2] again -> id 2 is created cleanly.
+        let retry = diff_placements(&placed, &active, &wanted).expect("retry triggers create");
+        assert!(retry.remove.is_empty());
+        assert_eq!(retry.create.len(), 1);
+        assert_eq!(retry.create[0].0.avatar_id, 2);
     }
 }

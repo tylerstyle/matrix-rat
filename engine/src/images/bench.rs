@@ -150,9 +150,15 @@ pub fn decode_avatar_thumb(bytes: &[u8]) -> Result<Decoded, String> {
 }
 
 /// Replaces `app`'s room list with `count` rooms (half direct chats, half group rooms),
-/// each with its own avatar URL, focused on the sidebar so CPU-throttled steady and
-/// scroll frame times can be measured with `avatars_enabled` off (before) vs on (after).
-pub fn setup_avatar_rooms(app: &mut App, count: usize, avatars_enabled: bool) -> Vec<String> {
+/// each with its own avatar URL and preview text, focused on the sidebar so CPU-throttled
+/// steady and scroll frame times can be measured with `avatars_enabled` off (before) vs
+/// on (after) and with `room_previews` off (`2×1` tiles) vs on (`4×2` tiles + clipped halves).
+pub fn setup_avatar_rooms(
+    app: &mut App,
+    count: usize,
+    avatars_enabled: bool,
+    room_previews: bool,
+) -> Vec<String> {
     app.images.clear();
     app.images.set_browser_avatars(avatars_enabled);
     let mut rooms = Vec::with_capacity(count);
@@ -164,15 +170,16 @@ pub fn setup_avatar_rooms(app: &mut App, count: usize, avatars_enabled: bool) ->
         } else {
             RoomKind::Room
         };
-        let id = format!("!bench-av-{i:02}:example.org");
+        let id = format!("!bench-av-{i:03}:example.org");
         let name = if direct {
-            format!("Person {i:02}")
+            format!("Person {i:03}")
         } else {
-            format!("Avatar Room {i:02}")
+            format!("Avatar Room {i:03}")
         };
-        let url = format!("mxc://bench.local/avatar-{i:02}");
+        let url = format!("mxc://bench.local/avatar-{i:03}");
         let mut room = Room::new(&id, &name, kind);
         room.avatar = Some(url.clone());
+        room.preview = Some(format!("Latest message preview in room {i:03}"));
         rooms.push(room);
         urls.push(url);
     }
@@ -185,11 +192,16 @@ pub fn setup_avatar_rooms(app: &mut App, count: usize, avatars_enabled: bool) ->
     app.sidebar.filter.clear();
     app.sidebar.unread_only = false;
     app.sidebar.people_only = false;
-    app.room_previews = false;
+    app.room_previews = room_previews;
     app.modal = None;
     app.help_open = false;
     app.mark_dirty();
     urls
+}
+
+/// Current sidebar scroll offset (in rows) so scroll benchmarks can verify every step moves.
+pub fn sidebar_scroll(app: &App) -> usize {
+    app.sidebar.scroll
 }
 
 /// Generates one synthetic `AVATAR_PIXELS` (96×96) JPEG avatar payload.

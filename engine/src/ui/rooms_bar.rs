@@ -209,7 +209,7 @@ fn draw_labelled(frame: &mut Frame, app: &mut App, area: Rect, label: &str) {
                     room.direct || room.kind == crate::model::RoomKind::Person,
                 ),
             )
-            .with_bg(theme.style(Role::Status).bg);
+            .with_surface(theme.style(Role::Status));
             super::image::draw_avatar(frame, &mut app.images, theme, url, avatar, covered);
         }
         app.hits.add(rect, HitId::BarRoom(*index));

@@ -448,10 +448,13 @@ async function measureEncryptedDecodes(rates) {
   return out;
 }
 
-// Measure room-list frame times at CPU 4x with ~30 avatars: BEFORE (avatars disabled)
-// vs AFTER (browser avatar canvases enabled) for both steady frames and scroll frames.
-async function measureAvatars(label, width, height, dpr, rate) {
-  console.log(`\n=== Avatars ${label} (${width}x${height} @${dpr}x DPR, CPU ${rate}x) ===`);
+// Measure room-list frame times at CPU 4x across 120 rooms (so every single one of the 24
+// wheel steps moves — never hitting the end of the list): BEFORE (avatars disabled) vs
+// AFTER (browser avatar canvases enabled) for both steady frames and moving scroll frames,
+// in both 2x1 (`room_previews=false`) and 4x2 (`room_previews=true`, clipped halves) modes.
+async function measureAvatars(label, width, height, dpr, rate, roomPreviews) {
+  const modeTag = roomPreviews ? "4x2 previews" : "2x1 compact";
+  console.log(`\n=== Avatars ${label} ${modeTag} (${width}x${height} @${dpr}x DPR, CPU ${rate}x) ===`);
   const page = await BenchPage.open(benchUrl, width, height);
   await page.cmd("Emulation.setDeviceMetricsOverride", {
     width,
@@ -463,18 +466,21 @@ async function measureAvatars(label, width, height, dpr, rate) {
 
   // Warm up wasm JIT unthrottled.
   await page.throttle(1);
-  await page.eval(`window.wasmBindings.bench_prepare_avatars(5, true)`);
+  await page.eval(`window.wasmBindings.bench_prepare_avatars(5, true, ${roomPreviews})`);
   await page.eval(`window.wasmBindings.bench_decode_avatars()`);
 
   await page.throttle(rate);
   await sleep(50);
 
+  const ROOM_COUNT = 120;
+  const SCROLL_STEPS = 24;
+
   const runCase = async (enabled, shotName) => {
-    await page.eval(`window.wasmBindings.bench_prepare_avatars(35, ${enabled})`);
+    await page.eval(`window.wasmBindings.bench_prepare_avatars(${ROOM_COUNT}, ${enabled}, ${roomPreviews})`);
     const loaded = JSON.parse(await page.eval(`window.wasmBindings.bench_decode_avatars()`));
 
     // Attach MutationObserver on #avatars to verify 0 DOM work on steady frames and keyed
-    // reuse on scroll frames.
+    // reuse on every moving scroll step.
     await page.eval(`(() => {
       window.__avMut = { total: 0, added: 0, removed: 0, attrs: 0 };
       if (window.__avObs) window.__avObs.disconnect();
@@ -495,8 +501,8 @@ async function measureAvatars(label, width, height, dpr, rate) {
     const steadyDraws = JSON.parse(await page.eval(`window.wasmBindings.bench_steady_draws(20)`));
     const steadyMut = await page.eval(`({ ...window.__avMut })`);
 
-    // Scroll frames: 24 wheel steps (12 down, 12 up) across the 35-room sidebar, waiting
-    // 2 rAFs per step to capture both Rust+DOM draw time and Chromium commit+paint latency.
+    // Scroll frames: 24 wheel steps (12 down, 12 up) across 120 rooms, verifying EVERY step
+    // changes `sidebar.scroll` and measuring per-moving-step canvas reuse + clipped halves.
     await page.eval(`(() => { window.__avMut = { total: 0, added: 0, removed: 0, attrs: 0 }; return true; })()`);
     await page.eval(`window.wasmBindings.bench_reset_draws()`);
     const sidebarPoint = await page.eval(`(() => {
@@ -504,8 +510,15 @@ async function measureAvatars(label, width, height, dpr, rate) {
       return [r.left + Math.min(80, r.width * 0.2), r.top + r.height * 0.5];
     })()`);
     const scrollRaf = [];
-    for (let step = 0; step < 24; step++) {
-      const deltaY = step < 12 ? 120 : -120;
+    let movedSteps = 0;
+    let totalVisible = 0;
+    let totalReused = 0;
+    let clippedSteps = 0;
+    for (let step = 0; step < SCROLL_STEPS; step++) {
+      const deltaY = step < SCROLL_STEPS / 2 ? 120 : -120;
+      const beforeScroll = await page.eval(`window.wasmBindings.bench_sidebar_scroll()`);
+      const prevMut = await page.eval(`({ added: window.__avMut.added, removed: window.__avMut.removed })`);
+      const visibleBefore = await page.eval(`document.getElementById('avatars')?.children.length ?? 0`);
       const t0 = await page.eval(`performance.now()`);
       await page.cmd("Input.dispatchMouseEvent", {
         type: "mouseWheel",
@@ -517,17 +530,46 @@ async function measureAvatars(label, width, height, dpr, rate) {
       const dt = await page.eval(
         `new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve(performance.now() - ${t0}))))`
       );
+      const afterScroll = await page.eval(`window.wasmBindings.bench_sidebar_scroll()`);
+      const stepState = await page.eval(`(() => {
+        const box = document.getElementById('avatars');
+        const kids = box ? [...box.children] : [];
+        const clipped = kids.filter((c) => c.classList.contains('mr-avatar-clip-top') || c.classList.contains('mr-avatar-clip-bottom')).length;
+        return { count: kids.length, clipped, added: window.__avMut.added, removed: window.__avMut.removed };
+      })()`);
+      if (afterScroll !== beforeScroll) {
+        movedSteps++;
+        const stepRemoved = stepState.removed - prevMut.removed;
+        totalVisible += visibleBefore;
+        totalReused += Math.max(0, visibleBefore - stepRemoved);
+        if (stepState.clipped > 0) clippedSteps++;
+      }
       scrollRaf.push(dt);
     }
     const scrollDraws = JSON.parse(await page.eval(`window.wasmBindings.bench_take_draws()`));
     const scrollMut = await page.eval(`({ ...window.__avMut })`);
     const canvasesNow = await page.eval(`document.getElementById('avatars')?.children.length ?? 0`);
     if (shotName) await page.screenshot(shotName);
+    if (movedSteps !== SCROLL_STEPS) {
+      errors.push(`Avatars ${label} ${modeTag} (${enabled ? "ON" : "OFF"}): only ${movedSteps}/${SCROLL_STEPS} scroll steps moved`);
+    }
+
+    const avgVisible = movedSteps > 0 ? +(totalVisible / movedSteps).toFixed(1) : 0;
+    const avgReused = movedSteps > 0 ? +(totalReused / movedSteps).toFixed(1) : 0;
+    const avgAdded = movedSteps > 0 ? +(scrollMut.added / movedSteps).toFixed(1) : 0;
+    const avgRemoved = movedSteps > 0 ? +(scrollMut.removed / movedSteps).toFixed(1) : 0;
+    const reusePct = totalVisible > 0 ? +((totalReused / totalVisible) * 100).toFixed(1) : 0;
 
     const out = {
       enabled,
+      roomPreviews,
+      rooms: ROOM_COUNT,
       canvases: loaded.canvases,
       canvasesAfterScroll: canvasesNow,
+      movedSteps,
+      scrollSteps: SCROLL_STEPS,
+      clippedSteps,
+      reusePerStep: { avgVisible, avgReused, avgAdded, avgRemoved, reusePct },
       decode: stats(loaded.decodeMs),
       initialDraw: stats(loaded.drawMs),
       steadyDraw: stats(steadyDraws),
@@ -538,25 +580,28 @@ async function measureAvatars(label, width, height, dpr, rate) {
     };
     const tag = enabled ? "AFTER  (avatars ON) " : "BEFORE (avatars OFF)";
     console.log(
-      `  ${tag}: canvases=${out.canvases} | ` +
+      `  ${tag}: canvases=${out.canvases} moved=${movedSteps}/${SCROLL_STEPS} (clippedSteps=${clippedSteps}) | ` +
         `steady rustDraw p50=${out.steadyDraw.p50} p95=${out.steadyDraw.p95} max=${out.steadyDraw.max} ms (DOM mut=${steadyMut.total}) | ` +
         `scroll rustDraw p50=${out.scrollDraw.p50} p95=${out.scrollDraw.p95} max=${out.scrollDraw.max} ms ` +
-        `commit2rAF p50=${out.scrollCommit2Raf.p50} p95=${out.scrollCommit2Raf.p95} ms ` +
-        `(added=${scrollMut.added} removed=${scrollMut.removed} attrs=${scrollMut.attrs})`
+        `commit2rAF p50=${out.scrollCommit2Raf.p50} p95=${out.scrollCommit2Raf.p95} max=${out.scrollCommit2Raf.max} ms | ` +
+        `reuse/step=${avgReused}/${avgVisible} (${reusePct}%, +${avgAdded}/-${avgRemoved} canvases/step, attrs=${scrollMut.attrs})`
     );
     return out;
   };
 
+  const slug = `${label.toLowerCase()}-${roomPreviews ? "4x2" : "2x1"}`;
   const before = await runCase(false, null);
-  const after = await runCase(true, `bench-avatars-${label.toLowerCase()}.png`);
+  const after = await runCase(true, `bench-avatars-${slug}.png`);
   await page.close();
   return { before, after };
 }
 
 const results = {};
 if (mode === "--avatars-only") {
-  results.avatarsDesktop = await measureAvatars("Desktop", 1280, 480, 2, 4);
-  results.avatarsPhone = await measureAvatars("Phone", 390, 520, 2, 4);
+  results.avatarsDesktop2x1 = await measureAvatars("Desktop", 1280, 480, 2, 4, false);
+  results.avatarsDesktop4x2 = await measureAvatars("Desktop", 1280, 480, 2, 4, true);
+  results.avatarsPhone2x1 = await measureAvatars("Phone", 390, 520, 2, 4, false);
+  results.avatarsPhone4x2 = await measureAvatars("Phone", 390, 520, 2, 4, true);
 } else {
   if (mode !== "--large-only") {
     results.phone = await measureProfile("Phone viewport", 390, 844, [1, 4, 6], false);
