@@ -266,6 +266,11 @@ impl App {
         })
     }
 
+    /// Whether the active text target's Submit action would do something now.
+    pub fn text_submit_enabled(&self) -> bool {
+        self.text_submit().is_some_and(|(_, enabled)| enabled)
+    }
+
     /// Grid cell rectangle `(x, y, width, height)` of the currently focused text target
     /// from the last drawn frame, so a touch shell can position its invisible native
     /// `<textarea>` / `<input>` directly over the focused text cells.
@@ -286,6 +291,13 @@ impl App {
             }
         };
         Some((rect.x, rect.y, rect.width, rect.height))
+    }
+
+    /// Tells the engine whether the browser reports a coarse primary pointer (phone/tablet).
+    /// Separate from [`Self::set_key_bar`] so forcing the key bar on desktop does not add
+    /// phone-only menu items such as Paste.
+    pub fn set_coarse_pointer(&mut self, coarse: bool) {
+        self.coarse_pointer = coarse;
     }
 
     /// Enables or disables the engine-drawn phone key bar row (`Esc Tab Ctrl Alt ← ↑ ↓ → ☰ [Send]`).
@@ -365,10 +377,10 @@ impl App {
                 },
                 Pane::Composer | Pane::Timeline => {
                     let has_files = !matches!(self.compose_mode, super::ComposeMode::Edit(_))
-                        && !self.attachments().is_empty()
-                        && !self.attach.hidden;
+                        && !self.attachments().is_empty();
+                    let has_recording = self.recording_here().is_some();
                     let submit_enabled = self.room().is_some()
-                        && (!self.composer.text().trim().is_empty() || has_files);
+                        && (!self.composer.text().trim().is_empty() || has_files || has_recording);
                     Focused::Composer {
                         focused: self.focus == Pane::Composer,
                         submit_enabled,

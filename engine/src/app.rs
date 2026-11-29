@@ -317,6 +317,9 @@ pub struct App {
     /// Whether the engine draws the one-row phone key bar (`ui::keybar`). Off in the
     /// terminal and on desktop browsers so their layout stays byte-identical.
     pub(crate) key_bar: bool,
+    /// Whether the browser reports a coarse primary pointer (phone/tablet touch screen).
+    /// Separate from `key_bar` (which can be forced on desktop via `mr.keybar=always`).
+    pub(crate) coarse_pointer: bool,
     /// Active `Ctrl`/`Alt` latch state for the phone key bar.
     pub(crate) key_bar_latch: crate::keybar::ModifierLatch,
     pub(crate) rooms: Vec<Room>,
@@ -754,6 +757,7 @@ impl App {
             platform: crate::platform::Platform::Terminal,
             browser_login: true,
             key_bar: false,
+            coarse_pointer: false,
             key_bar_latch: crate::keybar::ModifierLatch::default(),
             rooms: demo_rooms(),
             active: 0,
@@ -5449,12 +5453,15 @@ impl App {
         {
             self.clear_held_mic();
         }
-        if let Some(HitId::KeyBar(key)) = hit {
-            if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
-                self.dirty = true;
-                if let Some(event) = self.key_bar_latch.press_bar(key) {
-                    self.on_event(event);
-                }
+        if let Some(HitId::KeyBar(key)) = hit
+            && matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
+        {
+            if key == crate::keybar::BarKey::Submit && !self.text_submit_enabled() {
+                return;
+            }
+            self.dirty = true;
+            if let Some(event) = self.key_bar_latch.press_bar(key) {
+                self.on_event(event);
             }
             return;
         }

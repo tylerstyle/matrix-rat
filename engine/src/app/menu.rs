@@ -239,7 +239,7 @@ impl App {
         let recording = self.recording().is_some();
         let mut items =
             menu::composer_items(can_attach, can_record, recording, has_draft, &self.keymap);
-        if self.platform.is_browser() {
+        if self.platform.is_browser() && self.coarse_pointer {
             items.insert(0, menu::Item::new("Paste", "", Run::Paste));
         }
         self.show_menu(target, "", items, at);

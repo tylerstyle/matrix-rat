@@ -61,45 +61,44 @@ fn modifier_style(theme: &Theme, state: LatchState) -> Style {
     }
 }
 
+/// Viewport width at or above which the Submit chip gets one-space horizontal padding
+/// (`" Send "`, `" Open profile "`, …) consistently across all views.
+const PAD_SUBMIT_WIDTH: usize = 42;
+
+/// Viewport width at or above which the four arrow chips get one-space horizontal padding
+/// (`" ← "`, `" ↑ "`, `" ↓ "`, `" → "`) consistently across all views.
+const PAD_ARROWS_WIDTH: usize = 50;
+
 /// Computes horizontal placement for all visible keys inside `area` (`width` columns).
 ///
-/// Fits all 10 full labels (`Esc Tab Ctrl Alt ← ↑ ↓ → ☰ Send` / `Log in`) down to 34–36
-/// columns without truncating labels; on wider viewports (42+ columns, e.g. 390 px phones
-/// and landscape) pads arrow/submit chips for easier thumb targets and anchors the submit
-/// button flush to the right edge.
+/// The nine fixed keys (`Esc Tab Ctrl Alt ← ↑ ↓ → ☰`, with `☰` width 2) occupy 27 columns
+/// unpadded and 35 columns when arrows are padded (`width >= 50`). When the full Submit
+/// label would not fit alongside all nine fixed keys (e.g. `"Start chat"`, `"Open profile"`,
+/// `"Create local"` at 36 columns), Submit falls back to its first word (`"Start"`, `"Open"`,
+/// `"Create"`) rather than dropping any key; all 10 keys fit intact down to 36 columns for
+/// every label (32–34 columns for `"Send"` / `"Log in"`). Padding thresholds are fixed by
+/// viewport width alone (`PAD_SUBMIT_WIDTH = 42`, `PAD_ARROWS_WIDTH = 50`) so keys never
+/// shift padding as the active text target changes.
 fn layout_keys(
     area: Rect,
     submit: Option<(&'static str, bool)>,
     theme: &Theme,
     latch: crate::keybar::ModifierLatch,
 ) -> Vec<PlacedKey> {
-    let submit_label = submit.map(|(label, _)| label);
+    let raw_submit = submit.map(|(label, _)| label);
     let submit_enabled = submit.is_some_and(|(_, enabled)| enabled);
-    let mut entries: Vec<(BarKey, &str)> = BarKey::FIXED
-        .iter()
-        .map(|&k| (k, k.fixed_label()))
-        .collect();
-    if let Some(label) = submit_label {
-        entries.push((BarKey::Submit, label));
-    }
-
-    let min_labels: usize = entries.iter().map(|(_, lbl)| width(lbl)).sum();
-    let min_total = min_labels + entries.len().saturating_sub(1);
     let avail = usize::from(area.width);
 
-    // Choose comfortable chip padding when the row has room, collapsing cleanly on
-    // narrow 36–40 col phones so every full label still fits intact.
-    let pad_arrows = avail >= min_total + 10;
-    let pad_submit = submit_label.is_some() && avail >= min_total + 2;
-
-    let mut items: Vec<(BarKey, String, usize, Style)> = entries
-        .into_iter()
-        .map(|(key, lbl)| {
+    let pad_arrows = avail >= PAD_ARROWS_WIDTH;
+    let fixed_entries: Vec<(BarKey, String, usize, Style)> = BarKey::FIXED
+        .iter()
+        .copied()
+        .map(|key| {
+            let lbl = key.fixed_label();
             let text = match key {
                 BarKey::Left | BarKey::Up | BarKey::Down | BarKey::Right if pad_arrows => {
                     format!(" {lbl} ")
                 }
-                BarKey::Submit if pad_submit => format!(" {lbl} "),
                 BarKey::Esc
                 | BarKey::Tab
                 | BarKey::Ctrl
@@ -116,24 +115,36 @@ fn layout_keys(
             (key, text, w, style)
         })
         .collect();
+    let fixed_total: usize = fixed_entries.iter().map(|(_, _, w, _)| *w).sum::<usize>()
+        + fixed_entries.len().saturating_sub(1);
 
-    // If the submit button is present and fits, reserve its slot at the right edge so the
-    // left group flows left-to-right and Submit anchors at the right thumb position.
-    let mut submit_item = if submit_label.is_some() {
-        items.pop()
-    } else {
-        None
-    };
+    let submit_item = raw_submit.map(|label| {
+        let chosen = if fixed_total + 1 + width(label) > avail {
+            label.split_whitespace().next().unwrap_or(label)
+        } else {
+            label
+        };
+        let pad_submit = avail >= PAD_SUBMIT_WIDTH && fixed_total + 1 + width(chosen) + 2 <= avail;
+        let text = if pad_submit {
+            format!(" {chosen} ")
+        } else {
+            chosen.to_owned()
+        };
+        let w = width(&text);
+        let style = key_style(theme, BarKey::Submit, latch, submit_enabled);
+        (BarKey::Submit, text, w, style)
+    });
 
-    // Determine right boundary available for the 9 fixed keys.
-    let mut placed: Vec<PlacedKey> = Vec::with_capacity(items.len() + 1);
+    // Reserve Submit at the right thumb edge so fixed keys flow left-to-right and Submit
+    // anchors flush right.
+    let mut placed: Vec<PlacedKey> = Vec::with_capacity(fixed_entries.len() + 1);
     let submit_reserve = submit_item
         .as_ref()
         .map_or(0, |(_, _, w, _)| if *w + 1 < avail { *w + 1 } else { 0 });
     let fixed_limit = avail.saturating_sub(submit_reserve);
 
     let mut x = 0usize;
-    for (idx, (key, text, w, style)) in items.into_iter().enumerate() {
+    for (idx, (key, text, w, style)) in fixed_entries.into_iter().enumerate() {
         let gap = usize::from(idx > 0);
         if x + gap + w > fixed_limit {
             break;
@@ -149,13 +160,12 @@ fn layout_keys(
         x += w;
     }
 
-    if let Some((key, text, w, style)) = submit_item.take()
+    if let Some((key, text, w, style)) = submit_item
         && w <= avail
     {
         let submit_x = if x == 0 || x + 1 + w <= avail {
             area.right() - w as u16
         } else {
-            // Extreme narrow fallback (< 32 cols): skip submit if it would collide.
             return placed;
         };
         placed.push(PlacedKey {

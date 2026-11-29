@@ -1265,10 +1265,15 @@ mod tests {
         assert!(shown.contains("📎 a.txt  +2 more"), "{shown}");
         assert!(!app.attach.hidden);
 
-        // No row at all: Enter refuses and says why.
+        // No row at all: Enter and ShellCommand::Submit both stay enabled and show the
+        // same toast explaining why the attachments are not sent yet (L4).
         let shown = screen(&mut app, 80, 4);
         assert!(!shown.contains("a.txt"), "{shown}");
         assert!(app.attach.hidden);
+        assert!(app.text_focus().unwrap().submit_enabled());
+        app.on_event(InputEvent::Shell(crate::input::ShellCommand::Submit));
+        assert!(sent(&mut commands).is_empty());
+        assert!(toast(&app).starts_with("Make the window taller"));
         app.on_event(key(KeyCode::Enter));
         assert!(sent(&mut commands).is_empty());
         assert!(toast(&app).starts_with("Make the window taller"));
