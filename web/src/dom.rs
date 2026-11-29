@@ -15,7 +15,7 @@ use web_sys::{
 
 use crate::keybar::{LatchState, ModifierLatch};
 use crate::page;
-use crate::viewport::{ViewportPin, VisualViewportMetrics};
+use crate::viewport::{self, ViewportPin, VisualViewportMetrics};
 
 pub(crate) fn window() -> Option<Window> {
     web_sys::window()
@@ -342,6 +342,82 @@ pub(crate) fn apply_page_colors(colors: PageColors) {
             };
             let _ = meta.set_attribute("content", &value);
         }
+    }
+}
+
+/// Returns the `<span>` at `(x, y)` in ratzilla's `#term_ratzilla_grid`, if present.
+pub(crate) fn grid_cell(grid: &Element, x: u16, y: u16) -> Option<Element> {
+    grid.children()
+        .item(u32::from(y))?
+        .children()
+        .item(u32::from(x))
+}
+
+/// Measures fallback emoji glyphs (`😀` and `🖼`) once against two terminal cells
+/// (`2 * cell_w × cell_h`) using a hidden CSS-classed probe inside `#term` (no inline
+/// styles) and publishes `--mr-cell-w`, `--mr-cell-h`, and `--mr-wide-scale` on `:root`.
+pub(crate) fn sync_grid_metrics(cell_w: f32, cell_h: f32) {
+    if !(cell_w.is_finite() && cell_h.is_finite() && cell_w > 0.0 && cell_h > 0.0) {
+        return;
+    }
+    let scale = measure_wide_scale(cell_w, cell_h);
+    if let Some(root) = document()
+        .and_then(|document| document.document_element())
+        .and_then(|element| element.dyn_into::<HtmlElement>().ok())
+    {
+        let style = root.style();
+        let _ = style.set_property("--mr-cell-w", &format!("{cell_w}px"));
+        let _ = style.set_property("--mr-cell-h", &format!("{cell_h}px"));
+        let _ = style.set_property("--mr-wide-scale", &format!("{scale:.4}"));
+    }
+}
+
+fn measure_wide_scale(cell_w: f32, cell_h: f32) -> f32 {
+    let (Some(document), Some(term)) = (document(), element("term")) else {
+        return 1.0;
+    };
+    let Ok(pre) = document.create_element("pre") else {
+        return 1.0;
+    };
+    let _ = pre.class_list().add_1("mr-probe");
+    let mut max_w = 0.0f32;
+    let mut max_h = 0.0f32;
+    let mut spans = Vec::with_capacity(2);
+    for sample in ["😀", "🖼"] {
+        if let Ok(span) = document.create_element("span") {
+            span.set_text_content(Some(sample));
+            let _ = pre.append_child(&span);
+            spans.push(span);
+        }
+    }
+    if term.append_child(&pre).is_ok() {
+        for span in &spans {
+            let rect = span.get_bounding_client_rect();
+            max_w = max_w.max(rect.width() as f32);
+            max_h = max_h.max(rect.height() as f32);
+        }
+        let _ = term.remove_child(&pre);
+    }
+    viewport::wide_glyph_scale(cell_w, cell_h, max_w, max_h)
+}
+
+/// Marks the active cursor cell in ratzilla's DOM grid with the `mr-cursor` CSS class
+/// (and removes it from the previous cell). Uses a class rather than inline styles so it
+/// stays CSP-clean and follows the active theme (`--mr-fg` / `--mr-bg`).
+pub(crate) fn sync_grid_cursor(prev: &mut Option<Element>, pos: Option<(u16, u16)>) {
+    let next = pos.and_then(|(x, y)| {
+        let grid = element("term_ratzilla_grid")?;
+        grid_cell(&grid, x, y)
+    });
+    if prev.as_ref() == next.as_ref() {
+        return;
+    }
+    if let Some(old) = prev.take() {
+        let _ = old.class_list().remove_1("mr-cursor");
+    }
+    if let Some(el) = next {
+        let _ = el.class_list().add_1("mr-cursor");
+        *prev = Some(el);
     }
 }
 

@@ -136,6 +136,54 @@ fn clamp_u16(value: f64) -> u16 {
     }
 }
 
+/// How a single terminal cell's glyph spans columns in ratzilla's DOM grid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CellSpanKind {
+    /// Ordinary 1-cell glyph (ASCII, box drawing, half-blocks, braille spinner, etc.).
+    Normal,
+    /// Full-width 2-cell glyph (`unicode-width == 2`: standard emoji, CJK). Ratzilla
+    /// empties the following cell `x + 1`.
+    Wide,
+    /// Single-width supplementary-plane pictograph/emoji (e.g. `🖼` U+1F5BC without
+    /// U+FE0F) that `unicode-width` measures as 1 cell while Apple Color Emoji renders at
+    /// full 2-cell emoji width. Drawn across 2 cells when followed by a blank space.
+    WideOverSpace,
+}
+
+/// Classifies a ratatui cell symbol for DOM grid column locking.
+pub fn cell_span_kind(symbol: &str) -> CellSpanKind {
+    if symbol.len() <= 1 {
+        return CellSpanKind::Normal;
+    }
+    if matrix_rat_engine::engine::display_width(symbol) == 2 {
+        return CellSpanKind::Wide;
+    }
+    if symbol.chars().next().is_some_and(|ch| ch >= '\u{1F000}') {
+        return CellSpanKind::WideOverSpace;
+    }
+    CellSpanKind::Normal
+}
+
+/// Scale factor (`0.5..=1.0`) applied to 2-cell emoji/wide spans (`--mr-wide-scale`) so
+/// fallback emoji fonts wider or taller than two `MatrixRatMono` cells (such as Apple
+/// Color Emoji on iOS) fit cleanly inside `2 * cell_w × cell_h` without overflowing.
+pub fn wide_glyph_scale(cell_w: f32, cell_h: f32, glyph_w: f32, glyph_h: f32) -> f32 {
+    if !(cell_w.is_finite()
+        && cell_h.is_finite()
+        && glyph_w.is_finite()
+        && glyph_h.is_finite()
+        && cell_w > 0.0
+        && cell_h > 0.0
+        && glyph_w > 0.0
+        && glyph_h > 0.0)
+    {
+        return 1.0;
+    }
+    let sx = (cell_w * 2.0) / glyph_w;
+    let sy = cell_h / glyph_h;
+    sx.min(sy).clamp(0.5, 1.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -325,5 +373,46 @@ mod tests {
         assert!(size_changed(full, None));
         assert!(!size_changed(None, None));
         assert!(size_changed(None, full));
+    }
+
+    #[test]
+    fn cell_span_kind_classifies_ascii_wide_braille_and_pictographs() {
+        assert_eq!(cell_span_kind(""), CellSpanKind::Normal);
+        assert_eq!(cell_span_kind(" "), CellSpanKind::Normal);
+        assert_eq!(cell_span_kind("a"), CellSpanKind::Normal);
+        assert_eq!(cell_span_kind("│"), CellSpanKind::Normal);
+        assert_eq!(cell_span_kind("▀"), CellSpanKind::Normal);
+        assert_eq!(cell_span_kind("⠋"), CellSpanKind::Normal);
+        assert_eq!(cell_span_kind("—"), CellSpanKind::Normal);
+        assert_eq!(cell_span_kind("←"), CellSpanKind::Normal);
+
+        assert_eq!(cell_span_kind("😀"), CellSpanKind::Wide);
+        assert_eq!(cell_span_kind("📎"), CellSpanKind::Wide);
+        assert_eq!(cell_span_kind("🙂"), CellSpanKind::Wide);
+        assert_eq!(cell_span_kind("🔒"), CellSpanKind::Wide);
+        assert_eq!(cell_span_kind("你"), CellSpanKind::Wide);
+        assert_eq!(cell_span_kind("好"), CellSpanKind::Wide);
+        assert_eq!(cell_span_kind("☰"), CellSpanKind::Wide);
+
+        // U+1F5BC FRAMED PICTURE (without U+FE0F): unicode-width is 1, while Apple Color
+        // Emoji renders it at full 2-cell emoji width.
+        assert_eq!(cell_span_kind("🖼"), CellSpanKind::WideOverSpace);
+    }
+
+    #[test]
+    fn wide_glyph_scale_fits_oversized_emoji_without_upscaling() {
+        // Emoji already fits inside 2 cells -> 1.0 (no shrink or upscale).
+        assert_eq!(wide_glyph_scale(9.0, 18.0, 18.0, 18.0), 1.0);
+        assert_eq!(wide_glyph_scale(9.0, 18.0, 14.0, 15.0), 1.0);
+
+        // Apple Color Emoji wider and taller than 2 cells (9.03x17.5 -> 20.5x21.0):
+        // min(18.06 / 20.5 = 0.881, 17.5 / 21.0 = 0.8333) -> 0.8333.
+        let ios = wide_glyph_scale(9.03, 17.5, 20.5, 21.0);
+        assert!((ios - (17.5 / 21.0)).abs() < 1e-4, "ios scale={ios}");
+
+        // Extreme outlier clamps at 0.5; invalid inputs return 1.0.
+        assert_eq!(wide_glyph_scale(9.0, 18.0, 60.0, 60.0), 0.5);
+        assert_eq!(wide_glyph_scale(0.0, 18.0, 20.0, 20.0), 1.0);
+        assert_eq!(wide_glyph_scale(9.0, f32::NAN, 20.0, 20.0), 1.0);
     }
 }

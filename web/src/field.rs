@@ -134,7 +134,9 @@ pub const fn attrs_for(kind: TextKind, enter: EnterHint) -> FieldAttrs {
         TextKind::Composer => FieldAttrs {
             element: FieldElement::TextArea,
             input_type: "",
-            enter_key_hint,
+            // Soft keyboard Enter inserts a line break in the composer; only the Send
+            // button sends on a phone.
+            enter_key_hint: "enter",
             autocapitalize: "sentences",
             autocorrect: "on",
             spellcheck: "true",
@@ -238,7 +240,18 @@ pub fn route_field_key(
 
     match ev.code {
         KeyCode::Enter => match kind {
-            TextKind::Composer => FieldKeyAction::Engine(ev),
+            // In the composer, a hardware keyboard's Enter (physical scan code `"Enter"`
+            // or `"NumpadEnter"`) routes to the engine (Enter sends, Shift-Enter breaks
+            // line, as in the terminal); a phone soft keyboard's Return key (empty/non-
+            // physical `code`, as iOS Safari/Firefox and Android Chrome emit) stays
+            // native so it inserts a line break instead of sending.
+            TextKind::Composer => {
+                if matches!(down.code, "Enter" | "NumpadEnter") {
+                    FieldKeyAction::Engine(ev)
+                } else {
+                    FieldKeyAction::Native
+                }
+            }
             TextKind::Line | TextKind::Secret { .. } => {
                 FieldKeyAction::Engine(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
             }
@@ -298,15 +311,17 @@ pub enum BeforeInputAction {
 /// 1. When step 14's Ctrl/Alt latch is armed and a single character is inserted
 ///    (`insertText` or `insertCompositionText`), consumes the latch via
 ///    [`ModifierLatch::apply_text`] and returns [`BeforeInputAction::Key`].
-/// 2. When not composing, `insertLineBreak` / `insertParagraph` (or single-newline
-///    `insertText`) submits via [`BeforeInputAction::Submit`] rather than inserting a raw
-///    newline into the `<textarea>`.
+/// 2. In one-line and secret fields (login, filters, palette, search) when not composing,
+///    `insertLineBreak` / `insertParagraph` (or single-newline `insertText`) submits via
+///    [`BeforeInputAction::Submit`]. In the composer, soft-keyboard Enter is allowed
+///    natively so users can write multi-line messages (only the Send button sends).
 /// 3. Everything else (including `insertFromPaste`, autocorrect, dictation, deletions)
 ///    is allowed natively.
 pub fn beforeinput_action(
     input_type: &str,
     data: Option<&str>,
     latch: &mut ModifierLatch,
+    kind: TextKind,
     composing: bool,
 ) -> BeforeInputAction {
     if latch.is_active()
@@ -317,6 +332,7 @@ pub fn beforeinput_action(
         return BeforeInputAction::Key(key);
     }
     if !composing
+        && !matches!(kind, TextKind::Composer)
         && (matches!(input_type, "insertLineBreak" | "insertParagraph")
             || (input_type == "insertText" && data == Some("\n")))
     {
@@ -473,7 +489,7 @@ mod tests {
     fn attrs_map_composer_line_and_secrets_without_autofill_leaks() {
         let composer = attrs_for(TextKind::Composer, EnterHint::Send);
         assert_eq!(composer.element, FieldElement::TextArea);
-        assert_eq!(composer.enter_key_hint, "send");
+        assert_eq!(composer.enter_key_hint, "enter");
         assert_eq!(composer.autocapitalize, "sentences");
         assert_eq!(composer.spellcheck, "true");
 
@@ -574,13 +590,36 @@ mod tests {
             );
         }
 
-        // Enter while composing stays native; otherwise goes to engine.
+        // Enter while composing stays native; hardware Enter (code="Enter"/"NumpadEnter")
+        // routes to the engine; soft-keyboard Enter (empty code) stays native in Composer
+        // (inserts a line break) while still submitting in Line/Secret fields.
         assert_eq!(
             route_field_key(&down("Enter", "Enter"), &mut latch, composer, true),
             FieldKeyAction::Native
         );
         assert_eq!(
             route_field_key(&down("Enter", "Enter"), &mut latch, composer, false),
+            FieldKeyAction::Engine(KeyEvent::new(KeyCode::Enter, NONE))
+        );
+        assert_eq!(
+            route_field_key(&down("Enter", "NumpadEnter"), &mut latch, composer, false),
+            FieldKeyAction::Engine(KeyEvent::new(KeyCode::Enter, NONE))
+        );
+        assert_eq!(
+            route_field_key(&down("Enter", ""), &mut latch, composer, false),
+            FieldKeyAction::Native
+        );
+        assert_eq!(
+            route_field_key(&down("Enter", ""), &mut latch, line, false),
+            FieldKeyAction::Engine(KeyEvent::new(KeyCode::Enter, NONE))
+        );
+        assert_eq!(
+            route_field_key(
+                &down("Enter", ""),
+                &mut latch,
+                TextKind::Secret { masked: true },
+                false
+            ),
             FieldKeyAction::Engine(KeyEvent::new(KeyCode::Enter, NONE))
         );
         // Shift-Enter keeps SHIFT in Composer (newline), collapses to plain Enter in Line.
@@ -674,10 +713,13 @@ mod tests {
     #[test]
     fn beforeinput_joins_latch_and_mobile_soft_enter() {
         let mut latch = ModifierLatch::default();
+        let composer = TextKind::Composer;
+        let line = TextKind::Line;
+        let secret = TextKind::Secret { masked: true };
 
         // Normal text insertion passes through.
         assert_eq!(
-            beforeinput_action("insertText", Some("h"), &mut latch, false),
+            beforeinput_action("insertText", Some("h"), &mut latch, composer, false),
             BeforeInputAction::Allow
         );
 
@@ -685,7 +727,7 @@ mod tests {
         // returns Ctrl-P, and clears the one-shot latch.
         latch.press_bar(BarKey::Ctrl);
         assert_eq!(
-            beforeinput_action("insertText", Some("P"), &mut latch, false),
+            beforeinput_action("insertText", Some("P"), &mut latch, composer, false),
             BeforeInputAction::Key(KeyEvent::new(KeyCode::Char('p'), CTRL))
         );
         assert_eq!(latch.ctrl, LatchState::Off);
@@ -693,32 +735,53 @@ mod tests {
         // Also works for Android Gboard `insertCompositionText` with latched Alt.
         latch.press_bar(BarKey::Alt);
         assert_eq!(
-            beforeinput_action("insertCompositionText", Some("e"), &mut latch, true),
+            beforeinput_action(
+                "insertCompositionText",
+                Some("e"),
+                &mut latch,
+                composer,
+                true
+            ),
             BeforeInputAction::Key(KeyEvent::new(KeyCode::Char('e'), ALT))
         );
         assert_eq!(latch.alt, LatchState::Off);
 
-        // Soft keyboard Enter / Send (`insertLineBreak` / `insertParagraph` / `"\n"`)
-        // submits when not composing, and stays native while composing.
+        // In the Composer, soft-keyboard Enter (`insertLineBreak` / `insertParagraph` /
+        // `"\n"`) stays native so users can type multi-line messages; only Send sends.
         assert_eq!(
-            beforeinput_action("insertLineBreak", None, &mut latch, false),
+            beforeinput_action("insertLineBreak", None, &mut latch, composer, false),
+            BeforeInputAction::Allow
+        );
+        assert_eq!(
+            beforeinput_action("insertParagraph", None, &mut latch, composer, false),
+            BeforeInputAction::Allow
+        );
+        assert_eq!(
+            beforeinput_action("insertText", Some("\n"), &mut latch, composer, false),
+            BeforeInputAction::Allow
+        );
+
+        // In Line and Secret fields (login, filter, palette, search), soft-keyboard Enter
+        // still submits when not composing, and stays native while composing.
+        assert_eq!(
+            beforeinput_action("insertLineBreak", None, &mut latch, line, false),
             BeforeInputAction::Submit
         );
         assert_eq!(
-            beforeinput_action("insertParagraph", None, &mut latch, false),
+            beforeinput_action("insertParagraph", None, &mut latch, line, false),
             BeforeInputAction::Submit
         );
         assert_eq!(
-            beforeinput_action("insertText", Some("\n"), &mut latch, false),
+            beforeinput_action("insertText", Some("\n"), &mut latch, secret, false),
             BeforeInputAction::Submit
         );
         assert_eq!(
-            beforeinput_action("insertLineBreak", None, &mut latch, true),
+            beforeinput_action("insertLineBreak", None, &mut latch, line, true),
             BeforeInputAction::Allow
         );
         // Multiline paste is never intercepted as Submit.
         assert_eq!(
-            beforeinput_action("insertFromPaste", Some("a\nb"), &mut latch, false),
+            beforeinput_action("insertFromPaste", Some("a\nb"), &mut latch, line, false),
             BeforeInputAction::Allow
         );
     }

@@ -27,6 +27,8 @@
    pointer is a finger, so the Reload button can be tapped (below). */
 :root {
   --bar-height: 20px;
+  --mr-font-size: 15px;
+  --mr-wide-scale: 1;
   --mr-bg: #16161d;
   --mr-surface: #1f1f28;
   --mr-surface-high: #2a2a37;
@@ -54,6 +56,8 @@ html {
   height: 100%;
   background: var(--mr-bg);
   overscroll-behavior: none;
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
 }
 /* The bar on top, the grid in the middle, the key bar (and step 15's text field) under
    it. Fixed to the visual viewport (--vv-width, --vv-height, --vv-top, --vv-left) at
@@ -75,7 +79,7 @@ body {
   color: var(--mr-fg);
   /* Emoji and CJK, which DejaVu Sans Mono lacks, come from the system's fonts. */
   font-family: "MatrixRatMono", monospace;
-  font-size: 15px;
+  font-size: var(--mr-font-size);
 }
 /* A fixed height: ratzilla measures #term only when the window is resized, so nothing
    above it may change its height later. */
@@ -164,6 +168,63 @@ body {
 #term pre {
   margin: 0;
   font: inherit;
+}
+/* Hidden probe used once after fonts load (and on resize) to measure fallback emoji
+   metrics against two cells of MatrixRatMono without inline styles (CSP). */
+#term .mr-probe {
+  position: absolute;
+  left: 0;
+  top: 0;
+  visibility: hidden;
+  pointer-events: none;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  font: inherit;
+  line-height: normal;
+  white-space: nowrap;
+}
+/* Lock every cell in ratzilla's DOM grid to exact pixel column/row geometry so fallback
+   glyphs (Apple Color Emoji on iOS, Noto on Android, Braille spinners missing from our
+   DejaVu subset, and width-1 pictographs like 🖼 U+1F5BC) never shift columns or rows. */
+#term_ratzilla_grid pre {
+  white-space: nowrap;
+  height: var(--mr-cell-h) !important;
+  line-height: var(--mr-cell-h, normal);
+  overflow: clip;
+}
+#term_ratzilla_grid pre > span {
+  display: inline-block !important;
+  width: var(--mr-cell-w, 1ch) !important;
+  height: var(--mr-cell-h, 100%);
+  line-height: var(--mr-cell-h, normal);
+  vertical-align: top;
+  box-sizing: border-box;
+  overflow: clip;
+}
+/* A width-2 cell (or width-1 pictograph like 🖼 followed by a space) draws centred over
+   column x and its follower column x+1 while keeping every span's left edge locked at
+   column * --mr-cell-w. Scaled down via --mr-wide-scale when the device's emoji font is
+   wider or taller than two MatrixRatMono cells; its own background covers both cells so
+   selected/reversed rows have no hole. */
+#term_ratzilla_grid pre > span.mr-wide {
+  position: relative;
+  z-index: 1;
+  width: calc(var(--mr-cell-w, 1ch) * 2) !important;
+  margin-right: calc(var(--mr-cell-w, 1ch) * -1);
+  text-align: center;
+  font-size: calc(var(--mr-font-size, 15px) * var(--mr-wide-scale, 1));
+}
+#term_ratzilla_grid pre > span.mr-wide-tail {
+  background-color: transparent !important;
+}
+/* Visible text cursor in ratzilla's DOM grid (follows ratatui's Frame::set_cursor_position).
+   Uses a CSS class rather than inline styles (CSP), themed with --mr-fg / --mr-bg so it
+   stays crisp on empty spaces and characters in every dark and light theme. */
+#term span.mr-cursor {
+  background-color: var(--mr-fg) !important;
+  color: var(--mr-bg) !important;
+  border-radius: 1px;
 }
 /* Fixed-height HTML key bar above step 15's text field (docs/WEB-PHASE-2.md §3). 44 px
    gives a comfortable phone tap target without wrapping or changing height after ratzilla
