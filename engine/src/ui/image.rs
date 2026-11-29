@@ -1049,7 +1049,8 @@ mod tests {
             // The own-profile pill sits on the composer's top border, one row above
             // `app.composer_view.area` (`text_area`).
             let composer_top = app.composer_view.area.y.saturating_sub(1);
-            let bar = crate::ui::rooms_bar::height(&app, true, Rect::new(0, 0, W, H - 1));
+            let bar =
+                crate::ui::rooms_bar::height(&app, true, Rect::new(0, 0, W, H - 1), false, false);
             let chat_area = Rect::new(0, bar, W, H - 1 - bar);
             let p = crate::ui::complete::area(&app, chat_area, Rect::new(0, 0, W, H), composer_top);
             last_seen = p;

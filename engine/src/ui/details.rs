@@ -36,7 +36,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, details: &mut DetailsP
     let height = u16::try_from(entries.len())
         .unwrap_or(u16::MAX)
         .saturating_add(2);
-    let Some(rect) = centered(area, 76, height.min(area.height.saturating_sub(2))) else {
+    let Some(rect) = centered(area, 76, height.min(area.height.saturating_sub(2).max(5))) else {
         return;
     };
     let page = (rect.height.saturating_sub(2) as usize).max(1);

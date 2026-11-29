@@ -453,6 +453,86 @@ fn emoji_grid(
     column - GAP <= room
 }
 
+/// A status-line verification/encryption notice to show while no toast covers the bar.
+#[derive(Clone, Copy)]
+pub(super) struct StatusNotice {
+    pub mark: &'static str,
+    pub mark_role: Role,
+    pub text: &'static str,
+    pub verb: &'static str,
+    pub short: &'static str,
+    pub action: Action,
+}
+
+impl StatusNotice {
+    /// Display columns of the short form (`"{mark} {short}"`).
+    pub fn short_width(self) -> usize {
+        width(self.mark) + 1 + width(self.short)
+    }
+}
+
+/// Returns the active status-line verification/encryption notice, if any.
+pub(super) fn status_notice(state: &VerifyState, modal: &Option<Modal>) -> Option<StatusNotice> {
+    let popup_open = matches!(
+        modal,
+        Some(Modal::Verify(VerifyPopup {
+            kind: PopupKind::Flow,
+            ..
+        }))
+    );
+    let (mark, mark_role, text, verb, short, action) =
+        match state.hint(popup_open, Instant::now())? {
+            Hint::Pending { requested: true } => (
+                "◆",
+                Role::StatusKey,
+                "verification request",
+                "answer",
+                "answer request",
+                Action::Verify(Button::Show),
+            ),
+            Hint::Pending { requested: false } => (
+                "◆",
+                Role::StatusKey,
+                "verification running",
+                "show",
+                "verification",
+                Action::Verify(Button::Show),
+            ),
+            Hint::Unverified => (
+                "⚠",
+                Role::Error,
+                "unverified device",
+                "verify",
+                "verify device",
+                Action::StartVerification,
+            ),
+            Hint::KeysMissing => (
+                "⚠",
+                Role::Error,
+                "keys missing",
+                "fix",
+                "fix keys",
+                Action::StartVerification,
+            ),
+            Hint::NotSetUp => (
+                "⚠",
+                Role::Muted,
+                "encryption not set up",
+                "set up",
+                "set up encryption",
+                Action::StartVerification,
+            ),
+        };
+    Some(StatusNotice {
+        mark,
+        mark_role,
+        text,
+        verb,
+        short,
+        action,
+    })
+}
+
 /// Adds the encryption hint to the status line, if there is one: a request waiting
 /// behind another popup, an unverified device, a verified one without the signing
 /// keys, or an account without cross-signing.
@@ -465,75 +545,32 @@ pub fn status_hint(
     area: Rect,
     spans: &mut Vec<Span<'static>>,
 ) {
-    let popup_open = matches!(
-        modal,
-        Some(Modal::Verify(VerifyPopup {
-            kind: PopupKind::Flow,
-            ..
-        }))
-    );
-    // Mark, its colour, what is wrong, what a click does, and a short form of both.
-    let (mark, mark_role, text, verb, short, action) = match state.hint(popup_open, Instant::now())
-    {
-        None => return,
-        Some(Hint::Pending { requested: true }) => (
-            "◆",
-            Role::StatusKey,
-            "verification request",
-            "answer",
-            "answer request",
-            Action::Verify(Button::Show),
-        ),
-        Some(Hint::Pending { requested: false }) => (
-            "◆",
-            Role::StatusKey,
-            "verification running",
-            "show",
-            "verification",
-            Action::Verify(Button::Show),
-        ),
-        Some(Hint::Unverified) => (
-            "⚠",
-            Role::Error,
-            "unverified device",
-            "verify",
-            "verify device",
-            Action::StartVerification,
-        ),
-        Some(Hint::KeysMissing) => (
-            "⚠",
-            Role::Error,
-            "keys missing",
-            "fix",
-            "fix keys",
-            Action::StartVerification,
-        ),
-        Some(Hint::NotSetUp) => (
-            "⚠",
-            Role::Muted,
-            "encryption not set up",
-            "set up",
-            "set up encryption",
-            Action::StartVerification,
-        ),
+    let Some(notice) = status_notice(state, modal) else {
+        return;
     };
     let start = area.x + spans.iter().map(|s| width(&s.content) as u16).sum::<u16>();
     let mut hint = vec![
-        Span::styled(format!("{mark} "), theme.style(mark_role)),
-        Span::styled(format!("{text} — "), theme.style(Role::Status)),
-        Span::styled(verb.to_owned(), theme.style(Role::StatusKey)),
+        Span::styled(format!("{} ", notice.mark), theme.style(notice.mark_role)),
+        Span::styled(format!("{} — ", notice.text), theme.style(Role::Status)),
+        Span::styled(notice.verb.to_owned(), theme.style(Role::StatusKey)),
     ];
     let measure = |hint: &[Span]| hint.iter().map(|s| width(&s.content) as u16).sum::<u16>();
     // Leave room for at least one key hint after it; otherwise say it shorter.
     if start + measure(&hint) + 20 > area.right() {
         hint.truncate(1);
-        hint.push(Span::styled(short.to_owned(), theme.style(Role::StatusKey)));
+        hint.push(Span::styled(
+            notice.short.to_owned(),
+            theme.style(Role::StatusKey),
+        ));
     }
     let end = (start + measure(&hint)).min(area.right());
     spans.extend(hint);
     spans.push(Span::styled("  ", theme.style(Role::Status)));
     if end > start {
-        hits.add(Rect::new(start, area.y, end - start, 1), HitId::Do(action));
+        hits.add(
+            Rect::new(start, area.y, end - start, 1),
+            HitId::Do(notice.action),
+        );
     }
 }
 

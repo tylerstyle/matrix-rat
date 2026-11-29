@@ -973,25 +973,8 @@ pub fn wrap(rich: &Rich, max: usize) -> Vec<WrappedRow> {
             }),
         };
 
-        for segment in &line.segments {
-            // A custom emoji's picture: two cells that are never split. Where not even
-            // they fit, the emoji keeps its name.
-            let emote_width = width(EMOTE_BOX);
-            if segment
-                .format
-                .emote
-                .and_then(|e| rich.emotes.get(e))
-                .is_some_and(|emote| emote.picture)
-                && room >= emote_width
-            {
-                if used + emote_width > room && used > 0 {
-                    next_row(&mut row, &mut rows, &mut used);
-                }
-                push(&mut row, EMOTE_BOX, &segment.format);
-                used += emote_width;
-                continue;
-            }
-            if line.preformatted {
+        if line.preformatted {
+            for segment in &line.segments {
                 // Code is cut at the edge rather than re-flowed.
                 for g in segment.text.graphemes(true) {
                     let gw = width(g);
@@ -1001,28 +984,109 @@ pub fn wrap(rich: &Rich, max: usize) -> Vec<WrappedRow> {
                     push(&mut row, g, &segment.format);
                     used += gw;
                 }
+            }
+            rows.push(row);
+            continue;
+        }
+
+        // Group word-bound pieces across segments so closing punctuation stays attached
+        // to the preceding word (including across inline formatting like `<b>now</b>.`).
+        enum Atom<'a> {
+            Whitespace(&'a str, &'a Format, usize),
+            Word {
+                parts: Vec<(&'a str, &'a Format, bool)>,
+                width: usize,
+            },
+        }
+        let emote_width = width(EMOTE_BOX);
+        let mut atoms: Vec<Atom<'_>> = Vec::new();
+        for segment in &line.segments {
+            // A custom emoji's picture: two cells that are never split. Where not even
+            // they fit, the emoji keeps its name.
+            if segment
+                .format
+                .emote
+                .and_then(|e| rich.emotes.get(e))
+                .is_some_and(|emote| emote.picture)
+                && room >= emote_width
+            {
+                atoms.push(Atom::Word {
+                    parts: vec![(EMOTE_BOX, &segment.format, true)],
+                    width: emote_width,
+                });
                 continue;
             }
             for word in segment.text.split_word_bounds() {
                 let ww = width(word);
-                if used + ww <= room {
-                    push(&mut row, word, &segment.format);
-                    used += ww;
-                } else if word.trim().is_empty() {
-                    // Whitespace at a wrap point is dropped.
-                    next_row(&mut row, &mut rows, &mut used);
-                } else if ww <= room {
-                    next_row(&mut row, &mut rows, &mut used);
-                    push(&mut row, word, &segment.format);
-                    used = ww;
+                if word.trim().is_empty() {
+                    atoms.push(Atom::Whitespace(word, &segment.format, ww));
+                } else if crate::text::is_closing_punct(word)
+                    && let Some(Atom::Word { parts, width }) = atoms.last_mut()
+                {
+                    parts.push((word, &segment.format, false));
+                    *width += ww;
                 } else {
-                    for g in word.graphemes(true) {
-                        let gw = width(g);
-                        if used + gw > room && used > 0 {
-                            next_row(&mut row, &mut rows, &mut used);
+                    atoms.push(Atom::Word {
+                        parts: vec![(word, &segment.format, false)],
+                        width: ww,
+                    });
+                }
+            }
+        }
+
+        for atom in atoms {
+            match atom {
+                Atom::Whitespace(ws, format, ww) => {
+                    if used + ww <= room {
+                        push(&mut row, ws, format);
+                        used += ww;
+                    } else {
+                        // Whitespace at a wrap point is dropped.
+                        next_row(&mut row, &mut rows, &mut used);
+                    }
+                }
+                Atom::Word { parts, width: ww } => {
+                    if used + ww <= room {
+                        for (text, format, _) in parts {
+                            push(&mut row, text, format);
                         }
-                        push(&mut row, g, &segment.format);
-                        used += gw;
+                        used += ww;
+                    } else if ww <= room {
+                        next_row(&mut row, &mut rows, &mut used);
+                        for (text, format, _) in parts {
+                            push(&mut row, text, format);
+                        }
+                        used = ww;
+                    } else {
+                        // Grouped token wider than the row: fall back to its individual parts
+                        // (so a fitting word moves whole to a fresh row instead of splitting
+                        // on the current row; only a bare overlong word splits by grapheme).
+                        for (text, format, is_emote) in parts {
+                            let pw = if is_emote { emote_width } else { width(text) };
+                            if used + pw <= room {
+                                push(&mut row, text, format);
+                                used += pw;
+                            } else if pw <= room {
+                                next_row(&mut row, &mut rows, &mut used);
+                                push(&mut row, text, format);
+                                used = pw;
+                            } else if is_emote {
+                                if used > 0 {
+                                    next_row(&mut row, &mut rows, &mut used);
+                                }
+                                push(&mut row, text, format);
+                                used += emote_width;
+                            } else {
+                                for g in text.graphemes(true) {
+                                    let gw = width(g);
+                                    if used + gw > room && used > 0 {
+                                        next_row(&mut row, &mut rows, &mut used);
+                                    }
+                                    push(&mut row, g, format);
+                                    used += gw;
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1527,5 +1591,53 @@ mod tests {
         // A trailing <br> before </pre> ends the block like a trailing '\n'.
         let trailing = from_html("<pre><code>alpha<br>beta<br></code></pre>");
         assert_eq!(trailing.code_blocks[0].text, "alpha\nbeta");
+    }
+
+    #[test]
+    fn wrap_never_orphans_closing_punctuation_even_across_inline_formatting() {
+        assert_eq!(
+            rows("No, it is native in the homeserver now.", 38),
+            ["No, it is native in the homeserver", "now."]
+        );
+        assert_eq!(
+            rows(
+                "Back-pagination also survives restarts, which is a big deal",
+                38
+            ),
+            [
+                "Back-pagination also survives",
+                "restarts, which is a big deal",
+            ]
+        );
+        // Inline formatting boundary right before closing punctuation (`<b>now</b>.`).
+        assert_eq!(
+            rows(
+                "No, it is native in the homeserver <strong>now</strong>.",
+                38
+            ),
+            ["No, it is native in the homeserver", "now."]
+        );
+    }
+
+    #[test]
+    fn wrap_overlong_grouped_word_plus_punct_falls_back_to_parts() {
+        // Word fits exact row width (11) but word + `.` is 12 > 11.
+        assert_eq!(
+            rows("see abcdefghijk. x", 11),
+            ["see", "abcdefghijk", ". x"]
+        );
+        assert_eq!(
+            rows("see <strong>abcdefghijk</strong>. x", 11),
+            ["see", "abcdefghijk", ". x"]
+        );
+        assert_eq!(rows("abcdefghijk. x", 11), ["abcdefghijk", ". x"]);
+        assert_eq!(rows("abcdefghij?! x", 11), ["abcdefghij?", "! x"]);
+        assert_eq!(
+            rows("see abcdefghij?! x", 11),
+            ["see", "abcdefghij?", "! x"]
+        );
+        // Bare overlong word (12 > 11): unchanged grapheme-split behaviour.
+        assert_eq!(rows("see abcdefghijkl", 11), ["see abcdefg", "hijkl"]);
+        assert_eq!(rows("abcdefghijkl", 11), ["abcdefghijk", "l"]);
     }
 }

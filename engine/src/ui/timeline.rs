@@ -272,25 +272,84 @@ fn push_marker(
     }
 }
 
-/// The parts of a marker on a row of their own, joined by spaces and cut to
-/// `body_width`.
-fn marker_line(
+/// The parts of a marker on rows of their own, joined by spaces.
+///
+/// When any part carries [`Role::Error`] (e.g. `"✕ not sent: …"` or a failed edit/delete
+/// reason), the marker wraps onto further rows at `body_width` so the full failure reason
+/// stays readable on narrow screens. Non-error badges stay on one truncated row.
+fn marker_lines(
     parts: Vec<(String, Role)>,
     body_width: usize,
     style: impl Fn(Role) -> Style,
-) -> Line<'static> {
-    let mut own = vec![Span::raw(INDENT)];
-    let mut left = body_width;
-    for (n, (part, role)) in parts.into_iter().enumerate() {
-        if n > 0 && left > 1 {
-            own.push(Span::raw(" "));
-            left -= 1;
+) -> Vec<Line<'static>> {
+    if !parts.iter().any(|(_, role)| *role == Role::Error) {
+        let mut own = vec![Span::raw(INDENT)];
+        let mut left = body_width;
+        for (n, (part, role)) in parts.into_iter().enumerate() {
+            if n > 0 && left > 1 {
+                own.push(Span::raw(" "));
+                left -= 1;
+            }
+            let part = truncate(&part, left);
+            left -= width(&part);
+            own.push(Span::styled(part, style(role)));
         }
-        let part = truncate(&part, left);
-        left -= width(&part);
-        own.push(Span::styled(part, style(role)));
+        return vec![Line::from(own)];
     }
-    Line::from(own)
+
+    let max_w = body_width.max(1);
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let mut current: Vec<Span<'static>> = vec![Span::raw(INDENT)];
+    let mut used = 0usize;
+
+    for (part, role) in parts {
+        let part_w = width(&part);
+        let sep = usize::from(used > 0);
+        if used + sep + part_w <= max_w {
+            if used > 0 {
+                current.push(Span::raw(" "));
+                used += 1;
+            }
+            current.push(Span::styled(part, style(role)));
+            used += part_w;
+        } else if part_w <= max_w {
+            if used > 0 {
+                lines.push(Line::from(std::mem::replace(
+                    &mut current,
+                    vec![Span::raw(INDENT)],
+                )));
+            }
+            current.push(Span::styled(part, style(role)));
+            used = part_w;
+        } else {
+            if used > 0 {
+                lines.push(Line::from(std::mem::replace(
+                    &mut current,
+                    vec![Span::raw(INDENT)],
+                )));
+                used = 0;
+            }
+            let wrapped = wrap(&part, max_w);
+            let last_idx = wrapped.len().saturating_sub(1);
+            for (idx, chunk) in wrapped.into_iter().enumerate() {
+                let chunk_w = width(&chunk);
+                current.push(Span::styled(chunk, style(role)));
+                if idx < last_idx {
+                    lines.push(Line::from(std::mem::replace(
+                        &mut current,
+                        vec![Span::raw(INDENT)],
+                    )));
+                    used = 0;
+                } else {
+                    used = chunk_w;
+                }
+            }
+        }
+    }
+    if used > 0 || lines.is_empty() {
+        lines.push(Line::from(current));
+    }
+    lines
 }
 
 /// Columns the line of a deleted message keeps beside its marker at least (as wide as
@@ -327,10 +386,9 @@ fn deleted_rows(i: usize, message: &Message, repeated_shield: bool, lay: &Lay) -
         rows.push(Row::plain(Line::from(spans), Some(i)));
     } else {
         rows.push(Row::plain(Line::from(spans), Some(i)));
-        rows.push(Row::plain(
-            marker_line(parts, body_width, |role| theme.style(role)),
-            Some(i),
-        ));
+        for line in marker_lines(parts, body_width, |role| theme.style(role)) {
+            rows.push(Row::plain(line, Some(i)));
+        }
     }
     rows
 }
@@ -910,10 +968,9 @@ fn message_rows(i: usize, message: &Message, before: Before, lay: &Lay, out: &mu
                 // A picture without a caption; a marker still gets its row.
                 let parts = marker(message, repeated_shield);
                 if !parts.is_empty() {
-                    rows.push(Row::plain(
-                        marker_line(parts, body_width, |role| theme.style(role)),
-                        Some(i),
-                    ));
+                    for line in marker_lines(parts, body_width, |role| theme.style(role)) {
+                        rows.push(Row::plain(line, Some(i)));
+                    }
                 }
                 Vec::new()
             };
@@ -1000,9 +1057,9 @@ fn message_rows(i: usize, message: &Message, before: Before, lay: &Lay, out: &mu
                     hits.push((play_start, col as u16, HitId::PlayMedia(i)));
                 }
                 hits.extend(segment_hits);
-                // "(edited)", "sending" and "not sent" go after the text, or on a row of
+                // "(edited)", "sending" and "not sent" go after the text, or on rows of
                 // their own when there is no room left.
-                let mut own_row = None;
+                let mut own_rows = Vec::new();
                 let parts = if n == last {
                     marker(message, repeated_shield)
                 } else {
@@ -1014,10 +1071,10 @@ fn message_rows(i: usize, message: &Message, before: Before, lay: &Lay, out: &mu
                         col += 1 + label_width;
                         push_marker(&mut spans, parts, |role| theme.style(role));
                     } else {
-                        own_row = Some(Row::plain(
-                            marker_line(parts, body_width, |role| theme.style(role)),
-                            Some(i),
-                        ));
+                        own_rows = marker_lines(parts, body_width, |role| theme.style(role))
+                            .into_iter()
+                            .map(|line| Row::plain(line, Some(i)))
+                            .collect();
                     }
                 }
                 // "copy" at the right end of a code block's first line, where it fits.
@@ -1049,7 +1106,7 @@ fn message_rows(i: usize, message: &Message, before: Before, lay: &Lay, out: &mu
                     audio,
                     free,
                 });
-                rows.extend(own_row);
+                rows.extend(own_rows);
             }
 
             // The first link's preview, under the text.
@@ -1441,7 +1498,9 @@ fn push_poll_rows(
         rows.push(Row::plain(Line::from(footer_spans), Some(i)));
     } else {
         rows.push(Row::plain(Line::from(footer_spans), Some(i)));
-        rows.push(Row::plain(marker_line(parts, body_width, fg_only), Some(i)));
+        for line in marker_lines(parts, body_width, fg_only) {
+            rows.push(Row::plain(line, Some(i)));
+        }
     }
 }
 
@@ -1536,6 +1595,7 @@ fn renumber_hit(id: HitId, to: usize) -> HitId {
         | HitId::PinnedUnpin(_)
         | HitId::ReasonConfirmBtn(_)
         | HitId::Toast
+        | HitId::ToastDetails
         | HitId::PollFormSlot(_)
         | HitId::PollFormRemove(_)
         | HitId::PollFormMaxStep(_)
@@ -1557,7 +1617,8 @@ fn renumber_hit(id: HitId, to: usize) -> HitId {
         | HitId::SavedGap
         | HitId::ReminderChoice(_)
         | HitId::ReminderDue
-        | HitId::KeyBar(_) => id,
+        | HitId::KeyBar(_)
+        | HitId::ComposerSend => id,
     }
 }
 

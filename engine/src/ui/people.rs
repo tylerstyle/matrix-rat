@@ -31,7 +31,7 @@ enum Entry {
 }
 
 pub fn draw_user_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut UserInfoPopup) {
-    let Some(rect) = centered(area, 68, area.height.saturating_sub(2).min(36)) else {
+    let Some(rect) = centered(area, 68, area.height.saturating_sub(2).clamp(5, 36)) else {
         return;
     };
     let ctx = app.user_info_ctx(&info.user_id);
@@ -318,7 +318,7 @@ pub fn draw_user_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut U
             app,
             &theme,
             inner,
-            status,
+            u16::from(status),
             prompt_rows,
             prompt,
             InputTarget::BanReason,
@@ -334,7 +334,7 @@ pub fn draw_user_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut U
             app,
             &theme,
             inner,
-            status,
+            u16::from(status),
             prompt_rows,
             chooser,
             HitId::UserInfoRoleOption,
@@ -418,7 +418,7 @@ fn fact(theme: &Theme, label: &str, value: String, role: Role, room: usize) -> E
 }
 
 pub fn draw_own_profile(frame: &mut Frame, app: &mut App, area: Rect, form: &mut OwnProfilePopup) {
-    let Some(rect) = centered(area, 66, area.height.saturating_sub(2).min(14)) else {
+    let Some(rect) = centered(area, 66, area.height.saturating_sub(2).clamp(5, 14)) else {
         return;
     };
     let inner = popup(
@@ -430,7 +430,7 @@ pub fn draw_own_profile(frame: &mut Frame, app: &mut App, area: Rect, form: &mut
         "Tab next · Enter · Esc close",
     );
     let theme = app.theme.clone();
-    if inner.width < 12 || inner.height < 6 {
+    if inner.width < 12 || inner.height < 3 {
         return;
     }
     let room = inner.width as usize;

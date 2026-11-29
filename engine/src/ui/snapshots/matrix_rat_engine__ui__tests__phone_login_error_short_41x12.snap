@@ -1,0 +1,16 @@
+---
+source: engine/src/ui/mod.rs
+expression: view
+---
+" ╭ Log in to Matrix ───────────────────╮ "
+"╭│ Username     _____________________  │╮"
+"││ Password     _____________________  ││"
+"││  Log in    Log in with browser      ││"
+"││ Wrong username or password          ││"
+"│╰────────── Tab next · Enter continue ╯│"
+"╰ carol is typing… ─────────────────────╯"
+"Pst  Esc Tab Ctrl Alt  ←   ↑   ↓   →   ☰" Hidden by multi-width symbols: [(40, " ")]
+"╭ 3 Message ────────────────────╮        "
+"│ Type a message…         📎 🙂 │    ➤   " Hidden by multi-width symbols: [(27, " "), (30, " ")]
+"╰───────────────────────────────╯        "
+" ● demo data  ☰ rooms       F3 rat-dark " Hidden by multi-width symbols: [(15, " ")]

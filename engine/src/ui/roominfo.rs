@@ -178,13 +178,6 @@ fn one_field(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) 
     } else {
         0
     };
-    let height = 11 + list_rows + u16::from(show_search);
-    let Some(rect) = centered(area, 66, height) else {
-        return;
-    };
-    let inner = popup(frame, app, area, rect, form.stage.title(), footer(form));
-    let theme = app.theme.clone();
-    let busy = form.busy.is_some();
     let (hint, label, action) = match form.stage {
         Stage::Join => (
             "An address like #room:server or !id:server, or a matrix.to link pasted as it is."
@@ -212,14 +205,58 @@ fn one_field(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) 
             " Start chat ",
         ),
     };
-    let hint_height = 2.min(inner.height);
-    frame.render_widget(
-        Paragraph::new(hint)
-            .style(theme.style(Role::Muted))
-            .wrap(Wrap { trim: true }),
-        Rect::new(inner.x, inner.y, inner.width, hint_height),
-    );
-    let input = row(inner, 3);
+    let box_w = 66u16.min(area.width.saturating_sub(2));
+    let inner_w = box_w.saturating_sub(4).max(1) as usize;
+    let hint_lines = crate::text::wrap_at_spaces(&hint, inner_w);
+    let full_hint = u16::try_from(hint_lines.len()).unwrap_or(u16::MAX);
+    // Keep desktop identical when the hint fits in 1–2 rows (`hint_slot = 3`,
+    // `height = 11 + list_rows + show_search`), and grow when narrow widths wrap further.
+    let hint_slot = full_hint.max(2).saturating_add(1);
+    let controls_full = 6u16
+        .saturating_add(list_rows)
+        .saturating_add(u16::from(show_search));
+    let height = hint_slot.saturating_add(controls_full).saturating_add(2);
+    let Some(rect) = centered(area, 66, height) else {
+        return;
+    };
+    let inner = popup(frame, app, area, rect, form.stage.title(), footer(form));
+    let theme = app.theme.clone();
+    let busy = form.busy.is_some();
+    let has_msg = busy || form.error.is_some();
+
+    let (hint_h, input_y, shown_list_rows, btn_row, msg_row) =
+        if inner.height >= hint_slot.saturating_add(controls_full) {
+            let iy = hint_slot;
+            let by = iy + if show_search { 2 + list_rows } else { 2 };
+            (full_hint, iy, list_rows, by, by + 2)
+        } else {
+            // Short screen: explanation gives way first, and search result rows are capped
+            // so the input, action button, and any error/status always stay visible.
+            let msg_min = u16::from(has_msg);
+            let shown_list_rows = list_rows.min(inner.height.saturating_sub(2 + msg_min));
+            let min_controls = 1 + shown_list_rows + 1 + msg_min;
+            let ib_gap = u16::from(inner.height > min_controls);
+            let bm_gap = u16::from(has_msg && inner.height >= min_controls + 2);
+            let controls = min_controls + ib_gap + bm_gap;
+            let spare = inner.height.saturating_sub(controls);
+            let (hh, hgap) = if spare >= 2 {
+                (full_hint.min(spare - 1), 1)
+            } else {
+                (0, 0)
+            };
+            let iy = hh + hgap;
+            let by = iy + 1 + shown_list_rows + ib_gap;
+            let my = by + 1 + bm_gap;
+            (hh, iy, shown_list_rows, by, my)
+        };
+
+    for (i, line) in hint_lines.into_iter().take(usize::from(hint_h)).enumerate() {
+        frame.render_widget(
+            Line::from(Span::styled(line, theme.style(Role::Muted))),
+            row(inner, i as u16),
+        );
+    }
+    let input = row(inner, input_y);
     app.hits.add(input, hit(Click::Slot(0)));
     let value = match form.stage {
         Stage::Join => &mut form.address,
@@ -236,10 +273,17 @@ fn one_field(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) 
         app.hits
             .add(value_rect, HitId::Input(InputTarget::NewField(0)));
     }
-    if show_search {
-        user_search_rows(frame, app, &theme, inner, form);
+    if show_search && shown_list_rows > 0 {
+        user_search_rows(
+            frame,
+            app,
+            &theme,
+            inner,
+            input_y + 1,
+            usize::from(shown_list_rows),
+            form,
+        );
     }
-    let btn_row = if show_search { 5 + list_rows } else { 5 };
     let buttons = row(inner, btn_row);
     if !busy && buttons.width > 0 {
         let w = (width(action) as u16).min(buttons.width);
@@ -247,7 +291,7 @@ fn one_field(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) 
         button(frame, &theme, rect, action, true);
         app.hits.add(rect, hit(Click::Submit));
     }
-    message(frame, &theme, form, inner, btn_row + 2);
+    message(frame, &theme, form, inner, msg_row);
     if let Some(cursor) = cursor {
         frame.set_cursor_position(cursor);
     }
@@ -676,9 +720,20 @@ fn preview(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) {
     }
 }
 
-fn user_search_rows(frame: &mut Frame, app: &mut App, theme: &Theme, inner: Rect, form: &NewPopup) {
+fn user_search_rows(
+    frame: &mut Frame,
+    app: &mut App,
+    theme: &Theme,
+    inner: Rect,
+    start_row: u16,
+    max_rows: usize,
+    form: &NewPopup,
+) {
+    if max_rows == 0 {
+        return;
+    }
     if form.user_results.is_empty() {
-        let r = row(inner, 4);
+        let r = row(inner, start_row);
         if r.width > 0 {
             frame.render_widget(
                 Line::from(Span::styled("  Searching…", theme.style(Role::Muted))),
@@ -687,13 +742,24 @@ fn user_search_rows(frame: &mut Frame, app: &mut App, theme: &Theme, inner: Rect
         }
         return;
     }
-    for (i, person) in form
+    let visible = max_rows
+        .min(USER_SEARCH_MAX_ROWS)
+        .min(form.user_results.len());
+    let start = match form.user_selected {
+        Some(sel) if sel < form.user_results.len() && sel >= visible => {
+            (sel + 1 - visible).min(form.user_results.len().saturating_sub(visible))
+        }
+        _ => 0,
+    };
+    for (offset, (i, person)) in form
         .user_results
         .iter()
-        .take(USER_SEARCH_MAX_ROWS)
+        .enumerate()
+        .skip(start)
+        .take(visible)
         .enumerate()
     {
-        let r = row(inner, 4 + i as u16);
+        let r = row(inner, start_row + offset as u16);
         if r.width == 0 {
             continue;
         }
@@ -962,7 +1028,7 @@ fn fact(theme: &Theme, label: &str, value: String, role: Role, room: usize) -> E
 }
 
 pub fn draw_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPopup) {
-    let Some(rect) = centered(area, 74, area.height.saturating_sub(2).min(40)) else {
+    let Some(rect) = centered(area, 74, area.height.saturating_sub(2).clamp(5, 40)) else {
         return;
     };
     let rows = info.rows();
@@ -1120,8 +1186,9 @@ pub fn draw_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPo
         }
     }
 
-    // The last row is kept for what is going on; inline moderation prompts sit just above it.
-    let status = inner.height >= 4;
+    // Bottom rows are kept for the selected row's hint (wrapped when narrow) and "↓ more";
+    // inline moderation prompts sit just above them.
+    let has_status = inner.height >= 4;
     let prompt_rows: usize = if let Some(chooser) = &info.role_chooser {
         2 + chooser.options.len() + usize::from(chooser.confirm_last_admin)
     } else if info.ban_prompt.is_some() {
@@ -1129,21 +1196,24 @@ pub fn draw_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPo
     } else {
         0
     };
-    let max_prompt = inner.height.saturating_sub(u16::from(status) + 2) as usize;
+    let max_prompt = inner.height.saturating_sub(u16::from(has_status) + 2) as usize;
     let prompt_rows = prompt_rows.min(max_prompt);
-    let page = (inner.height as usize)
-        .saturating_sub(usize::from(status) + prompt_rows)
-        .max(1);
     // A question is only open while it can be read: without the line it stands on,
     // or with its keys cut off, the second press must not count.
     if let Some(prompt) = confirm_prompt(info)
-        && (!status || width(confirm_keys(&prompt)) > room)
+        && (!has_status || width(confirm_keys(&prompt)) > room)
     {
         info.confirm = None;
     }
-    // A view of another size (the window was resized) shows the selection again.
-    info.reveal |= info.page != page;
-    info.page = page;
+    let joined = info.selected_child().map(|child| app.child_joined(child));
+    let (hint_text, hint_role) = status_text(info, current, joined);
+    let max_status_rows = if has_status {
+        (inner.height as usize)
+            .saturating_sub(prompt_rows + 2)
+            .clamp(1, 4)
+    } else {
+        0
+    };
     // What has to be in view: the selected row, or, while a filter is typed that
     // nobody matches, the line it is typed on. A row chosen since is shown.
     let typing_blind = info.typing_blind();
@@ -1152,20 +1222,87 @@ pub fn draw_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPo
         Entry::Row(index, _) => !typing_blind && *index == info.selected,
         Entry::Text(_) => false,
     });
-    if std::mem::take(&mut info.reveal)
-        && let Some(line) = selected_line
-    {
-        if info.selected == 0 && line < page && !typing_blind {
-            // The first row: show the description above it as well.
-            info.scroll = 0;
-        } else if line < info.scroll + 1 {
-            // With the line above it, which may be the members' heading.
-            info.scroll = line.saturating_sub(1);
-        } else if line >= info.scroll + page {
-            info.scroll = line + 1 - page;
+    let mut status_rows = if has_status {
+        let guess_page = info.page.max(1).min(
+            (inner.height as usize)
+                .saturating_sub(1 + prompt_rows)
+                .max(1),
+        );
+        let guess_more = if info.scroll + guess_page < entries.len() {
+            " ↓ more"
+        } else {
+            ""
+        };
+        wrap_hint_with_more(&hint_text, room, guess_more, max_status_rows)
+            .len()
+            .max(1)
+    } else {
+        0
+    };
+    let initial_page = (inner.height as usize)
+        .saturating_sub(status_rows + prompt_rows)
+        .max(1);
+    // Decide once before the hint-height loop whether to scroll the selected row into view,
+    // so changing `status_rows` between passes cannot flip reveal on/off or leave `info.scroll`
+    // stale when the loop finishes its iterations.
+    let reveal = info.reveal || info.page != initial_page;
+    let compute_scroll = |base_scroll: usize, cur_page: usize| -> usize {
+        let mut scroll = base_scroll;
+        if reveal && let Some(line) = selected_line {
+            if info.selected == 0 && line < cur_page && !typing_blind {
+                // The first row: show the description above it as well.
+                scroll = 0;
+            } else if line < scroll + 1 {
+                // With the line above it, which may be the members' heading.
+                scroll = line.saturating_sub(1);
+            } else if line >= scroll + cur_page {
+                scroll = line + 1 - cur_page;
+            }
         }
+        scroll.min(entries.len().saturating_sub(cur_page))
+    };
+
+    let mut hint_lines: Vec<String> = Vec::new();
+    let mut last_scroll = info.scroll;
+    for _ in 0..3 {
+        let cur_page = (inner.height as usize)
+            .saturating_sub(status_rows + prompt_rows)
+            .max(1);
+        let scroll = compute_scroll(info.scroll, cur_page);
+        last_scroll = scroll;
+        let pass_more = if scroll + cur_page < entries.len() {
+            " ↓ more"
+        } else {
+            ""
+        };
+        if !has_status {
+            break;
+        }
+        let lines = wrap_hint_with_more(&hint_text, room, pass_more, max_status_rows);
+        let next_rows = lines.len().max(1);
+        hint_lines = lines;
+        if next_rows == status_rows {
+            break;
+        }
+        status_rows = next_rows;
     }
-    info.scroll = info.scroll.min(entries.len().saturating_sub(page));
+    // Rebuild `page` from the final `status_rows` and always commit the final scroll so
+    // the hint can never overlap the last row even when the loop runs all three passes.
+    let page = (inner.height as usize)
+        .saturating_sub(status_rows + prompt_rows)
+        .max(1);
+    let final_scroll = compute_scroll(last_scroll, page);
+    let more = if final_scroll + page < entries.len() {
+        " ↓ more"
+    } else {
+        ""
+    };
+    if has_status {
+        hint_lines = wrap_hint_with_more(&hint_text, room, more, status_rows);
+    }
+    info.scroll = final_scroll;
+    info.reveal = false;
+    info.page = page;
 
     let busy = info.busy.is_some();
     let mut cursor = None;
@@ -1235,7 +1372,7 @@ pub fn draw_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPo
             app,
             &theme,
             inner,
-            status,
+            status_rows as u16,
             prompt_rows,
             prompt,
             InputTarget::BanReason,
@@ -1251,36 +1388,124 @@ pub fn draw_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPo
             app,
             &theme,
             inner,
-            status,
+            status_rows as u16,
             prompt_rows,
             chooser,
             |idx| hit(Click::RoleOption(idx)),
         );
     }
 
-    if status {
-        let rect = row(inner, inner.height - 1);
-        let more = if info.scroll + page < entries.len() {
-            " ↓ more"
-        } else {
-            ""
-        };
-        let joined = info.selected_child().map(|child| app.child_joined(child));
-        let (text, role) = status_text(info, current, joined);
-        let space = room.saturating_sub(width(more));
-        frame.render_widget(
-            Line::from(vec![
-                Span::styled(fit(&text, space), theme.style(role)),
-                Span::styled(more, theme.style(Role::Muted)),
-            ]),
-            rect,
-        );
+    if has_status && !hint_lines.is_empty() {
+        let top = inner.height.saturating_sub(hint_lines.len() as u16);
+        let last = hint_lines.len() - 1;
+        let more_w = width(more);
+        for (idx, line) in hint_lines.iter().enumerate() {
+            let rect = row(inner, top + idx as u16);
+            if idx == last {
+                let space = room.saturating_sub(more_w);
+                frame.render_widget(
+                    Line::from(vec![
+                        Span::styled(fit(line, space), theme.style(hint_role)),
+                        Span::styled(more, theme.style(Role::Muted)),
+                    ]),
+                    rect,
+                );
+            } else {
+                frame.render_widget(
+                    Line::from(Span::styled(fit(line, room), theme.style(hint_role))),
+                    rect,
+                );
+            }
+        }
     }
     if info.setting_view.is_some() {
         draw_setting_subview(frame, app, area, info);
     } else if let Some(cursor) = cursor {
         frame.set_cursor_position(cursor);
     }
+}
+
+/// Wraps `text` on whitespace boundaries so trailing punctuation stays attached to its
+/// word (avoiding orphan `.` lines); single tokens wider than `max` fall back to [`wrap`].
+fn wrap_words(text: &str, max: usize) -> Vec<String> {
+    let max = max.max(1);
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    let mut cur_w = 0usize;
+    for token in text.split_whitespace() {
+        let tok_w = width(token);
+        if cur_w == 0 {
+            if tok_w <= max {
+                current.push_str(token);
+                cur_w = tok_w;
+            } else {
+                let mut pieces = wrap(token, max);
+                if let Some(last) = pieces.pop() {
+                    lines.extend(pieces);
+                    cur_w = width(&last);
+                    current = last;
+                }
+            }
+        } else if cur_w + 1 + tok_w <= max {
+            current.push(' ');
+            current.push_str(token);
+            cur_w += 1 + tok_w;
+        } else {
+            lines.push(std::mem::take(&mut current));
+            if tok_w <= max {
+                current.push_str(token);
+                cur_w = tok_w;
+            } else {
+                let mut pieces = wrap(token, max);
+                if let Some(last) = pieces.pop() {
+                    lines.extend(pieces);
+                    cur_w = width(&last);
+                    current = last;
+                } else {
+                    cur_w = 0;
+                }
+            }
+        }
+    }
+    if !current.is_empty() || lines.is_empty() {
+        lines.push(current);
+    }
+    lines
+}
+
+/// Wraps a Room Info hint across up to `max_rows` rows of `room` columns while keeping
+/// `more` (`" ↓ more"` or `""`) right-aligned in its own slot on the final row.
+fn wrap_hint_with_more(text: &str, room: usize, more: &str, max_rows: usize) -> Vec<String> {
+    let more_w = width(more);
+    let last_space = room.saturating_sub(more_w);
+    if text.is_empty() || max_rows <= 1 || room == 0 {
+        return vec![truncate(text, last_space)];
+    }
+    let mut lines = wrap_words(text, room);
+    if lines.is_empty() {
+        return vec![String::new()];
+    }
+    if more_w > 0
+        && let Some(last) = lines.last()
+        && width(last) > last_space
+        && last_space > 0
+        && lines.len() < max_rows
+    {
+        let tail = lines.pop().unwrap_or_default();
+        lines.extend(wrap_words(&tail, last_space));
+    }
+    if lines.len() > max_rows {
+        let keep = max_rows.saturating_sub(1);
+        let overflow = lines[keep..].join(" ");
+        lines.truncate(keep);
+        lines.push(truncate(&overflow, last_space));
+    } else if more_w > 0
+        && let Some(last) = lines.last_mut()
+        && width(last) > last_space
+    {
+        *last = truncate(last, last_space);
+    }
+    lines
 }
 
 /// The question that is open, if any. The keys come first, up to the `·`: a narrow
@@ -2178,13 +2403,13 @@ pub(super) fn draw_ban_prompt(
     app: &mut App,
     theme: &Theme,
     inner: Rect,
-    status: bool,
+    status_rows: u16,
     prompt_rows: usize,
     prompt: &mut BanPrompt,
     reason_target: InputTarget,
     submit_hit: HitId,
 ) -> Option<Position> {
-    let top = inner.bottom() - u16::from(status) - prompt_rows as u16;
+    let top = inner.bottom() - status_rows - prompt_rows as u16;
     frame.render_widget(
         Line::from(Span::styled(
             "─".repeat(inner.width as usize),
@@ -2193,7 +2418,7 @@ pub(super) fn draw_ban_prompt(
         Rect::new(inner.x, top, inner.width, 1),
     );
     let label_y = top + 1;
-    let limit = inner.bottom() - u16::from(status);
+    let limit = inner.bottom() - status_rows;
     if label_y < limit {
         let head = format!("Ban {} — Reason (optional):", sanitize_line(&prompt.name));
         frame.render_widget(
@@ -2247,12 +2472,12 @@ pub(super) fn draw_role_chooser(
     app: &mut App,
     theme: &Theme,
     inner: Rect,
-    status: bool,
+    status_rows: u16,
     prompt_rows: usize,
     chooser: &RoleChooser,
     option_hit: impl Fn(usize) -> HitId,
 ) {
-    let top = inner.bottom() - u16::from(status) - prompt_rows as u16;
+    let top = inner.bottom() - status_rows - prompt_rows as u16;
     frame.render_widget(
         Line::from(Span::styled(
             "─".repeat(inner.width as usize),
@@ -2269,7 +2494,7 @@ pub(super) fn draw_role_chooser(
         Rect::new(inner.x, top + 1, inner.width, 1),
     );
     let mut y = top + 2;
-    let limit = inner.bottom() - u16::from(status);
+    let limit = inner.bottom() - status_rows;
     for (idx, opt) in chooser.options.iter().enumerate() {
         if y >= limit {
             break;

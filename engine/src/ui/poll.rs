@@ -40,11 +40,16 @@ pub(super) fn draw_form(frame: &mut Frame, app: &mut App, area: Rect, form: &mut
         title,
         "Tab move · Enter activate/submit · Esc cancel",
     );
-    if inner.width < 16 || inner.height < 5 {
+    if inner.width < 16 || inner.height < 3 {
         return;
     }
 
-    let body_h = inner.height.saturating_sub(3) as usize;
+    let compact = inner.height < 5;
+    let body_h = if compact {
+        inner.height.saturating_sub(1) as usize
+    } else {
+        inner.height.saturating_sub(3) as usize
+    };
     let focused_body = form.focus.min(body_slots_len);
     if focused_body < body_slots_len {
         if focused_body < form.scroll {
@@ -223,7 +228,11 @@ pub(super) fn draw_form(frame: &mut Frame, app: &mut App, area: Rect, form: &mut
     }
 
     // Bottom pinned actions & error/hint line.
-    let btn_y = inner.height - 2;
+    let btn_y = if compact {
+        inner.height - 1
+    } else {
+        inner.height - 2
+    };
     let submit_slot = slots.len().saturating_sub(2);
     let cancel_slot = slots.len().saturating_sub(1);
     let submit_label = if form.editing.is_some() {
@@ -252,21 +261,23 @@ pub(super) fn draw_form(frame: &mut Frame, app: &mut App, area: Rect, form: &mut
         app.hits.add(cancel_rect, HitId::PollFormSlot(cancel_slot));
     }
 
-    let note_rect = row(inner, inner.height - 1);
-    let (msg, role) = match &form.error {
-        Some(err) => (err.as_str(), Role::Error),
-        None => (
-            "2–20 answers · undisclosed hides counts until ended",
-            Role::Muted,
-        ),
-    };
-    frame.render_widget(
-        Line::from(Span::styled(
-            truncate(msg, note_rect.width as usize),
-            theme.style(role),
-        )),
-        note_rect,
-    );
+    if !compact {
+        let note_rect = row(inner, inner.height - 1);
+        let (msg, role) = match &form.error {
+            Some(err) => (err.as_str(), Role::Error),
+            None => (
+                "2–20 answers · undisclosed hides counts until ended",
+                Role::Muted,
+            ),
+        };
+        frame.render_widget(
+            Line::from(Span::styled(
+                truncate(msg, note_rect.width as usize),
+                theme.style(role),
+            )),
+            note_rect,
+        );
+    }
 
     if let Some(pos) = cursor {
         frame.set_cursor_position(pos);
@@ -295,12 +306,17 @@ pub(super) fn draw_vote(
         "↑↓ move · Space select · Enter vote · Esc cancel"
     };
     let inner = popup(frame, app, area, rect, " Vote in poll ", footer);
-    if inner.width < 12 || inner.height < 6 {
+    if inner.width < 12 || inner.height < 3 {
         return;
     }
+    let compact = inner.height < 6;
     let theme = &app.theme;
     let wrapped_q = wrap(&popup_state.question, inner.width as usize);
-    let q_show = wrapped_q.len().clamp(1, 2);
+    let q_show = if compact {
+        1
+    } else {
+        wrapped_q.len().clamp(1, 2)
+    };
     for (idx, text) in wrapped_q.iter().take(q_show).enumerate() {
         frame.render_widget(
             Line::from(Span::styled(
@@ -310,29 +326,32 @@ pub(super) fn draw_vote(
             row(inner, idx as u16),
         );
     }
-    let kind_note = if popup_state.is_multi() {
-        format!("Choose up to {} answers", popup_state.effective_max())
-    } else {
-        "Single choice".to_owned()
-    };
-    let visibility_note = if popup_state.shows_counts() {
-        "Disclosed"
-    } else {
-        "Undisclosed (counts hidden)"
-    };
-    frame.render_widget(
-        Line::from(Span::styled(
-            truncate(
-                &format!("{kind_note} · {visibility_note}"),
-                inner.width as usize,
-            ),
-            theme.style(Role::Muted),
-        )),
-        row(inner, q_show as u16),
-    );
+    if !compact {
+        let kind_note = if popup_state.is_multi() {
+            format!("Choose up to {} answers", popup_state.effective_max())
+        } else {
+            "Single choice".to_owned()
+        };
+        let visibility_note = if popup_state.shows_counts() {
+            "Disclosed"
+        } else {
+            "Undisclosed (counts hidden)"
+        };
+        frame.render_widget(
+            Line::from(Span::styled(
+                truncate(
+                    &format!("{kind_note} · {visibility_note}"),
+                    inner.width as usize,
+                ),
+                theme.style(Role::Muted),
+            )),
+            row(inner, q_show as u16),
+        );
+    }
 
-    let list_top = q_show + 2;
-    let list_h = (inner.height as usize).saturating_sub(list_top + 2);
+    let list_top = if compact { q_show } else { q_show + 2 };
+    let bottom_rows = if compact { 1 } else { 2 };
+    let list_h = (inner.height as usize).saturating_sub(list_top + bottom_rows);
     if list_h > 0 && !popup_state.answers.is_empty() {
         if popup_state.cursor < popup_state.scroll {
             popup_state.scroll = popup_state.cursor;
@@ -392,7 +411,11 @@ pub(super) fn draw_vote(
         app.hits.add(r, HitId::PollVoteAnswer(idx));
     }
 
-    let btn_y = inner.height - 2;
+    let btn_y = if compact {
+        inner.height - 1
+    } else {
+        inner.height - 2
+    };
     let vote_rect = Rect::new(inner.x, inner.y + btn_y, 8.min(inner.width), 1);
     button(frame, theme, vote_rect, "Vote", false);
     app.hits.add(vote_rect, HitId::PollVoteBtn(true));
