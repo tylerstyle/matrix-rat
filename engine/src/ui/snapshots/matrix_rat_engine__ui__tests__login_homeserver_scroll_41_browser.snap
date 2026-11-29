@@ -1,0 +1,27 @@
+---
+source: engine/src/ui/mod.rs
+expression: login_web_view
+---
+" ☰ Rooms B ² D ⁵ O ¹²                   " Hidden by multi-width symbols: [(2, " ")]
+"╭╭ Log in to Matrix ───────────────────╮╮"
+"││                                     ││"
+"││ Homeserver   …rver.example.org:443  ││"
+"││                                     ││"
+"││ Username     _____________________  ││"
+"││                                     ││"
+"││ Password     _____________________  ││"
+"││                                     ││"
+"││  Log in    Log in with browser      ││"
+"││                                     ││"
+"││ Use the browser login for           ││"
+"││ matrix.org and other servers with   ││"
+"││ single sign-on.                     ││"
+"││                                     ││"
+"│╰────────── Tab next · Enter continue ╯│"
+"│  this week 🐀                        ┃│" Hidden by multi-width symbols: [(14, " ")]
+"╰ carol is typing… ─────────────────────╯"
+"Esc Tab Ctrl Alt ← ↑ ↓ → ☰          Next" Hidden by multi-width symbols: [(26, " ")]
+"╭ 3 Message ────────────────────────────╮"
+"│ Type a message…                 📎 🙂 │" Hidden by multi-width symbols: [(35, " "), (38, " ")]
+"╰───────────────────────────────────────╯"
+" ● demo data  ☰ rooms       F3 rat-dark " Hidden by multi-width symbols: [(15, " ")]

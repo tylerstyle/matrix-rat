@@ -1,0 +1,27 @@
+---
+source: engine/src/ui/mod.rs
+expression: "render(&mut make_room_info_app(false), 41, 23)"
+---
+" ☰ Rooms B ² D ⁵ O ¹²                   " Hidden by multi-width symbols: [(2, " ")]
+"╭╭ Room info ──────────────────────────╮╮"
+"││ rust                                ││"
+"││                                     ││"
+"││ Address     none                    ││"
+"││ Room ID     rust                    ││"
+"││ Encryption  unknown                 ││"
+"││ Members     0                       ││"
+"││                                     ││"
+"││   Favourite         ○ off           ││"
+"││   Low priority      ○ off           ││"
+"││   Pinned messages                   ││"
+"││   Name in room…     default         ││"
+"││ › Leave room                        ││"
+"││                                     ││"
+"││   ▸ Room settings                   ││"
+"││                                     ││"
+"││ Members  ⌕ type to filter…          ││"
+"╰│ Leaving also removes the room and   │╯"
+"╭│ its history from this               │╮"
+"││ device.                      ↓ more ││"
+"╰╰────── ↑↓ select · Enter · Esc close ╯╯"
+" ● demo data  ☰ rooms       F3 rat-dark " Hidden by multi-width symbols: [(15, " ")]

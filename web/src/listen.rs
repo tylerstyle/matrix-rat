@@ -388,19 +388,27 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
     // ratzilla measures the grid again on a window resize (its own listener, added
     // before this one) and builds it in its next draw.
     on(&window, "resize", {
-        let shell = shell.clone();
+        let (shell, window) = (shell.clone(), window.clone());
         move |_| {
+            if let Some(viewport) = window.visual_viewport() {
+                shell.observe_visual_viewport(dom::visual_viewport_metrics(&viewport));
+            }
             shell.sync_overlay_rect();
             shell.ask_frame();
         }
     })?;
     if let Some(viewport) = window.visual_viewport() {
-        for kind in ["resize", "scroll"] {
-            on(&viewport, kind, {
-                let shell = shell.clone();
-                move |_| shell.sync_overlay_rect()
-            })?;
-        }
+        on(&viewport, "resize", {
+            let (shell, viewport) = (shell.clone(), viewport.clone());
+            move |_| {
+                shell.observe_visual_viewport(dom::visual_viewport_metrics(&viewport));
+                shell.sync_overlay_rect();
+            }
+        })?;
+        on(&viewport, "scroll", {
+            let shell = shell.clone();
+            move |_| shell.sync_overlay_rect()
+        })?;
     }
 
     // The window's focus, for the engine's notices and read receipts.

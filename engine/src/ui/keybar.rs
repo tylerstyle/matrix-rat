@@ -1,9 +1,10 @@
 //! Phone key bar drawn in the grid (`Esc Tab Ctrl Alt ← ↑ ↓ → ☰ [Send]`).
 //!
 //! Shown only when `App::key_bar_visible()` is true (coarse-pointer browsers or
-//! `mr.keybar=always`). Always sits directly above the composer box when one is drawn, or
-//! directly above the status line on full-screen / no-composer views (room list, login,
-//! settings, palette, help, viewer).
+//! `mr.keybar=always`). Always sits directly above the composer box whenever the chat
+//! fits it (popups included, so the composer keeps its full box and border), or directly
+//! above the status line on views without a composer (room list, login, no chat, or tiny
+//! landscape screens).
 
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -185,8 +186,9 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
         return;
     }
     let row_bg = app.theme.style(Role::Text);
+    // Clear any cells or DIM modifiers left from an overlay or dimmed backdrop on this row.
+    frame.render_widget(ratatui::widgets::Clear, area);
     frame.buffer_mut().set_style(area, row_bg);
-    // Clear any cells left from an overlay or dimmed backdrop on this row.
     frame.render_widget(
         Line::from(Span::styled(" ".repeat(usize::from(area.width)), row_bg)),
         area,

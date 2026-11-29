@@ -108,6 +108,7 @@ impl TextField {
                 self.blur_active();
                 let _ = classes.remove_1("mr-field-overlay");
                 let _ = classes.remove_1("mr-field-focused");
+                let _ = classes.remove_1("mr-field-line");
                 let _ = self.container.set_attribute("hidden", "");
             }
             FieldPresentation::Overlay => {
@@ -224,6 +225,7 @@ impl TextField {
         }
 
         let was_dom_focused = self.is_dom_focused();
+        let classes = self.container.class_list();
         let Some(focus) = focus else {
             self.wipe_secret();
             if !self.textarea.value().is_empty() {
@@ -235,12 +237,19 @@ impl TextField {
             self.send.set_disabled(true);
             let _ = self.secret.set_attribute("hidden", "");
             let _ = self.textarea.remove_attribute("hidden");
+            let _ = classes.remove_1("mr-field-line");
             if was_dom_focused {
                 self.blur_active();
             }
             self.set_overlay_focused(false);
             return;
         };
+
+        if focus.kind() == TextKind::Line {
+            let _ = classes.add_1("mr-field-line");
+        } else {
+            let _ = classes.remove_1("mr-field-line");
+        }
 
         let attrs = field::attrs_for(focus.kind(), focus.enter_hint());
         self.send.set_text_content(Some(focus.submit_label()));
@@ -332,6 +341,7 @@ impl TextField {
         self.send.set_disabled(true);
         self.blur_active();
         self.set_overlay_focused(false);
+        let _ = self.container.class_list().remove_1("mr-field-line");
     }
 
     fn wipe_secret(&self) {

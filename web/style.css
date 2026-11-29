@@ -348,6 +348,14 @@ body {
   overflow: hidden;
   outline: none;
 }
+/* Single-line fields stay on one horizontally scrolling row inside the invisible overlay
+   so tapping the right side never snaps the caret onto a wrapped line 1 boundary. */
+#field.mr-field-overlay.mr-field-line #field-text {
+  white-space: pre;
+  overflow-wrap: normal;
+  overflow-x: auto;
+  overflow-y: hidden;
+}
 #field.mr-field-overlay #field-send {
   display: none;
 }

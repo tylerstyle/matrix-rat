@@ -78,7 +78,8 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     let overlay_open = app.modal.is_some() || app.help_open || app.images.viewer_open();
     let narrow = one_pane(app, area.width);
     let chat_visible = !app.chat_closed() && (!narrow || app.focus != Pane::Sidebar);
-    let show_keybar = app.key_bar && area.height >= 4;
+    let status_h = status::height(app, area.width, area.height);
+    let show_keybar = app.key_bar && area.height >= status_h + 3;
     let chat_width = if narrow {
         area.width
     } else {
@@ -89,24 +90,24 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         area.width.saturating_sub(width)
     };
     let chat_fits_keybar = if show_keybar && chat_visible {
-        let main_h = area.height.saturating_sub(1);
+        let main_h = area.height.saturating_sub(status_h);
         let bar_h = rooms_bar::height(app, narrow, Rect::new(0, 0, chat_width, main_h));
         let composer_h = composer::height(app, chat_width);
         main_h.saturating_sub(bar_h) > composer_h + 1
     } else {
         false
     };
-    // Reserve the row above the status line when no chat composer fits the key bar (room
-    // list, no chat, or a short viewport like landscape + soft keyboard + multi-line draft).
-    // Do not shrink `main` when a popup opens over a chat that fits the bar, so the composer
-    // and timeline do not jump underneath the backdrop.
+    // Reserve the row above the status line ONLY when no chat composer fits the key bar
+    // (room list, no chat, or a short viewport like landscape + soft keyboard + multi-line
+    // draft). When the chat fits the key bar, the bar stays directly above the composer in
+    // every layout, popups included — the composer keeps its full box and bottom border,
+    // and popups cover the timeline above the bar.
     let reserve_bottom_keybar = show_keybar && !chat_fits_keybar;
-    let keybar_above_status = show_keybar && (overlay_open || reserve_bottom_keybar);
 
     let [main, bottom_keybar_area, status_area] = Layout::vertical([
         Constraint::Fill(1),
         Constraint::Length(u16::from(reserve_bottom_keybar)),
-        Constraint::Length(1),
+        Constraint::Length(status_h),
     ])
     .areas(area);
 
@@ -127,6 +128,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         (Some(side), Some(chat))
     };
 
+    let mut chat_keybar_area: Option<Rect> = None;
     if let Some(area) = sidebar_area {
         sidebar::draw(frame, app, area);
         if !narrow {
@@ -168,26 +170,37 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             image::occlude_browser_avatars(frame, app, popup_rect);
         }
         timeline::draw(frame, app, timeline_area, popup);
-        if keybar_h > 0 && !overlay_open {
-            keybar::draw(frame, app, keybar_area);
+        if keybar_h > 0 {
+            chat_keybar_area = Some(keybar_area);
+            if !overlay_open {
+                keybar::draw(frame, app, keybar_area);
+            }
         }
         complete::draw(frame, app, area, anchor_y);
     }
     status::draw(frame, app, status_area);
-    let overlay_area = if keybar_above_status {
-        Rect::new(area.x, area.y, area.width, area.height.saturating_sub(2))
+    let active_keybar = if let Some(kb) = chat_keybar_area {
+        Some(kb)
+    } else if reserve_bottom_keybar {
+        Some(bottom_keybar_area)
     } else {
-        area
+        None
+    };
+    let overlay_area = match active_keybar {
+        Some(kb) => Rect::new(area.x, area.y, area.width, kb.y.saturating_sub(area.y)),
+        None => area,
     };
     image::draw_viewer(frame, app, overlay_area);
     if app.help_open {
         help::draw(frame, app, overlay_area);
     }
     modal::draw(frame, app, overlay_area);
-    if overlay_open && keybar_above_status {
-        // Cover the status line with the same backdrop as desktop (dimmed and non-live) so
-        // tapping status buttons cannot act under a popup, while keeping the key-bar row
-        // above it bright and tappable.
+    if overlay_open && let Some(kb) = active_keybar {
+        // Cover everything below `overlay_area` (the composer box, any sidebar rows beside
+        // it, and the status line) with the same backdrop as desktop (dimmed and non-live)
+        // so tapping under a popup cannot focus the composer or trigger status buttons,
+        // while keeping the key bar bright and tappable directly above the composer box
+        // (or above the status line when no composer fits it).
         let has_backdrop = app.images.viewer_open()
             || app.help_open
             || matches!(
@@ -203,23 +216,24 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
                     crate::modal::Modal::Menu(_) | crate::modal::Modal::Search(_)
                 )
             );
+        let below = Rect::new(
+            area.x,
+            overlay_area.bottom(),
+            area.width,
+            area.bottom().saturating_sub(overlay_area.bottom()),
+        );
         if dims_backdrop {
             frame.buffer_mut().set_style(
-                status_area,
+                below,
                 ratatui::style::Style::new().add_modifier(ratatui::style::Modifier::DIM),
             );
         }
         if has_backdrop {
-            app.hits.add(status_area, HitId::Backdrop);
+            app.hits.add(below, HitId::Backdrop);
         }
-    }
-    if keybar_above_status {
-        let bar_row = if reserve_bottom_keybar {
-            bottom_keybar_area
-        } else {
-            Rect::new(area.x, status_area.y.saturating_sub(1), area.width, 1)
-        };
-        keybar::draw(frame, app, bar_row);
+        keybar::draw(frame, app, kb);
+    } else if reserve_bottom_keybar {
+        keybar::draw(frame, app, bottom_keybar_area);
     }
     image::verify(frame, app);
 }
@@ -2095,9 +2109,10 @@ mod tests {
         click_at(&mut app, send_r.x, send_r.y);
         assert!(app.composer.is_empty());
 
-        // ☰ opens the command palette, moves key bar above status line with "Run",
-        // keeps composer at the same row (no jump), dims & backdrops the status line (M4),
-        // updates text_focus_rect, and Esc on the key bar closes it.
+        // ☰ opens the command palette, keeps the key bar directly above "3 Message" with
+        // "Run" (composer keeps its full box and bottom border at the exact same rows),
+        // dims & backdrops the composer and status line (M4), updates text_focus_rect,
+        // and Esc on the key bar closes it.
         let _ = render(&mut app, 40, 20);
         let composer_before_popup = app.hits.rect_of(HitId::Pane(Pane::Composer)).unwrap();
         let pal_r = app.hits.rect_of(HitId::KeyBar(BarKey::Palette)).unwrap();
@@ -2106,25 +2121,50 @@ mod tests {
         {
             let mut terminal = Terminal::new(TestBackend::new(40, 20)).unwrap();
             terminal.draw(|frame| super::draw(frame, &mut app)).unwrap();
-            // Status line is dimmed and covered by HitId::Backdrop while a popup is open.
+            // Composer and status line are dimmed and covered by HitId::Backdrop while a
+            // popup is open; composer keeps its bottom border row directly above status.
             assert!(
                 terminal.backend().buffer()[(0, 19)]
                     .modifier
                     .contains(ratatui::style::Modifier::DIM),
                 "status line must be dimmed under a popup"
             );
+            assert!(
+                terminal.backend().buffer()[(0, 18)]
+                    .modifier
+                    .contains(ratatui::style::Modifier::DIM),
+                "composer bottom border must be dimmed under a popup"
+            );
+            assert_eq!(
+                terminal.backend().buffer()[(0, 18)].symbol(),
+                "╰",
+                "composer must keep its bottom border row under a popup"
+            );
             assert_eq!(app.hits.at(35, 19), Some(HitId::Backdrop));
+            assert_eq!(
+                app.hits.at(5, composer_before_popup.y + 1),
+                Some(HitId::Backdrop)
+            );
             // Composer stayed at the exact same y coordinate (no jump).
             assert_eq!(
                 app.composer_view.area.y,
                 composer_before_popup.y + 1,
                 "composer must not jump when a popup opens"
             );
+            // Key bar itself is NOT dimmed under a popup.
+            let esc_r = app.hits.rect_of(HitId::KeyBar(BarKey::Esc)).unwrap();
+            assert!(
+                !terminal.backend().buffer()[(esc_r.x, esc_r.y)]
+                    .modifier
+                    .contains(ratatui::style::Modifier::DIM),
+                "key bar must stay bright under a popup"
+            );
         }
         let esc_r = app.hits.rect_of(HitId::KeyBar(BarKey::Esc)).unwrap();
         assert_eq!(
-            esc_r.y, 18,
-            "overlay key bar sits directly above status line"
+            esc_r.y + 1,
+            composer_before_popup.y,
+            "overlay key bar must stay directly above the composer box"
         );
         assert!(app.hits.rect_of(HitId::KeyBar(BarKey::Submit)).is_some());
         assert!(app.text_focus_rect().is_some());
@@ -2267,5 +2307,225 @@ mod tests {
             app.take_os_requests()
                 .contains(&crate::app::OsRequest::ReadClipboard)
         );
+    }
+
+    #[test]
+    fn phone_narrow_popups_failed_send_toast_and_room_info_snapshots() {
+        use crate::manage::{InfoPopup, InfoRow};
+        use crate::matrix::{RoomDetails, RoomMember};
+        use crate::modal::Modal;
+        use crate::model::{Message, MsgKind, SendState};
+
+        // Item 2: shrunk phone height (41x23, soft keyboard up) with Command palette open
+        // over chat — key bar stays directly above "3 Message", box keeps its bottom border.
+        let mut pal_app = App::demo();
+        pal_app.set_platform(crate::platform::Platform::Browser);
+        pal_app.set_key_bar(true);
+        pal_app.perform(Action::OpenPalette);
+        insta::assert_snapshot!("phone_keybar_palette_41x23", render(&mut pal_app, 41, 23));
+
+        // Item 3: failed send reason wraps onto further rows inside the message at 40 cols,
+        // in both terminal and browser.
+        let make_failed_app = |browser: bool| {
+            let mut app = App::demo();
+            if browser {
+                app.set_platform(crate::platform::Platform::Browser);
+                app.set_key_bar(true);
+            }
+            let room = &mut app.rooms[app.active];
+            room.messages.push(Message {
+                id: "local-fail-40".into(),
+                sender: "you".into(),
+                body: "Did this reach the server?".into(),
+                time: "10:15".into(),
+                day: "Today".into(),
+                own: true,
+                kind: MsgKind::Text,
+                state: SendState::Failed,
+                send_error: Some("the server could not be reached".into()),
+                ..Message::default()
+            });
+            app
+        };
+        insta::assert_snapshot!(
+            "failed_send_wraps_40_terminal",
+            render(&mut make_failed_app(false), 40, 20)
+        );
+        insta::assert_snapshot!(
+            "failed_send_wraps_40_browser",
+            render(&mut make_failed_app(true), 40, 20)
+        );
+
+        // Item 4(a): toast at 41 columns gets the whole status line (theme label gives way)
+        // and wraps to a second row when it still does not fit, in both terminal and browser.
+        let make_toast_app = |browser: bool, text: &str| {
+            let mut app = App::demo();
+            if browser {
+                app.set_platform(crate::platform::Platform::Browser);
+                app.set_key_bar(true);
+            }
+            app.toast = Some((text.to_owned(), crate::time::Instant::now()));
+            app
+        };
+        insta::assert_snapshot!(
+            "toast_41_terminal",
+            render(
+                &mut make_toast_app(false, "Notifications: blocked in browser"),
+                41,
+                23
+            )
+        );
+        insta::assert_snapshot!(
+            "toast_41_browser",
+            render(
+                &mut make_toast_app(true, "Notifications: blocked in browser"),
+                41,
+                23
+            )
+        );
+        insta::assert_snapshot!(
+            "toast_wrapped_41_terminal",
+            render(
+                &mut make_toast_app(
+                    false,
+                    "Notifications: blocked by browser; allow them in site settings"
+                ),
+                41,
+                23
+            )
+        );
+        insta::assert_snapshot!(
+            "toast_wrapped_41_browser",
+            render(
+                &mut make_toast_app(
+                    true,
+                    "Notifications: blocked by browser; allow them in site settings"
+                ),
+                41,
+                23
+            )
+        );
+
+        // Item 4(b): Room info's Leave hint wraps at 41 columns with "↓ more" keeping its
+        // own place at the bottom-right, in both terminal and browser.
+        let make_room_info_app = |browser: bool| {
+            let mut app = App::demo();
+            if browser {
+                app.set_platform(crate::platform::Platform::Browser);
+                app.set_key_bar(true);
+            }
+            let room = app.rooms[app.active].clone();
+            let mut info = InfoPopup::new(&room.id, &room.name, room.kind);
+            info.details = Some(RoomDetails {
+                members: [
+                    "alice", "bob", "carol", "dave", "erin", "frank", "grace", "heidi",
+                ]
+                .into_iter()
+                .map(|name| RoomMember {
+                    user_id: format!("@{name}:example.org"),
+                    name: name.to_owned(),
+                    ..RoomMember::default()
+                })
+                .collect(),
+                ..RoomDetails::default()
+            });
+            info.selected = info
+                .rows()
+                .iter()
+                .position(|r| *r == InfoRow::Leave)
+                .expect("Leave row");
+            info.reveal = true;
+            app.modal = Some(Modal::RoomInfo(Box::new(info)));
+            app
+        };
+        insta::assert_snapshot!(
+            "room_info_leave_hint_41_terminal",
+            render(&mut make_room_info_app(false), 41, 23)
+        );
+        insta::assert_snapshot!(
+            "room_info_leave_hint_41_browser",
+            render(&mut make_room_info_app(true), 41, 23)
+        );
+
+        // Item 4(c): status-line notices ("⚠ set up encryption") get the whole line at 41
+        // columns instead of being cut off by "F3 rat-dark", and wrap onto a second row
+        // when even the full line is too narrow.
+        let make_notice_app = |browser: bool| {
+            use crate::matrix::{DeviceTrust, Identity, MatrixEvent, Security, SyncStatus};
+            let mut app = App::demo();
+            app.user_id = Some("@me:example.org".into());
+            app.sync = Some(SyncStatus::Synced);
+            app.on_matrix(MatrixEvent::Security(Security {
+                device: DeviceTrust::Unverified,
+                identity: Identity::Missing,
+                ..Security::default()
+            }));
+            if browser {
+                app.set_platform(crate::platform::Platform::Browser);
+                app.set_key_bar(true);
+            }
+            app
+        };
+        let mut notice_term = make_notice_app(false);
+        insta::assert_snapshot!(
+            "status_notice_41_terminal",
+            render(&mut notice_term, 41, 23)
+        );
+        assert!(
+            notice_term
+                .hits
+                .rect_of(super::HitId::Do(Action::StartVerification))
+                .is_some(),
+            "uncut status notice must stay clickable"
+        );
+        let mut notice_web = make_notice_app(true);
+        insta::assert_snapshot!("status_notice_41_browser", render(&mut notice_web, 41, 23));
+        assert!(
+            notice_web
+                .hits
+                .rect_of(super::HitId::Do(Action::StartVerification))
+                .is_some(),
+            "uncut browser status notice must stay clickable"
+        );
+        // Ultra-narrow width forces the notice to wrap onto two status rows, both clickable.
+        let mut notice_wrapped = make_notice_app(false);
+        let wrapped_view = render(&mut notice_wrapped, 18, 12);
+        assert_eq!(super::status::height(&notice_wrapped, 18, 12), 2);
+        assert!(wrapped_view.contains("⚠ set up"));
+        assert!(wrapped_view.contains("encryption"));
+        assert_eq!(
+            notice_wrapped.hits.at(2, 10),
+            Some(super::HitId::Do(Action::StartVerification))
+        );
+        assert_eq!(
+            notice_wrapped.hits.at(2, 11),
+            Some(super::HitId::Do(Action::StartVerification))
+        );
+
+        // Item 5: one-line fields scroll horizontally with the caret and show `…` where
+        // text is hidden — login form at 41 columns with a 40-char Homeserver address and
+        // the caret at the end, in both terminal and browser.
+        let make_login_scroll_app = |browser: bool| {
+            let mut app = App::demo();
+            if browser {
+                app.set_platform(crate::platform::Platform::Browser);
+                app.set_key_bar(true);
+            }
+            let mut form = crate::modal::LoginForm::new(None);
+            let addr = "https://local-homeserver.example.org:443";
+            assert_eq!(addr.len(), 40);
+            form.homeserver.set(addr);
+            app.modal = Some(Modal::Login(form));
+            app
+        };
+        let mut login_term = make_login_scroll_app(false);
+        let login_term_view = render(&mut login_term, 41, 23);
+        assert!(login_term_view.contains("…rver.example.org:443"));
+        insta::assert_snapshot!("login_homeserver_scroll_41_terminal", login_term_view);
+
+        let mut login_web = make_login_scroll_app(true);
+        let login_web_view = render(&mut login_web, 41, 23);
+        assert!(login_web_view.contains("…rver.example.org:443"));
+        insta::assert_snapshot!("login_homeserver_scroll_41_browser", login_web_view);
     }
 }

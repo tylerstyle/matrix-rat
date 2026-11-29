@@ -353,6 +353,10 @@ pub(crate) struct Shell {
     armed: Cell<Option<Instant>>,
     /// Visibility setting for the engine-drawn key bar (`auto`, `always`, `never`).
     keybar_mode: KeyBarMode,
+    /// Current primary pointer coarseness (`matchMedia("(pointer: coarse)")`).
+    coarse_pointer: Cell<bool>,
+    /// Hardware-keyboard observation state for coarse-pointer composer Enter handling.
+    hardware_keyboard: Cell<field::HardwareKeyboard>,
     /// The app quit: the page shows so, and nothing more is done.
     closed: Cell<bool>,
     /// The browser was asked to keep the page's storage (once, at the first login).
@@ -479,6 +483,11 @@ impl Shell {
         let files = files_dom::Files::new().map_err(|kind| failed(kind, worker.as_ref()))?;
         let avatars =
             avatars_dom::AvatarLayer::new().map_err(|kind| failed(kind, worker.as_ref()))?;
+        let mut initial_hw = field::HardwareKeyboard::default();
+        if let Some(viewport) = dom::window().and_then(|w| w.visual_viewport()) {
+            let m = dom::visual_viewport_metrics(&viewport);
+            initial_hw.observe_viewport(m.width, m.height, m.scale);
+        }
         let shell = Rc::new(Self {
             app: RefCell::new(app),
             terminal: RefCell::new(terminal),
@@ -493,6 +502,8 @@ impl Shell {
             theme_rev: Cell::new(None),
             armed: Cell::new(None),
             keybar_mode,
+            coarse_pointer: Cell::new(coarse),
+            hardware_keyboard: Cell::new(initial_hw),
             closed: Cell::new(false),
             storage_kept: Cell::new(false),
             worker,
@@ -607,6 +618,7 @@ impl Shell {
         if self.stopped() {
             return;
         }
+        self.coarse_pointer.set(coarse);
         let bar_visible = self.keybar_mode.visible(coarse);
         let bar_changed = self.app.try_borrow_mut().is_ok_and(|mut app| {
             let before = app.key_bar_visible();
@@ -688,13 +700,31 @@ impl Shell {
         }
     }
 
+    /// Feeds a `visualViewport` size sample into the hardware-keyboard tracker so a
+    /// returning soft-keyboard shrink resets coarse-pointer Enter back to newline.
+    pub(crate) fn observe_visual_viewport(&self, metrics: viewport::VisualViewportMetrics) {
+        let mut hw = self.hardware_keyboard.get();
+        hw.observe_viewport(metrics.width, metrics.height, metrics.scale);
+        self.hardware_keyboard.set(hw);
+    }
+
     /// Routes a `keydown` inside `#field-text` or `#field-secret` using the active text
-    /// kind, composition state, and key-bar latch. Returns `(action, had_bar_modifier)`.
+    /// kind, composition state, key-bar latch, pointer coarseness, and hardware-keyboard
+    /// tracker. Returns `(action, had_bar_modifier)`.
     pub(crate) fn route_field_key(&self, down: &KeyDown<'_>) -> (FieldKeyAction, bool) {
         let mut latch = self.latch();
         let had_bar_modifier = latch.is_active();
         let kind = self.field.active_kind().unwrap_or(TextKind::Line);
-        let action = field::route_field_key(down, &mut latch, kind, self.field.is_composing());
+        let mut hw = self.hardware_keyboard.get();
+        let action = field::route_field_key(
+            down,
+            &mut latch,
+            kind,
+            self.field.is_composing(),
+            self.coarse_pointer.get(),
+            &mut hw,
+        );
+        self.hardware_keyboard.set(hw);
         self.set_latch(latch);
         (action, had_bar_modifier)
     }

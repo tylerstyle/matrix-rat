@@ -1120,8 +1120,9 @@ pub fn draw_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPo
         }
     }
 
-    // The last row is kept for what is going on; inline moderation prompts sit just above it.
-    let status = inner.height >= 4;
+    // Bottom rows are kept for the selected row's hint (wrapped when narrow) and "↓ more";
+    // inline moderation prompts sit just above them.
+    let has_status = inner.height >= 4;
     let prompt_rows: usize = if let Some(chooser) = &info.role_chooser {
         2 + chooser.options.len() + usize::from(chooser.confirm_last_admin)
     } else if info.ban_prompt.is_some() {
@@ -1129,21 +1130,24 @@ pub fn draw_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPo
     } else {
         0
     };
-    let max_prompt = inner.height.saturating_sub(u16::from(status) + 2) as usize;
+    let max_prompt = inner.height.saturating_sub(u16::from(has_status) + 2) as usize;
     let prompt_rows = prompt_rows.min(max_prompt);
-    let page = (inner.height as usize)
-        .saturating_sub(usize::from(status) + prompt_rows)
-        .max(1);
     // A question is only open while it can be read: without the line it stands on,
     // or with its keys cut off, the second press must not count.
     if let Some(prompt) = confirm_prompt(info)
-        && (!status || width(confirm_keys(&prompt)) > room)
+        && (!has_status || width(confirm_keys(&prompt)) > room)
     {
         info.confirm = None;
     }
-    // A view of another size (the window was resized) shows the selection again.
-    info.reveal |= info.page != page;
-    info.page = page;
+    let joined = info.selected_child().map(|child| app.child_joined(child));
+    let (hint_text, hint_role) = status_text(info, current, joined);
+    let max_status_rows = if has_status {
+        (inner.height as usize)
+            .saturating_sub(prompt_rows + 2)
+            .clamp(1, 4)
+    } else {
+        0
+    };
     // What has to be in view: the selected row, or, while a filter is typed that
     // nobody matches, the line it is typed on. A row chosen since is shown.
     let typing_blind = info.typing_blind();
@@ -1152,20 +1156,67 @@ pub fn draw_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPo
         Entry::Row(index, _) => !typing_blind && *index == info.selected,
         Entry::Text(_) => false,
     });
-    if std::mem::take(&mut info.reveal)
-        && let Some(line) = selected_line
-    {
-        if info.selected == 0 && line < page && !typing_blind {
-            // The first row: show the description above it as well.
-            info.scroll = 0;
-        } else if line < info.scroll + 1 {
-            // With the line above it, which may be the members' heading.
-            info.scroll = line.saturating_sub(1);
-        } else if line >= info.scroll + page {
-            info.scroll = line + 1 - page;
+    let initial_reveal = info.reveal;
+    let mut status_rows = if has_status {
+        let guess_page = info.page.max(1).min(
+            (inner.height as usize)
+                .saturating_sub(1 + prompt_rows)
+                .max(1),
+        );
+        let guess_more = if info.scroll + guess_page < entries.len() {
+            " ↓ more"
+        } else {
+            ""
+        };
+        wrap_hint_with_more(&hint_text, room, guess_more, max_status_rows)
+            .len()
+            .max(1)
+    } else {
+        0
+    };
+    let mut hint_lines: Vec<String> = Vec::new();
+    let mut more = "";
+    let mut page = (inner.height as usize)
+        .saturating_sub(status_rows + prompt_rows)
+        .max(1);
+    for _ in 0..3 {
+        page = (inner.height as usize)
+            .saturating_sub(status_rows + prompt_rows)
+            .max(1);
+        let reveal = initial_reveal || info.page != page;
+        let mut scroll = info.scroll;
+        if reveal && let Some(line) = selected_line {
+            if info.selected == 0 && line < page && !typing_blind {
+                // The first row: show the description above it as well.
+                scroll = 0;
+            } else if line < scroll + 1 {
+                // With the line above it, which may be the members' heading.
+                scroll = line.saturating_sub(1);
+            } else if line >= scroll + page {
+                scroll = line + 1 - page;
+            }
         }
+        scroll = scroll.min(entries.len().saturating_sub(page));
+        more = if scroll + page < entries.len() {
+            " ↓ more"
+        } else {
+            ""
+        };
+        if !has_status {
+            info.scroll = scroll;
+            break;
+        }
+        let lines = wrap_hint_with_more(&hint_text, room, more, max_status_rows);
+        let next_rows = lines.len().max(1);
+        hint_lines = lines;
+        if next_rows == status_rows {
+            info.scroll = scroll;
+            break;
+        }
+        status_rows = next_rows;
     }
-    info.scroll = info.scroll.min(entries.len().saturating_sub(page));
+    info.reveal = false;
+    info.page = page;
 
     let busy = info.busy.is_some();
     let mut cursor = None;
@@ -1235,7 +1286,7 @@ pub fn draw_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPo
             app,
             &theme,
             inner,
-            status,
+            status_rows as u16,
             prompt_rows,
             prompt,
             InputTarget::BanReason,
@@ -1251,36 +1302,124 @@ pub fn draw_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPo
             app,
             &theme,
             inner,
-            status,
+            status_rows as u16,
             prompt_rows,
             chooser,
             |idx| hit(Click::RoleOption(idx)),
         );
     }
 
-    if status {
-        let rect = row(inner, inner.height - 1);
-        let more = if info.scroll + page < entries.len() {
-            " ↓ more"
-        } else {
-            ""
-        };
-        let joined = info.selected_child().map(|child| app.child_joined(child));
-        let (text, role) = status_text(info, current, joined);
-        let space = room.saturating_sub(width(more));
-        frame.render_widget(
-            Line::from(vec![
-                Span::styled(fit(&text, space), theme.style(role)),
-                Span::styled(more, theme.style(Role::Muted)),
-            ]),
-            rect,
-        );
+    if has_status && !hint_lines.is_empty() {
+        let top = inner.height.saturating_sub(hint_lines.len() as u16);
+        let last = hint_lines.len() - 1;
+        let more_w = width(more);
+        for (idx, line) in hint_lines.iter().enumerate() {
+            let rect = row(inner, top + idx as u16);
+            if idx == last {
+                let space = room.saturating_sub(more_w);
+                frame.render_widget(
+                    Line::from(vec![
+                        Span::styled(fit(line, space), theme.style(hint_role)),
+                        Span::styled(more, theme.style(Role::Muted)),
+                    ]),
+                    rect,
+                );
+            } else {
+                frame.render_widget(
+                    Line::from(Span::styled(fit(line, room), theme.style(hint_role))),
+                    rect,
+                );
+            }
+        }
     }
     if info.setting_view.is_some() {
         draw_setting_subview(frame, app, area, info);
     } else if let Some(cursor) = cursor {
         frame.set_cursor_position(cursor);
     }
+}
+
+/// Wraps `text` on whitespace boundaries so trailing punctuation stays attached to its
+/// word (avoiding orphan `.` lines); single tokens wider than `max` fall back to [`wrap`].
+fn wrap_words(text: &str, max: usize) -> Vec<String> {
+    let max = max.max(1);
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    let mut cur_w = 0usize;
+    for token in text.split_whitespace() {
+        let tok_w = width(token);
+        if cur_w == 0 {
+            if tok_w <= max {
+                current.push_str(token);
+                cur_w = tok_w;
+            } else {
+                let mut pieces = wrap(token, max);
+                if let Some(last) = pieces.pop() {
+                    lines.extend(pieces);
+                    cur_w = width(&last);
+                    current = last;
+                }
+            }
+        } else if cur_w + 1 + tok_w <= max {
+            current.push(' ');
+            current.push_str(token);
+            cur_w += 1 + tok_w;
+        } else {
+            lines.push(std::mem::take(&mut current));
+            if tok_w <= max {
+                current.push_str(token);
+                cur_w = tok_w;
+            } else {
+                let mut pieces = wrap(token, max);
+                if let Some(last) = pieces.pop() {
+                    lines.extend(pieces);
+                    cur_w = width(&last);
+                    current = last;
+                } else {
+                    cur_w = 0;
+                }
+            }
+        }
+    }
+    if !current.is_empty() || lines.is_empty() {
+        lines.push(current);
+    }
+    lines
+}
+
+/// Wraps a Room Info hint across up to `max_rows` rows of `room` columns while keeping
+/// `more` (`" ↓ more"` or `""`) right-aligned in its own slot on the final row.
+fn wrap_hint_with_more(text: &str, room: usize, more: &str, max_rows: usize) -> Vec<String> {
+    let more_w = width(more);
+    let last_space = room.saturating_sub(more_w);
+    if text.is_empty() || max_rows <= 1 || room == 0 {
+        return vec![truncate(text, last_space)];
+    }
+    let mut lines = wrap_words(text, room);
+    if lines.is_empty() {
+        return vec![String::new()];
+    }
+    if more_w > 0
+        && let Some(last) = lines.last()
+        && width(last) > last_space
+        && last_space > 0
+        && lines.len() < max_rows
+    {
+        let tail = lines.pop().unwrap_or_default();
+        lines.extend(wrap_words(&tail, last_space));
+    }
+    if lines.len() > max_rows {
+        let keep = max_rows.saturating_sub(1);
+        let overflow = lines[keep..].join(" ");
+        lines.truncate(keep);
+        lines.push(truncate(&overflow, last_space));
+    } else if more_w > 0
+        && let Some(last) = lines.last_mut()
+        && width(last) > last_space
+    {
+        *last = truncate(last, last_space);
+    }
+    lines
 }
 
 /// The question that is open, if any. The keys come first, up to the `·`: a narrow
@@ -2178,13 +2317,13 @@ pub(super) fn draw_ban_prompt(
     app: &mut App,
     theme: &Theme,
     inner: Rect,
-    status: bool,
+    status_rows: u16,
     prompt_rows: usize,
     prompt: &mut BanPrompt,
     reason_target: InputTarget,
     submit_hit: HitId,
 ) -> Option<Position> {
-    let top = inner.bottom() - u16::from(status) - prompt_rows as u16;
+    let top = inner.bottom() - status_rows - prompt_rows as u16;
     frame.render_widget(
         Line::from(Span::styled(
             "─".repeat(inner.width as usize),
@@ -2193,7 +2332,7 @@ pub(super) fn draw_ban_prompt(
         Rect::new(inner.x, top, inner.width, 1),
     );
     let label_y = top + 1;
-    let limit = inner.bottom() - u16::from(status);
+    let limit = inner.bottom() - status_rows;
     if label_y < limit {
         let head = format!("Ban {} — Reason (optional):", sanitize_line(&prompt.name));
         frame.render_widget(
@@ -2247,12 +2386,12 @@ pub(super) fn draw_role_chooser(
     app: &mut App,
     theme: &Theme,
     inner: Rect,
-    status: bool,
+    status_rows: u16,
     prompt_rows: usize,
     chooser: &RoleChooser,
     option_hit: impl Fn(usize) -> HitId,
 ) {
-    let top = inner.bottom() - u16::from(status) - prompt_rows as u16;
+    let top = inner.bottom() - status_rows - prompt_rows as u16;
     frame.render_widget(
         Line::from(Span::styled(
             "─".repeat(inner.width as usize),
@@ -2269,7 +2408,7 @@ pub(super) fn draw_role_chooser(
         Rect::new(inner.x, top + 1, inner.width, 1),
     );
     let mut y = top + 2;
-    let limit = inner.bottom() - u16::from(status);
+    let limit = inner.bottom() - status_rows;
     for (idx, opt) in chooser.options.iter().enumerate() {
         if y >= limit {
             break;

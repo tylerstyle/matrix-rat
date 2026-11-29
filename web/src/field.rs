@@ -18,6 +18,90 @@ use matrix_rat_engine::engine::{
 
 use crate::keybar::{self, ModifierLatch};
 use crate::keys::{self, KeyDown};
+use crate::viewport::ZOOM_EPSILON;
+
+/// Minimum vertical drop (in CSS pixels) below the tallest layout height at the current
+/// width to count a `visualViewport` shrink as the soft keyboard opening.
+pub const SOFT_KEYBOARD_SHRINK_PX: f64 = 120.0;
+
+/// Tracks whether a physical hardware keyboard has been observed typing on the native
+/// text field during this page session (Task 142).
+///
+/// On coarse primary pointers (phones/tablets), Android soft keyboards such as Gboard
+/// emit `keydown` `{ key: "Enter", code: "Enter", keyCode: 13, isComposing: false }` for
+/// Return — identical to a hardware keyboard's Enter key on that event alone. Soft-keyboard
+/// letters, however, arrive as `keydown` `{ key: "Unidentified", code: "", keyCode: 229 }`
+/// before `beforeinput`/`input`. Therefore, on a coarse primary pointer, Enter in the
+/// composer stays native (inserting a new line) until a printable hardware keydown (a
+/// single non-control character `key` with `keyCode != 229`) has been seen on the field.
+///
+/// If a soft-keyboard `visualViewport` shrink later returns after the viewport expanded
+/// (e.g. a Bluetooth keyboard was disconnected and the soft keyboard opened again), the
+/// flag resets so Return inserts a new line again.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct HardwareKeyboard {
+    seen: bool,
+    soft_open: bool,
+    full_height: f64,
+    last_width: f64,
+}
+
+impl HardwareKeyboard {
+    /// Whether a physical hardware keyboard has been observed on the text field.
+    pub const fn seen(self) -> bool {
+        self.seen
+    }
+
+    /// Records a `keydown` received by the native text field. Marks a hardware keyboard
+    /// as seen when the event is a printable single-character key (`keyCode != 229`, not
+    /// composing, and not modified by Ctrl/Alt/Meta except AltGraph).
+    pub fn observe_field_keydown(&mut self, down: &KeyDown<'_>, composing: bool) {
+        if composing
+            || down.composing
+            || down.key_code == 229
+            || down.ctrl
+            || (down.alt && !down.alt_graph)
+            || down.meta
+        {
+            return;
+        }
+        let mut chars = down.key.chars();
+        if let (Some(ch), None) = (chars.next(), chars.next())
+            && !ch.is_control()
+        {
+            self.seen = true;
+        }
+    }
+
+    /// Updates soft-keyboard visibility from a `visualViewport` sample (CSS pixels).
+    /// Resets [`Self::seen`] when the soft keyboard re-opens (a shrink transition from
+    /// unshrunk to shrunk by at least [`SOFT_KEYBOARD_SHRINK_PX`] at normal scale).
+    pub fn observe_viewport(&mut self, width: f64, height: f64, scale: f64) {
+        if !width.is_finite()
+            || !height.is_finite()
+            || !scale.is_finite()
+            || width <= 0.0
+            || height <= 0.0
+            || (scale - 1.0).abs() > ZOOM_EPSILON
+        {
+            return;
+        }
+        if self.last_width == 0.0 || (width - self.last_width).abs() > 1.0 {
+            self.last_width = width;
+            self.full_height = height;
+            self.soft_open = false;
+            return;
+        }
+        if height > self.full_height {
+            self.full_height = height;
+        }
+        let shrunk = (self.full_height - height) >= SOFT_KEYBOARD_SHRINK_PX;
+        if shrunk && !self.soft_open {
+            self.seen = false;
+        }
+        self.soft_open = shrunk;
+    }
+}
 
 /// `localStorage` key that overrides the native text field's presentation
 /// (`"auto"`, `"always"`, or `"never"`).
@@ -259,6 +343,8 @@ pub fn route_field_key(
     latch: &mut ModifierLatch,
     kind: TextKind,
     composing: bool,
+    coarse_pointer: bool,
+    hardware_keyboard: &mut HardwareKeyboard,
 ) -> FieldKeyAction {
     if composing
         || down.composing
@@ -276,6 +362,8 @@ pub fn route_field_key(
         };
     }
 
+    hardware_keyboard.observe_field_keydown(down, composing);
+
     let Some(ev) = keys::key_event(down) else {
         return FieldKeyAction::Native;
     };
@@ -286,13 +374,25 @@ pub fn route_field_key(
 
     match ev.code {
         KeyCode::Enter => match kind {
-            // In the composer, a hardware keyboard's Enter (physical scan code `"Enter"`
-            // or `"NumpadEnter"`) routes to the engine (Enter sends, Shift-Enter breaks
-            // line, as in the terminal); a phone soft keyboard's Return key (empty/non-
-            // physical `code`, as iOS Safari/Firefox and Android Chrome emit) stays
-            // native so it inserts a line break instead of sending.
+            // In the composer:
+            // - On a coarse primary pointer (phone/tablet), soft keyboards like Android
+            //   Gboard emit `code: "Enter"` for Return, so plain/Shift Enter stays native
+            //   (inserts a line break) until a physical hardware keyboard has been seen
+            //   typing a printable key on the field.
+            // - On a fine pointer (desktop), or once a hardware keyboard has been seen,
+            //   a physical Enter (`"Enter"` / `"NumpadEnter"`) routes to the engine (Enter
+            //   sends, Shift-Enter breaks line), while non-physical Enter stays native.
             TextKind::Composer => {
-                if matches!(down.code, "Enter" | "NumpadEnter") {
+                if coarse_pointer && !hardware_keyboard.seen() {
+                    if ev
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                    {
+                        FieldKeyAction::Engine(ev)
+                    } else {
+                        FieldKeyAction::Native
+                    }
+                } else if matches!(down.code, "Enter" | "NumpadEnter") {
                     FieldKeyAction::Engine(ev)
                 } else {
                     FieldKeyAction::Native
@@ -598,10 +698,11 @@ mod tests {
     #[test]
     fn route_field_key_splits_native_editing_from_engine_actions() {
         let mut latch = ModifierLatch::default();
+        let mut hw = HardwareKeyboard::default();
         let composer = TextKind::Composer;
         let line = TextKind::Line;
 
-        // Plain typing, navigation, and deletions stay native in the field.
+        // Plain typing, navigation, and deletions stay native in the field (fine pointer).
         for ev in [
             down("a", "KeyA"),
             down(" ", "Space"),
@@ -613,7 +714,7 @@ mod tests {
             down("End", "End"),
         ] {
             assert_eq!(
-                route_field_key(&ev, &mut latch, composer, false),
+                route_field_key(&ev, &mut latch, composer, false, false, &mut hw),
                 FieldKeyAction::Native,
                 "{}",
                 ev.key
@@ -664,34 +765,71 @@ mod tests {
             },
         ] {
             assert_eq!(
-                route_field_key(&ev, &mut latch, composer, false),
+                route_field_key(&ev, &mut latch, composer, false, false, &mut hw),
                 FieldKeyAction::Native,
                 "{}",
                 ev.key
             );
         }
 
-        // Enter while composing stays native; hardware Enter (code="Enter"/"NumpadEnter")
-        // routes to the engine; soft-keyboard Enter (empty code) stays native in Composer
-        // (inserts a line break) while still submitting in Line/Secret fields.
+        // Fine pointer: Enter while composing stays native; hardware Enter
+        // (code="Enter"/"NumpadEnter") routes to the engine even without prior typing;
+        // soft-keyboard Enter (empty code) stays native in Composer while submitting
+        // in Line/Secret fields.
+        let mut fresh_hw = HardwareKeyboard::default();
         assert_eq!(
-            route_field_key(&down("Enter", "Enter"), &mut latch, composer, true),
+            route_field_key(
+                &down("Enter", "Enter"),
+                &mut latch,
+                composer,
+                true,
+                false,
+                &mut fresh_hw
+            ),
             FieldKeyAction::Native
         );
         assert_eq!(
-            route_field_key(&down("Enter", "Enter"), &mut latch, composer, false),
+            route_field_key(
+                &down("Enter", "Enter"),
+                &mut latch,
+                composer,
+                false,
+                false,
+                &mut fresh_hw
+            ),
             FieldKeyAction::Engine(KeyEvent::new(KeyCode::Enter, NONE))
         );
         assert_eq!(
-            route_field_key(&down("Enter", "NumpadEnter"), &mut latch, composer, false),
+            route_field_key(
+                &down("Enter", "NumpadEnter"),
+                &mut latch,
+                composer,
+                false,
+                false,
+                &mut fresh_hw
+            ),
             FieldKeyAction::Engine(KeyEvent::new(KeyCode::Enter, NONE))
         );
         assert_eq!(
-            route_field_key(&down("Enter", ""), &mut latch, composer, false),
+            route_field_key(
+                &down("Enter", ""),
+                &mut latch,
+                composer,
+                false,
+                false,
+                &mut fresh_hw
+            ),
             FieldKeyAction::Native
         );
         assert_eq!(
-            route_field_key(&down("Enter", ""), &mut latch, line, false),
+            route_field_key(
+                &down("Enter", ""),
+                &mut latch,
+                line,
+                false,
+                false,
+                &mut fresh_hw
+            ),
             FieldKeyAction::Engine(KeyEvent::new(KeyCode::Enter, NONE))
         );
         assert_eq!(
@@ -699,7 +837,9 @@ mod tests {
                 &down("Enter", ""),
                 &mut latch,
                 TextKind::Secret { masked: true },
-                false
+                false,
+                false,
+                &mut fresh_hw
             ),
             FieldKeyAction::Engine(KeyEvent::new(KeyCode::Enter, NONE))
         );
@@ -709,22 +849,43 @@ mod tests {
             ..down("Enter", "Enter")
         };
         assert_eq!(
-            route_field_key(&shift_enter, &mut latch, composer, false),
+            route_field_key(
+                &shift_enter,
+                &mut latch,
+                composer,
+                false,
+                false,
+                &mut fresh_hw
+            ),
             FieldKeyAction::Engine(KeyEvent::new(KeyCode::Enter, SHIFT))
         );
         assert_eq!(
-            route_field_key(&shift_enter, &mut latch, line, false),
+            route_field_key(&shift_enter, &mut latch, line, false, false, &mut fresh_hw),
             FieldKeyAction::Engine(KeyEvent::new(KeyCode::Enter, NONE))
         );
 
         // Esc, Tab, Shift-Tab, Up, Down, PageUp, PageDown, F-keys, and app Ctrl/Alt chords
         // route to the engine.
         assert_eq!(
-            route_field_key(&down("Escape", "Escape"), &mut latch, composer, false),
+            route_field_key(
+                &down("Escape", "Escape"),
+                &mut latch,
+                composer,
+                false,
+                false,
+                &mut hw
+            ),
             FieldKeyAction::Engine(KeyEvent::new(KeyCode::Esc, NONE))
         );
         assert_eq!(
-            route_field_key(&down("Tab", "Tab"), &mut latch, composer, false),
+            route_field_key(
+                &down("Tab", "Tab"),
+                &mut latch,
+                composer,
+                false,
+                false,
+                &mut hw
+            ),
             FieldKeyAction::Engine(KeyEvent::new(KeyCode::Tab, NONE))
         );
         assert_eq!(
@@ -735,12 +896,21 @@ mod tests {
                 },
                 &mut latch,
                 composer,
-                false
+                false,
+                false,
+                &mut hw
             ),
             FieldKeyAction::Engine(KeyEvent::new(KeyCode::BackTab, SHIFT))
         );
         assert_eq!(
-            route_field_key(&down("ArrowUp", "ArrowUp"), &mut latch, composer, false),
+            route_field_key(
+                &down("ArrowUp", "ArrowUp"),
+                &mut latch,
+                composer,
+                false,
+                false,
+                &mut hw
+            ),
             FieldKeyAction::Engine(KeyEvent::new(KeyCode::Up, NONE))
         );
         assert_eq!(
@@ -751,7 +921,9 @@ mod tests {
                 },
                 &mut latch,
                 composer,
-                false
+                false,
+                false,
+                &mut hw
             ),
             FieldKeyAction::Engine(KeyEvent::new(KeyCode::Char('p'), CTRL))
         );
@@ -763,7 +935,9 @@ mod tests {
                 },
                 &mut latch,
                 composer,
-                false
+                false,
+                false,
+                &mut hw
             ),
             FieldKeyAction::Engine(KeyEvent::new(KeyCode::Left, ALT))
         );
@@ -779,16 +953,138 @@ mod tests {
                 },
                 &mut latch,
                 composer,
-                false
+                false,
+                true,
+                &mut hw
             ),
             FieldKeyAction::Native
         );
         assert_eq!(latch.ctrl, LatchState::Latched);
         assert_eq!(
-            route_field_key(&down("p", "KeyP"), &mut latch, composer, false),
+            route_field_key(
+                &down("p", "KeyP"),
+                &mut latch,
+                composer,
+                false,
+                true,
+                &mut hw
+            ),
             FieldKeyAction::Engine(KeyEvent::new(KeyCode::Char('p'), CTRL))
         );
         assert_eq!(latch.ctrl, LatchState::Off);
+    }
+
+    #[test]
+    fn coarse_pointer_gboard_enter_inserts_newline_until_hardware_keyboard_seen() {
+        let mut latch = ModifierLatch::default();
+        let mut hw = HardwareKeyboard::default();
+        let composer = TextKind::Composer;
+        let line = TextKind::Line;
+        let secret = TextKind::Secret { masked: true };
+
+        let gboard_letter = KeyDown {
+            key_code: 229,
+            ..down("Unidentified", "")
+        };
+        let gboard_enter = KeyDown {
+            key_code: 13,
+            ..down("Enter", "Enter")
+        };
+
+        // Soft-keyboard letters (Unidentified / 229) and non-printable keys do not mark
+        // a hardware keyboard as seen, so Gboard's Enter (code="Enter", keyCode=13)
+        // stays Native in Composer (inserting a new line instead of sending).
+        assert_eq!(
+            route_field_key(&gboard_letter, &mut latch, composer, false, true, &mut hw),
+            FieldKeyAction::Native
+        );
+        assert_eq!(
+            route_field_key(
+                &down("Backspace", "Backspace"),
+                &mut latch,
+                composer,
+                false,
+                true,
+                &mut hw
+            ),
+            FieldKeyAction::Native
+        );
+        assert!(!hw.seen());
+        assert_eq!(
+            route_field_key(&gboard_enter, &mut latch, composer, false, true, &mut hw),
+            FieldKeyAction::Native
+        );
+        assert!(!hw.seen());
+
+        // Single-line and secret fields still submit on Enter on a coarse pointer.
+        assert_eq!(
+            route_field_key(&gboard_enter, &mut latch, line, false, true, &mut hw),
+            FieldKeyAction::Engine(KeyEvent::new(KeyCode::Enter, NONE))
+        );
+        assert_eq!(
+            route_field_key(&gboard_enter, &mut latch, secret, false, true, &mut hw),
+            FieldKeyAction::Engine(KeyEvent::new(KeyCode::Enter, NONE))
+        );
+
+        // Ctrl-modified or Alt-modified printable keys do NOT mark a hardware keyboard
+        // (except AltGraph printable characters), and neither does a latched key-bar press.
+        assert_eq!(
+            route_field_key(
+                &KeyDown {
+                    ctrl: true,
+                    ..down("p", "KeyP")
+                },
+                &mut latch,
+                composer,
+                false,
+                true,
+                &mut hw
+            ),
+            FieldKeyAction::Engine(KeyEvent::new(KeyCode::Char('p'), CTRL))
+        );
+        assert!(!hw.seen());
+
+        // A real printable keydown (length 1, keyCode != 229) marks a hardware keyboard
+        // seen; from then on, physical Enter routes to the engine and sends.
+        let hw_letter = KeyDown {
+            key_code: 65,
+            ..down("a", "KeyA")
+        };
+        assert_eq!(
+            route_field_key(&hw_letter, &mut latch, composer, false, true, &mut hw),
+            FieldKeyAction::Native
+        );
+        assert!(hw.seen());
+        assert_eq!(
+            route_field_key(&gboard_enter, &mut latch, composer, false, true, &mut hw),
+            FieldKeyAction::Engine(KeyEvent::new(KeyCode::Enter, NONE))
+        );
+
+        // Soft keyboard re-opening (visualViewport shrinks by >= 120 px after being
+        // full height) resets the hardware-keyboard flag so Return inserts a newline again.
+        hw.observe_viewport(390.0, 844.0, 1.0);
+        assert!(hw.seen(), "initial unshrunk viewport keeps seen");
+        hw.observe_viewport(390.0, 446.0, 1.0);
+        assert!(!hw.seen(), "soft-keyboard shrink resets hardware keyboard");
+        assert_eq!(
+            route_field_key(&gboard_enter, &mut latch, composer, false, true, &mut hw),
+            FieldKeyAction::Native
+        );
+
+        // Pinch-zoom (scale != 1.0) and orientation change (width changes) do not
+        // spuriously reset a freshly observed hardware keyboard.
+        hw.observe_field_keydown(&hw_letter, false);
+        assert!(hw.seen());
+        hw.observe_viewport(390.0, 300.0, 1.5);
+        assert!(hw.seen(), "pinch-zoom must not reset seen");
+        hw.observe_viewport(844.0, 390.0, 1.0);
+        assert!(hw.seen(), "orientation change must not reset seen");
+        // Staying shrunk at the new orientation does not re-trigger, only a new shrink.
+        hw.observe_viewport(844.0, 220.0, 1.0);
+        assert!(
+            !hw.seen(),
+            "new soft-keyboard shrink in landscape resets seen"
+        );
     }
 
     #[test]

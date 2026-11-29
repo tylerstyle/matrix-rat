@@ -1368,18 +1368,24 @@ if (part("keybar")) {
     return true;
   })()`);
 
-  // ☰ opens the command palette (ShellCommand::Palette), moving the key bar directly above
-  // the status line with Run enabled; Esc closes it.
+  // ☰ opens the command palette (ShellCommand::Palette), keeping the key bar directly
+  // above "3 Message" with Run enabled and the composer's bottom border intact; Esc closes it.
   await page.pressBar("palette");
   const openedPalette = await page.waitText("Command palette");
   await sleep(60);
   const palKb = await page.keybarState();
+  const palBottomBorder = await page.eval(`(() => {
+    const g = ${GRID}; if (!g || g.children.length < 2) return "";
+    const row = g.children[g.children.length - 2];
+    return [...row.children].map(s => s.textContent || " ").join("");
+  })()`);
   const activeAfterBar = await page.eval("document.activeElement?.tagName ?? ''");
   const preventedPalette = await page.eval("window.__kbDown.at(-1) === true");
-  ok("grid key bar ☰ opens command palette via pointerdown preventDefault and moves bar above status line",
+  ok("grid key bar ☰ opens command palette via pointerdown preventDefault and keeps bar directly above 3 Message",
     openedPalette && preventedPalette && activeAfterBar !== "BUTTON" &&
-    palKb.visible && palKb.aboveStatus && palKb.submit?.label === "Run" && palKb.submit?.enabled === true,
-    `prevented=${preventedPalette}, row=${palKb.row}/${palKb.rows}, submit=${palKb.submit?.label}/${palKb.submit?.enabled}`);
+    palKb.visible && palKb.aboveComposer && palBottomBorder.includes("╰") && palBottomBorder.includes("╯") &&
+    palKb.submit?.label === "Run" && palKb.submit?.enabled === true,
+    `prevented=${preventedPalette}, row=${palKb.row}/${palKb.rows}, aboveComposer=${palKb.aboveComposer}, submit=${palKb.submit?.label}/${palKb.submit?.enabled}`);
   await page.pressBar("esc");
   ok("grid key bar Esc closes the command palette", await page.waitGone("Command palette"));
 
@@ -1783,15 +1789,72 @@ if (part("field")) {
   await phone.pressBar("submit", 21);
   await sleep(150);
 
-  // Hardware keyboard Enter (code=Enter) in Composer still sends immediately.
-  await phone.cmd("Input.insertText", { text: "hw-enter-msg" });
+  // Task 142 Item 1: Android Gboard exact events on coarse pointer:
+  // Letters arrive as keydown Unidentified / code "" / keyCode 229 + insertText;
+  // Enter arrives as keydown Enter / code "Enter" / keyCode 13 (isComposing false).
+  // Before any hardware letter is seen, Gboard's Enter MUST insert a new line (two lines
+  // in composer, nothing sent).
+  const sendGboardText = async (str) => {
+    for (const ch of str) {
+      await phone.cmd("Input.dispatchKeyEvent", {
+        type: "rawKeyDown",
+        key: "Unidentified",
+        code: "",
+        windowsVirtualKeyCode: 229,
+        nativeVirtualKeyCode: 229,
+      });
+      await phone.cmd("Input.insertText", { text: ch });
+      await phone.cmd("Input.dispatchKeyEvent", {
+        type: "keyUp",
+        key: "Unidentified",
+        code: "",
+        windowsVirtualKeyCode: 229,
+        nativeVirtualKeyCode: 229,
+      });
+    }
+  };
+  await sendGboardText("gboard1");
+  await phone.waitText("gboard1", 5000);
+  await phone.cmd("Input.dispatchKeyEvent", {
+    type: "keyDown",
+    key: "Enter",
+    code: "Enter",
+    windowsVirtualKeyCode: 13,
+    nativeVirtualKeyCode: 13,
+    text: "\r",
+    unmodifiedText: "\r",
+  });
+  await phone.cmd("Input.dispatchKeyEvent", {
+    type: "keyUp",
+    key: "Enter",
+    code: "Enter",
+    windowsVirtualKeyCode: 13,
+    nativeVirtualKeyCode: 13,
+  });
+  await sendGboardText("gboard2");
+  await sleep(150);
+  const gboardField = await phone.fieldState();
+  const gboardText = await phone.text();
+  const gboardInTimeline = gboardText.split("3 Message")[0].includes("gboard1");
+  ok("phone composer (Task 142): Gboard Unidentified/229 letters + Enter (code=Enter, keyCode=13) inserts new line and sends nothing",
+    gboardField.ta?.value === "gboard1\ngboard2" &&
+    gboardText.includes("gboard1") && gboardText.includes("gboard2") &&
+    !gboardInTimeline && gboardField.activeId === "field-text",
+    `val=${JSON.stringify(gboardField.ta?.value)}, sent=${gboardInTimeline}, active=${gboardField.activeId}`);
+  await phone.pressBar("submit", 21);
+  await sleep(150);
+
+  // Task 142 Item 1: Once a physical hardware printable key (length 1, keyCode != 229) is
+  // seen on the field, hardware Enter (code=Enter) in Composer sends immediately.
+  await phone.type("hw-enter-msg");
   await phone.waitText("hw-enter-msg", 5000);
   await phone.key("Enter", "Enter", 13);
   await sleep(150);
   const afterHwEnter = await phone.fieldState();
-  ok("hardware keyboard Enter (code=Enter) in Composer still sends and clears field",
-    afterHwEnter.ta?.value === "" && afterHwEnter.activeId === "field-text",
-    `len=${afterHwEnter.ta?.value?.length}, active=${afterHwEnter.activeId}`);
+  const hwSent = (await phone.text()).split("3 Message")[0].includes("hw-enter-msg");
+  ok("phone composer (Task 142): hardware printable letter followed by Enter (code=Enter) sends and clears field",
+    afterHwEnter.ta?.value === "" && afterHwEnter.activeId === "field-text" && hwSent,
+    `len=${afterHwEnter.ta?.value?.length}, active=${afterHwEnter.activeId}, sent=${hwSent}`);
 
   // L1: focused overlay <textarea> keeps computed font-size >= 16px against iOS zoom while
   // matching grid cell advance and line height so a tap on line 2+ lands on the exact same
@@ -1961,18 +2024,71 @@ if (part("field")) {
   const helpFromPalette = await phone.waitText("This help", 5000);
   await sleep(60);
   const helpKb = await phone.keybarState();
-  ok("beforeinput joins grid Ctrl latch: opens palette above status (overlay aligned), greys Run on no match, runs Help",
+  ok("beforeinput joins grid Ctrl latch: opens palette keeping key bar above 3 Message (overlay aligned), greys Run on no match, runs Help",
     latchBefore.ctrl?.state === "latched" && latchPrevented === true && paletteOpened &&
     paletteRectErr < 1.5 &&
     paletteField.ta?.placeholder === "Find a command" && paletteField.ta?.enterHint === "go" &&
-    paletteKb.aboveStatus && paletteKb.submit?.label === "Run" && paletteKb.submit?.enabled === true &&
+    paletteKb.aboveComposer && paletteKb.submit?.label === "Run" && paletteKb.submit?.enabled === true &&
     paletteCur?.count === 1 && paletteKb.ctrl?.state === "off" &&
     disabledRunKb.submit?.enabled === false && stillInPalette &&
     lineBreakPrevented === true && helpFromPalette &&
-    helpKb.visible && helpKb.aboveStatus && helpKb.submit === null,
-    `palRow=${paletteKb.row}/${paletteKb.rows}, palRectErr=${paletteRectErr.toFixed(2)}px, disabledRun=${disabledRunKb.submit?.enabled}, helpSubmit=${helpKb.submit}`);
+    helpKb.visible && helpKb.aboveComposer && helpKb.submit === null,
+    `palRow=${paletteKb.row}/${paletteKb.rows}, aboveComposer=${paletteKb.aboveComposer}/${helpKb.aboveComposer}, palRectErr=${paletteRectErr.toFixed(2)}px, disabledRun=${disabledRunKb.submit?.enabled}, helpSubmit=${helpKb.submit}`);
   await phone.pressBar("esc", 13);
   await phone.waitGone("This help", 5000);
+
+  // Task 142 Item 2: at shrunk phone height (390x446, soft keyboard up) with Command
+  // palette AND Create-room dialog open, the key bar stays directly above "3 Message"
+  // and the composer box keeps its bottom border row directly above the status line.
+  await phone.cmd("Emulation.setDeviceMetricsOverride", {
+    width: 390, height: 446, deviceScaleFactor: 2, mobile: true,
+  });
+  await sleep(150);
+  const checkPopupLayout390x446 = async () => {
+    const kb = await phone.keybarState();
+    const borderInfo = await phone.eval(`(() => {
+      const g = ${GRID}; if (!g || g.children.length < 4) return null;
+      const rows = [...g.children].map((r) => [...r.children].map((s) => s.textContent || " ").join(""));
+      const msgRow = rows.findIndex((t) => t.includes("3 Message"));
+      const botRow = rows[rows.length - 2] || "";
+      return { rows: rows.length, msgRow, botRow, hasBottomBorder: botRow.includes("╰") && botRow.includes("╯") };
+    })()`);
+    return { kb, borderInfo };
+  };
+  await phone.pressBar("palette", 26);
+  const palShrunkOpen = await phone.waitText("Command palette", 5000);
+  await sleep(80);
+  const palShrunk = await checkPopupLayout390x446();
+  ok("shrunk phone (390x446) with Command palette: key bar stays directly above 3 Message and box keeps bottom border",
+    palShrunkOpen && palShrunk.kb.visible && palShrunk.kb.aboveComposer &&
+    palShrunk.borderInfo?.msgRow === palShrunk.kb.row + 1 &&
+    palShrunk.borderInfo?.hasBottomBorder === true,
+    `kbRow=${palShrunk.kb.row}/${palShrunk.kb.rows}, msgRow=${palShrunk.borderInfo?.msgRow}, bot=${JSON.stringify(palShrunk.borderInfo?.botRow)}`);
+  // From the Command palette, open Create-room dialog ("Create a room…").
+  await phone.eval(`(() => {
+    const ta = document.getElementById('field-text');
+    ta.value = 'create a room';
+    ta.setSelectionRange(ta.value.length, ta.value.length);
+    ta.dispatchEvent(new Event('input', { bubbles: true }));
+    return true;
+  })()`);
+  await phone.waitText("Create a room…", 5000);
+  await phone.pressBar("submit", 27);
+  const createOpen = await phone.waitText("Create a room", 5000);
+  await sleep(80);
+  const createShrunk = await checkPopupLayout390x446();
+  ok("shrunk phone (390x446) with Create-room dialog: key bar stays directly above 3 Message and box keeps bottom border",
+    createOpen && createShrunk.kb.visible && createShrunk.kb.aboveComposer &&
+    createShrunk.borderInfo?.msgRow === createShrunk.kb.row + 1 &&
+    createShrunk.borderInfo?.hasBottomBorder === true,
+    `kbRow=${createShrunk.kb.row}/${createShrunk.kb.rows}, msgRow=${createShrunk.borderInfo?.msgRow}, bot=${JSON.stringify(createShrunk.borderInfo?.botRow)}`);
+  await phone.pressBar("esc", 28);
+  await phone.waitGone("Create a room", 5000);
+  // Restore phone viewport height for the remaining checks.
+  await phone.cmd("Emulation.setDeviceMetricsOverride", {
+    width: 390, height: 844, deviceScaleFactor: 2, mobile: true,
+  });
+  await sleep(150);
 
   // No-composer view (narrow Rooms list): Alt + ← moves to Rooms list and places key bar
   // directly above the status line with "Open".
@@ -2070,8 +2186,41 @@ if (part("field")) {
   await phone.waitText("Log in to Matrix", 20000);
   await sleep(60);
   const loginKb = await phone.keybarState();
+  const loginBoxBottom = await phone.eval(`(() => {
+    const rows = [...document.querySelectorAll('#term_ratzilla_grid pre')].map((p) => p.textContent);
+    const compTop = rows.findIndex((r) => r.includes('3 Message'));
+    if (compTop < 0) return { compTop, hasBottomBorder: false };
+    const bottom = rows.slice(compTop + 1, rows.length - 1).find((r) => r.includes('╰') && r.includes('╯'));
+    return { compTop, hasBottomBorder: !!bottom };
+  })()`);
   const onHome = await phone.fieldState();
   const homeErr = boxErr(onHome.rect, await loginFieldCells("Homeserver"));
+  // Task 142 item 5: a 40-char Homeserver address at phone width scrolls horizontally to
+  // keep the caret visible with a leading `…` marker and uses single-line overlay styling.
+  const homePt = await phone.find("Homeserver");
+  let longHome = { hasEllipsis: false, showsEnd: false, hasLineClass: false, row: "" };
+  if (homePt) {
+    await phone.tap(homePt[0] + g.cellW * 15, homePt[1], 16);
+    await sleep(100);
+    await phone.key("u", "KeyU", 85, 2); // Ctrl-U clears default "matrix.org"
+    await sleep(60);
+    await phone.cmd("Input.insertText", { text: "https://local-homeserver.example.org:443" });
+    await sleep(120);
+    longHome = await phone.eval(`(() => {
+      const row = [...document.querySelectorAll('#term_ratzilla_grid pre')]
+        .map((p) => p.textContent).find((r) => r.includes('Homeserver')) ?? '';
+      const f = document.getElementById('field');
+      return {
+        row,
+        hasEllipsis: row.includes('…'),
+        showsEnd: row.includes('example.org:443'),
+        hasLineClass: !!f?.classList.contains('mr-field-line'),
+      };
+    })()`);
+  }
+  ok("Login screen (phone): 40-char Homeserver scrolls with caret and shows leading ellipsis",
+    longHome.hasEllipsis && longHome.showsEnd && longHome.hasLineClass,
+    `row=${JSON.stringify(longHome.row)}, lineClass=${longHome.hasLineClass}`);
   const loginFieldPt = await phone.find("Username");
   if (loginFieldPt) {
     await phone.tap(loginFieldPt[0] + g.cellW * 10, loginFieldPt[1], 17);
@@ -2095,8 +2244,9 @@ if (part("field")) {
   await phone.key("Tab", "Tab", 9, 8);
   await sleep(120);
   const leftPass = await phone.fieldState();
-  ok("Login screen: key bar above status, overlay aligned on Homeserver/Username/Password, Next swaps to secret, leaving wipes it",
-    loginKb.visible && loginKb.aboveStatus && loginKb.submit?.label === "Next" &&
+  ok("Login screen: key bar above composer, overlay aligned on Homeserver/Username/Password, Next swaps to secret, leaving wipes it",
+    loginKb.visible && loginKb.aboveComposer && loginBoxBottom.hasBottomBorder &&
+    loginKb.submit?.label === "Next" &&
     homeErr < 1.5 && userErr < 1.5 && passErr < 1.5 &&
     onUser.activeId === "field-text" && onUser.overlay === true &&
     onPass.activeId === "field-secret" && !onPass.sec?.hidden && onPass.ta?.hidden &&
@@ -2106,7 +2256,7 @@ if (part("field")) {
     passKb.submit?.label === "Log in" && passTyped.sec?.valueLen === 19 &&
     leftPass.sec?.hidden === true && leftPass.sec?.valueLen === 0 &&
     leftPass.activeId === "field-text",
-    `loginRow=${loginKb.row}/${loginKb.rows}, rectErr=(H:${homeErr.toFixed(1)},U:${userErr.toFixed(1)},P:${passErr.toFixed(1)}), pass=${onPass.activeId}/${passKb.submit?.label}, typedLen=${passTyped.sec?.valueLen}, leftLen=${leftPass.sec?.valueLen}`);
+    `loginRow=${loginKb.row}/${loginKb.rows}, compTop=${loginBoxBottom.compTop}, hasBottom=${loginBoxBottom.hasBottomBorder}, rectErr=(H:${homeErr.toFixed(1)},U:${userErr.toFixed(1)},P:${passErr.toFixed(1)}), pass=${onPass.activeId}/${passKb.submit?.label}, typedLen=${passTyped.sec?.valueLen}, leftLen=${leftPass.sec?.valueLen}`);
   await phone.close();
 }
 
