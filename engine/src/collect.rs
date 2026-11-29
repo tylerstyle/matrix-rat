@@ -412,6 +412,7 @@ pub(crate) mod tests {
             caption: Some("our cat".to_owned()),
             dimensions: None,
             size: None,
+            mime: None,
             sticker: false,
         });
         let picture = entry(&picture).unwrap();

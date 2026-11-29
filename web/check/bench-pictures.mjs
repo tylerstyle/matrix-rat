@@ -415,6 +415,35 @@ async function measureEncryptedDecodes(rates) {
         `${capRes.ok ? "ALLOWED" : "REJECTED (" + capRes.error + ")"} in ${capRes.ms.toFixed(1)} ms | ` +
         `wasm mem ${fmtMiB(memIdle)} -> ${fmtMiB(memAfterJs)} (+${fmtMiB(memAfterJs - memIdle)})`
     );
+    // For the 12 MP camera JPEG, also measure BROWSER CAP at 6x (timeline 160x120 & viewer 480x360)
+    // and 4x viewer (480x360) on fresh contexts.
+    if (f.name === "4032x3024.jpg") {
+      out[f.name].cappedCamera = {};
+      for (const [tag, rate, viewer] of [
+        ["inline_6x", 6, false],
+        ["viewer_4x", 4, true],
+        ["viewer_6x", 6, true],
+      ]) {
+        const p = await BenchPage.open(benchUrl, 390, 844);
+        const idle = await p.eval(`window.wasmBindings.bench_wasm_memory_bytes()`);
+        await p.eval(`(async () => {
+          window.__fixture = new Uint8Array(await (await fetch('/fixture/${f.name}')).arrayBuffer());
+        })()`);
+        await p.throttle(rate);
+        await sleep(50);
+        const r = JSON.parse(
+          await p.eval(`window.wasmBindings.bench_decode_raw_for(window.__fixture, true, ${viewer})`)
+        );
+        const after = await p.eval(`window.wasmBindings.bench_wasm_memory_bytes()`);
+        await p.close();
+        out[f.name].cappedCamera[tag] = { ...r, memIdle: idle, memAfterJs: after };
+        console.log(
+          `  ${(f.label + " [" + tag + "]").padEnd(30)} @${rate}x [BROWSER CAP]: ` +
+            `${r.ok ? "ALLOWED (" + r.origW + "x" + r.origH + ")" : "REJECTED (" + r.error + ")"} in ${r.ms.toFixed(1)} ms | ` +
+            `wasm mem ${fmtMiB(idle)} -> ${fmtMiB(after)} (+${fmtMiB(after - idle)})`
+        );
+      }
+    }
   }
   return out;
 }
