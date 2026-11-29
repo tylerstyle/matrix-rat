@@ -3647,6 +3647,7 @@ mod tests {
         use crate::manage::{NewPopup, Stage};
         use crate::matrix::{MatrixEvent, ReauthKind, ReauthTarget, UserMatch};
         use crate::modal::{LoginForm, Modal, RecoveryForm, ReportForm};
+        use crate::ui::HitId;
 
         let make_phone = || {
             let mut app = App::demo();
@@ -3802,18 +3803,20 @@ mod tests {
                 "all fields must be visible at {width}x12 (inner height 7):\n{view}"
             );
             assert!(
-                view.contains("Log in"),
-                "primary Log in button must be visible at {width}x12:\n{view}"
+                app.hits.rect_of(HitId::Do(Action::LoginSubmit)).is_some(),
+                "primary Log in button hit must be registered at {width}x12:\n{view}"
             );
             assert!(
-                view.contains("Wrong username or password"),
-                "error must be visible at {width}x12:\n{view}"
+                view.lines()
+                    .any(|line| line.contains("Wrong username or password")),
+                "error row must be visible at {width}x12:\n{view}"
             );
             insta::assert_snapshot!(format!("phone_login_error_{width}x12"), view);
         }
 
         // Item 2: Login at inner height 4 (41x12 & 36x12 with chat + message box visible
-        // behind Login) keeps focused Password field, error, and primary Log in button visible.
+        // behind Login) keeps focused Password field, error row, and primary Log in button
+        // (verified via HitId, not the title substring) visible.
         for width in [41u16, 36] {
             let mut app = make_phone();
             let mut form = LoginForm::new(None);
@@ -3826,15 +3829,18 @@ mod tests {
                 "Password must stay visible at inner height 4 ({width}x12):\n{view}"
             );
             assert!(
-                view.contains("Log in"),
-                "Log in button must stay visible at inner height 4 ({width}x12):\n{view}"
+                app.hits.rect_of(HitId::Do(Action::LoginSubmit)).is_some(),
+                "primary Log in button hit must be registered at inner height 4 ({width}x12):\n{view}"
             );
             assert!(
-                view.contains("Wrong username or password"),
-                "error must stay visible at inner height 4 ({width}x12):\n{view}"
+                view.lines()
+                    .any(|line| line.contains("Wrong username or password")),
+                "error row must stay visible at inner height 4 ({width}x12):\n{view}"
             );
+            insta::assert_snapshot!(format!("phone_login_error_short_{width}x12"), view);
         }
-        // Also verify Reauth Password at inner height 4 keeps Password, error, and Log in.
+        // Also verify Reauth Password at inner height 4 keeps Password, error row, and
+        // Log in submit button.
         let mut reauth_app = make_phone();
         let mut rform = LoginForm::reauth(
             ReauthTarget {
@@ -3851,36 +3857,112 @@ mod tests {
         reauth_app.modal = Some(Modal::Login(rform));
         let reauth_v = render(&mut reauth_app, 41, 12);
         assert!(reauth_v.contains("Password"), "{reauth_v}");
-        assert!(reauth_v.contains("Log in"), "{reauth_v}");
-        assert!(reauth_v.contains("Invalid password"), "{reauth_v}");
+        assert!(
+            reauth_app
+                .hits
+                .rect_of(HitId::Do(Action::LoginSubmit))
+                .is_some(),
+            "{reauth_v}"
+        );
+        assert!(
+            reauth_v
+                .lines()
+                .any(|line| line.contains("Invalid password")),
+            "{reauth_v}"
+        );
 
-        // Item 3: Report short branch at 100x8 (inner height 3) with "Also ignore" toggle +
-        // error drops the toggle row before the error so Reason, Send report, and the error
-        // all stay visible.
+        // Round 6 Item 2: While busy on a short terminal (browser login), login_short skips
+        // the inert primary button so the browser login URL is not cut even at inner height 3
+        // (and no inert button row appears at 100x8 either).
+        for height in [8u16, 6] {
+            let mut busy_app = App::demo();
+            let mut bform = LoginForm::new(None);
+            bform.busy = Some("Waiting for browser login…".into());
+            bform.browser_url = Some("https://sso.example.org/oidc/auth?req=42".into());
+            busy_app.modal = Some(Modal::Login(bform));
+            let busy_v = render(&mut busy_app, 100, height);
+            assert!(
+                busy_v.contains("https://sso.example.org/oidc/auth?req=42"),
+                "browser login URL must not be cut at 100x{height} while busy:\n{busy_v}"
+            );
+            assert!(
+                !busy_v.lines().skip(1).any(|line| line.contains(" Log in ")),
+                "inert primary button must be skipped at 100x{height} while busy:\n{busy_v}"
+            );
+            assert!(
+                busy_app
+                    .hits
+                    .rect_of(HitId::Do(Action::LoginSubmit))
+                    .is_none(),
+                "{busy_v}"
+            );
+        }
+
+        // Item 3 + Round 6 Item 1: Report short branch at 100x6 (inner height 3) with
+        // "Also ignore" toggle (`already_ignored = false`, so `can_ignore = true`) + error
+        // drops the toggle row when unfocused and off, but shows the toggle (letting the
+        // error give way) when the toggle has focus or `also_ignore` is on so the user can
+        // never focus/flip/submit an unseen toggle.
         let mut rep = App::demo();
         let mut rform = ReportForm::new(
             "!r:example.org".into(),
             "$e".into(),
             Some("@bob:example.org".into()),
             "Bob".into(),
-            true,
+            false,
         );
+        assert!(rform.can_ignore);
         rform.error = Some("Server refused report".into());
         rep.modal = Some(Modal::Report(rform));
-        let rep_v = render(&mut rep, 100, 8);
+        let rep_v = render(&mut rep, 100, 6);
         assert!(rep_v.contains("Reason"), "{rep_v}");
         assert!(rep_v.contains("Send report"), "{rep_v}");
         assert!(
             rep_v.contains("Server refused report"),
-            "error must not be cut at inner height 3:\n{rep_v}"
+            "error must not be cut at inner height 3 when toggle is unfocused/off:\n{rep_v}"
         );
         assert!(
             !rep_v.contains("Also ignore"),
-            "toggle must give way before the error at inner height 3:\n{rep_v}"
+            "unfocused off toggle must give way before the error at inner height 3:\n{rep_v}"
         );
 
-        // Item 4: roominfo one_field short branch at inner height 4 with >= 2 search results
-        // caps result rows so Start chat / Invite button and any error stay visible.
+        // Tab to the toggle: toggle must appear (error gives way).
+        rep.on_event(key(KeyCode::Tab));
+        let rep_focused_v = render(&mut rep, 100, 6);
+        assert!(rep_focused_v.contains("Reason"), "{rep_focused_v}");
+        assert!(
+            rep_focused_v.contains("[ ] Also ignore this user"),
+            "focused toggle must be shown at inner height 3:\n{rep_focused_v}"
+        );
+        assert!(rep_focused_v.contains("Send report"), "{rep_focused_v}");
+        assert!(
+            rep.hits.rect_of(HitId::ReportIgnoreToggle).is_some(),
+            "{rep_focused_v}"
+        );
+        assert!(
+            !rep_focused_v.contains("Server refused report"),
+            "error gives way when toggle is shown at inner height 3:\n{rep_focused_v}"
+        );
+
+        // Space turns `also_ignore` on, Tab moves focus to Send report: toggle must STAY
+        // shown while `also_ignore` is on (error gives way).
+        rep.on_event(key(KeyCode::Char(' ')));
+        rep.on_event(key(KeyCode::Tab));
+        let rep_checked_v = render(&mut rep, 100, 6);
+        assert!(rep_checked_v.contains("Reason"), "{rep_checked_v}");
+        assert!(
+            rep_checked_v.contains("[x] Also ignore this user"),
+            "checked toggle must stay visible even after focus leaves it:\n{rep_checked_v}"
+        );
+        assert!(rep_checked_v.contains("Send report"), "{rep_checked_v}");
+        assert!(
+            !rep_checked_v.contains("Server refused report"),
+            "error gives way while checked toggle is shown at inner height 3:\n{rep_checked_v}"
+        );
+
+        // Item 4 + Round 6 Item 3: roominfo one_field short branch at inner height 4 with
+        // >= 2 search results caps result rows so Start chat / Invite button and any error
+        // stay visible, and scrolls the shown rows so the selected entry stays visible.
         for (stage, btn) in [(Stage::Direct, "Start chat"), (Stage::Invite, "Invite")] {
             let mut app = make_phone();
             let mut np = NewPopup::new(stage);
@@ -3903,6 +3985,29 @@ mod tests {
             assert!(
                 v.contains("User not found"),
                 "error must stay visible at inner height 4 with 4 search hits:\n{v}"
+            );
+
+            // Select the last entry (index 3) while capped to 1 visible row: Bob 3 must
+            // scroll into view with its real HitId::UserSearchRow(3), hiding Bob 0.
+            if let Some(Modal::New(np)) = &mut app.modal {
+                np.user_selected = Some(3);
+            }
+            let scrolled_v = render(&mut app, 41, 12);
+            assert!(
+                scrolled_v.contains("@bob3:example.org"),
+                "selected hidden row must scroll into view ({stage:?}):\n{scrolled_v}"
+            );
+            assert!(
+                !scrolled_v.contains("@bob0:example.org"),
+                "scrolled capped list must not stay pinned at row 0 ({stage:?}):\n{scrolled_v}"
+            );
+            assert!(
+                app.hits.rect_of(HitId::UserSearchRow(3)).is_some(),
+                "hit target must match scrolled result index 3 ({stage:?}):\n{scrolled_v}"
+            );
+            assert!(
+                scrolled_v.contains(btn) && scrolled_v.contains("User not found"),
+                "button and error must remain visible while scrolled ({stage:?}):\n{scrolled_v}"
             );
         }
     }

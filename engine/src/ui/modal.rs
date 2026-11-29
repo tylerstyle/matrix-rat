@@ -969,8 +969,9 @@ fn login_short(
         rem -= 1;
     }
 
-    // 3. Primary button.
-    if !show_primary {
+    // 3. Primary button (skipped while busy: buttons are inert and status/URL lines take
+    //    priority on short terminals).
+    if !busy && !show_primary {
         if show_secondary && buttons_same_row {
             show_primary = true;
         } else if rem > 0 {
@@ -997,8 +998,8 @@ fn login_short(
         rem -= 1;
     }
 
-    // 6. Secondary button (free if it fits beside primary on the same row).
-    if secondary.is_some() && !show_secondary {
+    // 6. Secondary button (free if it fits beside primary on the same row; skipped while busy).
+    if !busy && secondary.is_some() && !show_secondary {
         if show_primary && buttons_same_row {
             show_secondary = true;
         } else if rem > 0 {
@@ -1593,18 +1594,24 @@ fn report(frame: &mut Frame, app: &mut App, area: Rect, form: &mut ReportForm) {
     let theme = app.theme.clone();
 
     let has_err = form.error.is_some();
-    let (prompt_h, reason_y, show_toggle, toggle_y, submit_row) =
+    let (prompt_h, reason_y, show_toggle, toggle_y, submit_row, show_err) =
         if inner.height >= prompt_slot.saturating_add(controls_full) {
             let ry = prompt_slot;
             let ty = ry + 2;
             let sy = if form.can_ignore { ry + 4 } else { ry + 2 };
-            (full_prompt, ry, form.can_ignore, ty, sy)
+            (full_prompt, ry, form.can_ignore, ty, sy, has_err)
         } else {
             // Short screen: explanation gives way first; if even the controls + error
             // exceed `inner.height` (e.g. inner height 3 with toggle + error), drop the
-            // toggle row before the error so Reason, Send report, and the error stay visible.
-            let err_rows = u16::from(has_err);
-            let show_toggle = form.can_ignore && inner.height >= 3 + err_rows;
+            // toggle row unless it is focused or already enabled (in which case the
+            // error gives way so the user never focuses, flips, or submits with an
+            // unseen ignore toggle).
+            let toggle_needed =
+                form.can_ignore && (Some(form.focus) == form.toggle_slot() || form.also_ignore);
+            let show_toggle =
+                form.can_ignore && (inner.height >= 3 + u16::from(has_err) || toggle_needed);
+            let show_err = has_err && inner.height >= if show_toggle { 4 } else { 3 };
+            let err_rows = u16::from(show_err);
             let min_controls = if show_toggle { 3 } else { 2 } + err_rows;
             let gap_rt = u16::from(inner.height > min_controls);
             let gap_tb = u16::from(show_toggle && inner.height >= min_controls + 2);
@@ -1622,7 +1629,7 @@ fn report(frame: &mut Frame, app: &mut App, area: Rect, form: &mut ReportForm) {
             } else {
                 ry + 1 + gap_rt
             };
-            (ph, ry, show_toggle, ty, sy)
+            (ph, ry, show_toggle, ty, sy, show_err)
         };
 
     for (i, line) in prompt_lines
@@ -1688,7 +1695,7 @@ fn report(frame: &mut Frame, app: &mut App, area: Rect, form: &mut ReportForm) {
         app.hits.add(btn_rect, HitId::ReportSubmit);
     }
 
-    if let Some(error) = &form.error {
+    if show_err && let Some(error) = &form.error {
         frame.render_widget(
             Line::from(Span::styled(
                 truncate(&sanitize_line(error), inner.width as usize),

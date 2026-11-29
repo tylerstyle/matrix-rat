@@ -742,13 +742,24 @@ fn user_search_rows(
         }
         return;
     }
-    for (i, person) in form
+    let visible = max_rows
+        .min(USER_SEARCH_MAX_ROWS)
+        .min(form.user_results.len());
+    let start = match form.user_selected {
+        Some(sel) if sel < form.user_results.len() && sel >= visible => {
+            (sel + 1 - visible).min(form.user_results.len().saturating_sub(visible))
+        }
+        _ => 0,
+    };
+    for (offset, (i, person)) in form
         .user_results
         .iter()
-        .take(max_rows.min(USER_SEARCH_MAX_ROWS))
+        .enumerate()
+        .skip(start)
+        .take(visible)
         .enumerate()
     {
-        let r = row(inner, start_row + i as u16);
+        let r = row(inner, start_row + offset as u16);
         if r.width == 0 {
             continue;
         }
