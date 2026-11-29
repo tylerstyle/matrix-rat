@@ -237,8 +237,11 @@ impl App {
         self.set_focus(Pane::Composer);
         let can_record = self.recording_refused().is_none();
         let recording = self.recording().is_some();
-        let items =
+        let mut items =
             menu::composer_items(can_attach, can_record, recording, has_draft, &self.keymap);
+        if self.platform.is_browser() {
+            items.insert(0, menu::Item::new("Paste", "", Run::Paste));
+        }
         self.show_menu(target, "", items, at);
     }
 
@@ -479,7 +482,8 @@ impl App {
                     | Run::MarkRead
                     | Run::MarkUnread
                     | Run::Notifications
-                    | Run::ClearDraft => {}
+                    | Run::ClearDraft
+                    | Run::Paste => {}
                 }
             }
             Target::Link { message, url } => {
@@ -508,6 +512,7 @@ impl App {
                     | Run::MarkUnread
                     | Run::Notifications
                     | Run::ClearDraft
+                    | Run::Paste
                     | Run::IgnoreUser
                     | Run::UnignoreUser
                     | Run::Report
@@ -533,6 +538,7 @@ impl App {
                     | Run::CopyLink
                     | Run::CopyCode(_)
                     | Run::ClearDraft
+                    | Run::Paste
                     | Run::IgnoreUser
                     | Run::UnignoreUser
                     | Run::Report
@@ -559,6 +565,9 @@ impl App {
                     Run::Do(action) => self.perform(action),
                     Run::ClearDraft => {
                         self.clear_draft();
+                    }
+                    Run::Paste => {
+                        self.os_requests.push(super::OsRequest::ReadClipboard);
                     }
                     Run::CopyPermalink
                     | Run::ReadBy

@@ -1,0 +1,24 @@
+---
+source: engine/src/ui/mod.rs
+expression: "render(&mut app, 36, 20)"
+---
+" ☰ Rooms B ² D ⁵ O ¹²              " Hidden by multi-width symbols: [(2, " ")]
+"╭ 2 #rust ─────────────────────────╮"
+"│                                 ││"
+"│● alice  09:15                   ││"
+"│  ┃ carol: Morning! Is the slidi…││"
+"│  No, it is native in the        ││"
+"│  homeserver now.                ││"
+"│                                 ││"
+"│● you  09:20                     ││"
+"│  Good to know, thanks. (edited) ┃│"
+"│                                 ┃│"
+"│● dave  10:02                    ┃│"
+"│  Shipping a TUI client on top of┃│"
+"│  it this week 🐀                ┃│" Hidden by multi-width symbols: [(17, " ")]
+"╰ carol is typing… ────────────────╯"
+"Esc Tab Ctrl Alt ← ↑ ↓ → ☰    Send " Hidden by multi-width symbols: [(26, " ")]
+"╭ 3 Message ───────────────────────╮"
+"│ Type a message…            📎 🙂 │" Hidden by multi-width symbols: [(30, " "), (33, " ")]
+"╰──────────────────────────────────╯"
+" ● demo data  ☰ rooms  F3 rat-dark " Hidden by multi-width symbols: [(15, " ")]
