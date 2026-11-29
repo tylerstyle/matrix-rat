@@ -105,10 +105,6 @@ pub enum CollectCmd {
         request: u64,
         room_id: String,
         span: Span,
-        /// For [`Span::Loaded`]: how many messages the app holds of the room. At
-        /// least so many events are loaded (a timeline of its own starts with a
-        /// handful, whatever the app has).
-        held: usize,
         to: crate::files::SaveTo,
         /// The room's name as the app shows it, for the heading and the file name.
         room_name: String,
@@ -325,13 +321,9 @@ impl Collector {
                 request,
                 room_id,
                 span,
-                held,
                 to,
                 room_name,
             } => {
-                // `Span::Loaded` reads `RoomEventCache::events()` directly rather than
-                // paginating a live timeline up to `held`.
-                let _ = held;
                 let room = super::left::joined_room(&self.client, &self.left, &room_id);
                 let events = self.events.clone();
                 let ignored = self.ignored.clone();
@@ -1192,6 +1184,14 @@ fn messages_of<'a>(
 /// server is not asked): a name is the display name, or the first part of the ID for
 /// someone without one, as the messages name people.
 async fn member_names(room: &Room) -> Vec<(String, String)> {
+    let mut yielder = archive::Yielder::new();
+    member_names_yielding(room, &mut yielder).await
+}
+
+async fn member_names_yielding(
+    room: &Room,
+    yielder: &mut archive::Yielder,
+) -> Vec<(String, String)> {
     let members = match room.members_no_sync(RoomMemberships::JOIN).await {
         Ok(members) => members,
         Err(err) => {
@@ -1199,17 +1199,19 @@ async fn member_names(room: &Room) -> Vec<(String, String)> {
             return Vec::new();
         }
     };
-    members
-        .iter()
-        .map(|member| {
-            let name = member
-                .display_name()
-                .map(crate::text::sanitize_line)
-                .filter(|name| !crate::text::is_blank(name))
-                .unwrap_or_else(|| member.user_id().localpart().to_owned());
-            (name, member.user_id().to_string())
-        })
-        .collect()
+    let mut out = Vec::with_capacity(members.len());
+    for (idx, member) in members.iter().enumerate() {
+        if idx > 0 && idx.is_multiple_of(archive::YIELD_CHECK_STRIDE) {
+            yielder.maybe_yield().await;
+        }
+        let name = member
+            .display_name()
+            .map(crate::text::sanitize_line)
+            .filter(|name| !crate::text::is_blank(name))
+            .unwrap_or_else(|| member.user_id().localpart().to_owned());
+        out.push((name, member.user_id().to_string()));
+    }
+    out
 }
 
 /// `members` as names and IDs, for [`Namesakes::learn_members`].
@@ -1259,12 +1261,13 @@ fn scan_slice(
 async fn scan_slice_async(
     slice: &[Message],
     members: &[(String, String)],
+    yielder: &mut archive::Yielder,
 ) -> (Namesakes, Option<u64>, Option<u64>) {
     let (mut first, mut last) = (None, None);
     let mut namesakes = Namesakes::default();
     for (idx, message) in slice.iter().enumerate() {
-        if idx > 0 && idx.is_multiple_of(archive::YIELD_EVERY) {
-            archive::maybe_yield().await;
+        if idx > 0 && idx.is_multiple_of(archive::YIELD_CHECK_STRIDE) {
+            yielder.maybe_yield().await;
         }
         namesakes.learn(message);
         if message.kind != crate::model::MsgKind::ReadMarker
@@ -1275,7 +1278,12 @@ async fn scan_slice_async(
             last = Some(last.map_or(at, |l: u64| l.max(at)));
         }
     }
-    namesakes.learn_members(pairs(members));
+    for (idx, (name, id)) in members.iter().enumerate() {
+        if idx > 0 && idx.is_multiple_of(archive::YIELD_CHECK_STRIDE) {
+            yielder.maybe_yield().await;
+        }
+        namesakes.learn_members([(name.as_str(), id.as_str())]);
+    }
     (namesakes, first, last)
 }
 
@@ -1338,17 +1346,20 @@ async fn write_slice_marked_async<W: std::io::Write, Tz: chrono::TimeZone>(
     room_name: &str,
     now: &chrono::DateTime<Tz>,
     stop: &AtomicBool,
+    yielder: &mut archive::Yielder,
     mut before: impl FnMut(usize),
 ) -> std::io::Result<(W, usize)>
 where
     Tz::Offset: std::fmt::Display,
 {
-    let (namesakes, first, last) = scan_slice_async(slice, members).await;
+    let (namesakes, first, last) = scan_slice_async(slice, members, yielder).await;
     let given_up = || std::io::Error::other("given up");
     let mut writer = crate::archive::Writer::new(out, now.timezone());
     writer.header(room_name, now, first, last, cut)?;
-    let mut written = 0usize;
     for (at, message) in slice.iter().enumerate() {
+        if at > 0 && at.is_multiple_of(archive::YIELD_CHECK_STRIDE) {
+            yielder.maybe_yield().await;
+        }
         if stop.load(Ordering::Relaxed) {
             return Err(given_up());
         }
@@ -1357,10 +1368,6 @@ where
         };
         before(at);
         writer.entry(&entry)?;
-        written += 1;
-        if written.is_multiple_of(archive::YIELD_EVERY) {
-            archive::maybe_yield().await;
-        }
     }
     let (out, count) = writer.finish();
     if stop.load(Ordering::Relaxed) {
@@ -1422,13 +1429,25 @@ async fn write_slice_async<Tz: chrono::TimeZone>(
     room_name: &str,
     now: &chrono::DateTime<Tz>,
     stop: &AtomicBool,
+    yielder: &mut archive::Yielder,
 ) -> std::io::Result<(std::path::PathBuf, usize)>
 where
     Tz::Offset: std::fmt::Display,
 {
     let kept = keep_after_since(messages, since);
-    let (file, count) =
-        write_slice_marked_async(file, &kept, members, cut, room_name, now, stop, |_| {}).await?;
+    yielder.maybe_yield().await;
+    let (file, count) = write_slice_marked_async(
+        file,
+        &kept,
+        members,
+        cut,
+        room_name,
+        now,
+        stop,
+        yielder,
+        |_| {},
+    )
+    .await?;
     Ok((file.finish()?, count))
 }
 
@@ -1640,8 +1659,8 @@ where
     }
 }
 
-/// Async wasm version of [`write_bytes_slice`], yielding every `YIELD_EVERY` messages
-/// while scanning, counting, and rendering so the browser stays responsive.
+/// Async wasm version of [`write_bytes_slice`], yielding by elapsed time while scanning,
+/// counting, and rendering so the browser stays responsive.
 #[cfg(target_family = "wasm")]
 #[allow(clippy::too_many_arguments)]
 async fn write_bytes_slice_async<Tz: chrono::TimeZone>(
@@ -1653,6 +1672,7 @@ async fn write_bytes_slice_async<Tz: chrono::TimeZone>(
     room_name: &str,
     now: &chrono::DateTime<Tz>,
     stop: &AtomicBool,
+    yielder: &mut archive::Yielder,
 ) -> std::io::Result<(Vec<u8>, usize, Option<Cut>)>
 where
     Tz::Offset: std::fmt::Display,
@@ -1660,6 +1680,7 @@ where
     use std::cell::Cell;
 
     let kept = keep_after_since(messages, since);
+    yielder.maybe_yield().await;
     let mut overflowed = false;
     let first_err = match write_slice_marked_async(
         CappedVec {
@@ -1673,6 +1694,7 @@ where
         room_name,
         now,
         stop,
+        yielder,
         |_| {},
     )
     .await
@@ -1699,6 +1721,7 @@ where
         room_name,
         now,
         stop,
+        yielder,
         |at| starts.push((at, counted.get())),
     )
     .await?;
@@ -1710,6 +1733,7 @@ where
         .position(|&(_, offset)| header.saturating_add(whole - offset) <= cap)
         .map_or(starts.len(), |position| position + 1);
     loop {
+        yielder.maybe_yield().await;
         let skip = starts.get(from).map_or(kept.len(), |&(at, _)| at);
         let tail = &kept[skip.min(kept.len())..];
         let counted = Cell::new(0usize);
@@ -1721,6 +1745,7 @@ where
             room_name,
             now,
             stop,
+            yielder,
             |_| {},
         )
         .await?;
@@ -1739,6 +1764,7 @@ where
                 room_name,
                 now,
                 stop,
+                yielder,
                 |_| {},
             )
             .await?;
@@ -3431,7 +3457,6 @@ mod tests {
             request: 1,
             room_id: room_id.clone(),
             span: Span::Loaded,
-            held,
             to: crate::files::SaveTo::Dir(out.clone()),
             room_name: room_name.clone(),
         }));
@@ -3957,7 +3982,6 @@ mod tests {
             request: 1,
             room_id: room_id.clone(),
             span: Span::Loaded,
-            held,
             to: crate::files::SaveTo::Download,
             room_name: room_name.clone(),
         }));
@@ -4064,14 +4088,20 @@ mod tests {
             .filter(|line| !line.trim_start().starts_with("//"))
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(
-            !code.contains("TimelineFocus::Live"),
-            "archive.rs must not construct a TimelineFocus::Live timeline"
-        );
-        assert!(
-            !code.contains("super::open("),
-            "archive.rs must not call collect::open()"
-        );
+        for forbidden in [
+            "TimelineFocus::",
+            "super::open(",
+            "collect::open(",
+            "room.timeline(",
+            "timeline_builder",
+            ".pagination(",
+            ".subscribe(",
+        ] {
+            assert!(
+                !code.contains(forbidden),
+                "archive.rs must not contain `{forbidden}`"
+            );
+        }
     }
 
     /// Legacy `TimelineFocus::Live` archive path kept ONLY in `cfg(test)` for the
@@ -4663,8 +4693,91 @@ mod tests {
             .await
             .unwrap();
 
-        // Sync a clean client view for Alice so members and room state are populated.
-        alice.sync_once(SyncSettings::default()).await.unwrap();
+        // 11. Cross-page relations (L5): targets placed >200 events (>2 pages of 100)
+        // earlier than their edit, reaction, redaction, and reply.
+        let cross_edit_target = bob_room
+            .send(RoomMessageEventContent::text_plain(
+                "cross-page edit original",
+            ))
+            .await
+            .unwrap()
+            .response
+            .event_id;
+        let cross_rxn_target = bob_room
+            .send(RoomMessageEventContent::text_plain(
+                "cross-page reaction target",
+            ))
+            .await
+            .unwrap()
+            .response
+            .event_id;
+        let cross_del_target = bob_room
+            .send(RoomMessageEventContent::text_plain(
+                "cross-page redaction target",
+            ))
+            .await
+            .unwrap()
+            .response
+            .event_id;
+        let cross_reply_target = bob_room
+            .send(RoomMessageEventContent::text_plain(
+                "cross-page reply target",
+            ))
+            .await
+            .unwrap()
+            .response
+            .event_id;
+        for i in 0..230 {
+            bob_room
+                .send(RoomMessageEventContent::text_plain(format!(
+                    "cross-page filler {i:03}"
+                )))
+                .await
+                .unwrap();
+        }
+        bob_room
+            .send(
+                RoomMessageEventContent::text_plain("cross-page edited body")
+                    .make_replacement(ReplacementMetadata::new(cross_edit_target, None)),
+            )
+            .await
+            .unwrap();
+        carol_room
+            .send(ReactionEventContent::new(Annotation::new(
+                cross_rxn_target,
+                "🚀".to_owned(),
+            )))
+            .await
+            .unwrap();
+        bob_room
+            .redact(&cross_del_target, None, None)
+            .await
+            .unwrap();
+        carol_room
+            .send_raw(
+                "m.room.message",
+                json!({
+                    "msgtype": "m.text",
+                    "body": "reply across pages",
+                    "m.relates_to": { "m.in_reply_to": { "event_id": cross_reply_target.as_str() } }
+                }),
+            )
+            .await
+            .unwrap();
+
+        // Sync a clean client view for Alice with a 20-event timeline window (matching
+        // `TimelineFocus::Live`'s initial 20-event window, so `RoomEventCache` holds the
+        // exact same slice that the legacy Timeline shows on `Span::Loaded` without paging).
+        let mut sync_filter = matrix_sdk::ruma::api::client::filter::FilterDefinition::default();
+        sync_filter.room.timeline.limit = Some(matrix_sdk::ruma::UInt::from(20u32));
+        alice
+            .sync_once(SyncSettings::default().filter(
+                matrix_sdk::ruma::api::client::sync::sync_events::v3::Filter::FilterDefinition(
+                    sync_filter,
+                ),
+            ))
+            .await
+            .unwrap();
         let alice_room = alice.get_room(&room_id).expect("alice plain room");
 
         let ignored_set: IgnoredSet = Arc::new([troll_id.clone()].into_iter().collect());
@@ -4673,7 +4786,30 @@ mod tests {
         let progress = Progress::new(&ev_tx, 1);
         let now = chrono::Local::now();
 
-        // Run NEW path FIRST (does not touch EventCache), then OLD path.
+        // Run ALL NEW Option A spans FIRST (none of them touch or grow RoomEventCache),
+        // then run OLD legacy Timeline spans for Span::Loaded, Span::Days(7), Span::Everything.
+        let new_loaded = archive::archive_at(
+            &alice_room,
+            Span::Loaded,
+            crate::files::SaveTo::Download,
+            plain_name.clone(),
+            &ignored_rx,
+            &progress,
+            now,
+        )
+        .await
+        .expect("new option A archive (Span::Loaded)");
+        let new_days = archive::archive_at(
+            &alice_room,
+            Span::Days(7),
+            crate::files::SaveTo::Download,
+            plain_name.clone(),
+            &ignored_rx,
+            &progress,
+            now,
+        )
+        .await
+        .expect("new option A archive (Span::Days)");
         let new_plain = archive::archive_at(
             &alice_room,
             Span::Everything,
@@ -4685,6 +4821,42 @@ mod tests {
         )
         .await
         .expect("new option A archive (plain)");
+
+        // Compare Span::Loaded BEFORE legacy Everything paginates RoomEventCache.
+        let old_loaded = archive_via_legacy_timeline(
+            &alice_room,
+            Span::Loaded,
+            0,
+            crate::files::SaveTo::Download,
+            plain_name.clone(),
+            &ignored_rx,
+            &progress,
+            now,
+        )
+        .await
+        .expect("old legacy timeline archive (Span::Loaded)");
+        let new_loaded_md = markdown_bytes(&new_loaded);
+        let old_loaded_md = markdown_bytes(&old_loaded);
+        assert_eq!(
+            new_loaded_md,
+            old_loaded_md,
+            "Span::Loaded archive diverged:\n{}",
+            first_diff(&old_loaded_md, &new_loaded_md)
+        );
+        assert!(new_loaded.messages > 0 && new_loaded.messages < 100);
+
+        let old_days = archive_via_legacy_timeline(
+            &alice_room,
+            Span::Days(7),
+            0,
+            crate::files::SaveTo::Download,
+            plain_name.clone(),
+            &ignored_rx,
+            &progress,
+            now,
+        )
+        .await
+        .expect("old legacy timeline archive (Span::Days)");
         let old_plain = archive_via_legacy_timeline(
             &alice_room,
             Span::Everything,
@@ -4698,32 +4870,66 @@ mod tests {
         .await
         .expect("old legacy timeline archive (plain)");
 
+        let normalize_legacy = |old_md: &str, new_md: &str| -> String {
+            // Documented intentional difference #1: when a message receives a reaction
+            // and is later redacted, `matrix-sdk-ui` 0.20.0's backward pagination
+            // processes the redaction event before the reaction and the already-
+            // redacted target, so its pending-aggregation replay leaks the reaction
+            // onto `*(message deleted)*`. Option A matches live redaction and omits it.
+            let leaked = "*(message deleted)*\n\nReactions: ❤️ 1\n\n";
+            assert!(
+                old_md.contains(leaked),
+                "expected legacy backward pagination to exhibit the known reaction-on-redacted quirk:\n{old_md}"
+            );
+            assert!(
+                !new_md.contains('❤'),
+                "Option A must not attach reactions to deleted messages:\n{new_md}"
+            );
+            let mut normalized = old_md.replacen(leaked, "*(message deleted)*\n\n", 1);
+
+            // Documented intentional difference #2 (Task 143 L5): for a reply whose target
+            // lies in an older page, the legacy Timeline leaves `↪ an earlier message`,
+            // whereas Option A quotes the actual target because all fetched pages are
+            // indexed together before rendering.
+            let cross_reply_quote = format!(
+                "↪ SharedName ({}): cross-page reply target\\\nreply across pages",
+                bob.user_id().unwrap().as_str()
+            );
+            assert!(
+                new_md.contains(&cross_reply_quote),
+                "Option A must quote cross-page reply target:\n{new_md}"
+            );
+            let legacy_unquoted = "↪ an earlier message\\\nreply across pages";
+            if normalized.contains(legacy_unquoted) {
+                normalized = normalized.replacen(legacy_unquoted, &cross_reply_quote, 1);
+            }
+            normalized
+        };
+
+        let new_days_md = markdown_bytes(&new_days);
+        let old_days_md = normalize_legacy(&markdown_bytes(&old_days), &new_days_md);
+        assert_eq!(
+            new_days_md,
+            old_days_md,
+            "Span::Days(7) archive diverged beyond documented improvements:\n{}",
+            first_diff(&old_days_md, &new_days_md)
+        );
+
         let new_md = markdown_bytes(&new_plain);
-        let old_md = markdown_bytes(&old_plain);
-        // Documented intentional difference: when a message receives a reaction
-        // and is later redacted, `matrix-sdk-ui` 0.20.0's backward pagination
-        // processes the redaction event before the reaction and the already-
-        // redacted target, so its pending-aggregation replay leaks the reaction
-        // onto `*(message deleted)*` (unlike live redaction, which clears
-        // reactions). Option A matches live redaction and omits reactions on
-        // deleted messages. Verify that this is the ONLY difference.
-        let leaked = "*(message deleted)*\n\nReactions: ❤️ 1\n\n";
-        assert!(
-            old_md.contains(leaked),
-            "expected legacy backward pagination to exhibit the known reaction-on-redacted quirk:\n{old_md}"
-        );
-        assert!(
-            !new_md.contains('❤'),
-            "Option A must not attach reactions to deleted messages:\n{new_md}"
-        );
-        let old_normalized = old_md.replacen(leaked, "*(message deleted)*\n\n", 1);
+        let old_normalized = normalize_legacy(&markdown_bytes(&old_plain), &new_md);
         assert_eq!(
             new_md,
             old_normalized,
-            "plain room archive diverged beyond the documented redacted-reaction fix:\n{}",
+            "plain room archive diverged beyond documented improvements:\n{}",
             first_diff(&old_normalized, &new_md)
         );
-        // Sanity check that key constructs actually appeared in both archives.
+        // Sanity check that key constructs (including cross-page ones) appeared.
+        assert!(new_plain.messages >= 250, "got {}", new_plain.messages);
+        assert!(new_md.contains("cross-page edited body"), "{new_md}");
+        assert!(!new_md.contains("cross-page edit original"), "{new_md}");
+        assert!(new_md.contains("Reactions: 🚀 1"), "{new_md}");
+        assert!(!new_md.contains("cross-page redaction target"), "{new_md}");
+        assert!(new_md.contains("reply across pages"), "{new_md}");
         assert!(new_md.contains("m1 edit v1"), "{new_md}");
         assert!(!new_md.contains("forged by carol"), "{new_md}");
         assert!(new_md.contains("reply text v2"), "{new_md}");
@@ -4939,7 +5145,6 @@ mod tests {
             request: 1,
             room_id: room_id.clone(),
             span: Span::Loaded,
-            held: initial_len,
             to: crate::files::SaveTo::Download,
             room_name: room_name.clone(),
         }));
@@ -4953,7 +5158,6 @@ mod tests {
             request: 2,
             room_id: room_id.clone(),
             span: Span::Everything,
-            held: initial_len,
             to: crate::files::SaveTo::Download,
             room_name: room_name.clone(),
         }));
@@ -4988,7 +5192,6 @@ mod tests {
             request: 3,
             room_id: room_id.clone(),
             span: Span::Loaded,
-            held: initial_len,
             to: crate::files::SaveTo::Download,
             room_name: room_name.clone(),
         }));
@@ -5207,5 +5410,150 @@ mod tests {
         let _ = bob.matrix_auth().logout().await;
         let _ = alice_after.matrix_auth().logout().await;
         let _ = alice_before.matrix_auth().logout().await;
+    }
+
+    /// Server-backed M2 test: an encrypted message whose Megolm key exists ONLY in the
+    /// server-side key backup (Device A logs out after backing up; fresh Device B recovers
+    /// the backup without opening a live timeline) is decrypted on the archive's UTD retry.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs a local homeserver"]
+    async fn archive_decrypts_utd_from_key_backup() {
+        use matrix_sdk::Client;
+        use matrix_sdk::config::SyncSettings;
+        use matrix_sdk::encryption::{BackupDownloadStrategy, EncryptionSettings};
+        use matrix_sdk::ruma::api::client::room::create_room::v3::Request as CreateRoom;
+        use matrix_sdk::ruma::api::client::uiaa::{
+            AuthData, MatrixUserIdentifier, Password, UserIdentifier,
+        };
+        use matrix_sdk::ruma::events::InitialStateEvent;
+        use matrix_sdk::ruma::events::room::encryption::RoomEncryptionEventContent;
+        use matrix_sdk::ruma::events::room::message::RoomMessageEventContent;
+
+        let homeserver = std::env::var("MATRIX_RAT_TEST_HOMESERVER")
+            .unwrap_or_else(|_| "http://127.0.0.1:6167".into());
+        let reg_token =
+            std::env::var("MATRIX_RAT_TEST_REG_TOKEN").unwrap_or_else(|_| "devtoken".into());
+        let suffix = format!(
+            "bk_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis()
+        );
+        let username = format!("user_{suffix}");
+        let password = "pass1234";
+
+        // Device A: register, bootstrap cross-signing, enable key backup, send encrypted message.
+        let dev_a =
+            register_and_login_test_user(&homeserver, &username, password, &reg_token, false).await;
+        dev_a.sync_once(SyncSettings::default()).await.unwrap();
+        if let Some(info) = dev_a
+            .encryption()
+            .bootstrap_cross_signing(None)
+            .await
+            .err()
+            .and_then(|e| e.as_uiaa_response().cloned())
+        {
+            let uid = dev_a.user_id().unwrap().to_string();
+            let mut uiaa = Password::new(
+                UserIdentifier::Matrix(MatrixUserIdentifier::new(uid)),
+                password.into(),
+            );
+            uiaa.session = info.session;
+            dev_a
+                .encryption()
+                .bootstrap_cross_signing(Some(AuthData::Password(uiaa)))
+                .await
+                .expect("bootstrap cross-signing");
+        }
+        let recovery_key = dev_a
+            .encryption()
+            .recovery()
+            .enable()
+            .await
+            .expect("enable recovery + key backup");
+
+        let mut create = CreateRoom::new();
+        create.name = Some("Backup Retry Room".to_owned());
+        create.initial_state = vec![
+            InitialStateEvent::with_empty_state_key(
+                RoomEncryptionEventContent::with_recommended_defaults(),
+            )
+            .to_raw_any(),
+        ];
+        let room_a = dev_a.create_room(create).await.expect("create enc room");
+        let room_id = room_a.room_id().to_owned();
+        let secret_body = format!("backup-only-secret-{suffix}");
+        room_a
+            .send(RoomMessageEventContent::text_plain(&secret_body))
+            .await
+            .expect("send encrypted message");
+        dev_a
+            .encryption()
+            .backups()
+            .wait_for_steady_state()
+            .await
+            .expect("backup steady state");
+        // Log out Device A completely so the Megolm key exists ONLY in the server backup.
+        dev_a.matrix_auth().logout().await.expect("logout A");
+        drop(dev_a);
+
+        // Device B: fresh client with AfterDecryptionFailure, recovers backup, never opens timeline.
+        let dev_b = Client::builder()
+            .homeserver_url(&homeserver)
+            .with_encryption_settings(EncryptionSettings {
+                backup_download_strategy: BackupDownloadStrategy::AfterDecryptionFailure,
+                ..Default::default()
+            })
+            .build()
+            .await
+            .expect("client B");
+        dev_b
+            .matrix_auth()
+            .login_username(&username, password)
+            .initial_device_display_name("backup archive device B")
+            .send()
+            .await
+            .expect("login B");
+        dev_b.sync_once(SyncSettings::default()).await.unwrap();
+        dev_b
+            .encryption()
+            .recovery()
+            .recover(&recovery_key)
+            .await
+            .expect("recover on B");
+        assert!(
+            dev_b.encryption().backups().are_enabled().await,
+            "backups must be enabled on Device B after recovery"
+        );
+        let room_b = dev_b.get_room(&room_id).expect("room on B");
+
+        let (_tx, ignored_rx) = watch::channel(IgnoredSet::default());
+        let (ev_tx, _ev_rx) = tokio::sync::mpsc::unbounded_channel();
+        let progress = Progress::new(&ev_tx, 1);
+        let archived = archive::archive_at(
+            &room_b,
+            Span::Everything,
+            crate::files::SaveTo::Download,
+            "Backup Retry Room".to_owned(),
+            &ignored_rx,
+            &progress,
+            chrono::Local::now(),
+        )
+        .await
+        .expect("archive with backup retry");
+
+        let md = markdown_bytes(&archived);
+        assert!(
+            md.contains(&secret_body),
+            "archive must decrypt message whose key is only in backup:\n{md}"
+        );
+        assert!(
+            !md.contains("*(could not be decrypted)*"),
+            "archive must not leave backup-backed message as UTD:\n{md}"
+        );
+
+        let _ = dev_b.matrix_auth().logout().await;
     }
 }

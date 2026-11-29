@@ -15,20 +15,24 @@
 //!   archive finishes or is cancelled.
 //!
 //! On `wasm32` (single-threaded browser page), work yields to the browser event loop via
-//! `rt::yield_turn()` after every fetched page, every [`YIELD_EVERY`] events during
-//! aggregation, between aggregation and writing, and every [`YIELD_EVERY`] messages while
-//! writing so progress paints and `Esc` cancellation stays responsive.
+//! `Yielder` whenever [`YIELD_INTERVAL`] (~30 ms) has elapsed since the previous yield
+//! across paging, UTD decryption retries, deduplication, aggregation, profile/member
+//! loading, message conversion, and writing so progress paints and `Esc` cancellation
+//! stays responsive without counted `setTimeout(0)` storms in background tabs.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::time::Duration;
 
 use anyhow::{Result, anyhow};
 use chrono::{DateTime, Local};
+use futures::StreamExt;
 use matrix_sdk::deserialized_responses::{
     EncryptionInfo, TimelineEvent, TimelineEventKind, UnsignedDecryptionResult,
     UnsignedEventLocation,
 };
+use matrix_sdk::encryption::backups::BackupState;
 use matrix_sdk::room::MessagesOptions;
 use matrix_sdk::ruma::events::poll::start::PollKind;
 use matrix_sdk::ruma::events::poll::unstable_start::{
@@ -36,7 +40,7 @@ use matrix_sdk::ruma::events::poll::unstable_start::{
     UnstablePollStartContentBlock, UnstablePollStartEventContent,
 };
 use matrix_sdk::ruma::events::poll::{PollResponseData, compile_unstable_poll_results};
-use matrix_sdk::ruma::events::room::encrypted::Relation as EncryptedRelation;
+use matrix_sdk::ruma::events::room::encrypted::OriginalSyncRoomEncryptedEvent;
 use matrix_sdk::ruma::events::room::member::MembershipChange as RumaMembershipChange;
 use matrix_sdk::ruma::events::room::message::{
     MessageType, Relation, RelationWithoutReplacement, RoomMessageEventContent,
@@ -59,15 +63,16 @@ use super::super::convert;
 use super::super::safety::IgnoredSet;
 use super::{
     ARCHIVE_EVENTS, ArchiveTarget, Archived, OLDEST, PAGE_TIMEOUT, Progress, StopOnDrop,
-    member_names,
+    member_names_yielding,
 };
 use crate::collect::{Cut, Span};
 use crate::logsafe;
 use crate::model::{
-    ImageInfo, ImageSource, ItemRef, MediaKind, MediaRef, Message, MsgKind, Reaction, SendState,
+    DeletedBy, Deletion, ImageInfo, ImageSource, ItemRef, MediaKind, MediaRef, Message, MsgKind,
+    Reaction, SendState, ThreadSummary,
 };
 use crate::rt;
-use crate::text::{sanitize, sanitize_line};
+use crate::text::{sanitize, sanitize_line, truncate};
 
 /// Events requested per `/messages` call.
 const PAGE_LIMIT: u32 = 100;
@@ -76,18 +81,41 @@ const PAGE_LIMIT: u32 = 100;
 const MAX_RAW_EVENTS: usize = ARCHIVE_EVENTS * 10;
 /// Maximum consecutive empty `/messages` pages with changing tokens before stopping.
 const MAX_EMPTY_PAGES: usize = 20;
-/// Number of events/messages processed between browser event-loop yields on `wasm32`.
-pub(super) const YIELD_EVERY: usize = 250;
-
-/// Yields to the browser event loop on `wasm32`; no-op on native (where writing runs on
-/// `spawn_blocking` and async work runs on multi-threaded tokio).
+/// Maximum time to wait for server-side key backup downloads before retrying UTDs once.
+const BACKUP_RETRY_BUDGET: Duration = Duration::from_secs(5);
+/// Elapsed wall time between browser event-loop yields on `wasm32`.
 #[cfg(target_family = "wasm")]
-pub(super) async fn maybe_yield() {
-    rt::yield_turn().await;
+const YIELD_INTERVAL: Duration = Duration::from_millis(30);
+/// Tight-loop iteration stride between elapsed-time yield checks.
+pub(super) const YIELD_CHECK_STRIDE: usize = 64;
+
+/// Elapsed-time yield helper for `wasm32` (no-op on native).
+///
+/// Yields only when [`YIELD_INTERVAL`] (~30 ms) has passed since the last yield so
+/// foreground frames stay responsive while background tabs (where `setTimeout(0)`
+/// throttles to >= 1 s) do not suffer counted-yield storms.
+pub(super) struct Yielder {
+    #[cfg(target_family = "wasm")]
+    last: crate::time::Instant,
 }
 
-#[cfg(not(target_family = "wasm"))]
-pub(super) async fn maybe_yield() {}
+impl Yielder {
+    pub(super) fn new() -> Self {
+        Self {
+            #[cfg(target_family = "wasm")]
+            last: crate::time::Instant::now(),
+        }
+    }
+
+    /// Yields to the browser event loop on `wasm32` if [`YIELD_INTERVAL`] has elapsed.
+    pub(super) async fn maybe_yield(&mut self) {
+        #[cfg(target_family = "wasm")]
+        if self.last.elapsed() >= YIELD_INTERVAL {
+            rt::yield_turn().await;
+            self.last = crate::time::Instant::now();
+        }
+    }
+}
 
 /// Loads the messages of `room` as far back as `span` asks (without touching the open
 /// room's live timeline) and writes them as Markdown into a new file or into memory.
@@ -137,33 +165,44 @@ pub(super) async fn archive_at(
 
     let rules = room.clone_info().room_version_rules_or_default();
     let since = span.since(u64::try_from(now.timestamp_millis()).unwrap_or(0));
+    let mut yielder = Yielder::new();
 
-    let (raw_events, cut) = match span {
-        Span::Loaded => load_cached(room, &rules, progress).await?,
+    let (mut raw_events, cut) = match span {
+        Span::Loaded => {
+            let (events, cut, _counted) = load_cached(room, &rules, progress, &mut yielder).await?;
+            (events, cut)
+        }
         Span::Days(_) | Span::Everything => {
-            fetch_backward(room, &rules, ARCHIVE_EVENTS, since, progress).await
+            let fetched =
+                fetch_backward(room, &rules, ARCHIVE_EVENTS, since, progress, &mut yielder).await;
+            resolve_fetched_or_cached(fetched, || async {
+                load_cached(room, &rules, progress, &mut yielder).await
+            })
+            .await?
         }
     };
 
-    // Aggregate raw events into compact items, yielding periodically on wasm, then drop
+    // Retry any UTD events once after waiting (bounded <= 5 s, Esc-cancellable) for
+    // server-side key backup downloads triggered during paging.
+    retry_utd_events(room, &mut raw_events, &mut yielder).await;
+
+    // Aggregate raw events into compact items, yielding by elapsed time on wasm, then drop
     // `raw_events` before profile loading and Markdown rendering.
-    let aggregated = aggregate_events(raw_events, &rules).await;
+    let aggregated = aggregate_events(raw_events, &rules, &mut yielder).await;
     progress.tell(aggregated.items.len());
 
     let own = room.own_user_id().to_owned();
     let ignored = ignored.borrow().clone();
-    let profiles = load_profiles(room, &aggregated.items).await;
-    let members = member_names(room).await;
+    let profiles = load_profiles(room, &aggregated.items, &mut yielder).await;
+    let members = member_names_yielding(room, &mut yielder).await;
 
     // One pass from aggregated items into kept `Message`s (plus dropping `aggregated` and
     // `profiles` right after so their memory is freed before writing).
-    let messages = build_messages(&aggregated, &profiles, &own, &ignored, &now).await;
+    let messages = build_messages(&aggregated, &profiles, &own, &ignored, &now, &mut yielder).await;
     drop(aggregated);
     drop(profiles);
 
-    // Yield between aggregation and writing on wasm so UI updates and Esc cancellation
-    // happen promptly before rendering starts.
-    maybe_yield().await;
+    yielder.maybe_yield().await;
 
     let stop = Arc::new(AtomicBool::new(false));
     let _guard = StopOnDrop(stop.clone());
@@ -208,7 +247,15 @@ pub(super) async fn archive_at(
         let written: std::io::Result<(crate::files::Saved, usize, Option<Cut>)> = match target {
             ArchiveTarget::File(file) => {
                 let (path, count) = super::write_slice_async(
-                    file, messages, &members, since, cut, &room_name, &now, &stop,
+                    file,
+                    messages,
+                    &members,
+                    since,
+                    cut,
+                    &room_name,
+                    &now,
+                    &stop,
+                    &mut yielder,
                 )
                 .await?;
                 Ok((crate::files::Saved::Path(path), count, cut))
@@ -216,7 +263,15 @@ pub(super) async fn archive_at(
             ArchiveTarget::Bytes { name } => {
                 let cap = usize::try_from(crate::files::LARGE_FILE).unwrap_or(usize::MAX);
                 let (data, count, cut) = super::write_bytes_slice_async(
-                    cap, messages, &members, since, cut, &room_name, &now, &stop,
+                    cap,
+                    messages,
+                    &members,
+                    since,
+                    cut,
+                    &room_name,
+                    &now,
+                    &stop,
+                    &mut yielder,
                 )
                 .await?;
                 Ok((
@@ -240,13 +295,129 @@ pub(super) async fn archive_at(
     })
 }
 
+/// If the very first `/messages` page failed (offline, 5xx, 429), falls back to the room's
+/// locally cached events with [`Cut::LoadFailed`]; if the cache has no displayable events
+/// either, returns an error so no empty archive file is written.
+async fn resolve_fetched_or_cached<F, Fut>(
+    fetched: PagedBackward,
+    load_fallback: F,
+) -> Result<(Vec<TimelineEvent>, Option<Cut>)>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<(Vec<TimelineEvent>, Option<Cut>, usize)>>,
+{
+    if !fetched.first_page_failed {
+        return Ok((fetched.events, fetched.cut));
+    }
+    match load_fallback().await {
+        Ok((events, _cut, counted)) if counted > 0 => Ok((events, Some(Cut::LoadFailed))),
+        _ => Err(anyhow!("could not load the room's messages")),
+    }
+}
+
+/// Retries decryption once for any UTD events in `events` after giving server-side key
+/// backup a bounded window (<= [`BACKUP_RETRY_BUDGET`]) to download this room's keys.
+/// Because all `.await` points run inside the collector task, cancelling via `Esc`
+/// aborts the wait immediately.
+async fn retry_utd_events(room: &Room, events: &mut [TimelineEvent], yielder: &mut Yielder) {
+    let utd_indices: Vec<usize> = events
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, ev)| ev.kind.is_utd().then_some(idx))
+        .collect();
+    if utd_indices.is_empty() {
+        return;
+    }
+
+    let started = crate::time::Instant::now();
+    let backups = room.client().encryption().backups();
+
+    if matches!(
+        backups.state(),
+        BackupState::Enabling | BackupState::Resuming
+    ) {
+        let remaining = BACKUP_RETRY_BUDGET.saturating_sub(started.elapsed());
+        if !remaining.is_zero() {
+            let states = backups.state_stream();
+            futures::pin_mut!(states);
+            let _ = rt::timeout(remaining, async {
+                while let Some(Ok(state)) = states.next().await {
+                    if matches!(
+                        state,
+                        BackupState::Enabled | BackupState::Disabling | BackupState::Unknown
+                    ) {
+                        break;
+                    }
+                }
+            })
+            .await;
+        }
+    }
+
+    if backups.are_enabled().await {
+        let remaining = BACKUP_RETRY_BUDGET.saturating_sub(started.elapsed());
+        if !remaining.is_zero() {
+            match rt::timeout(
+                remaining,
+                backups.download_room_keys_for_room(room.room_id()),
+            )
+            .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    tracing::debug!(
+                        why = %logsafe::kind(&err),
+                        "archive: could not download room keys from backup"
+                    );
+                }
+                Err(_) => {
+                    tracing::debug!("archive: timed out waiting for backup room keys");
+                }
+            }
+        }
+    }
+
+    for (step, idx) in utd_indices.into_iter().enumerate() {
+        if step > 0 && step.is_multiple_of(YIELD_CHECK_STRIDE) {
+            yielder.maybe_yield().await;
+        }
+        if let Some(decrypted) = try_decrypt_utd(room, &events[idx]).await {
+            events[idx] = decrypted;
+        }
+    }
+}
+
+async fn try_decrypt_utd(room: &Room, event: &TimelineEvent) -> Option<TimelineEvent> {
+    if !event.kind.is_utd() {
+        return None;
+    }
+    let Ok(AnySyncTimelineEvent::MessageLike(AnySyncMessageLikeEvent::RoomEncrypted(enc))) =
+        event.kind.raw().deserialize()
+    else {
+        return None;
+    };
+    enc.as_original()?;
+    let decrypted = room
+        .decrypt_event(
+            event
+                .kind
+                .raw()
+                .cast_ref_unchecked::<OriginalSyncRoomEncryptedEvent>(),
+            None,
+        )
+        .await
+        .ok()?;
+    (!decrypted.kind.is_utd()).then_some(decrypted)
+}
+
 /// Reads the room's already-loaded events from `RoomEventCache` without contacting the
 /// server and without creating a `TimelineFocus::Live` subscriber.
 async fn load_cached(
     room: &Room,
     rules: &RoomVersionRules,
     progress: &Progress<'_>,
-) -> Result<(Vec<TimelineEvent>, Option<Cut>)> {
+    yielder: &mut Yielder,
+) -> Result<(Vec<TimelineEvent>, Option<Cut>, usize)> {
     let Some((cache, _drops)) = super::super::cache::room(room).await else {
         return Err(anyhow!("could not read the room's loaded messages"));
     };
@@ -254,30 +425,41 @@ async fn load_cached(
         .events()
         .await
         .map_err(|_| anyhow!("could not read the room's loaded messages"))?;
-    let (kept, cut, counted) = cap_cached_events(events, rules, ARCHIVE_EVENTS);
+    let (kept, cut, counted) = cap_cached_events(events, rules, ARCHIVE_EVENTS, yielder).await;
     progress.tell(counted);
-    maybe_yield().await;
-    Ok((kept, cut))
+    yielder.maybe_yield().await;
+    Ok((kept, cut, counted))
 }
 
 /// Keeps the newest slice of chronological cached `events` holding at most `most`
 /// displayable timeline events, preserving any trailing edits/redactions/reactions.
-fn cap_cached_events(
+async fn cap_cached_events(
     events: Vec<TimelineEvent>,
     rules: &RoomVersionRules,
     most: usize,
+    yielder: &mut Yielder,
 ) -> (Vec<TimelineEvent>, Option<Cut>, usize) {
     let mut counted = 0usize;
     let mut start = 0usize;
     let mut cut = None;
+    let mut seen = 0usize;
     for (idx, ev) in events.iter().enumerate().rev() {
+        seen += 1;
+        if seen.is_multiple_of(YIELD_CHECK_STRIDE) {
+            yielder.maybe_yield().await;
+        }
         if is_counted_event(ev, rules) {
             counted += 1;
             if counted == most {
                 start = idx;
-                // Check whether any earlier displayable event exists before `idx`.
-                if events[..idx].iter().any(|e| is_counted_event(e, rules)) {
-                    cut = Some(Cut::Limit);
+                for (j, earlier) in events[..idx].iter().enumerate() {
+                    if j > 0 && j.is_multiple_of(YIELD_CHECK_STRIDE) {
+                        yielder.maybe_yield().await;
+                    }
+                    if is_counted_event(earlier, rules) {
+                        cut = Some(Cut::Limit);
+                        break;
+                    }
                 }
                 break;
             }
@@ -296,6 +478,13 @@ struct RawPage {
     end: Option<String>,
 }
 
+/// Output of [`page_backward_from`].
+struct PagedBackward {
+    events: Vec<TimelineEvent>,
+    cut: Option<Cut>,
+    first_page_failed: bool,
+}
+
 /// Pages `room.messages(MessagesOptions::backward())` back to `since` or `most`
 /// displayable events, touching neither `RoomEventCache` nor `EventFocusedCache`.
 async fn fetch_backward(
@@ -304,11 +493,13 @@ async fn fetch_backward(
     most: usize,
     since: Option<u64>,
     progress: &Progress<'_>,
-) -> (Vec<TimelineEvent>, Option<Cut>) {
+    yielder: &mut Yielder,
+) -> PagedBackward {
     page_backward_from(
         rules,
         most,
         since,
+        yielder,
         |loaded| progress.tell(loaded),
         |from, limit| async move {
             let mut options = MessagesOptions::backward();
@@ -337,13 +528,16 @@ async fn fetch_backward(
 }
 
 /// Pure backward paging driver (newest-first pages -> reversed to oldest-first).
+///
+/// Strictly trims to at most `most` newest counted events when stopping at the limit.
 async fn page_backward_from<F>(
     rules: &RoomVersionRules,
     most: usize,
     since: Option<u64>,
+    yielder: &mut Yielder,
     mut on_progress: impl FnMut(usize),
     mut fetch_page: impl FnMut(Option<String>, u32) -> F,
-) -> (Vec<TimelineEvent>, Option<Cut>)
+) -> PagedBackward
 where
     F: std::future::Future<Output = Option<RawPage>>,
 {
@@ -352,12 +546,18 @@ where
     let mut counted_ts: Vec<Option<u64>> = Vec::new();
     let mut from: Option<String> = None;
     let mut empty_pages = 0usize;
+    let mut pages_fetched = 0usize;
+    let mut first_page_failed = false;
 
     let cut = loop {
         on_progress(counted_ts.len());
         let Some(page) = fetch_page(from.clone(), PAGE_LIMIT).await else {
+            if pages_fetched == 0 {
+                first_page_failed = true;
+            }
             break Some(Cut::LoadFailed);
         };
+        pages_fetched += 1;
 
         if page.chunk.is_empty() {
             empty_pages += 1;
@@ -365,24 +565,39 @@ where
             empty_pages = 0;
         }
 
-        for ev in page.chunk {
+        let mut hit_limit = false;
+        for (idx, ev) in page.chunk.into_iter().enumerate() {
+            if idx > 0 && idx.is_multiple_of(YIELD_CHECK_STRIDE) {
+                yielder.maybe_yield().await;
+            }
             let event_id = ev.event_id();
             let is_new = match event_id {
                 Some(id) => seen_ids.insert(id.to_owned()),
                 None => true,
             };
             if is_new && is_counted_event(&ev, rules) {
+                if counted_ts.len() >= most {
+                    hit_limit = true;
+                    break;
+                }
                 counted_ts.push(event_timestamp_ms(&ev));
             }
             raw.push(ev);
         }
 
         on_progress(counted_ts.len());
-        maybe_yield().await;
+        yielder.maybe_yield().await;
 
-        let at_start = page.end.is_none() || page.end.as_deref() == from.as_deref();
-        if at_start {
+        if hit_limit {
+            break Some(Cut::Limit);
+        }
+        if page.end.is_none() {
             break None;
+        }
+        // Matrix CS spec omits `end` at the start of a room; returning the same non-empty
+        // token again is a stuck/broken server response rather than a complete room.
+        if page.end.as_deref() == from.as_deref() {
+            break Some(Cut::LoadFailed);
         }
         if let Some(since) = since
             && reaches_before_oldest(&counted_ts, since)
@@ -393,13 +608,17 @@ where
             break Some(Cut::Limit);
         }
         if empty_pages >= MAX_EMPTY_PAGES {
-            break None;
+            break Some(Cut::LoadFailed);
         }
         from = page.end;
     };
 
     raw.reverse();
-    (raw, cut)
+    PagedBackward {
+        events: raw,
+        cut,
+        first_page_failed,
+    }
 }
 
 /// Whether the oldest [`OLDEST`] counted events (at the tail of `newest_first_ts`) were
@@ -440,24 +659,42 @@ fn is_counted_event(ev: &TimelineEvent, rules: &RoomVersionRules) -> bool {
     }
 }
 
-/// Loads each distinct sender's current room profile once via `Profile::load` (the same
-/// `room.get_member_no_sync` lookup `Timeline` uses), yielding periodically on `wasm32`.
-async fn load_profiles(room: &Room, items: &[AggItem]) -> HashMap<OwnedUserId, Profile> {
+/// Loads each distinct user's current room profile once via `Profile::load` (the same
+/// `room.get_member_no_sync` lookup `Timeline` uses), yielding by elapsed time on `wasm32`.
+async fn load_profiles(
+    room: &Room,
+    items: &[AggItem],
+    yielder: &mut Yielder,
+) -> HashMap<OwnedUserId, Profile> {
     let mut unique: Vec<OwnedUserId> = Vec::new();
     let mut seen: HashSet<OwnedUserId> = HashSet::new();
-    for item in items {
+    for (idx, item) in items.iter().enumerate() {
+        if idx > 0 && idx.is_multiple_of(YIELD_CHECK_STRIDE) {
+            yielder.maybe_yield().await;
+        }
         if seen.insert(item.sender.clone()) {
             unique.push(item.sender.clone());
         }
+        if let Some(by) = &item.redacted_by
+            && seen.insert(by.clone())
+        {
+            unique.push(by.clone());
+        }
+        if let Some(latest) = item
+            .thread_summary
+            .as_ref()
+            .and_then(|t| t.latest_sender.as_ref())
+            && seen.insert(latest.clone())
+        {
+            unique.push(latest.clone());
+        }
     }
     let mut profiles = HashMap::with_capacity(unique.len());
-    for (idx, uid) in unique.into_iter().enumerate() {
+    for uid in unique {
         if let Some(profile) = Profile::load(room, &uid).await {
             profiles.insert(uid, profile);
         }
-        if (idx + 1).is_multiple_of(YIELD_EVERY) {
-            maybe_yield().await;
-        }
+        yielder.maybe_yield().await;
     }
     profiles
 }
@@ -552,6 +789,13 @@ enum AggKind {
     UnreadableEvent,
 }
 
+#[derive(Clone)]
+struct AggThreadSummary {
+    replies: u32,
+    latest_sender: Option<OwnedUserId>,
+    latest_body: Option<String>,
+}
+
 struct AggItem {
     event_id: OwnedEventId,
     sender: OwnedUserId,
@@ -565,9 +809,39 @@ struct AggItem {
     edited: bool,
     /// Active reactions in first-seen key order (`Vec` + `swap_remove` mirrors `IndexMap`).
     reactions: Vec<(String, Vec<OwnedUserId>)>,
+    /// User who deleted this event (from `unsigned.redacted_because.sender` or a live
+    /// `m.room.redaction` event), so namesake disambiguation learns their ID as before.
+    redacted_by: Option<OwnedUserId>,
+    /// Thread summary on a thread root, so namesake disambiguation learns the latest
+    /// thread replier's ID as before.
+    thread_summary: Option<AggThreadSummary>,
 }
 
 impl AggItem {
+    fn new(
+        event_id: OwnedEventId,
+        sender: OwnedUserId,
+        timestamp: MilliSecondsSinceUnixEpoch,
+        raw: Raw<AnySyncTimelineEvent>,
+        encryption_info: Option<Arc<EncryptionInfo>>,
+        kind: AggKind,
+    ) -> Self {
+        Self {
+            event_id,
+            sender,
+            timestamp,
+            raw,
+            encryption_info,
+            kind,
+            unedited_kind: None,
+            in_reply_to: None,
+            edited: false,
+            reactions: Vec::new(),
+            redacted_by: None,
+            thread_summary: None,
+        }
+    }
+
     /// Text quoted when another message replies to this item, matching
     /// `EmbeddedEvent::content.as_message().map(|m| m.body())`.
     fn reply_quote_body(&self) -> Option<String> {
@@ -588,6 +862,23 @@ impl AggItem {
                 | AggKind::UnableToDecrypt
                 | AggKind::UnsupportedMessage
         )
+    }
+
+    fn record_thread_reply(&mut self, sender: OwnedUserId, body: Option<String>) {
+        match &mut self.thread_summary {
+            Some(summary) => {
+                summary.replies = summary.replies.saturating_add(1);
+                summary.latest_sender = Some(sender);
+                summary.latest_body = body;
+            }
+            None => {
+                self.thread_summary = Some(AggThreadSummary {
+                    replies: 1,
+                    latest_sender: Some(sender),
+                    latest_body: body,
+                });
+            }
+        }
     }
 
     fn add_reaction(&mut self, key: &str, sender: &OwnedUserId) {
@@ -615,7 +906,7 @@ impl AggItem {
         }
     }
 
-    fn redact(&mut self) {
+    fn redact(&mut self, by: Option<OwnedUserId>) {
         match &mut self.kind {
             AggKind::Message { .. }
             | AggKind::Sticker(_)
@@ -628,14 +919,17 @@ impl AggItem {
                 self.in_reply_to = None;
                 self.edited = false;
                 self.reactions.clear();
+                self.redacted_by = by;
             }
             AggKind::MembershipChange { display_name, .. } => {
                 *display_name = None;
             }
-            AggKind::Redacted
-            | AggKind::ProfileChange
-            | AggKind::OtherState(_)
-            | AggKind::UnreadableEvent => {}
+            AggKind::Redacted => {
+                if self.redacted_by.is_none() {
+                    self.redacted_by = by;
+                }
+            }
+            AggKind::ProfileChange | AggKind::OtherState(_) | AggKind::UnreadableEvent => {}
         }
     }
 }
@@ -647,11 +941,17 @@ struct Aggregated {
 
 /// Deduplicates `raw_events` by `event_id` keeping the first copy's position and preferring
 /// decrypted copies over UTD copies (same rule as `without_repeats` / `EventDedup`).
-fn dedup_raw_events(mut events: Vec<TimelineEvent>) -> Vec<TimelineEvent> {
+async fn dedup_raw_events(
+    mut events: Vec<TimelineEvent>,
+    yielder: &mut Yielder,
+) -> Vec<TimelineEvent> {
     use std::collections::hash_map::Entry;
     let mut first: HashMap<OwnedEventId, usize> = HashMap::with_capacity(events.len());
     let mut stays = vec![true; events.len()];
     for at in 0..events.len() {
+        if at > 0 && at.is_multiple_of(YIELD_CHECK_STRIDE) {
+            yielder.maybe_yield().await;
+        }
         let Some(id) = events[at].event_id().map(ToOwned::to_owned) else {
             continue;
         };
@@ -669,7 +969,10 @@ fn dedup_raw_events(mut events: Vec<TimelineEvent>) -> Vec<TimelineEvent> {
         }
     }
     let mut out = Vec::with_capacity(events.len());
-    for (ev, keep) in events.into_iter().zip(stays) {
+    for (idx, (ev, keep)) in events.into_iter().zip(stays).enumerate() {
+        if idx > 0 && idx.is_multiple_of(YIELD_CHECK_STRIDE) {
+            yielder.maybe_yield().await;
+        }
         if keep {
             out.push(ev);
         }
@@ -677,25 +980,56 @@ fn dedup_raw_events(mut events: Vec<TimelineEvent>) -> Vec<TimelineEvent> {
     out
 }
 
+fn default_edit_valid(orig: &AggItem, edit: &StoredEdit) -> bool {
+    check_validity_of_replacement_events(
+        &orig.raw,
+        orig.encryption_info.as_deref(),
+        &edit.raw,
+        edit.encryption_info.as_deref(),
+    )
+    .is_ok()
+}
+
 /// Aggregates chronological (oldest-first) `raw_events` into timeline items, applying edits
-/// (validated via `check_validity_of_replacement_events`), redactions (of messages, edits,
-/// reactions, and poll responses), reactions (deduped per `(sender, key)`), and polls.
-async fn aggregate_events(raw_events: Vec<TimelineEvent>, rules: &RoomVersionRules) -> Aggregated {
-    let raw_events = dedup_raw_events(raw_events);
+/// (validated once per edit via `check_validity_of_replacement_events`), redactions (of
+/// messages, edits, reactions, and poll responses), reactions (deduped per `(sender, key)`),
+/// thread summaries, and polls.
+async fn aggregate_events(
+    raw_events: Vec<TimelineEvent>,
+    rules: &RoomVersionRules,
+    yielder: &mut Yielder,
+) -> Aggregated {
+    aggregate_events_with(raw_events, rules, yielder, default_edit_valid).await
+}
+
+async fn aggregate_events_with(
+    raw_events: Vec<TimelineEvent>,
+    rules: &RoomVersionRules,
+    yielder: &mut Yielder,
+    mut validate_edit: impl FnMut(&AggItem, &StoredEdit) -> bool,
+) -> Aggregated {
+    let raw_events = dedup_raw_events(raw_events, yielder).await;
 
     let mut items: Vec<AggItem> = Vec::with_capacity(raw_events.len());
     let mut index_by_id: HashMap<OwnedEventId, usize> = HashMap::with_capacity(raw_events.len());
-    let mut standalone_edits: HashMap<OwnedEventId, Vec<StoredEdit>> = HashMap::new();
-    let mut bundled_edits: HashMap<OwnedEventId, StoredEdit> = HashMap::new();
+    // Pending edits whose target event has not arrived yet; validated once when target arrives.
+    let mut pending_edits: HashMap<OwnedEventId, Vec<StoredEdit>> = HashMap::new();
+    // Already-validated standalone edits whose target event is in `items`.
+    let mut valid_edits: HashMap<OwnedEventId, Vec<StoredEdit>> = HashMap::new();
+    // Already-validated bundled edit per target event.
+    let mut valid_bundled_edits: HashMap<OwnedEventId, StoredEdit> = HashMap::new();
     let mut reactions_by_target: HashMap<OwnedEventId, Vec<StoredReaction>> = HashMap::new();
     let mut agg_target: HashMap<OwnedEventId, (OwnedEventId, AggRefKind)> = HashMap::new();
     let mut redacted_ids: HashSet<OwnedEventId> = HashSet::new();
+    let mut redacted_by: HashMap<OwnedEventId, OwnedUserId> = HashMap::new();
     let mut pending_poll_responses: HashMap<OwnedEventId, Vec<PollResponseRecord>> = HashMap::new();
     let mut pending_poll_ends: HashMap<OwnedEventId, MilliSecondsSinceUnixEpoch> = HashMap::new();
+    let mut pending_threads: HashMap<OwnedEventId, Vec<(OwnedUserId, Option<String>)>> =
+        HashMap::new();
 
     for (step, ev) in raw_events.into_iter().enumerate() {
-        if step > 0 && step.is_multiple_of(YIELD_EVERY) {
-            maybe_yield().await;
+        if step > 0 && step.is_multiple_of(YIELD_CHECK_STRIDE) {
+            yielder.maybe_yield().await;
         }
 
         let is_utd = ev.kind.is_utd();
@@ -720,18 +1054,14 @@ async fn aggregate_events(raw_events: Vec<TimelineEvent>, rules: &RoomVersionRul
                 ) {
                     let idx = items.len();
                     index_by_id.insert(event_id.clone(), idx);
-                    items.push(AggItem {
+                    items.push(AggItem::new(
                         event_id,
                         sender,
                         timestamp,
                         raw,
                         encryption_info,
-                        kind: AggKind::UnreadableEvent,
-                        unedited_kind: None,
-                        in_reply_to: None,
-                        edited: false,
-                        reactions: Vec::new(),
-                    });
+                        AggKind::UnreadableEvent,
+                    ));
                 }
                 continue;
             }
@@ -742,46 +1072,20 @@ async fn aggregate_events(raw_events: Vec<TimelineEvent>, rules: &RoomVersionRul
         let timestamp = parsed.origin_server_ts();
 
         if is_utd {
-            let in_reply_to = if let AnySyncTimelineEvent::MessageLike(
-                AnySyncMessageLikeEvent::RoomEncrypted(enc),
-            ) = &parsed
-            {
-                enc.as_original().and_then(|o| {
-                    extract_in_reply_to(o.content.relates_to.as_ref().and_then(|r| {
-                        #[expect(
-                            clippy::wildcard_enum_match_arm,
-                            reason = "foreign ruma encrypted Relation"
-                        )]
-                        match r {
-                            EncryptedRelation::Reply(reply) => {
-                                Some(RelationWithoutReplacement::Reply(reply.clone()))
-                            }
-                            EncryptedRelation::Thread(thread) => {
-                                Some(RelationWithoutReplacement::Thread(thread.clone()))
-                            }
-                            _ => None,
-                        }
-                    }))
-                })
-            } else {
-                None
-            };
+            // Matching matrix-sdk-ui: UTD items keep `in_reply_to: None` even if cleartext
+            // `m.relates_to` is present on the outer encrypted envelope.
             let idx = items.len();
             index_by_id.insert(event_id.clone(), idx);
-            let mut item = AggItem {
-                event_id: event_id.clone(),
+            let mut item = AggItem::new(
+                event_id.clone(),
                 sender,
                 timestamp,
                 raw,
                 encryption_info,
-                kind: AggKind::UnableToDecrypt,
-                unedited_kind: None,
-                in_reply_to,
-                edited: false,
-                reactions: Vec::new(),
-            };
+                AggKind::UnableToDecrypt,
+            );
             if redacted_ids.contains(&event_id) {
-                item.redact();
+                item.redact(redacted_by.get(&event_id).cloned());
             } else if let Some(rxns) = reactions_by_target.get(&event_id) {
                 for r in rxns {
                     item.add_reaction(&r.key, &r.sender);
@@ -795,6 +1099,9 @@ async fn aggregate_events(raw_events: Vec<TimelineEvent>, rules: &RoomVersionRul
             AnySyncTimelineEvent::MessageLike(AnySyncMessageLikeEvent::RoomRedaction(red)) => {
                 if let Some(target_id) = red.redacts(&rules.redaction).map(ToOwned::to_owned) {
                     redacted_ids.insert(target_id.clone());
+                    redacted_by
+                        .entry(target_id.clone())
+                        .or_insert_with(|| sender.clone());
                     if let Some((parent_id, ref_kind)) = agg_target.remove(&target_id) {
                         match ref_kind {
                             AggRefKind::Reaction => {
@@ -819,24 +1126,26 @@ async fn aggregate_events(raw_events: Vec<TimelineEvent>, rules: &RoomVersionRul
                                 }
                             }
                             AggRefKind::Edit => {
-                                if let Some(list) = standalone_edits.get_mut(&parent_id) {
+                                if let Some(list) = pending_edits.get_mut(&parent_id) {
                                     list.retain(|e| e.event_id != target_id);
                                 }
-                                if bundled_edits
+                                if let Some(list) = valid_edits.get_mut(&parent_id) {
+                                    list.retain(|e| e.event_id != target_id);
+                                }
+                                if valid_bundled_edits
                                     .get(&parent_id)
                                     .is_some_and(|b| b.event_id == target_id)
                                 {
-                                    bundled_edits.remove(&parent_id);
+                                    valid_bundled_edits.remove(&parent_id);
                                 }
                                 if let Some(&parent_idx) = index_by_id.get(&parent_id) {
-                                    reapply_edits(
+                                    apply_winning_edit(
                                         &mut items[parent_idx],
-                                        standalone_edits
+                                        valid_edits
                                             .get(&parent_id)
                                             .map(Vec::as_slice)
                                             .unwrap_or(&[]),
-                                        bundled_edits.get(&parent_id),
-                                        &redacted_ids,
+                                        valid_bundled_edits.get(&parent_id),
                                     );
                                 }
                             }
@@ -849,24 +1158,23 @@ async fn aggregate_events(raw_events: Vec<TimelineEvent>, rules: &RoomVersionRul
                             }
                         }
                     } else if let Some(&idx) = index_by_id.get(&target_id) {
-                        items[idx].redact();
+                        items[idx].redact(Some(sender));
                     }
                 } else {
                     // Redacted redaction event: shown as redacted, matching default_event_filter.
+                    let deleter = extract_redacted_by(&raw);
                     let idx = items.len();
                     index_by_id.insert(event_id.clone(), idx);
-                    items.push(AggItem {
+                    let mut item = AggItem::new(
                         event_id,
                         sender,
                         timestamp,
                         raw,
                         encryption_info,
-                        kind: AggKind::Redacted,
-                        unedited_kind: None,
-                        in_reply_to: None,
-                        edited: false,
-                        reactions: Vec::new(),
-                    });
+                        AggKind::Redacted,
+                    );
+                    item.redacted_by = deleter;
+                    items.push(item);
                 }
             }
 
@@ -876,20 +1184,19 @@ async fn aggregate_events(raw_events: Vec<TimelineEvent>, rules: &RoomVersionRul
                 let Some(content) = msg_ev.original_content() else {
                     // Already redacted on the server: hide redacted reactions, show everything else.
                     if event_type != MessageLikeEventType::Reaction {
+                        let deleter = extract_redacted_by(&raw);
                         let idx = items.len();
                         index_by_id.insert(event_id.clone(), idx);
-                        items.push(AggItem {
+                        let mut item = AggItem::new(
                             event_id,
                             sender,
                             timestamp,
                             raw,
                             encryption_info,
-                            kind: AggKind::Redacted,
-                            unedited_kind: None,
-                            in_reply_to: None,
-                            edited: false,
-                            reactions: Vec::new(),
-                        });
+                            AggKind::Redacted,
+                        );
+                        item.redacted_by = deleter;
+                        items.push(item);
                     }
                     continue;
                 };
@@ -927,28 +1234,30 @@ async fn aggregate_events(raw_events: Vec<TimelineEvent>, rules: &RoomVersionRul
                     }) => {
                         let target_id = re.event_id;
                         if !redacted_ids.contains(&event_id) {
-                            agg_target
-                                .insert(event_id.clone(), (target_id.clone(), AggRefKind::Edit));
-                            let entry = standalone_edits.entry(target_id.clone()).or_default();
-                            if !entry.iter().any(|e| e.event_id == event_id) {
-                                entry.push(StoredEdit {
-                                    event_id,
-                                    timestamp,
-                                    kind: EditKind::RoomMessage(re.new_content),
-                                    raw,
-                                    encryption_info,
-                                });
-                            }
+                            let stored = StoredEdit {
+                                event_id: event_id.clone(),
+                                timestamp,
+                                kind: EditKind::RoomMessage(re.new_content),
+                                raw,
+                                encryption_info,
+                            };
                             if let Some(&idx) = index_by_id.get(&target_id) {
-                                reapply_edits(
-                                    &mut items[idx],
-                                    standalone_edits
-                                        .get(&target_id)
-                                        .map(Vec::as_slice)
-                                        .unwrap_or(&[]),
-                                    bundled_edits.get(&target_id),
-                                    &redacted_ids,
-                                );
+                                if !matches!(items[idx].kind, AggKind::Redacted)
+                                    && validate_edit(&items[idx], &stored)
+                                {
+                                    agg_target
+                                        .insert(event_id, (target_id.clone(), AggRefKind::Edit));
+                                    let entry = valid_edits.entry(target_id.clone()).or_default();
+                                    entry.push(stored);
+                                    apply_winning_edit(
+                                        &mut items[idx],
+                                        entry.as_slice(),
+                                        valid_bundled_edits.get(&target_id),
+                                    );
+                                }
+                            } else {
+                                agg_target.insert(event_id, (target_id.clone(), AggRefKind::Edit));
+                                pending_edits.entry(target_id).or_default().push(stored);
                             }
                         }
                     }
@@ -958,28 +1267,30 @@ async fn aggregate_events(raw_events: Vec<TimelineEvent>, rules: &RoomVersionRul
                     ) => {
                         let target_id = re.relates_to.event_id;
                         if !redacted_ids.contains(&event_id) {
-                            agg_target
-                                .insert(event_id.clone(), (target_id.clone(), AggRefKind::Edit));
-                            let entry = standalone_edits.entry(target_id.clone()).or_default();
-                            if !entry.iter().any(|e| e.event_id == event_id) {
-                                entry.push(StoredEdit {
-                                    event_id,
-                                    timestamp,
-                                    kind: EditKind::Poll(re.relates_to.new_content),
-                                    raw,
-                                    encryption_info,
-                                });
-                            }
+                            let stored = StoredEdit {
+                                event_id: event_id.clone(),
+                                timestamp,
+                                kind: EditKind::Poll(re.relates_to.new_content),
+                                raw,
+                                encryption_info,
+                            };
                             if let Some(&idx) = index_by_id.get(&target_id) {
-                                reapply_edits(
-                                    &mut items[idx],
-                                    standalone_edits
-                                        .get(&target_id)
-                                        .map(Vec::as_slice)
-                                        .unwrap_or(&[]),
-                                    bundled_edits.get(&target_id),
-                                    &redacted_ids,
-                                );
+                                if !matches!(items[idx].kind, AggKind::Redacted)
+                                    && validate_edit(&items[idx], &stored)
+                                {
+                                    agg_target
+                                        .insert(event_id, (target_id.clone(), AggRefKind::Edit));
+                                    let entry = valid_edits.entry(target_id.clone()).or_default();
+                                    entry.push(stored);
+                                    apply_winning_edit(
+                                        &mut items[idx],
+                                        entry.as_slice(),
+                                        valid_bundled_edits.get(&target_id),
+                                    );
+                                }
+                            } else {
+                                agg_target.insert(event_id, (target_id.clone(), AggRefKind::Edit));
+                                pending_edits.entry(target_id).or_default().push(stored);
                             }
                         }
                     }
@@ -1037,9 +1348,10 @@ async fn aggregate_events(raw_events: Vec<TimelineEvent>, rules: &RoomVersionRul
                         ) {
                             continue;
                         }
-                        let in_reply_to = extract_in_reply_to(
-                            msg.relates_to.clone().and_then(|r| r.try_into().ok()),
-                        );
+                        let rel: Option<RelationWithoutReplacement> =
+                            msg.relates_to.clone().and_then(|r| r.try_into().ok());
+                        let thread_root = extract_thread_root(rel.as_ref());
+                        let in_reply_to = extract_in_reply_to(rel);
                         let remove_fallback = if in_reply_to.is_some() {
                             RemoveReplyFallback::Yes
                         } else {
@@ -1048,83 +1360,118 @@ async fn aggregate_events(raw_events: Vec<TimelineEvent>, rules: &RoomVersionRul
                         msg.msgtype
                             .sanitize(HtmlSanitizerMode::Compat, remove_fallback);
 
-                        if let Some(bundled) =
-                            extract_bundled_room_edit(relations, &raw, unsigned_enc.as_ref())
-                        {
-                            agg_target
-                                .entry(bundled.event_id.clone())
-                                .or_insert((event_id.clone(), AggRefKind::Edit));
-                            bundled_edits.insert(event_id.clone(), bundled);
+                        if let Some(root_id) = thread_root {
+                            let reply_body = Some(msg.msgtype.body().to_owned());
+                            if let Some(&root_idx) = index_by_id.get(&root_id) {
+                                items[root_idx].record_thread_reply(sender.clone(), reply_body);
+                            } else {
+                                pending_threads
+                                    .entry(root_id)
+                                    .or_default()
+                                    .push((sender.clone(), reply_body));
+                            }
                         }
+
+                        let bundled =
+                            extract_bundled_room_edit(relations, &raw, unsigned_enc.as_ref());
+                        let bundled_thread = extract_bundled_thread_summary(&raw);
 
                         let idx = items.len();
                         index_by_id.insert(event_id.clone(), idx);
-                        let mut item = AggItem {
-                            event_id: event_id.clone(),
+                        let mut item = AggItem::new(
+                            event_id.clone(),
                             sender,
                             timestamp,
                             raw,
                             encryption_info,
-                            kind: AggKind::Message {
+                            AggKind::Message {
                                 msgtype: msg.msgtype,
                             },
-                            unedited_kind: None,
-                            in_reply_to,
-                            edited: false,
-                            reactions: Vec::new(),
-                        };
+                        );
+                        item.in_reply_to = in_reply_to;
+                        item.thread_summary = bundled_thread;
                         apply_pending_on_insert(
                             &mut item,
                             &event_id,
+                            bundled,
                             &redacted_ids,
+                            &redacted_by,
                             &reactions_by_target,
-                            &standalone_edits,
-                            &bundled_edits,
-                        );
+                            &mut pending_edits,
+                            &mut valid_edits,
+                            &mut valid_bundled_edits,
+                            &mut agg_target,
+                            &mut pending_threads,
+                            &mut validate_edit,
+                            yielder,
+                        )
+                        .await;
                         items.push(item);
                     }
 
                     AnyMessageLikeEventContent::Sticker(sticker) => {
-                        let in_reply_to = extract_in_reply_to(
-                            sticker.relates_to.clone().and_then(|r| r.try_into().ok()),
-                        );
+                        let rel: Option<RelationWithoutReplacement> =
+                            sticker.relates_to.clone().and_then(|r| r.try_into().ok());
+                        if let Some(root_id) = extract_thread_root(rel.as_ref()) {
+                            if let Some(&root_idx) = index_by_id.get(&root_id) {
+                                items[root_idx].record_thread_reply(sender.clone(), None);
+                            } else {
+                                pending_threads
+                                    .entry(root_id)
+                                    .or_default()
+                                    .push((sender.clone(), None));
+                            }
+                        }
+                        let in_reply_to = extract_in_reply_to(rel);
+                        let bundled_thread = extract_bundled_thread_summary(&raw);
                         let idx = items.len();
                         index_by_id.insert(event_id.clone(), idx);
-                        let mut item = AggItem {
-                            event_id: event_id.clone(),
+                        let mut item = AggItem::new(
+                            event_id.clone(),
                             sender,
                             timestamp,
                             raw,
                             encryption_info,
-                            kind: AggKind::Sticker(Box::new(sticker)),
-                            unedited_kind: None,
-                            in_reply_to,
-                            edited: false,
-                            reactions: Vec::new(),
-                        };
+                            AggKind::Sticker(Box::new(sticker)),
+                        );
+                        item.in_reply_to = in_reply_to;
+                        item.thread_summary = bundled_thread;
                         apply_pending_on_insert(
                             &mut item,
                             &event_id,
+                            None,
                             &redacted_ids,
+                            &redacted_by,
                             &reactions_by_target,
-                            &standalone_edits,
-                            &bundled_edits,
-                        );
+                            &mut pending_edits,
+                            &mut valid_edits,
+                            &mut valid_bundled_edits,
+                            &mut agg_target,
+                            &mut pending_threads,
+                            &mut validate_edit,
+                            yielder,
+                        )
+                        .await;
                         items.push(item);
                     }
 
                     AnyMessageLikeEventContent::UnstablePollStart(
                         UnstablePollStartEventContent::New(c),
                     ) => {
-                        let in_reply_to = extract_in_reply_to(c.relates_to);
-                        if let Some(bundled) =
-                            extract_bundled_poll_edit(relations, &raw, unsigned_enc.as_ref())
-                        {
-                            agg_target
-                                .entry(bundled.event_id.clone())
-                                .or_insert((event_id.clone(), AggRefKind::Edit));
-                            bundled_edits.insert(event_id.clone(), bundled);
+                        if let Some(root_id) = extract_thread_root(c.relates_to.as_ref()) {
+                            if let Some(&root_idx) = index_by_id.get(&root_id) {
+                                items[root_idx].record_thread_reply(sender.clone(), None);
+                            } else {
+                                pending_threads
+                                    .entry(root_id)
+                                    .or_default()
+                                    .push((sender.clone(), None));
+                            }
                         }
+                        let in_reply_to = extract_in_reply_to(c.relates_to);
+                        let bundled =
+                            extract_bundled_poll_edit(relations, &raw, unsigned_enc.as_ref());
+                        let bundled_thread = extract_bundled_thread_summary(&raw);
                         let mut poll = AggPoll::new(c.poll_start, c.text);
                         if let Some(resps) = pending_poll_responses.remove(&event_id) {
                             poll.responses.extend(resps);
@@ -1134,26 +1481,32 @@ async fn aggregate_events(raw_events: Vec<TimelineEvent>, rules: &RoomVersionRul
                         }
                         let idx = items.len();
                         index_by_id.insert(event_id.clone(), idx);
-                        let mut item = AggItem {
-                            event_id: event_id.clone(),
+                        let mut item = AggItem::new(
+                            event_id.clone(),
                             sender,
                             timestamp,
                             raw,
                             encryption_info,
-                            kind: AggKind::Poll(Box::new(poll)),
-                            unedited_kind: None,
-                            in_reply_to,
-                            edited: false,
-                            reactions: Vec::new(),
-                        };
+                            AggKind::Poll(Box::new(poll)),
+                        );
+                        item.in_reply_to = in_reply_to;
+                        item.thread_summary = bundled_thread;
                         apply_pending_on_insert(
                             &mut item,
                             &event_id,
+                            bundled,
                             &redacted_ids,
+                            &redacted_by,
                             &reactions_by_target,
-                            &standalone_edits,
-                            &bundled_edits,
-                        );
+                            &mut pending_edits,
+                            &mut valid_edits,
+                            &mut valid_bundled_edits,
+                            &mut agg_target,
+                            &mut pending_threads,
+                            &mut validate_edit,
+                            yielder,
+                        )
+                        .await;
                         items.push(item);
                     }
 
@@ -1161,20 +1514,16 @@ async fn aggregate_events(raw_events: Vec<TimelineEvent>, rules: &RoomVersionRul
                     | AnyMessageLikeEventContent::RtcNotification(_) => {
                         let idx = items.len();
                         index_by_id.insert(event_id.clone(), idx);
-                        let mut item = AggItem {
-                            event_id: event_id.clone(),
+                        let mut item = AggItem::new(
+                            event_id.clone(),
                             sender,
                             timestamp,
                             raw,
                             encryption_info,
-                            kind: AggKind::Call,
-                            unedited_kind: None,
-                            in_reply_to: None,
-                            edited: false,
-                            reactions: Vec::new(),
-                        };
+                            AggKind::Call,
+                        );
                         if redacted_ids.contains(&event_id) {
-                            item.redact();
+                            item.redact(redacted_by.get(&event_id).cloned());
                         }
                         items.push(item);
                     }
@@ -1182,26 +1531,30 @@ async fn aggregate_events(raw_events: Vec<TimelineEvent>, rules: &RoomVersionRul
                     AnyMessageLikeEventContent::RoomEncrypted(_) => {
                         let idx = items.len();
                         index_by_id.insert(event_id.clone(), idx);
-                        let mut item = AggItem {
-                            event_id: event_id.clone(),
+                        let mut item = AggItem::new(
+                            event_id.clone(),
                             sender,
                             timestamp,
                             raw,
                             encryption_info,
-                            kind: AggKind::UnsupportedMessage,
-                            unedited_kind: None,
-                            in_reply_to: None,
-                            edited: false,
-                            reactions: Vec::new(),
-                        };
+                            AggKind::UnsupportedMessage,
+                        );
                         apply_pending_on_insert(
                             &mut item,
                             &event_id,
+                            None,
                             &redacted_ids,
+                            &redacted_by,
                             &reactions_by_target,
-                            &standalone_edits,
-                            &bundled_edits,
-                        );
+                            &mut pending_edits,
+                            &mut valid_edits,
+                            &mut valid_bundled_edits,
+                            &mut agg_target,
+                            &mut pending_threads,
+                            &mut validate_edit,
+                            yielder,
+                        )
+                        .await;
                         items.push(item);
                     }
 
@@ -1243,25 +1596,25 @@ async fn aggregate_events(raw_events: Vec<TimelineEvent>, rules: &RoomVersionRul
                         };
                         let idx = items.len();
                         index_by_id.insert(event_id.clone(), idx);
-                        let mut item = AggItem {
-                            event_id: event_id.clone(),
+                        let mut item = AggItem::new(
+                            event_id.clone(),
                             sender,
                             timestamp,
                             raw,
                             encryption_info,
                             kind,
-                            unedited_kind: None,
-                            in_reply_to: None,
-                            edited: false,
-                            reactions: Vec::new(),
-                        };
+                        );
                         if redacted_ids.contains(&event_id) {
-                            item.redact();
+                            item.redact(redacted_by.get(&event_id).cloned());
                         }
                         items.push(item);
                     }
 
                     AnySyncStateEvent::BeaconInfo(beacon_ev) => {
+                        let deleter = match &beacon_ev {
+                            SyncStateEvent::Redacted(_) => extract_redacted_by(&raw),
+                            SyncStateEvent::Original(_) => None,
+                        };
                         let kind = match beacon_ev {
                             SyncStateEvent::Original(ev) if ev.content.live => {
                                 AggKind::UnsupportedMessage
@@ -1271,20 +1624,17 @@ async fn aggregate_events(raw_events: Vec<TimelineEvent>, rules: &RoomVersionRul
                         };
                         let idx = items.len();
                         index_by_id.insert(event_id.clone(), idx);
-                        let mut item = AggItem {
-                            event_id: event_id.clone(),
+                        let mut item = AggItem::new(
+                            event_id.clone(),
                             sender,
                             timestamp,
                             raw,
                             encryption_info,
                             kind,
-                            unedited_kind: None,
-                            in_reply_to: None,
-                            edited: false,
-                            reactions: Vec::new(),
-                        };
+                        );
+                        item.redacted_by = deleter;
                         if redacted_ids.contains(&event_id) {
-                            item.redact();
+                            item.redact(redacted_by.get(&event_id).cloned());
                         }
                         items.push(item);
                     }
@@ -1301,18 +1651,14 @@ async fn aggregate_events(raw_events: Vec<TimelineEvent>, rules: &RoomVersionRul
                         ) {
                             let idx = items.len();
                             index_by_id.insert(event_id.clone(), idx);
-                            items.push(AggItem {
+                            items.push(AggItem::new(
                                 event_id,
                                 sender,
                                 timestamp,
                                 raw,
                                 encryption_info,
-                                kind: AggKind::OtherState(et),
-                                unedited_kind: None,
-                                in_reply_to: None,
-                                edited: false,
-                                reactions: Vec::new(),
-                            });
+                                AggKind::OtherState(et),
+                            ));
                         }
                     }
                 }
@@ -1323,16 +1669,30 @@ async fn aggregate_events(raw_events: Vec<TimelineEvent>, rules: &RoomVersionRul
     Aggregated { items, index_by_id }
 }
 
-fn apply_pending_on_insert(
+#[allow(clippy::too_many_arguments)]
+async fn apply_pending_on_insert(
     item: &mut AggItem,
     event_id: &OwnedEventId,
+    bundled: Option<StoredEdit>,
     redacted_ids: &HashSet<OwnedEventId>,
+    redacted_by: &HashMap<OwnedEventId, OwnedUserId>,
     reactions_by_target: &HashMap<OwnedEventId, Vec<StoredReaction>>,
-    standalone_edits: &HashMap<OwnedEventId, Vec<StoredEdit>>,
-    bundled_edits: &HashMap<OwnedEventId, StoredEdit>,
+    pending_edits: &mut HashMap<OwnedEventId, Vec<StoredEdit>>,
+    valid_edits: &mut HashMap<OwnedEventId, Vec<StoredEdit>>,
+    valid_bundled_edits: &mut HashMap<OwnedEventId, StoredEdit>,
+    agg_target: &mut HashMap<OwnedEventId, (OwnedEventId, AggRefKind)>,
+    pending_threads: &mut HashMap<OwnedEventId, Vec<(OwnedUserId, Option<String>)>>,
+    validate_edit: &mut impl FnMut(&AggItem, &StoredEdit) -> bool,
+    yielder: &mut Yielder,
 ) {
+    if let Some(replies) = pending_threads.remove(event_id) {
+        for (replier, body) in replies {
+            item.record_thread_reply(replier, body);
+        }
+    }
     if redacted_ids.contains(event_id) {
-        item.redact();
+        pending_edits.remove(event_id);
+        item.redact(redacted_by.get(event_id).cloned());
         return;
     }
     if let Some(rxns) = reactions_by_target.get(event_id) {
@@ -1340,24 +1700,45 @@ fn apply_pending_on_insert(
             item.add_reaction(&r.key, &r.sender);
         }
     }
-    let edits = standalone_edits
-        .get(event_id)
-        .map(Vec::as_slice)
-        .unwrap_or(&[]);
-    let bundled = bundled_edits.get(event_id);
+    if let Some(pending) = pending_edits.remove(event_id) {
+        let mut accepted = Vec::new();
+        for (i, edit) in pending.into_iter().enumerate() {
+            if i > 0 && i.is_multiple_of(YIELD_CHECK_STRIDE) {
+                yielder.maybe_yield().await;
+            }
+            if !redacted_ids.contains(&edit.event_id) && validate_edit(item, &edit) {
+                accepted.push(edit);
+            }
+        }
+        if !accepted.is_empty() {
+            valid_edits
+                .entry(event_id.clone())
+                .or_default()
+                .extend(accepted);
+        }
+    }
+    if let Some(bundled) = bundled
+        && !redacted_ids.contains(&bundled.event_id)
+        && validate_edit(item, &bundled)
+    {
+        agg_target
+            .entry(bundled.event_id.clone())
+            .or_insert((event_id.clone(), AggRefKind::Edit));
+        valid_bundled_edits.insert(event_id.clone(), bundled);
+    }
+    let edits = valid_edits.get(event_id).map(Vec::as_slice).unwrap_or(&[]);
+    let bundled = valid_bundled_edits.get(event_id);
     if !edits.is_empty() || bundled.is_some() {
-        reapply_edits(item, edits, bundled, redacted_ids);
+        apply_winning_edit(item, edits, bundled);
     }
 }
 
-/// Resolves the winning valid edit (if any) for `item` from its standalone edits and
-/// optional bundled edit, reverting cleanly to `unedited_kind` when all edits are removed
-/// or invalid.
-fn reapply_edits(
+/// Applies the winning already-validated edit (if any) for `item` in O(1), reverting
+/// cleanly to `unedited_kind` when all edits were redacted.
+fn apply_winning_edit(
     item: &mut AggItem,
-    standalone: &[StoredEdit],
-    bundled: Option<&StoredEdit>,
-    redacted_ids: &HashSet<OwnedEventId>,
+    valid_standalone: &[StoredEdit],
+    valid_bundled: Option<&StoredEdit>,
 ) {
     if matches!(item.kind, AggKind::Redacted) {
         return;
@@ -1377,25 +1758,8 @@ fn reapply_edits(
         item.edited = false;
     }
 
-    let valid = |edit: &StoredEdit| -> bool {
-        if redacted_ids.contains(&edit.event_id) {
-            return false;
-        }
-        check_validity_of_replacement_events(
-            &item.raw,
-            item.encryption_info.as_deref(),
-            &edit.raw,
-            edit.encryption_info.as_deref(),
-        )
-        .is_ok()
-    };
-
-    let best_standalone = standalone.iter().rev().find(|e| valid(e));
-    let best_bundled = bundled
-        .filter(|b| !standalone.iter().any(|s| s.event_id == b.event_id))
-        .filter(|b| valid(b));
-
-    let winner = match (best_standalone, best_bundled) {
+    let best_standalone = valid_standalone.last();
+    let winner = match (best_standalone, valid_bundled) {
         (Some(s), Some(b)) => {
             if b.timestamp > s.timestamp {
                 Some(b)
@@ -1435,6 +1799,78 @@ fn reapply_edits(
     if applied {
         item.unedited_kind = Some(Box::new(orig_snapshot));
     }
+}
+
+fn extract_thread_root(relates_to: Option<&RelationWithoutReplacement>) -> Option<OwnedEventId> {
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "foreign ruma RelationWithoutReplacement"
+    )]
+    match relates_to? {
+        RelationWithoutReplacement::Thread(thread) => Some(thread.event_id.clone()),
+        _ => None,
+    }
+}
+
+fn extract_redacted_by(raw: &Raw<AnySyncTimelineEvent>) -> Option<OwnedUserId> {
+    #[derive(serde::Deserialize)]
+    struct Unsigned {
+        redacted_because: Option<Because>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Because {
+        sender: Option<OwnedUserId>,
+    }
+    raw.get_field::<Unsigned>("unsigned")
+        .ok()
+        .flatten()
+        .and_then(|u| u.redacted_because?.sender)
+}
+
+fn extract_bundled_thread_summary(raw: &Raw<AnySyncTimelineEvent>) -> Option<AggThreadSummary> {
+    #[derive(serde::Deserialize)]
+    struct Unsigned {
+        #[serde(rename = "m.relations")]
+        relations: Option<Relations>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Relations {
+        #[serde(rename = "m.thread")]
+        thread: Option<BundledThread>,
+    }
+    #[derive(serde::Deserialize)]
+    struct BundledThread {
+        #[serde(default)]
+        count: u32,
+        latest_event: Option<LatestEvent>,
+    }
+    #[derive(serde::Deserialize)]
+    struct LatestEvent {
+        sender: Option<OwnedUserId>,
+        content: Option<LatestContent>,
+    }
+    #[derive(serde::Deserialize)]
+    struct LatestContent {
+        body: Option<String>,
+    }
+    let bundled = raw
+        .get_field::<Unsigned>("unsigned")
+        .ok()
+        .flatten()?
+        .relations?
+        .thread?;
+    if bundled.count == 0 {
+        return None;
+    }
+    let (latest_sender, latest_body) = match bundled.latest_event {
+        Some(ev) => (ev.sender, ev.content.and_then(|c| c.body)),
+        None => (None, None),
+    };
+    Some(AggThreadSummary {
+        replies: bundled.count,
+        latest_sender,
+        latest_body,
+    })
 }
 
 fn extract_in_reply_to(relates_to: Option<RelationWithoutReplacement>) -> Option<OwnedEventId> {
@@ -1526,11 +1962,12 @@ async fn build_messages(
     own: &UserId,
     ignored: &HashSet<OwnedUserId>,
     now: &DateTime<Local>,
+    yielder: &mut Yielder,
 ) -> Vec<Message> {
     let mut messages = Vec::with_capacity(aggregated.items.len());
     for (idx, item) in aggregated.items.iter().enumerate() {
-        if idx > 0 && idx.is_multiple_of(YIELD_EVERY) {
-            maybe_yield().await;
+        if idx > 0 && idx.is_multiple_of(YIELD_CHECK_STRIDE) {
+            yielder.maybe_yield().await;
         }
         if let Some(message) = convert_agg_item(item, aggregated, profiles, own, ignored, now) {
             messages.push(message);
@@ -1628,6 +2065,37 @@ fn convert_agg_item(
                     message.reply_to = Some((String::new(), "an earlier message".to_owned()));
                 }
             }
+        }
+
+        if let Some(summary) = &item.thread_summary
+            && summary.replies > 0
+        {
+            let (latest, latest_sender) = if let Some(sender_id) = &summary.latest_sender
+                && !ignored.contains(sender_id)
+            {
+                let latest_profile = profile_details(profiles, sender_id);
+                let text = summary
+                    .latest_body
+                    .as_deref()
+                    .map(sanitize_line)
+                    .unwrap_or_else(|| "a message".to_owned());
+                (
+                    Some((
+                        sanitize_line(&convert::shown_name(&latest_profile, sender_id)),
+                        truncate(text.trim(), 60),
+                    )),
+                    Some(sender_id.to_string()),
+                )
+            } else {
+                (None, None)
+            };
+            message.thread = Some(ThreadSummary {
+                replies: summary.replies,
+                latest,
+                latest_sender,
+                unread: false,
+                demo_replies: Vec::new(),
+            });
         }
     }
 
@@ -1801,6 +2269,18 @@ fn convert_agg_item(
         AggKind::Redacted => {
             message.kind = MsgKind::Redacted;
             message.body = "Message deleted".to_owned();
+            message.deleted = Some(Deletion {
+                reason: None,
+                by: match item.redacted_by.as_ref() {
+                    Some(user) if user == &item.sender => DeletedBy::Sender,
+                    Some(user) if user == own => DeletedBy::Us,
+                    Some(user) => DeletedBy::Other {
+                        user_id: user.to_string(),
+                        name: sanitize_line(user.as_str()),
+                    },
+                    None => DeletedBy::Sender,
+                },
+            });
         }
 
         AggKind::UnableToDecrypt => {
@@ -2015,11 +2495,12 @@ mod tests {
         let ignored = HashSet::new();
         let profiles = HashMap::new();
         let now = Local::now();
+        let mut yielder = Yielder::new();
 
         // Empty room.
-        let agg = aggregate_events(Vec::new(), &rules()).await;
+        let agg = aggregate_events(Vec::new(), &rules(), &mut yielder).await;
         assert!(agg.items.is_empty());
-        let msgs = build_messages(&agg, &profiles, own, &ignored, &now).await;
+        let msgs = build_messages(&agg, &profiles, own, &ignored, &now, &mut yielder).await;
         let (md, count) = render_messages(msgs, &[], None, None);
         assert_eq!(count, 0);
         assert!(md.contains("No messages.\n"), "{md}");
@@ -2059,8 +2540,8 @@ mod tests {
                 "content": { "membership": "join", "displayname": "Bob" }
             })),
         ];
-        let agg = aggregate_events(events, &rules()).await;
-        let msgs = build_messages(&agg, &profiles, own, &ignored, &now).await;
+        let agg = aggregate_events(events, &rules(), &mut yielder).await;
+        let msgs = build_messages(&agg, &profiles, own, &ignored, &now, &mut yielder).await;
         assert_eq!(msgs.len(), 3);
         let (md, count) = render_messages(msgs, &[], None, None);
         assert_eq!(count, 3);
@@ -2075,6 +2556,7 @@ mod tests {
         let ignored = HashSet::new();
         let profiles = HashMap::new();
         let now = Local::now();
+        let mut yielder = Yielder::new();
 
         let events = vec![
             plain_ev(msg_json("$orig", "@alice:example.org", AT, "original text")),
@@ -2163,8 +2645,8 @@ mod tests {
             })),
         ];
 
-        let agg = aggregate_events(events, &rules()).await;
-        let msgs = build_messages(&agg, &profiles, own, &ignored, &now).await;
+        let agg = aggregate_events(events, &rules(), &mut yielder).await;
+        let msgs = build_messages(&agg, &profiles, own, &ignored, &now, &mut yielder).await;
         assert_eq!(msgs.len(), 3);
 
         assert_eq!(msgs[0].body, "edited original");
@@ -2184,11 +2666,72 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn wrong_sender_edit_flood_validates_linearly() {
+        let own = user_id!("@alice:example.org");
+        let ignored = HashSet::new();
+        let profiles = HashMap::new();
+        let now = Local::now();
+        let mut yielder = Yielder::new();
+
+        const FORGED: usize = 3_000;
+        let mut events = Vec::with_capacity(FORGED + 2);
+        events.push(plain_ev(msg_json(
+            "$orig",
+            "@alice:example.org",
+            AT,
+            "original",
+        )));
+        events.push(plain_ev(json!({
+            "type": "m.room.message",
+            "event_id": "$valid_edit",
+            "sender": "@alice:example.org",
+            "origin_server_ts": AT + 1,
+            "content": {
+                "msgtype": "m.text",
+                "body": "* winner",
+                "m.new_content": { "msgtype": "m.text", "body": "winner" },
+                "m.relates_to": { "rel_type": "m.replace", "event_id": "$orig" }
+            }
+        })));
+        for i in 0..FORGED {
+            events.push(plain_ev(json!({
+                "type": "m.room.message",
+                "event_id": format!("$forged_{i}"),
+                "sender": "@bob:example.org",
+                "origin_server_ts": AT + 2 + i as u64,
+                "content": {
+                    "msgtype": "m.text",
+                    "body": format!("* forged {i}"),
+                    "m.new_content": { "msgtype": "m.text", "body": format!("forged {i}") },
+                    "m.relates_to": { "rel_type": "m.replace", "event_id": "$orig" }
+                }
+            })));
+        }
+
+        let mut checks = 0usize;
+        let agg = aggregate_events_with(events, &rules(), &mut yielder, |orig, edit| {
+            checks += 1;
+            default_edit_valid(orig, edit)
+        })
+        .await;
+        assert_eq!(
+            checks,
+            FORGED + 1,
+            "each edit must be validated exactly once (linear), got {checks}"
+        );
+        let msgs = build_messages(&agg, &profiles, own, &ignored, &now, &mut yielder).await;
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0].body, "winner");
+        assert!(msgs[0].edited);
+    }
+
+    #[tokio::test]
     async fn redactions_of_messages_edits_and_duplicate_reactions() {
         let own = user_id!("@alice:example.org");
         let ignored = HashSet::new();
         let profiles = HashMap::new();
         let now = Local::now();
+        let mut yielder = Yielder::new();
 
         let events = vec![
             plain_ev(msg_json("$m1", "@alice:example.org", AT, "keep me")),
@@ -2282,7 +2825,7 @@ mod tests {
                     }
                 }
             })),
-            // Message $m2 with a reaction, then $m2 itself is redacted.
+            // Message $m2 with a reaction, then $m2 itself is redacted by Carol.
             plain_ev(msg_json("$m2", "@bob:example.org", AT + 500, "delete me")),
             plain_ev(json!({
                 "type": "m.reaction",
@@ -2294,15 +2837,15 @@ mod tests {
             plain_ev(json!({
                 "type": "m.room.redaction",
                 "event_id": "$red_m2",
-                "sender": "@bob:example.org",
+                "sender": "@carol:example.org",
                 "origin_server_ts": AT + 502,
                 "redacts": "$m2",
                 "content": { "redacts": "$m2" }
             })),
         ];
 
-        let agg = aggregate_events(events, &rules()).await;
-        let msgs = build_messages(&agg, &profiles, own, &ignored, &now).await;
+        let agg = aggregate_events(events, &rules(), &mut yielder).await;
+        let msgs = build_messages(&agg, &profiles, own, &ignored, &now, &mut yielder).await;
         assert_eq!(msgs.len(), 2);
 
         assert_eq!(msgs[0].body, "v1");
@@ -2314,6 +2857,13 @@ mod tests {
         assert_eq!(msgs[1].kind, MsgKind::Redacted);
         assert!(msgs[1].reactions.is_empty());
         assert!(!msgs[1].edited);
+        assert!(matches!(
+            &msgs[1].deleted,
+            Some(Deletion {
+                by: DeletedBy::Other { user_id, .. },
+                ..
+            }) if user_id == "@carol:example.org"
+        ));
     }
 
     #[tokio::test]
@@ -2324,6 +2874,33 @@ mod tests {
             .collect();
         let profiles = HashMap::new();
         let now = Local::now();
+        let mut yielder = Yielder::new();
+
+        // UTD event carrying a cleartext `m.relates_to` reply: must NOT gain a `↪` line.
+        let utd_reply_raw: Raw<AnySyncTimelineEvent> = serde_json::from_value(json!({
+            "type": "m.room.encrypted",
+            "event_id": "$secret_reply",
+            "sender": "@bob:example.org",
+            "origin_server_ts": AT + 5000,
+            "content": {
+                "algorithm": "m.megolm.v1.aes-sha2",
+                "ciphertext": "abc",
+                "sender_key": "key",
+                "device_id": "DEV",
+                "session_id": "sess",
+                "m.relates_to": { "m.in_reply_to": { "event_id": "$root" } }
+            }
+        }))
+        .unwrap();
+        let utd_reply = TimelineEvent::from_utd(
+            utd_reply_raw,
+            UnableToDecryptInfo {
+                session_id: Some("sess".to_owned()),
+                reason: UnableToDecryptReason::MissingMegolmSession {
+                    withheld_code: None,
+                },
+            },
+        );
 
         let events = vec![
             plain_ev(msg_json("$root", "@alice:example.org", AT, "thread root")),
@@ -2371,13 +2948,17 @@ mod tests {
                     "m.relates_to": { "m.in_reply_to": { "event_id": "$older_not_fetched" } }
                 }
             })),
-            utd_ev("$secret", "@bob:example.org", AT + 5000),
+            utd_reply,
         ];
 
-        let agg = aggregate_events(events, &rules()).await;
-        let msgs = build_messages(&agg, &profiles, own, &ignored, &now).await;
+        let agg = aggregate_events(events, &rules(), &mut yielder).await;
+        let msgs = build_messages(&agg, &profiles, own, &ignored, &now, &mut yielder).await;
         assert_eq!(msgs.len(), 5);
         assert_eq!(msgs[0].body, "thread root");
+        // Nit 3: root carries thread summary with latest replier for Namesakes.
+        let thread = msgs[0].thread.as_ref().expect("thread summary on root");
+        assert_eq!(thread.replies, 1);
+        assert_eq!(thread.latest_sender.as_deref(), Some("@bob:example.org"));
         assert_eq!(msgs[1].body, "inside thread");
         assert_eq!(
             msgs[1].reply_to,
@@ -2394,6 +2975,17 @@ mod tests {
             Some((String::new(), "an earlier message".to_owned()))
         );
         assert_eq!(msgs[4].kind, MsgKind::Undecryptable);
+        assert_eq!(msgs[4].reply_to, None);
+        assert_eq!(msgs[4].reply_event, None);
+        let (md, _) = render_messages(msgs, &[], None, None);
+        let utd_block = md
+            .split("\n\n")
+            .find(|block| block.contains("*(could not be decrypted)*"))
+            .expect("utd paragraph");
+        assert!(
+            !utd_block.contains('↪') && !utd_block.contains('>'),
+            "UTD reply must not gain a reply quote line:\n{utd_block}"
+        );
     }
 
     #[tokio::test]
@@ -2401,6 +2993,7 @@ mod tests {
         let r = rules();
         let day = 86_400_000u64;
         let since = AT - 7 * day;
+        let mut yielder = Yielder::new();
 
         // 1. Single forged old timestamp does NOT end paging before OLDEST (5) old events.
         let page1 = vec![
@@ -2428,10 +3021,11 @@ mod tests {
                 end: Some("t3".to_owned()),
             }),
         ]);
-        let (evs, cut) = page_backward_from(
+        let res = page_backward_from(
             &r,
             ARCHIVE_EVENTS,
             Some(since),
+            &mut yielder,
             |_| {},
             |_, _| {
                 let next = pages.lock().unwrap().remove(0);
@@ -2439,23 +3033,39 @@ mod tests {
             },
         )
         .await;
-        assert_eq!(cut, None);
-        assert_eq!(evs.len(), 3 + OLDEST);
+        assert_eq!(res.cut, None);
+        assert!(!res.first_page_failed);
+        assert_eq!(res.events.len(), 3 + OLDEST);
         // Reversed to oldest-first: $n3 is last.
-        assert_eq!(evs.last().unwrap().event_id().unwrap().as_str(), "$n3");
+        assert_eq!(
+            res.events.last().unwrap().event_id().unwrap().as_str(),
+            "$n3"
+        );
 
-        // 2. Reaching `most` with non-None `end` yields Cut::Limit.
-        let p = std::sync::Mutex::new(vec![Some(RawPage {
-            chunk: vec![
-                plain_ev(msg_json("$a", "@a:x", AT, "a")),
-                plain_ev(msg_json("$b", "@a:x", AT - 1, "b")),
-            ],
-            end: Some("more".to_owned()),
-        })]);
-        let (evs, cut) = page_backward_from(
+        // 2. Reaching `most` strictly trims to exact `most` newest counted events + Cut::Limit.
+        let p = std::sync::Mutex::new(vec![
+            Some(RawPage {
+                chunk: vec![
+                    plain_ev(msg_json("$m5", "@a:x", AT, "5")),
+                    plain_ev(msg_json("$m4", "@a:x", AT - 1, "4")),
+                    plain_ev(msg_json("$m3", "@a:x", AT - 2, "3")),
+                ],
+                end: Some("p2".to_owned()),
+            }),
+            Some(RawPage {
+                chunk: vec![
+                    plain_ev(msg_json("$m2", "@a:x", AT - 3, "2")),
+                    plain_ev(msg_json("$m1", "@a:x", AT - 4, "1")),
+                    plain_ev(msg_json("$m0", "@a:x", AT - 5, "0")),
+                ],
+                end: None,
+            }),
+        ]);
+        let res = page_backward_from(
             &r,
-            2,
+            4,
             None,
+            &mut yielder,
             |_| {},
             |_, _| {
                 let next = p.lock().unwrap().remove(0);
@@ -2463,10 +3073,18 @@ mod tests {
             },
         )
         .await;
-        assert_eq!(cut, Some(Cut::Limit));
-        assert_eq!(evs.len(), 2);
+        assert_eq!(res.cut, Some(Cut::Limit));
+        assert_eq!(res.events.len(), 4);
+        assert_eq!(
+            res.events.first().unwrap().event_id().unwrap().as_str(),
+            "$m2"
+        );
+        assert_eq!(
+            res.events.last().unwrap().event_id().unwrap().as_str(),
+            "$m5"
+        );
 
-        // 3. Failure yields Cut::LoadFailed while keeping already-loaded pages.
+        // 3. Failure on second page yields Cut::LoadFailed while keeping already-loaded pages.
         let p = std::sync::Mutex::new(vec![
             Some(RawPage {
                 chunk: vec![plain_ev(msg_json("$a", "@a:x", AT, "a"))],
@@ -2474,10 +3092,11 @@ mod tests {
             }),
             None,
         ]);
-        let (evs, cut) = page_backward_from(
+        let res = page_backward_from(
             &r,
             100,
             None,
+            &mut yielder,
             |_| {},
             |_, _| {
                 let next = p.lock().unwrap().remove(0);
@@ -2485,10 +3104,11 @@ mod tests {
             },
         )
         .await;
-        assert_eq!(cut, Some(Cut::LoadFailed));
-        assert_eq!(evs.len(), 1);
+        assert_eq!(res.cut, Some(Cut::LoadFailed));
+        assert!(!res.first_page_failed);
+        assert_eq!(res.events.len(), 1);
 
-        // 4. Stuck token (end == from) stops cleanly without Cut::LoadFailed.
+        // 4. Stuck token (end == from) yields Cut::LoadFailed rather than claiming complete.
         let p = std::sync::Mutex::new(vec![
             Some(RawPage {
                 chunk: vec![plain_ev(msg_json("$a", "@a:x", AT, "a"))],
@@ -2499,10 +3119,11 @@ mod tests {
                 end: Some("same".to_owned()),
             }),
         ]);
-        let (evs, cut) = page_backward_from(
+        let res = page_backward_from(
             &r,
             100,
             None,
+            &mut yielder,
             |_| {},
             |_, _| {
                 let next = p.lock().unwrap().remove(0);
@@ -2510,19 +3131,92 @@ mod tests {
             },
         )
         .await;
-        assert_eq!(cut, None);
+        assert_eq!(res.cut, Some(Cut::LoadFailed));
+        assert_eq!(res.events.len(), 1);
+
+        // 5. MAX_EMPTY_PAGES consecutive empty pages with changing tokens yields Cut::LoadFailed.
+        let mut empty_seq: Vec<Option<RawPage>> = (0..MAX_EMPTY_PAGES)
+            .map(|i| {
+                Some(RawPage {
+                    chunk: Vec::new(),
+                    end: Some(format!("tok_{i}")),
+                })
+            })
+            .collect();
+        empty_seq.insert(
+            0,
+            Some(RawPage {
+                chunk: vec![plain_ev(msg_json("$a", "@a:x", AT, "a"))],
+                end: Some("tok_start".to_owned()),
+            }),
+        );
+        let p = std::sync::Mutex::new(empty_seq);
+        let res = page_backward_from(
+            &r,
+            100,
+            None,
+            &mut yielder,
+            |_| {},
+            |_, _| {
+                let next = p.lock().unwrap().remove(0);
+                async move { next }
+            },
+        )
+        .await;
+        assert_eq!(res.cut, Some(Cut::LoadFailed));
+        assert_eq!(res.events.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn first_page_failure_falls_back_to_cached_or_errors_without_writing() {
+        let r = rules();
+        let mut yielder = Yielder::new();
+
+        // First page fails immediately.
+        let failed =
+            page_backward_from(&r, 100, None, &mut yielder, |_| {}, |_, _| async { None }).await;
+        assert!(failed.first_page_failed);
+        assert!(failed.events.is_empty());
+
+        // Case A: local cache has events -> falls back with Cut::LoadFailed.
+        let cached_ev = plain_ev(msg_json("$cached", "@a:x", AT, "from cache"));
+        let (evs, cut) =
+            resolve_fetched_or_cached(failed, || async { Ok((vec![cached_ev], None, 1)) })
+                .await
+                .expect("should fall back to cached events");
+        assert_eq!(cut, Some(Cut::LoadFailed));
         assert_eq!(evs.len(), 1);
+
+        // Case B: local cache is empty -> returns Err and leaves no file in target dir.
+        let failed2 =
+            page_backward_from(&r, 100, None, &mut yielder, |_| {}, |_, _| async { None }).await;
+        let dir = std::env::temp_dir().join(format!("mr-archive-m3-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = crate::files::NewFile::create(&dir, "room.md").unwrap();
+        let err = resolve_fetched_or_cached(failed2, || async { Ok((Vec::new(), None, 0)) })
+            .await
+            .expect_err("empty cache after first-page failure must error");
+        drop(file);
+        assert!(!err.to_string().is_empty());
+        assert_eq!(
+            std::fs::read_dir(&dir).unwrap().count(),
+            0,
+            "failed archive must leave no file on disk"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
     async fn dedup_keeps_first_position_and_prefers_decrypted_over_utd() {
+        let mut yielder = Yielder::new();
         let events = vec![
             utd_ev("$x", "@a:x", AT),
             plain_ev(msg_json("$y", "@a:x", AT + 1, "middle")),
             plain_ev(msg_json("$x", "@a:x", AT, "decrypted!")),
             utd_ev("$x", "@a:x", AT),
         ];
-        let deduped = dedup_raw_events(events);
+        let deduped = dedup_raw_events(events, &mut yielder).await;
         assert_eq!(deduped.len(), 2);
         assert_eq!(deduped[0].event_id().unwrap().as_str(), "$x");
         assert!(!deduped[0].kind.is_utd());
