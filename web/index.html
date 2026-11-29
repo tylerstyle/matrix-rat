@@ -21,13 +21,23 @@
     <meta name="color-scheme" content="dark light" />
     <meta id="theme-color-dark" name="theme-color" media="(prefers-color-scheme: dark)" content="#1f1f28" />
     <meta id="theme-color-light" name="theme-color" media="(prefers-color-scheme: light)" content="#e9e5da" />
-    <!-- A preview build's commit, shown in the top bar ("· preview 1a2b3c4"); written by
-         the build of a preview (step 21), empty in every other. -->
+    <!-- Build metadata filled in by tools/post_build.py: workspace version and commit,
+         UTC build time, and for preview builds (MATRIX_RAT_PREVIEW) the short commit
+         shown in the top bar ("· preview 1a2b3c4"). -->
+    <meta name="build" content="" />
+    <meta name="build-time" content="" />
     <meta name="preview" content="" />
     <title>matrix-rat</title>
-    <!-- No icon yet (step 21 renders them): an empty one, so the browser does not ask
-         the site for /favicon.ico. -->
-    <link rel="icon" href="data:," />
+    <!-- Home screen and tab icons (rendered once from assets/icon.svg and
+         assets/avatar.svg into web/assets/icons/) and the web app manifest written by
+         tools/post_build.py. -->
+    <link rel="manifest" href="manifest.webmanifest" />
+    <link rel="icon" type="image/png" sizes="192x192" href="icons/icon-192.png" />
+    <link rel="apple-touch-icon" sizes="180x180" href="icons/apple-touch-icon.png" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black" />
+    <meta name="apple-mobile-web-app-title" content="matrix-rat" />
     <!-- The bundled font (assets/fonts, DejaVu Sans Mono): loaded at once, since the grid
          waits for it. -->
     <link rel="preload" href="fonts/DejaVuSansMono.woff2" as="font" type="font/woff2" crossorigin />

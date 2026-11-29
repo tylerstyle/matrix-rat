@@ -59,3 +59,6 @@ jobs:
       # in scripts/check.sh.
       - name: cargo clippy for wasm32-unknown-unknown
         run: cargo clippy --target wasm32-unknown-unknown -p matrix-rat-engine -p matrix-rat-web --lib --locked -- -D warnings
+
+      - name: web build and publish tool tests
+        run: python3 -I -B web/tools/test_tools.py
