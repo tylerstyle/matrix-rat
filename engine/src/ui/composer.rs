@@ -1,14 +1,127 @@
 use ratatui::Frame;
 use ratatui::layout::{Position, Rect};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
 use super::hit::{Button, HitId};
 use crate::action::{Action, Pane};
 use crate::app::{App, ComposeMode};
 use crate::text::truncate;
-use crate::theme::Role;
+use crate::theme::{Role, Theme};
 
 const MAX_TEXT_ROWS: usize = 6;
+
+/// Glyph drawn centred in the phone Send block beside the message box (`U+27A4`, native
+/// 1-cell advance in the bundled DejaVu Sans Mono regular and bold fonts).
+pub const SEND_GLYPH: &str = "➤";
+/// Width of the phone Send block at `>= 36` columns.
+pub const SEND_BLOCK_WIDE: u16 = 7;
+/// Width of the phone Send block below `36` columns (never smaller).
+pub const SEND_BLOCK_NARROW: u16 = 5;
+/// Height of the phone Send block (matches a 1-row message box incl. borders; stays 3 rows
+/// tall and bottom-aligned when a multi-line draft grows the box).
+pub const SEND_BLOCK_HEIGHT: u16 = 3;
+const SEND_BLOCK_GAP: u16 = 1;
+const SEND_BLOCK_WIDE_MIN_COLS: u16 = 36;
+const COMPOSER_MIN_BOX_COLS: u16 = 6;
+
+/// Splits `area` into `(message_box, Some(send_block))` on the phone layout (`key_bar`),
+/// or `(area, None)` on terminal / desktop layouts (or degenerate widths).
+pub fn split_send_block(area: Rect, show_send_block: bool) -> (Rect, Option<Rect>) {
+    if !show_send_block || area.height < SEND_BLOCK_HEIGHT {
+        return (area, None);
+    }
+    let block_w = if area.width >= SEND_BLOCK_WIDE_MIN_COLS {
+        SEND_BLOCK_WIDE
+    } else {
+        SEND_BLOCK_NARROW
+    };
+    let reserve = block_w + SEND_BLOCK_GAP;
+    if area.width < reserve + COMPOSER_MIN_BOX_COLS {
+        return (area, None);
+    }
+    let box_w = area.width - reserve;
+    let box_rect = Rect::new(area.x, area.y, box_w, area.height);
+    let send_rect = Rect::new(
+        area.x + box_w + SEND_BLOCK_GAP,
+        area.bottom() - SEND_BLOCK_HEIGHT,
+        block_w,
+        SEND_BLOCK_HEIGHT,
+    );
+    (box_rect, Some(send_rect))
+}
+
+/// Width available to the composer box itself inside an `area_width`-column chat pane.
+pub fn box_width(area_width: u16, show_send_block: bool) -> u16 {
+    split_send_block(
+        Rect::new(0, 0, area_width, SEND_BLOCK_HEIGHT),
+        show_send_block,
+    )
+    .0
+    .width
+}
+
+/// Filled-rectangle style for the phone Send block: accent fill + on-accent bold glyph when
+/// enabled (`Role::Pill`), muted fill + legible glyph when disabled (never `fg == bg`,
+/// including `terminal`, 256-colour, and `NO_COLOR`).
+pub(super) fn send_block_style(theme: &Theme, enabled: bool) -> Style {
+    if enabled {
+        theme.style(Role::Pill)
+    } else if let Some(bg) = theme
+        .style(Role::MessageSelected)
+        .bg
+        .filter(|&c| c != Color::Reset)
+    {
+        if let Some(fg) = theme
+            .style(Role::Muted)
+            .fg
+            .filter(|&c| c != bg && c != Color::Reset)
+        {
+            Style::new().fg(fg).bg(bg)
+        } else {
+            let fg = theme
+                .style(Role::Text)
+                .fg
+                .filter(|&c| c != bg)
+                .unwrap_or(Color::Reset);
+            Style::new().fg(fg).bg(bg).add_modifier(Modifier::DIM)
+        }
+    } else if theme
+        .style(Role::MessageSelected)
+        .add_modifier
+        .contains(Modifier::REVERSED)
+    {
+        Style::new().add_modifier(Modifier::REVERSED | Modifier::DIM)
+    } else {
+        theme.style(Role::Muted).add_modifier(Modifier::DIM)
+    }
+}
+
+fn draw_send_block(frame: &mut Frame, app: &mut App, rect: Rect) {
+    let style = send_block_style(&app.theme, app.composer_submit_enabled());
+    let w = usize::from(rect.width);
+    let blank = " ".repeat(w);
+    let mid_row = rect.y + rect.height / 2;
+    let left_pad = w.saturating_sub(1) / 2;
+    let right_pad = w.saturating_sub(1 + left_pad);
+    let center = format!(
+        "{}{SEND_GLYPH}{}",
+        " ".repeat(left_pad),
+        " ".repeat(right_pad)
+    );
+    for y in rect.y..rect.bottom() {
+        let text = if y == mid_row {
+            center.as_str()
+        } else {
+            blank.as_str()
+        };
+        frame.render_widget(
+            Line::from(Span::styled(text, style)),
+            Rect::new(rect.x, y, rect.width, 1),
+        );
+    }
+    app.hits.add(rect, HitId::ComposerSend);
+}
 
 /// The symbols of the buttons at the right end of the composer's first row. They are
 /// named in this one place, so that a setting can offer another set later.
@@ -119,6 +232,11 @@ fn recording_line(app: &App, view: crate::app::RecordingView, width: usize) -> S
 }
 
 pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
+    let keybar = super::show_keybar(app, frame.area());
+    let (area, send_rect) = split_send_block(area, keybar);
+    if let Some(send_rect) = send_rect {
+        draw_send_block(frame, app, send_rect);
+    }
     let in_thread = app.thread_open();
     let title = if in_thread { "Thread reply" } else { "Message" };
     let block = super::pane_block(app, Pane::Composer, title);
@@ -252,17 +370,23 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
 
     if app.composer.is_empty() {
         let hint = if has_files && focused {
-            match app.keymap.label_in(
-                crate::keymap::Context::Composer,
-                crate::action::Action::Send,
-            ) {
-                Some(k) => format!("Add a caption, or press {k} to send"),
-                None => "Add a caption".to_owned(),
+            if keybar {
+                "Add a caption".to_owned()
+            } else {
+                match app.keymap.label_in(
+                    crate::keymap::Context::Composer,
+                    crate::action::Action::Send,
+                ) {
+                    Some(k) => format!("Add a caption, or press {k} to send"),
+                    None => "Add a caption".to_owned(),
+                }
             }
         } else if focused && in_thread {
             "Reply in thread…".to_owned()
         } else if focused {
             "Type a message…".to_owned()
+        } else if keybar {
+            "Tap to write".to_owned()
         } else {
             match app
                 .keymap
@@ -272,6 +396,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
                 None => "Click here to write".to_owned(),
             }
         };
+        let hint = truncate(&hint, text_area.width as usize);
         frame.render_widget(
             Line::from(Span::styled(hint, theme.style(Role::Placeholder))),
             text_area,
@@ -480,5 +605,81 @@ mod tests {
         let buffer = terminal.backend().buffer();
         assert!(!buffer.content().iter().any(|c| c.symbol().contains('\x1b')));
         assert!(app.images.cleanup_sequence(false).is_empty());
+    }
+
+    #[test]
+    fn send_block_and_disabled_paste_keep_contrast_across_every_theme_and_no_color() {
+        let check_style = |label: &str, style: Style| {
+            if let (Some(fg), Some(bg)) = (style.fg, style.bg)
+                && fg != Color::Reset
+                && bg != Color::Reset
+            {
+                assert_ne!(
+                    fg, bg,
+                    "{label}: foreground and background collapsed to {fg:?}"
+                );
+            }
+        };
+
+        let mut themes: Vec<(String, Theme)> = Vec::new();
+        for name in Theme::builtin_names() {
+            let base = Theme::builtin(&name).unwrap();
+            let mut c256 = base.clone();
+            c256.downgrade_to_256();
+            let mut no_color = base.clone();
+            no_color.strip_colors();
+            themes.push((name.clone(), base));
+            themes.push((format!("{name} (256)"), c256));
+            themes.push((format!("{name} (NO_COLOR)"), no_color));
+        }
+        // Custom theme where muted == surface_high == darkgray without a message_selected override.
+        let custom = Theme::parse(
+            "[palette]\nbg = \"black\"\nfg = \"white\"\nsurface = \"black\"\n\
+             surface_high = \"darkgray\"\nmuted = \"darkgray\"\nprimary = \"blue\"\n\
+             on_primary = \"white\"\n",
+            "same-gray",
+        )
+        .unwrap();
+        themes.push(("same-gray".to_owned(), custom));
+
+        for (label, theme) in &themes {
+            let enabled = send_block_style(theme, true);
+            let disabled = send_block_style(theme, false);
+            let paste_off = super::super::keybar::disabled_paste_style(theme);
+            check_style(&format!("{label} send enabled"), enabled);
+            check_style(&format!("{label} send disabled"), disabled);
+            check_style(&format!("{label} paste disabled"), paste_off);
+            assert_ne!(
+                enabled, disabled,
+                "{label}: enabled and disabled Send block must look distinct"
+            );
+            assert!(
+                paste_off.add_modifier.contains(Modifier::DIM),
+                "{label}: disabled Paste must be dimmed"
+            );
+        }
+
+        // Terminal theme and NO_COLOR keep REVERSED | DIM for disabled Send vs REVERSED | BOLD
+        // (or coloured Pill) for enabled Send.
+        let term = Theme::builtin("terminal").unwrap();
+        let term_dis = send_block_style(&term, false);
+        assert!(term_dis.add_modifier.contains(Modifier::REVERSED));
+        assert!(term_dis.add_modifier.contains(Modifier::DIM));
+
+        let mut nc = Theme::builtin("rat-dark").unwrap();
+        nc.strip_colors();
+        let nc_en = send_block_style(&nc, true);
+        let nc_dis = send_block_style(&nc, false);
+        assert!(
+            nc_en
+                .add_modifier
+                .contains(Modifier::REVERSED | Modifier::BOLD)
+        );
+        assert!(
+            nc_dis
+                .add_modifier
+                .contains(Modifier::REVERSED | Modifier::DIM)
+        );
+        assert!(!nc_dis.add_modifier.contains(Modifier::BOLD));
     }
 }

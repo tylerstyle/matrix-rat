@@ -31,4 +31,4 @@ expression: text
 "│                      │╭ 3 Message ──────────────────────────────────────────────────── A  alice ─╮"
 "│                      ││ Type a message…                                                    📎 🙂 │" Hidden by multi-width symbols: [(94, " "), (97, " ")]
 "╰──────────────────────╯╰──────────────────────────────────────────────────────────────────────────╯"
-" ◌ connecting…   This is the session you are using. Use Log out ( F1 help  F2 settings  F3 rat-dark "
+" This is the session you are using. Use Log out (in the settings) for it.                           "

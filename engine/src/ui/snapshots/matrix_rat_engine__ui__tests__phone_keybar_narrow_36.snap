@@ -17,8 +17,8 @@ expression: "render(&mut app, 36, 20)"
 "│  Shipping a TUI client on top of┃│"
 "│  it this week 🐀                ┃│" Hidden by multi-width symbols: [(17, " ")]
 "╰ carol is typing… ────────────────╯"
-"Esc Tab Ctrl Alt ← ↑ ↓ → ☰     Send" Hidden by multi-width symbols: [(26, " ")]
-"╭ 3 Message ───────────────────────╮"
-"│ Type a message…            📎 🙂 │" Hidden by multi-width symbols: [(30, " "), (33, " ")]
-"╰──────────────────────────────────╯"
+"Pst Esc Tab Ctrl Alt  ←  ↑  ↓  →   ≡"
+"╭ 3 Message ───────────────╮        "
+"│ Type a message…    📎 🙂 │    ➤   " Hidden by multi-width symbols: [(22, " "), (25, " ")]
+"╰──────────────────────────╯        "
 " ● demo data  ☰ rooms  F3 rat-dark " Hidden by multi-width symbols: [(15, " ")]

@@ -2199,6 +2199,23 @@ pub enum Modal {
     /// An archive of a room being asked for and written, or a summary of what is
     /// unread being made and shown.
     Collect(crate::app::collect::Popup),
+    /// Full text of a status-line toast that did not fit on one phone row.
+    Toast(ToastPopup),
+}
+
+/// Full text of a truncated status-line toast opened by tapping the phone status bar.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ToastPopup {
+    pub text: String,
+}
+
+/// Hand-written: toast text stays out of debug logs.
+impl std::fmt::Debug for ToastPopup {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ToastPopup")
+            .field("text_bytes", &self.text.len())
+            .finish()
+    }
 }
 
 /// Hand-written, so that a new kind of popup is added here by hand: each one holds
@@ -2236,6 +2253,7 @@ impl std::fmt::Debug for Modal {
             Self::Doctor(popup) => ("Doctor", popup),
             Self::Saved(popup) => ("Saved", popup),
             Self::Collect(popup) => ("Collect", popup),
+            Self::Toast(popup) => ("Toast", popup),
         };
         f.debug_tuple(name).field(popup).finish()
     }

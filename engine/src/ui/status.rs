@@ -9,22 +9,39 @@ use crate::keymap::Context;
 use crate::matrix::SyncStatus;
 use crate::model::FailedChange;
 use crate::notes::NoteKind;
-use crate::text::width;
+use crate::text::{truncate, width, wrap};
 use crate::theme::Role;
 
-pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
-    if area.width == 0 || area.height == 0 {
-        return;
-    }
-    let theme = &app.theme;
-    let status = theme.style(Role::Status);
-    let key = theme.style(Role::StatusKey);
+const OPEN_PILL: &str = " Open → ";
 
+/// Layout for a toast that does not fit alongside the status line's right-side buttons:
+/// the buttons (and left status prefix) give way so the toast gets the full width,
+/// wrapping to a second row if it still does not fit on one.
+struct FullWidthToast {
+    lines: Vec<String>,
+    /// Row index (`0` or `1`) where the `" Open → "` pill is placed, if any.
+    pill_row: Option<usize>,
+    /// Whether the toast text was truncated with `…` and should open a detail popup when tapped.
+    truncated: bool,
+}
+
+/// Layout for a status-line notice (verification/encryption alert, recording, DND, due
+/// reminder) that would be cut off by the right-side buttons.
+enum FullWidthNotice {
+    /// Right-side buttons give way so the left status prefix and notice fit uncut on one row.
+    WithPrefix,
+    /// Prefix also gives way so the notice gets the full status width and wraps up to two rows.
+    Wrapped {
+        mark: Option<(&'static str, Role)>,
+        text_role: Role,
+        lines: Vec<String>,
+        hit: Option<HitId>,
+    },
+}
+
+fn right_buttons(app: &App) -> [(Button, String, String); 3] {
     let key_or_empty = |action| app.keymap.label_for(action).unwrap_or("").to_owned();
-
-    // Right side: essential clickable buttons. Palette is placed only into leftover slack
-    // below so it never crowds toasts, security alerts, or context hints.
-    let buttons = [
+    [
         (
             Button::Help,
             key_or_empty(Action::ToggleHelp),
@@ -40,32 +57,405 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
             key_or_empty(Action::CycleTheme),
             app.theme.name.clone(),
         ),
-    ];
-    let mut right = area.right();
-    for (button, label, text) in buttons.iter().rev() {
+    ]
+}
+
+fn right_edge_after_buttons(area_width: u16, buttons: &[(Button, String, String); 3]) -> u16 {
+    let mut right = area_width;
+    for (_, label, text) in buttons.iter().rev() {
         let w = button_width(label, text);
-        if right < area.x + w + 20 {
+        if right < w + 20 {
             break;
         }
         right -= w;
-        draw_button(
-            frame,
-            &app.theme,
-            &mut app.hits,
-            Rect::new(right, area.y, w, 1),
-            (*button, label, text),
-        );
+    }
+    right
+}
+
+fn sync_label(app: &App) -> (&'static str, Role, &'static str) {
+    match &app.sync {
+        None => ("●", Role::StatusOk, "demo data"),
+        Some(SyncStatus::Synced) => ("●", Role::StatusOk, "synced"),
+        Some(SyncStatus::Connecting) => ("◌", Role::Muted, "connecting…"),
+        Some(SyncStatus::Offline) => ("○", Role::Error, "offline"),
+        Some(SyncStatus::Stopped) => ("○", Role::Muted, "stopped"),
+        Some(SyncStatus::Error(_)) => ("✕", Role::Error, "sync error"),
+    }
+}
+
+/// Estimates how many columns the left status prefix (connection dot/text, recording,
+/// DND, due reminders, verification notice) uses before a toast.
+fn prefix_width(app: &App, right: u16) -> usize {
+    let cols = prefix_before_verify(app, right);
+    let mut verify_spans = vec![Span::raw(" ".repeat(cols))];
+    let mut scratch_hits = super::hit::HitMap::default();
+    super::verify::status_hint(
+        &app.verify,
+        &app.modal,
+        &app.theme,
+        &mut scratch_hits,
+        Rect::new(0, 0, right, 1),
+        &mut verify_spans,
+    );
+    verify_spans.iter().map(|s| width(&s.content)).sum()
+}
+
+fn has_toast_room(app: &App) -> bool {
+    app.toast_room
+        .as_ref()
+        .is_some_and(|(room_id, _)| !room_id.is_empty())
+}
+
+/// Returns `Some(FullWidthToast)` when `app.toast` would be crowded or cut off alongside
+/// the right-side theme/settings/help buttons, giving the toast the whole status width
+/// (and up to two rows when needed).
+fn full_width_toast(app: &App, area_width: u16, max_rows: u16) -> Option<FullWidthToast> {
+    let (text, _) = app.toast.as_ref()?;
+    if area_width == 0 {
+        return None;
+    }
+    let buttons = right_buttons(app);
+    let right = right_edge_after_buttons(area_width, &buttons);
+    let prefix = prefix_width(app, right);
+    let toast_w = width(text) + 2;
+    let open_room = has_toast_room(app);
+    let pill_w = if open_room { width(OPEN_PILL) + 1 } else { 0 };
+    if prefix + toast_w + pill_w <= usize::from(right) {
+        return None;
+    }
+
+    let full = usize::from(area_width);
+    let pad = usize::from(full >= 3) * 2;
+    let inner_w = full.saturating_sub(pad).max(1);
+    let wrapped = wrap(text, inner_w);
+    let max_lines = usize::from(max_rows.clamp(1, 2));
+
+    if max_lines == 1 {
+        let pill_space = if open_room && full > pill_w + 4 {
+            pill_w
+        } else {
+            0
+        };
+        let line_budget = full.saturating_sub(pad + pill_space).max(1);
+        let line0 = truncate(text, line_budget);
+        let truncated = width(text) > line_budget;
+        let pill_row = (open_room && width(&line0) + pad + pill_w <= full).then_some(0);
+        return Some(FullWidthToast {
+            lines: vec![line0],
+            pill_row,
+            truncated,
+        });
+    }
+
+    if wrapped.len() <= 1 {
+        let line0 = wrapped.into_iter().next().unwrap_or_default();
+        if !open_room {
+            return Some(FullWidthToast {
+                lines: vec![line0],
+                pill_row: None,
+                truncated: false,
+            });
+        }
+        if width(&line0) + pad + pill_w <= full {
+            return Some(FullWidthToast {
+                lines: vec![line0],
+                pill_row: Some(0),
+                truncated: false,
+            });
+        }
+        return Some(FullWidthToast {
+            lines: vec![line0, String::new()],
+            pill_row: Some(1),
+            truncated: false,
+        });
+    }
+
+    let line0 = wrapped[0].clone();
+    let rest = wrapped[1..].join(" ");
+    let row1_pill_space = if open_room && full > pill_w + 4 {
+        pill_w
+    } else {
+        0
+    };
+    let line1_budget = full.saturating_sub(pad + row1_pill_space).max(1);
+    let line1 = truncate(&rest, line1_budget);
+    let truncated = width(&rest) > line1_budget;
+    let pill_row = (open_room && width(&line1) + pad + pill_w <= full).then_some(1);
+    Some(FullWidthToast {
+        lines: vec![line0, line1],
+        pill_row,
+        truncated,
+    })
+}
+
+/// Wraps `text` into at most `max_rows` (1 or 2) lines fitting inside `inner_w`.
+fn wrap_two_lines(text: &str, inner_w: usize, max_rows: u16) -> Vec<String> {
+    let max_lines = usize::from(max_rows.clamp(1, 2));
+    if max_lines == 1 {
+        return vec![truncate(text, inner_w)];
+    }
+    let wrapped = wrap(text, inner_w);
+    if wrapped.len() <= 1 {
+        return vec![wrapped.into_iter().next().unwrap_or_default()];
+    }
+    let line0 = wrapped[0].clone();
+    let rest = wrapped[1..].join(" ");
+    let line1 = truncate(&rest, inner_w);
+    vec![line0, line1]
+}
+
+/// Width of the left prefix before the verification notice (`sync`, `recording`, `DND`,
+/// `reminders due`) when constrained to `limit` columns.
+fn prefix_before_verify(app: &App, limit: u16) -> usize {
+    let (_, _, text) = sync_label(app);
+    let mut cols = 3 + width(text) + 2;
+    if let Some(recording) = app.recording() {
+        cols += width(&format!("● {}  ", crate::audio::clock(recording.elapsed)));
+    }
+    if app.do_not_disturb {
+        cols += width("do not disturb  ");
+    }
+    let due = app.reminders_due();
+    if due > 0 {
+        let long = if due == 1 {
+            "1 reminder due".to_owned()
+        } else {
+            format!("{due} reminders due")
+        };
+        let short = format!("{due} due");
+        if let Some(label) = [long, short]
+            .into_iter()
+            .find(|l| cols + width(l) + 2 <= usize::from(limit))
+        {
+            cols += width(&label) + 2;
+        }
+    }
+    cols
+}
+
+/// Returns `Some(FullWidthNotice)` when a status-line notice (verification/encryption
+/// hint, recording, DND, or due reminder) would be cut off by the right-side buttons,
+/// following the same rule as [`full_width_toast`]: buttons give way first, then the
+/// sync prefix too with wrapping up to two rows if it still does not fit on one.
+fn full_width_notice(app: &App, area_width: u16, max_rows: u16) -> Option<FullWidthNotice> {
+    if app.toast.is_some() || area_width == 0 {
+        return None;
+    }
+    let buttons = right_buttons(app);
+    let right = right_edge_after_buttons(area_width, &buttons);
+    let full = usize::from(area_width);
+    let inner_w = full.saturating_sub(usize::from(full >= 3) * 2).max(1);
+
+    if let Some(notice) = super::verify::status_notice(&app.verify, &app.modal) {
+        let needed_with_buttons = prefix_before_verify(app, right) + notice.short_width();
+        if needed_with_buttons <= usize::from(right) {
+            return None;
+        }
+        let needed_full = prefix_before_verify(app, area_width) + notice.short_width();
+        if needed_full <= full {
+            return Some(FullWidthNotice::WithPrefix);
+        }
+        let full_text = format!("{} {}", notice.mark, notice.short);
+        let lines = wrap_two_lines(&full_text, inner_w, max_rows);
+        return Some(FullWidthNotice::Wrapped {
+            mark: Some((notice.mark, notice.mark_role)),
+            text_role: Role::StatusKey,
+            lines,
+            hit: Some(HitId::Do(notice.action)),
+        });
+    }
+
+    let due = app.reminders_due();
+    let has_other = app.recording().is_some() || app.do_not_disturb || due > 0;
+    if !has_other {
+        return None;
+    }
+    let (_, _, sync_text) = sync_label(app);
+    let mut min_cols = 3 + width(sync_text) + 2;
+    if let Some(recording) = app.recording() {
+        min_cols += width(&format!("● {}  ", crate::audio::clock(recording.elapsed)));
+    }
+    if app.do_not_disturb {
+        min_cols += width("do not disturb  ");
+    }
+    if due > 0 {
+        min_cols += width(&format!("{due} due")) + 2;
+    }
+    let min_end = min_cols.saturating_sub(2);
+    if min_end <= usize::from(right) {
+        return None;
+    }
+    if min_end <= full {
+        return Some(FullWidthNotice::WithPrefix);
+    }
+    let mut parts = Vec::new();
+    if let Some(recording) = app.recording() {
+        parts.push(format!("● {}", crate::audio::clock(recording.elapsed)));
+    }
+    if app.do_not_disturb {
+        parts.push("do not disturb".to_owned());
+    }
+    if due > 0 {
+        parts.push(if due == 1 {
+            "1 reminder due".to_owned()
+        } else {
+            format!("{due} reminders due")
+        });
+    }
+    let lines = wrap_two_lines(&parts.join("  "), inner_w, max_rows);
+    Some(FullWidthNotice::Wrapped {
+        mark: None,
+        text_role: Role::Banner,
+        lines,
+        hit: (due > 0).then_some(HitId::ReminderDue),
+    })
+}
+
+/// How many rows the status bar needs at `(area_width, area_height)`: normally `1`, or `2`
+/// on desktop/terminal when a toast or status-line notice does not fit on one full row and
+/// wraps to a second row. On the phone layout (`app.key_bar`) the status line never grows,
+/// keeping the composer and Send thumb target stationary (overflowing toasts truncate with
+/// `…` and show the full text in a small popup when tapped).
+pub fn height(app: &App, area_width: u16, area_height: u16) -> u16 {
+    if app.key_bar || area_height < 5 {
+        return 1;
+    }
+    if let Some(layout) = full_width_toast(app, area_width, 2) {
+        return u16::try_from(layout.lines.len()).unwrap_or(1).clamp(1, 2);
+    }
+    match full_width_notice(app, area_width, 2) {
+        Some(FullWidthNotice::Wrapped { lines, .. }) => {
+            u16::try_from(lines.len()).unwrap_or(1).clamp(1, 2)
+        }
+        Some(FullWidthNotice::WithPrefix) | None => 1,
+    }
+}
+
+pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let theme = &app.theme;
+    let status = theme.style(Role::Status);
+    let key = theme.style(Role::StatusKey);
+
+    if let Some(layout) = full_width_toast(app, area.width, area.height) {
+        let toast_style = theme.style(Role::Toast);
+        let pad = area.width >= 3;
+        for (idx, line) in layout.lines.iter().enumerate() {
+            let y = area.y + idx as u16;
+            if y >= area.bottom() {
+                break;
+            }
+            let row_rect = Rect::new(area.x, y, area.width, 1);
+            let mut spans = Vec::new();
+            let mut used = 0u16;
+            if !line.is_empty() {
+                let text = if pad {
+                    format!(" {line} ")
+                } else {
+                    line.clone()
+                };
+                used = width(&text) as u16;
+                spans.push(Span::styled(text, toast_style));
+                if layout.truncated && used > 0 {
+                    let hit_w = used.min(area.width);
+                    app.hits
+                        .add(Rect::new(area.x, y, hit_w, 1), HitId::ToastDetails);
+                }
+            }
+            if layout.pill_row == Some(idx) {
+                let gap = u16::from(used > 0);
+                let pill_x = area.x + used + gap;
+                let pill_w = width(OPEN_PILL) as u16;
+                if pill_x + pill_w <= area.right() {
+                    if gap > 0 {
+                        spans.push(Span::raw(" "));
+                    }
+                    let pill_style = theme
+                        .style(Role::Pill)
+                        .add_modifier(ratatui::style::Modifier::BOLD);
+                    spans.push(Span::styled(OPEN_PILL, pill_style));
+                    app.hits.add(Rect::new(pill_x, y, pill_w, 1), HitId::Toast);
+                }
+            }
+            frame.render_widget(Line::from(spans), row_rect);
+        }
+        return;
+    }
+
+    let notice_layout = full_width_notice(app, area.width, area.height);
+    if let Some(FullWidthNotice::Wrapped {
+        mark,
+        text_role,
+        lines,
+        hit,
+    }) = notice_layout
+    {
+        let pad = area.width >= 3;
+        let text_style = theme.style(text_role);
+        for (idx, line) in lines.iter().enumerate() {
+            let y = area.y + idx as u16;
+            if y >= area.bottom() {
+                break;
+            }
+            let row_rect = Rect::new(area.x, y, area.width, 1);
+            let mut spans = Vec::new();
+            let start_x = if pad {
+                spans.push(Span::styled(" ", status));
+                area.x + 1
+            } else {
+                area.x
+            };
+            let line_w = width(line) as u16;
+            if idx == 0
+                && let Some((mark_str, mark_role)) = mark
+                && let Some(rest) = line.strip_prefix(mark_str)
+            {
+                spans.push(Span::styled(mark_str.to_owned(), theme.style(mark_role)));
+                if !rest.is_empty() {
+                    spans.push(Span::styled(rest.to_owned(), text_style));
+                }
+            } else if !line.is_empty() {
+                spans.push(Span::styled(line.clone(), text_style));
+            }
+            frame.render_widget(Line::from(spans), row_rect);
+            if let Some(hit_id) = hit
+                && line_w > 0
+            {
+                let hit_w = line_w.min(area.right().saturating_sub(start_x));
+                if hit_w > 0 {
+                    app.hits.add(Rect::new(start_x, y, hit_w, 1), hit_id);
+                }
+            }
+        }
+        return;
+    }
+    let notice_full_row = matches!(notice_layout, Some(FullWidthNotice::WithPrefix));
+
+    // Right side: essential clickable buttons. Palette is placed only into leftover slack
+    // below so it never crowds toasts, security alerts, or context hints.
+    let mut right = area.right();
+    if !notice_full_row {
+        let buttons = right_buttons(app);
+        for (button, label, text) in buttons.iter().rev() {
+            let w = button_width(label, text);
+            if right < area.x + w + 20 {
+                break;
+            }
+            right -= w;
+            draw_button(
+                frame,
+                &app.theme,
+                &mut app.hits,
+                Rect::new(right, area.y, w, 1),
+                (*button, label, text),
+            );
+        }
     }
 
     // Left side: connection state, then a toast, or hints for the focused pane.
-    let (dot, dot_role, text) = match &app.sync {
-        None => ("●", Role::StatusOk, "demo data".to_owned()),
-        Some(SyncStatus::Synced) => ("●", Role::StatusOk, "synced".to_owned()),
-        Some(SyncStatus::Connecting) => ("◌", Role::Muted, "connecting…".to_owned()),
-        Some(SyncStatus::Offline) => ("○", Role::Error, "offline".to_owned()),
-        Some(SyncStatus::Stopped) => ("○", Role::Muted, "stopped".to_owned()),
-        Some(SyncStatus::Error(_)) => ("✕", Role::Error, "sync error".to_owned()),
-    };
+    let (dot, dot_role, text) = sync_label(app);
     let mut spans = vec![
         Span::styled(format!(" {dot} "), theme.style(dot_role)),
         Span::styled(format!("{text}  "), status),
@@ -125,7 +515,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
                     .add(Rect::new(pill_x, area.y, pill_w, 1), HitId::Toast);
             }
         }
-    } else {
+    } else if !notice_full_row {
         use Action as A;
         let mut hints: Vec<(String, &str, Option<Action>)> = Vec::new();
         if super::one_pane(app, app.screen.width) && app.focus != Pane::Sidebar {

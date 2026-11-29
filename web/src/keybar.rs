@@ -218,7 +218,7 @@ mod tests {
     }
 
     #[test]
-    fn palette_and_submit_emit_shell_commands_and_clear_latched_not_locked() {
+    fn palette_and_paste_emit_shell_commands_and_clear_latched_not_locked() {
         let mut latch = ModifierLatch::default();
         latch.press_bar(BarKey::Ctrl);
         latch.press_bar(BarKey::Alt);
@@ -232,8 +232,8 @@ mod tests {
 
         latch.press_bar(BarKey::Ctrl);
         assert_eq!(
-            latch.press_bar(BarKey::Submit),
-            Some(InputEvent::Shell(ShellCommand::Submit))
+            latch.press_bar(BarKey::Paste),
+            Some(InputEvent::Shell(ShellCommand::Paste))
         );
         assert_eq!(latch.ctrl, LatchState::Off);
         assert_eq!(latch.alt, LatchState::Locked);

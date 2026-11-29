@@ -916,12 +916,15 @@ mod tests {
         assert!(toast(&app).starts_with("The recording still runs"));
         assert_eq!(app.mic_button(), Mic::Recording);
 
-        // Even with an empty composer, Submit stays enabled while recording runs so
-        // tapping Send shows the same toast Enter does (L4).
+        // While a recording runs (even with draft text or empty composer), Submit / the
+        // phone Send block stays dimmed and inert so it only lights up when a tap sends.
+        assert!(!app.text_focus().unwrap().submit_enabled());
         app.composer.take();
-        assert!(app.text_focus().unwrap().submit_enabled());
+        assert!(!app.text_focus().unwrap().submit_enabled());
+        app.toast = None;
         app.on_event(InputEvent::Shell(crate::input::ShellCommand::Submit));
-        assert!(toast(&app).starts_with("The recording still runs"));
+        assert_eq!(app.messages().len(), before);
+        assert!(app.toast.is_none());
     }
 
     #[test]
@@ -1970,5 +1973,53 @@ mod tests {
         let _path = done(&mut app, &dir, 4);
         app.open_thread(msg_idx);
         assert_eq!(app.composer.text(), "thread caption");
+    }
+
+    #[test]
+    fn composer_submit_is_disabled_while_recording_starts_runs_or_saves() {
+        let dir = Bin::new("voice-submit-disabled", &[]);
+        let mut app = offered();
+        app.set_key_bar(true);
+        // Empty composer: disabled.
+        assert!(!app.composer_submit_enabled());
+        // With draft text: enabled before recording starts.
+        app.composer.set_text("hello");
+        assert!(app.composer_submit_enabled());
+
+        // Starting phase: disabled (Enter / Send block would refuse to send).
+        app.perform(Action::RecordVoice);
+        assert!(
+            matches!(
+                app.recording_here().map(|v| v.phase),
+                Some(TakePhase::Starting)
+            ),
+            "expected Starting phase"
+        );
+        assert!(!app.composer_submit_enabled());
+        assert!(!app.composer_send_available());
+
+        // Running phase: disabled (with and without draft text).
+        let _req = recording(&mut app);
+        assert_eq!(
+            app.recording_here().map(|v| v.phase),
+            Some(TakePhase::Running)
+        );
+        assert!(!app.composer_submit_enabled());
+        app.composer.set_text("");
+        assert!(!app.composer_submit_enabled());
+
+        // Saving phase: still disabled until encoding finishes.
+        app.perform(Action::RecordVoice);
+        assert_eq!(
+            app.recording_here().map(|v| v.phase),
+            Some(TakePhase::Saving)
+        );
+        assert!(!app.composer_submit_enabled());
+
+        // Once the recording finishes and attaches as a file, Send lights up again.
+        let _path = done(&mut app, &dir, 3);
+        assert!(app.recording_here().is_none());
+        assert!(app.composer_submit_enabled());
+        assert!(app.composer_send_available());
     }
 }
