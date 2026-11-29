@@ -371,7 +371,11 @@ a short feature list. From the test build, with what the review added:
     if `mr.oauth.pending` still holds its state, and keeps its client id.
   - The worker makes the PKCE verifier (S256), a state and the device id, keeps them in
     `sessionStorage` (`mr.oauth.pending`, with the homeserver as typed, for the login
-    screen if the login does not finish; never in an address), and asks `App` to
+    screen if the login does not finish; never in an address) and a copy in `localStorage`
+    by the state (`mr.oauth.under_way`: Chrome's back-forward cache can give the page that
+    comes back a stale `sessionStorage`, so the answer finds its login by its state; a copy
+    waits half an hour at most, a login taken or given up stays there as a mark without
+    its secrets for as long, and a logout marks them all), and asks `App` to
     `Navigate` (only while the login is under way: one given up with Esc does not leave the
     page). Back on the page, the shell gives the answer's address to the worker and cleans
     the address bar (`history.replaceState`; `<meta name="referrer" content="no-referrer">`

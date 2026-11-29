@@ -1,6 +1,7 @@
 //! Where the browser's session keeps what it keeps: the page's `localStorage` (the
-//! record, the passphrase, the client ids) and its `sessionStorage` (a login by the
-//! browser under way, this tab only). Behind a small trait, so that what is read and
+//! record, the passphrase, the client ids, and copies of a login by the browser under
+//! way, by its state) and its `sessionStorage` (a login by the browser under way, this
+//! tab only). Behind a small trait, so that what is read and
 //! written there is tested natively over a map.
 
 /// The browser refused to keep a value (storage full or turned off).
