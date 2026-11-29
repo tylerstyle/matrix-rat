@@ -14,6 +14,7 @@
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { deflateSync } from "node:zlib";
 
 const [pageUrl, debugPort, shotsArg, sessionUrl] = process.argv.slice(2);
 const shots = shotsArg || "";
@@ -155,7 +156,7 @@ const workers = new Set();
 const versionStates = new Map();
 const workerLog = [];
 // SMOKE_ONLY=<part>: only that part (plain, leftovers, demo, touch, keybar, viewport,
-// field, framed, scheme, session, leftovers-live, links, files, download, worker).
+// field, framed, scheme, session, leftovers-live, avatars, links, files, download, worker).
 const only = process.env.SMOKE_ONLY || null;
 const part = (name) => !only || only === name;
 function send(method, params = {}, sessionId) {
@@ -2065,6 +2066,535 @@ if (sessionUrl && part("leftovers-live")) {
     loggedOutOnServer,
     `before=${beforeWhoami?.status ?? "-"}, after=${afterWhoami?.status ?? "-"} ${afterWhoamiJson?.errcode ?? ""}`);
   await leftoverPage.close();
+}
+
+// --- 5a-2. Browser picture avatars (Task 130): live dev homeserver ------------------
+
+if (sessionUrl && part("avatars")) {
+  const homeserver = new URL(sessionUrl).origin;
+  const crcTable = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+    crcTable[n] = c >>> 0;
+  }
+  const crc32 = (buf) => {
+    let c = 0xffffffff;
+    for (const b of buf) c = crcTable[(c ^ b) & 0xff] ^ (c >>> 8);
+    return (c ^ 0xffffffff) >>> 0;
+  };
+  const pngChunk = (type, data) => {
+    const t = Buffer.from(type, "ascii");
+    const len = Buffer.alloc(4);
+    len.writeUInt32BE(data.length, 0);
+    const body = Buffer.concat([t, data]);
+    const crc = Buffer.alloc(4);
+    crc.writeUInt32BE(crc32(body), 0);
+    return Buffer.concat([len, body, crc]);
+  };
+  const makePng = (w, h, fill, border) => {
+    const raw = Buffer.alloc((w * 4 + 1) * h);
+    for (let y = 0; y < h; y++) {
+      const row = y * (w * 4 + 1);
+      raw[row] = 0;
+      for (let x = 0; x < w; x++) {
+        const edge = x < 8 || y < 8 || x >= w - 8 || y >= h - 8;
+        const [r, g, b, a] = edge ? border : fill;
+        const p = row + 1 + x * 4;
+        raw[p] = r; raw[p + 1] = g; raw[p + 2] = b; raw[p + 3] = a;
+      }
+    }
+    const ihdr = Buffer.alloc(13);
+    ihdr.writeUInt32BE(w, 0);
+    ihdr.writeUInt32BE(h, 4);
+    ihdr[8] = 8; ihdr[9] = 6; // 8-bit RGBA
+    return Buffer.concat([
+      Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+      pngChunk("IHDR", ihdr),
+      pngChunk("IDAT", deflateSync(raw)),
+      pngChunk("IEND", Buffer.alloc(0)),
+    ]);
+  };
+  const cs = async (method, path, token, body, contentType = "application/json") => {
+    const headers = {};
+    if (token) headers.Authorization = `Bearer ${token}`;
+    if (body !== undefined) headers["Content-Type"] = contentType;
+    const res = await fetch(`${homeserver}${path}`, {
+      method,
+      headers,
+      body: body === undefined ? undefined : (Buffer.isBuffer(body) ? body : JSON.stringify(body)),
+    });
+    const json = await res.json().catch(() => null);
+    return { ok: res.ok, status: res.status, json };
+  };
+  const csLogin = async (user, password) => {
+    secret(password);
+    const r = await cs("POST", "/_matrix/client/v3/login", null, {
+      type: "m.login.password",
+      identifier: { type: "m.id.user", user },
+      password,
+      initial_device_display_name: "smoke avatars setup",
+    });
+    if (r.json?.access_token) secret(r.json.access_token);
+    if (r.json?.device_id) secrets.push(r.json.device_id);
+    return r.json;
+  };
+  const csUpload = async (token, name, bytes) => {
+    const r = await cs(
+      "POST",
+      `/_matrix/media/v3/upload?filename=${encodeURIComponent(name)}`,
+      token,
+      bytes,
+      "image/png",
+    );
+    return r.json?.content_uri ?? null;
+  };
+
+  let aliceAuth = null;
+  let bobAuth = null;
+  let prevAliceAvatar = null;
+  let prevBobAvatar = null;
+  let prevDirect = null;
+  const createdRooms = [];
+  const avPage = await Page.open("avatars", sessionUrl, 1280, 800, "dark");
+  await avPage.cmd("Emulation.setDeviceMetricsOverride", {
+    width: 1280,
+    height: 800,
+    deviceScaleFactor: 2,
+    mobile: false,
+  });
+
+  try {
+    aliceAuth = await csLogin("alice", "alicepass");
+    bobAuth = await csLogin("bob", "bobpass");
+    const aliceToken = aliceAuth?.access_token;
+    const bobToken = bobAuth?.access_token;
+    const aliceId = aliceAuth?.user_id;
+    const bobId = bobAuth?.user_id;
+    if (aliceId) secrets.push(aliceId);
+    if (bobId) secrets.push(bobId);
+
+    prevAliceAvatar = (await cs("GET", `/_matrix/client/v3/profile/${encodeURIComponent(aliceId)}/avatar_url`, aliceToken)).json?.avatar_url ?? null;
+    prevBobAvatar = (await cs("GET", `/_matrix/client/v3/profile/${encodeURIComponent(bobId)}/avatar_url`, bobToken)).json?.avatar_url ?? null;
+    prevDirect = (await cs("GET", `/_matrix/client/v3/user/${encodeURIComponent(bobId)}/account_data/m.direct`, bobToken)).json ?? {};
+
+    const roomPng = makePng(96, 96, [32, 104, 224, 255], [240, 200, 64, 255]);
+    const alicePng = makePng(96, 96, [224, 48, 84, 255], [248, 240, 220, 255]);
+    const bobPng = makePng(96, 96, [24, 168, 144, 255], [200, 248, 236, 255]);
+    const photoPng = makePng(120, 80, [224, 132, 48, 255], [48, 64, 128, 255]);
+
+    const roomMxc = await csUpload(bobToken, "room-avatar.png", roomPng);
+    const aliceMxc = await csUpload(aliceToken, "alice-avatar.png", alicePng);
+    const bobMxc = await csUpload(bobToken, "bob-avatar.png", bobPng);
+    const photoMxc = await csUpload(bobToken, "photo.png", photoPng);
+
+    await cs("PUT", `/_matrix/client/v3/profile/${encodeURIComponent(aliceId)}/avatar_url`, aliceToken, { avatar_url: aliceMxc });
+    await cs("PUT", `/_matrix/client/v3/profile/${encodeURIComponent(bobId)}/avatar_url`, bobToken, { avatar_url: bobMxc });
+
+    // Create filler rooms first so bob's sidebar overflows and scrolls smoothly.
+    for (let i = 1; i <= 10; i++) {
+      const r = await cs("POST", "/_matrix/client/v3/createRoom", bobToken, {
+        name: `Scroll Filler ${String(i).padStart(2, "0")}`,
+        preset: "private_chat",
+      });
+      if (r.json?.room_id) createdRooms.push(r.json.room_id);
+    }
+
+    // Create a direct chat with alice so alice appears in bob's People list with her user avatar.
+    const dmRoom = await cs("POST", "/_matrix/client/v3/createRoom", bobToken, {
+      is_direct: true,
+      preset: "trusted_private_chat",
+      invite: [aliceId],
+    });
+    const dmRoomId = dmRoom.json?.room_id;
+    if (dmRoomId) {
+      createdRooms.push(dmRoomId);
+      await cs("POST", `/_matrix/client/v3/rooms/${encodeURIComponent(dmRoomId)}/join`, aliceToken, {});
+      const nextDirect = { ...prevDirect, [aliceId]: [...(prevDirect[aliceId] ?? []), dmRoomId] };
+      await cs("PUT", `/_matrix/client/v3/user/${encodeURIComponent(bobId)}/account_data/m.direct`, bobToken, nextDirect);
+    }
+
+    // Create "Avatar Room" (as bob) with room avatar + one image message (for viewer check).
+    const avRoom = await cs("POST", "/_matrix/client/v3/createRoom", bobToken, {
+      name: "Avatar Room",
+      preset: "private_chat",
+      initial_state: [{ type: "m.room.avatar", state_key: "", content: { url: roomMxc } }],
+    });
+    const avRoomId = avRoom.json?.room_id;
+    if (avRoomId) {
+      createdRooms.push(avRoomId);
+      await cs("PUT", `/_matrix/client/v3/rooms/${encodeURIComponent(avRoomId)}/send/m.room.message/av-photo-1`, bobToken, {
+        msgtype: "m.image",
+        body: "photo.png",
+        url: photoMxc,
+        info: { mimetype: "image/png", w: 120, h: 80, size: photoPng.length },
+      });
+    }
+
+    // Log in as bob in the browser (bob has far fewer pending invites than alice on the
+    // shared dev homeserver so sync settles in a single pass).
+    await avPage.waitText("Log in to Matrix", 60000);
+    await avPage.clearField();
+    await avPage.type(homeserver);
+    await avPage.key("Tab", "Tab", 9);
+    await avPage.type("bob");
+    await avPage.key("Tab", "Tab", 9);
+    await avPage.type("bobpass");
+    await avPage.key("Enter", "Enter", 13);
+
+    const syncedAv = await avPage.waitFor(
+      (t) => t.includes("● synced") && !t.includes("Log in to Matrix") && !t.includes("Re-authenticate"),
+      "synced session for avatars",
+      60000,
+    );
+    const avSess = await avPage.eval(`(() => {
+      let r = null; try { r = JSON.parse(localStorage.getItem('mr.session')); } catch (e) {}
+      return { r, p: localStorage.getItem('mr.passphrase') };
+    })()`);
+    if (avSess?.r) {
+      secret(avSess.r.store, avSess.r.tokens?.access, avSess.r.tokens?.refresh);
+      secrets.push(avSess.r.user, avSess.r.device);
+    }
+    if (avSess?.p) secret(avSess.p);
+
+    // Jump to the bottom of the sidebar with Alt-1 + End so `sidebar.cursor` sits on the
+    // Rooms/People sections and both `aliceName` (People) and `Avatar Room` (Rooms) are in view.
+    const sidebarPoint = await avPage.eval(`(() => {
+      const r = document.getElementById('term').getBoundingClientRect();
+      return [r.left + 80, r.top + r.height * 0.5];
+    })()`);
+    const readSidebarText = () => avPage.eval(`(() => {
+      const g = ${GRID};
+      if (!g) return "";
+      return [...g.children].map((pre) => (pre.textContent || "").slice(0, 26)).join("\\n");
+    })()`);
+    await avPage.key("1", "Digit1", 49, 1); // Alt-1 focus sidebar
+    await sleep(150);
+    await avPage.key("End", "End", 35); // SidebarBottom: moves cursor + scroll to bottom
+    await sleep(250);
+    let bothInSidebar = false;
+    for (let attempt = 0; attempt < 40; attempt++) {
+      const st = await readSidebarText();
+      if (st.includes("Avatar Room") && st.includes("│ People ")) {
+        bothInSidebar = true;
+        break;
+      }
+      await avPage.key("End", "End", 35);
+      await sleep(200);
+    }
+    // Let initial sync finish settling all newly created rooms before measuring/clicking.
+    await sleep(600);
+
+    const readAvatars = () => avPage.eval(`(() => {
+      const box = document.getElementById('avatars');
+      const grid = ${GRID};
+      if (!box || !grid) return { count: 0, items: [], rows: [] };
+      const rows = [...grid.children].map((pre, y) => ({ y, text: pre.textContent || '' }));
+      const items = [...box.children].map((el) => {
+        const r = el.getBoundingClientRect();
+        const cs = getComputedStyle(el);
+        let px = null;
+        if (el.tagName === 'CANVAS' && el.width > 0 && el.height > 0) {
+          const ctx = el.getContext('2d');
+          const d = ctx.getImageData(Math.floor(el.width / 2), Math.floor(el.height / 2), 1, 1).data;
+          px = [d[0], d[1], d[2], d[3]];
+        }
+        return {
+          tag: el.tagName,
+          classes: [...el.classList],
+          width: el.width,
+          height: el.height,
+          rect: { left: r.left, top: r.top, right: r.right, bottom: r.bottom, w: r.width, h: r.height },
+          borderRadius: cs.borderRadius,
+          pointerEvents: cs.pointerEvents,
+          px,
+        };
+      });
+      const tileAtRow = (rowY, tileCols) => {
+        const tileCol = 2;
+        const tileRows = tileCols >= 4 ? 2 : 1;
+        const topPre = grid.children[rowY];
+        const botPre = grid.children[rowY + tileRows - 1];
+        if (!topPre || !botPre || tileCols < 2 || tileCol + tileCols - 1 >= topPre.children.length) return null;
+        const a = topPre.children[tileCol].getBoundingClientRect();
+        const b = botPre.children[tileCol + tileCols - 1].getBoundingClientRect();
+        return { y: rowY, col: tileCol, cols: tileCols, rows: tileRows, left: a.left, top: a.top, right: b.right, bottom: b.bottom };
+      };
+      const sidebarTileRectFor = (needle) => {
+        const hit = rows.find((row) => row.text.slice(0, 26).includes(needle));
+        if (!hit) return null;
+        const idx = hit.text.slice(0, 26).indexOf(needle);
+        return tileAtRow(hit.y, idx - 3);
+      };
+      const peopleTileRect = () => {
+        // The first DM row directly beneath the "People" section header (never confused with
+        // pending Invites above it).
+        const hdr = rows.find((row) => /^│ People\\s*│/.test(row.text.slice(0, 26)));
+        if (!hdr || hdr.y + 1 >= rows.length) return null;
+        const rowText = rows[hdr.y + 1].text.slice(0, 26);
+        const nameMatch = rowText.slice(2).match(/^(\\s*\\S?\\s+)(\\S)/);
+        const cols = nameMatch && nameMatch[1].length >= 5 ? 4 : (rowText.slice(2, 6).trim().length === 0 ? 4 : 2);
+        return tileAtRow(hdr.y + 1, cols);
+      };
+      return {
+        count: items.length,
+        items,
+        roomTile: sidebarTileRectFor('Avatar Room'),
+        peerTile: peopleTileRect(),
+      };
+    })()`);
+
+    // Wait for both the room avatar, alice's user avatar, and bob's composer avatar to render.
+    let snap = null;
+    for (let i = 0; i < 150; i++) {
+      snap = await readAvatars();
+      const hasRoom = snap.items.some((c) => c.classes.includes("mr-avatar-room") && c.px && c.px[2] > 180);
+      const hasPeer = snap.items.some((c) => c.classes.includes("mr-avatar-user") && c.px && c.px[0] > 180);
+      if (hasRoom && hasPeer) break;
+      await sleep(100);
+    }
+    const closeRect = (a, b) => !!a && !!b &&
+      Math.abs(a.left - b.left) <= 1.0 && Math.abs(a.top - b.top) <= 1.0 &&
+      Math.abs(a.right - b.right) <= 1.0 && Math.abs(a.bottom - b.bottom) <= 1.0;
+
+    // Open Avatar Room reliably (re-read its current row right before clicking and verify
+    // the chat title switches to "#Avatar Room").
+    for (let tries = 0; tries < 5; tries++) {
+      snap = await readAvatars();
+      if (snap?.roomTile) {
+        await avPage.click(snap.roomTile.right + 20, (snap.roomTile.top + snap.roomTile.bottom) / 2);
+      }
+      if (await avPage.waitText("#Avatar Room", 3000)) break;
+      await avPage.key("End", "End", 35);
+      await sleep(250);
+    }
+    await sleep(250);
+    snap = await readAvatars();
+
+    const roomCanvas = snap?.items.find((c) => c.classes.includes("mr-avatar-room") && c.px && c.px[2] > 180);
+    const peerCanvas = snap?.items.find((c) => c.classes.includes("mr-avatar-user") && c.px && c.px[0] > 180);
+    const ownCanvas = snap?.items.find((c) => c.classes.includes("mr-avatar-user") && c.px && c.px[1] > 130 && c.px[0] < 80);
+    ok("avatars: room list canvas (rounded square, 96x96) aligns exactly over room tile",
+      syncedAv && bothInSidebar && !!roomCanvas && closeRect(roomCanvas.rect, snap.roomTile) &&
+        roomCanvas.width === 96 && roomCanvas.height === 96 &&
+        roomCanvas.pointerEvents === "none" && roomCanvas.borderRadius !== "0px" &&
+        roomCanvas.borderRadius !== "50%",
+      roomCanvas ? `rect=${JSON.stringify(roomCanvas.rect)} tile=${JSON.stringify(snap.roomTile)} r=${roomCanvas.borderRadius} px=${roomCanvas.px}` : `both=${bothInSidebar} count=${snap?.count ?? 0}`);
+    ok("avatars: people list canvas (circular, 96x96) aligns exactly over user tile",
+      syncedAv && bothInSidebar && !!peerCanvas && closeRect(peerCanvas.rect, snap.peerTile) &&
+        peerCanvas.width === 96 && peerCanvas.height === 96 &&
+        peerCanvas.pointerEvents === "none" && peerCanvas.borderRadius === "50%",
+      peerCanvas ? `rect=${JSON.stringify(peerCanvas.rect)} tile=${JSON.stringify(snap.peerTile)} r=${peerCanvas.borderRadius} px=${peerCanvas.px}` : `both=${bothInSidebar} count=${snap?.count ?? 0}`);
+    ok("avatars: composer own-profile pill canvas (circular, 96x96) renders",
+      !!ownCanvas && ownCanvas.width === 96 && ownCanvas.height === 96 &&
+        ownCanvas.borderRadius === "50%",
+      ownCanvas ? `r=${ownCanvas.borderRadius} px=${ownCanvas.px}` : `count=${snap?.count ?? 0}`);
+    await avPage.screenshot("14-avatars-sidebar.png");
+
+    const waitAvatarCount = async (pred, timeout = 10000) => {
+      const deadline = Date.now() + timeout;
+      let cur = 0;
+      while (Date.now() < deadline) {
+        cur = await avPage.eval("document.getElementById('avatars')?.children.length ?? -1");
+        if (pred(cur)) return { ok: true, count: cur };
+        await sleep(50);
+      }
+      return { ok: false, count: cur };
+    };
+
+    // Disappears under Help and comes back when closed.
+    await avPage.key("F1", "F1", 112);
+    const helpOpened = await avPage.waitText("This help");
+    const underHelp = await waitAvatarCount((n) => n === 0);
+    await avPage.screenshot("14-avatars-under-help.png");
+    await avPage.key("Escape", "Escape", 27);
+    await avPage.waitGone("This help");
+    const afterHelp = await waitAvatarCount((n) => n >= 3);
+    ok("avatars: disappear under Help and return when closed",
+      helpOpened && underHelp.ok && afterHelp.ok,
+      `under=${underHelp.count}, after=${afterHelp.count}`);
+
+    // Disappears under a modal (command palette) and comes back when closed.
+    await avPage.key("p", "KeyP", 80, 2);
+    await avPage.waitText("Command palette");
+    const underPalette = await waitAvatarCount((n) => n === 0);
+    await avPage.key("Escape", "Escape", 27);
+    await avPage.waitGone("Command palette");
+    const afterPalette = await waitAvatarCount((n) => n >= 3);
+    ok("avatars: disappear under a modal (command palette) and return when closed",
+      underPalette.ok && afterPalette.ok,
+      `under=${underPalette.count}, after=${afterPalette.count}`);
+
+    // Own profile modal hides background sidebar avatars while placing its own circular user avatar.
+    await avPage.key("p", "KeyP", 80, 2);
+    await avPage.waitText("Command palette");
+    await avPage.type("Profile");
+    await sleep(250);
+    await avPage.key("Enter", "Enter", 13);
+    const profileOpen = await avPage.waitText("Your profile");
+    let modalSnap = null;
+    for (let i = 0; i < 80; i++) {
+      modalSnap = await readAvatars();
+      if (modalSnap.count === 1 && modalSnap.items[0].classes.includes("mr-avatar-user")) break;
+      await sleep(100);
+    }
+    await avPage.screenshot("14-avatars-profile-modal.png");
+    await avPage.key("Escape", "Escape", 27);
+    await avPage.waitGone("Your profile");
+    const afterProfile = await waitAvatarCount((n) => n >= 3);
+    ok("avatars: profile modal suppresses background avatars and renders its own user avatar",
+      profileOpen && modalSnap?.count === 1 && modalSnap.items[0].classes.includes("mr-avatar-user") && afterProfile.ok,
+      `modalCount=${modalSnap?.count ?? 0}, after=${afterProfile.count}`);
+
+    // Open Avatar Room's photo in the full-window Picture Viewer: avatars vanish and return.
+    // Wait for the inline half-block photo to appear in #Avatar Room (already open).
+    let picPos = null;
+    for (let i = 0; i < 150; i++) {
+      picPos = await avPage.eval(`(() => {
+        const grid = ${GRID};
+        if (!grid) return null;
+        for (const pre of grid.children) {
+          for (let col = 26; col < pre.children.length; col++) {
+            const t = pre.children[col].textContent || '';
+            if (t === '▀' || t === '▄') {
+              const r = pre.children[col].getBoundingClientRect();
+              return [r.left + r.width / 2, r.top + r.height / 2];
+            }
+          }
+        }
+        return null;
+      })()`);
+      if (picPos) break;
+      await sleep(100);
+    }
+    if (picPos) {
+      await avPage.click(picPos[0], picPos[1]);
+    }
+    const viewerOpened = await avPage.waitText("photo.png · 120×80", 10000);
+    const underViewer = await waitAvatarCount((n) => n === 0);
+    await avPage.screenshot("14-avatars-under-viewer.png");
+    await avPage.key("Escape", "Escape", 27);
+    await avPage.waitGone("photo.png · 120×80");
+    const afterViewer = await waitAvatarCount((n) => n >= 3);
+    ok("avatars: disappear under the picture viewer and return when closed",
+      !!picPos && viewerOpened && underViewer.ok && afterViewer.ok,
+      `pic=${!!picPos}, viewer=${viewerOpened}, under=${underViewer.count}, after=${afterViewer.count}`);
+
+    // Steady frame: typing in the composer redraws the grid without touching #avatars DOM.
+    await avPage.key("3", "Digit3", 51, 1); // Alt-3 composer
+    await sleep(150);
+    await avPage.eval(`(() => {
+      window.__steadyAvMut = 0;
+      window.__steadyAvObs = new MutationObserver((list) => { window.__steadyAvMut += list.length; });
+      window.__steadyAvObs.observe(document.getElementById('avatars'), { childList: true, attributes: true, subtree: true });
+      return true;
+    })()`);
+    await avPage.type("hi");
+    await sleep(150);
+    await avPage.key("Backspace", "Backspace", 8);
+    await avPage.key("Backspace", "Backspace", 8);
+    await sleep(150);
+    const steadyMut = await avPage.eval("(() => { window.__steadyAvObs.disconnect(); return window.__steadyAvMut; })()");
+    ok("avatars: zero DOM mutations in #avatars on steady redraws",
+      steadyMut === 0,
+      `mutations=${steadyMut}`);
+
+    // Scroll the sidebar and verify the avatar canvas follows its tile row and reuses the
+    // exact same DOM <canvas> node (no recreation / re-upload). Track the People DM canvas
+    // directly beneath the "People" section header.
+    const tracked = await avPage.eval(`(() => {
+      const box = document.getElementById('avatars');
+      const grid = ${GRID};
+      const rows = [...grid.children].map((pre, y) => ({ y, text: (pre.textContent || '').slice(0, 26) }));
+      const hdr = rows.find((r) => /^│ People\\s*│/.test(r.text));
+      if (!hdr || hdr.y + 1 >= rows.length) return null;
+      const rowY = hdr.y + 1;
+      const a = grid.children[rowY].children[2].getBoundingClientRect();
+      const canvas = [...box.children].find((el) => {
+        const r = el.getBoundingClientRect();
+        return Math.abs(r.top - a.top) <= 1.5 && Math.abs(r.left - a.left) <= 1.5;
+      });
+      window.__trackedAvatarCanvas = canvas || null;
+      return canvas ? { y: rowY, top: canvas.getBoundingClientRect().top } : null;
+    })()`);
+    const wheelDelta = (tracked?.y ?? 19) > 15 ? 120 : -120;
+    for (let s = 0; s < 3; s++) {
+      await avPage.cmd("Input.dispatchMouseEvent", {
+        type: "mouseWheel",
+        x: sidebarPoint[0],
+        y: sidebarPoint[1],
+        deltaX: 0,
+        deltaY: wheelDelta,
+      });
+      await sleep(80);
+    }
+    await sleep(250);
+    const afterScroll = await avPage.eval(`(() => {
+      const box = document.getElementById('avatars');
+      const grid = ${GRID};
+      const c = window.__trackedAvatarCanvas;
+      const rows = [...grid.children].map((pre, y) => ({ y, text: (pre.textContent || '').slice(0, 26) }));
+      const hdr = rows.find((r) => /^│ People\\s*│/.test(r.text));
+      if (!hdr || hdr.y + 1 >= rows.length || !c) return { ok: false, hasHdr: !!hdr, hasCanvas: !!c };
+      const rowY = hdr.y + 1;
+      const tileCols = Math.round(c.getBoundingClientRect().width / grid.children[rowY].children[2].getBoundingClientRect().width);
+      const tileRows = tileCols >= 4 ? 2 : 1;
+      const a = grid.children[rowY].children[2].getBoundingClientRect();
+      const b = grid.children[rowY + tileRows - 1].children[2 + tileCols - 1].getBoundingClientRect();
+      const r = c.getBoundingClientRect();
+      return {
+        ok: true,
+        reused: c.parentElement === box,
+        y: rowY,
+        top: r.top,
+        tile: { left: a.left, top: a.top, right: b.right, bottom: b.bottom },
+        rect: { left: r.left, top: r.top, right: r.right, bottom: r.bottom },
+      };
+    })()`);
+    await avPage.screenshot("14-avatars-scrolled.png");
+    const moved = !!tracked && !!afterScroll.ok && Math.abs(afterScroll.top - tracked.top) >= 15;
+    ok("avatars: follow sidebar scroll aligned to tile cells with keyed canvas reuse",
+      moved && afterScroll.reused && closeRect(afterScroll.rect, afterScroll.tile),
+      `beforeY=${tracked?.y} (${tracked?.top?.toFixed(1)}px), afterY=${afterScroll.y} (${afterScroll.top?.toFixed(1)}px), reused=${afterScroll.reused}`);
+
+    // People quick-filter (Alt-D): isolates People list with alice's circular avatar aligned.
+    await avPage.key("d", "KeyD", 68, 1);
+    await sleep(250);
+    const peopleOnly = await readAvatars();
+    const peerFiltered = peopleOnly.items.find((c) => c.classes.includes("mr-avatar-user") && c.px && c.px[0] > 180);
+    ok("avatars: People filter view keeps user avatar aligned to tile",
+      !!peerFiltered && closeRect(peerFiltered.rect, peopleOnly.peerTile),
+      peerFiltered ? `rect=${JSON.stringify(peerFiltered.rect)} tile=${JSON.stringify(peopleOnly.peerTile)}` : `count=${peopleOnly.count}`);
+    await avPage.key("d", "KeyD", 68, 1);
+    await sleep(200);
+  } finally {
+    const aliceToken = aliceAuth?.access_token;
+    const bobToken = bobAuth?.access_token;
+    const aliceId = aliceAuth?.user_id;
+    const bobId = bobAuth?.user_id;
+    if (aliceToken && aliceId) {
+      await cs("PUT", `/_matrix/client/v3/profile/${encodeURIComponent(aliceId)}/avatar_url`, aliceToken, prevAliceAvatar ? { avatar_url: prevAliceAvatar } : {}).catch(() => {});
+      for (const roomId of createdRooms) {
+        await cs("POST", `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/leave`, aliceToken, {}).catch(() => {});
+        await cs("POST", `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/forget`, aliceToken, {}).catch(() => {});
+      }
+      await cs("POST", "/_matrix/client/v3/logout", aliceToken, {}).catch(() => {});
+    }
+    if (bobToken && bobId) {
+      await cs("PUT", `/_matrix/client/v3/profile/${encodeURIComponent(bobId)}/avatar_url`, bobToken, prevBobAvatar ? { avatar_url: prevBobAvatar } : {}).catch(() => {});
+      if (prevDirect) {
+        await cs("PUT", `/_matrix/client/v3/user/${encodeURIComponent(bobId)}/account_data/m.direct`, bobToken, prevDirect).catch(() => {});
+      }
+      for (const roomId of createdRooms) {
+        await cs("POST", `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/leave`, bobToken, {}).catch(() => {});
+        await cs("POST", `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/forget`, bobToken, {}).catch(() => {});
+      }
+      await cs("POST", "/_matrix/client/v3/logout", bobToken, {}).catch(() => {});
+    }
+    await avPage.close().catch(() => {});
+  }
+} else if (part("avatars")) {
+  info("the avatars check (part 5a-2) needs a session page URL: skipped");
 }
 
 // --- 5b. The browser's answer about notifications, links and copy (step 18, part 1) --
