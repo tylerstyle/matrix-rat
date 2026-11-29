@@ -25,9 +25,6 @@
 # SMOKE_DEBUG_PORT (9233), on 127.0.0.1 only.
 # Optional: SMOKE_OAUTH_HOMESERVER=https://127.0.0.1:8448 runs the OAuth login against
 # check/oauth-servers.sh (Synapse + MAS, started separately), e.g. with SMOKE_ONLY=oauth.
-# Optional: SMOKE_DOWNLOAD_DIST points to a build made with `--features smoke-download
-# --public-url /download-check/` so the release dist/ stays free of test hooks while the
-# download case still runs in the same Chromium session.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 [ -f dist/index.html ] || { echo "smoke: build first (trunk build)" >&2; exit 2; }
@@ -37,9 +34,6 @@ debug_port="${SMOKE_DEBUG_PORT:-9233}"
 next="${SMOKE_NEXT:-}"
 [ -z "$next" ] || [ -f "$next/sw.js" ] || { echo "smoke: SMOKE_NEXT has no build" >&2; exit 2; }
 [ -z "$next" ] || next="$(cd "$next" && pwd)"
-download_dist="${SMOKE_DOWNLOAD_DIST:-}"
-[ -z "$download_dist" ] || [ -f "$download_dist/index.html" ] || { echo "smoke: SMOKE_DOWNLOAD_DIST has no build" >&2; exit 2; }
-[ -z "$download_dist" ] || download_dist="$(cd "$download_dist" && pwd)"
 shots="${1:-}"
 [ -z "$shots" ] || mkdir -p "$shots"
 work="$(mktemp -d)"
@@ -65,8 +59,8 @@ EOF
 
 # dist/ as GitHub Pages serves it, and the addresses of the checks (check/serve.py): the
 # frame check, a page outside the worker's files, the homeserver's stand-in, another
-# origin, the next build, and /download-check/ (SMOKE_DOWNLOAD_DIST).
-python3 -I check/serve.py "$PWD/dist" "$http_port" "$other_port" "$next" "$download_dist" >/dev/null 2>&1 &
+# origin, and the next build.
+python3 -I check/serve.py "$PWD/dist" "$http_port" "$other_port" "$next" >/dev/null 2>&1 &
 server=$!
 
 # `plain.test` is this same server under a name that is not localhost: a page on plain
@@ -101,8 +95,6 @@ for _ in $(seq 100); do
   fi
   sleep 0.2
 done
-download_url=""
-[ -z "$download_dist" ] || download_url="http://127.0.0.1:$http_port/download-check/?demo"
 SMOKE_DIST="$PWD/dist" SMOKE_NEXT="$next" SMOKE_OTHER="http://127.0.0.1:$other_port/" \
-  SMOKE_FIXTURES="$fixtures" SMOKE_DOWNLOADS="$downloads" SMOKE_DOWNLOAD_URL="$download_url" \
+  SMOKE_FIXTURES="$fixtures" SMOKE_DOWNLOADS="$downloads" \
   node check/smoke.mjs "http://127.0.0.1:$http_port/" "$debug_port" "$shots" "${SMOKE_SESSION_URL:-}"
