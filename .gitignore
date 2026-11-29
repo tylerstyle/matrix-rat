@@ -1,4 +1,5 @@
 /target
 *.log
 .claude/
-/web/dist*
+/web/dist
+/web/dist-*

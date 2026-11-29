@@ -21,10 +21,15 @@
 #   --from-dist DIR     Skip trunk build; verify and commit files from DIR
 #   --no-nix            Run trunk directly instead of wrapping in `nix-shell web/shell.nix`
 #   -h, --help          Show this help
+#
+# Remote build cache (`--build-host`):
+#   Sources sync to `~/mr-preview/src/<worktree>` and share `~/mr-preview/target`.
+#   Clean the whole remote cache in one command:
+#     ssh <ssh-host> 'rm -rf ~/mr-preview'
 set -euo pipefail
 
 usage() {
-  sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,28p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 strip_trailing_slash() {
@@ -79,8 +84,8 @@ for protected in (repo, main):
 if target == web:
     sys.exit("refusing web/ directory itself as --dist-only")
 if web in target.parents:
-    if target.parent != web or not target.name.startswith("dist"):
-        sys.exit("inside web/, --dist-only may only target web/dist*")
+    if target.parent != web or not (target.name == "dist" or target.name.startswith("dist-")):
+        sys.exit("inside web/, --dist-only may only target web/dist or web/dist-*")
 ' "$resolved" "$repo" "$main" "$web"; then
     exit 2
   fi
@@ -257,7 +262,42 @@ print(data["workspace"]["package"]["version"])
 [ -n "$version" ] || { echo "publish-preview: could not read workspace version" >&2; exit 1; }
 
 cleanup_dirs=()
+lock_ssh_pid=""
+lock_in_fd_open=0
+lock_out_fd_open=0
+remote_cache_size=""
+
+release_remote_lock() {
+  local abort="${1:-0}"
+  if [ "$lock_in_fd_open" -eq 1 ]; then
+    exec 7>&-
+    lock_in_fd_open=0
+  fi
+  if [ "$lock_out_fd_open" -eq 1 ]; then
+    exec 6<&-
+    lock_out_fd_open=0
+  fi
+  if [ -n "$lock_ssh_pid" ]; then
+    if [ "$abort" -eq 1 ]; then
+      kill "$lock_ssh_pid" 2>/dev/null || true
+    fi
+    wait "$lock_ssh_pid" 2>/dev/null || true
+    lock_ssh_pid=""
+  fi
+}
+
+print_remote_cache_note() {
+  if [ -n "$build_host" ] && [ -z "$from_dist" ]; then
+    if [ -n "$remote_cache_size" ]; then
+      echo "Remote build cache on $build_host:~/mr-preview: $remote_cache_size (clean with: ssh $build_host 'rm -rf ~/mr-preview')"
+    else
+      echo "Remote build cache on $build_host:~/mr-preview (clean with: ssh $build_host 'rm -rf ~/mr-preview')"
+    fi
+  fi
+}
+
 cleanup() {
+  release_remote_lock 1
   local d
   if [ "${#cleanup_dirs[@]}" -gt 0 ]; then
     for d in "${cleanup_dirs[@]}"; do
@@ -268,6 +308,8 @@ cleanup() {
   fi
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 work_tmp=""
 
@@ -292,37 +334,60 @@ else
 
   if [ -n "$build_host" ]; then
     slot="$(basename "$repo")"
-    remote_dir="mr-preview/$slot"
+    remote_dir="mr-preview/src/$slot"
+    remote_run="mr-preview/run/$slot"
+
+    # Acquire ~/mr-preview/lock before uploading sources and hold it until after
+    # dist-preview has been copied back so concurrent preview runs cannot race on
+    # the same remote slot or shared target directory.
+    lock_tmp="$(mktemp -d)"
+    cleanup_dirs+=("$lock_tmp")
+    mkfifo "$lock_tmp/in" "$lock_tmp/out"
+    # shellcheck disable=SC2016
+    (
+      exec ssh -o BatchMode=yes -o ConnectTimeout=8 \
+        -o ServerAliveInterval=30 -o ServerAliveCountMax=3 \
+        "$build_host" \
+        'set -euo pipefail; mkdir -p "$HOME/mr-preview"; exec 9>"$HOME/mr-preview/lock"; if ! flock -n 9; then echo "publish-preview: waiting for preview build lock on remote host" >&2; flock 9; fi; echo LOCKED; cat >/dev/null'
+    ) <"$lock_tmp/in" >"$lock_tmp/out" &
+    lock_ssh_pid=$!
+    exec 7>"$lock_tmp/in"
+    lock_in_fd_open=1
+    exec 6<"$lock_tmp/out"
+    lock_out_fd_open=1
+    lock_ack=""
+    read -r -u 6 lock_ack || true
+    if [ "$lock_ack" != "LOCKED" ]; then
+      echo "publish-preview: failed to acquire preview build lock on $build_host" >&2
+      exit 1
+    fi
+
     printf -v q_remote_dir '%q' "$remote_dir"
     # shellcheck disable=SC2029
-    ssh -o BatchMode=yes -o ConnectTimeout=8 "$build_host" "mkdir -p -- $q_remote_dir"
+    ssh -o BatchMode=yes -o ConnectTimeout=8 "$build_host" "mkdir -p -- $q_remote_dir" 6<&- 7>&-
     rsync -a --delete \
       --exclude /target \
       --exclude /.git \
       --exclude /.claude \
       --exclude /result \
-      --exclude '/web/dist*' \
-      "$repo/" "$build_host:$remote_dir/"
+      --exclude /web/dist \
+      --exclude '/web/dist-*' \
+      "$repo/" "$build_host:$remote_dir/" 6<&- 7>&-
 
-    printf -v remote_args '%q ' "$remote_dir" "$slot" "$public_url" "$source_rev"
+    printf -v remote_args '%q ' "$remote_dir" "$remote_run" "$public_url" "$source_rev"
     # shellcheck disable=SC2029
-    ssh -o BatchMode=yes "$build_host" "bash -s -- $remote_args" <<'REMOTE'
+    ssh -o BatchMode=yes "$build_host" "bash -s -- $remote_args" 6<&- 7>&- <<'REMOTE'
 set -euo pipefail
 remote_dir="$1"
-slot="$2"
+remote_run="$2"
 public_url="$3"
 source_rev="$4"
 repo_root="$HOME/$remote_dir"
 cd "$repo_root/web"
-mkdir -p -m 700 "$HOME/mr-preview/run-$slot"
+mkdir -p -m 700 "$HOME/$remote_run"
 unset DBUS_SESSION_BUS_ADDRESS WAYLAND_DISPLAY DISPLAY
-export XDG_RUNTIME_DIR="$HOME/mr-preview/run-$slot"
+export XDG_RUNTIME_DIR="$HOME/$remote_run"
 export CARGO_TARGET_DIR="$HOME/mr-preview/target"
-exec 9>"$HOME/mr-preview/lock"
-if ! flock -n 9; then
-  echo "publish-preview: waiting for preview build lock on remote host" >&2
-  flock 9
-fi
 cargo_home="${CARGO_HOME:-$HOME/.cargo}"
 trunk_cache="$(mktemp -d)"
 trap 'rm -rf "$trunk_cache"' EXIT
@@ -342,7 +407,10 @@ if [ -n "$(find "$trunk_cache" -type f -print -quit)" ]; then
   exit 1
 fi
 REMOTE
-    rsync -a --delete "$build_host:$remote_dir/web/dist-preview/" "$dist_dir/"
+    rsync -a --delete "$build_host:$remote_dir/web/dist-preview/" "$dist_dir/" 6<&- 7>&-
+    # shellcheck disable=SC2016
+    remote_cache_size="$(ssh -o BatchMode=yes "$build_host" 'du -sh "$HOME/mr-preview" 2>/dev/null | cut -f1' 6<&- 7>&- || true)"
+    release_remote_lock 0
   else
     unset DBUS_SESSION_BUS_ADDRESS WAYLAND_DISPLAY DISPLAY
     cargo_home="${CARGO_HOME:-$HOME/.cargo}"
@@ -389,6 +457,7 @@ python3 -I "$web/tools/check_dist.py" "$dist_dir" \
 
 if [ -n "$validated_dist_only" ]; then
   echo "Preview build verified in $dist_dir (no worktree touched)."
+  print_remote_cache_note
   exit 0
 fi
 
@@ -411,6 +480,11 @@ if [ -n "$origin_url" ]; then
   if [ -n "$ls_remote_out" ]; then
     remote_sha="$(printf '%s\n' "$ls_remote_out" | awk '{print $1}')"
     g_check fetch --depth=1 "$origin_url" "refs/heads/$branch:refs/remotes/origin/$branch"
+    fetched_sha="$(g_check rev-parse "refs/remotes/origin/$branch")"
+    if [ "$fetched_sha" != "$remote_sha" ]; then
+      echo "publish-preview: origin/$branch changed between ls-remote ($remote_sha) and fetch ($fetched_sha); re-run" >&2
+      exit 1
+    fi
     if live_html="$(g_check show "refs/remotes/origin/$branch:index.html" 2>/dev/null)"; then
       printf '%s' "$live_html" | python3 -I "$web/tools/check_live_version.py" --mode preview "$version"
     fi
@@ -451,3 +525,4 @@ else
   echo "Not pushed. First push (origin/$branch was absent at commit time):"
   echo "  git -C $main push origin $branch"
 fi
+print_remote_cache_note

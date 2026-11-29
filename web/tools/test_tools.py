@@ -6,8 +6,10 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import stat
 import struct
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -751,9 +753,13 @@ class CheckLiveVersionTests(unittest.TestCase):
             ok, msg = check_live_version.check_live_html(live_preview, target, mode="preview")
             self.assertTrue(ok, f"target={target}: {msg}")
 
-    def test_cli_isolated_mode(self) -> None:
-        import subprocess
+        # A live preview's version still binds releases (store schema may be newer).
+        live_130_preview = self._html(build="1.3.0+abc1234", preview="abc1234")
+        ok, msg = check_live_version.check_live_html(live_130_preview, "1.2.1", mode="release")
+        self.assertFalse(ok, msg)
+        self.assertIn("refusing to replace", msg)
 
+    def test_cli_isolated_mode(self) -> None:
         script = TOOLS_DIR / "check_live_version.py"
         live_rel = self._html(build="1.2.0+abc1234", preview="")
         res_bad = subprocess.run(
@@ -777,11 +783,35 @@ class CheckLiveVersionTests(unittest.TestCase):
         self.assertIn("version check ok", res_ok.stdout)
 
 
+def _git_version() -> tuple[int, int] | None:
+    try:
+        res = subprocess.run(
+            ["git", "--version"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError:
+        return None
+    if res.returncode != 0:
+        return None
+    m = re.search(r"git version (\d+)\.(\d+)", res.stdout)
+    if not m:
+        return None
+    return int(m.group(1)), int(m.group(2))
+
+
+_GIT_VERSION = _git_version()
+
+
+@unittest.skipIf(
+    _GIT_VERSION is None or _GIT_VERSION < (2, 42),
+    "PublishPreviewScriptTests requires git >= 2.42 for `git worktree add --orphan` "
+    f"(found {f'{_GIT_VERSION[0]}.{_GIT_VERSION[1]}' if _GIT_VERSION else 'none'})",
+)
 class PublishPreviewScriptTests(unittest.TestCase):
     @staticmethod
     def _git(cwd: Path, *args: str) -> str:
-        import subprocess
-
         res = subprocess.run(
             ["git", "-C", str(cwd), *args],
             capture_output=True,
@@ -849,8 +879,6 @@ class PublishPreviewScriptTests(unittest.TestCase):
         return self._git(seed, "rev-parse", "HEAD")
 
     def test_trailing_slash_symlink_and_worktree_hint_and_downgrade_guard(self) -> None:
-        import subprocess
-
         with tempfile.TemporaryDirectory() as td_str:
             td = Path(td_str)
             origin, repo, script, stage = self._init_mini_repo(td, version="1.1.0")
@@ -941,6 +969,26 @@ class PublishPreviewScriptTests(unittest.TestCase):
             )
             self.assertEqual(r.returncode, 1)
             self.assertIn("git control path", r.stderr)
+
+            # Inside web/, --dist-only allows only web/dist or web/dist-*, not web/distro.
+            r = subprocess.run(
+                [str(script), "--dist-only", str(repo / "web" / "distro")],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(r.returncode, 2)
+            self.assertIn("web/dist or web/dist-*", r.stderr)
+
+            # Help output documents cleaning ~/mr-preview in one command.
+            r = subprocess.run(
+                [str(script), "--help"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(r.returncode, 0)
+            self.assertIn("rm -rf ~/mr-preview", r.stdout)
 
 
 class MaskableIconTests(unittest.TestCase):

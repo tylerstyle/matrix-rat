@@ -9,7 +9,10 @@ Modes:
   - Missing `<meta name="build">`, empty content, or `"dev"` (legacy previews) are allowed.
   - Multiple `<meta name="build">` tags or a malformed semver value are refused with an
     explicit message explaining that `gh-pages` must be fixed by hand.
-  - Publishing `target < live` is refused; equal or newer is allowed.
+  - Publishing `target < live` is refused; equal or newer is allowed. A live preview's
+    version binds releases too (e.g. a 1.2.1 hotfix is refused while a 1.3.0 preview is
+    live) on purpose because of the client store schema; to proceed, take the preview down
+    before publishing the older release, or bump the release version.
 - `preview` (used by `web/publish-preview.sh`):
   - Missing/empty/`"dev"` build meta is allowed; malformed build meta is still refused
     saying `gh-pages` must be fixed by hand.

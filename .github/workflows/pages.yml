@@ -10,7 +10,10 @@
 # wasm-bindgen-cli, binaryen) are fetched from official release archives verified by sha256,
 # and trunk runs offline so it downloads nothing itself (docs/WEB-PHASE-2.md §5).
 # Before pushing, the publish job refuses to replace a newer live version and refuses a
-# malformed <meta name="build"> on `gh-pages` (which must be fixed by hand).
+# malformed <meta name="build"> on `gh-pages` (which must be fixed by hand). A live
+# preview's version also binds releases on purpose (e.g. a 1.2.1 hotfix is refused while a
+# 1.3.0 preview is live, because a newer client store schema may already be on devices):
+# take the preview down before publishing an older hotfix, or bump the release version.
 name: Pages
 
 on:
