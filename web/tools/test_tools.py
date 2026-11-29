@@ -20,6 +20,7 @@ if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
 import check_dist
+import check_live_version
 import check_versions
 import post_build
 
@@ -641,6 +642,305 @@ class PostBuildAndCheckDistTests(unittest.TestCase):
         )
         self.assertFalse(ok)
         self.assertIn("+dirty", "\n".join(errors))
+
+    def test_check_dist_rejects_git_control_files_anywhere(self) -> None:
+        for name in (".gitattributes", ".gitignore", ".gitmodules", ".lfsconfig"):
+            with self.subTest(name=name, location="root"):
+                with tempfile.TemporaryDirectory() as td:
+                    stage = self._make_built_stage(Path(td))
+                    (stage / name).write_text("* text=auto\n", encoding="utf-8")
+                    ok, errors, _ = check_dist.check_dist(stage, require_sums=False)
+                    self.assertFalse(ok)
+                    self.assertIn(f"git control path is not allowed in dist: {name}", "\n".join(errors))
+            with self.subTest(name=name, location="subdir"):
+                with tempfile.TemporaryDirectory() as td:
+                    stage = self._make_built_stage(Path(td))
+                    (stage / "icons" / name).write_text("* filter=lfs\n", encoding="utf-8")
+                    ok, errors, _ = check_dist.check_dist(stage, require_sums=False)
+                    self.assertFalse(ok)
+                    self.assertIn(
+                        f"git control path is not allowed in dist: icons/{name}",
+                        "\n".join(errors),
+                    )
+            with self.subTest(name=name, location="dir"):
+                with tempfile.TemporaryDirectory() as td:
+                    stage = self._make_built_stage(Path(td))
+                    (stage / name).mkdir()
+                    ok, errors, _ = check_dist.check_dist(stage, require_sums=False)
+                    self.assertFalse(ok)
+                    self.assertIn(f"git control path is not allowed in dist: {name}", "\n".join(errors))
+
+
+class CheckLiveVersionTests(unittest.TestCase):
+    @staticmethod
+    def _html(build: str | None = None, preview: str | None = None) -> str:
+        metas = []
+        if build is not None:
+            metas.append(f'<meta name="build" content="{build}" />')
+        if preview is not None:
+            metas.append(f'<meta name="preview" content="{preview}" />')
+        return f"<!doctype html><html><head>{''.join(metas)}</head><body></body></html>"
+
+    def test_release_mode_newer_equal_older(self) -> None:
+        live = self._html(build="1.2.0+abc1234", preview="")
+        ok, msg = check_live_version.check_live_html(live, "1.2.1", mode="release")
+        self.assertTrue(ok, msg)
+        ok, msg = check_live_version.check_live_html(live, "1.2.0", mode="release")
+        self.assertTrue(ok, msg)
+        ok, msg = check_live_version.check_live_html(live, "1.1.9", mode="release")
+        self.assertFalse(ok, msg)
+        self.assertIn("refusing to replace", msg)
+
+    def test_prerelease_ordering(self) -> None:
+        self.assertLess(check_live_version.cmp_semver("1.2.0-rc.1", "1.2.0"), 0)
+        self.assertGreater(check_live_version.cmp_semver("1.2.0", "1.2.0-rc.1"), 0)
+        self.assertLess(check_live_version.cmp_semver("1.2.0-alpha.2", "1.2.0-alpha.10"), 0)
+        self.assertGreater(check_live_version.cmp_semver("1.2.0-alpha.10", "1.2.0-alpha.2"), 0)
+        self.assertLess(check_live_version.cmp_semver("1.2.0-alpha", "1.2.0-alpha.1"), 0)
+        self.assertLess(check_live_version.cmp_semver("1.2.0-alpha", "1.2.0-beta"), 0)
+        self.assertLess(check_live_version.cmp_semver("1.2.0-1", "1.2.0-alpha"), 0)
+        self.assertEqual(check_live_version.cmp_semver("1.2.0-rc.1+aaa", "1.2.0-rc.1+bbb"), 0)
+
+        live_rc = self._html(build="1.2.0-rc.1+abc1234", preview="")
+        ok, msg = check_live_version.check_live_html(live_rc, "1.2.0", mode="release")
+        self.assertTrue(ok, msg)
+        live_rel = self._html(build="1.2.0+abc1234", preview="")
+        ok, msg = check_live_version.check_live_html(live_rel, "1.2.0-rc.1", mode="release")
+        self.assertFalse(ok, msg)
+
+    def test_missing_empty_or_dev_meta_allowed(self) -> None:
+        for html in (self._html(), self._html(build=""), self._html(build="dev")):
+            for mode in ("release", "preview"):
+                ok, msg = check_live_version.check_live_html(html, "1.0.0", mode=mode)
+                self.assertTrue(ok, f"{mode}: {msg}")
+
+    def test_malformed_build_meta_refused_with_manual_fix_hint(self) -> None:
+        bad_htmls = [
+            self._html(build="not-a-version"),
+            self._html(build="1.2"),
+            self._html(build="1.2.x"),
+            self._html(build="01.2.3"),
+            self._html(build="1.2.3-"),
+            self._html(build="1.2.3-01"),
+            self._html(build="1.2.3+"),
+            '<!doctype html><html><head><meta name="build" content="1.2.0" />'
+            '<meta name="build" content="1.3.0" /></head></html>',
+        ]
+        for html in bad_htmls:
+            for mode in ("release", "preview"):
+                ok, msg = check_live_version.check_live_html(html, "2.0.0", mode=mode)
+                self.assertFalse(ok, f"should refuse {html!r} in {mode} mode")
+                self.assertIn("gh-pages must be fixed by hand", msg)
+
+    def test_preview_mode_protects_live_release_but_allows_replacing_preview(self) -> None:
+        live_release = self._html(build="1.2.0+abc1234", preview="")
+        live_release_no_preview_tag = self._html(build="1.2.0+abc1234")
+        live_preview = self._html(build="1.2.0+abc1234", preview="abc1234")
+
+        for rel in (live_release, live_release_no_preview_tag):
+            ok, msg = check_live_version.check_live_html(rel, "1.1.0", mode="preview")
+            self.assertFalse(ok, msg)
+            self.assertIn("refusing to replace live gh-pages release", msg)
+            ok, msg = check_live_version.check_live_html(rel, "1.2.0", mode="preview")
+            self.assertTrue(ok, msg)
+            ok, msg = check_live_version.check_live_html(rel, "1.3.0", mode="preview")
+            self.assertTrue(ok, msg)
+
+        # Any version preview may replace an existing live preview.
+        for target in ("0.9.0", "1.1.0", "1.2.0", "2.0.0"):
+            ok, msg = check_live_version.check_live_html(live_preview, target, mode="preview")
+            self.assertTrue(ok, f"target={target}: {msg}")
+
+    def test_cli_isolated_mode(self) -> None:
+        import subprocess
+
+        script = TOOLS_DIR / "check_live_version.py"
+        live_rel = self._html(build="1.2.0+abc1234", preview="")
+        res_bad = subprocess.run(
+            [sys.executable, "-I", str(script), "--mode", "preview", "1.1.0"],
+            input=live_rel,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(res_bad.returncode, 1)
+        self.assertIn("refusing to replace live gh-pages release", res_bad.stderr)
+
+        res_ok = subprocess.run(
+            [sys.executable, "-I", str(script), "--mode", "release", "1.2.0"],
+            input=live_rel,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(res_ok.returncode, 0, res_ok.stderr)
+        self.assertIn("version check ok", res_ok.stdout)
+
+
+class PublishPreviewScriptTests(unittest.TestCase):
+    @staticmethod
+    def _git(cwd: Path, *args: str) -> str:
+        import subprocess
+
+        res = subprocess.run(
+            ["git", "-C", str(cwd), *args],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return res.stdout.strip()
+
+    def _init_mini_repo(self, td: Path, *, version: str) -> tuple[Path, Path, Path, Path]:
+        import shutil
+
+        origin = td / "origin.git"
+        self._git(td, "init", "--bare", "-q", str(origin))
+        repo = td / "repo"
+        make_fake_repo(repo)
+        cargo_toml = repo / "Cargo.toml"
+        cargo_toml.write_text(
+            cargo_toml.read_text(encoding="utf-8").replace('version = "1.2.0"', f'version = "{version}"'),
+            encoding="utf-8",
+        )
+        tools_dst = repo / "web" / "tools"
+        tools_dst.mkdir(parents=True, exist_ok=True)
+        for name in ("check_versions.py", "check_dist.py", "check_live_version.py", "post_build.py"):
+            shutil.copy2(TOOLS_DIR / name, tools_dst / name)
+        script_dst = repo / "web" / "publish-preview.sh"
+        shutil.copy2(REPO_ROOT / "web" / "publish-preview.sh", script_dst)
+
+        self._git(repo, "init", "-q", "-b", "main")
+        self._git(repo, "config", "user.name", "Test")
+        self._git(repo, "config", "user.email", "test@example.invalid")
+        self._git(repo, "remote", "add", "origin", str(origin))
+        self._git(repo, "add", "-A")
+        self._git(repo, "commit", "-q", "-m", "init")
+
+        rev = self._git(repo, "rev-parse", "--short=7", "HEAD")
+        stage = td / "built-dist"
+        make_staged_site(stage, public_url="/matrix-rat/")
+        post_build.run_post_build(
+            stage,
+            repo,
+            {
+                "TRUNK_PUBLIC_URL": "/matrix-rat/",
+                "MATRIX_RAT_BUILD_COMMIT": rev,
+                "MATRIX_RAT_BUILD_TIME": "2026-11-28T20:00Z",
+                "MATRIX_RAT_PREVIEW": rev,
+            },
+        )
+        check_dist.write_sums(stage)
+        return origin, repo, script_dst, stage
+
+    def _seed_origin_gh_pages(self, td: Path, origin: Path, html: str) -> str:
+        seed = td / "seed-pages"
+        if seed.exists():
+            import shutil
+
+            shutil.rmtree(seed)
+        seed.mkdir()
+        self._git(seed, "init", "-q", "-b", "gh-pages")
+        self._git(seed, "config", "user.name", "Test")
+        self._git(seed, "config", "user.email", "test@example.invalid")
+        (seed / "index.html").write_text(html, encoding="utf-8")
+        self._git(seed, "add", "index.html")
+        self._git(seed, "commit", "-q", "-m", "live gh-pages")
+        self._git(seed, "push", "-q", "--force", str(origin), "gh-pages:refs/heads/gh-pages")
+        return self._git(seed, "rev-parse", "HEAD")
+
+    def test_trailing_slash_symlink_and_worktree_hint_and_downgrade_guard(self) -> None:
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as td_str:
+            td = Path(td_str)
+            origin, repo, script, stage = self._init_mini_repo(td, version="1.1.0")
+
+            # Trailing-slash symlink rejected for --dist-only and --from-dist.
+            real_dir = td / "real"
+            real_dir.mkdir()
+            link = td / "link"
+            link.symlink_to(real_dir)
+            r = subprocess.run(
+                [str(script), "--dist-only", f"{link}/"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(r.returncode, 2)
+            self.assertIn("cannot be a symlink", r.stderr)
+
+            # Missing --worktree suggests --orphan -b when local gh-pages branch is absent.
+            missing_wt = td / "wt-gh-pages"
+            r = subprocess.run(
+                [str(script), "--from-dist", str(stage), "--worktree", str(missing_wt)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(r.returncode, 1)
+            self.assertIn("worktree add --orphan -b gh-pages", r.stderr)
+
+            # Create linked gh-pages worktree; missing another path now suggests without --orphan.
+            self._git(repo, "worktree", "add", "-q", "--orphan", "-b", "gh-pages", str(missing_wt))
+            # Make one commit on local gh-pages so refs/heads/gh-pages exists.
+            self._git(missing_wt, "config", "user.name", "Test")
+            self._git(missing_wt, "config", "user.email", "test@example.invalid")
+            (missing_wt / ".nojekyll").write_bytes(b"")
+            self._git(missing_wt, "add", ".nojekyll")
+            self._git(missing_wt, "commit", "-q", "-m", "empty")
+            r = subprocess.run(
+                [str(script), "--from-dist", str(stage), "--worktree", str(td / "other-wt")],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(r.returncode, 1)
+            self.assertNotIn("--orphan", r.stderr)
+            self.assertIn("worktree add", r.stderr)
+            self.assertIn("gh-pages", r.stderr)
+
+            # Live release 1.2.0 on origin/gh-pages blocks preview 1.1.0.
+            self._seed_origin_gh_pages(
+                td,
+                origin,
+                '<!doctype html><html><head><meta name="build" content="1.2.0+abc1234" />'
+                '<meta name="preview" content="" /></head></html>',
+            )
+            r = subprocess.run(
+                [str(script), "--from-dist", str(stage), "--worktree", str(missing_wt)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(r.returncode, 1)
+            self.assertIn("refusing to replace live gh-pages release 1.2.0 with older preview 1.1.0", r.stderr)
+
+            # Live preview 1.2.0 on origin/gh-pages allows preview 1.1.0 and pins --force-with-lease.
+            live_sha = self._seed_origin_gh_pages(
+                td,
+                origin,
+                '<!doctype html><html><head><meta name="build" content="1.2.0+abc1234" />'
+                '<meta name="preview" content="abc1234" /></head></html>',
+            )
+            r = subprocess.run(
+                [str(script), "--from-dist", str(stage), "--worktree", str(missing_wt)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(r.returncode, 0, msg=r.stderr)
+            self.assertIn(f"--force-with-lease=refs/heads/gh-pages:{live_sha}", r.stdout)
+
+            # Dist containing .gitattributes is rejected before touching worktree.
+            (stage / ".gitattributes").write_text("* text=auto\n", encoding="utf-8")
+            r = subprocess.run(
+                [str(script), "--from-dist", str(stage), "--worktree", str(missing_wt)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(r.returncode, 1)
+            self.assertIn("git control path", r.stderr)
 
 
 class MaskableIconTests(unittest.TestCase):

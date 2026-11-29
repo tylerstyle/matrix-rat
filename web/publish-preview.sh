@@ -27,15 +27,24 @@ usage() {
   sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//'
 }
 
+strip_trailing_slash() {
+  local p="$1"
+  while [ "$p" != "/" ] && [ "${p%/}" != "$p" ]; do
+    p="${p%/}"
+  done
+  printf '%s' "$p"
+}
+
 reject_unsafe_tree() {
-  local dir="$1"
+  local dir
+  dir="$(strip_trailing_slash "$1")"
   local label="$2"
   if [ -L "$dir" ] || [ ! -d "$dir" ]; then
     echo "publish-preview: refusing non-directory or symlink ${label}: $dir" >&2
     exit 1
   fi
-  if [ -n "$(find "$dir" -name .git -print -quit)" ]; then
-    echo "publish-preview: refusing ${label} containing a .git path" >&2
+  if [ -n "$(find "$dir" \( -name .git -o -name .gitattributes -o -name .gitignore -o -name .gitmodules -o -name .lfsconfig \) -print -quit)" ]; then
+    echo "publish-preview: refusing ${label} containing a git control path" >&2
     exit 1
   fi
   if [ -n "$(find "$dir" -mindepth 1 ! -type f ! -type d -print -quit)" ]; then
@@ -45,14 +54,15 @@ reject_unsafe_tree() {
 }
 
 validate_dist_only() {
-  local raw="$1"
+  local raw
+  raw="$(strip_trailing_slash "$1")"
   if [ -L "$raw" ]; then
     echo "publish-preview: --dist-only cannot be a symlink: $raw" >&2
     exit 2
   fi
   local resolved
-  resolved="$(python3 -c 'import pathlib, sys; print(pathlib.Path(sys.argv[1]).resolve())' "$raw")"
-  if ! python3 -c '
+  resolved="$(python3 -I -c 'import pathlib, sys; print(pathlib.Path(sys.argv[1]).resolve())' "$raw")"
+  if ! python3 -I -c '
 import os, pathlib, sys
 
 target = pathlib.Path(sys.argv[1])
@@ -95,17 +105,22 @@ if web in target.parents:
 }
 
 validate_pages_worktree() {
-  local raw="$1"
+  local raw
+  raw="$(strip_trailing_slash "$1")"
   if [ -L "$raw" ] || [ ! -d "$raw" ]; then
     echo "publish-preview: --worktree must be an existing linked gh-pages worktree: $raw" >&2
-    echo "  create it first with: git -C $main worktree add --orphan -b gh-pages $raw" >&2
+    if git -C "$main" show-ref --verify --quiet refs/heads/gh-pages; then
+      echo "  create it first with: git -C $main worktree add $raw gh-pages" >&2
+    else
+      echo "  create it first with: git -C $main worktree add --orphan -b gh-pages $raw" >&2
+    fi
     exit 1
   fi
   local resolved
   resolved="$(cd "$raw" && pwd -P)"
   local porcelain
   porcelain="$(git -C "$main" worktree list --porcelain)"
-  if ! printf '%s\n' "$porcelain" | python3 -c '
+  if ! printf '%s\n' "$porcelain" | python3 -I -c '
 import pathlib, subprocess, sys
 
 target = pathlib.Path(sys.argv[1]).resolve()
@@ -224,7 +239,7 @@ else
 fi
 
 # 1. Check wasm-bindgen version pins before building.
-python3 "$web/tools/check_versions.py" --repo "$repo"
+python3 -I "$web/tools/check_versions.py" --repo "$repo"
 
 # 2. Refuse uncommitted changes in inputs that affect the browser build so every preview
 # traces cleanly to a commit (never "+dirty").
@@ -234,24 +249,32 @@ if [ -n "$(git -C "$repo" status --porcelain -- Cargo.toml Cargo.lock engine web
 fi
 
 source_rev="$(git -C "$repo" rev-parse --short=7 HEAD)"
-version="$(python3 -c '
+version="$(python3 -I -c '
 import pathlib, sys, tomllib
 data = tomllib.loads((pathlib.Path(sys.argv[1]) / "Cargo.toml").read_text(encoding="utf-8"))
 print(data["workspace"]["package"]["version"])
 ' "$repo")"
 [ -n "$version" ] || { echo "publish-preview: could not read workspace version" >&2; exit 1; }
 
-work_tmp=""
+cleanup_dirs=()
 cleanup() {
-  if [ -n "$work_tmp" ] && [ -d "$work_tmp" ]; then
-    rm -rf "$work_tmp"
+  local d
+  if [ "${#cleanup_dirs[@]}" -gt 0 ]; then
+    for d in "${cleanup_dirs[@]}"; do
+      if [ -n "$d" ] && [ -d "$d" ]; then
+        rm -rf "$d"
+      fi
+    done
   fi
 }
 trap cleanup EXIT
 
+work_tmp=""
+
 if [ -n "$from_dist" ]; then
   reject_unsafe_tree "$from_dist" "--from-dist"
   work_tmp="$(mktemp -d)"
+  cleanup_dirs+=("$work_tmp")
   dist_dir="$work_tmp/dist"
   mkdir -p "$dist_dir"
   cp -a "$from_dist/." "$dist_dir/"
@@ -262,13 +285,14 @@ else
     find "$dist_dir" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
   else
     work_tmp="$(mktemp -d)"
+    cleanup_dirs+=("$work_tmp")
     dist_dir="$work_tmp/dist"
     mkdir -p "$dist_dir"
   fi
 
   if [ -n "$build_host" ]; then
-    slot="preview-$(basename "$repo")"
-    remote_dir="mr-check/$slot"
+    slot="$(basename "$repo")"
+    remote_dir="mr-preview/$slot"
     printf -v q_remote_dir '%q' "$remote_dir"
     # shellcheck disable=SC2029
     ssh -o BatchMode=yes -o ConnectTimeout=8 "$build_host" "mkdir -p -- $q_remote_dir"
@@ -290,11 +314,11 @@ public_url="$3"
 source_rev="$4"
 repo_root="$HOME/$remote_dir"
 cd "$repo_root/web"
-mkdir -p -m 700 "$HOME/mr-check/run-$slot"
+mkdir -p -m 700 "$HOME/mr-preview/run-$slot"
 unset DBUS_SESSION_BUS_ADDRESS WAYLAND_DISPLAY DISPLAY
-export XDG_RUNTIME_DIR="$HOME/mr-check/run-$slot"
-export CARGO_TARGET_DIR="$HOME/mr-check/target-preview"
-exec 9>"$HOME/mr-check/lock-preview"
+export XDG_RUNTIME_DIR="$HOME/mr-preview/run-$slot"
+export CARGO_TARGET_DIR="$HOME/mr-preview/target"
+exec 9>"$HOME/mr-preview/lock"
 if ! flock -n 9; then
   echo "publish-preview: waiting for preview build lock on remote host" >&2
   flock 9
@@ -302,7 +326,6 @@ fi
 cargo_home="${CARGO_HOME:-$HOME/.cargo}"
 trunk_cache="$(mktemp -d)"
 trap 'rm -rf "$trunk_cache"' EXIT
-export XDG_CACHE_HOME="$trunk_cache"
 export TRUNK_OFFLINE=true
 export TRUNK_SKIP_VERSION_CHECK=true
 export RUSTFLAGS="--remap-path-prefix=$HOME=/build --remap-path-prefix=$cargo_home=/cargo --remap-path-prefix=$repo_root=/src"
@@ -311,8 +334,9 @@ export MATRIX_RAT_PREVIEW="$source_rev"
 rm -rf dist-preview
 printf -v q_public_url '%q' "$public_url"
 printf -v q_repo_root '%q' "$repo_root"
+printf -v q_trunk_cache '%q' "$trunk_cache"
 nix-shell shell.nix --arg browser false --run \
-  "python3 tools/check_versions.py --repo $q_repo_root --check-installed-wasm-opt && cargo fetch --locked && trunk build --offline=true --skip-version-check --release --cargo-profile web --locked --public-url $q_public_url --dist dist-preview"
+  "python3 -I tools/check_versions.py --repo $q_repo_root --check-installed-wasm-opt && cargo fetch --locked && XDG_CACHE_HOME=$q_trunk_cache trunk build --offline=true --skip-version-check --release --cargo-profile web --locked --public-url $q_public_url --dist dist-preview"
 if [ -n "$(find "$trunk_cache" -type f -print -quit)" ]; then
   echo "publish-preview: trunk wrote unexpected downloaded files into cache" >&2
   exit 1
@@ -323,14 +347,7 @@ REMOTE
     unset DBUS_SESSION_BUS_ADDRESS WAYLAND_DISPLAY DISPLAY
     cargo_home="${CARGO_HOME:-$HOME/.cargo}"
     trunk_cache="$(mktemp -d)"
-    if [ -n "$work_tmp" ]; then
-      rmdir "$trunk_cache"
-      trunk_cache="$work_tmp/trunk-cache"
-      mkdir -p "$trunk_cache"
-    else
-      work_tmp="$trunk_cache"
-    fi
-    export XDG_CACHE_HOME="$trunk_cache"
+    cleanup_dirs+=("$trunk_cache")
     export TRUNK_OFFLINE=true
     export TRUNK_SKIP_VERSION_CHECK=true
     export RUSTFLAGS="--remap-path-prefix=$HOME=/build --remap-path-prefix=$cargo_home=/cargo --remap-path-prefix=$repo=/src"
@@ -340,14 +357,15 @@ REMOTE
       printf -v q_repo '%q' "$repo"
       printf -v q_public_url '%q' "$public_url"
       printf -v q_dist_dir '%q' "$dist_dir"
+      printf -v q_trunk_cache '%q' "$trunk_cache"
       (cd "$web" && nix-shell shell.nix --arg browser false --run \
-        "python3 tools/check_versions.py --repo $q_repo --check-installed-wasm-opt && cargo fetch --locked && trunk build --offline=true --skip-version-check --release --cargo-profile web --locked --public-url $q_public_url --dist $q_dist_dir")
+        "python3 -I tools/check_versions.py --repo $q_repo --check-installed-wasm-opt && cargo fetch --locked && XDG_CACHE_HOME=$q_trunk_cache trunk build --offline=true --skip-version-check --release --cargo-profile web --locked --public-url $q_public_url --dist $q_dist_dir")
     else
       (
         cd "$web"
-        python3 tools/check_versions.py --repo "$repo" --check-installed-wasm-opt
+        python3 -I tools/check_versions.py --repo "$repo" --check-installed-wasm-opt
         cargo fetch --locked
-        trunk build --offline=true --skip-version-check --release --cargo-profile web --locked --public-url "$public_url" --dist "$dist_dir"
+        XDG_CACHE_HOME="$trunk_cache" trunk build --offline=true --skip-version-check --release --cargo-profile web --locked --public-url "$public_url" --dist "$dist_dir"
       )
     fi
     if [ -n "$(find "$trunk_cache" -type f -print -quit)" ]; then
@@ -357,10 +375,10 @@ REMOTE
   fi
 fi
 
-# 3. Verify dist has no .git/symlinks/non-regular files, write .nojekyll + SHA256SUMS, and
-# run the exact publish checks shared with pages.yml.
+# 3. Verify dist has no git control paths/symlinks/non-regular files, write .nojekyll +
+# SHA256SUMS, and run the exact publish checks shared with pages.yml.
 reject_unsafe_tree "$dist_dir" "dist"
-python3 "$web/tools/check_dist.py" "$dist_dir" \
+python3 -I "$web/tools/check_dist.py" "$dist_dir" \
   --public-url "$public_url" \
   --expect-version "$version" \
   --expect-commit "$source_rev" \
@@ -374,7 +392,32 @@ if [ -n "$validated_dist_only" ]; then
   exit 0
 fi
 
-# 4. Commit an orphan snapshot into the validated gh-pages linked worktree (never pushes).
+# 4. Guard against downgrading a live gh-pages release with an older preview (live
+# previews of any version may be replaced). Record origin/gh-pages's verified SHA for
+# the --force-with-lease push command printed at the end.
+origin_url="$(git -c core.hooksPath=/dev/null -c core.fsmonitor=false -C "$main" remote get-url origin 2>/dev/null || true)"
+remote_sha=""
+if [ -n "$origin_url" ]; then
+  check_git_dir="$(mktemp -d)"
+  cleanup_dirs+=("$check_git_dir")
+  g_check() {
+    (cd "$main" && GIT_TERMINAL_PROMPT=0 git -c core.hooksPath=/dev/null -c core.fsmonitor=false --git-dir="$check_git_dir" "$@")
+  }
+  GIT_TERMINAL_PROMPT=0 git -c core.hooksPath=/dev/null -c core.fsmonitor=false init --bare -q "$check_git_dir"
+  if ! ls_remote_out="$(g_check ls-remote --heads "$origin_url" "refs/heads/$branch")"; then
+    echo "publish-preview: could not query origin/$branch to verify live version" >&2
+    exit 1
+  fi
+  if [ -n "$ls_remote_out" ]; then
+    remote_sha="$(printf '%s\n' "$ls_remote_out" | awk '{print $1}')"
+    g_check fetch --depth=1 "$origin_url" "refs/heads/$branch:refs/remotes/origin/$branch"
+    if live_html="$(g_check show "refs/remotes/origin/$branch:index.html" 2>/dev/null)"; then
+      printf '%s' "$live_html" | python3 -I "$web/tools/check_live_version.py" --mode preview "$version"
+    fi
+  fi
+fi
+
+# 5. Commit an orphan snapshot into the validated gh-pages linked worktree (never pushes).
 reject_unsafe_tree "$dist_dir" "dist"
 
 git_pages() {
@@ -397,19 +440,9 @@ else
   echo "Committed orphan snapshot on $branch: $(git_pages log --oneline -1)"
 fi
 
-remote_status=0
-ls_remote_out="$(git -c core.hooksPath=/dev/null -c core.fsmonitor=false -C "$main" ls-remote --heads origin "refs/heads/$branch" 2>/dev/null)" || remote_status=$?
-remote_sha=""
-if [ "$remote_status" -eq 0 ] && [ -n "$ls_remote_out" ]; then
-  remote_sha="$(printf '%s\n' "$ls_remote_out" | awk '{print $1}')"
-fi
-
 echo
-if [ "$remote_status" -ne 0 ]; then
-  echo "Not pushed (could not query origin/$branch right now)."
-  echo "Before pushing, inspect the remote SHA and use it in --force-with-lease:"
-  echo "  git -C $main ls-remote --heads origin refs/heads/$branch"
-  echo "  git -C $main push --force-with-lease=refs/heads/$branch:<verified-sha> origin $branch"
+if [ -z "$origin_url" ]; then
+  echo "Not pushed (no 'origin' remote configured)."
 elif [ -n "$remote_sha" ]; then
   echo "Not pushed. Recorded origin/$branch at commit time: $remote_sha"
   echo "To publish after verifying:"

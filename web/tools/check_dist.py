@@ -72,6 +72,11 @@ ICON_FILES = (
 # Deployment metadata files added alongside the built app on GitHub Pages.
 OPTIONAL_EXACT = frozenset({".nojekyll", "SHA256SUMS"})
 
+# Git control files that could alter how `git add` stores files (eol/encoding/submodules/LFS).
+FORBIDDEN_GIT_CONTROL_NAMES = frozenset(
+    {".gitattributes", ".gitignore", ".gitmodules", ".lfsconfig"}
+)
+
 # Files excluded from the service worker's cached asset list.
 SW_EXCLUDED = frozenset({"sw.js", ".nojekyll", "SHA256SUMS"})
 
@@ -134,7 +139,8 @@ def normalize_public_url(raw: str) -> str:
 def collect_files(dist_dir: Path) -> tuple[list[str], list[str]]:
     """Returns (sorted relative POSIX file paths, error messages).
 
-    Fails on any `.git` component, symlink (file or directory), or non-regular file.
+    Fails on any `.git` or git control path (`.gitattributes`, `.gitignore`, `.gitmodules`,
+    `.lfsconfig`), symlink (file or directory), or non-regular file.
     """
     files: list[str] = []
     errors: list[str] = []
@@ -149,6 +155,9 @@ def collect_files(dist_dir: Path) -> tuple[list[str], list[str]]:
             if name == ".git":
                 errors.append(f".git path is not allowed in dist: {rel}")
                 continue
+            if name in FORBIDDEN_GIT_CONTROL_NAMES:
+                errors.append(f"git control path is not allowed in dist: {rel}")
+                continue
             if full.is_symlink():
                 errors.append(f"symlink is not allowed in dist: {rel}")
                 continue
@@ -159,6 +168,9 @@ def collect_files(dist_dir: Path) -> tuple[list[str], list[str]]:
             rel = full.relative_to(dist_dir).as_posix()
             if name == ".git":
                 errors.append(f".git path is not allowed in dist: {rel}")
+                continue
+            if name in FORBIDDEN_GIT_CONTROL_NAMES:
+                errors.append(f"git control path is not allowed in dist: {rel}")
                 continue
             if full.is_symlink():
                 errors.append(f"symlink is not allowed in dist: {rel}")
