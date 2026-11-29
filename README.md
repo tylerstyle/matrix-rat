@@ -189,6 +189,9 @@ no analytics, and nothing loaded from another origin.
   100 MB); saving an attachment or archiving a room downloads it. Room key export and import
   are not available in the browser: unlock history with your recovery key (key backup) or by
   verifying from another device.
+- **On phones (key bar).** The on-screen key bar's `Ctrl` and `Alt` keys toggle for the
+  next key on a short tap, lock across keys on a long-press (≥ 450 ms, shown inverted and
+  underlined), and release on a tap.
 - **Terminal-only features** stay in the terminal app: voice recording and playback, local
   transcripts, translations and summaries, writing in `$EDITOR`, searching across all rooms
   (`Ctrl-G`), and the agent commands (`serve`, `mcp`).
@@ -638,11 +641,9 @@ There is no command that lists or removes profiles; a profile is its two folders
   `notification_click_command` in the config file to the command your desktop offers
   for that, for example `hyprctl dispatch focuswindow class:kitty` on Hyprland or
   `swaymsg '[app_id="kitty"] focus'` on sway.
-- **Browser notifications** need the page to be running (there is no Web Push in 1.2): a
-  closed tab receives no notifications, and Android may pause a background tab for a while
-  before delivering them. On phones, the on-screen key bar's `Ctrl` and `Alt` keys toggle
-  for the next key on a short tap, lock across keys on a long-press (≥ 450 ms, shown
-  inverted and underlined), and release on a tap.
+- **Browser notifications** need the page open (there is no Web Push yet): a closed tab
+  receives no notifications, and Android may pause a background tab for a while before
+  delivering them.
 - **Link previews** (Settings → Link previews, off by default) show the title and a short
   description of the *first* link of a message, under it, for the messages that are on
   screen. They come from your homeserver (`/_matrix/client/v1/media/preview_url`), which

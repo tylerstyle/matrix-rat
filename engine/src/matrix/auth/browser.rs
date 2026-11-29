@@ -354,6 +354,9 @@ async fn store_client(
 /// A login's session, before it has stores.
 struct NewSession {
     homeserver: String,
+    /// What the user typed into the Homeserver field on a fresh login (never resolved
+    /// `client.homeserver()`), kept in `mr.homeserver` only after the login succeeds.
+    typed_homeserver: Option<String>,
     session: AuthSession,
     login: Login,
     user: String,
@@ -364,7 +367,7 @@ struct NewSession {
 
 impl NewSession {
     /// The session of a memory client that has just logged in with a password.
-    fn of_password_login(client: &Client) -> Result<Self> {
+    fn of_password_login(client: &Client, typed_homeserver: Option<&str>) -> Result<Self> {
         let session = client
             .matrix_auth()
             .session()
@@ -375,6 +378,7 @@ impl NewSession {
                 homeserver: homeserver.clone(),
             },
             homeserver,
+            typed_homeserver: typed_homeserver.map(str::to_owned),
             user: session.meta.user_id.to_string(),
             device: session.meta.device_id.to_string(),
             tokens: session.tokens.clone().into(),
@@ -430,6 +434,7 @@ async fn commit_new_stores(
 ) -> Result<ActiveSession> {
     let store = record::new_store_prefix(&random()?);
     let passphrase = record::new_passphrase(&random()?);
+    let typed_homeserver = new.typed_homeserver.clone();
     let (session, record) = new.record(store);
     let client = store_client(
         &record.homeserver,
@@ -444,7 +449,9 @@ async fn commit_new_stores(
     })?;
     // Both or neither: the old record never pairs with the new stores' passphrase.
     record::write_new(local, &record, &passphrase).map_err(|_| anyhow!(NO_STORAGE))?;
-    record::remember_homeserver(local, &record.homeserver);
+    if let Some(typed) = typed_homeserver.as_deref() {
+        record::remember_homeserver(local, typed);
+    }
     page::log_kind("logged in: new stores");
     Ok(ActiveSession {
         client,
@@ -483,7 +490,6 @@ async fn commit_kept(
         bail!(NOT_RESTORED);
     }
     saved.write(local).map_err(|_| anyhow!(NO_STORAGE))?;
-    record::remember_homeserver(local, &saved.homeserver);
     page::log_kind("logged in again: the stores were kept");
     Ok(ActiveSession {
         client,
@@ -723,7 +729,6 @@ async fn restore_record(
         page::log_kind("the saved session could not be restored");
         return RestoreOutcome::Blocked(join(note, NOT_RESTORED));
     }
-    record::remember_homeserver(local, &saved.homeserver);
     page::log_kind("session restored");
     let session = ActiveSession {
         client,
@@ -1009,6 +1014,7 @@ async fn finish_redirect(
     };
     let new = NewSession {
         homeserver: pending.homeserver.clone(),
+        typed_homeserver: pending.typed_homeserver.clone(),
         user: meta.user_id.to_string(),
         device: meta.device_id.to_string(),
         tokens: tokens.clone().into(),
@@ -1179,7 +1185,7 @@ pub async fn login_password(
         .send()
         .await
         .map_err(|err| refused(&err))?;
-    let new = NewSession::of_password_login(&client)?;
+    let new = NewSession::of_password_login(&client, Some(homeserver))?;
     drop(client);
     commit_fresh(&local, new, options).await
 }
@@ -1206,7 +1212,7 @@ pub async fn reauth_password(
         .send()
         .await
         .map_err(|err| refused(&err))?;
-    let new = NewSession::of_password_login(&client)?;
+    let new = NewSession::of_password_login(&client, None)?;
     drop(client);
     finish_reauth(
         &local,

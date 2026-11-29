@@ -820,7 +820,7 @@ impl Setting {
         if platform.is_browser() {
             match self {
                 Setting::Notifications => {
-                    return "Needs this page running (no push in 1.2): closed tabs get none, Android may pause background tabs. Allow asks.";
+                    return "Needs this page open: a closed tab gets none, and Android may pause a background tab.";
                 }
                 Setting::WindowTitle => {
                     return "The tab's title shows how many messages wait: matrix-rat (3). Off: the tab's title is left alone.";

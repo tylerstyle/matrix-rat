@@ -4083,11 +4083,40 @@ if (sessionUrl && part("session")) {
   ok("the next start deleted every IndexedDB database of the account", left.length === 0, `${left.length} left`);
   await page.screenshot("9-logged-out.png");
 
-  // The re-authenticate form's "Log out" (Esc shows what it loses): a session whose token the
-  // server no longer takes goes, here only. Logged in again first; the server ends that
-  // login (its token logs out), and the soft logout's mark asks for a login again.
+  // Task 163 item 1 (smoke): a planted mr.homeserver with control characters is refused
+  // (falls back to matrix.org), and logging in by typing a bare server name (resolved via
+  // .well-known to the local homeserver) remembers and prefills that exact bare name after
+  // reload and logout (never the resolved client.homeserver() URL).
+  await page.eval("localStorage.setItem('mr.homeserver', 'evil.example\\t\\nbar'); true");
+  await page.navigate(sessionUrl);
+  await page.waitText("Log in to Matrix", 60000);
+  const badHsText = await page.text();
+  ok("planted mr.homeserver containing control characters is refused (falls back to matrix.org)",
+    badHsText.includes("matrix.org") && !badHsText.includes("evil.example"),
+    `hasDefault=${badHsText.includes("matrix.org")}, leakedBad=${badHsText.includes("evil.example")}`);
+
+  // The re-authenticate form's "Log out" (Esc shows what it loses): log in again typing a
+  // bare server name (`bare-demo.example`, resolved via .well-known to `homeserver`), then
+  // soft-logout, reload into Re-authenticate, and log out.
+  const bareName = "bare-demo.example";
+  await page.eval(`(() => {
+    const origFetch = window.fetch.bind(window);
+    window.fetch = function (input, init) {
+      const url = typeof input === 'string' ? input : (input && input.url) || '';
+      if (url === 'https://${bareName}/.well-known/matrix/client') {
+        const resp = new Response(
+          JSON.stringify({ 'm.homeserver': { base_url: ${JSON.stringify(homeserver)} } }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+        Object.defineProperty(resp, 'url', { value: url });
+        return Promise.resolve(resp);
+      }
+      return origFetch(input, init);
+    };
+    return true;
+  })()`);
   await page.clearField();
-  await page.type(homeserver);
+  await page.type(bareName);
   await page.key("Tab", "Tab", 9);
   await page.type("alice");
   await page.key("Tab", "Tab", 9);
@@ -4096,6 +4125,7 @@ if (sessionUrl && part("session")) {
   ok("logged in again for the re-authenticate form's Log out",
     await page.waitFor(synced, "the synced room list", 60000));
   const last = await page.eval(read);
+  const bareStored = await page.eval("localStorage.getItem('mr.homeserver')");
   if (last.r?.tokens) secret(last.r.tokens.access, last.r.tokens.refresh, last.r.store);
   if (last.p) secret(last.p);
   await page.eval(`(() => { const r = JSON.parse(localStorage.getItem('mr.session'));
@@ -4139,6 +4169,13 @@ if (sessionUrl && part("session")) {
   ok("Log out on the re-authenticate form reloads the page", reloadedAgain);
   ok("the login screen says the session went here only",
     (await page.waitText("Log in to Matrix", 60000)) && (await page.waitText("session had expired")));
+  const bareAfterLogout = await page.eval("localStorage.getItem('mr.homeserver')");
+  const barePrefilled = await page.waitText(bareName, 5000);
+  const bareScreen = await page.text();
+  ok("logging in with a bare homeserver name remembers and prefills that exact name after logout (not the resolved URL)",
+    bareStored === bareName && bareAfterLogout === bareName && barePrefilled &&
+    last.r?.homeserver?.startsWith(expectedHomeserver) && !bareScreen.includes(expectedHomeserver),
+    `stored=${bareStored}, afterLogout=${bareAfterLogout}, resolved=${last.r?.homeserver}, prefilled=${barePrefilled}`);
   const goneToo = await page.eval(KEPT);
   ok("the record and the passphrase are gone", !goneToo.record && !goneToo.passphrase);
   left = [];

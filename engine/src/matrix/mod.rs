@@ -3077,6 +3077,7 @@ mod tests {
             span: crate::collect::Span::Days(7),
             to: crate::files::SaveTo::Dir("/home/alice/secret-folder".into()),
             room_name: "Plans of example.org".into(),
+            file_name: "Plans-of-example.org-2026-11-29.md".into(),
         });
         assert_eq!(
             format!("{command:?}"),
@@ -3092,6 +3093,7 @@ mod tests {
             span: crate::collect::Span::Days(7),
             to: crate::files::SaveTo::Download,
             room_name: "Plans of example.org".into(),
+            file_name: "Plans-of-example.org-2026-11-29-1405.md".into(),
         });
         assert_eq!(
             format!("{download_archive:?}"),

@@ -4301,4 +4301,96 @@ mod tests {
             assert!(app.toast.is_none(), "truncated toast must expire after 8 s");
         }
     }
+
+    #[test]
+    fn phone_round5_review_help_keybar_and_short_new_chooser() {
+        use crate::manage::{NewPopup, Stage};
+        use crate::modal::Modal;
+
+        let make_phone = || {
+            let mut app = App::demo();
+            app.set_platform(crate::platform::Platform::Browser);
+            app.set_coarse_pointer(true);
+            app.set_key_bar(true);
+            app
+        };
+
+        // Item 2: Help keeps the shortened KEYBAR_HINT wrapped onto 2 rows at 41 and 36
+        // cols even when the key list scrolls (never cut, never dropped).
+        for width in [41u16, 36] {
+            let mut app = make_phone();
+            app.help_open = true;
+            let v = render(&mut app, width, 24);
+            let combined: String = v.lines().collect::<Vec<_>>().join(" ");
+            assert!(
+                combined.contains("Ctrl/Alt: tap = next key,")
+                    && combined.contains("lock, tap = release"),
+                "KEYBAR_HINT must stay visible and wrapped cleanly at {width} cols:\n{v}"
+            );
+            assert!(
+                !v.lines()
+                    .filter(|l| l.contains("Ctrl/Alt") || l.contains("tap = release"))
+                    .any(|l| l.contains('…')),
+                "KEYBAR_HINT must not truncate at {width} cols:\n{v}"
+            );
+            insta::assert_snapshot!(format!("phone_help_keybar_{width}"), v);
+        }
+
+        // Item 3: NewPopup chooser at 36x12 never hides the selected choice:
+        // - on a 36x12 screen without key bar (inner height 9), all 5 choices stay visible
+        //   plus the selected choice's summary wraps;
+        // - on a 36x12 phone screen with key bar + composer (inner height 4), scrolling
+        //   keeps the selected choice visible for every selection 0..5;
+        // - at 36x18 on phone (inner height 11 = 2*5 + 1), unselected summaries compact to
+        //   1 line with `…` while the selected choice wraps.
+        for selected in 0..Stage::CHOICES.len() {
+            let mut app = App::demo();
+            let mut popup = NewPopup::new(Stage::Choose);
+            popup.choice = selected;
+            app.modal = Some(Modal::New(Box::new(popup)));
+            let v = render(&mut app, 36, 12);
+            for (idx, stage) in Stage::CHOICES.iter().enumerate() {
+                assert!(
+                    v.contains(stage.title()),
+                    "choice {} ({}) must stay visible at 36x12 when choice {selected} is selected:\n{v}",
+                    idx + 1,
+                    stage.title()
+                );
+            }
+            let marker = format!("› {} ", selected + 1);
+            assert!(
+                v.contains(&marker),
+                "selected marker {marker:?} must be visible at 36x12:\n{v}"
+            );
+
+            let mut phone = make_phone();
+            let mut phone_popup = NewPopup::new(Stage::Choose);
+            phone_popup.choice = selected;
+            phone.modal = Some(Modal::New(Box::new(phone_popup)));
+            let vp = render(&mut phone, 36, 12);
+            assert!(
+                vp.contains(&marker) && vp.contains(Stage::CHOICES[selected].title()),
+                "selected choice {} must stay visible on 36x12 phone:\n{vp}",
+                selected + 1
+            );
+        }
+        {
+            let mut app = make_phone();
+            let mut popup = NewPopup::new(Stage::Choose);
+            popup.choice = 4;
+            app.modal = Some(Modal::New(Box::new(popup)));
+            let v = render(&mut app, 36, 19);
+            assert!(
+                v.contains("› 5 Browse public rooms")
+                    && v.contains("Discover rooms on this or")
+                    && v.contains("another server"),
+                "selected choice may wrap its summary when extra rows exist at 36x19:\n{v}"
+            );
+            let modal_body: String = v.lines().take(13).collect::<Vec<_>>().join("\n");
+            assert!(
+                modal_body.contains("1 Join a room") && modal_body.contains('…'),
+                "unselected summaries compact to one line with ellipsis at 36x19:\n{v}"
+            );
+        }
+    }
 }

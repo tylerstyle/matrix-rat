@@ -12,8 +12,7 @@ use crate::theme::{Role, Theme};
 
 const MOUSE_HINT: &str =
     "Mouse: click to focus · right click for a menu · wheel scrolls · drag the room list's edge";
-const KEYBAR_HINT: &str =
-    "Key bar: tap Ctrl/Alt for one key · hold to lock (tap to release) · long-press for a menu";
+const KEYBAR_HINT: &str = "Ctrl/Alt: tap = next key, hold = lock, tap = release";
 
 /// The heading and the bindings of one context.
 fn section(
@@ -123,13 +122,33 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
         columns = flow(&theme, &sections, columns_wanted, false);
     }
     let rows = rows_of(&columns);
-    let hint_rows = u16::from(room > rows);
+    let keybar_visible = app.key_bar_visible();
     // Tight: the overlay may cover the status line too, for one more row of keys.
     let most = if rows > room {
         area.height
     } else {
         area.height.saturating_sub(1)
     };
+    let inner_text_w = width.saturating_sub(4).max(1) as usize;
+    let hint_lines: Vec<String> = if keybar_visible {
+        let mut wrapped = crate::text::wrap_at_spaces(KEYBAR_HINT, inner_text_w);
+        if wrapped.len() > 2 {
+            wrapped.truncate(2);
+            if let Some(last) = wrapped.last_mut() {
+                *last = crate::text::truncate(last, inner_text_w);
+            }
+        }
+        if most.saturating_sub(2) >= wrapped.len() as u16 + 3 {
+            wrapped
+        } else {
+            Vec::new()
+        }
+    } else if room > rows {
+        vec![MOUSE_HINT.to_owned()]
+    } else {
+        Vec::new()
+    };
+    let hint_rows = hint_lines.len() as u16;
     let height = (rows as u16 + 2 + hint_rows).min(most);
     if width < 4 || height < 3 {
         return;
@@ -192,18 +211,14 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
         let rect = Rect::new(keys.x + n as u16 * column, keys.y, column, keys.height);
         frame.render_widget(Paragraph::new(lines).scroll(scroll), rect);
     }
-    let hint_text = if app.key_bar_visible() {
-        KEYBAR_HINT
-    } else {
-        MOUSE_HINT
-    };
-    frame.render_widget(
-        Paragraph::new(Line::from(Span::styled(
-            hint_text,
-            theme.style(Role::Muted),
-        ))),
-        hint,
-    );
+    if !hint_lines.is_empty() {
+        let style = theme.style(Role::Muted);
+        let lines: Vec<Line<'static>> = hint_lines
+            .into_iter()
+            .map(|line| Line::from(Span::styled(line, style)))
+            .collect();
+        frame.render_widget(Paragraph::new(lines), hint);
+    }
 }
 
 #[cfg(test)]

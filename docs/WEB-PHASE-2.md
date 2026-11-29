@@ -339,9 +339,10 @@ a short feature list. From the test build, with what the review added:
   `subscribe_to_session_changes`); else the next start would offer a refresh token that was
   already used.
 - The notification tag key `mr.notice_key` (random 32-byte hex key per session for HMAC
-  notification tags, removed on logout) and the last logged-in homeserver `mr.homeserver`
-  (URL only, never user, device, or tokens; kept across logout so the login screen prefills
-  the last server instead of `matrix.org`).
+  notification tags, removed on logout) and the last typed homeserver `mr.homeserver`
+  (trimmed, control characters removed, ≤ 256 chars; only the homeserver address, never
+  user, device, or tokens; kept across logout so the login screen prefills what was typed
+  instead of `matrix.org`).
 - At start, before any client opens a database: delete our databases that do not belong to
   the saved session (`delete_unused_databases`, test build `web.rs:159`; after a logout the
   SDK keeps its connections open, so deleting has to wait for the next page). Then restore,

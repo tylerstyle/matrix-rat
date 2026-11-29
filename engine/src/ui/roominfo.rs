@@ -112,7 +112,7 @@ fn chooser(frame: &mut Frame, app: &mut App, area: Rect, form: &NewPopup) {
         title: Vec<(String, String)>,
         summary: Vec<(String, String)>,
     }
-    let items: Vec<ChoiceItem> = Stage::CHOICES
+    let mut items: Vec<ChoiceItem> = Stage::CHOICES
         .into_iter()
         .enumerate()
         .map(|(n, stage)| {
@@ -131,14 +131,97 @@ fn chooser(frame: &mut Frame, app: &mut App, area: Rect, form: &NewPopup) {
         .iter()
         .map(|item| item.title.len() + item.summary.len())
         .sum();
-    let gap = u16::from(total_lines + count <= inner.height as usize);
-    let mut y = u16::from(total_lines + count.saturating_sub(1) < inner.height as usize);
+    let avail = inner.height as usize;
+    let one_line_choice = |prefix: &str, text: &str| -> Vec<(String, String)> {
+        let max = room.saturating_sub(width(prefix)).max(1);
+        vec![(prefix.to_owned(), fit(text, max))]
+    };
+    // When all wrapped rows do not fit vertically (e.g. 36x12), fall back to one line
+    // each with `…` so every choice — especially the selected one — stays visible; if
+    // extra rows remain, let the selected choice wrap its summary.
+    if total_lines > avail {
+        let selected_idx = form.choice.min(count.saturating_sub(1));
+        if count * 2 <= avail {
+            let mut extra = avail - count * 2;
+            for item in &mut items {
+                let marker = if item.idx == selected_idx {
+                    "› "
+                } else {
+                    "  "
+                };
+                let title_prefix = format!("{marker}{} ", item.idx + 1);
+                if item.title.len() > 1 {
+                    item.title = one_line_choice(&title_prefix, item.stage.title());
+                }
+                if item.idx == selected_idx {
+                    let allowed = 1 + extra;
+                    if item.summary.len() <= allowed {
+                        extra = extra.saturating_sub(item.summary.len().saturating_sub(1));
+                    } else if allowed == 1 {
+                        item.summary = one_line_choice("    ", item.stage.summary());
+                    } else {
+                        item.summary.truncate(allowed);
+                        if let Some((prefix, last)) = item.summary.last_mut() {
+                            let max = room.saturating_sub(width(prefix)).max(1);
+                            *last = fit(&format!("{last}…"), max);
+                        }
+                        extra = 0;
+                    }
+                } else if item.summary.len() > 1 {
+                    item.summary = one_line_choice("    ", item.stage.summary());
+                }
+            }
+        } else {
+            // Fewer than 2 rows per choice (e.g. 36x12 -> 9 inner rows for 5 choices):
+            // keep every choice's title visible on 1 row and show the selected choice's
+            // summary (wrapped if room, else truncated) in the remaining rows.
+            let selected_summary_budget = avail.saturating_sub(count);
+            for item in &mut items {
+                let marker = if item.idx == selected_idx {
+                    "› "
+                } else {
+                    "  "
+                };
+                let title_prefix = format!("{marker}{} ", item.idx + 1);
+                item.title = one_line_choice(&title_prefix, item.stage.title());
+                if item.idx == selected_idx && selected_summary_budget > 0 {
+                    if item.summary.len() > selected_summary_budget {
+                        if selected_summary_budget == 1 {
+                            item.summary = one_line_choice("    ", item.stage.summary());
+                        } else {
+                            item.summary.truncate(selected_summary_budget);
+                            if let Some((prefix, last)) = item.summary.last_mut() {
+                                let max = room.saturating_sub(width(prefix)).max(1);
+                                *last = fit(&format!("{last}…"), max);
+                            }
+                        }
+                    }
+                } else {
+                    item.summary.clear();
+                }
+            }
+        }
+    }
+    let total_lines: usize = items
+        .iter()
+        .map(|item| item.title.len() + item.summary.len())
+        .sum();
+    let gap = u16::from(total_lines + count <= avail);
+    let mut y = u16::from(total_lines + count.saturating_sub(1) < avail);
+    // If even 1 row per choice exceeds `avail` (e.g. phone 36x12 with key bar + composer),
+    // scroll the window so the selected choice stays visible.
+    let start = if total_lines > avail && avail > 0 {
+        let selected_idx = form.choice.min(count.saturating_sub(1));
+        (selected_idx + 1).saturating_sub(avail)
+    } else {
+        0
+    };
     for ChoiceItem {
         stage,
         idx: n,
         title: title_lines,
         summary: summary_lines,
-    } in items
+    } in items.into_iter().skip(start)
     {
         let selected = form.choice == n;
         let style = if selected {

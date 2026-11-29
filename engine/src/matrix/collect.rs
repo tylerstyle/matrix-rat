@@ -106,8 +106,11 @@ pub enum CollectCmd {
         room_id: String,
         span: Span,
         to: crate::files::SaveTo,
-        /// The room's name as the app shows it, for the heading and the file name.
+        /// The room's name as the app shows it, for the heading.
         room_name: String,
+        /// The file name shown in the dialog when asking, passed straight to the worker
+        /// so minute/day rollovers cannot change the saved/downloaded name.
+        file_name: String,
     },
     /// Give up the collection that runs; it is not answered.
     Cancel,
@@ -323,6 +326,7 @@ impl Collector {
                 span,
                 to,
                 room_name,
+                file_name,
             } => {
                 let room = super::left::joined_room(&self.client, &self.left, &room_id);
                 let events = self.events.clone();
@@ -330,7 +334,16 @@ impl Collector {
                 self.running.spawn(async move {
                     let result = async {
                         let progress = Progress::new(&events, request);
-                        archive::archive(&room?, span, to, room_name, &ignored, &progress).await
+                        archive::archive(
+                            &room?,
+                            span,
+                            to,
+                            room_name,
+                            Some(file_name),
+                            &ignored,
+                            &progress,
+                        )
+                        .await
                     }
                     .await;
                     if let Err(err) = &result {
@@ -3463,6 +3476,7 @@ mod tests {
             span: Span::Loaded,
             to: crate::files::SaveTo::Dir(out.clone()),
             room_name: room_name.clone(),
+            file_name: crate::archive::file_name(&room_name, chrono::Local::now().date_naive()),
         }));
         let CollectEvent::Archived { result, .. } = answer(&mut events, 1).await else {
             panic!("not the answer to an archive");
@@ -3988,6 +4002,10 @@ mod tests {
             span: Span::Loaded,
             to: crate::files::SaveTo::Download,
             room_name: room_name.clone(),
+            file_name: crate::archive::file_name_with_time(
+                &room_name,
+                chrono::Local::now().naive_local(),
+            ),
         }));
         let CollectEvent::Archived { result, .. } = answer(&mut events, 1).await else {
             panic!("not the answer to an archive");
@@ -5682,6 +5700,10 @@ mod tests {
             span: Span::Loaded,
             to: crate::files::SaveTo::Download,
             room_name: room_name.clone(),
+            file_name: crate::archive::file_name_with_time(
+                &room_name,
+                chrono::Local::now().naive_local(),
+            ),
         }));
         let CollectEvent::Archived { result, .. } = answer(&mut events, 1).await else {
             panic!("expected Archived for Span::Loaded before");
@@ -5695,6 +5717,10 @@ mod tests {
             span: Span::Everything,
             to: crate::files::SaveTo::Download,
             room_name: room_name.clone(),
+            file_name: crate::archive::file_name_with_time(
+                &room_name,
+                chrono::Local::now().naive_local(),
+            ),
         }));
         let mut timeline_updates_during_archive = 0usize;
         let archived_all = tokio::time::timeout(Duration::from_secs(120), async {
@@ -5729,6 +5755,10 @@ mod tests {
             span: Span::Loaded,
             to: crate::files::SaveTo::Download,
             room_name: room_name.clone(),
+            file_name: crate::archive::file_name_with_time(
+                &room_name,
+                chrono::Local::now().naive_local(),
+            ),
         }));
         let CollectEvent::Archived { result, .. } = answer(&mut events, 3).await else {
             panic!("expected Archived for Span::Loaded after");

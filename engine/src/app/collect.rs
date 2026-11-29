@@ -405,6 +405,7 @@ impl App {
             span: popup.span(),
             to,
             room_name: popup.room_name.clone(),
+            file_name: popup.file_name.clone(),
         };
         self.collect.archive = Some(request);
         self.send_matrix(MatrixCmd::Collect(command));
@@ -1285,16 +1286,23 @@ mod tests {
             "terminal archive name must keep YYYY-MM-DD: {term_name}"
         );
 
+        // Dialog's exact file_name goes to the worker (single source of truth even if
+        // the clock ticks across a minute boundary before Enter is pressed).
+        let dialog_file_name = "Alpha-Plans-2026-11-29-1405.md";
+        if let Some(Modal::Collect(Popup::Archive(p))) = &mut app.modal {
+            p.file_name = dialog_file_name.into();
+        }
         app.on_event(key(KeyCode::Enter));
         let sent = commands.try_recv().unwrap();
         assert!(
             matches!(
-                sent,
+                &sent,
                 MatrixCmd::Collect(CollectCmd::Archive {
                     request: 1,
                     to: SaveTo::Download,
+                    file_name,
                     ..
-                })
+                }) if file_name == dialog_file_name
             ),
             "{}",
             sent.describe()

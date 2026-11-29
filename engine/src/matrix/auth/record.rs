@@ -307,34 +307,65 @@ pub(crate) fn remove(kv: &dyn Kv) {
     kv.remove(NOTICE_KEY);
 }
 
-/// Normalises a homeserver URL for [`LAST_HOMESERVER`]: trims surrounding whitespace,
-/// rejects anything that is not a valid URL, and strips a lone root trailing slash so
-/// `https://matrix.example.org/` prefills cleanly as `https://matrix.example.org`.
-fn normalise_homeserver(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    let parsed = url::Url::parse(trimmed).ok()?;
-    if !matches!(parsed.scheme(), "http" | "https") || !parsed.has_host() {
-        return None;
+/// Maximum character length remembered in [`LAST_HOMESERVER`].
+const MAX_HOMESERVER_CHARS: usize = 256;
+
+/// Whether `value` is a clean, bounded homeserver input (either a bare server name like
+/// `matrix.org` / `localhost:6167` or an `http`/`https` URL without userinfo, whitespace,
+/// or control/format characters), matching what the login form accepts.
+fn valid_homeserver(value: &str) -> bool {
+    if value.is_empty() || value.chars().count() > MAX_HOMESERVER_CHARS {
+        return false;
     }
-    if parsed.path() == "/" && parsed.query().is_none() && parsed.fragment().is_none() {
-        Some(trimmed.trim_end_matches('/').to_owned())
+    if value.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return false;
+    }
+    if crate::text::sanitize_line(value) != value {
+        return false;
+    }
+    if value.contains("://") {
+        url::Url::parse(value).ok().is_some_and(|parsed| {
+            matches!(parsed.scheme(), "http" | "https")
+                && parsed.has_host()
+                && parsed.username().is_empty()
+                && parsed.password().is_none()
+        })
     } else {
-        Some(trimmed.to_owned())
+        if value.contains(['/', '?', '#', '@']) {
+            return false;
+        }
+        url::Url::parse(&format!("https://{value}"))
+            .ok()
+            .is_some_and(|parsed| {
+                parsed.has_host()
+                    && parsed.username().is_empty()
+                    && parsed.password().is_none()
+                    && parsed.path() == "/"
+                    && parsed.query().is_none()
+                    && parsed.fragment().is_none()
+            })
     }
 }
 
-/// Remembers the last homeserver URL that logged in successfully (best-effort; only the
-/// URL, never the username, device, or tokens).
+/// Remembers what the user typed in the Homeserver field after a successful login
+/// (trimmed, control characters removed, <= 256 chars; only the homeserver address,
+/// never the username, device, or tokens).
 pub(crate) fn remember_homeserver(kv: &dyn Kv, homeserver: &str) {
-    if let Some(url) = normalise_homeserver(homeserver) {
-        let _ = kv.set(LAST_HOMESERVER, &url);
+    let cleaned: String = homeserver
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect();
+    let cleaned = cleaned.trim();
+    if valid_homeserver(cleaned) {
+        let _ = kv.set(LAST_HOMESERVER, cleaned);
     }
 }
 
-/// Reads the last homeserver URL that logged in successfully, if stored and valid.
+/// Reads the last homeserver address remembered after a successful login, refusing any
+/// empty, overlong, malformed, or control-character-bearing value.
 pub(crate) fn last_homeserver(kv: &dyn Kv) -> Option<String> {
-    kv.get(LAST_HOMESERVER)
-        .and_then(|raw| normalise_homeserver(&raw))
+    kv.get(LAST_HOMESERVER).filter(|raw| valid_homeserver(raw))
 }
 
 /// The notes a start may say after the page reloaded itself, by their codes in
@@ -1016,20 +1047,21 @@ mod tests {
         oauth_record().write(&kv).unwrap();
         kv.set(PASSPHRASE, "secret").unwrap();
         kv.set(NOTICE_KEY, "00112233").unwrap();
-        remember_homeserver(&kv, "https://matrix.example.org/");
+        remember_homeserver(&kv, "matrix.example.org");
         kv.set("mr.config", "kept").unwrap();
         remove(&kv);
         assert!(matches!(read(&kv), Saved::None));
         assert_eq!(kv.get(PASSPHRASE), None);
         assert_eq!(kv.get(NOTICE_KEY), None);
-        assert_eq!(
-            last_homeserver(&kv).as_deref(),
-            Some("https://matrix.example.org")
-        );
+        assert_eq!(last_homeserver(&kv).as_deref(), Some("matrix.example.org"));
         assert_eq!(kv.get("mr.config").as_deref(), Some("kept"));
 
-        // Preserves non-root paths and rejects non-URLs or non-http(s) schemes.
-        remember_homeserver(&kv, "http://127.0.0.1:6167/");
+        // Preserves bare names, host:port, and explicit http(s) URLs as typed; strips
+        // control characters on write and refuses planted control characters, overlong
+        // strings, userinfo, and non-http(s) schemes on read.
+        remember_homeserver(&kv, "  localhost:6167\t\n ");
+        assert_eq!(last_homeserver(&kv).as_deref(), Some("localhost:6167"));
+        remember_homeserver(&kv, "http://127.0.0.1:6167");
         assert_eq!(
             last_homeserver(&kv).as_deref(),
             Some("http://127.0.0.1:6167")
@@ -1039,6 +1071,18 @@ mod tests {
             last_homeserver(&kv).as_deref(),
             Some("https://example.org/matrix")
         );
+        kv.set(LAST_HOMESERVER, "https://matrix.example.org\t\n")
+            .unwrap();
+        assert_eq!(last_homeserver(&kv), None);
+        kv.set(LAST_HOMESERVER, "matrix.org\r\nbar").unwrap();
+        assert_eq!(last_homeserver(&kv), None);
+        kv.set(LAST_HOMESERVER, "matrix.org\x1b[31m").unwrap();
+        assert_eq!(last_homeserver(&kv), None);
+        kv.set(LAST_HOMESERVER, "user:pass@matrix.org").unwrap();
+        assert_eq!(last_homeserver(&kv), None);
+        kv.set(LAST_HOMESERVER, &format!("{}.org", "a".repeat(253)))
+            .unwrap();
+        assert_eq!(last_homeserver(&kv), None);
         kv.set(LAST_HOMESERVER, "javascript:alert(1)").unwrap();
         assert_eq!(last_homeserver(&kv), None);
         kv.set(LAST_HOMESERVER, "not a url").unwrap();
