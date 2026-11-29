@@ -455,14 +455,19 @@ only.
 
 ### 3. The phone-friendly items in 1.2
 
-**The key bar.** An HTML row above the text field: Esc, Tab, Ctrl, Alt, ←, ↑, ↓, →, and ☰
-for the palette. Shown when the pointer is coarse (`matchMedia`); a setting can force it.
-Fixed height. The buttons act on `pointerdown` with `preventDefault`, so the text field
-keeps its focus and the keyboard stays as it is. Ctrl and Alt latch for the next key (drawn
-pressed); a second tap locks, a third lets go. The next key, a letter typed on the phone
-keyboard (caught in the field's `beforeinput` and not inserted) or another key of the bar,
-goes to the engine with the modifier. ☰ sends `ShellCommand::Palette`, not Ctrl-P, since the
-palette can be bound to another key.
+**The key bar.** One grid row drawn by the engine (`ui/keybar.rs`): Esc, Tab, Ctrl, Alt,
+←, ↑, ↓, →, ☰ for the palette, and the active text target's Submit chip (Send, Log in, Next,
+Run, …) flush right, greyed when Submit would do nothing. Drawn directly above the `3 Message`
+composer box whenever the chat view fits it, and directly above the status line on views without
+a fitting composer (room list, login, popups, short landscape+keyboard viewports) while keeping
+the popup backdrop over the status line. Shown when the pointer is coarse (`matchMedia`);
+`mr.keybar=always|never` overrides it. Touch presses `preventDefault` on `pointerdown` so the
+text field keeps its focus and the soft keyboard stays open, and act on tap completion (so a
+swipe starting on the row stays a swipe). Ctrl and Alt latch for the next key (drawn pressed);
+a second tap locks, a third lets go; tapping a disabled Submit does not consume a latch. The
+next key, a letter typed on the phone keyboard (caught in the field's `beforeinput` and not
+inserted) or another key of the bar, goes to the engine with the modifier. ☰ sends
+`ShellCommand::Palette`, not Ctrl-P, since the palette can be bound to another key.
 
 **The inventory: every action without Esc, Ctrl, Alt or a key phones lack.** From
 `keymap.rs`'s `DEFAULT` (`keymap.rs:280-874`) and the popups. A default key counts only if it
@@ -590,11 +595,17 @@ Login, Recovery and Verify (where it does nothing) and on the busy UserInfo and 
 (likewise); and at 40 columns the footer's Esc part is drawn, with nothing on the border
 cut.
 
-**The Send button** sits beside the text field, as in the test build. Its label and action
-come from the text target in focus (Send, Log in, Next, Search, …): it sends
-`ShellCommand::Submit` (the Send action in the composer, Enter elsewhere). `pointerdown` with
-`preventDefault` leaves the keyboard as it is: open stays open, closed stays closed, as the
-second phone test wants. Enter keeps sending.
+**The Send button and native text field.** On phones (`mr.text_field=auto`, coarse pointer,
+key bar on), the native `<textarea>` / `<input>` is an invisible (`opacity: 0`) overlay placed
+directly over the focused text's grid cells (0 px of extra layout height; `font-size: 16px`
+scaled 15/16 to match cell advance and line height without iOS auto-zoom), while Send/Submit
+sits in the grid key bar directly above `3 Message`. With `mr.text_field=always` (or on a phone
+with `mr.keybar=never`), the visible 52 px HTML field and Send button sit below the grid so
+Submit stays reachable. Soft-keyboard Enter inserts a line break in the composer (hardware
+Enter still sends); in one-line and secret fields it submits. Its label and action come from
+the text target in focus (Send, Log in, Next, Search, …): it sends `ShellCommand::Submit` (the
+Send action in the composer, Enter elsewhere) and `preventDefault` leaves the soft keyboard as
+it is (open stays open, closed stays closed).
 
 **The grid follows the visual viewport**, as in the test build (`web.rs:364-385`): on every
 change of the visual viewport the page's height and top follow it (`--vv-height` and

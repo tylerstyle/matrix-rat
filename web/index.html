@@ -40,26 +40,16 @@
          at its end the update prompt ("Update available, reload?", src/service_worker.rs).
          HTML, so the engine's layout is untouched. -->
     <div id="bar"><span id="bar-version">matrix-rat</span><span id="bar-note"></span><span id="bar-update" hidden><span id="bar-update-text"></span><button id="bar-reload" type="button" hidden></button></span></div>
-    <!-- ratzilla builds the grid in here, one <pre> per row. -->
+    <!-- ratzilla builds the grid in here, one <pre> per row. On phones (coarse pointer)
+         or with mr.keybar=always, the engine draws the key bar row directly inside the
+         grid above the "3 Message" composer box (or above the status line on full-screen
+         views). -->
     <div id="term"></div>
-    <!-- The HTML key bar: shown on coarse pointers or when forced (mr.keybar), above step
-         15's text field. Fixed height, pointerdown with preventDefault keeps focus on the
-         text field (docs/WEB-PHASE-2.md §3). -->
-    <div id="keybar" role="toolbar" aria-label="Key bar" hidden>
-      <button type="button" tabindex="-1" data-key="esc">Esc</button>
-      <button type="button" tabindex="-1" data-key="tab">Tab</button>
-      <button type="button" tabindex="-1" id="key-ctrl" data-key="ctrl" data-state="off" aria-pressed="false">Ctrl</button>
-      <button type="button" tabindex="-1" id="key-alt" data-key="alt" data-state="off" aria-pressed="false">Alt</button>
-      <button type="button" tabindex="-1" data-key="left" aria-label="Left arrow">←</button>
-      <button type="button" tabindex="-1" data-key="up" aria-label="Up arrow">↑</button>
-      <button type="button" tabindex="-1" data-key="down" aria-label="Down arrow">↓</button>
-      <button type="button" tabindex="-1" data-key="right" aria-label="Right arrow">→</button>
-      <button type="button" tabindex="-1" data-key="palette" aria-label="Command palette">☰</button>
-    </div>
-    <!-- Native text field and Send button (step 15): shown on coarse pointers or when
-         forced (mr.text_field). Fixed height below #keybar; swaps between #field-text
-         (<textarea>) and #field-secret (<input type=password|text>) for secrets so mobile
-         soft keyboards, autocorrect, dictation and IME work natively (docs/WEB-PHASE-2.md §3). -->
+    <!-- Native text field (Task 129 / step 15): on phones (mr.text_field=auto) this stays
+         invisible (opacity 0, class mr-field-overlay) over the focused text's grid cells
+         so soft keyboards, autocorrect, dictation, IME, and paste callouts work while text
+         and cursor draw in the grid. With mr.text_field=always it shows step 15's visible
+         52 px row and Send button below #term. -->
     <div id="field" hidden>
       <textarea id="field-text" rows="1" autocomplete="off" autocapitalize="sentences"
                 autocorrect="on" spellcheck="true" enterkeyhint="enter"

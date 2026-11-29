@@ -294,6 +294,8 @@ pub(crate) enum Work {
     OpenRefused,
     /// The text could not be put on the clipboard: the app says so.
     CopyFailed,
+    /// Reading text from the clipboard (`OsRequest::ReadClipboard`) failed or was refused.
+    PasteFailed,
     /// The browser answered the question about notifications.
     NotificationPermission(NotificationPermission),
 }
@@ -347,9 +349,7 @@ pub(crate) struct Shell {
     theme_rev: Cell<Option<u64>>,
     /// The search deadline a timer waits for.
     armed: Cell<Option<Instant>>,
-    /// The HTML key bar's `Ctrl` and `Alt` latch state.
-    latch: Cell<ModifierLatch>,
-    /// Visibility setting for the HTML key bar (`auto`, `always`, `never`).
+    /// Visibility setting for the engine-drawn key bar (`auto`, `always`, `never`).
     keybar_mode: KeyBarMode,
     /// The app quit: the page shows so, and nothing more is done.
     closed: Cell<bool>,
@@ -453,14 +453,15 @@ impl Shell {
 
         let coarse = dom::coarse_pointer();
         let keybar_mode = KeyBarMode::parse(dom::local_get(keybar::STORAGE_KEY).as_deref());
-        dom::set_keybar_visible(keybar_mode.visible(coarse));
-        dom::sync_keybar(ModifierLatch::default());
+        let bar_visible = keybar_mode.visible(coarse);
+        app.set_coarse_pointer(coarse);
+        app.set_key_bar(bar_visible);
         let field = field_dom::TextField::new().map_err(|kind| failed(kind, worker.as_ref()))?;
-        field.update_visibility(coarse);
+        field.update_visibility(coarse, bar_visible);
         // Pin `body` to `visualViewport` and install the early `window` `resize` sync
         // BEFORE `DomBackend::new_by_id("term")`, so ratzilla measures `#term` at the
-        // right visual-viewport, key-bar, and text-field height on startup and on every
-        // resize (docs/WEB-PHASE-2.md §3).
+        // right visual-viewport and text-field height on startup and on every resize
+        // (docs/WEB-PHASE-2.md §3).
         listen::install_viewport().map_err(|kind| failed(kind, worker.as_ref()))?;
 
         let backend = DomBackend::new_by_id("term")
@@ -483,7 +484,6 @@ impl Shell {
             title_on: Cell::new(false),
             theme_rev: Cell::new(None),
             armed: Cell::new(None),
-            latch: Cell::new(ModifierLatch::default()),
             keybar_mode,
             closed: Cell::new(false),
             storage_kept: Cell::new(false),
@@ -565,26 +565,121 @@ impl Shell {
             .is_ok_and(|app| app.is_text_hit(col, row))
     }
 
+    /// Returns the grid key-bar button at `(col, row)`, if any.
+    pub(crate) fn key_bar_hit(&self, col: u16, row: u16) -> Option<BarKey> {
+        self.app
+            .try_borrow()
+            .ok()
+            .and_then(|app| app.key_bar_hit(col, row))
+    }
+
+    /// Updates engine key-bar visibility and `#field` presentation when the primary
+    /// pointer coarseness changes (e.g. tablet docking/undocking a mouse).
+    pub(crate) fn update_coarse_pointer(&self, coarse: bool) {
+        if self.stopped() {
+            return;
+        }
+        let bar_visible = self.keybar_mode.visible(coarse);
+        let bar_changed = self.app.try_borrow_mut().is_ok_and(|mut app| {
+            let before = app.key_bar_visible();
+            app.set_coarse_pointer(coarse);
+            app.set_key_bar(bar_visible);
+            before != bar_visible
+        });
+        let was_overlay = self.field.is_overlay();
+        let field_layout_changed = self.field.update_visibility(coarse, bar_visible);
+        self.sync_field(GestureFocus::None, true);
+        if field_layout_changed {
+            dom::dispatch_resize();
+        } else if bar_changed || was_overlay != self.field.is_overlay() {
+            self.ask_frame();
+        }
+    }
+
+    /// Re-positions `#field.mr-field-overlay` over the active text target's grid cells
+    /// (relative to `body`, so it moves atomically with `--vv-top`/`--vv-left` and stays
+    /// exact after viewport offset changes or resizes).
+    pub(crate) fn sync_overlay_rect(&self) {
+        if self.stopped() || !self.field.is_overlay() {
+            return;
+        }
+        let Some(cell_size) = self.cell_metrics.get() else {
+            return;
+        };
+        let Ok(app) = self.app.try_borrow() else {
+            return;
+        };
+        self.sync_overlay_rect_for(app.text_focus_rect(), cell_size);
+    }
+
+    fn sync_overlay_rect_for(
+        &self,
+        focus_rect: Option<(u16, u16, u16, u16)>,
+        cell_size: (f32, f32),
+    ) {
+        if !self.field.is_overlay() {
+            return;
+        }
+        let Some(term) = dom::element("term") else {
+            return;
+        };
+        let Some(body) = dom::document().and_then(|d| d.body()) else {
+            return;
+        };
+        let tr = term.get_bounding_client_rect();
+        let br = body.get_bounding_client_rect();
+        let origin_x = tr.left() - br.left();
+        let origin_y = tr.top() - br.top();
+        let cw = f64::from(cell_size.0);
+        let ch = f64::from(cell_size.1);
+        let rect = match focus_rect {
+            Some((x, y, w, h)) if w > 0 && h > 0 => (
+                origin_x + f64::from(x) * cw,
+                origin_y + f64::from(y) * ch,
+                f64::from(w) * cw,
+                f64::from(h) * ch,
+            ),
+            _ => (
+                origin_x,
+                (tr.bottom() - br.top() - 1.0).max(origin_y),
+                1.0,
+                1.0,
+            ),
+        };
+        self.field.sync_overlay_rect(rect);
+    }
+
+    fn set_latch(&self, latch: ModifierLatch) {
+        let changed = self.app.try_borrow_mut().is_ok_and(|mut app| {
+            let before = app.key_bar_latch();
+            app.set_key_bar_latch(latch);
+            before != latch
+        });
+        if changed {
+            self.ask_frame();
+        }
+    }
+
     /// Routes a `keydown` inside `#field-text` or `#field-secret` using the active text
     /// kind, composition state, and key-bar latch. Returns `(action, had_bar_modifier)`.
     pub(crate) fn route_field_key(&self, down: &KeyDown<'_>) -> (FieldKeyAction, bool) {
-        let mut latch = self.latch.get();
+        let mut latch = self.latch();
         let had_bar_modifier = latch.is_active();
         let kind = self.field.active_kind().unwrap_or(TextKind::Line);
         let action = field::route_field_key(down, &mut latch, kind, self.field.is_composing());
-        self.latch.set(latch);
+        self.set_latch(latch);
         (action, had_bar_modifier)
     }
 
     /// Handles a `beforeinput` event inside `#field-text` or `#field-secret`: joins
-    /// step 14's Ctrl/Alt latch and turns soft-keyboard line breaks into `Submit`.
-    /// Returns `(action, had_bar_modifier)`.
+    /// step 14's Ctrl/Alt latch and turns soft-keyboard line breaks into `Submit` on
+    /// single-line / secret fields. Returns `(action, had_bar_modifier)`.
     pub(crate) fn handle_field_beforeinput(
         &self,
         input_type: &str,
         data: Option<&str>,
     ) -> (BeforeInputAction, bool) {
-        let mut latch = self.latch.get();
+        let mut latch = self.latch();
         let had_bar_modifier = latch.is_active();
         let kind = self.field.active_kind().unwrap_or(TextKind::Line);
         let action = field::beforeinput_action(
@@ -594,7 +689,7 @@ impl Shell {
             kind,
             self.field.is_composing(),
         );
-        self.latch.set(latch);
+        self.set_latch(latch);
         (action, had_bar_modifier)
     }
 
@@ -624,54 +719,63 @@ impl Shell {
         self.app.try_borrow().is_ok_and(|app| app.binds(key))
     }
 
-    /// Configured visibility mode for the HTML key bar.
-    pub(crate) fn keybar_mode(&self) -> KeyBarMode {
-        self.keybar_mode
-    }
-
-    /// Current `Ctrl`/`Alt` latch state of the key bar.
+    /// Current `Ctrl`/`Alt` latch state of the grid key bar.
     pub(crate) fn latch(&self) -> ModifierLatch {
-        self.latch.get()
+        self.app
+            .try_borrow()
+            .map(|app| app.key_bar_latch())
+            .unwrap_or_default()
     }
 
     /// Whether either key-bar modifier is currently latched or locked.
     pub(crate) fn latch_active(&self) -> bool {
-        self.latch.get().is_active()
+        self.latch().is_active()
     }
 
     /// Translates `down` with any active key-bar modifiers and consumes one-shot latches
     /// when a real key is produced.
     pub(crate) fn apply_keydown(&self, down: KeyDown<'_>) -> Option<KeyEvent> {
-        let mut latch = self.latch.get();
-        let key = latch.apply_keydown(down);
-        self.latch.set(latch);
+        let mut latch = self.latch();
+        let key = keybar::apply_keydown(&mut latch, down);
+        self.set_latch(latch);
         key
     }
 
     /// Clears one-shot latches (`Latched -> Off`) while keeping locked modifiers.
     pub(crate) fn clear_latched(&self) -> bool {
-        let mut latch = self.latch.get();
+        let mut latch = self.latch();
         let changed = latch.clear_latched();
-        self.latch.set(latch);
+        if changed {
+            self.set_latch(latch);
+        }
         changed
     }
 
-    /// Handles a tap on one of the HTML key bar's buttons.
+    /// Handles a tap on one of the engine-drawn key bar's cells in `#term`.
     pub(crate) fn press_bar_key(self: &Rc<Self>, key: BarKey) {
         if self.stopped() {
             return;
         }
-        let mut latch = self.latch.get();
+        if key == BarKey::Submit
+            && !self
+                .app
+                .try_borrow()
+                .is_ok_and(|app| app.text_submit_enabled())
+        {
+            return;
+        }
+        let mut latch = self.latch();
         let event = latch.press_bar(key);
-        self.latch.set(latch);
-        dom::sync_keybar(latch);
+        self.set_latch(latch);
         if let Some(event) = event {
-            self.run_gesture(
-                Work::Input(event),
+            let gesture = if key == BarKey::Submit {
+                GestureFocus::Preserve
+            } else {
                 GestureFocus::Gesture {
                     tapped_text_hit: false,
-                },
-            );
+                }
+            };
+            self.run_gesture(Work::Input(event), gesture);
         }
     }
 
@@ -739,6 +843,7 @@ impl Shell {
                     Work::Files(files) => app.on_files(files),
                     Work::OpenRefused => app.on_open_refused(),
                     Work::CopyFailed => app.on_copy_failed(),
+                    Work::PasteFailed => app.on_paste_failed(),
                     Work::NotificationPermission(permission) => {
                         app.on_notification_permission(permission);
                     }
@@ -864,6 +969,7 @@ impl Shell {
             &mut self.cursor_el.borrow_mut(),
             terminal.backend().visible_cursor(),
         );
+        self.sync_overlay_rect_for(app.text_focus_rect(), cell_size);
         #[cfg(feature = "bench-pictures")]
         crate::bench::record_draw(crate::bench::now_ms() - started);
         app.after_draw();
@@ -921,6 +1027,20 @@ impl Shell {
                 OsRequest::Download { name, mime, bytes } => {
                     files_dom::download(&name, &mime, &bytes);
                 }
+                // Composer menu "Paste" fallback on mobile: read plain text inside the
+                // user's tap gesture via `navigator.clipboard.readText()`.
+                OsRequest::ReadClipboard => {
+                    let weak_ok = Rc::downgrade(self);
+                    let weak_err = Rc::downgrade(self);
+                    dom::read_clipboard(
+                        move |text| {
+                            run_from(&weak_ok, Work::Input(InputEvent::Paste(text)));
+                        },
+                        move || {
+                            run_from(&weak_err, Work::PasteFailed);
+                        },
+                    );
+                }
             }
         }
         if let Some(text) = effects.copy {
@@ -953,11 +1073,10 @@ impl Shell {
         if self.closed.replace(true) {
             return;
         }
-        self.latch.set(ModifierLatch::default());
-        dom::sync_keybar(ModifierLatch::default());
         dom::sync_grid_cursor(&mut self.cursor_el.borrow_mut(), None);
         self.field.clear_on_stop();
         if let Ok(mut app) = self.app.try_borrow_mut() {
+            app.set_key_bar_latch(ModifierLatch::default());
             app.shut_down_worker();
         }
         // Also if the app was busy: the worker ends all the same.

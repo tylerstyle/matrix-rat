@@ -22,7 +22,6 @@ use web_sys::{
 use crate::dom;
 use crate::field::{BeforeInputAction, FieldKeyAction, GestureFocus};
 use crate::files_dom;
-use crate::keybar::BarKey;
 use crate::keys::{self, KeyDown, ReloadButtonKey};
 use crate::pointer::{self, TouchEffect, TouchGesture, WheelScroll};
 use crate::shell::{Shell, Work};
@@ -77,7 +76,7 @@ fn on_active(
     Ok(())
 }
 
-/// Tracks `window.visualViewport` so `body` (and therefore `#term` and `#keybar`)
+/// Tracks `window.visualViewport` so `body` (and therefore `#term` and `#field`)
 /// follows mobile soft keyboards while keeping full layout size during pinch-zoom
 /// (docs/WEB-PHASE-2.md §3).
 ///
@@ -218,49 +217,17 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
         }
     })?;
 
-    // The HTML key bar (Esc, Tab, Ctrl, Alt, arrows, ☰): acts on `pointerdown` with
-    // `preventDefault` so tapping a bar button never steals focus from step 15's text
-    // field or double-fires on click.
-    if let Some(keybar) = dom::element("keybar") {
-        on(&keybar, "pointerdown", {
-            let shell = shell.clone();
-            move |event| {
-                if let Some(event) = event.dyn_ref::<PointerEvent>() {
-                    keybar_down(&shell, event);
-                }
-            }
-        })?;
-        on(&keybar, "contextmenu", {
-            let shell = shell.clone();
-            move |event| {
-                if !shell.stopped() {
-                    event.prevent_default();
-                }
-            }
-        })?;
-    }
-
-    // Show/hide the key bar and native text field if the primary pointer changes (e.g.
-    // tablet docking a mouse) and re-measure `#term` when either enters or leaves layout.
+    // Show/hide the engine-drawn key bar and update `#field` presentation if the primary
+    // pointer changes (e.g. tablet docking a mouse).
     if let Some(query) = dom::coarse_query() {
         on(&query, "change", {
             let shell = shell.clone();
-            move |_| {
-                if shell.stopped() {
-                    return;
-                }
-                let coarse = dom::coarse_pointer();
-                let bar_changed = dom::set_keybar_visible(shell.keybar_mode().visible(coarse));
-                let field_changed = shell.field().update_visibility(coarse);
-                if bar_changed || field_changed {
-                    dom::dispatch_resize();
-                }
-            }
+            move |_| shell.update_coarse_pointer(dom::coarse_pointer())
         })?;
     }
 
     // Native text field (#field-text, #field-secret) and Send button (#field-send)
-    // (step 15, docs/WEB-PHASE-2.md §3).
+    // (step 15 / Task 129, docs/WEB-PHASE-2.md §3).
     let field_targets: [EventTarget; 2] = [
         shell.field().textarea().clone().into(),
         shell.field().secret().clone().into(),
@@ -299,7 +266,16 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
             let shell = shell.clone();
             move |_| {
                 if !shell.stopped() {
+                    shell.field().set_overlay_focused(true);
                     shell.run(Work::Input(InputEvent::Shell(ShellCommand::FocusText)));
+                }
+            }
+        })?;
+        on(&target, "blur", {
+            let shell = shell.clone();
+            move |_| {
+                if !shell.stopped() {
+                    shell.field().set_overlay_focused(false);
                 }
             }
         })?;
@@ -334,8 +310,19 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
     // before this one) and builds it in its next draw.
     on(&window, "resize", {
         let shell = shell.clone();
-        move |_| shell.ask_frame()
+        move |_| {
+            shell.sync_overlay_rect();
+            shell.ask_frame();
+        }
     })?;
+    if let Some(viewport) = window.visual_viewport() {
+        for kind in ["resize", "scroll"] {
+            on(&viewport, kind, {
+                let shell = shell.clone();
+                move |_| shell.sync_overlay_rect()
+            })?;
+        }
+    }
 
     // The window's focus, for the engine's notices and read receipts.
     on(&window, "focus", {
@@ -347,9 +334,7 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
         move |_| {
             held.set(None);
             touch.borrow_mut().clear();
-            if shell.clear_latched() {
-                dom::sync_keybar(shell.latch());
-            }
+            let _ = shell.clear_latched();
             shell.run(Work::Input(InputEvent::FocusLost));
         }
     })?;
@@ -360,9 +345,7 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
             if document.hidden() {
                 held.set(None);
                 touch.borrow_mut().clear();
-                if shell.clear_latched() {
-                    dom::sync_keybar(shell.latch());
-                }
+                let _ = shell.clear_latched();
                 shell.run(Work::Input(InputEvent::FocusLost));
             } else if document.has_focus().unwrap_or(false) {
                 shell.run(Work::Input(InputEvent::FocusGained));
@@ -429,35 +412,9 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// A tap or primary press on a key-bar button.
-fn keybar_down(shell: &Rc<Shell>, event: &PointerEvent) {
-    if shell.stopped() {
-        return;
-    }
-    if !is_touch(event) && event.button() != 0 {
-        return;
-    }
-    let Some(button) = event
-        .target()
-        .and_then(|target| target.dyn_into::<Element>().ok())
-        .and_then(|element| element.closest("button[data-key]").ok().flatten())
-    else {
-        return;
-    };
-    let Some(key) = button
-        .get_attribute("data-key")
-        .as_deref()
-        .and_then(BarKey::from_id)
-    else {
-        return;
-    };
-    event.prevent_default();
-    shell.press_bar_key(key);
-}
-
-/// A tap or primary press on the native text field's Send button: `pointerdown` with
-/// `preventDefault` leaves the soft keyboard as it is (open stays open, closed stays
-/// closed) while sending `ShellCommand::Submit`.
+/// A tap or primary press on the native text field's Send button (`mr.text_field=always`):
+/// `pointerdown` with `preventDefault` leaves the soft keyboard as it is (open stays open,
+/// closed stays closed) while sending `ShellCommand::Submit`.
 fn field_send_down(shell: &Rc<Shell>, event: &PointerEvent) {
     if shell.stopped() {
         return;
@@ -465,10 +422,10 @@ fn field_send_down(shell: &Rc<Shell>, event: &PointerEvent) {
     if !is_touch(event) && event.button() != 0 {
         return;
     }
+    event.prevent_default();
     if shell.field().send_button().disabled() {
         return;
     }
-    event.prevent_default();
     shell.run_gesture(
         Work::Input(InputEvent::Shell(ShellCommand::Submit)),
         GestureFocus::Preserve,
@@ -483,13 +440,10 @@ fn field_beforeinput(shell: &Rc<Shell>, event: &DomInputEvent) {
     }
     let input_type = event.input_type();
     let data = event.data();
-    let (action, had_bar_modifier) = shell.handle_field_beforeinput(&input_type, data.as_deref());
+    let (action, _) = shell.handle_field_beforeinput(&input_type, data.as_deref());
     match action {
         BeforeInputAction::Allow => {}
         BeforeInputAction::Key(key) => {
-            if had_bar_modifier {
-                dom::sync_keybar(shell.latch());
-            }
             event.prevent_default();
             if keys::accepts(key, shell.binds(key)) {
                 shell.run_gesture(
@@ -525,7 +479,7 @@ fn field_input(shell: &Rc<Shell>) {
 fn field_selection(shell: &Rc<Shell>) {
     if shell.stopped()
         || shell.is_busy()
-        || !shell.field().visible()
+        || !shell.field().active()
         || !shell.field().is_dom_focused()
         || shell.field().is_composing()
     {
@@ -594,9 +548,6 @@ fn keydown(shell: &Rc<Shell>, event: &KeyboardEvent) {
         let FieldKeyAction::Engine(key) = action else {
             return;
         };
-        if had_bar_modifier {
-            dom::sync_keybar(shell.latch());
-        }
         if !keys::accepts(key, shell.binds(key)) {
             if had_bar_modifier && !event.ctrl_key() && !event.alt_key() && !event.meta_key() {
                 event.prevent_default();
@@ -616,9 +567,6 @@ fn keydown(shell: &Rc<Shell>, event: &KeyboardEvent) {
     let Some(key) = shell.apply_keydown(down) else {
         return;
     };
-    if had_bar_modifier {
-        dom::sync_keybar(shell.latch());
-    }
     if !keys::accepts(key, shell.binds(key)) {
         if had_bar_modifier && !event.ctrl_key() && !event.alt_key() && !event.meta_key() {
             event.prevent_default();
@@ -689,6 +637,10 @@ fn touch_mouse(kind: MouseEventKind, (column, row): (u16, u16)) -> Work {
 fn emit_touch(shell: &Rc<Shell>, effect: TouchEffect) {
     match effect {
         TouchEffect::Tap { cell } => {
+            if let Some(key) = shell.key_bar_hit(cell.0, cell.1) {
+                shell.press_bar_key(key);
+                return;
+            }
             let tapped_text_hit = shell.is_text_hit(cell.0, cell.1);
             shell.run_gesture(
                 touch_mouse(MouseEventKind::Down(MouseButton::Left), cell),
@@ -697,6 +649,9 @@ fn emit_touch(shell: &Rc<Shell>, effect: TouchEffect) {
             shell.run(touch_mouse(MouseEventKind::Up(MouseButton::Left), cell));
         }
         TouchEffect::LongPress { cell } => {
+            if shell.key_bar_hit(cell.0, cell.1).is_some() {
+                return;
+            }
             shell.run(touch_mouse(MouseEventKind::Down(MouseButton::Right), cell));
             shell.run(touch_mouse(MouseEventKind::Up(MouseButton::Right), cell));
         }
@@ -783,6 +738,13 @@ fn pointer_down(
     else {
         return;
     };
+    if button == MouseButton::Left
+        && let Some(key) = shell.key_bar_hit(cell.0, cell.1)
+    {
+        event.prevent_default();
+        shell.press_bar_key(key);
+        return;
+    }
     // No selection of the grid's text, no focus moved; the drag stays ours when the
     // pointer leaves the grid.
     event.prevent_default();

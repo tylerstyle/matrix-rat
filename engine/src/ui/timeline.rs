@@ -1556,7 +1556,8 @@ fn renumber_hit(id: HitId, to: usize) -> HitId {
         | HitId::SavedRemove(_)
         | HitId::SavedGap
         | HitId::ReminderChoice(_)
-        | HitId::ReminderDue => id,
+        | HitId::ReminderDue
+        | HitId::KeyBar(_) => id,
     }
 }
 

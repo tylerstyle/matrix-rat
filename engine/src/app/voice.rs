@@ -915,6 +915,13 @@ mod tests {
         assert_eq!(app.composer.text(), "hello");
         assert!(toast(&app).starts_with("The recording still runs"));
         assert_eq!(app.mic_button(), Mic::Recording);
+
+        // Even with an empty composer, Submit stays enabled while recording runs so
+        // tapping Send shows the same toast Enter does (L4).
+        app.composer.take();
+        assert!(app.text_focus().unwrap().submit_enabled());
+        app.on_event(InputEvent::Shell(crate::input::ShellCommand::Submit));
+        assert!(toast(&app).starts_with("The recording still runs"));
     }
 
     #[test]
