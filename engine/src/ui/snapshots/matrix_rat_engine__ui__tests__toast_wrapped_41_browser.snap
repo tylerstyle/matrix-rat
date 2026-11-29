@@ -20,8 +20,8 @@ expression: "render(&mut\nmake_toast_app(true,\n\"Notifications: blocked by brow
 "│  Shipping a TUI client on top of it  ┃│"
 "│  this week 🐀                        ┃│" Hidden by multi-width symbols: [(14, " ")]
 "╰ carol is typing… ─────────────────────╯"
-"Esc Tab Ctrl Alt ← ↑ ↓ → ☰    Paste Send" Hidden by multi-width symbols: [(26, " ")]
-"╭ 3 Message ────────────────────────────╮"
-"│ Type a message…                 📎 🙂 │" Hidden by multi-width symbols: [(35, " "), (38, " ")]
-"╰───────────────────────────────────────╯"
+"Esc Tab Ctrl Alt ← ↑ ↓ → ☰         Paste" Hidden by multi-width symbols: [(26, " ")]
+"╭ 3 Message ────────────────────╮        "
+"│ Type a message…         📎 🙂 │    ➤   " Hidden by multi-width symbols: [(27, " "), (30, " ")]
+"╰───────────────────────────────╯        "
 " Notifications: blocked by browser; all… "

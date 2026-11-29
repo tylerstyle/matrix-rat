@@ -5762,6 +5762,12 @@ impl App {
                     Some(HitId::ReminderDue) => self.click_due_reminder(),
                     // Between two marks: neither of them, and not the row.
                     Some(HitId::SavedGap | HitId::KeyBar(_)) => {}
+                    Some(HitId::ComposerSend) => {
+                        if self.composer_send_available() {
+                            self.key_bar_latch.clear_latched();
+                            self.on_shell(crate::input::ShellCommand::SendComposer);
+                        }
+                    }
                 }
             }
             MouseEventKind::Drag(MouseButton::Left) if self.dragging_splitter => {

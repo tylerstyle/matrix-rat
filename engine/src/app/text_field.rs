@@ -252,9 +252,29 @@ impl App {
         self.focused_text().is_some()
     }
 
+    /// Whether the composer itself has something to send right now (draft text, waiting
+    /// files when not editing, or an active recording in an open room).
+    pub fn composer_submit_enabled(&self) -> bool {
+        let has_files = !matches!(self.compose_mode, super::ComposeMode::Edit(_))
+            && !self.attachments().is_empty();
+        let has_recording = self.recording_here().is_some();
+        self.room().is_some()
+            && (!self.composer.text().trim().is_empty() || has_files || has_recording)
+    }
+
+    /// Whether the phone Send block beside the message box can submit right now (no
+    /// overlay covers the composer, a room chat is open, and the composer can submit).
+    pub fn composer_send_available(&self) -> bool {
+        self.modal.is_none()
+            && !self.help_open
+            && !self.images.viewer_open()
+            && !self.chat_closed()
+            && self.composer_submit_enabled()
+    }
+
     /// Submit label and enabled state for the currently focused text target (`"Send"`,
     /// `"Run"`, `"Log in"`, …), without cloning any draft or secret text. Used by
-    /// `ui::keybar` and `ShellCommand::Submit`.
+    /// `ShellCommand::Submit` and `#field-send`.
     pub(crate) fn text_submit(&self) -> Option<(&'static str, bool)> {
         Some(match self.focused_text()? {
             Focused::Composer { submit_enabled, .. } => ("Send", submit_enabled),
@@ -264,6 +284,21 @@ impl App {
                 ..
             } => (submit, submit_enabled),
         })
+    }
+
+    /// Submit label and enabled state for the phone key bar. Omits the composer's
+    /// `"Send"` chip because the phone layout draws the dedicated Send block beside the
+    /// message box; keeps Submit for every other text target (`"Run"`, `"Log in"`,
+    /// `"Unlock"`, `"Open"`, …).
+    pub(crate) fn keybar_submit(&self) -> Option<(&'static str, bool)> {
+        match self.focused_text()? {
+            Focused::Composer { .. } => None,
+            Focused::Line {
+                submit,
+                submit_enabled,
+                ..
+            } => Some((submit, submit_enabled)),
+        }
     }
 
     /// Whether the active text target's Submit action would do something now.
@@ -358,6 +393,16 @@ impl App {
         }
     }
 
+    /// Whether `(col, row)` sits on the phone Send block beside the message box (and no
+    /// overlay covers it).
+    pub fn is_composer_send_hit(&self, col: u16, row: u16) -> bool {
+        self.modal.is_none()
+            && !self.help_open
+            && !self.images.viewer_open()
+            && self.hits.at_rect(col, row).map(|(_, id)| id)
+                == Some(crate::ui::hit::HitId::ComposerSend)
+    }
+
     /// Whether `(col, row)` sits on a text input or the composer pane, so a touch shell
     /// can focus its native text field synchronously inside the tap gesture.
     pub fn is_text_hit(&self, col: u16, row: u16) -> bool {
@@ -394,17 +439,10 @@ impl App {
                     submit_enabled: self.cursor_room().is_some(),
                     enter: Go,
                 },
-                Pane::Composer | Pane::Timeline => {
-                    let has_files = !matches!(self.compose_mode, super::ComposeMode::Edit(_))
-                        && !self.attachments().is_empty();
-                    let has_recording = self.recording_here().is_some();
-                    let submit_enabled = self.room().is_some()
-                        && (!self.composer.text().trim().is_empty() || has_files || has_recording);
-                    Focused::Composer {
-                        focused: self.focus == Pane::Composer,
-                        submit_enabled,
-                    }
-                }
+                Pane::Composer | Pane::Timeline => Focused::Composer {
+                    focused: self.focus == Pane::Composer,
+                    submit_enabled: self.composer_submit_enabled(),
+                },
             });
         };
         match modal {
@@ -1160,6 +1198,11 @@ impl App {
             ShellCommand::Paste => {
                 if self.text_paste_available() {
                     self.os_requests.push(super::OsRequest::ReadClipboard);
+                }
+            }
+            ShellCommand::SendComposer => {
+                if self.composer_send_available() {
+                    self.perform(Action::Send);
                 }
             }
         }

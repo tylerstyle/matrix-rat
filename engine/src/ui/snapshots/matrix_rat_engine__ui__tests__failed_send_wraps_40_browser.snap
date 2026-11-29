@@ -17,8 +17,8 @@ expression: "render(&mut make_failed_app(true), 40, 20)"
 "│  ✕ not sent: the server could not be┃│"
 "│  reached                            ┃│"
 "╰ carol is typing… ────────────────────╯"
-"Esc Tab Ctrl Alt ← ↑ ↓ → ☰   Paste Send" Hidden by multi-width symbols: [(26, " ")]
-"╭ 3 Message ───────────────────────────╮"
-"│ Type a message…                📎 🙂 │" Hidden by multi-width symbols: [(34, " "), (37, " ")]
-"╰──────────────────────────────────────╯"
+"Esc Tab Ctrl Alt ← ↑ ↓ → ☰        Paste" Hidden by multi-width symbols: [(26, " ")]
+"╭ 3 Message ───────────────────╮        "
+"│ Type a message…        📎 🙂 │    ➤   " Hidden by multi-width symbols: [(26, " "), (29, " ")]
+"╰──────────────────────────────╯        "
 " ● demo data  ☰ rooms      F3 rat-dark " Hidden by multi-width symbols: [(15, " ")]

@@ -268,7 +268,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
     );
     app.hits.add(area, HitId::Overlay);
 
-    let submit = app.text_submit();
+    let submit = app.keybar_submit();
     let paste = app.text_paste_available();
     let placed = layout_keys(area, submit, paste, &app.theme, app.key_bar_latch);
 

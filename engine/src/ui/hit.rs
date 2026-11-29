@@ -207,8 +207,10 @@ pub enum HitId {
     ReminderChoice(usize),
     /// "n reminders due" in the status line.
     ReminderDue,
-    /// A key on the phone grid key bar (`Esc`, `Tab`, `Ctrl`, `Alt`, arrows, `☰`, `Send`).
+    /// A key on the phone grid key bar (`Esc`, `Tab`, `Ctrl`, `Alt`, arrows, `☰`, `Paste`, submit).
     KeyBar(crate::keybar::BarKey),
+    /// The phone Send block beside the message box (`➤`).
+    ComposerSend,
 }
 
 #[derive(Debug, Default)]

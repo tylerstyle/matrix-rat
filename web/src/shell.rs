@@ -612,6 +612,13 @@ impl Shell {
             .and_then(|app| app.key_bar_hit(col, row))
     }
 
+    /// Whether grid cell `(col, row)` sits on the phone Send block beside the message box.
+    pub(crate) fn is_composer_send_hit(&self, col: u16, row: u16) -> bool {
+        self.app
+            .try_borrow()
+            .is_ok_and(|app| app.is_composer_send_hit(col, row))
+    }
+
     /// Updates engine key-bar visibility and `#field` presentation when the primary
     /// pointer coarseness changes (e.g. tablet docking/undocking a mouse).
     pub(crate) fn update_coarse_pointer(&self, coarse: bool) {
@@ -840,6 +847,29 @@ impl Shell {
             };
             self.run_gesture(Work::Input(event), gesture);
         }
+    }
+
+    /// Handles a tap on the phone Send block beside the message box: submits the composer
+    /// when enabled while preserving soft-keyboard focus state (no blur if open, no
+    /// unsolicited open if the timeline was focused).
+    pub(crate) fn press_composer_send(self: &Rc<Self>) {
+        if self.stopped() {
+            return;
+        }
+        if !self
+            .app
+            .try_borrow()
+            .is_ok_and(|app| app.composer_send_available())
+        {
+            return;
+        }
+        self.clear_latched();
+        self.run_gesture(
+            Work::Input(InputEvent::Shell(
+                matrix_rat_engine::engine::ShellCommand::SendComposer,
+            )),
+            GestureFocus::Preserve,
+        );
     }
 
     /// Does `work` now, or, if other work is under way (a DOM call of its effects fired

@@ -63,6 +63,9 @@ pub enum ShellCommand {
     /// gesture (`OsRequest::ReadClipboard` -> `InputEvent::Paste` into the active text
     /// target, secret fields included).
     Paste,
+    /// The phone Send block beside the message box (`➤`): runs the composer's Send
+    /// action directly when the composer can submit (even with the timeline focused).
+    SendComposer,
 }
 
 /// Never prints what was pasted or typed: it may be a password or a recovery key.

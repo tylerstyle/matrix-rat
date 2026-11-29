@@ -21,7 +21,7 @@ expression: rec_36_view
 "│  it this week 🐀                ┃│" Hidden by multi-width symbols: [(17, " ")]
 "╰ carol is typing… ────────────────╯"
 "Esc Tab Ctrl Alt ← ↑ ↓ → ☰ ⎘ Unlock" Hidden by multi-width symbols: [(26, " ")]
-"╭ 3 Message ───────────────────────╮"
-"│ Type a message…            📎 🙂 │" Hidden by multi-width symbols: [(30, " "), (33, " ")]
-"╰──────────────────────────────────╯"
+"╭ 3 Message ───────────────╮        "
+"│ Type a message…    📎 🙂 │    ➤   " Hidden by multi-width symbols: [(22, " "), (25, " ")]
+"╰──────────────────────────╯        "
 " ● demo data  ☰ rooms  F3 rat-dark " Hidden by multi-width symbols: [(15, " ")]

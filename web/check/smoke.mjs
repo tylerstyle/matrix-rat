@@ -385,6 +385,72 @@ class Page {
       };
     })()`);
   }
+  sendBlockState() {
+    return this.eval(`(() => {
+      const g = ${GRID};
+      if (!g) return { visible: false };
+      const rows = [...g.children];
+      let glyphRow = -1, glyphCol = -1;
+      for (let r = rows.length - 1; r >= 0; r--) {
+        const cells = [...rows[r].children];
+        for (let c = cells.length - 1; c >= 0; c--) {
+          if (cells[c].textContent === '➤') {
+            glyphRow = r;
+            glyphCol = c;
+            break;
+          }
+        }
+        if (glyphRow >= 0) break;
+      }
+      if (glyphRow < 0) return { visible: false };
+      const glyphCell = rows[glyphRow].children[glyphCol];
+      const st = getComputedStyle(glyphCell);
+      const bg = st.backgroundColor;
+      const fg = st.color;
+      const cells = [...rows[glyphRow].children];
+      let leftCol = glyphCol, rightCol = glyphCol;
+      while (leftCol > 0 && getComputedStyle(cells[leftCol - 1]).backgroundColor === bg) leftCol--;
+      while (rightCol + 1 < cells.length && getComputedStyle(cells[rightCol + 1]).backgroundColor === bg) rightCol++;
+      let topRow = glyphRow, botRow = glyphRow;
+      while (topRow > 0 && getComputedStyle(rows[topRow - 1].children[glyphCol]).backgroundColor === bg) topRow--;
+      while (botRow + 1 < rows.length && getComputedStyle(rows[botRow + 1].children[glyphCol]).backgroundColor === bg) botRow++;
+      const tl = rows[topRow].children[leftCol].getBoundingClientRect();
+      const br = rows[botRow].children[rightCol].getBoundingClientRect();
+      const fw = parseInt(st.fontWeight, 10) || 400;
+      const opacity = parseFloat(st.opacity);
+      return {
+        visible: true,
+        row: glyphRow,
+        col: glyphCol,
+        topRow,
+        botRow,
+        leftCol,
+        rightCol,
+        widthCells: rightCol - leftCol + 1,
+        heightRows: botRow - topRow + 1,
+        left: tl.left,
+        top: tl.top,
+        right: br.right,
+        bottom: br.bottom,
+        widthPx: br.right - tl.left,
+        heightPx: br.bottom - tl.top,
+        center: [(tl.left + br.right) / 2, (tl.top + br.bottom) / 2],
+        bg,
+        fg,
+        enabled: fw >= 600,
+        dimmed: opacity < 0.75,
+      };
+    })()`);
+  }
+  async pressSendBlock(touchId = null) {
+    const sb = await this.sendBlockState();
+    if (!sb.visible || !sb.center) throw new Error("phone Send block not visible");
+    if (touchId !== null) {
+      await this.tap(sb.center[0], sb.center[1], touchId);
+    } else {
+      await this.click(sb.center[0], sb.center[1]);
+    }
+  }
   async pressSend(touchId = null) {
     const pt = await this.eval(`(() => {
       const b = document.getElementById('field-send');
@@ -398,6 +464,11 @@ class Page {
       } else {
         await this.click(pt[0], pt[1]);
       }
+      return;
+    }
+    const sb = await this.sendBlockState();
+    if (sb.visible && sb.center) {
+      await this.pressSendBlock(touchId);
       return;
     }
     await this.pressBar("submit", touchId);
@@ -1364,12 +1435,13 @@ if (part("keybar")) {
   await page.waitText("Rooms");
   const g = await page.waitGeometry((x) => x.rows > 0 && fits(x));
   const kb = await page.keybarState();
-  const hasAll = ["esc", "tab", "ctrl", "alt", "left", "up", "down", "right", "palette", "submit"]
+  const sb = await page.sendBlockState();
+  const hasAll = ["esc", "tab", "ctrl", "alt", "left", "up", "down", "right", "palette", "paste"]
     .every((k) => Array.isArray(kb.keys[k]));
-  ok("grid key bar (mr.keybar=always): no HTML #keybar, 10 keys directly above 3 Message, Send muted when empty",
-    !kb.hasHtml && kb.visible && kb.aboveComposer && hasAll &&
-    kb.submit?.label === "Send" && kb.submit?.enabled === false && fits(g),
-    `${sizeNote(g)}, row=${kb.row}/${kb.rows}, submit=${kb.submit?.label}/${kb.submit?.enabled}`);
+  ok("grid key bar (mr.keybar=always): no HTML #keybar, 9 fixed keys + Paste above 3 Message, Send block muted when empty",
+    !kb.hasHtml && kb.visible && kb.aboveComposer && hasAll && kb.submit === null &&
+    sb.visible && sb.widthCells === 7 && sb.heightRows === 3 && sb.enabled === false && fits(g),
+    `${sizeNote(g)}, row=${kb.row}/${kb.rows}, paste=${kb.paste?.label}, sendBlock=${sb.widthCells}x${sb.heightRows}/${sb.enabled}`);
 
   // Record pointerdown defaultPrevented on #term for key-bar clicks.
   await page.eval(`(() => {
@@ -1606,17 +1678,20 @@ if (part("viewport")) {
     Math.abs(cdpShrunk.term.bottom - 460) < 1.5 && cdpErr < 1.5,
     `${sizeNote(full)} -> ${sizeNote(cdpShrunk)}, overlayErr=${cdpErr.toFixed(2)}px`);
 
-  // Narrow phone (360x640, ~39 cols): all 10 full key-bar labels fit on one row cleanly.
+  // Narrow phone (360x640, ~39 cols): all fixed keys + full "Paste" fit on key bar, and
+  // the 7x3 Send block sits beside the message box.
   await page.size(360, 640, true);
   const narrowG = await page.waitGeometry((x) => x.columns <= 40 && x.columns >= 36 && fits(x));
   await sleep(80);
   const narrowKb = await page.keybarState();
-  const narrowAll10 = ["esc", "tab", "ctrl", "alt", "left", "up", "down", "right", "palette", "submit"]
+  const narrowSb = await page.sendBlockState();
+  const narrowAll = ["esc", "tab", "ctrl", "alt", "left", "up", "down", "right", "palette", "paste"]
     .every((k) => Array.isArray(narrowKb.keys[k]));
-  ok("narrow phone (36-40 cols) fits all 10 full key-bar labels on one row without truncation",
+  ok("narrow phone (36-40 cols) fits all fixed keys + Paste on key bar and 7x3 Send block beside 3 Message",
     narrowG.columns >= 36 && narrowG.columns <= 40 && narrowKb.visible && narrowKb.aboveComposer &&
-    narrowAll10 && narrowKb.submit?.label === "Send",
-    `${sizeNote(narrowG)}, line=${JSON.stringify(narrowKb.line)}`);
+    narrowAll && narrowKb.paste?.label === "Paste" && narrowKb.submit === null &&
+    narrowSb.visible && narrowSb.widthCells === 7 && narrowSb.heightRows === 3,
+    `${sizeNote(narrowG)}, line=${JSON.stringify(narrowKb.line)}, sendBlock=${narrowSb.widthCells}x${narrowSb.heightRows}`);
 }
 
 // --- 2d. Invisible phone overlay field & mr.text_field=always (Task 129 / step 15) ---
@@ -1627,9 +1702,10 @@ if (part("field")) {
   const desk = await Page.open("field-desk", demoUrl, 900, 600);
   await desk.waitText("Rooms");
   const deskDefault = await desk.fieldState();
-  ok("desktop fine pointer hides #field by default",
-    deskDefault.visible === false && deskDefault.height === 0,
-    `visible=${deskDefault.visible}`);
+  const deskSendBlock = await desk.sendBlockState();
+  ok("desktop fine pointer hides #field and phone Send block by default",
+    deskDefault.visible === false && deskDefault.height === 0 && deskSendBlock.visible === false,
+    `visible=${deskDefault.visible}, sendBlock=${deskSendBlock.visible}`);
 
   await desk.eval("localStorage.setItem('mr.text_field', 'always')");
   await desk.navigate(demoUrl);
@@ -1706,13 +1782,25 @@ if (part("field")) {
   const g = await phone.waitGeometry((x) => x.rows > 25 && fits(x));
   const initial = await phone.fieldState();
   const initialKb = await phone.keybarState();
-  ok("phone uses invisible overlay #field (opacity 0.01, 16 px, no unsolicited focus) and grid key bar with muted Send",
+  const initialSb = await phone.sendBlockState();
+  ok("phone uses invisible overlay #field (opacity 0.01, 16 px, no unsolicited focus), key bar without Send, and muted 7x3 Send block",
     initial.visible && initial.overlay && initial.opacity === "0.01" && initial.pointerEvents === "none" &&
     initial.ta?.fontSize === "16px" && initial.ta?.enterHint === "enter" &&
     initial.activeId !== "field-text" && initial.send?.visible === false &&
-    initialKb.visible && initialKb.aboveComposer &&
-    initialKb.submit?.label === "Send" && initialKb.submit?.enabled === false,
-    `active=${initial.activeId || "-"}, opacity=${initial.opacity}, pe=${initial.pointerEvents}, sendEnabled=${initialKb.submit?.enabled}`);
+    initialKb.visible && initialKb.aboveComposer && initialKb.submit === null &&
+    initialSb.visible && initialSb.widthCells === 7 && initialSb.heightRows === 3 &&
+    initialSb.heightPx >= 48 && initialSb.enabled === false,
+    `active=${initial.activeId || "-"}, opacity=${initial.opacity}, pe=${initial.pointerEvents}, sendBlock=${initialSb.widthCells}x${initialSb.heightRows}/${Math.round(initialSb.heightPx || 0)}px/${initialSb.enabled}`);
+
+  // Tapping the empty (disabled) Send block does nothing and keeps focus unchanged.
+  const textBeforeEmptyTap = await phone.text();
+  await phone.pressSendBlock(9);
+  await sleep(100);
+  const afterEmptyTapField = await phone.fieldState();
+  const textAfterEmptyTap = await phone.text();
+  ok("phone Send block (Task 146): tapping when draft is empty does nothing and does not focus field",
+    afterEmptyTapField.activeId !== "field-text" && textAfterEmptyTap === textBeforeEmptyTap,
+    `active=${afterEmptyTapField.activeId || "-"}, unchanged=${textAfterEmptyTap === textBeforeEmptyTap}`);
 
   // Tap directly on the "3 Message" box in #term: focuses invisible #field-text synchronously,
   // enables pointer-events on overlay, and positions overlay directly over "3 Message" cells.
@@ -1739,14 +1827,16 @@ if (part("field")) {
   const typedReachedEngine = await phone.waitFor((t) => /hello\s+你\s*好/.test(t), "hello 你好 in composer", 5000);
   const duringDraft = await phone.fieldState();
   const draftKb = await phone.keybarState();
+  const draftSb = await phone.sendBlockState();
   const draftCur = await phone.gridCursor();
-  ok("insertText and live IME composition show in the grid, with cursor and enabled grid Send",
+  ok("insertText and live IME composition show in the grid, with cursor and enabled phone Send block",
     composingInGrid && typedReachedEngine && duringDraft.ta?.value === "hello 你好" &&
-    duringDraft.activeId === "field-text" && draftKb.submit?.enabled === true && draftCur?.count === 1,
-    `composing=${composingInGrid}, value=${JSON.stringify(duringDraft.ta?.value)}, sendEnabled=${draftKb.submit?.enabled}, cur=${draftCur?.count}`);
+    duringDraft.activeId === "field-text" && draftKb.submit === null &&
+    draftKb.paste?.label === "Paste" && draftSb.visible && draftSb.enabled === true && draftCur?.count === 1,
+    `composing=${composingInGrid}, value=${JSON.stringify(duringDraft.ta?.value)}, sendEnabled=${draftSb.enabled}, paste=${draftKb.paste?.label}, cur=${draftCur?.count}`);
   await phone.screenshot("6e-field-phone.png");
 
-  // Record pointerdown preventDefault on #term when tapping grid key bar's Send.
+  // Record pointerdown preventDefault on #term when tapping the phone Send block.
   await phone.eval(`(() => {
     window.__termDown = [];
     document.getElementById('term').addEventListener('pointerdown', (e) => {
@@ -1755,17 +1845,18 @@ if (part("field")) {
     return true;
   })()`);
 
-  // Tapping grid key bar's Send submits the message, clears #field-text, keeps keyboard open,
-  // and greys out Send again.
-  await phone.pressBar("submit", 11);
+  // Tapping the phone Send block submits the message, clears #field-text, keeps keyboard open,
+  // and dims the Send block again.
+  await phone.pressSendBlock(11);
   await sleep(150);
   const afterSendOpen = await phone.fieldState();
-  const afterSendKb = await phone.keybarState();
+  const afterSendSb = await phone.sendBlockState();
   const sendPrevented = await phone.eval("window.__termDown.at(-1) === true");
-  ok("grid key bar Send pointerdown preventDefault sends message, clears field, keeps keyboard open, greys Send",
-    sendPrevented && afterSendOpen.activeId === "field-text" && afterSendOpen.ta?.value === "" &&
-    afterSendKb.submit?.enabled === false,
-    `prevented=${sendPrevented}, active=${afterSendOpen.activeId}, sendEnabled=${afterSendKb.submit?.enabled}`);
+  const sentInTimeline = (await phone.text()).split("3 Message")[0].includes("hello");
+  ok("phone Send block pointerdown preventDefault sends message, clears field, keeps keyboard open, dims block",
+    sendPrevented && sentInTimeline && afterSendOpen.activeId === "field-text" && afterSendOpen.ta?.value === "" &&
+    afterSendSb.visible && afterSendSb.enabled === false,
+    `prevented=${sendPrevented}, sent=${sentInTimeline}, active=${afterSendOpen.activeId}, sendEnabled=${afterSendSb.enabled}`);
 
   // Soft-keyboard Enter in Composer inserts a line break instead of sending; grid key bar
   // arrows move .mr-cursor without blurring #field-text; grid Send submits the multi-line draft.
@@ -1798,7 +1889,7 @@ if (part("field")) {
     pCur0?.count === 1 && pCurL?.count === 1 && pCurR?.count === 1 &&
     pCurL.x === pCur0.x - 1 && pCurR.x === pCur0.x,
     `kdPrev=${softEnter.kdPrevented}, biPrev=${softEnter.biPrevented}, focus=${focusAfterArrow}, cur=(${pCur0?.x}->${pCurL?.x}->${pCurR?.x})`);
-  await phone.pressBar("submit", 21);
+  await phone.pressSendBlock(21);
   await sleep(150);
 
   // Task 142 Item 1: Android Gboard exact events on coarse pointer:
@@ -1853,7 +1944,7 @@ if (part("field")) {
     gboardText.includes("gboard1") && gboardText.includes("gboard2") &&
     !gboardInTimeline && gboardField.activeId === "field-text",
     `val=${JSON.stringify(gboardField.ta?.value)}, sent=${gboardInTimeline}, active=${gboardField.activeId}`);
-  await phone.pressBar("submit", 21);
+  await phone.pressSendBlock(21);
   await sleep(150);
 
   // Task 142 Item 1: Once a physical hardware printable key (length 1, keyCode != 229) is
@@ -2120,21 +2211,28 @@ if (part("field")) {
   await phone.waitText("3 Message", 5000);
 
   // Tapping timeline blurs #field-text (overlay pointer-events -> none) and hides cursor;
-  // tapping grid Send while blurred keeps keyboard closed; long-pressing composer border
-  // opens composer menu with browser-only "Paste" backed by navigator.clipboard.readText().
+  // tapping Send block while closed sends a pending draft AND keeps keyboard closed.
+  const composerTitle2 = await phone.find("3 Message");
+  if (composerTitle2) {
+    await phone.tap(composerX, composerTitle2[1] + g.cellH, 13);
+    await sleep(100);
+    await phone.cmd("Input.insertText", { text: "send-from-timeline" });
+    await phone.waitText("send-from-timeline", 5000);
+  }
   const msgX = g.term.left + g.columns * 0.5 * g.cellW;
   const msgY = g.term.top + g.rows * 0.35 * g.cellH;
   await phone.tap(msgX, msgY, 14);
   await sleep(150);
   const afterTimelineTap = await phone.fieldState();
   const timelineCur = await phone.gridCursor();
-  await phone.pressBar("submit", 15);
-  await sleep(100);
+  await phone.pressSendBlock(15);
+  await sleep(150);
   const afterSendClosed = await phone.fieldState();
-  ok("tapping timeline blurs overlay #field-text (pointer-events none) and tapping Send while closed keeps keyboard closed",
+  const sentFromTimeline = (await phone.text()).split("3 Message")[0].includes("send-from-timeline");
+  ok("tapping timeline blurs overlay #field-text (pointer-events none) and tapping Send block sends while keeping keyboard closed",
     afterTimelineTap.activeId !== "field-text" && afterTimelineTap.pointerEvents === "none" &&
-    timelineCur?.count === 0 && afterSendClosed.activeId !== "field-text",
-    `timeline=${afterTimelineTap.activeId || "-"}, pe=${afterTimelineTap.pointerEvents}, cur=${timelineCur?.count}`);
+    timelineCur?.count === 0 && sentFromTimeline && afterSendClosed.activeId !== "field-text",
+    `timeline=${afterTimelineTap.activeId || "-"}, pe=${afterTimelineTap.pointerEvents}, cur=${timelineCur?.count}, sent=${sentFromTimeline}`);
 
   // Phone Paste path 2: composer long-press menu offers "Paste" -> navigator.clipboard.readText()
   // inside live user activation (S2).

@@ -21,7 +21,7 @@ expression: popup_view
 "│  this week 🐀                        ┃│" Hidden by multi-width symbols: [(14, " ")]
 "╰ carol is typing… ─────────────────────╯"
 "Esc Tab Ctrl Alt ← ↑ ↓ → ☰              " Hidden by multi-width symbols: [(26, " ")]
-"╭ 3 Message ────────────────────────────╮"
-"│ Type a message…                 📎 🙂 │" Hidden by multi-width symbols: [(35, " "), (38, " ")]
-"╰───────────────────────────────────────╯"
+"╭ 3 Message ────────────────────╮        "
+"│ Type a message…         📎 🙂 │    ➤   " Hidden by multi-width symbols: [(27, " "), (30, " ")]
+"╰───────────────────────────────╯        "
 " Notifications: blocked by browser; all… "

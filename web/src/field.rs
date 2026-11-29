@@ -115,7 +115,8 @@ pub const STORAGE_KEY: &str = "mr.text_field";
 pub enum FieldPresentation {
     /// Completely hidden (`hidden` attribute); input goes directly through `#term`.
     Hidden,
-    /// Invisible (`opacity: 0`) overlay placed over the focused text's grid cells
+    /// Nearly-invisible (`opacity: 0.01`, so iOS Safari keeps the native edit/Paste
+    /// callout menu) overlay placed over the focused text's grid cells
     /// (phone default: 0 px of flex layout height while keeping native soft keyboard,
     /// autocorrect, dictation, IME, and Paste callout).
     Overlay,

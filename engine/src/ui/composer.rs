@@ -1,14 +1,104 @@
 use ratatui::Frame;
 use ratatui::layout::{Position, Rect};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
 use super::hit::{Button, HitId};
 use crate::action::{Action, Pane};
 use crate::app::{App, ComposeMode};
 use crate::text::truncate;
-use crate::theme::Role;
+use crate::theme::{Role, Theme};
 
 const MAX_TEXT_ROWS: usize = 6;
+
+/// Glyph drawn centred in the phone Send block beside the message box (`U+27A4`, native
+/// 1-cell advance in the bundled DejaVu Sans Mono regular and bold fonts).
+pub const SEND_GLYPH: &str = "➤";
+/// Width of the phone Send block at `>= 36` columns.
+pub const SEND_BLOCK_WIDE: u16 = 7;
+/// Width of the phone Send block below `36` columns (never smaller).
+pub const SEND_BLOCK_NARROW: u16 = 5;
+/// Height of the phone Send block (matches a 1-row message box incl. borders; stays 3 rows
+/// tall and bottom-aligned when a multi-line draft grows the box).
+pub const SEND_BLOCK_HEIGHT: u16 = 3;
+const SEND_BLOCK_GAP: u16 = 1;
+const SEND_BLOCK_WIDE_MIN_COLS: u16 = 36;
+const COMPOSER_MIN_BOX_COLS: u16 = 6;
+
+/// Splits `area` into `(message_box, Some(send_block))` on the phone layout (`key_bar`),
+/// or `(area, None)` on terminal / desktop layouts (or degenerate widths).
+pub fn split_send_block(area: Rect, show_send_block: bool) -> (Rect, Option<Rect>) {
+    if !show_send_block || area.height < SEND_BLOCK_HEIGHT {
+        return (area, None);
+    }
+    let block_w = if area.width >= SEND_BLOCK_WIDE_MIN_COLS {
+        SEND_BLOCK_WIDE
+    } else {
+        SEND_BLOCK_NARROW
+    };
+    let reserve = block_w + SEND_BLOCK_GAP;
+    if area.width < reserve + COMPOSER_MIN_BOX_COLS {
+        return (area, None);
+    }
+    let box_w = area.width - reserve;
+    let box_rect = Rect::new(area.x, area.y, box_w, area.height);
+    let send_rect = Rect::new(
+        area.x + box_w + SEND_BLOCK_GAP,
+        area.bottom() - SEND_BLOCK_HEIGHT,
+        block_w,
+        SEND_BLOCK_HEIGHT,
+    );
+    (box_rect, Some(send_rect))
+}
+
+/// Width available to the composer box itself inside an `area_width`-column chat pane.
+pub fn box_width(area_width: u16, show_send_block: bool) -> u16 {
+    split_send_block(
+        Rect::new(0, 0, area_width, SEND_BLOCK_HEIGHT),
+        show_send_block,
+    )
+    .0
+    .width
+}
+
+/// Filled-rectangle style for the phone Send block: accent fill + on-accent bold glyph when
+/// enabled (`Role::Pill`), muted fill + muted glyph when disabled (matching `#field-send`).
+fn send_block_style(theme: &Theme, enabled: bool) -> Style {
+    if enabled {
+        theme.style(Role::Pill)
+    } else if let Some(bg) = theme.style(Role::MessageSelected).bg {
+        let muted = theme.style(Role::Muted);
+        Style::new().fg(muted.fg.unwrap_or(Color::Reset)).bg(bg)
+    } else {
+        theme.style(Role::Pill).add_modifier(Modifier::DIM)
+    }
+}
+
+fn draw_send_block(frame: &mut Frame, app: &mut App, rect: Rect) {
+    let style = send_block_style(&app.theme, app.composer_submit_enabled());
+    let w = usize::from(rect.width);
+    let blank = " ".repeat(w);
+    let mid_row = rect.y + rect.height / 2;
+    let left_pad = w.saturating_sub(1) / 2;
+    let right_pad = w.saturating_sub(1 + left_pad);
+    let center = format!(
+        "{}{SEND_GLYPH}{}",
+        " ".repeat(left_pad),
+        " ".repeat(right_pad)
+    );
+    for y in rect.y..rect.bottom() {
+        let text = if y == mid_row {
+            center.as_str()
+        } else {
+            blank.as_str()
+        };
+        frame.render_widget(
+            Line::from(Span::styled(text, style)),
+            Rect::new(rect.x, y, rect.width, 1),
+        );
+    }
+    app.hits.add(rect, HitId::ComposerSend);
+}
 
 /// The symbols of the buttons at the right end of the composer's first row. They are
 /// named in this one place, so that a setting can offer another set later.
@@ -119,6 +209,10 @@ fn recording_line(app: &App, view: crate::app::RecordingView, width: usize) -> S
 }
 
 pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
+    let (area, send_rect) = split_send_block(area, app.key_bar);
+    if let Some(send_rect) = send_rect {
+        draw_send_block(frame, app, send_rect);
+    }
     let in_thread = app.thread_open();
     let title = if in_thread { "Thread reply" } else { "Message" };
     let block = super::pane_block(app, Pane::Composer, title);

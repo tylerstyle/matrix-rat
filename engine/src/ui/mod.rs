@@ -106,7 +106,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         let composer_h = if overlay_open {
             COMPOSER_MIN_HEIGHT
         } else {
-            composer::height(app, chat_width)
+            composer::height(app, composer::box_width(chat_width, show_keybar))
         };
         let space_above_bar = main_h.saturating_sub(composer_h + 1);
         main_h.saturating_sub(bar_h) > composer_h + 1
@@ -169,7 +169,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         let composer_height = if overlay_open && show_keybar {
             COMPOSER_MIN_HEIGHT
         } else {
-            composer::height(app, area.width)
+            composer::height(app, composer::box_width(area.width, show_keybar))
         };
         let keybar_h = u16::from(chat_fits_keybar && area.height > composer_height + 1);
         let [timeline_area, keybar_area, composer_area] = Layout::vertical([
@@ -2100,11 +2100,12 @@ mod tests {
         app.set_key_bar(true);
         let _ = render(&mut app, 40, 20);
 
-        // Key bar sits directly above the composer box, and all 10 keys are hittable.
+        // Key bar sits directly above the composer box; fixed keys + Paste are on the bar
+        // while composer's Send moves to the big Send block right of the composer box.
         let composer_rect = app.hits.rect_of(HitId::Pane(Pane::Composer)).unwrap();
         let text_rect = app.text_focus_rect().unwrap();
         assert!(text_rect.1 >= composer_rect.y && text_rect.1 < composer_rect.bottom());
-        for key in BarKey::FIXED.into_iter().chain([BarKey::Submit]) {
+        for key in BarKey::FIXED.into_iter().chain([BarKey::Paste]) {
             let r = app
                 .hits
                 .rect_of(HitId::KeyBar(key))
@@ -2116,6 +2117,15 @@ mod tests {
             );
             assert_eq!(app.key_bar_hit(r.x, r.y), Some(key));
         }
+        assert!(
+            app.hits.rect_of(HitId::KeyBar(BarKey::Submit)).is_none(),
+            "composer Submit slot must yield to the dedicated Send block"
+        );
+        let send_block = app.hits.rect_of(HitId::ComposerSend).unwrap();
+        assert_eq!(send_block.width, 7);
+        assert_eq!(send_block.height, 3);
+        assert_eq!(send_block.x, composer_rect.right() + 1);
+        assert_eq!(send_block.bottom(), composer_rect.bottom());
 
         // Ctrl cycles Off -> Latched -> Locked -> Off via grid taps.
         let ctrl_r = app.hits.rect_of(HitId::KeyBar(BarKey::Ctrl)).unwrap();
@@ -2126,10 +2136,10 @@ mod tests {
         click_at(&mut app, ctrl_r.x, ctrl_r.y);
         assert_eq!(app.key_bar_latch().ctrl, LatchState::Off);
 
-        // Send button submits the composer draft.
+        // Send block submits the composer draft.
         app.composer.insert("hello phone");
         let _ = render(&mut app, 40, 20);
-        let send_r = app.hits.rect_of(HitId::KeyBar(BarKey::Submit)).unwrap();
+        let send_r = app.hits.rect_of(HitId::ComposerSend).unwrap();
         click_at(&mut app, send_r.x, send_r.y);
         assert!(app.composer.is_empty());
 
@@ -2217,40 +2227,50 @@ mod tests {
         assert_eq!(app.theme.name, theme_before);
         app.modal = None;
 
-        // Tapping a disabled Submit key does not consume a one-shot Ctrl/Alt latch (N3).
+        // Tapping a disabled Send block does not consume a one-shot Ctrl/Alt latch (N3).
         let _ = render(&mut app, 40, 20);
         let ctrl_r = app.hits.rect_of(HitId::KeyBar(BarKey::Ctrl)).unwrap();
-        let send_r = app.hits.rect_of(HitId::KeyBar(BarKey::Submit)).unwrap();
+        let send_r = app.hits.rect_of(HitId::ComposerSend).unwrap();
         click_at(&mut app, ctrl_r.x, ctrl_r.y);
         assert_eq!(app.key_bar_latch().ctrl, LatchState::Latched);
         click_at(&mut app, send_r.x, send_r.y);
         assert_eq!(
             app.key_bar_latch().ctrl,
             LatchState::Latched,
-            "disabled Submit must not consume a one-shot Ctrl latch"
+            "disabled Send block must not consume a one-shot Ctrl latch"
         );
         app.set_key_bar_latch(crate::keybar::ModifierLatch::default());
 
-        // Submit key is drawn muted when the composer is empty (doing nothing on click)
+        // Send block is drawn muted when the composer is empty (doing nothing on click)
         // and highlighted with Pill once there is text to send.
         {
             let mut terminal = Terminal::new(TestBackend::new(40, 20)).unwrap();
             terminal.draw(|frame| super::draw(frame, &mut app)).unwrap();
-            let send_r = app.hits.rect_of(HitId::KeyBar(BarKey::Submit)).unwrap();
-            let send_col = send_r.right().saturating_sub(2);
+            let send_r = app.hits.rect_of(HitId::ComposerSend).unwrap();
+            let send_col = send_r.x + send_r.width / 2;
+            let send_row = send_r.y + send_r.height / 2;
             let muted = app.theme.style(crate::theme::Role::Muted);
             assert_eq!(
-                terminal.backend().buffer()[(send_col, send_r.y)].fg,
+                terminal.backend().buffer()[(send_col, send_row)].fg,
                 muted.fg.unwrap()
+            );
+            assert_eq!(
+                terminal.backend().buffer()[(send_col, send_row)].symbol(),
+                super::composer::SEND_GLYPH
             );
             app.composer.set_text("hi");
             terminal.draw(|frame| super::draw(frame, &mut app)).unwrap();
-            let send_r = app.hits.rect_of(HitId::KeyBar(BarKey::Submit)).unwrap();
-            let send_col = send_r.right().saturating_sub(2);
+            let send_r = app.hits.rect_of(HitId::ComposerSend).unwrap();
+            let send_col = send_r.x + send_r.width / 2;
+            let send_row = send_r.y + send_r.height / 2;
             let pill = app.theme.style(crate::theme::Role::Pill);
             assert_eq!(
-                terminal.backend().buffer()[(send_col, send_r.y)].bg,
+                terminal.backend().buffer()[(send_col, send_row)].bg,
                 pill.bg.unwrap()
+            );
+            assert_eq!(
+                terminal.backend().buffer()[(send_col, send_row)].fg,
+                pill.fg.unwrap()
             );
             app.composer.take();
         }
@@ -2828,5 +2848,190 @@ mod tests {
             tl_app.hits.rect_of(HitId::KeyBar(BarKey::Paste)).is_none(),
             "Paste key must not appear while browsing Timeline"
         );
+    }
+
+    #[test]
+    fn phone_send_block_layout_styles_hits_and_snapshots() {
+        use crate::input::{MouseButton, MouseEvent, MouseEventKind};
+        use crate::keybar::BarKey;
+        use crate::theme::{Role, Theme};
+        use crate::ui::hit::HitId;
+        use ratatui::style::Modifier;
+
+        let click = |app: &mut App, col: u16, row: u16| {
+            app.on_event(InputEvent::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: col,
+                row,
+                modifiers: KeyModifiers::NONE,
+            }));
+        };
+        let make_phone = |theme_name: &str| {
+            let mut app = App::demo();
+            app.set_platform(crate::platform::Platform::Browser);
+            app.set_key_bar(true);
+            app.theme = Theme::builtin(theme_name).expect("builtin theme");
+            app
+        };
+
+        for (suffix, theme_name) in [("dark", "rat-dark"), ("light", "rat-light")] {
+            // 1. 41x23 with a draft (enabled: filled Pill accent + on-accent bold ➤).
+            let mut app = make_phone(theme_name);
+            app.composer.set_text("Hello there");
+            let mut term = Terminal::new(TestBackend::new(41, 23)).unwrap();
+            term.draw(|frame| super::draw(frame, &mut app)).unwrap();
+            let send_r = app.hits.rect_of(HitId::ComposerSend).unwrap();
+            let box_r = app.hits.rect_of(HitId::Pane(Pane::Composer)).unwrap();
+            assert_eq!(send_r.width, 7);
+            assert_eq!(send_r.height, 3);
+            assert_eq!(send_r.x, box_r.right() + 1);
+            assert_eq!(send_r.bottom(), box_r.bottom());
+            assert!(app.hits.rect_of(HitId::KeyBar(BarKey::Submit)).is_none());
+            assert!(app.hits.rect_of(HitId::KeyBar(BarKey::Paste)).is_some());
+            let pill = app.theme.style(Role::Pill);
+            for y in send_r.y..send_r.bottom() {
+                for x in send_r.x..send_r.right() {
+                    let cell = &term.backend().buffer()[(x, y)];
+                    assert_eq!(cell.bg, pill.bg.unwrap());
+                    assert_eq!(cell.fg, pill.fg.unwrap());
+                    assert!(cell.modifier.contains(Modifier::BOLD));
+                }
+            }
+            assert_eq!(
+                term.backend().buffer()[(send_r.x + 3, send_r.y + 1)].symbol(),
+                super::composer::SEND_GLYPH
+            );
+            insta::assert_snapshot!(
+                format!("phone_send_block_draft_41_{suffix}"),
+                render(&mut app, 41, 23)
+            );
+
+            // 2. 41x23 empty draft (disabled: muted surface_high fill + muted ➤).
+            let mut empty = make_phone(theme_name);
+            let mut term = Terminal::new(TestBackend::new(41, 23)).unwrap();
+            term.draw(|frame| super::draw(frame, &mut empty)).unwrap();
+            let send_r = empty.hits.rect_of(HitId::ComposerSend).unwrap();
+            let muted_fg = empty.theme.style(Role::Muted).fg.unwrap();
+            let surface_bg = empty.theme.style(Role::MessageSelected).bg.unwrap();
+            for y in send_r.y..send_r.bottom() {
+                for x in send_r.x..send_r.right() {
+                    let cell = &term.backend().buffer()[(x, y)];
+                    assert_eq!(cell.bg, surface_bg);
+                    assert_eq!(cell.fg, muted_fg);
+                    assert!(!cell.modifier.contains(Modifier::BOLD));
+                }
+            }
+            insta::assert_snapshot!(
+                format!("phone_send_block_empty_41_{suffix}"),
+                render(&mut empty, 41, 23)
+            );
+
+            // 3. 41x23 with a 3-line draft: box grows to 5 rows, Send block stays 3 rows
+            //    tall aligned to the bottom of the box.
+            let mut multi = make_phone(theme_name);
+            multi.composer.set_text("Line one\nLine two\nLine three");
+            let view = render(&mut multi, 41, 23);
+            let box_r = multi.hits.rect_of(HitId::Pane(Pane::Composer)).unwrap();
+            let send_r = multi.hits.rect_of(HitId::ComposerSend).unwrap();
+            assert_eq!(box_r.height, 5, "3-line draft box should be 5 rows tall");
+            assert_eq!(send_r.height, 3, "Send block must stay 3 rows tall");
+            assert_eq!(
+                send_r.bottom(),
+                box_r.bottom(),
+                "Send block must align to bottom of multi-line box"
+            );
+            assert_eq!(send_r.y, box_r.y + 2);
+            insta::assert_snapshot!(format!("phone_send_block_multiline_41_{suffix}"), view);
+
+            // 4. 41x23 with Command palette open: Send block dimmed with composer under
+            //    backdrop; key bar keeps "Run" (BarKey::Submit).
+            let mut pal = make_phone(theme_name);
+            pal.composer.set_text("Hello there");
+            pal.perform(Action::OpenPalette);
+            let mut term = Terminal::new(TestBackend::new(41, 23)).unwrap();
+            term.draw(|frame| super::draw(frame, &mut pal)).unwrap();
+            assert!(pal.hits.rect_of(HitId::KeyBar(BarKey::Submit)).is_some());
+            assert!(
+                !pal.is_composer_send_hit(37, 20),
+                "Send block must not be live under a popup"
+            );
+            assert_eq!(pal.hits.at(37, 20), Some(HitId::Backdrop));
+            assert!(
+                term.backend().buffer()[(37, 20)]
+                    .modifier
+                    .contains(Modifier::DIM),
+                "Send block must be dimmed under a popup"
+            );
+            insta::assert_snapshot!(
+                format!("phone_send_block_palette_41_{suffix}"),
+                render(&mut pal, 41, 23)
+            );
+
+            // 5. 36x23: 7-col Send block, full "Paste" on key bar (no Submit slot).
+            let mut w36 = make_phone(theme_name);
+            w36.composer.set_text("Hello");
+            let view36 = render(&mut w36, 36, 23);
+            let send36 = w36.hits.rect_of(HitId::ComposerSend).unwrap();
+            assert_eq!(send36.width, 7);
+            assert_eq!(send36.height, 3);
+            assert!(view36.contains("Paste"));
+            assert!(w36.hits.rect_of(HitId::KeyBar(BarKey::Submit)).is_none());
+            insta::assert_snapshot!(format!("phone_send_block_36_{suffix}"), view36);
+        }
+
+        // Below 36 columns (35x23): Send block narrows to 5 cells (never smaller).
+        let mut w35 = make_phone("rat-dark");
+        w35.composer.set_text("Hi");
+        let _ = render(&mut w35, 35, 23);
+        let send35 = w35.hits.rect_of(HitId::ComposerSend).unwrap();
+        assert_eq!(send35.width, 5);
+        assert_eq!(send35.height, 3);
+
+        // Hit tests: whole block sends; box focuses composer; works with Timeline focused;
+        // empty draft does nothing; waiting attachment enables Send.
+        let mut hit_app = make_phone("rat-dark");
+        hit_app.composer.set_text("Send from corner");
+        let _ = render(&mut hit_app, 41, 23);
+        let send_r = hit_app.hits.rect_of(HitId::ComposerSend).unwrap();
+        let before_msgs = hit_app.room().unwrap().messages.len();
+        // Tap bottom-right corner of the Send block.
+        click(&mut hit_app, send_r.right() - 1, send_r.bottom() - 1);
+        assert!(hit_app.composer.is_empty());
+        assert_eq!(hit_app.room().unwrap().messages.len(), before_msgs + 1);
+
+        // Empty draft: tapping Send block does nothing.
+        let _ = render(&mut hit_app, 41, 23);
+        click(&mut hit_app, send_r.x + 3, send_r.y + 1);
+        assert_eq!(hit_app.room().unwrap().messages.len(), before_msgs + 1);
+
+        // Works with Timeline focused too, and tapping the box focuses Composer without sending.
+        hit_app.composer.set_text("From timeline");
+        hit_app.focus = Pane::Timeline;
+        let _ = render(&mut hit_app, 41, 23);
+        let box_r = hit_app.hits.rect_of(HitId::Pane(Pane::Composer)).unwrap();
+        let send_r = hit_app.hits.rect_of(HitId::ComposerSend).unwrap();
+        assert!(hit_app.is_composer_send_hit(send_r.x, send_r.y));
+        assert!(!hit_app.is_composer_send_hit(box_r.x + 2, box_r.y + 1));
+        click(&mut hit_app, box_r.x + 2, box_r.y + 1);
+        assert_eq!(hit_app.focus, Pane::Composer);
+        assert_eq!(hit_app.composer.text(), "From timeline");
+
+        hit_app.focus = Pane::Timeline;
+        let _ = render(&mut hit_app, 41, 23);
+        click(&mut hit_app, send_r.x + 3, send_r.y + 1);
+        assert!(hit_app.composer.is_empty());
+        assert_eq!(hit_app.room().unwrap().messages.len(), before_msgs + 2);
+
+        // Terminal and desktop-browser layouts never draw the Send block.
+        let mut desktop = App::demo();
+        desktop.set_platform(crate::platform::Platform::Browser);
+        desktop.set_key_bar(false);
+        let _ = render(&mut desktop, 80, 24);
+        assert!(desktop.hits.rect_of(HitId::ComposerSend).is_none());
+
+        let mut terminal = App::demo();
+        terminal.set_platform(crate::platform::Platform::Terminal);
+        let _ = render(&mut terminal, 41, 23);
+        assert!(terminal.hits.rect_of(HitId::ComposerSend).is_none());
     }
 }
