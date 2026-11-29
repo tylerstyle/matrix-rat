@@ -102,15 +102,22 @@ pub(super) const YIELD_CHECK_STRIDE: usize = 64;
 static LAST_UTD_RETRY_ATTEMPTS: AtomicUsize = AtomicUsize::new(0);
 
 #[cfg(test)]
+static LAST_KEY_STREAM_LAGS: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(test)]
 pub(super) fn last_utd_retry_attempts() -> usize {
     LAST_UTD_RETRY_ATTEMPTS.load(Ordering::Relaxed)
 }
 
+#[cfg(test)]
+pub(super) fn last_key_stream_lags() -> usize {
+    LAST_KEY_STREAM_LAGS.load(Ordering::Relaxed)
+}
+
 /// Elapsed-time yield helper for `wasm32` (no-op on native).
 ///
-/// Yields via [`rt::yield_turn`] (`scheduler.yield()` or `MessageChannel`) only when
-/// [`YIELD_INTERVAL`] (~30 ms) of synchronous work has passed since the last yield or
-/// awaited fetch.
+/// Yields via [`rt::yield_turn`] (`MessageChannel`) only when [`YIELD_INTERVAL`] (~30 ms)
+/// of synchronous work has passed since the last yield or awaited fetch.
 pub(super) struct Yielder {
     #[cfg(target_family = "wasm")]
     last: crate::time::Instant,
@@ -208,6 +215,7 @@ pub(super) async fn archive_at(
     yielder.reset();
     let mut arrived_sessions: HashSet<String> = HashSet::new();
     let mut stream_lagged = false;
+    let mut stream_lag_count = 0usize;
     let room_id = room.room_id().to_owned();
 
     let (mut raw_events, cut, fetched_any_page, last_page_fetch) = match span {
@@ -223,16 +231,11 @@ pub(super) async fn archive_at(
                 since,
                 progress,
                 &mut yielder,
-                || {
-                    if let Some(stream) = key_stream.as_mut() {
-                        let _ = drain_ready_keys(
-                            stream.as_mut(),
-                            &room_id,
-                            &mut arrived_sessions,
-                            &mut stream_lagged,
-                        );
-                    }
-                },
+                key_stream.as_mut().map(Pin::as_mut),
+                &room_id,
+                &mut arrived_sessions,
+                &mut stream_lagged,
+                &mut stream_lag_count,
             )
             .await;
             let fetched_any_page = fetched.fetched_any_page;
@@ -248,7 +251,9 @@ pub(super) async fn archive_at(
     // Wait (ONLY when at least one page was fetched from the server and backups are enabled
     // right now; bounded <= 5 s, stopping early once all needed UTD sessions arrive or after
     // ~1 s idle measured from the last page fetch, Esc-cancellable) and retry UTD events
-    // whose session key arrived (or all remaining UTDs after a broadcast lag).
+    // whose session key arrived (or all remaining UTDs after a broadcast lag). When no page
+    // was fetched (`Span::Loaded` or the M3 cache fallback), do one local yielding decrypt
+    // pass over cached UTDs without waiting.
     retry_utd_events(
         room,
         &mut raw_events,
@@ -257,6 +262,7 @@ pub(super) async fn archive_at(
         key_stream.as_mut().map(Pin::as_mut),
         &mut arrived_sessions,
         &mut stream_lagged,
+        &mut stream_lag_count,
         &mut yielder,
     )
     .await;
@@ -412,10 +418,14 @@ fn record_room_keys(
     room_id: &RoomId,
     keys: Vec<RoomKeyInfo>,
     arrived: &mut HashSet<String>,
+    needed: Option<&HashSet<String>>,
 ) -> usize {
     let mut added = 0usize;
     for info in keys {
-        if info.room_id == room_id && arrived.insert(info.session_id) {
+        if info.room_id == room_id
+            && arrived.insert(info.session_id.clone())
+            && needed.is_none_or(|set| set.contains(&info.session_id))
+        {
             added += 1;
         }
     }
@@ -427,6 +437,7 @@ fn drain_ready_keys<S, E>(
     room_id: &RoomId,
     arrived: &mut HashSet<String>,
     lagged: &mut bool,
+    lag_count: &mut usize,
 ) -> usize
 where
     S: Stream<Item = Result<Vec<RoomKeyInfo>, E>>,
@@ -434,12 +445,50 @@ where
     let mut added = 0usize;
     while let Some(item) = stream.as_mut().next().now_or_never() {
         match item {
-            Some(Ok(keys)) => added += record_room_keys(room_id, keys, arrived),
-            Some(Err(_)) => *lagged = true,
+            Some(Ok(keys)) => added += record_room_keys(room_id, keys, arrived, None),
+            Some(Err(_)) => {
+                *lagged = true;
+                *lag_count += 1;
+            }
             None => break,
         }
     }
     added
+}
+
+/// Awaits `fut` while concurrently draining `key_stream` so the crypto store's 10-slot
+/// `room_keys_received` broadcast channel does not lag during multi-session `/messages`
+/// page fetches. Preserves `fut`'s own timeout and cancellation (`Esc`) semantics.
+async fn await_while_draining_keys<Fut, S, E>(
+    fut: Fut,
+    key_stream: Option<Pin<&mut S>>,
+    room_id: &RoomId,
+    arrived: &mut HashSet<String>,
+    lagged: &mut bool,
+    lag_count: &mut usize,
+) -> Fut::Output
+where
+    Fut: std::future::Future,
+    S: Stream<Item = Result<Vec<RoomKeyInfo>, E>>,
+{
+    let mut fut = std::pin::pin!(fut);
+    let Some(mut stream) = key_stream else {
+        return fut.await;
+    };
+    loop {
+        use futures::future::{Either, select};
+        match select(fut.as_mut(), stream.as_mut().next()).await {
+            Either::Left((out, _)) => return out,
+            Either::Right((Some(Ok(keys)), _)) => {
+                let _ = record_room_keys(room_id, keys, arrived, None);
+            }
+            Either::Right((Some(Err(_)), _)) => {
+                *lagged = true;
+                *lag_count += 1;
+            }
+            Either::Right((None, _)) => return fut.await,
+        }
+    }
 }
 
 /// Waits on `stream` (`room_keys_received_stream`, filtered to `room_id`) for room keys
@@ -455,6 +504,7 @@ async fn wait_for_room_keys<S, E>(
     needed_sessions: &HashSet<String>,
     arrived: &mut HashSet<String>,
     lagged: &mut bool,
+    lag_count: &mut usize,
     last_page_fetch: crate::time::Instant,
     max_wait: Duration,
     idle_wait: Duration,
@@ -465,17 +515,20 @@ async fn wait_for_room_keys<S, E>(
     if needed_sessions.is_empty() {
         return;
     }
-    let _ = drain_ready_keys(stream.as_mut(), room_id, arrived, lagged);
-    let all_arrived =
-        |arrived: &HashSet<String>| needed_sessions.iter().all(|sid| arrived.contains(sid));
-    if all_arrived(arrived) {
+    let _ = drain_ready_keys(stream.as_mut(), room_id, arrived, lagged, lag_count);
+    let total_needed = needed_sessions.len();
+    let mut arrived_needed = needed_sessions
+        .iter()
+        .filter(|sid| arrived.contains(*sid))
+        .count();
+    if arrived_needed >= total_needed {
         return;
     }
 
     let started = crate::time::Instant::now();
     let mut last_activity = last_page_fetch;
     loop {
-        if all_arrived(arrived) {
+        if arrived_needed >= total_needed {
             break;
         }
         let total_rem = max_wait.saturating_sub(started.elapsed());
@@ -492,21 +545,15 @@ async fn wait_for_room_keys<S, E>(
                 } else {
                     yielder.maybe_yield().await;
                 }
-                let before_needed = needed_sessions
-                    .iter()
-                    .filter(|sid| arrived.contains(*sid))
-                    .count();
-                let _ = record_room_keys(room_id, keys, arrived);
-                let after_needed = needed_sessions
-                    .iter()
-                    .filter(|sid| arrived.contains(*sid))
-                    .count();
-                if after_needed > before_needed {
+                let newly_needed = record_room_keys(room_id, keys, arrived, Some(needed_sessions));
+                if newly_needed > 0 {
+                    arrived_needed += newly_needed;
                     last_activity = crate::time::Instant::now();
                 }
             }
             Ok(Some(Err(_lag))) => {
                 *lagged = true;
+                *lag_count += 1;
                 if before_await.elapsed() >= Duration::from_millis(1) {
                     yielder.reset();
                 } else {
@@ -561,7 +608,9 @@ fn collect_needed_utd_sessions(events: &[TimelineEvent]) -> HashSet<String> {
 /// falling back to retrying all remaining UTDs if the broadcast stream lagged.
 ///
 /// Waits ONLY when at least one page was fetched from the server (`fetched_any_page`) and
-/// key backups are enabled after paging (`Span::Loaded` and cache fallbacks never wait).
+/// key backups are enabled after paging. When no page was fetched (`Span::Loaded` or the
+/// M3 cache fallback), runs one bounded yielding decrypt pass over cached UTDs without
+/// waiting so events whose keys are already in the crypto store still decrypt cleanly.
 #[allow(clippy::too_many_arguments)]
 async fn retry_utd_events<S, E>(
     room: &Room,
@@ -571,21 +620,40 @@ async fn retry_utd_events<S, E>(
     mut key_stream: Option<Pin<&mut S>>,
     arrived_sessions: &mut HashSet<String>,
     stream_lagged: &mut bool,
+    stream_lag_count: &mut usize,
     yielder: &mut Yielder,
 ) where
     S: Stream<Item = Result<Vec<RoomKeyInfo>, E>>,
 {
     #[cfg(test)]
-    LAST_UTD_RETRY_ATTEMPTS.store(0, Ordering::Relaxed);
+    {
+        LAST_UTD_RETRY_ATTEMPTS.store(0, Ordering::Relaxed);
+        LAST_KEY_STREAM_LAGS.store(*stream_lag_count, Ordering::Relaxed);
+    }
 
     let mut needed_sessions = collect_needed_utd_sessions(events);
     if needed_sessions.is_empty() {
         return;
     }
 
+    // `Span::Loaded` and the M3 cache fallback never contact `/messages` and never wait
+    // for network backup downloads, but still do one local yielding decrypt pass over
+    // cached UTDs whose keys may already be in the store (e.g. missed by R2D2).
+    if !fetched_any_page {
+        let cached_utds = utd_indices_to_retry(events, arrived_sessions, true);
+        decrypt_utd_indices(room, events, cached_utds, yielder).await;
+        return;
+    }
+
     let room_id = room.room_id();
     if let Some(stream) = key_stream.as_mut() {
-        let _ = drain_ready_keys(stream.as_mut(), room_id, arrived_sessions, stream_lagged);
+        let _ = drain_ready_keys(
+            stream.as_mut(),
+            room_id,
+            arrived_sessions,
+            stream_lagged,
+            stream_lag_count,
+        );
     }
 
     // If the broadcast stream lagged during paging, retry every UTD now so any dropped key
@@ -595,21 +663,19 @@ async fn retry_utd_events<S, E>(
         decrypt_utd_indices(room, events, lagged_indices, yielder).await;
         needed_sessions = collect_needed_utd_sessions(events);
         if needed_sessions.is_empty() {
+            #[cfg(test)]
+            LAST_KEY_STREAM_LAGS.store(*stream_lag_count, Ordering::Relaxed);
             return;
         }
         *stream_lagged = false;
     }
 
-    // Wait ONLY if at least one page was fetched from the server (not `Span::Loaded` or the
-    // M3 cache fallback), some needed sessions are still missing, and backups are enabled
-    // right now (re-checked after paging so backups still resuming at start are caught).
+    // Wait ONLY if some needed sessions are still missing and backups are enabled right
+    // now (re-checked after paging so backups still resuming at start are caught).
     let missing_any = needed_sessions
         .iter()
         .any(|sid| !arrived_sessions.contains(sid));
-    if fetched_any_page
-        && missing_any
-        && let Some(stream) = key_stream
-    {
+    if missing_any && let Some(stream) = key_stream {
         let backup_enabled = room.client().encryption().backups().are_enabled().await;
         yielder.reset();
         if backup_enabled {
@@ -619,6 +685,7 @@ async fn retry_utd_events<S, E>(
                 &needed_sessions,
                 arrived_sessions,
                 stream_lagged,
+                stream_lag_count,
                 last_page_fetch.unwrap_or_else(crate::time::Instant::now),
                 BACKUP_RETRY_BUDGET,
                 BACKUP_IDLE_TIMEOUT,
@@ -627,6 +694,9 @@ async fn retry_utd_events<S, E>(
             .await;
         }
     }
+
+    #[cfg(test)]
+    LAST_KEY_STREAM_LAGS.store(*stream_lag_count, Ordering::Relaxed);
 
     let to_retry = utd_indices_to_retry(events, arrived_sessions, *stream_lagged);
     decrypt_utd_indices(room, events, to_retry, yielder).await;
@@ -755,48 +825,113 @@ struct PagedBackward {
     last_page_fetch: Option<crate::time::Instant>,
 }
 
+/// Backward page source for [`page_backward_from`] so live fetching can borrow
+/// `key_stream` across pages while unit tests still pass plain async closures.
+trait PageFetcher {
+    async fn fetch(&mut self, from: Option<String>, limit: u32) -> Option<RawPage>;
+}
+
+impl<F, Fut> PageFetcher for F
+where
+    F: FnMut(Option<String>, u32) -> Fut,
+    Fut: std::future::Future<Output = Option<RawPage>>,
+{
+    async fn fetch(&mut self, from: Option<String>, limit: u32) -> Option<RawPage> {
+        (self)(from, limit).await
+    }
+}
+
+struct RoomPageFetcher<'a, S> {
+    room: &'a Room,
+    room_id: &'a RoomId,
+    key_stream: Option<Pin<&'a mut S>>,
+    arrived: &'a mut HashSet<String>,
+    lagged: &'a mut bool,
+    lag_count: &'a mut usize,
+}
+
+impl<S, E> PageFetcher for RoomPageFetcher<'_, S>
+where
+    S: Stream<Item = Result<Vec<RoomKeyInfo>, E>>,
+{
+    async fn fetch(&mut self, from: Option<String>, limit: u32) -> Option<RawPage> {
+        let mut options = MessagesOptions::backward();
+        options.limit = UInt::from(limit);
+        options.from = from;
+        let page_fut = rt::timeout(PAGE_TIMEOUT, self.room.messages(options));
+        let result = await_while_draining_keys(
+            page_fut,
+            self.key_stream.as_mut().map(Pin::as_mut),
+            self.room_id,
+            self.arrived,
+            self.lagged,
+            self.lag_count,
+        )
+        .await;
+        if let Some(stream) = self.key_stream.as_mut() {
+            let _ = drain_ready_keys(
+                stream.as_mut(),
+                self.room_id,
+                self.arrived,
+                self.lagged,
+                self.lag_count,
+            );
+        }
+        match result {
+            Ok(Ok(page)) => Some(RawPage {
+                chunk: page.chunk,
+                end: page.end,
+            }),
+            Ok(Err(err)) => {
+                tracing::debug!(
+                    why = %logsafe::kind(&err),
+                    "archive: could not load older messages"
+                );
+                None
+            }
+            Err(_) => {
+                tracing::debug!("archive: loading older messages timed out");
+                None
+            }
+        }
+    }
+}
+
 /// Pages `room.messages(MessagesOptions::backward())` back to `since` or `most`
-/// displayable events, touching neither `RoomEventCache` nor `EventFocusedCache`.
-async fn fetch_backward(
+/// displayable events, touching neither `RoomEventCache` nor `EventFocusedCache`, while
+/// concurrently draining `key_stream` so the 10-slot key broadcast does not lag.
+#[allow(clippy::too_many_arguments)]
+async fn fetch_backward<S, E>(
     room: &Room,
     rules: &RoomVersionRules,
     most: usize,
     since: Option<u64>,
     progress: &Progress<'_>,
     yielder: &mut Yielder,
-    mut on_page: impl FnMut(),
-) -> PagedBackward {
+    key_stream: Option<Pin<&mut S>>,
+    room_id: &RoomId,
+    arrived: &mut HashSet<String>,
+    lagged: &mut bool,
+    lag_count: &mut usize,
+) -> PagedBackward
+where
+    S: Stream<Item = Result<Vec<RoomKeyInfo>, E>>,
+{
+    let fetcher = RoomPageFetcher {
+        room,
+        room_id,
+        key_stream,
+        arrived,
+        lagged,
+        lag_count,
+    };
     page_backward_from(
         rules,
         most,
         since,
         yielder,
-        |loaded| {
-            on_page();
-            progress.tell(loaded);
-        },
-        |from, limit| async move {
-            let mut options = MessagesOptions::backward();
-            options.limit = UInt::from(limit);
-            options.from = from;
-            match rt::timeout(PAGE_TIMEOUT, room.messages(options)).await {
-                Ok(Ok(page)) => Some(RawPage {
-                    chunk: page.chunk,
-                    end: page.end,
-                }),
-                Ok(Err(err)) => {
-                    tracing::debug!(
-                        why = %logsafe::kind(&err),
-                        "archive: could not load older messages"
-                    );
-                    None
-                }
-                Err(_) => {
-                    tracing::debug!("archive: loading older messages timed out");
-                    None
-                }
-            }
-        },
+        |loaded| progress.tell(loaded),
+        fetcher,
     )
     .await
 }
@@ -804,17 +939,14 @@ async fn fetch_backward(
 /// Pure backward paging driver (newest-first pages -> reversed to oldest-first).
 ///
 /// Strictly trims to at most `most` newest counted events when stopping at the limit.
-async fn page_backward_from<F>(
+async fn page_backward_from(
     rules: &RoomVersionRules,
     most: usize,
     since: Option<u64>,
     yielder: &mut Yielder,
     mut on_progress: impl FnMut(usize),
-    mut fetch_page: impl FnMut(Option<String>, u32) -> F,
-) -> PagedBackward
-where
-    F: std::future::Future<Output = Option<RawPage>>,
-{
+    mut fetch_page: impl PageFetcher,
+) -> PagedBackward {
     let mut raw: Vec<TimelineEvent> = Vec::new();
     let mut seen_ids: HashSet<OwnedEventId> = HashSet::new();
     let mut counted_ts: Vec<Option<u64>> = Vec::new();
@@ -826,7 +958,7 @@ where
 
     let cut = loop {
         on_progress(counted_ts.len());
-        let fetched = fetch_page(from.clone(), PAGE_LIMIT).await;
+        let fetched = fetch_page.fetch(from.clone(), PAGE_LIMIT).await;
         yielder.reset();
         let Some(page) = fetched else {
             if pages_fetched == 0 {
@@ -4043,6 +4175,7 @@ mod tests {
         let needed1: HashSet<String> = ["missing-sess".to_owned()].into_iter().collect();
         let mut arrived1 = HashSet::new();
         let mut lagged1 = false;
+        let mut lag_count1 = 0usize;
         let t0 = crate::time::Instant::now();
         wait_for_room_keys(
             stream1,
@@ -4050,6 +4183,7 @@ mod tests {
             &needed1,
             &mut arrived1,
             &mut lagged1,
+            &mut lag_count1,
             t0,
             Duration::from_secs(5),
             Duration::from_millis(80),
@@ -4063,6 +4197,7 @@ mod tests {
         );
         assert!(arrived1.is_empty());
         assert!(!lagged1);
+        assert_eq!(lag_count1, 0);
         assert!(utd_indices_to_retry(&evs, &arrived1, lagged1).is_empty());
 
         // 2. (a) Broadcast lag: stream yields Err(()) without delivering the session ID ->
@@ -4075,12 +4210,14 @@ mod tests {
         drop(tx_lag);
         let mut arrived_lag = HashSet::new();
         let mut lagged = false;
+        let mut lag_count = 0usize;
         wait_for_room_keys(
             stream_lag,
             target_room,
             &needed1,
             &mut arrived_lag,
             &mut lagged,
+            &mut lag_count,
             crate::time::Instant::now(),
             Duration::from_secs(5),
             Duration::from_millis(80),
@@ -4088,6 +4225,7 @@ mod tests {
         )
         .await;
         assert!(lagged, "Lagged stream error must flip lagged=true");
+        assert_eq!(lag_count, 1);
         assert_eq!(utd_indices_to_retry(&evs, &arrived_lag, lagged), vec![0, 1]);
 
         // 3. (b) Idle clock starts at `last_page_fetch`: if `last_page_fetch` is already
@@ -4100,6 +4238,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(90)).await;
         let mut arrived_old = HashSet::new();
         let mut lagged_old = false;
+        let mut lag_count_old = 0usize;
         let t_old = crate::time::Instant::now();
         wait_for_room_keys(
             stream_old,
@@ -4107,6 +4246,7 @@ mod tests {
             &needed1,
             &mut arrived_old,
             &mut lagged_old,
+            &mut lag_count_old,
             old_fetch,
             Duration::from_secs(5),
             Duration::from_millis(60),
@@ -4147,6 +4287,7 @@ mod tests {
         let needed2: HashSet<String> = ["arrived-sess".to_owned()].into_iter().collect();
         let mut arrived2 = HashSet::new();
         let mut lagged2 = false;
+        let mut lag_count2 = 0usize;
         let t1 = crate::time::Instant::now();
         wait_for_room_keys(
             stream2,
@@ -4154,6 +4295,7 @@ mod tests {
             &needed2,
             &mut arrived2,
             &mut lagged2,
+            &mut lag_count2,
             t1,
             Duration::from_secs(5),
             Duration::from_secs(1),
@@ -4165,7 +4307,59 @@ mod tests {
             "must stop immediately once all needed sessions arrive"
         );
         assert!(!lagged2);
+        assert_eq!(lag_count2, 0);
         assert_eq!(utd_indices_to_retry(&evs, &arrived2, lagged2), vec![1]);
+
+        // 6. Concurrent draining during page fetch avoids lag on a capacity-10 broadcast
+        //    channel when 25 session batches arrive while the page future is pending.
+        let (btx, mut brx) = tokio::sync::broadcast::channel::<Vec<RoomKeyInfo>>(10);
+        let bstream = futures::stream::unfold(&mut brx, |rx| async move {
+            match rx.recv().await {
+                Ok(v) => Some((Ok(v), rx)),
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => Some((Err(n), rx)),
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => None,
+            }
+        });
+        futures::pin_mut!(bstream);
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        let room_owned = target_room.to_owned();
+        tokio::spawn(async move {
+            for i in 0..25 {
+                let _ = btx.send(vec![RoomKeyInfo {
+                    algorithm: EventEncryptionAlgorithm::MegolmV1AesSha2,
+                    room_id: room_owned.clone(),
+                    sender_key,
+                    session_id: format!("conc-sess-{i}"),
+                }]);
+                tokio::task::yield_now().await;
+            }
+            let _ = done_tx.send(());
+        });
+        let mut arrived_c = HashSet::new();
+        let mut lagged_c = false;
+        let mut lag_count_c = 0usize;
+        let _ = await_while_draining_keys(
+            done_rx,
+            Some(bstream.as_mut()),
+            target_room,
+            &mut arrived_c,
+            &mut lagged_c,
+            &mut lag_count_c,
+        )
+        .await;
+        let _ = drain_ready_keys(
+            bstream.as_mut(),
+            target_room,
+            &mut arrived_c,
+            &mut lagged_c,
+            &mut lag_count_c,
+        );
+        assert!(
+            !lagged_c,
+            "concurrent draining must not lag capacity-10 channel"
+        );
+        assert_eq!(lag_count_c, 0);
+        assert_eq!(arrived_c.len(), 25);
     }
 
     #[tokio::test]

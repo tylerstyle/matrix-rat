@@ -6300,7 +6300,9 @@ mod tests {
         );
 
         // Archive 3 (`Span::Loaded`): cached UTDs with NO server page fetch must NOT wait
-        // at all (returns far below the 1 s idle timeout, with 0 retries).
+        // for backup downloads (< 500 ms), while running one local decrypt pass over cached
+        // UTDs so any event whose key is already in the crypto store (the backed-up message)
+        // decrypts cleanly and the 2 missing-backup UTDs remain UTD.
         let t_loaded = Instant::now();
         let arch_loaded = archive::archive_at(
             &room_b,
@@ -6318,10 +6320,11 @@ mod tests {
             elapsed_loaded < Duration::from_millis(500),
             "Span::Loaded must not wait for backup keys (took {elapsed_loaded:?})"
         );
-        assert_eq!(archive::last_utd_retry_attempts(), 0);
         let md_loaded = markdown_bytes(&arch_loaded);
-        assert!(
-            md_loaded.contains("*(could not be decrypted)*"),
+        assert!(md_loaded.contains(&backed_up_body), "{md_loaded}");
+        assert_eq!(
+            md_loaded.matches("*(could not be decrypted)*").count(),
+            2,
             "{md_loaded}"
         );
 
@@ -6355,7 +6358,7 @@ mod tests {
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
-                .as_millis()
+                .as_nanos()
         );
         let user_a = format!("usera_{suffix}");
         let user_b = format!("userb_{suffix}");
@@ -6441,17 +6444,25 @@ mod tests {
             .await
             .expect("A send encrypted msg");
 
-        // Spawn a delayed sync_once on B so the to-device m.room_key arrives DURING archive_at's
-        // wait window (after room_b.messages() has already returned the event as UTD).
+        let (_tx, ignored_rx) = watch::channel(IgnoredSet::default());
+        let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel();
+        let progress = Progress::new(&ev_tx, 1);
+
+        // Trigger B's sync_once deterministically on the first CollectEvent::Progress with
+        // loaded > 0 (sent right after `/messages` decrypted the page as UTD, avoiding any
+        // fixed sleep timing race).
         let sync_client = client_b.clone();
         let sync_task = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(200)).await;
-            let _ = sync_client.sync_once(SyncSettings::default()).await;
+            while let Some(ev) = ev_rx.recv().await {
+                if matches!(
+                    ev,
+                    MatrixEvent::Collect(CollectEvent::Progress { loaded, .. }) if loaded > 0
+                ) {
+                    let _ = sync_client.sync_once(SyncSettings::default()).await;
+                    break;
+                }
+            }
         });
-
-        let (_tx, ignored_rx) = watch::channel(IgnoredSet::default());
-        let (ev_tx, _ev_rx) = tokio::sync::mpsc::unbounded_channel();
-        let progress = Progress::new(&ev_tx, 1);
 
         let arch = archive::archive_at(
             &room_b,
@@ -6479,5 +6490,309 @@ mod tests {
 
         let _ = client_a.matrix_auth().logout().await;
         let _ = client_b.matrix_auth().logout().await;
+    }
+
+    /// Server-backed test for Task 152 item 2: one `/messages` page containing > 10
+    /// distinct Megolm sessions (15 sessions via `discard_room_key`) whose keys come from
+    /// key backup is drained concurrently during paging with 0 broadcast lags.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs a local homeserver"]
+    async fn archive_concurrent_key_drain_avoids_lag_over_ten_sessions() {
+        use matrix_sdk::Client;
+        use matrix_sdk::config::SyncSettings;
+        use matrix_sdk::encryption::{BackupDownloadStrategy, EncryptionSettings};
+        use matrix_sdk::ruma::api::client::room::create_room::v3::Request as CreateRoom;
+        use matrix_sdk::ruma::api::client::uiaa::{
+            AuthData, MatrixUserIdentifier, Password, UserIdentifier,
+        };
+        use matrix_sdk::ruma::events::InitialStateEvent;
+        use matrix_sdk::ruma::events::room::encryption::RoomEncryptionEventContent;
+        use matrix_sdk::ruma::events::room::message::RoomMessageEventContent;
+
+        let homeserver = std::env::var("MATRIX_RAT_TEST_HOMESERVER")
+            .unwrap_or_else(|_| "http://127.0.0.1:6167".into());
+        let reg_token =
+            std::env::var("MATRIX_RAT_TEST_REG_TOKEN").unwrap_or_else(|_| "devtoken".into());
+        let suffix = format!(
+            "conc_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let username = format!("user_{suffix}");
+        let password = "pass1234";
+
+        let dev_a =
+            register_and_login_test_user(&homeserver, &username, password, &reg_token, false).await;
+        dev_a.sync_once(SyncSettings::default()).await.unwrap();
+        if let Some(info) = dev_a
+            .encryption()
+            .bootstrap_cross_signing(None)
+            .await
+            .err()
+            .and_then(|e| e.as_uiaa_response().cloned())
+        {
+            let uid = dev_a.user_id().unwrap().to_string();
+            let mut uiaa = Password::new(
+                UserIdentifier::Matrix(MatrixUserIdentifier::new(uid)),
+                password.into(),
+            );
+            uiaa.session = info.session;
+            dev_a
+                .encryption()
+                .bootstrap_cross_signing(Some(AuthData::Password(uiaa)))
+                .await
+                .expect("bootstrap cross-signing");
+        }
+        let recovery_key = dev_a
+            .encryption()
+            .recovery()
+            .enable()
+            .await
+            .expect("enable backup");
+
+        let mut create = CreateRoom::new();
+        create.name = Some("Multi-Session Backup Room".to_owned());
+        create.initial_state = vec![
+            InitialStateEvent::with_empty_state_key(
+                RoomEncryptionEventContent::with_recommended_defaults(),
+            )
+            .to_raw_any(),
+        ];
+        let room_a = dev_a.create_room(create).await.expect("create room");
+        let room_id = room_a.room_id().to_owned();
+        dev_a.sync_once(SyncSettings::default()).await.unwrap();
+
+        const SESSIONS: usize = 15;
+        let mut bodies = Vec::with_capacity(SESSIONS);
+        for i in 0..SESSIONS {
+            room_a.discard_room_key().await.expect("discard session");
+            let body = format!("multi-sess-{i:02}-{suffix}");
+            room_a
+                .send(RoomMessageEventContent::text_plain(&body))
+                .await
+                .expect("send encrypted msg");
+            bodies.push(body);
+        }
+        dev_a
+            .encryption()
+            .backups()
+            .wait_for_steady_state()
+            .await
+            .expect("backup upload steady state");
+        let _ = dev_a.matrix_auth().logout().await;
+
+        let dev_b = Client::builder()
+            .homeserver_url(&homeserver)
+            .with_encryption_settings(EncryptionSettings {
+                backup_download_strategy: BackupDownloadStrategy::AfterDecryptionFailure,
+                ..Default::default()
+            })
+            .build()
+            .await
+            .expect("device B");
+        dev_b
+            .matrix_auth()
+            .login_username(&username, password)
+            .initial_device_display_name("multi-session B")
+            .send()
+            .await
+            .expect("login B");
+        dev_b.sync_once(SyncSettings::default()).await.unwrap();
+        dev_b
+            .encryption()
+            .recovery()
+            .recover(&recovery_key)
+            .await
+            .expect("recover B");
+        assert!(dev_b.encryption().backups().are_enabled().await);
+        let room_b = dev_b.get_room(&room_id).expect("room on B");
+
+        let (_tx, ignored_rx) = watch::channel(IgnoredSet::default());
+        let (ev_tx, _ev_rx) = tokio::sync::mpsc::unbounded_channel();
+        let progress = Progress::new(&ev_tx, 1);
+
+        let arch = archive::archive_at(
+            &room_b,
+            Span::Everything,
+            crate::files::SaveTo::Download,
+            "Multi-Session Backup Room".to_owned(),
+            &ignored_rx,
+            &progress,
+            chrono::Local::now(),
+        )
+        .await
+        .expect("archive 15-session room");
+
+        let lags = archive::last_key_stream_lags();
+        let retries = archive::last_utd_retry_attempts();
+        println!("CONCURRENT_DRAIN_15_SESSIONS lags={lags} retries={retries}");
+        assert_eq!(lags, 0, "concurrent key draining must avoid broadcast lags");
+
+        let md = markdown_bytes(&arch);
+        for body in &bodies {
+            assert!(md.contains(body), "missing decrypted message {body}:\n{md}");
+        }
+        assert!(
+            !md.contains("*(could not be decrypted)*"),
+            "no UTDs should remain:\n{md}"
+        );
+
+        let _ = dev_b.matrix_auth().logout().await;
+    }
+
+    /// Server-backed test for Task 152 item 3: a cached UTD in `RoomEventCache` whose key
+    /// is already imported into the crypto store (without R2D2 having redecrypted it) is
+    /// decrypted by `Span::Loaded` in one bounded local pass with no wait.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs a local homeserver"]
+    async fn archive_loaded_decrypts_cached_utd_when_key_already_in_store() {
+        use matrix_sdk::Client;
+        use matrix_sdk::config::SyncSettings;
+        use matrix_sdk::ruma::api::client::room::create_room::v3::Request as CreateRoom;
+        use matrix_sdk::ruma::events::InitialStateEvent;
+        use matrix_sdk::ruma::events::room::encryption::RoomEncryptionEventContent;
+        use matrix_sdk::ruma::events::room::message::RoomMessageEventContent;
+
+        let homeserver = std::env::var("MATRIX_RAT_TEST_HOMESERVER")
+            .unwrap_or_else(|_| "http://127.0.0.1:6167".into());
+        let reg_token =
+            std::env::var("MATRIX_RAT_TEST_REG_TOKEN").unwrap_or_else(|_| "devtoken".into());
+        let suffix = format!(
+            "loadedutd_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let username = format!("user_{suffix}");
+        let password = "pass1234";
+
+        let dev_a =
+            register_and_login_test_user(&homeserver, &username, password, &reg_token, false).await;
+        dev_a.sync_once(SyncSettings::default()).await.unwrap();
+
+        let mut create = CreateRoom::new();
+        create.name = Some("Loaded Cached UTD Room".to_owned());
+        create.initial_state = vec![
+            InitialStateEvent::with_empty_state_key(
+                RoomEncryptionEventContent::with_recommended_defaults(),
+            )
+            .to_raw_any(),
+        ];
+        let room_a = dev_a.create_room(create).await.expect("create enc room");
+        let room_id = room_a.room_id().to_owned();
+        dev_a.sync_once(SyncSettings::default()).await.unwrap();
+
+        let secret_body = format!("loaded-imported-secret-{suffix}");
+        room_a
+            .send(RoomMessageEventContent::text_plain(&secret_body))
+            .await
+            .expect("send encrypted msg");
+
+        let scratch = temp(&format!("archive-loaded-utd-{suffix}"));
+        std::fs::create_dir_all(&scratch).expect("create scratch dir");
+        let key_file = scratch.join("keys.txt");
+        let store_dir = scratch.join("store");
+        dev_a
+            .encryption()
+            .export_room_keys(key_file.clone(), "export-pw", |_| true)
+            .await
+            .expect("export room keys");
+        let _ = dev_a.matrix_auth().logout().await;
+
+        // Device B pass 1: sync with event cache subscribed (without the room key) so the
+        // encrypted event is persisted in SQLite `RoomEventCache` as a UTD.
+        let session = {
+            let dev_b1 = Client::builder()
+                .homeserver_url(&homeserver)
+                .sqlite_store(&store_dir, None)
+                .build()
+                .await
+                .expect("device B1");
+            dev_b1
+                .matrix_auth()
+                .login_username(&username, password)
+                .initial_device_display_name("loaded UTD B")
+                .send()
+                .await
+                .expect("login B1");
+            dev_b1.sync_once(SyncSettings::default()).await.unwrap();
+            let room_b1 = dev_b1.get_room(&room_id).expect("room on B1");
+            let (rc, _drops) = super::super::cache::room(&room_b1)
+                .await
+                .expect("room cache B1");
+            let cached = rc.events().await.expect("cached events B1");
+            assert!(
+                cached.iter().any(|e| e.kind.is_utd()),
+                "event cache must hold the UTD before key import"
+            );
+            dev_b1.session().expect("session B1")
+        };
+
+        // Device B pass 2: reopen SQLite store WITHOUT subscribing event_cache's R2D2 so
+        // the cached event remains UTD while the room key is imported directly into the
+        // crypto store before `Span::Loaded` runs.
+        let dev_b2 = Client::builder()
+            .homeserver_url(&homeserver)
+            .sqlite_store(&store_dir, None)
+            .build()
+            .await
+            .expect("device B2");
+        dev_b2.restore_session(session).await.expect("restore B2");
+        let imported = dev_b2
+            .encryption()
+            .import_room_keys(key_file, "export-pw")
+            .await
+            .expect("import keys on B2");
+        assert!(imported.imported_count >= 1, "{imported:?}");
+
+        let room_b2 = dev_b2.get_room(&room_id).expect("room on B2");
+        let (rc2, _drops2) = super::super::cache::room(&room_b2)
+            .await
+            .expect("room cache B2");
+        let cached_before = rc2.events().await.expect("cached events B2");
+        assert!(
+            cached_before.iter().any(|e| e.kind.is_utd()),
+            "cached event must still be UTD in RoomEventCache right before Span::Loaded"
+        );
+
+        let (_tx, ignored_rx) = watch::channel(IgnoredSet::default());
+        let (ev_tx, _ev_rx) = tokio::sync::mpsc::unbounded_channel();
+        let progress = Progress::new(&ev_tx, 1);
+
+        let t0 = Instant::now();
+        let arch = archive::archive_at(
+            &room_b2,
+            Span::Loaded,
+            crate::files::SaveTo::Download,
+            "Loaded Cached UTD Room".to_owned(),
+            &ignored_rx,
+            &progress,
+            chrono::Local::now(),
+        )
+        .await
+        .expect("Span::Loaded archive");
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "Span::Loaded must not wait (took {elapsed:?})"
+        );
+        assert_eq!(archive::last_utd_retry_attempts(), 1);
+        let md = markdown_bytes(&arch);
+        assert!(
+            md.contains(&secret_body),
+            "Span::Loaded must decrypt cached UTD whose key is already in store:\n{md}"
+        );
+        assert!(
+            !md.contains("*(could not be decrypted)*"),
+            "no UTDs should remain:\n{md}"
+        );
+
+        let _ = dev_b2.matrix_auth().logout().await;
+        let _ = std::fs::remove_dir_all(&scratch);
     }
 }
