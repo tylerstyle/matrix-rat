@@ -471,7 +471,7 @@ class Page {
       await this.pressSendBlock(touchId);
       return;
     }
-    await this.pressBar("submit", touchId);
+    await this.key("Enter", "Enter", 13);
   }
   gridCursor() {
     return this.eval(`(() => {
@@ -489,21 +489,21 @@ class Page {
     return this.eval(`(() => {
       const g = ${GRID};
       const hasHtml = document.getElementById('keybar') !== null;
-      if (!g) return { hasHtml, visible: false, row: -1, rows: 0, aboveComposer: false, aboveStatus: false, keys: {}, ctrl: null, alt: null, submit: null, line: '' };
+      if (!g) return { hasHtml, visible: false, row: -1, rows: 0, aboveComposer: false, aboveStatus: false, keys: {}, cols: {}, ctrl: null, alt: null, paste: null, submit: null, pasteEscGap: -1, arrowGaps: [], line: '' };
       const rows = [...g.children];
       const rowText = (r) => [...rows[r].children].map(s => s.textContent || ' ').join('');
       let found = -1;
       let line = '';
       for (let r = rows.length - 1; r >= 0; r--) {
         const t = rowText(r);
-        if (t.includes('Esc') && t.includes('Tab') && t.includes('Ctrl') && t.includes('Alt') && t.includes('☰')) {
+        if (t.includes('Esc') && t.includes('Tab') && t.includes('Ctrl') && t.includes('Alt') && (t.includes('☰') || t.includes('≡'))) {
           found = r;
           line = t;
           break;
         }
       }
       if (found < 0) {
-        return { hasHtml, visible: false, row: -1, rows: rows.length, aboveComposer: false, aboveStatus: false, keys: {}, ctrl: null, alt: null, submit: null, line: '' };
+        return { hasHtml, visible: false, row: -1, rows: rows.length, aboveComposer: false, aboveStatus: false, keys: {}, cols: {}, ctrl: null, alt: null, paste: null, submit: null, pasteEscGap: -1, arrowGaps: [], line: '' };
       }
       const cells = [...rows[found].children];
       const centerOf = (start, len) => {
@@ -511,13 +511,34 @@ class Page {
         const b = cells[Math.min(start + len - 1, cells.length - 1)].getBoundingClientRect();
         return [(a.left + b.right) / 2, (a.top + a.bottom) / 2];
       };
-      const tokens = [
-        ['esc', 'Esc', 3], ['tab', 'Tab', 3], ['ctrl', 'Ctrl', 4], ['alt', 'Alt', 3],
-        ['left', '←', 1], ['up', '↑', 1], ['down', '↓', 1], ['right', '→', 1], ['palette', '☰', 2],
-      ];
+      const styleAt = (c) => {
+        const st = getComputedStyle(cells[c]);
+        return { bg: st.backgroundColor, fg: st.color, dec: st.textDecorationLine };
+      };
       const keys = {};
       const cols = {};
-      let pos = 0;
+      let paste = null;
+      let pasteEscGap = -1;
+      const escIdx = line.indexOf('Esc');
+      if (escIdx > 0) {
+        const head = line.slice(0, escIdx);
+        const pasteMatch = head.match(/(?:^|\\s|│)(Paste|Pst)(?=\\s|$)/);
+        if (pasteMatch) {
+          const tok = pasteMatch[1];
+          const pasteCol = pasteMatch.index + pasteMatch[0].indexOf(tok);
+          cols.paste = pasteCol;
+          keys.paste = centerOf(pasteCol, tok.length);
+          paste = { label: tok, width: tok.length };
+          pasteEscGap = escIdx - (pasteCol + tok.length);
+        }
+      }
+      const palTok = line.includes('☰') ? ['☰', 2] : ['≡', 1];
+      const tokens = [
+        ['esc', 'Esc', 3], ['tab', 'Tab', 3], ['ctrl', 'Ctrl', 4], ['alt', 'Alt', 3],
+        ['left', '←', 1], ['up', '↑', 1], ['down', '↓', 1], ['right', '→', 1],
+        ['palette', palTok[0], palTok[1]],
+      ];
+      let pos = Math.max(0, escIdx);
       for (const [id, tok, len] of tokens) {
         const idx = line.indexOf(tok, pos);
         if (idx >= 0) {
@@ -526,11 +547,23 @@ class Page {
           pos = idx + len;
         }
       }
-      const styleAt = (c) => {
-        const st = getComputedStyle(cells[c]);
-        return { bg: st.backgroundColor, fg: st.color, dec: st.textDecorationLine };
-      };
       const escStyle = cols.esc !== undefined ? styleAt(cols.esc) : null;
+      // Measure contiguous chip span around each arrow glyph and gaps between arrows.
+      const arrowChip = (symCol) => {
+        if (symCol === undefined || !escStyle) return null;
+        const bg = styleAt(symCol).bg;
+        let l = symCol, r = symCol;
+        while (l > 0 && styleAt(l - 1).bg === bg) l--;
+        while (r + 1 < cells.length && styleAt(r + 1).bg === bg) r++;
+        return { start: l, end: r + 1, width: r - l + 1 };
+      };
+      const arrowChips = ['left', 'up', 'down', 'right'].map((k) => arrowChip(cols[k]));
+      const arrowGaps = [];
+      for (let i = 0; i + 1 < arrowChips.length; i++) {
+        if (arrowChips[i] && arrowChips[i + 1]) {
+          arrowGaps.push(arrowChips[i + 1].start - arrowChips[i].end);
+        }
+      }
       const classify = (c) => {
         if (c === undefined || !escStyle) return null;
         const st = styleAt(c);
@@ -538,30 +571,6 @@ class Page {
         if (st.bg !== escStyle.bg) return { state: 'latched', ...st };
         return { state: 'off', ...st };
       };
-      let paste = null;
-      let submit = null;
-      const afterPal = (cols.palette ?? pos) + 2;
-      let scanFrom = afterPal;
-      const tail = line.slice(scanFrom);
-      const pasteMatch = tail.match(/(?:^|\\s)(Paste|Pst)(?=\\s|$)/);
-      if (pasteMatch) {
-        const tok = pasteMatch[1];
-        const pasteCol = scanFrom + pasteMatch.index + pasteMatch[0].indexOf(tok);
-        keys.paste = centerOf(pasteCol, tok.length);
-        paste = { label: tok };
-        scanFrom = pasteCol + tok.length;
-      }
-      const rest = line.slice(scanFrom).trim();
-      if (rest.length > 0) {
-        const subCol = line.indexOf(rest, scanFrom);
-        if (subCol >= 0) {
-          keys.submit = centerOf(subCol, rest.length);
-          const subStyle = styleAt(subCol);
-          const gapCol = Math.min(afterPal, cells.length - 1);
-          const rowBg = styleAt(gapCol).bg;
-          submit = { label: rest, enabled: subStyle.bg !== rowBg, bg: subStyle.bg, fg: subStyle.fg, rowBg };
-        }
-      }
       const nextLine = found + 1 < rows.length ? rowText(found + 1) : '';
       return {
         hasHtml,
@@ -571,11 +580,16 @@ class Page {
         aboveComposer: nextLine.includes('3 Message') || nextLine.includes('3 Thread reply'),
         aboveStatus: found === rows.length - 2,
         keys,
+        cols,
         esc: escStyle,
         ctrl: classify(cols.ctrl),
         alt: classify(cols.alt),
         paste,
-        submit,
+        pasteEscGap,
+        arrowWidths: arrowChips.map((c) => c?.width ?? 0),
+        arrowGaps,
+        paletteLabel: palTok[0],
+        submit: null,
         line: line.trimEnd(),
       };
     })()`);
@@ -1468,8 +1482,8 @@ if (part("keybar")) {
   ok("grid key bar ☰ opens command palette via pointerdown preventDefault and keeps bar directly above 3 Message",
     openedPalette && preventedPalette && activeAfterBar !== "BUTTON" &&
     palKb.visible && palKb.aboveComposer && palBottomBorder.includes("╰") && palBottomBorder.includes("╯") &&
-    palKb.submit?.label === "Run" && palKb.submit?.enabled === true,
-    `prevented=${preventedPalette}, row=${palKb.row}/${palKb.rows}, aboveComposer=${palKb.aboveComposer}, submit=${palKb.submit?.label}/${palKb.submit?.enabled}`);
+    palKb.paste?.label === "Paste" && palKb.pasteEscGap >= 2 && palKb.submit === null,
+    `prevented=${preventedPalette}, row=${palKb.row}/${palKb.rows}, aboveComposer=${palKb.aboveComposer}, paste=${palKb.paste?.label}, gap=${palKb.pasteEscGap}`);
   await page.pressBar("esc");
   ok("grid key bar Esc closes the command palette", await page.waitGone("Command palette"));
 
@@ -1527,9 +1541,12 @@ if (part("keybar")) {
     `before=${altLatched.alt?.state}, after=${altAfter.alt?.state}`);
   await page.pressBar("esc");
   await page.waitText("off-topic");
-  // Tab from Sidebar cycles focus cleanly (bar Tab reaches the app).
+  // Tab from Sidebar cycles focus cleanly (bar Tab reaches the app). Wait a frame between
+  // taps because Sidebar -> Timeline hides the left-side Paste key and shifts Tab left.
   await page.pressBar("tab");
+  await sleep(60);
   await page.pressBar("tab");
+  await sleep(60);
   for (const [ch, code, keyCode] of [
     ["t", "KeyT", 84], ["a", "KeyA", 65], ["b", "KeyB", 66],
     ["-", "Minus", 189], ["o", "KeyO", 79], ["k", "KeyK", 75],
@@ -1678,20 +1695,23 @@ if (part("viewport")) {
     Math.abs(cdpShrunk.term.bottom - 460) < 1.5 && cdpErr < 1.5,
     `${sizeNote(full)} -> ${sizeNote(cdpShrunk)}, overlayErr=${cdpErr.toFixed(2)}px`);
 
-  // Narrow phone (360x640, ~39 cols): all fixed keys + full "Paste" fit on key bar, and
-  // the 7x3 Send block sits beside the message box.
+  // Narrow phone (360x640, ~39 cols): Paste shrinks to Pst, all 10 keys stay on one row
+  // in Task 148 order with spaced arrows, and the 7x3 Send block sits beside 3 Message.
   await page.size(360, 640, true);
   const narrowG = await page.waitGeometry((x) => x.columns <= 40 && x.columns >= 36 && fits(x));
   await sleep(80);
   const narrowKb = await page.keybarState();
   const narrowSb = await page.sendBlockState();
-  const narrowAll = ["esc", "tab", "ctrl", "alt", "left", "up", "down", "right", "palette", "paste"]
+  const narrowAll = ["paste", "esc", "tab", "ctrl", "alt", "left", "up", "down", "right", "palette"]
     .every((k) => Array.isArray(narrowKb.keys[k]));
-  ok("narrow phone (36-40 cols) fits all fixed keys + Paste on key bar and 7x3 Send block beside 3 Message",
+  ok("narrow phone (36-40 cols) keeps all 10 keys in Task 148 order with spaced arrows and 7x3 Send block beside 3 Message",
     narrowG.columns >= 36 && narrowG.columns <= 40 && narrowKb.visible && narrowKb.aboveComposer &&
-    narrowAll && narrowKb.paste?.label === "Paste" && narrowKb.submit === null &&
+    narrowAll && (narrowKb.paste?.label === "Pst" || narrowKb.paste?.label === "Paste") &&
+    narrowKb.cols.paste < narrowKb.cols.esc &&
+    narrowKb.arrowWidths.every((w) => w >= 2) && narrowKb.arrowGaps.every((g) => g >= 1) &&
+    narrowKb.submit === null &&
     narrowSb.visible && narrowSb.widthCells === 7 && narrowSb.heightRows === 3,
-    `${sizeNote(narrowG)}, line=${JSON.stringify(narrowKb.line)}, sendBlock=${narrowSb.widthCells}x${narrowSb.heightRows}`);
+    `${sizeNote(narrowG)}, line=${JSON.stringify(narrowKb.line)}, arrows=${JSON.stringify(narrowKb.arrowWidths)}/${JSON.stringify(narrowKb.arrowGaps)}, sendBlock=${narrowSb.widthCells}x${narrowSb.heightRows}`);
 }
 
 // --- 2d. Invisible phone overlay field & mr.text_field=always (Task 129 / step 15) ---
@@ -2102,14 +2122,17 @@ if (part("field")) {
     Math.abs(paletteField.rect.right - paletteCells.right),
     Math.abs(paletteField.rect.bottom - paletteCells.bottom),
   );
-  // Unmatched palette query greys out "Run" and tapping it does nothing.
+  // Unmatched palette query: Enter / insertLineBreak does nothing and stays in palette.
   await phone.cmd("Input.insertText", { text: "zzzz-none" });
   await sleep(80);
-  const disabledRunKb = await phone.keybarState();
-  await phone.pressBar("submit", 22);
+  await phone.eval(`(() => {
+    const ta = document.getElementById('field-text');
+    ta.dispatchEvent(new InputEvent('beforeinput', { inputType: 'insertLineBreak', cancelable: true, bubbles: true }));
+    return true;
+  })()`);
   await sleep(80);
   const stillInPalette = (await phone.text()).includes("Command palette");
-  // Clear back to "help" -> re-enables "Run", beforeinput(insertLineBreak) opens Help.
+  // Clear back to "help" -> beforeinput(insertLineBreak) runs Help.
   await phone.eval(`(() => {
     const ta = document.getElementById('field-text');
     ta.value = 'help';
@@ -2127,16 +2150,16 @@ if (part("field")) {
   const helpFromPalette = await phone.waitText("This help", 5000);
   await sleep(60);
   const helpKb = await phone.keybarState();
-  ok("beforeinput joins grid Ctrl latch: opens palette keeping key bar above 3 Message (overlay aligned), greys Run on no match, runs Help",
+  ok("beforeinput joins grid Ctrl latch: opens palette keeping key bar above 3 Message (overlay aligned), unmatched Enter stays in palette, Enter runs Help",
     latchBefore.ctrl?.state === "latched" && latchPrevented === true && paletteOpened &&
     paletteRectErr < 1.5 &&
     paletteField.ta?.placeholder === "Find a command" && paletteField.ta?.enterHint === "go" &&
-    paletteKb.aboveComposer && paletteKb.submit?.label === "Run" && paletteKb.submit?.enabled === true &&
+    paletteKb.aboveComposer && paletteKb.paste?.label === "Paste" && paletteKb.pasteEscGap >= 2 &&
     paletteCur?.count === 1 && paletteKb.ctrl?.state === "off" &&
-    disabledRunKb.submit?.enabled === false && stillInPalette &&
+    stillInPalette &&
     lineBreakPrevented === true && helpFromPalette &&
-    helpKb.visible && helpKb.aboveComposer && helpKb.submit === null,
-    `palRow=${paletteKb.row}/${paletteKb.rows}, aboveComposer=${paletteKb.aboveComposer}/${helpKb.aboveComposer}, palRectErr=${paletteRectErr.toFixed(2)}px, disabledRun=${disabledRunKb.submit?.enabled}, helpSubmit=${helpKb.submit}`);
+    helpKb.visible && helpKb.aboveComposer && helpKb.paste === null,
+    `palRow=${paletteKb.row}/${paletteKb.rows}, aboveComposer=${paletteKb.aboveComposer}/${helpKb.aboveComposer}, palRectErr=${paletteRectErr.toFixed(2)}px, helpPaste=${helpKb.paste}`);
   await phone.pressBar("esc", 13);
   await phone.waitGone("This help", 5000);
 
@@ -2176,7 +2199,7 @@ if (part("field")) {
     return true;
   })()`);
   await phone.waitText("Create a room…", 5000);
-  await phone.pressBar("submit", 27);
+  await phone.key("Enter", "Enter", 13);
   const createOpen = await phone.waitText("Create a room", 5000);
   await sleep(80);
   const createShrunk = await checkPopupLayout390x446();
@@ -2194,7 +2217,7 @@ if (part("field")) {
   await sleep(150);
 
   // No-composer view (narrow Rooms list): Alt + ← moves to Rooms list and places key bar
-  // directly above the status line with "Open".
+  // directly above the status line (with Paste on left for the room filter, no Submit).
   await phone.pressBar("alt", 23);
   await sleep(40);
   await phone.pressBar("left", 24);
@@ -2202,12 +2225,12 @@ if (part("field")) {
   await sleep(60);
   const roomsKb = await phone.keybarState();
   await phone.screenshot("6c-phone-rooms-keybar.png");
-  ok("no-composer view (narrow Rooms list) places grid key bar directly above status line with Open",
+  ok("no-composer view (narrow Rooms list) places grid key bar directly above status line",
     inRooms && roomsKb.visible && roomsKb.aboveStatus && !roomsKb.aboveComposer &&
-    roomsKb.submit?.label === "Open" && roomsKb.submit?.enabled === true,
-    `row=${roomsKb.row}/${roomsKb.rows}, submit=${roomsKb.submit?.label}/${roomsKb.submit?.enabled}`);
-  // Return to chat by tapping Open on the key bar.
-  await phone.pressBar("submit", 25);
+    roomsKb.paste?.label === "Paste" && roomsKb.submit === null,
+    `row=${roomsKb.row}/${roomsKb.rows}, paste=${roomsKb.paste?.label}`);
+  // Return to chat by pressing Enter on the selected room.
+  await phone.key("Enter", "Enter", 13);
   await phone.waitText("3 Message", 5000);
 
   // Tapping timeline blurs #field-text (overlay pointer-events -> none) and hides cursor;
@@ -2383,7 +2406,12 @@ if (part("field")) {
   const userErr = boxErr(onUser.rect, await loginFieldCells("Username"));
   await phone.cmd("Input.insertText", { text: "alice" });
   await sleep(80);
-  await phone.pressBar("submit", 18);
+  // Soft-keyboard Enter (beforeinput insertLineBreak) advances from Username to Password.
+  await phone.eval(`(() => {
+    const ta = document.getElementById('field-text');
+    ta.dispatchEvent(new InputEvent('beforeinput', { inputType: 'insertLineBreak', cancelable: true, bubbles: true }));
+    return true;
+  })()`);
   await sleep(120);
   const onPass = await phone.fieldState();
   const passErr = boxErr(onPass.rect, await loginFieldCells("Password"));
@@ -2414,19 +2442,19 @@ if (part("field")) {
   await phone.key("Tab", "Tab", 9, 8);
   await sleep(120);
   const leftPass = await phone.fieldState();
-  ok("Login screen: key bar above composer, overlay aligned on Homeserver/Username/Password, Next swaps to secret, leaving wipes it",
+  ok("Login screen: key bar above composer, overlay aligned on Homeserver/Username/Password, Enter swaps to secret, leaving wipes it",
     loginKb.visible && loginKb.aboveComposer && loginBoxBottom.hasBottomBorder &&
-    loginKb.submit?.label === "Next" &&
+    loginKb.paste?.label === "Paste" && loginKb.pasteEscGap >= 2 &&
     homeErr < 1.5 && userErr < 1.5 && passErr < 1.5 &&
     onUser.activeId === "field-text" && onUser.overlay === true &&
     onPass.activeId === "field-secret" && !onPass.sec?.hidden && onPass.ta?.hidden &&
     onPass.sec?.type === "password" && onPass.sec?.autocomplete === "off" &&
     onPass.sec?.autocorrect === "off" && onPass.sec?.autocapitalize === "off" &&
     onPass.sec?.spellcheck === "false" && onPass.sec?.fontSize === "16px" &&
-    passKb.submit?.label === "Log in" && passTyped.sec?.valueLen === 19 &&
+    passKb.paste?.label === "Paste" && passTyped.sec?.valueLen === 19 &&
     leftPass.sec?.hidden === true && leftPass.sec?.valueLen === 0 &&
     leftPass.activeId === "field-text",
-    `loginRow=${loginKb.row}/${loginKb.rows}, compTop=${loginBoxBottom.compTop}, hasBottom=${loginBoxBottom.hasBottomBorder}, rectErr=(H:${homeErr.toFixed(1)},U:${userErr.toFixed(1)},P:${passErr.toFixed(1)}), pass=${onPass.activeId}/${passKb.submit?.label}, typedLen=${passTyped.sec?.valueLen}, leftLen=${leftPass.sec?.valueLen}`);
+    `loginRow=${loginKb.row}/${loginKb.rows}, compTop=${loginBoxBottom.compTop}, hasBottom=${loginBoxBottom.hasBottomBorder}, rectErr=(H:${homeErr.toFixed(1)},U:${userErr.toFixed(1)},P:${passErr.toFixed(1)}), pass=${onPass.activeId}/${passKb.paste?.label}, typedLen=${passTyped.sec?.valueLen}, leftLen=${leftPass.sec?.valueLen}`);
   await phone.close();
 }
 
@@ -3202,6 +3230,9 @@ if (sessionUrl && part("session")) {
           );
         }
         const recKb = await recPhone.keybarState();
+        if (openedRecovery) {
+          await recPhone.screenshot("6g-phone-recovery-keybar.png");
+        }
         const sampleKey = "EsTx 1234 ABCD EFGH";
         secret(sampleKey);
         let pastedVal = "";
@@ -3214,8 +3245,10 @@ if (sessionUrl && part("session")) {
           gridHasKey = (await recPhone.text()).includes("1234 ABCD EFGH");
         }
         ok("phone Recovery key (Task 144 item 8): Paste key reads clipboard and fills Recovery key field",
-          openedRecovery && recKb.paste?.label === "Paste" && pastedVal === sampleKey && gridHasKey,
-          `opened=${openedRecovery}, pasteKey=${recKb.paste?.label}, secretMatched=${pastedVal === sampleKey}, gridHasKey=${gridHasKey}`);
+          openedRecovery && recKb.paste?.label === "Paste" && recKb.pasteEscGap >= 2 &&
+          recKb.arrowWidths.every((w) => w === 3) && recKb.arrowGaps.every((g) => g >= 1) &&
+          pastedVal === sampleKey && gridHasKey,
+          `opened=${openedRecovery}, pasteKey=${recKb.paste?.label}, gap=${recKb.pasteEscGap}, arrows=${JSON.stringify(recKb.arrowWidths)}/${JSON.stringify(recKb.arrowGaps)}, secretMatched=${pastedVal === sampleKey}, gridHasKey=${gridHasKey}`);
         await recPhone.pressBar("esc", 43);
         await sleep(150);
         await recPhone.eval("window.__recLogout = 1");
@@ -3223,7 +3256,7 @@ if (sessionUrl && part("session")) {
         await recPhone.waitText("Command palette", 10000);
         await recPhone.type("log out");
         await sleep(250);
-        await recPhone.pressBar("submit", 45);
+        await recPhone.key("Enter", "Enter", 13);
         await sleep(250);
         await recPhone.key("Enter", "Enter", 13);
         await sleep(250);

@@ -304,21 +304,6 @@ impl App {
         })
     }
 
-    /// Submit label and enabled state for the phone key bar. Omits the composer's
-    /// `"Send"` chip because the phone layout draws the dedicated Send block beside the
-    /// message box; keeps Submit for every other text target (`"Run"`, `"Log in"`,
-    /// `"Unlock"`, `"Open"`, …).
-    pub(crate) fn keybar_submit(&self) -> Option<(&'static str, bool)> {
-        match self.focused_text()? {
-            Focused::Composer { .. } => None,
-            Focused::Line {
-                submit,
-                submit_enabled,
-                ..
-            } => Some((submit, submit_enabled)),
-        }
-    }
-
     /// Whether the active text target's Submit action would do something now.
     pub fn text_submit_enabled(&self) -> bool {
         self.text_submit().is_some_and(|(_, enabled)| enabled)

@@ -20,5 +20,5 @@ expression: "render(&mut app, 36, 20)"
 "│                                  │"
 "│                                  │"
 "╰──────────────────────────────────╯"
-"Esc Tab Ctrl Alt ← ↑ ↓ → ☰ Pst Open" Hidden by multi-width symbols: [(26, " ")]
+"Pst Esc Tab Ctrl Alt  ←  ↑  ↓  →   ≡"
 " ● demo data  ↑↓ move   F3 rat-dark "

@@ -5543,9 +5543,6 @@ impl App {
         if let Some(HitId::KeyBar(key)) = hit
             && matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
         {
-            if key == crate::keybar::BarKey::Submit && !self.text_submit_enabled() {
-                return;
-            }
             self.dirty = true;
             if let Some(event) = self.key_bar_latch.press_bar(key) {
                 self.on_event(event);

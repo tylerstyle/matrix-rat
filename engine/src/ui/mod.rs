@@ -2128,10 +2128,6 @@ mod tests {
             );
             assert_eq!(app.key_bar_hit(r.x, r.y), Some(key));
         }
-        assert!(
-            app.hits.rect_of(HitId::KeyBar(BarKey::Submit)).is_none(),
-            "composer Submit slot must yield to the dedicated Send block"
-        );
         let send_block = app.hits.rect_of(HitId::ComposerSend).unwrap();
         assert_eq!(send_block.width, 7);
         assert_eq!(send_block.height, 3);
@@ -2211,7 +2207,7 @@ mod tests {
             composer_before_popup.y,
             "overlay key bar must stay directly above the composer box"
         );
-        assert!(app.hits.rect_of(HitId::KeyBar(BarKey::Submit)).is_some());
+        assert!(app.hits.rect_of(HitId::KeyBar(BarKey::Paste)).is_some());
         assert!(app.text_focus_rect().is_some());
 
         // Tapping the status line ("F3 rat-dark") closes the palette via Backdrop and
@@ -2704,18 +2700,22 @@ mod tests {
             comp_app.composer.text()
         );
 
-        // Item 6: tapping empty space right of ☰ on the key bar row never closes Help.
+        // Item 6: tapping empty space on the key bar row never closes Help.
         let mut help_app = App::demo();
         help_app.set_platform(crate::platform::Platform::Browser);
         help_app.set_key_bar(true);
         help_app.help_open = true;
         let _ = render(&mut help_app, 41, 23);
+        let right_rect = help_app
+            .hits
+            .rect_of(HitId::KeyBar(BarKey::Right))
+            .expect("right arrow key rect");
         let pal_rect = help_app
             .hits
             .rect_of(HitId::KeyBar(BarKey::Palette))
             .expect("palette key rect");
-        let empty_x = 39;
-        assert!(empty_x > pal_rect.right() + 1);
+        let empty_x = (right_rect.right() + pal_rect.x) / 2;
+        assert!(empty_x >= right_rect.right() && empty_x < pal_rect.x);
         assert_eq!(
             help_app.hits.at(empty_x, pal_rect.y),
             Some(HitId::Overlay),
@@ -2771,33 +2771,22 @@ mod tests {
         };
         let mut rec_41 = make_recovery_app();
         let rec_41_view = render(&mut rec_41, 41, 23);
-        assert!(rec_41_view.contains("Paste Unlock"));
+        assert!(rec_41_view.contains("Pst  Esc"));
         assert!(rec_41.hits.rect_of(HitId::KeyBar(BarKey::Paste)).is_some());
         insta::assert_snapshot!("phone_keybar_paste_recovery_41", rec_41_view);
 
         let mut rec_36 = make_recovery_app();
         let rec_36_view = render(&mut rec_36, 36, 23);
-        // At 36 cols, even "Pst" (3 cells) does not fit alongside the 9 fixed keys +
-        // "Unlock" (27 + 4 + 7 = 38 > 36), so Paste is omitted and long-press remains.
-        assert!(rec_36_view.contains("Unlock"));
+        assert!(rec_36_view.contains("Pst Esc"));
         assert!(!rec_36_view.contains('⎘'));
-        assert!(rec_36.hits.rect_of(HitId::KeyBar(BarKey::Paste)).is_none());
+        assert!(rec_36.hits.rect_of(HitId::KeyBar(BarKey::Paste)).is_some());
         insta::assert_snapshot!("phone_keybar_paste_recovery_36", rec_36_view);
 
-        // At 38 cols, narrow "Pst" fits alongside "Unlock" (27 + 1 + 3 + 1 + 6 = 38).
-        let mut rec_38 = make_recovery_app();
-        let rec_38_view = render(&mut rec_38, 38, 23);
-        assert!(rec_38_view.contains("Pst Unlock"));
-        assert!(rec_38.hits.rect_of(HitId::KeyBar(BarKey::Paste)).is_some());
-
-        // At 36 cols with Command palette ("Run", 3 cells), "Pst Run" fits (27 + 4 + 4 = 35).
-        let mut pal_36 = App::demo();
-        pal_36.set_platform(crate::platform::Platform::Browser);
-        pal_36.set_key_bar(true);
-        pal_36.perform(Action::OpenPalette);
-        let pal_36_view = render(&mut pal_36, 36, 23);
-        assert!(pal_36_view.contains("Pst Run"));
-        assert!(pal_36.hits.rect_of(HitId::KeyBar(BarKey::Paste)).is_some());
+        // At 42 cols, full "Paste" fits with the 2-cell Paste-Esc gap and 3-cell arrows.
+        let mut rec_42 = make_recovery_app();
+        let rec_42_view = render(&mut rec_42, 42, 23);
+        assert!(rec_42_view.contains("Paste  Esc"));
+        assert!(rec_42.hits.rect_of(HitId::KeyBar(BarKey::Paste)).is_some());
 
         // Tapping Paste emits OsRequest::ReadClipboard and InputEvent::Paste populates the
         // recovery key (secret) target.
@@ -2915,7 +2904,6 @@ mod tests {
             assert_eq!(send_r.height, 3);
             assert_eq!(send_r.x, box_r.right() + 1);
             assert_eq!(send_r.bottom(), box_r.bottom());
-            assert!(app.hits.rect_of(HitId::KeyBar(BarKey::Submit)).is_none());
             assert!(app.hits.rect_of(HitId::KeyBar(BarKey::Paste)).is_some());
             let pill = app.theme.style(Role::Pill);
             for y in send_r.y..send_r.bottom() {
@@ -2973,13 +2961,13 @@ mod tests {
             insta::assert_snapshot!(format!("phone_send_block_multiline_41_{suffix}"), view);
 
             // 4. 41x23 with Command palette open: Send block dimmed with composer under
-            //    backdrop; key bar keeps "Run" (BarKey::Submit).
+            //    backdrop; key bar keeps Paste on the left and ☰ on the right (no Submit).
             let mut pal = make_phone(theme_name);
             pal.composer.set_text("Hello there");
             pal.perform(Action::OpenPalette);
             let mut term = Terminal::new(TestBackend::new(41, 23)).unwrap();
             term.draw(|frame| super::draw(frame, &mut pal)).unwrap();
-            assert!(pal.hits.rect_of(HitId::KeyBar(BarKey::Submit)).is_some());
+            assert!(pal.hits.rect_of(HitId::KeyBar(BarKey::Paste)).is_some());
             assert!(
                 !pal.is_composer_send_hit(37, 20),
                 "Send block must not be live under a popup"
@@ -2996,15 +2984,15 @@ mod tests {
                 render(&mut pal, 41, 23)
             );
 
-            // 5. 36x23: 7-col Send block, full "Paste" on key bar (no Submit slot).
+            // 5. 36x23: 7-col Send block, narrow "Pst" on the left of key bar.
             let mut w36 = make_phone(theme_name);
             w36.composer.set_text("Hello");
             let view36 = render(&mut w36, 36, 23);
             let send36 = w36.hits.rect_of(HitId::ComposerSend).unwrap();
             assert_eq!(send36.width, 7);
             assert_eq!(send36.height, 3);
-            assert!(view36.contains("Paste"));
-            assert!(w36.hits.rect_of(HitId::KeyBar(BarKey::Submit)).is_none());
+            assert!(view36.contains("Pst Esc"));
+            assert!(w36.hits.rect_of(HitId::KeyBar(BarKey::Paste)).is_some());
             insta::assert_snapshot!(format!("phone_send_block_36_{suffix}"), view36);
         }
 
@@ -3235,5 +3223,133 @@ mod tests {
         assert!(wrap_view.contains("restarts, which"));
         assert!(wrap_view.contains("now."));
         insta::assert_snapshot!("phone_timeline_wrap_punct_43", wrap_view);
+    }
+
+    #[test]
+    fn phone_keybar_v2_order_spaced_arrows_hits_and_snapshots() {
+        use crate::input::{MouseButton, MouseEvent, MouseEventKind};
+        use crate::keybar::BarKey;
+        use crate::modal::{Modal, RecoveryForm};
+        use crate::ui::hit::HitId;
+        use ratatui::layout::Rect;
+
+        let click = |app: &mut App, col: u16, row: u16| {
+            app.on_event(InputEvent::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: col,
+                row,
+                modifiers: KeyModifiers::NONE,
+            }));
+        };
+        let make_phone = || {
+            let mut app = App::demo();
+            app.set_platform(crate::platform::Platform::Browser);
+            app.set_key_bar(true);
+            app
+        };
+
+        // Snapshots at 41 and 36 cols: composer active, recovery key active, timeline focused.
+        for width in [41u16, 36] {
+            let mut comp = make_phone();
+            comp.composer.set_text("Hello there");
+            let comp_view = render(&mut comp, width, 23);
+            insta::assert_snapshot!(format!("phone_keybar_v2_composer_{width}"), comp_view);
+
+            let mut rec = make_phone();
+            rec.modal = Some(Modal::Recovery(RecoveryForm::default()));
+            let rec_view = render(&mut rec, width, 23);
+            insta::assert_snapshot!(format!("phone_keybar_v2_recovery_{width}"), rec_view);
+
+            let mut tl = make_phone();
+            tl.focus = Pane::Timeline;
+            let tl_view = render(&mut tl, width, 23);
+            assert!(
+                tl.hits.rect_of(HitId::KeyBar(BarKey::Paste)).is_none(),
+                "no Paste key when Timeline focused at {width} cols"
+            );
+            insta::assert_snapshot!(format!("phone_keybar_v2_timeline_{width}"), tl_view);
+        }
+
+        // Hit tests at 42, 41, and 36 cols: order Paste < Esc < Tab < Ctrl < Alt < ← < ↑ < ↓ < → < ☰,
+        // every arrow's area and gap splits (no dead zone, no overlap), and Paste vs Esc.
+        for width in [42u16, 41, 36] {
+            let mut app = make_phone();
+            app.modal = Some(Modal::Recovery(RecoveryForm::default()));
+            let _ = render(&mut app, width, 23);
+            let order = [
+                BarKey::Paste,
+                BarKey::Esc,
+                BarKey::Tab,
+                BarKey::Ctrl,
+                BarKey::Alt,
+                BarKey::Left,
+                BarKey::Up,
+                BarKey::Down,
+                BarKey::Right,
+                BarKey::Palette,
+            ];
+            let rects: Vec<(BarKey, Rect)> = order
+                .iter()
+                .map(|&k| (k, app.hits.rect_of(HitId::KeyBar(k)).expect("bar key hit")))
+                .collect();
+            for pair in rects.windows(2) {
+                assert!(
+                    pair[0].1.right() <= pair[1].1.x,
+                    "order/non-overlap failed at {width}: {:?} vs {:?}",
+                    pair[0],
+                    pair[1]
+                );
+            }
+            // No dead zone across the arrows (Left -> Up -> Down -> Right).
+            for pair in rects[5..=8].windows(2) {
+                assert_eq!(
+                    pair[0].1.right(),
+                    pair[1].1.x,
+                    "arrow gap must split with no dead zone at {width}: {:?} vs {:?}",
+                    pair[0],
+                    pair[1]
+                );
+            }
+            // Clicking the Paste hit area (including its right-edge share of the Paste-Esc
+            // gap) requests clipboard read and NEVER closes the Recovery dialog!
+            let paste_r = rects[0].1;
+            let esc_r = rects[1].1;
+            assert_eq!(paste_r.right(), esc_r.x);
+            click(&mut app, paste_r.right() - 1, paste_r.y);
+            assert!(
+                matches!(app.modal, Some(Modal::Recovery(_))),
+                "tapping Paste's side of Paste-Esc gap must not close Recovery at {width}"
+            );
+            assert_eq!(
+                app.take_os_requests(),
+                vec![crate::app::OsRequest::ReadClipboard]
+            );
+            // Clicking Esc closes the Recovery dialog.
+            click(&mut app, esc_r.x, esc_r.y);
+            assert!(
+                app.modal.is_none(),
+                "tapping Esc must close Recovery at {width}"
+            );
+
+            // Every arrow cell moves the cursor cleanly when editing composer text.
+            app.composer.set_text("line1\nline2");
+            let _ = render(&mut app, width, 23);
+            let left_r = app.hits.rect_of(HitId::KeyBar(BarKey::Left)).unwrap();
+            let right_r = app.hits.rect_of(HitId::KeyBar(BarKey::Right)).unwrap();
+            let up_r = app.hits.rect_of(HitId::KeyBar(BarKey::Up)).unwrap();
+            let down_r = app.hits.rect_of(HitId::KeyBar(BarKey::Down)).unwrap();
+            let c0 = app.composer.cursor();
+            click(&mut app, left_r.x, left_r.y);
+            assert_eq!(app.composer.cursor(), c0 - 1, "Left at {width}");
+            click(&mut app, right_r.right() - 1, right_r.y);
+            assert_eq!(app.composer.cursor(), c0, "Right at {width}");
+            click(&mut app, up_r.x, up_r.y);
+            assert!(app.composer.cursor() < 6, "Up moved to line 1 at {width}");
+            click(&mut app, down_r.right() - 1, down_r.y);
+            assert!(
+                app.composer.cursor() >= 6,
+                "Down moved to line 2 at {width}"
+            );
+        }
     }
 }

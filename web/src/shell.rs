@@ -828,19 +828,11 @@ impl Shell {
         if self.stopped() {
             return;
         }
-        if key == BarKey::Submit
-            && !self
-                .app
-                .try_borrow()
-                .is_ok_and(|app| app.text_submit_enabled())
-        {
-            return;
-        }
         let mut latch = self.latch();
         let event = latch.press_bar(key);
         self.set_latch(latch);
         if let Some(event) = event {
-            let gesture = if matches!(key, BarKey::Submit | BarKey::Paste) {
+            let gesture = if key == BarKey::Paste {
                 GestureFocus::Preserve
             } else {
                 GestureFocus::Gesture {

@@ -20,7 +20,7 @@ expression: "render(&mut pal, 41, 23)"
 "││   Jump to first unread        Alt-U ││"
 "│╰──── ↑↓ move · Enter run · Esc close ╯│"
 "╰ carol is typing… ─────────────────────╯"
-"Esc Tab Ctrl Alt ← ↑ ↓ → ☰     Paste Run" Hidden by multi-width symbols: [(26, " ")]
+"Pst  Esc Tab Ctrl Alt  ←   ↑   ↓   →   ☰" Hidden by multi-width symbols: [(40, " ")]
 "╭ 3 Message ────────────────────╮        "
 "│ Hello there             📎 🙂 │    ➤   " Hidden by multi-width symbols: [(27, " "), (30, " ")]
 "╰───────────────────────────────╯        "

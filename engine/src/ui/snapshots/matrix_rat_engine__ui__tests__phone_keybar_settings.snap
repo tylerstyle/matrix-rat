@@ -20,5 +20,5 @@ expression: "render(&mut app, 40, 20)"
 "││ dark/light slot when paired;       ││"
 "│╰───────────────────────── Esc close ╯│"
 "╰──────────────────────────────────────╯"
-"Esc Tab Ctrl Alt ← ↑ ↓ → ☰             " Hidden by multi-width symbols: [(26, " ")]
+"Esc Tab Ctrl Alt  ←   ↑   ↓   →       ☰" Hidden by multi-width symbols: [(39, " ")]
 " ● demo data  ↑↓ move       F3 rat-dark "

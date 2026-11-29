@@ -10,9 +10,11 @@
 
 use crate::input::{InputEvent, KeyCode, KeyEvent, KeyModifiers, ShellCommand};
 
-/// The keys of the grid key bar, in display order.
+/// The keys of the grid key bar, in display order: optional `Paste` at the left, then
+/// `Esc Tab Ctrl Alt`, the four arrow keys, and `☰` last.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BarKey {
+    Paste,
     Esc,
     Tab,
     Ctrl,
@@ -22,13 +24,11 @@ pub enum BarKey {
     Down,
     Right,
     Palette,
-    Paste,
-    Submit,
 }
 
 impl BarKey {
     /// The nine fixed keys shown on every view when the key bar is enabled; [`Self::Paste`]
-    /// and [`Self::Submit`] are appended at the right when a text target is active.
+    /// is prepended on the left when a text target is active.
     pub const FIXED: [Self; 9] = [
         Self::Esc,
         Self::Tab,
@@ -41,8 +41,8 @@ impl BarKey {
         Self::Palette,
     ];
 
-    /// Display label for the fixed keys (empty for [`Self::Paste`] and [`Self::Submit`],
-    /// whose labels are chosen by `ui::keybar` for the active target and width).
+    /// Display label for the fixed keys (empty for [`Self::Paste`], whose label is chosen
+    /// by `ui::keybar` for the available width).
     pub const fn fixed_label(self) -> &'static str {
         match self {
             Self::Esc => "Esc",
@@ -54,7 +54,7 @@ impl BarKey {
             Self::Down => "↓",
             Self::Right => "→",
             Self::Palette => "☰",
-            Self::Paste | Self::Submit => "",
+            Self::Paste => "",
         }
     }
 }
@@ -174,10 +174,6 @@ impl ModifierLatch {
                 self.clear_latched();
                 return Some(InputEvent::Shell(ShellCommand::Paste));
             }
-            BarKey::Submit => {
-                self.clear_latched();
-                return Some(InputEvent::Shell(ShellCommand::Submit));
-            }
             BarKey::Esc => KeyCode::Esc,
             BarKey::Tab => KeyCode::Tab,
             BarKey::Left => KeyCode::Left,
@@ -228,8 +224,8 @@ mod tests {
         );
         assert_eq!(latch.alt, LatchState::Locked);
         assert_eq!(
-            latch.press_bar(BarKey::Submit),
-            Some(InputEvent::Shell(ShellCommand::Submit))
+            latch.press_bar(BarKey::Paste),
+            Some(InputEvent::Shell(ShellCommand::Paste))
         );
         assert_eq!(latch.alt, LatchState::Locked);
         latch.press_bar(BarKey::Alt);
