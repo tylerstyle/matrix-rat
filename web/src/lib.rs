@@ -16,8 +16,7 @@
 //! latch ([`keybar`]), the keys ([`keys`]), browser notifications ([`notify`]), the page's
 //! words ([`page`]), the cell under the pointer ([`pointer`]), the storage over a map
 //! ([`storage`]), the update prompt's state ([`update`]) and the visual viewport geometry
-//! ([`viewport`]). What touches the
-//! page is wasm32's only.
+//! ([`viewport`]). What touches the page is wasm32's only.
 //!
 //! The page runs live sessions (or `?demo`) with keyboard, mouse, touch, paste, files,
 //! half-block pictures, the service worker, visual viewport sizing, the HTML key bar, and

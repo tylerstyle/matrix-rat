@@ -26,8 +26,7 @@ use matrix_rat_engine::engine::{
     App, ColorScheme, Config, InputEvent, Instant, KeyEvent, MatrixEvent, MatrixHandle,
     MissedTickBehavior, NothingHere, NotificationPermission, OsRequest, Paths, Picked, Platform,
     ReadyNotices, SecretStoreMode, Storage, TextKind, WorkerOptions, browser_login_offered, draw,
-    interval,
-    sleep_until, spawn_with,
+    interval, sleep_until, spawn_with,
 };
 use ratzilla::CellSized;
 use ratzilla::DomBackend;
