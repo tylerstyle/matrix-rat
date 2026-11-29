@@ -10,9 +10,12 @@
 
 use std::fmt;
 
+use hmac::{Hmac, KeyInit, Mac};
 use matrix_rat_engine::engine::{
-    DueReminder, Notice, NotifyMode, ReadyNotices, reminder_title_and_text, title_and_text,
+    DueReminder, Notice, NotificationFailure, NotifyMode, ReadyNotices, reminder_title_and_text,
+    title_and_text,
 };
+use sha2::Sha256;
 
 /// App icon passed to `showNotification` (`assets/icon.svg` rendered at 192 px).
 pub const ICON_PATH: &str = "icons/icon-192.png";
@@ -26,6 +29,44 @@ pub const CLICK_MESSAGE_TYPE: &str = "notice-click";
 pub const PROBE_MESSAGE_TYPE: &str = "notice-probe";
 /// Notification tag shared by combined multi-reminder notifications.
 pub const REMINDERS_TAG: &str = "mr-reminders";
+/// `localStorage` key storing the per-session random 32-byte key (64 hex chars) used to
+/// compute keyed notification tags (`mr-room-…` / `mr-rem-…`). Removed on logout.
+pub const NOTICE_KEY_STORAGE: &str = "mr.notice_key";
+/// Byte length of the per-session HMAC-SHA256 notification tag key.
+pub const NOTICE_KEY_BYTES: usize = 32;
+
+/// Encodes a 32-byte notification tag key as 64 lowercase hex characters.
+pub fn encode_notice_key(key: &[u8; NOTICE_KEY_BYTES]) -> String {
+    let mut out = String::with_capacity(NOTICE_KEY_BYTES * 2);
+    for &b in key {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+/// Parses a 64-character hex notification tag key read from `localStorage`.
+pub fn parse_notice_key(raw: &str) -> Option<[u8; NOTICE_KEY_BYTES]> {
+    let bytes = raw.as_bytes();
+    if bytes.len() != NOTICE_KEY_BYTES * 2 {
+        return None;
+    }
+    let hex_val = |b: u8| -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    };
+    let mut out = [0u8; NOTICE_KEY_BYTES];
+    for (i, slot) in out.iter_mut().enumerate() {
+        let hi = hex_val(bytes[i * 2])?;
+        let lo = hex_val(bytes[i * 2 + 1])?;
+        *slot = (hi << 4) | lo;
+    }
+    Some(out)
+}
 
 /// Upper bound on Matrix room/event IDs per the Matrix spec (Common Identifier Format).
 const MAX_ID_BYTES: usize = 255;
@@ -131,25 +172,26 @@ impl fmt::Debug for NoticeClick {
     }
 }
 
-/// Opaque per-room notification tag (`mr-room-<32 hex>`): deterministic for one room ID,
-/// never contains the raw room ID, and never collides with reminder tags.
-pub fn room_tag(room_id: &str) -> String {
-    format!("mr-room-{}", opaque_hash("room", room_id, ""))
+/// Opaque per-room notification tag (`mr-room-<32 hex>`): keyed HMAC-SHA256 truncated to
+/// 128 bits, deterministic for `(key, room_id)`, never exposing the room ID or allowing
+/// an unkeyed observer to confirm a guessed room ID.
+pub fn room_tag(key: &[u8; NOTICE_KEY_BYTES], room_id: &str) -> String {
+    format!("mr-room-{}", keyed_opaque_hash(key, "room", room_id, ""))
 }
 
-/// Opaque per-reminder notification tag (`mr-rem-<32 hex>`): separate namespace from
+/// Opaque per-reminder notification tag (`mr-rem-<32 hex>`): separate domain from
 /// [`room_tag`] so opening a room or receiving a regular room message never clears due
 /// reminders.
-pub fn reminder_tag(room_id: &str, event_id: Option<&str>) -> String {
+pub fn reminder_tag(key: &[u8; NOTICE_KEY_BYTES], room_id: &str, event_id: Option<&str>) -> String {
     format!(
         "mr-rem-{}",
-        opaque_hash("reminder", room_id, event_id.unwrap_or(""))
+        keyed_opaque_hash(key, "reminder", room_id, event_id.unwrap_or(""))
     )
 }
 
 /// Turns the engine's [`ReadyNotices`] into browser notifications, honouring `mode` and
 /// `preview`. Returns nothing when notifications are off.
-pub fn prepare_ready(ready: &ReadyNotices) -> Vec<PreparedNotice> {
+pub fn prepare_ready(key: &[u8; NOTICE_KEY_BYTES], ready: &ReadyNotices) -> Vec<PreparedNotice> {
     match ready.mode {
         NotifyMode::Off => return Vec::new(),
         // `NotifyMode::Terminal` is hidden in the browser's settings UI, so it can only
@@ -159,10 +201,10 @@ pub fn prepare_ready(ready: &ReadyNotices) -> Vec<PreparedNotice> {
     }
     let mut out = Vec::with_capacity(ready.items.len() + ready.reminders.len());
     for (notice, _icon) in &ready.items {
-        out.push(prepare_notice(notice, ready.preview));
+        out.push(prepare_notice(key, notice, ready.preview));
     }
     for (due, _icon) in &ready.reminders {
-        out.push(prepare_reminder(due, ready.preview));
+        out.push(prepare_reminder(key, due, ready.preview));
     }
     out
 }
@@ -170,12 +212,16 @@ pub fn prepare_ready(ready: &ReadyNotices) -> Vec<PreparedNotice> {
 /// Formats a room/DM message or invitation notice for browser notifications, matching
 /// the terminal's `title_and_text` (no HTML escaping: browser notifications take plain
 /// text).
-pub fn prepare_notice(notice: &Notice, preview: bool) -> PreparedNotice {
+pub fn prepare_notice(
+    key: &[u8; NOTICE_KEY_BYTES],
+    notice: &Notice,
+    preview: bool,
+) -> PreparedNotice {
     let cleaned = sanitize_notice(notice);
     let (raw_title, raw_body) = title_and_text(&cleaned, preview);
     let title = clean_title(&raw_title);
     let body = sanitize_plain(&raw_body);
-    let tag = room_tag(&notice.room_id);
+    let tag = room_tag(key, &notice.room_id);
     PreparedNotice {
         title,
         body,
@@ -191,7 +237,11 @@ pub fn prepare_notice(notice: &Notice, preview: bool) -> PreparedNotice {
 
 /// Formats a due-reminder notice for browser notifications, matching the terminal's
 /// `reminder_title_and_text`.
-pub fn prepare_reminder(due: &DueReminder, preview: bool) -> PreparedNotice {
+pub fn prepare_reminder(
+    key: &[u8; NOTICE_KEY_BYTES],
+    due: &DueReminder,
+    preview: bool,
+) -> PreparedNotice {
     let cleaned = DueReminder {
         notice: sanitize_notice(&due.notice),
         event: due.event.clone(),
@@ -212,7 +262,7 @@ pub fn prepare_reminder(due: &DueReminder, preview: bool) -> PreparedNotice {
         )
     } else {
         let event_id = due.event.as_ref().map(|(id, _)| id.clone());
-        let tag = reminder_tag(&due.notice.room_id, event_id.as_deref());
+        let tag = reminder_tag(key, &due.notice.room_id, event_id.as_deref());
         (
             tag,
             NoticeData {
@@ -300,9 +350,11 @@ pub fn parse_click_message(
 /// for `navigator.serviceWorker.ready` if supported, and after `new Notification` failed).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FallbackNote {
-    /// `navigator.serviceWorker` exists, but the worker could not be started (or never
-    /// became ready) and `new Notification` threw.
+    /// `navigator.serviceWorker.register()` failed and `new Notification` threw.
     WorkerFailed,
+    /// `navigator.serviceWorker` is supported and did not fail to register, but
+    /// `navigator.serviceWorker.ready` timed out on a slow install and `new Notification` threw.
+    WorkerNotReady,
     /// `navigator.serviceWorker` is absent and `new Notification` threw.
     Unavailable,
 }
@@ -312,22 +364,24 @@ impl FallbackNote {
     pub fn log_kind(self) -> &'static str {
         match self {
             FallbackNote::WorkerFailed => "notifications could not start the app's service worker",
+            FallbackNote::WorkerNotReady => "notifications are not ready yet",
             FallbackNote::Unavailable => "notifications are not available without a service worker",
         }
     }
 
-    pub fn worker_failed(self) -> bool {
+    pub fn failure(self) -> NotificationFailure {
         match self {
-            FallbackNote::WorkerFailed => true,
-            FallbackNote::Unavailable => false,
+            FallbackNote::WorkerFailed => NotificationFailure::WorkerFailed,
+            FallbackNote::WorkerNotReady => NotificationFailure::WorkerNotReady,
+            FallbackNote::Unavailable => NotificationFailure::Unavailable,
         }
     }
 }
 
 /// Tracks one-time notification delivery failures so a browser that refuses page-level
-/// `new Notification` (when the service worker is absent or failed to start) or rejects
-/// `showNotification` logs and notifies the user at most once instead of repeating on
-/// every incoming message.
+/// `new Notification` (when the service worker is absent, failed to start, or timed out
+/// waiting for `ready`) or rejects `showNotification` logs and notifies the user at most
+/// once instead of repeating on every incoming message.
 #[derive(Debug, Default)]
 pub struct DeliveryState {
     fallback_failed_reported: bool,
@@ -337,13 +391,19 @@ pub struct DeliveryState {
 impl DeliveryState {
     /// Records that fallback `new Notification` failed (after any worker wait).
     /// Returns `Some` only on the first failure.
-    pub fn on_fallback_failed(&mut self, worker_supported: bool) -> Option<FallbackNote> {
+    pub fn on_fallback_failed(
+        &mut self,
+        worker_supported: bool,
+        worker_failed: bool,
+    ) -> Option<FallbackNote> {
         if self.fallback_failed_reported {
             return None;
         }
         self.fallback_failed_reported = true;
-        Some(if worker_supported {
+        Some(if worker_failed {
             FallbackNote::WorkerFailed
+        } else if worker_supported {
+            FallbackNote::WorkerNotReady
         } else {
             FallbackNote::Unavailable
         })
@@ -365,34 +425,22 @@ impl DeliveryState {
     }
 }
 
-/// Two-lane 128-bit domain-separated opaque hash (FNV-1a + SplitMix64 avalanche),
-/// formatted as 32 lowercase hex characters. Deterministic across platforms without extra
-/// dependencies; never exposes the input ID.
-fn opaque_hash(domain: &str, a: &str, b: &str) -> String {
-    fn lane(seed: u64, prime: u64, domain: &str, a: &str, b: &str) -> u64 {
-        let mut h = seed;
-        for part in [domain.as_bytes(), a.as_bytes(), b.as_bytes()] {
-            for &byte in &(part.len() as u64).to_le_bytes() {
-                h ^= u64::from(byte);
-                h = h.wrapping_mul(prime);
-            }
-            for &byte in part {
-                h ^= u64::from(byte);
-                h = h.wrapping_mul(prime);
-            }
-            h ^= 0xff;
-            h = h.wrapping_mul(prime);
-        }
-        // SplitMix64 finalizer for full bit diffusion.
-        h ^= h >> 30;
-        h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        h ^= h >> 27;
-        h = h.wrapping_mul(0x94d0_49bb_1331_11eb);
-        h ^ (h >> 31)
+/// 128-bit truncated domain-separated HMAC-SHA256 keyed with the per-session 32-byte key
+/// from `localStorage` (`mr.notice_key`), formatted as 32 lowercase hex characters.
+fn keyed_opaque_hash(key: &[u8; NOTICE_KEY_BYTES], domain: &str, a: &str, b: &str) -> String {
+    type HmacSha256 = Hmac<Sha256>;
+    let mut mac = HmacSha256::new_from_slice(key).expect("HMAC-SHA256 accepts any 32-byte key");
+    for part in [domain.as_bytes(), a.as_bytes(), b.as_bytes()] {
+        mac.update(&(part.len() as u64).to_le_bytes());
+        mac.update(part);
     }
-    let hi = lane(0xcbf2_9ce4_8422_2325, 0x0000_0100_0000_01b3, domain, a, b);
-    let lo = lane(0x8422_2325_cbf2_9ce4, 0x9e37_79b1_85eb_ca87, domain, b, a);
-    format!("{hi:016x}{lo:016x}")
+    let digest = mac.finalize().into_bytes();
+    let mut out = String::with_capacity(32);
+    for &byte in &digest[..16] {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
 }
 
 fn sanitize_notice(notice: &Notice) -> Notice {
@@ -474,6 +522,9 @@ mod tests {
 
     use super::*;
 
+    const KEY_A: [u8; NOTICE_KEY_BYTES] = [0x11; NOTICE_KEY_BYTES];
+    const KEY_B: [u8; NOTICE_KEY_BYTES] = [0x22; NOTICE_KEY_BYTES];
+
     fn sample_notice(room: &str, sender: &str, body: &str, highlight: bool) -> Notice {
         Notice {
             room_id: "!room:example.org".to_owned(),
@@ -488,10 +539,10 @@ mod tests {
     #[test]
     fn group_and_direct_notices_match_terminal_formatting() {
         let group = sample_notice("Rust", "ann", "hello <world> & friends", false);
-        let prepared = prepare_notice(&group, true);
+        let prepared = prepare_notice(&KEY_A, &group, true);
         assert_eq!(prepared.title, "ann in Rust");
         assert_eq!(prepared.body, "hello <world> & friends");
-        assert_eq!(prepared.tag, room_tag("!room:example.org"));
+        assert_eq!(prepared.tag, room_tag(&KEY_A, "!room:example.org"));
         assert!(prepared.tag.starts_with("mr-room-"));
         assert!(!prepared.tag.contains("!room"));
         assert!(!prepared.tag.contains("example.org"));
@@ -502,46 +553,62 @@ mod tests {
 
         // Direct chat: room name equals sender -> no "ann in ann".
         let dm = sample_notice("ann", "ann", "direct hi", false);
-        let prepared = prepare_notice(&dm, true);
+        let prepared = prepare_notice(&KEY_A, &dm, true);
         assert_eq!(prepared.title, "ann");
         assert_eq!(prepared.body, "direct hi");
 
         // Invitation / empty sender: room name only.
         let invite = sample_notice("Lounge", "", "You are invited to this room", false);
-        assert_eq!(prepare_notice(&invite, true).title, "Lounge");
+        assert_eq!(prepare_notice(&KEY_A, &invite, true).title, "Lounge");
 
         // Thread root is carried in structured data.
         let mut threaded = sample_notice("Rust", "bob", "in thread", false);
         threaded.thread = Some("$root:example.org".to_owned());
         assert_eq!(
-            prepare_notice(&threaded, true).data.thread.as_deref(),
+            prepare_notice(&KEY_A, &threaded, true)
+                .data
+                .thread
+                .as_deref(),
             Some("$root:example.org")
         );
     }
 
     #[test]
-    fn opaque_tags_group_per_room_and_keep_reminders_separate() {
-        let r1 = room_tag("!alpha:example.org");
-        let r2 = room_tag("!beta:example.org");
-        assert_eq!(r1, room_tag("!alpha:example.org"));
+    fn opaque_tags_are_keyed_group_per_room_and_keep_reminders_separate() {
+        let r1 = room_tag(&KEY_A, "!alpha:example.org");
+        let r2 = room_tag(&KEY_A, "!beta:example.org");
+        assert_eq!(r1, room_tag(&KEY_A, "!alpha:example.org"));
         assert_ne!(r1, r2);
+        // Different keys produce different tags for the exact same room ID.
+        assert_ne!(r1, room_tag(&KEY_B, "!alpha:example.org"));
         assert!(r1.starts_with("mr-room-") && r1.len() == "mr-room-".len() + 32);
         assert!(!r1.contains("alpha") && !r1.contains("example.org"));
 
-        let rem1 = reminder_tag("!alpha:example.org", Some("$ev1"));
-        let rem2 = reminder_tag("!alpha:example.org", Some("$ev2"));
+        let rem1 = reminder_tag(&KEY_A, "!alpha:example.org", Some("$ev1"));
+        let rem2 = reminder_tag(&KEY_A, "!alpha:example.org", Some("$ev2"));
         assert_ne!(rem1, r1);
         assert_ne!(rem1, rem2);
+        assert_ne!(
+            rem1,
+            reminder_tag(&KEY_B, "!alpha:example.org", Some("$ev1"))
+        );
         assert!(rem1.starts_with("mr-rem-"));
         assert!(!rem1.contains("alpha") && !rem1.contains("ev1"));
         assert_ne!(REMINDERS_TAG, r1);
         assert_ne!(REMINDERS_TAG, rem1);
+
+        // Hex round-trip and validation for `mr.notice_key`.
+        let encoded = encode_notice_key(&KEY_A);
+        assert_eq!(encoded.len(), NOTICE_KEY_BYTES * 2);
+        assert_eq!(parse_notice_key(&encoded), Some(KEY_A));
+        assert_eq!(parse_notice_key("short"), None);
+        assert_eq!(parse_notice_key(&"zz".repeat(NOTICE_KEY_BYTES)), None);
     }
 
     #[test]
     fn preview_off_hides_sender_room_and_message_text() {
         let secret = sample_notice("Secret Room", "alice", "top secret payload", false);
-        let prepared = prepare_notice(&secret, false);
+        let prepared = prepare_notice(&KEY_A, &secret, false);
         assert_eq!(prepared.title, "matrix-rat");
         assert_eq!(prepared.body, "New message");
         assert!(!prepared.title.contains("Secret") && !prepared.title.contains("alice"));
@@ -550,7 +617,7 @@ mod tests {
         assert_eq!(prepared.data.room_id, "!room:example.org");
 
         let mention = sample_notice("Secret Room", "alice", "@you look", true);
-        let prepared = prepare_notice(&mention, false);
+        let prepared = prepare_notice(&KEY_A, &mention, false);
         assert_eq!(prepared.title, "matrix-rat");
         assert_eq!(prepared.body, "You were mentioned");
     }
@@ -558,12 +625,12 @@ mod tests {
     #[test]
     fn empty_whitespace_control_and_invisible_characters_are_sanitized() {
         let empty = sample_notice("   ", "  ", "   ", false);
-        let prepared = prepare_notice(&empty, true);
+        let prepared = prepare_notice(&KEY_A, &empty, true);
         assert_eq!(prepared.title, "matrix-rat");
         assert_eq!(prepared.body, "");
 
         let blank_sender = sample_notice("Rust", "   ", "hi", false);
-        assert_eq!(prepare_notice(&blank_sender, true).title, "Rust");
+        assert_eq!(prepare_notice(&KEY_A, &blank_sender, true).title, "Rust");
 
         let dirty = sample_notice(
             "Room\x1b[31m\u{202e}",
@@ -571,7 +638,7 @@ mod tests {
             "line1\nline2\x07\u{202e}",
             false,
         );
-        let prepared = prepare_notice(&dirty, true);
+        let prepared = prepare_notice(&KEY_A, &dirty, true);
         assert!(!prepared.title.contains('\x1b'));
         assert!(!prepared.title.contains('\u{202e}'));
         assert!(!prepared.title.contains('\n'));
@@ -600,17 +667,20 @@ mod tests {
             event: Some(("$ev1".to_owned(), Some("$th1".to_owned()))),
             count: 1,
         };
-        let shown = prepare_reminder(&single, true);
+        let shown = prepare_reminder(&KEY_A, &single, true);
         assert_eq!(shown.title, "Reminder: Rust");
         assert_eq!(shown.body, "ann: review PR");
-        assert_eq!(shown.tag, reminder_tag("!room:example.org", Some("$ev1")));
-        assert_ne!(shown.tag, room_tag("!room:example.org"));
+        assert_eq!(
+            shown.tag,
+            reminder_tag(&KEY_A, "!room:example.org", Some("$ev1"))
+        );
+        assert_ne!(shown.tag, room_tag(&KEY_A, "!room:example.org"));
         assert_eq!(shown.data.kind, NoticeKind::Reminder);
         assert_eq!(shown.data.room_id, "!room:example.org");
         assert_eq!(shown.data.event_id.as_deref(), Some("$ev1"));
         assert_eq!(shown.data.thread.as_deref(), Some("$th1"));
 
-        let hidden = prepare_reminder(&single, false);
+        let hidden = prepare_reminder(&KEY_A, &single, false);
         assert_eq!(hidden.title, "matrix-rat");
         assert_eq!(hidden.body, "A reminder is due");
 
@@ -620,7 +690,7 @@ mod tests {
             count: 4,
         };
         for preview in [true, false] {
-            let prepared = prepare_reminder(&many, preview);
+            let prepared = prepare_reminder(&KEY_A, &many, preview);
             assert_eq!(prepared.title, "matrix-rat");
             assert_eq!(prepared.body, "4 reminders are due");
             assert_eq!(prepared.tag, REMINDERS_TAG);
@@ -647,9 +717,9 @@ mod tests {
                 NotifyIcon::Generic,
             )],
         };
-        assert!(prepare_ready(&make(NotifyMode::Off)).is_empty());
-        assert_eq!(prepare_ready(&make(NotifyMode::Auto)).len(), 2);
-        assert_eq!(prepare_ready(&make(NotifyMode::Desktop)).len(), 2);
+        assert!(prepare_ready(&KEY_A, &make(NotifyMode::Off)).is_empty());
+        assert_eq!(prepare_ready(&KEY_A, &make(NotifyMode::Auto)).len(), 2);
+        assert_eq!(prepare_ready(&KEY_A, &make(NotifyMode::Desktop)).len(), 2);
     }
 
     #[test]
@@ -665,7 +735,7 @@ mod tests {
             preview: true,
             reminders: Vec::new(),
         };
-        let prepared = prepare_ready(&ready);
+        let prepared = prepare_ready(&KEY_A, &ready);
         assert_eq!(prepared.len(), 1);
         assert_eq!(prepared[0].title, "ann in Rust");
     }
@@ -868,20 +938,37 @@ mod tests {
     fn fallback_and_worker_failures_report_at_most_once() {
         let mut failed = DeliveryState::default();
         assert_eq!(
-            failed.on_fallback_failed(true),
+            failed.on_fallback_failed(true, true),
             Some(FallbackNote::WorkerFailed)
         );
-        assert_eq!(failed.on_fallback_failed(true), None);
-        assert_eq!(failed.on_fallback_failed(false), None);
-        assert!(FallbackNote::WorkerFailed.worker_failed());
-        assert!(!FallbackNote::Unavailable.worker_failed());
+        assert_eq!(failed.on_fallback_failed(true, true), None);
+        assert_eq!(failed.on_fallback_failed(true, false), None);
+        assert_eq!(
+            FallbackNote::WorkerFailed.failure(),
+            NotificationFailure::WorkerFailed
+        );
+
+        let mut not_ready = DeliveryState::default();
+        assert_eq!(
+            not_ready.on_fallback_failed(true, false),
+            Some(FallbackNote::WorkerNotReady)
+        );
+        assert_eq!(not_ready.on_fallback_failed(true, false), None);
+        assert_eq!(
+            FallbackNote::WorkerNotReady.failure(),
+            NotificationFailure::WorkerNotReady
+        );
 
         let mut unavailable = DeliveryState::default();
         assert_eq!(
-            unavailable.on_fallback_failed(false),
+            unavailable.on_fallback_failed(false, false),
             Some(FallbackNote::Unavailable)
         );
-        assert_eq!(unavailable.on_fallback_failed(false), None);
+        assert_eq!(unavailable.on_fallback_failed(false, false), None);
+        assert_eq!(
+            FallbackNote::Unavailable.failure(),
+            NotificationFailure::Unavailable
+        );
 
         // Worker rejection logs once until a notification succeeds again.
         assert!(failed.on_worker_rejected());
@@ -893,7 +980,7 @@ mod tests {
     #[test]
     fn debug_output_never_leaks_private_fields() {
         let notice = sample_notice("SecretRoom", "SecretSender", "SecretBody", false);
-        let prepared = prepare_notice(&notice, true);
+        let prepared = prepare_notice(&KEY_A, &notice, true);
         let click = click_from_data(&prepared.data).unwrap();
         let dumped = format!("{prepared:?} {click:?}");
         for secret in [

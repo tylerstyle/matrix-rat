@@ -24,9 +24,9 @@ use std::time::Duration;
 
 use matrix_rat_engine::engine::{
     App, ColorScheme, Config, InputEvent, Instant, KeyEvent, MatrixEvent, MatrixHandle,
-    MissedTickBehavior, NothingHere, NotificationPermission, OsRequest, Paths, Picked, Platform,
-    ReadyNotices, SecretStoreMode, Storage, TextKind, WorkerOptions, browser_login_offered, draw,
-    interval, sleep_until, spawn_with,
+    MissedTickBehavior, NothingHere, NotificationFailure, NotificationPermission, OsRequest, Paths,
+    Picked, Platform, ReadyNotices, SecretStoreMode, Storage, TextKind, WorkerOptions,
+    browser_login_offered, draw, interval, sleep_until, spawn_with,
 };
 use ratzilla::CellSized;
 use ratzilla::DomBackend;
@@ -305,9 +305,7 @@ pub(crate) enum Work {
     /// The user clicked a browser notification (via `sw.js` or the fallback `Notification`).
     NoticeClick(NoticeClick),
     /// Notifications could not be shown (after any worker wait and fallback attempt).
-    NotificationFailed {
-        worker_failed: bool,
-    },
+    NotificationFailed(NotificationFailure),
 }
 
 /// What the app asked for during a piece of work, carried out once it is no longer
@@ -614,11 +612,15 @@ impl Shell {
         &self.files
     }
 
-    pub(crate) fn notify_fallback_failed(&self, worker_supported: bool) -> Option<FallbackNote> {
+    pub(crate) fn notify_fallback_failed(
+        &self,
+        worker_supported: bool,
+        worker_failed: bool,
+    ) -> Option<FallbackNote> {
         self.notify
             .try_borrow_mut()
             .ok()?
-            .on_fallback_failed(worker_supported)
+            .on_fallback_failed(worker_supported, worker_failed)
     }
 
     pub(crate) fn notify_worker_rejected(&self) -> bool {
@@ -656,17 +658,18 @@ impl Shell {
             .take_fallback_for_tag(tag)
     }
 
-    /// Clears browser notifications for whichever room is currently open in the chat pane
-    /// (called when the tab returns to visibility or focus).
+    /// Clears browser notifications for whichever room is currently open at the bottom
+    /// of its main timeline (not scrolled up, not in a thread view, not covered by an
+    /// overlay), called when the tab returns to visibility.
     pub(crate) fn close_open_room_notifications(self: &Rc<Self>) {
         if self.stopped() {
             return;
         }
         let open = self
-            .last_open_room
+            .app
             .try_borrow()
             .ok()
-            .and_then(|room| room.clone());
+            .and_then(|app| app.open_room_at_main_bottom().map(str::to_owned));
         if let Some(room_id) = open {
             notify_dom::close_room_notifications(self, &room_id);
         }
@@ -976,8 +979,8 @@ impl Shell {
                             event: click.event,
                         });
                     }
-                    Work::NotificationFailed { worker_failed } => {
-                        app.on_notification_failed(worker_failed);
+                    Work::NotificationFailed(failure) => {
+                        app.on_notification_failed(failure);
                     }
                 }
                 Effects::take(&mut app)

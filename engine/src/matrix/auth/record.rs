@@ -19,6 +19,8 @@ use super::{LOGGED_OUT_EXPIRED, LOGGED_OUT_UNTOLD, ReauthKind, ReauthTarget};
 pub(crate) const RECORD: &str = "mr.session";
 /// The stores' passphrase's name in `localStorage`.
 pub(crate) const PASSPHRASE: &str = "mr.passphrase";
+/// Per-session random 32-byte key (hex) for keyed notification tags in `localStorage`.
+pub(crate) const NOTICE_KEY: &str = "mr.notice_key";
 /// What the next start of this tab says on the login screen, in `sessionStorage`: a code
 /// of [`NOTES`], never text (the page reloads after a logout).
 pub(crate) const NOTE: &str = "mr.note";
@@ -292,11 +294,12 @@ pub(crate) fn write_new(kv: &dyn Kv, record: &Record, passphrase: &str) -> Resul
     Ok(())
 }
 
-/// Removes the record and the passphrase: the stores cannot be read from here on, and
-/// the next start deletes them.
+/// Removes the record, the passphrase, and the notification tag key: the stores cannot
+/// be read from here on, and the next start deletes them.
 pub(crate) fn remove(kv: &dyn Kv) {
     kv.remove(RECORD);
     kv.remove(PASSPHRASE);
+    kv.remove(NOTICE_KEY);
 }
 
 /// The notes a start may say after the page reloaded itself, by their codes in
@@ -977,10 +980,12 @@ mod tests {
         let kv = MemoryKv::default();
         oauth_record().write(&kv).unwrap();
         kv.set(PASSPHRASE, "secret").unwrap();
+        kv.set(NOTICE_KEY, "00112233").unwrap();
         kv.set("mr.config", "kept").unwrap();
         remove(&kv);
         assert!(matches!(read(&kv), Saved::None));
         assert_eq!(kv.get(PASSPHRASE), None);
+        assert_eq!(kv.get(NOTICE_KEY), None);
         assert_eq!(kv.get("mr.config").as_deref(), Some("kept"));
     }
 

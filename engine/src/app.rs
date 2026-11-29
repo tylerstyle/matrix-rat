@@ -1164,14 +1164,20 @@ impl App {
         self.dirty = true;
     }
 
-    /// The browser could not show a notification (either the service worker failed to
-    /// start or this browser does not support notifications without one): reported once
-    /// by the shell.
-    pub fn on_notification_failed(&mut self, worker_failed: bool) {
-        let text = if worker_failed {
-            "Notifications could not start the app's worker"
-        } else {
-            "Notifications are not available in this browser"
+    /// The browser could not show a notification (either service worker registration failed,
+    /// `navigator.serviceWorker.ready` timed out while installing, or this browser has no
+    /// service worker and `new Notification` failed): reported once by the shell.
+    pub fn on_notification_failed(&mut self, failure: crate::notify::NotificationFailure) {
+        let text = match failure {
+            crate::notify::NotificationFailure::WorkerFailed => {
+                "Notifications could not start the app's worker"
+            }
+            crate::notify::NotificationFailure::WorkerNotReady => {
+                "Notifications are not available yet; try again in a moment"
+            }
+            crate::notify::NotificationFailure::Unavailable => {
+                "Notifications are not available in this browser"
+            }
         };
         self.show_toast(text);
         self.dirty = true;
@@ -1180,6 +1186,24 @@ impl App {
     /// The room currently open in the chat pane, if any (used by the browser shell to
     /// clear that room's notifications when the user opens it).
     pub fn open_room_id(&self) -> Option<&str> {
+        self.room().map(|room| room.id.as_str())
+    }
+
+    /// The room currently open at the bottom of its main timeline (not scrolled up,
+    /// not detached, not viewing a thread, and not covered by a modal/help/viewer), so
+    /// returning to a visible tab clears notifications only when the newest main-timeline
+    /// messages are actually in view.
+    pub fn open_room_at_main_bottom(&self) -> Option<&str> {
+        if self.chat_closed
+            || self.modal.is_some()
+            || self.help_open
+            || self.images.viewer_open()
+            || self.timeline.scroll != 0
+            || self.timeline.detached
+            || self.thread_open()
+        {
+            return None;
+        }
         self.room().map(|room| room.id.as_str())
     }
 

@@ -136,7 +136,7 @@ function probeWindow(client, timeoutMs) {
     try {
       channel = new MessageChannel();
     } catch {
-      resolve({ owns: false, ready: false });
+      resolve({ owns: false, ready: false, answered: true });
       return;
     }
     let settled = false;
@@ -152,17 +152,17 @@ function probeWindow(client, timeoutMs) {
       }
       resolve(result);
     };
-    const timer = setTimeout(() => finish({ owns: false, ready: false }), timeoutMs);
+    const timer = setTimeout(() => finish({ owns: false, ready: false, answered: false }), timeoutMs);
     channel.port1.onmessage = (ev) => {
       const d = ev.data;
       const owns = !!(d && typeof d === "object" && d.owns === true);
       const ready = owns && d.ready !== false;
-      finish({ owns, ready });
+      finish({ owns, ready, answered: true });
     };
     try {
       client.postMessage({ type: "notice-probe" }, [channel.port2]);
     } catch {
-      finish({ owns: false, ready: false });
+      finish({ owns: false, ready: false, answered: true });
     }
   });
 }
@@ -195,93 +195,148 @@ self.addEventListener("notificationclick", (event) => {
         }
       };
 
-      const candidates = (
-        await self.clients.matchAll({ type: "window", includeUncontrolled: true })
-      ).filter(isTopLevelInScope);
+      const getCandidates = async () =>
+        (
+          await self.clients.matchAll({ type: "window", includeUncontrolled: true })
+        ).filter(isTopLevelInScope);
 
-      const probed = await Promise.all(
-        candidates.map(async (client) => ({
-          client,
-          ...(await probeWindow(client, PROBE_TIMEOUT_MS)),
-        })),
-      );
-      const owners = probed.filter((entry) => entry.owns);
+      const probeAll = async (clients, timeoutMs) =>
+        Promise.all(
+          clients.map(async (client) => ({
+            client,
+            ...(await probeWindow(client, timeoutMs)),
+          })),
+        );
+
       const pick = (entries) =>
         entries.find((e) => e.client.focused) ??
         entries.find((e) => e.client.visibilityState === "visible") ??
         entries[0];
 
-      let chosen = pick(owners);
-
-      if (chosen && !chosen.ready) {
-        // The owning window is still restoring its session; wait until it is ready.
-        const deadline = Date.now() + OPEN_WAIT_MS;
-        let current = chosen.client;
-        while (Date.now() < deadline) {
-          await sleepMs(OPEN_POLL_MS);
-          const refreshed =
-            (typeof self.clients.get === "function"
-              ? await self.clients.get(current.id).catch(() => null)
-              : null) ?? current;
-          if (!refreshed) {
-            chosen = null;
-            break;
-          }
-          current = refreshed;
-          const ans = await probeWindow(current, OPEN_POLL_MS);
-          if (ans.owns && ans.ready) {
-            chosen = { client: current, ...ans };
-            break;
-          }
+      const focusClient = async (client) => {
+        if (client && typeof client.focus === "function") {
+          await client.focus().catch(() => {});
         }
-        if (chosen && !chosen.ready) return;
-      }
+      };
 
-      if (!chosen) {
-        // No open window owns the live session (tab closed or discarded, or only stopped /
-        // "Use here" / demo / framed tabs exist): open SCOPE cleanly and probe until ready.
-        if (typeof self.clients.openWindow !== "function") return;
-        const opened = await self.clients.openWindow(SCOPE).catch(() => null);
-        if (!opened) return;
-        const deadline = Date.now() + OPEN_WAIT_MS;
-        let current = opened;
-        while (Date.now() < deadline) {
-          const started = Date.now();
-          let target =
-            typeof self.clients.get === "function"
-              ? await self.clients.get(current.id).catch(() => null)
-              : current;
-          if (!target) {
-            // The new window may have navigated and received a fresh client ID.
-            const live = (
-              await self.clients.matchAll({ type: "window", includeUncontrolled: true })
-            ).filter(isTopLevelInScope);
-            const round = await Promise.all(
-              live.map(async (c) => ({ client: c, ...(await probeWindow(c, OPEN_POLL_MS)) })),
-            );
-            const readyOwner = pick(round.filter((e) => e.owns && e.ready));
-            if (readyOwner) {
-              chosen = readyOwner;
+      const candidates = await getCandidates();
+      const probed = await probeAll(candidates, PROBE_TIMEOUT_MS);
+      let chosen = pick(probed.filter((entry) => entry.owns));
+      const timedOut = probed.filter((entry) => !entry.answered);
+
+      if (chosen) {
+        // Focus first while the notification click's user activation is still valid.
+        await focusClient(chosen.client);
+        if (!chosen.ready) {
+          // The owning window is still restoring its session; wait until it is ready.
+          const deadline = Date.now() + OPEN_WAIT_MS;
+          let current = chosen.client;
+          while (Date.now() < deadline) {
+            await sleepMs(OPEN_POLL_MS);
+            const refreshed =
+              typeof self.clients.get === "function"
+                ? await self.clients.get(current.id).catch(() => null)
+                : current;
+            if (!refreshed) {
+              chosen = null;
               break;
             }
-          } else {
-            current = target;
-            const ans = await probeWindow(current, OPEN_POLL_MS);
+            current = refreshed;
+            const ans = await probeWindow(current, PROBE_TIMEOUT_MS);
             if (ans.owns && ans.ready) {
               chosen = { client: current, ...ans };
               break;
             }
           }
+          if (!chosen || !chosen.ready) return;
+        }
+        chosen.client.postMessage(message);
+        return;
+      }
+
+      // If any existing candidate timed out (e.g. frozen/busy background tab or a page still
+      // starting), do NOT open a duplicate window: focus timed-out candidates to wake them
+      // and keep probing ALL in-scope top-level windows until an owner responds (or until
+      // every live candidate explicitly confirms `owns: false`).
+      let needOpen = candidates.length === 0 || timedOut.length === 0;
+      if (!needOpen) {
+        const focusedIds = new Set();
+        for (const entry of timedOut) {
+          await focusClient(entry.client);
+          if (entry.client.id) focusedIds.add(entry.client.id);
+        }
+        const deadline = Date.now() + OPEN_WAIT_MS;
+        while (Date.now() < deadline) {
+          const started = Date.now();
+          const live = await getCandidates();
+          if (live.length === 0) {
+            needOpen = true;
+            break;
+          }
+          const round = await probeAll(live, PROBE_TIMEOUT_MS);
+          const readyOwner = pick(round.filter((e) => e.owns && e.ready));
+          if (readyOwner) {
+            if (!readyOwner.client.id || !focusedIds.has(readyOwner.client.id)) {
+              await focusClient(readyOwner.client);
+            }
+            readyOwner.client.postMessage(message);
+            return;
+          }
+          const pendingOwner = pick(round.filter((e) => e.owns));
+          if (pendingOwner && (!pendingOwner.client.id || !focusedIds.has(pendingOwner.client.id))) {
+            await focusClient(pendingOwner.client);
+            if (pendingOwner.client.id) focusedIds.add(pendingOwner.client.id);
+          }
+          if (round.every((e) => e.answered && !e.owns)) {
+            needOpen = true;
+            break;
+          }
           const remaining = OPEN_POLL_MS - (Date.now() - started);
           if (remaining > 0) await sleepMs(remaining);
         }
-        if (!chosen) return;
+        if (!needOpen) return;
       }
 
-      if (typeof chosen.client.focus === "function") {
-        await chosen.client.focus().catch(() => {});
+      // Open SCOPE ONLY when there is no candidate window at all or every candidate
+      // explicitly answered `owns: false`, then probe ALL in-scope top-level windows
+      // (including the opened window) until an owner is ready.
+      if (typeof self.clients.openWindow !== "function") return;
+      const opened = await self.clients.openWindow(SCOPE).catch(() => null);
+      if (!opened) return;
+      const focusedIds = new Set();
+      if (opened.id) focusedIds.add(opened.id);
+      const deadline = Date.now() + OPEN_WAIT_MS;
+      while (Date.now() < deadline) {
+        const started = Date.now();
+        const live = await getCandidates();
+        // Include the handle returned by openWindow if it is still live and not yet in matchAll.
+        const pool = [...live];
+        if (opened.id && !pool.some((c) => c.id === opened.id)) {
+          const refreshed =
+            typeof self.clients.get === "function"
+              ? await self.clients.get(opened.id).catch(() => null)
+              : opened;
+          if (refreshed) pool.push(refreshed);
+        } else if (!opened.id && pool.length === 0) {
+          pool.push(opened);
+        }
+        const round = await probeAll(pool, PROBE_TIMEOUT_MS);
+        const readyOwner = pick(round.filter((e) => e.owns && e.ready));
+        if (readyOwner) {
+          if (!readyOwner.client.id || !focusedIds.has(readyOwner.client.id)) {
+            await focusClient(readyOwner.client);
+          }
+          readyOwner.client.postMessage(message);
+          return;
+        }
+        const pendingOwner = pick(round.filter((e) => e.owns));
+        if (pendingOwner && (!pendingOwner.client.id || !focusedIds.has(pendingOwner.client.id))) {
+          await focusClient(pendingOwner.client);
+          if (pendingOwner.client.id) focusedIds.add(pendingOwner.client.id);
+        }
+        const remaining = OPEN_POLL_MS - (Date.now() - started);
+        if (remaining > 0) await sleepMs(remaining);
       }
-      chosen.client.postMessage(message);
     })(),
   );
 });

@@ -131,8 +131,8 @@ pub mod engine {
     #[cfg(target_family = "wasm")]
     pub use crate::matrix::{browser_login_offered, hand_over_oauth_answer, is_oauth_answer};
     pub use crate::notify::{
-        DueReminder, NotificationPermission, NotifyIcon, NotifyMode, reminder_title_and_text,
-        title_and_text,
+        DueReminder, NotificationFailure, NotificationPermission, NotifyIcon, NotifyMode,
+        reminder_title_and_text, title_and_text,
     };
     pub use crate::paths::Paths;
     pub use crate::platform::Platform;

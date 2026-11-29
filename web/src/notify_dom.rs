@@ -15,6 +15,7 @@
 //! closure pair owned by [`NotifyDom`] (dropped on `Shell::stop`, zero leaked closures
 //! per notification).
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::Duration;
@@ -26,9 +27,48 @@ use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{MessageEvent, ServiceWorkerRegistration, Url};
 
-use crate::notify::{self, NoticeData, PreparedNotice};
+use crate::notify::{self, NOTICE_KEY_BYTES, NOTICE_KEY_STORAGE, NoticeData, PreparedNotice};
 use crate::shell::{self, Shell, Work};
 use crate::{dom, service_worker};
+
+thread_local! {
+    /// Cached per-session 32-byte key for keyed notification tags, mirroring
+    /// `localStorage["mr.notice_key"]` so tags stay consistent even if storage is refused.
+    static NOTICE_KEY: RefCell<Option<[u8; NOTICE_KEY_BYTES]>> = const { RefCell::new(None) };
+}
+
+fn existing_notice_key() -> Option<[u8; NOTICE_KEY_BYTES]> {
+    if let Some(key) = NOTICE_KEY.with(|slot| *slot.borrow()) {
+        return Some(key);
+    }
+    let storage = dom::window()?.local_storage().ok().flatten()?;
+    let raw = storage.get_item(NOTICE_KEY_STORAGE).ok().flatten()?;
+    let key = notify::parse_notice_key(&raw)?;
+    NOTICE_KEY.with(|slot| *slot.borrow_mut() = Some(key));
+    Some(key)
+}
+
+fn get_or_create_notice_key() -> [u8; NOTICE_KEY_BYTES] {
+    if let Some(key) = existing_notice_key() {
+        return key;
+    }
+    let mut key = [0u8; NOTICE_KEY_BYTES];
+    let filled = dom::window()
+        .and_then(|w| w.crypto().ok())
+        .and_then(|c| c.get_random_values_with_u8_array(&mut key).ok())
+        .is_some();
+    if !filled {
+        // Fallback entropy if `crypto.getRandomValues` is unavailable in an exotic runtime.
+        for (i, b) in key.iter_mut().enumerate() {
+            *b = ((js_sys::Math::random() * 256.0) as u8).wrapping_add(i as u8);
+        }
+    }
+    if let Some(storage) = dom::window().and_then(|w| w.local_storage().ok().flatten()) {
+        let _ = storage.set_item(NOTICE_KEY_STORAGE, &notify::encode_notice_key(&key));
+    }
+    NOTICE_KEY.with(|slot| *slot.borrow_mut() = Some(key));
+    key
+}
 
 /// How long notification delivery waits for `navigator.serviceWorker.ready` while the
 /// worker is still installing (e.g. Android Chrome's first visit).
@@ -144,13 +184,17 @@ impl NotifyDom {
 /// is installing, or falling back to `new Notification` when no worker is available.
 /// Never asks for permission here (permission is asked only from Settings).
 pub(crate) fn deliver(shell: &Rc<Shell>, ready: ReadyNotices) {
-    let prepared = notify::prepare_ready(&ready);
-    if prepared.is_empty() {
+    if ready.items.is_empty() && ready.reminders.is_empty() {
         return;
     }
     let permission = dom::notification_permission();
     if permission != NotificationPermission::Granted {
         shell.run(Work::NotificationPermission(permission));
+        return;
+    }
+    let key = get_or_create_notice_key();
+    let prepared = notify::prepare_ready(&key, &ready);
+    if prepared.is_empty() {
         return;
     }
     let icon = asset_url(notify::ICON_PATH);
@@ -204,7 +248,10 @@ fn deliver_with_registration(
 /// matching its opaque room tag and any fallback `Notification`), leaving other rooms'
 /// notifications and reminders untouched.
 pub(crate) fn close_room_notifications(shell: &Rc<Shell>, room_id: &str) {
-    let tag = notify::room_tag(room_id);
+    let Some(key) = existing_notice_key() else {
+        return;
+    };
+    let tag = notify::room_tag(&key, room_id);
     if let Some(fallback) = shell.take_fallback_notification(&tag) {
         detach_handlers(&fallback);
         close_notification(&fallback);
@@ -381,11 +428,12 @@ fn show_fallback(shell: &Rc<Shell>, item: PreparedNotice, icon: &str, badge: &st
 }
 
 fn report_fallback_failed(shell: &Rc<Shell>) {
-    if let Some(note) = shell.notify_fallback_failed(service_worker::supported()) {
+    if let Some(note) = shell.notify_fallback_failed(
+        service_worker::supported(),
+        service_worker::registration_failed(),
+    ) {
         dom::log_kind(note.log_kind());
-        shell.run(Work::NotificationFailed {
-            worker_failed: note.worker_failed(),
-        });
+        shell.run(Work::NotificationFailed(note.failure()));
     }
 }
 

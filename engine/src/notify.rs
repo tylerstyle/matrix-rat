@@ -76,6 +76,19 @@ impl NotifyMode {
     }
 }
 
+/// Why the browser shell could not show a notification (after any worker wait and
+/// fallback `new Notification` attempt).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotificationFailure {
+    /// `navigator.serviceWorker.register()` failed.
+    WorkerFailed,
+    /// `navigator.serviceWorker` is supported and did not fail to register, but
+    /// `navigator.serviceWorker.ready` timed out while installing.
+    WorkerNotReady,
+    /// `navigator.serviceWorker` is absent and `new Notification` failed.
+    Unavailable,
+}
+
 /// What the browser said about showing notifications (`Notification.permission`, and the
 /// answer of `Notification.requestPermission()`). Used only on
 /// [`Platform::Browser`](crate::platform::Platform::Browser).
