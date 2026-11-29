@@ -305,26 +305,51 @@ self.addEventListener("notificationclick", (event) => {
       // 4. Some candidates timed out (loading wasm / frozen) or answered `pending: true`
       // (still starting / acquiring locks before `attach_shell`): spend the single window
       // action on `focus()` for the most recently focused unresolved candidate (`matchAll`
-      // order), then wait for it to attach and become ready. If it definitively replies
-      // `{ owns: false, pending: false }` or closes, drop the click cleanly without a
-      // second window action (the single window interaction allowance was already consumed
-      // by `focus()`, so `openWindow()` or a second `focus()` would be refused).
+      // order), then wait within the overall `OPEN_WAIT_MS` (~20 s) bound for it to
+      // attach and become ready. If that focused tab closes or replies a final
+      // `{ owns: false, pending: false }` (for example when two pending tabs race at
+      // startup and the other wins the lock), keep probing the remaining in-scope
+      // top-level windows within the same deadline and post the click to an owner if one
+      // becomes ready — with NO second window action (the single window interaction
+      // allowance was already consumed by `focus()`, so the room opens in that tab in the
+      // background). Drop the click only when no owner appears in time (or no remaining
+      // window owns or is still pending/timed out).
       let target = unresolved[0].client;
+      let targetSettledFalse = false;
       await focusClient(target);
       const deadline = Date.now() + OPEN_WAIT_MS;
       while (Date.now() < deadline) {
         const started = Date.now();
-        const refreshed =
-          target.id && typeof self.clients.get === "function"
-            ? await self.clients.get(target.id).catch(() => null)
-            : target;
-        if (!refreshed) return;
-        target = refreshed;
-        const ans = await probeWindow(target, PROBE_TIMEOUT_MS);
-        if (ans.answered && !ans.owns && !ans.pending) return;
-        if (ans.owns && ans.ready) {
-          target.postMessage(message);
-          return;
+        if (!targetSettledFalse) {
+          const refreshed =
+            target.id && typeof self.clients.get === "function"
+              ? await self.clients.get(target.id).catch(() => null)
+              : target;
+          if (!refreshed) {
+            targetSettledFalse = true;
+          } else {
+            target = refreshed;
+            const ans = await probeWindow(target, PROBE_TIMEOUT_MS);
+            if (ans.owns && ans.ready) {
+              target.postMessage(message);
+              return;
+            }
+            if (ans.answered && !ans.owns && !ans.pending) {
+              targetSettledFalse = true;
+            }
+          }
+        }
+        if (targetSettledFalse) {
+          const live = await getCandidates();
+          const others = target.id ? live.filter((c) => c.id !== target.id) : live;
+          if (others.length === 0) return;
+          const round = await probeAll(others, PROBE_TIMEOUT_MS);
+          const readyOwner = pick(round.filter((e) => e.owns && e.ready));
+          if (readyOwner) {
+            readyOwner.client.postMessage(message);
+            return;
+          }
+          if (!round.some((e) => e.owns || e.pending || !e.answered)) return;
         }
         const remaining = OPEN_POLL_MS - (Date.now() - started);
         if (remaining > 0) await sleepMs(remaining);
