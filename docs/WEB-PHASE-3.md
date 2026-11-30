@@ -190,6 +190,80 @@ the user's choice. **Tests (once chosen):** native layout/cascade/hit/margin-ine
 updated phone snapshots (41, 36, 60 cols, dark & light, multi-line draft, short viewport),
 and headless touch checks.
 
+### A3. Drop the top bar (`#bar`) while running, and "Paste text" in password popups (approved; size M)
+
+Approved by the user on 2026-11-30 ("It would make the online version, especially without
+the browser UI feel more like the terminal version"; "Do as suggested" for password fields).
+
+**1. Dropping `#bar` while the app is running (PCs and phones alike):**
+- **Visibility:** `<div id="bar" hidden>` starts hidden (`#bar[hidden] { display: none; }`
+  in `web/style.css`) and stays hidden for the whole life of a running `Shell`, giving
+  `#term-wrap` 100% of the viewport height (matching the terminal app). `#bar` is unhidden
+  (`dom::show_bar(true)`) **only while the app is stopped or showing `#overlay`** (panic
+  hook, framed refusal, lock failure, another-tab takeover / `Use here`, failed start),
+  positioned above `#overlay` (`inset: var(--bar-height) 0 0 0`) so `#bar-version`,
+  `#bar-note`, and `#bar-reload` remain reachable even after a panic. When `#overlay` hides
+  and `Shell` starts (`dom::hide_overlay()`), `#bar` hides again. `<meta name="theme-color">`
+  follows `colors.bg` (the top pixel of the grid) rather than `colors.surface`.
+- **Version in Help and Doctor:** `App` holds an optional browser build suffix
+  (`set_preview_commit`, sanitized from `<meta name="preview">`, never private data).
+  - **Help (`engine/src/ui/help.rs`):** draws `" matrix-rat <version> "` (with
+    `" · preview <commit>"` on preview builds, shortened cleanly on narrow screens) in the
+    top-right border title of the Help popup (zero extra rows; shown in both apps).
+  - **Doctor (`engine/src/doctor.rs`):** already renders `matrix-rat: <version>` in both
+    browser and terminal sections (`doctor.rs:507`, `:553`); includes the preview commit
+    suffix when present.
+- **Update offer and page notes in the engine's status line (`engine/src/ui/status.rs`):**
+  - `App` gains `UpdateBanner` (`None`, `Offer`, `AfterSending`, `Updating`) and a
+    browser-only persistent `page_note: Option<&'static str>` (`set_update_banner`,
+    `set_page_note`; `Debug` prints only presence/variant).
+  - `web/src/service_worker.rs` keeps updating `#bar-update` / `#bar-reload` (for stopped
+    mode) AND mirrors every `Prompt` transition into the running `Shell`'s
+    `App::set_update_banner` (synced on `Shell::start` as well). Startup notes (`ONE_TAB`
+    when Web Locks are absent, and invalid-config fallback in `shell.rs`) set both
+    `#bar-note` and `App::set_page_note`.
+  - In `engine/src/ui/status.rs`: an active toast keeps priority; next comes
+    `UpdateBanner` (`Offer` draws `"Update available"` / `"New build"` + bold accent pill
+    `" Reload "` with `HitId::UpdateReload`, fitting on a single row at both desktop and
+    36–41 col phone widths by yielding right-side buttons/prefix as `FullWidthToast` does;
+    `AfterSending` draws `"Updating when sending is done…"` / `"Updating after send…"`;
+    `Updating` draws `"Updating…"`). Next comes `page_note` in `Role::Banner` (yielding
+    buttons when narrow). Existing idle status-line items are otherwise untouched.
+  - **Tappable/clickable + keyboard reachable:** tapping or clicking `HitId::UpdateReload`
+    emits `OsRequest::ApplyUpdate` → `service_worker::choose_update()`. From the keyboard,
+    browser-only `Action::ApplyUpdate` (`BROWSER_ONLY_ACTIONS` in `engine/src/platform.rs`,
+    absent in the terminal) is offered in the Command Palette (`Ctrl-P` / `☰`, `"Reload for
+    new build"`, aliases `"reload"`, `"update"`, `"new build"`) whenever
+    `UpdateBanner::Offer` is active, emitting the same `OsRequest::ApplyUpdate`. While the
+    app is stopped, HTML `#bar-reload` stays clickable and keyboard-focusable (`Enter` /
+    `Space` / `Escape`).
+- **Tests:** native tests for Help/Doctor version formatting, status-line update offer &
+  page note rendering + `HitId::UpdateReload` + `Action::ApplyUpdate` palette entry
+  (browser-only, absent in terminal) + narrow phone fit; snapshots; headless smoke keeping
+  the full `SMOKE_NEXT` two-build update path (hidden `#bar` while running, version in Help,
+  status-line update offer on desktop and 360 px phone, keyboard reload via palette, stopped
+  `#bar` visibility on takeover).
+
+**2. `" Paste text "` button in the three browser password popups:**
+- Extends the recovery popup's browser-only `" Paste text "` row (`HitId::PasteText` →
+  `request_clipboard_paste()` synchronously inside the tap/click gesture) to the three
+  password-bearing browser popups:
+  1. `Modal::Login` (`engine/src/ui/modal.rs`): full login and `ReauthKind::Password`
+     (hidden while busy and hidden on `ReauthKind::Browser` which has no password field).
+     Placed on the bottom row of the popup (both spacious and short-screen layouts).
+  2. `Modal::Verify` (`engine/src/ui/verify.rs`): `PopupKind::SetUp` when the UIAA password
+     field is shown (`has_field == true`, i.e., `password.is_some() && !state.setting_up`).
+  3. `Modal::Sessions` (`engine/src/ui/devices.rs`): `SessionStage::SignOut` when the UIAA
+     password field is shown (`sign_out.typing() && sign_out.password.is_some()`).
+- If focus sits on a button in `Modal::Login` or `Modal::Verify` when `" Paste text "` is
+  tapped, `HitId::PasteText` focuses the popup's Password field first so the paste lands
+  predictably (when another text field in `Modal::Login` is focused, it pastes into the
+  focused field). Plain-text modals (`Join`, `Direct`, `Invite`, `Rename`) and the terminal
+  app stay untouched.
+- **Tests:** native unit tests + browser/terminal contrast assertions + snapshots for all
+  three popups (wide and narrow, busy vs ready); headless smoke verifying `"Paste text"` on
+  the browser login screen.
+
 ### B2. Image packs through the SDK (approved; size M)
 
 `matrix_sdk_ui::image_packs::image_packs(&Room, &SpaceService)`
@@ -598,5 +672,9 @@ server.
   swapped on the key bar (Option b), (2) 1 blank row below the key bar (Reading 1) vs
   symmetric 1 blank row above and below (Reading 2), and (3) `6 × 3` square Send block
   (`54.1 × 54.0 px`) vs current `7 × 3` (`63.1 × 54.0 px`, centred `➤`).
+- **Status line items in the browser (TODO, not now):** the user noted "We have to talk
+  about the Items on the bottom bar in the near future though." Revisit which items belong
+  on the browser's bottom status line (and how they pair with phone/PC layouts) with the
+  user before changing status-line items beyond what section A3 needs.
 - Left for later, not for 1.3.0's start: whether `web/publish-preview.sh`'s preview path and
   the matching mode of `check_live_version.py` are retired.
