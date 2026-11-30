@@ -507,12 +507,10 @@ fn push_setting_visuals(
                 }
             }
         }
-        Setting::Sessions | Setting::Keywords | Setting::Doctor => {
-            // Inline action hint ("Enter to view") is dropped at narrow widths when it
-            // does not fit; the hint lines below explain the selected row.
-            out.push(SettingVisual::Inline { index, setting });
-        }
-        Setting::DownloadDir
+        Setting::Sessions
+        | Setting::Keywords
+        | Setting::Doctor
+        | Setting::DownloadDir
         | Setting::AudioPlayer
         | Setting::AudioRecorder
         | Setting::TranscribeCommand
@@ -520,19 +518,10 @@ fn push_setting_visuals(
         | Setting::TranslateCommand
         | Setting::TranslateLanguage
         | Setting::SummaryCommand => {
-            let editing_this = menu.editing.is_some() && menu.selected == index;
-            if editing_this || width(&value) <= widths.inline_room {
-                out.push(SettingVisual::Inline { index, setting });
-            } else {
-                out.push(SettingVisual::WrappedLabel { index, setting });
-                for part in crate::text::wrap_at_spaces(&value, widths.wrap_w) {
-                    out.push(SettingVisual::WrappedText {
-                        index,
-                        text: part,
-                        role: Role::Text,
-                    });
-                }
-            }
+            // Inline action hints ("Enter to view") are dropped at narrow widths when
+            // they do not fit. Editable terminal-only settings never wrap so toggling
+            // edit mode never changes the popup height or re-centres it.
+            out.push(SettingVisual::Inline { index, setting });
         }
         Setting::Keys
         | Setting::Profile
@@ -555,6 +544,56 @@ fn push_setting_visuals(
             }
         }
     }
+}
+
+fn cycle_spans(
+    app: &mut App,
+    theme: &Theme,
+    index: usize,
+    at: Position,
+    value: &str,
+    max_w: usize,
+) -> Vec<Span<'static>> {
+    let shown = truncate(value, max_w.saturating_sub(4));
+    let arrow = theme.style(Role::StatusKey);
+    let end = at.x + 2 + width(&shown) as u16;
+    app.hits
+        .add(Rect::new(at.x, at.y, 2, 1), HitId::Setting(index, -1));
+    app.hits
+        .add(Rect::new(end, at.y, 2, 1), HitId::Setting(index, 1));
+    vec![
+        Span::styled("◂ ", arrow),
+        Span::styled(shown, theme.style(Role::Text)),
+        Span::styled(" ▸", arrow),
+    ]
+}
+
+fn notify_spans(
+    app: &mut App,
+    theme: &Theme,
+    index: usize,
+    at: Position,
+    text: String,
+    role: Role,
+    allow_btn: Option<(usize, &'static str)>,
+) -> Vec<Span<'static>> {
+    let mut spans = Vec::new();
+    let state_w = width(&text);
+    if !text.is_empty() {
+        spans.push(Span::styled(text, theme.style(role)));
+    }
+    if let Some((gap, allow)) = allow_btn {
+        let allow_x = at.x + (state_w + gap) as u16;
+        if gap > 0 {
+            spans.push(Span::raw(" ".repeat(gap)));
+        }
+        spans.push(Span::styled(allow, theme.style(Role::StatusKey)));
+        app.hits.add(
+            Rect::new(allow_x, at.y, width(allow) as u16, 1),
+            HitId::Setting(index, 1),
+        );
+    }
+    spans
 }
 
 fn settings(frame: &mut Frame, app: &mut App, area: Rect, menu: &mut SettingsMenu) {
@@ -715,20 +754,15 @@ fn settings(frame: &mut Frame, app: &mut App, area: Rect, menu: &mut SettingsMen
             }
             SettingVisual::WrappedCycle { index, value } => {
                 app.hits.add(rect, HitId::Setting(*index, 0));
-                let value_x = rect.x + CONT_INDENT;
-                let shown = truncate(value, widths.wrap_w.saturating_sub(4));
-                let arrow = theme.style(Role::StatusKey);
-                let end = value_x + 2 + width(&shown) as u16;
-                let spans = vec![
-                    Span::raw(" ".repeat(CONT_INDENT as usize)),
-                    Span::styled("◂ ", arrow),
-                    Span::styled(shown, theme.style(Role::Text)),
-                    Span::styled(" ▸", arrow),
-                ];
-                app.hits
-                    .add(Rect::new(value_x, rect.y, 2, 1), HitId::Setting(*index, -1));
-                app.hits
-                    .add(Rect::new(end, rect.y, 2, 1), HitId::Setting(*index, 1));
+                let mut spans = vec![Span::raw(" ".repeat(CONT_INDENT as usize))];
+                spans.extend(cycle_spans(
+                    app,
+                    &theme,
+                    *index,
+                    Position::new(rect.x + CONT_INDENT, rect.y),
+                    value,
+                    widths.wrap_w,
+                ));
                 frame.render_widget(Line::from(spans), rect);
                 continue;
             }
@@ -739,23 +773,16 @@ fn settings(frame: &mut Frame, app: &mut App, area: Rect, menu: &mut SettingsMen
                 allow_btn,
             } => {
                 app.hits.add(rect, HitId::Setting(*index, 0));
-                let value_x = rect.x + CONT_INDENT;
                 let mut spans = vec![Span::raw(" ".repeat(CONT_INDENT as usize))];
-                let state_w = width(text);
-                if !text.is_empty() {
-                    spans.push(Span::styled(text.clone(), theme.style(*role)));
-                }
-                if let Some((gap, allow)) = allow_btn {
-                    let allow_x = value_x + (state_w + *gap) as u16;
-                    if *gap > 0 {
-                        spans.push(Span::raw(" ".repeat(*gap)));
-                    }
-                    spans.push(Span::styled(*allow, theme.style(Role::StatusKey)));
-                    app.hits.add(
-                        Rect::new(allow_x, rect.y, width(allow) as u16, 1),
-                        HitId::Setting(*index, 1),
-                    );
-                }
+                spans.extend(notify_spans(
+                    app,
+                    &theme,
+                    *index,
+                    Position::new(rect.x + CONT_INDENT, rect.y),
+                    text.clone(),
+                    *role,
+                    *allow_btn,
+                ));
                 frame.render_widget(Line::from(spans), rect);
                 continue;
             }
@@ -802,16 +829,14 @@ fn settings(frame: &mut Frame, app: &mut App, area: Rect, menu: &mut SettingsMen
                     | Setting::ThemeLight
                     | Setting::SidebarWidth
                     | Setting::LinkPreviews => {
-                        let shown = truncate(&value, room.saturating_sub(4));
-                        let arrow = theme.style(Role::StatusKey);
-                        let end = value_x + 2 + width(&shown) as u16;
-                        spans.push(Span::styled("◂ ", arrow));
-                        spans.push(Span::styled(shown, theme.style(Role::Text)));
-                        spans.push(Span::styled(" ▸", arrow));
-                        app.hits
-                            .add(Rect::new(value_x, rect.y, 2, 1), HitId::Setting(index, -1));
-                        app.hits
-                            .add(Rect::new(end, rect.y, 2, 1), HitId::Setting(index, 1));
+                        spans.extend(cycle_spans(
+                            app,
+                            &theme,
+                            index,
+                            Position::new(value_x, rect.y),
+                            &value,
+                            room,
+                        ));
                     }
                     Setting::ThemePairing
                     | Setting::Mouse
@@ -828,17 +853,18 @@ fn settings(frame: &mut Frame, app: &mut App, area: Rect, menu: &mut SettingsMen
                     | Setting::Notifications => {
                         let (dot, role, wants_allow) = toggle_dot_role(app, setting, &value);
                         let state = truncate(&format!("{dot}{value}"), room);
-                        let state_w = width(&state);
-                        spans.push(Span::styled(state, theme.style(role)));
-                        if wants_allow && let Some((gap, allow)) = allow_button_fit(state_w, room) {
-                            let allow_x = value_x + (state_w + gap) as u16;
-                            spans.push(Span::raw(" ".repeat(gap)));
-                            spans.push(Span::styled(allow, theme.style(Role::StatusKey)));
-                            app.hits.add(
-                                Rect::new(allow_x, rect.y, width(allow) as u16, 1),
-                                HitId::Setting(index, 1),
-                            );
-                        }
+                        let allow_btn = wants_allow
+                            .then(|| allow_button_fit(width(&state), room))
+                            .flatten();
+                        spans.extend(notify_spans(
+                            app,
+                            &theme,
+                            index,
+                            Position::new(value_x, rect.y),
+                            state,
+                            role,
+                            allow_btn,
+                        ));
                     }
                     Setting::DownloadDir
                     | Setting::AudioPlayer

@@ -4562,4 +4562,87 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn editable_settings_stay_single_line_without_jumping_height() {
+        use crate::lineedit::LineEdit;
+        use crate::modal::{Modal, Setting, SettingsMenu};
+
+        let popup_bounds = |rendered: &str| -> (usize, usize) {
+            let mut top = None;
+            let mut bottom = None;
+            for (idx, line) in rendered.lines().enumerate() {
+                if line.contains("╭ Settings ") {
+                    top = Some(idx);
+                }
+                if line.contains('╰') && line.contains("Esc close") {
+                    bottom = Some(idx);
+                }
+            }
+            let top = top.expect("expected Settings top border");
+            let bottom = bottom.expect("expected Settings bottom border");
+            (top, bottom - top + 1)
+        };
+
+        let long_dir = "/home/user/very/long/downloads/directory/matrix-rat-files-archive";
+        let long_cmd = "llm --model very-long-model-name --system-prompt summarise-chat";
+
+        for (setting, value) in [
+            (Setting::DownloadDir, long_dir),
+            (Setting::SummaryCommand, long_cmd),
+        ] {
+            let label = setting.label();
+            for width in [64u16, 62, 36] {
+                let mut app = App::demo();
+                let mut m = SettingsMenu::select_on(setting, false, app.platform);
+                m.editing = Some(LineEdit::from(value));
+                app.modal = Some(Modal::Settings(m));
+                app.on_event(key(KeyCode::Enter));
+
+                // Height 50 leaves headroom so any row wrapping would visibly grow and
+                // re-centre the Settings popup.
+                let menu = SettingsMenu::select_on(setting, false, app.platform);
+                app.modal = Some(Modal::Settings(menu));
+                let before = render(&mut app, width, 50);
+                let bounds_before = popup_bounds(&before);
+                let setting_lines: Vec<&str> = before
+                    .lines()
+                    .filter(|l| l.contains(&format!("› {label}")))
+                    .collect();
+                assert_eq!(
+                    setting_lines.len(),
+                    1,
+                    "{label} must render on a single row at {width} cols:\n{before}"
+                );
+                assert!(
+                    setting_lines[0].contains('…'),
+                    "long {label} must truncate with ellipsis on one line at {width} cols:\n{before}"
+                );
+                // The line right after the selected editable row must not be a wrapped
+                // continuation of its value.
+                let row_idx = before
+                    .lines()
+                    .position(|l| l.contains(&format!("› {label}")))
+                    .unwrap();
+                let next_line = before.lines().nth(row_idx + 1).unwrap_or("");
+                assert!(
+                    !next_line.contains("archive") && !next_line.contains("summarise-chat"),
+                    "{label} must not wrap onto the following line at {width} cols:\n{before}"
+                );
+
+                // Enter edit mode via Enter and verify popup position and height stay identical.
+                app.on_event(key(KeyCode::Enter));
+                assert!(
+                    matches!(&app.modal, Some(Modal::Settings(m)) if m.editing.is_some()),
+                    "Enter must start editing {label}"
+                );
+                let during = render(&mut app, width, 50);
+                let bounds_during = popup_bounds(&during);
+                assert_eq!(
+                    bounds_during, bounds_before,
+                    "editing {label} at {width} cols must not change popup position or height:\nbefore:\n{before}\nduring:\n{during}"
+                );
+            }
+        }
+    }
 }
