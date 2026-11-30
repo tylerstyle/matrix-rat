@@ -276,9 +276,332 @@ fn settings_hint(app: &App, setting: Setting) -> &'static str {
     }
 }
 
+#[derive(Clone, Copy)]
+struct SettingWidths {
+    inline_room: usize,
+    wrap_w: usize,
+}
+
+enum SettingVisual {
+    Heading(&'static str),
+    Blank,
+    Inline {
+        index: usize,
+        setting: Setting,
+    },
+    WrappedLabel {
+        index: usize,
+        setting: Setting,
+    },
+    WrappedCycle {
+        index: usize,
+        value: String,
+    },
+    WrappedNotify {
+        index: usize,
+        text: String,
+        role: Role,
+        allow_btn: Option<(usize, &'static str)>,
+    },
+    WrappedText {
+        index: usize,
+        text: String,
+        role: Role,
+    },
+}
+
+fn toggle_dot_role(app: &App, setting: Setting, value: &str) -> (&'static str, Role, bool) {
+    let browser_notify = setting == Setting::Notifications && app.platform.is_browser();
+    let permission = app.notification_permission;
+    let (dot, role) = if browser_notify {
+        let asked = app.notify_mode != crate::notify::NotifyMode::Off;
+        match permission {
+            NotificationPermission::Granted if asked => ("● ", Role::StatusOk),
+            NotificationPermission::Denied if asked => ("○ ", Role::Error),
+            NotificationPermission::Granted
+            | NotificationPermission::Denied
+            | NotificationPermission::Default
+            | NotificationPermission::Unavailable => ("○ ", Role::Muted),
+        }
+    } else if value != "off" {
+        ("● ", Role::StatusOk)
+    } else {
+        ("○ ", Role::Muted)
+    };
+    let wants_allow = browser_notify && permission == NotificationPermission::Default;
+    (dot, role, wants_allow)
+}
+
+fn allow_button_fit(state_w: usize, avail: usize) -> Option<(usize, &'static str)> {
+    [
+        (2usize, " Allow notifications "),
+        (2, " Allow "),
+        (1, " Allow "),
+        (1, "Allow"),
+    ]
+    .into_iter()
+    .find(|(gap, label)| state_w + gap + width(label) <= avail)
+}
+
+fn setting_status_text_role(
+    app: &App,
+    menu: &SettingsMenu,
+    setting: Setting,
+    value: String,
+) -> (String, Role) {
+    match setting {
+        Setting::Keys => (value, Role::StatusKey),
+        Setting::Profile => {
+            let role = if value.starts_with("not") || value.starts_with("signed out") {
+                Role::Muted
+            } else {
+                Role::Text
+            };
+            (value, role)
+        }
+        Setting::Encryption => {
+            let role = if value.starts_with("not") {
+                Role::Error
+            } else {
+                Role::Muted
+            };
+            (value, role)
+        }
+        Setting::KeyBackup => {
+            // Red only for what needs doing; in progress or unknown is not that.
+            let role = match crate::devices::backup_setting(app.verify.security).1 {
+                crate::devices::Tone::Warn => Role::Error,
+                crate::devices::Tone::Good | crate::devices::Tone::Plain => Role::Muted,
+            };
+            (value, role)
+        }
+        Setting::IgnoredUsers => {
+            let role = if value.eq_ignore_ascii_case("none") {
+                Role::Muted
+            } else {
+                Role::Text
+            };
+            (value, role)
+        }
+        Setting::Logout => {
+            if menu.confirm_logout {
+                ("Enter again logs out · Esc stays".to_owned(), Role::Error)
+            } else {
+                (value, Role::Muted)
+            }
+        }
+        Setting::Theme
+        | Setting::ThemeDark
+        | Setting::ThemeLight
+        | Setting::ThemePairing
+        | Setting::SidebarWidth
+        | Setting::RoomPreviews
+        | Setting::LinkPreviews
+        | Setting::Mouse
+        | Setting::EscClosesChat
+        | Setting::RoomsBar
+        | Setting::TypingNotices
+        | Setting::ReadReceipts
+        | Setting::ReadMarkers
+        | Setting::SearchHistory
+        | Setting::DoNotDisturb
+        | Setting::WindowTitle
+        | Setting::Notifications
+        | Setting::Keywords
+        | Setting::Sessions
+        | Setting::Doctor
+        | Setting::DownloadDir
+        | Setting::AudioPlayer
+        | Setting::AudioRecorder
+        | Setting::TranscribeCommand
+        | Setting::TranscribeModel
+        | Setting::TranslateCommand
+        | Setting::TranslateLanguage
+        | Setting::KeepNotes
+        | Setting::SummaryCommand => (value, Role::Text),
+    }
+}
+
+fn push_setting_visuals(
+    app: &App,
+    menu: &SettingsMenu,
+    index: usize,
+    setting: Setting,
+    widths: SettingWidths,
+    out: &mut Vec<SettingVisual>,
+) {
+    let value = app.setting_value(setting);
+    match setting {
+        Setting::Theme
+        | Setting::ThemeDark
+        | Setting::ThemeLight
+        | Setting::SidebarWidth
+        | Setting::LinkPreviews => {
+            if 4 + width(&value) <= widths.inline_room {
+                out.push(SettingVisual::Inline { index, setting });
+            } else {
+                out.push(SettingVisual::WrappedLabel { index, setting });
+                out.push(SettingVisual::WrappedCycle { index, value });
+            }
+        }
+        Setting::ThemePairing
+        | Setting::Mouse
+        | Setting::EscClosesChat
+        | Setting::RoomsBar
+        | Setting::TypingNotices
+        | Setting::ReadReceipts
+        | Setting::DoNotDisturb
+        | Setting::WindowTitle
+        | Setting::ReadMarkers
+        | Setting::SearchHistory
+        | Setting::RoomPreviews
+        | Setting::KeepNotes
+        | Setting::Notifications => {
+            let (dot, role, wants_allow) = toggle_dot_role(app, setting, &value);
+            let state = format!("{dot}{value}");
+            let state_w = width(&state);
+            let inline_fits = state_w <= widths.inline_room
+                && (!wants_allow || allow_button_fit(state_w, widths.inline_room).is_some());
+            if inline_fits {
+                out.push(SettingVisual::Inline { index, setting });
+            } else {
+                out.push(SettingVisual::WrappedLabel { index, setting });
+                if wants_allow {
+                    if let Some(btn) = allow_button_fit(state_w, widths.wrap_w) {
+                        out.push(SettingVisual::WrappedNotify {
+                            index,
+                            text: state,
+                            role,
+                            allow_btn: Some(btn),
+                        });
+                    } else {
+                        for part in crate::text::wrap_at_spaces(&state, widths.wrap_w) {
+                            out.push(SettingVisual::WrappedText {
+                                index,
+                                text: part,
+                                role,
+                            });
+                        }
+                        out.push(SettingVisual::WrappedNotify {
+                            index,
+                            text: String::new(),
+                            role,
+                            allow_btn: Some((0, " Allow ")),
+                        });
+                    }
+                } else if state_w <= widths.wrap_w {
+                    out.push(SettingVisual::WrappedNotify {
+                        index,
+                        text: state,
+                        role,
+                        allow_btn: None,
+                    });
+                } else {
+                    for part in crate::text::wrap_at_spaces(&state, widths.wrap_w) {
+                        out.push(SettingVisual::WrappedText {
+                            index,
+                            text: part,
+                            role,
+                        });
+                    }
+                }
+            }
+        }
+        Setting::Sessions
+        | Setting::Keywords
+        | Setting::Doctor
+        | Setting::DownloadDir
+        | Setting::AudioPlayer
+        | Setting::AudioRecorder
+        | Setting::TranscribeCommand
+        | Setting::TranscribeModel
+        | Setting::TranslateCommand
+        | Setting::TranslateLanguage
+        | Setting::SummaryCommand => {
+            // Inline action hints ("Enter to view") are dropped at narrow widths when
+            // they do not fit. Editable terminal-only settings never wrap so toggling
+            // edit mode never changes the popup height or re-centres it.
+            out.push(SettingVisual::Inline { index, setting });
+        }
+        Setting::Keys
+        | Setting::Profile
+        | Setting::Encryption
+        | Setting::KeyBackup
+        | Setting::IgnoredUsers
+        | Setting::Logout => {
+            let (text, role) = setting_status_text_role(app, menu, setting, value);
+            if width(&text) <= widths.inline_room {
+                out.push(SettingVisual::Inline { index, setting });
+            } else {
+                out.push(SettingVisual::WrappedLabel { index, setting });
+                for part in crate::text::wrap_at_spaces(&text, widths.wrap_w) {
+                    out.push(SettingVisual::WrappedText {
+                        index,
+                        text: part,
+                        role,
+                    });
+                }
+            }
+        }
+    }
+}
+
+fn cycle_spans(
+    app: &mut App,
+    theme: &Theme,
+    index: usize,
+    at: Position,
+    value: &str,
+    max_w: usize,
+) -> Vec<Span<'static>> {
+    let shown = truncate(value, max_w.saturating_sub(4));
+    let arrow = theme.style(Role::StatusKey);
+    let end = at.x + 2 + width(&shown) as u16;
+    app.hits
+        .add(Rect::new(at.x, at.y, 2, 1), HitId::Setting(index, -1));
+    app.hits
+        .add(Rect::new(end, at.y, 2, 1), HitId::Setting(index, 1));
+    vec![
+        Span::styled("◂ ", arrow),
+        Span::styled(shown, theme.style(Role::Text)),
+        Span::styled(" ▸", arrow),
+    ]
+}
+
+fn notify_spans(
+    app: &mut App,
+    theme: &Theme,
+    index: usize,
+    at: Position,
+    text: String,
+    role: Role,
+    allow_btn: Option<(usize, &'static str)>,
+) -> Vec<Span<'static>> {
+    let mut spans = Vec::new();
+    let state_w = width(&text);
+    if !text.is_empty() {
+        spans.push(Span::styled(text, theme.style(role)));
+    }
+    if let Some((gap, allow)) = allow_btn {
+        let allow_x = at.x + (state_w + gap) as u16;
+        if gap > 0 {
+            spans.push(Span::raw(" ".repeat(gap)));
+        }
+        spans.push(Span::styled(allow, theme.style(Role::StatusKey)));
+        app.hits.add(
+            Rect::new(allow_x, at.y, width(allow) as u16, 1),
+            HitId::Setting(index, 1),
+        );
+    }
+    spans
+}
+
 fn settings(frame: &mut Frame, app: &mut App, area: Rect, menu: &mut SettingsMenu) {
     /// Room for the longest label ("Notification keywords") and a space.
     const LABEL: u16 = 22;
+    /// Indentation for wrapped values on continuation lines.
+    const CONT_INDENT: u16 = 4;
+
     let visible_settings: Vec<(usize, Setting)> = Setting::ALL
         .into_iter()
         .enumerate()
@@ -293,7 +616,29 @@ fn settings(frame: &mut Frame, app: &mut App, area: Rect, menu: &mut SettingsMen
             last_group = Some(group);
         }
     }
-    let rows = visible_settings.len() as u16 + headings;
+    let popup_w = (40 + LABEL).min(area.width.saturating_sub(2));
+    if popup_w < 20 || area.height.saturating_sub(1) < 5 {
+        return;
+    }
+    let inner_w = popup_w.saturating_sub(4);
+    let widths = SettingWidths {
+        inline_room: usize::from(inner_w.saturating_sub(2 + LABEL)),
+        // Leave 1 column on the right so ▲/▼ scroll markers never overwrite wrapped text.
+        wrap_w: usize::from(inner_w.saturating_sub(CONT_INDENT + 1)).max(1),
+    };
+
+    let mut compact_lines = Vec::with_capacity(visible_settings.len() + headings as usize);
+    let mut current_group: Option<&'static str> = None;
+    for &(index, setting) in &visible_settings {
+        let group = setting.group();
+        if current_group != Some(group) {
+            compact_lines.push(SettingVisual::Heading(group));
+            current_group = Some(group);
+        }
+        push_setting_visuals(app, menu, index, setting, widths, &mut compact_lines);
+    }
+
+    let rows = compact_lines.len() as u16;
     // Blank lines between the groups only where there is room for them.
     let airy = area.height >= rows + headings + 6;
     let height = rows + if airy { headings + 1 } else { 0 } + 4;
@@ -309,27 +654,38 @@ fn settings(frame: &mut Frame, app: &mut App, area: Rect, menu: &mut SettingsMen
         "Settings",
         "↑↓ select · ←→ change · Enter · Esc close",
     );
-    enum SettingLine {
-        Heading(&'static str),
-        Blank,
-        Row(usize, Setting),
-    }
-    let mut lines = Vec::with_capacity(rows as usize + headings as usize);
-    let mut selected_line = 0usize;
-    let mut current_group: Option<&'static str> = None;
-    for (pos, &(index, setting)) in visible_settings.iter().enumerate() {
-        let group = setting.group();
-        if current_group != Some(group) {
-            if airy && pos > 0 {
-                lines.push(SettingLine::Blank);
+
+    let mut lines =
+        Vec::with_capacity(compact_lines.len() + if airy { headings as usize } else { 0 });
+    let mut selected_first = 0usize;
+    let mut selected_last = 0usize;
+    let mut seen_heading = false;
+    for visual in compact_lines {
+        if matches!(visual, SettingVisual::Heading(_)) {
+            if airy && seen_heading {
+                lines.push(SettingVisual::Blank);
             }
-            lines.push(SettingLine::Heading(group));
-            current_group = Some(group);
+            seen_heading = true;
         }
-        if menu.selected == index {
-            selected_line = lines.len();
+        let line_idx = lines.len();
+        let row_index = match &visual {
+            SettingVisual::Inline { index, .. }
+            | SettingVisual::WrappedLabel { index, .. }
+            | SettingVisual::WrappedCycle { index, .. }
+            | SettingVisual::WrappedNotify { index, .. }
+            | SettingVisual::WrappedText { index, .. } => Some(*index),
+            SettingVisual::Heading(_) | SettingVisual::Blank => None,
+        };
+        if row_index == Some(menu.selected) {
+            if matches!(
+                visual,
+                SettingVisual::Inline { .. } | SettingVisual::WrappedLabel { .. }
+            ) {
+                selected_first = line_idx;
+            }
+            selected_last = line_idx;
         }
-        lines.push(SettingLine::Row(index, setting));
+        lines.push(visual);
     }
 
     let theme = app.theme.clone();
@@ -356,201 +712,206 @@ fn settings(frame: &mut Frame, app: &mut App, area: Rect, menu: &mut SettingsMen
     } else {
         inner.height.saturating_sub(hint_lines) as usize
     };
-    let scroll = (selected_line + 1).saturating_sub(visible);
+    let scroll = (selected_last + 1)
+        .saturating_sub(visible)
+        .min(selected_first);
     // Where rows are out of sight, the edge they are beyond says so.
     let (above, below) = (scroll > 0, scroll + visible < lines.len());
     let mut y = 0u16;
     for line in lines.iter().skip(scroll).take(visible) {
         let rect = row(inner, y);
         y += 1;
-        let (index, setting) = match *line {
-            SettingLine::Blank => continue,
-            SettingLine::Heading(heading) => {
+        match line {
+            SettingVisual::Blank => continue,
+            SettingVisual::Heading(heading) => {
                 frame.render_widget(
-                    Line::from(Span::styled(heading, theme.style(Role::Muted))),
+                    Line::from(Span::styled(*heading, theme.style(Role::Muted))),
                     rect,
                 );
                 continue;
             }
-            SettingLine::Row(index, setting) => (index, setting),
-        };
-        if rect.width <= LABEL + 6 {
-            continue;
-        }
-        let selected = menu.selected == index;
-        let value = app.setting_value(setting);
-        let label_style = if selected {
-            theme.style(Role::TitleFocused)
-        } else {
-            theme.style(Role::Text)
-        };
-        let marker = if selected { "› " } else { "  " };
-        let mut spans = vec![
-            Span::styled(marker, theme.style(Role::TitleFocused)),
-            Span::styled(
-                format!("{:<width$}", setting.label(), width = LABEL as usize),
-                label_style,
-            ),
-        ];
-        let value_x = rect.x + 2 + LABEL;
-        let room = rect.right().saturating_sub(value_x) as usize;
-        app.hits.add(rect, HitId::Setting(index, 0));
-        match setting {
-            Setting::Theme
-            | Setting::ThemeDark
-            | Setting::ThemeLight
-            | Setting::SidebarWidth
-            | Setting::LinkPreviews => {
-                let shown = truncate(&value, room.saturating_sub(4));
-                let arrow = theme.style(Role::StatusKey);
-                let end = value_x + 2 + width(&shown) as u16;
-                spans.push(Span::styled("◂ ", arrow));
-                spans.push(Span::styled(shown, theme.style(Role::Text)));
-                spans.push(Span::styled(" ▸", arrow));
-                app.hits
-                    .add(Rect::new(value_x, rect.y, 2, 1), HitId::Setting(index, -1));
-                app.hits
-                    .add(Rect::new(end, rect.y, 2, 1), HitId::Setting(index, 1));
+            SettingVisual::WrappedLabel { index, setting } => {
+                if rect.width < 4 {
+                    continue;
+                }
+                let selected = menu.selected == *index;
+                let label_style = if selected {
+                    theme.style(Role::TitleFocused)
+                } else {
+                    theme.style(Role::Text)
+                };
+                let marker = if selected { "› " } else { "  " };
+                let label_text = truncate(setting.label(), rect.width.saturating_sub(2) as usize);
+                app.hits.add(rect, HitId::Setting(*index, 0));
+                frame.render_widget(
+                    Line::from(vec![
+                        Span::styled(marker, theme.style(Role::TitleFocused)),
+                        Span::styled(label_text, label_style),
+                    ]),
+                    rect,
+                );
+                continue;
             }
-            Setting::ThemePairing
-            | Setting::Mouse
-            | Setting::EscClosesChat
-            | Setting::RoomsBar
-            | Setting::TypingNotices
-            | Setting::ReadReceipts
-            | Setting::DoNotDisturb
-            | Setting::WindowTitle
-            | Setting::ReadMarkers
-            | Setting::SearchHistory
-            | Setting::RoomPreviews
-            | Setting::KeepNotes
-            | Setting::Notifications => {
-                // "on", or what is on: "3 months" of search history. In the browser the
-                // notifications say what it allowed: only "allowed" is on.
-                let browser_notify = setting == Setting::Notifications && app.platform.is_browser();
-                let permission = app.notification_permission;
-                let (dot, role) = if browser_notify {
-                    let asked = app.notify_mode != crate::notify::NotifyMode::Off;
-                    match permission {
-                        NotificationPermission::Granted if asked => ("● ", Role::StatusOk),
-                        NotificationPermission::Denied if asked => ("○ ", Role::Error),
-                        NotificationPermission::Granted
-                        | NotificationPermission::Denied
-                        | NotificationPermission::Default
-                        | NotificationPermission::Unavailable => ("○ ", Role::Muted),
+            SettingVisual::WrappedCycle { index, value } => {
+                app.hits.add(rect, HitId::Setting(*index, 0));
+                let mut spans = vec![Span::raw(" ".repeat(CONT_INDENT as usize))];
+                spans.extend(cycle_spans(
+                    app,
+                    &theme,
+                    *index,
+                    Position::new(rect.x + CONT_INDENT, rect.y),
+                    value,
+                    widths.wrap_w,
+                ));
+                frame.render_widget(Line::from(spans), rect);
+                continue;
+            }
+            SettingVisual::WrappedNotify {
+                index,
+                text,
+                role,
+                allow_btn,
+            } => {
+                app.hits.add(rect, HitId::Setting(*index, 0));
+                let mut spans = vec![Span::raw(" ".repeat(CONT_INDENT as usize))];
+                spans.extend(notify_spans(
+                    app,
+                    &theme,
+                    *index,
+                    Position::new(rect.x + CONT_INDENT, rect.y),
+                    text.clone(),
+                    *role,
+                    *allow_btn,
+                ));
+                frame.render_widget(Line::from(spans), rect);
+                continue;
+            }
+            SettingVisual::WrappedText { index, text, role } => {
+                app.hits.add(rect, HitId::Setting(*index, 0));
+                frame.render_widget(
+                    Line::from(vec![
+                        Span::raw(" ".repeat(CONT_INDENT as usize)),
+                        Span::styled(text.clone(), theme.style(*role)),
+                    ]),
+                    rect,
+                );
+                continue;
+            }
+            SettingVisual::Inline { index, setting } => {
+                let index = *index;
+                let setting = *setting;
+                if rect.width < 4 {
+                    continue;
+                }
+                let selected = menu.selected == index;
+                let value = app.setting_value(setting);
+                let label_style = if selected {
+                    theme.style(Role::TitleFocused)
+                } else {
+                    theme.style(Role::Text)
+                };
+                let marker = if selected { "› " } else { "  " };
+                let label_col = if rect.width >= 2 + LABEL {
+                    format!("{:<width$}", setting.label(), width = LABEL as usize)
+                } else {
+                    truncate(setting.label(), rect.width.saturating_sub(2) as usize)
+                };
+                let mut spans = vec![
+                    Span::styled(marker, theme.style(Role::TitleFocused)),
+                    Span::styled(label_col, label_style),
+                ];
+                let value_x = rect.x + 2 + LABEL;
+                let room = rect.right().saturating_sub(value_x) as usize;
+                app.hits.add(rect, HitId::Setting(index, 0));
+                match setting {
+                    Setting::Theme
+                    | Setting::ThemeDark
+                    | Setting::ThemeLight
+                    | Setting::SidebarWidth
+                    | Setting::LinkPreviews => {
+                        spans.extend(cycle_spans(
+                            app,
+                            &theme,
+                            index,
+                            Position::new(value_x, rect.y),
+                            &value,
+                            room,
+                        ));
                     }
-                } else if value != "off" {
-                    ("● ", Role::StatusOk)
-                } else {
-                    ("○ ", Role::Muted)
-                };
-                let state = truncate(&format!("{dot}{value}"), room);
-                let state_w = width(&state);
-                spans.push(Span::styled(state, theme.style(role)));
-                // Only until the browser has answered: after that the settings say what
-                // it answered, and there is nothing to ask.
-                if browser_notify && permission == NotificationPermission::Default {
-                    let choice = [
-                        (2usize, " Allow notifications "),
-                        (2, " Allow "),
-                        (1, " Allow "),
-                        (1, "Allow"),
-                    ]
-                    .into_iter()
-                    .find(|(gap, label)| state_w + gap + width(label) <= room);
-                    if let Some((gap, allow)) = choice {
-                        let allow_x = value_x + (state_w + gap) as u16;
-                        spans.push(Span::raw(" ".repeat(gap)));
-                        spans.push(Span::styled(allow, theme.style(Role::StatusKey)));
-                        app.hits.add(
-                            Rect::new(allow_x, rect.y, width(allow) as u16, 1),
-                            HitId::Setting(index, 1),
-                        );
+                    Setting::ThemePairing
+                    | Setting::Mouse
+                    | Setting::EscClosesChat
+                    | Setting::RoomsBar
+                    | Setting::TypingNotices
+                    | Setting::ReadReceipts
+                    | Setting::DoNotDisturb
+                    | Setting::WindowTitle
+                    | Setting::ReadMarkers
+                    | Setting::SearchHistory
+                    | Setting::RoomPreviews
+                    | Setting::KeepNotes
+                    | Setting::Notifications => {
+                        let (dot, role, wants_allow) = toggle_dot_role(app, setting, &value);
+                        let state = truncate(&format!("{dot}{value}"), room);
+                        let allow_btn = wants_allow
+                            .then(|| allow_button_fit(width(&state), room))
+                            .flatten();
+                        spans.extend(notify_spans(
+                            app,
+                            &theme,
+                            index,
+                            Position::new(value_x, rect.y),
+                            state,
+                            role,
+                            allow_btn,
+                        ));
+                    }
+                    Setting::DownloadDir
+                    | Setting::AudioPlayer
+                    | Setting::AudioRecorder
+                    | Setting::TranscribeCommand
+                    | Setting::TranscribeModel
+                    | Setting::TranslateCommand
+                    | Setting::TranslateLanguage
+                    | Setting::SummaryCommand => match (&mut menu.editing, selected) {
+                        (Some(typed), true) => {
+                            let view = typed.view(room.saturating_sub(1), false);
+                            frame.set_cursor_position(Position::new(
+                                (value_x + view.cursor_col as u16)
+                                    .min(rect.right().saturating_sub(1)),
+                                rect.y,
+                            ));
+                            let rest = "_".repeat(room.saturating_sub(width(&view.text)));
+                            spans.push(Span::styled(view.text, theme.style(Role::Text)));
+                            spans.push(Span::styled(rest, theme.style(Role::Border)));
+                            app.hits.add(
+                                Rect::new(value_x, rect.y, room as u16, 1),
+                                HitId::Input(InputTarget::DownloadDir),
+                            );
+                        }
+                        _ => spans.push(Span::styled(
+                            truncate(&value, room),
+                            theme.style(Role::Text),
+                        )),
+                    },
+                    Setting::Sessions | Setting::Keywords | Setting::Doctor => {
+                        if width(&value) <= room {
+                            spans.push(Span::styled(value, theme.style(Role::Muted)));
+                        }
+                    }
+                    Setting::Keys
+                    | Setting::Profile
+                    | Setting::Encryption
+                    | Setting::KeyBackup
+                    | Setting::IgnoredUsers
+                    | Setting::Logout => {
+                        let (text, role) = setting_status_text_role(app, menu, setting, value);
+                        spans.push(Span::styled(truncate(&text, room), theme.style(role)));
                     }
                 }
-            }
-            Setting::DownloadDir
-            | Setting::AudioPlayer
-            | Setting::AudioRecorder
-            | Setting::TranscribeCommand
-            | Setting::TranscribeModel
-            | Setting::TranslateCommand
-            | Setting::TranslateLanguage
-            | Setting::SummaryCommand => match (&mut menu.editing, selected) {
-                (Some(typed), true) => {
-                    let view = typed.view(room.saturating_sub(1), false);
-                    frame.set_cursor_position(Position::new(
-                        (value_x + view.cursor_col as u16).min(rect.right().saturating_sub(1)),
-                        rect.y,
-                    ));
-                    let rest = "_".repeat(room.saturating_sub(width(&view.text)));
-                    spans.push(Span::styled(view.text, theme.style(Role::Text)));
-                    spans.push(Span::styled(rest, theme.style(Role::Border)));
-                    app.hits.add(
-                        Rect::new(value_x, rect.y, room as u16, 1),
-                        HitId::Input(InputTarget::DownloadDir),
-                    );
-                }
-                _ => spans.push(Span::styled(
-                    truncate(&value, room),
-                    theme.style(Role::Text),
-                )),
-            },
-            Setting::Keys => spans.push(Span::styled(
-                truncate(&value, room),
-                theme.style(Role::StatusKey),
-            )),
-            Setting::Profile => {
-                let role = if value.starts_with("not") || value.starts_with("signed out") {
-                    Role::Muted
-                } else {
-                    Role::Text
-                };
-                spans.push(Span::styled(truncate(&value, room), theme.style(role)));
-            }
-            Setting::Encryption => {
-                let role = if value.starts_with("not") {
-                    Role::Error
-                } else {
-                    Role::Muted
-                };
-                spans.push(Span::styled(truncate(&value, room), theme.style(role)));
-            }
-            Setting::Sessions | Setting::Keywords | Setting::Doctor => spans.push(Span::styled(
-                truncate(&value, room),
-                theme.style(Role::Muted),
-            )),
-            Setting::KeyBackup => {
-                // Red only for what needs doing; in progress or unknown is not that.
-                let role = match crate::devices::backup_setting(app.verify.security).1 {
-                    crate::devices::Tone::Warn => Role::Error,
-                    crate::devices::Tone::Good | crate::devices::Tone::Plain => Role::Muted,
-                };
-                spans.push(Span::styled(truncate(&value, room), theme.style(role)));
-            }
-            Setting::IgnoredUsers => {
-                let role = if value.eq_ignore_ascii_case("none") {
-                    Role::Muted
-                } else {
-                    Role::Text
-                };
-                spans.push(Span::styled(truncate(&value, room), theme.style(role)));
-            }
-            Setting::Logout => {
-                if menu.confirm_logout {
-                    spans.push(Span::styled(
-                        truncate("Enter again logs out · Esc stays", room),
-                        theme.style(Role::Error),
-                    ));
-                } else {
-                    spans.push(Span::styled(
-                        truncate(&value, room),
-                        theme.style(Role::Muted),
-                    ));
-                }
+                frame.render_widget(Line::from(spans), rect);
             }
         }
-        frame.render_widget(Line::from(spans), rect);
     }
     for (more, at, mark) in [(above, 0, "▲"), (below, y.saturating_sub(1), "▼")] {
         if more && inner.width > 2 && y > 0 {
