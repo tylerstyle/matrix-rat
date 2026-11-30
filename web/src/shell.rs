@@ -378,8 +378,6 @@ pub(crate) struct Shell {
     coarse_pointer: Cell<bool>,
     /// Hardware-keyboard observation state for coarse-pointer composer Enter handling.
     hardware_keyboard: Cell<field::HardwareKeyboard>,
-    /// The soft-keyboard layout last told to the engine (`ShellCommand::SoftKeyboard`).
-    soft_keyboard_sent: Cell<bool>,
     /// Whether this shell runs the `?demo` room instead of a real Matrix session.
     demo: bool,
     /// The app quit: the page shows so, and nothing more is done.
@@ -517,7 +515,7 @@ impl Shell {
         let mut initial_hw = field::HardwareKeyboard::default();
         if let Some(viewport) = dom::window().and_then(|w| w.visual_viewport()) {
             let m = dom::visual_viewport_metrics(&viewport);
-            initial_hw.observe_viewport_with_inner(m.width, m.height, dom::inner_height(), m.scale);
+            initial_hw.observe_viewport(m.width, m.height, m.scale);
         }
         let shell = Rc::new(Self {
             app: RefCell::new(app),
@@ -535,7 +533,6 @@ impl Shell {
             keybar_mode,
             coarse_pointer: Cell::new(coarse),
             hardware_keyboard: Cell::new(initial_hw),
-            soft_keyboard_sent: Cell::new(false),
             demo,
             closed: Cell::new(false),
             storage_kept: Cell::new(false),
@@ -745,7 +742,7 @@ impl Shell {
 
     /// Updates engine key-bar visibility and `#field` presentation when the primary
     /// pointer coarseness changes (e.g. tablet docking/undocking a mouse).
-    pub(crate) fn update_coarse_pointer(self: &Rc<Self>, coarse: bool) {
+    pub(crate) fn update_coarse_pointer(&self, coarse: bool) {
         if self.stopped() {
             return;
         }
@@ -765,7 +762,6 @@ impl Shell {
         } else if bar_changed || was_overlay != self.field.is_overlay() {
             self.ask_frame();
         }
-        self.sync_soft_keyboard(self.field.is_dom_focused());
     }
 
     /// Re-positions `#field.mr-field-overlay` over the active text target's grid cells
@@ -834,45 +830,10 @@ impl Shell {
 
     /// Feeds a `visualViewport` size sample into the hardware-keyboard tracker so a
     /// returning soft-keyboard shrink resets coarse-pointer Enter back to newline.
-    pub(crate) fn observe_visual_viewport(
-        self: &Rc<Self>,
-        metrics: viewport::VisualViewportMetrics,
-    ) {
+    pub(crate) fn observe_visual_viewport(&self, metrics: viewport::VisualViewportMetrics) {
         let mut hw = self.hardware_keyboard.get();
-        hw.observe_viewport_with_inner(
-            metrics.width,
-            metrics.height,
-            dom::inner_height(),
-            metrics.scale,
-        );
+        hw.observe_viewport(metrics.width, metrics.height, metrics.scale);
         self.hardware_keyboard.set(hw);
-        self.sync_soft_keyboard(self.field.is_dom_focused());
-    }
-
-    /// The phone's keyboard layout (docs/WEB-PHASE-3.md, A): on while the pointer is
-    /// coarse, a soft keyboard shrank the visual viewport and one of our fields has the
-    /// focus. The page hides its top bar first (and measures the grid again), then the
-    /// engine hears of it, so the next frame is drawn once, at the new size. A `blur`
-    /// calls this with `false` at once, without waiting for the closing animation.
-    pub(crate) fn sync_soft_keyboard(self: &Rc<Self>, field_focused: bool) {
-        if self.stopped() {
-            return;
-        }
-        let active = field::soft_keyboard_active(
-            self.coarse_pointer.get(),
-            self.hardware_keyboard.get().soft_open(),
-            field_focused,
-        );
-        // Remembered before the page is touched: the `resize` that hiding the bar asks
-        // for comes back here (once the running listener has returned) and must find
-        // nothing to do.
-        let changed = self.soft_keyboard_sent.replace(active) != active;
-        dom::set_kb_bar_active(active);
-        if changed {
-            self.run(Work::Input(InputEvent::Shell(ShellCommand::SoftKeyboard(
-                active,
-            ))));
-        }
     }
 
     /// Routes a `keydown` inside `#field-text` or `#field-secret` using the active text
@@ -1427,8 +1388,6 @@ impl Shell {
             avatars.clear();
         }
         self.field.clear_on_stop();
-        // The stopped page shows its top bar (the version, the update prompt).
-        dom::set_kb_bar_active(false);
         if let Ok(mut app) = self.app.try_borrow_mut() {
             app.set_key_bar_latch(ModifierLatch::default());
             app.shut_down_worker();

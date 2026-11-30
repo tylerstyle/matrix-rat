@@ -66,10 +66,6 @@ pub enum ShellCommand {
     /// The phone Send block beside the message box (`➤`): runs the composer's Send
     /// action directly when the composer can submit (even with the timeline focused).
     SendComposer,
-    /// A phone's soft keyboard came up (`true`) or went away (`false`) while the
-    /// shell's message field has the focus: the layout makes room for it. Only the
-    /// browser sends it, and only the browser's `App` obeys it.
-    SoftKeyboard(bool),
 }
 
 /// Never prints what was pasted or typed: it may be a password or a recovery key.

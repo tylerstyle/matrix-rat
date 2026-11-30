@@ -2188,7 +2188,7 @@ fn browser_only_settings_are_the_browsers_and_absent_in_the_terminal() {
     assert!(!term.dirty, "the terminal ignores the row");
     assert!(term.toast.is_none());
     assert!(!storage.exists(&Key::Config), "nothing written");
-    // What the debug output says is the enum and a flag, nothing private.
+    // What the debug output says is the enum, nothing private.
     let shown = format!("{term:?}");
-    assert!(shown.contains("soft_keyboard: false"), "{shown}");
+    assert!(shown.contains("phone_enter: Newline"), "{shown}");
 }

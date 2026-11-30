@@ -429,11 +429,6 @@ pub struct App {
     /// What Enter does on a phone's own keyboard in the browser's message box (the
     /// setting "Enter on phones"; the terminal never reads it).
     pub(crate) phone_enter: crate::config::PhoneEnter,
-    /// The phone's soft keyboard is up and our message field has the focus: the browser
-    /// shell says so (`ShellCommand::SoftKeyboard`), and the layout makes room (the
-    /// rooms bar and the idle status line step aside, the message box is capped). Always
-    /// false in the terminal.
-    pub(crate) soft_keyboard: bool,
     /// Which opening of the doctor the measurements asked for belong to (each opening
     /// counts up; an answer for another is dropped).
     pub(crate) doctor_generation: u64,
@@ -614,7 +609,6 @@ impl std::fmt::Debug for App {
             .field("pending_notices", &self.pending_notices.len())
             .field("link_previews", &self.link_previews)
             .field("phone_enter", &self.phone_enter)
-            .field("soft_keyboard", &self.soft_keyboard)
             .field("doctor_generation", &self.doctor_generation)
             .field("previews", &self.previews)
             .field("spaces", &self.spaces.len())
@@ -854,7 +848,6 @@ impl App {
             room_previews: false,
             link_previews: crate::config::LinkPreviews::Off,
             phone_enter: crate::config::PhoneEnter::Newline,
-            soft_keyboard: false,
             doctor_generation: 0,
             previews: crate::previews::PreviewStore::default(),
             spaces: Vec::new(),
@@ -1092,10 +1085,6 @@ impl App {
     /// them afterwards.
     pub fn set_platform(&mut self, platform: crate::platform::Platform) {
         self.platform = platform;
-        if !platform.is_browser() {
-            // The phone's keyboard is the browser's alone.
-            self.soft_keyboard = false;
-        }
         if platform.is_browser() {
             // Always on in the browser; the Mouse setting is hidden.
             self.mouse = true;

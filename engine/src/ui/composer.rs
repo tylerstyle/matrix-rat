@@ -247,23 +247,6 @@ fn text_width(pane_width: u16, mic: Mic) -> usize {
 
 /// Height of the composer pane for the current text.
 pub fn height(app: &App, pane_width: u16) -> u16 {
-    height_capped(app, pane_width, MAX_TEXT_ROWS)
-}
-
-/// How many text rows the message box gets while the phone's soft keyboard is up and the
-/// screen has `main_h` rows for the chat: two or three while there is room (what is left
-/// above the box then holds two or three messages), one on a short screen. Rows the
-/// banner, a recording and waiting files take come off first.
-pub fn compact_max_text_rows(app: &App, main_h: u16) -> usize {
-    let extras = u16::from(app.compose_mode != ComposeMode::Normal)
-        + u16::from(app.recording_here().is_some())
-        + super::attach::rows(app.attachments().len());
-    // The key bar (1), two message rows with their frame (4), the box's frame (2).
-    usize::from(main_h.saturating_sub(7 + extras)).clamp(1, 3)
-}
-
-/// [`height`] with the text rows capped at `max_text_rows` instead of the usual six.
-pub fn height_capped(app: &App, pane_width: u16, max_text_rows: usize) -> u16 {
     let rows = app
         .composer
         .layout(text_width(pane_width, app.mic_button()))
@@ -271,7 +254,7 @@ pub fn height_capped(app: &App, pane_width: u16, max_text_rows: usize) -> u16 {
     let banner = u16::from(app.compose_mode != ComposeMode::Normal);
     let files = super::attach::rows(app.attachments().len());
     let recording = u16::from(app.recording_here().is_some());
-    rows.clamp(1, max_text_rows.max(1)) as u16 + 2 + banner + recording + files
+    rows.clamp(1, MAX_TEXT_ROWS) as u16 + 2 + banner + recording + files
 }
 
 /// The row a recording shows above the text: that it runs, how long, how loud, and
@@ -313,8 +296,9 @@ fn recording_line(app: &App, view: crate::app::RecordingView, width: usize) -> S
     truncate(&line, width)
 }
 
-pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, show_send: bool) {
-    let (area, send_rect) = split_send_block(area, show_send);
+pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
+    let keybar = super::show_keybar(app, frame.area());
+    let (area, send_rect) = split_send_block(area, keybar);
     if let Some(send_rect) = send_rect {
         draw_send_block(frame, app, send_rect);
     }
@@ -451,7 +435,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, show_send: bool) {
 
     if app.composer.is_empty() {
         let hint = if has_files && focused {
-            if show_send {
+            if keybar {
                 "Add a caption".to_owned()
             } else {
                 match app.keymap.label_in(
@@ -466,7 +450,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, show_send: bool) {
             "Reply in thread…".to_owned()
         } else if focused {
             "Type a message…".to_owned()
-        } else if show_send {
+        } else if keybar {
             "Tap to write".to_owned()
         } else {
             match app
@@ -593,7 +577,7 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(width, 3)).unwrap();
         app.hits.clear();
         terminal
-            .draw(|frame| draw(frame, app, Rect::new(0, 0, width, 3), false))
+            .draw(|frame| draw(frame, app, Rect::new(0, 0, width, 3)))
             .unwrap();
         [Action::RecordVoice, Action::Attach, Action::OpenEmoji]
             .into_iter()

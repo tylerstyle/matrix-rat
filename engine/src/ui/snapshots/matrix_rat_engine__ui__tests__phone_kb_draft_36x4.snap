@@ -1,8 +1,0 @@
----
-source: engine/src/ui/mod.rs
-expression: screen
----
-"╭ 3 Message ───────────────╮        "
-"│ on my way          📎 🙂 │        " Hidden by multi-width symbols: [(22, " "), (25, " ")]
-"│                          │    ➤   "
-"╰──────────────────────────╯        "

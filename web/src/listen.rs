@@ -404,8 +404,6 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
                 if !shell.stopped() {
                     shell.field().set_overlay_focused(true);
                     shell.run(Work::Input(InputEvent::Shell(ShellCommand::FocusText)));
-                    // The keyboard may be up already (the field took the focus later).
-                    shell.sync_soft_keyboard(true);
                 }
             }
         })?;
@@ -414,8 +412,6 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
             move |_| {
                 if !shell.stopped() {
                     shell.field().set_overlay_focused(false);
-                    // The keyboard layout ends at once, not after its closing animation.
-                    shell.sync_soft_keyboard(false);
                 }
             }
         })?;
@@ -449,17 +445,6 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
     // ratzilla measures the grid again on a window resize (its own listener, added
     // before this one) and builds it in its next draw.
     on(&window, "resize", {
-        let (shell, window) = (shell.clone(), window.clone());
-        move |_| {
-            if let Some(viewport) = window.visual_viewport() {
-                shell.observe_visual_viewport(dom::visual_viewport_metrics(&viewport));
-            }
-            shell.sync_overlay_rect();
-            shell.ask_frame();
-        }
-    })?;
-    // Turning the phone: the heights of the other orientation come with it.
-    on(&window, "orientationchange", {
         let (shell, window) = (shell.clone(), window.clone());
         move |_| {
             if let Some(viewport) = window.visual_viewport() {

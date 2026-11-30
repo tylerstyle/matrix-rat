@@ -2675,7 +2675,7 @@ if (part("field")) {
   await phone.close();
 }
 
-// --- 2e. The phone's keyboard layout and "Enter on phones" (docs/WEB-PHASE-3.md, A and D5) ---
+// --- 2e. "Enter on phones" (D5) and OnePlus fixes (Task 178) ---
 
 if (part("kb")) {
   const kb = await Page.open("kb-phone", null, 390, 844);
@@ -2683,23 +2683,7 @@ if (part("kb")) {
   await kb.size(390, 844, true);
   await kb.navigate(demoUrl);
   await kb.waitFor((t) => t.includes("📎") || t.includes("Rooms"), "demo drawn on the keyboard phone");
-  const kbGeometry = await kb.waitGeometry((x) => x.rows > 25 && fits(x));
-  const topBar = () => kb.eval(`(() => {
-    const b = document.getElementById('bar');
-    return { open: document.body.classList.contains('mr-kb-open'),
-      display: getComputedStyle(b).display, height: b.getBoundingClientRect().height };
-  })()`);
-  const gridRows = () => kb.eval(`(() => { const g = ${GRID};
-    return g ? [...g.children].map((r) => [...r.children].map((s) => s.textContent || ' ').join('')) : []; })()`);
-  const waitTopBar = async (open, what) => {
-    let state = await topBar();
-    for (let i = 0; i < 40 && state.open !== open; i++) {
-      await sleep(100);
-      state = await topBar();
-    }
-    if (state.open !== open) info(`[kb-phone] timed out waiting for ${what}`);
-    return state;
-  };
+  await kb.waitGeometry((x) => x.rows > 25 && fits(x));
   const tapComposer = async (id) => {
     const geo = await kb.geometry();
     const title = await kb.find("3 Message");
@@ -2707,59 +2691,6 @@ if (part("kb")) {
     await kb.tap(geo.term.left + geo.columns * 0.5 * geo.cellW, title[1] + geo.cellH, id);
     await sleep(120);
   };
-
-  // A1: the keyboard comes up (the viewport shrinks) over the focused message box.
-  const before = await topBar();
-  const beforeText = await kb.text();
-  const beforeRows = await gridRows();
-  await tapComposer(60);
-  const focused = await kb.fieldState();
-  await kb.size(390, 300, true);
-  const compactBar = await waitTopBar(true, "the top bar to step aside");
-  await kb.waitGone("demo data", 5000);
-  await sleep(150);
-  const compactRows = await gridRows();
-  const compactKb = await kb.keybarState();
-  const compactSb = await kb.sendBlockState();
-  const compactGeo = await kb.geometry();
-  const compactField = await kb.fieldState();
-  const compactTitle = await kb.find("3 Message");
-  const overlayErr = compactField.rect && compactTitle
-    ? Math.abs(compactField.rect.top - (compactTitle[1] + compactGeo.cellH / 2)) : 999;
-  await kb.screenshot("6i-phone-kb-compact.png");
-  ok("phone keyboard layout (A): the keyboard over the message box hides the top bar, the rooms bar and the idle status line, and keeps messages, key bar, box and Send",
-    before.open === false && before.height > 0 && beforeText.includes("demo data") &&
-    !beforeRows[0].trimStart().startsWith("╭") &&
-    focused.activeId === "field-text" &&
-    compactBar.open === true && compactBar.display === "none" && compactBar.height === 0 &&
-    !compactRows.join("\n").includes("demo data") &&
-    compactRows[0].trimStart().startsWith("╭") &&
-    compactKb.visible && compactKb.aboveComposer && compactKb.row >= 4 &&
-    compactSb.visible && fits(compactGeo) && overlayErr < compactGeo.cellH * 1.2,
-    `bar=${before.height}->${compactBar.height}, rows=${beforeRows.length}->${compactRows.length}, keyBarRow=${compactKb.row}, sendBlock=${compactSb.visible}, overlayErr=${overlayErr.toFixed(1)}px, top=${JSON.stringify(compactRows[0].trim().slice(0, 20))}`);
-
-  // A2: an update prompt (or a note) in the top bar keeps it, then it steps aside again.
-  await kb.eval(`(() => { document.getElementById('bar-update').hidden = false;
-    window.dispatchEvent(new Event('resize')); return true; })()`);
-  const promptBar = await waitTopBar(false, "the update prompt to bring the top bar back");
-  await kb.eval(`(() => { document.getElementById('bar-update').hidden = true;
-    window.dispatchEvent(new Event('resize')); return true; })()`);
-  const goneBar = await waitTopBar(true, "the top bar to step aside again");
-  ok("phone keyboard layout (A): an update prompt in the top bar brings it back while typing, and it steps aside when the prompt goes",
-    promptBar.open === false && promptBar.height > 0 && goneBar.open === true && goneBar.height === 0,
-    `prompt=${promptBar.open}/${promptBar.height}px, after=${goneBar.open}/${goneBar.height}px`);
-
-  // A3: `blur` ends the layout at once, with the viewport still short.
-  await sleep(150);
-  await kb.eval("document.getElementById('field-text').blur()");
-  const blurredBar = await waitTopBar(false, "the top bar after blur");
-  const statusBack = await kb.waitText("demo data", 5000);
-  const blurredField = await kb.fieldState();
-  ok("phone keyboard layout (A): blur brings the top bar and the status line back at once (the viewport still short)",
-    blurredBar.open === false && blurredBar.height > 0 && statusBack && blurredField.activeId !== "field-text",
-    `bar=${blurredBar.open}/${blurredBar.height}px, status=${statusBack}, active=${blurredField.activeId || "-"}`);
-  await kb.size(390, 844, true);
-  await sleep(200);
 
   // D5: "Enter on phones", flipped at run time through the command palette.
   const flipSetting = async (touchId, toast) => {
@@ -2849,8 +2780,7 @@ if (part("kb")) {
   // the keyboard up, with Return set to send.
   const fieldNow = () => kb.eval(`(() => { const t = document.getElementById('field-text');
     return { value: t.value, start: t.selectionStart, end: t.selectionEnd,
-      active: document.activeElement?.id ?? '', placeholder: t.getAttribute('placeholder'),
-      open: document.body.classList.contains('mr-kb-open') }; })()`);
+      active: document.activeElement?.id ?? '', placeholder: t.getAttribute('placeholder') }; })()`);
   const tapMessage = async (id) => {
     for (const needle of ["Has anyone", "event cache", "this week", "bob"]) {
       const at = await kb.find(needle);
@@ -2878,8 +2808,16 @@ if (part("kb")) {
   await sleep(200);
   await tapComposer(70);
   await kb.size(384, 446, true);
-  await waitTopBar(true, "the keyboard layout at 384x446");
-  await sleep(200);
+  await sleep(250);
+  const shortBar = await kb.eval(`(() => {
+    const b = document.getElementById('bar');
+    return { kbClass: document.body.classList.contains('mr-kb-open'),
+      height: b ? b.getBoundingClientRect().height : 0 };
+  })()`);
+  const shortText = await kb.text();
+  ok("short phone viewport (384x446) keeps the top bar and idle status line as in 1.2.0 (item A reverted)",
+    !shortBar.kbClass && shortBar.height > 0 && shortText.includes("demo data"),
+    `kbClass=${shortBar.kbClass}, barHeight=${shortBar.height}, hasDemoData=${shortText.includes("demo data")}`);
 
   // O3: "Line break" in the palette, with the keyboard up: it goes in at the caret, the
   // keyboard stays up and the field keeps its focus (typed, and tapped without typing).
@@ -2906,11 +2844,11 @@ if (part("kb")) {
   const o3Tapped = await fieldNow();
   await kb.screenshot("6l-oneplus-palette-line-break.png");
   ok("OnePlus O3: Line break in the palette (the key bar's ☰) with the keyboard up goes in at the caret, and the keyboard and the field's focus stay",
-    o3Palette && o3Listed && o3During.active === "field-text" && o3During.open === true &&
-    o3Closed && o3After.value === "aa\n" && o3After.start === 3 && o3After.active === "field-text" && o3After.open === true &&
+    o3Palette && o3Listed && o3During.active === "field-text" &&
+    o3Closed && o3After.value === "aa\n" && o3After.start === 3 && o3After.active === "field-text" &&
     !!o3Row && o3Closed2 && o3Tapped.value === "aa\nbb\n" && o3Tapped.start === 6 &&
-    o3Tapped.active === "field-text" && o3Tapped.open === true,
-    `during=${o3During.active}/${o3During.open}, typed=${JSON.stringify(o3After.value)}@${o3After.start}/${o3After.active}/${o3After.open}, tapped=${JSON.stringify(o3Tapped.value)}@${o3Tapped.start}/${o3Tapped.active}/${o3Tapped.open}`);
+    o3Tapped.active === "field-text",
+    `during=${o3During.active}, typed=${JSON.stringify(o3After.value)}@${o3After.start}/${o3After.active}, tapped=${JSON.stringify(o3Tapped.value)}@${o3Tapped.start}/${o3Tapped.active}`);
 
   // O4: typed text, a word selected by a long press, the keyboard closed by a tap on a
   // message, then the menu's Line break: at the caret the field had, not at the start.

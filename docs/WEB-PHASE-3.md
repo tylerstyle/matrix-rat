@@ -5,7 +5,7 @@ does not reopen them). Written 2026-11-30 from the code at `v1.2.0` (`1eef3ec`; 
 is `main` at `52fea8c`, which adds only a review-log row), and revised the same day after the
 user's final answers and matrix-claude's review. Phase 2
 ([`WEB-PHASE-2.md`](WEB-PHASE-2.md), released in 1.2.0) put the real app into a browser and
-onto phones. Phase 3 makes it a phone app: the screen shaped around the keyboard, the
+onto phones. Phase 3 makes it a phone app: "Enter on phones" and mobile input fixes, the
 matrix-sdk 0.20 items the user chose, and a few things the phone tests showed.
 
 The facts below come from a read-only research on 2026-11-30: the code at `1eef3ec`; the
@@ -16,14 +16,15 @@ Nothing was built or run for it. A claim without a file and line was not checked
 
 ## Decisions so far
 
-The user's of 2026-11-27 ([`PLAN.md`](PLAN.md) §6.1): 1.3.0 is the phone version, with only
-the message field and the last messages while the keyboard is open; the items from
-matrix-sdk 0.20 (image packs, room info, the doctor).
+The user's of 2026-11-27 ([`PLAN.md`](PLAN.md) §6.1): 1.3.0 is the phone version, with the
+items from matrix-sdk 0.20 (image packs, room info, the doctor); the compact keyboard
+layout was later dropped on 2026-11-30 after testing on the phones (see section A below).
 
 The user's of 2026-11-30:
-- Items A, B2, B3 and B4 are agreed, to be worked "the way it was over the weekend": this
-  document first, then bounded steps (the coding agent codes, the other reviews, the build
-  and tests run on the test machine, all local).
+- Items B2, B3 and B4 are agreed (item A was built in step 1 and dropped on 2026-11-30),
+  to be worked "the way it was over the weekend": this document first, then bounded steps
+  (the coding agent codes, the other reviews, the build and tests run on the test machine,
+  all local).
 - **D1, all of candidates 1 to 6 are in 1.3.0** ("do all, time is irrelevant"). Every step
   below is approved.
 - **D2, previews stay local.** `github.io` serves only releases from now on. The user tries
@@ -35,9 +36,9 @@ The user's of 2026-11-30:
 - **D3, the ratzilla patch lives in our repository** (`web/vendor/ratzilla/`). A
   `web/vendor/ratzilla/PATCHES.md` lists each change and why. At every ratzilla update we
   check each entry against upstream and drop our change once upstream has fixed it.
-- **D4:** the user wants a local build of item A (with D5) to check "this evening or the
-  coming days", before the rest. So A is the first step, and its build goes to the local
-  test server, never to `github.io`.
+- **D4:** the user asked for a local build of step 1 (originally A and D5) to check before
+  the rest; after testing on the phones on 2026-11-30, A was dropped and D5 stays. Its
+  build goes to the local test server, never to `github.io`.
 - **D5, a setting for phones: "Enter on phones", new line (default) or send.** Designed
   below.
 - **D6, invite blocking is dropped** ("I already answered to drop it"), final. The research
@@ -49,71 +50,14 @@ Nothing is open with the user (see "Open questions").
 
 ## The items
 
-### A. The layout while the keyboard is open (approved; size M)
+### A. The layout while the keyboard is open (built in step 1; dropped 2026-11-30)
 
-The user's wish: with the keyboard open, the message field and the last two or three
-messages, without the top bar or the room list; on the user's iPhone only the field is left
-("you can't design away that iOS flaw").
-
-**Detection.** `HardwareKeyboard::observe_viewport` (`web/src/field.rs:82-106`) already
-decides `soft_open` from `full_height - visualViewport.height >= SOFT_KEYBOARD_SHRINK_PX`
-(120 px, `field.rs:25`) at normal zoom. It uses only what Enter in the field needs, and it
-misses a page that loads or turns with the keyboard already open. New: the baseline becomes
-`full_height.max(window.innerHeight)`, since iOS shrinks only the visual viewport and
-Android's Chrome (`interactive-widget=resizes-content`, `web/index.html:19`) shrinks both,
-and the result counts only on a coarse pointer, so a narrow desktop window never hides the
-bar. It is a pure function over samples, tested natively; the shell reads
-`visualViewport.height` only, never `#term`'s, so hiding the bar cannot feed back.
-
-That alone still misses Android's Chrome when the page loads or turns with the keyboard
-already open: both heights are small then, so no baseline taller than the shrunk viewport
-exists. Three rules close it:
-1. **Focus is a precondition.** The page has a soft keyboard up only while one of our
-   fields has the focus (`TextField::is_dom_focused`, `web/src/field_dom.rs:162`), so
-   `compact_kb` (below) and the hidden bar need the composer's field focused as well as the
-   shrink.
-2. **`blur` ends it at once.** The field's `blur` listener (`web/src/listen.rs:410-417`)
-   clears `body.mr-kb-open` and sends `SoftKeyboard(false)` in the same call, so the bar and
-   the rooms bar come back without waiting for the closing animation's resize events.
-3. **The baseline follows the orientation.** `observe_viewport` today forgets its full
-   height whenever the width changes (`field.rs:92-97`). It keeps the last full height seen
-   in each orientation instead, and on `orientationchange` takes the new orientation's, so
-   turning the phone with the keyboard open still sees the shrink.
-
-**The page.** `body.mr-kb-open` hides the top bar (`#bar`, 32 px where the pointer is a
-finger, `web/style.css:150`, about two rows) unless the update prompt or a note is showing
-in it, and then calls `dom::dispatch_resize()` (`web/src/dom.rs:433`), so ratzilla measures
-again. The shell tells the engine with one new `ShellCommand::SoftKeyboard(bool)`.
-
-**The engine.** `App.soft_keyboard` (always false in the terminal). With
-`compact_kb = soft_keyboard && narrow && chat_visible && !overlay_open`, in
-`ui::draw` (`engine/src/ui/mod.rs:90-139`):
-- `rooms_bar::height` (`ui/rooms_bar.rs:38-57`) is 0 and the idle status line
-  (`status::height`) is 0; a toast, offline, an error, a recording or an urgent notice keeps
-  it.
-- `composer::height` caps its text rows (`MAX_TEXT_ROWS = 6`, `ui/composer.rs:12`) at two or
-  three, so two or three message rows stay when the screen has eight rows or more.
-- Below that the existing guards (`show_keybar`, `chat_fits_keybar`) drop the key bar first,
-  then the messages; the composer and the Send block stay, so a short iPhone viewport ends
-  with the field alone.
-- A popup leaves `compact_kb` and keeps today's sizing (`shrinks_composer`,
-  `POPUP_MIN_HEIGHT = 6`); with the bar hidden it gains two rows.
-- The height refit is in already: the draw keeps the selected message or the newest in view
-  across a height change (`ui/timeline.rs:1943-1949`, 1.2).
-
-**Risks.** The order hide, resize, measure, `Resize`, `SoftKeyboard`, one draw; the avatar
-canvases and the field's overlay rectangle must follow it. The keyboard's closing animation
-(about 250 ms) must not leave the bar hidden. An update prompt that arrives while typing
-brings the bar back. **Known limit:** on a phone whose keyboard floats in landscape (Gboard
-on the OnePlus 8 Pro) the page is not resized, so the compact layout never applies there
-and the keyboard may cover ➤ until the user moves it. **Tests.** Native: `soft_open` for
-iOS-shaped (`innerHeight` fixed) and
-Android-shaped (both shrink) samples, turning the phone with the keyboard open on both
-shapes, `blur` ending it at once, and zoom (a pinch-zoomed photo, below, never counts).
-Snapshots at 41×11, 41×8, 36×6 and 36×4 with `soft_keyboard` on, with a draft, a popup and
-a toast. Headless: 390×844 to 390×300 with the
-composer focused. By hand: an Android phone (portrait and landscape) and the user's iPhone
-(Safari and the home-screen app).
+Built in step 1 (hiding `#bar`, the rooms bar, and the idle status line and capping the
+composer when the soft keyboard was open over a focused field) and **dropped by the user
+on 2026-11-30** after testing on the phones: hiding and showing the top bar twitched and
+felt laggy for only a few pixels, and landscape on iPhone in a browser tab has no room
+anyway. When the keyboard opens, the screen simply gets shorter as in 1.2.0 — nothing
+hides, nothing jumps.
 
 ### D5. The setting "Enter on phones" (approved; size S)
 
@@ -505,13 +449,12 @@ iPad open `https://hpfury.local:8443/matrix-rat/` on the local network, with the
 on the same origin; its certificate is from our own authority, restricted to that name and
 the machine's address, whose key was destroyed after issuing, and the port opens with the
 user's next system update on that machine. What only real Safari can prove happens there:
-the stricter policy without `style-src-attr 'unsafe-inline'` (candidate 1), the keyboard
-layout (A), pinch (candidate 3), HEIC and the real pictures. `twiggy` runs on the test
-machine, never on the server.
+the stricter policy without `style-src-attr 'unsafe-inline'` (candidate 1), pinch
+(candidate 3), HEIC and the real pictures. `twiggy` runs on the test machine, never on the
+server.
 
-1. **The keyboard layout and the setting "Enter on phones"** (A and D5; both change
-   `web/src/field.rs`, so one step). The user tries it on the local server as soon as it is
-   built, before the rest (D4).
+1. **The setting "Enter on phones"** (D5; A was built in step 1 and dropped on 2026-11-30,
+   leaving D5). The user tries it on the local server before the rest (D4).
 2. **The doctor's store sizes** (B4).
 3. **Room info: spaces and retention** (B3).
 4. **Image packs through the SDK** (B2; `im.ponies.*` kept, the limits and cleaning kept).
@@ -538,8 +481,6 @@ machine, never on the server.
 
 - **One thread.** `media_metrics` and picture decoding run where the screen is drawn; both
   are on demand and measured on the slowed phone before they stay.
-- **The keyboard layout** depends on two browsers that report the keyboard differently; it is
-  tested on a real iPhone and a real Android phone, not only headless.
 - **Real pictures:** a canvas left above a popup or pill that drew later; blocks showing
   through a sticker's transparent parts; the memory of the bitmaps on a phone, and a
   browser that decodes a large source at full size inside before it scales. The tests of

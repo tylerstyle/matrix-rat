@@ -194,15 +194,11 @@ no analytics, and nothing loaded from another origin.
   beside the box sends, keeping the keyboard open. Above the box, a key bar: `Paste · Esc
   Tab Ctrl Alt · ← ↑ ↓ → · ☰` (`☰` opens the command palette, from which every action is
   reachable). `Ctrl` and `Alt` toggle for the next key on a short tap, lock across keys on
-  a long-press (≥ 450 ms, shown inverted and underlined), and release on a tap. While the
-  keyboard is up over the message box, the top bar, the room bar and the idle status line
-  step aside (an update prompt, a note, a notice or an offline status keeps its row) and
-  the box is capped at two or three lines, so the last messages stay in view; on a very
-  short screen the box and `➤` are what is left. **Settings → Enter on phones** (`new
-  line`, the default, or `send`) makes the keyboard's Return send the message instead;
-  then a line break is `Alt` on the key bar before Return, or **Line break** in the
-  message box's menu. It changes nothing for a hardware keyboard, and the terminal app
-  has no such setting.
+  a long-press (≥ 450 ms, shown inverted and underlined), and release on a tap. **Settings
+  → Enter on phones** (`new line`, the default, or `send`) makes the keyboard's Return send
+  the message instead; then a line break is `Alt` on the key bar before Return, **Line
+  break** in the command palette (`☰`), or **Line break** in the message box's menu. It
+  changes nothing for a hardware keyboard, and the terminal app has no such setting.
 - **Notifications** while the page is open: Settings → Notifications → **Allow**. A tap on
   one brings the tab that has the session to the front, in that room. There is no push
   yet: a closed tab gets none, and Android may pause a tab in the background.

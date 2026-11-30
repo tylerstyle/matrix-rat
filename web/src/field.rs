@@ -42,10 +42,7 @@ pub const SOFT_KEYBOARD_SHRINK_PX: f64 = 120.0;
 pub struct HardwareKeyboard {
     seen: bool,
     soft_open: bool,
-    /// The width and the tallest height seen at it, for the orientation the page was in
-    /// last and the one before it (so turning the phone back and forth with the keyboard
-    /// open still finds the full height of each).
-    baselines: [Option<(f64, f64)>; 2],
+    full_height: f64,
     last_width: f64,
 }
 
@@ -61,13 +58,6 @@ impl HardwareKeyboard {
     /// since the last soft-keyboard shrink.
     pub const fn seen(self) -> bool {
         self.seen
-    }
-
-    /// Whether the last `visualViewport` sample was shrunk by a soft keyboard (at normal
-    /// zoom): the page's layout makes room for it once a field of ours has the focus
-    /// ([`soft_keyboard_active`]).
-    pub const fn soft_open(self) -> bool {
-        self.soft_open
     }
 
     /// Records a non-IME, non-Meta `keydown` from `route_field_key` in the composer.
@@ -86,33 +76,10 @@ impl HardwareKeyboard {
         }
     }
 
-    /// [`Self::observe_viewport_with_inner`] for a page whose layout height is the visual
-    /// viewport's.
-    #[cfg(test)]
+    /// Updates soft-keyboard visibility from a `visualViewport` sample (CSS pixels).
+    /// Resets [`Self::seen`] when the soft keyboard re-opens (a shrink transition from
+    /// unshrunk to shrunk by at least [`SOFT_KEYBOARD_SHRINK_PX`] at normal scale).
     pub fn observe_viewport(&mut self, width: f64, height: f64, scale: f64) {
-        self.observe_viewport_with_inner(width, height, height, scale);
-    }
-
-    /// Updates soft-keyboard visibility from a `visualViewport` sample (CSS pixels) and
-    /// the window's `innerHeight`. Resets [`Self::seen`] when the soft keyboard re-opens
-    /// (a shrink transition from unshrunk to shrunk by at least
-    /// [`SOFT_KEYBOARD_SHRINK_PX`] at normal scale).
-    ///
-    /// The full height of each orientation is the tallest of both heights seen at its
-    /// width: iOS shrinks only `visualViewport.height`, so even a page that loads or
-    /// turns with the keyboard open finds the full height in `innerHeight`; Android's
-    /// Chrome shrinks both (`interactive-widget=resizes-content`), so there the page
-    /// must have seen the orientation without the keyboard. A page that turns to an
-    /// orientation it has not seen while the keyboard was open takes the width it had
-    /// as the full height there (the phone is turned: its short side is the new full
-    /// height), and so still sees the keyboard.
-    pub fn observe_viewport_with_inner(
-        &mut self,
-        width: f64,
-        height: f64,
-        inner_height: f64,
-        scale: f64,
-    ) {
         if !width.is_finite()
             || !height.is_finite()
             || !scale.is_finite()
@@ -122,66 +89,21 @@ impl HardwareKeyboard {
         {
             return;
         }
-        let inner = if inner_height.is_finite() && inner_height > 0.0 {
-            inner_height
-        } else {
-            height
-        };
-        let reading = height.max(inner);
-        let known = self
-            .baselines
-            .iter()
-            .position(|slot| slot.is_some_and(|(w, _)| (w - width).abs() <= 1.0));
-        let baseline = if let Some(at) = known
-            && let Some((w, full)) = self.baselines[at]
-        {
-            let full = full.max(reading);
-            self.baselines[at] = Some((w, full));
-            if at != 0 {
-                self.baselines.swap(0, at);
-            }
-            full
-        } else {
-            let mut seeded = reading;
-            if self.soft_open
-                && self.last_width > 0.0
-                && self.last_width - height >= SOFT_KEYBOARD_SHRINK_PX
-            {
-                seeded = seeded.max(self.last_width);
-            }
-            self.baselines = [Some((width, seeded)), self.baselines[0]];
-            seeded
-        };
-        self.last_width = width;
-        let shrunk = (baseline - height) >= SOFT_KEYBOARD_SHRINK_PX;
+        if self.last_width == 0.0 || (width - self.last_width).abs() > 1.0 {
+            self.last_width = width;
+            self.full_height = height;
+            self.soft_open = false;
+            return;
+        }
+        if height > self.full_height {
+            self.full_height = height;
+        }
+        let shrunk = (self.full_height - height) >= SOFT_KEYBOARD_SHRINK_PX;
         if shrunk && !self.soft_open {
             self.seen = false;
         }
         self.soft_open = shrunk;
     }
-}
-
-/// Whether the phone's layout makes room for a soft keyboard (docs/WEB-PHASE-3.md, A): the
-/// pointer is coarse, the visual viewport is shrunk by a keyboard, and a field of ours has
-/// the focus (a page has a soft keyboard up only while one does; `blur` ends it at once,
-/// without waiting for the closing animation).
-pub const fn soft_keyboard_active(
-    coarse_pointer: bool,
-    soft_open: bool,
-    field_focused: bool,
-) -> bool {
-    coarse_pointer && soft_open && field_focused
-}
-
-/// Whether the top bar (`#bar`) is hidden: while the soft keyboard layout is on, unless
-/// the bar carries an update prompt or a note, which keep it (and the reload button
-/// reachable).
-pub const fn hide_top_bar(
-    soft_keyboard_active: bool,
-    bar_has_update: bool,
-    bar_has_note: bool,
-) -> bool {
-    soft_keyboard_active && !bar_has_update && !bar_has_note
 }
 
 /// `localStorage` key that overrides the native text field's presentation
@@ -1708,123 +1630,6 @@ mod tests {
             tap_text,
             true
         ));
-    }
-
-    // --- Phase 3, item A: the keyboard layout's detection ----------------------------
-
-    #[test]
-    fn soft_keyboard_is_seen_on_ios_shaped_samples_even_on_first_sight() {
-        // iOS shrinks only `visualViewport.height`; `innerHeight` stays the full height.
-        let mut hw = HardwareKeyboard::default();
-        hw.observe_viewport_with_inner(390.0, 844.0, 844.0, 1.0);
-        assert!(!hw.soft_open());
-        hw.observe_viewport_with_inner(390.0, 500.0, 844.0, 1.0);
-        assert!(hw.soft_open());
-        hw.observe_viewport_with_inner(390.0, 844.0, 844.0, 1.0);
-        assert!(!hw.soft_open());
-        // A page that loads (or reloads) with the keyboard already open: the first sample.
-        let mut fresh = HardwareKeyboard::default();
-        fresh.observe_viewport_with_inner(390.0, 500.0, 844.0, 1.0);
-        assert!(
-            fresh.soft_open(),
-            "innerHeight is the baseline from the start"
-        );
-    }
-
-    #[test]
-    fn soft_keyboard_is_seen_on_android_shaped_samples_after_a_full_sample() {
-        // Android's Chrome (`interactive-widget=resizes-content`) shrinks both heights.
-        let mut hw = HardwareKeyboard::default();
-        hw.observe_viewport_with_inner(390.0, 844.0, 844.0, 1.0);
-        hw.observe_viewport_with_inner(390.0, 520.0, 520.0, 1.0);
-        assert!(hw.soft_open());
-        hw.observe_viewport_with_inner(390.0, 844.0, 844.0, 1.0);
-        assert!(!hw.soft_open());
-        // A small shrink (the address bar) is not a keyboard.
-        hw.observe_viewport_with_inner(390.0, 790.0, 790.0, 1.0);
-        assert!(!hw.soft_open());
-    }
-
-    #[test]
-    fn turning_the_phone_with_the_keyboard_open_still_sees_it_on_both_shapes() {
-        // Android shape, the landscape orientation never seen before (a fresh baseline
-        // would be the shrunk height): the width it had is the full height here.
-        let mut android = HardwareKeyboard::default();
-        android.observe_viewport_with_inner(390.0, 844.0, 844.0, 1.0);
-        android.observe_viewport_with_inner(390.0, 500.0, 500.0, 1.0);
-        assert!(android.soft_open());
-        android.observe_viewport_with_inner(844.0, 190.0, 190.0, 1.0);
-        assert!(
-            android.soft_open(),
-            "rotated with the keyboard open (Android)"
-        );
-        // The keyboard goes: the full landscape height is learned, nothing stays open.
-        android.observe_viewport_with_inner(844.0, 390.0, 390.0, 1.0);
-        assert!(!android.soft_open());
-        // And turning back finds the portrait baseline kept from before.
-        android.observe_viewport_with_inner(390.0, 500.0, 500.0, 1.0);
-        assert!(android.soft_open(), "back in portrait with the keyboard up");
-        android.observe_viewport_with_inner(390.0, 844.0, 844.0, 1.0);
-        assert!(!android.soft_open());
-
-        // iOS shape: `innerHeight` carries each orientation's full height.
-        let mut ios = HardwareKeyboard::default();
-        ios.observe_viewport_with_inner(390.0, 844.0, 844.0, 1.0);
-        ios.observe_viewport_with_inner(390.0, 500.0, 844.0, 1.0);
-        assert!(ios.soft_open());
-        ios.observe_viewport_with_inner(844.0, 190.0, 390.0, 1.0);
-        assert!(ios.soft_open(), "rotated with the keyboard open (iOS)");
-        ios.observe_viewport_with_inner(844.0, 390.0, 390.0, 1.0);
-        assert!(!ios.soft_open());
-
-        // A landscape orientation seen before is simply remembered.
-        let mut seen = HardwareKeyboard::default();
-        seen.observe_viewport_with_inner(844.0, 390.0, 390.0, 1.0);
-        seen.observe_viewport_with_inner(390.0, 844.0, 844.0, 1.0);
-        seen.observe_viewport_with_inner(390.0, 500.0, 500.0, 1.0);
-        assert!(seen.soft_open());
-        seen.observe_viewport_with_inner(844.0, 200.0, 200.0, 1.0);
-        assert!(seen.soft_open(), "390 tall landscape is known");
-        // Turning with no keyboard open is not one.
-        let mut quiet = HardwareKeyboard::default();
-        quiet.observe_viewport_with_inner(390.0, 844.0, 844.0, 1.0);
-        quiet.observe_viewport_with_inner(844.0, 390.0, 390.0, 1.0);
-        assert!(!quiet.soft_open());
-    }
-
-    #[test]
-    fn a_pinch_zoomed_page_is_never_a_keyboard() {
-        let mut hw = HardwareKeyboard::default();
-        hw.observe_viewport_with_inner(390.0, 844.0, 844.0, 1.0);
-        // A zoomed photo: the visual viewport is small, the scale is not 1.
-        hw.observe_viewport_with_inner(390.0, 300.0, 844.0, 2.5);
-        assert!(!hw.soft_open());
-        hw.observe_viewport_with_inner(f64::NAN, 300.0, 844.0, 1.0);
-        hw.observe_viewport_with_inner(390.0, -1.0, 844.0, 1.0);
-        assert!(!hw.soft_open());
-    }
-
-    #[test]
-    fn the_layout_needs_a_coarse_pointer_and_a_focused_field_and_blur_ends_it() {
-        // A narrow desktop window never counts, whatever its height does.
-        assert!(!soft_keyboard_active(false, true, true));
-        // A soft keyboard with no field of ours focused is not one of ours.
-        assert!(!soft_keyboard_active(true, true, false));
-        assert!(!soft_keyboard_active(true, false, true));
-        assert!(soft_keyboard_active(true, true, true));
-        // Blur: the same shrunk viewport with the field no longer focused ends it at once.
-        let shrunk_still = true;
-        assert!(soft_keyboard_active(true, shrunk_still, true));
-        assert!(!soft_keyboard_active(true, shrunk_still, false));
-    }
-
-    #[test]
-    fn an_update_prompt_or_a_note_keeps_the_top_bar() {
-        assert!(!hide_top_bar(false, false, false));
-        assert!(hide_top_bar(true, false, false));
-        assert!(!hide_top_bar(true, true, false), "the update prompt stays");
-        assert!(!hide_top_bar(true, false, true), "a note stays");
-        assert!(!hide_top_bar(true, true, true));
     }
 
     // --- Phase 3, D5: "Enter on phones" ------------------------------------------------

@@ -19,7 +19,6 @@ use web_sys::{
     VisualViewport, Window,
 };
 
-use crate::field;
 use crate::page;
 use crate::viewport::{self, ViewportPin, VisualViewportMetrics};
 
@@ -40,66 +39,6 @@ pub(crate) fn set_text(id: &str, text: &str) {
     if let Some(element) = element(id) {
         element.set_text_content(Some(text));
     }
-    if id == "bar-note" {
-        // A note brings the top bar back while the keyboard layout hides it.
-        sync_kb_bar();
-    }
-}
-
-thread_local! {
-    /// The phone's keyboard layout is on (`Shell::sync_soft_keyboard`): the top bar is
-    /// hidden unless it carries an update prompt or a note.
-    static KB_ACTIVE: Cell<bool> = const { Cell::new(false) };
-}
-
-/// Turns the phone's keyboard layout on or off for the page: `body.mr-kb-open` hides the
-/// top bar (style.css), and the grid is measured again.
-pub(crate) fn set_kb_bar_active(active: bool) {
-    KB_ACTIVE.with(|kb| kb.set(active));
-    sync_kb_bar();
-}
-
-/// Puts the top bar and `body.mr-kb-open` right: hidden while the keyboard layout is on,
-/// unless the bar says something ([`field::hide_top_bar`]: an update prompt, a note).
-/// Only a change touches the page, and it asks ratzilla to measure `#term` again.
-pub(crate) fn sync_kb_bar() {
-    let has_update = element("bar-update").is_some_and(|el| !el.has_attribute("hidden"));
-    let has_note = element("bar-note")
-        .and_then(|el| el.text_content())
-        .is_some_and(|text| !text.is_empty());
-    let hide = field::hide_top_bar(KB_ACTIVE.with(Cell::get), has_update, has_note);
-    let Some(body) = document().and_then(|document| document.body()) else {
-        return;
-    };
-    let classes = body.class_list();
-    if classes.contains("mr-kb-open") == hide {
-        return;
-    }
-    let _ = if hide {
-        classes.add_1("mr-kb-open")
-    } else {
-        classes.remove_1("mr-kb-open")
-    };
-    defer_resize();
-}
-
-/// [`dispatch_resize`] as soon as the running listener has returned (a microtask, which
-/// runs before the next frame). The keyboard layout changes while a `resize` listener of
-/// ours is running, and a synchronous dispatch would call that listener's closure again
-/// from inside itself, which the browser glue refuses.
-fn defer_resize() {
-    wasm_bindgen_futures::spawn_local(async {
-        dispatch_resize();
-    });
-}
-
-/// `window.innerHeight`, the layout viewport's height (iOS does not shrink it for the
-/// keyboard); `0.0` if there is no window.
-pub(crate) fn inner_height() -> f64 {
-    window()
-        .and_then(|window| window.inner_height().ok())
-        .and_then(|height| height.as_f64())
-        .unwrap_or(0.0)
 }
 
 /// A line on the browser's console. Kinds of events only: never message text, names,

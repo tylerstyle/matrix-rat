@@ -189,11 +189,13 @@ version). What 1.2.0 was planned as, with the phone tests behind it, is kept in
 is to be built is in [`WEB-PHASE-3.md`](WEB-PHASE-3.md) (the decisions of
 2026-11-30 are in it: all its candidates are in 1.3.0, previews stay local).
 
-- **The phone version:** while the phone's keyboard is open, only the message field and the
-  last 2-3 messages above it, without the top bar or the room list (on the user's iPhone
-  only the field is left with the keyboard open: "You can't design away that iOS flaw").
-  And a setting for phones, "Enter on phones: new line (default) / send" (the user, 2026-11-30); the
-  terminal app is untouched.
+- **The phone version:** the keyboard-hiding compact layout (hiding the top bar, rooms bar,
+  and idle status line when the soft keyboard opens) was tried in step 1 and dropped on
+  2026-11-30 after phone testing: hiding and showing the top bar twitched and felt laggy
+  for only a few pixels, and landscape on iPhone in a browser tab has no room anyway; when
+  the keyboard opens, the screen simply shrinks as in 1.2.0. The setting for phones,
+  "Enter on phones: new line (default) / send" (the user, 2026-11-30), stays; the terminal
+  app is untouched.
 - **From matrix-sdk 0.20** (the user, 2026-11-27): image packs
   through the SDK (`image_packs()`, in place of our own loader) and "this pack in all rooms"
   (`set_image_pack_enabled_globally`); in room info the spaces a room belongs to
