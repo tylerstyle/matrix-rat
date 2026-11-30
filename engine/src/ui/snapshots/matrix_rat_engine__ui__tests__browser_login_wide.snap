@@ -1,0 +1,34 @@
+---
+source: engine/src/ui/mod.rs
+expression: wide_screen
+---
+"╭ 1 Rooms ────────── + ╮╭ 2 #rust ─────────────────────────────────────────────────────────────────╮"
+"│ Filter rooms…        ││                                                                          │"
+"│ ○ Unread  ○ People   ││─────────────────────────────── Yesterday ─────────────────────────────── │"
+"│ Favourites           ││● alice  21:40                                                            │"
+"│▌R  rust              ││  Has anyone tried the new event cache yet?                               │"
+"│ M  matrix-rat        ││                                                                          │"
+"│ People               ││● bob  21:44                                                              │"
+"│ B  bob          ╭ Log in to Matrix ────────────────────────────────────────────╮ht from disk.    │"
+"│ C  carol        │                                                              │                 │"
+"│ Rooms           │ Homeserver   matrix.org____________________________________  │deal for large   │"
+"│ D  design       │                                                              │everything from  │"
+"│ N  nixos        │ Username     ______________________________________________  │                 │"
+"│ O  off-topic    │                                                              │──────────────── │"
+"│                 │ Password     ______________________________________________  │                 │"
+"│                 │                                                              │                 │"
+"│                 │  Log in    Log in with browser                               │                 │"
+"│                 │                                                              │                 │"
+"│                 │ Use the browser login for matrix.org and other servers with  │d?               │"
+"│                 │ single sign-on.                                              │                 │"
+"│                 │                                                              │                 │"
+"│                 │  Paste text                                                  │                 │"
+"│                 ╰─────────────────────────────────── Tab next · Enter continue ╯                 │"
+"│                      ││                                                                          │"
+"│                      ││● dave  10:02                                                             │"
+"│                      ││  Shipping a TUI client on top of it this week 🐀                         │" Hidden by multi-width symbols: [(73, " ")]
+"│                      │╰ carol is typing… ────────────────────────────────────────────────────────╯"
+"│                      │╭ 3 Message ───────────────────────────────────────────────────────────────╮"
+"│                      ││ Type a message…                                                    📎 🙂 │" Hidden by multi-width symbols: [(94, " "), (97, " ")]
+"╰──────────────────────╯╰──────────────────────────────────────────────────────────────────────────╯"
+" ● demo data  Enter send  Shift-Enter line break  Ctrl-P palette  F1 help  F2 settings  F3 rat-dark "

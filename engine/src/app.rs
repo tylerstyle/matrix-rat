@@ -6035,7 +6035,28 @@ impl App {
                     Some(HitId::DetailsFlip) => self.flip_details(),
                     Some(HitId::DetailsCopy) => self.copy_details(),
                     Some(HitId::DoctorCopy) => self.copy_doctor(),
-                    Some(HitId::PasteText) => self.request_clipboard_paste(),
+                    Some(HitId::PasteText) => {
+                        if self.current_paste_target().is_none() {
+                            match &mut self.modal {
+                                Some(Modal::Login(form))
+                                    if form.busy.is_none()
+                                        && !matches!(
+                                            &form.reauth,
+                                            Some(r) if r.kind == crate::matrix::ReauthKind::Browser
+                                        ) =>
+                                {
+                                    form.focus_slot(2);
+                                    self.dirty = true;
+                                }
+                                Some(Modal::Verify(popup)) if popup.has_field(&self.verify) => {
+                                    popup.field_focused = true;
+                                    self.dirty = true;
+                                }
+                                _ => {}
+                            }
+                        }
+                        self.request_clipboard_paste();
+                    }
                     Some(HitId::Collect(what)) => self.collect_click(what),
                     Some(HitId::ThreadRow(index)) => self.activate_thread_row(index),
                     Some(HitId::ThreadsMore) => self.click_threads_more(),

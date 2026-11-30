@@ -1,0 +1,34 @@
+---
+source: engine/src/ui/mod.rs
+expression: wide_screen
+---
+"╭ 1 Rooms ────────── + ╮╭ 2 #rust ─────────────────────────────────────────────────────────────────╮"
+"│ Filter rooms…        ││                                                                          │"
+"│ ○ Unread  ○ People   ││─────────────────────────────── Yesterday ─────────────────────────────── │"
+"│ Favourites           ││● alice  21:40                                                            │"
+"│▌R  rust              ││  Has anyone tried the new event cache yet?                               │"
+"│ M  matrix-rat        ││                                                                          │"
+"│ People         ╭ Set up encryption ─────────────────────────────────────────────╮                │"
+"│ B  bob         │                                                                │t from disk.    │"
+"│ C  carol       │ Your account has no cross-signing keys yet. Create them now,   │                │"
+"│ Rooms          │ on this device?                                                │eal for large   │"
+"│ D  design      │                                                                │verything from  │"
+"│ N  nixos       │ They let your other devices, and the people you talk to,       │                │"
+"│ O  off-topic   │ confirm that this device is really yours. They are kept on     │─────────────── │"
+"│                │ this device, so set up recovery (in another app such as        │                │"
+"│                │ Element, for now) before you rely on them.                     │                │"
+"│                │                                                                │                │"
+"│                │ Your server asks for your account password to do this.         │                │"
+"│                │                                                                │?               │"
+"│                │ Password     ________________________________________________  │                │"
+"│                │                                                                │                │"
+"│                │  Set up    Close                                               │                │"
+"│                │                                                                │                │"
+"│                │  Paste text                                                    │                │"
+"│                ╰─────────────────────────── Tab move · Enter choose · Esc close ╯                │"
+"│                      ││  Shipping a TUI client on top of it this week 🐀                         │" Hidden by multi-width symbols: [(73, " ")]
+"│                      │╰ carol is typing… ────────────────────────────────────────────────────────╯"
+"│                      │╭ 3 Message ───────────────────────────────────────────────────────────────╮"
+"│                      ││ Type a message…                                                    📎 🙂 │" Hidden by multi-width symbols: [(94, " "), (97, " ")]
+"╰──────────────────────╯╰──────────────────────────────────────────────────────────────────────────╯"
+" ● demo data  Enter send  Shift-Enter line break  Ctrl-P palette  F1 help  F2 settings  F3 rat-dark "

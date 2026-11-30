@@ -256,6 +256,17 @@ pub(super) fn button(frame: &mut Frame, theme: &Theme, rect: Rect, label: &str, 
     frame.render_widget(Line::from(Span::styled(label.to_owned(), style)), rect);
 }
 
+pub(super) fn draw_paste_text(frame: &mut Frame, app: &mut App, row_rect: Rect) {
+    if row_rect.width == 0 || row_rect.height == 0 {
+        return;
+    }
+    const PASTE: &str = " Paste text ";
+    let w = (width(PASTE) as u16).min(row_rect.width);
+    let paste_rect = Rect::new(row_rect.x, row_rect.y, w, row_rect.height);
+    button(frame, &app.theme, paste_rect, PASTE, false);
+    app.hits.add(paste_rect, HitId::PasteText);
+}
+
 /// What the selected row does, for the bottom of the settings. In the browser the
 /// notifications row also says what the browser answered.
 fn settings_hint(app: &App, setting: Setting) -> &'static str {
@@ -1051,8 +1062,13 @@ fn login(frame: &mut Frame, app: &mut App, area: Rect, form: &mut LoginForm) {
     let wrapped_notes = wrap_lines(note_lines);
     let msg_rows =
         u16::try_from(wrapped_urgent.len().saturating_add(wrapped_notes.len())).unwrap_or(u16::MAX);
+    let show_paste = app.platform.is_browser()
+        && form.busy.is_none()
+        && !matches!(&form.reauth, Some(r) if r.kind == ReauthKind::Browser);
+    let paste_rows = u16::from(show_paste);
     let desired_h = msg_start_est
         .saturating_add(msg_rows)
+        .saturating_add(paste_rows)
         .saturating_add(2)
         .max(15);
     let Some(rect) = centered(area, 64, desired_h) else {
@@ -1096,7 +1112,11 @@ fn login(frame: &mut Frame, app: &mut App, area: Rect, form: &mut LoginForm) {
     let inner = popup(frame, app, area, rect, title, &footer);
     let busy = form.busy.is_some();
 
-    if inner.height < msg_start_est.saturating_add(msg_rows) {
+    if inner.height
+        < msg_start_est
+            .saturating_add(msg_rows)
+            .saturating_add(paste_rows)
+    {
         login_short(frame, app, inner, form, wrapped_urgent, wrapped_notes);
         return;
     }
@@ -1208,7 +1228,7 @@ fn login(frame: &mut Frame, app: &mut App, area: Rect, form: &mut LoginForm) {
 
     let theme = &app.theme;
 
-    let avail_msg = usize::from(inner.height.saturating_sub(msg_start));
+    let avail_msg = usize::from(inner.height.saturating_sub(msg_start + paste_rows));
     for (i, (line, role)) in wrapped_urgent
         .into_iter()
         .chain(wrapped_notes)
@@ -1219,6 +1239,9 @@ fn login(frame: &mut Frame, app: &mut App, area: Rect, form: &mut LoginForm) {
             Line::from(Span::styled(line, theme.style(role))),
             row(inner, msg_start + i as u16),
         );
+    }
+    if show_paste && inner.height > msg_start {
+        draw_paste_text(frame, app, row(inner, inner.height - 1));
     }
     if let Some(cursor) = cursor {
         frame.set_cursor_position(cursor);
@@ -1262,6 +1285,9 @@ fn login_short(
     type LoginBtn = (&'static str, usize, Action);
 
     let busy = form.busy.is_some();
+    let show_paste = app.platform.is_browser()
+        && !busy
+        && !matches!(&form.reauth, Some(r) if r.kind == ReauthKind::Browser);
     let (fields, primary, secondary): (Vec<FieldSlot>, LoginBtn, Option<LoginBtn>) =
         if let Some(reauth) = &form.reauth {
             match reauth.kind {
@@ -1376,11 +1402,17 @@ fn login_short(
         }
     }
 
-    // 7. Muted notes if room remains.
+    // 7. Browser-only "Paste text" row if room remains after fields, errors, and buttons.
+    let show_paste_row = show_paste && rem > 0;
+    if show_paste_row {
+        rem -= 1;
+    }
+
+    // 8. Muted notes if room remains.
     let show_notes = wrapped_notes.len().min(rem);
     rem -= show_notes;
 
-    // 8. Optional blank breathing rows from any remaining slack.
+    // 9. Optional blank breathing rows from any remaining slack.
     let has_fields = show_field.iter().any(|&b| b);
     let has_buttons = show_primary || show_secondary;
     let has_msg = show_urgent + show_notes > 0;
@@ -1488,12 +1520,17 @@ fn login_short(
 
     y += gap_bm as u16;
     let theme = &app.theme;
+    let msg_limit = if show_paste_row {
+        inner.height.saturating_sub(1)
+    } else {
+        inner.height
+    };
     for (line, role) in wrapped_urgent
         .into_iter()
         .take(show_urgent)
         .chain(wrapped_notes.into_iter().take(show_notes))
     {
-        if y >= inner.height {
+        if y >= msg_limit {
             break;
         }
         frame.render_widget(
@@ -1501,6 +1538,9 @@ fn login_short(
             row(inner, y),
         );
         y += 1;
+    }
+    if show_paste_row {
+        draw_paste_text(frame, app, row(inner, inner.height - 1));
     }
     if let Some(cursor) = cursor {
         frame.set_cursor_position(cursor);
@@ -1609,12 +1649,7 @@ fn recovery(frame: &mut Frame, app: &mut App, area: Rect, form: &mut RecoveryFor
         ),
     );
     if let Some(py) = paste_y {
-        const PASTE: &str = " Paste text ";
-        let paste_row = row(inner, py);
-        let w = (width(PASTE) as u16).min(paste_row.width);
-        let paste_rect = Rect::new(paste_row.x, paste_row.y, w, paste_row.height);
-        button(frame, theme, paste_rect, PASTE, false);
-        app.hits.add(paste_rect, HitId::PasteText);
+        draw_paste_text(frame, app, row(inner, py));
     }
     if let Some(cursor) = cursor {
         frame.set_cursor_position(cursor);

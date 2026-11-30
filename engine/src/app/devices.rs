@@ -722,6 +722,13 @@ impl App {
                         rename.error = None;
                     }
                 }
+                SessionStage::SignOut(sign_out) if sign_out.typing() => {
+                    if let Some(password) = &mut sign_out.password
+                        && password.paste(first_line).changed()
+                    {
+                        sign_out.error = None;
+                    }
+                }
                 SessionStage::List | SessionStage::Rename(_) | SessionStage::SignOut(_) => {}
             },
             Some(Modal::Keys(popup)) => match &mut popup.stage {

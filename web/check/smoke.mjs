@@ -352,7 +352,8 @@ class Page {
   // The grid's size and how it sits in #term.
   geometry() {
     return this.eval(`(() => { const g = ${GRID}; const t = document.getElementById('term').getBoundingClientRect();
-      const bar = document.getElementById('bar').getBoundingClientRect();
+      const barEl = document.getElementById('bar');
+      const bar = barEl.getBoundingClientRect();
       const body = document.body.getBoundingClientRect();
       const fld = document.getElementById('field');
       const fldVisible = !!fld && !fld.hidden;
@@ -363,8 +364,9 @@ class Page {
       return { rows: g ? g.children.length : 0, columns: row ? row.children.length : 0,
         cellW: cell?.width ?? 0, cellH: cell?.height ?? 0, lastBottom: last?.bottom ?? 0,
         rowRight: row ? row.lastElementChild.getBoundingClientRect().right : 0,
-        term: { top: t.top, bottom: t.bottom, left: t.left, right: t.right }, barBottom: bar.bottom,
-        bodyBottom: body.bottom,
+        term: { top: t.top, bottom: t.bottom, left: t.left, right: t.right },
+        barBottom: bar.bottom, barHeight: bar.height, barHidden: barEl.hidden === true,
+        bodyTop: body.top, bodyBottom: body.bottom,
         hasHtmlKeybar: document.getElementById('keybar') !== null,
         field: fldRect ? { top: fldRect.top, bottom: fldRect.bottom, left: fldRect.left,
           width: fldRect.width, height: fldRect.height, overlay: fldOverlay } : null }; })()`);
@@ -780,10 +782,11 @@ class Page {
   }
 }
 
-// The grid fills #term: it starts at #term's corner, under the bar, and less than a cell
+// The grid fills #term: it starts at body's top (#bar is hidden), and less than a cell
 // is left over at the right and the bottom.
 function fits(g) {
-  return g.rows > 0 && g.columns > 0 && Math.abs(g.term.top - g.barBottom) < 0.5 &&
+  return g.rows > 0 && g.columns > 0 && g.barHidden === true &&
+    Math.abs(g.barHeight) < 0.5 && Math.abs(g.term.top - g.bodyTop) < 0.5 &&
     g.lastBottom <= g.term.bottom + 0.5 && g.term.bottom - g.lastBottom < g.cellH &&
     g.rowRight <= g.term.right + 0.5 && g.term.right - g.rowRight < g.cellW;
 }
@@ -804,9 +807,13 @@ if (part("plain")) {
   ok("without ?demo: the login screen", login);
   const text = await page.text();
   ok("the login screen offers the browser login on a loopback address", text.includes("Log in with browser"));
+  ok("the browser login screen shows Paste text", text.includes("Paste text") && (await page.find("Paste text")) !== null);
   ok("without ?demo: no overlay", !(await page.overlay()).shown);
+  const plainG = await page.geometry();
   const bar = await page.bar();
-  ok("the top bar names the version", /^matrix-rat \d+\.\d+\.\d+$/.test(bar), bar);
+  ok("while running, #bar is hidden and #term starts at top 0 (bar version kept for stopped mode)",
+    plainG.barHidden && plainG.term.top === 0 && /^matrix-rat \d+\.\d+\.\d+$/.test(bar),
+    `top=${plainG.term.top}, hidden=${plainG.barHidden}, bar=${bar}`);
   const kept = await page.eval(KEPT);
   ok("nothing is kept before a login", !kept.record && !kept.passphrase && !kept.pending);
   await page.screenshot("1-login.png");
@@ -984,9 +991,9 @@ if (part("demo")) {
   const page = await Page.open("demo", demoUrl);
   const drawn = await page.waitText("Rooms");
   const g = await page.geometry();
-  ok("?demo: the grid is drawn and fills #term", drawn && fits(g), sizeNote(g));
+  ok("?demo: the grid is drawn and fills #term with #bar hidden", drawn && fits(g), sizeNote(g));
   const bar = await page.bar();
-  ok("?demo: the top bar names the version", /^matrix-rat \d+\.\d+\.\d+$/.test(bar), bar);
+  ok("?demo: #bar is hidden while running (version kept in DOM)", g.barHidden && /^matrix-rat \d+\.\d+\.\d+$/.test(bar), bar);
   const overlay = await page.overlay();
   ok("?demo: no overlay", !overlay.shown);
   const desktopBar = await page.keybarState();
@@ -1039,6 +1046,7 @@ if (part("demo")) {
   const helpText = await page.text();
   const hidden = ["Ctrl-Q", "Suspend to the shell", "Search all rooms"].filter((h) => helpText.includes(h));
   ok("the help lists no action the browser hides", help && hidden.length === 0, hidden.join(", ") || "none listed");
+  ok("Help shows matrix-rat version on its top border", /matrix-rat \d+\.\d+\.\d+/.test(helpText));
   await page.screenshot("3-help.png");
   await page.key("Escape", "Escape", 27);
   ok("Escape closes it", await page.waitGone("This help"));
@@ -2828,16 +2836,20 @@ if (part("kb")) {
   await sleep(250);
   const shortBar = await kb.eval(`(() => {
     const b = document.getElementById('bar');
+    const t = document.getElementById('term');
     return { kbClass: document.body.classList.contains('mr-kb-open'),
-      height: b ? b.getBoundingClientRect().height : 0 };
+      hidden: b?.hidden === true,
+      height: b ? b.getBoundingClientRect().height : 0,
+      termTop: t ? t.getBoundingClientRect().top : -1 };
   })()`);
   const shortText = await kb.text();
   const shortLines = shortText.split("\n");
   const hasRoomsBar = (shortLines[0] ?? "").includes("Rooms");
   const hasStatusLine = /demo data|Enter on phones|rat-dark/.test(shortLines[shortLines.length - 1] ?? "");
-  ok("short phone viewport (384x446) keeps the top bar, rooms bar, and status line as in 1.2.0 (item A reverted)",
-    !shortBar.kbClass && shortBar.height > 0 && hasRoomsBar && hasStatusLine,
-    `kbClass=${shortBar.kbClass}, barHeight=${shortBar.height}, roomsBar=${hasRoomsBar}, statusLine=${hasStatusLine}`);
+  ok("short phone viewport (384x446) hides #bar and keeps rooms bar and status line",
+    !shortBar.kbClass && shortBar.hidden && shortBar.height === 0 && shortBar.termTop === 0 &&
+      hasRoomsBar && hasStatusLine,
+    `kbClass=${shortBar.kbClass}, barHidden=${shortBar.hidden}, barHeight=${shortBar.height}, termTop=${shortBar.termTop}, roomsBar=${hasRoomsBar}, statusLine=${hasStatusLine}`);
 
   // O3: "Line break" in the palette, with the keyboard up: it goes in at the caret, the
   // keyboard stays up and the field keeps its focus (typed, and tapped without typing).
@@ -3269,7 +3281,7 @@ if (part("scheme")) {
     lightGrid === "rgb(244, 241, 234)" && lightChrome.body === "rgb(244, 241, 234)" &&
     lightChrome.bar === "rgb(233, 229, 218)" &&
     lightKb.visible && lightKb.aboveComposer &&
-    lightChrome.metaLight === "#e9e5da" && lightChrome.metaDark === "#e9e5da",
+    lightChrome.metaLight === "#f4f1ea" && lightChrome.metaDark === "#f4f1ea",
     `grid=${lightGrid}, bar=${lightChrome.bar}, kbEsc=${lightKb.esc?.bg}, meta=${lightChrome.metaLight}`);
   await frame.screenshot("8b-rat-light-phone.png");
 
@@ -3285,7 +3297,7 @@ if (part("scheme")) {
     darkGrid === "rgb(22, 22, 29)" && darkChrome.body === "rgb(22, 22, 29)" &&
     darkChrome.bar === "rgb(31, 31, 40)" &&
     darkKb.visible && darkKb.esc?.bg !== lightKb.esc?.bg &&
-    darkChrome.metaDark === "#1f1f28" && darkChrome.metaLight === "#1f1f28",
+    darkChrome.metaDark === "#16161d" && darkChrome.metaLight === "#16161d",
     `grid=${darkGrid}, bar=${darkChrome.bar}, kbEsc=${darkKb.esc?.bg}, meta=${darkChrome.metaDark}`);
 
   // Restored S4 case: visible #field bar (mr.text_field=always) follows theme colours for
@@ -5100,17 +5112,21 @@ if (sessionUrl && part("session")) {
   // and offers "Use here"; taking over stops the first page, which says so.
   const second = await Page.open("second", sessionUrl, 1280, 800, "dark", page.context);
   const elsewhere = await second.waitOverlay((o) => o.shown && o.button !== null, "Use here");
-  ok("a second page says matrix-rat is open elsewhere and offers Use here, running nothing",
+  const elsewhereBarShown = await second.eval("!document.getElementById('bar').hidden && document.getElementById('bar').getBoundingClientRect().height > 0");
+  ok("a second page says matrix-rat is open elsewhere and offers Use here, running nothing (with #bar visible)",
     !!elsewhere?.shown && elsewhere.text.includes("open in another tab or window") &&
-    elsewhere.button === "Use here" && !elsewhere.grid, elsewhere?.text ?? "no overlay");
+    elsewhere.button === "Use here" && !elsewhere.grid && elsewhereBarShown, elsewhere?.text ?? "no overlay");
   await second.screenshot("10-elsewhere.png");
   await second.clickOverlayButton();
   const tookOver = await second.waitFor(synced, "the session in the second page", 60000);
-  ok("Use here: the second page runs the session", tookOver && !(await second.overlay()).shown);
+  const tookOverBarHidden = await second.eval("document.getElementById('bar').hidden === true");
+  ok("Use here: the second page runs the session (#bar hides again)",
+    tookOver && !(await second.overlay()).shown && tookOverBarHidden);
   const stopped = await page.waitOverlay((o) => o.shown, "the first page's stop");
-  ok("the first page stopped and says so, with Reload",
+  const stoppedBarShown = await page.eval("!document.getElementById('bar').hidden && document.getElementById('bar').getBoundingClientRect().height > 0");
+  ok("the first page stopped and says so, with Reload and #bar visible",
     !!stopped?.shown && stopped.text.includes("this page stopped") && stopped.linkText === "Reload" &&
-    stopped.button === null, stopped?.text ?? "no overlay");
+    stopped.button === null && stoppedBarShown, stopped?.text ?? "no overlay");
   const moved = await second.eval(read);
   if (moved.r?.tokens) secret(moved.r.tokens.access, moved.r.tokens.refresh);
   ok("the session went over as it was: the same device, stores and passphrase",
@@ -7689,61 +7705,86 @@ if (part("worker")) {
     } finally {
       await server("__release_wasm");
     }
-    ok("a page that starts while the next build is still installing does not offer it yet",
-      installing?.installing !== null && !installing.waiting && midBar?.button === null,
-      JSON.stringify(installing));
+    const statusOffer = async (tab) => tab.eval(`(() => {
+      const g = ${GRID}; if (!g || g.children.length === 0) return { text: '', reload: null };
+      const last = g.children[g.children.length - 1];
+      const cells = [...last.children];
+      const text = cells.map((s) => s.textContent || ' ').join('');
+      const idx = text.indexOf(' Reload ');
+      let reload = null;
+      if (idx >= 0) {
+        const first = cells[idx].getBoundingClientRect();
+        const end = cells[idx + ' Reload '.length - 1].getBoundingClientRect();
+        const cx = (first.left + end.right) / 2;
+        const cy = (first.top + first.bottom) / 2;
+        const hit = document.elementFromPoint(cx, cy);
+        reload = {
+          left: first.left,
+          right: end.right,
+          width: innerWidth,
+          hittable: !!hit && document.getElementById('term')?.contains(hit) === true,
+        };
+      }
+      const barEl = document.getElementById('bar');
+      return {
+        text,
+        hasOffer: text.includes('Update available') && idx >= 0,
+        reload,
+        barHidden: barEl?.hidden === true,
+        barHeight: barEl?.getBoundingClientRect().height ?? -1,
+      };
+    })()`);
     const offered = async (tab) => {
+      let state = await statusOffer(tab);
       let bar = await tab.update();
-      for (let i = 0; i < 300 && bar.button === null; i++) {
+      for (let i = 0; i < 300 && (!state.hasOffer || bar.button === null); i++) {
         await sleep(100);
+        state = await statusOffer(tab);
         bar = await tab.update();
       }
-      return bar;
+      return { ...state, bar };
     };
+    const midStatus = await statusOffer(page);
+    ok("a page that starts while the next build is still installing does not offer it yet",
+      installing?.installing !== null && !installing.waiting && midBar?.button === null && !midStatus.hasOffer,
+      JSON.stringify(installing));
     const offer = await offered(page);
-    if (offer.button === null) {
+    if (!offer.hasOffer) {
       info(`registration: ${JSON.stringify(await page.eval(REGISTRATION))}`);
       info(`asked of the server since the swap: ${(await server("__requests")).join(" ")}`);
       info(`the worker's versions: ${workerLog.join("; ")}`);
     }
-    ok("the next build's worker installs and waits, and the bar offers it once it has installed (both tabs drawn)",
-      offer.shown && offer.text === "Update available, reload?" && offer.button === "Reload" &&
-        offer.version === barText(built) && drawn.every(Boolean),
-      `${offer.version} | ${offer.text} [${offer.button}]`);
+    ok("the next build's worker installs and waits, and the engine status line offers it with #bar hidden (both tabs drawn)",
+      offer.hasOffer && offer.barHidden && offer.barHeight === 0 &&
+        offer.bar.version === barText(built) && drawn.every(Boolean),
+      `${offer.bar.version} | ${offer.text.trim()}`);
     // Without an offer the rest cannot be checked.
-    if (offer.button !== null) {
+    if (offer.hasOffer) {
       await page.screenshot("10-update-offered.png");
-      // On a phone: a finger as the pointer, 360 px wide. The version gives way; the prompt
-      // and its button stay whole, in a taller bar and a button that can be tapped; the
-      // note's gap is gone (it has no text).
+      // On a phone: 360 px wide. #bar stays hidden, grid fits from top 0, and the
+      // status-line Update available + Reload pill fit inside 360 px and are hittable.
       await page.cmd("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 5 });
       await page.cmd("Emulation.setDeviceMetricsOverride", { width: 360, height: 640, deviceScaleFactor: 1, mobile: true });
       await sleep(500);
-      const narrow = await page.eval(`(() => { const b = document.getElementById('bar-reload').getBoundingClientRect();
-        const t = document.getElementById('bar-update-text').getBoundingClientRect();
-        const bar = document.getElementById('bar').getBoundingClientRect();
-        const hit = document.elementFromPoint(b.left + b.width / 2, b.top + b.height / 2);
-        return { left: t.left, right: b.right, width: innerWidth, height: b.height, bar: bar.height,
-          coarse: matchMedia('(pointer: coarse)').matches,
-          note: getComputedStyle(document.getElementById('bar-note')).display, hit: hit?.id ?? null }; })()`);
       const phone = await page.waitGeometry(fits);
-      ok("on a phone's width the prompt and its button fit in the bar, and the button can be tapped",
-        narrow.left >= 0 && narrow.right <= narrow.width && narrow.coarse === true &&
-          Math.abs(narrow.bar - 32) < 0.5 && narrow.height >= 28 && narrow.note === "none" &&
-          narrow.hit === "bar-reload" && fits(phone), JSON.stringify(narrow));
+      const narrow = await statusOffer(page);
+      ok("on a 360 px phone viewport #bar stays hidden, the grid fits, and the status-line Reload pill fits and is hittable",
+        narrow.barHidden && narrow.barHeight === 0 && fits(phone) &&
+          narrow.hasOffer && narrow.reload !== null &&
+          narrow.reload.left >= 0 && narrow.reload.right <= narrow.reload.width && narrow.reload.hittable,
+        JSON.stringify(narrow));
       await page.screenshot("10-update-phone.png");
       await page.cmd("Emulation.setTouchEmulationEnabled", { enabled: false });
       await page.size(1280, 800);
       await sleep(500);
-      const desktop = await page.eval(`({ bar: document.getElementById('bar').getBoundingClientRect().height,
-        button: document.getElementById('bar-reload').getBoundingClientRect().height,
-        coarse: matchMedia('(pointer: coarse)').matches })`);
-      ok("on a desktop the bar stays 20 px and the button 16 px",
-        desktop.coarse === false && Math.abs(desktop.bar - 20) < 0.5 && Math.abs(desktop.button - 16) < 0.5,
-        JSON.stringify(desktop));
+      const desktop = await page.waitGeometry(fits);
+      ok("back on desktop #bar stays hidden and the grid fills from top 0",
+        desktop.barHidden && desktop.barHeight === 0 && desktop.term.top === 0 && fits(desktop),
+        sizeNote(desktop));
       const secondOffer = await offered(second);
-      ok("the other tab offers it too", secondOffer.button === "Reload" && secondOffer.version === barText(built),
-        `${secondOffer.version} | ${secondOffer.text}`);
+      ok("the other tab offers it in its status line too",
+        secondOffer.hasOffer && secondOffer.barHidden && secondOffer.bar.version === barText(built),
+        `${secondOffer.bar.version} | ${secondOffer.text.trim()}`);
       kept = await page.eval(CACHES);
       ok("while it waits, both builds are kept", same(Object.keys(kept).sort(), [prefix + built.build, prefix + nextBuilt.build].sort()) &&
         same(kept[prefix + nextBuilt.build], addresses(nextBuilt)),
@@ -7756,27 +7797,17 @@ if (part("worker")) {
       const still = await offered(page);
       const waiting = (await page.eval(REGISTRATION))?.waiting === true;
       ok("the new build never takes over by itself: loaded again, the page runs the first build and offers the next",
-        stillDrawn && still.version === barText(built) && still.button === "Reload" && waiting,
-        `${still.version} | waiting: ${waiting}`);
+        stillDrawn && still.hasOffer && still.bar.version === barText(built) && waiting,
+        `${still.bar.version} | waiting: ${waiting}`);
 
-      // Keys on the focused Reload button are the button's, not the app's: Escape only
-      // lets go of it (the help behind stays), and Enter presses it.
-      await page.key("F1", "F1", 112);
-      const helpOpen = await page.waitText("This help");
-      await page.eval("document.getElementById('bar-reload').focus()");
-      await page.key("Escape", "Escape", 27);
-      await sleep(300);
-      const blurred = await page.eval("document.activeElement?.id !== 'bar-reload'");
-      const helpStays = (await page.text()).includes("This help");
-      ok("Escape on the focused Reload button lets go of it and does not reach the app",
-        helpOpen && blurred === true && helpStays, `blurred: ${blurred}, the help stays: ${helpStays}`);
-      await page.key("Escape", "Escape", 27);
-      await page.waitGone("This help");
-
-      // Reload, in the bar, from the keyboard: the page loads again in the next build, and
-      // so does the other tab.
-      await page.eval("document.getElementById('bar-reload').focus()");
-      await page.key("Enter", "Enter", 13, 0, "\r");
+      // Reload from the keyboard via Command Palette (Ctrl-P -> "reload" -> Enter):
+      // activates Build 2 and reloads both tabs so Help shows Build 2's version.
+      await page.key("p", "KeyP", 80, 2);
+      await page.waitText("Command palette");
+      await page.type("reload");
+      const reloadChoice = await page.waitText("Reload for new build");
+      ok("Command Palette offers 'Reload for new build' while an update is waiting", reloadChoice);
+      await page.key("Enter", "Enter", 13);
       const updated = async (tab) => {
         let bar = null;
         for (let i = 0; i < 300 && bar?.version !== barText(nextBuilt); i++) {
@@ -7787,11 +7818,22 @@ if (part("worker")) {
       };
       const after = await updated(page);
       const afterDrawn = await page.waitText("Rooms");
-      ok("Reload brings the next build: the bar's version changes, the prompt is gone",
-        after.version === barText(nextBuilt) && !after.shown && afterDrawn, `${offer.version} -> ${after.version}`);
+      const afterStatus = await statusOffer(page);
+      await page.key("F1", "F1", 112);
+      const nextHelp = await page.waitText(barText(nextBuilt));
+      await page.key("Escape", "Escape", 27);
+      await page.waitGone("This help");
+      ok("Reload brings the next build: Help shows Build 2's version and the status-line offer is gone",
+        after.version === barText(nextBuilt) && !after.shown && !afterStatus.hasOffer &&
+          afterStatus.barHidden && afterDrawn && nextHelp,
+        `${offer.bar.version} -> ${after.version}`);
       await page.screenshot("11-updated.png");
       const secondAfter = await updated(second);
-      ok("the other tab follows: it loads again in the next build", secondAfter.version === barText(nextBuilt) && !secondAfter.shown,
+      const secondAfterDrawn = await second.waitText("Rooms");
+      const secondAfterStatus = await statusOffer(second);
+      ok("the other tab follows: it loads again in the next build and its offer is gone",
+        secondAfter.version === barText(nextBuilt) && !secondAfter.shown &&
+          !secondAfterStatus.hasOffer && secondAfterDrawn,
         secondAfter.version);
       kept = await page.eval(CACHES);
       ok("the first build's cache is gone", same(Object.keys(kept), [prefix + nextBuilt.build]) &&
