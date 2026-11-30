@@ -6133,9 +6133,7 @@ impl App {
                 {
                     form.focus_slot(slot);
                     if let Some(field) = form.field_at_mut(slot) {
-                        if let Some(col) = rel_col {
-                            field.place(col, slot == 2);
-                        }
+                        field.place_at(rel_col, slot == 2);
                     }
                 }
             }
@@ -6143,47 +6141,35 @@ impl App {
                 if let Some(Modal::Recovery(form)) = &mut self.modal
                     && !form.busy
                 {
-                    if let Some(col) = rel_col {
-                        form.key.place(col, false);
-                    }
+                    form.key.place_at(rel_col, false);
                 }
             }
             InputTarget::DownloadDir => {
                 if let Some(Modal::Settings(menu)) = &mut self.modal
                     && let Some(text) = &mut menu.editing
                 {
-                    if let Some(col) = rel_col {
-                        text.place(col, false);
-                    }
+                    text.place_at(rel_col, false);
                 }
             }
             InputTarget::EmojiQuery => {
                 if let Some(Modal::Emoji(picker)) = &mut self.modal {
-                    if let Some(col) = rel_col {
-                        picker.query.place(col, false);
-                    }
+                    picker.query.place_at(rel_col, false);
                     picker.goal = None;
                 }
             }
             InputTarget::PaletteQuery => {
                 if let Some(Modal::Palette(palette)) = &mut self.modal {
-                    if let Some(col) = rel_col {
-                        palette.query.place(col, false);
-                    }
+                    palette.query.place_at(rel_col, false);
                 }
             }
             InputTarget::SearchQuery => {
                 if let Some(Modal::Search(bar)) = &mut self.modal {
-                    if let Some(col) = rel_col {
-                        bar.query.place(col, false);
-                    }
+                    bar.query.place_at(rel_col, false);
                 }
             }
             InputTarget::GlobalSearchQuery => {
                 if let Some(Modal::GlobalSearch(search)) = &mut self.modal {
-                    if let Some(col) = rel_col {
-                        search.query.place(col, false);
-                    }
+                    search.query.place_at(rel_col, false);
                 }
             }
             InputTarget::NewField(slot) => {
@@ -6194,9 +6180,7 @@ impl App {
                         popup.focus = slot;
                     }
                     if let Some(field) = popup.field_at_mut(slot) {
-                        if let Some(col) = rel_col {
-                            field.place(col, false);
-                        }
+                        field.place_at(rel_col, false);
                     }
                 }
             }
@@ -6206,9 +6190,7 @@ impl App {
                     && let Some((editing_row, text)) = &mut popup.editing
                     && *editing_row == row
                 {
-                    if let Some(col) = rel_col {
-                        text.place(col, false);
-                    }
+                    text.place_at(rel_col, false);
                 }
             }
             InputTarget::InfoFilter => {
@@ -6216,24 +6198,18 @@ impl App {
                     && popup.busy.is_none()
                     && popup.editing.is_none()
                 {
-                    if let Some(col) = rel_col {
-                        popup.filter.place(col, false);
-                    }
+                    popup.filter.place_at(rel_col, false);
                 }
             }
             InputTarget::BanReason => match &mut self.modal {
                 Some(Modal::RoomInfo(popup)) => {
                     if let Some(prompt) = &mut popup.ban_prompt {
-                        if let Some(col) = rel_col {
-                            prompt.reason.place(col, false);
-                        }
+                        prompt.reason.place_at(rel_col, false);
                     }
                 }
                 Some(Modal::UserInfo(popup)) => {
                     if let Some(prompt) = &mut popup.ban_prompt {
-                        if let Some(col) = rel_col {
-                            prompt.reason.place(col, false);
-                        }
+                        prompt.reason.place_at(rel_col, false);
                     }
                 }
                 _ => {}
@@ -6245,40 +6221,30 @@ impl App {
                 {
                     popup.field_focused = true;
                     popup.focus = None;
-                    if let Some(col) = rel_col {
-                        password.place(col, true);
-                    }
+                    password.place_at(rel_col, true);
                 }
             }
             InputTarget::IgnoredFilter => {
                 if let Some(Modal::IgnoredUsers(popup)) = &mut self.modal {
-                    if let Some(col) = rel_col {
-                        popup.filter.place(col, false);
-                    }
+                    popup.filter.place_at(rel_col, false);
                 }
             }
             InputTarget::StickerFilter => {
                 if let Some(Modal::Stickers(picker)) = &mut self.modal {
-                    if let Some(col) = rel_col {
-                        picker.filter.place(col, false);
-                    }
+                    picker.filter.place_at(rel_col, false);
                 }
             }
             InputTarget::ThreadsFilter => self.click_threads_filter(rel_col),
             InputTarget::ReportReason => {
                 if let Some(Modal::Report(form)) = &mut self.modal {
                     form.focus = ReportForm::REASON;
-                    if let Some(col) = rel_col {
-                        form.reason.place(col, false);
-                    }
+                    form.reason.place_at(rel_col, false);
                 }
             }
             InputTarget::PollQuestion => {
                 if let Some(Modal::PollForm(form)) = &mut self.modal {
                     form.focus = 0;
-                    if let Some(col) = rel_col {
-                        form.question.place(col, false);
-                    }
+                    form.question.place_at(rel_col, false);
                 }
             }
             InputTarget::PollAnswer(i) => {
@@ -6286,17 +6252,13 @@ impl App {
                     && i < form.answers.len()
                 {
                     form.focus = 1 + i;
-                    if let Some(col) = rel_col {
-                        form.answers[i].place(col, false);
-                    }
+                    form.answers[i].place_at(rel_col, false);
                 }
             }
             InputTarget::ReasonConfirm => {
                 if let Some(Modal::ReasonConfirm(popup)) = &mut self.modal {
                     popup.focus_reason();
-                    if let Some(col) = rel_col {
-                        popup.reason.place(col, false);
-                    }
+                    popup.reason.place_at(rel_col, false);
                 }
             }
             InputTarget::OwnProfileName => {
@@ -6304,9 +6266,7 @@ impl App {
                     && popup.busy.is_none()
                 {
                     popup.set_focus(crate::people::OwnProfilePopup::NAME_INPUT);
-                    if let Some(col) = rel_col {
-                        popup.display_name.place(col, false);
-                    }
+                    popup.display_name.place_at(rel_col, false);
                 }
             }
             InputTarget::OwnProfileAvatar => {
@@ -6314,9 +6274,7 @@ impl App {
                     && popup.busy.is_none()
                 {
                     popup.set_focus(crate::people::OwnProfilePopup::AVATAR_PATH);
-                    if let Some(col) = rel_col {
-                        popup.avatar_path.place(col, false);
-                    }
+                    popup.avatar_path.place_at(rel_col, false);
                     // In the browser the field is the file picker's.
                     if self.platform.is_browser() {
                         self.pick_files(true, false);
@@ -6333,9 +6291,7 @@ impl App {
                     }) = &mut info.setting_view
                 {
                     *focus = 0;
-                    if let Some(col) = rel_col {
-                        confirm.place(col, false);
-                    }
+                    confirm.place_at(rel_col, false);
                 }
             }
             InputTarget::RoomSettingAvatar => {
@@ -6345,9 +6301,7 @@ impl App {
                         &mut info.setting_view
                 {
                     *focus = 0;
-                    if let Some(col) = rel_col {
-                        path.place(col, false);
-                    }
+                    path.place_at(rel_col, false);
                     // In the browser the field is the file picker's.
                     if self.platform.is_browser() {
                         self.pick_files(true, false);
@@ -6361,9 +6315,7 @@ impl App {
                         &mut info.setting_view
                 {
                     *focus = 0;
-                    if let Some(col) = rel_col {
-                        input.place(col, false);
-                    }
+                    input.place_at(rel_col, false);
                 }
             }
         }

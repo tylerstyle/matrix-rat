@@ -3355,7 +3355,9 @@ mod tests {
         let focus = app.text_focus().expect("the display name");
         assert_eq!((focus.label(), focus.text()), ("Display name", "Me"));
 
-        // The reminder: from a preset to the typed time.
+        // The reminder: from a preset to the typed time. Typing anywhere in this form
+        // types a time, so its field has the text focus all along; the label selects the
+        // typed row and keeps the caret.
         let (mut app, _commands) = demo();
         let mut form = RemindForm::new(
             "!room:example.org".into(),
@@ -3365,9 +3367,15 @@ mod tests {
         form.select(0);
         let _ = form.input.set_text("tomorrow", 3);
         app.modal = Some(Modal::Saved(SavedPopup::form(form)));
-        assert!(app.text_focus().is_none());
         draw_at(&mut app, 110, 50);
         click_label(&mut app, InputTarget::Reminder);
+        let Some(Modal::Saved(popup)) = &app.modal else {
+            panic!("the reminder form");
+        };
+        let SavedStage::Remind(form) = &popup.stage else {
+            panic!("the reminder form");
+        };
+        assert_eq!(form.selected, RemindForm::TYPED);
         let focus = app.text_focus().expect("the typed time");
         assert_eq!((focus.text(), focus.cursor()), ("tomorrow", 3));
 

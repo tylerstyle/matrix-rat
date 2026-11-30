@@ -579,6 +579,12 @@ impl LineEdit {
         EditOutcome::Moved
     }
 
+    /// [`Self::place`] for a click that may have no column: `None` (a click on the field's
+    /// label) leaves the cursor where it was.
+    pub fn place_at(&mut self, rel_col: Option<usize>, masked: bool) -> EditOutcome {
+        rel_col.map_or(EditOutcome::Ignored, |col| self.place(col, masked))
+    }
+
     /// Places the cursor at `rel_col` columns from the start of the last rendered
     /// viewport, snapping to a grapheme cluster boundary.
     pub fn place(&mut self, rel_col: usize, masked: bool) -> EditOutcome {
