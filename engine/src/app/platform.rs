@@ -2190,5 +2190,5 @@ fn browser_only_settings_are_the_browsers_and_absent_in_the_terminal() {
     assert!(!storage.exists(&Key::Config), "nothing written");
     // What the debug output says is the enum, nothing private.
     let shown = format!("{term:?}");
-    assert!(shown.contains("phone_enter: Newline"), "{shown}");
+    assert!(shown.contains("phone_enter: Send"), "{shown}");
 }
