@@ -311,8 +311,8 @@ pub(crate) fn remove(kv: &dyn Kv) {
 const MAX_HOMESERVER_CHARS: usize = 256;
 
 /// Whether `value` is a clean, bounded homeserver input (either a bare server name like
-/// `matrix.org` / `localhost:6167` or an `http`/`https` URL without userinfo, whitespace,
-/// or control/format characters), matching what the login form accepts.
+/// `matrix.org` / `localhost:6167` or an `http`/`https` URL without userinfo, query,
+/// fragment, whitespace, or control/format characters), matching what the login form accepts.
 fn valid_homeserver(value: &str) -> bool {
     if value.is_empty() || value.chars().count() > MAX_HOMESERVER_CHARS {
         return false;
@@ -329,6 +329,8 @@ fn valid_homeserver(value: &str) -> bool {
                 && parsed.has_host()
                 && parsed.username().is_empty()
                 && parsed.password().is_none()
+                && parsed.query().is_none()
+                && parsed.fragment().is_none()
         })
     } else {
         if value.contains(['/', '?', '#', '@']) {
@@ -348,8 +350,8 @@ fn valid_homeserver(value: &str) -> bool {
 }
 
 /// Remembers what the user typed in the Homeserver field after a successful login
-/// (trimmed, control characters removed, <= 256 chars; only the homeserver address,
-/// never the username, device, or tokens).
+/// (trimmed, control characters removed, one trailing `/` stripped from bare names,
+/// <= 256 chars; only the homeserver address, never the username, device, or tokens).
 pub(crate) fn remember_homeserver(kv: &dyn Kv, homeserver: &str) {
     let cleaned: String = homeserver
         .trim()
@@ -357,6 +359,11 @@ pub(crate) fn remember_homeserver(kv: &dyn Kv, homeserver: &str) {
         .filter(|c| !c.is_control())
         .collect();
     let cleaned = cleaned.trim();
+    let cleaned = if cleaned.contains("://") {
+        cleaned
+    } else {
+        cleaned.strip_suffix('/').unwrap_or(cleaned)
+    };
     if valid_homeserver(cleaned) {
         let _ = kv.set(LAST_HOMESERVER, cleaned);
     }
@@ -1071,6 +1078,34 @@ mod tests {
             last_homeserver(&kv).as_deref(),
             Some("https://example.org/matrix")
         );
+        // Bare name with a single trailing `/` stores the bare name; double slash is refused.
+        remember_homeserver(&kv, "matrix.org/");
+        assert_eq!(last_homeserver(&kv).as_deref(), Some("matrix.org"));
+        remember_homeserver(&kv, "matrix.org:8448/");
+        assert_eq!(last_homeserver(&kv).as_deref(), Some("matrix.org:8448"));
+        kv.remove(LAST_HOMESERVER);
+        remember_homeserver(&kv, "matrix.org//");
+        assert_eq!(last_homeserver(&kv), None);
+        remember_homeserver(&kv, "matrix.org/path/");
+        assert_eq!(last_homeserver(&kv), None);
+        // URL form keeps its trailing `/` when clean, but refuses any query or fragment
+        // on both write and read.
+        remember_homeserver(&kv, "https://hs.example/");
+        assert_eq!(last_homeserver(&kv).as_deref(), Some("https://hs.example/"));
+        kv.remove(LAST_HOMESERVER);
+        remember_homeserver(&kv, "https://hs.example/?token=secret");
+        assert_eq!(last_homeserver(&kv), None);
+        remember_homeserver(&kv, "https://hs.example/#frag");
+        assert_eq!(last_homeserver(&kv), None);
+        remember_homeserver(&kv, "https://hs.example/?");
+        assert_eq!(last_homeserver(&kv), None);
+        remember_homeserver(&kv, "https://hs.example/#");
+        assert_eq!(last_homeserver(&kv), None);
+        kv.set(LAST_HOMESERVER, "https://hs.example/?token=secret")
+            .unwrap();
+        assert_eq!(last_homeserver(&kv), None);
+        kv.set(LAST_HOMESERVER, "https://hs.example/#frag").unwrap();
+        assert_eq!(last_homeserver(&kv), None);
         kv.set(LAST_HOMESERVER, "https://matrix.example.org\t\n")
             .unwrap();
         assert_eq!(last_homeserver(&kv), None);
