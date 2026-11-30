@@ -1711,6 +1711,7 @@ impl Timelines {
             | MatrixCmd::Devices(_)
             | MatrixCmd::Keywords(_)
             | MatrixCmd::Collect(_)
+            | MatrixCmd::MeasureStores { .. }
             | MatrixCmd::CancelUserSearch
             | MatrixCmd::SearchDirectory { .. }
             | MatrixCmd::DirectoryNextPage { .. }

@@ -253,7 +253,7 @@ async function evalInWorker(browserContextId, urlPrefix, expression) {
 const versionStates = new Map();
 const workerLog = [];
 // SMOKE_ONLY=<part>: only that part (plain, leftovers, demo, touch, keybar, viewport,
-// field, kb, framed, scheme, session, leftovers-live, avatars, links, files, worker).
+// field, kb, doctor, framed, scheme, session, leftovers-live, avatars, links, files, worker).
 const only = process.env.SMOKE_ONLY || null;
 const part = (name) => !only || only === name;
 function send(method, params = {}, sessionId) {
@@ -2853,6 +2853,256 @@ if (part("kb")) {
     toastBack && backField.ta?.enterHint === "enter" && backPrevented === false,
     `hint=${backField.ta?.enterHint}, beforeinput=${backPrevented}`);
   await kb.close();
+}
+
+// --- 2f. The doctor's caches (docs/WEB-PHASE-3.md, B4) ---------------------------------
+
+if (part("doctor")) {
+  // In ?demo: the doctor opens, the site's storage estimate resolves, nothing is missing.
+  const dr = await Page.open("doctor-demo", null, 390, 844);
+  await dr.cmd("Emulation.setTouchEmulationEnabled", { enabled: true, configuration: "mobile", maxTouchPoints: 2 });
+  await dr.size(390, 844, true);
+  await dr.navigate(demoUrl);
+  await dr.waitFor((t) => t.includes("📎") || t.includes("Rooms"), "demo drawn for the doctor");
+  await dr.pressBar("palette", 80);
+  await dr.waitText("Command palette", 5000);
+  await dr.cmd("Input.insertText", { text: "what the app found" });
+  await dr.waitText("What the app found here", 5000);
+  await dr.key("Enter", "Enter", 13);
+  const demoOpened = await dr.waitText("What the app found", 5000);
+  const demoCaches = await dr.waitFor((t) => t.includes("Caches") && t.includes("Site storage"), "the Caches section", 5000);
+  const demoResolved = await dr.waitFor((t) => /Site storage\s+\S/.test(t) && !t.includes("measuring"), "the site storage estimate", 10000);
+  const demoText = await dr.text();
+  const siteLine = demoText.split("\n").find((l) => l.includes("Site storage")) ?? "";
+  await dr.screenshot("6j-doctor-demo.png");
+  ok("the doctor in ?demo shows the Caches section, the site's storage resolves, and nothing is missing",
+    demoOpened && demoCaches && demoResolved && /(of|used|up to|not available)/.test(siteLine) &&
+    !demoText.includes("Media cache") && demoText.includes("Nothing is missing"),
+    `site=${JSON.stringify(siteLine.trim().slice(0, 60))}`);
+  await dr.pressBar("esc", 81);
+  const demoClosed = await dr.waitGone("What the app found", 5000);
+  ok("the doctor closes with Esc", demoClosed);
+  await dr.close();
+
+  if (!sessionUrl) {
+    info("the doctor with a session (part 2f) needs a session page URL: skipped");
+  } else {
+    // Logged in: a room with 300 messages and 5 pictures; the doctor under a 4x slower
+    // processor shows the stores, the media cache, the site's storage and the cached media,
+    // and the page is timed while it measures.
+    const homeserver = new URL(sessionUrl).origin;
+    const crcTable = new Uint32Array(256);
+    for (let n = 0; n < 256; n++) {
+      let c = n;
+      for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+      crcTable[n] = c >>> 0;
+    }
+    const crc32 = (buf) => {
+      let c = 0xffffffff;
+      for (const b of buf) c = crcTable[(c ^ b) & 0xff] ^ (c >>> 8);
+      return (c ^ 0xffffffff) >>> 0;
+    };
+    const pngChunk = (type, data) => {
+      const t = Buffer.from(type, "ascii");
+      const len = Buffer.alloc(4);
+      len.writeUInt32BE(data.length, 0);
+      const body = Buffer.concat([t, data]);
+      const crc = Buffer.alloc(4);
+      crc.writeUInt32BE(crc32(body), 0);
+      return Buffer.concat([len, body, crc]);
+    };
+    const makePng = (w, h, shade) => {
+      const raw = Buffer.alloc((w * 4 + 1) * h);
+      for (let y = 0; y < h; y++) {
+        const row = y * (w * 4 + 1);
+        for (let x = 0; x < w; x++) {
+          const p = row + 1 + x * 4;
+          raw[p] = (x * 3 + shade) & 255; raw[p + 1] = (y * 3 + shade * 2) & 255; raw[p + 2] = shade; raw[p + 3] = 255;
+        }
+      }
+      const ihdr = Buffer.alloc(13);
+      ihdr.writeUInt32BE(w, 0);
+      ihdr.writeUInt32BE(h, 4);
+      ihdr[8] = 8; ihdr[9] = 6;
+      return Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), pngChunk("IHDR", ihdr),
+        pngChunk("IDAT", deflateSync(raw)), pngChunk("IEND", Buffer.alloc(0))]);
+    };
+    const cs = async (method, path, token, body, contentType = "application/json") => {
+      const headers = {};
+      if (token) headers.Authorization = `Bearer ${token}`;
+      if (body !== undefined) headers["Content-Type"] = contentType;
+      const res = await fetch(`${homeserver}${path}`, {
+        method,
+        headers,
+        body: body === undefined ? undefined : (Buffer.isBuffer(body) ? body : JSON.stringify(body)),
+      });
+      return { ok: res.ok, status: res.status, json: await res.json().catch(() => null) };
+    };
+    secret("bobpass");
+    const bob = (await cs("POST", "/_matrix/client/v3/login", null, {
+      type: "m.login.password",
+      identifier: { type: "m.id.user", user: "bob" },
+      password: "bobpass",
+      initial_device_display_name: "smoke doctor setup",
+    })).json;
+    const bobToken = bob?.access_token ?? "";
+    if (bobToken) secret(bobToken);
+    if (bob?.device_id) secrets.push(bob.device_id);
+    let roomId = null;
+    let doctorToken = "";
+    try {
+      const created = await cs("POST", "/_matrix/client/v3/createRoom", bobToken, {
+        name: "Doctor Cache Room",
+        preset: "private_chat",
+      });
+      roomId = created.json?.room_id ?? null;
+      const encRoom = encodeURIComponent(roomId ?? "");
+      const tag = Date.now();
+      for (let start = 1; roomId && start <= 295; start += 16) {
+        const batch = [];
+        for (let i = start; i < Math.min(start + 16, 296); i++) {
+          batch.push(cs("PUT", `/_matrix/client/v3/rooms/${encRoom}/send/m.room.message/doc-${tag}-${i}`, bobToken, {
+            msgtype: "m.text",
+            body: `doctor-cache-message ${i}`,
+          }));
+        }
+        await Promise.all(batch);
+      }
+      for (let n = 1; roomId && n <= 5; n++) {
+        const png = makePng(160, 120, 40 * n);
+        const up = await cs("POST", `/_matrix/media/v3/upload?filename=doctor-${n}.png`, bobToken, png, "image/png");
+        await cs("PUT", `/_matrix/client/v3/rooms/${encRoom}/send/m.room.message/docp-${tag}-${n}`, bobToken, {
+          msgtype: "m.image",
+          body: `doctor-${n}.png`,
+          url: up.json?.content_uri,
+          info: { mimetype: "image/png", w: 160, h: 120, size: png.length },
+        });
+      }
+
+      const live = await Page.open("doctor-session", sessionUrl, 1280, 800);
+      try {
+        await live.waitText("Log in to Matrix", 60000);
+        await live.clearField();
+        await live.type(homeserver);
+        await live.key("Tab", "Tab", 9);
+        await live.type("bob");
+        await live.key("Tab", "Tab", 9);
+        await live.type("bobpass");
+        await live.key("Enter", "Enter", 13);
+        const syncedLive = await live.waitFor((t) => t.includes("● synced") && !t.includes("no rooms yet") &&
+          !t.includes("Log in to Matrix") && !t.includes("Re-authenticate"), "the doctor session's sync", 60000);
+        const doctorRec = (await live.eval(`(() => { try { return JSON.parse(localStorage.getItem('mr.session')); } catch (e) { return null; } })()`));
+        if (doctorRec) {
+          secret(doctorRec.store, doctorRec.tokens?.access, doctorRec.tokens?.refresh);
+          secrets.push(doctorRec.user, doctorRec.device);
+          doctorToken = doctorRec.tokens?.access ?? "";
+        }
+        await live.key("k", "KeyK", 75, 2);
+        await sleep(100);
+        await live.type("Doctor Cache Room");
+        await live.waitFor((t) => t.split("\n").slice(2).some((l) => l.slice(0, 26).includes("Doctor Cache Room")),
+          "the doctor room in the list", 8000);
+        await live.key("Enter", "Enter", 13);
+        const opened = await live.waitFor((t) => t.includes("doctor-cache-message 295") || t.includes("doctor-5.png"),
+          "the doctor room's newest messages", 30000);
+        // Scroll back so the older messages are loaded and cached too (the first load only
+        // brings the newest), then to the newest again, whose pictures load and are cached.
+        const spot = await live.find("doctor-cache-message");
+        if (spot) await live.click(spot[0], spot[1]);
+        let oldestSeen = 0;
+        for (let step = 0; step < 60; step++) {
+          const numbers = [...(await live.text()).matchAll(/doctor-cache-message (\d+)/g)].map((m) => Number(m[1]));
+          if (numbers.length) oldestSeen = Math.min(...numbers);
+          if (oldestSeen > 0 && oldestSeen <= 20) break;
+          await live.key("PageUp", "PageUp", 33);
+          await sleep(300);
+        }
+        await live.key("End", "End", 35);
+        await sleep(3000);
+        info(`doctor room: scrolled back to message ${oldestSeen} of 295`);
+
+        // The phone's profile: its size and a processor 4 times slower.
+        await live.size(390, 844, true);
+        await sleep(300);
+        await live.cmd("Emulation.setCPUThrottlingRate", { rate: 4 });
+        await live.eval(`(() => {
+          window.__doc = { maxFrameGap: 0, maxLongTask: 0, longTasks: 0 };
+          let last = performance.now();
+          const tick = (now) => {
+            window.__doc.maxFrameGap = Math.max(window.__doc.maxFrameGap, now - last);
+            last = now;
+            requestAnimationFrame(tick);
+          };
+          requestAnimationFrame(tick);
+          try {
+            new PerformanceObserver((list) => {
+              for (const e of list.getEntries()) {
+                window.__doc.longTasks++;
+                window.__doc.maxLongTask = Math.max(window.__doc.maxLongTask, e.duration);
+              }
+            }).observe({ type: "longtask" });
+          } catch (e) {}
+          return true;
+        })()`);
+        await sleep(300);
+        await live.key("p", "KeyP", 80, 2);
+        await live.waitText("Command palette", 10000);
+        await live.type("what the app found");
+        await live.waitText("What the app found here", 10000);
+        // Timed from here: only opening the doctor and what it measures.
+        await sleep(400);
+        await live.eval("window.__doc.maxFrameGap = 0; window.__doc.maxLongTask = 0; window.__doc.longTasks = 0; true");
+        const started = Date.now();
+        await live.key("Enter", "Enter", 13);
+        const showed = await live.waitText("What the app found", 10000);
+        // Everything measured resolves: no row still says "measuring…".
+        const resolved = await live.waitFor((t) => t.includes("Cached media") && t.includes("Site storage") &&
+          t.includes("Media cache") && !t.includes("measuring"), "the doctor's measurements", 60000);
+        const wallMs = Date.now() - started;
+        await sleep(300);
+        const stats = await live.eval("window.__doc");
+        await live.cmd("Emulation.setCPUThrottlingRate", { rate: 1 });
+        const lines = await live.text();
+        // Without the frame of the popup: what a narrow screen wraps reads on.
+        const squashed = lines.replace(/[│╭╮╰╯─\s]+/g, " ");
+        const cached = lines.split("\n").find((l) => l.includes("Cached media")) ?? "";
+        const mediaCache = lines.split("\n").find((l) => l.includes("Media cache")) ?? "";
+        await live.screenshot("6k-doctor-session.png");
+        const items = Number(/\((\d+) items?\)/.exec(cached)?.[1] ?? 0);
+        info(`doctor at 4x: wall ${wallMs} ms, longest frame gap ${Math.round(stats?.maxFrameGap ?? -1)} ms, ` +
+          `longest long task ${Math.round(stats?.maxLongTask ?? -1)} ms (${stats?.longTasks ?? "?"} long tasks), ` +
+          `scrolled back to ${oldestSeen}, ` +
+          `cached media line ${JSON.stringify(cached.trim().slice(0, 60))}`);
+        ok("the doctor in a live session (phone, 4x slower): the stores, the cached media and the site's storage resolve",
+          syncedLive && !!opened && showed && resolved && items >= 1 && !/\b0 B \(/.test(cached) &&
+          !/Media cache\s+0 B/.test(mediaCache) && squashed.includes("Other stores") &&
+          squashed.includes("cannot be measured here"),
+          `items=${items}, media=${JSON.stringify(mediaCache.trim().slice(0, 40))}, other=${squashed.includes("cannot be measured here")}`);
+        // Closed and opened again: it measures again, and the page is fine.
+        await live.key("Escape", "Escape", 27);
+        await live.waitGone("What the app found", 5000);
+        await live.key("p", "KeyP", 80, 2);
+        await live.waitText("Command palette", 10000);
+        await live.type("what the app found");
+        await live.waitText("What the app found here", 10000);
+        await live.key("Enter", "Enter", 13);
+        const again = await live.waitFor((t) => t.includes("Cached media") && !t.includes("measuring"), "the second measuring", 60000);
+        ok("the doctor opened again measures again", again);
+        await live.key("Escape", "Escape", 27);
+      } finally {
+        await live.close();
+      }
+    } finally {
+      if (roomId) {
+        const encRoom = encodeURIComponent(roomId);
+        await cs("POST", `/_matrix/client/v3/rooms/${encRoom}/leave`, bobToken, {}).catch(() => {});
+        await cs("POST", `/_matrix/client/v3/rooms/${encRoom}/forget`, bobToken, {}).catch(() => {});
+      }
+      if (bobToken) await cs("POST", "/_matrix/client/v3/logout", bobToken, {}).catch(() => {});
+      // The browser's own device, so no stale one is left on the account.
+      if (doctorToken) await cs("POST", "/_matrix/client/v3/logout", doctorToken, {}).catch(() => {});
+    }
+  }
 }
 
 // --- 3. In a frame: refused ----------------------------------------------------------

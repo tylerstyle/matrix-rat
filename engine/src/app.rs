@@ -150,6 +150,10 @@ pub enum OsRequest {
     /// browsers that show no native callout over the invisible field). The shell echoes
     /// `id` back via `App::on_clipboard_paste(id, text)` or `App::on_paste_failed(id)`.
     ReadClipboard { id: u64 },
+    /// The browser's: ask for the origin's storage estimate
+    /// (`navigator.storage.estimate()`) for the doctor opened as `generation`; the shell
+    /// answers with `App::on_storage_estimate`. The terminal never gets it.
+    EstimateStorage { generation: u64 },
 }
 
 /// Maximum number of concurrent in-flight `OsRequest::ReadClipboard` requests remembered
@@ -181,6 +185,9 @@ impl std::fmt::Debug for OsRequest {
                 return write!(f, "Download({} bytes)", bytes.len());
             }
             Self::ReadClipboard { .. } => "ReadClipboard",
+            Self::EstimateStorage { generation } => {
+                return write!(f, "EstimateStorage({generation})");
+            }
         })
     }
 }
@@ -427,6 +434,9 @@ pub struct App {
     /// rooms bar and the idle status line step aside, the message box is capped). Always
     /// false in the terminal.
     pub(crate) soft_keyboard: bool,
+    /// Which opening of the doctor the measurements asked for belong to (each opening
+    /// counts up; an answer for another is dropped).
+    pub(crate) doctor_generation: u64,
     /// What the homeserver said about the links on screen.
     pub(crate) previews: crate::previews::PreviewStore,
     /// The user's spaces, and the one the room list is narrowed to (by id).
@@ -605,6 +615,7 @@ impl std::fmt::Debug for App {
             .field("link_previews", &self.link_previews)
             .field("phone_enter", &self.phone_enter)
             .field("soft_keyboard", &self.soft_keyboard)
+            .field("doctor_generation", &self.doctor_generation)
             .field("previews", &self.previews)
             .field("spaces", &self.spaces.len())
             .field("space", &self.space_at)
@@ -844,6 +855,7 @@ impl App {
             link_previews: crate::config::LinkPreviews::Off,
             phone_enter: crate::config::PhoneEnter::Newline,
             soft_keyboard: false,
+            doctor_generation: 0,
             previews: crate::previews::PreviewStore::default(),
             spaces: Vec::new(),
             space: None,
@@ -1405,7 +1417,8 @@ impl App {
                 | OsRequest::Reload
                 | OsRequest::PickFiles { .. }
                 | OsRequest::Download { .. }
-                | OsRequest::ReadClipboard { .. } => None,
+                | OsRequest::ReadClipboard { .. }
+                | OsRequest::EstimateStorage { .. } => None,
             })
             .collect()
     }
@@ -4831,6 +4844,13 @@ impl App {
             #[cfg(not(target_family = "wasm"))]
             MatrixEvent::Agent(_) => {}
             MatrixEvent::Collect(event) => self.on_collect(event),
+            MatrixEvent::DoctorStoreSizes { generation, sizes } => {
+                self.on_doctor_store_sizes(generation, sizes);
+            }
+            MatrixEvent::DoctorMediaMetrics {
+                generation,
+                metrics,
+            } => self.on_doctor_media_metrics(generation, metrics),
             MatrixEvent::DecryptionRetried {
                 event_id, result, ..
             } => self.on_decryption_retried(&event_id, result),

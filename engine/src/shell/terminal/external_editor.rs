@@ -118,6 +118,8 @@ fn snapshot_of(event: &MatrixEvent) -> Option<Snapshot<'_>> {
         | MatrixEvent::EmotePacks { .. }
         | MatrixEvent::Threads(_)
         | MatrixEvent::ThreadsFailed { .. }
+        | MatrixEvent::DoctorStoreSizes { .. }
+        | MatrixEvent::DoctorMediaMetrics { .. }
         | MatrixEvent::Agent(_)
         | MatrixEvent::Collect(_) => None,
     }

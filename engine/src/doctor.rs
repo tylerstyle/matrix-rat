@@ -127,6 +127,63 @@ pub struct Facts {
     pub ignored_settings: Vec<String>,
     /// The config file is not valid TOML at all.
     pub config_broken: bool,
+    /// What the caches take (the in-app doctor of a session, and the browser's site
+    /// storage); `None` where nothing is measured (`matrix-rat doctor` opens no store).
+    pub caches: Option<Caches>,
+}
+
+/// The sizes of the SDK's stores in bytes, as far as the backend can tell them: SQLite
+/// says all of them, IndexedDB only the media store's. `None`: not reported (never a
+/// zero that looks real).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StoreSizes {
+    pub state: Option<u64>,
+    pub crypto: Option<u64>,
+    pub event_cache: Option<u64>,
+    pub media: Option<u64>,
+    pub search_index: Option<u64>,
+}
+
+/// How many cached media events of one kind, and the bytes of their cached copies.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MediaKindUsage {
+    pub count: u64,
+    pub size: u64,
+}
+
+/// What the SDK's `media_metrics` found: totals and counts only.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MediaCacheMetrics {
+    pub total_count: u64,
+    pub total_size: u64,
+    pub images: MediaKindUsage,
+    pub videos: MediaKindUsage,
+    pub audio: MediaKindUsage,
+    pub files: MediaKindUsage,
+}
+
+/// The browser's estimate for the whole origin (`navigator.storage.estimate()`), bytes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StorageEstimate {
+    pub usage: Option<u64>,
+    pub quota: Option<u64>,
+}
+
+/// A measurement that takes a moment: asked for, answered, or not to be had.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Measure<T> {
+    Pending,
+    Ready(T),
+    Unavailable,
+}
+
+/// What the doctor's "Caches" section is made from; each part is `None` where it is not
+/// asked for (no session, not the browser).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Caches {
+    pub stores: Option<Measure<StoreSizes>>,
+    pub media: Option<Measure<MediaCacheMetrics>>,
+    pub browser_origin: Option<Measure<StorageEstimate>>,
 }
 
 /// What the `summary_command` setting comes to here. Never the command itself, for
@@ -183,6 +240,7 @@ impl Facts {
             unbound: Vec::new(),
             ignored_settings: Vec::new(),
             config_broken: false,
+            caches: None,
         }
     }
 }
@@ -398,15 +456,14 @@ const NOT_ASKED: &str =
 
 impl Report {
     pub fn new(facts: &Facts) -> Self {
-        let sections = match facts.platform {
-            Platform::Terminal => vec![
-                terminal(facts),
-                pictures(facts),
-                desktop(facts),
-                keys_and_config(facts),
-            ],
-            Platform::Browser => vec![browser(facts), keys_and_config(facts)],
+        let mut sections = match facts.platform {
+            Platform::Terminal => vec![terminal(facts), pictures(facts), desktop(facts)],
+            Platform::Browser => vec![browser(facts)],
         };
+        if let Some(measured) = facts.caches.as_ref() {
+            sections.push(caches(facts.platform, measured));
+        }
+        sections.push(keys_and_config(facts));
         Self { sections }
     }
 
@@ -809,6 +866,185 @@ fn desktop(facts: &Facts) -> Section {
     }
 }
 
+/// `1 item`, `12 items`.
+fn count_word(n: u64, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
+/// `state`, `state and crypto`, `state, crypto and event cache`.
+fn join_and(names: &[&str]) -> String {
+    match names {
+        [] => String::new(),
+        [one] => (*one).to_owned(),
+        [init @ .., last] => format!("{} and {last}", init.join(", ")),
+    }
+}
+
+/// A line of the "Caches" section for a size the store may not report: never a zero that
+/// looks real.
+fn size_line(label: &'static str, size: Option<u64>, why: &str) -> Line {
+    match size {
+        Some(bytes) => fine(label, crate::images::human_size(bytes)),
+        None => with(label, "not available", Level::Note, why),
+    }
+}
+
+/// What the caches take: the stores the SDK keeps, the media it has cached for the events
+/// it holds, and in the browser the whole site's share of the disk. Labels stay short
+/// (13 columns is what a phone's popup gives them); nothing here is "missing".
+fn caches(platform: Platform, measured: &Caches) -> Section {
+    use crate::images::human_size;
+    let browser = platform.is_browser();
+    let mut lines = Vec::new();
+    if let Some(origin) = measured.browser_origin {
+        lines.push(match origin {
+            Measure::Pending => fine("Site storage", "measuring…"),
+            Measure::Unavailable
+            | Measure::Ready(StorageEstimate {
+                usage: None,
+                quota: None,
+            }) => with(
+                "Site storage",
+                "not available",
+                Level::Note,
+                "the browser did not report an estimate",
+            ),
+            Measure::Ready(StorageEstimate {
+                usage: Some(used),
+                quota: Some(quota),
+            }) => fine(
+                "Site storage",
+                format!("{} of {}", human_size(used), human_size(quota)),
+            ),
+            Measure::Ready(StorageEstimate {
+                usage: Some(used),
+                quota: None,
+            }) => fine("Site storage", format!("{} used", human_size(used))),
+            Measure::Ready(StorageEstimate {
+                usage: None,
+                quota: Some(quota),
+            }) => fine("Site storage", format!("up to {}", human_size(quota))),
+        });
+    }
+    if let Some(stores) = measured.stores {
+        let (pending_label, label) = if browser {
+            ("Media cache", "Media cache")
+        } else {
+            ("Stores", "Stores")
+        };
+        match stores {
+            Measure::Pending => lines.push(fine(pending_label, "measuring…")),
+            Measure::Unavailable => lines.push(with(
+                label,
+                "not available",
+                Level::Note,
+                "could not read store sizes",
+            )),
+            Measure::Ready(sizes) if !browser => {
+                const NOT_REPORTED: &str = "not reported by the store";
+                lines.push(size_line("State", sizes.state, NOT_REPORTED));
+                lines.push(size_line("Crypto", sizes.crypto, NOT_REPORTED));
+                lines.push(size_line("Event cache", sizes.event_cache, NOT_REPORTED));
+                lines.push(size_line("Media cache", sizes.media, NOT_REPORTED));
+                lines.push(size_line(
+                    "Search index",
+                    sizes.search_index,
+                    "not created yet, or not reported by the store",
+                ));
+                let all = [
+                    sizes.state,
+                    sizes.crypto,
+                    sizes.event_cache,
+                    sizes.media,
+                    sizes.search_index,
+                ];
+                if all.iter().all(Option::is_some) {
+                    let total = all
+                        .iter()
+                        .flatten()
+                        .fold(0u64, |sum, bytes| sum.saturating_add(*bytes));
+                    lines.push(fine("Total", human_size(total)));
+                }
+            }
+            Measure::Ready(sizes) => {
+                lines.push(size_line(
+                    "Media cache",
+                    sizes.media,
+                    "not reported by the store",
+                ));
+                let mut unmeasured = Vec::new();
+                for (label, name, size) in [
+                    ("State", "state", sizes.state),
+                    ("Crypto", "crypto", sizes.crypto),
+                    ("Event cache", "event cache", sizes.event_cache),
+                ] {
+                    match size {
+                        Some(bytes) => lines.push(fine(label, human_size(bytes))),
+                        None => unmeasured.push(name),
+                    }
+                }
+                if !unmeasured.is_empty() {
+                    lines.push(with(
+                        "Other stores",
+                        "cannot be measured here",
+                        Level::Note,
+                        &format!(
+                            "the browser's storage does not tell the size of the {} store",
+                            join_and(&unmeasured)
+                        ),
+                    ));
+                }
+                if let Some(bytes) = sizes.search_index {
+                    lines.push(fine("Search index", human_size(bytes)));
+                }
+            }
+        }
+    }
+    if let Some(media) = measured.media {
+        lines.push(match media {
+            Measure::Pending => fine("Cached media", "measuring…"),
+            Measure::Unavailable => with(
+                "Cached media",
+                "not available",
+                Level::Note,
+                "could not measure cached media",
+            ),
+            Measure::Ready(found) => {
+                let value = format!(
+                    "{} ({})",
+                    human_size(found.total_size),
+                    count_word(found.total_count, "item", "items")
+                );
+                let parts: Vec<String> = [
+                    (found.images, "image", "images"),
+                    (found.videos, "video", "videos"),
+                    (found.audio, "audio clip", "audio clips"),
+                    (found.files, "file", "files"),
+                ]
+                .into_iter()
+                .filter(|(usage, _, _)| usage.count > 0)
+                .map(|(usage, one, many)| {
+                    format!(
+                        "{} ({})",
+                        count_word(usage.count, one, many),
+                        human_size(usage.size)
+                    )
+                })
+                .collect();
+                if parts.is_empty() {
+                    fine("Cached media", value)
+                } else {
+                    with("Cached media", value, Level::Fine, &parts.join(", "))
+                }
+            }
+        });
+    }
+    Section {
+        title: "Caches",
+        lines,
+    }
+}
+
 fn keys_and_config(facts: &Facts) -> Section {
     let mut lines = vec![
         fine(
@@ -872,6 +1108,12 @@ fn keys_and_config(facts: &Facts) -> Section {
 /// The doctor's popup: the report as it was when opened, and how far it is scrolled.
 #[derive(Clone)]
 pub struct Popup {
+    /// What the report was made from, kept so a measurement that arrives later can be
+    /// put in and the report made again.
+    pub facts: Facts,
+    /// Which opening of the doctor asked for the measurements: an answer for another
+    /// is dropped.
+    pub generation: u64,
     pub report: Report,
     /// Rows scrolled down; the drawing keeps it within what there is.
     pub scroll: usize,
@@ -885,6 +1127,7 @@ impl std::fmt::Debug for Popup {
         f.debug_struct("Popup")
             .field("sections", &self.report.sections.len())
             .field("missing", &self.report.missing())
+            .field("generation", &self.generation)
             .field("scroll", &self.scroll)
             .finish()
     }
@@ -892,10 +1135,24 @@ impl std::fmt::Debug for Popup {
 
 impl Popup {
     pub fn new(facts: &Facts) -> Self {
+        Self::with_generation(facts.clone(), 0)
+    }
+
+    pub fn with_generation(facts: Facts, generation: u64) -> Self {
         Self {
-            report: Report::new(facts),
+            report: Report::new(&facts),
+            facts,
+            generation,
             scroll: 0,
             page: 0,
+        }
+    }
+
+    /// Puts a measurement that arrived into the facts and makes the report again.
+    pub fn update_caches(&mut self, change: impl FnOnce(&mut Caches)) {
+        if let Some(caches) = self.facts.caches.as_mut() {
+            change(caches);
+            self.report = Report::new(&self.facts);
         }
     }
 
@@ -950,6 +1207,7 @@ pub(crate) fn sample() -> Facts {
         unbound: Vec::new(),
         ignored_settings: Vec::new(),
         config_broken: false,
+        caches: None,
     }
 }
 
@@ -1379,5 +1637,314 @@ mod tests {
         assert_eq!(popup.scroll, 5);
         let debug = format!("{popup:?}");
         assert!(!debug.contains("private"), "{debug}");
+    }
+
+    // --- The caches (docs/WEB-PHASE-3.md, B4) -----------------------------------------
+
+    fn with_caches(platform: Platform, caches: Caches) -> Report {
+        let mut facts = sample();
+        facts.platform = platform;
+        facts.caches = Some(caches);
+        Report::new(&facts)
+    }
+
+    fn lines_of<'a>(report: &'a Report, title: &str) -> &'a [Line] {
+        &report
+            .sections
+            .iter()
+            .find(|section| section.title == title)
+            .unwrap_or_else(|| panic!("no section {title}"))
+            .lines
+    }
+
+    fn value_of(report: &Report, label: &str) -> String {
+        line(report, label).value.clone()
+    }
+
+    const NONE: Caches = Caches {
+        stores: None,
+        media: None,
+        browser_origin: None,
+    };
+
+    #[test]
+    fn nothing_measured_has_no_caches_section_and_the_command_line_stays_as_it_was() {
+        let report = Report::new(&sample());
+        assert!(report.sections.iter().all(|s| s.title != "Caches"));
+        let titles: Vec<_> = report.sections.iter().map(|s| s.title).collect();
+        assert_eq!(
+            titles,
+            ["Terminal", "Pictures", "Desktop", "Keys and config"]
+        );
+        // A measurement that was not asked for adds nothing either.
+        let report = with_caches(Platform::Terminal, NONE);
+        assert!(lines_of(&report, "Caches").is_empty());
+    }
+
+    #[test]
+    fn the_terminal_shows_all_five_sizes_and_their_total() {
+        let sizes = StoreSizes {
+            state: Some(2_400_000),
+            crypto: Some(180_000),
+            event_cache: Some(15_000_000),
+            media: Some(1_200_000_000),
+            search_index: Some(90_000),
+        };
+        let report = with_caches(
+            Platform::Terminal,
+            Caches {
+                stores: Some(Measure::Ready(sizes)),
+                ..NONE
+            },
+        );
+        let titles: Vec<_> = report.sections.iter().map(|s| s.title).collect();
+        assert_eq!(
+            titles,
+            [
+                "Terminal",
+                "Pictures",
+                "Desktop",
+                "Caches",
+                "Keys and config"
+            ]
+        );
+        assert_eq!(value_of(&report, "State"), "2.4 MB");
+        assert_eq!(value_of(&report, "Crypto"), "180 kB");
+        assert_eq!(value_of(&report, "Event cache"), "15 MB");
+        assert_eq!(value_of(&report, "Media cache"), "1.2 GB");
+        assert_eq!(value_of(&report, "Search index"), "90 kB");
+        assert_eq!(value_of(&report, "Total"), "1.2 GB");
+        assert_eq!(report.missing(), 0);
+    }
+
+    #[test]
+    fn a_size_the_store_did_not_report_is_not_a_zero() {
+        let sizes = StoreSizes {
+            state: Some(5_000),
+            crypto: Some(6_000),
+            event_cache: None,
+            media: Some(7_000),
+            search_index: None,
+        };
+        let report = with_caches(
+            Platform::Terminal,
+            Caches {
+                stores: Some(Measure::Ready(sizes)),
+                ..NONE
+            },
+        );
+        assert_eq!(value_of(&report, "Event cache"), "not available");
+        assert_eq!(value_of(&report, "Search index"), "not available");
+        assert_eq!(line(&report, "Event cache").level, Level::Note);
+        assert!(
+            report
+                .sections
+                .iter()
+                .flat_map(|s| &s.lines)
+                .all(|l| l.label != "Total")
+        );
+        assert!(!report.as_text().contains("0 B"), "{}", report.as_text());
+        assert_eq!(report.missing(), 0);
+    }
+
+    #[test]
+    fn a_measurement_under_way_or_lost_says_so() {
+        let pending = with_caches(
+            Platform::Terminal,
+            Caches {
+                stores: Some(Measure::Pending),
+                media: Some(Measure::Pending),
+                browser_origin: None,
+            },
+        );
+        assert_eq!(value_of(&pending, "Stores"), "measuring…");
+        assert_eq!(value_of(&pending, "Cached media"), "measuring…");
+        let lost = with_caches(
+            Platform::Terminal,
+            Caches {
+                stores: Some(Measure::Unavailable),
+                media: Some(Measure::Unavailable),
+                browser_origin: None,
+            },
+        );
+        assert_eq!(value_of(&lost, "Stores"), "not available");
+        assert_eq!(value_of(&lost, "Cached media"), "not available");
+        assert_eq!(lost.missing(), 0);
+        // In the browser the stores' line is the media cache's.
+        let browser = with_caches(
+            Platform::Browser,
+            Caches {
+                stores: Some(Measure::Pending),
+                ..NONE
+            },
+        );
+        assert_eq!(value_of(&browser, "Media cache"), "measuring…");
+    }
+
+    #[test]
+    fn the_browser_shows_the_media_cache_and_says_what_it_cannot_measure() {
+        let sizes = StoreSizes {
+            media: Some(3_400_000),
+            ..StoreSizes::default()
+        };
+        let report = with_caches(
+            Platform::Browser,
+            Caches {
+                stores: Some(Measure::Ready(sizes)),
+                ..NONE
+            },
+        );
+        let titles: Vec<_> = report.sections.iter().map(|s| s.title).collect();
+        assert_eq!(titles, ["Browser", "Caches", "Keys and config"]);
+        assert_eq!(value_of(&report, "Media cache"), "3.4 MB");
+        let other = line(&report, "Other stores");
+        assert_eq!(other.value, "cannot be measured here");
+        let hint = other.hint.as_deref().unwrap();
+        assert!(hint.contains("state, crypto and event cache"), "{hint}");
+        let text = report.as_text();
+        assert!(!text.contains("0 B"), "{text}");
+        assert!(
+            report
+                .sections
+                .iter()
+                .flat_map(|s| &s.lines)
+                .all(|l| l.label != "State")
+        );
+        assert_eq!(report.missing(), 0);
+        // No media size either: said, not zero.
+        let report = with_caches(
+            Platform::Browser,
+            Caches {
+                stores: Some(Measure::Ready(StoreSizes::default())),
+                ..NONE
+            },
+        );
+        assert_eq!(value_of(&report, "Media cache"), "not available");
+        // A store that does tell its size is shown, and not named as unmeasured.
+        let report = with_caches(
+            Platform::Browser,
+            Caches {
+                stores: Some(Measure::Ready(StoreSizes {
+                    state: Some(1_500),
+                    media: Some(0),
+                    ..StoreSizes::default()
+                })),
+                ..NONE
+            },
+        );
+        assert_eq!(value_of(&report, "State"), "1.5 kB");
+        assert_eq!(value_of(&report, "Media cache"), "0 B");
+        assert!(
+            line(&report, "Other stores")
+                .hint
+                .as_deref()
+                .unwrap()
+                .contains("crypto and event cache")
+        );
+    }
+
+    #[test]
+    fn the_sites_storage_is_the_browsers_estimate() {
+        let site = |origin| {
+            value_of(
+                &with_caches(
+                    Platform::Browser,
+                    Caches {
+                        browser_origin: Some(origin),
+                        ..NONE
+                    },
+                ),
+                "Site storage",
+            )
+        };
+        let estimate = |usage, quota| Measure::Ready(StorageEstimate { usage, quota });
+        assert_eq!(site(Measure::Pending), "measuring…");
+        assert_eq!(site(Measure::Unavailable), "not available");
+        assert_eq!(site(estimate(None, None)), "not available");
+        assert_eq!(
+            site(estimate(Some(25_000_000), Some(60_000_000_000))),
+            "25 MB of 60 GB"
+        );
+        assert_eq!(site(estimate(Some(1_200), None)), "1.2 kB used");
+        assert_eq!(site(estimate(None, Some(2_000_000))), "up to 2.0 MB");
+    }
+
+    #[test]
+    fn the_cached_media_says_how_many_and_how_big_without_a_name() {
+        let media = |metrics| {
+            line(
+                &with_caches(
+                    Platform::Terminal,
+                    Caches {
+                        media: Some(Measure::Ready(metrics)),
+                        ..NONE
+                    },
+                ),
+                "Cached media",
+            )
+            .clone()
+        };
+        let none = media(MediaCacheMetrics::default());
+        assert_eq!(none.value, "0 B (0 items)");
+        assert_eq!(none.hint, None);
+        let one = media(MediaCacheMetrics {
+            total_count: 1,
+            total_size: 42_000,
+            images: MediaKindUsage {
+                count: 1,
+                size: 42_000,
+            },
+            ..MediaCacheMetrics::default()
+        });
+        assert_eq!(one.value, "42 kB (1 item)");
+        assert_eq!(one.hint.as_deref(), Some("1 image (42 kB)"));
+        let many = media(MediaCacheMetrics {
+            total_count: 12,
+            total_size: 1_400_000,
+            images: MediaKindUsage {
+                count: 9,
+                size: 900_000,
+            },
+            videos: MediaKindUsage {
+                count: 1,
+                size: 400_000,
+            },
+            audio: MediaKindUsage::default(),
+            files: MediaKindUsage {
+                count: 2,
+                size: 100_000,
+            },
+        });
+        assert_eq!(many.value, "1.4 MB (12 items)");
+        assert_eq!(
+            many.hint.as_deref(),
+            Some("9 images (900 kB), 1 video (400 kB), 2 files (100 kB)")
+        );
+    }
+
+    #[test]
+    fn the_caches_leave_nothing_private_in_debug_output() {
+        let caches = Caches {
+            stores: Some(Measure::Ready(StoreSizes {
+                state: Some(1),
+                crypto: Some(2),
+                event_cache: None,
+                media: Some(4),
+                search_index: None,
+            })),
+            media: Some(Measure::Ready(MediaCacheMetrics::default())),
+            browser_origin: Some(Measure::Pending),
+        };
+        let mut facts = kitty_desktop();
+        facts.term = "private-terminal-name".to_owned();
+        facts.caches = Some(caches);
+        let popup = Popup::with_generation(facts, 3);
+        let shown = format!("{caches:?} {popup:?}");
+        assert!(!shown.contains("private"), "{shown}");
+        assert!(shown.contains("generation: 3"), "{shown}");
+        // A measurement that arrives is put in and the report made again.
+        let mut popup = popup;
+        popup.update_caches(|c| c.browser_origin = Some(Measure::Unavailable));
+        assert_eq!(value_of(&popup.report, "Site storage"), "not available");
     }
 }

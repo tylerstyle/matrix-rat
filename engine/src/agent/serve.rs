@@ -581,6 +581,8 @@ impl Hub {
             | MatrixEvent::EmotePacks { .. }
             | MatrixEvent::Threads(_)
             | MatrixEvent::ThreadsFailed { .. }
+            | MatrixEvent::DoctorStoreSizes { .. }
+            | MatrixEvent::DoctorMediaMetrics { .. }
             | MatrixEvent::Collect(_) => {}
         }
         None

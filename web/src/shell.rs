@@ -25,8 +25,8 @@ use std::time::Duration;
 use matrix_rat_engine::engine::{
     App, ColorScheme, Config, InputEvent, Instant, KeyEvent, MatrixEvent, MatrixHandle,
     MissedTickBehavior, NothingHere, NotificationFailure, NotificationPermission, OsRequest, Paths,
-    Picked, Platform, ReadyNotices, SecretStoreMode, ShellCommand, Storage, TextKind,
-    WorkerOptions, browser_login_offered, draw, interval, sleep_until, spawn_with,
+    Picked, Platform, ReadyNotices, SecretStoreMode, ShellCommand, Storage, StorageEstimate,
+    TextKind, WorkerOptions, browser_login_offered, draw, interval, sleep_until, spawn_with,
 };
 use ratzilla::CellSized;
 use ratzilla::DomBackend;
@@ -302,6 +302,12 @@ pub(crate) enum Work {
     ClipboardPaste {
         id: u64,
         text: String,
+    },
+    /// The browser's storage estimate for the doctor opened as `generation`
+    /// (`OsRequest::EstimateStorage`): `App::on_storage_estimate`.
+    StorageEstimate {
+        generation: u64,
+        estimate: Option<StorageEstimate>,
     },
     /// Reading text from the clipboard (`OsRequest::ReadClipboard`) failed or was refused.
     PasteFailed {
@@ -1089,6 +1095,7 @@ impl Shell {
                     | Work::Deadlines
                     | Work::Matrix(_)
                     | Work::Scheme(_)
+                    | Work::StorageEstimate { .. }
             );
             let effects = {
                 let mut app = self.app.borrow_mut();
@@ -1116,6 +1123,10 @@ impl Shell {
                     Work::CopyFailed => app.on_copy_failed(),
                     Work::ClipboardPaste { id, text } => app.on_clipboard_paste(id, text),
                     Work::PasteFailed { id } => app.on_paste_failed(id),
+                    Work::StorageEstimate {
+                        generation,
+                        estimate,
+                    } => app.on_storage_estimate(generation, estimate),
                     Work::NotificationPermission(permission) => {
                         app.on_notification_permission(permission);
                     }
@@ -1323,6 +1334,19 @@ impl Shell {
                 }
                 // Composer menu "Paste" fallback on mobile: read plain text inside the
                 // user's tap gesture via `navigator.clipboard.readText()`.
+                OsRequest::EstimateStorage { generation } => {
+                    let weak = Rc::downgrade(self);
+                    wasm_bindgen_futures::spawn_local(async move {
+                        let estimate = dom::storage_estimate().await;
+                        run_from(
+                            &weak,
+                            Work::StorageEstimate {
+                                generation,
+                                estimate,
+                            },
+                        );
+                    });
+                }
                 OsRequest::ReadClipboard { id } => {
                     let weak_ok = Rc::downgrade(self);
                     let weak_err = Rc::downgrade(self);

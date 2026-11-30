@@ -587,6 +587,7 @@ impl App {
                 | MatrixCmd::DirectoryNextPage { .. }
                 | MatrixCmd::CancelDirectorySearch
                 | MatrixCmd::ListThreads { .. }
+                | MatrixCmd::MeasureStores { .. }
                 | MatrixCmd::Collect(_) => false,
                 #[cfg(not(target_family = "wasm"))]
                 MatrixCmd::Agent(_) => false,

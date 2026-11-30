@@ -1715,6 +1715,151 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// Uploads a PNG into an unencrypted room, has the worker show it and fetch its small
+    /// version (which the SDK caches), and then asks the doctor's question: the stores
+    /// have sizes and the cached media counts the picture, with a size above zero. Setup
+    /// as for the other end-to-end tests.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs a local homeserver"]
+    async fn doctor_store_sizes_and_media_metrics_report_a_cached_picture() {
+        let homeserver = std::env::var("MATRIX_RAT_TEST_HOMESERVER")
+            .unwrap_or_else(|_| "http://127.0.0.1:6167".to_owned());
+        let username = std::env::var("MATRIX_RAT_TEST_USER").expect("MATRIX_RAT_TEST_USER");
+        let password = std::env::var("MATRIX_RAT_TEST_PASSWORD").expect("MATRIX_RAT_TEST_PASSWORD");
+
+        let uploader = Client::builder()
+            .homeserver_url(&homeserver)
+            .build()
+            .await
+            .unwrap();
+        uploader
+            .matrix_auth()
+            .login_username(&username, &password)
+            .initial_device_display_name("matrix-rat doctor test")
+            .send()
+            .await
+            .unwrap();
+        uploader.sync_once(SyncSettings::default()).await.unwrap();
+        let room = uploader
+            .joined_rooms()
+            .into_iter()
+            .find(|room| !room.encryption_state().is_encrypted())
+            .expect("the test user has joined an unencrypted room");
+        let name = format!("rat-doctor-{}.png", std::process::id());
+        let mut png = Vec::new();
+        images::demo_picture(640, 480)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        room.send_attachment(&name, &mime::IMAGE_PNG, png, AttachmentConfig::new())
+            .await
+            .unwrap();
+        let room_id = room.room_id().to_string();
+
+        let root = std::env::temp_dir().join(format!("matrix-rat-doctor-{}", std::process::id()));
+        let paths = Paths {
+            config_dir: root.join("config"),
+            data_dir: root.join("data"),
+            log_dir: root.join("log"),
+            runtime_dir: root.join("run"),
+            profile: "it".into(),
+        };
+        paths.create_dirs().unwrap();
+        let (handle, mut events) = spawn(paths);
+        handle.send(MatrixCmd::LoginPassword {
+            homeserver,
+            username,
+            password: password.into(),
+        });
+
+        let wait = async {
+            let mut opened = false;
+            let mut fetched = false;
+            let mut generation = 0u64;
+            let mut sizes = None;
+            loop {
+                match events.recv().await.expect("worker stopped") {
+                    MatrixEvent::LoginFailed(err)
+                    | MatrixEvent::Error(err)
+                    | MatrixEvent::ActionFailed(err) => panic!("{err}"),
+                    MatrixEvent::Rooms(rooms) if !opened => {
+                        if rooms.iter().any(|room| room.id == room_id) {
+                            opened = true;
+                            handle.send(MatrixCmd::OpenRoom {
+                                room_id: room_id.clone(),
+                                generation: 1,
+                            });
+                        }
+                    }
+                    MatrixEvent::Timeline { messages, .. } if !fetched => {
+                        let found = messages
+                            .iter()
+                            .filter_map(|m| m.image.as_ref())
+                            .find(|image| image.name == name);
+                        if let Some(image) = found {
+                            fetched = true;
+                            let ImageSource::Matrix(media) = &image.source else {
+                                panic!("not a Matrix source");
+                            };
+                            handle.send(MatrixCmd::FetchImage {
+                                key: image.key.clone(),
+                                media: media.clone(),
+                                size: image.size,
+                                full: false,
+                            });
+                        }
+                    }
+                    MatrixEvent::Image { result, .. } if generation == 0 => {
+                        result.expect("picture could not be loaded");
+                        generation = 7;
+                        handle.send(MatrixCmd::MeasureStores { generation });
+                    }
+                    MatrixEvent::DoctorStoreSizes {
+                        generation: g,
+                        sizes: found,
+                    } => {
+                        assert_eq!(g, generation, "an answer for another request");
+                        sizes = Some(found.expect("the sizes could not be read"));
+                    }
+                    MatrixEvent::DoctorMediaMetrics {
+                        generation: g,
+                        metrics,
+                    } => {
+                        assert_eq!(g, generation, "an answer for another request");
+                        let metrics = metrics.expect("the media could not be measured");
+                        // The cache may not hold the event yet: ask again a few times.
+                        if metrics.images.count == 0 && generation < 12 {
+                            tokio::time::sleep(Duration::from_millis(500)).await;
+                            generation += 1;
+                            handle.send(MatrixCmd::MeasureStores { generation });
+                            continue;
+                        }
+                        return (sizes.expect("sizes came before the media"), metrics);
+                    }
+                    _ => {}
+                }
+            }
+        };
+        let (sizes, metrics) = tokio::time::timeout(Duration::from_secs(90), wait)
+            .await
+            .expect("timed out waiting for the doctor's measurements");
+        // SQLite tells all four of its sizes, each above zero once the app has synced.
+        for (label, size) in [
+            ("state", sizes.state),
+            ("crypto", sizes.crypto),
+            ("event cache", sizes.event_cache),
+            ("media", sizes.media),
+        ] {
+            assert!(size.is_some_and(|bytes| bytes > 0), "{label}: {size:?}");
+        }
+        assert!(metrics.total_count >= 1, "{metrics:?}");
+        assert!(metrics.total_size > 0, "{metrics:?}");
+        assert!(metrics.images.count >= 1, "{metrics:?}");
+        assert!(metrics.images.size > 0, "{metrics:?}");
+        handle.send(MatrixCmd::Shutdown);
+        while events.recv().await.is_some() {}
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     /// Sends an audio file into an unencrypted room of the test user, then checks that
     /// the worker presents it as audio with its type kept, and fetches it into a private
     /// file of its own to be played. Setup as for the other end-to-end tests.

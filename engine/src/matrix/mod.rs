@@ -39,9 +39,11 @@ pub(crate) use rooms::measure::sample_messages;
 pub(crate) use session::sqlite_store_config;
 mod source;
 mod spaces;
+mod stores;
 mod threads;
 mod upload;
 mod verify;
+use stores::measure_stores;
 
 #[cfg(not(target_family = "wasm"))]
 pub use agent::{AgentCmd, AgentEvent, MAX_WATCHED as AGENT_MAX_WATCHED};
@@ -512,6 +514,12 @@ pub enum MatrixCmd {
     /// A stretch of a room's messages as text: an archive of the room written to a
     /// file, or what is unread for a summary.
     Collect(CollectCmd),
+    /// The doctor was opened: measure the stores and the cached media. Answered with
+    /// [`MatrixEvent::DoctorStoreSizes`] and [`MatrixEvent::DoctorMediaMetrics`] for
+    /// `generation`; a newer request replaces one that is still running.
+    MeasureStores {
+        generation: u64,
+    },
 }
 
 /// Never prints the password or the recovery key, nor a message, a path or an id of a
@@ -731,6 +739,10 @@ impl MatrixCmd {
             #[cfg(not(target_family = "wasm"))]
             Self::Agent(command) => ("Agent", vec![Some(command.shown(ids))]),
             Self::Collect(command) => ("Collect", vec![Some(command.shown(ids))]),
+            Self::MeasureStores { generation } => (
+                "MeasureStores",
+                vec![Some(format!("generation {generation}"))],
+            ),
         };
         crate::logsafe::shape(name, parts)
     }
@@ -1176,6 +1188,18 @@ pub enum MatrixEvent {
     Agent(AgentEvent),
     /// An answer to a [`MatrixCmd::Collect`], or how far it is.
     Collect(CollectEvent),
+    /// The sizes of the stores, for [`MatrixCmd::MeasureStores`] of `generation`; `None`
+    /// if they could not be read.
+    DoctorStoreSizes {
+        generation: u64,
+        sizes: Option<crate::doctor::StoreSizes>,
+    },
+    /// What the cached media comes to, for [`MatrixCmd::MeasureStores`] of `generation`;
+    /// `None` if it could not be measured.
+    DoctorMediaMetrics {
+        generation: u64,
+        metrics: Option<crate::doctor::MediaCacheMetrics>,
+    },
 }
 
 /// Hand-written so that no message text, no error text (it can name rooms, people
@@ -1445,6 +1469,18 @@ impl MatrixEvent {
             #[cfg(not(target_family = "wasm"))]
             Self::Agent(event) => ("Agent", vec![Some(event.shown(full))]),
             Self::Collect(event) => ("Collect", vec![Some(event.shown(full))]),
+            // Sizes and counts only.
+            Self::DoctorStoreSizes {
+                generation: g,
+                sizes,
+            } => ("DoctorStoreSizes", vec![generation(g), ok(sizes.is_some())]),
+            Self::DoctorMediaMetrics {
+                generation: g,
+                metrics,
+            } => (
+                "DoctorMediaMetrics",
+                vec![generation(g), ok(metrics.is_some())],
+            ),
         };
         crate::logsafe::shape(name, parts)
     }
@@ -1924,6 +1960,7 @@ impl Worker {
                 | MatrixCmd::DirectoryNextPage { .. }
                 | MatrixCmd::CancelDirectorySearch
                 | MatrixCmd::ListThreads { .. }
+                | MatrixCmd::MeasureStores { .. }
                 | MatrixCmd::Collect(_) => continue,
                 #[cfg(not(target_family = "wasm"))]
                 MatrixCmd::Agent(_) => continue,
@@ -2308,6 +2345,8 @@ impl Worker {
         // What a command started and left running here (a recovery, a report): it
         // holds the client, so it ends with the session.
         let mut session_tasks = rt::JoinSet::new();
+        // The doctor's measuring of the stores, which a newer request replaces.
+        let mut measuring: Option<rt::AbortHandle> = None;
         let end = loop {
             // A room's timeline left unused for long goes (see `rooms::IDLE_TIMELINE`).
             let timelines_idle = timelines.idle_due();
@@ -2529,6 +2568,17 @@ impl Worker {
                     }
                     Some(MatrixCmd::CancelDirectorySearch) => dir_searcher.cancel(),
                     Some(MatrixCmd::EnsureEmotePacks { room_id }) => emote_mgr.ensure(room_id),
+                    Some(MatrixCmd::MeasureStores { generation }) => {
+                        if let Some(old) = measuring.take() {
+                            old.abort();
+                        }
+                        let client = client.clone();
+                        let events = self.events.clone();
+                        while session_tasks.try_join_next().is_some() {}
+                        measuring = Some(session_tasks.spawn(async move {
+                            measure_stores(client, events, generation).await;
+                        }));
+                    }
                     Some(command) => timelines.handle(command).await,
                 },
             }
@@ -2557,6 +2607,7 @@ impl Worker {
         dir_searcher.stop();
         ignore_tracker.stop();
         session_tasks.abort_all();
+        drop(measuring);
         left.stop();
         if matches!(end, SessionEnd::Shutdown) {
             // Give files sent right before quitting a moment to reach the send queue's
