@@ -2417,12 +2417,18 @@ impl App {
             // No chat is open: there are no messages and no composer to go to, and
             // the list's cursor stays where the user has it.
             self.focus = Pane::Sidebar;
+            if self.composer.set_selection(None) {
+                self.dirty = true;
+            }
             self.timeline.selected = None;
             self.sidebar.reveal_cursor = true;
             self.sync_completion();
             return;
         }
         self.focus = pane;
+        if pane != Pane::Composer && self.composer.set_selection(None) {
+            self.dirty = true;
+        }
         match pane {
             Pane::Timeline => {
                 // While reading older messages, focusing the pane (a click on empty
@@ -2454,6 +2460,7 @@ impl App {
         if index >= self.rooms.len() {
             return;
         }
+        self.composer.set_selection(None);
         self.auto_opened = false;
         // Whatever opens a room: the key for the newest active room starts afresh
         // (it notes its own room after this).
@@ -3750,6 +3757,9 @@ impl App {
             Action::ToggleHelp => {
                 self.help_open = !self.help_open;
                 self.help_scroll = 0;
+                if self.help_open {
+                    self.composer.set_selection(None);
+                }
             }
             Action::ToggleSidebar => {
                 self.sidebar.hidden = !self.sidebar.hidden;
@@ -4160,6 +4170,7 @@ impl App {
         if !matches!(modal, Modal::Recovery(_)) {
             self.cancel_pending_jump();
         }
+        self.composer.set_selection(None);
         self.help_open = false;
         self.modal = Some(modal);
         self.prune_pending_pastes();
@@ -4583,6 +4594,7 @@ impl App {
         self.dirty = true;
         match event {
             MatrixEvent::NeedLogin { reason } => {
+                self.composer.set_selection(None);
                 self.reset_session();
                 self.remove_notes_file();
                 let form = LoginForm::new(reason).browser_login(self.browser_login);
@@ -4590,11 +4602,13 @@ impl App {
             }
             MatrixEvent::NeedReauth { target, reason } => {
                 // Soft logout: keep notes.json on disk until reauth, as with saved.json.
+                self.composer.set_selection(None);
                 self.reset_session();
                 let form = LoginForm::reauth(target, reason).browser_login(self.browser_login);
                 self.open_modal(Modal::Login(form));
             }
             MatrixEvent::LoggedOut => {
+                self.composer.set_selection(None);
                 self.forget_what_the_account_kept();
                 // The SDK holds the stores open until the page goes: the next start
                 // deletes them.
@@ -5254,11 +5268,27 @@ impl App {
                 self.stop_recording();
                 self.window_focused = false;
                 self.found.focus_reports = true;
+                if self.composer.set_selection(None) {
+                    self.dirty = true;
+                }
             }
             // A key coming up: only presses (and their repeats) count.
             InputEvent::Key(_) => {}
         }
         self.prune_pending_pastes();
+    }
+
+    /// Mirrors a non-collapsed DOM text selection (or clears it) in the focused composer
+    /// without moving the engine's caret.
+    pub fn set_composer_selection(&mut self, range: Option<(usize, usize)>) {
+        let allowed = self.focus == Pane::Composer
+            && self.modal.is_none()
+            && !self.help_open
+            && !self.images.viewer_open();
+        let next = if allowed { range } else { None };
+        if self.composer.set_selection(next) {
+            self.dirty = true;
+        }
     }
 
     /// Whether this key has a meaning in the current screen on [`self.platform`], so the
@@ -6018,6 +6048,7 @@ impl App {
                     Some(HitId::Toast) => self.click_forward_toast(),
                     Some(HitId::ToastDetails) => {
                         if let Some((text, _)) = &self.toast {
+                            self.composer.set_selection(None);
                             self.modal = Some(Modal::Toast(crate::modal::ToastPopup {
                                 text: text.clone(),
                             }));

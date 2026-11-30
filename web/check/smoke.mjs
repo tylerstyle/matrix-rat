@@ -1705,7 +1705,7 @@ if (part("viewport")) {
   const fldAuto = await page.fieldState();
   ok("coarse pointer draws grid key bar above 3 Message with invisible overlay #field (0 px flex height)",
     coarse === true && !kbAuto.hasHtml && kbAuto.visible === true && kbAuto.aboveComposer &&
-    fldAuto.visible === true && fldAuto.overlay === true && fldAuto.opacity === "0.01" &&
+    fldAuto.visible === true && fldAuto.overlay === true && fldAuto.opacity === "1" &&
     Math.abs(full.term.bottom - full.bodyBottom) < 1.5 && fits(full),
     `coarse=${coarse}, ${sizeNote(full)}, keybarRow=${kbAuto.row}, opacity=${fldAuto.opacity}`);
 
@@ -1937,8 +1937,8 @@ if (part("field")) {
   const initial = await phone.fieldState();
   const initialKb = await phone.keybarState();
   const initialSb = await phone.sendBlockState();
-  ok("phone uses invisible overlay #field (opacity 0.01, 16 px, no unsolicited focus), 3-row key bar (☰ left .. Pst right) with inert margins, and muted 6x3 Send block",
-    initial.visible && initial.overlay && initial.opacity === "0.01" && initial.pointerEvents === "none" &&
+  ok("phone uses invisible overlay #field (opacity 1, 16 px, no unsolicited focus), 3-row key bar (☰ left .. Pst right) with inert margins, and muted 6x3 Send block",
+    initial.visible && initial.overlay && initial.opacity === "1" && initial.pointerEvents === "none" &&
     initial.ta?.fontSize === "16px" && initial.ta?.enterHint === "enter" &&
     initial.activeId !== "field-text" && initial.send?.visible === false &&
     initialKb.visible && initialKb.aboveComposer && initialKb.submit === null &&
@@ -2608,6 +2608,85 @@ if (part("field")) {
     retryLanded && retryCount === 1 && retryReads === 2,
     `landed=${retryLanded}, count=${retryCount}, reads=${retryReads}`);
 
+  // Task 183 Part 2: non-collapsed selection in focused overlay #field-text paints the
+  // selected range in the grid with --mr-primary (Role::Pill non-bold), hides mr-cursor,
+  // leaves composer.cursor intact (O4), and clears highlight + restores mr-cursor when collapsed.
+  await phone.pressSendBlock(279);
+  await sleep(100);
+  if (compBorder) {
+    await phone.tap(composerX, compBorder[1] + g.cellH, 280);
+    await sleep(100);
+  }
+  const selField = await phone.fieldState();
+  await phone.cmd("Input.insertText", { text: "hello world here" });
+  await phone.waitText("hello world here", 5000);
+  await sleep(80);
+  const selCurBefore = await phone.gridCursor();
+  const selSb = await phone.sendBlockState();
+  const readWordHighlight = () => phone.eval(`(() => {
+    const g = ${GRID}; if (!g) return null;
+    for (const row of g.children) {
+      const cells = [...row.children];
+      const line = cells.map((s) => s.textContent || ' ').join('');
+      const idx = line.indexOf('hello world here');
+      if (idx >= 0) {
+        const bgs = (from, to) => cells.slice(idx + from, idx + to).map((c) => getComputedStyle(c).backgroundColor);
+        return { idx, helloBgs: bgs(0, 6), worldBgs: bgs(6, 11), hereBgs: bgs(11, 16) };
+      }
+    }
+    return null;
+  })()`);
+  await phone.eval(`(() => {
+    const ta = document.getElementById('field-text');
+    ta.focus();
+    ta.setSelectionRange(6, 11);
+    ta.dispatchEvent(new Event('select', { bubbles: true }));
+    document.dispatchEvent(new Event('selectionchange'));
+    return true;
+  })()`);
+  await sleep(100);
+  const selCurHidden = await phone.gridCursor();
+  const selPainted = await readWordHighlight();
+  const primaryBg = selSb.bg;
+  const worldHighlighted = !!selPainted && !!primaryBg &&
+    selPainted.worldBgs.every((bg) => bg === primaryBg) &&
+    selPainted.helloBgs.every((bg) => bg !== primaryBg) &&
+    selPainted.hereBgs.every((bg) => bg !== primaryBg);
+  // O4 check: composer.cursor remained at 16 (not 6), so pressing keybar Left moves to 15.
+  await phone.pressBar("left", 281);
+  await sleep(80);
+  const selCurAfterLeft = await phone.gridCursor();
+  const o4Intact = selCurBefore?.count === 1 && selCurAfterLeft?.count === 1 &&
+    selCurAfterLeft.y === selCurBefore.y && selCurAfterLeft.x === selCurBefore.x - 1;
+  // Re-select range, then collapse to (11, 11) + selectionchange -> clears highlight and restores cursor.
+  await phone.eval(`(() => {
+    const ta = document.getElementById('field-text');
+    ta.setSelectionRange(6, 11);
+    ta.dispatchEvent(new Event('select', { bubbles: true }));
+    document.dispatchEvent(new Event('selectionchange'));
+    return true;
+  })()`);
+  await sleep(80);
+  const rePainted = await readWordHighlight();
+  const reCurHidden = await phone.gridCursor();
+  await phone.eval(`(() => {
+    const ta = document.getElementById('field-text');
+    ta.setSelectionRange(11, 11);
+    document.dispatchEvent(new Event('selectionchange'));
+    return true;
+  })()`);
+  await sleep(100);
+  const selCleared = await readWordHighlight();
+  const selCurRestored = await phone.gridCursor();
+  const highlightCleared = !!selCleared && !!primaryBg &&
+    selCleared.worldBgs.every((bg) => bg !== primaryBg);
+  ok("phone composer selection (Task 183 Part 2): opacity=1, range paints --mr-primary, hides mr-cursor, keeps O4 caret, collapse clears highlight & restores cursor",
+    selField.opacity === "1" && worldHighlighted && selCurHidden?.count === 0 && o4Intact &&
+    reCurHidden?.count === 0 && rePainted?.worldBgs.every((bg) => bg === primaryBg) &&
+    highlightCleared && selCurRestored?.count === 1 &&
+    selCurRestored.x === selCleared.idx + 11,
+    `opacity=${selField.opacity}, worldBg=${selPainted?.worldBgs?.[0]}/${primaryBg}, curHidden=${selCurHidden?.count}, o4=${selCurBefore?.x}->${selCurAfterLeft?.x}, restored=${selCurRestored?.count}@${selCurRestored?.x}`);
+
   // Login screen on phone: key bar sits directly above status line with "Next"; overlay rect
   // matches Homeserver, Username, and Password cells (M3/S3); tapping Username focuses overlay;
   // tapping grid "Next" swaps to <input id="field-secret" type="password"> with "Log in" keeping
@@ -2674,7 +2753,7 @@ if (part("field")) {
     `row=${JSON.stringify(longHome.row)}, lineClass=${longHome.hasLineClass}`);
 
   // Task 144 item 2 & 8(b): focused `.mr-field-line` keeps `pointer-events: none` (and
-  // `#field.mr-field-overlay` uses `opacity: 0.01` for iOS edit-menu visibility), so a tap
+  // `#field.mr-field-overlay` uses `opacity: 1` for full-opacity iOS edit callouts), so a tap
   // past the leading `…` goes through `#term` -> `LineEdit::place()` -> `setSelectionRange`
   // onto the exact tapped grapheme.
   const fullAddr = "https://local-homeserver.example.org:443";
@@ -2710,9 +2789,9 @@ if (part("field")) {
     await sleep(120);
     tappedCaret = await phone.eval("document.getElementById('field-text')?.selectionStart ?? -1");
   }
-  ok("Login screen (phone): focused .mr-field-line keeps pointer-events:none, opacity 0.01, and tap past leading ellipsis lands on exact grapheme",
-    tapSpec.ok && tapSpec.pointerEvents === "none" && Number(tapSpec.opacity) > 0 &&
-    Math.abs(Number(tapSpec.opacity) - 0.01) < 0.005 && tappedCaret === expectedCaret,
+  ok("Login screen (phone): focused .mr-field-line keeps pointer-events:none, opacity 1, and tap past leading ellipsis lands on exact grapheme",
+    tapSpec.ok && tapSpec.pointerEvents === "none" && Number(tapSpec.opacity) === 1 &&
+    tappedCaret === expectedCaret,
     `pe=${tapSpec.pointerEvents}, op=${tapSpec.opacity}, caret=${tappedCaret}/${expectedCaret}`);
 
   const loginFieldPt = await phone.find("Username");

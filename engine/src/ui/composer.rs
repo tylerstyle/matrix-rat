@@ -421,11 +421,15 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
         0
     };
     let focused = app.focus == Pane::Composer;
-    let cursor_pos = (focused && !app.help_open && app.modal.is_none()).then(|| {
-        let x = text_area.x + (cursor_col as u16).min(text_area.width.saturating_sub(1));
-        let y = text_area.y + (cursor_row - first) as u16;
-        (x, y)
-    });
+    let selection = (focused && !app.help_open && app.modal.is_none())
+        .then(|| app.composer.selection())
+        .flatten();
+    let cursor_pos = (focused && !app.help_open && app.modal.is_none() && selection.is_none())
+        .then(|| {
+            let x = text_area.x + (cursor_col as u16).min(text_area.width.saturating_sub(1));
+            let y = text_area.y + (cursor_row - first) as u16;
+            (x, y)
+        });
     app.composer_view = crate::app::ComposerView {
         area: text_area,
         width: max,
@@ -473,10 +477,39 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
         } else {
             ratatui::style::Style::new()
         };
+        let sel_style = theme.style(Role::Pill).remove_modifier(Modifier::BOLD);
+        let full = app.composer.text();
         for (n, line) in lines.iter().skip(first).take(visible).enumerate() {
             let rect = Rect::new(text_area.x, text_area.y + n as u16, text_area.width, 1);
-            let text = app.composer.text()[line.range.clone()].to_owned();
-            frame.render_widget(Line::from(Span::styled(text, style)), rect);
+            let ls = line.range.start;
+            let le = line.range.end;
+            let rendered = selection
+                .and_then(|(ss, se)| {
+                    let hs = ss.max(ls);
+                    let he = se.min(le);
+                    let crosses_break = line.hard_end && ss <= le && se > le;
+                    if hs >= he && !crosses_break {
+                        return None;
+                    }
+                    let mut spans = Vec::new();
+                    if ls < hs {
+                        spans.push(Span::styled(full[ls..hs].to_owned(), style));
+                    }
+                    if hs < he {
+                        spans.push(Span::styled(full[hs..he].to_owned(), sel_style));
+                    }
+                    if he < le {
+                        spans.push(Span::styled(full[he..le].to_owned(), style));
+                    }
+                    if crosses_break
+                        && crate::text::width(&full[ls..le]) < usize::from(text_area.width)
+                    {
+                        spans.push(Span::styled(" ", sel_style));
+                    }
+                    Some(Line::from(spans))
+                })
+                .unwrap_or_else(|| Line::from(Span::styled(full[ls..le].to_owned(), style)));
+            frame.render_widget(rendered, rect);
         }
     }
     app.hits.add(text_area, HitId::ComposerText);
@@ -776,5 +809,170 @@ mod tests {
         let (box35, send35) = split_send_block(Rect::new(0, 10, 35, 3), true);
         assert_eq!(box35, Rect::new(0, 10, 29, 3));
         assert_eq!(send35, Some(Rect::new(30, 10, 5, 3)));
+    }
+
+    #[test]
+    fn selection_highlights_cells_and_hides_cursor_until_cleared() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let mut app = App::demo();
+        app.focus = Pane::Composer;
+        app.composer.set_text_with_cursor("hello world here", 16);
+        app.set_composer_selection(Some((6, 11)));
+        assert_eq!(app.composer.selection(), Some((6, 11)));
+        assert_eq!(app.composer.cursor(), 16);
+
+        let sel_style = app.theme.style(Role::Pill).remove_modifier(Modifier::BOLD);
+        let mut terminal = Terminal::new(TestBackend::new(40, 5)).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &mut app, Rect::new(0, 0, 40, 5)))
+            .unwrap();
+        assert!(app.composer_view.cursor.is_none());
+        assert!(!app.composer_view.area.is_empty());
+
+        let buf = terminal.backend().buffer();
+        let row = app.composer_view.area.y;
+        let x0 = app.composer_view.area.x;
+        let cell_at = |offset: u16| &buf[(x0 + offset, row)];
+        // "hello " (0..6) is unhighlighted.
+        for i in 0..6 {
+            assert_ne!(cell_at(i).bg, sel_style.bg.unwrap());
+        }
+        // "world" (6..11) carries Role::Pill colours without BOLD.
+        for (i, expected) in "world".chars().enumerate() {
+            let cell = cell_at(6 + i as u16);
+            assert_eq!(cell.symbol(), expected.encode_utf8(&mut [0; 4]));
+            assert_eq!(Some(cell.fg), sel_style.fg);
+            assert_eq!(Some(cell.bg), sel_style.bg);
+            assert!(!cell.modifier.contains(Modifier::BOLD));
+        }
+        // " here" (11..16) is unhighlighted.
+        for i in 11..16 {
+            assert_ne!(cell_at(i).bg, sel_style.bg.unwrap());
+        }
+
+        // Clearing selection restores the cursor and removes the highlight.
+        app.set_composer_selection(None);
+        terminal
+            .draw(|frame| draw(frame, &mut app, Rect::new(0, 0, 40, 5)))
+            .unwrap();
+        assert!(app.composer_view.cursor.is_some());
+        for i in 6..11 {
+            assert_ne!(
+                terminal.backend().buffer()[(x0 + i, row)].bg,
+                sel_style.bg.unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn selection_renders_across_multiline_empty_line_and_wide_emoji() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        // Multi-line selection across an empty line.
+        let mut app = App::demo();
+        app.focus = Pane::Composer;
+        app.composer.set_text("aa\n\nbb");
+        app.set_composer_selection(Some((0, 4))); // "aa\n\n"
+        let sel_style = app.theme.style(Role::Pill).remove_modifier(Modifier::BOLD);
+        let mut terminal = Terminal::new(TestBackend::new(40, 6)).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &mut app, Rect::new(0, 0, 40, 6)))
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        let area = app.composer_view.area;
+        // Row 0: "aa" + trailing newline space all highlighted.
+        for col in 0..3 {
+            assert_eq!(Some(buf[(area.x + col, area.y)].bg), sel_style.bg);
+        }
+        // Row 1 (empty line): 1-cell space highlight.
+        assert_eq!(Some(buf[(area.x, area.y + 1)].bg), sel_style.bg);
+        // Row 2: "bb" unhighlighted.
+        assert_ne!(Some(buf[(area.x, area.y + 2)].bg), sel_style.bg);
+
+        // Width-2 emoji selection.
+        let text = "hi 👍🏽 bye";
+        let emoji_start = 3;
+        let emoji_end = emoji_start + "👍🏽".len();
+        app.composer.set_text(text);
+        app.set_composer_selection(Some((emoji_start, emoji_end)));
+        terminal
+            .draw(|frame| draw(frame, &mut app, Rect::new(0, 0, 40, 6)))
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        let area = app.composer_view.area;
+        assert_ne!(Some(buf[(area.x + 2, area.y)].bg), sel_style.bg);
+        assert_eq!(buf[(area.x + 3, area.y)].symbol(), "👍🏽");
+        assert_eq!(Some(buf[(area.x + 3, area.y)].fg), sel_style.fg);
+        assert_eq!(Some(buf[(area.x + 3, area.y)].bg), sel_style.bg);
+        assert!(!buf[(area.x + 3, area.y)].modifier.contains(Modifier::BOLD));
+        assert_eq!(buf[(area.x + 6, area.y)].symbol(), "b");
+        assert_ne!(Some(buf[(area.x + 6, area.y)].bg), sel_style.bg);
+
+        // Terminal app without selection keeps cursor intact.
+        app.set_composer_selection(None);
+        terminal
+            .draw(|frame| draw(frame, &mut app, Rect::new(0, 0, 40, 6)))
+            .unwrap();
+        assert!(app.composer_view.cursor.is_some());
+    }
+
+    #[test]
+    fn app_clears_composer_selection_on_focus_modal_room_and_session_transitions() {
+        let mut app = App::demo();
+        app.composer.set_text("hello world");
+
+        // Rejected when Composer is not focused.
+        app.focus = Pane::Timeline;
+        app.set_composer_selection(Some((0, 5)));
+        assert_eq!(app.composer.selection(), None);
+
+        // Accepted when Composer is focused and uncovered.
+        app.focus = Pane::Composer;
+        app.set_composer_selection(Some((0, 5)));
+        assert_eq!(app.composer.selection(), Some((0, 5)));
+
+        // Cleared on FocusLost.
+        app.on_event(crate::input::InputEvent::FocusLost);
+        assert_eq!(app.composer.selection(), None);
+
+        // Cleared when changing focus away from Composer.
+        app.set_composer_selection(Some((0, 5)));
+        app.perform(Action::Focus(Pane::Timeline));
+        assert_eq!(app.composer.selection(), None);
+
+        // Cleared when opening help.
+        app.perform(Action::Focus(Pane::Composer));
+        app.set_composer_selection(Some((0, 5)));
+        app.perform(Action::ToggleHelp);
+        assert!(app.help_open);
+        assert_eq!(app.composer.selection(), None);
+        app.set_composer_selection(Some((0, 5)));
+        assert_eq!(app.composer.selection(), None);
+        app.perform(Action::ToggleHelp);
+
+        // Cleared when opening a modal.
+        app.set_composer_selection(Some((0, 5)));
+        app.perform(Action::OpenEmoji);
+        assert!(app.modal.is_some());
+        assert_eq!(app.composer.selection(), None);
+        app.on_event(crate::input::InputEvent::Key(crate::input::KeyEvent::new(
+            crate::input::KeyCode::Esc,
+            crate::input::KeyModifiers::NONE,
+        )));
+
+        // Cleared on LoggedOut and NeedLogin.
+        app.perform(Action::Focus(Pane::Composer));
+        app.composer.set_text("hello world");
+        app.set_composer_selection(Some((0, 5)));
+        app.on_matrix(crate::matrix::MatrixEvent::LoggedOut);
+        assert_eq!(app.composer.selection(), None);
+
+        app.composer.set_text("hello world");
+        app.set_composer_selection(Some((0, 5)));
+        app.on_matrix(crate::matrix::MatrixEvent::NeedLogin { reason: None });
+        assert_eq!(app.composer.selection(), None);
     }
 }

@@ -15,7 +15,9 @@ use web_sys::{
 };
 
 use crate::dom;
-use crate::field::{self, FieldElement, FieldMode, FieldPresentation, FieldTarget, GestureFocus};
+use crate::field::{
+    self, FieldElement, FieldMode, FieldPresentation, FieldSelection, FieldTarget, GestureFocus,
+};
 
 /// Live DOM handles and state for the native text field (`Overlay` on phones by default,
 /// or visible `Bar` with `mr.text_field=always`).
@@ -198,10 +200,9 @@ impl TextField {
         Some((value, cursor))
     }
 
-    /// As [`Self::read_value_and_cursor`], but only while the selection is collapsed (a
-    /// caret): `None` for a range, so a long press that selects a word does not move the
-    /// engine's caret to the range's start.
-    pub(crate) fn read_collapsed_value_and_cursor(&self) -> Option<(String, usize)> {
+    /// Reads the active field's kind, current value, and grapheme-aligned selection
+    /// (collapsed caret or non-empty byte range).
+    pub(crate) fn read_selection(&self) -> Option<(TextKind, String, FieldSelection)> {
         if !self.active() {
             return None;
         }
@@ -218,8 +219,8 @@ impl TextField {
                 self.textarea.selection_end().ok().flatten(),
             ),
         };
-        let cursor = field::collapsed_caret(&value, start, end)?;
-        Some((value, cursor))
+        let selection = field::field_selection_state(&value, start, end)?;
+        Some((kind, value, selection))
     }
 
     /// Mirrors `focus` (from `App::text_focus()`) into the DOM controls.

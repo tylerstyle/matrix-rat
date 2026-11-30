@@ -68,6 +68,7 @@ impl App {
             return self.save_attachment(true);
         }
         self.cancel_pending_jump();
+        self.composer.set_selection(None);
         self.help_open = false;
         self.images.open_viewer(&info);
         // The request goes out with the next frame.

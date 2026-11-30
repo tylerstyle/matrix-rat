@@ -115,10 +115,11 @@ pub const STORAGE_KEY: &str = "mr.text_field";
 pub enum FieldPresentation {
     /// Completely hidden (`hidden` attribute); input goes directly through `#term`.
     Hidden,
-    /// Nearly-invisible (`opacity: 0.01`, so iOS Safari keeps the native edit/Paste
-    /// callout menu) overlay placed over the focused text's grid cells
-    /// (phone default: 0 px of flex layout height while keeping native soft keyboard,
-    /// autocorrect, dictation, IME, and Paste callout).
+    /// Invisible overlay (`opacity: 1`, with transparent background/text/caret/::selection
+    /// so iOS Safari renders native Copy/Cut/Paste callouts and selection handles at full
+    /// opacity) placed over the focused text's grid cells (phone default: 0 px of flex
+    /// layout height while keeping native soft keyboard, autocorrect, dictation, IME, and
+    /// edit callouts).
     Overlay,
     /// Step 15's visible 52 px row + Send button below `#term` (`mr.text_field=always`).
     Bar,
@@ -241,6 +242,31 @@ pub fn byte_to_utf16(text: &str, byte_offset: usize) -> u32 {
 pub fn collapsed_caret(text: &str, start: Option<u32>, end: Option<u32>) -> Option<usize> {
     let (start, end) = (start?, end?);
     (start == end).then(|| utf16_to_byte(text, start))
+}
+
+/// Selection state read from a native HTML text control (`selectionStart`/`selectionEnd`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FieldSelection {
+    Caret(usize),
+    Range(usize, usize),
+}
+
+/// Converts DOM UTF-16 `(start, end)` selection bounds on `value` into a
+/// grapheme-aligned [`FieldSelection`].
+pub fn field_selection_state(
+    value: &str,
+    start: Option<u32>,
+    end: Option<u32>,
+) -> Option<FieldSelection> {
+    let (s, e) = (start?, end?);
+    let (lo, hi) = if s <= e { (s, e) } else { (e, s) };
+    let a = utf16_to_byte(value, lo);
+    let b = utf16_to_byte(value, hi);
+    if a == b {
+        Some(FieldSelection::Caret(a))
+    } else {
+        Some(FieldSelection::Range(a, b))
+    }
 }
 
 /// Which DOM element represents the active text target.
@@ -763,6 +789,46 @@ mod tests {
         assert_eq!(collapsed_caret("aa", None, Some(1)), None);
         assert_eq!(collapsed_caret("aa", Some(1), None), None);
         assert_eq!(collapsed_caret("aa", None, None), None);
+    }
+
+    #[test]
+    fn field_selection_state_handles_ascii_emoji_collapsed_and_none() {
+        assert_eq!(
+            field_selection_state("hello world here", Some(6), Some(11)),
+            Some(FieldSelection::Range(6, 11))
+        );
+        // Swapped bounds normalize cleanly.
+        assert_eq!(
+            field_selection_state("hello world here", Some(11), Some(6)),
+            Some(FieldSelection::Range(6, 11))
+        );
+        // Multi-byte astral emoji: 😀 is 2 UTF-16 code units and 4 UTF-8 bytes.
+        assert_eq!(
+            field_selection_state("a😀b", Some(1), Some(3)),
+            Some(FieldSelection::Range(1, 5))
+        );
+        assert_eq!(
+            field_selection_state("a😀b", Some(3), Some(4)),
+            Some(FieldSelection::Range(5, 6))
+        );
+        // Mid-surrogate bounds floor to the same grapheme -> collapsed caret.
+        assert_eq!(
+            field_selection_state("a😀b", Some(1), Some(2)),
+            Some(FieldSelection::Caret(1))
+        );
+        // Collapsed carets and empty string.
+        assert_eq!(
+            field_selection_state("a😀b", Some(3), Some(3)),
+            Some(FieldSelection::Caret(5))
+        );
+        assert_eq!(
+            field_selection_state("", Some(0), Some(0)),
+            Some(FieldSelection::Caret(0))
+        );
+        // Missing bounds return None.
+        assert_eq!(field_selection_state("aa", None, Some(1)), None);
+        assert_eq!(field_selection_state("aa", Some(1), None), None);
+        assert_eq!(field_selection_state("aa", None, None), None);
     }
 
     #[test]

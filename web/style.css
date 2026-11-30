@@ -319,10 +319,10 @@ body {
   margin: 0;
   border: 0;
   background: transparent;
-  /* Non-zero opacity: iOS Safari suppresses the native long-press edit/Paste callout menu
-     on completely invisible (`opacity: 0`) inputs. Text, caret, and background stay
-     transparent so the overlay remains visually invisible on every theme. */
-  opacity: 0.01;
+  /* Full opacity: background, color, caret-color, and ::selection stay transparent so the
+     overlay remains invisible, while opacity: 1 lets iOS WebKit render native
+     Copy/Cut/Paste callouts and selection handles at full opacity instead of 1%. */
+  opacity: 1;
   pointer-events: none;
   overflow: hidden;
 }
@@ -371,6 +371,7 @@ body {
   overflow-wrap: break-word;
   overflow: hidden;
   outline: none;
+  -webkit-touch-callout: default;
 }
 /* Single-line fields stay on one horizontally scrolling row inside the invisible overlay
    so tapping the right side never snaps the caret onto a wrapped line 1 boundary. */

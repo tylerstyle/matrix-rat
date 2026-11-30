@@ -284,6 +284,8 @@ pub(crate) static STOPPED: AtomicBool = AtomicBool::new(false);
 /// Something that happened, for the app.
 pub(crate) enum Work {
     Input(InputEvent),
+    /// Mirrors a non-collapsed DOM selection (or clears it) in the focused composer.
+    ComposerSelection(Option<(usize, usize)>),
     /// The 250 ms beat: `App::on_tick`.
     Tick,
     /// A search's debounce deadline may have come.
@@ -1011,6 +1013,26 @@ impl Shell {
         }
     }
 
+    /// Mirrors a non-collapsed DOM selection (or clears it) into `App`'s composer.
+    pub(crate) fn set_composer_selection(&self, range: Option<(usize, usize)>) {
+        if self.stopped() {
+            return;
+        }
+        if self.busy.get() {
+            self.queue
+                .borrow_mut()
+                .push_back((Work::ComposerSelection(range), GestureFocus::None));
+            return;
+        }
+        if let Ok(mut app) = self.app.try_borrow_mut() {
+            app.set_composer_selection(range);
+            if app.take_dirty() {
+                drop(app);
+                self.ask_frame();
+            }
+        }
+    }
+
     /// Handles a tap on the phone Send block beside the message box: submits the composer
     /// when enabled while preserving soft-keyboard focus state (no blur if open, no
     /// unsolicited open if the timeline was focused).
@@ -1077,6 +1099,7 @@ impl Shell {
             let force_sync = !matches!(
                 work,
                 Work::Input(InputEvent::Edit { .. })
+                    | Work::ComposerSelection(_)
                     | Work::Tick
                     | Work::Deadlines
                     | Work::Matrix(_)
@@ -1096,6 +1119,7 @@ impl Shell {
                             app.on_notification_permission(dom::notification_permission());
                         }
                     }
+                    Work::ComposerSelection(range) => app.set_composer_selection(range),
                     Work::Tick => app.on_tick(),
                     // Each does its search only if its deadline has come.
                     Work::Deadlines => {
