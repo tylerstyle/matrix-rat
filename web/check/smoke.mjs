@@ -1420,10 +1420,27 @@ if (part("touch")) {
     css.touchAction === "pinch-zoom" && css.overscroll === "none",
     `touch-action=${css.touchAction}, overscroll=${css.overscroll}`);
 
+  // A tap on the grid is all ours: its touchend is cancelled, so the browser makes no
+  // mouse events and no click of it (on iOS those came ~40 ms after the tap and moved the
+  // focus off a one-line field the tap had just focused: no keyboard).
+  await page.eval(`(() => {
+    window.__mrTap = { ended: 0, prevented: 0, mouse: 0, clicks: 0 };
+    document.addEventListener("touchend", (e) => { __mrTap.ended++; if (e.defaultPrevented) __mrTap.prevented++; });
+    for (const kind of ["mousedown", "mouseup"]) document.addEventListener(kind, () => { __mrTap.mouse++; }, true);
+    document.addEventListener("click", () => { __mrTap.clicks++; }, true);
+    return true;
+  })()`);
+
   // Tap on #rust in the room list opens it.
   const rust = await page.find(" rust", 0, 25);
   if (rust) await page.tap(rust[0] + g.cellW * 2, rust[1], 1);
   const openedRust = !!rust && (await page.waitFor((t) => t.split("\n")[0].includes("#rust"), "#rust tapped open"));
+  await sleep(300);
+  const tapEvents = await page.eval(`JSON.stringify(window.__mrTap)`);
+  const tapSeen = JSON.parse(tapEvents || "null");
+  ok("a tap on the grid cancels its touchend: no mouse events, no click",
+    !!tapSeen && tapSeen.ended > 0 && tapSeen.prevented === tapSeen.ended && tapSeen.mouse === 0 && tapSeen.clicks === 0,
+    tapEvents || "no counters");
 
   // A message's own text in the timeline (to the right of the sidebar), never a divider
   // line or a border: whatever the number of rows, a tap on it selects the message.
