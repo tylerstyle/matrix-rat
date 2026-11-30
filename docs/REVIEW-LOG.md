@@ -9,7 +9,8 @@ M33 to M38 mean [`history/0.8-ideas-from-faro.md`](history/0.8-ideas-from-faro.m
 [`history/0.9-agent-channel.md`](history/0.9-agent-channel.md), where those sections moved on 2026-11-20. "§6.1" and
 "§6.2" in rows up to 2026-11-21 mean [`history/1.0-road.md`](history/1.0-road.md) (moved on 2026-11-21). The plan
 of 1.1.0, §6.1 until then, moved to [`history/1.1-plan.md`](history/1.1-plan.md) on 2026-11-28, and
-§6.2 to §6.4 became §6.1 to §6.3.
+§6.2 to §6.4 became §6.1 to §6.3. The plan of 1.2.0, §6.1 from then, moved to
+[`history/1.2-plan.md`](history/1.2-plan.md) on 2026-11-30; §6.1 is 1.3.0 since.
 
 | Date | Reviewer | Verdict | Outcome |
 |---|---|---|---|

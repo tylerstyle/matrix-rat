@@ -9,9 +9,9 @@ what comes next. It is kept current. Two things that used to live here have thei
 - the log of every review: [`docs/REVIEW-LOG.md`](REVIEW-LOG.md), with the reviews in
   [`docs/reviews/`](reviews/).
 
-Last brought up to date: 2026-11-28, with 1.2.0 planned (§6.1); releases up to 1.1.0. The
+Last brought up to date: 2026-11-30, with 1.3.0 planned (§6.1); releases up to 1.2.0. The
 plans of 0.8 and 0.9 moved to [`docs/history/`](history/) on 2026-11-20, the road to 1.0 on
-2026-11-21, the plan of 1.1.0 on 2026-11-28.
+2026-11-21, the plan of 1.1.0 on 2026-11-28, the plan of 1.2.0 on 2026-11-30.
 
 ## 1. What it is for
 
@@ -48,6 +48,7 @@ Not goals: calls, widgets, creating or deactivating accounts, a Windows build.
 | 1.0.2 | 2026-11-23 | Dependencies brought up to date: url 2.5.9 (RUSTSEC-2026-0592), comrak 1.2.0 (slow parsing of some tables, autolinks and strikethrough runs fixed), zbus 6.5, clap 4.6.9 and 37 more compatible updates (one crate fewer); `cargo deny` looks for unmaintained crates in the whole tree again (cargo-deny 0.22 in CI). |
 | 1.0.3 | 2026-11-23 | `/catchup N` summarises the last N messages of the open room (1 to 300), read or not, and moves no read marker. Over ssh, where themes come down to 256 colours, the room cursor shows again: each colour goes to the nearest of cube and grey ramp, shades that differed stay apart, and a `›` marks the cursor while the room list has focus. A message that matrix-sdk-ui 0.19.1 delivered twice is collected once, at its first place, so the newest of a summary are the newest. Every settings hint is whole in its two lines (nine were cut, the translate and summary commands' privacy notes among them). No half emoji box before the read marker; a custom emoji picture that failed is tried again after a pause; names stop at the 255 bytes a server takes. |
 | 1.1.0 | 2026-11-28 | matrix-sdk 0.20 (pinned exactly again; the stores are migrated, so no way back to 1.0.x; search lists the newest matches first) and every dependency up to date (Rust 1.99, notify 9, signal-hook 0.4). Search history: every room fetched back about three months in the background, so search across all rooms finds older messages (on by default; for 100,000 messages about 230 MB and half an hour, once; later starts read the store in seconds; what a quit left unsearchable is made searchable at the next start). An edit, a deletion or a reaction that could not be sent shows "✕ … not sent" (a ✕ on a reaction), `Enter` tries it again and `Del` throws it away (a failed deletion keeps the message); what waits behind it says "◌ waiting". A deleted message says why and who deleted it; "Delete with a reason…". A muted `·` parts the messages of one person in a row. A device verified without the signing keys says so and offers "Verify again" or the recovery key; the Compare screen asks for the old device first. The log keeps the libraries out. Fixed: your name for one room before the sync has the room's state, and after a rename elsewhere; the SDK's panic while loading older messages. |
+| 1.2.0 | 2026-11-30 | matrix-rat in the browser and on phones at https://tylerstyle.github.io/matrix-rat/ (built from the tag by CI, its checksums published): the same app, keys and themes, as WebAssembly drawn by ratzilla; the session and its encrypted stores stay in the browser; log in by password or by the browser (OAuth); it starts offline, offers each update in a bar, notifies while the page is open, lets one tab hold the session (**Use here** hands it over) and installs as an app. On phones a key bar (Paste, Esc, Tab, Ctrl, Alt, the arrows, the palette), a Send block, typing through the phone's own keyboard, and a grid that follows the keyboard. An archive pages the server without loading the room (5,000 messages in about 4 s on a phone). A Cargo workspace of three packages (`matrix-rat`, `matrix-rat-engine`, `matrix-rat-web`). For the terminal too: `rat-light`, a popup's Esc can be clicked and a click beside a popup steps back, the re-authenticate form offers Log out, resizing keeps your place. |
 
 Each release is a tag, a GitHub release with notes, the Nix package in the NUR with a binary
 cache, and (from 0.7.0) archives for x86-64 and ARM64 Linux built by
@@ -55,10 +56,10 @@ cache, and (from 0.7.0) archives for x86-64 and ARM64 Linux built by
 
 ## 3. How it is built
 
-About 205,000 lines of Rust with its tests, in a Cargo workspace since 1.2.0: the package
-`matrix-rat` at the root is the terminal app (`src/main.rs`, the command line), and
+About 255,000 lines of Rust with its tests, in a Cargo workspace since 1.2.0: the package
+`matrix-rat` at the root is the terminal app (`src/main.rs`, the command line),
 `matrix-rat-engine` in `engine/` the library with everything else, which also builds for the
-browser. Before, one package: a binary crate up to 1.0.3, in 1.1 a library and the binary (945
+browser, and `matrix-rat-web` in `web/` the browser's page around it. Before, one package: a binary crate up to 1.0.3, in 1.1 a library and the binary (945
 unit tests and 43 tests against a real homeserver at 0.7.0; 1034 and 44 at 0.8.0; 1109 and 45
 at 0.9.0; 1113 and 45 at 0.9.1; 1589 and 47 at 1.0.0; 1593 and 47 at 1.0.1 and 1.0.2; 1620 and
 49 at 1.0.3; 1747 and 56 at 1.1.0, besides 13 measurements that are run by hand).
@@ -159,7 +160,7 @@ Rust 1.99 or newer.
 | 2026-11-20 | Rooms bar: counts in superscript, `(n)>` opens the room list, and the room icons win over the label (it shrinks to `☰`). |
 | 2026-11-21 | The memory and CPU pass is measured with the user's own account: the user runs a build of the 1.0 state for a day with `scripts/measure.sh` beside it, which reads only `/proc`. |
 | 2026-11-23 | Several messages of one person in a row: a muted `·` in the indent on the first line of each further message, under the header's `●` (1.1.0, [`history/1.1-plan.md`](history/1.1-plan.md)). |
-| 2026-11-26 | matrix-rat in the browser and as a phone app (a PWA, iOS and Android) with ratzilla: the main goal of 1.2.0 (§6.1). A test build (phase 0) runs beside 1.1.0 first and decides go or no-go. |
+| 2026-11-26 | matrix-rat in the browser and as a phone app (a PWA, iOS and Android) with ratzilla: the main goal of 1.2.0 ([`history/1.2-plan.md`](history/1.2-plan.md)). A test build (phase 0) runs beside 1.1.0 first and decides go or no-go. |
 | 2026-11-26 | The web app is served by GitHub Pages from this repository; only the app's files are there, all data stays on the device. |
 | 2026-11-26 | The test build is hosted locally first (hpserver; desktop by ssh tunnel, phones on the Wi-Fi); notifications while the web app is closed wait (phase 4). |
 | 2026-11-26 | No unlock prompt for the web app ("Almost no one is doing that to any other messenger they use"), as no lock screen for the terminal app. |
@@ -170,93 +171,32 @@ What 0.8, 0.9 and 1.0 were planned as is kept in
 [`history/0.8-ideas-from-faro.md`](history/0.8-ideas-from-faro.md),
 [`history/0.9-agent-channel.md`](history/0.9-agent-channel.md) and
 [`history/1.0-road.md`](history/1.0-road.md) (features first, then the passes over the code as
-it would ship: the user, 2026-11-20); the plan of 1.1.0 in
-[`history/1.1-plan.md`](history/1.1-plan.md).
+it would ship: the user, 2026-11-20); the plans of 1.1.0 and 1.2.0 in
+[`history/1.1-plan.md`](history/1.1-plan.md) and [`history/1.2-plan.md`](history/1.2-plan.md).
 
-### 6.1 1.2.0 (next): in the browser and on phones (ratzilla)
+### 6.1 1.3.0 (next): the phone version (phase 3)
 
-Decided by the user on 2026-11-26, after research the same day. matrix-rat built for the
-browser (WebAssembly) with [ratzilla](https://github.com/ratatui/ratzilla), ratatui's web
-backend, and installable on iOS and Android as a home-screen app (a PWA).
-Phase 2 (1.2.0), in steps: [`WEB-PHASE-2.md`](WEB-PHASE-2.md).
+Decided by the user on 2026-11-27 (1.2.0 is phase 2, the web app; 1.3.0 is phase 3, the phone
+version). What 1.2.0 was planned as, with the phone tests behind it, is kept in
+[`history/1.2-plan.md`](history/1.2-plan.md); how it was built in
+[`WEB-PHASE-2.md`](WEB-PHASE-2.md), whose "Not in phase 2" lists what is left.
 
-- **What carries over:** drawing (`ui::draw`) and key handling (`App::on_key`) as they are.
-  matrix-sdk and matrix-sdk-ui 0.19.1 (and 0.20.0) build for the browser (feature `js`;
-  upstream CI checks it) with the IndexedDB stores (state, crypto, event cache, media), as
-  Element Web's encryption does.
-- **What does not:** `serve`, `mcp`, the agent socket; `$EDITOR`, translate and summary
-  commands; the local search index (`experimental-search`); mpv and voice recording; terminal
-  graphics; D-Bus notifications and the keyring; files in the profile directory. Each gets a
-  web counterpart or is left out (browser notifications, HTML audio, half-block pictures
-  first, the browser's storage, OAuth login by redirect).
-- **The work:** separating the app from the terminal and the OS behind small interfaces
-  (2026-11-26: crossterm's key types in 45 files, `std::fs` in 67, processes in 57,
-  `tokio::spawn` in 38 and its timers in 470 places, `Instant`/`SystemTime` in 52, which
-  panic in the browser). The terminal app stays the same at every step.
-- **ratzilla's gaps for phones** (0.3.1): only `keydown` and mouse events, so no paste, touch
-  or input-method typing; its issue #192 (input dead after a resize; the phone keyboard
-  resizes the page). Ratatui's contribution rules accept AI-assisted PRs with disclosure.
-- **Phones:** a narrow layout, an HTML key bar
-  (Esc, Tab, Ctrl, Alt, arrows, palette), the composer as a native text field (autocorrect,
-  dictation, any language), tap = click, long press = right-click, swipe = scroll; installed
-  from Safari (Add to Home Screen) or Chrome (Install app); offline start by a service worker
-  that updates only when the user confirms.
-- **Data:** the phone talks to the homeservers directly; GitHub Pages serves only the app's
-  files (built by CI from release tags, checksums published). Fonts bundled, no analytics, a
-  strict content security policy. No unlock prompt (decided).
-- **Notifications while closed** (later: "Keep notifications for later", the user, 2026-11-26): a web app can only be woken by its browser's push
-  service (Apple, Google, Mozilla) with keys of its own; that needs a small gateway from the
-  homeserver's push to Web Push (Sygnal can do it, or a few dozen lines), reachable from the
-  internet. ntfy's built-in Matrix gateway hands the raw push to an ntfy topic for UnifiedPush
-  apps on Android; it cannot reach the web app. Content-free either way (`event_id_only`).
-  Until then: notifications while the app is open; Beeper on the phone notifies meanwhile.
-- **Phases:** 0 a test build beside 1.1.0 (login, room list, one room; on an iPhone and an
-  Android phone; answers: does Beeper's server allow browser requests (CORS), how big is the
-  download, how fast on a phone, does matrix.org's OAuth accept the Pages address); 1 the
-  interfaces; 2 the web app; 3 the phone version; 4 later: real pictures, voice, push, app
-  stores. **Layout from phase 2 on** (the user, 2026-11-27: "use those names"): one repository,
-  a Cargo workspace of three crates: `matrix-rat`, the terminal app (the name stays, so do the
-  binary, the Nix and NUR package and the release archives); `matrix-rat-engine`, the core both
-  apps use (phase 1's `engine` module); `matrix-rat-web`, the browser shell. Prefixed so they
-  collide with nothing (all three names free on crates.io on 2026-11-27); all
-  `publish = false`: nothing of it is for crates.io (the engine has no stable interface for
-  others, the web crate is built into the site, the app installs from the release archives
-  and the packages). **Versions** (the user, 2026-11-27): 1.2.0 is phase 2, the web app usable in
-  browsers and on phones at least as the test build is; 1.3.0 is phase 3, the phone version. The phone-friendly keys come with 1.2.0
-  already (the user): the key bar (Esc, Tab, Ctrl, Alt, arrows, palette) and every action
-  reachable without Esc, Ctrl or Alt. **1.3.0 also** (from matrix-sdk 0.20, the user,
-  2026-11-27): who may invite you (`m.invite_permission_config`, Matrix 1.19; servers' support
-  checked first); image packs through the SDK (`image_packs()`, in place of our own loader) and
-  "this pack in all rooms" (`set_image_pack_enabled_globally`); in room info the spaces a room
-  belongs to (`joined_ancestors_of`) and the server's retention policy (MSC1763); in the doctor
-  screen the disk the caches and the search index take (`get_store_sizes`, `media_metrics`).
-- **Phase 0 on the user's iPhone** (2026-11-27): OAuth login to matrix.org works in Safari
-  and in the home-screen app (which needs its own login: iOS keeps its storage apart from
-  Safari's, and it is a device of its own); sending works; still logged in after the app was
-  closed for an hour; old messages decrypt after the recovery key. Firefox on Windows, behind
-  a network with restrictions, works too, old messages decrypted. For phases 2 and 3, from
-  the test:
-  - **The on-screen keyboard squashes the chat:** the grid measures itself only when the
-    window resizes, and iOS shrinks only the visual viewport for the keyboard, so rows are
-    cut off (the input field is right). The grid follows the visual viewport: fewer rows
-    while the keyboard is open.
-  - **A Send button** next to the message field (the user): with the keyboard closed, a
-    message is sent without opening it again. Enter keeps sending.
-  - **The version in the top bar** (the user, for testing): the test build shows its commit
-    and build time; the web app shows its release number there, so after an update (the
-    service worker's "Update available, reload?", confirmed by the user) it is plain which
-    version runs.
-  - **Second phone test** (2026-11-27, test build `acec2e6`, iPhone 16 Pro): the Send button
-    works with the keyboard open (it stays open) and closed (it stays closed); turning,
-    zooming and scrolling behave; with a hardware keyboard and an external screen on a
-    Thunderbolt dock it works and looks good. Left over:
-    - Once the chat's text stuck too high after the height changed, until Older or Newer was
-      pressed: the view's scroll position is fitted again on every change of the grid's height.
-    - With the keyboard open, only the field is left on that phone ("You can't design away
-      that iOS flaw", the user). Phase 3: while the keyboard is open, no top bar or room list,
-      only the last 2-3 messages above the field.
-    - A swipe moves the whole page and nothing else: the page stays put (no overscroll), and
-      a swipe in the chat scrolls the messages (swipe = scroll, above).
+- **The phone version:** while the phone's keyboard is open, only the message field and the
+  last 2-3 messages above it, without the top bar or the room list (on the user's iPhone
+  only the field is left with the keyboard open: "You can't design away that iOS flaw").
+- **From matrix-sdk 0.20** (the user, 2026-11-27): who may invite you
+  (`m.invite_permission_config`, Matrix 1.19; servers' support checked first); image packs
+  through the SDK (`image_packs()`, in place of our own loader) and "this pack in all rooms"
+  (`set_image_pack_enabled_globally`); in room info the spaces a room belongs to
+  (`joined_ancestors_of`) and the server's retention policy (MSC1763); in the doctor screen
+  the disk the caches and the search index take (`get_store_sizes`, `media_metrics`).
+- **Previews share the address with the release** ([`WEB-PHASE-2.md`](WEB-PHASE-2.md) §8):
+  a store a preview's newer matrix-sdk has migrated cannot be opened by the release again, so
+  previews of 1.3 get a storage prefix of their own (`mr-next.`) or are not published on the
+  Pages site.
+- **Phase 4, later:** real pictures, voice (playing and recording), notifications while the
+  app is closed (push: a gateway from the homeserver's push to Web Push, reachable from the
+  internet; "Keep notifications for later", the user, 2026-11-26), the app stores.
 
 ### 6.2 Later, after 1.0.0 or by demand
 

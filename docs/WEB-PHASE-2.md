@@ -1,6 +1,6 @@
 # Web app, phase 2: the real app in the browser and on phones
 
-Part of 1.2.0 ([`PLAN.md`](PLAN.md) §6.1, where the user's decisions stand; this document does
+Part of 1.2.0 ([`history/1.2-plan.md`](history/1.2-plan.md), §6.1 of [`PLAN.md`](PLAN.md) until the release, where the user's decisions stand; this document does
 not reopen them). Written 2026-11-28 from the code at `c54ba1c` (1.1.0), the phase 0 test
 build (branch `web-spike`, crate `web-spike/`, tested build `acec2e6`) and ratzilla at
 `2f6f7ef`. Looked up for it: ratzilla's versions on crates.io, the commits on its `main`, its
