@@ -204,22 +204,15 @@ self.addEventListener("notificationclick", (event) => {
           await self.clients.matchAll({ type: "window", includeUncontrolled: true })
         ).filter(isTopLevelInScope);
 
-      const probeAll = async (clients, timeoutMs) =>
-        Promise.all(
-          clients.map(async (client) => ({
-            client,
-            ...(await probeWindow(client, timeoutMs)),
-          })),
-        );
-
       // Probe all clients in parallel, resolving immediately as soon as any window
-      // answers `owns && ready` so a frozen/loading tab cannot delay delivery by up
-      // to `timeoutMs` or leave the ready answer stale. Any remaining probes finish
-      // or time out on their own and their results are ignored. If no window is ready,
-      // resolves with the full `round` once every probe settles.
-      const probeRoundUntilReady = (clients, timeoutMs) => {
+      // satisfies `predicate` so a frozen/loading tab cannot delay focusing an owner or
+      // delivering a click by up to `timeoutMs`. Any remaining probes finish or time out
+      // on their own (closing their MessageChannel ports in `probeWindow`) and their
+      // results are ignored. If no window matches, resolves with the full `round` once
+      // every probe settles.
+      const probeUntil = (clients, timeoutMs, predicate) => {
         if (clients.length === 0) {
-          return Promise.resolve({ readyOwner: null, round: [] });
+          return Promise.resolve({ match: null, round: [] });
         }
         return new Promise((resolve) => {
           const round = new Array(clients.length);
@@ -230,26 +223,21 @@ self.addEventListener("notificationclick", (event) => {
             probeWindow(client, timeoutMs).then((ans) => {
               if (settled) return;
               const entry = { client, ...ans };
-              if (entry.owns && entry.ready) {
+              if (predicate(entry)) {
                 settled = true;
-                resolve({ readyOwner: entry, round: null });
+                resolve({ match: entry, round: null });
                 return;
               }
               round[i] = entry;
               remaining -= 1;
               if (remaining === 0) {
                 settled = true;
-                resolve({ readyOwner: null, round });
+                resolve({ match: null, round });
               }
             });
           }
         });
       };
-
-      const pick = (entries) =>
-        entries.find((e) => e.client.focused) ??
-        entries.find((e) => e.client.visibilityState === "visible") ??
-        entries[0];
 
       const focusClient = async (client) => {
         if (client && typeof client.focus === "function") {
@@ -263,13 +251,16 @@ self.addEventListener("notificationclick", (event) => {
       // `notice-probe` from the start of `start.rs`: pages still deciding session
       // ownership (fonts, Web Locks, takeover, `Shell::start` before `attach_shell`)
       // answer `{ owns: false, pending: true }`, while `?demo`, "Use here", and stopped
-      // pages answer `{ owns: false, pending: false }`. After one bounded first probe
-      // round (<= PROBE_TIMEOUT_MS) we choose ONE window action immediately and never call
-      // both `focus()` and `openWindow()` for the same click.
+      // pages answer `{ owns: false, pending: false }`. Because Web Locks allow at most
+      // one session owner, any `owns` answer (ready or restoring) immediately decides
+      // branch 1 without waiting for slower/frozen tabs; only when no window owns does
+      // the first round wait for all probes to collect `unresolved` for branches 3/4.
       const candidates = await getCandidates();
-      const probed = await probeAll(candidates, PROBE_TIMEOUT_MS);
-      const owner = pick(probed.filter((entry) => entry.owns));
-      const unresolved = probed.filter((entry) => !entry.answered || entry.pending);
+      const { match: owner, round: probed } = await probeUntil(
+        candidates,
+        PROBE_TIMEOUT_MS,
+        (entry) => entry.owns,
+      );
 
       // 1 & 2. Known live owner: spend the single action on `focus()` immediately while
       // user activation lasts; if still restoring, wait (<= 20 s) for ready and post.
@@ -300,6 +291,8 @@ self.addEventListener("notificationclick", (event) => {
         return;
       }
 
+      const unresolved = probed.filter((entry) => !entry.answered || entry.pending);
+
       // 3. No owner and every candidate definitively answered `{ owns: false, pending: false }`
       // (or none exist): spend the single action on `openWindow(SCOPE)`, then probe all
       // in-scope top-level windows (including the opened one) until an owner is ready.
@@ -324,7 +317,11 @@ self.addEventListener("notificationclick", (event) => {
           } else if (!opened.id && pool.length === 0) {
             pool.push(opened);
           }
-          const { readyOwner } = await probeRoundUntilReady(pool, PROBE_TIMEOUT_MS);
+          const { match: readyOwner } = await probeUntil(
+            pool,
+            PROBE_TIMEOUT_MS,
+            (entry) => entry.owns && entry.ready,
+          );
           if (readyOwner) {
             readyOwner.client.postMessage(message);
             return;
@@ -354,7 +351,11 @@ self.addEventListener("notificationclick", (event) => {
         const started = Date.now();
         const live = await getCandidates();
         if (live.length === 0) return;
-        const { readyOwner, round } = await probeRoundUntilReady(live, PROBE_TIMEOUT_MS);
+        const { match: readyOwner, round } = await probeUntil(
+          live,
+          PROBE_TIMEOUT_MS,
+          (entry) => entry.owns && entry.ready,
+        );
         if (readyOwner) {
           readyOwner.client.postMessage(message);
           return;

@@ -3017,11 +3017,16 @@ if (sessionUrl && part("session")) {
             ev.waitUntil = (p) => waited.push(Promise.resolve(p));
             let focusCalls = 0;
             let openWindowCalls = 0;
+            let dispatchAt = 0;
+            let firstFocusElapsedMs = null;
             const origFocus = typeof WindowClient !== "undefined" ? WindowClient.prototype.focus : null;
             const origOpen = self.clients.openWindow;
             if (origFocus) {
               WindowClient.prototype.focus = function () {
                 focusCalls++;
+                if (firstFocusElapsedMs === null && dispatchAt > 0) {
+                  firstFocusElapsedMs = Math.round(performance.now() - dispatchAt);
+                }
                 return origFocus.apply(this, arguments);
               };
             }
@@ -3031,6 +3036,7 @@ if (sessionUrl && part("session")) {
             };
             try {
               ${extraCode}
+              dispatchAt = performance.now();
               self.dispatchEvent(ev);
               await Promise.all(waited);
             } finally {
@@ -3038,7 +3044,7 @@ if (sessionUrl && part("session")) {
               self.clients.openWindow = origOpen;
             }
             const after = await self.registration.getNotifications();
-            return { found: notes.length, remaining: after.length, waited: waited.length, focusCalls, openWindowCalls };
+            return { found: notes.length, remaining: after.length, waited: waited.length, focusCalls, openWindowCalls, firstFocusElapsedMs };
           })()`,
         );
         if (res && res.found > 0) {
@@ -4157,8 +4163,103 @@ if (sessionUrl && part("session")) {
             if (fastOwnerTab) await fastOwnerTab.close().catch(() => {});
           }
 
+          // Task 168 nit 1: on the FIRST probe round, any live owner (even still restoring,
+          // `{ owns: true, ready: false }`) ends the round immediately and gets `focus()`
+          // within < 500 ms without waiting for a frozen/silent tab's 1 s probe timeout,
+          // then receives the click once ready with one window action.
+          let firstRoundOwnerTab = null;
+          let firstRoundFrozenTab = null;
+          try {
+            const frOwnerRes = await openHeldTab("notify-r1-owner", "r1-owner", { holdRestoring: true });
+            firstRoundOwnerTab = frOwnerRes.tab;
+            const frFrozenRes = await openHeldTab("notify-r1-frozen", "r1-frozen", { allowMuteProbes: true });
+            firstRoundFrozenTab = frFrozenRes.tab;
+            await staleUseHereTab.eval("window.__swNoticeClicks = 0");
+            // Let the owner acquire the session and stay in restoring (`owns: true, ready: false`).
+            await firstRoundOwnerTab.eval("window.__releaseStartupLock()");
+            let r1OwnerRestoring = false;
+            const r1OwnEnd = Date.now() + 15000;
+            while (Date.now() < r1OwnEnd && !r1OwnerRestoring) {
+              const p = await probeByRole("r1-owner");
+              if (p && p.owns === true && p.ready === false) r1OwnerRestoring = true;
+              else await sleep(100);
+            }
+            // Focus the frozen tab (index 0 in matchAll) and mute its probe replies BEFORE the click.
+            await activateOnly(firstRoundFrozenTab, [
+              page,
+              demoTab,
+              staleUseHereTab,
+              firstRoundOwnerTab,
+              firstRoundFrozenTab,
+            ]);
+            const r1FrozenOrder = await swWindowOrder();
+            const r1FrozenFirst = r1FrozenOrder[0]?.role === "r1-frozen" && r1FrozenOrder[0]?.focused === true;
+            await firstRoundFrozenTab.eval("window.__mutedProbeCount = 0; window.__muteNoticeProbes = true;");
+            await firstRoundOwnerTab.eval("window.__swNoticeClicks = 0;");
+
+            await evalInWorker(
+              page.browserContextId,
+              homeserver,
+              `(async () => {
+                await self.registration.showNotification("Test Lounge", {
+                  body: "first round early focus despite frozen tab",
+                  tag: ${JSON.stringify(tag1)},
+                  renotify: true,
+                  data: { kind: "notice", room_id: ${JSON.stringify(loungeId)}, event_id: null, thread: null },
+                });
+                return true;
+              })()`,
+            );
+            const r1ClickPromise = fireSwNoticeClick();
+            // Wait 250 ms (< PROBE_TIMEOUT_MS 1000 ms) so focus() must already have fired on the
+            // restoring owner before ready becomes true.
+            await sleep(250);
+            await firstRoundOwnerTab.eval("window.__holdRestoring = false");
+            const r1Click = await r1ClickPromise;
+            await activateOnly(firstRoundOwnerTab, [
+              page,
+              demoTab,
+              staleUseHereTab,
+              firstRoundOwnerTab,
+              firstRoundFrozenTab,
+            ]);
+            const r1OpenedRoom =
+              !!r1Click &&
+              (await firstRoundOwnerTab.waitFor(
+                (t) => t.split("\n")[0].includes("Test Lounge"),
+                "firstRoundOwnerTab opens Test Lounge after fast first-round focus",
+                25000,
+              ));
+            const r1FrozenMuted = await firstRoundFrozenTab.eval("window.__mutedProbeCount");
+            const r1OwnerClicks = await firstRoundOwnerTab.eval("window.__swNoticeClicks");
+            const r1FrozenClicks = await firstRoundFrozenTab.eval("window.__swNoticeClicks");
+            const r1StaleClicks = await staleUseHereTab.eval("window.__swNoticeClicks");
+            ok(
+              "on the first probe round with a frozen tab, sw.js focuses a live restoring owner immediately (< 500 ms, focus=1, open=0) and delivers once ready",
+              frOwnerRes.held &&
+                frFrozenRes.held &&
+                r1OwnerRestoring &&
+                r1FrozenFirst &&
+                r1FrozenMuted >= 1 &&
+                typeof r1Click?.firstFocusElapsedMs === "number" &&
+                r1Click.firstFocusElapsedMs >= 0 &&
+                r1Click.firstFocusElapsedMs < 500 &&
+                r1Click?.remaining === 0 &&
+                r1Click?.focusCalls === 1 &&
+                r1Click?.openWindowCalls === 0 &&
+                r1OpenedRoom &&
+                r1OwnerClicks === 1 &&
+                r1FrozenClicks === 0 &&
+                r1StaleClicks === 0,
+              `held=(${frOwnerRes.held},${frFrozenRes.held}), restoring=${r1OwnerRestoring}, frozenFirst=${r1FrozenFirst}, mutedProbes=${r1FrozenMuted}, focusElapsedMs=${r1Click?.firstFocusElapsedMs}, actions(focus=${r1Click?.focusCalls},open=${r1Click?.openWindowCalls}), opened=${r1OpenedRoom}, clicks(owner=${r1OwnerClicks},frozen=${r1FrozenClicks},stale=${r1StaleClicks})`,
+            );
+          } finally {
+            if (firstRoundFrozenTab) await firstRoundFrozenTab.close().catch(() => {});
+            if (firstRoundOwnerTab) await firstRoundOwnerTab.close().catch(() => {});
+          }
+
           const noClickDoubleAction =
-            clickActionLog.length >= 9 &&
+            clickActionLog.length >= 10 &&
             clickActionLog.every((c) => !(c.focusCalls > 0 && c.openWindowCalls > 0) && c.focusCalls + c.openWindowCalls <= 1);
           ok(
             "no notificationclick ever calls both focus() and openWindow() (at most one window action per click)",
