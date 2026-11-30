@@ -4393,4 +4393,173 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn phone_preview4_help_and_settings_wrapping() {
+        use super::HitId;
+        use crate::matrix::{BackupStatus, DeviceTrust, Identity, RecoveryStatus, Security};
+        use crate::modal::{Modal, Setting, SettingsMenu};
+        use crate::notify::{NotificationPermission, NotifyMode};
+
+        let make_phone = || {
+            let mut app = App::demo();
+            app.set_platform(crate::platform::Platform::Browser);
+            app.set_coarse_pointer(true);
+            app.set_key_bar(true);
+            app
+        };
+
+        let extract_popup_body = |rendered: &str| -> Vec<String> {
+            let mut out = Vec::new();
+            let mut inside = false;
+            for raw in rendered.lines() {
+                let row = raw
+                    .split_once("\" Hidden by")
+                    .map_or(raw, |(head, _)| head)
+                    .trim_matches('"');
+                if !inside {
+                    if row.contains("╭ Keys") || row.contains("╭ Settings") {
+                        inside = true;
+                    }
+                    continue;
+                }
+                if row.contains('╰') && (row.contains("Esc to close") || row.contains("Esc close"))
+                {
+                    break;
+                }
+                let chars: Vec<char> = row.chars().collect();
+                if chars.len() > 4 {
+                    let inner: String = chars[2..chars.len() - 2].iter().collect();
+                    out.push(inner.trim().to_owned());
+                }
+            }
+            out
+        };
+
+        // Item 1: Help wraps long descriptions onto indented continuation lines at 41 and
+        // 36 cols so nothing is cut at the right edge while scrolling works as before.
+        for width in [41u16, 36] {
+            let mut app = make_phone();
+            app.help_open = true;
+            let mut all_visible_lines = Vec::new();
+            for scroll in (0..=40).step_by(8) {
+                app.help_scroll = scroll;
+                let v = render(&mut app, width, 36);
+                all_visible_lines.extend(extract_popup_body(&v));
+            }
+            let joined = all_visible_lines.join(" ");
+            for expected in [
+                "Close, cancel or go back",
+                "Newest room with notifications",
+                "Next space (then all rooms)",
+                "Hide or show the room list",
+            ] {
+                assert!(
+                    joined.contains(expected),
+                    "Help at {width} cols cut description {expected:?}"
+                );
+            }
+            for cut in [
+                "Close, cancel or go bac",
+                "Newest room with notifi",
+                "Next space (then all ro",
+                "Hide or show the room l",
+            ] {
+                assert!(
+                    !all_visible_lines.iter().any(|l| l.ends_with(cut)),
+                    "Help at {width} cols must not cut {cut:?}"
+                );
+            }
+        }
+
+        // Item 2: Settings drops inline "Enter to view" when it does not fit and wraps
+        // long values (Theme, Notifications + Allow, Encryption, Key backup, Logout) onto
+        // indented continuation lines with nothing cut at 41 and 36 cols.
+        for width in [41u16, 36] {
+            let mut app = make_phone();
+            app.user_id = Some("@alice:localhost".to_owned());
+            app.notify_mode = NotifyMode::Auto;
+            app.notification_permission = NotificationPermission::Default;
+            app.verify.security = Some(Security {
+                device: DeviceTrust::Unverified,
+                identity: Identity::Missing,
+                signing_keys: false,
+                other_devices: false,
+                devices: 1,
+                recovery: RecoveryStatus::NotSetUp,
+                backup: BackupStatus::Inactive,
+            });
+
+            // Bottom/account view: Notification keywords, What the app found, Encryption,
+            // Sessions, Key backup, Ignored users, Log out.
+            let menu = SettingsMenu::select_on(Setting::Logout, false, app.platform);
+            app.modal = Some(Modal::Settings(menu));
+            let v = render(&mut app, width, 36);
+            let modal_lines = extract_popup_body(&v);
+            assert!(
+                !modal_lines.is_empty(),
+                "expected Settings popup rows at {width} cols:\n{v}"
+            );
+            for line in &modal_lines {
+                assert!(
+                    !line.contains('…'),
+                    "Settings row must not truncate with ellipsis at {width} cols: {line:?}\n{v}"
+                );
+                assert!(
+                    !line.contains("Enter to vi"),
+                    "Settings must drop inline Enter to view when narrow at {width} cols:\n{v}"
+                );
+            }
+            let flat = modal_lines.join(" ");
+            assert!(
+                flat.contains("not set up, Enter to set up"),
+                "Encryption value must wrap completely at {width} cols:\n{v}"
+            );
+            assert!(
+                flat.contains("not in use on this device"),
+                "Key backup value must wrap completely at {width} cols:\n{v}"
+            );
+            assert!(
+                flat.contains("@alice:localhost"),
+                "Logout account must wrap completely at {width} cols:\n{v}"
+            );
+            insta::assert_snapshot!(format!("phone_settings_{width}"), v);
+
+            // Top view: Theme and Notifications wrap cleanly and keep interactive hit targets.
+            let top_menu = SettingsMenu::select_on(Setting::Notifications, false, app.platform);
+            app.modal = Some(Modal::Settings(top_menu));
+            let top_v = render(&mut app, width, 36);
+            assert!(
+                top_v.contains("◂ rat-dark ▸"),
+                "Theme cycle must not truncate at {width} cols:\n{top_v}"
+            );
+            assert!(
+                top_v.contains("○ browser") && top_v.contains("Allow"),
+                "Notifications status and Allow button must wrap cleanly at {width} cols:\n{top_v}"
+            );
+            for line in &extract_popup_body(&top_v) {
+                assert!(
+                    !line.contains('…'),
+                    "Top Settings row must not truncate at {width} cols: {line:?}\n{top_v}"
+                );
+            }
+            // Pointer hits on wrapped Theme arrows and wrapped Notifications Allow button.
+            let theme_idx = Setting::ALL
+                .iter()
+                .position(|&s| s == Setting::Theme)
+                .unwrap();
+            let notif_idx = Setting::ALL
+                .iter()
+                .position(|&s| s == Setting::Notifications)
+                .unwrap();
+            let has_theme_arrow = (0..width)
+                .any(|x| (0..36).any(|y| app.hits.at(x, y) == Some(HitId::Setting(theme_idx, 1))));
+            let has_allow_hit = (0..width)
+                .any(|x| (0..36).any(|y| app.hits.at(x, y) == Some(HitId::Setting(notif_idx, 1))));
+            assert!(
+                has_theme_arrow && has_allow_hit,
+                "wrapped Settings rows must keep interactive hit targets at {width} cols"
+            );
+        }
+    }
 }
