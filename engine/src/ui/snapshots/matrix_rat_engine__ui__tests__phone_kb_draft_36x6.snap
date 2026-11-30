@@ -1,0 +1,10 @@
+---
+source: engine/src/ui/mod.rs
+expression: screen
+---
+"╭ 2 #rust ─────────────────────────╮"
+"│  it this week 🐀                ┃│" Hidden by multi-width symbols: [(17, " ")]
+"╰ carol is typing… ────────────────╯"
+"╭ 3 Message ───────────────╮        "
+"│ on my way          📎 🙂 │    ➤   " Hidden by multi-width symbols: [(22, " "), (25, " ")]
+"╰──────────────────────────╯        "

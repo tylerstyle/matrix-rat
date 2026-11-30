@@ -419,6 +419,14 @@ pub struct App {
     pub(crate) room_previews: bool,
     /// For which rooms the homeserver is asked to preview links (off by default).
     pub(crate) link_previews: crate::config::LinkPreviews,
+    /// What Enter does on a phone's own keyboard in the browser's message box (the
+    /// setting "Enter on phones"; the terminal never reads it).
+    pub(crate) phone_enter: crate::config::PhoneEnter,
+    /// The phone's soft keyboard is up and our message field has the focus: the browser
+    /// shell says so (`ShellCommand::SoftKeyboard`), and the layout makes room (the
+    /// rooms bar and the idle status line step aside, the message box is capped). Always
+    /// false in the terminal.
+    pub(crate) soft_keyboard: bool,
     /// What the homeserver said about the links on screen.
     pub(crate) previews: crate::previews::PreviewStore,
     /// The user's spaces, and the one the room list is narrowed to (by id).
@@ -595,6 +603,8 @@ impl std::fmt::Debug for App {
             .field("notification_permission", &self.notification_permission)
             .field("pending_notices", &self.pending_notices.len())
             .field("link_previews", &self.link_previews)
+            .field("phone_enter", &self.phone_enter)
+            .field("soft_keyboard", &self.soft_keyboard)
             .field("previews", &self.previews)
             .field("spaces", &self.spaces.len())
             .field("space", &self.space_at)
@@ -719,6 +729,7 @@ impl App {
         app.notification_click_command = Some(config.notification_click_command.clone());
         app.room_previews = config.room_previews;
         app.link_previews = config.link_previews;
+        app.phone_enter = config.phone_enter;
         app.notify_mode = config.notifications;
         app.notify_auto = app.probes.notify_auto();
         if config.notifications != crate::notify::NotifyMode::Off {
@@ -831,6 +842,8 @@ impl App {
             detailed_notices: Default::default(),
             room_previews: false,
             link_previews: crate::config::LinkPreviews::Off,
+            phone_enter: crate::config::PhoneEnter::Newline,
+            soft_keyboard: false,
             previews: crate::previews::PreviewStore::default(),
             spaces: Vec::new(),
             space: None,
@@ -1067,6 +1080,10 @@ impl App {
     /// them afterwards.
     pub fn set_platform(&mut self, platform: crate::platform::Platform) {
         self.platform = platform;
+        if !platform.is_browser() {
+            // The phone's keyboard is the browser's alone.
+            self.soft_keyboard = false;
+        }
         if platform.is_browser() {
             // Always on in the browser; the Mouse setting is hidden.
             self.mouse = true;
@@ -1101,6 +1118,12 @@ impl App {
                 .set_encode_budget(Some(crate::images::BROWSER_ENCODE_PER_FRAME));
         }
         self.images.set_platform(platform);
+    }
+
+    /// Whether Enter on a phone's own keyboard sends the message (the browser's setting
+    /// "Enter on phones"); the default is a new line. The browser shell reads it.
+    pub fn phone_enter_sends(&self) -> bool {
+        self.phone_enter == crate::config::PhoneEnter::Send
     }
 
     /// Where the app runs.
@@ -1670,6 +1693,7 @@ impl App {
             Setting::SidebarWidth => self.sidebar.width.to_string(),
             Setting::RoomPreviews => switch(self.room_previews),
             Setting::LinkPreviews => self.link_previews.label().to_owned(),
+            Setting::PhoneEnter => self.phone_enter.label().to_owned(),
             Setting::Mouse => switch(self.mouse),
             Setting::EscClosesChat => switch(self.esc_closes_chat),
             Setting::RoomsBar => switch(self.rooms_bar),
@@ -1811,6 +1835,10 @@ impl App {
                 self.send_matrix(MatrixCmd::SearchHistory {
                     enabled: self.search_history,
                 });
+            }
+            Setting::PhoneEnter => {
+                self.phone_enter = self.phone_enter.step(if delta < 0 { -1 } else { 1 });
+                self.save_setting("phone_enter", self.phone_enter.name());
             }
             Setting::LinkPreviews => {
                 self.link_previews = self.link_previews.step(if delta < 0 { -1 } else { 1 });
@@ -4370,6 +4398,7 @@ impl App {
                             | Setting::SidebarWidth
                             | Setting::RoomPreviews
                             | Setting::LinkPreviews
+                            | Setting::PhoneEnter
                             | Setting::Mouse
                             | Setting::EscClosesChat
                             | Setting::RoomsBar

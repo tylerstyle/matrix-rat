@@ -80,18 +80,20 @@ pub(crate) const BROWSER_HIDDEN_SETTINGS: [Setting; 11] = [
     Setting::SummaryCommand,
 ];
 
+/// The settings rows only the browser offers (`docs/WEB-PHASE-3.md`, "Enter on phones"):
+/// absent from the terminal's settings menu, palette and help; a value of one in a
+/// native configuration file is read and ignored there.
+pub(crate) const BROWSER_ONLY_SETTINGS: [Setting; 1] = [Setting::PhoneEnter];
+
 impl Action {
     /// Whether this action is offered on `platform`.
     pub fn available_on(self, platform: Platform) -> bool {
+        if let Action::Setting(setting) = self {
+            return setting.available_on(platform);
+        }
         match platform {
             Platform::Terminal => true,
-            Platform::Browser => {
-                if let Action::Setting(setting) = self {
-                    setting.available_on(platform)
-                } else {
-                    !BROWSER_HIDDEN_ACTIONS.contains(&self)
-                }
-            }
+            Platform::Browser => !BROWSER_HIDDEN_ACTIONS.contains(&self),
         }
     }
 }
@@ -100,7 +102,7 @@ impl Setting {
     /// Whether this setting row is offered on `platform`.
     pub fn available_on(self, platform: Platform) -> bool {
         match platform {
-            Platform::Terminal => true,
+            Platform::Terminal => !BROWSER_ONLY_SETTINGS.contains(&self),
             Platform::Browser => !BROWSER_HIDDEN_SETTINGS.contains(&self),
         }
     }
@@ -141,6 +143,26 @@ mod tests {
             assert!(!setting.available_on(Platform::Browser));
             assert!(Action::Setting(*setting).available_on(Platform::Terminal));
             assert!(!Action::Setting(*setting).available_on(Platform::Browser));
+        }
+
+        assert_eq!(BROWSER_ONLY_SETTINGS.len(), 1);
+        for (i, setting) in BROWSER_ONLY_SETTINGS.iter().enumerate() {
+            assert!(
+                !BROWSER_ONLY_SETTINGS[..i].contains(setting),
+                "duplicate browser-only setting: {setting:?}"
+            );
+            assert!(
+                Setting::ALL.contains(setting),
+                "browser-only setting missing from Setting::ALL: {setting:?}"
+            );
+            assert!(
+                !BROWSER_HIDDEN_SETTINGS.contains(setting),
+                "browser-only and hidden lists overlap: {setting:?}"
+            );
+            assert!(!setting.available_on(Platform::Terminal));
+            assert!(setting.available_on(Platform::Browser));
+            assert!(!Action::Setting(*setting).available_on(Platform::Terminal));
+            assert!(Action::Setting(*setting).available_on(Platform::Browser));
         }
     }
 }

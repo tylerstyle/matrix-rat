@@ -875,6 +875,7 @@ impl App {
             | Setting::LinkPreviews
             | Setting::Mouse
             | Setting::EscClosesChat
+            | Setting::PhoneEnter
             | Setting::RoomsBar
             | Setting::TypingNotices
             | Setting::ReadReceipts

@@ -636,6 +636,9 @@ pub enum Setting {
     Mouse,
     /// Whether `Esc` in the composer, with nothing left to cancel, closes the chat.
     EscClosesChat,
+    /// What Enter does on a phone's own keyboard in the browser's message box (new
+    /// line or send). Offered only in the browser.
+    PhoneEnter,
     /// The line above the chat while the room list is out of sight (`rooms_bar`).
     RoomsBar,
     TypingNotices,
@@ -690,7 +693,7 @@ pub enum Setting {
 }
 
 impl Setting {
-    pub const ALL: [Setting; 35] = [
+    pub const ALL: [Setting; 36] = [
         Setting::Theme,
         Setting::ThemePairing,
         Setting::ThemeDark,
@@ -701,6 +704,7 @@ impl Setting {
         Setting::LinkPreviews,
         Setting::Mouse,
         Setting::EscClosesChat,
+        Setting::PhoneEnter,
         Setting::TypingNotices,
         Setting::ReadReceipts,
         Setting::ReadMarkers,
@@ -741,6 +745,7 @@ impl Setting {
             | Setting::LinkPreviews => "Appearance",
             Setting::Mouse
             | Setting::EscClosesChat
+            | Setting::PhoneEnter
             | Setting::TypingNotices
             | Setting::ReadReceipts
             | Setting::ReadMarkers
@@ -779,6 +784,7 @@ impl Setting {
             Setting::LinkPreviews => "Link previews",
             Setting::Mouse => "Mouse",
             Setting::EscClosesChat => "Esc closes the chat",
+            Setting::PhoneEnter => "Enter on phones",
             Setting::RoomsBar => "Rooms bar",
             Setting::TypingNotices => "Typing notices",
             Setting::ReadReceipts => "Read receipts",
@@ -837,6 +843,7 @@ impl Setting {
                 | Setting::LinkPreviews
                 | Setting::Mouse
                 | Setting::EscClosesChat
+                | Setting::PhoneEnter
                 | Setting::RoomsBar
                 | Setting::TypingNotices
                 | Setting::ReadReceipts
@@ -879,6 +886,9 @@ impl Setting {
             Setting::Mouse => "Off: the terminal's own text selection works instead of clicking.",
             Setting::EscClosesChat => {
                 "Esc in the composer, with nothing left to cancel, goes to the room list. Off: Esc stops at the composer."
+            }
+            Setting::PhoneEnter => {
+                "Enter on a phone's keyboard: a new line, or sends. Alt-Enter or the menu's Line break gives the other."
             }
             Setting::RoomsBar => {
                 "Room list hidden: a line above the chat. Rooms opens the list; a click opens a room with new notifications."

@@ -1,0 +1,8 @@
+---
+source: engine/src/ui/mod.rs
+expression: screen
+---
+"╭ 3 Message ───────────────╮        "
+"│ Type a message…    📎 🙂 │    ➤   " Hidden by multi-width symbols: [(22, " "), (25, " ")]
+"╰──────────────────────────╯        "
+" Could not send                     "

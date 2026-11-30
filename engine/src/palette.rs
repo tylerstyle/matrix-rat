@@ -436,6 +436,7 @@ pub struct PaletteContext {
     pub read_markers: bool,
     pub room_previews: bool,
     pub link_previews: crate::config::LinkPreviews,
+    pub phone_enter: crate::config::PhoneEnter,
     pub notifications: bool,
     /// What the browser said about showing them (`Platform::Browser` only).
     pub notification_permission: crate::notify::NotificationPermission,
@@ -517,6 +518,7 @@ impl std::fmt::Debug for PaletteContext {
             .field("read_markers", &self.read_markers)
             .field("room_previews", &self.room_previews)
             .field("link_previews", &self.link_previews)
+            .field("phone_enter", &self.phone_enter)
             .field("notifications", &self.notifications)
             .field("notification_permission", &self.notification_permission)
             .field("recording", &self.recording)
@@ -2074,6 +2076,19 @@ fn collect_settings(ctx: &PaletteContext, out: &mut Vec<Entry>) {
             enabled: true,
         },
         SettingItem {
+            target: Target::Action(Action::Setting(Setting::PhoneEnter)),
+            title: Setting::PhoneEnter.label(),
+            hint: Some(ctx.phone_enter.label().to_owned()),
+            aliases: &[
+                "phone enter",
+                "return key",
+                "line break",
+                "send on enter",
+                "setting",
+            ],
+            enabled: true,
+        },
+        SettingItem {
             target: Target::Action(Action::Setting(Setting::RoomsBar)),
             title: Setting::RoomsBar.label(),
             hint: Some(switch(ctx.rooms_bar)),
@@ -2480,6 +2495,7 @@ mod tests {
             read_markers: true,
             room_previews: true,
             link_previews: crate::config::LinkPreviews::Off,
+            phone_enter: crate::config::PhoneEnter::Newline,
             notifications: true,
             notification_permission: crate::notify::NotificationPermission::Default,
             download_dir: "~/Downloads".to_owned(),

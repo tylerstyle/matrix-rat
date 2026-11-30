@@ -404,6 +404,8 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
                 if !shell.stopped() {
                     shell.field().set_overlay_focused(true);
                     shell.run(Work::Input(InputEvent::Shell(ShellCommand::FocusText)));
+                    // The keyboard may be up already (the field took the focus later).
+                    shell.sync_soft_keyboard(true);
                 }
             }
         })?;
@@ -412,6 +414,8 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
             move |_| {
                 if !shell.stopped() {
                     shell.field().set_overlay_focused(false);
+                    // The keyboard layout ends at once, not after its closing animation.
+                    shell.sync_soft_keyboard(false);
                 }
             }
         })?;
@@ -445,6 +449,17 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
     // ratzilla measures the grid again on a window resize (its own listener, added
     // before this one) and builds it in its next draw.
     on(&window, "resize", {
+        let (shell, window) = (shell.clone(), window.clone());
+        move |_| {
+            if let Some(viewport) = window.visual_viewport() {
+                shell.observe_visual_viewport(dom::visual_viewport_metrics(&viewport));
+            }
+            shell.sync_overlay_rect();
+            shell.ask_frame();
+        }
+    })?;
+    // Turning the phone: the heights of the other orientation come with it.
+    on(&window, "orientationchange", {
         let (shell, window) = (shell.clone(), window.clone());
         move |_| {
             if let Some(viewport) = window.visual_viewport() {
@@ -704,8 +719,18 @@ fn keydown(shell: &Rc<Shell>, event: &KeyboardEvent) {
         .is_some_and(|t| shell.field().is_field_target(t))
     {
         let (action, had_bar_modifier) = shell.route_field_key(&down);
-        let FieldKeyAction::Engine(key) = action else {
-            return;
+        let key = match action {
+            FieldKeyAction::Engine(key) => key,
+            FieldKeyAction::Submit => {
+                // Return sends (the setting "Enter on phones"); the keyboard stays as it is.
+                event.prevent_default();
+                shell.run_gesture(
+                    Work::Input(InputEvent::Shell(ShellCommand::Submit)),
+                    GestureFocus::Preserve,
+                );
+                return;
+            }
+            FieldKeyAction::Native => return,
         };
         if !keys::accepts(key, shell.binds(key)) {
             if had_bar_modifier && !event.ctrl_key() && !event.alt_key() && !event.meta_key() {

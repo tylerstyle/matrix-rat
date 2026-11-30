@@ -1,0 +1,15 @@
+---
+source: engine/src/ui/mod.rs
+expression: tall
+---
+"╭ 2 #rust ──────────────────────────────╮"
+"│● dave  10:02                         ││"
+"│  Shipping a TUI client on top of it  ││"
+"│  this week 🐀                        ┃│" Hidden by multi-width symbols: [(14, " ")]
+"╰ carol is typing… ─────────────────────╯"
+"Pst  Esc Tab Ctrl Alt  ←   ↑   ↓   →   ☰" Hidden by multi-width symbols: [(40, " ")]
+"╭ 3 Message ────────────────────╮        "
+"│ five                    📎 🙂 │        " Hidden by multi-width symbols: [(27, " "), (30, " ")]
+"│ six                           │        "
+"│ seven                         │    ➤   "
+"╰───────────────────────────────╯        "

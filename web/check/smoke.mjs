@@ -253,7 +253,7 @@ async function evalInWorker(browserContextId, urlPrefix, expression) {
 const versionStates = new Map();
 const workerLog = [];
 // SMOKE_ONLY=<part>: only that part (plain, leftovers, demo, touch, keybar, viewport,
-// field, framed, scheme, session, leftovers-live, avatars, links, files, worker).
+// field, kb, framed, scheme, session, leftovers-live, avatars, links, files, worker).
 const only = process.env.SMOKE_ONLY || null;
 const part = (name) => !only || only === name;
 function send(method, params = {}, sessionId) {
@@ -2673,6 +2673,186 @@ if (part("field")) {
     leftPass.activeId === "field-text",
     `loginRow=${loginKb.row}/${loginKb.rows}, compTop=${loginBoxBottom.compTop}, hasBottom=${loginBoxBottom.hasBottomBorder}, rectErr=(H:${homeErr.toFixed(1)},U:${userErr.toFixed(1)},P:${passErr.toFixed(1)}), pass=${onPass.activeId}/${passKb.paste?.label}, typedLen=${passTyped.sec?.valueLen}, leftLen=${leftPass.sec?.valueLen}`);
   await phone.close();
+}
+
+// --- 2e. The phone's keyboard layout and "Enter on phones" (docs/WEB-PHASE-3.md, A and D5) ---
+
+if (part("kb")) {
+  const kb = await Page.open("kb-phone", null, 390, 844);
+  await kb.cmd("Emulation.setTouchEmulationEnabled", { enabled: true, configuration: "mobile", maxTouchPoints: 2 });
+  await kb.size(390, 844, true);
+  await kb.navigate(demoUrl);
+  await kb.waitFor((t) => t.includes("📎") || t.includes("Rooms"), "demo drawn on the keyboard phone");
+  const kbGeometry = await kb.waitGeometry((x) => x.rows > 25 && fits(x));
+  const topBar = () => kb.eval(`(() => {
+    const b = document.getElementById('bar');
+    return { open: document.body.classList.contains('mr-kb-open'),
+      display: getComputedStyle(b).display, height: b.getBoundingClientRect().height };
+  })()`);
+  const gridRows = () => kb.eval(`(() => { const g = ${GRID};
+    return g ? [...g.children].map((r) => [...r.children].map((s) => s.textContent || ' ').join('')) : []; })()`);
+  const waitTopBar = async (open, what) => {
+    let state = await topBar();
+    for (let i = 0; i < 40 && state.open !== open; i++) {
+      await sleep(100);
+      state = await topBar();
+    }
+    if (state.open !== open) info(`[kb-phone] timed out waiting for ${what}`);
+    return state;
+  };
+  const tapComposer = async (id) => {
+    const geo = await kb.geometry();
+    const title = await kb.find("3 Message");
+    if (!title) throw new Error("no message box to tap");
+    await kb.tap(geo.term.left + geo.columns * 0.5 * geo.cellW, title[1] + geo.cellH, id);
+    await sleep(120);
+  };
+
+  // A1: the keyboard comes up (the viewport shrinks) over the focused message box.
+  const before = await topBar();
+  const beforeText = await kb.text();
+  const beforeRows = await gridRows();
+  await tapComposer(60);
+  const focused = await kb.fieldState();
+  await kb.size(390, 300, true);
+  const compactBar = await waitTopBar(true, "the top bar to step aside");
+  await kb.waitGone("demo data", 5000);
+  await sleep(150);
+  const compactRows = await gridRows();
+  const compactKb = await kb.keybarState();
+  const compactSb = await kb.sendBlockState();
+  const compactGeo = await kb.geometry();
+  const compactField = await kb.fieldState();
+  const compactTitle = await kb.find("3 Message");
+  const overlayErr = compactField.rect && compactTitle
+    ? Math.abs(compactField.rect.top - (compactTitle[1] + compactGeo.cellH / 2)) : 999;
+  await kb.screenshot("6i-phone-kb-compact.png");
+  ok("phone keyboard layout (A): the keyboard over the message box hides the top bar, the rooms bar and the idle status line, and keeps messages, key bar, box and Send",
+    before.open === false && before.height > 0 && beforeText.includes("demo data") &&
+    !beforeRows[0].trimStart().startsWith("╭") &&
+    focused.activeId === "field-text" &&
+    compactBar.open === true && compactBar.display === "none" && compactBar.height === 0 &&
+    !compactRows.join("\n").includes("demo data") &&
+    compactRows[0].trimStart().startsWith("╭") &&
+    compactKb.visible && compactKb.aboveComposer && compactKb.row >= 4 &&
+    compactSb.visible && fits(compactGeo) && overlayErr < compactGeo.cellH * 1.2,
+    `bar=${before.height}->${compactBar.height}, rows=${beforeRows.length}->${compactRows.length}, keyBarRow=${compactKb.row}, sendBlock=${compactSb.visible}, overlayErr=${overlayErr.toFixed(1)}px, top=${JSON.stringify(compactRows[0].trim().slice(0, 20))}`);
+
+  // A2: an update prompt (or a note) in the top bar keeps it, then it steps aside again.
+  await kb.eval(`(() => { document.getElementById('bar-update').hidden = false;
+    window.dispatchEvent(new Event('resize')); return true; })()`);
+  const promptBar = await waitTopBar(false, "the update prompt to bring the top bar back");
+  await kb.eval(`(() => { document.getElementById('bar-update').hidden = true;
+    window.dispatchEvent(new Event('resize')); return true; })()`);
+  const goneBar = await waitTopBar(true, "the top bar to step aside again");
+  ok("phone keyboard layout (A): an update prompt in the top bar brings it back while typing, and it steps aside when the prompt goes",
+    promptBar.open === false && promptBar.height > 0 && goneBar.open === true && goneBar.height === 0,
+    `prompt=${promptBar.open}/${promptBar.height}px, after=${goneBar.open}/${goneBar.height}px`);
+
+  // A3: `blur` ends the layout at once, with the viewport still short.
+  await sleep(150);
+  await kb.eval("document.getElementById('field-text').blur()");
+  const blurredBar = await waitTopBar(false, "the top bar after blur");
+  const statusBack = await kb.waitText("demo data", 5000);
+  const blurredField = await kb.fieldState();
+  ok("phone keyboard layout (A): blur brings the top bar and the status line back at once (the viewport still short)",
+    blurredBar.open === false && blurredBar.height > 0 && statusBack && blurredField.activeId !== "field-text",
+    `bar=${blurredBar.open}/${blurredBar.height}px, status=${statusBack}, active=${blurredField.activeId || "-"}`);
+  await kb.size(390, 844, true);
+  await sleep(200);
+
+  // D5: "Enter on phones", flipped at run time through the command palette.
+  const flipSetting = async (touchId, toast) => {
+    await kb.pressBar("palette", touchId);
+    await kb.waitText("Command palette", 5000);
+    await kb.cmd("Input.insertText", { text: "enter on phones" });
+    await kb.waitText("Enter on phones", 5000);
+    await kb.key("Enter", "Enter", 13);
+    return kb.waitText(toast, 5000);
+  };
+  const lineBreak = () => kb.eval(`(() => {
+    const ta = document.getElementById('field-text');
+    const ev = new InputEvent('beforeinput', { inputType: 'insertLineBreak', cancelable: true, bubbles: true });
+    ta.dispatchEvent(ev);
+    return ev.defaultPrevented;
+  })()`);
+  const clearField = async () => {
+    await kb.eval("document.getElementById('field-text').select(); true");
+    await kb.key("Backspace", "Backspace", 8);
+    await sleep(100);
+  };
+  await tapComposer(61);
+  const d5Default = await kb.fieldState();
+  await kb.cmd("Input.insertText", { text: "d5-default" });
+  await kb.waitText("d5-default", 5000);
+  const defaultBreakPrevented = await lineBreak();
+  const defaultKeyPrevented = await kb.eval(`(() => {
+    const ta = document.getElementById('field-text');
+    const ev = new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, cancelable: true, bubbles: true });
+    ta.dispatchEvent(ev);
+    return ev.defaultPrevented;
+  })()`);
+  const defaultValue = (await kb.fieldState()).ta?.value;
+  await clearField();
+  ok("Enter on phones (D5), default new line: Return says \"enter\" and the soft keyboard's line break is left to the box",
+    d5Default.ta?.enterHint === "enter" && defaultBreakPrevented === false && defaultKeyPrevented === false &&
+    defaultValue === "d5-default",
+    `hint=${d5Default.ta?.enterHint}, beforeinput=${defaultBreakPrevented}, keydown=${defaultKeyPrevented}`);
+
+  const toastSend = await flipSetting(62, "Enter on phones: send");
+  await tapComposer(63);
+  const sendField = await kb.fieldState();
+  const emptyPrevented = await lineBreak();
+  const emptyValue = (await kb.fieldState()).ta?.value;
+  await kb.cmd("Input.insertText", { text: "d5-beforeinput-send" });
+  await kb.waitText("d5-beforeinput-send", 5000);
+  const sendPrevented = await lineBreak();
+  const sentByBeforeInput = await kb.waitFor((t) => t.split("3 Message")[0].includes("d5-beforeinput-send"), "message sent by Return", 5000);
+  const afterBeforeInput = await kb.fieldState();
+  await kb.cmd("Input.insertText", { text: "d5-keydown-send" });
+  await kb.waitText("d5-keydown-send", 5000);
+  const keydownPrevented = await kb.eval(`(() => {
+    const ta = document.getElementById('field-text');
+    const ev = new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, cancelable: true, bubbles: true });
+    ta.dispatchEvent(ev);
+    return ev.defaultPrevented;
+  })()`);
+  const sentByKeydown = await kb.waitFor((t) => t.split("3 Message")[0].includes("d5-keydown-send"), "message sent by keydown Return", 5000);
+  const afterKeydown = await kb.fieldState();
+  ok("Enter on phones (D5), set to send at run time: enterkeyhint is \"send\", Return sends (beforeinput and keydown), an empty box stays empty, the keyboard stays",
+    toastSend && sendField.ta?.enterHint === "send" &&
+    emptyPrevented === true && emptyValue === "" &&
+    sendPrevented === true && sentByBeforeInput && afterBeforeInput.ta?.value === "" && afterBeforeInput.activeId === "field-text" &&
+    keydownPrevented === true && sentByKeydown && afterKeydown.ta?.value === "" && afterKeydown.activeId === "field-text",
+    `hint=${sendField.ta?.enterHint}, empty=${emptyPrevented}/${JSON.stringify(emptyValue)}, beforeinput=${sendPrevented}/${sentByBeforeInput}, keydown=${keydownPrevented}/${sentByKeydown}, active=${afterKeydown.activeId}`);
+
+  // A latched Alt goes with the Return: a line break, nothing sent.
+  await kb.cmd("Input.insertText", { text: "d5-line1" });
+  await kb.waitText("d5-line1", 5000);
+  await kb.pressBar("alt", 64);
+  await sleep(80);
+  const altLatched = await kb.keybarState();
+  const altPrevented = await lineBreak();
+  await sleep(120);
+  const altSpent = await kb.keybarState();
+  await kb.cmd("Input.insertText", { text: "d5-line2" });
+  await kb.waitText("d5-line2", 5000);
+  const twoLines = await kb.fieldState();
+  const notSent = !(await kb.text()).split("3 Message")[0].includes("d5-line1");
+  ok("Enter on phones (D5): the key bar's Alt before Return gives a line break while the setting sends",
+    altLatched.alt?.state === "latched" && altPrevented === true && altSpent.alt?.state === "off" &&
+    twoLines.ta?.value === "d5-line1\nd5-line2" && notSent && twoLines.activeId === "field-text",
+    `alt=${altLatched.alt?.state}->${altSpent.alt?.state}, prevented=${altPrevented}, value=${JSON.stringify(twoLines.ta?.value)}, notSent=${notSent}`);
+  await clearField();
+
+  const toastBack = await flipSetting(65, "Enter on phones: new line");
+  await tapComposer(66);
+  const backField = await kb.fieldState();
+  const backPrevented = await lineBreak();
+  ok("Enter on phones (D5), set back to new line at run time: enterkeyhint is \"enter\" again and the line break is the box's",
+    toastBack && backField.ta?.enterHint === "enter" && backPrevented === false,
+    `hint=${backField.ta?.enterHint}, beforeinput=${backPrevented}`);
+  await kb.close();
 }
 
 // --- 3. In a frame: refused ----------------------------------------------------------

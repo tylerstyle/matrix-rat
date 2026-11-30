@@ -207,7 +207,13 @@ impl TextField {
     /// composer while Gboard still holds an open word composition). Calls `.focus()`
     /// synchronously when `gesture` warrants it so iOS Safari, iOS Firefox, and Android
     /// Chrome open the soft keyboard inside the user's tap gesture.
-    pub(crate) fn sync(&self, focus: Option<&TextFocus>, gesture: GestureFocus, force_sync: bool) {
+    pub(crate) fn sync(
+        &self,
+        focus: Option<&TextFocus>,
+        gesture: GestureFocus,
+        force_sync: bool,
+        phone_enter_sends: bool,
+    ) {
         let before = self.last_target.get();
         let after = focus.map(|f| FieldTarget {
             kind: f.kind(),
@@ -251,7 +257,7 @@ impl TextField {
             let _ = classes.remove_1("mr-field-line");
         }
 
-        let attrs = field::attrs_for(focus.kind(), focus.enter_hint());
+        let attrs = field::attrs_for_phone(focus.kind(), focus.enter_hint(), phone_enter_sends);
         self.send.set_text_content(Some(focus.submit_label()));
         self.send.set_disabled(!focus.submit_enabled());
 
