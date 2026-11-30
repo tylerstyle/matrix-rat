@@ -75,8 +75,25 @@ pub fn draw_new(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopu
 }
 
 fn chooser(frame: &mut Frame, app: &mut App, area: Rect, form: &NewPopup) {
-    let count = Stage::CHOICES.len() as u16;
-    let Some(rect) = centered(area, 58, 3 * count + 3) else {
+    let count = Stage::CHOICES.len();
+    let est_room = 58u16
+        .min(area.width.saturating_sub(2))
+        .saturating_sub(4)
+        .max(10) as usize;
+    let content_rows: usize = Stage::CHOICES
+        .iter()
+        .enumerate()
+        .map(|(n, stage)| {
+            let num_prefix = format!("  {} ", n + 1);
+            super::wrap_choice(&num_prefix, stage.title(), est_room).len()
+                + super::wrap_choice("    ", stage.summary(), est_room).len()
+        })
+        .sum();
+    // Leave a blank row between choices when there is room (matching the wide 3-row pitch),
+    // otherwise pack tightly without cutting any choice text.
+    let spaced = content_rows + count.saturating_sub(1);
+    let desired_h = (spaced + 4) as u16;
+    let Some(rect) = centered(area, 58, desired_h) else {
         return;
     };
     let inner = popup(
@@ -88,40 +105,166 @@ fn chooser(frame: &mut Frame, app: &mut App, area: Rect, form: &NewPopup) {
         "↑↓ select · Enter · Esc close",
     );
     let theme = app.theme.clone();
-    // Three rows each where there is room, otherwise packed.
-    let pitch = if inner.height >= 3 * count { 3 } else { 2 };
-    for (n, stage) in Stage::CHOICES.into_iter().enumerate() {
+    let room = inner.width as usize;
+    struct ChoiceItem {
+        stage: Stage,
+        idx: usize,
+        title: Vec<(String, String)>,
+        summary: Vec<(String, String)>,
+    }
+    let mut items: Vec<ChoiceItem> = Stage::CHOICES
+        .into_iter()
+        .enumerate()
+        .map(|(n, stage)| {
+            let marker = if form.choice == n { "› " } else { "  " };
+            let title = super::wrap_choice(&format!("{marker}{} ", n + 1), stage.title(), room);
+            let summary = super::wrap_choice("    ", stage.summary(), room);
+            ChoiceItem {
+                stage,
+                idx: n,
+                title,
+                summary,
+            }
+        })
+        .collect();
+    let total_lines: usize = items
+        .iter()
+        .map(|item| item.title.len() + item.summary.len())
+        .sum();
+    let avail = inner.height as usize;
+    let one_line_choice = |prefix: &str, text: &str| -> Vec<(String, String)> {
+        let max = room.saturating_sub(width(prefix)).max(1);
+        vec![(prefix.to_owned(), fit(text, max))]
+    };
+    // When all wrapped rows do not fit vertically (e.g. 36x12), fall back to one line
+    // each with `…` so every choice — especially the selected one — stays visible; if
+    // extra rows remain, let the selected choice wrap its summary.
+    if total_lines > avail {
+        let selected_idx = form.choice.min(count.saturating_sub(1));
+        if count * 2 <= avail {
+            let mut extra = avail - count * 2;
+            for item in &mut items {
+                let marker = if item.idx == selected_idx {
+                    "› "
+                } else {
+                    "  "
+                };
+                let title_prefix = format!("{marker}{} ", item.idx + 1);
+                if item.title.len() > 1 {
+                    item.title = one_line_choice(&title_prefix, item.stage.title());
+                }
+                if item.idx == selected_idx {
+                    let allowed = 1 + extra;
+                    if item.summary.len() <= allowed {
+                        extra = extra.saturating_sub(item.summary.len().saturating_sub(1));
+                    } else if allowed == 1 {
+                        item.summary = one_line_choice("    ", item.stage.summary());
+                    } else {
+                        item.summary.truncate(allowed);
+                        if let Some((prefix, last)) = item.summary.last_mut() {
+                            let max = room.saturating_sub(width(prefix)).max(1);
+                            *last = fit(&format!("{last}…"), max);
+                        }
+                        extra = 0;
+                    }
+                } else if item.summary.len() > 1 {
+                    item.summary = one_line_choice("    ", item.stage.summary());
+                }
+            }
+        } else {
+            // Fewer than 2 rows per choice (e.g. 36x12 -> 9 inner rows for 5 choices):
+            // keep every choice's title visible on 1 row and show the selected choice's
+            // summary (wrapped if room, else truncated) in the remaining rows.
+            let selected_summary_budget = avail.saturating_sub(count);
+            for item in &mut items {
+                let marker = if item.idx == selected_idx {
+                    "› "
+                } else {
+                    "  "
+                };
+                let title_prefix = format!("{marker}{} ", item.idx + 1);
+                item.title = one_line_choice(&title_prefix, item.stage.title());
+                if item.idx == selected_idx && selected_summary_budget > 0 {
+                    if item.summary.len() > selected_summary_budget {
+                        if selected_summary_budget == 1 {
+                            item.summary = one_line_choice("    ", item.stage.summary());
+                        } else {
+                            item.summary.truncate(selected_summary_budget);
+                            if let Some((prefix, last)) = item.summary.last_mut() {
+                                let max = room.saturating_sub(width(prefix)).max(1);
+                                *last = fit(&format!("{last}…"), max);
+                            }
+                        }
+                    }
+                } else {
+                    item.summary.clear();
+                }
+            }
+        }
+    }
+    let total_lines: usize = items
+        .iter()
+        .map(|item| item.title.len() + item.summary.len())
+        .sum();
+    let gap = u16::from(total_lines + count <= avail);
+    let mut y = u16::from(total_lines + count.saturating_sub(1) < avail);
+    // If even 1 row per choice exceeds `avail` (e.g. phone 36x12 with key bar + composer),
+    // scroll the window so the selected choice stays visible.
+    let start = if total_lines > avail && avail > 0 {
+        let selected_idx = form.choice.min(count.saturating_sub(1));
+        (selected_idx + 1).saturating_sub(avail)
+    } else {
+        0
+    };
+    for ChoiceItem {
+        stage,
+        idx: n,
+        title: title_lines,
+        summary: summary_lines,
+    } in items.into_iter().skip(start)
+    {
         let selected = form.choice == n;
-        let top = 1.min(inner.height.saturating_sub(2 * count)) + n as u16 * pitch;
-        let title = row(inner, top);
-        let summary = row(inner, top + 1);
-        let marker = if selected { "› " } else { "  " };
         let style = if selected {
             theme.style(Role::TitleFocused)
         } else {
             theme.style(Role::Text)
         };
-        frame.render_widget(
-            Line::from(vec![
-                Span::styled(marker, theme.style(Role::TitleFocused)),
-                Span::styled(format!("{} ", n + 1), theme.style(Role::StatusKey)),
-                Span::styled(stage.title(), style),
-            ]),
-            title,
-        );
-        frame.render_widget(
-            Line::from(Span::styled(
-                format!(
-                    "    {}",
-                    truncate(stage.summary(), inner.width.saturating_sub(4) as usize)
-                ),
-                theme.style(Role::Muted),
-            )),
-            summary,
-        );
-        for rect in [title, summary] {
-            app.hits.add(rect, hit(Click::Stage(stage)));
+        let marker = if selected { "› " } else { "  " };
+        let num = format!("{} ", n + 1);
+        for (line_i, (prefix, part)) in title_lines.into_iter().enumerate() {
+            if y >= inner.height {
+                break;
+            }
+            let r = row(inner, y);
+            let line = if line_i == 0 {
+                Line::from(vec![
+                    Span::styled(marker, theme.style(Role::TitleFocused)),
+                    Span::styled(num.clone(), theme.style(Role::StatusKey)),
+                    Span::styled(part, style),
+                ])
+            } else {
+                Line::from(vec![Span::raw(prefix), Span::styled(part, style)])
+            };
+            frame.render_widget(line, r);
+            app.hits.add(r, hit(Click::Stage(stage)));
+            y += 1;
         }
+        for (prefix, part) in summary_lines {
+            if y >= inner.height {
+                break;
+            }
+            let r = row(inner, y);
+            frame.render_widget(
+                Line::from(Span::styled(
+                    format!("{prefix}{part}"),
+                    theme.style(Role::Muted),
+                )),
+                r,
+            );
+            app.hits.add(r, hit(Click::Stage(stage)));
+            y += 1;
+        }
+        y = y.saturating_add(gap);
     }
 }
 
@@ -1190,7 +1333,7 @@ pub fn draw_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPo
     // inline moderation prompts sit just above them.
     let has_status = inner.height >= 4;
     let prompt_rows: usize = if let Some(chooser) = &info.role_chooser {
-        2 + chooser.options.len() + usize::from(chooser.confirm_last_admin)
+        role_chooser_rows(chooser, room)
     } else if info.ban_prompt.is_some() {
         3
     } else {
@@ -2465,6 +2608,24 @@ pub(super) fn draw_ban_prompt(
     Some(cursor)
 }
 
+/// Total rows needed for [`draw_role_chooser`] at `room` columns, including wrapped
+/// option lines so choices never truncate on narrow screens.
+pub(super) fn role_chooser_rows(chooser: &RoleChooser, room: usize) -> usize {
+    let options: usize = chooser
+        .options
+        .iter()
+        .map(|&(level, label)| {
+            let current_mark = if level == chooser.current_level {
+                " (current)"
+            } else {
+                ""
+            };
+            super::wrap_choice("▸ ", &format!("{label} ({level}){current_mark}"), room).len()
+        })
+        .sum();
+    2 + options + usize::from(chooser.confirm_last_admin)
+}
+
 /// Inline role picker drawn at the bottom of Room Info and User Info.
 #[expect(clippy::too_many_arguments)]
 pub(super) fn draw_role_chooser(
@@ -2495,11 +2656,11 @@ pub(super) fn draw_role_chooser(
     );
     let mut y = top + 2;
     let limit = inner.bottom() - status_rows;
+    let room = inner.width as usize;
     for (idx, opt) in chooser.options.iter().enumerate() {
         if y >= limit {
             break;
         }
-        let r = Rect::new(inner.x, y, inner.width, 1);
         let active = idx == chooser.selected;
         let hit_id = option_hit(idx);
         let style = if active {
@@ -2514,14 +2675,20 @@ pub(super) fn draw_role_chooser(
         } else {
             ""
         };
-        let line = format!("{prefix}{label} ({level}){current_mark}");
-        frame.buffer_mut().set_style(r, style);
-        frame.render_widget(
-            Line::from(Span::styled(fit(&line, inner.width as usize), style)),
-            r,
-        );
-        app.hits.add(r, hit_id);
-        y += 1;
+        let body = format!("{label} ({level}){current_mark}");
+        for (line_prefix, part) in super::wrap_choice(prefix, &body, room) {
+            if y >= limit {
+                break;
+            }
+            let r = Rect::new(inner.x, y, inner.width, 1);
+            frame.buffer_mut().set_style(r, style);
+            frame.render_widget(
+                Line::from(Span::styled(format!("{line_prefix}{part}"), style)),
+                r,
+            );
+            app.hits.add(r, hit_id);
+            y += 1;
+        }
     }
     if chooser.confirm_last_admin && y < limit {
         frame.render_widget(
@@ -2672,7 +2839,20 @@ fn draw_setting_picker<T>(
     note: &str,
     warning_bold: bool,
 ) {
-    let Some(rect) = centered(area, 66, 13) else {
+    let est_room = 66u16
+        .min(area.width.saturating_sub(2))
+        .saturating_sub(4)
+        .max(10) as usize;
+    let est_note = wrap(note, est_room).len().min(3);
+    let est_opts: usize = options
+        .iter()
+        .map(|opt| {
+            let cur = if is_current(opt) { " (current)" } else { "" };
+            super::wrap_choice("▸ ", &format!("{}{cur}", label_of(opt)), est_room).len()
+        })
+        .sum();
+    let desired_h = ((est_note + 1 + est_opts + 1 + 2) as u16).max(13);
+    let Some(rect) = centered(area, 66, desired_h) else {
         return;
     };
     let inner = popup(frame, app, area, rect, title, footer);
@@ -2686,7 +2866,7 @@ fn draw_setting_picker<T>(
         theme.style(Role::Muted)
     };
     let mut y = 0u16;
-    for line in wrap(note, room).into_iter().take(2) {
+    for line in wrap(note, room).into_iter().take(3) {
         if y + 2 >= inner.height {
             break;
         }
@@ -2700,7 +2880,6 @@ fn draw_setting_picker<T>(
         if y >= status_row {
             break;
         }
-        let r = row(inner, y);
         let active = idx == selected;
         let hit_id = hit(Click::SettingChoice(idx));
         let style = if active {
@@ -2710,13 +2889,22 @@ fn draw_setting_picker<T>(
         };
         let prefix = if active { "▸ " } else { "  " };
         let cur = if is_current(opt) { " (current)" } else { "" };
-        let text = format!("{prefix}{}{cur}", label_of(opt));
-        frame.buffer_mut().set_style(r, style);
-        frame.render_widget(Line::from(Span::styled(fit(&text, room), style)), r);
-        if !busy {
-            app.hits.add(r, hit_id);
+        let body = format!("{}{cur}", label_of(opt));
+        for (line_prefix, part) in super::wrap_choice(prefix, &body, room) {
+            if y >= status_row {
+                break;
+            }
+            let r = row(inner, y);
+            frame.buffer_mut().set_style(r, style);
+            frame.render_widget(
+                Line::from(Span::styled(format!("{line_prefix}{part}"), style)),
+                r,
+            );
+            if !busy {
+                app.hits.add(r, hit_id);
+            }
+            y += 1;
         }
-        y += 1;
     }
     draw_subview_status(
         frame,

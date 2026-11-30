@@ -87,10 +87,14 @@ fn key_style(
     }
 }
 
-fn modifier_style(theme: &Theme, state: LatchState) -> Style {
+pub(super) fn modifier_style(theme: &Theme, state: LatchState) -> Style {
     match state {
         LatchState::Off => theme.style(Role::Reaction),
-        LatchState::Latched => theme.style(Role::Pill),
+        // Latched: armed for one key — bold accent text on the elevated chip surface
+        // (distinct from plain Off, without inversion or underline).
+        LatchState::Latched => theme.style(Role::ReactionOwn),
+        // Locked: held across keys — solid inverted accent block with underline so it is
+        // unmistakably different from Latched in every theme, 256-colour, and NO_COLOR.
         LatchState::Locked => theme
             .style(Role::StatusKey)
             .add_modifier(Modifier::REVERSED | Modifier::UNDERLINED),
@@ -521,6 +525,39 @@ mod tests {
                     "arrow {a:?} at {width} should include gap share"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn modifier_states_are_distinct_across_every_theme_256_and_no_color() {
+        let mut themes: Vec<(String, Theme)> = Vec::new();
+        for name in Theme::builtin_names() {
+            let base = Theme::builtin(&name).unwrap();
+            let mut c256 = base.clone();
+            c256.downgrade_to_256();
+            let mut no_color = base.clone();
+            no_color.strip_colors();
+            themes.push((name.clone(), base));
+            themes.push((format!("{name} (256)"), c256));
+            themes.push((format!("{name} (NO_COLOR)"), no_color));
+        }
+        for (label, theme) in &themes {
+            let off = modifier_style(theme, LatchState::Off);
+            let latched = modifier_style(theme, LatchState::Latched);
+            let locked = modifier_style(theme, LatchState::Locked);
+            assert_ne!(off, latched, "{label}: Off and Latched must differ");
+            assert_ne!(latched, locked, "{label}: Latched and Locked must differ");
+            assert_ne!(off, locked, "{label}: Off and Locked must differ");
+            assert!(
+                !latched.add_modifier.contains(Modifier::UNDERLINED),
+                "{label}: Latched must not be underlined"
+            );
+            assert!(
+                locked
+                    .add_modifier
+                    .contains(Modifier::REVERSED | Modifier::UNDERLINED),
+                "{label}: Locked must be inverted and underlined"
+            );
         }
     }
 }

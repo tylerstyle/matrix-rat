@@ -194,7 +194,12 @@ mod tests {
         );
 
         assert_eq!(latch.press_bar(BarKey::Ctrl), None);
+        assert_eq!(latch.ctrl, LatchState::Latched);
+        // Second short tap cancels the latch instead of locking.
         assert_eq!(latch.press_bar(BarKey::Ctrl), None);
+        assert_eq!(latch.ctrl, LatchState::Off);
+        // Long-press locks across keys; tapping releases.
+        assert!(latch.long_press_bar(BarKey::Ctrl));
         assert_eq!(latch.ctrl, LatchState::Locked);
         assert_eq!(
             latch.press_bar(BarKey::Down),
@@ -221,8 +226,7 @@ mod tests {
     fn palette_and_paste_emit_shell_commands_and_clear_latched_not_locked() {
         let mut latch = ModifierLatch::default();
         latch.press_bar(BarKey::Ctrl);
-        latch.press_bar(BarKey::Alt);
-        latch.press_bar(BarKey::Alt);
+        assert!(latch.long_press_bar(BarKey::Alt));
         assert_eq!(
             latch.press_bar(BarKey::Palette),
             Some(InputEvent::Shell(ShellCommand::Palette))
@@ -335,8 +339,7 @@ mod tests {
         );
         assert_eq!(latch.alt, LatchState::Off);
 
-        latch.press_bar(BarKey::Ctrl);
-        latch.press_bar(BarKey::Ctrl);
+        assert!(latch.long_press_bar(BarKey::Ctrl));
         assert_eq!(
             apply_text(&mut latch, "f"),
             Some(KeyEvent::new(KeyCode::Char('f'), CTRL))

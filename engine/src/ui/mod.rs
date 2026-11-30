@@ -288,6 +288,28 @@ pub fn max_sidebar(screen_width: u16) -> u16 {
     (screen_width / 2).max(SIDEBAR_MIN)
 }
 
+/// Wraps a choice row (`mark` + `text`) into `(prefix, part)` lines that fit `room`
+/// columns without truncating: line 0 carries `mark` and continuation lines indent by
+/// `width(mark)` spaces.
+pub(super) fn wrap_choice(mark: &str, text: &str, room: usize) -> Vec<(String, String)> {
+    let mark_w = crate::text::width(mark);
+    let indent = " ".repeat(mark_w);
+    let avail = room.saturating_sub(mark_w).max(1);
+    let parts = crate::text::wrap_at_spaces(text, avail);
+    parts
+        .into_iter()
+        .enumerate()
+        .map(|(idx, part)| {
+            let prefix = if idx == 0 {
+                mark.to_owned()
+            } else {
+                indent.clone()
+            };
+            (prefix, part)
+        })
+        .collect()
+}
+
 /// The bordered frame of a pane. The digit in the title is its `Alt-<n>` shortcut.
 fn pane_block(app: &App, pane: Pane, title: &str) -> Block<'static> {
     let focused = app.focus == pane;
@@ -868,6 +890,48 @@ mod tests {
         }
         assert_eq!(checked, Setting::ALL.len() * 2 - 2);
         assert!(Setting::SummaryCommand.hint().contains("(/catchup N)"));
+        // Also verify browser-specific hints fit cleanly inside the two hint lines.
+        for setting in [
+            Setting::Notifications,
+            Setting::WindowTitle,
+            Setting::Doctor,
+            Setting::KeyBackup,
+        ] {
+            let mut app = App::demo();
+            app.set_platform(crate::platform::Platform::Browser);
+            let menu = SettingsMenu::select_on(setting, false, crate::platform::Platform::Browser);
+            app.modal = Some(Modal::Settings(menu));
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            terminal.draw(|frame| super::draw(frame, &mut app)).unwrap();
+            let buffer = terminal.backend().buffer();
+            let text = |y: u16, xs: std::ops::Range<u16>| -> String {
+                xs.map(|x| buffer[(x, y)].symbol()).collect()
+            };
+            let (top, left) = (0..height)
+                .find_map(|y| {
+                    (0..width - 10)
+                        .find(|&x| text(y, x..x + 10) == "╭ Settings")
+                        .map(|x| (y, x))
+                })
+                .expect("the settings box");
+            let right = (left + 1..width)
+                .find(|&x| buffer[(x, top)].symbol() == "╮")
+                .expect("its right corner");
+            let bottom = (top + 1..height)
+                .find(|&y| buffer[(left, y)].symbol() == "╰")
+                .expect("its bottom");
+            let inside = (top + 1..bottom)
+                .map(|y| text(y, left + 1..right).trim().to_owned())
+                .filter(|row| !row.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
+            let hint = setting.hint_for(crate::platform::Platform::Browser);
+            assert!(
+                inside.ends_with(hint),
+                "browser {setting:?}: {hint}\n{}",
+                render(&mut app, width, height)
+            );
+        }
     }
 
     #[test]
@@ -2145,14 +2209,29 @@ mod tests {
         assert_eq!(send_block.x, composer_rect.right() + 1);
         assert_eq!(send_block.bottom(), composer_rect.bottom());
 
-        // Ctrl cycles Off -> Latched -> Locked -> Off via grid taps.
+        // Ctrl taps toggle Off <-> Latched; long-press locks with a toast; tap releases.
         let ctrl_r = app.hits.rect_of(HitId::KeyBar(BarKey::Ctrl)).unwrap();
         click_at(&mut app, ctrl_r.x, ctrl_r.y);
         assert_eq!(app.key_bar_latch().ctrl, LatchState::Latched);
         click_at(&mut app, ctrl_r.x, ctrl_r.y);
+        assert_eq!(app.key_bar_latch().ctrl, LatchState::Off);
+        app.long_press_bar_key(BarKey::Ctrl);
         assert_eq!(app.key_bar_latch().ctrl, LatchState::Locked);
+        assert_eq!(
+            app.toast.as_ref().map(|(t, _)| t.as_str()),
+            Some("Ctrl is locked: tap Ctrl to release")
+        );
         click_at(&mut app, ctrl_r.x, ctrl_r.y);
         assert_eq!(app.key_bar_latch().ctrl, LatchState::Off);
+        app.long_press_bar_key(BarKey::Alt);
+        assert_eq!(app.key_bar_latch().alt, LatchState::Locked);
+        assert_eq!(
+            app.toast.as_ref().map(|(t, _)| t.as_str()),
+            Some("Alt is locked: tap Alt to release")
+        );
+        let alt_r = app.hits.rect_of(HitId::KeyBar(BarKey::Alt)).unwrap();
+        click_at(&mut app, alt_r.x, alt_r.y);
+        assert_eq!(app.key_bar_latch().alt, LatchState::Off);
 
         // Send block submits the composer draft.
         app.composer.insert("hello phone");
@@ -2267,10 +2346,15 @@ mod tests {
             let send_r = app.hits.rect_of(HitId::ComposerSend).unwrap();
             let send_col = send_r.x + send_r.width / 2;
             let send_row = send_r.y + send_r.height / 2;
-            let muted = app.theme.style(crate::theme::Role::Muted);
+            let surface_bg = app
+                .theme
+                .style(crate::theme::Role::MessageSelected)
+                .bg
+                .unwrap();
+            let expected_fg = super::composer::disabled_send_fg(&app.theme, surface_bg).unwrap();
             assert_eq!(
                 terminal.backend().buffer()[(send_col, send_row)].fg,
-                muted.fg.unwrap()
+                expected_fg
             );
             assert_eq!(
                 terminal.backend().buffer()[(send_col, send_row)].symbol(),
@@ -2952,13 +3036,13 @@ mod tests {
             let mut term = Terminal::new(TestBackend::new(41, 23)).unwrap();
             term.draw(|frame| super::draw(frame, &mut empty)).unwrap();
             let send_r = empty.hits.rect_of(HitId::ComposerSend).unwrap();
-            let muted_fg = empty.theme.style(Role::Muted).fg.unwrap();
             let surface_bg = empty.theme.style(Role::MessageSelected).bg.unwrap();
+            let disabled_fg = super::composer::disabled_send_fg(&empty.theme, surface_bg).unwrap();
             for y in send_r.y..send_r.bottom() {
                 for x in send_r.x..send_r.right() {
                     let cell = &term.backend().buffer()[(x, y)];
                     assert_eq!(cell.bg, surface_bg);
-                    assert_eq!(cell.fg, muted_fg);
+                    assert_eq!(cell.fg, disabled_fg);
                     assert!(!cell.modifier.contains(Modifier::BOLD));
                 }
             }
@@ -4008,6 +4092,304 @@ mod tests {
             assert!(
                 scrolled_v.contains(btn) && scrolled_v.contains("User not found"),
                 "button and error must remain visible while scrolled ({stage:?}):\n{scrolled_v}"
+            );
+        }
+    }
+
+    #[test]
+    fn phone_round5_choice_wrapping_and_toast_lifetimes() {
+        use std::path::PathBuf;
+        use std::time::Duration;
+
+        use crate::app::collect::{ArchivePopup, ArchiveStage, Popup as CollectPopup};
+        use crate::manage::{NewPopup, RoleChooser, SettingSubview, Stage};
+        use crate::modal::{Modal, PollVotePopup};
+        use crate::model::{PollAnswer, RoomKind};
+        use crate::saved::{RemindForm, SavedPopup};
+        use crate::ui::hit::HitId;
+
+        let make_phone = || {
+            let mut app = App::demo();
+            app.set_platform(crate::platform::Platform::Browser);
+            app.set_coarse_pointer(true);
+            app.set_key_bar(true);
+            app
+        };
+
+        // Item 5: Archive dialog wraps every choice onto an indented continuation line at
+        // 41 and 36 columns (never cuts "As far back as it goes, at most 5,000 messages")
+        // and registers HitId::Collect on every wrapped line of that choice.
+        for width in [41u16, 36] {
+            let mut app = make_phone();
+            app.modal = Some(Modal::Collect(CollectPopup::Archive(ArchivePopup {
+                room_id: "!test:example.org".into(),
+                room_name: "Test Lounge".into(),
+                held: Some(42),
+                selected: 3,
+                dir: PathBuf::from("/tmp"),
+                file_name: "Test-Lounge-2026-11-29-1405.md".into(),
+                stage: ArchiveStage::Asking,
+            })));
+            let v = render(&mut app, width, 24);
+            assert!(
+                v.contains("As far back as it goes,") && v.contains("5,000 messages"),
+                "archive choice must wrap cleanly without cutting at {width} cols:\n{v}"
+            );
+            assert!(
+                !v.contains("at most 5…"),
+                "archive choice must not truncate at {width} cols:\n{v}"
+            );
+            // Both wrapped lines of choice index 3 ("As far back...") are clickable.
+            let mut hit_rows = std::collections::BTreeSet::new();
+            for y in 0..24 {
+                for x in 0..width {
+                    if app.hits.at(x, y) == Some(HitId::Collect(3)) {
+                        hit_rows.insert(y);
+                    }
+                }
+            }
+            assert!(
+                hit_rows.len() >= 2,
+                "wrapped archive choice must register hits on every line at {width} cols: {hit_rows:?}\n{v}"
+            );
+            insta::assert_snapshot!(format!("phone_archive_dialog_{width}"), v);
+        }
+
+        // Item 5: PollVotePopup, RemindForm, NewPopup chooser, RoomHistory setting picker,
+        // and RoleChooser also wrap choices cleanly at 36 columns without cutting.
+        {
+            let mut app = make_phone();
+            app.modal = Some(Modal::PollVote(PollVotePopup {
+                room_id: "!r:example.org".into(),
+                poll_event_id: "$p".into(),
+                question: "Where should we meet?".into(),
+                max_selections: 1,
+                disclosed: true,
+                total_voters: 2,
+                answers: vec![
+                    PollAnswer {
+                        id: "a".into(),
+                        text: "At the central station coffee shop upstairs".into(),
+                        votes: 2,
+                        own: true,
+                    },
+                    PollAnswer {
+                        id: "b".into(),
+                        text: "In the park by the fountain".into(),
+                        votes: 0,
+                        own: false,
+                    },
+                ],
+                selected_ids: vec!["a".into()],
+                cursor: 0,
+                ended: false,
+                scroll: 0,
+                error: None,
+            }));
+            let v = render(&mut app, 36, 24);
+            assert!(
+                v.contains("At the central station") && v.contains("shop upstairs"),
+                "poll vote choice must wrap cleanly:\n{v}"
+            );
+            assert!(
+                v.contains("2 (100%)"),
+                "poll vote count suffix must stay visible:\n{v}"
+            );
+        }
+        {
+            let mut app = make_phone();
+            let form = RemindForm::new("!r:example.org".into(), "$e".into(), false);
+            app.modal = Some(Modal::Saved(SavedPopup::form(form)));
+            let v = render(&mut app, 36, 24);
+            assert!(
+                v.contains("tomorrow at 9:00") && v.contains("tomorrow 09:00"),
+                "reminder choice label must wrap cleanly without cutting at 36 cols:\n{v}"
+            );
+        }
+        {
+            let mut app = make_phone();
+            app.modal = Some(Modal::New(Box::new(NewPopup::new(Stage::Choose))));
+            let v = render(&mut app, 36, 24);
+            let modal_body: String = v.lines().take(17).collect::<Vec<_>>().join("\n");
+            assert!(
+                !modal_body.contains('…')
+                    && modal_body.contains("matrix.to link")
+                    && modal_body.contains("another server"),
+                "NewPopup chooser summaries must wrap rather than cut at 36 cols:\n{v}"
+            );
+        }
+        {
+            let mut app = make_phone();
+            let mut info = crate::manage::InfoPopup::new("!r:example.org", "Test", RoomKind::Room);
+            info.setting_view = Some(SettingSubview::History { selected: 2 });
+            app.modal = Some(Modal::RoomInfo(Box::new(info)));
+            let v = render(&mut app, 36, 24);
+            let modal_body: String = v.lines().take(17).collect::<Vec<_>>().join("\n");
+            assert!(
+                !modal_body.contains('…') && modal_body.contains("From join"),
+                "room history setting picker must wrap rather than cut at 36 cols:\n{v}"
+            );
+        }
+        {
+            let mut app = make_phone();
+            let mut info = crate::manage::InfoPopup::new("!r:example.org", "Test", RoomKind::Room);
+            info.role_chooser = Some(RoleChooser {
+                user_id: "@alice:example.org".into(),
+                name: "Alice".into(),
+                current_level: 100,
+                is_self: false,
+                admin_count: 1,
+                options: vec![
+                    (100, "Administrator with full rights"),
+                    (50, "Moderator"),
+                    (0, "Default member"),
+                ],
+                selected: 0,
+                confirm_last_admin: false,
+            });
+            app.modal = Some(Modal::RoomInfo(Box::new(info)));
+            let v = render(&mut app, 36, 24);
+            assert!(
+                v.contains("Administrator with") && v.contains("(100) (current)"),
+                "role chooser must wrap cleanly at 36 cols:\n{v}"
+            );
+        }
+
+        // Item 6: uncut toasts expire after 3 s; truncated toasts (with `…`, tappable for
+        // full text) stay 8 s.
+        {
+            let mut app = make_phone();
+            app.show_toast("Copied");
+            let v = render(&mut app, 36, 20);
+            let status_line = v.lines().last().unwrap_or("");
+            assert!(
+                status_line.contains("Copied") && !status_line.contains('…'),
+                "short toast should not truncate:\n{v}"
+            );
+            assert!(!app.toast_truncated);
+            if let Some((_, since)) = &mut app.toast {
+                *since = crate::time::Instant::now() - Duration::from_secs(4);
+            }
+            app.on_tick();
+            assert!(app.toast.is_none(), "uncut toast must expire after 3 s");
+
+            app.show_toast(
+                "Could not reach the homeserver: connection timed out after waiting for a response",
+            );
+            let v_long = render(&mut app, 36, 20);
+            let long_status = v_long.lines().last().unwrap_or("");
+            assert!(
+                long_status.contains('…'),
+                "long phone toast should render truncated with ellipsis:\n{v_long}"
+            );
+            assert!(
+                app.toast_truncated,
+                "truncated toast must set toast_truncated"
+            );
+            if let Some((_, since)) = &mut app.toast {
+                *since = crate::time::Instant::now() - Duration::from_secs(7);
+            }
+            app.on_tick();
+            assert!(
+                app.toast.is_some(),
+                "truncated toast must still be visible at 7 s"
+            );
+            if let Some((_, since)) = &mut app.toast {
+                *since = crate::time::Instant::now() - Duration::from_secs(9);
+            }
+            app.on_tick();
+            assert!(app.toast.is_none(), "truncated toast must expire after 8 s");
+        }
+    }
+
+    #[test]
+    fn phone_round5_review_help_keybar_and_short_new_chooser() {
+        use crate::manage::{NewPopup, Stage};
+        use crate::modal::Modal;
+
+        let make_phone = || {
+            let mut app = App::demo();
+            app.set_platform(crate::platform::Platform::Browser);
+            app.set_coarse_pointer(true);
+            app.set_key_bar(true);
+            app
+        };
+
+        // Item 2: Help keeps the shortened KEYBAR_HINT wrapped onto 2 rows at 41 and 36
+        // cols even when the key list scrolls (never cut, never dropped).
+        for width in [41u16, 36] {
+            let mut app = make_phone();
+            app.help_open = true;
+            let v = render(&mut app, width, 24);
+            let combined: String = v.lines().collect::<Vec<_>>().join(" ");
+            assert!(
+                combined.contains("Ctrl/Alt: tap = next key,")
+                    && combined.contains("lock, tap = release"),
+                "KEYBAR_HINT must stay visible and wrapped cleanly at {width} cols:\n{v}"
+            );
+            assert!(
+                !v.lines()
+                    .filter(|l| l.contains("Ctrl/Alt") || l.contains("tap = release"))
+                    .any(|l| l.contains('…')),
+                "KEYBAR_HINT must not truncate at {width} cols:\n{v}"
+            );
+            insta::assert_snapshot!(format!("phone_help_keybar_{width}"), v);
+        }
+
+        // Item 3: NewPopup chooser at 36x12 never hides the selected choice:
+        // - on a 36x12 screen without key bar (inner height 9), all 5 choices stay visible
+        //   plus the selected choice's summary wraps;
+        // - on a 36x12 phone screen with key bar + composer (inner height 4), scrolling
+        //   keeps the selected choice visible for every selection 0..5;
+        // - at 36x18 on phone (inner height 11 = 2*5 + 1), unselected summaries compact to
+        //   1 line with `…` while the selected choice wraps.
+        for selected in 0..Stage::CHOICES.len() {
+            let mut app = App::demo();
+            let mut popup = NewPopup::new(Stage::Choose);
+            popup.choice = selected;
+            app.modal = Some(Modal::New(Box::new(popup)));
+            let v = render(&mut app, 36, 12);
+            for (idx, stage) in Stage::CHOICES.iter().enumerate() {
+                assert!(
+                    v.contains(stage.title()),
+                    "choice {} ({}) must stay visible at 36x12 when choice {selected} is selected:\n{v}",
+                    idx + 1,
+                    stage.title()
+                );
+            }
+            let marker = format!("› {} ", selected + 1);
+            assert!(
+                v.contains(&marker),
+                "selected marker {marker:?} must be visible at 36x12:\n{v}"
+            );
+
+            let mut phone = make_phone();
+            let mut phone_popup = NewPopup::new(Stage::Choose);
+            phone_popup.choice = selected;
+            phone.modal = Some(Modal::New(Box::new(phone_popup)));
+            let vp = render(&mut phone, 36, 12);
+            assert!(
+                vp.contains(&marker) && vp.contains(Stage::CHOICES[selected].title()),
+                "selected choice {} must stay visible on 36x12 phone:\n{vp}",
+                selected + 1
+            );
+        }
+        {
+            let mut app = make_phone();
+            let mut popup = NewPopup::new(Stage::Choose);
+            popup.choice = 4;
+            app.modal = Some(Modal::New(Box::new(popup)));
+            let v = render(&mut app, 36, 19);
+            assert!(
+                v.contains("› 5 Browse public rooms")
+                    && v.contains("Discover rooms on this or")
+                    && v.contains("another server"),
+                "selected choice may wrap its summary when extra rows exist at 36x19:\n{v}"
+            );
+            let modal_body: String = v.lines().take(13).collect::<Vec<_>>().join("\n");
+            assert!(
+                modal_body.contains("1 Join a room") && modal_body.contains('…'),
+                "unselected summaries compact to one line with ellipsis at 36x19:\n{v}"
             );
         }
     }

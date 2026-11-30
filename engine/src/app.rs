@@ -84,6 +84,9 @@ use crate::ui::hit::{Button, HitId, HitMap, InputTarget};
 use crate::ui::{SIDEBAR_MIN, max_sidebar};
 
 const TOAST_TIME: Duration = Duration::from_secs(3);
+/// Truncated toasts (`…`, tappable for full text) stay longer so mobile users have time
+/// to read and tap them.
+const TOAST_TRUNCATED_TIME: Duration = Duration::from_secs(8);
 /// How long a count-based notification waits for a detailed one to take its place,
 /// and for how long a detailed one stands for its room.
 const COUNT_NOTICE_WAIT: Duration = Duration::from_millis(1500);
@@ -483,6 +486,10 @@ pub struct App {
     pub(crate) hits: HitMap,
     dragging_splitter: bool,
     pub(crate) toast: Option<(String, Instant)>,
+    /// Set by `ui::status::draw` when the current toast was rendered truncated with `…`
+    /// (and is therefore tappable for the full text), extending its lifetime to
+    /// [`TOAST_TRUNCATED_TIME`].
+    pub(crate) toast_truncated: bool,
     pub(crate) toast_room: Option<(String, Instant)>,
     pub(crate) screen: Rect,
     pub(crate) should_quit: bool,
@@ -859,6 +866,7 @@ impl App {
             hits: HitMap::default(),
             dragging_splitter: false,
             toast: None,
+            toast_truncated: false,
             toast_room: None,
             screen: Rect::default(),
             should_quit: false,
@@ -1383,6 +1391,7 @@ impl App {
         // Toasts often quote what a server or another person said.
         let text = crate::text::sanitize_line(&text.into());
         self.toast = Some((text, Instant::now()));
+        self.toast_truncated = false;
         self.toast_room = None;
     }
 
@@ -2281,6 +2290,7 @@ impl App {
             self.modal = None;
         }
         self.toast = None;
+        self.toast_truncated = false;
         self.toast_room = None;
         self.sync = Some(SyncStatus::Stopped);
     }
@@ -6268,12 +6278,18 @@ impl App {
         self.release_count_notices(COUNT_NOTICE_WAIT);
         self.save_idle_draft(drafts::IDLE);
         self.settle_unread_line();
+        let toast_limit = if self.toast_truncated {
+            TOAST_TRUNCATED_TIME
+        } else {
+            TOAST_TIME
+        };
         if self
             .toast
             .as_ref()
-            .is_some_and(|(_, since)| since.elapsed() >= TOAST_TIME)
+            .is_some_and(|(_, since)| since.elapsed() >= toast_limit)
         {
             self.toast = None;
+            self.toast_truncated = false;
             self.toast_room = None;
             self.dirty = true;
         }

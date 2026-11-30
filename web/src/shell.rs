@@ -949,6 +949,21 @@ impl Shell {
         }
     }
 
+    /// Handles a long-press (>= 450 ms) on `Ctrl` or `Alt` on the key bar: locks the
+    /// modifier across keys and shows the one-time release hint toast.
+    pub(crate) fn long_press_bar_key(&self, key: BarKey) {
+        if self.stopped() {
+            return;
+        }
+        if let Ok(mut app) = self.app.try_borrow_mut() {
+            app.long_press_bar_key(key);
+            if app.take_dirty() {
+                drop(app);
+                self.ask_frame();
+            }
+        }
+    }
+
     /// Handles a tap on the phone Send block beside the message box: submits the composer
     /// when enabled while preserving soft-keyboard focus state (no blur if open, no
     /// unsolicited open if the timeline was focused).

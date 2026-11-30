@@ -820,7 +820,7 @@ impl Setting {
         if platform.is_browser() {
             match self {
                 Setting::Notifications => {
-                    return "Browser notifications while the app is open. Choose Allow (or →) to ask for permission.";
+                    return "Needs this page open: a closed tab gets none, and Android may pause a background tab.";
                 }
                 Setting::WindowTitle => {
                     return "The tab's title shows how many messages wait: matrix-rat (3). Off: the tab's title is left alone.";

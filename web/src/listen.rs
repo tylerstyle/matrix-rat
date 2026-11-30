@@ -9,8 +9,8 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use matrix_rat_engine::engine::{
-    InputEvent, Instant, KeyModifiers, MouseButton, MouseEvent, MouseEventKind, ShellCommand,
-    sleep_until,
+    BarKey, InputEvent, Instant, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    ShellCommand, sleep_until,
 };
 use wasm_bindgen::JsCast;
 use wasm_bindgen::closure::Closure;
@@ -39,8 +39,19 @@ struct Press {
     cell: (u16, u16),
 }
 
+/// A mouse press held on `Ctrl` or `Alt` on the key bar: short release taps `Off <-> Latched`
+/// (or releases `Locked`); holding >= `KEYBAR_LONG_PRESS_MS` locks the modifier across keys.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct BarHold {
+    pointer: i32,
+    key: BarKey,
+    generation: u64,
+}
+
 /// The press being dragged; other pointers (and touch) wait until it ends.
 type Held = Cell<Option<Press>>;
+/// The active mouse press on `Ctrl`/`Alt` on the key bar.
+type KeyBarHold = Cell<Option<BarHold>>;
 /// The active touch gesture; other pointers (and mouse) wait until it ends.
 type Touch = RefCell<TouchGesture>;
 
@@ -223,39 +234,76 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
     })?;
 
     let held: Rc<Held> = Rc::new(Cell::new(None));
+    let bar_hold: Rc<KeyBarHold> = Rc::new(Cell::new(None));
+    let bar_hold_gen: Rc<Cell<u64>> = Rc::new(Cell::new(0));
     let touch: Rc<Touch> = Rc::new(RefCell::new(TouchGesture::default()));
     on(&term, "pointerdown", {
-        let (shell, term, held, touch) = (shell.clone(), term.clone(), held.clone(), touch.clone());
+        let (shell, term, held, bar_hold, bar_hold_gen, touch) = (
+            shell.clone(),
+            term.clone(),
+            held.clone(),
+            bar_hold.clone(),
+            bar_hold_gen.clone(),
+            touch.clone(),
+        );
         move |event| {
             if let Some(event) = event.dyn_ref::<PointerEvent>() {
-                pointer_down(&shell, &term, &held, &touch, event);
+                pointer_down(
+                    &shell,
+                    &term,
+                    &held,
+                    &bar_hold,
+                    &bar_hold_gen,
+                    &touch,
+                    event,
+                );
             }
         }
     })?;
     on(&term, "pointermove", {
-        let (shell, term, held, touch) = (shell.clone(), term.clone(), held.clone(), touch.clone());
+        let (shell, term, held, bar_hold, touch) = (
+            shell.clone(),
+            term.clone(),
+            held.clone(),
+            bar_hold.clone(),
+            touch.clone(),
+        );
         move |event| {
             if let Some(event) = event.dyn_ref::<PointerEvent>() {
-                pointer_move(&shell, &term, &held, &touch, event);
+                pointer_move(&shell, &term, &held, &bar_hold, &touch, event);
             }
         }
     })?;
     on(&term, "pointerup", {
-        let (shell, term, held, touch) = (shell.clone(), term.clone(), held.clone(), touch.clone());
+        let (shell, term, held, bar_hold, touch) = (
+            shell.clone(),
+            term.clone(),
+            held.clone(),
+            bar_hold.clone(),
+            touch.clone(),
+        );
         move |event| {
             if let Some(event) = event.dyn_ref::<PointerEvent>() {
-                pointer_up(&shell, &term, &held, &touch, event);
+                pointer_up(&shell, &term, &held, &bar_hold, &touch, event);
             }
         }
     })?;
     on(&term, "pointercancel", {
-        let (held, touch) = (held.clone(), touch.clone());
+        let (held, bar_hold, touch) = (held.clone(), bar_hold.clone(), touch.clone());
         move |event| {
             if let Some(event) = event.dyn_ref::<PointerEvent>() {
                 if is_touch(event) {
                     touch.borrow_mut().cancel(event.pointer_id());
-                } else if pressed(&held, event).is_some() {
-                    held.set(None);
+                } else {
+                    if bar_hold
+                        .get()
+                        .is_some_and(|h| h.pointer == event.pointer_id())
+                    {
+                        bar_hold.set(None);
+                    }
+                    if pressed(&held, event).is_some() {
+                        held.set(None);
+                    }
                 }
             }
         }
@@ -263,13 +311,21 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
     // If capture is lost without a normal up/cancel, drop the gesture so other pointers
     // are never locked out and no stale long press fires.
     on(&term, "lostpointercapture", {
-        let (held, touch) = (held.clone(), touch.clone());
+        let (held, bar_hold, touch) = (held.clone(), bar_hold.clone(), touch.clone());
         move |event| {
             if let Some(event) = event.dyn_ref::<PointerEvent>() {
                 if is_touch(event) {
                     touch.borrow_mut().cancel(event.pointer_id());
-                } else if pressed(&held, event).is_some() {
-                    held.set(None);
+                } else {
+                    if bar_hold
+                        .get()
+                        .is_some_and(|h| h.pointer == event.pointer_id())
+                    {
+                        bar_hold.set(None);
+                    }
+                    if pressed(&held, event).is_some() {
+                        held.set(None);
+                    }
                 }
             }
         }
@@ -418,20 +474,28 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
         move |_| shell.run(Work::Input(InputEvent::FocusGained))
     })?;
     on(&window, "blur", {
-        let (shell, held, touch) = (shell.clone(), held.clone(), touch.clone());
+        let (shell, held, bar_hold, touch) =
+            (shell.clone(), held.clone(), bar_hold.clone(), touch.clone());
         move |_| {
             held.set(None);
+            bar_hold.set(None);
             touch.borrow_mut().clear();
             let _ = shell.clear_latched();
             shell.run(Work::Input(InputEvent::FocusLost));
         }
     })?;
     on(&document, "visibilitychange", {
-        let (shell, document, held, touch) =
-            (shell.clone(), document.clone(), held.clone(), touch.clone());
+        let (shell, document, held, bar_hold, touch) = (
+            shell.clone(),
+            document.clone(),
+            held.clone(),
+            bar_hold.clone(),
+            touch.clone(),
+        );
         move |_| {
             if document.hidden() {
                 held.set(None);
+                bar_hold.set(None);
                 touch.borrow_mut().clear();
                 let _ = shell.clear_latched();
                 shell.run(Work::Input(InputEvent::FocusLost));
@@ -748,9 +812,13 @@ fn emit_touch(shell: &Rc<Shell>, effect: TouchEffect) {
             shell.run(touch_mouse(MouseEventKind::Up(MouseButton::Left), cell));
         }
         TouchEffect::LongPress { cell } => {
-            if shell.key_bar_hit(cell.0, cell.1).is_some()
-                || shell.is_composer_send_hit(cell.0, cell.1)
-            {
+            if let Some(key) = shell.key_bar_hit(cell.0, cell.1) {
+                if matches!(key, BarKey::Ctrl | BarKey::Alt) {
+                    shell.long_press_bar_key(key);
+                }
+                return;
+            }
+            if shell.is_composer_send_hit(cell.0, cell.1) {
                 return;
             }
             shell.run(touch_mouse(MouseEventKind::Down(MouseButton::Right), cell));
@@ -778,6 +846,8 @@ fn pointer_down(
     shell: &Rc<Shell>,
     term: &Element,
     held: &Held,
+    bar_hold: &Rc<KeyBarHold>,
+    bar_hold_gen: &Cell<u64>,
     touch: &Rc<Touch>,
     event: &PointerEvent,
 ) {
@@ -785,27 +855,35 @@ fn pointer_down(
         return;
     }
     if is_touch(event) {
-        // One pointer at a time: ignore touch while a mouse drag is held.
-        if held.get().is_some() {
+        // One pointer at a time: ignore touch while a mouse drag or bar hold is active.
+        if held.get().is_some() || bar_hold.get().is_some() {
             return;
         }
         let Some(grid) = shell.grid(term) else {
             return;
         };
+        let x = f64::from(event.client_x());
+        let y = f64::from(event.client_y());
+        let start_cell = grid.cell_at(x, y);
         let pointer = event.pointer_id();
-        let Some(generation) = touch.borrow_mut().down(
-            pointer,
-            f64::from(event.client_x()),
-            f64::from(event.client_y()),
-            &grid,
-        ) else {
+        let Some(generation) = touch.borrow_mut().down(pointer, x, y, &grid) else {
             return;
         };
         event.prevent_default();
         let _ = term.set_pointer_capture(pointer);
         let shell_weak = Rc::downgrade(shell);
         let touch_ref = touch.clone();
-        let deadline = Instant::now() + Duration::from_millis(pointer::LONG_PRESS_MS);
+        let delay_ms = if start_cell.is_some_and(|c| {
+            matches!(
+                shell.key_bar_hit(c.0, c.1),
+                Some(BarKey::Ctrl | BarKey::Alt)
+            )
+        }) {
+            pointer::KEYBAR_LONG_PRESS_MS
+        } else {
+            pointer::LONG_PRESS_MS
+        };
+        let deadline = Instant::now() + Duration::from_millis(delay_ms);
         wasm_bindgen_futures::spawn_local(async move {
             sleep_until(deadline).await;
             let Some(shell) = shell_weak.upgrade() else {
@@ -824,6 +902,9 @@ fn pointer_down(
 
     // Another pointer is dragging (touch or another mouse/pen): this one waits.
     if touch.borrow().is_active()
+        || bar_hold
+            .get()
+            .is_some_and(|h| h.pointer != event.pointer_id())
         || held
             .get()
             .is_some_and(|press| press.pointer != event.pointer_id())
@@ -843,7 +924,36 @@ fn pointer_down(
         && let Some(key) = shell.key_bar_hit(cell.0, cell.1)
     {
         event.prevent_default();
-        shell.press_bar_key(key);
+        if matches!(key, BarKey::Ctrl | BarKey::Alt) {
+            let pointer = event.pointer_id();
+            let _ = term.set_pointer_capture(pointer);
+            let generation = bar_hold_gen.get().wrapping_add(1);
+            bar_hold_gen.set(generation);
+            let hold = BarHold {
+                pointer,
+                key,
+                generation,
+            };
+            bar_hold.set(Some(hold));
+            let shell_weak = Rc::downgrade(shell);
+            let bar_hold_ref = bar_hold.clone();
+            let deadline = Instant::now() + Duration::from_millis(pointer::KEYBAR_LONG_PRESS_MS);
+            wasm_bindgen_futures::spawn_local(async move {
+                sleep_until(deadline).await;
+                let Some(shell) = shell_weak.upgrade() else {
+                    return;
+                };
+                if shell.stopped() {
+                    return;
+                }
+                if bar_hold_ref.get() == Some(hold) {
+                    bar_hold_ref.set(None);
+                    shell.long_press_bar_key(key);
+                }
+            });
+        } else {
+            shell.press_bar_key(key);
+        }
         return;
     }
     if button == MouseButton::Left && shell.is_composer_send_hit(cell.0, cell.1) {
@@ -875,6 +985,7 @@ fn pointer_move(
     shell: &Rc<Shell>,
     term: &Element,
     held: &Held,
+    bar_hold: &KeyBarHold,
     touch: &Touch,
     event: &PointerEvent,
 ) {
@@ -896,6 +1007,17 @@ fn pointer_move(
         }
         return;
     }
+    if let Some(hold) = bar_hold.get().filter(|h| h.pointer == event.pointer_id()) {
+        let on_key = shell
+            .grid(term)
+            .and_then(|grid| grid.cell_at(event.client_x().into(), event.client_y().into()))
+            .and_then(|cell| shell.key_bar_hit(cell.0, cell.1))
+            == Some(hold.key);
+        if !on_key {
+            bar_hold.set(None);
+        }
+        return;
+    }
     let Some(press) = pressed(held, event) else {
         return;
     };
@@ -913,13 +1035,27 @@ fn pointer_move(
     shell.run(mouse(MouseEventKind::Drag(press.button), cell, event));
 }
 
-fn pointer_up(shell: &Rc<Shell>, term: &Element, held: &Held, touch: &Touch, event: &PointerEvent) {
+fn pointer_up(
+    shell: &Rc<Shell>,
+    term: &Element,
+    held: &Held,
+    bar_hold: &KeyBarHold,
+    touch: &Touch,
+    event: &PointerEvent,
+) {
     if is_touch(event) {
         let effect = touch.borrow_mut().up(event.pointer_id());
         if !shell.stopped()
             && let Some(effect) = effect
         {
             emit_touch(shell, effect);
+        }
+        return;
+    }
+    if let Some(hold) = bar_hold.get().filter(|h| h.pointer == event.pointer_id()) {
+        bar_hold.set(None);
+        if !shell.stopped() {
+            shell.press_bar_key(hold.key);
         }
         return;
     }

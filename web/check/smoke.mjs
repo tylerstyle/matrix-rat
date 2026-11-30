@@ -604,7 +604,7 @@ class Page {
         if (c === undefined || !escStyle) return null;
         const st = styleAt(c);
         if (st.dec.includes('underline')) return { state: 'locked', ...st };
-        if (st.bg !== escStyle.bg) return { state: 'latched', ...st };
+        if (st.bg !== escStyle.bg || st.fg !== escStyle.fg) return { state: 'latched', ...st };
         return { state: 'off', ...st };
       };
       const nextLine = found + 1 < rows.length ? rowText(found + 1) : '';
@@ -638,6 +638,19 @@ class Page {
       await this.tap(pt[0], pt[1], touchId);
     } else {
       await this.click(pt[0], pt[1]);
+    }
+  }
+  async holdBar(dataKey, holdMs = 550, touchId = null) {
+    const kb = await this.keybarState();
+    const pt = kb.keys?.[dataKey];
+    if (!pt) throw new Error(`grid keybar key ${dataKey} not visible (line=${JSON.stringify(kb.line)})`);
+    if (touchId !== null) {
+      await this.longPress(pt[0], pt[1], holdMs, touchId);
+    } else {
+      await this.cmd("Input.dispatchMouseEvent", { type: "mouseMoved", x: pt[0], y: pt[1] });
+      await this.mouse("mousePressed", pt[0], pt[1]);
+      await sleep(holdMs);
+      await this.mouse("mouseReleased", pt[0], pt[1]);
     }
   }
   async waitGeometry(predicate, timeout = 10000) {
@@ -1543,12 +1556,19 @@ if (part("keybar")) {
   await page.pressBar("esc");
   await page.waitGone("Command palette");
 
-  // Double-tap Ctrl locks it across bar arrows (Ctrl-Down switches room); 3rd tap releases.
+  // Task 160 item 2 (Termux-style latch/lock): tap toggles Off <-> Latched (never locks),
+  // long-press (>= 450 ms) locks across keys with a toast, and a tap releases it.
   const headerBefore = (await page.text()).split("\n")[0];
   await page.pressBar("ctrl");
+  await sleep(60);
+  const ctrlTap1 = await page.keybarState();
   await page.pressBar("ctrl");
   await sleep(60);
+  const ctrlTap2 = await page.keybarState();
+  await page.holdBar("ctrl", 550);
+  await sleep(60);
   const ctrlLocked = await page.keybarState();
+  const ctrlLockToast = await page.waitText("Ctrl is locked: tap Ctrl to release", 3000);
   await page.pressBar("down");
   const switchedRoom = await page.waitFor((t) => t.split("\n")[0] !== headerBefore, "room switched by locked Ctrl-Down", 5000);
   await sleep(60);
@@ -1556,10 +1576,12 @@ if (part("keybar")) {
   await page.pressBar("ctrl");
   await sleep(60);
   const ctrlReleased = await page.keybarState();
-  ok("double-tap Ctrl locks across bar ↓ (Ctrl-Down) and 3rd tap releases",
-    ctrlLocked.ctrl?.state === "locked" && switchedRoom &&
-    stillLocked.ctrl?.state === "locked" && ctrlReleased.ctrl?.state === "off",
-    `${ctrlLocked.ctrl?.state} -> ${stillLocked.ctrl?.state} -> ${ctrlReleased.ctrl?.state}`);
+  ok("Ctrl tap toggles Off <-> Latched, long-press (>= 450 ms) locks with toast across bar ↓, and tap releases",
+    ctrlTap1.ctrl?.state === "latched" && ctrlTap2.ctrl?.state === "off" &&
+    ctrlLocked.ctrl?.state === "locked" && ctrlLockToast && switchedRoom &&
+    stillLocked.ctrl?.state === "locked" && ctrlReleased.ctrl?.state === "off" &&
+    ctrlTap1.ctrl?.bg !== ctrlLocked.ctrl?.bg,
+    `${ctrlTap1.ctrl?.state} -> ${ctrlTap2.ctrl?.state} -> hold=${ctrlLocked.ctrl?.state}(toast=${ctrlLockToast}) -> ${stillLocked.ctrl?.state} -> ${ctrlReleased.ctrl?.state}`);
 
   // Latched Alt + bar ← sends Alt-Left (focuses Sidebar) and clears the latch.
   await page.pressBar("alt");
@@ -2349,6 +2371,141 @@ if (part("field")) {
     syntheticPaste.defaultPrevented === false && nativePasteCount === 1 && nativeOverlayPasted &&
     emptyClipToast && hasPasteMenu && menuPasted && clipReads === 2 && clipReadActive === true,
     `synPrev=${syntheticPaste.defaultPrevented}, nativePaste=${nativePasteCount}/${nativeOverlayPasted}, emptyToast=${emptyClipToast}, menu=${hasPasteMenu}, pasted=${menuPasted}, reads=${clipReads}, active=${clipReadActive}`);
+
+  // Task 160 item 2 (touch): Alt tap toggles Off <-> Latched (never locks), touch
+  // long-press (>= 450 ms) locks with toast "Alt is locked: tap Alt to release" and
+  // distinct inverted+underlined style, and a tap releases it.
+  await phone.pressBar("alt", 271);
+  await sleep(60);
+  const phoneAltTap1 = await phone.keybarState();
+  await phone.pressBar("alt", 272);
+  await sleep(60);
+  const phoneAltTap2 = await phone.keybarState();
+  await phone.holdBar("alt", 550, 273);
+  await sleep(80);
+  const phoneAltLocked = await phone.keybarState();
+  const altLockToast = await phone.waitText("Alt is locked: tap Alt to release", 3000);
+  await phone.pressBar("alt", 274);
+  await sleep(60);
+  const phoneAltReleased = await phone.keybarState();
+  ok("phone touch Alt: tap toggles Off <-> Latched, long-press (>= 450 ms) locks with toast, tap releases",
+    phoneAltTap1.alt?.state === "latched" && phoneAltTap2.alt?.state === "off" &&
+    phoneAltLocked.alt?.state === "locked" && altLockToast &&
+    phoneAltReleased.alt?.state === "off" &&
+    phoneAltTap1.alt?.bg !== phoneAltLocked.alt?.bg,
+    `${phoneAltTap1.alt?.state} -> ${phoneAltTap2.alt?.state} -> hold=${phoneAltLocked.alt?.state}(toast=${altLockToast}) -> ${phoneAltReleased.alt?.state}`);
+
+  // Task 160 item 3: first-tap Paste survives Chrome's clipboard permission prompt:
+  // (a) readText resolves after 1.5 s with blur, visibilitychange (hidden->visible), and
+  //     focus in between -> lands once in the composer;
+  // (b) Android Chrome NotAllowedError ("Document is not focused") while unfocused with
+  //     clipboard-read permission granted -> retries once on focus and lands on first tap.
+  await phone.pressSendBlock(2745); // sends prior draft and leaves composer empty & focused
+  await sleep(100);
+  if (compBorder) {
+    await phone.tap(composerX, compBorder[1] + g.cellH, 275);
+    await sleep(80);
+  }
+  await phone.eval(`(() => {
+    window.__origHidden = Object.getOwnPropertyDescriptor(Document.prototype, 'hidden');
+    window.__origVis = Object.getOwnPropertyDescriptor(Document.prototype, 'visibilityState');
+    window.__origHasFocus = Document.prototype.hasFocus;
+    window.__origPerm = navigator.permissions;
+    let fakeHidden = false;
+    let fakeFocused = true;
+    Object.defineProperty(document, 'hidden', { configurable: true, get: () => fakeHidden });
+    Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => fakeHidden ? 'hidden' : 'visible' });
+    document.hasFocus = () => fakeFocused;
+    window.__promptReads = 0;
+    const clip = {
+      readText: () => {
+        window.__promptReads++;
+        return new Promise((resolve) => {
+          setTimeout(() => {
+            fakeFocused = false;
+            document.getElementById('field-text')?.blur();
+            window.dispatchEvent(new Event('blur'));
+            fakeHidden = true;
+            document.dispatchEvent(new Event('visibilitychange'));
+          }, 250);
+          setTimeout(() => {
+            fakeHidden = false;
+            fakeFocused = true;
+            document.dispatchEvent(new Event('visibilitychange'));
+            window.dispatchEvent(new Event('focus'));
+          }, 800);
+          setTimeout(() => resolve('delayed-prompt-paste-1'), 1500);
+        });
+      },
+      writeText: () => Promise.resolve(),
+    };
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, get: () => clip });
+    return true;
+  })()`);
+  await phone.pressBar("paste", 276);
+  const delayedLanded = await phone.waitText("delayed-prompt-paste-1", 5000);
+  await sleep(150);
+  const delayedVal = await phone.eval("document.getElementById('field-text')?.value ?? ''");
+  const delayedReads = await phone.eval("window.__promptReads");
+  const delayedCount = delayedVal.split("delayed-prompt-paste-1").length - 1;
+  ok("phone Paste (delayed 1.5 s across blur + visibilitychange + focus): lands once on first tap",
+    delayedLanded && delayedCount === 1 && delayedReads === 1,
+    `landed=${delayedLanded}, count=${delayedCount}, reads=${delayedReads}`);
+
+  // (b) NotAllowedError while blurred right after Allow -> retries once when focus returns.
+  await phone.pressSendBlock(2765);
+  await sleep(100);
+  if (compBorder) {
+    await phone.tap(composerX, compBorder[1] + g.cellH, 277);
+    await sleep(80);
+  }
+  await phone.eval(`(() => {
+    let fakeFocused = true;
+    document.hasFocus = () => fakeFocused;
+    window.__retryReads = 0;
+    Object.defineProperty(navigator, 'permissions', {
+      configurable: true,
+      get: () => ({ query: () => Promise.resolve({ state: 'granted' }) }),
+    });
+    const clip = {
+      readText: () => {
+        window.__retryReads++;
+        if (window.__retryReads === 1) {
+          return new Promise((_, reject) => {
+            setTimeout(() => {
+              fakeFocused = false;
+              window.dispatchEvent(new Event('blur'));
+              reject(new DOMException('Document is not focused.', 'NotAllowedError'));
+              setTimeout(() => {
+                fakeFocused = true;
+                window.dispatchEvent(new Event('focus'));
+              }, 200);
+            }, 100);
+          });
+        }
+        return Promise.resolve('focus-retry-paste-2');
+      },
+      writeText: () => Promise.resolve(),
+    };
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, get: () => clip });
+    return true;
+  })()`);
+  await phone.pressBar("paste", 278);
+  const retryLanded = await phone.waitText("focus-retry-paste-2", 5000);
+  await sleep(150);
+  const retryVal = await phone.eval("document.getElementById('field-text')?.value ?? ''");
+  const retryReads = await phone.eval("window.__retryReads");
+  const retryCount = retryVal.split("focus-retry-paste-2").length - 1;
+  await phone.eval(`(() => {
+    delete document.hidden;
+    delete document.visibilityState;
+    if (window.__origHasFocus) document.hasFocus = window.__origHasFocus;
+    if (window.__origPerm) Object.defineProperty(navigator, 'permissions', { configurable: true, get: () => window.__origPerm });
+    return true;
+  })()`);
+  ok("phone Paste (Android Chrome NotAllowedError while blurred after Allow): retries on focus and lands once on first tap",
+    retryLanded && retryCount === 1 && retryReads === 2,
+    `landed=${retryLanded}, count=${retryCount}, reads=${retryReads}`);
 
   // Login screen on phone: key bar sits directly above status line with "Next"; overlay rect
   // matches Homeserver, Username, and Password cells (M3/S3); tapping Username focuses overlay;
@@ -3522,6 +3679,111 @@ if (sessionUrl && part("session")) {
             if (startingTab) await startingTab.close().catch(() => {});
           }
 
+          const openHeldTab = async (name, role, opts = {}) => {
+            const tab = await Page.open(name, null, 1280, 800, "dark", page.context, false);
+            const holdRestoring = opts.holdRestoring === true;
+            const countReadyReplies = opts.countReadyReplies === true;
+            const allowMuteProbes = opts.allowMuteProbes === true;
+            await tab.cmd("Page.addScriptToEvaluateOnNewDocument", {
+              source: `(() => {
+                window.__swNoticeClicks = 0;
+                window.__swProbeCount = 0;
+                window.__bgReadyReplies = 0;
+                window.__firstReadyReplyAt = null;
+                window.__firstClickAt = null;
+                window.__muteNoticeProbes = false;
+                window.__mutedProbeCount = 0;
+                window.__holdRestoring = ${holdRestoring};
+                window.__smokeRole = ${JSON.stringify(role)};
+                if ((${holdRestoring} || ${countReadyReplies} || ${allowMuteProbes}) && typeof MessagePort !== "undefined" && MessagePort.prototype && MessagePort.prototype.postMessage) {
+                  const origPortPost = MessagePort.prototype.postMessage;
+                  MessagePort.prototype.postMessage = function (msg) {
+                    if (${allowMuteProbes} && window.__muteNoticeProbes && msg && typeof msg === "object" && "owns" in msg) {
+                      window.__mutedProbeCount++;
+                      return;
+                    }
+                    if (msg && msg.owns === true && window.__holdRestoring) {
+                      return origPortPost.call(this, { ...msg, ready: false });
+                    }
+                    if (${countReadyReplies} && msg && msg.owns === true && msg.ready === true) {
+                      window.__bgReadyReplies++;
+                      if (window.__firstReadyReplyAt === null) {
+                        window.__firstReadyReplyAt = performance.now();
+                      }
+                    }
+                    return origPortPost.apply(this, arguments);
+                  };
+                }
+                if (navigator.serviceWorker) {
+                  navigator.serviceWorker.addEventListener("message", (ev) => {
+                    if (ev.data && ev.data.type === "notice-click") {
+                      window.__swNoticeClicks++;
+                      if (window.__firstClickAt === null) {
+                        window.__firstClickAt = performance.now();
+                      }
+                    }
+                    if (ev.data && ev.data.type === "notice-probe") window.__swProbeCount++;
+                    if (ev.data && ev.data.type === "smoke-whoami" && ev.ports && ev.ports[0]) {
+                      ev.ports[0].postMessage(${JSON.stringify(role)});
+                    }
+                  });
+                }
+                window.__holdingStartupLock = false;
+                let releaseGate = null;
+                const gate = new Promise((resolve) => { releaseGate = resolve; });
+                window.__releaseStartupLock = () => { if (releaseGate) releaseGate(); };
+                if (typeof LockManager !== "undefined" && LockManager.prototype && LockManager.prototype.request) {
+                  const orig = LockManager.prototype.request;
+                  let heldOnce = false;
+                  LockManager.prototype.request = function (lockName) {
+                    if (!heldOnce && lockName === "mr.page") {
+                      heldOnce = true;
+                      window.__holdingStartupLock = true;
+                      const selfLocks = this;
+                      const args = arguments;
+                      return gate.then(() => orig.apply(selfLocks, args));
+                    }
+                    return orig.apply(this, arguments);
+                  };
+                }
+              })()`,
+            });
+            await tab.navigate(sessionUrl);
+            const end = Date.now() + 15000;
+            let held = false;
+            while (Date.now() < end && !held) {
+              held = (await tab.eval("window.__holdingStartupLock === true").catch(() => false)) === true;
+              if (!held) await sleep(50);
+            }
+            return { tab, held };
+          };
+          const probeByRole = (role) =>
+            evalInWorker(
+              page.browserContextId,
+              homeserver,
+              `(async () => {
+                const list = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
+                for (const c of list) {
+                  const r = await new Promise((resolve) => {
+                    const ch = new MessageChannel();
+                    const t = setTimeout(() => resolve(null), 500);
+                    ch.port1.onmessage = (ev) => { clearTimeout(t); resolve(ev.data); };
+                    try { c.postMessage({ type: "smoke-whoami" }, [ch.port2]); }
+                    catch { clearTimeout(t); resolve(null); }
+                  });
+                  if (r === ${JSON.stringify(role)}) {
+                    return await new Promise((resolve) => {
+                      const ch = new MessageChannel();
+                      const t = setTimeout(() => resolve({ timedOut: true }), 1000);
+                      ch.port1.onmessage = (ev) => { clearTimeout(t); resolve(ev.data); };
+                      c.postMessage({ type: "notice-probe" }, [ch.port2]);
+                    });
+                  }
+                }
+                return null;
+              })()`,
+            );
+
           // Two pending starting tabs race (Task 159 item 1): hold two fresh session tabs
           // before `attach_shell`, with `raceLoserTab` focused (index 0 in matchAll) so sw.js
           // spends its single `focus()` on `raceLoserTab`. When `raceWinnerTab` acquires the
@@ -3531,75 +3793,6 @@ if (sessionUrl && part("session")) {
           let raceWinnerTab = null;
           let raceLoserTab = null;
           try {
-            const openHeldTab = async (name, role) => {
-              const tab = await Page.open(name, null, 1280, 800, "dark", page.context, false);
-              await tab.cmd("Page.addScriptToEvaluateOnNewDocument", {
-                source: `(() => {
-                  window.__swNoticeClicks = 0;
-                  window.__smokeRole = ${JSON.stringify(role)};
-                  if (navigator.serviceWorker) {
-                    navigator.serviceWorker.addEventListener("message", (ev) => {
-                      if (ev.data && ev.data.type === "notice-click") window.__swNoticeClicks++;
-                      if (ev.data && ev.data.type === "smoke-whoami" && ev.ports && ev.ports[0]) {
-                        ev.ports[0].postMessage(${JSON.stringify(role)});
-                      }
-                    });
-                  }
-                  window.__holdingStartupLock = false;
-                  let releaseGate = null;
-                  const gate = new Promise((resolve) => { releaseGate = resolve; });
-                  window.__releaseStartupLock = () => { if (releaseGate) releaseGate(); };
-                  if (typeof LockManager !== "undefined" && LockManager.prototype && LockManager.prototype.request) {
-                    const orig = LockManager.prototype.request;
-                    let heldOnce = false;
-                    LockManager.prototype.request = function (lockName) {
-                      if (!heldOnce && lockName === "mr.page") {
-                        heldOnce = true;
-                        window.__holdingStartupLock = true;
-                        const selfLocks = this;
-                        const args = arguments;
-                        return gate.then(() => orig.apply(selfLocks, args));
-                      }
-                      return orig.apply(this, arguments);
-                    };
-                  }
-                })()`,
-              });
-              await tab.navigate(sessionUrl);
-              const end = Date.now() + 15000;
-              let held = false;
-              while (Date.now() < end && !held) {
-                held = (await tab.eval("window.__holdingStartupLock === true").catch(() => false)) === true;
-                if (!held) await sleep(50);
-              }
-              return { tab, held };
-            };
-            const probeByRole = (role) =>
-              evalInWorker(
-                page.browserContextId,
-                homeserver,
-                `(async () => {
-                  const list = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
-                  for (const c of list) {
-                    const r = await new Promise((resolve) => {
-                      const ch = new MessageChannel();
-                      const t = setTimeout(() => resolve(null), 500);
-                      ch.port1.onmessage = (ev) => { clearTimeout(t); resolve(ev.data); };
-                      try { c.postMessage({ type: "smoke-whoami" }, [ch.port2]); }
-                      catch { clearTimeout(t); resolve(null); }
-                    });
-                    if (r === ${JSON.stringify(role)}) {
-                      return await new Promise((resolve) => {
-                        const ch = new MessageChannel();
-                        const t = setTimeout(() => resolve({ timedOut: true }), 1000);
-                        ch.port1.onmessage = (ev) => { clearTimeout(t); resolve(ev.data); };
-                        c.postMessage({ type: "notice-probe" }, [ch.port2]);
-                      });
-                    }
-                  }
-                  return null;
-                })()`,
-              );
 
             const wRes = await openHeldTab("notify-race-winner", "race-winner");
             raceWinnerTab = wRes.tab;
@@ -3677,18 +3870,301 @@ if (sessionUrl && part("session")) {
                 staleRaceClicks === 0,
               `held=(${wRes.held},${lRes.held}), loserFirst=${loserFirstAndFocused}, winnerOwned=${winnerOwned}, loserUseHere=${loserShowedUseHere}, actions(focus=${raceClick?.focusCalls},open=${raceClick?.openWindowCalls}), opened=${winnerOpenedRoom}, clicks(winner=${winnerClicks},loser=${loserClicks},stale=${staleRaceClicks})`,
             );
-            const noClickDoubleAction =
-              clickActionLog.length >= 6 &&
-              clickActionLog.every((c) => !(c.focusCalls > 0 && c.openWindowCalls > 0) && c.focusCalls + c.openWindowCalls <= 1);
-            ok(
-              "no notificationclick ever calls both focus() and openWindow() (at most one window action per click)",
-              noClickDoubleAction,
-              JSON.stringify(clickActionLog),
-            );
           } finally {
             if (raceLoserTab) await raceLoserTab.close().catch(() => {});
             if (raceWinnerTab) await raceWinnerTab.close().catch(() => {});
           }
+
+          // Task 162 nit 1: the focused loser initially answers `{ owns: false, pending: false }`
+          // and shows "Use here" while the winner is still restoring (`{ owns: true, ready: false }`);
+          // the user clicks "Use here" in the focused loser -> sw.js keeps probing ALL live windows
+          // (never shutting out the focused tab) and delivers the click once to the loser once ready.
+          let takeoverWinnerTab = null;
+          let takeoverLoserTab = null;
+          try {
+            const twRes = await openHeldTab("notify-takeover-winner", "takeover-winner", { holdRestoring: true });
+            takeoverWinnerTab = twRes.tab;
+            const tlRes = await openHeldTab("notify-takeover-loser", "takeover-loser");
+            takeoverLoserTab = tlRes.tab;
+            await staleUseHereTab.eval("window.__swNoticeClicks = 0");
+            await activateOnly(takeoverLoserTab, [page, demoTab, staleUseHereTab, takeoverWinnerTab, takeoverLoserTab]);
+            const tlFocused = await takeoverLoserTab.eval("document.hasFocus()");
+            const swTakeoverOrder = await swWindowOrder();
+            const twProbe0 = await probeByRole("takeover-winner");
+            const tlProbe0 = await probeByRole("takeover-loser");
+            const tlFirstPending =
+              tlFocused === true &&
+              swTakeoverOrder[0]?.role === "takeover-loser" &&
+              swTakeoverOrder[0]?.focused === true &&
+              twProbe0?.pending === true &&
+              tlProbe0?.pending === true;
+
+            await evalInWorker(
+              page.browserContextId,
+              homeserver,
+              `(async () => {
+                await self.registration.showNotification("Test Lounge", {
+                  body: "loser Use-here takeover while winner restores",
+                  tag: ${JSON.stringify(tag1)},
+                  renotify: true,
+                  data: { kind: "notice", room_id: ${JSON.stringify(loungeId)}, event_id: null, thread: null },
+                });
+                return true;
+              })()`,
+            );
+            const takeoverClickPromise = fireSwNoticeClick();
+            // Let sw.js run initial probe and spend its single focus() on takeoverLoserTab.
+            await sleep(300);
+            // Winner acquires the lock first and stays restoring (`owns: true, ready: false`).
+            await takeoverWinnerTab.eval("window.__releaseStartupLock()");
+            let winnerRestoring = false;
+            const twEnd = Date.now() + 15000;
+            while (Date.now() < twEnd && !winnerRestoring) {
+              const p = await probeByRole("takeover-winner");
+              if (p && p.owns === true && p.ready === false) winnerRestoring = true;
+              else await sleep(100);
+            }
+            // Loser now loses the lock, shows "Use here", and answers final `{ owns: false, pending: false }`.
+            await takeoverLoserTab.eval("window.__releaseStartupLock()");
+            const tlShowedUseHere = !!(await takeoverLoserTab.waitOverlay(
+              (o) => o.shown && o.button !== null,
+              "takeoverLoserTab Use-here overlay",
+            ))?.shown;
+            const tlProbeFalse = await probeByRole("takeover-loser");
+            const tlAnsweredFalse =
+              tlProbeFalse?.answered !== false && tlProbeFalse?.owns === false && tlProbeFalse?.pending === false;
+            // Reset probe counter once loser is definitively answering final false, then wait
+            // for sw.js to send >= 2 probes (so sw.js completes at least one full round seeing
+            // loser=false & winner=restoring and starts the next round) before clicking "Use here".
+            await takeoverLoserTab.eval("window.__swProbeCount = 0");
+            let tlFalseProbes = 0;
+            const tlFalseEnd = Date.now() + 5000;
+            while (Date.now() < tlFalseEnd) {
+              tlFalseProbes = await takeoverLoserTab.eval("window.__swProbeCount");
+              if (tlFalseProbes >= 2) break;
+              await sleep(25);
+            }
+            // User taps "Use here" in the focused loser while winner is still restoring.
+            await takeoverLoserTab.eval("document.querySelector('#overlay button')?.click(); true");
+            const takeoverClick = await takeoverClickPromise;
+            const loserTookOverOpened =
+              !!takeoverClick &&
+              (await takeoverLoserTab.waitFor(
+                (t) => t.split("\n")[0].includes("Test Lounge"),
+                "takeoverLoserTab opens Test Lounge after Use here",
+                25000,
+              ));
+            const twClicks = await takeoverWinnerTab.eval("window.__swNoticeClicks");
+            const tlClicks = await takeoverLoserTab.eval("window.__swNoticeClicks");
+            const staleTakeoverClicks = await staleUseHereTab.eval("window.__swNoticeClicks");
+            ok(
+              "when focused loser loses lock then takes over via Use here while winner restores, sw.js delivers once to loser (focus=1, open=0)",
+              twRes.held &&
+                tlRes.held &&
+                tlFirstPending &&
+                winnerRestoring &&
+                tlShowedUseHere &&
+                tlAnsweredFalse &&
+                tlFalseProbes >= 2 &&
+                takeoverClick?.remaining === 0 &&
+                takeoverClick?.focusCalls === 1 &&
+                takeoverClick?.openWindowCalls === 0 &&
+                loserTookOverOpened &&
+                tlClicks === 1 &&
+                twClicks === 0 &&
+                staleTakeoverClicks === 0,
+              `held=(${twRes.held},${tlRes.held}), first=${tlFirstPending}, restoring=${winnerRestoring}, false=${tlAnsweredFalse}, falseProbes=${tlFalseProbes}, actions(focus=${takeoverClick?.focusCalls},open=${takeoverClick?.openWindowCalls}), opened=${loserTookOverOpened}, clicks(loser=${tlClicks},winner=${twClicks},stale=${staleTakeoverClicks})`,
+            );
+          } finally {
+            if (takeoverLoserTab) await takeoverLoserTab.close().catch(() => {});
+            if (takeoverWinnerTab) await takeoverWinnerTab.close().catch(() => {});
+          }
+
+          // Task 162 nit 2: a ready owner in the background while the focused tab stays pending
+          // gets the click at once (<= 2 probe rounds) without waiting for the focused tab to settle.
+          let bgOwnerTab = null;
+          let stuckPendingTab = null;
+          try {
+            const bgRes = await openHeldTab("notify-bg-owner", "bg-owner", { countReadyReplies: true });
+            bgOwnerTab = bgRes.tab;
+            const stRes = await openHeldTab("notify-stuck-pending", "stuck-pending");
+            stuckPendingTab = stRes.tab;
+            await staleUseHereTab.eval("window.__swNoticeClicks = 0");
+            await activateOnly(stuckPendingTab, [page, demoTab, staleUseHereTab, bgOwnerTab, stuckPendingTab]);
+            const stFocused = await stuckPendingTab.eval("document.hasFocus()");
+            const swBgOrder = await swWindowOrder();
+            const bgProbe0 = await probeByRole("bg-owner");
+            const stProbe0 = await probeByRole("stuck-pending");
+            const stFirstPending =
+              stFocused === true &&
+              swBgOrder[0]?.role === "stuck-pending" &&
+              swBgOrder[0]?.focused === true &&
+              bgProbe0?.pending === true &&
+              stProbe0?.pending === true;
+            await stuckPendingTab.eval("window.__swProbeCount = 0");
+            await bgOwnerTab.eval("window.__bgReadyReplies = 0");
+
+            await evalInWorker(
+              page.browserContextId,
+              homeserver,
+              `(async () => {
+                await self.registration.showNotification("Test Lounge", {
+                  body: "background ready owner while focused tab stays pending",
+                  tag: ${JSON.stringify(tag1)},
+                  renotify: true,
+                  data: { kind: "notice", room_id: ${JSON.stringify(loungeId)}, event_id: null, thread: null },
+                });
+                return true;
+              })()`,
+            );
+            const bgClickPromise = fireSwNoticeClick();
+            // Wait until sw.js finishes its initial probe (1) + focusClient + first Branch 4 round (2).
+            const probeWaitEnd = Date.now() + 5000;
+            while (Date.now() < probeWaitEnd) {
+              const cnt = await stuckPendingTab.eval("window.__swProbeCount");
+              if (cnt >= 2) break;
+              await sleep(25);
+            }
+            // Release ONLY bgOwnerTab while stuckPendingTab stays pending indefinitely.
+            await bgOwnerTab.eval("window.__releaseStartupLock()");
+            const bgClick = await bgClickPromise;
+            const stuckStillPending = await probeByRole("stuck-pending");
+            const bgReadyReplies = await bgOwnerTab.eval("window.__bgReadyReplies");
+            await activateOnly(bgOwnerTab, [page, demoTab, staleUseHereTab, bgOwnerTab, stuckPendingTab]);
+            const bgOpenedRoom =
+              !!bgClick &&
+              (await bgOwnerTab.waitFor(
+                (t) => t.split("\n")[0].includes("Test Lounge"),
+                "bgOwnerTab opens Test Lounge while focused tab stays pending",
+                25000,
+              ));
+            const bgClicks = await bgOwnerTab.eval("window.__swNoticeClicks");
+            const stuckClicks = await stuckPendingTab.eval("window.__swNoticeClicks");
+            const staleBgClicks = await staleUseHereTab.eval("window.__swNoticeClicks");
+            ok(
+              "when a background owner becomes ready while the focused tab stays pending, sw.js delivers at once (<= 2 probe rounds, focus=1, open=0)",
+              bgRes.held &&
+                stRes.held &&
+                stFirstPending &&
+                stuckStillPending?.pending === true &&
+                stuckStillPending?.owns === false &&
+                bgReadyReplies >= 1 &&
+                bgReadyReplies <= 2 &&
+                bgClick?.remaining === 0 &&
+                bgClick?.focusCalls === 1 &&
+                bgClick?.openWindowCalls === 0 &&
+                bgOpenedRoom &&
+                bgClicks === 1 &&
+                stuckClicks === 0 &&
+                staleBgClicks === 0,
+              `held=(${bgRes.held},${stRes.held}), first=${stFirstPending}, stuckStillPending=${stuckStillPending?.pending}, readyRounds=${bgReadyReplies}, actions(focus=${bgClick?.focusCalls},open=${bgClick?.openWindowCalls}), opened=${bgOpenedRoom}, clicks(bg=${bgClicks},stuck=${stuckClicks},stale=${staleBgClicks})`,
+            );
+          } finally {
+            if (stuckPendingTab) await stuckPendingTab.close().catch(() => {});
+            if (bgOwnerTab) await bgOwnerTab.close().catch(() => {});
+          }
+
+          // Task 164 nit 1: when a frozen/silent tab stalls its probe until PROBE_TIMEOUT_MS (1 s),
+          // sw.js resolves the Branch 4 round as soon as the ready owner replies (`owns && ready`)
+          // instead of waiting for the frozen tab's timeout.
+          let fastOwnerTab = null;
+          let frozenProbeTab = null;
+          try {
+            const foRes = await openHeldTab("notify-fast-owner", "fast-owner", { countReadyReplies: true });
+            fastOwnerTab = foRes.tab;
+            const frRes = await openHeldTab("notify-frozen-probe", "frozen-probe", { allowMuteProbes: true });
+            frozenProbeTab = frRes.tab;
+            await staleUseHereTab.eval("window.__swNoticeClicks = 0");
+            await activateOnly(frozenProbeTab, [page, demoTab, staleUseHereTab, fastOwnerTab, frozenProbeTab]);
+            const frFocused = await frozenProbeTab.eval("document.hasFocus()");
+            const swFrozenOrder = await swWindowOrder();
+            const foProbe0 = await probeByRole("fast-owner");
+            const frProbe0 = await probeByRole("frozen-probe");
+            const frFirstPending =
+              frFocused === true &&
+              swFrozenOrder[0]?.role === "frozen-probe" &&
+              swFrozenOrder[0]?.focused === true &&
+              foProbe0?.pending === true &&
+              frProbe0?.pending === true;
+            await frozenProbeTab.eval("window.__swProbeCount = 0; window.__mutedProbeCount = 0;");
+            await fastOwnerTab.eval("window.__bgReadyReplies = 0; window.__firstReadyReplyAt = null; window.__firstClickAt = null;");
+
+            await evalInWorker(
+              page.browserContextId,
+              homeserver,
+              `(async () => {
+                await self.registration.showNotification("Test Lounge", {
+                  body: "ready owner not delayed by frozen tab probe timeout",
+                  tag: ${JSON.stringify(tag1)},
+                  renotify: true,
+                  data: { kind: "notice", room_id: ${JSON.stringify(loungeId)}, event_id: null, thread: null },
+                });
+                return true;
+              })()`,
+            );
+            const fastClickPromise = fireSwNoticeClick();
+            // Wait until sw.js finishes initial probe (1) + focusClient + enters Branch 4 (2).
+            const frWaitEnd = Date.now() + 5000;
+            while (Date.now() < frWaitEnd) {
+              const cnt = await frozenProbeTab.eval("window.__swProbeCount");
+              if (cnt >= 2) break;
+              await sleep(25);
+            }
+            // Mute probe replies on the focused tab so every subsequent probe stalls for 1000 ms,
+            // then release fastOwnerTab and measure ready-reply -> notice-click latency inside fastOwnerTab.
+            await frozenProbeTab.eval("window.__muteNoticeProbes = true");
+            await fastOwnerTab.eval("window.__releaseStartupLock()");
+            const fastClick = await fastClickPromise;
+            await activateOnly(fastOwnerTab, [page, demoTab, staleUseHereTab, fastOwnerTab, frozenProbeTab]);
+            const fastOpenedRoom =
+              !!fastClick &&
+              (await fastOwnerTab.waitFor(
+                (t) => t.split("\n")[0].includes("Test Lounge"),
+                "fastOwnerTab opens Test Lounge without waiting on frozen tab",
+                25000,
+              ));
+            const fastTiming = await fastOwnerTab.eval(
+              "({ readyAt: window.__firstReadyReplyAt, clickAt: window.__firstClickAt, readyReplies: window.__bgReadyReplies, clicks: window.__swNoticeClicks })",
+            );
+            const clickDelayMs =
+              typeof fastTiming?.readyAt === "number" && typeof fastTiming?.clickAt === "number"
+                ? Math.round(fastTiming.clickAt - fastTiming.readyAt)
+                : null;
+            const frozenMutedProbes = await frozenProbeTab.eval("window.__mutedProbeCount");
+            const frozenClicks = await frozenProbeTab.eval("window.__swNoticeClicks");
+            const staleFrozenClicks = await staleUseHereTab.eval("window.__swNoticeClicks");
+            ok(
+              "when a frozen tab ignores probes (1 s timeout), sw.js delivers immediately on the ready owner's reply (< 500 ms, focus=1, open=0)",
+              foRes.held &&
+                frRes.held &&
+                frFirstPending &&
+                frozenMutedProbes >= 1 &&
+                fastTiming?.readyReplies === 1 &&
+                clickDelayMs !== null &&
+                clickDelayMs >= 0 &&
+                clickDelayMs < 500 &&
+                fastClick?.remaining === 0 &&
+                fastClick?.focusCalls === 1 &&
+                fastClick?.openWindowCalls === 0 &&
+                fastOpenedRoom &&
+                fastTiming?.clicks === 1 &&
+                frozenClicks === 0 &&
+                staleFrozenClicks === 0,
+              `held=(${foRes.held},${frRes.held}), first=${frFirstPending}, mutedProbes=${frozenMutedProbes}, readyReplies=${fastTiming?.readyReplies}, clickDelayMs=${clickDelayMs}, actions(focus=${fastClick?.focusCalls},open=${fastClick?.openWindowCalls}), opened=${fastOpenedRoom}, clicks(owner=${fastTiming?.clicks},frozen=${frozenClicks},stale=${staleFrozenClicks})`,
+            );
+          } finally {
+            if (frozenProbeTab) await frozenProbeTab.close().catch(() => {});
+            if (fastOwnerTab) await fastOwnerTab.close().catch(() => {});
+          }
+
+          const noClickDoubleAction =
+            clickActionLog.length >= 9 &&
+            clickActionLog.every((c) => !(c.focusCalls > 0 && c.openWindowCalls > 0) && c.focusCalls + c.openWindowCalls <= 1);
+          ok(
+            "no notificationclick ever calls both focus() and openWindow() (at most one window action per click)",
+            noClickDoubleAction,
+            JSON.stringify(clickActionLog),
+          );
         } finally {
           if (staleUseHereTab) await staleUseHereTab.close().catch(() => {});
         }
@@ -4055,11 +4531,15 @@ if (sessionUrl && part("session")) {
     mrSession: localStorage.getItem('mr.session'),
     mrPass: localStorage.getItem('mr.passphrase'),
     mrNoticeKey: localStorage.getItem('mr.notice_key'),
+    mrHomeserver: localStorage.getItem('mr.homeserver'),
     mrOauthPending: sessionStorage.getItem('mr.oauth.pending'),
     mrOauthClients: localStorage.getItem('mr.oauth.clients'),
     mrNote: sessionStorage.getItem('mr.note'),
     mrwKeys: [...Object.keys(localStorage), ...Object.keys(sessionStorage)].filter((k) => k.startsWith('mrw.')),
   }))()`);
+  const expectedHomeserver = homeserver.replace(/\/$/, "");
+  const prefilledAfterLogout = await page.waitText(expectedHomeserver, 5000);
+  const loginTextAfterLogout = await page.text();
   const accountKeysGone =
     afterLogout.mrSession === null &&
     afterLogout.mrPass === null &&
@@ -4068,8 +4548,10 @@ if (sessionUrl && part("session")) {
     afterLogout.mrOauthClients === null &&
     afterLogout.mrNote === null &&
     afterLogout.mrwKeys.length === 0;
-  ok("all session/account mr.* and mrw.* storage keys are gone after logout", accountKeysGone,
-    `local=[${afterLogout.local.join(",")}], session=[${afterLogout.session.join(",")}]`);
+  ok("all session/account mr.* and mrw.* storage keys are gone after logout (only mr.homeserver URL kept & prefilled)",
+    accountKeysGone && afterLogout.mrHomeserver === expectedHomeserver &&
+    prefilledAfterLogout && !loginTextAfterLogout.includes("Homeserver   matrix.org"),
+    `local=[${afterLogout.local.join(",")}], session=[${afterLogout.session.join(",")}], prefilled=${prefilledAfterLogout}`);
   let left = [];
   for (let i = 0; i < 100; i++) {
     left = (await page.eval(dbs)).filter((n) =>
@@ -4080,11 +4562,40 @@ if (sessionUrl && part("session")) {
   ok("the next start deleted every IndexedDB database of the account", left.length === 0, `${left.length} left`);
   await page.screenshot("9-logged-out.png");
 
-  // The re-authenticate form's "Log out" (Esc shows what it loses): a session whose token the
-  // server no longer takes goes, here only. Logged in again first; the server ends that
-  // login (its token logs out), and the soft logout's mark asks for a login again.
+  // Task 163 item 1 (smoke): a planted mr.homeserver with control characters is refused
+  // (falls back to matrix.org), and logging in by typing a bare server name (resolved via
+  // .well-known to the local homeserver) remembers and prefills that exact bare name after
+  // reload and logout (never the resolved client.homeserver() URL).
+  await page.eval("localStorage.setItem('mr.homeserver', 'evil.example\\t\\nbar'); true");
+  await page.navigate(sessionUrl);
+  await page.waitText("Log in to Matrix", 60000);
+  const badHsText = await page.text();
+  ok("planted mr.homeserver containing control characters is refused (falls back to matrix.org)",
+    badHsText.includes("matrix.org") && !badHsText.includes("evil.example"),
+    `hasDefault=${badHsText.includes("matrix.org")}, leakedBad=${badHsText.includes("evil.example")}`);
+
+  // The re-authenticate form's "Log out" (Esc shows what it loses): log in again typing a
+  // bare server name (`bare-demo.example`, resolved via .well-known to `homeserver`), then
+  // soft-logout, reload into Re-authenticate, and log out.
+  const bareName = "bare-demo.example";
+  await page.eval(`(() => {
+    const origFetch = window.fetch.bind(window);
+    window.fetch = function (input, init) {
+      const url = typeof input === 'string' ? input : (input && input.url) || '';
+      if (url === 'https://${bareName}/.well-known/matrix/client') {
+        const resp = new Response(
+          JSON.stringify({ 'm.homeserver': { base_url: ${JSON.stringify(homeserver)} } }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+        Object.defineProperty(resp, 'url', { value: url });
+        return Promise.resolve(resp);
+      }
+      return origFetch(input, init);
+    };
+    return true;
+  })()`);
   await page.clearField();
-  await page.type(homeserver);
+  await page.type(bareName);
   await page.key("Tab", "Tab", 9);
   await page.type("alice");
   await page.key("Tab", "Tab", 9);
@@ -4093,6 +4604,7 @@ if (sessionUrl && part("session")) {
   ok("logged in again for the re-authenticate form's Log out",
     await page.waitFor(synced, "the synced room list", 60000));
   const last = await page.eval(read);
+  const bareStored = await page.eval("localStorage.getItem('mr.homeserver')");
   if (last.r?.tokens) secret(last.r.tokens.access, last.r.tokens.refresh, last.r.store);
   if (last.p) secret(last.p);
   await page.eval(`(() => { const r = JSON.parse(localStorage.getItem('mr.session'));
@@ -4136,6 +4648,13 @@ if (sessionUrl && part("session")) {
   ok("Log out on the re-authenticate form reloads the page", reloadedAgain);
   ok("the login screen says the session went here only",
     (await page.waitText("Log in to Matrix", 60000)) && (await page.waitText("session had expired")));
+  const bareAfterLogout = await page.eval("localStorage.getItem('mr.homeserver')");
+  const barePrefilled = await page.waitText(bareName, 5000);
+  const bareScreen = await page.text();
+  ok("logging in with a bare homeserver name remembers and prefills that exact name after logout (not the resolved URL)",
+    bareStored === bareName && bareAfterLogout === bareName && barePrefilled &&
+    last.r?.homeserver?.startsWith(expectedHomeserver) && !bareScreen.includes(expectedHomeserver),
+    `stored=${bareStored}, afterLogout=${bareAfterLogout}, resolved=${last.r?.homeserver}, prefilled=${barePrefilled}`);
   const goneToo = await page.eval(KEPT);
   ok("the record and the passphrase are gone", !goneToo.record && !goneToo.passphrase);
   left = [];

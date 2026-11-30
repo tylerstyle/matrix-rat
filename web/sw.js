@@ -212,6 +212,40 @@ self.addEventListener("notificationclick", (event) => {
           })),
         );
 
+      // Probe all clients in parallel, resolving immediately as soon as any window
+      // answers `owns && ready` so a frozen/loading tab cannot delay delivery by up
+      // to `timeoutMs` or leave the ready answer stale. Any remaining probes finish
+      // or time out on their own and their results are ignored. If no window is ready,
+      // resolves with the full `round` once every probe settles.
+      const probeRoundUntilReady = (clients, timeoutMs) => {
+        if (clients.length === 0) {
+          return Promise.resolve({ readyOwner: null, round: [] });
+        }
+        return new Promise((resolve) => {
+          const round = new Array(clients.length);
+          let remaining = clients.length;
+          let settled = false;
+          for (let i = 0; i < clients.length; i += 1) {
+            const client = clients[i];
+            probeWindow(client, timeoutMs).then((ans) => {
+              if (settled) return;
+              const entry = { client, ...ans };
+              if (entry.owns && entry.ready) {
+                settled = true;
+                resolve({ readyOwner: entry, round: null });
+                return;
+              }
+              round[i] = entry;
+              remaining -= 1;
+              if (remaining === 0) {
+                settled = true;
+                resolve({ readyOwner: null, round });
+              }
+            });
+          }
+        });
+      };
+
       const pick = (entries) =>
         entries.find((e) => e.client.focused) ??
         entries.find((e) => e.client.visibilityState === "visible") ??
@@ -290,8 +324,7 @@ self.addEventListener("notificationclick", (event) => {
           } else if (!opened.id && pool.length === 0) {
             pool.push(opened);
           }
-          const round = await probeAll(pool, PROBE_TIMEOUT_MS);
-          const readyOwner = pick(round.filter((e) => e.owns && e.ready));
+          const { readyOwner } = await probeRoundUntilReady(pool, PROBE_TIMEOUT_MS);
           if (readyOwner) {
             readyOwner.client.postMessage(message);
             return;
@@ -305,52 +338,28 @@ self.addEventListener("notificationclick", (event) => {
       // 4. Some candidates timed out (loading wasm / frozen) or answered `pending: true`
       // (still starting / acquiring locks before `attach_shell`): spend the single window
       // action on `focus()` for the most recently focused unresolved candidate (`matchAll`
-      // order), then wait within the overall `OPEN_WAIT_MS` (~20 s) bound for it to
-      // attach and become ready. If that focused tab closes or replies a final
-      // `{ owns: false, pending: false }` (for example when two pending tabs race at
-      // startup and the other wins the lock), keep probing the remaining in-scope
-      // top-level windows within the same deadline and post the click to an owner if one
-      // becomes ready — with NO second window action (the single window interaction
-      // allowance was already consumed by `focus()`, so the room opens in that tab in the
-      // background). Drop the click only when no owner appears in time (or no remaining
-      // window owns or is still pending/timed out).
-      let target = unresolved[0].client;
-      let targetSettledFalse = false;
+      // order), then within the shared `OPEN_WAIT_MS` (~20 s) bound probe ALL live
+      // in-scope top-level windows on each round (the focused tab included). Each round
+      // resolves immediately as soon as any window answers `owns && ready` so a frozen
+      // or loading tab cannot delay delivery. That way a ready owner in the background
+      // gets the click at once even while the focused tab stays pending or frozen, and
+      // a focused tab that lost the lock and then took over via "Use here" while the
+      // other tab was still restoring is still probed and gets the click once ready —
+      // always with NO second window action. Drop the click only when no live window
+      // owns, is pending, or timed out, or at the shared deadline.
+      const target = unresolved[0].client;
       await focusClient(target);
       const deadline = Date.now() + OPEN_WAIT_MS;
       while (Date.now() < deadline) {
         const started = Date.now();
-        if (!targetSettledFalse) {
-          const refreshed =
-            target.id && typeof self.clients.get === "function"
-              ? await self.clients.get(target.id).catch(() => null)
-              : target;
-          if (!refreshed) {
-            targetSettledFalse = true;
-          } else {
-            target = refreshed;
-            const ans = await probeWindow(target, PROBE_TIMEOUT_MS);
-            if (ans.owns && ans.ready) {
-              target.postMessage(message);
-              return;
-            }
-            if (ans.answered && !ans.owns && !ans.pending) {
-              targetSettledFalse = true;
-            }
-          }
+        const live = await getCandidates();
+        if (live.length === 0) return;
+        const { readyOwner, round } = await probeRoundUntilReady(live, PROBE_TIMEOUT_MS);
+        if (readyOwner) {
+          readyOwner.client.postMessage(message);
+          return;
         }
-        if (targetSettledFalse) {
-          const live = await getCandidates();
-          const others = target.id ? live.filter((c) => c.id !== target.id) : live;
-          if (others.length === 0) return;
-          const round = await probeAll(others, PROBE_TIMEOUT_MS);
-          const readyOwner = pick(round.filter((e) => e.owns && e.ready));
-          if (readyOwner) {
-            readyOwner.client.postMessage(message);
-            return;
-          }
-          if (!round.some((e) => e.owns || e.pending || !e.answered)) return;
-        }
+        if (!round.some((e) => e.owns || e.pending || !e.answered)) return;
         const remaining = OPEN_POLL_MS - (Date.now() - started);
         if (remaining > 0) await sleepMs(remaining);
       }

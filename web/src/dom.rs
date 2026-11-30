@@ -3,8 +3,14 @@
 //! the page with `textContent` only (docs/WEB-PHASE-2.md §8: script on the page is the
 //! whole account).
 
-use js_sys::{Array, Function, Promise, Reflect};
-use matrix_rat_engine::engine::{ColorScheme, NotificationPermission, PageColors};
+use std::cell::Cell;
+use std::rc::Rc;
+use std::time::Duration;
+
+use js_sys::{Array, Function, Object, Promise, Reflect};
+use matrix_rat_engine::engine::{
+    ColorScheme, Instant, NotificationPermission, PageColors, sleep_until,
+};
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
@@ -644,13 +650,125 @@ pub(crate) fn copy(text: &str, on_failed: impl FnOnce() + 'static) {
     }
 }
 
+/// How long `read_clipboard` waits for window focus to return after a browser clipboard
+/// permission prompt interrupted the initial `readText()` call.
+const CLIPBOARD_FOCUS_WAIT: Duration = Duration::from_secs(3);
+
+fn document_focused(document: &Document) -> bool {
+    !document.hidden() && document.has_focus().unwrap_or(false)
+}
+
+fn is_not_allowed_error(err: &JsValue) -> bool {
+    Reflect::get(err, &JsValue::from_str("name"))
+        .ok()
+        .and_then(|name| name.as_string())
+        .is_some_and(|name| name == "NotAllowedError")
+}
+
+/// Queries `navigator.permissions.query({ name: "clipboard-read" })`, returning
+/// `"granted"`, `"denied"`, `"prompt"`, or `None` when unsupported/rejected.
+async fn clipboard_read_permission(navigator: &web_sys::Navigator) -> Option<String> {
+    let permissions = Reflect::get(navigator, &JsValue::from_str("permissions"))
+        .ok()
+        .filter(|p| p.is_object())?;
+    let query = Reflect::get(&permissions, &JsValue::from_str("query"))
+        .ok()?
+        .dyn_into::<Function>()
+        .ok()?;
+    let desc = Object::new();
+    let _ = Reflect::set(
+        &desc,
+        &JsValue::from_str("name"),
+        &JsValue::from_str("clipboard-read"),
+    );
+    let promise = Promise::resolve(&query.call1(&permissions, &desc).ok()?);
+    let status = JsFuture::from(promise).await.ok()?;
+    Reflect::get(&status, &JsValue::from_str("state"))
+        .ok()?
+        .as_string()
+}
+
+/// Waits until `document` is visible and focused (or `timeout` elapses), cleaning up its
+/// listeners before returning.
+async fn wait_for_document_focus(window: &Window, document: &Document, timeout: Duration) -> bool {
+    if document_focused(document) {
+        return true;
+    }
+    let mut resolve = None;
+    let promise = Promise::new(&mut |done, _| resolve = Some(done));
+    let Some(resolve) = resolve else {
+        return false;
+    };
+    let settled = Rc::new(Cell::new(false));
+    let finish = {
+        let settled = settled.clone();
+        let resolve = resolve.clone();
+        move |ok: bool| {
+            if !settled.replace(true) {
+                let _ = resolve.call1(&JsValue::NULL, &JsValue::from_bool(ok));
+            }
+        }
+    };
+    let on_focus = {
+        let doc = document.clone();
+        let finish = finish.clone();
+        Closure::<dyn FnMut(Event)>::new(move |_| {
+            if document_focused(&doc) {
+                finish(true);
+            }
+        })
+    };
+    let on_vis = {
+        let doc = document.clone();
+        let finish = finish.clone();
+        Closure::<dyn FnMut(Event)>::new(move |_| {
+            if document_focused(&doc) {
+                finish(true);
+            }
+        })
+    };
+    let _ = window.add_event_listener_with_callback("focus", on_focus.as_ref().unchecked_ref());
+    let _ = document
+        .add_event_listener_with_callback("visibilitychange", on_vis.as_ref().unchecked_ref());
+    if document_focused(document) {
+        finish(true);
+    } else {
+        let deadline = Instant::now() + timeout;
+        let finish_timeout = finish.clone();
+        wasm_bindgen_futures::spawn_local(async move {
+            sleep_until(deadline).await;
+            finish_timeout(false);
+        });
+    }
+    let result = JsFuture::from(promise)
+        .await
+        .ok()
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let _ = window.remove_event_listener_with_callback("focus", on_focus.as_ref().unchecked_ref());
+    let _ = document
+        .remove_event_listener_with_callback("visibilitychange", on_vis.as_ref().unchecked_ref());
+    result || document_focused(document)
+}
+
 /// Reads plain text from the browser clipboard (`navigator.clipboard.readText()`) inside
-/// a user tap gesture (the composer context menu's "Paste" fallback on mobile platforms).
+/// a user tap gesture (the key bar's Paste key and the composer context menu's "Paste").
+///
+/// On Android Chrome, the first-time clipboard permission dialog blurs the page while
+/// waiting for the user to tap Allow, and Blink can reject the initial `readText()` with
+/// `NotAllowedError` ("Document is not focused") right before OS window focus finishes
+/// returning. When a blur or visibility drop occurred during the call and permission is
+/// not `"denied"` or `"prompt"`, wait briefly for focus to return and retry once so the
+/// text lands on that first tap.
 pub(crate) fn read_clipboard(
     on_text: impl FnOnce(String) + 'static,
     on_failed: impl FnOnce() + 'static,
 ) {
     let Some(window) = window() else {
+        on_failed();
+        return;
+    };
+    let Some(document) = window.document() else {
         on_failed();
         return;
     };
@@ -669,11 +787,35 @@ pub(crate) fn read_clipboard(
         on_failed();
         return;
     };
+    let lost_focus = Rc::new(Cell::new(!document_focused(&document)));
+    let on_blur = {
+        let lost_focus = lost_focus.clone();
+        Closure::<dyn FnMut(Event)>::new(move |_| lost_focus.set(true))
+    };
+    let on_vis = {
+        let lost_focus = lost_focus.clone();
+        let doc = document.clone();
+        Closure::<dyn FnMut(Event)>::new(move |_| {
+            if !document_focused(&doc) {
+                lost_focus.set(true);
+            }
+        })
+    };
+    let _ = window.add_event_listener_with_callback("blur", on_blur.as_ref().unchecked_ref());
+    let _ = document
+        .add_event_listener_with_callback("visibilitychange", on_vis.as_ref().unchecked_ref());
     match read.call0(&clipboard) {
         Ok(promise) => {
             let promise = Promise::resolve(&promise);
             wasm_bindgen_futures::spawn_local(async move {
-                match JsFuture::from(promise).await {
+                let first = JsFuture::from(promise).await;
+                let _ = window
+                    .remove_event_listener_with_callback("blur", on_blur.as_ref().unchecked_ref());
+                let _ = document.remove_event_listener_with_callback(
+                    "visibilitychange",
+                    on_vis.as_ref().unchecked_ref(),
+                );
+                match first {
                     Ok(value) => {
                         if let Some(text) = value.as_string() {
                             on_text(text);
@@ -682,7 +824,47 @@ pub(crate) fn read_clipboard(
                             on_failed();
                         }
                     }
-                    Err(_) => {
+                    Err(err) => {
+                        let unfocused_now = !document_focused(&document);
+                        if is_not_allowed_error(&err) {
+                            let perm = clipboard_read_permission(&navigator).await;
+                            let should_retry = match perm.as_deref() {
+                                Some("granted") => {
+                                    if !document_focused(&document) {
+                                        wait_for_document_focus(
+                                            &window,
+                                            &document,
+                                            CLIPBOARD_FOCUS_WAIT,
+                                        )
+                                        .await
+                                    } else {
+                                        // Allow OS window focus to settle on the renderer thread.
+                                        sleep_until(Instant::now() + Duration::from_millis(50))
+                                            .await;
+                                        document_focused(&document)
+                                    }
+                                }
+                                Some("denied" | "prompt") => false,
+                                _ => {
+                                    (lost_focus.get() || unfocused_now)
+                                        && wait_for_document_focus(
+                                            &window,
+                                            &document,
+                                            CLIPBOARD_FOCUS_WAIT,
+                                        )
+                                        .await
+                                }
+                            };
+                            if should_retry
+                                && let Ok(retry_promise) = read.call0(&clipboard)
+                                && let Ok(value) =
+                                    JsFuture::from(Promise::resolve(&retry_promise)).await
+                                && let Some(text) = value.as_string()
+                            {
+                                on_text(text);
+                                return;
+                            }
+                        }
                         log_kind("the browser refused to paste");
                         on_failed();
                     }
@@ -690,6 +872,12 @@ pub(crate) fn read_clipboard(
             });
         }
         Err(_) => {
+            let _ = window
+                .remove_event_listener_with_callback("blur", on_blur.as_ref().unchecked_ref());
+            let _ = document.remove_event_listener_with_callback(
+                "visibilitychange",
+                on_vis.as_ref().unchecked_ref(),
+            );
             log_kind("the browser refused to paste");
             on_failed();
         }

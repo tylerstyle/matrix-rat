@@ -160,7 +160,7 @@ pub fn draw_user_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut U
 
     let status = inner.height >= 4;
     let prompt_rows: usize = if let Some(chooser) = &info.role_chooser {
-        2 + chooser.options.len() + usize::from(chooser.confirm_last_admin)
+        super::roominfo::role_chooser_rows(chooser, room)
     } else if info.ban_prompt.is_some() {
         3
     } else {
