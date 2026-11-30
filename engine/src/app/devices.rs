@@ -627,16 +627,21 @@ impl App {
         }
     }
 
-    /// A click into one of the text fields of the two popups.
-    pub(super) fn click_devices_field(&mut self, slot: usize, rel_col: usize) {
+    /// A click into one of the text fields of the two popups (`rel_col`: where in its
+    /// value; `None` on its label).
+    pub(super) fn click_devices_field(&mut self, slot: usize, rel_col: Option<usize>) {
         match &mut self.modal {
             Some(Modal::Sessions(popup)) => match &mut popup.stage {
                 SessionStage::Rename(rename) if rename.request.is_none() => {
-                    rename.name.place(rel_col, false);
+                    if let Some(col) = rel_col {
+                        rename.name.place(col, false);
+                    }
                 }
                 SessionStage::SignOut(sign_out) if sign_out.typing() => {
-                    if let Some(password) = &mut sign_out.password {
-                        password.place(rel_col, true);
+                    if let Some(password) = &mut sign_out.password
+                        && let Some(col) = rel_col
+                    {
+                        password.place(col, true);
                     }
                 }
                 SessionStage::List | SessionStage::Rename(_) | SessionStage::SignOut(_) => {}
@@ -644,13 +649,17 @@ impl App {
             Some(Modal::Keys(popup)) => match &mut popup.stage {
                 KeysStage::Export(form) if form.request.is_none() => {
                     if let Some(field) = form.field_mut(slot) {
-                        field.place(rel_col, slot > 0);
+                        if let Some(col) = rel_col {
+                            field.place(col, slot > 0);
+                        }
                         form.focus = slot;
                     }
                 }
                 KeysStage::Import(form) if form.request.is_none() => {
                     if let Some(field) = form.field_mut(slot) {
-                        field.place(rel_col, slot > 0);
+                        if let Some(col) = rel_col {
+                            field.place(col, slot > 0);
+                        }
                         form.focus = slot;
                     }
                 }

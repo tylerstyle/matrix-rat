@@ -888,6 +888,23 @@ mod tests {
         insta::assert_snapshot!("settings_small_bottom", bottom);
     }
 
+    /// The text of cells `xs` of row `y`, as it reads on the screen: the cell a wide symbol
+    /// (the key bar's ☰ say) covers is left out.
+    fn cells_text(buffer: &ratatui::buffer::Buffer, y: u16, xs: std::ops::Range<u16>) -> String {
+        let mut out = String::new();
+        let mut covered = 0;
+        for x in xs {
+            if covered > 0 {
+                covered -= 1;
+                continue;
+            }
+            let symbol = buffer[(x, y)].symbol();
+            covered = crate::text::width(symbol).saturating_sub(1);
+            out.push_str(symbol);
+        }
+        out
+    }
+
     /// Every hint the settings can show is whole in the two lines it has, as ratatui
     /// wraps it in the box at its full width: down to its last words, which are often
     /// what leaves the machine or how a value is cleared.
@@ -909,9 +926,8 @@ mod tests {
                 let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
                 terminal.draw(|frame| super::draw(frame, &mut app)).unwrap();
                 let buffer = terminal.backend().buffer();
-                let text = |y: u16, xs: std::ops::Range<u16>| -> String {
-                    xs.map(|x| buffer[(x, y)].symbol()).collect()
-                };
+                let text =
+                    |y: u16, xs: std::ops::Range<u16>| -> String { cells_text(buffer, y, xs) };
                 // The box: its top border carries the title.
                 let (top, left) = (0..height)
                     .find_map(|y| {
@@ -963,9 +979,7 @@ mod tests {
             let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
             terminal.draw(|frame| super::draw(frame, &mut app)).unwrap();
             let buffer = terminal.backend().buffer();
-            let text = |y: u16, xs: std::ops::Range<u16>| -> String {
-                xs.map(|x| buffer[(x, y)].symbol()).collect()
-            };
+            let text = |y: u16, xs: std::ops::Range<u16>| -> String { cells_text(buffer, y, xs) };
             let (top, left) = (0..height)
                 .find_map(|y| {
                     (0..width - 10)

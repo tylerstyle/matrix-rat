@@ -721,6 +721,13 @@ impl Shell {
             .is_ok_and(|app| app.is_text_hit(col, row))
     }
 
+    /// Whether the text target in focus holds exactly `text` (nothing is copied).
+    pub(crate) fn active_text_matches(&self, text: &str) -> bool {
+        self.app
+            .try_borrow()
+            .is_ok_and(|app| app.active_text_matches(text))
+    }
+
     /// Returns the grid key-bar button at `(col, row)`, if any.
     pub(crate) fn key_bar_hit(&self, col: u16, row: u16) -> Option<BarKey> {
         self.app

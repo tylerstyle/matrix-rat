@@ -82,6 +82,10 @@ pub enum HitId {
     Field(usize),
     /// Clickable value region of a one-line text input (`rect.x` is column 0 of the viewport).
     Input(InputTarget),
+    /// The label of a one-line text input: a tap or click on it focuses the input (and
+    /// opens a phone's keyboard) as one on the value does, but leaves its caret alone. Drawn
+    /// under [`HitId::Input`], whose rectangle stays the value's alone.
+    InputLabel(InputTarget),
     /// Index into the emoji picker's results.
     Emoji(usize),
     /// A row of the settings menu, and the step to change it by (0: just activate).

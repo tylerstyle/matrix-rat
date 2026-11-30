@@ -639,6 +639,9 @@ fn field_beforeinput(shell: &Rc<Shell>, event: &DomInputEvent) {
 }
 
 /// Pushes the native field's full text and grapheme-aligned caret to `App` as one `Edit`.
+/// Not when the field has lost the focus meanwhile and its text is the engine's already (a
+/// tap on a message commits an open word on blur): the caret the browser reports for a
+/// blurred field must not replace the engine's, nor take the focus back.
 fn field_input(shell: &Rc<Shell>) {
     if shell.stopped() {
         return;
@@ -646,6 +649,9 @@ fn field_input(shell: &Rc<Shell>) {
     let Some((text, cursor)) = shell.field().read_value_and_cursor() else {
         return;
     };
+    if !shell.field().is_dom_focused() && shell.active_text_matches(&text) {
+        return;
+    }
     shell.run(Work::Input(InputEvent::Edit { text, cursor }));
 }
 
@@ -659,7 +665,8 @@ fn field_selection(shell: &Rc<Shell>) {
     {
         return;
     }
-    let Some((text, cursor)) = shell.field().read_value_and_cursor() else {
+    // Only a caret: a range (a long press selects a word) leaves the engine's alone.
+    let Some((text, cursor)) = shell.field().read_collapsed_value_and_cursor() else {
         return;
     };
     shell.run(Work::Input(InputEvent::Edit { text, cursor }));

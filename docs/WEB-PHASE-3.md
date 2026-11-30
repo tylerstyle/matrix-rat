@@ -104,7 +104,10 @@ again. The shell tells the engine with one new `ShellCommand::SoftKeyboard(bool)
 **Risks.** The order hide, resize, measure, `Resize`, `SoftKeyboard`, one draw; the avatar
 canvases and the field's overlay rectangle must follow it. The keyboard's closing animation
 (about 250 ms) must not leave the bar hidden. An update prompt that arrives while typing
-brings the bar back. **Tests.** Native: `soft_open` for iOS-shaped (`innerHeight` fixed) and
+brings the bar back. **Known limit:** on a phone whose keyboard floats in landscape (Gboard
+on the OnePlus 8 Pro) the page is not resized, so the compact layout never applies there
+and the keyboard may cover ➤ until the user moves it. **Tests.** Native: `soft_open` for
+iOS-shaped (`innerHeight` fixed) and
 Android-shaped (both shrink) samples, turning the phone with the keyboard open on both
 shapes, `blur` ending it at once, and zoom (a pinch-zoomed photo, below, never counts).
 Snapshots at 41×11, 41×8, 36×6 and 36×4 with `soft_keyboard` on, with a draft, a popup and
@@ -143,12 +146,20 @@ fields and the secret fields stay as they are.
   Return as `insertLineBreak`, `insertParagraph` or `insertText("\n")` with no useful
   `keydown` (`keyCode` 229): composing is left alone; a latched Alt or Ctrl, then an open
   completion, then the setting decide, in that order.
-- A line break stays reachable with the setting on, in two ways that need no new button:
-  latch Alt on the key bar and press Return (Alt-Enter is the line break,
+- A line break stays reachable with the setting on, in ways that need no new button. A
+  long press on the box opens the composer's menu only while the field is *not* focused;
+  with the keyboard up the long press belongs to Android's own text selection, and that
+  stays so (the OnePlus run of 2026-11-30 showed it). So, with the keyboard up: latch Alt
+  on the key bar and press Return (Alt-Enter is the line break,
   `engine/src/keymap.rs:828-838`; the latched modifier goes with the Return, which today
   `beforeinput_action` does only for typed characters, so a line break joins them), or
-  "Line break" in the composer's menu (`engine/src/menu.rs:892`, held by the inventory test
-  `app/inventory.rs:358`). The Send block and the key bar do not change in either mode.
+  "Line break" in the command palette (☰ on the key bar): the palette offers it while
+  the composer has the text focus, runs it at the caret, and the keyboard stays up with the
+  field focused. With the keyboard down, "Line break" in the composer's menu
+  (`engine/src/menu.rs:892`, held by the inventory test `app/inventory.rs:358`) goes in at
+  the last caret the field had. The setting's hint names the two that work with the
+  keyboard up: "Alt then Return, or Line break in the palette (☰)". The Send block and the
+  key bar do not change in either mode.
 
 **Tests.** Native: the config round trip and the ignored native value; the browser-only list
 (offered in the browser, never in the terminal); `attrs_for`; `route_field_key` and

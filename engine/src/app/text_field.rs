@@ -287,6 +287,17 @@ impl App {
         self.focused_text().is_some()
     }
 
+    /// Whether the text target in focus holds exactly `text`, without copying any field's
+    /// text (a secret's included). A shell uses it to tell an `input` that changes nothing
+    /// (a composition that ends after the field lost the focus) from one that does.
+    pub fn active_text_matches(&self, text: &str) -> bool {
+        match self.focused_text() {
+            Some(Focused::Composer { .. }) => self.composer.text() == text,
+            Some(Focused::Line { field, .. }) => field.as_str() == text,
+            None => false,
+        }
+    }
+
     /// Whether the composer itself has something to send right now (draft text or waiting
     /// files when not editing, in an open room, and not blocked by an active or saving
     /// recording).
@@ -515,6 +526,7 @@ impl App {
                     | crate::ui::hit::HitId::Pane(Pane::Composer)
                     | crate::ui::hit::HitId::RoomFilter
                     | crate::ui::hit::HitId::Input(_)
+                    | crate::ui::hit::HitId::InputLabel(_)
                     | crate::ui::hit::HitId::Field(_)
             )
         )
@@ -3003,6 +3015,374 @@ mod tests {
             "{shown}"
         );
         assert!(!shown.contains('7'), "{shown}");
+    }
+
+    /// Draws `app` once at `width` x `height`, for its hit map.
+    fn draw_at(app: &mut App, width: u16, height: u16) {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|frame| crate::ui::draw(frame, app)).unwrap();
+    }
+
+    /// A press and release of `button` on the cell `(column, row)`.
+    fn press(app: &mut App, button: crate::input::MouseButton, (column, row): (u16, u16)) {
+        use crate::input::{MouseEvent, MouseEventKind};
+
+        for kind in [MouseEventKind::Down(button), MouseEventKind::Up(button)] {
+            app.on_event(InputEvent::Mouse(MouseEvent {
+                kind,
+                column,
+                row,
+                modifiers: KeyModifiers::NONE,
+            }));
+        }
+    }
+
+    /// The caret the composer last had survives the keyboard closing, a tap on a message
+    /// and the composer's menu (a long press), and "Line break" there goes in at it, not at
+    /// the start of the draft.
+    #[test]
+    fn the_composer_keeps_its_caret_through_a_blur_a_tap_on_a_message_and_the_menu() {
+        use crate::input::MouseButton;
+        use crate::ui::hit::HitId;
+
+        for (cursor, want, want_cursor) in [(5, "aa\nbb\n", 6), (2, "aa\n\nbb", 3)] {
+            let (mut app, _commands) = demo();
+            draw_at(&mut app, 100, 30);
+            shell(&mut app, ShellCommand::FocusText);
+            edit(&mut app, "aa\nbb", cursor);
+            shell(&mut app, ShellCommand::SoftKeyboard(true));
+            shell(&mut app, ShellCommand::SoftKeyboard(false));
+            draw_at(&mut app, 100, 30);
+            assert_eq!(app.composer.cursor(), cursor, "the keyboard closing");
+
+            // A tap on a message: the messages have the focus, the draft and caret stay.
+            let message = (0..30u16)
+                .flat_map(|row| (0..100u16).map(move |column| (column, row)))
+                .find(|&(column, row)| matches!(app.hits.at(column, row), Some(HitId::Message(_))))
+                .expect("a message on screen");
+            press(&mut app, MouseButton::Left, message);
+            assert_eq!(app.focus, Pane::Timeline);
+            assert_eq!(app.composer.text(), "aa\nbb");
+            assert_eq!(app.composer.cursor(), cursor, "a tap on a message");
+
+            // The menu of the box, and its "Line break".
+            draw_at(&mut app, 100, 30);
+            let rect = app.hits.rect_of(HitId::ComposerText).expect("the box");
+            press(&mut app, MouseButton::Right, (rect.x, rect.y));
+            let index = match &app.modal {
+                Some(Modal::Menu(menu)) => menu
+                    .items
+                    .iter()
+                    .position(|item| item.label == "Line break")
+                    .expect("Line break in the box's menu"),
+                other => panic!("expected the box's menu, got {other:?}"),
+            };
+            assert_eq!(app.composer.cursor(), cursor, "opening the menu");
+            app.run_menu_at(index);
+            assert_eq!(app.composer.text(), want);
+            assert_eq!(app.composer.cursor(), want_cursor);
+            assert_eq!(app.focus, Pane::Composer);
+        }
+    }
+
+    /// What a shell asks to tell an `input` that changes nothing from one that does: the
+    /// text in focus, secrets included, compared without copying it.
+    #[test]
+    fn the_text_in_focus_can_be_compared_without_copying_it() {
+        let (mut app, _commands) = demo();
+        app.composer.set_text("hi there");
+        assert!(app.active_text_matches("hi there"));
+        assert!(!app.active_text_matches("hi"));
+
+        app.focus = Pane::Sidebar;
+        app.sidebar.filter.set("ru");
+        assert!(app.active_text_matches("ru"));
+        assert!(!app.active_text_matches("hi there"));
+
+        app.modal = Some(Modal::Login(login(2)));
+        assert!(app.active_text_matches("pw"));
+        assert!(!app.active_text_matches("p"));
+
+        // No target (the help covers the composer): nothing matches, not even "".
+        app.modal = None;
+        app.help_open = true;
+        assert!(!app.active_text_matches(""));
+        assert!(!app.active_text_matches("ru"));
+    }
+
+    /// The cell just left of a field's value (its label's last cell) on the screen drawn
+    /// now: the hit there is the label's (or the row's), a text hit, and not the value's.
+    fn label_cell_of(app: &App, target: InputTarget, what: &str) -> (u16, u16) {
+        use crate::ui::hit::HitId;
+
+        let value = app
+            .hits
+            .rect_of(HitId::Input(target))
+            .unwrap_or_else(|| panic!("{what}: the value was not drawn"));
+        assert_eq!(
+            app.text_focus_rect(),
+            Some((value.x, value.y, value.width, value.height)),
+            "{what}: the field sits over the value alone"
+        );
+        assert!(value.x > 0, "{what}");
+        let cell = (value.x - 1, value.y);
+        assert!(
+            app.is_text_hit(cell.0, cell.1),
+            "{what}: the label is a text hit"
+        );
+        assert!(
+            matches!(
+                app.hits.at(cell.0, cell.1),
+                Some(HitId::InputLabel(_) | HitId::Field(_))
+            ),
+            "{what}: the label is not the value: {:?}",
+            app.hits.at(cell.0, cell.1)
+        );
+        cell
+    }
+
+    /// A tap on a field's label is a tap on the field (a phone's keyboard opens for it, as
+    /// for the value), and leaves its caret where it was, in every popup with labelled
+    /// fields.
+    #[test]
+    fn a_tap_on_a_fields_label_focuses_the_field_and_keeps_its_caret() {
+        use crate::input::MouseButton;
+
+        let mut checked = Vec::new();
+        for case in cases() {
+            let (mut app, _commands) = demo();
+            (case.setup)(&mut app);
+            let Some(Target::Line(LineTarget::Input(target))) = app.text_target() else {
+                continue;
+            };
+            draw_at(&mut app, 110, 50);
+            let what = case.label;
+            if app
+                .hits
+                .rect_of(crate::ui::hit::HitId::Input(target))
+                .is_none()
+            {
+                // The fixture's popup does not draw this field (the settings' edit row
+                // is checked below).
+                continue;
+            }
+            let cell = label_cell_of(&app, target, what);
+            let before = app.text_focus().expect(what);
+            press(&mut app, MouseButton::Left, cell);
+            let after = app.text_focus().unwrap_or_else(|| panic!("{what}: gone"));
+            assert_eq!(
+                (after.kind(), after.label(), after.text(), after.cursor()),
+                (
+                    before.kind(),
+                    before.label(),
+                    before.text(),
+                    before.cursor()
+                ),
+                "{what}: a tap on the label"
+            );
+            assert!(after.focused(), "{what}");
+            checked.push(name(target));
+        }
+
+        // The room info's rows that are typed into, with the details they are drawn from:
+        // the topic while it is changed, and the filter of the members.
+        let (mut app, _commands) = demo();
+        {
+            let info = info(&mut app);
+            info.details = Some(RoomDetails {
+                name: "Room".into(),
+                topic: "old".into(),
+                can_rename: true,
+                can_set_topic: true,
+                members: vec![crate::matrix::RoomMember::default()],
+                ..RoomDetails::default()
+            });
+            info.editing = Some((InfoRow::Topic, LineEdit::from("old")));
+        }
+        draw_at(&mut app, 110, 50);
+        let cell = label_cell_of(&app, InputTarget::InfoEdit(InfoRow::Topic), "Change topic");
+        press(&mut app, MouseButton::Left, cell);
+        assert_eq!(app.text_focus().expect("still typing").cursor(), 3);
+        checked.push("InfoEdit");
+        let (mut app, _commands) = demo();
+        info(&mut app).details = Some(RoomDetails {
+            name: "Room".into(),
+            members: vec![crate::matrix::RoomMember::default()],
+            ..RoomDetails::default()
+        });
+        draw_at(&mut app, 110, 50);
+        let cell = label_cell_of(&app, InputTarget::InfoFilter, "Members filter");
+        press(&mut app, MouseButton::Left, cell);
+        assert_eq!(app.text_focus().expect("the filter").label(), "Filter");
+        checked.push("InfoFilter");
+
+        // The settings' text row while it is edited.
+        let (mut app, _commands) = demo();
+        let mut menu = SettingsMenu::select_on(
+            crate::modal::Setting::DownloadDir,
+            false,
+            crate::platform::Platform::Terminal,
+        );
+        menu.editing = Some(LineEdit::from("~/Down"));
+        app.modal = Some(Modal::Settings(menu));
+        draw_at(&mut app, 110, 50);
+        let cell = label_cell_of(&app, InputTarget::DownloadDir, "Download folder");
+        press(&mut app, MouseButton::Left, cell);
+        assert_eq!(app.text_focus().expect("still typing").cursor(), 6);
+        checked.push("DownloadDir");
+
+        let checked: BTreeSet<_> = checked.into_iter().collect();
+        for target in [
+            "Login",
+            "Recovery",
+            "EmojiQuery",
+            "PaletteQuery",
+            "NewField",
+            "InfoEdit",
+            "InfoFilter",
+            "VerifyPassword",
+            "IgnoredFilter",
+            "ReportReason",
+            "ReasonConfirm",
+            "BanReason",
+            "Devices",
+            "OwnProfileName",
+            "OwnProfileAvatar",
+            "RoomSettingEncrypt",
+            "RoomSettingAvatar",
+            "RoomSettingAlias",
+            "PollQuestion",
+            "PollAnswer",
+            "StickerFilter",
+            "ThreadsFilter",
+            "Keyword",
+            "Reminder",
+            "DownloadDir",
+        ] {
+            assert!(
+                checked.contains(target),
+                "{target} not checked: {checked:?}"
+            );
+        }
+    }
+
+    /// The label of another field of the same popup moves the focus there and keeps what
+    /// that field had: the caret too.
+    #[test]
+    fn a_tap_on_the_label_of_another_field_moves_the_focus_there() {
+        use crate::input::MouseButton;
+        use crate::ui::hit::HitId;
+
+        let click_label = |app: &mut App, target: InputTarget| {
+            let rect = app
+                .hits
+                .rect_of(HitId::InputLabel(target))
+                .unwrap_or_else(|| panic!("no label for {}", name(target)));
+            press(app, MouseButton::Left, (rect.x, rect.y));
+        };
+
+        // "Create a room": Name focused, then the label of Topic, and back.
+        let (mut app, _commands) = demo();
+        {
+            let popup = new_popup(&mut app, NewStage::Create);
+            let _ = popup.name.set_text("hello", 5);
+            let _ = popup.topic.set_text("world", 3);
+            popup.focus = NewPopup::NAME;
+        }
+        draw_at(&mut app, 110, 50);
+        click_label(&mut app, InputTarget::NewField(NewPopup::TOPIC));
+        let focus = app.text_focus().expect("Topic");
+        assert_eq!((focus.label(), focus.cursor()), ("Topic", 3));
+        draw_at(&mut app, 110, 50);
+        click_label(&mut app, InputTarget::NewField(NewPopup::NAME));
+        let focus = app.text_focus().expect("Name");
+        assert_eq!(
+            (focus.label(), focus.text(), focus.cursor()),
+            ("Name", "hello", 5)
+        );
+
+        // The poll: the question, then an answer's label; the answer's remove mark is
+        // not its label.
+        let (mut app, _commands) = demo();
+        poll_form(&mut app, PollFormSlot::Question);
+        if let Some(Modal::PollForm(form)) = &mut app.modal {
+            let _ = form.answers[1].set_text("pizza", 2);
+        }
+        draw_at(&mut app, 110, 50);
+        click_label(&mut app, InputTarget::PollAnswer(1));
+        let focus = app.text_focus().expect("Answer 2");
+        assert_eq!(
+            (focus.label(), focus.text(), focus.cursor()),
+            ("Answer", "pizza", 2)
+        );
+        draw_at(&mut app, 110, 50);
+        let label = app
+            .hits
+            .rect_of(HitId::InputLabel(InputTarget::PollAnswer(0)));
+        if let (Some(label), Some(remove)) = (label, app.hits.rect_of(HitId::PollFormRemove(0))) {
+            assert!(!label.intersects(remove), "the remove mark is not a label");
+        }
+        click_label(&mut app, InputTarget::PollQuestion);
+        let focus = app.text_focus().expect("Question");
+        assert_eq!(focus.label(), "Question");
+
+        // The key export: from the file to the passphrase.
+        let (mut app, _commands) = demo();
+        let mut form = ExportForm::new(Path::new("keys.txt"));
+        form.focus = 0;
+        app.modal = keys(KeysStage::Export(form));
+        if let Some(Modal::Keys(popup)) = &mut app.modal
+            && let KeysStage::Export(form) = &mut popup.stage
+            && let Some(field) = form.field_mut(1)
+        {
+            let _ = field.set_text("secret-words", 6);
+        }
+        draw_at(&mut app, 110, 50);
+        click_label(&mut app, InputTarget::Devices(1));
+        let focus = app.text_focus().expect("the passphrase");
+        assert_eq!(focus.cursor(), 6);
+        assert!(matches!(focus.kind(), TextKind::Secret { .. }));
+
+        // Your profile: from the Save button to the display name.
+        let (mut app, _commands) = demo();
+        own_profile(&mut app, OwnProfilePopup::SAVE_NAME);
+        assert!(app.text_focus().is_none());
+        draw_at(&mut app, 110, 50);
+        click_label(&mut app, InputTarget::OwnProfileName);
+        let focus = app.text_focus().expect("the display name");
+        assert_eq!((focus.label(), focus.text()), ("Display name", "Me"));
+
+        // The reminder: from a preset to the typed time.
+        let (mut app, _commands) = demo();
+        let mut form = RemindForm::new(
+            "!room:example.org".into(),
+            "$event:example.org".into(),
+            false,
+        );
+        form.select(0);
+        let _ = form.input.set_text("tomorrow", 3);
+        app.modal = Some(Modal::Saved(SavedPopup::form(form)));
+        assert!(app.text_focus().is_none());
+        draw_at(&mut app, 110, 50);
+        click_label(&mut app, InputTarget::Reminder);
+        let focus = app.text_focus().expect("the typed time");
+        assert_eq!((focus.text(), focus.cursor()), ("tomorrow", 3));
+
+        // The recovery key keeps its caret.
+        let (mut app, _commands) = demo();
+        app.modal = Some(Modal::Recovery(RecoveryForm {
+            key: secret("EsTcabcd"),
+            ..RecoveryForm::default()
+        }));
+        if let Some(Modal::Recovery(form)) = &mut app.modal {
+            let _ = form.key.set_text("EsTcabcd", 4);
+        }
+        draw_at(&mut app, 110, 50);
+        click_label(&mut app, InputTarget::Recovery);
+        assert_eq!(app.text_focus().expect("the key").cursor(), 4);
     }
 
     #[test]

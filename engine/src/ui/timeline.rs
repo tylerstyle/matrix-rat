@@ -1600,6 +1600,7 @@ fn renumber_hit(id: HitId, to: usize) -> HitId {
         | HitId::ComposerText
         | HitId::Field(_)
         | HitId::Input(_)
+        | HitId::InputLabel(_)
         | HitId::Emoji(_)
         | HitId::Setting(..)
         | HitId::Splitter

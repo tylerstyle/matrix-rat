@@ -368,6 +368,7 @@ fn draw_form(frame: &mut Frame, app: &mut App, area: Rect, state: &mut SavedPopu
             false,
             typed,
         );
+        app.hits.add(at, HitId::InputLabel(InputTarget::Reminder));
         app.hits.add(input, HitId::Input(InputTarget::Reminder));
         y += 1;
         cursor

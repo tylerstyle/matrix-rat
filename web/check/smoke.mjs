@@ -2845,6 +2845,152 @@ if (part("kb")) {
     `alt=${altLatched.alt?.state}->${altSpent.alt?.state}, prevented=${altPrevented}, value=${JSON.stringify(twoLines.ta?.value)}, notSent=${notSent}`);
   await clearField();
 
+  // The OnePlus round (Task 178): the phone's shape there, 384 wide, 725 high and 446 with
+  // the keyboard up, with Return set to send.
+  const fieldNow = () => kb.eval(`(() => { const t = document.getElementById('field-text');
+    return { value: t.value, start: t.selectionStart, end: t.selectionEnd,
+      active: document.activeElement?.id ?? '', placeholder: t.getAttribute('placeholder'),
+      open: document.body.classList.contains('mr-kb-open') }; })()`);
+  const tapMessage = async (id) => {
+    for (const needle of ["Has anyone", "event cache", "this week", "bob"]) {
+      const at = await kb.find(needle);
+      if (at) { await kb.tap(at[0], at[1], id); return needle; }
+    }
+    throw new Error("no message to tap");
+  };
+  const longPressBox = async (id) => {
+    const geo = await kb.geometry();
+    const title = await kb.find("3 Message");
+    if (!title) throw new Error("no message box to press");
+    await kb.longPress(geo.term.left + geo.cellW * 8, title[1] + geo.cellH, 650, id);
+  };
+  const lineBreakFromMenu = async (id) => {
+    const menu = await kb.waitText("Line break", 5000);
+    const at = await kb.find("Line break");
+    if (!menu || !at) return false;
+    await kb.tap(at[0], at[1], id);
+    await sleep(250);
+    return true;
+  };
+  await kb.size(384, 725, true);
+  await sleep(250);
+  await kb.eval("document.getElementById('field-text').blur(); true");
+  await sleep(200);
+  await tapComposer(70);
+  await kb.size(384, 446, true);
+  await waitTopBar(true, "the keyboard layout at 384x446");
+  await sleep(200);
+
+  // O3: "Line break" in the palette, with the keyboard up: it goes in at the caret, the
+  // keyboard stays up and the field keeps its focus (typed, and tapped without typing).
+  await kb.cmd("Input.insertText", { text: "aa" });
+  await kb.waitText("aa", 5000);
+  await kb.pressBar("palette", 71);
+  const o3Palette = await kb.waitText("Command palette", 5000);
+  const o3Listed = await kb.waitText("Line break", 5000);
+  const o3During = await fieldNow();
+  await kb.cmd("Input.insertText", { text: "line" });
+  await sleep(150);
+  await kb.key("Enter", "Enter", 13);
+  const o3Closed = await kb.waitGone("Command palette", 5000);
+  await sleep(150);
+  const o3After = await fieldNow();
+  await kb.cmd("Input.insertText", { text: "bb" });
+  await sleep(150);
+  await kb.pressBar("palette", 72);
+  await kb.waitText("Command palette", 5000);
+  const o3Row = await kb.find("Line break");
+  if (o3Row) await kb.tap(o3Row[0], o3Row[1], 73);
+  const o3Closed2 = await kb.waitGone("Command palette", 5000);
+  await sleep(250);
+  const o3Tapped = await fieldNow();
+  await kb.screenshot("6l-oneplus-palette-line-break.png");
+  ok("OnePlus O3: Line break in the palette (the key bar's ☰) with the keyboard up goes in at the caret, and the keyboard and the field's focus stay",
+    o3Palette && o3Listed && o3During.active === "field-text" && o3During.open === true &&
+    o3Closed && o3After.value === "aa\n" && o3After.start === 3 && o3After.active === "field-text" && o3After.open === true &&
+    !!o3Row && o3Closed2 && o3Tapped.value === "aa\nbb\n" && o3Tapped.start === 6 &&
+    o3Tapped.active === "field-text" && o3Tapped.open === true,
+    `during=${o3During.active}/${o3During.open}, typed=${JSON.stringify(o3After.value)}@${o3After.start}/${o3After.active}/${o3After.open}, tapped=${JSON.stringify(o3Tapped.value)}@${o3Tapped.start}/${o3Tapped.active}/${o3Tapped.open}`);
+
+  // O4: typed text, a word selected by a long press, the keyboard closed by a tap on a
+  // message, then the menu's Line break: at the caret the field had, not at the start.
+  await clearField();
+  await kb.cmd("Input.insertText", { text: "aa\nbb" });
+  await kb.waitText("bb", 5000);
+  const o4Typed = await fieldNow();
+  await kb.eval(`(() => { const t = document.getElementById('field-text'); t.setSelectionRange(0, 2);
+    document.dispatchEvent(new Event('selectionchange')); t.dispatchEvent(new Event('select')); return true; })()`);
+  await sleep(200);
+  const o4Range = await fieldNow();
+  await tapMessage(74);
+  await kb.size(384, 725, true);
+  await sleep(300);
+  const o4Blurred = await fieldNow();
+  await longPressBox(75);
+  const o4Menu = await lineBreakFromMenu(76);
+  const o4End = await fieldNow();
+  await kb.screenshot("6m-oneplus-menu-line-break.png");
+  // And with a caret in the middle of the draft.
+  await tapComposer(77);
+  await clearField();
+  await kb.cmd("Input.insertText", { text: "aa\nbb" });
+  await kb.waitText("bb", 5000);
+  await kb.eval(`(() => { const t = document.getElementById('field-text'); t.setSelectionRange(2, 2);
+    document.dispatchEvent(new Event('selectionchange')); return true; })()`);
+  await sleep(200);
+  await tapMessage(78);
+  await sleep(300);
+  await longPressBox(79);
+  const o4Menu2 = await lineBreakFromMenu(80);
+  const o4Middle = await fieldNow();
+  ok("OnePlus O4: the menu's Line break goes in at the last caret (a word selected, the keyboard closed by a tap on a message), at the end and in the middle",
+    o4Typed.start === 5 && o4Range.start === 0 && o4Range.end === 2 && o4Blurred.active !== "field-text" &&
+    o4Menu && o4End.value === "aa\nbb\n" && o4End.start === 6 &&
+    o4Menu2 && o4Middle.value === "aa\n\nbb" && o4Middle.start === 3,
+    `range=${o4Range.start}-${o4Range.end}, end=${JSON.stringify(o4End.value)}@${o4End.start}, middle=${JSON.stringify(o4Middle.value)}@${o4Middle.start}`);
+  await tapComposer(81);
+  await clearField();
+
+  // O5: a tap on a field's label focuses the field (and so opens a phone's keyboard).
+  const openFromPalette = async (query, title, id) => {
+    await kb.pressBar("palette", id);
+    await kb.waitText("Command palette", 5000);
+    await kb.cmd("Input.insertText", { text: query });
+    await sleep(150);
+    await kb.key("Enter", "Enter", 13);
+    return kb.waitText(title, 5000);
+  };
+  const tapLabel = async (label, id) => {
+    await kb.eval("document.getElementById('field-text').blur(); true");
+    await sleep(200);
+    const blurred = (await fieldNow()).active !== "field-text";
+    const at = await kb.find(label);
+    if (at) await kb.tap(at[0], at[1], id);
+    await sleep(250);
+    const now = await fieldNow();
+    return { blurred, found: !!at, active: now.active, placeholder: now.placeholder };
+  };
+  const o5Room = await openFromPalette("create a room", "Topic", 82);
+  const o5Topic = await tapLabel("Topic", 83);
+  const o5Name = await tapLabel("Name", 84);
+  await kb.key("Escape", "Escape", 27);
+  await kb.waitGone("Topic", 5000);
+  const o5Poll = await openFromPalette("start a poll", "Question", 85);
+  const o5Answer = await tapLabel("Answer 1", 86);
+  const o5Question = await tapLabel("Question", 87);
+  await kb.screenshot("6n-oneplus-label-tap.png");
+  await kb.key("Escape", "Escape", 27);
+  await kb.waitGone("Question", 5000);
+  ok("OnePlus O5: a tap on a field's label (Create a room: Topic, Name; the poll: Answer 1, Question) focuses the field",
+    o5Room && o5Topic.blurred && o5Topic.active === "field-text" && o5Topic.placeholder === "Topic" &&
+    o5Name.blurred && o5Name.active === "field-text" && o5Name.placeholder === "Name" &&
+    o5Poll && o5Answer.blurred && o5Answer.active === "field-text" && o5Answer.placeholder === "Answer 1" &&
+    o5Question.blurred && o5Question.active === "field-text" && o5Question.placeholder === "Question",
+    `topic=${o5Topic.active}/${o5Topic.placeholder}, name=${o5Name.active}/${o5Name.placeholder}, answer=${o5Answer.active}/${o5Answer.placeholder}, question=${o5Question.active}/${o5Question.placeholder}`);
+  await kb.size(390, 844, true);
+  await sleep(250);
+  await tapComposer(88);
+
   const toastBack = await flipSetting(65, "Enter on phones: new line");
   await tapComposer(66);
   const backField = await kb.fieldState();

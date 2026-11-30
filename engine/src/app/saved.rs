@@ -507,12 +507,14 @@ impl App {
         }
     }
 
-    pub(super) fn click_saved_input(&mut self, column: usize) {
+    pub(super) fn click_saved_input(&mut self, column: Option<usize>) {
         if let Some(Modal::Saved(popup)) = &mut self.modal
             && let Stage::Remind(form) = &mut popup.stage
         {
             form.select(RemindForm::TYPED);
-            form.input.place(column, false);
+            if let Some(column) = column {
+                form.input.place(column, false);
+            }
         }
     }
 

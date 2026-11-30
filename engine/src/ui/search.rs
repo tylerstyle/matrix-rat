@@ -65,6 +65,10 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, bar: &mut SearchBar) {
         inner.y,
     ));
     app.hits.add(
+        Rect::new(inner.x, inner.y, 3.min(inner.width), 1),
+        HitId::InputLabel(InputTarget::SearchQuery),
+    );
+    app.hits.add(
         Rect::new(
             inner.x + 3,
             inner.y,

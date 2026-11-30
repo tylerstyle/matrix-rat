@@ -192,12 +192,6 @@ const TOUCH_WAYS: &[(Action, Option<HitId>, Option<HitId>, &str)] = &[
         Some(HitId::Do(Action::SpacePrev)),
         "sidebar space header (HitId::Do(Action::SpacePrev)) and palette space entries",
     ),
-    (
-        Action::Newline,
-        None,
-        None,
-        "\"Line break\" in composer context menu (menu::composer_items)",
-    ),
 ];
 
 /// Every action in `keymap::ACTIONS` has a way without Esc, Ctrl, Alt, or desktop-only

@@ -198,6 +198,30 @@ impl TextField {
         Some((value, cursor))
     }
 
+    /// As [`Self::read_value_and_cursor`], but only while the selection is collapsed (a
+    /// caret): `None` for a range, so a long press that selects a word does not move the
+    /// engine's caret to the range's start.
+    pub(crate) fn read_collapsed_value_and_cursor(&self) -> Option<(String, usize)> {
+        if !self.active() {
+            return None;
+        }
+        let kind = self.active_kind.get()?;
+        let (value, start, end) = match kind {
+            TextKind::Secret { .. } => (
+                self.secret.value(),
+                self.secret.selection_start().ok().flatten(),
+                self.secret.selection_end().ok().flatten(),
+            ),
+            TextKind::Composer | TextKind::Line => (
+                self.textarea.value(),
+                self.textarea.selection_start().ok().flatten(),
+                self.textarea.selection_end().ok().flatten(),
+            ),
+        };
+        let cursor = field::collapsed_caret(&value, start, end)?;
+        Some((value, cursor))
+    }
+
     /// Mirrors `focus` (from `App::text_focus()`) into the DOM controls.
     ///
     /// Never rewrites `value` when the DOM already holds the same text (so iOS

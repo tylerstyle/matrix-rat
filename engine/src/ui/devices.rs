@@ -103,14 +103,19 @@ fn draw_dialog(frame: &mut Frame, app: &mut App, area: Rect, dialog: Dialog) {
     if fields > 0 {
         y += 1;
         for spec in dialog.fields {
+            let field_row = row(inner, y);
             let (at, value_rect) = field(
                 frame,
                 &theme,
-                row(inner, y),
+                field_row,
                 spec.label,
                 spec.value,
                 spec.masked,
                 spec.focused,
+            );
+            app.hits.add(
+                field_row,
+                HitId::InputLabel(InputTarget::Devices(spec.slot)),
             );
             app.hits
                 .add(value_rect, HitId::Input(InputTarget::Devices(spec.slot)));

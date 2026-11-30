@@ -89,6 +89,8 @@ pub(super) fn draw_form(frame: &mut Frame, app: &mut App, area: Rect, form: &mut
                     focused,
                 );
                 app.hits
+                    .add(r, HitId::InputLabel(InputTarget::PollQuestion));
+                app.hits
                     .add(input_rect, HitId::Input(InputTarget::PollQuestion));
                 if pos.is_some() {
                     cursor = pos;
@@ -106,6 +108,8 @@ pub(super) fn draw_form(frame: &mut Frame, app: &mut App, area: Rect, form: &mut
                 if let Some(edit) = form.answers.get_mut(i) {
                     let (pos, input_rect) =
                         field(frame, theme, field_rect, &label, edit, false, focused);
+                    app.hits
+                        .add(field_rect, HitId::InputLabel(InputTarget::PollAnswer(i)));
                     app.hits
                         .add(input_rect, HitId::Input(InputTarget::PollAnswer(i)));
                     if pos.is_some() {

@@ -888,6 +888,10 @@ fn settings(frame: &mut Frame, app: &mut App, area: Rect, menu: &mut SettingsMen
                             spans.push(Span::styled(view.text, theme.style(Role::Text)));
                             spans.push(Span::styled(rest, theme.style(Role::Border)));
                             app.hits.add(
+                                Rect::new(rect.x, rect.y, value_x.saturating_sub(rect.x), 1),
+                                HitId::InputLabel(InputTarget::DownloadDir),
+                            );
+                            app.hits.add(
                                 Rect::new(value_x, rect.y, room as u16, 1),
                                 HitId::Input(InputTarget::DownloadDir),
                             );
@@ -1553,16 +1557,19 @@ fn recovery(frame: &mut Frame, app: &mut App, area: Rect, form: &mut RecoveryFor
             row(inner, top_pad + i as u16),
         );
     }
+    let field_row = row(inner, field_y);
     let (cursor, value_rect) = field(
         frame,
         theme,
-        row(inner, field_y),
+        field_row,
         "Recovery key",
         &mut form.key,
         false,
         !form.busy,
     );
     if !form.busy {
+        app.hits
+            .add(field_row, HitId::InputLabel(InputTarget::Recovery));
         app.hits
             .add(value_rect, HitId::Input(InputTarget::Recovery));
     }
@@ -1670,6 +1677,10 @@ fn emoji(frame: &mut Frame, app: &mut App, area: Rect, picker: &mut EmojiPicker)
         (search.x + 2 + view.cursor_col as u16).min(search.right().saturating_sub(1)),
         search.y,
     ));
+    app.hits.add(
+        Rect::new(search.x, search.y, 2.min(search.width), 1),
+        HitId::InputLabel(InputTarget::EmojiQuery),
+    );
     app.hits.add(
         Rect::new(search.x + 2, search.y, search.width.saturating_sub(2), 1),
         HitId::Input(InputTarget::EmojiQuery),
@@ -1802,15 +1813,18 @@ fn ignored_users(
         "Enter / Del unignore · ↑↓ select · Esc close",
     );
     let theme = app.theme.clone();
+    let filter_row = row(inner, 0);
     let (cursor, filter_rect) = field(
         frame,
         &theme,
-        row(inner, 0),
+        filter_row,
         "Filter",
         &mut popup_state.filter,
         false,
         true,
     );
+    app.hits
+        .add(filter_row, HitId::InputLabel(InputTarget::IgnoredFilter));
     app.hits
         .add(filter_rect, HitId::Input(InputTarget::IgnoredFilter));
 

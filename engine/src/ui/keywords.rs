@@ -54,15 +54,18 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, area: Rect, state: &mut Key
         }
         y += 1;
     }
+    let input_row = row(inner, y);
     let (cursor, input_rect) = field(
         frame,
         &theme,
-        row(inner, y),
+        input_row,
         "Add",
         &mut state.input,
         false,
         true,
     );
+    app.hits
+        .add(input_row, HitId::InputLabel(InputTarget::Keyword));
     app.hits.add(input_rect, HitId::Input(InputTarget::Keyword));
     y += if inner.height >= y + 4 { 2 } else { 1 };
 

@@ -39,15 +39,18 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, area: Rect, list: &mut Thre
     if inner.width < 10 || inner.height == 0 {
         return;
     }
+    let filter_row = row(inner, 0);
     let (cursor, filter_rect) = field(
         frame,
         &theme,
-        row(inner, 0),
+        filter_row,
         "Filter",
         &mut list.filter,
         false,
         true,
     );
+    app.hits
+        .add(filter_row, HitId::InputLabel(InputTarget::ThreadsFilter));
     app.hits
         .add(filter_rect, HitId::Input(InputTarget::ThreadsFilter));
     status_line(frame, app, &theme, row(inner, 1), list);

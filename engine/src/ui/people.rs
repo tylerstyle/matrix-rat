@@ -493,6 +493,8 @@ pub fn draw_own_profile(frame: &mut Frame, app: &mut App, area: Rect, form: &mut
     cursor = at.or(cursor);
     if !busy {
         app.hits
+            .add(r2, HitId::InputLabel(InputTarget::OwnProfileName));
+        app.hits
             .add(name_rect, HitId::Input(InputTarget::OwnProfileName));
     }
 
@@ -533,6 +535,10 @@ pub fn draw_own_profile(frame: &mut Frame, app: &mut App, area: Rect, form: &mut
         // In the browser the whole row, its label too, as the hint below says; the
         // terminal's field is its value, where a click places the cursor.
         let target = if browser { r5 } else { path_rect };
+        if !browser {
+            app.hits
+                .add(r5, HitId::InputLabel(InputTarget::OwnProfileAvatar));
+        }
         app.hits
             .add(target, HitId::Input(InputTarget::OwnProfileAvatar));
     }

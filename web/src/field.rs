@@ -312,6 +312,15 @@ pub fn byte_to_utf16(text: &str, byte_offset: usize) -> u32 {
     u32::try_from(units).unwrap_or(u32::MAX)
 }
 
+/// The caret a DOM selection `(start, end)` (UTF-16 code units) stands for, as a
+/// grapheme-aligned UTF-8 byte offset, only while the selection is collapsed. A range
+/// (Android's long press selects a word) gives `None`: the engine's caret stays where it
+/// was, for the next insert at it, instead of jumping to the range's start.
+pub fn collapsed_caret(text: &str, start: Option<u32>, end: Option<u32>) -> Option<usize> {
+    let (start, end) = (start?, end?);
+    (start == end).then(|| utf16_to_byte(text, start))
+}
+
 /// Which DOM element represents the active text target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FieldElement {
@@ -815,6 +824,23 @@ mod tests {
         assert!(FieldPresentation::Bar.is_active());
         assert!(!FieldPresentation::Overlay.takes_layout_height());
         assert!(FieldPresentation::Bar.takes_layout_height());
+    }
+
+    #[test]
+    fn only_a_collapsed_selection_is_a_caret() {
+        // Collapsed: at the start, in the middle, at the end.
+        assert_eq!(collapsed_caret("aa\nbb", Some(0), Some(0)), Some(0));
+        assert_eq!(collapsed_caret("aa\nbb", Some(2), Some(2)), Some(2));
+        assert_eq!(collapsed_caret("aa\nbb", Some(5), Some(5)), Some(5));
+        // A range (Android's long press selects a word) moves nothing.
+        assert_eq!(collapsed_caret("aa\nbb", Some(0), Some(2)), None);
+        assert_eq!(collapsed_caret("aa\nbb", Some(3), Some(5)), None);
+        // UTF-16 units to bytes: the surrogate pair is two units and four bytes.
+        assert_eq!(collapsed_caret("a🐀b", Some(3), Some(3)), Some(5));
+        // Unknown bounds (a control without selection) are no caret.
+        assert_eq!(collapsed_caret("aa", None, Some(1)), None);
+        assert_eq!(collapsed_caret("aa", Some(1), None), None);
+        assert_eq!(collapsed_caret("aa", None, None), None);
     }
 
     #[test]
