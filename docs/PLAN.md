@@ -185,22 +185,32 @@ it would ship: the user, 2026-11-20); the plans of 1.1.0 and 1.2.0 in
 Decided by the user on 2026-11-27 (1.2.0 is phase 2, the web app; 1.3.0 is phase 3, the phone
 version). What 1.2.0 was planned as, with the phone tests behind it, is kept in
 [`history/1.2-plan.md`](history/1.2-plan.md); how it was built in
-[`WEB-PHASE-2.md`](WEB-PHASE-2.md), whose "Not in phase 2" lists what is left.
+[`WEB-PHASE-2.md`](WEB-PHASE-2.md), whose "Not in phase 2" lists what is left. How 1.3.0
+is to be built is in [`WEB-PHASE-3.md`](WEB-PHASE-3.md) (a draft; it lists what is still
+open with the user). On 2026-11-30 the user decided that all its candidates are in 1.3.0 and
+that previews stay local.
 
 - **The phone version:** while the phone's keyboard is open, only the message field and the
   last 2-3 messages above it, without the top bar or the room list (on the user's iPhone
   only the field is left with the keyboard open: "You can't design away that iOS flaw").
-- **From matrix-sdk 0.20** (the user, 2026-11-27): who may invite you
-  (`m.invite_permission_config`, Matrix 1.19; servers' support checked first); image packs
+  And a setting for phones, "Enter: new line (default) / send" (the user, 2026-11-30); the
+  terminal app is untouched.
+- **From matrix-sdk 0.20** (the user, 2026-11-27): image packs
   through the SDK (`image_packs()`, in place of our own loader) and "this pack in all rooms"
   (`set_image_pack_enabled_globally`); in room info the spaces a room belongs to
   (`joined_ancestors_of`) and the server's retention policy (MSC1763); in the doctor screen
   the disk the caches and the search index take (`get_store_sizes`, `media_metrics`).
-- **Previews share the address with the release** ([`WEB-PHASE-2.md`](WEB-PHASE-2.md) §8):
-  a store a preview's newer matrix-sdk has migrated cannot be opened by the release again, so
-  previews of 1.3 get a storage prefix of their own (`mr-next.`) or are not published on the
-  Pages site.
-- **Phase 4, later:** real pictures, voice (playing and recording), notifications while the
+  Who may invite you (`m.invite_permission_config`) was dropped from 1.3.0 on 2026-11-30,
+  then reopened when `matrix.org` was found to support it: open; what was found is a note in
+  `WEB-PHASE-3.md`.
+- **Real pictures in the browser** (proposed 2026-11-30, pending the user's veto; was phase
+  4): pictures in the timeline and the viewer as a canvas over the grid cells, as the picture
+  avatars are, with the half blocks as the fallback.
+- **Previews stay local** (the user, 2026-11-30): the Pages site serves only releases, so
+  no preview shares its origin and the `mr-next.` storage prefix is not needed
+  ([`WEB-PHASE-3.md`](WEB-PHASE-3.md)). The user tries phones against a server on the local
+  network.
+- **Phase 4, later:** voice (playing and recording), notifications while the
   app is closed (push: a gateway from the homeserver's push to Web Push, reachable from the
   internet; "Keep notifications for later", the user, 2026-11-26), the app stores.
 
