@@ -313,9 +313,12 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
     // events and no click of it as well. On iOS those follow some 40 ms after the tap and,
     // under a one-line field (which lets taps through to the grid), move the focus to the
     // page: the field a tap had just focused lost it before its keyboard could open.
-    on(&term, "touchend", |event| {
-        if event.cancelable() {
-            event.prevent_default();
+    on_active(&term, "touchend", {
+        let shell = shell.clone();
+        move |event| {
+            if !shell.stopped() && event.cancelable() {
+                event.prevent_default();
+            }
         }
     })?;
     // If capture is lost without a normal up/cancel, drop the gesture so other pointers
