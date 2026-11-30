@@ -106,8 +106,9 @@ canvases and the field's overlay rectangle must follow it. The keyboard's closin
 (about 250 ms) must not leave the bar hidden. An update prompt that arrives while typing
 brings the bar back. **Tests.** Native: `soft_open` for iOS-shaped (`innerHeight` fixed) and
 Android-shaped (both shrink) samples, turning the phone with the keyboard open on both
-shapes, `blur` ending it at once, and zoom (a pinch-zoomed photo, below, never counts). Snapshots at 41×11, 41×8, 36×6 and 36×4 with
-`soft_keyboard` on, with a draft, a popup and a toast. Headless: 390×844 to 390×300 with the
+shapes, `blur` ending it at once, and zoom (a pinch-zoomed photo, below, never counts).
+Snapshots at 41×11, 41×8, 36×6 and 36×4 with `soft_keyboard` on, with a draft, a popup and
+a toast. Headless: 390×844 to 390×300 with the
 composer focused. By hand: an Android phone (portrait and landscape) and the user's iPhone
 (Safari and the home-screen app).
 
@@ -269,13 +270,17 @@ reads the size from the file's header only (in 2a through `image`, which reads d
 without allocating pixels; after 2b took `image` out of the browser build, a small header
 reader such as `imagesize` or our own, `cargo deny` checked) and refuses a picture over the
 limits before the browser decodes anything. The source's ceiling for the bitmap path is
-`MAX_DECODE_SIDE` (16 384, `images.rs:66`) and a pixel count to be settled on the slowed
-phone; the 2048 side and 1.2 MP of `DecodeLimits::BROWSER` stay for what is decoded in wasm
-(the half blocks). `image` is built for PNG, JPEG, GIF, WebP and BMP only
-(`engine/Cargo.toml:51`), so the size of an HEIC or AVIF file comes from a small reader of
-its `ispe` box; a file whose size cannot be read is not given to the browser. **Test:** a PNG and a JPEG that declare 30000×30000 are refused with no
-decode. **HEIC:** only Safari decodes it. On an iPhone or iPad an HEIC photo shows; in
-Chrome and Firefox it stays the file line with Save.
+`MAX_DECODE_SIDE` (16 384, `images.rs:66`) and a pixel count that starts at 50 MP (a 48 MP
+phone photo passes; the browser decodes a large source at full size before it scales) and
+is lowered in step 6 if the slowed phone needs it; the 2048 side and 1.2 MP of
+`DecodeLimits::BROWSER` stay for what is decoded in wasm (the half blocks). `image` is built
+for PNG, JPEG, GIF, WebP and BMP only (`engine/Cargo.toml:51`), so the size of an HEIC or
+AVIF file is read by the `imagesize` crate (header only, HEIF and AVIF included; `cargo
+deny` checked), not by a parser of our own for untrusted input; with it in, 2a may use
+`imagesize` for every format. A file whose size cannot be read is not given to the browser.
+**Test:** a PNG and a JPEG that declare 30000×30000, and an HEIC whose `ispe` box is cut
+short, are refused with no decode. **HEIC:** only Safari decodes it. On an iPhone or iPad an
+HEIC photo shows; in Chrome and Firefox it stays the file line with Save.
 
 **2b**, only if the numbers justify it: `image` is also used for the thumbnails of sent
 photos (`engine/src/upload.rs:334-425`), so dropping it needs a canvas `toBlob` there and a
@@ -356,10 +361,11 @@ No media, no new crate, both apps. **Tests:** native (the line, Decline); a serv
 
 **6. Small extras (size S each, both apps).** *Previous room:* the last room on `App`, left
 rooms skipped. *Jump to date:* `ruma_client_api::room::get_event_by_timestamp::v1` (Matrix
-1.6) to the existing jump to a distant message, with `/goto YYYY-MM-DD` and a palette entry. The date is local midnight in the device's time
-zone and the direction forward (`Request::since`, `ruma-client-api-0.26.0/src/room/get_event_by_timestamp.rs:70`: the first
-event at or after it); a date in the future or
-`M_NOT_FOUND` is a plain note. *Who reacted:* `matrix-sdk-ui` hands out the senders
+1.6) to the existing jump to a distant message, with `/goto YYYY-MM-DD` and a palette
+entry. The date is local midnight in the device's time zone and the direction forward
+(`Request::since`, `ruma-client-api-0.26.0/src/room/get_event_by_timestamp.rs:70`: the
+first event at or after it); a date in the future or `M_NOT_FOUND` is a plain note.
+*Who reacted:* `matrix-sdk-ui` hands out the senders
 (`ReactionsByKeyBySender`, `event_item/mod.rs:201`, `:876-888`) and our `model::Reaction`
 keeps only key, count, own and failed (`model.rs:62`); fetch them when Details opens, leave
 out ignored users, at most 20 an emoji, and keep ids out of `Debug`.
@@ -456,7 +462,9 @@ smoothness on both phones.
 ### Dropped: invite blocking (D6)
 
 Dropped by the user, final; what the research found, in case it returns.
-`m.invite_permission_config` (MSC4380, stable in Matrix 1.19; `ruma-events-0.36.0/src/invite_permission_config.rs`), content `{"default_action": "block"}` or `{}`. The SDK has
+`m.invite_permission_config` (MSC4380, stable in Matrix 1.19;
+`ruma-events-0.36.0/src/invite_permission_config.rs`), content `{"default_action": "block"}`
+or `{}`. The SDK has
 `get_`, `fetch_`, `set_` and `observe_invite_permission_config`
 (`matrix-sdk-0.20.0/src/account.rs:1213-1286`). On 2026-11-30 `matrix.org` listed versions up
 to `v1.17` yet advertised `org.matrix.msc4380.stable: true` in `unstable_features`, so
