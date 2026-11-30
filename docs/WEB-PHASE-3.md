@@ -46,9 +46,9 @@ The user's of 2026-11-30:
 - **Real pictures in the browser are in 1.3.0** ("take the real pictures in like
   suggested"): moved up from phase 4. Its own section and step below.
 
-Nothing is open on the original 1.3 scope (D1 to D6, real pictures, local server); the
-phone key bar's layout choices from the 2026-11-30 iPhone round are open on mock-ups (see
-section A2 and "Open questions").
+Nothing is open on the original 1.3 scope (D1 to D6, real pictures, local server) or the
+phone key bar (section A2: user chose **3.2 b** on 2026-11-30). Only the future bottom-bar
+items discussion remains open (see "Open questions").
 
 ## The items
 
@@ -114,81 +114,52 @@ completion open, composing, an empty draft, and a hardware keyboard; the one-lin
 fields unchanged. Headless: the setting flipped at run time. By hand: Gboard and the iPhone
 keyboard, each with the setting both ways.
 
-### A2. The phone key bar and Send button (pending choice on mock-ups; size M)
+### A2. The phone key bar and Send button (approved: 3.2 b on 2026-11-30; size M)
 
 Found by the user on an iPhone (`fabac9d`, 2026-11-30): the 1-row key bar's arrow chips
 (`3×1` = `27 × 18 px`) are too small and narrow to press reliably, `☰` (`2×1` = `18 × 18 px`)
 sits directly above the Send button where a missed tap opens the command palette, and the
-key row touches the message box with no vertical buffer.
+key row touches the message box with no vertical buffer. **Decided 2026-11-30:** **3.2 b** —
+Option (b) (`☰` and `Paste` swap places), Margin Reading 2 (1 inert blank row above AND 1
+below the 3-row helper keys), and `6×3` square Send block.
 
-**Shared geometry (all options).** Measured cell metrics in the bundled 15 px DejaVu Sans
-Mono font are `9.0156 × 18.0 px` (`1 : 1.997`, ~`1:2`).
+**Geometry.** Measured cell metrics in the bundled 15 px DejaVu Sans Mono font are
+`9.0156 × 18.0 px` (`1 : 1.997`, ~`1:2`).
 - **Helper key height:** every key on the phone key bar (`engine/src/ui/keybar.rs`) is
   **3 rows tall (`54 px`)**, matching the standard single-line message box height (1 text row
   + top and bottom borders) and clearing the 44 pt / 48 dp touch-target guidelines. Keys
   render as solid filled tiles (`Role::Reaction` — `surface` fill, `11.26:1` dark / `16.68:1`
-  light text contrast; elevating to `surface_high` for stronger tile-vs-gap contrast is an
-  easy tweak if preferred), with labels vertically centred on the middle row and blank
+  light text contrast; latched/locked Ctrl/Alt keep their distinct styles; inert `Paste`
+  keeps `disabled_paste_style`), with labels vertically centred on the middle row and blank
   `Role::Text` gaps between tiles.
-- **Text key widths:** `Paste` (`5` cols, shrinking to `Pst` `3` cols on narrow screens),
-  `Esc` (`3`), `Tab` (`3`), `Ctrl` (`4`), and `Alt` (`3`) stay the width of their letters
-  (`Esc Tab Ctrl Alt` with 1-col gaps = `16` cols).
-- **Arrow key widths:** rectangular 3-row boxes, wider where horizontal room allows:
-  `5×3` (`45 × 54 px`, exact centre `"  ←  "`) on wide screens (60-col one-pane), `4×3`
-  (`36 × 54 px`) or `3×3` (`27 × 54 px`) at 41 cols depending on Option (a) vs (b) below,
-  never narrower than `2×3` (`18 × 54 px`).
-- **Send button (`➤`):** `engine/src/ui/composer.rs` (`SEND_BLOCK_WIDE` `7 → 6`,
+- **Order left to right (Option b):** **`☰`** on the far left away from Send (`" ☰ "`
+  `4×3` = `36 × 54 px`, 6× the old target area), then **`Esc Tab Ctrl Alt`** staying the
+  width of their letters (`3`, `3`, `4`, `3` cols = `16` cols with 1-col gaps), then the
+  four rectangular **`← ↑ ↓ →`** arrow boxes (`5×3` = `45 × 54 px` at `>= 54` cols, `4×3`
+  at `45–53` cols, `3×3` = `27 × 54 px` at `41–44` cols, `2×3` = `18 × 54 px` at `34–38`
+  cols), then **`Paste`/`Pst`** anchored flush right above Send (dimmed and inert whenever
+  no text target is focused; keys never shift horizontally on focus changes).
+- **Margins (Reading 2):** **1 blank inert row (`18 px`, `HitId::Overlay`) above** the
+  3-row key bar (below the timeline's bottom border `╰───╯`) AND **1 blank inert row
+  (`18 px`, `HitId::Overlay`) below** the 3-row key bar down to the message box + Send.
+- **Send button (`➤`):** `engine/src/ui/composer.rs` (`SEND_BLOCK_WIDE = 6`,
   `SEND_BLOCK_HEIGHT = 3`). At **`6 × 3` cells** = **`54.1 × 54.0 px` (`1.002:1` square)**,
   Send matches the standard message box's height and is as wide as it is high (giving +1 col
   back to the message box at 41 cols; stays 3 rows tall and bottom-aligned when a multi-line
-  draft grows the composer). Trade-off vs current `7 × 3` (`63.1 × 54.0 px`, `1.17:1`): `➤`
-  is 1 cell wide, so inside 6 cols it sits 0.5 cell (`4.5 px`) left of geometric centre
-  (`"  ➤   "`) instead of dead-centre (`"   ➤   "`). Below `36` cols, `SEND_BLOCK_NARROW`
-  stays `5 × 3` (`45.1 × 54.0 px`).
+  draft grows the composer; `5 × 3` below `36` cols).
 - **Hit targets and short-screen degradation:** each helper tile's `HitId::KeyBar` covers
   its full 3-row height (splitting horizontal 1–2 col gaps between neighbours, never crossing
-  vertically into the margin row). Margin rows carry `HitId::Overlay` so a stray tap between
-  the keys and the message box / Send is inert. On short screens (landscape + soft keyboard
-  or tall popups), vertical layout sheds space in order: top margin row (if Reading 2) →
-  bottom margin row → key bar height `3 → 1` row → bottom 1-row fallback above status line
-  (same as `100×8` today). The terminal app (`key_bar == false`) is untouched.
+  vertically into the margin rows). On short screens (landscape + soft keyboard or tall
+  popups), vertical layout sheds space in order: top margin row → bottom margin row → key
+  bar height `3 → 1` row → bottom 1-row fallback above status line (same as `100×8` today).
+  On composer-less tall views (room list, login, no-chat), the key bar stays 3 rows tall
+  with a 1-row inert top margin above it (`3` → `1` row on short screens). The terminal app
+  (`key_bar == false`) is untouched.
 
-**Choice 1 — Moving `☰` away from Send:**
-- **Option (a): `☰` moves into the bottom bar (status line), far left.** Frees `3–4` cols on
-  the key bar (9 keys remain), so at **41 cols** arrows grow to **`4 × 3` (`36 × 54 px`)**
-  while keeping the 2-col `Pst`–`Esc` safety gap (`Pst  Esc Tab Ctrl Alt  ← ↑ ↓ →` = 41 cols
-  exact), at **60 cols (one-pane)** arrows are `5 × 3` (`45 × 54 px`) ending 6 cols left of
-  Send, and at **60 cols (two-pane, 36-col chat)** arrows stay `3 × 3` (`27 × 54 px`). On the
-  status line, a 4-col `" ☰ "` tile (`Role::Reaction`) sits pinned at far left (maximally far
-  from bottom-right Send, reserved even during toasts), and the duplicate `"☰ rooms"` status
-  hint is dropped on phones while the top `" ☰ Rooms "` bar is shown so `☰` has one meaning.
-  *Trade-off:* `" ☰ "` in the 1-row status bar is `36 × 18 px` (1 row tall) rather than 3 rows
-  tall, and is dimmed behind modals (where `Esc` on the key bar closes the modal).
-- **Option (b): `☰` and `Paste` swap places on the key bar.** All 10 keys stay 3 rows (`54 px`)
-  tall: `" ☰ "` (`4 × 3` = `36 × 54 px`, 6× the old target area) moves to far left away from
-  Send, and `Paste`/`Pst` moves to far right above Send (dimmed and inert whenever no text
-  target is focused; accidental tap while typing only triggers paste rather than opening a
-  full-screen modal). Status line is untouched. *Trade-off:* at **41 cols**, arrows fit at
-  **`3 × 3` (`27 × 54 px`)** (`4+1+16+1+15+1+3 = 41`), and at **60 cols (two-pane, 36-col
-  chat)** arrows must shrink to `2 × 3` (`18 × 54 px`).
-
-**Choice 2 — Margin between helper keys and message box (two readings of the user's note):**
-- **Reading 1 (recommended):** **1 blank inert row (`18 px`) below** the 3-row key bar down
-  to the message box + `6×3` Send block, and `0` blank rows above (the timeline's bottom
-  border `╰───╯` already separates messages from the key bar). Leaves 12 message rows inside
-  borders on a `41×23` keyboard-open screen.
-- **Reading 2:** **Symmetric 1 blank inert row (`18 px`) above AND 1 blank inert row (`18 px`)
-  below** the 3-row key bar, floating the helper keys evenly between the timeline border and
-  the message box. Leaves 11 message rows inside borders on `41×23`.
-- *(Note: a 2-row `36 px` gap below is possible if 1 row still feels tight on a real thumb;
-  a literal 3-row `54 px` blank band would eat too many message rows when the keyboard is up
-  and is not recommended.)*
-
-Engine snapshots of both options and both margin readings at `41` and `60` columns in
-`rat-dark` and `rat-light` live in `.claude/agy/mockups-keybar.md`; implementation waits for
-the user's choice. **Tests (once chosen):** native layout/cascade/hit/margin-inertness tests,
-updated phone snapshots (41, 36, 60 cols, dark & light, multi-line draft, short viewport),
-and headless touch checks.
+**Tests:** native layout/cascade/hit/margin-inertness tests, updated phone snapshots (`41`,
+`36`, `60` cols, dark & light, multi-line draft, short viewports), and headless touch checks
+verifying 3-row helper keys, `☰` on far left, `Paste`/`Pst` on far right, inert margins, and
+the `6×3` Send block.
 
 ### A3. Drop the top bar (`#bar`) while running, and "Paste text" in password popups (approved; size M)
 
@@ -667,11 +638,6 @@ server.
 
 ## Open questions
 
-- **Phone key bar redesign (section A2, `.claude/agy/mockups-keybar.md`):** awaiting the
-  user's choice between (1) `☰` in the bottom status bar (Option a) vs `☰` and `Paste`
-  swapped on the key bar (Option b), (2) 1 blank row below the key bar (Reading 1) vs
-  symmetric 1 blank row above and below (Reading 2), and (3) `6 × 3` square Send block
-  (`54.1 × 54.0 px`) vs current `7 × 3` (`63.1 × 54.0 px`, centred `➤`).
 - **Status line items in the browser (TODO, not now):** the user noted "We have to talk
   about the Items on the bottom bar in the near future though." Revisit which items belong
   on the browser's bottom status line (and how they pair with phone/PC layouts) with the
