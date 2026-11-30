@@ -163,6 +163,7 @@ impl Facts {
             unbound: Vec::new(),
             ignored_settings: Vec::new(),
             config_broken: false,
+            caches: None,
         }
     }
 }

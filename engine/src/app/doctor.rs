@@ -4,9 +4,11 @@
 
 use super::App;
 use crate::config::ImageMode;
-use crate::doctor::{Facts, Popup};
+use crate::doctor::{
+    Caches, Facts, Measure, MediaCacheMetrics, Popup, StorageEstimate, StoreSizes,
+};
 use crate::input::{KeyCode, KeyModifiers};
-use crate::matrix::SecretStoreMode;
+use crate::matrix::{MatrixCmd, SecretStoreMode};
 use crate::modal::Modal;
 use crate::theme::Theme;
 
@@ -68,8 +70,76 @@ impl App {
         if self.modal.is_some() {
             return;
         }
-        let facts = self.doctor_facts();
-        self.open_doctor_with(&facts);
+        let mut facts = self.doctor_facts();
+        let has_session = self.matrix.is_some() && self.user_id.is_some();
+        let is_browser = self.platform.is_browser();
+        if !has_session && !is_browser {
+            self.open_doctor_with(&facts);
+            return;
+        }
+        // The caches are measured after the popup is open, under "measuring…"; what
+        // comes back for an earlier opening is dropped (`doctor_generation`).
+        self.doctor_generation = self.doctor_generation.wrapping_add(1);
+        let generation = self.doctor_generation;
+        facts.caches = Some(Caches {
+            stores: has_session.then_some(Measure::Pending),
+            media: has_session.then_some(Measure::Pending),
+            browser_origin: is_browser.then_some(Measure::Pending),
+        });
+        self.open_modal(Modal::Doctor(Popup::with_generation(facts, generation)));
+        if has_session {
+            self.send_matrix(MatrixCmd::MeasureStores { generation });
+        }
+        if is_browser {
+            self.os_requests
+                .push(super::OsRequest::EstimateStorage { generation });
+        }
+    }
+
+    /// The popup of this opening of the doctor, if it is still open.
+    fn doctor_for(&mut self, generation: u64) -> Option<&mut Popup> {
+        match &mut self.modal {
+            Some(Modal::Doctor(popup)) if popup.generation == generation => Some(popup),
+            _ => None,
+        }
+    }
+
+    /// The sizes of the stores came (or could not be read).
+    pub(super) fn on_doctor_store_sizes(&mut self, generation: u64, sizes: Option<StoreSizes>) {
+        let Some(popup) = self.doctor_for(generation) else {
+            return;
+        };
+        popup.update_caches(|caches| {
+            caches.stores = Some(sizes.map_or(Measure::Unavailable, Measure::Ready));
+        });
+        self.dirty = true;
+    }
+
+    /// What the cached media comes to came (or could not be measured).
+    pub(super) fn on_doctor_media_metrics(
+        &mut self,
+        generation: u64,
+        metrics: Option<MediaCacheMetrics>,
+    ) {
+        let Some(popup) = self.doctor_for(generation) else {
+            return;
+        };
+        popup.update_caches(|caches| {
+            caches.media = Some(metrics.map_or(Measure::Unavailable, Measure::Ready));
+        });
+        self.dirty = true;
+    }
+
+    /// The browser's estimate of the origin's storage came (`OsRequest::EstimateStorage`;
+    /// `None`: it did not say).
+    pub fn on_storage_estimate(&mut self, generation: u64, estimate: Option<StorageEstimate>) {
+        let Some(popup) = self.doctor_for(generation) else {
+            return;
+        };
+        popup.update_caches(|caches| {
+            caches.browser_origin = Some(estimate.map_or(Measure::Unavailable, Measure::Ready));
+        });
+        self.dirty = true;
     }
 
     pub(super) fn open_doctor_with(&mut self, facts: &Facts) {
@@ -126,7 +196,7 @@ mod tests {
     use crate::action::{Action, Pane};
     use crate::config::Config;
     use crate::input::{InputEvent, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
-    use crate::matrix::MatrixHandle;
+    use crate::matrix::{MatrixCmd, MatrixEvent, MatrixHandle};
     use crate::ui;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
@@ -379,5 +449,287 @@ mod tests {
         assert!(app.found.config_broken);
         assert_eq!(app.found.ignored_settings, ["images"]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // --- The caches (docs/WEB-PHASE-3.md, B4) -----------------------------------------
+
+    fn report_text(app: &App) -> String {
+        popup(app).report.as_text()
+    }
+
+    fn sizes() -> StoreSizes {
+        StoreSizes {
+            state: Some(2_400_000),
+            crypto: Some(180_000),
+            event_cache: Some(15_000_000),
+            media: Some(3_400_000),
+            search_index: Some(90_000),
+        }
+    }
+
+    fn media() -> MediaCacheMetrics {
+        MediaCacheMetrics {
+            total_count: 12,
+            total_size: 1_400_000,
+            images: crate::doctor::MediaKindUsage {
+                count: 12,
+                size: 1_400_000,
+            },
+            ..MediaCacheMetrics::default()
+        }
+    }
+
+    /// An app with a session (as far as the doctor can tell), and what it sends the worker.
+    fn with_session() -> (App, tokio::sync::mpsc::UnboundedReceiver<MatrixCmd>) {
+        let mut app = App::demo();
+        let (handle, mut commands) = MatrixHandle::for_test();
+        while commands.try_recv().is_ok() {}
+        app.matrix = Some(handle);
+        app.user_id = Some("@you:example.org".into());
+        (app, commands)
+    }
+
+    #[test]
+    fn a_doctor_with_a_session_measures_after_it_is_open_and_fills_in_what_comes() {
+        let (mut app, mut commands) = with_session();
+        app.perform(Action::Doctor);
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(MatrixCmd::MeasureStores { generation: 1 })
+        ));
+        assert!(commands.try_recv().is_err());
+        // Nothing is asked of a browser in the terminal.
+        assert!(app.take_os_requests().is_empty());
+        let text = report_text(&app);
+        assert!(text.contains("Stores: measuring…"), "{text}");
+        assert!(text.contains("Cached media: measuring…"), "{text}");
+        // The sizes come first, the media a moment later.
+        app.dirty = false;
+        app.on_matrix(MatrixEvent::DoctorStoreSizes {
+            generation: 1,
+            sizes: Some(sizes()),
+        });
+        assert!(app.dirty);
+        let text = report_text(&app);
+        assert!(text.contains("Event cache: 15 MB"), "{text}");
+        assert!(text.contains("Total: 21 MB"), "{text}");
+        assert!(text.contains("Cached media: measuring…"), "{text}");
+        app.on_matrix(MatrixEvent::DoctorMediaMetrics {
+            generation: 1,
+            metrics: Some(media()),
+        });
+        let text = report_text(&app);
+        assert!(text.contains("Cached media: 1.4 MB (12 items)"), "{text}");
+        assert!(!text.contains("measuring"), "{text}");
+        // Copy as text has what is there.
+        app.on_event(key(KeyCode::Char('c')));
+        let copied = app.pending_copy.take().unwrap();
+        assert!(copied.contains("Crypto: 180 kB"), "{copied}");
+        assert!(
+            copied.contains("Cached media: 1.4 MB (12 items)"),
+            "{copied}"
+        );
+        // A measurement that failed says so, and nothing is missing for it.
+        app.on_event(key(KeyCode::Esc));
+        app.perform(Action::Doctor);
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(MatrixCmd::MeasureStores { generation: 2 })
+        ));
+        app.on_matrix(MatrixEvent::DoctorStoreSizes {
+            generation: 2,
+            sizes: None,
+        });
+        app.on_matrix(MatrixEvent::DoctorMediaMetrics {
+            generation: 2,
+            metrics: None,
+        });
+        let text = report_text(&app);
+        assert!(text.contains("Stores: not available"), "{text}");
+        assert!(text.contains("Cached media: not available"), "{text}");
+        assert_eq!(popup(&app).report.missing(), 0);
+    }
+
+    #[test]
+    fn an_answer_for_a_closed_or_an_earlier_doctor_is_dropped() {
+        let (mut app, mut commands) = with_session();
+        app.perform(Action::Doctor);
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(MatrixCmd::MeasureStores { generation: 1 })
+        ));
+        // Closed: a late answer changes nothing (and opens nothing).
+        app.on_event(key(KeyCode::Esc));
+        assert!(app.modal.is_none());
+        app.on_matrix(MatrixEvent::DoctorStoreSizes {
+            generation: 1,
+            sizes: Some(sizes()),
+        });
+        assert!(app.modal.is_none());
+        // Opened again: the old answer is not this one's.
+        app.perform(Action::Doctor);
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(MatrixCmd::MeasureStores { generation: 2 })
+        ));
+        app.on_matrix(MatrixEvent::DoctorStoreSizes {
+            generation: 1,
+            sizes: Some(sizes()),
+        });
+        app.on_matrix(MatrixEvent::DoctorMediaMetrics {
+            generation: 1,
+            metrics: Some(media()),
+        });
+        let text = report_text(&app);
+        assert!(text.contains("Stores: measuring…"), "{text}");
+        assert!(text.contains("Cached media: measuring…"), "{text}");
+        app.on_matrix(MatrixEvent::DoctorStoreSizes {
+            generation: 2,
+            sizes: Some(sizes()),
+        });
+        assert!(report_text(&app).contains("State: 2.4 MB"));
+    }
+
+    #[test]
+    fn the_browsers_doctor_asks_for_the_estimate_and_no_worker() {
+        let mut app = App::demo();
+        app.set_platform(crate::platform::Platform::Browser);
+        app.perform(Action::Doctor);
+        assert_eq!(
+            app.take_os_requests(),
+            [super::super::OsRequest::EstimateStorage { generation: 1 }]
+        );
+        assert!(report_text(&app).contains("Site storage: measuring…"));
+        // Without a session there is no media cache to measure.
+        assert!(!report_text(&app).contains("Cached media"));
+        app.on_storage_estimate(
+            1,
+            Some(StorageEstimate {
+                usage: Some(25_000_000),
+                quota: Some(60_000_000_000),
+            }),
+        );
+        assert!(report_text(&app).contains("Site storage: 25 MB of 60 GB"));
+        // The browser said nothing: said so.
+        app.on_event(key(KeyCode::Esc));
+        app.perform(Action::Doctor);
+        assert_eq!(
+            app.take_os_requests(),
+            [super::super::OsRequest::EstimateStorage { generation: 2 }]
+        );
+        app.on_storage_estimate(1, None);
+        assert!(report_text(&app).contains("Site storage: measuring…"));
+        app.on_storage_estimate(2, None);
+        assert!(report_text(&app).contains("Site storage: not available"));
+        // A closed doctor drops a late answer.
+        app.modal = None;
+        app.dirty = false;
+        app.on_storage_estimate(2, Some(StorageEstimate::default()));
+        assert!(!app.dirty);
+    }
+
+    #[test]
+    fn the_terminal_demo_measures_nothing() {
+        let mut app = App::demo();
+        app.perform(Action::Doctor);
+        assert!(app.take_os_requests().is_empty());
+        assert_eq!(app.doctor_generation, 0);
+        assert!(!report_text(&app).contains("Caches"));
+    }
+
+    /// Every screen of the doctor, scrolled a line at a time.
+    fn all_screens(app: &mut App, terminal: &mut Terminal<TestBackend>) -> Vec<String> {
+        let mut out = Vec::new();
+        for scroll in 0..80 {
+            if let Some(Modal::Doctor(popup)) = &mut app.modal {
+                popup.scroll = scroll;
+            }
+            out.push(screen(app, terminal));
+        }
+        out
+    }
+
+    #[test]
+    fn the_new_rows_fit_whole_at_36_and_41_columns() {
+        let terminal_facts = || {
+            let mut facts = crate::doctor::sample();
+            facts.caches = Some(Caches {
+                stores: Some(Measure::Ready(sizes())),
+                media: Some(Measure::Ready(media())),
+                browser_origin: None,
+            });
+            facts
+        };
+        let browser_facts = || {
+            let mut facts = crate::doctor::sample();
+            facts.platform = crate::platform::Platform::Browser;
+            facts.caches = Some(Caches {
+                stores: Some(Measure::Ready(StoreSizes {
+                    media: Some(3_400_000),
+                    ..StoreSizes::default()
+                })),
+                media: Some(Measure::Ready(media())),
+                browser_origin: Some(Measure::Ready(StorageEstimate {
+                    usage: Some(25_000_000),
+                    quota: Some(60_000_000_000),
+                })),
+            });
+            facts
+        };
+        let terminal_labels = [
+            "Caches",
+            "State",
+            "Crypto",
+            "Event cache",
+            "Media cache",
+            "Search index",
+            "Total",
+            "Cached media",
+        ];
+        let browser_labels = [
+            "Caches",
+            "Site storage",
+            "Media cache",
+            "Other stores",
+            "Cached media",
+        ];
+        for (facts, labels) in [
+            (terminal_facts(), &terminal_labels[..]),
+            (browser_facts(), &browser_labels[..]),
+        ] {
+            for width in [36u16, 41] {
+                let mut app = App::demo();
+                let mut terminal = Terminal::new(TestBackend::new(width, 24)).unwrap();
+                screen(&mut app, &mut terminal);
+                app.open_doctor_with(&facts);
+                let screens = all_screens(&mut app, &mut terminal);
+                for label in labels {
+                    let line = screens
+                        .iter()
+                        .flat_map(|s| s.lines())
+                        .find(|line| line.contains(label))
+                        .unwrap_or_else(|| panic!("{label} not on any screen at {width}"));
+                    // Whole: never cut with an ellipsis after it.
+                    let after = &line[line.find(label).unwrap() + label.len()..];
+                    assert!(!after.starts_with('…'), "{label} cut at {width}: {line}");
+                }
+                // The first and the last screen the section is on, as they are drawn.
+                for (which, label) in [("first", labels[1]), ("last", labels[labels.len() - 1])] {
+                    let shown = screens
+                        .iter()
+                        .find(|s| s.contains(label))
+                        .unwrap_or_else(|| panic!("no screen with {label}"));
+                    let name = format!(
+                        "doctor_caches_{}_{width}_{which}",
+                        if labels.contains(&"Total") {
+                            "terminal"
+                        } else {
+                            "browser"
+                        }
+                    );
+                    insta::assert_snapshot!(name, shown);
+                }
+            }
+        }
     }
 }

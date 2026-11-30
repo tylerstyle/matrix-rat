@@ -1,0 +1,28 @@
+---
+source: engine/src/app/doctor.rs
+expression: shown
+---
+" ☰ Rooms B ² D ⁵ O ¹²                   " Hidden by multi-width symbols: [(2, " ")]
+"╭╭ What the app found · 11–28 of 36 ───╮╮"
+"││                   use the terminal  ││"
+"││                   app or another    ││"
+"││                   client; keys come ││"
+"││                   through the key   ││"
+"││                   backup            ││"
+"││                                     ││"
+"││ Caches                              ││"
+"││   Site storage    25 MB of 60 GB    ││"
+"││   Media cache     3.4 MB            ││"
+"││ ~ Other stores    cannot be         ││"
+"││                   measured here     ││"
+"││                   the browser's     ││"
+"││                   storage does not  ││"
+"││                   tell the size of  ││"
+"││                   the state, crypto ││"
+"││                   and event cache   ││"
+"││                   store             ││"
+"╰│   Cached media    1.4 MB (12 items) │╯"
+"╭│                                     │╮"
+"││  Copy as text   Nothing is missing  ││"
+"╰╰───── ↑↓ scroll · c copy · Esc close ╯╯"
+" ● demo data  ☰ rooms       F3 rat-dark " Hidden by multi-width symbols: [(15, " ")]

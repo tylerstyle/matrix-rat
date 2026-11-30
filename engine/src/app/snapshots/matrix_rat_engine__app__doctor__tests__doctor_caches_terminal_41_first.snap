@@ -1,0 +1,28 @@
+---
+source: engine/src/app/doctor.rs
+expression: shown
+---
+" ☰ Rooms B ² D ⁵ O ¹²                   " Hidden by multi-width symbols: [(2, " ")]
+"╭╭ What the app found · 24–41 of 55 ───╮╮"
+"││   Recording voic… pw-record and     ││"
+"││                   opusenc           ││"
+"││   Transcribing v… whisper-cli, with ││"
+"││                   ffmpeg            ││"
+"││ ~ Translating me… not offered       ││"
+"││                   translate_command ││"
+"││                   names no program  ││"
+"││                   (optional)        ││"
+"││   Catching up on… a command of your ││"
+"││                   own               ││"
+"││   Writing in an … VISUAL or EDITOR  ││"
+"││                   names one         ││"
+"││   Store key kept  in a file         ││"
+"││                   (secret_store =   ││"
+"││                   file)             ││"
+"││                                     ││"
+"││ Caches                              ││"
+"╰│   State           2.4 MB            │╯"
+"╭│                                     │╮"
+"││  Copy as text   Nothing is missing  ││"
+"╰╰───── ↑↓ scroll · c copy · Esc close ╯╯"
+" ● demo data  ☰ rooms       F3 rat-dark " Hidden by multi-width symbols: [(15, " ")]

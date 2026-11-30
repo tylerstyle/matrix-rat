@@ -113,6 +113,7 @@ pub mod engine {
     pub use crate::app::{App, EnterHint, OsRequest, ReadyNotices, TextFocus, TextKind};
     pub use crate::composer::floor_grapheme;
     pub use crate::config::Config;
+    pub use crate::doctor::StorageEstimate;
     // Files the shell was given (the browser's picker, a paste, a drop), for
     // `App::on_files`; the browser reads none larger than `LARGE_FILE`.
     pub use crate::files::{LARGE_FILE, Picked, Source};

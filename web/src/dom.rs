@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use js_sys::{Array, Function, Object, Promise, Reflect};
 use matrix_rat_engine::engine::{
-    ColorScheme, Instant, NotificationPermission, PageColors, sleep_until,
+    ColorScheme, Instant, NotificationPermission, PageColors, StorageEstimate, sleep_until,
 };
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
@@ -596,6 +596,27 @@ pub(crate) async fn keep_storage() {
         Some(false) => log_kind("the browser may clear this page's storage when short of space"),
         None => log_kind("the browser was not asked to keep this page's storage"),
     }
+}
+
+/// What the browser says the origin's storage takes and may take
+/// (`navigator.storage.estimate()`, for the doctor): bytes, or `None` where the browser has
+/// no such call, refuses it, or says neither number.
+pub(crate) async fn storage_estimate() -> Option<StorageEstimate> {
+    // Beyond this a number of bytes is no longer exact in a `f64`.
+    const EXACT: f64 = 9_007_199_254_740_991.0;
+    let promise = window()?.navigator().storage().estimate().ok()?;
+    let value = JsFuture::from(promise).await.ok()?;
+    if !value.is_object() {
+        return None;
+    }
+    let estimate: web_sys::StorageEstimate = value.unchecked_into();
+    let bytes = |number: Option<f64>| {
+        number
+            .filter(|n| n.is_finite() && (0.0..=EXACT).contains(n))
+            .map(|n| n as u64)
+    };
+    let (usage, quota) = (bytes(estimate.get_usage()), bytes(estimate.get_quota()));
+    (usage.is_some() || quota.is_some()).then_some(StorageEstimate { usage, quota })
 }
 
 /// Asks for this window to come to the front (a notification was clicked). Browsers

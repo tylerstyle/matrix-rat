@@ -1,0 +1,28 @@
+---
+source: engine/src/app/doctor.rs
+expression: shown
+---
+" ☰ Rooms B ² D ⁵ O ¹²              " Hidden by multi-width symbols: [(2, " ")]
+"╭╭ What the app found · 4–21 of 41╮╮"
+"││   Colours       16 million     ││"
+"││   Notifications browser (while ││"
+"││                 the app is     ││"
+"││                 open)          ││"
+"││   Pictures      coloured       ││"
+"││                 blocks         ││"
+"││   Storage       the browser's  ││"
+"││                 storage        ││"
+"││ ~ Key export a… not available  ││"
+"││                 use the        ││"
+"││                 terminal app   ││"
+"││                 or another     ││"
+"││                 client; keys   ││"
+"││                 come through   ││"
+"││                 the key backup ││"
+"││                                ││"
+"││ Caches                         ││"
+"╰│   Site storage  25 MB of 60 GB │╯"
+"╭│                                │╮"
+"││  Copy as text   Nothing is mi… ││"
+"╰╰ ↑↓ scroll · c copy · Esc close ╯╯"
+" ● demo data  ☰ rooms  F3 rat-dark " Hidden by multi-width symbols: [(15, " ")]
