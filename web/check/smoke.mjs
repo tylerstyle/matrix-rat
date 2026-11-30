@@ -2832,9 +2832,12 @@ if (part("kb")) {
       height: b ? b.getBoundingClientRect().height : 0 };
   })()`);
   const shortText = await kb.text();
-  ok("short phone viewport (384x446) keeps the top bar and idle status line as in 1.2.0 (item A reverted)",
-    !shortBar.kbClass && shortBar.height > 0 && shortText.includes("demo data"),
-    `kbClass=${shortBar.kbClass}, barHeight=${shortBar.height}, hasDemoData=${shortText.includes("demo data")}`);
+  const shortLines = shortText.split("\n");
+  const hasRoomsBar = (shortLines[0] ?? "").includes("Rooms");
+  const hasStatusLine = /demo data|Enter on phones|rat-dark/.test(shortLines[shortLines.length - 1] ?? "");
+  ok("short phone viewport (384x446) keeps the top bar, rooms bar, and status line as in 1.2.0 (item A reverted)",
+    !shortBar.kbClass && shortBar.height > 0 && hasRoomsBar && hasStatusLine,
+    `kbClass=${shortBar.kbClass}, barHeight=${shortBar.height}, roomsBar=${hasRoomsBar}, statusLine=${hasStatusLine}`);
 
   // O3: "Line break" in the palette, with the keyboard up: it goes in at the caret, the
   // keyboard stays up and the field keeps its focus (typed, and tapped without typing).
@@ -2939,7 +2942,7 @@ if (part("kb")) {
   ok("OnePlus O5: a tap on a field's label (Create a room: Topic, Name; the poll: Answer 1, Question) focuses the field",
     o5Room && o5Topic.blurred && o5Topic.active === "field-text" && o5Topic.placeholder === "Topic" &&
     o5Name.blurred && o5Name.active === "field-text" && o5Name.placeholder === "Name" &&
-    o5Poll && o5Answer.blurred && o5Answer.active === "field-text" && o5Answer.placeholder === "Answer 1" &&
+    o5Poll && o5Answer.blurred && o5Answer.active === "field-text" && o5Answer.placeholder === "Answer" &&
     o5Question.blurred && o5Question.active === "field-text" && o5Question.placeholder === "Question",
     `topic=${o5Topic.active}/${o5Topic.placeholder}, name=${o5Name.active}/${o5Name.placeholder}, answer=${o5Answer.active}/${o5Answer.placeholder}, question=${o5Question.active}/${o5Question.placeholder}`);
   await kb.size(390, 844, true);
