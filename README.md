@@ -20,7 +20,7 @@ anything to focus it, or never leave the keyboard: you start in the composer, `E
 sends, `↑` walks into the messages. Encrypted chats, pictures in the terminal, threads,
 notifications and themes that follow your desktop are all there.
 
-> **Status: 1.0.** Used every day by its author, and checked against a real homeserver
+> **Status: 1.2.** Used every day by its author, and checked against a real homeserver
 > before each release. Some things are still done in another client (creating a key backup
 > or recovery, see below); please report what breaks.
 
@@ -29,7 +29,7 @@ notifications and themes that follow your desktop are all there.
 | | |
 |---|---|
 | 🔐 **Private by default** | End-to-end encryption, device verification by emoji comparison, recovery key, and warnings on messages that cannot be fully trusted. See where your account is logged in and sign sessions out, check your key backup, move message keys between devices in a file, and read why a message could not be decrypted. |
-| 🖼️ **Pictures in the terminal** | Inline images and a full-window viewer: real graphics in terminals with the kitty graphics protocol, coloured blocks elsewhere. Room pictures in the list and custom emoji in the text (kitty graphics only; coloured initials and `:names:` otherwise). |
+| 🖼️ **Pictures in the terminal** | Inline images and a full-window viewer: real graphics in terminals with the kitty graphics protocol, coloured blocks elsewhere. Room pictures in the list and custom emoji in the text (kitty graphics only; coloured initials and `:names:` otherwise). In the browser, pictures in half blocks and sharp picture avatars for people and rooms. |
 | 💬 **Everything a chat needs** | Replies, edits, reactions, threads, polls, stickers and custom emoji, voice messages (record and play in the app, with optional local transcripts and message translations), mentions, read markers, typing notices; Markdown and `\|\|spoilers\|\|` are applied when you send. |
 | 📬 **Pick up where you left off** | A "new" line above the first unread message, with the view starting there when a lot has happened; `Alt-U` jumps back to it. Mark a room as unread (your other clients see that too) or everything as read, save messages for later with reminders (`b`, `B`), summarise what is unread or the last messages (`/catchup [N]`), or archive a room as Markdown (`/archive`). |
 | 📎 **Files both ways** | Drop a file into the terminal to attach it, or `Alt-I` for the picture in the clipboard; `Enter` sends it; `s` on a selected message saves its attachment to your download folder. |
@@ -189,12 +189,19 @@ no analytics, and nothing loaded from another origin.
   100 MB); saving an attachment or archiving a room downloads it. Room key export and import
   are not available in the browser: unlock history with your recovery key (key backup) or by
   verifying from another device.
-- **On phones (key bar).** The on-screen key bar's `Ctrl` and `Alt` keys toggle for the
-  next key on a short tap, lock across keys on a long-press (≥ 450 ms, shown inverted and
-  underlined), and release on a tap.
+- **On phones.** You type with the phone's own keyboard (autocorrect, dictation, other
+  languages) into the message box; its Enter starts a new line, and the tall `➤` block
+  beside the box sends, keeping the keyboard open. Above the box, a key bar: `Paste · Esc
+  Tab Ctrl Alt · ← ↑ ↓ → · ☰` (`☰` opens the command palette, from which every action is
+  reachable). `Ctrl` and `Alt` toggle for the next key on a short tap, lock across keys on
+  a long-press (≥ 450 ms, shown inverted and underlined), and release on a tap.
+- **Notifications** while the page is open: Settings → Notifications → **Allow**. A tap on
+  one brings the tab that has the session to the front, in that room. There is no push
+  yet: a closed tab gets none, and Android may pause a tab in the background.
 - **Terminal-only features** stay in the terminal app: voice recording and playback, local
   transcripts, translations and summaries, writing in `$EDITOR`, searching across all rooms
-  (`Ctrl-G`), and the agent commands (`serve`, `mcp`).
+  (`Ctrl-G`), opening a picture or file in the system's viewer (`O`; the browser saves it
+  with `s`), theme files of your own, and the agent commands (`serve`, `mcp`).
 
 **The address rule (origin security).** GitHub Pages serves every site of an account under
 the same origin (`https://tylerstyle.github.io`). Any script running on another page of that
@@ -211,7 +218,7 @@ branch. `SHA256SUMS` covers every served file and is also attached to each GitHu
 
 You need an existing Matrix account; matrix-rat does not register new ones.
 
-1. **Start it:** `matrix-rat`. Enter your homeserver (for example `matrix.org`), then log in
+1. **Start it:** `matrix-rat` (or open the browser app). Enter your homeserver (for example `matrix.org`), then log in
    with your password, or choose **Log in with browser** for servers with single sign-on.
 2. **Unlock your history:** if you use encryption elsewhere, matrix-rat asks for your
    **recovery key** (or recovery passphrase). Entering it also verifies this device. No key
@@ -1147,9 +1154,13 @@ MATRIX_RAT_TEST_USER=alice MATRIX_RAT_TEST_PASSWORD=alicepass \
 cargo test write_screenshots -- --ignored   # regenerate the pictures above
 ```
 
-The code is a Cargo workspace: the `matrix-rat` command at the root (`src/main.rs`) and the
-library it runs on, `matrix-rat-engine` in `engine/` (the app, the drawing, the Matrix worker,
-the terminal shell and `serve`). The commands above are run at the root and cover both.
+The code is a Cargo workspace of three packages: the `matrix-rat` command at the root
+(`src/main.rs`), the library it runs on, `matrix-rat-engine` in `engine/` (the app, the
+drawing, the Matrix worker, the terminal shell and `serve`), and `matrix-rat-web` in `web/`,
+the browser's page around the engine. The commands above are run at the root and cover all
+three (the browser's package is checked and tested natively, and its code with clippy for
+`wasm32-unknown-unknown`); the browser app itself is built with
+`nix-shell web/shell.nix --run 'cd web && trunk build --release --cargo-profile web'`.
 
 The UI thread owns all state and talks to a Matrix worker over two channels; keys, status
 line hints, menus and palette entries resolve to the same `Action`s. Where the project stands, how it is
@@ -1160,7 +1171,9 @@ built and what comes next are in [docs/PLAN.md](docs/PLAN.md); every code review
 ## Licence and credits
 
 Apache-2.0. Built on [ratatui](https://ratatui.rs) and
-[matrix-rust-sdk](https://github.com/matrix-org/matrix-rust-sdk).
+[matrix-rust-sdk](https://github.com/matrix-org/matrix-rust-sdk); in the browser on
+[ratzilla](https://github.com/ratatui/ratzilla), with the bundled DejaVu Sans Mono font
+(its licence in `NOTICE`).
 
 The spark came from trying [iamb](https://github.com/ulyssa/iamb): a Matrix client in the
 terminal is a great idea. iamb is modal and vim-like through and through; matrix-rat is

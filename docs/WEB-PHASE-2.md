@@ -1005,8 +1005,8 @@ before it was taken in:
   index (search everywhere is hidden in the browser, §3); profiles; `$EDITOR`, translate,
   summaries, transcribing; `serve` and `mcp`.
 - Moving the terminal-only code out of the engine (§1).
-- A Nix derivation of the web app; the headless check in CI; `WebGl2Backend`; Pages from
-  Actions.
+- A Nix derivation of the web app; the headless check in CI; `WebGl2Backend`; deploying
+  Pages from Actions (1.2 pushes the `gh-pages` branch from `pages.yml`).
 
 ## Open questions
 

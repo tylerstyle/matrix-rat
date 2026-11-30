@@ -178,12 +178,30 @@ def decode_png_rgb(path: Path) -> tuple[int, int, int, list[bytearray]]:
     return w, h, bpp, rows
 
 
+def pages_workflow_pin(name: str) -> str:
+    """The value of `name` in the Pages workflow's `env:`, as the workflow passes it to
+    check_versions.py (`--expect "$WASM_BINDGEN_VERSION"`, `--expect-wasm-opt
+    "$BINARYEN_VERSION"`), so a change there alone fails here on every push, not only when
+    the Pages workflow runs."""
+    text = (REPO_ROOT / ".github" / "workflows" / "pages.yml").read_text(encoding="utf-8")
+    found = re.findall(rf'^  {re.escape(name)}: "([^"]+)"$', text, re.MULTILINE)
+    if len(found) != 1:
+        raise AssertionError(f"pages.yml: expected one {name}, found {len(found)}")
+    return found[0]
+
+
 class CheckVersionsTests(unittest.TestCase):
     def test_real_repo_pins_agree(self) -> None:
         ok, lines = check_versions.check_versions(
-            REPO_ROOT, expect_wbg="0.2.130", expect_wasm_opt="version_133"
+            REPO_ROOT,
+            expect_wbg=pages_workflow_pin("WASM_BINDGEN_VERSION"),
+            expect_wasm_opt=pages_workflow_pin("BINARYEN_VERSION"),
         )
         self.assertTrue(ok, msg="\n".join(lines))
+
+    def test_pages_workflow_pins_are_read(self) -> None:
+        self.assertRegex(pages_workflow_pin("WASM_BINDGEN_VERSION"), r"^\d+\.\d+\.\d+$")
+        self.assertRegex(pages_workflow_pin("BINARYEN_VERSION"), r"^version_\d+$")
 
     def test_lock_mismatch_fails_naming_all_places(self) -> None:
         with tempfile.TemporaryDirectory() as td:

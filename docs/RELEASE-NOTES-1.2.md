@@ -10,18 +10,21 @@ click, and a message view that keeps your place when the window is resized.
 ## Before you upgrade
 
 - **Nothing changes in your profile.** 1.2.0 reads and writes the profile as 1.1.0 did;
-  going back to 1.1.x with the same profile works.
+  going back to 1.1.x with the same profile works (if you chose `rat-light`, 1.1.x starts
+  with `rat-dark` and says once that it does not know that theme).
 - **For packagers: the source is now a Cargo workspace of three packages.** `matrix-rat`
   (the terminal app, at the root, as before), `matrix-rat-engine` (the library: the app,
   the drawing, the Matrix client, `serve` and `mcp`) and `matrix-rat-web` (the browser's
   page; not a default member, so `cargo build` at the root builds what it did). The binary
-  and its name are unchanged.
+  and its name are unchanged. `Cargo.lock` now has one git source, ratzilla at `2f6f7ef`
+  (the browser's only): a build that vendors the whole lock offline needs its hash too, as
+  the repository's `default.nix` carries it.
 
 ## New
 
 - **matrix-rat runs in the browser.** The real app, not a cut-down one: rooms, threads,
   search in a room, reactions, edits, files, pictures, verification, room management, the
-  command palette, the settings and the thirteen themes (plus the new `rat-light`), drawn
+  command palette, the settings and the thirteen themes (the new `rat-light` among them), drawn
   into the page as a grid of characters with the bundled DejaVu Sans Mono. Keys and the
   mouse work as in the terminal; the browser's own shortcuts (`Ctrl-T`, `Ctrl-W`, …) stay
   the browser's.
@@ -41,7 +44,7 @@ click, and a message view that keeps your place when the window is resized.
     key), dimmed where there is nothing to paste into. `☰` opens the command palette,
     from which every action is reachable without a hardware key.
   - **A tall ➤ Send block** beside the message box sends without closing the keyboard;
-    it is greyed while the draft is empty.
+    it is greyed while there is nothing to send.
   - **You type into the app itself**: tap the message box and the phone's keyboard opens,
     with autocorrect, dictation, swipe typing and other languages' input; a cursor shows
     where you are. The keyboard's Enter starts a new line; `Send` sends (a hardware
@@ -100,10 +103,11 @@ click, and a message view that keeps your place when the window is resized.
 - **Help and settings wrap instead of cutting**: a long description in the help, and a
   long status in the settings (encryption, key backup, the account under Log out), go on
   in an indented second line instead of being cut at the edge; where a row's "Enter to
-  view" does not fit, the hint lines below say it.
+  view" does not fit, it is left out instead of cut (the hint lines below still say what
+  the row opens).
 - **Large JPEG photos are decoded smaller**: a photo much larger than it is drawn is
   decoded at a half, a quarter or an eighth of its size (a 12-megapixel camera photo takes
-  about 570 KiB instead of 48 MiB), so it shows sooner and takes far less memory, in the
+  about 0.6 MB instead of about 36 MB), so it shows sooner and takes far less memory, in the
   terminal app too.
 
 ## Fixed
@@ -115,9 +119,10 @@ click, and a message view that keeps your place when the window is resized.
 
 - **What only the terminal app does**: search across all rooms (`Ctrl-G`), voice
   recording and playing audio (an audio or voice message offers Save), local transcripts,
-  translations and catch-up summaries, writing in `$EDITOR`, exporting and importing room
-  keys to a file (unlock history with your recovery key or by verifying from another
-  device), and `serve` and `mcp`. In the browser these are not offered or say so where
+  translations and catch-up summaries, writing in `$EDITOR`, opening a picture or file in
+  the system's viewer (`O`; the browser saves it with `s`), theme files of your own,
+  exporting and importing room keys to a file (unlock history with your recovery key or by
+  verifying from another device), and `serve` and `mcp`. In the browser these are not offered or say so where
   they would be.
 - **Safari and the home-screen app keep separate storage**: a session opened in one is
   not in the other, and a login by the browser started in one finishes in the same one.
@@ -143,6 +148,8 @@ click, and a message view that keeps your place when the window is resized.
 - New in both apps: jpeg-decoder 0.3.2, for decoding large photos scaled down.
 - New for the browser only: ratzilla (git revision `2f6f7ef`, for the DOM grid and its
   fixes not yet released on crates.io; with it beamterm, glow and slotmap, and a second,
-  older hashbrown and lru), wasm-bindgen and web-sys, and console_error_panic_hook.
+  older hashbrown and lru) and console_error_panic_hook; wasm-bindgen, web-sys, js-sys and
+  wasm-bindgen-futures, already in the lock through matrix-sdk, become direct dependencies
+  of the browser's code.
 - Otherwise the terminal app's dependencies are those of 1.1.0, with curve25519-dalek
   5.1.0 (above).

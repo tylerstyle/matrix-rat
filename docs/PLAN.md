@@ -1,6 +1,7 @@
 # matrix-rat: plan and state
 
-A mouse-friendly, themeable Matrix client for the terminal, built on ratatui.
+A mouse-friendly, themeable Matrix client for the terminal and (since 1.2.0) the browser, built
+on ratatui.
 
 This file says where the project stands, how it is built and worked on, what was decided, and
 what comes next. It is kept current. Two things that used to live here have their own files:
@@ -48,28 +49,32 @@ Not goals: calls, widgets, creating or deactivating accounts, a Windows build.
 | 1.0.2 | 2026-11-23 | Dependencies brought up to date: url 2.5.9 (RUSTSEC-2026-0592), comrak 1.2.0 (slow parsing of some tables, autolinks and strikethrough runs fixed), zbus 6.5, clap 4.6.9 and 37 more compatible updates (one crate fewer); `cargo deny` looks for unmaintained crates in the whole tree again (cargo-deny 0.22 in CI). |
 | 1.0.3 | 2026-11-23 | `/catchup N` summarises the last N messages of the open room (1 to 300), read or not, and moves no read marker. Over ssh, where themes come down to 256 colours, the room cursor shows again: each colour goes to the nearest of cube and grey ramp, shades that differed stay apart, and a `›` marks the cursor while the room list has focus. A message that matrix-sdk-ui 0.19.1 delivered twice is collected once, at its first place, so the newest of a summary are the newest. Every settings hint is whole in its two lines (nine were cut, the translate and summary commands' privacy notes among them). No half emoji box before the read marker; a custom emoji picture that failed is tried again after a pause; names stop at the 255 bytes a server takes. |
 | 1.1.0 | 2026-11-28 | matrix-sdk 0.20 (pinned exactly again; the stores are migrated, so no way back to 1.0.x; search lists the newest matches first) and every dependency up to date (Rust 1.99, notify 9, signal-hook 0.4). Search history: every room fetched back about three months in the background, so search across all rooms finds older messages (on by default; for 100,000 messages about 230 MB and half an hour, once; later starts read the store in seconds; what a quit left unsearchable is made searchable at the next start). An edit, a deletion or a reaction that could not be sent shows "✕ … not sent" (a ✕ on a reaction), `Enter` tries it again and `Del` throws it away (a failed deletion keeps the message); what waits behind it says "◌ waiting". A deleted message says why and who deleted it; "Delete with a reason…". A muted `·` parts the messages of one person in a row. A device verified without the signing keys says so and offers "Verify again" or the recovery key; the Compare screen asks for the old device first. The log keeps the libraries out. Fixed: your name for one room before the sync has the room's state, and after a rename elsewhere; the SDK's panic while loading older messages. |
-| 1.2.0 | 2026-11-30 | matrix-rat in the browser and on phones at https://tylerstyle.github.io/matrix-rat/ (built from the tag by CI, its checksums published): the same app, keys and themes, as WebAssembly drawn by ratzilla; the session and its encrypted stores stay in the browser; log in by password or by the browser (OAuth); it starts offline, offers each update in a bar, notifies while the page is open, lets one tab hold the session (**Use here** hands it over) and installs as an app. On phones a key bar (Paste, Esc, Tab, Ctrl, Alt, the arrows, the palette), a Send block, typing through the phone's own keyboard, and a grid that follows the keyboard. An archive pages the server without loading the room (5,000 messages in about 4 s on a phone). A Cargo workspace of three packages (`matrix-rat`, `matrix-rat-engine`, `matrix-rat-web`). For the terminal too: `rat-light`, a popup's Esc can be clicked and a click beside a popup steps back, the re-authenticate form offers Log out, resizing keeps your place. |
+| 1.2.0 | 2026-11-30 | matrix-rat in the browser and on phones at https://tylerstyle.github.io/matrix-rat/ (built from the tag by CI, its checksums published): the same app, keys and themes, as WebAssembly drawn by ratzilla; the session and its encrypted stores stay in the browser; log in by password or by the browser (OAuth); it starts offline, offers each update in a bar, notifies while the page is open, lets one tab hold the session (**Use here** hands it over) and installs as an app; pictures in half blocks, picture avatars. On phones a key bar (Paste, Esc, Tab, Ctrl, Alt, the arrows, the palette), a Send block, typing through the phone's own keyboard, and a grid that follows the keyboard. An archive pages the server without loading the room (5,000 messages in about 4 s on a phone). A Cargo workspace of three packages (`matrix-rat`, `matrix-rat-engine`, `matrix-rat-web`). For the terminal too: `rat-light`, a popup's Esc can be clicked and a click beside a popup steps back, the re-authenticate form offers Log out, resizing keeps your place, help and settings wrap instead of cutting, large photos are decoded scaled down; curve25519-dalek 5.1.0. |
 
 Each release is a tag, a GitHub release with notes, the Nix package in the NUR with a binary
 cache, and (from 0.7.0) archives for x86-64 and ARM64 Linux built by
-`.github/workflows/release-binaries.yml`.
+`.github/workflows/release-binaries.yml`; from 1.2.0 also the browser app on GitHub Pages,
+built from the tag by `.github/workflows/pages.yml`, its `SHA256SUMS` attached to the release.
 
 ## 3. How it is built
 
-About 255,000 lines of Rust with its tests, in a Cargo workspace since 1.2.0: the package
+About 258,000 lines of Rust with its tests, in a Cargo workspace since 1.2.0: the package
 `matrix-rat` at the root is the terminal app (`src/main.rs`, the command line),
 `matrix-rat-engine` in `engine/` the library with everything else, which also builds for the
 browser, and `matrix-rat-web` in `web/` the browser's page around it. Before, one package: a binary crate up to 1.0.3, in 1.1 a library and the binary (945
 unit tests and 43 tests against a real homeserver at 0.7.0; 1034 and 44 at 0.8.0; 1109 and 45
 at 0.9.0; 1113 and 45 at 0.9.1; 1589 and 47 at 1.0.0; 1593 and 47 at 1.0.1 and 1.0.2; 1620 and
-49 at 1.0.3; 1747 and 56 at 1.1.0, besides 13 measurements that are run by hand).
+49 at 1.0.3; 1747 and 56 at 1.1.0; 2059 and 69 at 1.2.0, with 36 tests of the browser
+build's tools; besides 13 measurements that are run by hand).
 
 **Stack.** `matrix-sdk`, `matrix-sdk-ui` and `matrix-sdk-base` 0.20.0 (0.19.1 up to 1.0.3),
 pinned exactly (every minor release breaks APIs); `ratatui` 0.30 on `crossterm` 0.29; `tokio`;
 `ratatui-image` and `image` for pictures; `comrak` for Markdown; `syntect` (pure-Rust matcher)
 for code colours; `nucleo-matcher` for fuzzy search; `toml` and `toml_edit` for the config
 (comments survive a write-back); `zbus` and `notify-rust` for the desktop; `notify` for watching
-theme files; `insta` for snapshots.
+theme files; `insta` for snapshots. In the browser: `ratzilla` (its DOM grid, by git revision),
+`wasm-bindgen` and `web-sys`, the SDK's IndexedDB stores; `jpeg-decoder` decodes large photos
+scaled down in both apps.
 Rust 1.99 or newer.
 
 **The two halves.**
@@ -115,6 +120,7 @@ Rust 1.99 or newer.
 | Worker | `engine/src/matrix/mod.rs` (session loop), `rooms.rs` (timelines), `manage.rs` (rooms and their settings), `spaces.rs`, `left.rs` (rooms left in a session), `session.rs` and `keyring.rs` (login and the store key), `verify.rs`, `devices.rs`, `search.rs`, `notify.rs` |
 | Desktop | `engine/src/notify.rs`, `engine/src/portal.rs` (dark/light), `engine/src/focus.rs` (window focus), `engine/src/clipboard.rs`, `engine/src/editor.rs` |
 | Config, themes, keys | `engine/src/config.rs`, `engine/src/theme.rs`, `themes/`, `contrib/themes/`, `engine/src/keymap.rs` |
+| Browser | `web/src/*.rs` (the page: start, the session lock, the grid's shell, pointer and keys, the field, the key bar, files, notifications, avatars, the viewport, updates), `web/sw.js` (the service worker), `web/index.html`, `web/tools/` (build checks), `web/check/` (the headless check); in the engine `engine/src/platform.rs`, `engine/src/rt.rs`, `engine/src/keybar.rs` and `engine/src/matrix/auth/` (the browser's session, OAuth by redirect) |
 
 ## 4. How the work is done
 
@@ -217,6 +223,11 @@ version). What 1.2.0 was planned as, with the phone tests behind it, is kept in
 - **Reading the shortcode a received custom-emoji reaction carries** (the SDK does not
   expose it).
 - **A numbered decisions file**, should §5 outgrow a table.
+- **Left from the browser's phase 2** ([`WEB-PHASE-2.md`](WEB-PHASE-2.md), "Not in phase 2"):
+  moving the terminal-only code out of the engine; a Nix derivation of the web app; the
+  headless check, and a full browser build with the publish checks, in CI on every push
+  (today they run before each merge and in the Pages workflow); ratzilla's
+  `WebGl2Backend`; deploying Pages from Actions instead of the `gh-pages` branch.
 - **Shared rooms in a person's info on a fresh login** (`matrix-agy`, 2026-11-27): the bounded
   look-up (`collect_shared_rooms`, 12 rooms a time) sorts rooms whose member count is not known
   yet (0) before small known ones, and loads the whole member list of such a room, which may be
@@ -242,7 +253,7 @@ version). What 1.2.0 was planned as, with the phone tests behind it, is kept in
   disagree with each other, and other terminal chat clients do nothing; not pursued.
 - **Looked at and not proposed**: a line-by-line mode for screen readers and pipes
   (valuable, but it wants the state logic free of the terminal, a large restructuring);
-  splitting into several crates, a web demo, a website; bubbles; an encrypted vault (the
+  a website; bubbles; an encrypted vault (the
   SDK's store is already encrypted with a key from the secret store); mosh emoji handling.
 
 ## 7. Known limits and open questions
@@ -271,8 +282,9 @@ version). What 1.2.0 was planned as, with the phone tests behind it, is kept in
   the profile's private folder, who could read the store there anyway. Fixed with 1.1.0:
   matrix-sdk 0.20 takes rusqlite 0.41, whose libsqlite3-sys 0.39.1 bundles SQLite 3.54.1;
   the `deny.toml` entry is gone. The Nix package links the system's SQLite, as before.
-  One more advisory only says "unmaintained" (bincode 1, through syntect); anymap2 left the
-  tree with matrix-sdk 0.20 (it took anymap3).
+  Two more advisories only say "unmaintained" (bincode 1, through syntect; derivative, a
+  proc-macro reached through matrix-sdk-indexeddb in the browser, so only at build time),
+  besides chrono's above; anymap2 left the tree with matrix-sdk 0.20 (it took anymap3).
 - **Loading older messages can panic inside matrix-sdk** (matrix-rust-sdk #5416, "The chunk
   is not found", still open; not named as fixed in 0.20.0): `matrix::paging::backwards`
   makes it a failed load, clears the event caches at most every five minutes, and is the
