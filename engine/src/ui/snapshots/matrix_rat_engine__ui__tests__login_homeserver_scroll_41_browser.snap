@@ -2,13 +2,9 @@
 source: engine/src/ui/mod.rs
 expression: login_web_view
 ---
-" ☰ Rooms B ² D ⁵ O ¹²                   " Hidden by multi-width symbols: [(2, " ")]
-"╭╭ Log in to Matrix ───────────────────╮╮"
-"││                                     ││"
-"││ Homeserver   …rver.example.org:443  ││"
-"││                                     ││"
+" ╭ Log in to Matrix ───────────────────╮ "
+"╭│ Homeserver   …rver.example.org:443  │╮"
 "││ Username     _____________________  ││"
-"││                                     ││"
 "││ Password     _____________________  ││"
 "││                                     ││"
 "││  Log in    Log in with browser      ││"
@@ -16,12 +12,16 @@ expression: login_web_view
 "││ Use the browser login for           ││"
 "││ matrix.org and other servers with   ││"
 "││ single sign-on.                     ││"
+"││                                     ││"
 "││  Paste text                         ││"
 "│╰────────── Tab next · Enter continue ╯│"
-"│  this week 🐀                        ┃│" Hidden by multi-width symbols: [(14, " ")]
 "╰ carol is typing… ─────────────────────╯"
-"Pst  Esc Tab Ctrl Alt  ←   ↑   ↓   →   ☰" Hidden by multi-width symbols: [(40, " ")]
-"╭ 3 Message ────────────────────╮        "
-"│ Type a message…         📎 🙂 │    ➤   " Hidden by multi-width symbols: [(27, " "), (30, " ")]
-"╰───────────────────────────────╯        "
+"                                         "
+"                                         "
+" ☰  Esc Tab Ctrl Alt  ←   ↑   ↓   →  Pst" Hidden by multi-width symbols: [(2, " ")]
+"                                         "
+"                                         "
+"╭ 3 Message ─────────────────────╮       "
+"│ Type a message…          📎 🙂 │   ➤   " Hidden by multi-width symbols: [(28, " "), (31, " ")]
+"╰────────────────────────────────╯       "
 " ● demo data  ☰ rooms       F3 rat-dark " Hidden by multi-width symbols: [(15, " ")]

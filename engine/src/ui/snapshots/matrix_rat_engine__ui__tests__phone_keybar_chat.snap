@@ -4,21 +4,21 @@ expression: "render(&mut app, 40, 20)"
 ---
 " ☰ Rooms B ² D ⁵ O ¹²                  " Hidden by multi-width symbols: [(2, " ")]
 "╭ 2 #rust ─────────────────────────────╮"
-"│                                     ││"
-"│● alice  09:15                       ││"
-"│  ┃ carol: Morning! Is the sliding s…││"
-"│  No, it is native in the homeserver ││"
 "│  now.                               ││"
 "│                                     ││"
 "│● you  09:20                         ││"
-"│  Good to know, thanks. (edited)     ┃│"
-"│                                     ┃│"
-"│● dave  10:02                        ┃│"
+"│  Good to know, thanks. (edited)     ││"
+"│                                     ││"
+"│● dave  10:02                        ││"
 "│  Shipping a TUI client on top of it ┃│"
 "│  this week 🐀                       ┃│" Hidden by multi-width symbols: [(14, " ")]
 "╰ carol is typing… ────────────────────╯"
-"Pst  Esc Tab Ctrl Alt  ←   ↑   ↓   →  ☰" Hidden by multi-width symbols: [(39, " ")]
-"╭ 3 Message ───────────────────╮        "
-"│ Type a message…        📎 🙂 │    ➤   " Hidden by multi-width symbols: [(26, " "), (29, " ")]
-"╰──────────────────────────────╯        "
+"                                        "
+"                                        "
+"☰ Esc Tab Ctrl Alt  ←   ↑   ↓   →   Pst" Hidden by multi-width symbols: [(1, " ")]
+"                                        "
+"                                        "
+"╭ 3 Message ────────────────────╮       "
+"│ Type a message…         📎 🙂 │   ➤   " Hidden by multi-width symbols: [(27, " "), (30, " ")]
+"╰───────────────────────────────╯       "
 " ● demo data  ☰ rooms      F3 rat-dark " Hidden by multi-width symbols: [(15, " ")]

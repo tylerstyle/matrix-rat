@@ -4,24 +4,24 @@ expression: view
 ---
 " ☰ Rooms B ² D ⁵ O ¹²                   " Hidden by multi-width symbols: [(2, " ")]
 "╭ 2 #rust ──────────────────────────────╮"
-"│  still needed?                       ││"
-"│                                      ││"
-"│● alice  09:15                        ││"
-"│  ┃ carol: Morning! Is the sliding sy…││"
 "│  No, it is native in the homeserver  ││"
 "│  now.                                ││"
 "│                                      ││"
 "│● you  09:20                          ││"
-"│  Good to know, thanks. (edited)      ┃│"
-"│                                      ┃│"
+"│  Good to know, thanks. (edited)      ││"
+"│                                      ││"
 "│● dave  10:02                         ┃│"
 "│  Shipping a TUI client on top of it  ┃│"
 "│  this week 🐀                        ┃│" Hidden by multi-width symbols: [(14, " ")]
 "╰ carol is typing… ─────────────────────╯"
-"Pst  Esc Tab Ctrl Alt  ←   ↑   ↓   →   ☰" Hidden by multi-width symbols: [(40, " ")]
-"╭ 3 Message ────────────────────╮        "
-"│ Line one                📎 🙂 │        " Hidden by multi-width symbols: [(27, " "), (30, " ")]
-"│ Line two                      │        "
-"│ Line three                    │    ➤   "
-"╰───────────────────────────────╯        "
+"                                         "
+"                                         "
+" ☰  Esc Tab Ctrl Alt  ←   ↑   ↓   →  Pst" Hidden by multi-width symbols: [(2, " ")]
+"                                         "
+"                                         "
+"╭ 3 Message ─────────────────────╮       "
+"│ Line one                 📎 🙂 │       " Hidden by multi-width symbols: [(28, " "), (31, " ")]
+"│ Line two                       │       "
+"│ Line three                     │   ➤   "
+"╰────────────────────────────────╯       "
 " ● demo data  ☰ rooms       F3 rat-dark " Hidden by multi-width symbols: [(15, " ")]

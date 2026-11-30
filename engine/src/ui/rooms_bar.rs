@@ -35,22 +35,16 @@ const MESSAGE_ROWS: u16 = 3;
 
 /// How many lines the bar takes from the chat area: one, or none where it is not
 /// shown (the setting is off, the room list is in view, or the window is too low).
-pub fn height(
-    app: &App,
-    one_pane: bool,
-    chat: Rect,
-    show_keybar: bool,
-    keybar_in_chat: bool,
-) -> u16 {
+pub fn height(app: &App, one_pane: bool, chat: Rect, show_keybar: bool, keybar_band_h: u16) -> u16 {
     if !app.rooms_bar || !one_pane || chat.width == 0 {
         return 0;
     }
     // Under the bar: the messages in their frame of two lines, the composer measured at
-    // its actual box width (narrower beside the phone Send block), and the key bar row
-    // when it sits inside `chat`.
+    // its actual box width (narrower beside the phone Send block), and the key bar band
+    // (including any top/bottom inert margin rows) when it sits inside `chat`.
     let box_w = super::composer::box_width(chat.width, show_keybar);
     let needed = super::composer::height(app, box_w)
-        .saturating_add(u16::from(keybar_in_chat))
+        .saturating_add(keybar_band_h)
         .saturating_add(2)
         .saturating_add(MESSAGE_ROWS);
     u16::from(chat.height > needed)
@@ -883,7 +877,7 @@ mod tests {
         app.set_platform(crate::platform::Platform::Browser);
         app.set_key_bar(true);
         // At 41 cols, full width has text_width = 41 - 10 = 31 cols, while phone box_width
-        // (beside the 7-col Send block + 1-col gap) is 33 cols -> text_width = 23 cols.
+        // (beside the 6-col Send block + 1-col gap) is 34 cols -> text_width = 24 cols.
         // A 28-char draft fits on 1 line at full width (composer height 3) but wraps to 2
         // lines at phone box_width (composer height 4).
         app.composer.set_text("hello world this wraps onbox");
@@ -894,7 +888,7 @@ mod tests {
         assert_eq!(phone_h, 4);
 
         // Total screen height 11 -> main_h = 10 (after 1-row status):
-        // With composer=4 + keybar=1 + timeline borders=2 + MESSAGE_ROWS=3 -> needed = 10.
+        // With composer=4 + 1-row fallback keybar=1 + timeline borders=2 + MESSAGE_ROWS=3 -> needed = 10.
         // So at height 11 the rooms bar must hide (keeping 3 message rows); at height 12 it shows.
         assert!(
             !top(&mut app, 41, 11, 1).contains(ICON),
@@ -903,6 +897,23 @@ mod tests {
         assert!(
             top(&mut app, 41, 12, 1).contains(ICON),
             "rooms bar shows once a row is spare above the 3 message rows"
+        );
+        // At height 23 (main_h = 22) with full 5-row keybar band (1 top + 3 keybar + 1 bot):
+        // needed = 4 + 5 + 2 + 3 = 14 < 22 -> rooms bar shows!
+        assert!(
+            top(&mut app, 41, 23, 1).contains(ICON),
+            "rooms bar must show at 41x23 with 5-row keybar band and wrapped draft"
+        );
+        // Directly check `height()` accounts for `keybar_band_h = 5`: needed = 4 + 5 + 5 = 14.
+        assert_eq!(
+            height(&app, true, Rect::new(0, 0, 41, 14), true, 5),
+            0,
+            "rooms_bar::height must hide when chat.height == needed (14)"
+        );
+        assert_eq!(
+            height(&app, true, Rect::new(0, 0, 41, 15), true, 5),
+            1,
+            "rooms_bar::height must show when chat.height > needed (15 > 14)"
         );
     }
 }

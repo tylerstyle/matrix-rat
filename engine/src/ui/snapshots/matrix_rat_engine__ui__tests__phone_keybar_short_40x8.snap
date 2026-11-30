@@ -2,11 +2,11 @@
 source: engine/src/ui/mod.rs
 expression: "render(&mut app, 40, 8)"
 ---
-"╭ 3 Message ───────────────────╮        "
-"│ line 1                 📎 🙂 │        " Hidden by multi-width symbols: [(26, " "), (29, " ")]
-"│ line 2                       │        "
-"│ line 3                       │        "
-"│ line 4                       │    ➤   "
-"╰──────────────────────────────╯        "
-"Pst  Esc Tab Ctrl Alt  ←   ↑   ↓   →  ☰" Hidden by multi-width symbols: [(39, " ")]
+"╭ 3 Message ────────────────────╮       "
+"│ line 1                  📎 🙂 │       " Hidden by multi-width symbols: [(27, " "), (30, " ")]
+"│ line 2                        │       "
+"│ line 3                        │       "
+"│ line 4                        │   ➤   "
+"╰───────────────────────────────╯       "
+"☰ Esc Tab Ctrl Alt  ←   ↑   ↓   →   Pst" Hidden by multi-width symbols: [(1, " ")]
 " ● demo data  ☰ rooms      F3 rat-dark " Hidden by multi-width symbols: [(15, " ")]

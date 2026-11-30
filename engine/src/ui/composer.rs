@@ -14,8 +14,8 @@ const MAX_TEXT_ROWS: usize = 6;
 /// Glyph drawn centred in the phone Send block beside the message box (`U+27A4`, native
 /// 1-cell advance in the bundled DejaVu Sans Mono regular and bold fonts).
 pub const SEND_GLYPH: &str = "➤";
-/// Width of the phone Send block at `>= 36` columns.
-pub const SEND_BLOCK_WIDE: u16 = 7;
+/// Width of the phone Send block at `>= 36` columns (`6×3` cells = `54.1 × 54.0 px` square).
+pub const SEND_BLOCK_WIDE: u16 = 6;
 /// Width of the phone Send block below `36` columns (never smaller).
 pub const SEND_BLOCK_NARROW: u16 = 5;
 /// Height of the phone Send block (matches a 1-row message box incl. borders; stays 3 rows
@@ -756,5 +756,25 @@ mod tests {
                 .contains(Modifier::REVERSED | Modifier::DIM)
         );
         assert!(!nc_dis.add_modifier.contains(Modifier::BOLD));
+    }
+
+    #[test]
+    fn send_block_is_6x3_at_36_plus_and_5x3_below_36() {
+        assert_eq!(SEND_BLOCK_WIDE, 6);
+        assert_eq!(SEND_BLOCK_NARROW, 5);
+        assert_eq!(SEND_BLOCK_HEIGHT, 3);
+
+        let (box41, send41) = split_send_block(Rect::new(0, 10, 41, 3), true);
+        assert_eq!(box41, Rect::new(0, 10, 34, 3));
+        assert_eq!(send41, Some(Rect::new(35, 10, 6, 3)));
+        assert_eq!(box_width(41, true), 34);
+
+        let (box36, send36) = split_send_block(Rect::new(0, 10, 36, 3), true);
+        assert_eq!(box36, Rect::new(0, 10, 29, 3));
+        assert_eq!(send36, Some(Rect::new(30, 10, 6, 3)));
+
+        let (box35, send35) = split_send_block(Rect::new(0, 10, 35, 3), true);
+        assert_eq!(box35, Rect::new(0, 10, 29, 3));
+        assert_eq!(send35, Some(Rect::new(30, 10, 5, 3)));
     }
 }

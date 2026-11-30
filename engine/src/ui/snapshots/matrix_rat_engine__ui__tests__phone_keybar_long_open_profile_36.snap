@@ -2,9 +2,7 @@
 source: engine/src/ui/mod.rs
 expression: "render(&mut app, 36, 20)"
 ---
-"╭ 1 Rooms ────────────────────── + ╮"
-"│ type to filter…                  │"
-"│╭ Start a direct chat ───────────╮│"
+"╭╭ Start a direct chat ───────────╮╮"
 "││ Search by name or enter a user ││"
 "││ ID like @name:server. Any      ││"
 "││ existing chat is opened.       ││"
@@ -18,7 +16,9 @@ expression: "render(&mut app, 36, 20)"
 "││                                ││"
 "││                                ││"
 "│╰─── ↑↓ pick · Enter · Esc close ╯│"
-"│                                  │"
 "╰──────────────────────────────────╯"
-"Pst Esc Tab Ctrl Alt  ←  ↑  ↓  →   ≡"
+"                                    "
+"                                    "
+"☰ Esc Tab Ctrl Alt  ←  ↑  ↓  →  Pst" Hidden by multi-width symbols: [(1, " ")]
+"                                    "
 " ● demo data  ↑↓ move   F3 rat-dark "
