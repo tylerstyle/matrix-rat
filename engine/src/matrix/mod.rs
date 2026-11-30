@@ -74,7 +74,7 @@ pub use keywords::{KeywordsCmd, KeywordsEvent, MAX_KEYWORDS, shown_keywords};
 pub use manage::RoomSettingsPower;
 pub use manage::{
     Change, ManageCmd, ManageEvent, MemberRole, NotifyLevel, RoomDetails, RoomHistory,
-    RoomJoinRule, RoomKnockRequest, RoomMember, RoomPermissions,
+    RoomJoinRule, RoomKnockRequest, RoomMember, RoomPermissions, RoomRetention,
 };
 pub use notify::Notice;
 // For `crate::logsafe` too.
@@ -2217,7 +2217,15 @@ impl Worker {
             verifier.caught_up();
         }
         // Kept alive for the session: it follows the space hierarchy by itself.
-        let space_service = matrix_sdk_ui::spaces::SpaceService::new(client.clone()).await;
+        #[cfg_attr(
+            target_family = "wasm",
+            expect(
+                clippy::arc_with_non_send_sync,
+                reason = "the browser runs on one thread; SpaceService holds JS handles that are not Send, while natively the Arc is shared between tasks"
+            )
+        )]
+        let space_service =
+            std::sync::Arc::new(matrix_sdk_ui::spaces::SpaceService::new(client.clone()).await);
         let (mut space_filters, space_changes) = space_service.subscribe_to_space_filters().await;
         pin_mut!(space_changes);
         self.emit(MatrixEvent::Spaces(
@@ -2250,6 +2258,7 @@ impl Worker {
             left.clone(),
             notification_settings.clone(),
             relist.clone(),
+            space_service.clone(),
         );
         let mut devices = devices::Devices::new(client.clone(), self.events.clone());
         #[cfg(not(target_family = "wasm"))]
@@ -2341,6 +2350,10 @@ impl Worker {
                 client,
                 &manager.refresh_signal(),
             ),
+            watch_room_state::<matrix_sdk::ruma::events::room::retention::SyncRoomRetentionEvent>(
+                client,
+                &manager.refresh_signal(),
+            ),
         ];
         // What a command started and left running here (a recovery, a report): it
         // holds the client, so it ends with the session.
@@ -2359,6 +2372,7 @@ impl Worker {
                     self.emit(MatrixEvent::Spaces(
                         spaces::summarize(client, &space_filters, left).await,
                     ));
+                    manage::bump_watched(&manager.refresh_signal());
                 }
                 () = spaces_poke.notified() => {
                     self.emit(MatrixEvent::Spaces(

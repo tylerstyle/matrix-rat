@@ -27,6 +27,7 @@ use matrix_sdk::ruma::{
 use matrix_sdk::{
     Client, NotificationSettingsError, Room, RoomMemberships, RoomState, SendOutsideWasm,
 };
+use matrix_sdk_ui::spaces::SpaceService;
 use tokio::sync::{Notify, mpsc::UnboundedSender, watch};
 
 use super::MatrixEvent;
@@ -744,6 +745,19 @@ impl RoomPermissions {
     }
 }
 
+/// Effective message retention limits for a room (MSC1763).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RoomRetention {
+    pub min_lifetime: Option<Duration>,
+    pub max_lifetime: Option<Duration>,
+}
+
+impl RoomRetention {
+    pub fn is_empty(self) -> bool {
+        self.min_lifetime.is_none() && self.max_lifetime.is_none()
+    }
+}
+
 /// Everything the room info view shows. All text is safe to put on the screen.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct RoomDetails {
@@ -790,19 +804,25 @@ pub struct RoomDetails {
     pub members_partial: bool,
     /// Why the list could not be brought up to date; what is shown is the last known.
     pub members_error: Option<String>,
+    /// Sanitized joined ancestor space display names, nearest first, deduplicated.
+    pub in_spaces: Vec<String>,
+    /// Effective message retention limits, if set and supported by the server.
+    pub retention: Option<RoomRetention>,
     /// For a space: the rooms in it. `None` for every other room.
     pub space: Option<SpaceDetails>,
 }
 
-/// Counts only: names and topics do not belong in a log.
+/// Counts and durations only: names, topics, and IDs do not belong in a log.
 impl std::fmt::Debug for RoomDetails {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "RoomDetails({} members, {} knocks, {} local_aliases, avatar: {}, loading: {}, space: {:?})",
+            "RoomDetails({} members, {} knocks, {} local_aliases, {} spaces, retention: {:?}, avatar: {}, loading: {}, space: {:?})",
             self.members.len(),
             self.knock_requests.len(),
             self.local_aliases.len(),
+            self.in_spaces.len(),
+            self.retention,
             self.avatar_url.is_some(),
             self.members_loading,
             self.space
@@ -826,6 +846,8 @@ pub struct Manager {
     notify: NotificationSettings,
     /// Has the session make the room list again.
     relist: Arc<Notify>,
+    /// Tracks the session's space hierarchy for joined ancestor lookup.
+    space_service: Arc<SpaceService>,
     /// The commands still running (see `handle`). They hold the session's client: given
     /// up with the session (see `stop`).
     tasks: rt::JoinSet<()>,
@@ -900,6 +922,7 @@ impl Manager {
         left: super::left::LeftRooms,
         notify: NotificationSettings,
         relist: Arc<Notify>,
+        space_service: Arc<SpaceService>,
     ) -> Self {
         Self {
             client,
@@ -912,6 +935,7 @@ impl Manager {
             left,
             notify,
             relist,
+            space_service,
             tasks: rt::JoinSet::new(),
         }
     }
@@ -1068,6 +1092,7 @@ impl Manager {
                     own_room_names,
                     self.notify.clone(),
                     self.left.clone(),
+                    self.space_service.clone(),
                 )));
             }
             ManageCmd::StopInfo => self.stop_info(),
@@ -2647,8 +2672,64 @@ fn plan(
     }
 }
 
+async fn joined_ancestor_space_names(
+    client: &Client,
+    space_service: &SpaceService,
+    room_id: &RoomId,
+    left: &super::left::LeftRooms,
+) -> Vec<String> {
+    let Ok(ancestors) = rt::timeout(
+        Duration::from_secs(5),
+        space_service.joined_ancestors_of(room_id),
+    )
+    .await
+    else {
+        return Vec::new();
+    };
+    let mut names = Vec::new();
+    for ancestor_id in ancestors {
+        if ancestor_id == room_id {
+            continue;
+        }
+        let Some(space) = client.get_room(&ancestor_id) else {
+            continue;
+        };
+        if space.state() != RoomState::Joined || left.gone(&space) {
+            continue;
+        }
+        let raw = match space.cached_display_name() {
+            Some(name) => name.to_string(),
+            None => space
+                .display_name()
+                .await
+                .map(|name| name.to_string())
+                .unwrap_or_else(|_| ancestor_id.to_string()),
+        };
+        let name = sanitize_line(raw.trim());
+        if crate::text::is_blank(&name) || names.contains(&name) {
+            continue;
+        }
+        names.push(name);
+    }
+    names
+}
+
+async fn fetch_effective_retention(room: &Room) -> Option<RoomRetention> {
+    let Ok(Ok(Some(content))) =
+        rt::timeout(Duration::from_secs(10), room.effective_retention(true)).await
+    else {
+        return None;
+    };
+    let retention = RoomRetention {
+        min_lifetime: content.min_lifetime(),
+        max_lifetime: content.max_lifetime(),
+    };
+    (!retention.is_empty()).then_some(retention)
+}
+
 /// Sends the room's details: at once from what is known here, again when the member
 /// list had to be asked for, and then whenever something that is shown changes.
+#[allow(clippy::too_many_arguments)]
 async fn watch(
     client: Client,
     room_id: String,
@@ -2657,6 +2738,7 @@ async fn watch(
     own_room_names: super::people::OwnRoomNames,
     notify_settings: NotificationSettings,
     left: super::left::LeftRooms,
+    space_service: Arc<SpaceService>,
 ) {
     let emit = |result: Result<RoomDetails, String>| {
         events
@@ -2689,6 +2771,9 @@ async fn watch(
     let mut local_aliases_error: Option<String> = None;
     let mut local_aliases_loaded = false;
     let mut force_aliases = false;
+    let mut retention: Option<RoomRetention> = None;
+    let mut retention_loaded = false;
+    let mut force_retention = false;
     // For a space: the names the server gave for its rooms that this client is not in.
     let mut space_names = super::spaces::Named::new();
     let mut space_names_loaded = false;
@@ -2698,6 +2783,7 @@ async fn watch(
             force_refresh = true;
             force_aliases = true;
             force_knocks = true;
+            force_retention = true;
             force_space_names = true;
         }
         refresh.borrow_and_update();
@@ -2728,6 +2814,9 @@ async fn watch(
             local_aliases_error = None;
             local_aliases_loaded = false;
             force_aliases = false;
+            retention = None;
+            retention_loaded = false;
+            force_retention = false;
         }
         // Our name in the room, looked at once for all that is sent this time round: the
         // details and our entry in the member list say the same of us, even when a member
@@ -2744,6 +2833,11 @@ async fn watch(
         .await;
         current.local_aliases = local_aliases.clone();
         current.local_aliases_error = local_aliases_error.clone();
+        if joined {
+            current.in_spaces =
+                joined_ancestor_space_names(&client, &space_service, room.room_id(), &left).await;
+        }
+        current.retention = retention;
         if joined && room.is_space() {
             current.space =
                 Some(super::spaces::space_details(&client, &room, &space_names, &left).await);
@@ -2805,6 +2899,7 @@ async fn watch(
         let ask = current.members_loading;
         let ask_knocks = joined && !ask && (!knocks_loaded || force_knocks);
         let ask_aliases = joined && (!local_aliases_loaded || force_aliases);
+        let ask_retention = joined && (!retention_loaded || force_retention);
         // Only when a room of the space has no name: asking costs a request.
         let ask_space_names = (!space_names_loaded || force_space_names)
             && current
@@ -2813,11 +2908,12 @@ async fn watch(
                 .is_some_and(super::spaces::names_missing);
         force_knocks = false;
         force_aliases = false;
+        force_retention = false;
         force_space_names = false;
         if sent.differs(&current, &list.shown) && !emit(Ok(sent.take(&current, &list.shown))) {
             return;
         }
-        if ask || ask_knocks || ask_aliases || ask_space_names {
+        if ask || ask_knocks || ask_aliases || ask_retention || ask_space_names {
             if ask {
                 list.asked = Some(Instant::now());
                 match server_members(&client, &room).await {
@@ -2863,13 +2959,18 @@ async fn watch(
                 current.local_aliases = local_aliases.clone();
                 current.local_aliases_error = local_aliases_error.clone();
             }
+            if ask_retention {
+                retention_loaded = true;
+                retention = fetch_effective_retention(&room).await;
+                current.retention = retention;
+            }
             if ask_space_names {
                 space_names_loaded = true;
                 space_names = super::spaces::hierarchy_names(&client, &room).await;
                 current.space =
                     Some(super::spaces::space_details(&client, &room, &space_names, &left).await);
             }
-            if !emit(Ok(sent.take(&current, &list.shown))) {
+            if sent.differs(&current, &list.shown) && !emit(Ok(sent.take(&current, &list.shown))) {
                 return;
             }
         }
@@ -2889,6 +2990,7 @@ async fn watch(
                 force_refresh = true;
                 force_aliases = true;
                 force_knocks = true;
+                force_retention = true;
                 force_space_names = true;
                 false
             }
@@ -2940,6 +3042,7 @@ mod tests {
     async fn commands_left_running_end_with_the_session() {
         let client = Server::default().client().await;
         let settings = client.notification_settings().await;
+        let space_service = Arc::new(SpaceService::new(client.clone()).await);
         let (events, _received) = tokio::sync::mpsc::unbounded_channel();
         let mut manager = Manager::new(
             client,
@@ -2950,6 +3053,7 @@ mod tests {
             LeftRooms::default(),
             settings,
             Arc::new(Notify::new()),
+            space_service,
         );
         let (held, released) = tokio::sync::oneshot::channel::<()>();
         manager.spawn_task(async move {
@@ -3018,6 +3122,7 @@ mod tests {
         .client()
         .await;
         let settings = client.notification_settings().await;
+        let space_service = Arc::new(SpaceService::new(client.clone()).await);
         let relist = Arc::new(Notify::new());
         let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
         let mut manager = Manager::new(
@@ -3029,6 +3134,7 @@ mod tests {
             LeftRooms::default(),
             settings.clone(),
             relist.clone(),
+            space_service,
         );
         manager.handle(ManageCmd::SetNotify {
             room_id: room.to_string(),
@@ -3100,6 +3206,7 @@ mod tests {
         .client()
         .await;
         let settings = client.notification_settings().await;
+        let space_service = Arc::new(SpaceService::new(client.clone()).await);
         let left = LeftRooms::default();
         left.mark(gone);
         left.mark(asked);
@@ -3113,6 +3220,7 @@ mod tests {
             left,
             settings,
             Arc::new(Notify::new()),
+            space_service,
         );
         let mut info = async |room: &RoomId| {
             manager.handle(ManageCmd::Info {
@@ -3173,6 +3281,7 @@ mod tests {
         .await;
         let client = fake::client(&server).await;
         let settings = client.notification_settings().await;
+        let space_service = Arc::new(SpaceService::new(client.clone()).await);
         let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
         let (_refresh, changes) = watch::channel(0u64);
         tokio::time::timeout(
@@ -3185,6 +3294,7 @@ mod tests {
                 Default::default(),
                 settings,
                 LeftRooms::default(),
+                space_service,
             ),
         )
         .await
@@ -3241,6 +3351,7 @@ mod tests {
         .await;
         let client = fake::client(&server).await;
         let settings = client.notification_settings().await;
+        let space_service = Arc::new(SpaceService::new(client.clone()).await);
         for room_id in [ASKED, NEW] {
             // Joined as `ManageCmd::Join` joins, and no sync since.
             assert_eq!(
@@ -3265,6 +3376,7 @@ mod tests {
                 Default::default(),
                 settings.clone(),
                 LeftRooms::default(),
+                space_service.clone(),
             ));
             let details = tokio::time::timeout(
                 Duration::from_secs(10),
@@ -3297,6 +3409,7 @@ mod tests {
         .await;
         let client = fake::client(&server).await;
         let settings = client.notification_settings().await;
+        let space_service = Arc::new(SpaceService::new(client.clone()).await);
         let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
         let (_refresh, changes) = watch::channel(0u64);
         let left = LeftRooms::default();
@@ -3311,6 +3424,7 @@ mod tests {
                 Default::default(),
                 settings,
                 left,
+                space_service,
             ),
         )
         .await
@@ -4546,6 +4660,14 @@ mod tests {
             alt_aliases: vec!["#secret-alt:example.org".into()],
             local_aliases: vec!["#secret-local:example.org".into()],
             own_homeserver: Some("secret-hs.org".into()),
+            in_spaces: vec![
+                "SecretParentSpace".into(),
+                "!secret_space:example.org".into(),
+            ],
+            retention: Some(RoomRetention {
+                min_lifetime: Some(Duration::from_secs(3600)),
+                max_lifetime: Some(Duration::from_secs(86400)),
+            }),
             ..RoomDetails::default()
         };
         let cmds_dbg = format!("{cmds:?}");
@@ -4567,12 +4689,30 @@ mod tests {
             "SecretTopic",
             "secret-mxc",
             "secret-hs",
+            "SecretParentSpace",
+            "!secret_space:example.org",
         ] {
             assert!(
                 !details_dbg.contains(secret),
                 "{secret} leaked in {details_dbg}"
             );
         }
+        assert!(details_dbg.contains("2 spaces"), "{details_dbg}");
+        assert!(details_dbg.contains("retention: Some("), "{details_dbg}");
+        assert!(
+            RoomRetention {
+                min_lifetime: None,
+                max_lifetime: None,
+            }
+            .is_empty()
+        );
+        assert!(
+            !RoomRetention {
+                min_lifetime: Some(Duration::from_secs(1)),
+                max_lifetime: None,
+            }
+            .is_empty()
+        );
     }
 
     #[test]
@@ -5082,6 +5222,146 @@ mod tests {
 
             let after = info(&mut alice.events, &room_id, |d| d.encrypted == Some(true)).await;
             assert_eq!(after.encrypted, Some(true));
+        })
+        .catch_unwind()
+        .await;
+
+        alice.cleanup(&cleanup_rooms).await;
+        if let Err(payload) = outcome {
+            std::panic::resume_unwind(payload);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn joined_ancestor_space_names_orders_dedups_and_skips_left() {
+        use super::super::spaces::fake;
+        use serde_json::json;
+
+        const TOP: &str = "!top:localhost";
+        const NEAR: &str = "!near:localhost";
+        const DUP: &str = "!dup:localhost";
+        const LEFT: &str = "!left:localhost";
+        const CHILD: &str = "!child:localhost";
+
+        let server = fake::Server::start(json!({
+            "join": {
+                TOP: fake::joined(true, vec![
+                    fake::state("m.room.name", "", json!({ "name": "Top Org" })),
+                    fake::state("m.space.child", NEAR, json!({ "via": ["localhost"] })),
+                ]),
+                NEAR: fake::joined(true, vec![
+                    fake::state("m.room.name", "", json!({ "name": "Team Room\u{0007}" })),
+                    fake::state("m.space.child", CHILD, json!({ "via": ["localhost"] })),
+                ]),
+                DUP: fake::joined(true, vec![
+                    fake::state("m.room.name", "", json!({ "name": "Team Room" })),
+                    fake::state("m.space.child", CHILD, json!({ "via": ["localhost"] })),
+                ]),
+                LEFT: fake::joined(true, vec![
+                    fake::state("m.room.name", "", json!({ "name": "Left Space" })),
+                    fake::state("m.space.child", CHILD, json!({ "via": ["localhost"] })),
+                ]),
+                CHILD: fake::joined(false, vec![]),
+            }
+        }))
+        .await;
+        let client = fake::client(&server).await;
+        let space_service = SpaceService::new(client.clone()).await;
+        let left = LeftRooms::default();
+        left.mark(room_id!("!left:localhost"));
+
+        let names = joined_ancestor_space_names(
+            &client,
+            &space_service,
+            room_id!("!child:localhost"),
+            &left,
+        )
+        .await;
+        // Direct parent "Team Room" appears before ancestor "Top Org", duplicate
+        // "Team Room" is collapsed, and the space marked left is omitted.
+        assert_eq!(names, vec!["Team Room", "Top Org"]);
+    }
+
+    /// End-to-end check against a local homeserver (`MATRIX_RAT_TEST_USER` +
+    /// `MATRIX_RAT_TEST_PASSWORD`): create a space and a child room, link the room
+    /// under the space, and verify `ManageCmd::Info` reports the space in
+    /// `RoomDetails.in_spaces`.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs a local homeserver"]
+    async fn room_info_reports_joined_ancestor_spaces() {
+        use std::panic::AssertUnwindSafe;
+
+        use futures::FutureExt;
+
+        let (hs, alice_user, alice_pass, _, _) = test_server_and_accounts();
+        let mut alice = ServerWorker::login("spaces-alice", &hs, &alice_user, &alice_pass).await;
+        let mut cleanup_rooms = Vec::new();
+
+        let outcome = AssertUnwindSafe(async {
+            let tag = std::process::id();
+            let space_name = format!("matrix-rat info space {tag}");
+            alice.manage(ManageCmd::CreateSpace {
+                request: 1,
+                name: space_name.clone(),
+                topic: None,
+                alias: None,
+            });
+            let space_id = loop {
+                if let ManageEvent::SpaceCreated { request: 1, result } =
+                    next_manage(&mut alice.events).await
+                {
+                    break result.expect("create space");
+                }
+            };
+            cleanup_rooms.push(space_id.clone());
+
+            // Wait until the sync brings the newly created space into the local store
+            // so `EditSpace` sees `is_space() == true` and `RoomState::Joined`.
+            alice.manage(ManageCmd::Info {
+                room_id: space_id.clone(),
+            });
+            info(&mut alice.events, &space_id, |d| {
+                d.space.is_some() && d.joined == 1
+            })
+            .await;
+
+            alice.manage(ManageCmd::Create {
+                request: 2,
+                name: format!("matrix-rat info child {tag}"),
+                topic: None,
+                alias: None,
+                encrypted: false,
+            });
+            let child_id = opened(&mut alice.events).await.unwrap();
+            cleanup_rooms.push(child_id.clone());
+
+            alice.manage(ManageCmd::Info {
+                room_id: child_id.clone(),
+            });
+            let initial = info(&mut alice.events, &child_id, |d| d.joined == 1).await;
+            assert!(initial.in_spaces.is_empty(), "{:?}", initial.in_spaces);
+
+            alice.manage(ManageCmd::EditSpace {
+                request: 3,
+                space_id: space_id.clone(),
+                child_id: child_id.clone(),
+                edit: SpaceEdit::Add,
+            });
+            loop {
+                if let ManageEvent::SpaceEdited {
+                    request: 3, result, ..
+                } = next_manage(&mut alice.events).await
+                {
+                    result.expect("add child to space");
+                    break;
+                }
+            }
+
+            let linked = info(&mut alice.events, &child_id, |d| {
+                d.in_spaces.iter().any(|s| s == &space_name)
+            })
+            .await;
+            assert_eq!(linked.in_spaces, vec![space_name]);
         })
         .catch_unwind()
         .await;
