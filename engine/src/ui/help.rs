@@ -14,51 +14,88 @@ const MOUSE_HINT: &str =
     "Mouse: click to focus · right click for a menu · wheel scrolls · drag the room list's edge";
 const KEYBAR_HINT: &str = "Ctrl/Alt: tap = next key, hold = lock, tap = release";
 
-/// The heading and the bindings of one context.
-fn section(
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RowKind {
+    Heading,
+    Blank,
+    BindingStart,
+    BindingCont,
+}
+
+/// The heading and the bindings of one context. When `max_width` is given, descriptions
+/// that exceed the column wrap onto indented continuation lines (like `wrap_choice`) so
+/// nothing is cut at narrow widths.
+fn section_rows(
     theme: &Theme,
     keymap: &Keymap,
     context: Context,
     platform: Platform,
-) -> Vec<Line<'static>> {
-    let mut lines = vec![Line::from(Span::styled(
-        context.title(),
-        theme.style(Role::SidebarSection),
-    ))];
+    max_width: Option<usize>,
+) -> Vec<(RowKind, Line<'static>)> {
+    let mut lines = vec![(
+        RowKind::Heading,
+        Line::from(Span::styled(
+            context.title(),
+            theme.style(Role::SidebarSection),
+        )),
+    )];
     for binding in keymap
         .bindings()
         .iter()
         .filter(|b| b.context == context && b.action.available_on(platform))
     {
-        lines.push(Line::from(vec![
-            Span::styled(
-                format!(" {:<11} ", binding.label),
-                theme.style(Role::StatusKey),
-            ),
-            Span::raw(binding.description),
-        ]));
+        let label = format!(" {:<11} ", binding.label);
+        if let Some(max_w) = max_width {
+            for (idx, (prefix, part)) in super::wrap_choice(&label, binding.description, max_w)
+                .into_iter()
+                .enumerate()
+            {
+                if idx == 0 {
+                    lines.push((
+                        RowKind::BindingStart,
+                        Line::from(vec![
+                            Span::styled(prefix, theme.style(Role::StatusKey)),
+                            Span::raw(part),
+                        ]),
+                    ));
+                } else {
+                    lines.push((
+                        RowKind::BindingCont,
+                        Line::from(vec![Span::raw(prefix), Span::raw(part)]),
+                    ));
+                }
+            }
+        } else {
+            lines.push((
+                RowKind::BindingStart,
+                Line::from(vec![
+                    Span::styled(label, theme.style(Role::StatusKey)),
+                    Span::raw(binding.description),
+                ]),
+            ));
+        }
     }
     lines
 }
 
 /// Lays the sections out in `columns` columns of about the same length, so that the
 /// overlay is as low as it can be. `spaced` puts a blank line between sections. A
-/// section that runs on into the next column gets its heading again there, and a
-/// heading never ends up alone at the bottom of a column.
+/// section that runs on into the next column gets its heading again there, a heading
+/// never ends up alone at the bottom of a column, and a wrapped binding is never split
+/// across columns.
 fn flow(
     theme: &Theme,
-    sections: &[(Context, Vec<Line<'static>>)],
+    sections: &[(Context, Vec<(RowKind, Line<'static>)>)],
     columns: usize,
     spaced: bool,
 ) -> Vec<Vec<Line<'static>>> {
-    // Every line with what it is ('h' heading, 'b' blank, ' ' binding) and its section.
-    let mut flat: Vec<(char, Context, Line<'static>)> = Vec::new();
+    let mut flat: Vec<(RowKind, Context, Line<'static>)> = Vec::new();
     for (context, section) in sections {
         if spaced && !flat.is_empty() {
-            flat.push(('b', *context, Line::default()));
+            flat.push((RowKind::Blank, *context, Line::default()));
         }
-        for (n, line) in section.iter().enumerate() {
-            flat.push((if n == 0 { 'h' } else { ' ' }, *context, line.clone()));
+        for (kind, line) in section {
+            flat.push((*kind, *context, line.clone()));
         }
     }
     let columns = columns.max(1);
@@ -66,7 +103,7 @@ fn flow(
     let mut rest = flat.as_slice();
     for column in 0..columns {
         let mut lines: Vec<Line> = Vec::new();
-        if let Some((' ', context, _)) = rest.first() {
+        if let Some((RowKind::BindingStart | RowKind::BindingCont, context, _)) = rest.first() {
             lines.push(Line::from(Span::styled(
                 format!("{} (continued)", context.title()),
                 theme.style(Role::SidebarSection),
@@ -74,8 +111,13 @@ fn flow(
         }
         let mut take = (rest.len() + lines.len()).div_ceil(columns - column) - lines.len();
         take = take.min(rest.len());
-        // Not a heading or a blank line as the last thing in a column.
-        while take > 0 && take < rest.len() && rest[take - 1].0 != ' ' {
+        // Not a heading or a blank line as the last thing in a column, and never split
+        // a wrapped binding between its key row and a continuation line.
+        while take > 0
+            && take < rest.len()
+            && (matches!(rest[take - 1].0, RowKind::Heading | RowKind::Blank)
+                || rest[take].0 == RowKind::BindingCont)
+        {
             take -= 1;
         }
         let (now, later) = rest.split_at(take);
@@ -83,27 +125,44 @@ fn flow(
         out.push(lines);
         // No blank line at the top of the next column.
         rest = match later.first() {
-            Some(('b', _, _)) => &later[1..],
+            Some((RowKind::Blank, _, _)) => &later[1..],
             _ => later,
         };
     }
     out
 }
 
+fn sections_rows(
+    theme: &Theme,
+    keymap: &Keymap,
+    platform: Platform,
+    max_width: Option<usize>,
+) -> Vec<(Context, Vec<(RowKind, Line<'static>)>)> {
+    Context::ALL
+        .into_iter()
+        .map(|context| {
+            (
+                context,
+                section_rows(theme, keymap, context, platform, max_width),
+            )
+        })
+        .collect()
+}
+
+#[cfg(test)]
 pub(crate) fn sections(
     theme: &Theme,
     keymap: &Keymap,
     platform: Platform,
 ) -> Vec<(Context, Vec<Line<'static>>)> {
-    Context::ALL
+    sections_rows(theme, keymap, platform, None)
         .into_iter()
-        .map(|context| (context, section(theme, keymap, context, platform)))
+        .map(|(context, rows)| (context, rows.into_iter().map(|(_, line)| line).collect()))
         .collect()
 }
 
 pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
     let theme = app.theme.clone();
-    let sections = sections(&theme, &app.keymap, app.platform);
 
     // Two columns when there is room, otherwise one long one. Every key has to be
     // reachable: the blank lines go first, then the mouse hint, and what still does
@@ -114,6 +173,9 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
     } else {
         56.min(area.width.saturating_sub(2))
     };
+    let inner_text_w = width.saturating_sub(4).max(1) as usize;
+    let col_w = (inner_text_w / columns_wanted).max(1);
+    let sections = sections_rows(&theme, &app.keymap, app.platform, Some(col_w));
     // Rows for keys when the status line below stays visible.
     let room = area.height.saturating_sub(3) as usize;
     let rows_of = |columns: &[Vec<Line>]| columns.iter().map(Vec::len).max().unwrap_or(0);
@@ -129,7 +191,6 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
     } else {
         area.height.saturating_sub(1)
     };
-    let inner_text_w = width.saturating_sub(4).max(1) as usize;
     let hint_lines: Vec<String> = if keybar_visible {
         let mut wrapped = crate::text::wrap_at_spaces(KEYBAR_HINT, inner_text_w);
         if wrapped.len() > 2 {
@@ -230,10 +291,42 @@ mod tests {
         let keymap = Keymap::default();
         text(&flow(
             &theme,
-            &sections(&theme, &keymap, Platform::Terminal),
+            &sections_rows(&theme, &keymap, Platform::Terminal, None),
             columns,
             spaced,
         ))
+    }
+
+    #[test]
+    fn narrow_descriptions_wrap_without_cutting() {
+        let theme = Theme::builtin(crate::theme::DEFAULT_THEME).unwrap();
+        let keymap = Keymap::default();
+        for screen_w in [41u16, 36] {
+            let popup_w = 56.min(screen_w.saturating_sub(2));
+            let col_w = popup_w.saturating_sub(4).max(1) as usize;
+            let rows = sections_rows(&theme, &keymap, Platform::Browser, Some(col_w));
+            let flowed = flow(&theme, &rows, 1, false);
+            assert_eq!(flowed.len(), 1);
+            let lines: Vec<String> = flowed[0].iter().map(ToString::to_string).collect();
+            for line in &lines {
+                assert!(
+                    crate::text::width(line) <= col_w,
+                    "help line exceeds {col_w} cols at screen width {screen_w}: {line:?}"
+                );
+            }
+            let joined = lines.iter().map(|l| l.trim()).collect::<Vec<_>>().join(" ");
+            for expected in [
+                "Close, cancel or go back",
+                "Newest room with notifications",
+                "Next space (then all rooms)",
+                "Hide or show the room list",
+            ] {
+                assert!(
+                    joined.contains(expected),
+                    "expected full description {expected:?} at screen width {screen_w}"
+                );
+            }
+        }
     }
 
     fn text(columns: &[Vec<Line<'static>>]) -> Vec<Vec<String>> {
