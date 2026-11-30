@@ -12,6 +12,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 import zlib
 from pathlib import Path
@@ -1048,10 +1049,19 @@ class PublishPreviewScriptTests(unittest.TestCase):
                 self.assertEqual(token_file.read_text(encoding="utf-8").strip(), parts[1])
                 return proc, parts[1]
 
+            # 0. Leftover build.pgid.tmp.<pid> files from killed builds are cleaned on lock acquire.
+            run_dir.mkdir(parents=True, exist_ok=True)
+            stale_tmp1 = run_dir / "build.pgid.tmp.12345"
+            stale_tmp2 = run_dir / "build.pgid.tmp.67890"
+            stale_tmp1.write_text("12345 1\n", encoding="utf-8")
+            stale_tmp2.write_text("67890 2\n", encoding="utf-8")
+
             # 1. Reused PGID guard: wrong starttime in build.pgid must NOT signal the group.
             bystander = subprocess.Popen(["sleep", "30"], start_new_session=True)
             try:
                 holder, _ = start_holder()
+                self.assertFalse(stale_tmp1.exists(), "holder must remove stale build.pgid.tmp.* on lock")
+                self.assertFalse(stale_tmp2.exists(), "holder must remove stale build.pgid.tmp.* on lock")
                 real_start = proc_starttime(bystander.pid)
                 wrong_start = str(int(real_start) + 1)
                 pgid_file.write_text(f"{bystander.pid} {wrong_start}\n", encoding="utf-8")
@@ -1079,8 +1089,9 @@ class PublishPreviewScriptTests(unittest.TestCase):
                     bystander.kill()
                     bystander.wait(timeout=5)
 
-            # 3. Holder token race guard: remote build exits before nix-shell if token is missing
-            #    or mismatched, and never leaves a stale build.pgid behind.
+            # 3. Holder token race guard: remote build exits with code 75 and the token-mismatch
+            #    diagnostic before nix-shell if token is missing or mismatched (both pre-write
+            #    and in the post-write re-check window).
             remote_dir = "mr-preview/src/slot"
             (fake_home / remote_dir / "web").mkdir(parents=True)
             fake_bin = td / "bin"
@@ -1091,7 +1102,7 @@ class PublishPreviewScriptTests(unittest.TestCase):
             fake_nix.chmod(0o755)
             build_env = {**env, "PATH": f"{fake_bin}:{env.get('PATH', '')}"}
 
-            # Missing token file -> fails immediately, no nix-shell, no build.pgid.
+            # 3a. Missing token file (pre-write check) -> exit 75, specific message, no nix-shell, no build.pgid.
             r_missing = subprocess.run(
                 ["bash", "-s", "--", remote_dir, remote_run, "/matrix-rat/", "abc1234", "a" * 32],
                 input=remote_script,
@@ -1100,11 +1111,15 @@ class PublishPreviewScriptTests(unittest.TestCase):
                 env=build_env,
                 check=False,
             )
-            self.assertNotEqual(r_missing.returncode, 0)
+            self.assertEqual(r_missing.returncode, 75, msg=f"stderr={r_missing.stderr!r}")
+            self.assertIn(
+                "lock holder token missing or mismatched before recording build.pgid",
+                r_missing.stderr,
+            )
             self.assertFalse(marker.exists(), "build must not start when holder.token is missing")
             self.assertFalse(pgid_file.exists())
 
-            # Mismatched token (e.g. a later run owns the lock) -> fails and preserves newer pgid.
+            # 3b. Mismatched token (pre-write check) -> exit 75, preserves newer pgid.
             token_file.write_text("b" * 32 + "\n", encoding="utf-8")
             pgid_file.write_text("999999 42\n", encoding="utf-8")
             r_mismatch = subprocess.run(
@@ -1115,9 +1130,102 @@ class PublishPreviewScriptTests(unittest.TestCase):
                 env=build_env,
                 check=False,
             )
-            self.assertNotEqual(r_mismatch.returncode, 0)
+            self.assertEqual(r_mismatch.returncode, 75, msg=f"stderr={r_mismatch.stderr!r}")
+            self.assertIn(
+                "lock holder token missing or mismatched before recording build.pgid",
+                r_mismatch.stderr,
+            )
             self.assertFalse(marker.exists(), "build must not start when holder.token mismatches")
             self.assertEqual(pgid_file.read_text(encoding="utf-8").strip(), "999999 42")
+
+            # 3c. Post-write race window: holder removes holder.token AFTER build writes build.pgid
+            #     and BEFORE the post-write re-check -> build deletes its own build.pgid and exits 75.
+            pause_dir = td / "pause-remove"
+            pause_dir.mkdir()
+            expected_tok = "c" * 32
+            token_file.write_text(expected_tok + "\n", encoding="utf-8")
+            pgid_file.unlink(missing_ok=True)
+            proc_post = subprocess.Popen(
+                ["bash", "-s", "--", remote_dir, remote_run, "/matrix-rat/", "abc1234", expected_tok],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                start_new_session=True,
+                env={**build_env, "PUBLISH_PREVIEW_TEST_PAUSE_DIR": str(pause_dir)},
+            )
+            try:
+                assert proc_post.stdin is not None
+                proc_post.stdin.write(remote_script)
+                proc_post.stdin.close()
+                deadline = time.monotonic() + 5.0
+                while not (pause_dir / "pgid-written").exists():
+                    self.assertIsNone(
+                        proc_post.poll(),
+                        f"build exited before post-write pause: rc={proc_post.returncode}",
+                    )
+                    self.assertLess(time.monotonic(), deadline, "timed out waiting for pgid-written")
+                    time.sleep(0.02)
+                self.assertTrue(pgid_file.exists(), "build.pgid must exist during post-write pause")
+                recorded = pgid_file.read_text(encoding="utf-8").strip()
+                self.assertEqual(recorded, f"{proc_post.pid} {proc_starttime(proc_post.pid)}")
+                # Simulate holder cleanup removing holder.token right before the post-write re-check.
+                token_file.unlink()
+                (pause_dir / "resume").write_text("", encoding="utf-8")
+                _, stderr_post = proc_post.communicate(timeout=5)
+                self.assertEqual(proc_post.returncode, 75, msg=f"stderr={stderr_post!r}")
+                self.assertIn(
+                    "lock holder token missing or mismatched after recording build.pgid",
+                    stderr_post,
+                )
+                self.assertFalse(marker.exists(), "build must not start when token vanishes after pgid write")
+                self.assertFalse(pgid_file.exists(), "build must remove its own build.pgid on post-write abort")
+            finally:
+                if proc_post.poll() is None:
+                    proc_post.kill()
+                    proc_post.wait(timeout=5)
+
+            # 3d. Post-write race where a newer run took over (replaced both token and build.pgid)
+            #     -> build exits 75 without invoking nix-shell AND without deleting the newer build.pgid.
+            pause_dir2 = td / "pause-replace"
+            pause_dir2.mkdir()
+            token_file.write_text(expected_tok + "\n", encoding="utf-8")
+            proc_post2 = subprocess.Popen(
+                ["bash", "-s", "--", remote_dir, remote_run, "/matrix-rat/", "abc1234", expected_tok],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                start_new_session=True,
+                env={**build_env, "PUBLISH_PREVIEW_TEST_PAUSE_DIR": str(pause_dir2)},
+            )
+            try:
+                assert proc_post2.stdin is not None
+                proc_post2.stdin.write(remote_script)
+                proc_post2.stdin.close()
+                deadline = time.monotonic() + 5.0
+                while not (pause_dir2 / "pgid-written").exists():
+                    self.assertIsNone(
+                        proc_post2.poll(),
+                        f"build exited before post-write pause: rc={proc_post2.returncode}",
+                    )
+                    self.assertLess(time.monotonic(), deadline, "timed out waiting for pgid-written")
+                    time.sleep(0.02)
+                token_file.write_text("d" * 32 + "\n", encoding="utf-8")
+                pgid_file.write_text("888888 99\n", encoding="utf-8")
+                (pause_dir2 / "resume").write_text("", encoding="utf-8")
+                _, stderr_post2 = proc_post2.communicate(timeout=5)
+                self.assertEqual(proc_post2.returncode, 75, msg=f"stderr={stderr_post2!r}")
+                self.assertIn(
+                    "lock holder token missing or mismatched after recording build.pgid",
+                    stderr_post2,
+                )
+                self.assertFalse(marker.exists())
+                self.assertEqual(pgid_file.read_text(encoding="utf-8").strip(), "888888 99")
+            finally:
+                if proc_post2.poll() is None:
+                    proc_post2.kill()
+                    proc_post2.wait(timeout=5)
 
 
 class MaskableIconTests(unittest.TestCase):

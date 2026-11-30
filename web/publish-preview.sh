@@ -397,7 +397,7 @@ if ! flock -n 9; then
     exit 1
   fi
 fi
-rm -f "$pgid_file" "$token_file" "$token_file.tmp"
+rm -f "$pgid_file" "$pgid_file".tmp.* "$token_file" "$token_file.tmp"
 cleanup_build() {
   # Remove holder.token FIRST so a build session starting before writing build.pgid
   # sees no matching token after writing build.pgid and exits without building.
@@ -434,6 +434,7 @@ cleanup_build() {
     fi
     rm -f "$pgid_file"
   fi
+  rm -f "$pgid_file".tmp.*
 }
 trap cleanup_build EXIT
 trap "exit 0" HUP TERM INT
@@ -523,15 +524,24 @@ my_pgid="$(ps -o pgid= -p $$ | tr -d ' ')"
 my_start="$(proc_starttime "$my_pgid")"
 my_record="$my_pgid $my_start"
 if [ ! -f "$token_file" ] || [ "$(cat "$token_file" 2>/dev/null || true)" != "$expected_token" ]; then
-  exit 1
+  echo "publish-preview: lock holder token missing or mismatched before recording build.pgid" >&2
+  exit 75
 fi
 printf '%s\n' "$my_record" > "$pgid_file.tmp.$$"
 mv -f "$pgid_file.tmp.$$" "$pgid_file"
+if [ -n "${PUBLISH_PREVIEW_TEST_PAUSE_DIR:-}" ] && [ -d "$PUBLISH_PREVIEW_TEST_PAUSE_DIR" ]; then
+  : > "$PUBLISH_PREVIEW_TEST_PAUSE_DIR/pgid-written"
+  for _ in $(seq 1 100); do
+    [ -e "$PUBLISH_PREVIEW_TEST_PAUSE_DIR/resume" ] && break
+    sleep 0.05
+  done
+fi
 if [ ! -f "$token_file" ] || [ "$(cat "$token_file" 2>/dev/null || true)" != "$expected_token" ]; then
   if [ -f "$pgid_file" ] && [ "$(cat "$pgid_file" 2>/dev/null || true)" = "$my_record" ]; then
     rm -f "$pgid_file"
   fi
-  exit 1
+  echo "publish-preview: lock holder token missing or mismatched after recording build.pgid" >&2
+  exit 75
 fi
 unset DBUS_SESSION_BUS_ADDRESS WAYLAND_DISPLAY DISPLAY
 export XDG_RUNTIME_DIR="$HOME/$remote_run"
