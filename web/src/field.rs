@@ -42,7 +42,10 @@ pub const SOFT_KEYBOARD_SHRINK_PX: f64 = 120.0;
 pub struct HardwareKeyboard {
     seen: bool,
     soft_open: bool,
-    full_height: f64,
+    /// The width and the tallest height seen at it, for the orientation the page was in
+    /// last and the one before it (so turning the phone back and forth with the keyboard
+    /// open still finds the full height of each).
+    baselines: [Option<(f64, f64)>; 2],
     last_width: f64,
 }
 
@@ -58,6 +61,13 @@ impl HardwareKeyboard {
     /// since the last soft-keyboard shrink.
     pub const fn seen(self) -> bool {
         self.seen
+    }
+
+    /// Whether the last `visualViewport` sample was shrunk by a soft keyboard (at normal
+    /// zoom): the page's layout makes room for it once a field of ours has the focus
+    /// ([`soft_keyboard_active`]).
+    pub const fn soft_open(self) -> bool {
+        self.soft_open
     }
 
     /// Records a non-IME, non-Meta `keydown` from `route_field_key` in the composer.
@@ -76,10 +86,33 @@ impl HardwareKeyboard {
         }
     }
 
-    /// Updates soft-keyboard visibility from a `visualViewport` sample (CSS pixels).
-    /// Resets [`Self::seen`] when the soft keyboard re-opens (a shrink transition from
-    /// unshrunk to shrunk by at least [`SOFT_KEYBOARD_SHRINK_PX`] at normal scale).
+    /// [`Self::observe_viewport_with_inner`] for a page whose layout height is the visual
+    /// viewport's.
+    #[cfg(test)]
     pub fn observe_viewport(&mut self, width: f64, height: f64, scale: f64) {
+        self.observe_viewport_with_inner(width, height, height, scale);
+    }
+
+    /// Updates soft-keyboard visibility from a `visualViewport` sample (CSS pixels) and
+    /// the window's `innerHeight`. Resets [`Self::seen`] when the soft keyboard re-opens
+    /// (a shrink transition from unshrunk to shrunk by at least
+    /// [`SOFT_KEYBOARD_SHRINK_PX`] at normal scale).
+    ///
+    /// The full height of each orientation is the tallest of both heights seen at its
+    /// width: iOS shrinks only `visualViewport.height`, so even a page that loads or
+    /// turns with the keyboard open finds the full height in `innerHeight`; Android's
+    /// Chrome shrinks both (`interactive-widget=resizes-content`), so there the page
+    /// must have seen the orientation without the keyboard. A page that turns to an
+    /// orientation it has not seen while the keyboard was open takes the width it had
+    /// as the full height there (the phone is turned: its short side is the new full
+    /// height), and so still sees the keyboard.
+    pub fn observe_viewport_with_inner(
+        &mut self,
+        width: f64,
+        height: f64,
+        inner_height: f64,
+        scale: f64,
+    ) {
         if !width.is_finite()
             || !height.is_finite()
             || !scale.is_finite()
@@ -89,21 +122,66 @@ impl HardwareKeyboard {
         {
             return;
         }
-        if self.last_width == 0.0 || (width - self.last_width).abs() > 1.0 {
-            self.last_width = width;
-            self.full_height = height;
-            self.soft_open = false;
-            return;
-        }
-        if height > self.full_height {
-            self.full_height = height;
-        }
-        let shrunk = (self.full_height - height) >= SOFT_KEYBOARD_SHRINK_PX;
+        let inner = if inner_height.is_finite() && inner_height > 0.0 {
+            inner_height
+        } else {
+            height
+        };
+        let reading = height.max(inner);
+        let known = self
+            .baselines
+            .iter()
+            .position(|slot| slot.is_some_and(|(w, _)| (w - width).abs() <= 1.0));
+        let baseline = if let Some(at) = known
+            && let Some((w, full)) = self.baselines[at]
+        {
+            let full = full.max(reading);
+            self.baselines[at] = Some((w, full));
+            if at != 0 {
+                self.baselines.swap(0, at);
+            }
+            full
+        } else {
+            let mut seeded = reading;
+            if self.soft_open
+                && self.last_width > 0.0
+                && self.last_width - height >= SOFT_KEYBOARD_SHRINK_PX
+            {
+                seeded = seeded.max(self.last_width);
+            }
+            self.baselines = [Some((width, seeded)), self.baselines[0]];
+            seeded
+        };
+        self.last_width = width;
+        let shrunk = (baseline - height) >= SOFT_KEYBOARD_SHRINK_PX;
         if shrunk && !self.soft_open {
             self.seen = false;
         }
         self.soft_open = shrunk;
     }
+}
+
+/// Whether the phone's layout makes room for a soft keyboard (docs/WEB-PHASE-3.md, A): the
+/// pointer is coarse, the visual viewport is shrunk by a keyboard, and a field of ours has
+/// the focus (a page has a soft keyboard up only while one does; `blur` ends it at once,
+/// without waiting for the closing animation).
+pub const fn soft_keyboard_active(
+    coarse_pointer: bool,
+    soft_open: bool,
+    field_focused: bool,
+) -> bool {
+    coarse_pointer && soft_open && field_focused
+}
+
+/// Whether the top bar (`#bar`) is hidden: while the soft keyboard layout is on, unless
+/// the bar carries an update prompt or a note, which keep it (and the reload button
+/// reachable).
+pub const fn hide_top_bar(
+    soft_keyboard_active: bool,
+    bar_has_update: bool,
+    bar_has_note: bool,
+) -> bool {
+    soft_keyboard_active && !bar_has_update && !bar_has_note
 }
 
 /// `localStorage` key that overrides the native text field's presentation
@@ -255,8 +333,19 @@ pub struct FieldAttrs {
     pub spellcheck: &'static str,
 }
 
-/// Maps `kind` and `enter` to the native element and its attributes.
+/// [`attrs_for_phone`] with a new line from the soft keyboard's Return.
 pub const fn attrs_for(kind: TextKind, enter: EnterHint) -> FieldAttrs {
+    attrs_for_phone(kind, enter, false)
+}
+
+/// Maps `kind` and `enter` to the native element and its attributes. With
+/// `phone_enter_sends` (the setting "Enter on phones") the composer's Return key says
+/// "send" instead of showing a line break.
+pub const fn attrs_for_phone(
+    kind: TextKind,
+    enter: EnterHint,
+    phone_enter_sends: bool,
+) -> FieldAttrs {
     let enter_key_hint = match enter {
         EnterHint::Done => "done",
         EnterHint::Go => "go",
@@ -268,9 +357,9 @@ pub const fn attrs_for(kind: TextKind, enter: EnterHint) -> FieldAttrs {
         TextKind::Composer => FieldAttrs {
             element: FieldElement::TextArea,
             input_type: "",
-            // Soft keyboard Enter inserts a line break in the composer; only the Send
-            // button sends on a phone.
-            enter_key_hint: "enter",
+            // Soft keyboard Enter inserts a line break in the composer unless the setting
+            // "Enter on phones" says send; the Send block sends either way.
+            enter_key_hint: if phone_enter_sends { "send" } else { "enter" },
             autocapitalize: "sentences",
             autocorrect: "on",
             spellcheck: "true",
@@ -302,6 +391,9 @@ pub enum FieldKeyAction {
     Native,
     /// Forward to the engine (caller still checks `keys::accepts(key, shell.binds(key))`).
     Engine(KeyEvent),
+    /// The soft keyboard's Return sends the message (the setting "Enter on phones"):
+    /// `ShellCommand::Submit`, with the keyboard left as it is.
+    Submit,
 }
 
 /// Whether `event` is a platform-standard text-editing chord inside a native field
@@ -342,6 +434,7 @@ fn is_native_field_editing_chord(event: KeyEvent) -> bool {
 /// - Enter (unless composing), Esc, Tab, Shift-Tab, Up, Down, PageUp, PageDown, F-keys,
 ///   and non-editing Ctrl/Alt chords route to the engine; plain typing and platform
 ///   editing chords stay native.
+#[cfg(test)]
 pub fn route_field_key(
     down: &KeyDown<'_>,
     latch: &mut ModifierLatch,
@@ -350,6 +443,33 @@ pub fn route_field_key(
     coarse_pointer: bool,
     completion_open: bool,
     hardware_keyboard: &mut HardwareKeyboard,
+) -> FieldKeyAction {
+    route_field_key_for(
+        down,
+        latch,
+        kind,
+        composing,
+        coarse_pointer,
+        completion_open,
+        hardware_keyboard,
+        false,
+    )
+}
+
+/// [`route_field_key`] with the setting "Enter on phones": on a phone's own keyboard
+/// (coarse pointer, no hardware keyboard) a plain Return in the composer sends
+/// ([`FieldKeyAction::Submit`]) instead of breaking the line. An open completion still
+/// takes Return, and so does a Ctrl or Alt chord (Alt-Enter is the line break).
+#[allow(clippy::too_many_arguments)]
+pub fn route_field_key_for(
+    down: &KeyDown<'_>,
+    latch: &mut ModifierLatch,
+    kind: TextKind,
+    composing: bool,
+    coarse_pointer: bool,
+    completion_open: bool,
+    hardware_keyboard: &mut HardwareKeyboard,
+    phone_enter_sends: bool,
 ) -> FieldKeyAction {
     if composing
         || down.composing
@@ -402,6 +522,8 @@ pub fn route_field_key(
                         .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
                     {
                         FieldKeyAction::Engine(ev)
+                    } else if phone_enter_sends && ev.modifiers == KeyModifiers::NONE {
+                        FieldKeyAction::Submit
                     } else {
                         FieldKeyAction::Native
                     }
@@ -467,15 +589,18 @@ pub enum BeforeInputAction {
 }
 
 /// Decides how to handle `beforeinput` on the native text field:
-/// 1. When step 14's Ctrl/Alt latch is armed and a single character is inserted
+/// 1. A line break (`insertLineBreak`, `insertParagraph`, or `insertText("\n")`) outside
+///    an input-method composition, in the order: in the composer a latched Ctrl/Alt of the
+///    key bar goes with it as Enter ([`BeforeInputAction::Key`]; Alt-Enter is the line
+///    break), then an open completion takes it, then the setting "Enter on phones" sends
+///    ([`BeforeInputAction::Submit`], on a phone's own keyboard only); otherwise the
+///    break is inserted. One-line and secret fields submit.
+/// 2. When step 14's Ctrl/Alt latch is armed and a single character is inserted
 ///    (`insertText` or `insertCompositionText`), consumes the latch via
 ///    [`ModifierLatch::apply_text`] and returns [`BeforeInputAction::Key`].
-/// 2. In one-line and secret fields (login, filters, palette, search) when not composing,
-///    `insertLineBreak` / `insertParagraph` (or single-newline `insertText`) submits via
-///    [`BeforeInputAction::Submit`]. In the composer, soft-keyboard Enter is allowed
-///    natively so users can write multi-line messages (only the Send button sends).
 /// 3. Everything else (including `insertFromPaste`, autocorrect, dictation, deletions)
 ///    is allowed natively.
+#[cfg(test)]
 pub fn beforeinput_action(
     input_type: &str,
     data: Option<&str>,
@@ -484,23 +609,77 @@ pub fn beforeinput_action(
     composing: bool,
     completion_open: bool,
 ) -> BeforeInputAction {
+    beforeinput_action_for(
+        input_type,
+        data,
+        latch,
+        kind,
+        composing,
+        completion_open,
+        PhoneKeyboard::default(),
+    )
+}
+
+/// What `beforeinput_action_for` needs to know about the phone's keyboard.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PhoneKeyboard {
+    /// The pointer is coarse (a phone or tablet).
+    pub coarse_pointer: bool,
+    /// A physical keyboard was seen typing in the composer ([`HardwareKeyboard::is_active`]).
+    pub hardware_active: bool,
+    /// The setting "Enter on phones" says send.
+    pub enter_sends: bool,
+}
+
+impl PhoneKeyboard {
+    /// Whether a soft keyboard's Return sends: the setting is on, on a phone's own
+    /// keyboard.
+    const fn sends(self) -> bool {
+        self.enter_sends && self.coarse_pointer && !self.hardware_active
+    }
+}
+
+/// [`beforeinput_action`] with the phone's keyboard and the setting "Enter on phones".
+pub fn beforeinput_action_for(
+    input_type: &str,
+    data: Option<&str>,
+    latch: &mut ModifierLatch,
+    kind: TextKind,
+    composing: bool,
+    completion_open: bool,
+    phone: PhoneKeyboard,
+) -> BeforeInputAction {
+    let is_line_break = matches!(input_type, "insertLineBreak" | "insertParagraph")
+        || (input_type == "insertText" && data == Some("\n"));
+    if is_line_break {
+        if composing {
+            return BeforeInputAction::Allow;
+        }
+        return match kind {
+            TextKind::Composer => {
+                if latch.is_active() {
+                    // The latched modifier goes with the Return: Alt-Enter is the line
+                    // break the phone has no key for.
+                    let modifiers = latch.modifiers();
+                    latch.clear_latched();
+                    BeforeInputAction::Key(KeyEvent::new(KeyCode::Enter, modifiers))
+                } else if completion_open {
+                    BeforeInputAction::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+                } else if phone.sends() {
+                    BeforeInputAction::Submit
+                } else {
+                    BeforeInputAction::Allow
+                }
+            }
+            TextKind::Line | TextKind::Secret { .. } => BeforeInputAction::Submit,
+        };
+    }
     if latch.is_active()
         && matches!(input_type, "insertText" | "insertCompositionText")
         && let Some(text) = data
         && let Some(key) = keybar::apply_text(latch, text)
     {
         return BeforeInputAction::Key(key);
-    }
-    let is_line_break = matches!(input_type, "insertLineBreak" | "insertParagraph")
-        || (input_type == "insertText" && data == Some("\n"));
-    if !composing && is_line_break {
-        if matches!(kind, TextKind::Composer) {
-            if completion_open {
-                return BeforeInputAction::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-            }
-        } else {
-            return BeforeInputAction::Submit;
-        }
     }
     BeforeInputAction::Allow
 }
@@ -1503,5 +1682,371 @@ mod tests {
             tap_text,
             true
         ));
+    }
+
+    // --- Phase 3, item A: the keyboard layout's detection ----------------------------
+
+    #[test]
+    fn soft_keyboard_is_seen_on_ios_shaped_samples_even_on_first_sight() {
+        // iOS shrinks only `visualViewport.height`; `innerHeight` stays the full height.
+        let mut hw = HardwareKeyboard::default();
+        hw.observe_viewport_with_inner(390.0, 844.0, 844.0, 1.0);
+        assert!(!hw.soft_open());
+        hw.observe_viewport_with_inner(390.0, 500.0, 844.0, 1.0);
+        assert!(hw.soft_open());
+        hw.observe_viewport_with_inner(390.0, 844.0, 844.0, 1.0);
+        assert!(!hw.soft_open());
+        // A page that loads (or reloads) with the keyboard already open: the first sample.
+        let mut fresh = HardwareKeyboard::default();
+        fresh.observe_viewport_with_inner(390.0, 500.0, 844.0, 1.0);
+        assert!(
+            fresh.soft_open(),
+            "innerHeight is the baseline from the start"
+        );
+    }
+
+    #[test]
+    fn soft_keyboard_is_seen_on_android_shaped_samples_after_a_full_sample() {
+        // Android's Chrome (`interactive-widget=resizes-content`) shrinks both heights.
+        let mut hw = HardwareKeyboard::default();
+        hw.observe_viewport_with_inner(390.0, 844.0, 844.0, 1.0);
+        hw.observe_viewport_with_inner(390.0, 520.0, 520.0, 1.0);
+        assert!(hw.soft_open());
+        hw.observe_viewport_with_inner(390.0, 844.0, 844.0, 1.0);
+        assert!(!hw.soft_open());
+        // A small shrink (the address bar) is not a keyboard.
+        hw.observe_viewport_with_inner(390.0, 790.0, 790.0, 1.0);
+        assert!(!hw.soft_open());
+    }
+
+    #[test]
+    fn turning_the_phone_with_the_keyboard_open_still_sees_it_on_both_shapes() {
+        // Android shape, the landscape orientation never seen before (a fresh baseline
+        // would be the shrunk height): the width it had is the full height here.
+        let mut android = HardwareKeyboard::default();
+        android.observe_viewport_with_inner(390.0, 844.0, 844.0, 1.0);
+        android.observe_viewport_with_inner(390.0, 500.0, 500.0, 1.0);
+        assert!(android.soft_open());
+        android.observe_viewport_with_inner(844.0, 190.0, 190.0, 1.0);
+        assert!(
+            android.soft_open(),
+            "rotated with the keyboard open (Android)"
+        );
+        // The keyboard goes: the full landscape height is learned, nothing stays open.
+        android.observe_viewport_with_inner(844.0, 390.0, 390.0, 1.0);
+        assert!(!android.soft_open());
+        // And turning back finds the portrait baseline kept from before.
+        android.observe_viewport_with_inner(390.0, 500.0, 500.0, 1.0);
+        assert!(android.soft_open(), "back in portrait with the keyboard up");
+        android.observe_viewport_with_inner(390.0, 844.0, 844.0, 1.0);
+        assert!(!android.soft_open());
+
+        // iOS shape: `innerHeight` carries each orientation's full height.
+        let mut ios = HardwareKeyboard::default();
+        ios.observe_viewport_with_inner(390.0, 844.0, 844.0, 1.0);
+        ios.observe_viewport_with_inner(390.0, 500.0, 844.0, 1.0);
+        assert!(ios.soft_open());
+        ios.observe_viewport_with_inner(844.0, 190.0, 390.0, 1.0);
+        assert!(ios.soft_open(), "rotated with the keyboard open (iOS)");
+        ios.observe_viewport_with_inner(844.0, 390.0, 390.0, 1.0);
+        assert!(!ios.soft_open());
+
+        // A landscape orientation seen before is simply remembered.
+        let mut seen = HardwareKeyboard::default();
+        seen.observe_viewport_with_inner(844.0, 390.0, 390.0, 1.0);
+        seen.observe_viewport_with_inner(390.0, 844.0, 844.0, 1.0);
+        seen.observe_viewport_with_inner(390.0, 500.0, 500.0, 1.0);
+        assert!(seen.soft_open());
+        seen.observe_viewport_with_inner(844.0, 200.0, 200.0, 1.0);
+        assert!(seen.soft_open(), "390 tall landscape is known");
+        // Turning with no keyboard open is not one.
+        let mut quiet = HardwareKeyboard::default();
+        quiet.observe_viewport_with_inner(390.0, 844.0, 844.0, 1.0);
+        quiet.observe_viewport_with_inner(844.0, 390.0, 390.0, 1.0);
+        assert!(!quiet.soft_open());
+    }
+
+    #[test]
+    fn a_pinch_zoomed_page_is_never_a_keyboard() {
+        let mut hw = HardwareKeyboard::default();
+        hw.observe_viewport_with_inner(390.0, 844.0, 844.0, 1.0);
+        // A zoomed photo: the visual viewport is small, the scale is not 1.
+        hw.observe_viewport_with_inner(390.0, 300.0, 844.0, 2.5);
+        assert!(!hw.soft_open());
+        hw.observe_viewport_with_inner(f64::NAN, 300.0, 844.0, 1.0);
+        hw.observe_viewport_with_inner(390.0, -1.0, 844.0, 1.0);
+        assert!(!hw.soft_open());
+    }
+
+    #[test]
+    fn the_layout_needs_a_coarse_pointer_and_a_focused_field_and_blur_ends_it() {
+        // A narrow desktop window never counts, whatever its height does.
+        assert!(!soft_keyboard_active(false, true, true));
+        // A soft keyboard with no field of ours focused is not one of ours.
+        assert!(!soft_keyboard_active(true, true, false));
+        assert!(!soft_keyboard_active(true, false, true));
+        assert!(soft_keyboard_active(true, true, true));
+        // Blur: the same shrunk viewport with the field no longer focused ends it at once.
+        let shrunk_still = true;
+        assert!(soft_keyboard_active(true, shrunk_still, true));
+        assert!(!soft_keyboard_active(true, shrunk_still, false));
+    }
+
+    #[test]
+    fn an_update_prompt_or_a_note_keeps_the_top_bar() {
+        assert!(!hide_top_bar(false, false, false));
+        assert!(hide_top_bar(true, false, false));
+        assert!(!hide_top_bar(true, true, false), "the update prompt stays");
+        assert!(!hide_top_bar(true, false, true), "a note stays");
+        assert!(!hide_top_bar(true, true, true));
+    }
+
+    // --- Phase 3, D5: "Enter on phones" ------------------------------------------------
+
+    #[test]
+    fn the_composers_return_key_says_send_only_with_the_setting() {
+        let off = attrs_for_phone(TextKind::Composer, EnterHint::Send, false);
+        let on = attrs_for_phone(TextKind::Composer, EnterHint::Send, true);
+        assert_eq!(off.enter_key_hint, "enter");
+        assert_eq!(on.enter_key_hint, "send");
+        assert_eq!(attrs_for(TextKind::Composer, EnterHint::Send), off);
+        // One-line and secret fields keep the engine's hint, whatever the setting.
+        for kind in [TextKind::Line, TextKind::Secret { masked: true }] {
+            assert_eq!(
+                attrs_for_phone(kind, EnterHint::Search, true),
+                attrs_for_phone(kind, EnterHint::Search, false)
+            );
+        }
+    }
+
+    fn route(
+        ev: &KeyDown<'_>,
+        kind: TextKind,
+        latch: &mut ModifierLatch,
+        coarse: bool,
+        completion: bool,
+        hw: &mut HardwareKeyboard,
+        sends: bool,
+    ) -> FieldKeyAction {
+        route_field_key_for(ev, latch, kind, false, coarse, completion, hw, sends)
+    }
+
+    #[test]
+    fn phone_enter_on_phones_matrix_for_keydown() {
+        let enter = KeyDown {
+            key_code: 13,
+            ..down("Enter", "Enter")
+        };
+        let shift_enter = KeyDown {
+            shift: true,
+            ..enter
+        };
+        let composer = TextKind::Composer;
+        let mut latch = ModifierLatch::default();
+        let mut hw = HardwareKeyboard::default();
+        let submit = FieldKeyAction::Submit;
+        let native = FieldKeyAction::Native;
+        // The default: Return is a line break on a phone's keyboard.
+        assert_eq!(
+            route(&enter, composer, &mut latch, true, false, &mut hw, false),
+            native
+        );
+        // The setting: Return sends, with no line break inserted (even in an empty box:
+        // the engine's Submit does nothing then).
+        assert_eq!(
+            route(&enter, composer, &mut latch, true, false, &mut hw, true),
+            submit
+        );
+        // Shift-Return stays a line break in both.
+        assert_eq!(
+            route(
+                &shift_enter,
+                composer,
+                &mut latch,
+                true,
+                false,
+                &mut hw,
+                true
+            ),
+            native
+        );
+        // An open completion takes Return for itself.
+        assert_eq!(
+            route(&enter, composer, &mut latch, true, true, &mut hw, true),
+            FieldKeyAction::Engine(KeyEvent::new(KeyCode::Enter, NONE))
+        );
+        // Alt-Return (a hardware chord, or the key bar's Alt) goes to the engine: the line
+        // break action.
+        let alt_enter = KeyDown { alt: true, ..enter };
+        assert_eq!(
+            route(&alt_enter, composer, &mut latch, true, false, &mut hw, true),
+            FieldKeyAction::Engine(KeyEvent::new(KeyCode::Enter, ALT))
+        );
+        // A fine pointer (desktop): physical Return sends as before, the setting or not.
+        for sends in [false, true] {
+            assert_eq!(
+                route(&enter, composer, &mut latch, false, false, &mut hw, sends),
+                FieldKeyAction::Engine(KeyEvent::new(KeyCode::Enter, NONE))
+            );
+        }
+        // One-line and secret fields: Return goes to the engine, the setting or not.
+        for kind in [TextKind::Line, TextKind::Secret { masked: true }] {
+            for sends in [false, true] {
+                assert_eq!(
+                    route(&enter, kind, &mut latch, true, false, &mut hw, sends),
+                    FieldKeyAction::Engine(KeyEvent::new(KeyCode::Enter, NONE))
+                );
+            }
+        }
+        // An active hardware keyboard (a letter seen with no soft keyboard open): Return
+        // is the desktop's, unchanged by the setting.
+        let letter = KeyDown {
+            key_code: 65,
+            ..down("a", "KeyA")
+        };
+        let mut seen = HardwareKeyboard::default();
+        let _ = route(&letter, composer, &mut latch, true, false, &mut seen, true);
+        assert!(seen.is_active());
+        assert_eq!(
+            route(&enter, composer, &mut latch, true, false, &mut seen, true),
+            FieldKeyAction::Engine(KeyEvent::new(KeyCode::Enter, NONE))
+        );
+        // Composing: left to the input method.
+        assert_eq!(
+            route_field_key_for(
+                &enter, &mut latch, composer, true, true, false, &mut hw, true
+            ),
+            native
+        );
+        // A latched Alt: the chord goes to the engine as Alt-Return.
+        latch.alt = LatchState::Latched;
+        assert_eq!(
+            route(&enter, composer, &mut latch, true, false, &mut hw, true),
+            FieldKeyAction::Engine(KeyEvent::new(KeyCode::Enter, ALT))
+        );
+        assert_eq!(latch.alt, LatchState::Off, "one-shot latch consumed");
+    }
+
+    fn before(
+        input_type: &str,
+        data: Option<&str>,
+        latch: &mut ModifierLatch,
+        kind: TextKind,
+        composing: bool,
+        completion: bool,
+        phone: PhoneKeyboard,
+    ) -> BeforeInputAction {
+        beforeinput_action_for(input_type, data, latch, kind, composing, completion, phone)
+    }
+
+    #[test]
+    fn phone_enter_on_phones_matrix_for_beforeinput() {
+        let composer = TextKind::Composer;
+        let sends = PhoneKeyboard {
+            coarse_pointer: true,
+            hardware_active: false,
+            enter_sends: true,
+        };
+        let breaks = PhoneKeyboard {
+            enter_sends: false,
+            ..sends
+        };
+        let breaks_in = [
+            ("insertLineBreak", None),
+            ("insertParagraph", None),
+            ("insertText", Some("\n")),
+        ];
+        for (kind, data) in breaks_in {
+            let mut latch = ModifierLatch::default();
+            // The default: the line break is inserted. With the setting: it sends.
+            assert_eq!(
+                before(kind, data, &mut latch, composer, false, false, breaks),
+                BeforeInputAction::Allow
+            );
+            assert_eq!(
+                before(kind, data, &mut latch, composer, false, false, sends),
+                BeforeInputAction::Submit
+            );
+            // An open completion takes it first, before the setting.
+            assert_eq!(
+                before(kind, data, &mut latch, composer, false, true, sends),
+                BeforeInputAction::Key(KeyEvent::new(KeyCode::Enter, NONE))
+            );
+            // Composing: untouched.
+            assert_eq!(
+                before(kind, data, &mut latch, composer, true, false, sends),
+                BeforeInputAction::Allow
+            );
+            // A hardware keyboard or a fine pointer: the setting does not apply.
+            for phone in [
+                PhoneKeyboard {
+                    hardware_active: true,
+                    ..sends
+                },
+                PhoneKeyboard {
+                    coarse_pointer: false,
+                    ..sends
+                },
+            ] {
+                assert_eq!(
+                    before(kind, data, &mut latch, composer, false, false, phone),
+                    BeforeInputAction::Allow
+                );
+            }
+            // A latched Alt goes with the line break: Alt-Return, whatever the setting,
+            // and the one-shot latch is spent.
+            for phone in [breaks, sends] {
+                let mut latch = ModifierLatch {
+                    alt: LatchState::Latched,
+                    ..ModifierLatch::default()
+                };
+                assert_eq!(
+                    before(kind, data, &mut latch, composer, false, false, phone),
+                    BeforeInputAction::Key(KeyEvent::new(KeyCode::Enter, ALT))
+                );
+                assert_eq!(latch.alt, LatchState::Off);
+            }
+            // One-line and secret fields still submit.
+            for line in [TextKind::Line, TextKind::Secret { masked: true }] {
+                let mut latch = ModifierLatch::default();
+                for phone in [breaks, sends] {
+                    assert_eq!(
+                        before(kind, data, &mut latch, line, false, false, phone),
+                        BeforeInputAction::Submit
+                    );
+                }
+            }
+        }
+        // Typed letters with a latched Ctrl still become chords, the setting aside.
+        let mut latch = ModifierLatch {
+            ctrl: LatchState::Latched,
+            ..ModifierLatch::default()
+        };
+        assert_eq!(
+            before(
+                "insertText",
+                Some("P"),
+                &mut latch,
+                composer,
+                false,
+                false,
+                sends
+            ),
+            BeforeInputAction::Key(KeyEvent::new(KeyCode::Char('p'), CTRL))
+        );
+        // Everything else is allowed.
+        let mut latch = ModifierLatch::default();
+        assert_eq!(
+            before(
+                "insertFromPaste",
+                Some("x"),
+                &mut latch,
+                composer,
+                false,
+                false,
+                sends
+            ),
+            BeforeInputAction::Allow
+        );
     }
 }

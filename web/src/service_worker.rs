@@ -390,6 +390,8 @@ fn show(prompt: Prompt) {
             };
         }
     }
+    // The prompt brings the top bar back while the keyboard layout hides it.
+    dom::sync_kb_bar();
 }
 
 /// Tells the waiting build to take over.

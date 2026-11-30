@@ -3,10 +3,10 @@ source: engine/src/ui/mod.rs
 expression: v
 ---
 " ╭ Settings ───────────────────────────╮ "
-"╭│   Rooms bar             ● on      ▲ │╮"
-"││   Link previews         ◂ off ▸     ││"
-"││ Behaviour                           ││"
+"╭│ Behaviour                         ▲ │╮"
 "││   Esc closes the chat   ● on        ││"
+"││   Enter on phones                   ││"
+"││     ◂ new line ▸                    ││"
 "││   Typing notices        ● on        ││"
 "││   Read receipts         ● on        ││"
 "││   Read markers          ● on        ││"

@@ -95,8 +95,35 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         overlay_open && !matches!(&app.modal, Some(crate::modal::Modal::Menu(_)));
     let narrow = one_pane(app, area.width);
     let chat_visible = !app.chat_closed() && (!narrow || app.focus != Pane::Sidebar);
-    let status_h = status::height(app, area.width, area.height);
-    let show_keybar = show_keybar(app, area);
+    // The phone's soft keyboard is up over the message field (docs/WEB-PHASE-3.md, A):
+    // the rooms bar and the idle status line step aside, the message box is capped at
+    // two or three rows, and what is left goes to the last messages. A popup is the
+    // ordinary layout.
+    let compact_kb =
+        app.soft_keyboard && narrow && chat_visible && !overlay_open && app.focus == Pane::Composer;
+    let status_h = if compact_kb && !status::has_urgent(app) {
+        0
+    } else {
+        status::height(app, area.width, area.height)
+    };
+    let show_keybar = if compact_kb {
+        // The key bar goes first when the room gets short: below this the message box
+        // and its Send block, and what is left of the messages, stay.
+        app.key_bar && area.height.saturating_sub(status_h) >= COMPOSER_MIN_HEIGHT + 4
+    } else {
+        show_keybar(app, area)
+    };
+    // The Send block beside the message box follows the phone layout, not the key bar's
+    // row: a short screen with the keyboard up keeps the block when the row is dropped.
+    let show_send = if compact_kb { app.key_bar } else { show_keybar };
+    let composer_at = |app: &App, width: u16, main_h: u16| -> u16 {
+        let box_w = composer::box_width(width, show_send);
+        if compact_kb {
+            composer::height_capped(app, box_w, composer::compact_max_text_rows(app, main_h))
+        } else {
+            composer::height(app, box_w)
+        }
+    };
     let chat_width = if narrow {
         area.width
     } else {
@@ -108,13 +135,17 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     };
     let chat_fits_keybar = if show_keybar && chat_visible {
         let main_h = area.height.saturating_sub(status_h);
-        let bar_h = rooms_bar::height(
-            app,
-            narrow,
-            Rect::new(0, 0, chat_width, main_h),
-            show_keybar,
-            show_keybar,
-        );
+        let bar_h = if compact_kb {
+            0
+        } else {
+            rooms_bar::height(
+                app,
+                narrow,
+                Rect::new(0, 0, chat_width, main_h),
+                show_send,
+                show_keybar,
+            )
+        };
         // While a non-anchored popup is open on a phone screen, shrink the composer to its
         // 1-text-row minimum first; if the space left above the key bar is still too small
         // for the popup (e.g. landscape + Gboard ~ 100x8), fall back to placing the key
@@ -122,7 +153,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         let composer_h = if shrinks_composer {
             COMPOSER_MIN_HEIGHT
         } else {
-            composer::height(app, composer::box_width(chat_width, show_keybar))
+            composer_at(app, chat_width, main_h)
         };
         let min_overlay_h = if shrinks_composer {
             POPUP_MIN_HEIGHT
@@ -142,7 +173,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     // draft). When the chat fits the key bar, the bar stays directly above the composer in
     // every layout, popups included — the composer keeps its full box and bottom border,
     // and popups cover the timeline above the bar.
-    let reserve_bottom_keybar = show_keybar && !chat_fits_keybar;
+    let reserve_bottom_keybar = show_keybar && !chat_fits_keybar && !compact_kb;
 
     let [main, bottom_keybar_area, status_area] = Layout::vertical([
         Constraint::Fill(1),
@@ -183,18 +214,38 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         nochat::draw(frame, app, area);
     } else if let Some(area) = chat_area {
         // With the room list out of sight, the first line is the way back to it.
-        let bar = rooms_bar::height(app, narrow, area, show_keybar, chat_fits_keybar);
+        let bar = if compact_kb {
+            0
+        } else {
+            rooms_bar::height(app, narrow, area, show_send, chat_fits_keybar)
+        };
         let [bar_area, area] =
             Layout::vertical([Constraint::Length(bar), Constraint::Fill(1)]).areas(area);
         if bar > 0 {
             rooms_bar::draw(frame, app, bar_area);
         }
-        let composer_height = if shrinks_composer && show_keybar {
+        let mut composer_height = if shrinks_composer && show_keybar {
             COMPOSER_MIN_HEIGHT
+        } else if compact_kb {
+            composer_at(app, area.width, area.height).min(area.height)
         } else {
-            composer::height(app, composer::box_width(area.width, show_keybar))
+            composer_at(app, area.width, area.height)
         };
-        let keybar_h = u16::from(chat_fits_keybar && area.height > composer_height + 1);
+        // With the keyboard up the key bar stays only while a message row and its frame
+        // fit above it as well (a banner or waiting files can take that room).
+        let keybar_h = u16::from(
+            chat_fits_keybar
+                && if compact_kb {
+                    area.height >= composer_height + 4
+                } else {
+                    area.height > composer_height + 1
+                },
+        );
+        // Below three rows not even one message line fits in the timeline's frame: the
+        // messages go, and the message box with its Send block takes the screen.
+        if compact_kb && keybar_h == 0 && area.height.saturating_sub(composer_height) < 3 {
+            composer_height = area.height;
+        }
         let [timeline_area, keybar_area, composer_area] = Layout::vertical([
             Constraint::Fill(1),
             Constraint::Length(keybar_h),
@@ -203,7 +254,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         .areas(area);
         // The composer first: where its cursor is decides where the completion popup
         // goes over the timeline, and the timeline's pictures keep clear of it.
-        composer::draw(frame, app, composer_area);
+        composer::draw(frame, app, composer_area, show_send);
         let anchor_y = if keybar_h > 0 {
             keybar_area.y
         } else {
@@ -213,7 +264,10 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         if let Some(popup_rect) = popup {
             image::occlude_browser_avatars(frame, app, popup_rect);
         }
-        timeline::draw(frame, app, timeline_area, popup);
+        // A very short screen with the keyboard up leaves the messages no row at all.
+        if timeline_area.height > 0 {
+            timeline::draw(frame, app, timeline_area, popup);
+        }
         if keybar_h > 0 {
             chat_keybar_area = Some(keybar_area);
             if !overlay_open {
@@ -888,7 +942,11 @@ mod tests {
                 checked += 1;
             }
         }
-        assert_eq!(checked, Setting::ALL.len() * 2 - 2);
+        // The terminal hides the rows only the browser offers.
+        assert_eq!(
+            checked,
+            (Setting::ALL.len() - crate::platform::BROWSER_ONLY_SETTINGS.len()) * 2 - 2
+        );
         assert!(Setting::SummaryCommand.hint().contains("(/catchup N)"));
         // Also verify browser-specific hints fit cleanly inside the two hint lines.
         for setting in [
@@ -896,6 +954,7 @@ mod tests {
             Setting::WindowTitle,
             Setting::Doctor,
             Setting::KeyBackup,
+            Setting::PhoneEnter,
         ] {
             let mut app = App::demo();
             app.set_platform(crate::platform::Platform::Browser);
@@ -2164,6 +2223,131 @@ mod tests {
             "phone_keybar_long_create_local_36",
             render(&mut app, 36, 20)
         );
+    }
+
+    /// The phone with its soft keyboard up over the message field (docs/WEB-PHASE-3.md, A):
+    /// no rooms bar, no idle status line, the message box capped at two or three rows, the
+    /// key bar while there are rows for it, the Send block always.
+    fn kb_app() -> App {
+        let mut app = App::demo();
+        app.set_platform(crate::platform::Platform::Browser);
+        app.set_key_bar(true);
+        app.perform(Action::Focus(Pane::Composer));
+        app.set_soft_keyboard(true);
+        assert!(app.soft_keyboard);
+        app
+    }
+
+    #[test]
+    fn phone_soft_keyboard_layout_snapshots() {
+        for (name, width, height) in [
+            ("41x11", 41u16, 11u16),
+            ("41x8", 41, 8),
+            ("36x6", 36, 6),
+            ("36x4", 36, 4),
+        ] {
+            let mut app = kb_app();
+            app.composer.set_text("on my way");
+            let screen = render(&mut app, width, height);
+            // Idle: the status line is gone, and the Send block stays at every size.
+            assert!(!screen.contains("demo data"), "{name}:\n{screen}");
+            assert!(screen.contains('➤'), "{name}:\n{screen}");
+            match name {
+                "41x11" => insta::assert_snapshot!("phone_kb_draft_41x11", screen),
+                "41x8" => insta::assert_snapshot!("phone_kb_draft_41x8", screen),
+                "36x6" => insta::assert_snapshot!("phone_kb_draft_36x6", screen),
+                _ => insta::assert_snapshot!("phone_kb_draft_36x4", screen),
+            }
+        }
+        // The key bar is there while there are seven rows; below that the box and its Send
+        // block win.
+        for (height, bar) in [(11u16, true), (8, true), (7, true), (6, false), (4, false)] {
+            let mut app = kb_app();
+            let screen = render(&mut app, 41, height);
+            assert_eq!(screen.contains("Esc Tab"), bar, "{height} rows:\n{screen}");
+        }
+    }
+
+    #[test]
+    fn phone_soft_keyboard_caps_a_long_draft_and_keeps_messages() {
+        let long = "one\ntwo\nthree\nfour\nfive\nsix\nseven";
+        let mut app = kb_app();
+        app.composer.set_text(long);
+        let tall = render(&mut app, 41, 11);
+        insta::assert_snapshot!("phone_kb_long_draft_41x11", tall);
+        // Three text rows at most (plus the frame), so the messages above keep their room.
+        let box_rows = tall.lines().filter(|l| l.contains("│ ")).count();
+        assert!(box_rows >= 3, "{tall}");
+        let mut app = kb_app();
+        app.composer.set_text(long);
+        insta::assert_snapshot!("phone_kb_long_draft_41x8", render(&mut app, 41, 8));
+        // Without the keyboard the same draft is the ordinary layout (six text rows).
+        let mut plain = App::demo();
+        plain.set_platform(crate::platform::Platform::Browser);
+        plain.set_key_bar(true);
+        plain.composer.set_text(long);
+        let screen = render(&mut plain, 41, 20);
+        assert!(screen.contains("seven"), "{screen}");
+        assert!(screen.contains("demo data"), "{screen}");
+    }
+
+    #[test]
+    fn phone_soft_keyboard_toast_notice_and_popup_keep_what_must_stay() {
+        // A toast keeps the status line (and is shown).
+        let mut app = kb_app();
+        app.show_toast("Could not send");
+        let screen = render(&mut app, 41, 11);
+        assert!(screen.contains("Could not send"), "{screen}");
+        insta::assert_snapshot!("phone_kb_toast_41x11", screen);
+        // On a very short screen the toast takes a row, the messages may have none, and
+        // the box with its Send block is drawn all the same.
+        let mut app = kb_app();
+        app.show_toast("Could not send");
+        let screen = render(&mut app, 36, 4);
+        assert!(
+            screen.contains("Could not send") && screen.contains('➤'),
+            "{screen}"
+        );
+        insta::assert_snapshot!("phone_kb_toast_36x4", screen);
+        // A connection that is down keeps the status line too.
+        let mut app = kb_app();
+        app.sync = Some(crate::matrix::SyncStatus::Offline);
+        let screen = render(&mut app, 41, 11);
+        assert!(screen.contains("offline"), "{screen}");
+        // A popup is the ordinary layout: the status line is back, the box is not capped.
+        let mut app = kb_app();
+        app.perform(Action::OpenSettings);
+        let screen = render(&mut app, 41, 11);
+        assert!(screen.contains("Settings"), "{screen}");
+        insta::assert_snapshot!("phone_kb_popup_41x11", screen);
+    }
+
+    #[test]
+    fn phone_soft_keyboard_needs_the_composer_and_the_browser() {
+        // The messages in focus: not compact (the layout needs the message field).
+        let mut app = kb_app();
+        app.perform(Action::Focus(Pane::Timeline));
+        let screen = render(&mut app, 41, 11);
+        assert!(screen.contains("demo data"), "{screen}");
+        // The terminal never obeys it.
+        let mut term = App::demo();
+        term.set_soft_keyboard(true);
+        assert!(!term.soft_keyboard);
+        term.on_event(InputEvent::Shell(crate::input::ShellCommand::SoftKeyboard(
+            true,
+        )));
+        assert!(!term.soft_keyboard);
+        // Going back to the terminal platform resets it.
+        let mut app = kb_app();
+        app.set_platform(crate::platform::Platform::Terminal);
+        assert!(!app.soft_keyboard);
+        // The shell's command sets and clears it in the browser, and redraws.
+        let mut app = kb_app();
+        let _ = app.take_dirty();
+        app.on_event(InputEvent::Shell(crate::input::ShellCommand::SoftKeyboard(
+            false,
+        )));
+        assert!(!app.soft_keyboard && app.take_dirty());
     }
 
     #[test]

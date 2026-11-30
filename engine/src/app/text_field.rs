@@ -422,6 +422,18 @@ impl App {
         self.coarse_pointer = coarse;
     }
 
+    /// The phone's soft keyboard is up with our message field focused (`true`), or it is
+    /// not. Never true in the terminal. A change draws the screen again: the layout
+    /// gives the room back or takes it.
+    pub fn set_soft_keyboard(&mut self, open: bool) {
+        let open = open && self.platform.is_browser();
+        if self.soft_keyboard != open {
+            self.soft_keyboard = open;
+            self.dirty = true;
+            self.repaint = true;
+        }
+    }
+
     /// Enables or disables the engine-drawn phone key bar row (`Esc Tab Ctrl Alt ← ↑ ↓ → ☰ [Send]`).
     pub fn set_key_bar(&mut self, visible: bool) {
         if self.key_bar != visible {
@@ -1288,6 +1300,7 @@ impl App {
             ShellCommand::Paste => {
                 self.request_clipboard_paste();
             }
+            ShellCommand::SoftKeyboard(open) => self.set_soft_keyboard(open),
             ShellCommand::SendComposer => {
                 if self.composer_send_available() {
                     self.perform(Action::Send);

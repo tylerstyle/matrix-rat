@@ -63,6 +63,9 @@ pub struct Config {
     /// "unencrypted" (rooms without encryption only) or "all". The server fetches the
     /// link, so it learns what is linked.
     pub link_previews: LinkPreviews,
+    /// What Enter does on a phone's own keyboard in the browser's message box: "newline"
+    /// (the default) or "send". The terminal app reads and ignores it.
+    pub phone_enter: PhoneEnter,
     /// Where saved attachments go. Empty: the desktop's download folder.
     pub download_dir: String,
     /// What plays voice and audio messages: "auto" (the first of mpv, ffplay, pw-play,
@@ -138,6 +141,7 @@ impl std::fmt::Debug for Config {
             )
             .field("room_previews", &self.room_previews)
             .field("link_previews", &self.link_previews)
+            .field("phone_enter", &self.phone_enter)
             .field("download_dir", &!self.download_dir.is_empty())
             .field(
                 "audio_player_auto",
@@ -255,6 +259,45 @@ impl LinkPreviews {
     }
 }
 
+/// What Enter does on a phone's own keyboard in the browser's message box (the setting
+/// "Enter on phones"). A hardware keyboard's Enter always sends, Shift-Enter always
+/// breaks the line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PhoneEnter {
+    /// A line break; only the Send button sends.
+    #[default]
+    Newline,
+    /// Sends the message.
+    Send,
+}
+
+impl PhoneEnter {
+    pub const ALL: [PhoneEnter; 2] = [Self::Newline, Self::Send];
+
+    /// The value in the configuration file.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Newline => "newline",
+            Self::Send => "send",
+        }
+    }
+
+    /// What the settings menu shows.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Newline => "new line",
+            Self::Send => "send",
+        }
+    }
+
+    /// The other of the two (either direction: there are two).
+    pub fn step(self, delta: isize) -> Self {
+        let at = Self::ALL.iter().position(|mode| *mode == self).unwrap_or(0) as isize;
+        Self::ALL[(at + delta).rem_euclid(Self::ALL.len() as isize) as usize]
+    }
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -278,6 +321,7 @@ impl Default for Config {
             notification_click_command: String::new(),
             room_previews: true,
             link_previews: LinkPreviews::Off,
+            phone_enter: PhoneEnter::Newline,
             download_dir: String::new(),
             audio_player: "auto".to_owned(),
             audio_recorder: "auto".to_owned(),
@@ -981,6 +1025,26 @@ mod tests {
             assert_eq!(config.images, mode);
         }
         assert!(toml::from_str::<Config>("images = \"sixel\"").is_err());
+    }
+
+    #[test]
+    fn phone_enter_is_a_new_line_unless_asked_for() {
+        assert_eq!(Config::default().phone_enter, PhoneEnter::Newline);
+        for mode in PhoneEnter::ALL {
+            let config: Config =
+                toml::from_str(&format!("phone_enter = \"{}\"", mode.name())).unwrap();
+            assert_eq!(config.phone_enter, mode);
+            assert_eq!(mode.step(1).step(1), mode);
+            assert_ne!(mode.step(-1), mode);
+        }
+        assert!(toml::from_str::<Config>("phone_enter = \"yes\"").is_err());
+        // A value that is not understood keeps the default and is named.
+        let config = Config::parse("phone_enter = \"maybe\"\nmouse = false").unwrap();
+        assert_eq!(config.phone_enter, PhoneEnter::Newline);
+        assert_eq!(config.ignored, vec!["phone_enter".to_owned()]);
+        assert!(!config.mouse);
+        // Debug names the enum, nothing else of the file.
+        assert!(format!("{:?}", Config::default()).contains("phone_enter: Newline"));
     }
 
     #[test]

@@ -96,6 +96,7 @@ impl App {
             own_display_name: self.own_profile_hint(),
             mouse: self.mouse,
             esc_closes_chat: self.esc_closes_chat,
+            phone_enter: self.phone_enter,
             rooms_bar: self.rooms_bar,
             typing_notices: self.typing_notices,
             read_receipts: self.read_receipts,
@@ -303,6 +304,7 @@ impl App {
             | Setting::SearchHistory
             | Setting::RoomPreviews
             | Setting::LinkPreviews
+            | Setting::PhoneEnter
             | Setting::KeepNotes
             | Setting::Notifications => {
                 self.change_setting(setting, 0);

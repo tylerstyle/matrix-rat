@@ -311,6 +311,20 @@ fn full_width_notice(app: &App, area_width: u16, max_rows: u16) -> Option<FullWi
     })
 }
 
+/// Whether the status line has something to say that must not be hidden while the phone's
+/// soft keyboard is up: a toast, a connection that is down or failing, a recording, due
+/// reminders, a verification notice. Idle ("synced") it can step aside.
+pub fn has_urgent(app: &App) -> bool {
+    app.toast.is_some()
+        || matches!(
+            app.sync,
+            Some(SyncStatus::Offline | SyncStatus::Error(_) | SyncStatus::Stopped)
+        )
+        || app.recording().is_some()
+        || app.reminders_due() > 0
+        || super::verify::status_notice(&app.verify, &app.modal).is_some()
+}
+
 /// How many rows the status bar needs at `(area_width, area_height)`: normally `1`, or `2`
 /// on desktop/terminal when a toast or status-line notice does not fit on one full row and
 /// wraps to a second row. On the phone layout (`app.key_bar`) the status line never grows,

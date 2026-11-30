@@ -397,6 +397,7 @@ fn setting_status_text_role(
         | Setting::SidebarWidth
         | Setting::RoomPreviews
         | Setting::LinkPreviews
+        | Setting::PhoneEnter
         | Setting::Mouse
         | Setting::EscClosesChat
         | Setting::RoomsBar
@@ -436,7 +437,8 @@ fn push_setting_visuals(
         | Setting::ThemeDark
         | Setting::ThemeLight
         | Setting::SidebarWidth
-        | Setting::LinkPreviews => {
+        | Setting::LinkPreviews
+        | Setting::PhoneEnter => {
             if 4 + width(&value) <= widths.inline_room {
                 out.push(SettingVisual::Inline { index, setting });
             } else {
@@ -828,7 +830,8 @@ fn settings(frame: &mut Frame, app: &mut App, area: Rect, menu: &mut SettingsMen
                     | Setting::ThemeDark
                     | Setting::ThemeLight
                     | Setting::SidebarWidth
-                    | Setting::LinkPreviews => {
+                    | Setting::LinkPreviews
+                    | Setting::PhoneEnter => {
                         spans.extend(cycle_spans(
                             app,
                             &theme,
