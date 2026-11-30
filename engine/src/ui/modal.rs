@@ -1529,18 +1529,22 @@ fn recovery(frame: &mut Frame, app: &mut App, area: Rect, form: &mut RecoveryFor
         "Enter unlock · Esc later",
     );
     let theme = &app.theme;
+    let show_paste = app.platform.is_browser() && !form.busy;
     let has_status = form.busy || form.error.is_some();
+    let status_min = u16::from(has_status);
+    let paste_min = u16::from(show_paste && inner.height >= 3 + status_min);
+    let paste_y = (paste_min == 1).then(|| inner.height - 1);
+    let body_h = inner.height.saturating_sub(paste_min);
     // On short screens, the explanation gives way first so the field, buttons, and any
     // error/status remain visible.
     let (top_pad, expl_h, field_y, btn_y, err_y) = if inner.height >= full_expl.saturating_add(9) {
         let fy = 1 + full_expl + 1;
         (1u16, full_expl, fy, fy + 2, fy + 4)
     } else {
-        let status_min = u16::from(has_status);
-        let fb_gap = u16::from(inner.height >= 4 + status_min);
-        let bs_gap = u16::from(has_status && inner.height >= 5);
+        let fb_gap = u16::from(body_h >= 4 + status_min);
+        let bs_gap = u16::from(has_status && body_h >= 5);
         let controls = 1 + fb_gap + 1 + bs_gap + status_min;
-        let spare = inner.height.saturating_sub(controls);
+        let spare = body_h.saturating_sub(controls);
         let (eh, egap) = if spare >= 2 {
             (full_expl.min(spare - 1), 1)
         } else {
@@ -1592,17 +1596,26 @@ fn recovery(frame: &mut Frame, app: &mut App, area: Rect, form: &mut RecoveryFor
         (Some(error), false) => (error.clone(), Role::Error),
         (None, false) => (String::new(), Role::Muted),
     };
+    let err_end = paste_y.unwrap_or(inner.height);
     frame.render_widget(
         Paragraph::new(text)
             .style(theme.style(role))
             .wrap(Wrap { trim: false }),
         Rect::new(
             inner.x,
-            inner.y + err_y.min(inner.height),
+            inner.y + err_y.min(err_end),
             inner.width,
-            inner.height.saturating_sub(err_y),
+            err_end.saturating_sub(err_y),
         ),
     );
+    if let Some(py) = paste_y {
+        const PASTE: &str = " Paste text ";
+        let paste_row = row(inner, py);
+        let w = (width(PASTE) as u16).min(paste_row.width);
+        let paste_rect = Rect::new(paste_row.x, paste_row.y, w, paste_row.height);
+        button(frame, theme, paste_rect, PASTE, false);
+        app.hits.add(paste_rect, HitId::PasteText);
+    }
     if let Some(cursor) = cursor {
         frame.set_cursor_position(cursor);
     }

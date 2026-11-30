@@ -4664,4 +4664,102 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn recovery_popup_shows_paste_text_in_browser_only_and_pastes_in_gesture() {
+        use crate::input::{MouseButton, MouseEvent, MouseEventKind};
+        use crate::modal::{Modal, RecoveryForm};
+        use crate::platform::Platform;
+        use crate::ui::hit::HitId;
+
+        for (width, height) in [(100u16, 30u16), (41, 23)] {
+            let mut term = App::demo();
+            term.set_platform(Platform::Terminal);
+            term.modal = Some(Modal::Recovery(RecoveryForm::default()));
+            let screen = render(&mut term, width, height);
+            assert!(
+                !screen.contains("Paste text"),
+                "terminal must not show Paste text at {width}x{height}:\n{screen}"
+            );
+            assert!(term.hits.rect_of(HitId::PasteText).is_none());
+
+            let mut busy = App::demo();
+            busy.set_platform(Platform::Browser);
+            busy.modal = Some(Modal::Recovery(RecoveryForm {
+                busy: true,
+                ..RecoveryForm::default()
+            }));
+            let screen = render(&mut busy, width, height);
+            assert!(
+                !screen.contains("Paste text"),
+                "busy browser recovery must not show Paste text at {width}x{height}:\n{screen}"
+            );
+            assert!(busy.hits.rect_of(HitId::PasteText).is_none());
+        }
+
+        let assert_browser_paste_row = |screen: &str| {
+            let paste_line = screen
+                .lines()
+                .find(|line| line.contains("Paste text"))
+                .expect("browser recovery must render Paste text");
+            assert!(
+                !paste_line.contains("Unlock") && !paste_line.contains("Later"),
+                "Paste text must sit on its own row:\n{screen}"
+            );
+        };
+
+        let mut wide_app = App::demo();
+        wide_app.set_platform(Platform::Browser);
+        wide_app.set_key_bar(false);
+        wide_app.modal = Some(Modal::Recovery(RecoveryForm::default()));
+        let wide = render(&mut wide_app, 100, 30);
+        assert_browser_paste_row(&wide);
+        let wide_rect = wide_app
+            .hits
+            .rect_of(HitId::PasteText)
+            .expect("Paste text hit");
+        assert!(!wide_app.is_text_hit(wide_rect.x, wide_rect.y));
+        insta::assert_snapshot!("browser_recovery_wide", wide);
+
+        let mut narrow_app = App::demo();
+        narrow_app.set_platform(Platform::Browser);
+        narrow_app.set_key_bar(true);
+        narrow_app.modal = Some(Modal::Recovery(RecoveryForm::default()));
+        let narrow = render(&mut narrow_app, 41, 23);
+        assert_browser_paste_row(&narrow);
+        let narrow_rect = narrow_app
+            .hits
+            .rect_of(HitId::PasteText)
+            .expect("Paste text hit");
+        assert!(!narrow_app.is_text_hit(narrow_rect.x, narrow_rect.y));
+        insta::assert_snapshot!("browser_recovery_narrow", narrow);
+
+        for (app, rect) in [(&mut wide_app, wide_rect), (&mut narrow_app, narrow_rect)] {
+            app.on_event(InputEvent::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: rect.x + 1,
+                row: rect.y,
+                modifiers: KeyModifiers::NONE,
+            }));
+            let reqs = app.take_os_requests();
+            let &[crate::app::OsRequest::ReadClipboard { id }] = reqs.as_slice() else {
+                panic!("expected single ReadClipboard request, got {reqs:?}");
+            };
+            app.on_clipboard_paste(id, "EsTx 1234 ABCD EFGH".into());
+            assert_eq!(app.text_focus().unwrap().text(), "EsTx 1234 ABCD EFGH");
+        }
+
+        let mut short_app = App::demo();
+        short_app.set_platform(Platform::Browser);
+        short_app.set_key_bar(true);
+        short_app.modal = Some(Modal::Recovery(RecoveryForm {
+            error: Some("Wrong recovery key".into()),
+            ..RecoveryForm::default()
+        }));
+        let short = render(&mut short_app, 36, 12);
+        assert!(short.contains("Recovery key"), "{short}");
+        assert!(short.contains("Unlock"), "{short}");
+        assert!(short.contains("Wrong recovery key"), "{short}");
+        assert!(short.contains("Paste text"), "{short}");
+    }
 }

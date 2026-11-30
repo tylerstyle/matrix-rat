@@ -185,6 +185,9 @@ pub enum HitId {
     DetailsCopy,
     /// "Copy as text" in the doctor's popup.
     DoctorCopy,
+    /// "Paste text" button in a browser modal (e.g. Recovery key): issues
+    /// `OsRequest::ReadClipboard` inside the tap gesture.
+    PasteText,
     /// A thread in the threads popup (index into what it shows); clicking opens it.
     ThreadRow(usize),
     /// The row after the threads in the threads popup that loads more of them.

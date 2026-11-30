@@ -5701,6 +5701,41 @@ if (sessionUrl && part("session")) {
           recKb.arrowWidths.every((w) => w === 3) && recKb.arrowGaps.every((g) => g >= 1) &&
           pastedVal === sampleKey && gridHasKey,
           `opened=${openedRecovery}, pasteKey=${recKb.paste?.label}, gap=${recKb.pasteEscGap}, arrows=${JSON.stringify(recKb.arrowWidths)}/${JSON.stringify(recKb.arrowGaps)}, secretMatched=${pastedVal === sampleKey}, gridHasKey=${gridHasKey}`);
+        // Task 181: "Paste text" button at the bottom of the Recovery key popup runs
+        // navigator.clipboard.readText() inside the tap's user activation and fills the field.
+        const sampleKey2 = "EsTx 5678 WXYZ";
+        secret(sampleKey2);
+        let pasteBtnFound = false;
+        let pasteBtnActive = false;
+        let pasteBtnVal = "";
+        let pasteBtnGrid = false;
+        if (openedRecovery) {
+          await recPhone.key("u", "KeyU", 85, 2); // Ctrl-U clears the field before testing the button
+          await sleep(150);
+          await recPhone.eval(`(() => {
+            window.__mrRecPasteActive = false;
+            const orig = navigator.clipboard.readText.bind(navigator.clipboard);
+            navigator.clipboard.readText = () => {
+              window.__mrRecPasteActive = !!(navigator.userActivation && navigator.userActivation.isActive);
+              return Promise.resolve(${JSON.stringify(sampleKey2)});
+            };
+            window.__mrRecRestoreClip = () => { navigator.clipboard.readText = orig; };
+            return true;
+          })()`);
+          const pasteBtn = await recPhone.find("Paste text");
+          pasteBtnFound = !!pasteBtn;
+          if (pasteBtn) {
+            await recPhone.tap(pasteBtn[0], pasteBtn[1], 45);
+            await sleep(250);
+            pasteBtnActive = await recPhone.eval("window.__mrRecPasteActive === true");
+            pasteBtnVal = await recPhone.eval("document.getElementById('field-secret')?.value ?? ''");
+            pasteBtnGrid = (await recPhone.text()).includes("5678 WXYZ");
+          }
+          await recPhone.eval("window.__mrRecRestoreClip && window.__mrRecRestoreClip(); true");
+        }
+        ok("phone Recovery key (Task 181): Paste text button at bottom of popup reads clipboard in gesture and fills field",
+          openedRecovery && pasteBtnFound && pasteBtnActive && pasteBtnVal === sampleKey2 && pasteBtnGrid,
+          `found=${pasteBtnFound}, active=${pasteBtnActive}, matched=${pasteBtnVal === sampleKey2}, grid=${pasteBtnGrid}`);
         await recPhone.pressBar("esc", 43);
         await sleep(150);
         await recPhone.eval("window.__recLogout = 1");

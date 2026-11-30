@@ -5947,6 +5947,7 @@ impl App {
                     Some(HitId::DetailsFlip) => self.flip_details(),
                     Some(HitId::DetailsCopy) => self.copy_details(),
                     Some(HitId::DoctorCopy) => self.copy_doctor(),
+                    Some(HitId::PasteText) => self.request_clipboard_paste(),
                     Some(HitId::Collect(what)) => self.collect_click(what),
                     Some(HitId::ThreadRow(index)) => self.activate_thread_row(index),
                     Some(HitId::ThreadsMore) => self.click_threads_more(),
