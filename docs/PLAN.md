@@ -64,7 +64,7 @@ About 258,000 lines of Rust with its tests, in a Cargo workspace since 1.2.0: th
 browser, and `matrix-rat-web` in `web/` the browser's page around it. Before, one package: a binary crate up to 1.0.3, in 1.1 a library and the binary (945
 unit tests and 43 tests against a real homeserver at 0.7.0; 1034 and 44 at 0.8.0; 1109 and 45
 at 0.9.0; 1113 and 45 at 0.9.1; 1589 and 47 at 1.0.0; 1593 and 47 at 1.0.1 and 1.0.2; 1620 and
-49 at 1.0.3; 1747 and 56 at 1.1.0; 2059 and 69 at 1.2.0, with 36 tests of the browser
+49 at 1.0.3; 1747 and 56 at 1.1.0; 2059 and 69 at 1.2.0, with 37 tests of the browser
 build's tools; besides 13 measurements that are run by hand).
 
 **Stack.** `matrix-sdk`, `matrix-sdk-ui` and `matrix-sdk-base` 0.20.0 (0.19.1 up to 1.0.3),
