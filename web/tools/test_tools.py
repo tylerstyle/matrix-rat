@@ -178,6 +178,18 @@ def decode_png_rgb(path: Path) -> tuple[int, int, int, list[bytearray]]:
     return w, h, bpp, rows
 
 
+def communicate_after_stdin_closed(
+    proc: subprocess.Popen[str], timeout: float
+) -> tuple[str, str]:
+    """`proc.communicate()` for a process whose stdin the test has already closed.
+
+    Python 3.12's communicate() flushes stdin first and raises "I/O operation on closed
+    file" when it is closed (3.13 ignores that); GitHub's Ubuntu runner has 3.12. Without
+    stdin, it only reads stdout and stderr to the end and waits."""
+    proc.stdin = None
+    return proc.communicate(timeout=timeout)
+
+
 def pages_workflow_pin(name: str) -> str:
     """The value of `name` in the Pages workflow's `env:`, as the workflow passes it to
     check_versions.py (`--expect "$WASM_BINDGEN_VERSION"`, `--expect-wasm-opt
@@ -1099,7 +1111,7 @@ class PublishPreviewScriptTests(unittest.TestCase):
                 # Reap bystander as soon as holder2 signals it so it does not linger as a zombie.
                 bystander.wait(timeout=5)
                 self.assertIsNotNone(bystander.poll())
-                holder2.communicate(timeout=5)
+                communicate_after_stdin_closed(holder2, timeout=5)
                 self.assertFalse(token_file.exists())
                 self.assertFalse(pgid_file.exists())
             finally:
@@ -1190,7 +1202,7 @@ class PublishPreviewScriptTests(unittest.TestCase):
                 # Simulate holder cleanup removing holder.token right before the post-write re-check.
                 token_file.unlink()
                 (pause_dir / "resume").write_text("", encoding="utf-8")
-                _, stderr_post = proc_post.communicate(timeout=5)
+                _, stderr_post = communicate_after_stdin_closed(proc_post, timeout=5)
                 self.assertEqual(proc_post.returncode, 75, msg=f"stderr={stderr_post!r}")
                 self.assertIn(
                     "lock holder token missing or mismatched after recording build.pgid",
@@ -1232,7 +1244,7 @@ class PublishPreviewScriptTests(unittest.TestCase):
                 token_file.write_text("d" * 32 + "\n", encoding="utf-8")
                 pgid_file.write_text("888888 99\n", encoding="utf-8")
                 (pause_dir2 / "resume").write_text("", encoding="utf-8")
-                _, stderr_post2 = proc_post2.communicate(timeout=5)
+                _, stderr_post2 = communicate_after_stdin_closed(proc_post2, timeout=5)
                 self.assertEqual(proc_post2.returncode, 75, msg=f"stderr={stderr_post2!r}")
                 self.assertIn(
                     "lock holder token missing or mismatched after recording build.pgid",
