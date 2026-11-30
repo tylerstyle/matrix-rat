@@ -1,8 +1,9 @@
 # Web app, phase 3: the phone version (1.3.0)
 
-**Status: draft.** Part of 1.3.0 ([`PLAN.md`](PLAN.md) §6.1, where the user's decisions stand;
-this document does not reopen them). Written 2026-11-30 from the code at `v1.2.0`
-(`1eef3ec`; this branch is `main` at `52fea8c`, which adds only a review-log row). Phase 2
+Part of 1.3.0 ([`PLAN.md`](PLAN.md) §6.1, where the user's decisions stand; this document
+does not reopen them). Written 2026-11-30 from the code at `v1.2.0` (`1eef3ec`; this branch
+is `main` at `52fea8c`, which adds only a review-log row), and revised the same day after the
+user's final answers and matrix-claude's review. Phase 2
 ([`WEB-PHASE-2.md`](WEB-PHASE-2.md), released in 1.2.0) put the real app into a browser and
 onto phones. Phase 3 makes it a phone app: the screen shaped around the keyboard, the
 matrix-sdk 0.20 items the user chose, and a few things the phone tests showed.
@@ -26,27 +27,25 @@ The user's of 2026-11-30:
 - **D1, all of candidates 1 to 6 are in 1.3.0** ("do all, time is irrelevant"). Every step
   below is approved.
 - **D2, previews stay local.** `github.io` serves only releases from now on. The user tries
-  previews on an iPhone and an iPad over the local network, against a server on the test
-  machine (HTTPS through Caddy's internal CA, one LAN port; matrix-claude sets it up once
-  the user says so). So no preview shares the release's origin and no `mr-next.` namespace
-  is needed (see "Not in 1.3"). `web/tools/check_live_version.py` and the preview path of
+  builds on an iPhone and an iPad over the local network (see "Testing places" under "The
+  steps"). So no preview shares the release's origin and no `mr-next.` namespace is needed
+  (see "Not in 1.3"). `web/tools/check_live_version.py` and the preview path of
   `web/publish-preview.sh` stay as they are for now; whether to retire them is a later
   question.
 - **D3, the ratzilla patch lives in our repository** (`web/vendor/ratzilla/`). A
   `web/vendor/ratzilla/PATCHES.md` lists each change and why. At every ratzilla update we
   check each entry against upstream and drop our change once upstream has fixed it.
-- **D4, resolved:** the user tries item A (with D5) on the local server as soon as it is
-  built, before the rest.
-- **D5, a setting for phones: "Enter: new line (default) / send".** Designed below.
+- **D4:** the user wants a local build of item A (with D5) to check "this evening or the
+  coming days", before the rest. So A is the first step, and its build goes to the local
+  test server, never to `github.io`.
+- **D5, a setting for phones: "Enter on phones", new line (default) or send.** Designed
+  below.
+- **D6, invite blocking is dropped** ("I already answered to drop it"), final. The research
+  is kept under "Dropped" below.
+- **Real pictures in the browser are in 1.3.0** ("take the real pictures in like
+  suggested"): moved up from phase 4. Its own section and step below.
 
-Still open with the user:
-- **Real pictures in the browser in 1.3.0** (proposed by matrix-claude, **pending the
-  user's veto**): moved up from phase 4; pictures in the timeline and the viewer drawn as a
-  canvas over the grid cells, as 1.2's picture avatars are. Its own section and step below.
-- **D6, invite blocking** (`m.invite_permission_config`): the user dropped it from 1.3.0,
-  and was then told that `matrix.org` supports it today. Open; what the research found is
-  kept under "Later".
-- The local server's setup (above) waits for the user's word.
+Nothing is open with the user (see "Open questions").
 
 ## The items
 
@@ -65,6 +64,21 @@ Android's Chrome (`interactive-widget=resizes-content`, `web/index.html:19`) shr
 and the result counts only on a coarse pointer, so a narrow desktop window never hides the
 bar. It is a pure function over samples, tested natively; the shell reads
 `visualViewport.height` only, never `#term`'s, so hiding the bar cannot feed back.
+
+That alone still misses Android's Chrome when the page loads or turns with the keyboard
+already open: both heights are small then, so no baseline taller than the shrunk viewport
+exists. Three rules close it:
+1. **Focus is a precondition.** The page has a soft keyboard up only while one of our
+   fields has the focus (`TextField::is_dom_focused`, `web/src/field_dom.rs:162`), so
+   `compact_kb` (below) and the hidden bar need the composer's field focused as well as the
+   shrink.
+2. **`blur` ends it at once.** The field's `blur` listener (`web/src/listen.rs:410-417`)
+   clears `body.mr-kb-open` and sends `SoftKeyboard(false)` in the same call, so the bar and
+   the rooms bar come back without waiting for the closing animation's resize events.
+3. **The baseline follows the orientation.** `observe_viewport` today forgets its full
+   height whenever the width changes (`field.rs:92-97`). It keeps the last full height seen
+   in each orientation instead, and on `orientationchange` takes the new orientation's, so
+   turning the phone with the keyboard open still sees the shrink.
 
 **The page.** `body.mr-kb-open` hides the top bar (`#bar`, 32 px where the pointer is a
 finger, `web/style.css:150`, about two rows) unless the update prompt or a note is showing
@@ -91,12 +105,13 @@ again. The shell tells the engine with one new `ShellCommand::SoftKeyboard(bool)
 canvases and the field's overlay rectangle must follow it. The keyboard's closing animation
 (about 250 ms) must not leave the bar hidden. An update prompt that arrives while typing
 brings the bar back. **Tests.** Native: `soft_open` for iOS-shaped (`innerHeight` fixed) and
-Android-shaped (both shrink) samples, and zoom. Snapshots at 41×11, 41×8, 36×6 and 36×4 with
+Android-shaped (both shrink) samples, turning the phone with the keyboard open on both
+shapes, `blur` ending it at once, and zoom (a pinch-zoomed photo, below, never counts). Snapshots at 41×11, 41×8, 36×6 and 36×4 with
 `soft_keyboard` on, with a draft, a popup and a toast. Headless: 390×844 to 390×300 with the
 composer focused. By hand: an Android phone (portrait and landscape) and the user's iPhone
 (Safari and the home-screen app).
 
-### D5. The setting "Phone Enter" (approved; size S)
+### D5. The setting "Enter on phones" (approved; size S)
 
 On a phone the soft keyboard's Return inserts a line break and only Send sends
 (`field.rs:385-417`, `attrs_for` at `field.rs:268-277`). The setting turns Return into Send;
@@ -105,7 +120,7 @@ the default stays the line break.
 **Where it lives.** `Config.phone_enter` (`engine/src/config.rs`), `"newline"` (default) or
 `"send"`, in the browser's `mr.config` like the other settings, shown in the debug output as
 the name of the enum only. A row `Setting::PhoneEnter` (`engine/src/modal.rs:630`, `:693`,
-group "Behaviour", label "Phone Enter", values "new line" and "send") with a palette entry as
+group "Behaviour", label "Enter on phones", values "new line" and "send") with a palette entry as
 every row has. **The terminal is untouched:** `engine/src/platform.rs` gets a list beside
 `BROWSER_HIDDEN_SETTINGS` (`platform.rs:69`) of rows only the browser offers, so the row, its
 palette entry and its help line do not exist in the terminal, and a `phone_enter` in a
@@ -227,23 +242,53 @@ and the 4× slowed scroll benchmark of 1.2: 25.8 ms a draw, before and after); b
 **2. Pictures decoded by the browser, and a smaller wasm (size M to L).** The published wasm
 is 18 003 595 bytes: code 14 644 351 (81 %), data 3 264 141 (18 %). Known data: syntect's
 two dumps of 360 KB each (whether both are linked wants a tool), the `emojis` tables (about
-960 KB of generated source). **First step, with the user's OK on the test machine:**
-`twiggy` on the file before `wasm-opt`. **2a:** received pictures and avatars through
-`createImageBitmap` to a canvas and `getImageData`, the bitmap closed by a drop guard, and a
-canvas scaling where the resize options are missing (Safari before 17); the limits stay
-(`MAX_DOWNLOAD`, `browser_skip_download_reason`). **2b**, only if the numbers justify it:
-`image` is also used for the thumbnails of sent photos (`engine/src/upload.rs:334-425`), so
-dropping it needs a canvas `toBlob` there and a small frame type in place of `DynamicImage`,
-after which `image` and `jpeg-decoder` are native-only; plus trimming syntect and the emoji
-tables. **Risks:** the pixel round trip is premultiplied (invisible in half blocks); `toBlob`
-takes a callback. **Tests:** native (fitting a size, the guard); headless (JPEG with an EXIF
-turn, PNG, WebP, GIF, corrupt bytes; no growth over 50 decodes; the wasm's size before and
-after); by hand (a 12 MP photo, an iPhone's HEIC).
+960 KB of generated source). **First step:** `twiggy` on the file before `wasm-opt`
+(`nix-shell -p twiggy` on the test machine, never on the server; it needs no further OK).
+
+**2a, pictures in messages decoded by the browser** (avatars and custom emoji stay as they
+are: 96×96 and 64×64). The memory is the point: wasm's linear memory never shrinks, so a
+large RGBA buffer made inside wasm raises the tab's memory for its whole life. So the pixels
+never go through wasm:
+- The worker (`engine/src/matrix/media.rs:460`, `load`) downloads as now (a server thumbnail
+  where it can, at most `MAX_DOWNLOAD`, `images.rs:64`) and reads the **declared size from
+  the header** (below). Within the limits it hands the compressed bytes, a target size and an
+  opaque number to the shell and drops them; they are not decoded in wasm.
+- The shell decodes with `createImageBitmap(blob, { resizeWidth, resizeHeight })`, so the
+  bitmap is the target size at once (a canvas scaling where the options are missing: Safari
+  before 17), and keeps it in a map by that number. It tells `App` only the number, the
+  original size and the bitmap's size.
+- A canvas gets its pixels from the bitmap with `drawImage`, never through `ImageData`
+  (see "Real pictures in the browser"). RGBA enters wasm only for the half blocks (the
+  fallback), at today's small size (`BROWSER_THUMBNAIL_PIXELS`, `BROWSER_FULL_PIXELS`,
+  `images.rs:57`, `:62`), taken from the bitmap through a small canvas on demand.
+- **Budgets** (below, in the pictures section) are measured on the 4×-slowed phone profile.
+
+**The guard stays.** `DecodeLimits::BROWSER` (`images.rs:97-102`) guards every decode today;
+`createImageBitmap` has no limit of ours, so the check moves in front of it. The Rust side
+reads the size from the file's header only (in 2a through `image`, which reads dimensions
+without allocating pixels; after 2b took `image` out of the browser build, a small header
+reader such as `imagesize` or our own, `cargo deny` checked) and refuses a picture over the
+limits before the browser decodes anything. The source's ceiling for the bitmap path is
+`MAX_DECODE_SIDE` (16 384, `images.rs:66`) and a pixel count to be settled on the slowed
+phone; the 2048 side and 1.2 MP of `DecodeLimits::BROWSER` stay for what is decoded in wasm
+(the half blocks). `image` is built for PNG, JPEG, GIF, WebP and BMP only
+(`engine/Cargo.toml:51`), so the size of an HEIC or AVIF file comes from a small reader of
+its `ispe` box; a file whose size cannot be read is not given to the browser. **Test:** a PNG and a JPEG that declare 30000×30000 are refused with no
+decode. **HEIC:** only Safari decodes it. On an iPhone or iPad an HEIC photo shows; in
+Chrome and Firefox it stays the file line with Save.
+
+**2b**, only if the numbers justify it: `image` is also used for the thumbnails of sent
+photos (`engine/src/upload.rs:334-425`), so dropping it needs a canvas `toBlob` there and a
+small frame type in place of `DynamicImage`, after which `image` and `jpeg-decoder` are
+native-only; plus trimming syntect and the emoji tables. **Risks:** `toBlob` takes a
+callback; the browser decodes a large source at full size inside before it scales. **Tests:**
+native (fitting a size, the guard, the header reader); headless (JPEG with an EXIF turn, PNG,
+WebP, GIF, corrupt bytes; the two 30000×30000 files; no growth over 50 decodes; the wasm's
+size before and after); by hand (a 12 MP photo, an iPhone's HEIC).
 
 **3. Phone feel (size M, seven small parts).** (1) Inertia after a swipe (`web/src/pointer.rs`,
-`listen.rs`): a glide from the last touch samples that any new touch stops. (2) A settings
-row "Text size" for `--mr-font-size` (`web/style.css:30`, now 15 px), then
-`dom::dispatch_resize()`; no pinch to resize, 1.2 left pinch to the browser. (3) The Badging
+`listen.rs`): a glide from the last touch samples that any new touch stops. (2) Text size,
+by pinching and by a settings row; see below. (3) The Badging
 API (`setAppBadge`, `clearAppBadge`) with the tab title's count, cleared on logout. (4) The
 draft saved at once when the page is hidden (`visibilitychange`, `listen.rs:487`, and
 `pagehide`). (5) After a return from the background (`visibilitychange`, `online`,
@@ -253,6 +298,33 @@ already, `dom.rs:147`). (6) Every symbol the interface draws (the braille spinne
 `web/tools/test_tools.py`. (7) The same check as 1.2's for `mr.note` and the typed
 homeserver in the back-forward cache. **Tests:** native (the glide, the step limits, the
 badge text, the font coverage); headless (a glide, a draft saved when hidden); by hand.
+
+**Text size by pinching** (the user was told "pinch makes text bigger or smaller"; 1.2's
+`touch-action: pinch-zoom`, `web/style.css:173`, was a technical choice of phase 2, not the
+user's). A pinch over the chat steps `--mr-font-size` (`web/style.css:30`, now 15 px) a
+step at a time, clamped (10 to 24 px), saved like the setting, and then calls
+`dom::dispatch_resize()` (`web/src/dom.rs:433`) so ratzilla measures again; Termux does the
+same. The settings row "Text size" stays as the second way, and writes the same value. The
+**picture viewer keeps the browser's own pinch**, so a photo can still be zoomed.
+- `#term` gets `touch-action: none`, and `pinch-zoom` only while the viewer is open (a class
+  the shell sets), so Safari does not zoom the page over the chat.
+- *Chrome and Android:* two pointers on `#term` give a distance (`web/src/pointer.rs`); the
+  second finger cancels a tap, a long press, a swipe and a glide; the ratio of the distance
+  to its start moves the size with some hysteresis; nothing fires when one finger lifts,
+  until all have.
+- *iOS Safari:* it sends `gesturestart`, `gesturechange` and `gestureend` for a pinch.
+  They are listened to as active (not passive) events (`on_active`, `web/src/listen.rs:74`)
+  and stopped with `preventDefault` while no viewer is open; `event.scale` drives the same
+  stepping. With the viewer open they are left alone.
+- **The page is never left zoomed over the chat**: the browser's zoom does not engage there.
+  In the viewer a zoomed photo changes `visualViewport.scale`; `viewport_pin`
+  (`web/src/viewport.rs:58-72`, `ZOOM_EPSILON` at `:11`) and `observe_viewport`
+  (`web/src/field.rs:88`) already ignore samples at any other scale than 1, so a zoomed
+  photo cannot be mistaken for a keyboard or hide the bar.
+- **Risk:** accessibility: the text size is the zoom now. The upper clamp is generous, and
+  a real iPhone and iPad prove it (see "Testing places"). **Tests:** native (the distance to
+  steps with hysteresis, the clamp, the cancel of other gestures); headless (two synthetic
+  pointers; the value saved); by hand on both phones, in the chat and in the viewer.
 
 **4. Input methods and hybrid devices (size S).** In 1.2 already: `interactive-widget`
 (`web/index.html:19`), the skipping of key code 229 and composing (`web/src/keys.rs:62-70`,
@@ -273,29 +345,47 @@ a CJK keyboard).
 `Client::subscribe_to_call_decline_events`, and the timeline items for an invite and a
 notification (`engine/src/matrix/convert.rs:887` shows "started a call" already). New: a line
 "call in progress · N people" and a mark in the room list, a notice when a call rings,
-"Decline", and a key that opens the call in the browser ([`PLAN.md`](PLAN.md) §6.2). No
-media, no new crate, both apps. **Tests:** native (the line, Decline); a server test with an
+"Decline", and a key that opens the call in the browser ([`PLAN.md`](PLAN.md) §6.2). The key
+opens the room's `matrix.to` link, `https://matrix.to/#/<room id>`, which any client (Element
+Web, Element X) takes over to join the call there. It is made from the room's id only
+(`Room::matrix_to_permalink`, `matrix-sdk-0.20.0/src/room/mod.rs:3564`) and never from a
+message's text or a call's data; the id goes to that site only when the user presses the
+key, through `OsRequest::Open` (`window.open` with `noopener,noreferrer`, `web/src/dom.rs:464`).
+No media, no new crate, both apps. **Tests:** native (the line, Decline); a server test with an
 `m.call.member` event.
 
 **6. Small extras (size S each, both apps).** *Previous room:* the last room on `App`, left
 rooms skipped. *Jump to date:* `ruma_client_api::room::get_event_by_timestamp::v1` (Matrix
-1.6) to the existing jump to a distant message, with `/goto YYYY-MM-DD` and a palette entry;
+1.6) to the existing jump to a distant message, with `/goto YYYY-MM-DD` and a palette entry. The date is local midnight in the device's time
+zone and the direction forward (`Request::since`, `ruma-client-api-0.26.0/src/room/get_event_by_timestamp.rs:70`: the first
+event at or after it); a date in the future or
 `M_NOT_FOUND` is a plain note. *Who reacted:* `matrix-sdk-ui` hands out the senders
 (`ReactionsByKeyBySender`, `event_item/mod.rs:201`, `:876-888`) and our `model::Reaction`
 keeps only key, count, own and failed (`model.rs:62`); fetch them when Details opens, leave
 out ignored users, at most 20 an emoji, and keep ids out of `Debug`.
 
-### Real pictures in the browser (proposed, pending the user's veto; size M)
+### Real pictures in the browser (approved; size M)
 
 In 1.2 a picture is drawn in half blocks (`engine/src/images/halfblocks.rs`; the cells are
-`▀`, `▄` and spaces with two colours). Proposed for 1.3.0: the real picture, in the
+`▀`, `▄` and spaces with two colours). Decided for 1.3.0: the real picture, in the
 timeline and in the viewer, as a canvas over the cells reserved for it, on top of
 candidate 2a's decoding. The way is the one 1.2's picture avatars already go: one `<canvas>`
 for each placement in `#avatars` (`web/style.css:181-203`: `z-index: 2`, `pointer-events:
 none`, the place set through the custom properties `--mr-av-x`, `-y`, `-w` and `-h` times
 the cell size, so no `style` attribute and no `blob:` or `data:` address), reconciled by
 `web/src/avatars.rs` and `avatars_dom.rs` and synced after each draw
-(`web/src/shell.rs:1208-1210`) from `App::avatar_placements()` and `App::avatar_rgba()`.
+(`web/src/shell.rs:1208-1210`) from `App::avatar_placements()` and `App::avatar_rgba()`. An
+avatar is 96×96 pixels, so it can take its RGBA from wasm; a picture is far larger and does
+not (next).
+
+**Where the pixels live.** In the shell, as an `ImageBitmap` for each picture, kept in a map
+by the opaque `id` and made by 2a's `createImageBitmap` with the target size. A canvas
+draws from it with `drawImage(bitmap, sx, sy, sw, sh, 0, 0, w, h)`: no `ImageData`, no copy
+into wasm, and the clipped band of a picture is the source rectangle `(sy, sh)`. A bitmap is
+`close()`d when it is evicted, when the engine drops the picture, when its canvas goes and
+the picture is not wanted, on a change of room, on logout and when the shell stops. The
+engine's picture cache (`CACHE_BYTES`, 16 MB, `engine/src/images/store.rs:50`) then holds
+the picture's numbers and the half blocks, no big buffer.
 
 **Cells and the contract.** The cells are reserved already: the timeline gives each picture
 its rows (`engine/src/ui/timeline.rs:2120-2150`, at most 40×12 cells,
@@ -306,8 +396,9 @@ its rows (`engine/src/ui/timeline.rs:2120-2150`, at most 40×12 cells,
 New: `PicturePlacement { id, x, y, width, height, skip, total_rows, kind }` with `kind` an
 inline picture (with or without the play mark of a video) or the viewer, recorded while
 drawing and emptied at each frame (`ImageStore::begin_frame`, `engine/src/images/store.rs:729`),
-with `App::picture_placements()`, `App::picture_rgba(id)` and a way to report a canvas that
-could not be made. The `id` is an opaque number, never an `mxc://` address or an event id.
+with `App::picture_placements()` and a way to report a canvas that could not be made. The
+pixels are not in `App` at all: the `id` names a bitmap in the shell (below). It is an
+opaque number, never an `mxc://` address or an event id.
 A placed picture clears its cells to the row's background with the sentinel the avatars use
 (`BROWSER_AVATAR_SENTINEL`, `engine/src/ui/image.rs:181-246`), so a sticker with transparent
 parts shows no blocks through it.
@@ -331,33 +422,40 @@ shows above a popup, menu, toast or pill.
 
 **The viewer** (`ui/image.rs:460-567`) places one picture inside its frame. The canvases do
 not take the pointer (as `#avatars`), so a tap reaches the backdrop and closes it
-(`ui/image.rs:519`), and a pinch stays with `#term` (`touch-action: pinch-zoom`,
-`web/style.css:173`). The ceilings made for half blocks rise with the decoding of 2a:
-inline from 160×120 to 640×480 (`BROWSER_THUMBNAIL_PIXELS`, `THUMBNAIL_PIXELS`,
-`images.rs:53-57`), the viewer from 480×360 to the window's device pixels, at most
-`BROWSER_MAX_DECODE_SIDE` (2048, `images.rs:74`).
+(`ui/image.rs:519`). While it is open `#term` takes the browser's own pinch
+(`touch-action: pinch-zoom`; over the chat a pinch resizes the text instead, candidate 3), so
+a photo can still be zoomed. The ceilings made for half blocks do not bind the bitmap: an
+inline picture is the box's device pixels at most (the box is 40×12 cells at most,
+`images.rs:46-47`, about 1080×650 on a phone at three times), the viewer's the window's
+device pixels at most `BROWSER_MAX_DECODE_SIDE` (2048, `images.rs:74`).
 
-**Memory.** The cache stays at 16 MB (`store.rs:50`) and the viewer's one picture goes when
-it closes. A canvas's store is the visible device pixels and never more than the source's
-(`backing_size`, `avatars.rs:183-207`); a canvas exists only while its picture is on
-screen and is set to zero size before it is removed (`avatars_dom.rs:57-59`, `:179-189`).
-`MAX_DOWNLOAD` (20 MB) and `browser_skip_download_reason` (`images.rs:64`, `:133-162`) stay.
+**Memory and budgets**, each measured on the 4×-slowed phone profile and on the phones:
+- an inline bitmap: at most its box's device pixels and never more than the source;
+- all inline bitmaps of the tab: 16 MB of pixels (width × height × 4), the ones unused for
+  longest closed first;
+- the viewer: one picture, at most the window's device pixels, closed when the viewer closes;
+- a canvas's store: the visible device pixels, never more than its bitmap's, set to zero
+  size before it is removed (`avatars_dom.rs:57-59`, `:179-189`); canvases exist only for
+  pictures on screen.
+`MAX_DOWNLOAD` (20 MB) and `browser_skip_download_reason` (`images.rs:64`, `:133-162`) stay,
+and so does the header guard of candidate 2.
 
-**The blocks stay as the fallback:** while a picture decodes, where a canvas or its context
-cannot be made (reported to the store, which retries after a cooldown that doubles, as for
+**The blocks stay as the fallback:** while a picture decodes, where a canvas, its context or
+the bitmap cannot be made (reported to the store, which retries after a cooldown that doubles, as for
 avatars: `store.rs:80-81`), where half blocks are chosen (`images = "halfblocks"`), and in
 the terminal. Custom emoji stay as they are in 1.3.
 
 **Risks.** A canvas above something drawn later; blocks showing through a sticker; the
-memory of a retina viewer on a phone. **Tests.** Native: the keyed reconciliation, the band
+memory of the bitmaps on a phone. **Tests.** Native: the keyed reconciliation, the band
 of a clipped picture with no crop, the occlusion and verification, the retry cooldown.
 Headless: a photo, a sticker with transparency and a video in the timeline; scrolling them
 half out of view; a popup and a pill over them; the viewer opened and closed by a tap; no
 canvas left after 50 pictures. By hand: sharpness on an iPhone, pinch in the viewer, scroll
 smoothness on both phones.
 
-### Later: invite blocking (D6, open)
+### Dropped: invite blocking (D6)
 
+Dropped by the user, final; what the research found, in case it returns.
 `m.invite_permission_config` (MSC4380, stable in Matrix 1.19; `ruma-events-0.36.0/src/invite_permission_config.rs`), content `{"default_action": "block"}` or `{}`. The SDK has
 `get_`, `fetch_`, `set_` and `observe_invite_permission_config`
 (`matrix-sdk-0.20.0/src/account.rs:1213-1286`). On 2026-11-30 `matrix.org` listed versions up
@@ -380,10 +478,19 @@ unchanged except for what a step gives both, `scripts/check.sh` and `cargo deny 
 check` green, the headless check for web steps and the server tests for Matrix steps, and a
 review by the agent that did not write it. matrix-agy codes every step unless matrix-claude
 says otherwise; matrix-claude reviews, serves each step to the user's phones on the local
-server and does the release. All steps are approved (D1) once this document is merged; the
-one marked "proposed" waits for the user's veto.
+server and does the release. All steps are approved once this document is merged.
 
-1. **The keyboard layout and the setting "Phone Enter"** (A and D5; both change
+**Testing places.** The local server on the test machine serves the build of the step being
+tried, never `github.io`. The OnePlus opens `http://localhost:8170` over adb. The iPhone and
+iPad open `https://hpfury.local:8443/matrix-rat/` on the local network, with the homeserver
+on the same origin; its certificate is from our own authority, restricted to that name and
+the machine's address, whose key was destroyed after issuing, and the port opens with the
+user's next system update on that machine. What only real Safari can prove happens there:
+the stricter policy without `style-src-attr 'unsafe-inline'` (candidate 1), the keyboard
+layout (A), pinch (candidate 3), HEIC and the real pictures. `twiggy` runs on the test
+machine, never on the server.
+
+1. **The keyboard layout and the setting "Enter on phones"** (A and D5; both change
    `web/src/field.rs`, so one step). The user tries it on the local server as soon as it is
    built, before the rest (D4).
 2. **The doctor's store sizes** (B4).
@@ -392,12 +499,13 @@ one marked "proposed" waits for the user's veto.
 5. **The patched ratzilla** (candidate 1), with its PATCHES.md and the CSP tightened, and
    the Python tools' carry (the first step to touch `web/tools/`).
 6. **`twiggy` numbers, then pictures decoded by the browser** (candidate 2a).
-7. **Real pictures in the browser** (proposed, pending the user's veto): canvases over the
-   cells, on top of step 6, with the blocks as the fallback.
+7. **Real pictures in the browser:** canvases over the cells, drawn from bitmaps in the
+   shell, on top of step 6, with the blocks as the fallback.
 8. **A smaller wasm** (candidate 2b, if the numbers of step 6 justify it): thumbnails of
    sent photos through a canvas, `image` and `jpeg-decoder` native-only, syntect and the
    emoji tables trimmed.
-9. **Phone feel, part 1:** inertia, text size, the glyph check (candidate 3).
+9. **Phone feel, part 1:** inertia, pinch to resize and the text size row, the glyph check
+   (candidate 3).
 10. **Phone feel, part 2:** badge, draft on hide, nudge after a return, the note audit.
 11. **Input methods and hybrid devices** (candidate 4).
 12. **Calls, step 0** (candidate 5).
@@ -414,8 +522,12 @@ one marked "proposed" waits for the user's veto.
 - **The keyboard layout** depends on two browsers that report the keyboard differently; it is
   tested on a real iPhone and a real Android phone, not only headless.
 - **Real pictures:** a canvas left above a popup or pill that drew later; blocks showing
-  through a sticker's transparent parts; the memory of a retina viewer on a phone. The
-  tests of the section catch the first two; the third is measured on the phones.
+  through a sticker's transparent parts; the memory of the bitmaps on a phone, and a
+  browser that decodes a large source at full size inside before it scales. The tests of
+  the section catch the first two; the others are measured on the slowed profile and the
+  phones, behind the header guard.
+- **Pinch to resize** makes the text size the zoom: the accessibility risk of candidate 3,
+  proved on a real iPhone and iPad.
 - **ratzilla's style object under the stricter policy, `DIM`, and `GridBackend`'s shape**
   (candidate 1): proved on a real Safari before the policy changes.
 - **`im.ponies.*` packs** lost by taking the SDK's loader whole (B2).
@@ -434,8 +546,8 @@ one marked "proposed" waits for the user's veto.
   If previews ever return to that address, the work is a small step of its own and the
   research is where to start.
 - Phase 4: voice (playing and recording), notifications while the app is closed (push), the
-  app stores. Real pictures were phase 4 and are proposed for 1.3.0 above.
-- Invite blocking (while D6 is open); QR login (`unstable-msc4388`); replacing the file of a
+  app stores. Real pictures were phase 4 and are in 1.3.0 above.
+- Invite blocking (D6, dropped, final); QR login (`unstable-msc4388`); replacing the file of a
   sent message (`edit_with_attachment`); custom emoji as canvases; the rest of
   [`PLAN.md`](PLAN.md) §6.2.
 - Moving the terminal-only code out of the engine, a Nix build of the web app, the headless
@@ -443,10 +555,6 @@ one marked "proposed" waits for the user's veto.
 
 ## Open questions
 
-- **Real pictures in the browser in 1.3.0.** Proposed by matrix-claude; in the list as step
-  7 unless the user vetoes it.
-- **D6, invite blocking.** Dropped by the user, who was then told `matrix.org` supports it
-  (`org.matrix.msc4380.stable`); the research is under "Later" until the user says.
-- **The local server for phones** (HTTPS through Caddy's internal CA, one LAN port): waits
-  for the user's word. Whether `web/publish-preview.sh`'s preview path and the matching mode
-  of `check_live_version.py` are retired is left for later.
+None. D1 to D6, real pictures and the local server are decided. Left for later, not for
+1.3.0's start: whether `web/publish-preview.sh`'s preview path and the matching mode of
+`check_live_version.py` are retired.
