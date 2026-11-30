@@ -3,11 +3,7 @@ source: engine/src/ui/mod.rs
 expression: v
 ---
 " ╭ Settings ───────────────────────────╮ "
-"╭│ Behaviour                         ▲ │╮"
-"││   Esc closes the chat   ● on        ││"
-"││   Enter on phones                   ││"
-"││     ◂ new line ▸                    ││"
-"││   Typing notices        ● on        ││"
+"╭│   Typing notices        ● on      ▲ │╮"
 "││   Read receipts         ● on        ││"
 "││   Read markers          ● on        ││"
 "││   Notifications                     ││"
@@ -33,8 +29,12 @@ expression: v
 "││ again.                              ││"
 "│╰────────────────────────── Esc close ╯│"
 "╰ carol is typing… ─────────────────────╯"
-"Pst  Esc Tab Ctrl Alt  ←   ↑   ↓   →   ☰" Hidden by multi-width symbols: [(40, " ")]
-"╭ 3 Message ───────── A  alice ─╮        "
-"│ Type a message…         📎 🙂 │    ➤   " Hidden by multi-width symbols: [(27, " "), (30, " ")]
-"╰───────────────────────────────╯        "
+"                                         "
+"                                         "
+" ☰  Esc Tab Ctrl Alt  ←   ↑   ↓   →  Pst" Hidden by multi-width symbols: [(2, " ")]
+"                                         "
+"                                         "
+"╭ 3 Message ────────── A  alice ─╮       "
+"│ Type a message…          📎 🙂 │   ➤   " Hidden by multi-width symbols: [(28, " "), (31, " ")]
+"╰────────────────────────────────╯       "
 " ● demo data  ⚠ set up encryption        "

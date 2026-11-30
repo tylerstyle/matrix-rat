@@ -5,7 +5,7 @@ does not reopen them). Written 2026-11-30 from the code at `v1.2.0` (`1eef3ec`; 
 is `main` at `52fea8c`, which adds only a review-log row), and revised the same day after the
 user's final answers and matrix-claude's review. Phase 2
 ([`WEB-PHASE-2.md`](WEB-PHASE-2.md), released in 1.2.0) put the real app into a browser and
-onto phones. Phase 3 makes it a phone app: the screen shaped around the keyboard, the
+onto phones. Phase 3 makes it a phone app: "Enter on phones" and mobile input fixes, the
 matrix-sdk 0.20 items the user chose, and a few things the phone tests showed.
 
 The facts below come from a read-only research on 2026-11-30: the code at `1eef3ec`; the
@@ -16,14 +16,15 @@ Nothing was built or run for it. A claim without a file and line was not checked
 
 ## Decisions so far
 
-The user's of 2026-11-27 ([`PLAN.md`](PLAN.md) §6.1): 1.3.0 is the phone version, with only
-the message field and the last messages while the keyboard is open; the items from
-matrix-sdk 0.20 (image packs, room info, the doctor).
+The user's of 2026-11-27 ([`PLAN.md`](PLAN.md) §6.1): 1.3.0 is the phone version, with the
+items from matrix-sdk 0.20 (image packs, room info, the doctor); the compact keyboard
+layout was later dropped on 2026-11-30 after testing on the phones (see section A below).
 
 The user's of 2026-11-30:
-- Items A, B2, B3 and B4 are agreed, to be worked "the way it was over the weekend": this
-  document first, then bounded steps (the coding agent codes, the other reviews, the build
-  and tests run on the test machine, all local).
+- Items B2, B3 and B4 are agreed (item A was built in step 1 and dropped on 2026-11-30),
+  to be worked "the way it was over the weekend": this document first, then bounded steps
+  (the coding agent codes, the other reviews, the build and tests run on the test machine,
+  all local).
 - **D1, all of candidates 1 to 6 are in 1.3.0** ("do all, time is irrelevant"). Every step
   below is approved.
 - **D2, previews stay local.** `github.io` serves only releases from now on. The user tries
@@ -35,9 +36,9 @@ The user's of 2026-11-30:
 - **D3, the ratzilla patch lives in our repository** (`web/vendor/ratzilla/`). A
   `web/vendor/ratzilla/PATCHES.md` lists each change and why. At every ratzilla update we
   check each entry against upstream and drop our change once upstream has fixed it.
-- **D4:** the user wants a local build of item A (with D5) to check "this evening or the
-  coming days", before the rest. So A is the first step, and its build goes to the local
-  test server, never to `github.io`.
+- **D4:** the user asked for a local build of step 1 (originally A and D5) to check before
+  the rest; after testing on the phones on 2026-11-30, A was dropped and D5 stays. Its
+  build goes to the local test server, never to `github.io`.
 - **D5, a setting for phones: "Enter on phones", new line (default) or send.** Designed
   below.
 - **D6, invite blocking is dropped** ("I already answered to drop it"), final. The research
@@ -45,72 +46,20 @@ The user's of 2026-11-30:
 - **Real pictures in the browser are in 1.3.0** ("take the real pictures in like
   suggested"): moved up from phase 4. Its own section and step below.
 
-Nothing is open with the user (see "Open questions").
+Nothing is open on the original 1.3 scope (D1 to D6, real pictures, local server) or the
+phone key bar (section A2: user chose **3.2 b** on 2026-11-30). Only the future bottom-bar
+items discussion remains open (see "Open questions").
 
 ## The items
 
-### A. The layout while the keyboard is open (approved; size M)
+### A. The layout while the keyboard is open (built in step 1; dropped 2026-11-30)
 
-The user's wish: with the keyboard open, the message field and the last two or three
-messages, without the top bar or the room list; on the user's iPhone only the field is left
-("you can't design away that iOS flaw").
-
-**Detection.** `HardwareKeyboard::observe_viewport` (`web/src/field.rs:82-106`) already
-decides `soft_open` from `full_height - visualViewport.height >= SOFT_KEYBOARD_SHRINK_PX`
-(120 px, `field.rs:25`) at normal zoom. It uses only what Enter in the field needs, and it
-misses a page that loads or turns with the keyboard already open. New: the baseline becomes
-`full_height.max(window.innerHeight)`, since iOS shrinks only the visual viewport and
-Android's Chrome (`interactive-widget=resizes-content`, `web/index.html:19`) shrinks both,
-and the result counts only on a coarse pointer, so a narrow desktop window never hides the
-bar. It is a pure function over samples, tested natively; the shell reads
-`visualViewport.height` only, never `#term`'s, so hiding the bar cannot feed back.
-
-That alone still misses Android's Chrome when the page loads or turns with the keyboard
-already open: both heights are small then, so no baseline taller than the shrunk viewport
-exists. Three rules close it:
-1. **Focus is a precondition.** The page has a soft keyboard up only while one of our
-   fields has the focus (`TextField::is_dom_focused`, `web/src/field_dom.rs:162`), so
-   `compact_kb` (below) and the hidden bar need the composer's field focused as well as the
-   shrink.
-2. **`blur` ends it at once.** The field's `blur` listener (`web/src/listen.rs:410-417`)
-   clears `body.mr-kb-open` and sends `SoftKeyboard(false)` in the same call, so the bar and
-   the rooms bar come back without waiting for the closing animation's resize events.
-3. **The baseline follows the orientation.** `observe_viewport` today forgets its full
-   height whenever the width changes (`field.rs:92-97`). It keeps the last full height seen
-   in each orientation instead, and on `orientationchange` takes the new orientation's, so
-   turning the phone with the keyboard open still sees the shrink.
-
-**The page.** `body.mr-kb-open` hides the top bar (`#bar`, 32 px where the pointer is a
-finger, `web/style.css:150`, about two rows) unless the update prompt or a note is showing
-in it, and then calls `dom::dispatch_resize()` (`web/src/dom.rs:433`), so ratzilla measures
-again. The shell tells the engine with one new `ShellCommand::SoftKeyboard(bool)`.
-
-**The engine.** `App.soft_keyboard` (always false in the terminal). With
-`compact_kb = soft_keyboard && narrow && chat_visible && !overlay_open`, in
-`ui::draw` (`engine/src/ui/mod.rs:90-139`):
-- `rooms_bar::height` (`ui/rooms_bar.rs:38-57`) is 0 and the idle status line
-  (`status::height`) is 0; a toast, offline, an error, a recording or an urgent notice keeps
-  it.
-- `composer::height` caps its text rows (`MAX_TEXT_ROWS = 6`, `ui/composer.rs:12`) at two or
-  three, so two or three message rows stay when the screen has eight rows or more.
-- Below that the existing guards (`show_keybar`, `chat_fits_keybar`) drop the key bar first,
-  then the messages; the composer and the Send block stay, so a short iPhone viewport ends
-  with the field alone.
-- A popup leaves `compact_kb` and keeps today's sizing (`shrinks_composer`,
-  `POPUP_MIN_HEIGHT = 6`); with the bar hidden it gains two rows.
-- The height refit is in already: the draw keeps the selected message or the newest in view
-  across a height change (`ui/timeline.rs:1943-1949`, 1.2).
-
-**Risks.** The order hide, resize, measure, `Resize`, `SoftKeyboard`, one draw; the avatar
-canvases and the field's overlay rectangle must follow it. The keyboard's closing animation
-(about 250 ms) must not leave the bar hidden. An update prompt that arrives while typing
-brings the bar back. **Tests.** Native: `soft_open` for iOS-shaped (`innerHeight` fixed) and
-Android-shaped (both shrink) samples, turning the phone with the keyboard open on both
-shapes, `blur` ending it at once, and zoom (a pinch-zoomed photo, below, never counts).
-Snapshots at 41×11, 41×8, 36×6 and 36×4 with `soft_keyboard` on, with a draft, a popup and
-a toast. Headless: 390×844 to 390×300 with the
-composer focused. By hand: an Android phone (portrait and landscape) and the user's iPhone
-(Safari and the home-screen app).
+Built in step 1 (hiding `#bar`, the rooms bar, and the idle status line and capping the
+composer when the soft keyboard was open over a focused field) and **dropped by the user
+on 2026-11-30** after testing on the phones: hiding and showing the top bar twitched and
+felt laggy for only a few pixels, and landscape on iPhone in a browser tab has no room
+anyway. When the keyboard opens, the screen simply gets shorter as in 1.2.0 — nothing
+hides, nothing jumps.
 
 ### D5. The setting "Enter on phones" (approved; size S)
 
@@ -143,12 +92,20 @@ fields and the secret fields stay as they are.
   Return as `insertLineBreak`, `insertParagraph` or `insertText("\n")` with no useful
   `keydown` (`keyCode` 229): composing is left alone; a latched Alt or Ctrl, then an open
   completion, then the setting decide, in that order.
-- A line break stays reachable with the setting on, in two ways that need no new button:
-  latch Alt on the key bar and press Return (Alt-Enter is the line break,
+- A line break stays reachable with the setting on, in ways that need no new button. A
+  long press on the box opens the composer's menu only while the field is *not* focused;
+  with the keyboard up the long press belongs to Android's own text selection, and that
+  stays so (the OnePlus run of 2026-11-30 showed it). So, with the keyboard up: latch Alt
+  on the key bar and press Return (Alt-Enter is the line break,
   `engine/src/keymap.rs:828-838`; the latched modifier goes with the Return, which today
   `beforeinput_action` does only for typed characters, so a line break joins them), or
-  "Line break" in the composer's menu (`engine/src/menu.rs:892`, held by the inventory test
-  `app/inventory.rs:358`). The Send block and the key bar do not change in either mode.
+  "Line break" in the command palette (☰ on the key bar): the palette offers it while
+  the composer has the text focus, runs it at the caret, and the keyboard stays up with the
+  field focused. With the keyboard down, "Line break" in the composer's menu
+  (`engine/src/menu.rs:892`, held by the inventory test `app/inventory.rs:358`) goes in at
+  the last caret the field had. The setting's hint names the two that work with the
+  keyboard up: "Alt then Return, or Line break in the palette (☰)". The Send block and the
+  key bar do not change in either mode.
 
 **Tests.** Native: the config round trip and the ignored native value; the browser-only list
 (offered in the browser, never in the terminal); `attrs_for`; `route_field_key` and
@@ -156,6 +113,127 @@ fields and the secret fields stay as they are.
 completion open, composing, an empty draft, and a hardware keyboard; the one-line and secret
 fields unchanged. Headless: the setting flipped at run time. By hand: Gboard and the iPhone
 keyboard, each with the setting both ways.
+
+### A2. The phone key bar and Send button (approved: 3.2 b on 2026-11-30; size M)
+
+Found by the user on an iPhone (`fabac9d`, 2026-11-30): the 1-row key bar's arrow chips
+(`3×1` = `27 × 18 px`) are too small and narrow to press reliably, `☰` (`2×1` = `18 × 18 px`)
+sits directly above the Send button where a missed tap opens the command palette, and the
+key row touches the message box with no vertical buffer. **Decided 2026-11-30:** **3.2 b** —
+Option (b) (`☰` and `Paste` swap places), Margin Reading 2 (1 inert blank row above AND 1
+below the 3-row helper keys), and `6×3` square Send block.
+
+**Geometry.** Measured cell metrics in the bundled 15 px DejaVu Sans Mono font are
+`9.0156 × 18.0 px` (`1 : 1.997`, ~`1:2`).
+- **Helper key height:** every key on the phone key bar (`engine/src/ui/keybar.rs`) is
+  **3 rows tall (`54 px`)**, matching the standard single-line message box height (1 text row
+  + top and bottom borders) and clearing the 44 pt / 48 dp touch-target guidelines. Keys
+  render as solid filled tiles (`Role::Reaction` — `surface` fill, `11.26:1` dark / `16.68:1`
+  light text contrast; latched/locked Ctrl/Alt keep their distinct styles; inert `Paste`
+  keeps `disabled_paste_style`), with labels vertically centred on the middle row and blank
+  `Role::Text` gaps between tiles.
+- **Order left to right (Option b):** **`☰`** on the far left away from Send (`" ☰ "`
+  `4×3` = `36 × 54 px`, 6× the old target area), then **`Esc Tab Ctrl Alt`** staying the
+  width of their letters (`3`, `3`, `4`, `3` cols = `16` cols with 1-col gaps), then the
+  four rectangular **`← ↑ ↓ →`** arrow boxes (`5×3` = `45 × 54 px` at `>= 54` cols, `4×3`
+  at `45–53` cols, `3×3` = `27 × 54 px` at `41–44` cols, `2×3` = `18 × 54 px` at `34–38`
+  cols), then **`Paste`/`Pst`** anchored flush right above Send (dimmed and inert whenever
+  no text target is focused; keys never shift horizontally on focus changes).
+- **Margins (Reading 2):** **1 blank inert row (`18 px`, `HitId::Overlay`) above** the
+  3-row key bar (below the timeline's bottom border `╰───╯`) AND **1 blank inert row
+  (`18 px`, `HitId::Overlay`) below** the 3-row key bar down to the message box + Send.
+- **Send button (`➤`):** `engine/src/ui/composer.rs` (`SEND_BLOCK_WIDE = 6`,
+  `SEND_BLOCK_HEIGHT = 3`). At **`6 × 3` cells** = **`54.1 × 54.0 px` (`1.002:1` square)**,
+  Send matches the standard message box's height and is as wide as it is high (giving +1 col
+  back to the message box at 41 cols; stays 3 rows tall and bottom-aligned when a multi-line
+  draft grows the composer; `5 × 3` below `36` cols).
+- **Hit targets and short-screen degradation:** each helper tile's `HitId::KeyBar` covers
+  its full 3-row height (splitting horizontal 1–2 col gaps between neighbours, never crossing
+  vertically into the margin rows). On short screens (landscape + soft keyboard or tall
+  popups), vertical layout sheds space in order: top margin row → bottom margin row → key
+  bar height `3 → 1` row → bottom 1-row fallback above status line (same as `100×8` today).
+  On composer-less tall views (room list, login, no-chat), the key bar stays 3 rows tall
+  with a 1-row inert top margin above it (`3` → `1` row on short screens). The terminal app
+  (`key_bar == false`) is untouched.
+
+**Tests:** native layout/cascade/hit/margin-inertness tests, updated phone snapshots (`41`,
+`36`, `60` cols, dark & light, multi-line draft, short viewports), and headless touch checks
+verifying 3-row helper keys, `☰` on far left, `Paste`/`Pst` on far right, inert margins, and
+the `6×3` Send block.
+
+### A3. Drop the top bar (`#bar`) while running, and "Paste text" in password popups (approved; size M)
+
+Approved by the user on 2026-11-30 ("It would make the online version, especially without
+the browser UI feel more like the terminal version"; "Do as suggested" for password fields).
+
+**1. Dropping `#bar` while the app is running (PCs and phones alike):**
+- **Visibility:** `<div id="bar" hidden>` starts hidden (`#bar[hidden] { display: none; }`
+  in `web/style.css`) and stays hidden for the whole life of a running `Shell`, giving
+  `#term-wrap` 100% of the viewport height (matching the terminal app). `#bar` is unhidden
+  (`dom::show_bar(true)`) **only while the app is stopped or showing `#overlay`** (panic
+  hook, framed refusal, lock failure, another-tab takeover / `Use here`, failed start),
+  positioned above `#overlay` (`inset: var(--bar-height) 0 0 0`) so `#bar-version`,
+  `#bar-note`, and `#bar-reload` remain reachable even after a panic. When `#overlay` hides
+  and `Shell` starts (`dom::hide_overlay()`), `#bar` hides again. `<meta name="theme-color">`
+  follows `colors.bg` (the top pixel of the grid) rather than `colors.surface`.
+- **Version in Help and Doctor:** `App` holds an optional browser build suffix
+  (`set_preview_commit`, sanitized from `<meta name="preview">`, never private data).
+  - **Help (`engine/src/ui/help.rs`):** draws `" matrix-rat <version> "` (with
+    `" · preview <commit>"` on preview builds, shortened cleanly on narrow screens) in the
+    top-right border title of the Help popup (zero extra rows; shown in both apps).
+  - **Doctor (`engine/src/doctor.rs`):** already renders `matrix-rat: <version>` in both
+    browser and terminal sections (`doctor.rs:507`, `:553`); includes the preview commit
+    suffix when present.
+- **Update offer and page notes in the engine's status line (`engine/src/ui/status.rs`):**
+  - `App` gains `UpdateBanner` (`None`, `Offer`, `AfterSending`, `Updating`) and a
+    browser-only persistent `page_note: Option<&'static str>` (`set_update_banner`,
+    `set_page_note`; `Debug` prints only presence/variant).
+  - `web/src/service_worker.rs` keeps updating `#bar-update` / `#bar-reload` (for stopped
+    mode) AND mirrors every `Prompt` transition into the running `Shell`'s
+    `App::set_update_banner` (synced on `Shell::start` as well). Startup notes (`ONE_TAB`
+    when Web Locks are absent, and invalid-config fallback in `shell.rs`) set both
+    `#bar-note` and `App::set_page_note`.
+  - In `engine/src/ui/status.rs`: an active toast keeps priority; next comes
+    `UpdateBanner` (`Offer` draws `"Update available"` / `"New build"` + bold accent pill
+    `" Reload "` with `HitId::UpdateReload`, fitting on a single row at both desktop and
+    36–41 col phone widths by yielding right-side buttons/prefix as `FullWidthToast` does;
+    `AfterSending` draws `"Updating when sending is done…"` / `"Updating after send…"`;
+    `Updating` draws `"Updating…"`). Next comes `page_note` in `Role::Banner` (yielding
+    buttons when narrow). Existing idle status-line items are otherwise untouched.
+  - **Tappable/clickable + keyboard reachable:** tapping or clicking `HitId::UpdateReload`
+    emits `OsRequest::ApplyUpdate` → `service_worker::choose_update()`. From the keyboard,
+    browser-only `Action::ApplyUpdate` (`BROWSER_ONLY_ACTIONS` in `engine/src/platform.rs`,
+    absent in the terminal) is offered in the Command Palette (`Ctrl-P` / `☰`, `"Reload for
+    new build"`, aliases `"reload"`, `"update"`, `"new build"`) whenever
+    `UpdateBanner::Offer` is active, emitting the same `OsRequest::ApplyUpdate`. While the
+    app is stopped, HTML `#bar-reload` stays clickable and keyboard-focusable (`Enter` /
+    `Space` / `Escape`).
+- **Tests:** native tests for Help/Doctor version formatting, status-line update offer &
+  page note rendering + `HitId::UpdateReload` + `Action::ApplyUpdate` palette entry
+  (browser-only, absent in terminal) + narrow phone fit; snapshots; headless smoke keeping
+  the full `SMOKE_NEXT` two-build update path (hidden `#bar` while running, version in Help,
+  status-line update offer on desktop and 360 px phone, keyboard reload via palette, stopped
+  `#bar` visibility on takeover).
+
+**2. `" Paste text "` button in the three browser password popups:**
+- Extends the recovery popup's browser-only `" Paste text "` row (`HitId::PasteText` →
+  `request_clipboard_paste()` synchronously inside the tap/click gesture) to the three
+  password-bearing browser popups:
+  1. `Modal::Login` (`engine/src/ui/modal.rs`): full login and `ReauthKind::Password`
+     (hidden while busy and hidden on `ReauthKind::Browser` which has no password field).
+     Placed on the bottom row of the popup (both spacious and short-screen layouts).
+  2. `Modal::Verify` (`engine/src/ui/verify.rs`): `PopupKind::SetUp` when the UIAA password
+     field is shown (`has_field == true`, i.e., `password.is_some() && !state.setting_up`).
+  3. `Modal::Sessions` (`engine/src/ui/devices.rs`): `SessionStage::SignOut` when the UIAA
+     password field is shown (`sign_out.typing() && sign_out.password.is_some()`).
+- If focus sits on a button in `Modal::Login` or `Modal::Verify` when `" Paste text "` is
+  tapped, `HitId::PasteText` focuses the popup's Password field first so the paste lands
+  predictably (when another text field in `Modal::Login` is focused, it pastes into the
+  focused field). Plain-text modals (`Join`, `Direct`, `Invite`, `Rename`) and the terminal
+  app stay untouched.
+- **Tests:** native unit tests + browser/terminal contrast assertions + snapshots for all
+  three popups (wide and narrow, busy vs ready); headless smoke verifying `"Paste text"` on
+  the browser login screen.
 
 ### B2. Image packs through the SDK (approved; size M)
 
@@ -494,13 +572,12 @@ iPad open `https://hpfury.local:8443/matrix-rat/` on the local network, with the
 on the same origin; its certificate is from our own authority, restricted to that name and
 the machine's address, whose key was destroyed after issuing, and the port opens with the
 user's next system update on that machine. What only real Safari can prove happens there:
-the stricter policy without `style-src-attr 'unsafe-inline'` (candidate 1), the keyboard
-layout (A), pinch (candidate 3), HEIC and the real pictures. `twiggy` runs on the test
-machine, never on the server.
+the stricter policy without `style-src-attr 'unsafe-inline'` (candidate 1), pinch
+(candidate 3), HEIC and the real pictures. `twiggy` runs on the test machine, never on the
+server.
 
-1. **The keyboard layout and the setting "Enter on phones"** (A and D5; both change
-   `web/src/field.rs`, so one step). The user tries it on the local server as soon as it is
-   built, before the rest (D4).
+1. **The setting "Enter on phones"** (D5; A was built in step 1 and dropped on 2026-11-30,
+   leaving D5). The user tries it on the local server before the rest (D4).
 2. **The doctor's store sizes** (B4).
 3. **Room info: spaces and retention** (B3).
 4. **Image packs through the SDK** (B2; `im.ponies.*` kept, the limits and cleaning kept).
@@ -527,8 +604,6 @@ machine, never on the server.
 
 - **One thread.** `media_metrics` and picture decoding run where the screen is drawn; both
   are on demand and measured on the slowed phone before they stay.
-- **The keyboard layout** depends on two browsers that report the keyboard differently; it is
-  tested on a real iPhone and a real Android phone, not only headless.
 - **Real pictures:** a canvas left above a popup or pill that drew later; blocks showing
   through a sticker's transparent parts; the memory of the bitmaps on a phone, and a
   browser that decodes a large source at full size inside before it scales. The tests of
@@ -563,6 +638,9 @@ machine, never on the server.
 
 ## Open questions
 
-None. D1 to D6, real pictures and the local server are decided. Left for later, not for
-1.3.0's start: whether `web/publish-preview.sh`'s preview path and the matching mode of
-`check_live_version.py` are retired.
+- **Status line items in the browser (TODO, not now):** the user noted "We have to talk
+  about the Items on the bottom bar in the near future though." Revisit which items belong
+  on the browser's bottom status line (and how they pair with phone/PC layouts) with the
+  user before changing status-line items beyond what section A3 needs.
+- Left for later, not for 1.3.0's start: whether `web/publish-preview.sh`'s preview path and
+  the matching mode of `check_live_version.py` are retired.

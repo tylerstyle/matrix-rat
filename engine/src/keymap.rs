@@ -130,7 +130,8 @@ macro_rules! action_table {
                 | Action::OpenRoom(_)
                 | Action::SelectTheme(_)
                 | Action::Setting(_)
-                | Action::SeekAudio(Dir::Up | Dir::Down) => None,
+                | Action::SeekAudio(Dir::Up | Dir::Down)
+                | Action::ApplyUpdate => None,
             }
         }
     };

@@ -151,6 +151,7 @@ impl App {
             rooms,
             selection,
             target: self.manage_target(),
+            update_offer: self.update_banner == crate::app::UpdateBanner::Offer,
             keymap: self.keymap.clone(),
         }
     }
@@ -430,6 +431,27 @@ mod tests {
             }
         }
         panic!("{needle:?} not on screen:\n{screen}");
+    }
+
+    /// "Line break" in the palette goes in at the caret, wherever it is, and the composer
+    /// keeps the focus (a phone's keyboard stays up, the field focused).
+    #[test]
+    fn line_break_from_the_palette_goes_in_at_the_caret() {
+        for (cursor, want_text, want_cursor) in [(5, "aa\nbb\n", 6), (2, "aa\n\nbb", 3)] {
+            let (mut app, mut terminal) = drawn();
+            app.set_platform(crate::platform::Platform::Browser);
+            app.set_focus(Pane::Composer);
+            app.composer.set_text("aa\nbb");
+            app.composer.set_cursor(cursor);
+            app.on_event(ctrl_p());
+            type_text(&mut app, "line break");
+            redraw(&mut app, &mut terminal);
+            app.on_event(key(KeyCode::Enter));
+            assert!(app.modal.is_none());
+            assert_eq!(app.composer.text(), want_text);
+            assert_eq!(app.composer.cursor(), want_cursor);
+            assert_eq!(app.focus, Pane::Composer);
+        }
     }
 
     #[test]

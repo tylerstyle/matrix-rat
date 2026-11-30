@@ -82,6 +82,10 @@ pub enum HitId {
     Field(usize),
     /// Clickable value region of a one-line text input (`rect.x` is column 0 of the viewport).
     Input(InputTarget),
+    /// The label of a one-line text input: a tap or click on it focuses the input (and
+    /// opens a phone's keyboard) as one on the value does, but leaves its caret alone. Drawn
+    /// under [`HitId::Input`], whose rectangle stays the value's alone.
+    InputLabel(InputTarget),
     /// Index into the emoji picker's results.
     Emoji(usize),
     /// A row of the settings menu, and the step to change it by (0: just activate).
@@ -181,6 +185,9 @@ pub enum HitId {
     DetailsCopy,
     /// "Copy as text" in the doctor's popup.
     DoctorCopy,
+    /// "Paste text" button in a browser modal (e.g. Recovery key): issues
+    /// `OsRequest::ReadClipboard` inside the tap gesture.
+    PasteText,
     /// A thread in the threads popup (index into what it shows); clicking opens it.
     ThreadRow(usize),
     /// The row after the threads in the threads popup that loads more of them.
@@ -207,6 +214,8 @@ pub enum HitId {
     ReminderChoice(usize),
     /// "n reminders due" in the status line.
     ReminderDue,
+    /// " Reload " pill on the browser's status-line update offer (`UpdateBanner::Offer`).
+    UpdateReload,
     /// A key on the phone grid key bar (`Esc`, `Tab`, `Ctrl`, `Alt`, arrows, `☰`, `Paste`, submit).
     KeyBar(crate::keybar::BarKey),
     /// The phone Send block beside the message box (`➤`).

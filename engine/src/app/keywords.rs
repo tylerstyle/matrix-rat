@@ -74,8 +74,10 @@ impl App {
         }
     }
 
-    pub(super) fn click_keywords_input(&mut self, column: usize) {
-        if let Some(Modal::Keywords(popup)) = &mut self.modal {
+    pub(super) fn click_keywords_input(&mut self, column: Option<usize>) {
+        if let Some(Modal::Keywords(popup)) = &mut self.modal
+            && let Some(column) = column
+        {
             popup.input.place(column, false);
         }
     }

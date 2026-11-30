@@ -68,6 +68,125 @@ const POPUP_MIN_HEIGHT: u16 = 6;
 /// make room for a popup above the phone key bar.
 const COMPOSER_MIN_HEIGHT: u16 = 3;
 
+/// Tall phone key bar height (3 rows = 54 px, matching the 3-row single-line composer).
+const KEYBAR_TALL_HEIGHT: u16 = 3;
+
+/// Vertical slice reserved for the phone key bar and its inert top/bottom margin rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct KeybarBand {
+    top_margin: u16,
+    keybar_h: u16,
+    bot_margin: u16,
+}
+
+impl KeybarBand {
+    const FULL: Self = Self {
+        top_margin: 1,
+        keybar_h: KEYBAR_TALL_HEIGHT,
+        bot_margin: 1,
+    };
+    const NO_TOP: Self = Self {
+        top_margin: 0,
+        keybar_h: KEYBAR_TALL_HEIGHT,
+        bot_margin: 1,
+    };
+    const TALL_ONLY: Self = Self {
+        top_margin: 0,
+        keybar_h: KEYBAR_TALL_HEIGHT,
+        bot_margin: 0,
+    };
+    const COMPACT: Self = Self {
+        top_margin: 0,
+        keybar_h: 1,
+        bot_margin: 0,
+    };
+    const BOTTOM_TALL: Self = Self {
+        top_margin: 1,
+        keybar_h: KEYBAR_TALL_HEIGHT,
+        bot_margin: 0,
+    };
+
+    const fn total(self) -> u16 {
+        self.top_margin + self.keybar_h + self.bot_margin
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ActiveKeybar {
+    band_top: u16,
+    kb: Rect,
+}
+
+/// Picks the largest key-bar band that fits above the chat composer while leaving room
+/// for the timeline (at least 3 message rows + 2 borders for the 3-row bands) or an open
+/// popup. Returns `None` when even the 1-row band would starve the timeline or popup.
+#[expect(clippy::too_many_arguments)]
+fn select_chat_keybar_band(
+    app: &App,
+    narrow: bool,
+    chat_width: u16,
+    main_h: u16,
+    show_keybar: bool,
+    composer_h: u16,
+    overlay_open: bool,
+    min_overlay_h: u16,
+) -> Option<KeybarBand> {
+    const CANDIDATES: [KeybarBand; 4] = [
+        KeybarBand::FULL,
+        KeybarBand::NO_TOP,
+        KeybarBand::TALL_ONLY,
+        KeybarBand::COMPACT,
+    ];
+    for band in CANDIDATES {
+        let band_h = band.total();
+        let bar_h = rooms_bar::height(
+            app,
+            narrow,
+            Rect::new(0, 0, chat_width, main_h),
+            show_keybar,
+            band_h,
+        );
+        let avail_chat = main_h.saturating_sub(bar_h);
+        let fits = if overlay_open {
+            let space_above = main_h.saturating_sub(composer_h + band_h);
+            space_above >= min_overlay_h && avail_chat > composer_h + band_h
+        } else if band_h >= KEYBAR_TALL_HEIGHT {
+            avail_chat >= composer_h + band_h + 5
+        } else {
+            avail_chat > composer_h + band_h
+        };
+        if fits {
+            return Some(band);
+        }
+    }
+    None
+}
+
+fn bottom_keybar_band(screen_height: u16, status_h: u16) -> KeybarBand {
+    if screen_height >= status_h + 10 {
+        KeybarBand::BOTTOM_TALL
+    } else {
+        KeybarBand::COMPACT
+    }
+}
+
+fn draw_inert_margin(frame: &mut Frame, app: &mut App, area: Rect) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let style = app.theme.style(Role::Text);
+    frame.render_widget(ratatui::widgets::Clear, area);
+    frame.buffer_mut().set_style(area, style);
+    let blank = " ".repeat(usize::from(area.width));
+    for y in area.y..area.bottom() {
+        frame.render_widget(
+            Line::from(Span::styled(blank.as_str(), style)),
+            Rect::new(area.x, y, area.width, 1),
+        );
+    }
+    app.hits.add(area, HitId::Overlay);
+}
+
 /// Whether the phone key bar (and its companion composer Send block) is shown on `screen`.
 pub(super) fn show_keybar(app: &App, screen: Rect) -> bool {
     app.key_bar && screen.height >= status::height(app, screen.width, screen.height) + 3
@@ -95,35 +214,8 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         overlay_open && !matches!(&app.modal, Some(crate::modal::Modal::Menu(_)));
     let narrow = one_pane(app, area.width);
     let chat_visible = !app.chat_closed() && (!narrow || app.focus != Pane::Sidebar);
-    // The phone's soft keyboard is up over the message field (docs/WEB-PHASE-3.md, A):
-    // the rooms bar and the idle status line step aside, the message box is capped at
-    // two or three rows, and what is left goes to the last messages. A popup is the
-    // ordinary layout.
-    let compact_kb =
-        app.soft_keyboard && narrow && chat_visible && !overlay_open && app.focus == Pane::Composer;
-    let status_h = if compact_kb && !status::has_urgent(app) {
-        0
-    } else {
-        status::height(app, area.width, area.height)
-    };
-    let show_keybar = if compact_kb {
-        // The key bar goes first when the room gets short: below this the message box
-        // and its Send block, and what is left of the messages, stay.
-        app.key_bar && area.height.saturating_sub(status_h) >= COMPOSER_MIN_HEIGHT + 4
-    } else {
-        show_keybar(app, area)
-    };
-    // The Send block beside the message box follows the phone layout, not the key bar's
-    // row: a short screen with the keyboard up keeps the block when the row is dropped.
-    let show_send = if compact_kb { app.key_bar } else { show_keybar };
-    let composer_at = |app: &App, width: u16, main_h: u16| -> u16 {
-        let box_w = composer::box_width(width, show_send);
-        if compact_kb {
-            composer::height_capped(app, box_w, composer::compact_max_text_rows(app, main_h))
-        } else {
-            composer::height(app, box_w)
-        }
-    };
+    let status_h = status::height(app, area.width, area.height);
+    let show_keybar = show_keybar(app, area);
     let chat_width = if narrow {
         area.width
     } else {
@@ -133,27 +225,16 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
             .clamp(SIDEBAR_MIN, max_sidebar(area.width));
         area.width.saturating_sub(width)
     };
-    let chat_fits_keybar = if show_keybar && chat_visible {
+    let chat_band = if show_keybar && chat_visible {
         let main_h = area.height.saturating_sub(status_h);
-        let bar_h = if compact_kb {
-            0
-        } else {
-            rooms_bar::height(
-                app,
-                narrow,
-                Rect::new(0, 0, chat_width, main_h),
-                show_send,
-                show_keybar,
-            )
-        };
         // While a non-anchored popup is open on a phone screen, shrink the composer to its
         // 1-text-row minimum first; if the space left above the key bar is still too small
-        // for the popup (e.g. landscape + Gboard ~ 100x8), fall back to placing the key
-        // bar directly above the status line so the popup gets every remaining row.
+        // for the popup (e.g. landscape + Gboard ~ 100x8), degrade the band and finally
+        // fall back to placing the 1-row key bar directly above the status line.
         let composer_h = if shrinks_composer {
             COMPOSER_MIN_HEIGHT
         } else {
-            composer_at(app, chat_width, main_h)
+            composer::height(app, composer::box_width(chat_width, show_keybar))
         };
         let min_overlay_h = if shrinks_composer {
             POPUP_MIN_HEIGHT
@@ -162,22 +243,30 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         } else {
             0
         };
-        let space_above_bar = main_h.saturating_sub(composer_h + 1);
-        main_h.saturating_sub(bar_h) > composer_h + 1
-            && (!overlay_open || space_above_bar >= min_overlay_h)
+        select_chat_keybar_band(
+            app,
+            narrow,
+            chat_width,
+            main_h,
+            show_keybar,
+            composer_h,
+            overlay_open,
+            min_overlay_h,
+        )
     } else {
-        false
+        None
     };
-    // Reserve the row above the status line ONLY when no chat composer fits the key bar
+    // Reserve space above the status line ONLY when no chat composer fits the key bar
     // (room list, no chat, or a short viewport like landscape + soft keyboard + multi-line
-    // draft). When the chat fits the key bar, the bar stays directly above the composer in
-    // every layout, popups included — the composer keeps its full box and bottom border,
-    // and popups cover the timeline above the bar.
-    let reserve_bottom_keybar = show_keybar && !chat_fits_keybar && !compact_kb;
+    // draft). When the chat fits the key bar, the bar stays above the composer in every
+    // layout, popups included — the composer keeps its full box and bottom border, and
+    // popups cover the timeline above the band.
+    let bottom_band =
+        (show_keybar && chat_band.is_none()).then(|| bottom_keybar_band(area.height, status_h));
 
-    let [main, bottom_keybar_area, status_area] = Layout::vertical([
+    let [main, bottom_band_area, status_area] = Layout::vertical([
         Constraint::Fill(1),
-        Constraint::Length(u16::from(reserve_bottom_keybar)),
+        Constraint::Length(bottom_band.map_or(0, KeybarBand::total)),
         Constraint::Length(status_h),
     ])
     .areas(area);
@@ -199,7 +288,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         (Some(side), Some(chat))
     };
 
-    let mut chat_keybar_area: Option<Rect> = None;
+    let mut chat_keybar: Option<ActiveKeybar> = None;
     if let Some(area) = sidebar_area {
         sidebar::draw(frame, app, area);
         if !narrow {
@@ -214,78 +303,92 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         nochat::draw(frame, app, area);
     } else if let Some(area) = chat_area {
         // With the room list out of sight, the first line is the way back to it.
-        let bar = if compact_kb {
-            0
-        } else {
-            rooms_bar::height(app, narrow, area, show_send, chat_fits_keybar)
-        };
+        let bar = rooms_bar::height(
+            app,
+            narrow,
+            area,
+            show_keybar,
+            chat_band.map_or(0, KeybarBand::total),
+        );
         let [bar_area, area] =
             Layout::vertical([Constraint::Length(bar), Constraint::Fill(1)]).areas(area);
         if bar > 0 {
             rooms_bar::draw(frame, app, bar_area);
         }
-        let mut composer_height = if shrinks_composer && show_keybar {
+        let composer_height = if shrinks_composer && show_keybar {
             COMPOSER_MIN_HEIGHT
-        } else if compact_kb {
-            composer_at(app, area.width, area.height).min(area.height)
         } else {
-            composer_at(app, area.width, area.height)
+            composer::height(app, composer::box_width(area.width, show_keybar))
         };
-        // With the keyboard up the key bar stays only while a message row and its frame
-        // fit above it as well (a banner or waiting files can take that room).
-        let keybar_h = u16::from(
-            chat_fits_keybar
-                && if compact_kb {
-                    area.height >= composer_height + 4
-                } else {
-                    area.height > composer_height + 1
-                },
-        );
-        // Below three rows not even one message line fits in the timeline's frame: the
-        // messages go, and the message box with its Send block takes the screen.
-        if compact_kb && keybar_h == 0 && area.height.saturating_sub(composer_height) < 3 {
-            composer_height = area.height;
-        }
-        let [timeline_area, keybar_area, composer_area] = Layout::vertical([
+        let band = chat_band
+            .filter(|b| area.height > composer_height + b.total())
+            .unwrap_or(KeybarBand {
+                top_margin: 0,
+                keybar_h: 0,
+                bot_margin: 0,
+            });
+        let [
+            timeline_area,
+            top_margin_area,
+            keybar_area,
+            bot_margin_area,
+            composer_area,
+        ] = Layout::vertical([
             Constraint::Fill(1),
-            Constraint::Length(keybar_h),
+            Constraint::Length(band.top_margin),
+            Constraint::Length(band.keybar_h),
+            Constraint::Length(band.bot_margin),
             Constraint::Length(composer_height),
         ])
         .areas(area);
         // The composer first: where its cursor is decides where the completion popup
         // goes over the timeline, and the timeline's pictures keep clear of it.
-        composer::draw(frame, app, composer_area, show_send);
-        let anchor_y = if keybar_h > 0 {
-            keybar_area.y
+        composer::draw(frame, app, composer_area);
+        let band_top = if band.top_margin > 0 {
+            top_margin_area.y
         } else {
-            composer_area.y
+            keybar_area.y
         };
-        let popup = complete::area(app, area, frame.area(), anchor_y);
+        let keybar_top = (band.keybar_h > 0).then_some(band_top);
+        let popup = complete::area(app, area, frame.area(), composer_area.y, keybar_top);
         if let Some(popup_rect) = popup {
             image::occlude_browser_avatars(frame, app, popup_rect);
         }
-        // A very short screen with the keyboard up leaves the messages no row at all.
-        if timeline_area.height > 0 {
-            timeline::draw(frame, app, timeline_area, popup);
-        }
-        if keybar_h > 0 {
-            chat_keybar_area = Some(keybar_area);
+        timeline::draw(frame, app, timeline_area, popup);
+        if band.keybar_h > 0 {
+            draw_inert_margin(frame, app, top_margin_area);
+            draw_inert_margin(frame, app, bot_margin_area);
+            chat_keybar = Some(ActiveKeybar {
+                band_top,
+                kb: keybar_area,
+            });
             if !overlay_open {
                 keybar::draw(frame, app, keybar_area);
             }
         }
-        complete::draw(frame, app, area, anchor_y);
+        complete::draw(frame, app, area, composer_area.y, keybar_top);
     }
     status::draw(frame, app, status_area);
-    let active_keybar = if let Some(kb) = chat_keybar_area {
-        Some(kb)
-    } else if reserve_bottom_keybar {
-        Some(bottom_keybar_area)
-    } else {
-        None
-    };
+    let bottom_active = bottom_band.map(|b_band| {
+        let [top_margin_area, bottom_kb_area] = Layout::vertical([
+            Constraint::Length(b_band.top_margin),
+            Constraint::Length(b_band.keybar_h),
+        ])
+        .areas(bottom_band_area);
+        draw_inert_margin(frame, app, top_margin_area);
+        ActiveKeybar {
+            band_top: bottom_band_area.y,
+            kb: bottom_kb_area,
+        }
+    });
+    let active_keybar = chat_keybar.or(bottom_active);
     let overlay_area = match active_keybar {
-        Some(kb) => Rect::new(area.x, area.y, area.width, kb.y.saturating_sub(area.y)),
+        Some(active) => Rect::new(
+            area.x,
+            area.y,
+            area.width,
+            active.band_top.saturating_sub(area.y),
+        ),
         None => area,
     };
     image::draw_viewer(frame, app, overlay_area);
@@ -293,12 +396,12 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         help::draw(frame, app, overlay_area);
     }
     modal::draw(frame, app, overlay_area);
-    if overlay_open && let Some(kb) = active_keybar {
-        // Cover everything below `overlay_area` (the composer box, any sidebar rows beside
-        // it, and the status line) with the same backdrop as desktop (dimmed and non-live)
-        // so tapping under a popup cannot focus the composer or trigger status buttons,
-        // while keeping the key bar bright and tappable directly above the composer box
-        // (or above the status line when no composer fits it).
+    if overlay_open && let Some(active) = active_keybar {
+        // Cover everything below `overlay_area` (the key-bar margins, composer box, any
+        // sidebar rows beside it, and the status line) with the same backdrop as desktop
+        // (dimmed and non-live) so tapping under a popup cannot focus the composer or
+        // trigger status buttons, while keeping the key bar bright and tappable above
+        // the composer box (or above the status line when no composer fits it).
         let has_backdrop = app.images.viewer_open()
             || app.help_open
             || matches!(
@@ -329,11 +432,11 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         if has_backdrop {
             app.hits.add(below, HitId::Backdrop);
         }
-        // `keybar::draw` covers the bar row with `HitId::Overlay` before chip hits so
-        // empty cells right of ☰ never fall through to `Backdrop`.
-        keybar::draw(frame, app, kb);
-    } else if reserve_bottom_keybar {
-        keybar::draw(frame, app, bottom_keybar_area);
+        // `keybar::draw` covers the bar rows with `HitId::Overlay` before chip hits so
+        // empty cells between/around tiles never fall through to `Backdrop`.
+        keybar::draw(frame, app, active.kb);
+    } else if let Some(active) = bottom_active {
+        keybar::draw(frame, app, active.kb);
     }
     image::verify(frame, app);
 }
@@ -888,6 +991,23 @@ mod tests {
         insta::assert_snapshot!("settings_small_bottom", bottom);
     }
 
+    /// The text of cells `xs` of row `y`, as it reads on the screen: the cell a wide symbol
+    /// (the key bar's ☰ say) covers is left out.
+    fn cells_text(buffer: &ratatui::buffer::Buffer, y: u16, xs: std::ops::Range<u16>) -> String {
+        let mut out = String::new();
+        let mut covered = 0;
+        for x in xs {
+            if covered > 0 {
+                covered -= 1;
+                continue;
+            }
+            let symbol = buffer[(x, y)].symbol();
+            covered = crate::text::width(symbol).saturating_sub(1);
+            out.push_str(symbol);
+        }
+        out
+    }
+
     /// Every hint the settings can show is whole in the two lines it has, as ratatui
     /// wraps it in the box at its full width: down to its last words, which are often
     /// what leaves the machine or how a value is cleared.
@@ -909,9 +1029,8 @@ mod tests {
                 let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
                 terminal.draw(|frame| super::draw(frame, &mut app)).unwrap();
                 let buffer = terminal.backend().buffer();
-                let text = |y: u16, xs: std::ops::Range<u16>| -> String {
-                    xs.map(|x| buffer[(x, y)].symbol()).collect()
-                };
+                let text =
+                    |y: u16, xs: std::ops::Range<u16>| -> String { cells_text(buffer, y, xs) };
                 // The box: its top border carries the title.
                 let (top, left) = (0..height)
                     .find_map(|y| {
@@ -963,9 +1082,7 @@ mod tests {
             let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
             terminal.draw(|frame| super::draw(frame, &mut app)).unwrap();
             let buffer = terminal.backend().buffer();
-            let text = |y: u16, xs: std::ops::Range<u16>| -> String {
-                xs.map(|x| buffer[(x, y)].symbol()).collect()
-            };
+            let text = |y: u16, xs: std::ops::Range<u16>| -> String { cells_text(buffer, y, xs) };
             let (top, left) = (0..height)
                 .find_map(|y| {
                     (0..width - 10)
@@ -2225,131 +2342,6 @@ mod tests {
         );
     }
 
-    /// The phone with its soft keyboard up over the message field (docs/WEB-PHASE-3.md, A):
-    /// no rooms bar, no idle status line, the message box capped at two or three rows, the
-    /// key bar while there are rows for it, the Send block always.
-    fn kb_app() -> App {
-        let mut app = App::demo();
-        app.set_platform(crate::platform::Platform::Browser);
-        app.set_key_bar(true);
-        app.perform(Action::Focus(Pane::Composer));
-        app.set_soft_keyboard(true);
-        assert!(app.soft_keyboard);
-        app
-    }
-
-    #[test]
-    fn phone_soft_keyboard_layout_snapshots() {
-        for (name, width, height) in [
-            ("41x11", 41u16, 11u16),
-            ("41x8", 41, 8),
-            ("36x6", 36, 6),
-            ("36x4", 36, 4),
-        ] {
-            let mut app = kb_app();
-            app.composer.set_text("on my way");
-            let screen = render(&mut app, width, height);
-            // Idle: the status line is gone, and the Send block stays at every size.
-            assert!(!screen.contains("demo data"), "{name}:\n{screen}");
-            assert!(screen.contains('➤'), "{name}:\n{screen}");
-            match name {
-                "41x11" => insta::assert_snapshot!("phone_kb_draft_41x11", screen),
-                "41x8" => insta::assert_snapshot!("phone_kb_draft_41x8", screen),
-                "36x6" => insta::assert_snapshot!("phone_kb_draft_36x6", screen),
-                _ => insta::assert_snapshot!("phone_kb_draft_36x4", screen),
-            }
-        }
-        // The key bar is there while there are seven rows; below that the box and its Send
-        // block win.
-        for (height, bar) in [(11u16, true), (8, true), (7, true), (6, false), (4, false)] {
-            let mut app = kb_app();
-            let screen = render(&mut app, 41, height);
-            assert_eq!(screen.contains("Esc Tab"), bar, "{height} rows:\n{screen}");
-        }
-    }
-
-    #[test]
-    fn phone_soft_keyboard_caps_a_long_draft_and_keeps_messages() {
-        let long = "one\ntwo\nthree\nfour\nfive\nsix\nseven";
-        let mut app = kb_app();
-        app.composer.set_text(long);
-        let tall = render(&mut app, 41, 11);
-        insta::assert_snapshot!("phone_kb_long_draft_41x11", tall);
-        // Three text rows at most (plus the frame), so the messages above keep their room.
-        let box_rows = tall.lines().filter(|l| l.contains("│ ")).count();
-        assert!(box_rows >= 3, "{tall}");
-        let mut app = kb_app();
-        app.composer.set_text(long);
-        insta::assert_snapshot!("phone_kb_long_draft_41x8", render(&mut app, 41, 8));
-        // Without the keyboard the same draft is the ordinary layout (six text rows).
-        let mut plain = App::demo();
-        plain.set_platform(crate::platform::Platform::Browser);
-        plain.set_key_bar(true);
-        plain.composer.set_text(long);
-        let screen = render(&mut plain, 41, 20);
-        assert!(screen.contains("seven"), "{screen}");
-        assert!(screen.contains("demo data"), "{screen}");
-    }
-
-    #[test]
-    fn phone_soft_keyboard_toast_notice_and_popup_keep_what_must_stay() {
-        // A toast keeps the status line (and is shown).
-        let mut app = kb_app();
-        app.show_toast("Could not send");
-        let screen = render(&mut app, 41, 11);
-        assert!(screen.contains("Could not send"), "{screen}");
-        insta::assert_snapshot!("phone_kb_toast_41x11", screen);
-        // On a very short screen the toast takes a row, the messages may have none, and
-        // the box with its Send block is drawn all the same.
-        let mut app = kb_app();
-        app.show_toast("Could not send");
-        let screen = render(&mut app, 36, 4);
-        assert!(
-            screen.contains("Could not send") && screen.contains('➤'),
-            "{screen}"
-        );
-        insta::assert_snapshot!("phone_kb_toast_36x4", screen);
-        // A connection that is down keeps the status line too.
-        let mut app = kb_app();
-        app.sync = Some(crate::matrix::SyncStatus::Offline);
-        let screen = render(&mut app, 41, 11);
-        assert!(screen.contains("offline"), "{screen}");
-        // A popup is the ordinary layout: the status line is back, the box is not capped.
-        let mut app = kb_app();
-        app.perform(Action::OpenSettings);
-        let screen = render(&mut app, 41, 11);
-        assert!(screen.contains("Settings"), "{screen}");
-        insta::assert_snapshot!("phone_kb_popup_41x11", screen);
-    }
-
-    #[test]
-    fn phone_soft_keyboard_needs_the_composer_and_the_browser() {
-        // The messages in focus: not compact (the layout needs the message field).
-        let mut app = kb_app();
-        app.perform(Action::Focus(Pane::Timeline));
-        let screen = render(&mut app, 41, 11);
-        assert!(screen.contains("demo data"), "{screen}");
-        // The terminal never obeys it.
-        let mut term = App::demo();
-        term.set_soft_keyboard(true);
-        assert!(!term.soft_keyboard);
-        term.on_event(InputEvent::Shell(crate::input::ShellCommand::SoftKeyboard(
-            true,
-        )));
-        assert!(!term.soft_keyboard);
-        // Going back to the terminal platform resets it.
-        let mut app = kb_app();
-        app.set_platform(crate::platform::Platform::Terminal);
-        assert!(!app.soft_keyboard);
-        // The shell's command sets and clears it in the browser, and redraws.
-        let mut app = kb_app();
-        let _ = app.take_dirty();
-        app.on_event(InputEvent::Shell(crate::input::ShellCommand::SoftKeyboard(
-            false,
-        )));
-        assert!(!app.soft_keyboard && app.take_dirty());
-    }
-
     #[test]
     fn phone_keybar_hits_latch_submit_and_browser_paste() {
         use crate::input::{MouseButton, MouseEvent, MouseEventKind};
@@ -2370,8 +2362,9 @@ mod tests {
         app.set_key_bar(true);
         let _ = render(&mut app, 40, 20);
 
-        // Key bar sits directly above the composer box; fixed keys + Paste are on the bar
-        // while composer's Send moves to the big Send block right of the composer box.
+        // Key bar sits in a 3-row band with 1 inert blank row above and 1 below above the
+        // composer box; fixed keys + Paste are on the bar while composer's Send moves to
+        // the 6x3 Send block right of the composer box.
         let composer_rect = app.hits.rect_of(HitId::Pane(Pane::Composer)).unwrap();
         let text_rect = app.text_focus_rect().unwrap();
         assert!(text_rect.1 >= composer_rect.y && text_rect.1 < composer_rect.bottom());
@@ -2380,15 +2373,18 @@ mod tests {
                 .hits
                 .rect_of(HitId::KeyBar(key))
                 .unwrap_or_else(|| panic!("missing HitId::KeyBar({key:?}) at 40 cols"));
+            assert_eq!(r.height, 3, "{key:?} should span 3 rows");
             assert_eq!(
-                r.y + 1,
+                r.bottom() + 1,
                 composer_rect.y,
-                "{key:?} should sit directly above the composer box"
+                "{key:?} should sit above 1-row bottom margin above composer"
             );
             assert_eq!(app.key_bar_hit(r.x, r.y), Some(key));
+            assert_eq!(app.key_bar_hit(r.x, r.y + 1), Some(key));
+            assert_eq!(app.key_bar_hit(r.x, r.y + 2), Some(key));
         }
         let send_block = app.hits.rect_of(HitId::ComposerSend).unwrap();
-        assert_eq!(send_block.width, 7);
+        assert_eq!(send_block.width, 6);
         assert_eq!(send_block.height, 3);
         assert_eq!(send_block.x, composer_rect.right() + 1);
         assert_eq!(send_block.bottom(), composer_rect.bottom());
@@ -2477,9 +2473,9 @@ mod tests {
         }
         let esc_r = app.hits.rect_of(HitId::KeyBar(BarKey::Esc)).unwrap();
         assert_eq!(
-            esc_r.y + 1,
+            esc_r.bottom() + 1,
             composer_before_popup.y,
-            "overlay key bar must stay directly above the composer box"
+            "overlay key bar must stay above 1-row margin above the composer box"
         );
         assert!(app.hits.rect_of(HitId::KeyBar(BarKey::Paste)).is_some());
         assert!(app.text_focus_rect().is_some());
@@ -2528,7 +2524,7 @@ mod tests {
             let mut terminal = Terminal::new(TestBackend::new(40, 20)).unwrap();
             terminal.draw(|frame| super::draw(frame, &mut app)).unwrap();
             let send_r = app.hits.rect_of(HitId::ComposerSend).unwrap();
-            let send_col = send_r.x + send_r.width / 2;
+            let send_col = send_r.x + (send_r.width - 1) / 2;
             let send_row = send_r.y + send_r.height / 2;
             let surface_bg = app
                 .theme
@@ -2547,7 +2543,7 @@ mod tests {
             app.composer.set_text("hi");
             terminal.draw(|frame| super::draw(frame, &mut app)).unwrap();
             let send_r = app.hits.rect_of(HitId::ComposerSend).unwrap();
-            let send_col = send_r.x + send_r.width / 2;
+            let send_col = send_r.x + (send_r.width - 1) / 2;
             let send_row = send_r.y + send_r.height / 2;
             let pill = app.theme.style(crate::theme::Role::Pill);
             assert_eq!(
@@ -2980,39 +2976,36 @@ mod tests {
             comp_app.composer.text()
         );
 
-        // Item 6: tapping empty space or dimmed Paste on the key bar row never closes Help.
+        // Item 6: tapping empty space or dimmed Paste on the key bar band never closes Help.
         let mut help_app = App::demo();
         help_app.set_platform(crate::platform::Platform::Browser);
         help_app.set_key_bar(true);
         help_app.help_open = true;
-        // At 41 cols, tapping the inert dimmed Pst on the left must be Overlay and not close Help.
+        // At 41 cols, tapping the inert dimmed Pst on the right must be Overlay and not close Help.
         let _ = render(&mut help_app, 41, 23);
         let esc_r41 = help_app
             .hits
             .rect_of(HitId::KeyBar(BarKey::Esc))
             .expect("esc key rect");
-        assert_eq!(help_app.hits.at(0, esc_r41.y), Some(HitId::Overlay));
-        click(&mut help_app, 0, esc_r41.y);
+        assert_eq!(help_app.hits.at(39, esc_r41.y + 1), Some(HitId::Overlay));
+        click(&mut help_app, 39, esc_r41.y + 1);
         assert!(help_app.help_open);
-        // At 48 cols (wider than the 42-col full bar), tapping empty space between → and ☰
-        // must also be Overlay and never close Help.
-        let _ = render(&mut help_app, 48, 23);
+        // At 60 cols (one-pane, wider than the 54-col full bar), tapping empty space between →
+        // and flush-right Paste must also be Overlay and never close Help.
+        help_app.sidebar.hidden = true;
+        let _ = render(&mut help_app, 60, 23);
         let right_rect = help_app
             .hits
             .rect_of(HitId::KeyBar(BarKey::Right))
             .expect("right arrow key rect");
-        let pal_rect = help_app
-            .hits
-            .rect_of(HitId::KeyBar(BarKey::Palette))
-            .expect("palette key rect");
-        let empty_x = (right_rect.right() + pal_rect.x) / 2;
-        assert!(empty_x >= right_rect.right() && empty_x < pal_rect.x);
+        let empty_x = right_rect.right() + 2;
+        assert!(empty_x < 54);
         assert_eq!(
-            help_app.hits.at(empty_x, pal_rect.y),
+            help_app.hits.at(empty_x, right_rect.y + 1),
             Some(HitId::Overlay),
             "empty space on key bar row must be Overlay, not Backdrop"
         );
-        click(&mut help_app, empty_x, pal_rect.y);
+        click(&mut help_app, empty_x, right_rect.y + 1);
         assert!(
             help_app.help_open,
             "tapping empty space on key bar row must not dismiss Help"
@@ -3062,22 +3055,23 @@ mod tests {
         };
         let mut rec_41 = make_recovery_app();
         let rec_41_view = render(&mut rec_41, 41, 23);
-        assert!(rec_41_view.contains("Pst  Esc"));
+        assert!(rec_41_view.contains("☰  Esc") && rec_41_view.contains("→  Pst"));
         assert!(rec_41.hits.rect_of(HitId::KeyBar(BarKey::Paste)).is_some());
         insta::assert_snapshot!("phone_keybar_paste_recovery_41", rec_41_view);
 
         let mut rec_36 = make_recovery_app();
         let rec_36_view = render(&mut rec_36, 36, 23);
-        assert!(rec_36_view.contains("Pst Esc"));
+        assert!(rec_36_view.contains("☰ Esc") && rec_36_view.contains("→  Pst"));
         assert!(!rec_36_view.contains('⎘'));
         assert!(rec_36.hits.rect_of(HitId::KeyBar(BarKey::Paste)).is_some());
         insta::assert_snapshot!("phone_keybar_paste_recovery_36", rec_36_view);
 
-        // At 42 cols, full "Paste" fits with the 2-cell Paste-Esc gap and 3-cell arrows.
-        let mut rec_42 = make_recovery_app();
-        let rec_42_view = render(&mut rec_42, 42, 23);
-        assert!(rec_42_view.contains("Paste  Esc"));
-        assert!(rec_42.hits.rect_of(HitId::KeyBar(BarKey::Paste)).is_some());
+        // At 54 cols (one-pane), full "Paste" fits with 2-col gaps and 5-col arrows.
+        let mut rec_54 = make_recovery_app();
+        rec_54.sidebar.hidden = true;
+        let rec_54_view = render(&mut rec_54, 54, 23);
+        assert!(rec_54_view.contains("☰   Esc") && rec_54_view.contains("→    Paste"));
+        assert!(rec_54.hits.rect_of(HitId::KeyBar(BarKey::Paste)).is_some());
 
         // Tapping Paste emits OsRequest::ReadClipboard and InputEvent::Paste populates the
         // recovery key (secret) target.
@@ -3192,7 +3186,7 @@ mod tests {
             term.draw(|frame| super::draw(frame, &mut app)).unwrap();
             let send_r = app.hits.rect_of(HitId::ComposerSend).unwrap();
             let box_r = app.hits.rect_of(HitId::Pane(Pane::Composer)).unwrap();
-            assert_eq!(send_r.width, 7);
+            assert_eq!(send_r.width, 6);
             assert_eq!(send_r.height, 3);
             assert_eq!(send_r.x, box_r.right() + 1);
             assert_eq!(send_r.bottom(), box_r.bottom());
@@ -3207,7 +3201,7 @@ mod tests {
                 }
             }
             assert_eq!(
-                term.backend().buffer()[(send_r.x + 3, send_r.y + 1)].symbol(),
+                term.backend().buffer()[(send_r.x + 2, send_r.y + 1)].symbol(),
                 super::composer::SEND_GLYPH
             );
             insta::assert_snapshot!(
@@ -3276,14 +3270,14 @@ mod tests {
                 render(&mut pal, 41, 23)
             );
 
-            // 5. 36x23: 7-col Send block, narrow "Pst" on the left of key bar.
+            // 5. 36x23: 6-col Send block, narrow "☰" on left and "Pst" on right of key bar.
             let mut w36 = make_phone(theme_name);
             w36.composer.set_text("Hello");
             let view36 = render(&mut w36, 36, 23);
             let send36 = w36.hits.rect_of(HitId::ComposerSend).unwrap();
-            assert_eq!(send36.width, 7);
+            assert_eq!(send36.width, 6);
             assert_eq!(send36.height, 3);
-            assert!(view36.contains("Pst Esc"));
+            assert!(view36.contains("☰ Esc") && view36.contains("→  Pst"));
             assert!(w36.hits.rect_of(HitId::KeyBar(BarKey::Paste)).is_some());
             insta::assert_snapshot!(format!("phone_send_block_36_{suffix}"), view36);
         }
@@ -3578,14 +3572,23 @@ mod tests {
             insta::assert_snapshot!(format!("phone_keybar_v2_timeline_{width}"), tl_view);
         }
 
-        // Hit tests at 42, 41, and 36 cols: order Paste < Esc < Tab < Ctrl < Alt < ← < ↑ < ↓ < → < ☰,
-        // every arrow's area and gap splits (no dead zone, no overlap), and Paste vs Esc.
-        for width in [42u16, 41, 36] {
+        // Snapshot at 60 cols one-pane (5x3 arrows + flush-right Paste).
+        let mut comp60 = make_phone();
+        comp60.sidebar.hidden = true;
+        comp60.composer.set_text("Hello there");
+        let comp60_view = render(&mut comp60, 60, 23);
+        insta::assert_snapshot!("phone_keybar_v2_composer_60", comp60_view);
+
+        // Hit tests at 54, 48, 41, and 36 cols: order ☰ < Esc < Tab < Ctrl < Alt < ← < ↑ < ↓ < → < Paste,
+        // every arrow's area and gap splits (no dead zone, no overlap), 3-row hit height, and
+        // Right vs Paste / Esc tap isolation.
+        for width in [54u16, 48, 41, 36] {
             let mut app = make_phone();
+            app.sidebar.hidden = true;
             app.modal = Some(Modal::Recovery(RecoveryForm::default()));
             let _ = render(&mut app, width, 23);
             let order = [
-                BarKey::Paste,
+                BarKey::Palette,
                 BarKey::Esc,
                 BarKey::Tab,
                 BarKey::Ctrl,
@@ -3594,12 +3597,15 @@ mod tests {
                 BarKey::Up,
                 BarKey::Down,
                 BarKey::Right,
-                BarKey::Palette,
+                BarKey::Paste,
             ];
             let rects: Vec<(BarKey, Rect)> = order
                 .iter()
                 .map(|&k| (k, app.hits.rect_of(HitId::KeyBar(k)).expect("bar key hit")))
                 .collect();
+            for (k, r) in &rects {
+                assert_eq!(r.height, 3, "{k:?} must have 3-row hit rect at {width}");
+            }
             for pair in rects.windows(2) {
                 assert!(
                     pair[0].1.right() <= pair[1].1.x,
@@ -3618,22 +3624,25 @@ mod tests {
                     pair[1]
                 );
             }
-            // Clicking the Paste hit area (including its right-edge share of the Paste-Esc
-            // gap) requests clipboard read and NEVER closes the Recovery dialog!
-            let paste_r = rects[0].1;
+            // Clicking the Paste hit area (including its bottom row & left edge) requests
+            // clipboard read and NEVER closes the Recovery dialog!
             let esc_r = rects[1].1;
-            assert_eq!(paste_r.right(), esc_r.x);
-            click(&mut app, paste_r.right() - 1, paste_r.y);
+            let right_r = rects[8].1;
+            let paste_r = rects[9].1;
+            if width <= 48 {
+                assert_eq!(right_r.right(), paste_r.x);
+            }
+            click(&mut app, paste_r.x, paste_r.bottom() - 1);
             assert!(
                 matches!(app.modal, Some(Modal::Recovery(_))),
-                "tapping Paste's side of Paste-Esc gap must not close Recovery at {width}"
+                "tapping Paste must not close Recovery at {width}"
             );
             assert!(matches!(
                 app.take_os_requests().as_slice(),
                 [crate::app::OsRequest::ReadClipboard { .. }]
             ));
             // Clicking Esc closes the Recovery dialog.
-            click(&mut app, esc_r.x, esc_r.y);
+            click(&mut app, esc_r.x, esc_r.y + 1);
             assert!(
                 app.modal.is_none(),
                 "tapping Esc must close Recovery at {width}"
@@ -3649,9 +3658,9 @@ mod tests {
             let c0 = app.composer.cursor();
             click(&mut app, left_r.x, left_r.y);
             assert_eq!(app.composer.cursor(), c0 - 1, "Left at {width}");
-            click(&mut app, right_r.right() - 1, right_r.y);
+            click(&mut app, right_r.right() - 1, right_r.y + 2);
             assert_eq!(app.composer.cursor(), c0, "Right at {width}");
-            click(&mut app, up_r.x, up_r.y);
+            click(&mut app, up_r.x, up_r.y + 1);
             assert!(app.composer.cursor() < 6, "Up moved to line 1 at {width}");
             click(&mut app, down_r.right() - 1, down_r.y);
             assert!(
@@ -3699,7 +3708,7 @@ mod tests {
         tl.focus = Pane::Timeline;
         let tl_view = render(&mut tl, 41, 23);
         assert!(
-            tl_view.contains("Pst  Esc"),
+            tl_view.contains("→  Pst"),
             "dimmed Pst must be drawn:\n{tl_view}"
         );
         assert_eq!(
@@ -4054,7 +4063,8 @@ mod tests {
         assert!(logout_app.composer.is_empty());
 
         // Item 2: Short-screen Login snapshots at 41x12 and 36x12 (no chat / sidebar focus,
-        // inner height 7, Password focused, wrong-password error).
+        // 3-row keybar + 1-row top margin -> inner height 4: focused Password, error, Log in,
+        // and Username) and at 41x15 / 36x15 (inner height 7: all three fields visible).
         for width in [41u16, 36] {
             let mut app = make_phone();
             app.rooms.clear();
@@ -4065,10 +4075,8 @@ mod tests {
             app.modal = Some(Modal::Login(form));
             let view = render(&mut app, width, 12);
             assert!(
-                view.contains("Homeserver")
-                    && view.contains("Username")
-                    && view.contains("Password"),
-                "all fields must be visible at {width}x12 (inner height 7):\n{view}"
+                view.contains("Username") && view.contains("Password"),
+                "Username and Password must be visible at {width}x12:\n{view}"
             );
             assert!(
                 app.hits.rect_of(HitId::Do(Action::LoginSubmit)).is_some(),
@@ -4080,6 +4088,14 @@ mod tests {
                 "error row must be visible at {width}x12:\n{view}"
             );
             insta::assert_snapshot!(format!("phone_login_error_{width}x12"), view);
+
+            let view15 = render(&mut app, width, 15);
+            assert!(
+                view15.contains("Homeserver")
+                    && view15.contains("Username")
+                    && view15.contains("Password"),
+                "all fields must be visible at {width}x15 (inner height 7):\n{view15}"
+            );
         }
 
         // Item 2: Login at inner height 4 (41x12 & 36x12 with chat + message box visible
@@ -4393,8 +4409,8 @@ mod tests {
         {
             let mut app = make_phone();
             app.modal = Some(Modal::New(Box::new(NewPopup::new(Stage::Choose))));
-            let v = render(&mut app, 36, 24);
-            let modal_body: String = v.lines().take(17).collect::<Vec<_>>().join("\n");
+            let v = render(&mut app, 36, 28);
+            let modal_body: String = v.lines().take(18).collect::<Vec<_>>().join("\n");
             assert!(
                 !modal_body.contains('…')
                     && modal_body.contains("matrix.to link")
@@ -4408,7 +4424,7 @@ mod tests {
             info.setting_view = Some(SettingSubview::History { selected: 2 });
             app.modal = Some(Modal::RoomInfo(Box::new(info)));
             let v = render(&mut app, 36, 24);
-            let modal_body: String = v.lines().take(17).collect::<Vec<_>>().join("\n");
+            let modal_body: String = v.lines().skip(1).take(13).collect::<Vec<_>>().join("\n");
             assert!(
                 !modal_body.contains('…') && modal_body.contains("From join"),
                 "room history setting picker must wrap rather than cut at 36 cols:\n{v}"
@@ -4828,5 +4844,789 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn recovery_popup_shows_paste_text_in_browser_only_and_pastes_in_gesture() {
+        use crate::input::{MouseButton, MouseEvent, MouseEventKind};
+        use crate::modal::{Modal, RecoveryForm};
+        use crate::platform::Platform;
+        use crate::ui::hit::HitId;
+
+        for (width, height) in [(100u16, 30u16), (41, 23)] {
+            let mut term = App::demo();
+            term.set_platform(Platform::Terminal);
+            term.modal = Some(Modal::Recovery(RecoveryForm::default()));
+            let screen = render(&mut term, width, height);
+            assert!(
+                !screen.contains("Paste text"),
+                "terminal must not show Paste text at {width}x{height}:\n{screen}"
+            );
+            assert!(term.hits.rect_of(HitId::PasteText).is_none());
+
+            let mut busy = App::demo();
+            busy.set_platform(Platform::Browser);
+            busy.modal = Some(Modal::Recovery(RecoveryForm {
+                busy: true,
+                ..RecoveryForm::default()
+            }));
+            let screen = render(&mut busy, width, height);
+            assert!(
+                !screen.contains("Paste text"),
+                "busy browser recovery must not show Paste text at {width}x{height}:\n{screen}"
+            );
+            assert!(busy.hits.rect_of(HitId::PasteText).is_none());
+        }
+
+        let assert_browser_paste_row = |screen: &str| {
+            let paste_line = screen
+                .lines()
+                .find(|line| line.contains("Paste text"))
+                .expect("browser recovery must render Paste text");
+            assert!(
+                !paste_line.contains("Unlock") && !paste_line.contains("Later"),
+                "Paste text must sit on its own row:\n{screen}"
+            );
+        };
+
+        let mut wide_app = App::demo();
+        wide_app.set_platform(Platform::Browser);
+        wide_app.set_key_bar(false);
+        wide_app.modal = Some(Modal::Recovery(RecoveryForm::default()));
+        let wide = render(&mut wide_app, 100, 30);
+        assert_browser_paste_row(&wide);
+        let wide_rect = wide_app
+            .hits
+            .rect_of(HitId::PasteText)
+            .expect("Paste text hit");
+        assert!(!wide_app.is_text_hit(wide_rect.x, wide_rect.y));
+        insta::assert_snapshot!("browser_recovery_wide", wide);
+
+        let mut narrow_app = App::demo();
+        narrow_app.set_platform(Platform::Browser);
+        narrow_app.set_key_bar(true);
+        narrow_app.modal = Some(Modal::Recovery(RecoveryForm::default()));
+        let narrow = render(&mut narrow_app, 41, 23);
+        assert_browser_paste_row(&narrow);
+        let narrow_rect = narrow_app
+            .hits
+            .rect_of(HitId::PasteText)
+            .expect("Paste text hit");
+        assert!(!narrow_app.is_text_hit(narrow_rect.x, narrow_rect.y));
+        insta::assert_snapshot!("browser_recovery_narrow", narrow);
+
+        for (app, rect) in [(&mut wide_app, wide_rect), (&mut narrow_app, narrow_rect)] {
+            app.on_event(InputEvent::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: rect.x + 1,
+                row: rect.y,
+                modifiers: KeyModifiers::NONE,
+            }));
+            let reqs = app.take_os_requests();
+            let &[crate::app::OsRequest::ReadClipboard { id }] = reqs.as_slice() else {
+                panic!("expected single ReadClipboard request, got {reqs:?}");
+            };
+            app.on_clipboard_paste(id, "EsTx 1234 ABCD EFGH".into());
+            assert_eq!(app.text_focus().unwrap().text(), "EsTx 1234 ABCD EFGH");
+        }
+
+        let mut short_app = App::demo();
+        short_app.set_platform(Platform::Browser);
+        short_app.set_key_bar(true);
+        short_app.modal = Some(Modal::Recovery(RecoveryForm {
+            error: Some("Wrong recovery key".into()),
+            ..RecoveryForm::default()
+        }));
+        let short = render(&mut short_app, 36, 12);
+        assert!(short.contains("Recovery key"), "{short}");
+        assert!(short.contains("Unlock"), "{short}");
+        assert!(short.contains("Wrong recovery key"), "{short}");
+        assert!(short.contains("Paste text"), "{short}");
+    }
+
+    #[test]
+    fn help_and_doctor_show_version_and_preview_commit() {
+        use crate::platform::Platform;
+
+        let pkg_ver = env!("CARGO_PKG_VERSION");
+
+        let mut app = App::demo();
+        app.set_platform(Platform::Browser);
+        app.set_preview_commit(Some("  1a2b3c4!@#\n"));
+        assert_eq!(app.version_label(), format!("{pkg_ver} · preview 1a2b3c4"));
+        assert_eq!(
+            app.app_version_label(),
+            format!("matrix-rat {pkg_ver} · preview 1a2b3c4")
+        );
+        // Debug never prints raw preview_commit string.
+        assert!(!format!("{app:?}").contains("1a2b3c4"));
+
+        // Long commit is capped at 32 chars; blank/punctuation-only resets to None.
+        let mut long_app = App::demo();
+        long_app.set_preview_commit(Some(&"a".repeat(40)));
+        assert_eq!(
+            long_app.version_label(),
+            format!("{pkg_ver} · preview {}", "a".repeat(32))
+        );
+        long_app.set_preview_commit(Some("  !!!  "));
+        assert_eq!(long_app.version_label(), pkg_ver);
+
+        // Help top-right border shows version without adding vertical rows, wide & narrow.
+        for platform in [Platform::Terminal, Platform::Browser] {
+            let mut help_app = App::demo();
+            help_app.set_platform(platform);
+            help_app.help_open = true;
+            let screen = render(&mut help_app, 100, 30);
+            let top = screen.lines().next().unwrap();
+            assert!(
+                top.contains("Keys") && top.contains(&format!("matrix-rat {pkg_ver}")),
+                "{platform:?} help top border:\n{top}"
+            );
+        }
+
+        let mut preview_help = App::demo();
+        preview_help.set_platform(Platform::Browser);
+        preview_help.set_preview_commit(Some("1a2b3c4"));
+        preview_help.help_open = true;
+        let wide_help = render(&mut preview_help, 100, 30);
+        let wide_top = wide_help.lines().next().unwrap();
+        assert!(
+            wide_top.contains(&format!("matrix-rat {pkg_ver} · preview 1a2b3c4")),
+            "wide preview help top border:\n{wide_top}"
+        );
+
+        preview_help.set_key_bar(true);
+        let narrow_help = render(&mut preview_help, 36, 23);
+        let narrow_top = narrow_help
+            .lines()
+            .find(|l| l.contains("Keys"))
+            .expect("narrow help top border");
+        assert!(
+            narrow_top.contains("Keys") && narrow_top.contains(pkg_ver),
+            "narrow preview help must keep Keys and version:\n{narrow_top}"
+        );
+
+        // Doctor includes preview commit when set.
+        let mut doc_app = App::demo();
+        doc_app.set_platform(Platform::Browser);
+        doc_app.set_preview_commit(Some("1a2b3c4"));
+        doc_app.perform(Action::Doctor);
+        let doc_screen = render(&mut doc_app, 100, 30);
+        assert!(
+            doc_screen.contains(&format!("{pkg_ver} · preview 1a2b3c4")),
+            "browser doctor must include preview commit:\n{doc_screen}"
+        );
+    }
+
+    #[test]
+    fn status_line_update_banner_page_note_and_palette_reload() {
+        use crate::app::{OsRequest, UpdateBanner};
+        use crate::input::{MouseButton, MouseEvent, MouseEventKind};
+        use crate::modal::Modal;
+        use crate::palette::Target;
+        use crate::platform::Platform;
+        use crate::ui::hit::HitId;
+
+        // Browser offer on desktop (100x30) and phone (36x23, 41x23): single row + clickable Reload.
+        for (width, height, key_bar) in [(100u16, 30u16, false), (41, 23, true), (36, 23, true)] {
+            let mut app = App::demo();
+            app.set_platform(Platform::Browser);
+            app.set_key_bar(key_bar);
+            app.set_update_banner(UpdateBanner::Offer);
+            let screen = render(&mut app, width, height);
+            let last_line = screen.lines().last().unwrap();
+            assert!(
+                last_line.contains("Update available") && last_line.contains("Reload"),
+                "Offer must fit on 1 status row at {width}x{height}:\n{screen}"
+            );
+            let reload_rect = app
+                .hits
+                .rect_of(HitId::UpdateReload)
+                .expect("UpdateReload hit must be registered");
+            assert_eq!(reload_rect.y, height - 1);
+            assert!(reload_rect.right() <= width);
+
+            // Clicking Reload emits OsRequest::ApplyUpdate.
+            let _ = app.take_os_requests();
+            app.on_event(InputEvent::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: reload_rect.x + 1,
+                row: reload_rect.y,
+                modifiers: KeyModifiers::NONE,
+            }));
+            assert_eq!(app.take_os_requests(), vec![OsRequest::ApplyUpdate]);
+        }
+
+        // AfterSending and Updating on desktop and narrow phone.
+        let mut app = App::demo();
+        app.set_platform(Platform::Browser);
+        app.set_update_banner(UpdateBanner::AfterSending);
+        let after_desk = render(&mut app, 100, 30);
+        assert!(
+            after_desk
+                .lines()
+                .last()
+                .unwrap()
+                .contains("Updating when sending is done…"),
+            "{after_desk}"
+        );
+        app.set_key_bar(true);
+        let after_phone = render(&mut app, 36, 23);
+        assert!(
+            after_phone
+                .lines()
+                .last()
+                .unwrap()
+                .contains("Updating when sending is done…"),
+            "{after_phone}"
+        );
+        let after_tiny = render(&mut app, 24, 23);
+        assert!(
+            after_tiny
+                .lines()
+                .last()
+                .unwrap()
+                .contains("Updating after send…"),
+            "{after_tiny}"
+        );
+
+        app.set_update_banner(UpdateBanner::Updating);
+        let updating_phone = render(&mut app, 36, 23);
+        assert!(
+            updating_phone.lines().last().unwrap().contains("Updating…"),
+            "{updating_phone}"
+        );
+
+        // Active toast takes priority over UpdateBanner.
+        app.set_update_banner(UpdateBanner::Offer);
+        app.show_toast("Copied");
+        let toast_over = render(&mut app, 100, 30);
+        assert!(toast_over.lines().last().unwrap().contains("Copied"));
+        assert!(!toast_over.lines().last().unwrap().contains("Reload"));
+        assert!(app.hits.rect_of(HitId::UpdateReload).is_none());
+
+        // page_note renders when no toast or update_banner is active.
+        let mut note_app = App::demo();
+        note_app.set_platform(Platform::Browser);
+        note_app.set_page_note(Some("Open matrix-rat in one tab only"));
+        let note_desk = render(&mut note_app, 100, 30);
+        assert!(
+            note_desk
+                .lines()
+                .last()
+                .unwrap()
+                .contains("Open matrix-rat in one tab only"),
+            "{note_desk}"
+        );
+        note_app.set_key_bar(true);
+        let note_phone = render(&mut note_app, 36, 23);
+        assert!(
+            note_phone
+                .lines()
+                .last()
+                .unwrap()
+                .contains("Open matrix-rat in one tab only"),
+            "{note_phone}"
+        );
+
+        // Command palette entry: browser-only and only when Offer is active.
+        assert!(!Action::ApplyUpdate.available_on(Platform::Terminal));
+        assert!(Action::ApplyUpdate.available_on(Platform::Browser));
+
+        let mut term = App::demo();
+        term.set_platform(Platform::Terminal);
+        term.set_update_banner(UpdateBanner::Offer);
+        term.perform(Action::OpenPalette);
+        let Some(Modal::Palette(term_pal)) = &term.modal else {
+            panic!("palette should open");
+        };
+        assert!(
+            !term_pal
+                .entries
+                .iter()
+                .any(|e| matches!(e.target, Target::Action(Action::ApplyUpdate)))
+        );
+
+        let mut web_idle = App::demo();
+        web_idle.set_platform(Platform::Browser);
+        web_idle.perform(Action::OpenPalette);
+        let Some(Modal::Palette(idle_pal)) = &web_idle.modal else {
+            panic!("palette should open");
+        };
+        assert!(
+            !idle_pal
+                .entries
+                .iter()
+                .any(|e| matches!(e.target, Target::Action(Action::ApplyUpdate)))
+        );
+
+        let mut web_offer = App::demo();
+        web_offer.set_platform(Platform::Browser);
+        web_offer.set_update_banner(UpdateBanner::Offer);
+        web_offer.perform(Action::OpenPalette);
+        for c in "reload".chars() {
+            web_offer.on_event(key(KeyCode::Char(c)));
+        }
+        let Some(Modal::Palette(pal)) = &web_offer.modal else {
+            panic!("palette should be open");
+        };
+        assert_eq!(
+            pal.selected_entry().map(|e| (&e.title, e.target.clone())),
+            Some((
+                &"Reload for new build".to_owned(),
+                Target::Action(Action::ApplyUpdate)
+            ))
+        );
+        let _ = web_offer.take_os_requests();
+        web_offer.on_event(key(KeyCode::Enter));
+        assert_eq!(web_offer.take_os_requests(), vec![OsRequest::ApplyUpdate]);
+    }
+
+    #[test]
+    fn login_popup_shows_paste_text_in_browser_password_modes_only() {
+        use crate::input::{MouseButton, MouseEvent, MouseEventKind};
+        use crate::matrix::{ReauthKind, ReauthTarget};
+        use crate::modal::{LoginForm, Modal};
+        use crate::platform::Platform;
+        use crate::ui::hit::HitId;
+
+        let reauth_target = |kind| ReauthTarget {
+            homeserver: "https://matrix.example.org".into(),
+            user_id: "@alice:example.org".into(),
+            device_id: "DEV1".into(),
+            kind,
+            client_id: None,
+        };
+
+        // Terminal (full + password reauth), browser busy, browser OAuth reauth: NO Paste text.
+        for (platform, form) in [
+            (Platform::Terminal, LoginForm::new(None)),
+            (
+                Platform::Terminal,
+                LoginForm::reauth(reauth_target(ReauthKind::Password), "Expired".into()),
+            ),
+            (
+                Platform::Browser,
+                LoginForm {
+                    busy: Some("Signing in…".into()),
+                    ..LoginForm::new(None)
+                },
+            ),
+            (
+                Platform::Browser,
+                LoginForm::reauth(reauth_target(ReauthKind::Browser), "Expired".into()),
+            ),
+        ] {
+            for (width, height) in [(100u16, 30u16), (41, 23)] {
+                let mut app = App::demo();
+                app.set_platform(platform);
+                app.modal = Some(Modal::Login(form.clone()));
+                let screen = render(&mut app, width, height);
+                assert!(
+                    !screen.contains("Paste text"),
+                    "must not show Paste text for {platform:?} at {width}x{height}:\n{screen}"
+                );
+                assert!(app.hits.rect_of(HitId::PasteText).is_none());
+            }
+        }
+
+        // Browser full login (wide + narrow) and password reauth (wide + narrow): show Paste text.
+        let mut wide_login = App::demo();
+        wide_login.set_platform(Platform::Browser);
+        wide_login.modal = Some(Modal::Login(LoginForm::new(None)));
+        let wide_screen = render(&mut wide_login, 100, 30);
+        assert!(wide_screen.contains("Paste text"), "{wide_screen}");
+        let paste_rect = wide_login
+            .hits
+            .rect_of(HitId::PasteText)
+            .expect("Paste text hit in browser login");
+        assert!(!wide_login.is_text_hit(paste_rect.x, paste_rect.y));
+        insta::assert_snapshot!("browser_login_wide", wide_screen);
+
+        // Clicking Paste text while focus sits on Log in button focuses Password first and pastes there.
+        if let Some(Modal::Login(form)) = &mut wide_login.modal {
+            form.focus_slot(LoginForm::PASSWORD_BUTTON);
+        }
+        assert!(wide_login.text_focus().is_none());
+        let _ = wide_login.take_os_requests();
+        wide_login.on_event(InputEvent::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: paste_rect.x + 1,
+            row: paste_rect.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        let reqs = wide_login.take_os_requests();
+        let &[crate::app::OsRequest::ReadClipboard { id }] = reqs.as_slice() else {
+            panic!("expected single ReadClipboard request, got {reqs:?}");
+        };
+        assert!(matches!(
+            &wide_login.modal,
+            Some(Modal::Login(form)) if form.focus == 2
+        ));
+        wide_login.on_clipboard_paste(id, "hunter2".into());
+        assert_eq!(wide_login.text_focus().unwrap().text(), "hunter2");
+
+        // Clicking Paste text while Username (slot 1) is focused pastes into Username.
+        if let Some(Modal::Login(form)) = &mut wide_login.modal {
+            form.focus_slot(1);
+        }
+        wide_login.on_event(InputEvent::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: paste_rect.x + 1,
+            row: paste_rect.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        let reqs = wide_login.take_os_requests();
+        let &[crate::app::OsRequest::ReadClipboard { id: id_user }] = reqs.as_slice() else {
+            panic!("expected single ReadClipboard request, got {reqs:?}");
+        };
+        wide_login.on_clipboard_paste(id_user, "alice".into());
+        assert_eq!(wide_login.text_focus().unwrap().text(), "alice");
+
+        // Browser password reauth wide + narrow.
+        let mut reauth = App::demo();
+        reauth.set_platform(Platform::Browser);
+        reauth.modal = Some(Modal::Login(LoginForm::reauth(
+            reauth_target(ReauthKind::Password),
+            "Your session expired.".into(),
+        )));
+        let reauth_wide = render(&mut reauth, 100, 30);
+        assert!(reauth_wide.contains("Paste text"), "{reauth_wide}");
+        assert!(reauth.hits.rect_of(HitId::PasteText).is_some());
+        insta::assert_snapshot!("browser_reauth_password_wide", reauth_wide);
+
+        reauth.set_key_bar(true);
+        let reauth_narrow = render(&mut reauth, 41, 23);
+        assert!(reauth_narrow.contains("Paste text"), "{reauth_narrow}");
+        assert!(reauth.hits.rect_of(HitId::PasteText).is_some());
+    }
+
+    #[test]
+    fn verify_setup_popup_shows_paste_text_in_browser_only() {
+        use crate::input::{MouseButton, MouseEvent, MouseEventKind};
+        use crate::lineedit::LineEdit;
+        use crate::modal::Modal;
+        use crate::platform::Platform;
+        use crate::ui::hit::HitId;
+        use crate::verify::VerifyPopup;
+
+        let make_setup = || {
+            let mut popup = VerifyPopup::set_up();
+            popup.password = Some(LineEdit::secret());
+            popup
+        };
+
+        // Terminal SetUp: NO Paste text.
+        let mut term = App::demo();
+        term.set_platform(Platform::Terminal);
+        term.modal = Some(Modal::Verify(make_setup()));
+        let term_screen = render(&mut term, 100, 30);
+        assert!(!term_screen.contains("Paste text"), "{term_screen}");
+        assert!(term.hits.rect_of(HitId::PasteText).is_none());
+
+        // Browser setting_up (busy) or without password: NO Paste text.
+        let mut busy = App::demo();
+        busy.set_platform(Platform::Browser);
+        busy.verify.setting_up = true;
+        busy.modal = Some(Modal::Verify(make_setup()));
+        let busy_screen = render(&mut busy, 100, 30);
+        assert!(!busy_screen.contains("Paste text"), "{busy_screen}");
+        assert!(busy.hits.rect_of(HitId::PasteText).is_none());
+
+        // Browser SetUp with password (wide + narrow): shows Paste text.
+        let mut wide = App::demo();
+        wide.set_platform(Platform::Browser);
+        wide.modal = Some(Modal::Verify(make_setup()));
+        let wide_screen = render(&mut wide, 100, 30);
+        assert!(wide_screen.contains("Paste text"), "{wide_screen}");
+        let paste_rect = wide
+            .hits
+            .rect_of(HitId::PasteText)
+            .expect("Paste text hit in browser Verify SetUp");
+        assert!(!wide.is_text_hit(paste_rect.x, paste_rect.y));
+        insta::assert_snapshot!("browser_verify_setup_wide", wide_screen);
+
+        // Clicking Paste text while focus sits on a button focuses Password and pastes.
+        assert!(wide.text_focus().is_none());
+        let _ = wide.take_os_requests();
+        wide.on_event(InputEvent::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: paste_rect.x + 1,
+            row: paste_rect.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        let reqs = wide.take_os_requests();
+        let &[crate::app::OsRequest::ReadClipboard { id }] = reqs.as_slice() else {
+            panic!("expected single ReadClipboard request, got {reqs:?}");
+        };
+        wide.on_clipboard_paste(id, "setup-secret".into());
+        assert_eq!(wide.text_focus().unwrap().text(), "setup-secret");
+
+        let mut narrow = App::demo();
+        narrow.set_platform(Platform::Browser);
+        narrow.set_key_bar(true);
+        narrow.modal = Some(Modal::Verify(make_setup()));
+        let narrow_screen = render(&mut narrow, 41, 23);
+        assert!(narrow_screen.contains("Paste text"), "{narrow_screen}");
+        assert!(narrow.hits.rect_of(HitId::PasteText).is_some());
+        insta::assert_snapshot!("browser_verify_setup_narrow", narrow_screen);
+    }
+
+    #[test]
+    fn sessions_sign_out_popup_shows_paste_text_in_browser_password_mode_only() {
+        use crate::devices::{Rename, SessionStage, SessionsPopup, SignOut};
+        use crate::input::{MouseButton, MouseEvent, MouseEventKind};
+        use crate::lineedit::LineEdit;
+        use crate::modal::Modal;
+        use crate::platform::Platform;
+        use crate::ui::hit::HitId;
+
+        let sign_out_modal = |typing: bool, with_pw: bool| {
+            Modal::Sessions(Box::new(SessionsPopup {
+                stage: SessionStage::SignOut(SignOut {
+                    device_id: "DEV1".into(),
+                    label: "Phone".into(),
+                    request: (!typing).then_some(1),
+                    web: None,
+                    password: with_pw.then(LineEdit::secret),
+                    on_confirm: true,
+                    error: None,
+                }),
+                ..SessionsPopup::default()
+            }))
+        };
+
+        // Terminal, browser Rename, browser SignOut without password, browser SignOut busy: NO Paste text.
+        for (platform, modal) in [
+            (Platform::Terminal, sign_out_modal(true, true)),
+            (Platform::Browser, sign_out_modal(true, false)),
+            (Platform::Browser, sign_out_modal(false, true)),
+            (
+                Platform::Browser,
+                Modal::Sessions(Box::new(SessionsPopup {
+                    stage: SessionStage::Rename(Rename {
+                        device_id: "DEV1".into(),
+                        name: LineEdit::from("Phone"),
+                        request: None,
+                        error: None,
+                    }),
+                    ..SessionsPopup::default()
+                })),
+            ),
+        ] {
+            let mut app = App::demo();
+            app.set_platform(platform);
+            app.modal = Some(modal);
+            let screen = render(&mut app, 100, 30);
+            assert!(!screen.contains("Paste text"), "{platform:?}:\n{screen}");
+            assert!(app.hits.rect_of(HitId::PasteText).is_none());
+        }
+
+        // Browser SignOut typing password: wide & narrow show Paste text and paste into password.
+        let mut wide = App::demo();
+        wide.set_platform(Platform::Browser);
+        wide.modal = Some(sign_out_modal(true, true));
+        let wide_screen = render(&mut wide, 100, 30);
+        assert!(wide_screen.contains("Paste text"), "{wide_screen}");
+        let paste_rect = wide
+            .hits
+            .rect_of(HitId::PasteText)
+            .expect("Paste text hit in browser SignOut");
+        assert!(!wide.is_text_hit(paste_rect.x, paste_rect.y));
+        insta::assert_snapshot!("browser_sessions_sign_out_wide", wide_screen);
+
+        let _ = wide.take_os_requests();
+        wide.on_event(InputEvent::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: paste_rect.x + 1,
+            row: paste_rect.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        let reqs = wide.take_os_requests();
+        let &[crate::app::OsRequest::ReadClipboard { id }] = reqs.as_slice() else {
+            panic!("expected single ReadClipboard request, got {reqs:?}");
+        };
+        wide.on_clipboard_paste(id, "signout-pw".into());
+        assert_eq!(wide.text_focus().unwrap().text(), "signout-pw");
+
+        let mut narrow = App::demo();
+        narrow.set_platform(Platform::Browser);
+        narrow.set_key_bar(true);
+        narrow.modal = Some(sign_out_modal(true, true));
+        let narrow_screen = render(&mut narrow, 41, 23);
+        assert!(narrow_screen.contains("Paste text"), "{narrow_screen}");
+        assert!(narrow.hits.rect_of(HitId::PasteText).is_some());
+        insta::assert_snapshot!("browser_sessions_sign_out_narrow", narrow_screen);
+    }
+
+    #[test]
+    fn phone_keybar_32b_margins_degradation_and_terminal_untouched() {
+        use crate::input::{MouseButton, MouseEvent, MouseEventKind};
+        use crate::keybar::BarKey;
+        use crate::platform::Platform;
+        use crate::theme::Role;
+        use crate::ui::hit::HitId;
+
+        let click = |app: &mut App, col: u16, row: u16| {
+            app.on_event(InputEvent::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: col,
+                row,
+                modifiers: KeyModifiers::NONE,
+            }));
+        };
+
+        // 1. Inert top_margin & bot_margin rows on 41x23 chat: blank Role::Text, HitId::Overlay
+        //    across every column, and tapping them never changes focus, composer, or triggers Send.
+        let mut app = App::demo();
+        app.set_platform(Platform::Browser);
+        app.set_key_bar(true);
+        app.composer.set_text("Draft");
+        app.focus = Pane::Timeline;
+        let mut term = Terminal::new(TestBackend::new(41, 23)).unwrap();
+        term.draw(|frame| super::draw(frame, &mut app)).unwrap();
+
+        let esc_r = app.hits.rect_of(HitId::KeyBar(BarKey::Esc)).unwrap();
+        let comp_r = app.hits.rect_of(HitId::Pane(Pane::Composer)).unwrap();
+        let send_r = app.hits.rect_of(HitId::ComposerSend).unwrap();
+        assert_eq!(esc_r.height, 3);
+        let top_margin_y = esc_r.y - 1;
+        let bot_margin_y = esc_r.bottom();
+        assert_eq!(bot_margin_y + 1, comp_r.y);
+        assert_eq!(send_r.width, 6);
+
+        let text_bg = app.theme.style(Role::Text).bg;
+        for y in [top_margin_y, bot_margin_y] {
+            for x in 0..41u16 {
+                let cell = &term.backend().buffer()[(x, y)];
+                assert_eq!(cell.symbol(), " ", "margin cell ({x},{y}) must be blank");
+                assert_eq!(
+                    Some(cell.bg),
+                    text_bg,
+                    "margin cell ({x},{y}) must use Role::Text bg"
+                );
+                assert_eq!(
+                    app.hits.at(x, y),
+                    Some(HitId::Overlay),
+                    "margin cell ({x},{y}) must be inert HitId::Overlay"
+                );
+            }
+        }
+        // Tapping top_margin above Timeline/KeyBar or bot_margin above Composer/Send does nothing.
+        click(&mut app, 20, top_margin_y);
+        click(&mut app, send_r.x + 2, bot_margin_y);
+        assert_eq!(app.focus, Pane::Timeline);
+        assert_eq!(app.composer.text(), "Draft");
+
+        // 2. Completion popup anchors above top_margin (never covering top_margin or keybar).
+        let mut comp_app = App::demo();
+        comp_app.set_platform(Platform::Browser);
+        comp_app.set_key_bar(true);
+        comp_app.on_event(InputEvent::Edit {
+            text: "@al".into(),
+            cursor: 3,
+        });
+        let _ = render(&mut comp_app, 41, 23);
+        let esc_r = comp_app.hits.rect_of(HitId::KeyBar(BarKey::Esc)).unwrap();
+        let top_margin_y = esc_r.y - 1;
+        assert_eq!(comp_app.hits.at(10, top_margin_y), Some(HitId::Overlay));
+        assert!(
+            matches!(
+                comp_app.hits.at(5, top_margin_y - 2),
+                Some(HitId::Complete(_))
+            ),
+            "completion popup should sit cleanly above top_margin"
+        );
+
+        // 3. Vertical degradation cascade in chat: (1,3,1) -> (0,3,1) -> (0,3,0) -> (0,1,0) -> bottom.
+        let mut deg = App::demo();
+        deg.set_platform(Platform::Browser);
+        deg.set_key_bar(true);
+        // With composer_h = 3 and status_h = 1 (main_h = screen_h - 1):
+        // main_h=13 (screen_h=14): composer(3) + FULL(5) + 5 = 13 -> FULL (1,3,1)
+        assert_eq!(
+            super::select_chat_keybar_band(&deg, true, 41, 13, true, 3, false, 0),
+            Some(super::KeybarBand::FULL)
+        );
+        // main_h=12 (screen_h=13): composer(3) + NO_TOP(4) + 5 = 12 -> NO_TOP (0,3,1)
+        assert_eq!(
+            super::select_chat_keybar_band(&deg, true, 41, 12, true, 3, false, 0),
+            Some(super::KeybarBand::NO_TOP)
+        );
+        // main_h=11 (screen_h=12): composer(3) + TALL_ONLY(3) + 5 = 11 -> TALL_ONLY (0,3,0)
+        assert_eq!(
+            super::select_chat_keybar_band(&deg, true, 41, 11, true, 3, false, 0),
+            Some(super::KeybarBand::TALL_ONLY)
+        );
+        // main_h=10 (screen_h=11): composer(3) + COMPACT(1) = 4 < 10 -> COMPACT (0,1,0)
+        assert_eq!(
+            super::select_chat_keybar_band(&deg, true, 41, 10, true, 3, false, 0),
+            Some(super::KeybarBand::COMPACT)
+        );
+        // main_h=4 (screen_h=5): composer(3) + 1 = 4 (not < 4) -> None (bottom fallback)
+        assert_eq!(
+            super::select_chat_keybar_band(&deg, true, 41, 4, true, 3, false, 0),
+            None
+        );
+        // Verify rendered keybar height & margins follow each step on screen.
+        let _ = render(&mut deg, 41, 14);
+        let r14 = deg.hits.rect_of(HitId::KeyBar(BarKey::Esc)).unwrap();
+        let c14 = deg.hits.rect_of(HitId::Pane(Pane::Composer)).unwrap();
+        assert_eq!((r14.height, c14.y - r14.bottom()), (3, 1));
+        assert_eq!(deg.hits.at(10, r14.y - 1), Some(HitId::Overlay));
+
+        let _ = render(&mut deg, 41, 13);
+        let r13 = deg.hits.rect_of(HitId::KeyBar(BarKey::Esc)).unwrap();
+        let c13 = deg.hits.rect_of(HitId::Pane(Pane::Composer)).unwrap();
+        assert_eq!((r13.height, c13.y - r13.bottom()), (3, 1));
+        // Row above keybar is timeline bottom border, not Overlay margin.
+        assert_ne!(deg.hits.at(10, r13.y - 1), Some(HitId::Overlay));
+
+        let _ = render(&mut deg, 41, 12);
+        let r12 = deg.hits.rect_of(HitId::KeyBar(BarKey::Esc)).unwrap();
+        let c12 = deg.hits.rect_of(HitId::Pane(Pane::Composer)).unwrap();
+        assert_eq!((r12.height, c12.y - r12.bottom()), (3, 0));
+
+        let _ = render(&mut deg, 41, 11);
+        let r11 = deg.hits.rect_of(HitId::KeyBar(BarKey::Esc)).unwrap();
+        let c11 = deg.hits.rect_of(HitId::Pane(Pane::Composer)).unwrap();
+        assert_eq!((r11.height, c11.y - r11.bottom()), (1, 0));
+
+        // 4. Composer-less views: (1, 3, 0) at height >= status_h + 10, (0, 1, 0) when shorter.
+        let mut rooms_app = App::demo();
+        rooms_app.set_platform(Platform::Browser);
+        rooms_app.set_key_bar(true);
+        rooms_app.focus = Pane::Sidebar;
+        let _ = render(&mut rooms_app, 41, 23);
+        let rk23 = rooms_app.hits.rect_of(HitId::KeyBar(BarKey::Esc)).unwrap();
+        assert_eq!(rk23.height, 3);
+        assert_eq!(rk23.bottom(), 22);
+        assert_eq!(rooms_app.hits.at(10, rk23.y - 1), Some(HitId::Overlay));
+
+        let _ = render(&mut rooms_app, 41, 10);
+        let rk10 = rooms_app.hits.rect_of(HitId::KeyBar(BarKey::Esc)).unwrap();
+        assert_eq!(rk10.height, 1);
+        assert_eq!(rk10.bottom(), 9);
+
+        // 5. Terminal (key_bar == false) is untouched: no KeyBar, no ComposerSend, full composer width.
+        let mut terminal_app = App::demo();
+        terminal_app.set_platform(Platform::Terminal);
+        assert!(!terminal_app.key_bar);
+        let _ = render(&mut terminal_app, 41, 23);
+        assert!(
+            terminal_app
+                .hits
+                .rect_of(HitId::KeyBar(BarKey::Esc))
+                .is_none()
+        );
+        assert!(terminal_app.hits.rect_of(HitId::ComposerSend).is_none());
+        assert_eq!(
+            terminal_app
+                .hits
+                .rect_of(HitId::Pane(Pane::Composer))
+                .unwrap()
+                .width,
+            41
+        );
     }
 }

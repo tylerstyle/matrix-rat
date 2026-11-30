@@ -19,7 +19,13 @@ const MAX_WIDTH: u16 = 60;
 /// Where the popup goes in this frame, if it is shown at all. Needs the composer drawn
 /// (it sits at its cursor), and is known before the timeline's pictures are drawn: none
 /// may be sent to the terminal under it.
-pub fn area(app: &App, chat_area: Rect, screen: Rect, composer_top: u16) -> Option<Rect> {
+pub fn area(
+    app: &App,
+    chat_area: Rect,
+    screen: Rect,
+    composer_top: u16,
+    keybar_top: Option<u16>,
+) -> Option<Rect> {
     if app.focus != crate::action::Pane::Composer
         || app.help_open
         || app.modal.is_some()
@@ -38,9 +44,14 @@ pub fn area(app: &App, chat_area: Rect, screen: Rect, composer_top: u16) -> Opti
     } else {
         screen
     };
-    // Sit right above the composer's top border when typing on the first row so the
+    // Sit right above the phone key-bar band when present (so completion never covers the
+    // key bar or its margins), or right above the composer's top border on row 1 so the
     // `"3 Message"` frame stays intact; otherwise sit right above the cursor row.
-    let anchor_y = if cy <= composer_top.saturating_add(1) && composer_top >= bounds.y + 3 {
+    let anchor_y = if let Some(kb_top) = keybar_top
+        && kb_top >= bounds.y + 3
+    {
+        kb_top
+    } else if cy <= composer_top.saturating_add(1) && composer_top >= bounds.y + 3 {
         composer_top
     } else {
         cy
@@ -61,8 +72,14 @@ pub fn area(app: &App, chat_area: Rect, screen: Rect, composer_top: u16) -> Opti
     Some(popup_rect(bounds, cx, anchor_y, shown_rows, completion))
 }
 
-pub fn draw(frame: &mut Frame, app: &mut App, chat_area: Rect, composer_top: u16) {
-    let Some(rect) = area(app, chat_area, frame.area(), composer_top) else {
+pub fn draw(
+    frame: &mut Frame,
+    app: &mut App,
+    chat_area: Rect,
+    composer_top: u16,
+    keybar_top: Option<u16>,
+) {
+    let Some(rect) = area(app, chat_area, frame.area(), composer_top, keybar_top) else {
         return;
     };
     let (Some((cx, cy)), Some(completion)) =

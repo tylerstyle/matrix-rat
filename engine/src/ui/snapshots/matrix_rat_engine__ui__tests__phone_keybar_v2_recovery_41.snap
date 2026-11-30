@@ -2,11 +2,8 @@
 source: engine/src/ui/mod.rs
 expression: rec_view
 ---
-" ☰ Rooms B ² D ⁵ O ¹²                   " Hidden by multi-width symbols: [(2, " ")]
-"╭ 2 #rust ──────────────────────────────╮"
-"│╭ Unlock encrypted history ───────────╮│"
-"││                                     ││"
-"││ This is a new device. Enter your    ││"
+" ╭ Unlock encrypted history ───────────╮ "
+"╭│ This is a new device. Enter your    │╮"
 "││ recovery key (or passphrase) so it  ││"
 "││ can read your encrypted messages.   ││"
 "││                                     ││"
@@ -16,12 +13,15 @@ expression: rec_view
 "││                                     ││"
 "││                                     ││"
 "││                                     ││"
-"││                                     ││"
+"││  Paste text                         ││"
 "│╰─────────── Enter unlock · Esc later ╯│"
-"│  this week 🐀                        ┃│" Hidden by multi-width symbols: [(14, " ")]
 "╰ carol is typing… ─────────────────────╯"
-"Pst  Esc Tab Ctrl Alt  ←   ↑   ↓   →   ☰" Hidden by multi-width symbols: [(40, " ")]
-"╭ 3 Message ────────────────────╮        "
-"│ Type a message…         📎 🙂 │    ➤   " Hidden by multi-width symbols: [(27, " "), (30, " ")]
-"╰───────────────────────────────╯        "
+"                                         "
+"                                         "
+" ☰  Esc Tab Ctrl Alt  ←   ↑   ↓   →  Pst" Hidden by multi-width symbols: [(2, " ")]
+"                                         "
+"                                         "
+"╭ 3 Message ─────────────────────╮       "
+"│ Type a message…          📎 🙂 │   ➤   " Hidden by multi-width symbols: [(28, " "), (31, " ")]
+"╰────────────────────────────────╯       "
 " ● demo data  ☰ rooms       F3 rat-dark " Hidden by multi-width symbols: [(15, " ")]

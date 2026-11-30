@@ -414,6 +414,8 @@ fn one_field(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) 
     let (cursor, value_rect) = field(frame, &theme, input, label, value, false, !busy);
     if !busy {
         app.hits
+            .add(input, HitId::InputLabel(InputTarget::NewField(0)));
+        app.hits
             .add(value_rect, HitId::Input(InputTarget::NewField(0)));
     }
     if show_search && shown_list_rows > 0 {
@@ -462,6 +464,10 @@ fn browse(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) {
     );
     if !busy {
         app.hits.add(
+            search_rect,
+            HitId::InputLabel(InputTarget::NewField(NewPopup::DIR_SEARCH)),
+        );
+        app.hits.add(
             search_val,
             HitId::Input(InputTarget::NewField(NewPopup::DIR_SEARCH)),
         );
@@ -480,6 +486,10 @@ fn browse(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) {
         !busy && form.focus == NewPopup::DIR_SERVER,
     );
     if !busy {
+        app.hits.add(
+            server_rect,
+            HitId::InputLabel(InputTarget::NewField(NewPopup::DIR_SERVER)),
+        );
         app.hits.add(
             server_val,
             HitId::Input(InputTarget::NewField(NewPopup::DIR_SERVER)),
@@ -834,6 +844,8 @@ fn preview(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) {
         );
         if !busy {
             app.hits
+                .add(reason_rect, HitId::InputLabel(InputTarget::NewField(0)));
+            app.hits
                 .add(val_rect, HitId::Input(InputTarget::NewField(0)));
         }
         cursor = c;
@@ -1012,6 +1024,8 @@ fn create(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) {
         cursor = cursor.or(pos);
         if !busy {
             app.hits
+                .add(rect, HitId::InputLabel(InputTarget::NewField(slot)));
+            app.hits
                 .add(value_rect, HitId::Input(InputTarget::NewField(slot)));
         }
     }
@@ -1056,6 +1070,10 @@ fn create(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) {
             cursor = cursor.or(pos);
             if !busy {
                 app.hits.add(
+                    extra,
+                    HitId::InputLabel(InputTarget::NewField(NewPopup::EXTRA)),
+                );
+                app.hits.add(
                     value_rect,
                     HitId::Input(InputTarget::NewField(NewPopup::EXTRA)),
                 );
@@ -1086,6 +1104,10 @@ fn create(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) {
                 cursor = cursor.or(Some(Position::new(x, extra.y)));
             }
             if !busy {
+                app.hits.add(
+                    Rect::new(extra.x, extra.y, (LABEL as u16 + 1).min(extra.width), 1),
+                    HitId::InputLabel(InputTarget::NewField(NewPopup::EXTRA)),
+                );
                 app.hits.add(
                     Rect::new(
                         extra.x + LABEL as u16 + 1,
@@ -1493,6 +1515,10 @@ pub fn draw_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPo
                 spans.push(Span::styled(note, theme.style(Role::Muted)));
                 frame.render_widget(Line::from(spans), rect);
                 if !busy && info.editing.is_none() {
+                    app.hits.add(
+                        Rect::new(rect.x, rect.y, 11.min(rect.width), 1),
+                        HitId::InputLabel(InputTarget::InfoFilter),
+                    );
                     app.hits.add(
                         Rect::new(rect.x + 11, rect.y, hit_w, 1),
                         HitId::Input(InputTarget::InfoFilter),
@@ -2019,6 +2045,10 @@ fn info_row(
                 Span::raw(view.text),
                 Span::styled(rest, theme.style(Role::Border)),
             ],
+        );
+        app.hits.add(
+            Rect::new(rect.x, rect.y, value_x.saturating_sub(rect.x), 1),
+            HitId::InputLabel(InputTarget::InfoEdit(row)),
         );
         app.hits.add(
             Rect::new(value_x, rect.y, rect.right().saturating_sub(value_x), 1),
@@ -2593,6 +2623,17 @@ pub(super) fn draw_ban_prompt(
         ])
     };
     frame.render_widget(field_text, Rect::new(inner.x, input_y, field_w, 1));
+    // The heading and the "› " mark are the field's label.
+    if label_y < limit {
+        app.hits.add(
+            Rect::new(inner.x, label_y, inner.width, 1),
+            HitId::InputLabel(reason_target),
+        );
+    }
+    app.hits.add(
+        Rect::new(inner.x, input_y, 2.min(field_w), 1),
+        HitId::InputLabel(reason_target),
+    );
     app.hits.add(
         Rect::new(inner.x + 2, input_y, field_w.saturating_sub(2), 1),
         HitId::Input(reason_target),
@@ -2958,16 +2999,21 @@ fn draw_encrypt_subview(
         )),
         row(inner, 1),
     );
+    let field_row = row(inner, 3);
     let (cursor, input_rect) = field(
         frame,
         theme,
-        row(inner, 3),
+        field_row,
         "Type ENCRYPT",
         confirm,
         false,
         !busy && focus == 0,
     );
     if !busy {
+        app.hits.add(
+            field_row,
+            HitId::InputLabel(InputTarget::RoomSettingEncrypt),
+        );
         app.hits
             .add(input_rect, HitId::Input(InputTarget::RoomSettingEncrypt));
     }
@@ -3074,6 +3120,10 @@ fn draw_picture_subview(
         // In the browser the whole row, its label too, as the hint below says; the
         // terminal's field is its value, where a click places the cursor.
         let target = if browser { field_row } else { input_rect };
+        if !browser {
+            app.hits
+                .add(field_row, HitId::InputLabel(InputTarget::RoomSettingAvatar));
+        }
         app.hits
             .add(target, HitId::Input(InputTarget::RoomSettingAvatar));
     }
@@ -3172,10 +3222,11 @@ fn draw_addresses_subview(
     }
     let mut cursor = None;
     if can_edit {
+        let field_row = row(inner, y);
         let (at, input_rect) = field(
             frame,
             theme,
-            row(inner, y),
+            field_row,
             "Address",
             input,
             false,
@@ -3183,6 +3234,8 @@ fn draw_addresses_subview(
         );
         cursor = at;
         if !busy {
+            app.hits
+                .add(field_row, HitId::InputLabel(InputTarget::RoomSettingAlias));
             app.hits
                 .add(input_rect, HitId::Input(InputTarget::RoomSettingAlias));
         }

@@ -11,6 +11,8 @@ pub struct Composer {
     text: String,
     /// Byte offset into `text`, always on a grapheme boundary.
     cursor: usize,
+    /// Non-empty selected byte range `(start, end)` (`start < end`) on grapheme boundaries.
+    selection: Option<(usize, usize)>,
 }
 
 /// Hand-written: what is being typed is private.
@@ -18,9 +20,10 @@ impl std::fmt::Debug for Composer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "Composer({} bytes, cursor {})",
+            "Composer({} bytes, cursor {}, selection {:?})",
             self.text.len(),
-            self.cursor
+            self.cursor,
+            self.selection
         )
     }
 }
@@ -71,6 +74,25 @@ impl Composer {
         self.cursor
     }
 
+    pub fn selection(&self) -> Option<(usize, usize)> {
+        self.selection
+    }
+
+    /// Sets the selected byte range (`start < end`, snapped down to grapheme boundaries
+    /// within the text) without moving the cursor. Returns `true` iff changed.
+    pub fn set_selection(&mut self, range: Option<(usize, usize)>) -> bool {
+        let next = range.and_then(|(start, end)| {
+            let s = floor_grapheme(&self.text, start);
+            let e = floor_grapheme(&self.text, end);
+            (s < e).then_some((s, e))
+        });
+        if self.selection == next {
+            return false;
+        }
+        self.selection = next;
+        true
+    }
+
     pub fn is_empty(&self) -> bool {
         self.text.is_empty()
     }
@@ -78,6 +100,7 @@ impl Composer {
     pub fn set_text(&mut self, text: &str) {
         self.text = text.to_owned();
         self.cursor = self.text.len();
+        self.selection = None;
     }
 
     /// Replaces the buffer with `text` and places the cursor at `cursor`, snapped to a
@@ -90,6 +113,7 @@ impl Composer {
     /// Places the cursor at `at`, snapped down to a grapheme boundary within the text.
     pub fn set_cursor(&mut self, at: usize) {
         self.cursor = floor_grapheme(&self.text, at);
+        self.selection = None;
     }
 
     /// Replaces `range` with `with` (sanitized like [`Self::insert`]) and moves the cursor
@@ -100,10 +124,12 @@ impl Composer {
         let clean = clean(with);
         self.text.replace_range(start..end, &clean);
         self.cursor = start + clean.len();
+        self.selection = None;
     }
 
     pub fn take(&mut self) -> String {
         self.cursor = 0;
+        self.selection = None;
         std::mem::take(&mut self.text)
     }
 
@@ -113,25 +139,30 @@ impl Composer {
         let clean = clean(s);
         self.text.insert_str(self.cursor, &clean);
         self.cursor += clean.len();
+        self.selection = None;
     }
 
     pub fn backspace(&mut self) {
         let prev = self.prev_boundary();
         self.text.drain(prev..self.cursor);
         self.cursor = prev;
+        self.selection = None;
     }
 
     pub fn delete(&mut self) {
         let next = self.next_boundary();
         self.text.drain(self.cursor..next);
+        self.selection = None;
     }
 
     pub fn left(&mut self) {
         self.cursor = self.prev_boundary();
+        self.selection = None;
     }
 
     pub fn right(&mut self) {
         self.cursor = self.next_boundary();
+        self.selection = None;
     }
 
     pub fn word_left(&mut self) {
@@ -141,6 +172,7 @@ impl Composer {
             .unicode_word_indices()
             .next_back()
             .map_or(0, |(i, _)| i);
+        self.selection = None;
     }
 
     pub fn word_right(&mut self) {
@@ -149,12 +181,14 @@ impl Composer {
             .unicode_word_indices()
             .next()
             .map_or(after.len(), |(i, w)| i + w.len());
+        self.selection = None;
     }
 
     pub fn delete_word_left(&mut self) {
         let end = self.cursor;
         self.word_left();
         self.text.drain(self.cursor..end);
+        self.selection = None;
     }
 
     fn prev_boundary(&self) -> usize {
@@ -258,6 +292,7 @@ impl Composer {
                 .map_or(at, |(i, _)| i);
         }
         self.cursor = at;
+        self.selection = None;
     }
 
     pub fn up(&mut self, max: usize) {
@@ -269,6 +304,7 @@ impl Composer {
     }
 
     fn vertical(&mut self, max: usize, delta: isize) {
+        self.selection = None;
         let lines = self.layout(max);
         let (row, col) = self.cursor_position(&lines);
         let target = row as isize + delta;
@@ -281,6 +317,7 @@ impl Composer {
     pub fn home(&mut self, max: usize) {
         let lines = self.layout(max);
         self.cursor = lines[self.cursor_row(&lines)].range.start;
+        self.selection = None;
     }
 
     pub fn end(&mut self, max: usize) {
@@ -406,5 +443,124 @@ mod tests {
         let mut c = with("one two");
         c.delete_word_left();
         assert_eq!(c.text(), "one ");
+    }
+
+    #[test]
+    fn set_selection_snaps_grapheme_boundaries_and_preserves_cursor() {
+        let mut c = with("a👍🏽b");
+        assert_eq!(c.cursor(), 10);
+        assert_eq!(c.selection(), None);
+
+        // Byte 2 is inside the 8-byte ZWJ/skin-tone emoji (1..9), so it floors to 1.
+        assert!(c.set_selection(Some((2, 10))));
+        assert_eq!(c.selection(), Some((1, 10)));
+        assert_eq!(c.cursor(), 10);
+
+        // Idempotent update returns false.
+        assert!(!c.set_selection(Some((1, 10))));
+
+        // Empty or inverted ranges (after snapping) clear the selection.
+        assert!(c.set_selection(Some((2, 5))));
+        assert_eq!(c.selection(), None);
+        assert!(!c.set_selection(Some((5, 5))));
+        assert!(!c.set_selection(Some((9, 1))));
+
+        // Clearing an active selection returns true.
+        assert!(c.set_selection(Some((0, 1))));
+        assert!(c.set_selection(None));
+        assert_eq!(c.selection(), None);
+    }
+
+    #[test]
+    fn selection_clears_on_every_mutation_and_cursor_move() {
+        let reset = || {
+            let mut c = with("one two\nthree");
+            c.set_cursor(4);
+            assert!(c.set_selection(Some((0, 7))));
+            c
+        };
+
+        let mut c = reset();
+        c.set_text("abc");
+        assert_eq!(c.selection(), None);
+
+        let mut c = reset();
+        c.set_text_with_cursor("abc", 1);
+        assert_eq!(c.selection(), None);
+
+        let mut c = reset();
+        c.set_cursor(2);
+        assert_eq!(c.selection(), None);
+
+        let mut c = reset();
+        c.replace_range(0..3, "ONE");
+        assert_eq!(c.selection(), None);
+
+        let mut c = reset();
+        let _ = c.take();
+        assert_eq!(c.selection(), None);
+
+        let mut c = reset();
+        c.insert("x");
+        assert_eq!(c.selection(), None);
+
+        let mut c = reset();
+        c.backspace();
+        assert_eq!(c.selection(), None);
+
+        let mut c = reset();
+        c.delete();
+        assert_eq!(c.selection(), None);
+
+        let mut c = reset();
+        c.left();
+        assert_eq!(c.selection(), None);
+
+        let mut c = reset();
+        c.right();
+        assert_eq!(c.selection(), None);
+
+        let mut c = reset();
+        c.word_left();
+        assert_eq!(c.selection(), None);
+
+        let mut c = reset();
+        c.word_right();
+        assert_eq!(c.selection(), None);
+
+        let mut c = reset();
+        c.delete_word_left();
+        assert_eq!(c.selection(), None);
+
+        let mut c = reset();
+        c.place(20, 0, 1);
+        assert_eq!(c.selection(), None);
+
+        let mut c = reset();
+        c.up(20);
+        assert_eq!(c.selection(), None);
+
+        let mut c = reset();
+        c.down(20);
+        assert_eq!(c.selection(), None);
+
+        let mut c = reset();
+        c.home(20);
+        assert_eq!(c.selection(), None);
+
+        let mut c = reset();
+        c.end(20);
+        assert_eq!(c.selection(), None);
+    }
+
+    #[test]
+    fn debug_never_leaks_text() {
+        let mut c = with("super-secret-draft");
+        c.set_selection(Some((0, 5)));
+        let dbg = format!("{c:?}");
+        assert!(!dbg.contains("super"));
+        assert!(!dbg.contains("secret"));
+        assert!(!dbg.contains("draft"));
+        assert!(dbg.contains("selection Some((0, 5))"));
     }
 }

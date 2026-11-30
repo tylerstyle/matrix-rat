@@ -5,8 +5,8 @@ expression: view_100x8
 "╭ 1 Rooms ──────╭ Command palette ─────────────────────────────────────────────────╮───────────────╮"
 "│ Filter rooms… │ ⌕ type a command, room, or theme…                                │              ┃│"
 "│ ○ Unread  ○ Pe│ › Action   Emoji picker                                    Alt-E │───────────────╯"
-"│ Favourites    │   Action   Attach a file                                   Alt-A │───────╮        "
-"│▌R  rust       ╰───────────────────────────────── ↑↓ move · Enter run · Esc close ╯ 📎 🙂 │    ➤   " Hidden by multi-width symbols: [(86, " "), (89, " ")]
-"╰──────────────────────╯╰──────────────────────────────────────────────────────────────────╯        "
-"Paste  Esc Tab Ctrl Alt  ←   ↑   ↓   →                                                            ☰" Hidden by multi-width symbols: [(99, " ")]
+"│ Favourites    │   Action   Attach a file                                   Alt-A │────────╮       "
+"│▌R  rust       ╰───────────────────────────────── ↑↓ move · Enter run · Esc close ╯  📎 🙂 │   ➤   " Hidden by multi-width symbols: [(87, " "), (90, " ")]
+"╰──────────────────────╯╰───────────────────────────────────────────────────────────────────╯       "
+" ☰   Esc Tab Ctrl Alt    ←     ↑     ↓     →                                                  Paste" Hidden by multi-width symbols: [(2, " ")]
 " ● demo data  Enter send  Shift-Enter line break  Ctrl-P palette  F1 help  F2 settings  F3 rat-dark "

@@ -16,9 +16,9 @@ expression: "render(&mut app, 40, 20)"
 "│ N  nixos                             │"
 "│ O  off-topic                     12  │"
 "│                                      │"
-"│                                      │"
-"│                                      │"
-"│                                      │"
 "╰──────────────────────────────────────╯"
-"Pst  Esc Tab Ctrl Alt  ←   ↑   ↓   →  ☰" Hidden by multi-width symbols: [(39, " ")]
+"                                        "
+"                                        "
+"☰ Esc Tab Ctrl Alt  ←   ↑   ↓   →   Pst" Hidden by multi-width symbols: [(1, " ")]
+"                                        "
 " ● demo data  ↑↓ move       F3 rat-dark "

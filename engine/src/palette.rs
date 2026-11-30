@@ -487,6 +487,8 @@ pub struct PaletteContext {
     /// pending knocks are labelled cleanly. Not always the open room; `None` if there is
     /// none.
     pub target: Option<(String, crate::model::RoomKind)>,
+    /// Whether a browser service-worker update is waiting (`UpdateBanner::Offer`).
+    pub update_offer: bool,
     /// Effective keymap for displaying dynamic shortcuts.
     pub keymap: keymap::Keymap,
 }
@@ -539,6 +541,7 @@ impl std::fmt::Debug for PaletteContext {
             .field("rooms", &self.rooms)
             .field("selection", &self.selection)
             .field("target", &self.target.as_ref().map(|(_, kind)| kind))
+            .field("update_offer", &self.update_offer)
             .finish_non_exhaustive()
     }
 }
@@ -782,6 +785,19 @@ fn push_entry(
 }
 
 fn collect_actions(ctx: &PaletteContext, out: &mut Vec<Entry>) {
+    if ctx.platform.is_browser() && ctx.update_offer {
+        push_entry(
+            out,
+            Target::Action(Action::ApplyUpdate),
+            Category::Action,
+            "Reload for new build",
+            None,
+            "Reload for new build",
+            &["reload", "update", "new build", "refresh"],
+            true,
+            0,
+        );
+    }
     // Contextual actions that are only meaningful when active and not bound in DEFAULT.
     if ctx.in_invite {
         push_entry(
@@ -1180,6 +1196,36 @@ fn collect_actions(ctx: &PaletteContext, out: &mut Vec<Entry>) {
         action_enabled(Action::OpenStickers, ctx),
         0,
     );
+    // While the composer has the text focus only (a phone's keyboard is up then, and a
+    // long press belongs to the system's text selection): the menu's "Line break" here,
+    // where the palette keeps the keyboard and the field's focus.
+    if action_enabled(Action::Newline, ctx) {
+        let line_break =
+            keymap::action_spec(Action::Newline).map_or("Line break", |spec| spec.description);
+        let hint = if ctx.platform.is_browser() {
+            // The key a phone can latch on its key bar, as the composer's menu shows it.
+            ctx.keymap
+                .labels_from(keymap::Context::Composer, Action::Newline)
+                .into_iter()
+                .next_back()
+                .map(str::to_owned)
+        } else {
+            ctx.keymap
+                .label_in(keymap::Context::Composer, Action::Newline)
+                .map(str::to_owned)
+        };
+        push_entry(
+            out,
+            Target::Action(Action::Newline),
+            Category::Action,
+            line_break,
+            hint,
+            line_break,
+            &["newline", "new line", "insert line break", "return"],
+            true,
+            0,
+        );
+    }
     // No key by default: the "Rooms" label of the rooms bar is its usual way.
     let close_chat = keymap::action_spec(Action::CloseChat).map_or("", |spec| spec.description);
     push_entry(
@@ -1300,8 +1346,12 @@ fn include_keymap_action(action: Action) -> ActionInclusion {
         | Action::RoomPrev
         | Action::RoomNext
         | Action::Send
+        // "Line break" is pushed in `collect_actions`, only while the composer has the
+        // text focus: never listed twice, never offered in the messages or the room list.
         | Action::Newline
-        | Action::SeekAudio(_) => ActionInclusion::Skip,
+        | Action::SeekAudio(_)
+        // "Reload for new build" is pushed in `collect_actions` only when offered.
+        | Action::ApplyUpdate => ActionInclusion::Skip,
         Action::Quit
         | Action::Suspend
         | Action::Focus(_)
@@ -1457,11 +1507,16 @@ fn action_enabled(action: Action, ctx: &PaletteContext) -> bool {
             ctx.has_room && ctx.has_messages
         }
         Action::CancelCompose => !matches!(ctx.compose_mode, ComposeMode::Normal),
+        // Only where the composer takes the text: it breaks the line there.
+        Action::Newline => {
+            ctx.focus == Pane::Composer && ctx.has_room && !ctx.chat_closed && !in_pending
+        }
         Action::AcceptInvite | Action::DeclineInvite => ctx.in_invite,
         Action::WithdrawKnock => ctx.in_knock,
         Action::RoomInfo | Action::LeaveRoom => ctx.target.is_some(),
         Action::Search => ctx.has_room && !in_pending,
         Action::SpaceNext | Action::SpacePrev => !ctx.spaces.is_empty(),
+        Action::ApplyUpdate => ctx.platform.is_browser() && ctx.update_offer,
         Action::Quit
         | Action::Suspend
         | Action::FocusNext
@@ -1482,7 +1537,6 @@ fn action_enabled(action: Action, ctx: &PaletteContext) -> bool {
         | Action::SelectOlder
         | Action::SelectNewer
         | Action::Send
-        | Action::Newline
         | Action::OpenEmoji
         | Action::LoginSubmit
         | Action::LoginBrowser
@@ -1735,7 +1789,8 @@ fn action_meta<'a>(
         | Action::OpenSaved
         | Action::Doctor
         | Action::ArchiveRoom
-        | Action::CatchUp => (Cow::Borrowed(description), &[]),
+        | Action::CatchUp
+        | Action::ApplyUpdate => (Cow::Borrowed(description), &[]),
         Action::JumpToOldest => (
             Cow::Borrowed(description),
             &["oldest", "first message", "top", "start of room", "history"],
@@ -1815,6 +1870,7 @@ fn action_contextual(action: Action, ctx: &PaletteContext) -> bool {
                 | Action::PastePicture
                 | Action::CreatePoll
                 | Action::OpenStickers
+                | Action::Newline
                 | Action::ComposeInEditor
                 | Action::FocusRoomFilter
         ),
@@ -2517,6 +2573,7 @@ mod tests {
             backup_status: "unknown",
             ignored_users: 0,
             target: Some(("rust".to_owned(), crate::model::RoomKind::Room)),
+            update_offer: false,
             wanted_theme: "rat-dark".to_owned(),
             theme_dark: None,
             theme_light: None,
@@ -2634,9 +2691,16 @@ mod tests {
                     | Action::RoomPrev
                     | Action::RoomNext
                     | Action::Send
-                    | Action::Newline
             )
         )));
+        // "Line break" is offered where the composer has the focus (sample_context).
+        assert_eq!(
+            p.entries
+                .iter()
+                .filter(|e| e.target == Target::Action(Action::Newline))
+                .count(),
+            1
+        );
         // Deduplication: ToggleHelp once as Action, Open once, FocusRoomFilter once.
         assert_eq!(
             p.entries
@@ -2673,6 +2737,57 @@ mod tests {
         assert!(titles.contains(&"Key bindings"));
         assert!(titles.contains(&"Encryption / Verify device"));
         assert!(titles.contains(&"Log out"));
+    }
+
+    /// "Line break" is in the palette only while the composer has the text focus: with
+    /// a phone's keyboard up that is the way to it (a long press there is the system's).
+    #[test]
+    fn line_break_is_offered_only_while_the_composer_has_the_focus() {
+        let line_break = |ctx: PaletteContext| {
+            let p = Palette::open(ctx);
+            let entries: Vec<&Entry> = p
+                .entries
+                .iter()
+                .filter(|e| e.target == Target::Action(Action::Newline))
+                .collect();
+            let hint = entries.first().and_then(|e| e.hint.clone());
+            let title = entries.first().map(|e| e.title.clone());
+            (entries.len(), title, hint, {
+                let mut p = p;
+                p.query.set("line");
+                p.on_query_changed();
+                p.filtered
+                    .first()
+                    .map(|&i| p.entries[i].target == Target::Action(Action::Newline))
+            })
+        };
+        let mut ctx = sample_context();
+        ctx.platform = Platform::Browser;
+        let (count, title, hint, first) = line_break(ctx.clone());
+        assert_eq!(count, 1);
+        assert_eq!(title.as_deref(), Some("Line break"));
+        assert_eq!(hint.as_deref(), Some("Alt-Enter"));
+        assert_eq!(first, Some(true), "\"line\" finds it first");
+
+        let mut terminal = sample_context();
+        terminal.platform = Platform::Terminal;
+        let (count, _, hint, _) = line_break(terminal);
+        assert_eq!(count, 1);
+        assert_eq!(hint.as_deref(), Some("Shift-Enter"));
+
+        for (focus, has_room, chat_closed) in [
+            (Pane::Timeline, true, false),
+            (Pane::Sidebar, true, false),
+            (Pane::Composer, false, false),
+            (Pane::Composer, true, true),
+        ] {
+            let mut ctx = ctx.clone();
+            ctx.focus = focus;
+            ctx.has_room = has_room;
+            ctx.chat_closed = chat_closed;
+            let (count, ..) = line_break(ctx);
+            assert_eq!(count, 0, "{focus:?} room={has_room} closed={chat_closed}");
+        }
     }
 
     /// The jumps to either end have Vim keys only: listed once without them, and once,

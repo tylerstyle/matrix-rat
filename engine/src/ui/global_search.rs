@@ -83,6 +83,10 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, state: &mut GlobalSear
         search.y,
     ));
     app.hits.add(
+        Rect::new(search.x, search.y, 2.min(search.width), 1),
+        HitId::InputLabel(InputTarget::GlobalSearchQuery),
+    );
+    app.hits.add(
         Rect::new(search.x + 2, search.y, search.width.saturating_sub(2), 1),
         HitId::Input(InputTarget::GlobalSearchQuery),
     );

@@ -25,15 +25,18 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, area: Rect, picker: &mut St
         "Enter send · ↑↓ select · Esc close",
     );
     let theme = app.theme.clone();
+    let filter_row = row(inner, 0);
     let (cursor, filter_rect) = field(
         frame,
         &theme,
-        row(inner, 0),
+        filter_row,
         "Filter",
         &mut picker.filter,
         false,
         true,
     );
+    app.hits
+        .add(filter_row, HitId::InputLabel(InputTarget::StickerFilter));
     app.hits
         .add(filter_rect, HitId::Input(InputTarget::StickerFilter));
 

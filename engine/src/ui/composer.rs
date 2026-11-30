@@ -14,8 +14,8 @@ const MAX_TEXT_ROWS: usize = 6;
 /// Glyph drawn centred in the phone Send block beside the message box (`U+27A4`, native
 /// 1-cell advance in the bundled DejaVu Sans Mono regular and bold fonts).
 pub const SEND_GLYPH: &str = "➤";
-/// Width of the phone Send block at `>= 36` columns.
-pub const SEND_BLOCK_WIDE: u16 = 7;
+/// Width of the phone Send block at `>= 36` columns (`6×3` cells = `54.1 × 54.0 px` square).
+pub const SEND_BLOCK_WIDE: u16 = 6;
 /// Width of the phone Send block below `36` columns (never smaller).
 pub const SEND_BLOCK_NARROW: u16 = 5;
 /// Height of the phone Send block (matches a 1-row message box incl. borders; stays 3 rows
@@ -247,23 +247,6 @@ fn text_width(pane_width: u16, mic: Mic) -> usize {
 
 /// Height of the composer pane for the current text.
 pub fn height(app: &App, pane_width: u16) -> u16 {
-    height_capped(app, pane_width, MAX_TEXT_ROWS)
-}
-
-/// How many text rows the message box gets while the phone's soft keyboard is up and the
-/// screen has `main_h` rows for the chat: two or three while there is room (what is left
-/// above the box then holds two or three messages), one on a short screen. Rows the
-/// banner, a recording and waiting files take come off first.
-pub fn compact_max_text_rows(app: &App, main_h: u16) -> usize {
-    let extras = u16::from(app.compose_mode != ComposeMode::Normal)
-        + u16::from(app.recording_here().is_some())
-        + super::attach::rows(app.attachments().len());
-    // The key bar (1), two message rows with their frame (4), the box's frame (2).
-    usize::from(main_h.saturating_sub(7 + extras)).clamp(1, 3)
-}
-
-/// [`height`] with the text rows capped at `max_text_rows` instead of the usual six.
-pub fn height_capped(app: &App, pane_width: u16, max_text_rows: usize) -> u16 {
     let rows = app
         .composer
         .layout(text_width(pane_width, app.mic_button()))
@@ -271,7 +254,7 @@ pub fn height_capped(app: &App, pane_width: u16, max_text_rows: usize) -> u16 {
     let banner = u16::from(app.compose_mode != ComposeMode::Normal);
     let files = super::attach::rows(app.attachments().len());
     let recording = u16::from(app.recording_here().is_some());
-    rows.clamp(1, max_text_rows.max(1)) as u16 + 2 + banner + recording + files
+    rows.clamp(1, MAX_TEXT_ROWS) as u16 + 2 + banner + recording + files
 }
 
 /// The row a recording shows above the text: that it runs, how long, how loud, and
@@ -313,8 +296,9 @@ fn recording_line(app: &App, view: crate::app::RecordingView, width: usize) -> S
     truncate(&line, width)
 }
 
-pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, show_send: bool) {
-    let (area, send_rect) = split_send_block(area, show_send);
+pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
+    let keybar = super::show_keybar(app, frame.area());
+    let (area, send_rect) = split_send_block(area, keybar);
     if let Some(send_rect) = send_rect {
         draw_send_block(frame, app, send_rect);
     }
@@ -437,11 +421,15 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, show_send: bool) {
         0
     };
     let focused = app.focus == Pane::Composer;
-    let cursor_pos = (focused && !app.help_open && app.modal.is_none()).then(|| {
-        let x = text_area.x + (cursor_col as u16).min(text_area.width.saturating_sub(1));
-        let y = text_area.y + (cursor_row - first) as u16;
-        (x, y)
-    });
+    let selection = (focused && !app.help_open && app.modal.is_none())
+        .then(|| app.composer.selection())
+        .flatten();
+    let cursor_pos = (focused && !app.help_open && app.modal.is_none() && selection.is_none())
+        .then(|| {
+            let x = text_area.x + (cursor_col as u16).min(text_area.width.saturating_sub(1));
+            let y = text_area.y + (cursor_row - first) as u16;
+            (x, y)
+        });
     app.composer_view = crate::app::ComposerView {
         area: text_area,
         width: max,
@@ -451,7 +439,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, show_send: bool) {
 
     if app.composer.is_empty() {
         let hint = if has_files && focused {
-            if show_send {
+            if keybar {
                 "Add a caption".to_owned()
             } else {
                 match app.keymap.label_in(
@@ -466,7 +454,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, show_send: bool) {
             "Reply in thread…".to_owned()
         } else if focused {
             "Type a message…".to_owned()
-        } else if show_send {
+        } else if keybar {
             "Tap to write".to_owned()
         } else {
             match app
@@ -489,10 +477,39 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, show_send: bool) {
         } else {
             ratatui::style::Style::new()
         };
+        let sel_style = theme.style(Role::Pill).remove_modifier(Modifier::BOLD);
+        let full = app.composer.text();
         for (n, line) in lines.iter().skip(first).take(visible).enumerate() {
             let rect = Rect::new(text_area.x, text_area.y + n as u16, text_area.width, 1);
-            let text = app.composer.text()[line.range.clone()].to_owned();
-            frame.render_widget(Line::from(Span::styled(text, style)), rect);
+            let ls = line.range.start;
+            let le = line.range.end;
+            let rendered = selection
+                .and_then(|(ss, se)| {
+                    let hs = ss.max(ls);
+                    let he = se.min(le);
+                    let crosses_break = line.hard_end && ss <= le && se > le;
+                    if hs >= he && !crosses_break {
+                        return None;
+                    }
+                    let mut spans = Vec::new();
+                    if ls < hs {
+                        spans.push(Span::styled(full[ls..hs].to_owned(), style));
+                    }
+                    if hs < he {
+                        spans.push(Span::styled(full[hs..he].to_owned(), sel_style));
+                    }
+                    if he < le {
+                        spans.push(Span::styled(full[he..le].to_owned(), style));
+                    }
+                    if crosses_break
+                        && crate::text::width(&full[ls..le]) < usize::from(text_area.width)
+                    {
+                        spans.push(Span::styled(" ", sel_style));
+                    }
+                    Some(Line::from(spans))
+                })
+                .unwrap_or_else(|| Line::from(Span::styled(full[ls..le].to_owned(), style)));
+            frame.render_widget(rendered, rect);
         }
     }
     app.hits.add(text_area, HitId::ComposerText);
@@ -593,7 +610,7 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(width, 3)).unwrap();
         app.hits.clear();
         terminal
-            .draw(|frame| draw(frame, app, Rect::new(0, 0, width, 3), false))
+            .draw(|frame| draw(frame, app, Rect::new(0, 0, width, 3)))
             .unwrap();
         [Action::RecordVoice, Action::Attach, Action::OpenEmoji]
             .into_iter()
@@ -772,5 +789,190 @@ mod tests {
                 .contains(Modifier::REVERSED | Modifier::DIM)
         );
         assert!(!nc_dis.add_modifier.contains(Modifier::BOLD));
+    }
+
+    #[test]
+    fn send_block_is_6x3_at_36_plus_and_5x3_below_36() {
+        assert_eq!(SEND_BLOCK_WIDE, 6);
+        assert_eq!(SEND_BLOCK_NARROW, 5);
+        assert_eq!(SEND_BLOCK_HEIGHT, 3);
+
+        let (box41, send41) = split_send_block(Rect::new(0, 10, 41, 3), true);
+        assert_eq!(box41, Rect::new(0, 10, 34, 3));
+        assert_eq!(send41, Some(Rect::new(35, 10, 6, 3)));
+        assert_eq!(box_width(41, true), 34);
+
+        let (box36, send36) = split_send_block(Rect::new(0, 10, 36, 3), true);
+        assert_eq!(box36, Rect::new(0, 10, 29, 3));
+        assert_eq!(send36, Some(Rect::new(30, 10, 6, 3)));
+
+        let (box35, send35) = split_send_block(Rect::new(0, 10, 35, 3), true);
+        assert_eq!(box35, Rect::new(0, 10, 29, 3));
+        assert_eq!(send35, Some(Rect::new(30, 10, 5, 3)));
+    }
+
+    #[test]
+    fn selection_highlights_cells_and_hides_cursor_until_cleared() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        let mut app = App::demo();
+        app.focus = Pane::Composer;
+        app.composer.set_text_with_cursor("hello world here", 16);
+        app.set_composer_selection(Some((6, 11)));
+        assert_eq!(app.composer.selection(), Some((6, 11)));
+        assert_eq!(app.composer.cursor(), 16);
+
+        let sel_style = app.theme.style(Role::Pill).remove_modifier(Modifier::BOLD);
+        let mut terminal = Terminal::new(TestBackend::new(40, 5)).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &mut app, Rect::new(0, 0, 40, 5)))
+            .unwrap();
+        assert!(app.composer_view.cursor.is_none());
+        assert!(!app.composer_view.area.is_empty());
+
+        let buf = terminal.backend().buffer();
+        let row = app.composer_view.area.y;
+        let x0 = app.composer_view.area.x;
+        let cell_at = |offset: u16| &buf[(x0 + offset, row)];
+        // "hello " (0..6) is unhighlighted.
+        for i in 0..6 {
+            assert_ne!(cell_at(i).bg, sel_style.bg.unwrap());
+        }
+        // "world" (6..11) carries Role::Pill colours without BOLD.
+        for (i, expected) in "world".chars().enumerate() {
+            let cell = cell_at(6 + i as u16);
+            assert_eq!(cell.symbol(), expected.encode_utf8(&mut [0; 4]));
+            assert_eq!(Some(cell.fg), sel_style.fg);
+            assert_eq!(Some(cell.bg), sel_style.bg);
+            assert!(!cell.modifier.contains(Modifier::BOLD));
+        }
+        // " here" (11..16) is unhighlighted.
+        for i in 11..16 {
+            assert_ne!(cell_at(i).bg, sel_style.bg.unwrap());
+        }
+
+        // Clearing selection restores the cursor and removes the highlight.
+        app.set_composer_selection(None);
+        terminal
+            .draw(|frame| draw(frame, &mut app, Rect::new(0, 0, 40, 5)))
+            .unwrap();
+        assert!(app.composer_view.cursor.is_some());
+        for i in 6..11 {
+            assert_ne!(
+                terminal.backend().buffer()[(x0 + i, row)].bg,
+                sel_style.bg.unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn selection_renders_across_multiline_empty_line_and_wide_emoji() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+
+        // Multi-line selection across an empty line.
+        let mut app = App::demo();
+        app.focus = Pane::Composer;
+        app.composer.set_text("aa\n\nbb");
+        app.set_composer_selection(Some((0, 4))); // "aa\n\n"
+        let sel_style = app.theme.style(Role::Pill).remove_modifier(Modifier::BOLD);
+        let mut terminal = Terminal::new(TestBackend::new(40, 6)).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &mut app, Rect::new(0, 0, 40, 6)))
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        let area = app.composer_view.area;
+        // Row 0: "aa" + trailing newline space all highlighted.
+        for col in 0..3 {
+            assert_eq!(Some(buf[(area.x + col, area.y)].bg), sel_style.bg);
+        }
+        // Row 1 (empty line): 1-cell space highlight.
+        assert_eq!(Some(buf[(area.x, area.y + 1)].bg), sel_style.bg);
+        // Row 2: "bb" unhighlighted.
+        assert_ne!(Some(buf[(area.x, area.y + 2)].bg), sel_style.bg);
+
+        // Width-2 emoji selection.
+        let text = "hi 👍🏽 bye";
+        let emoji_start = 3;
+        let emoji_end = emoji_start + "👍🏽".len();
+        app.composer.set_text(text);
+        app.set_composer_selection(Some((emoji_start, emoji_end)));
+        terminal
+            .draw(|frame| draw(frame, &mut app, Rect::new(0, 0, 40, 6)))
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        let area = app.composer_view.area;
+        assert_ne!(Some(buf[(area.x + 2, area.y)].bg), sel_style.bg);
+        assert_eq!(buf[(area.x + 3, area.y)].symbol(), "👍🏽");
+        assert_eq!(Some(buf[(area.x + 3, area.y)].fg), sel_style.fg);
+        assert_eq!(Some(buf[(area.x + 3, area.y)].bg), sel_style.bg);
+        assert!(!buf[(area.x + 3, area.y)].modifier.contains(Modifier::BOLD));
+        assert_eq!(buf[(area.x + 6, area.y)].symbol(), "b");
+        assert_ne!(Some(buf[(area.x + 6, area.y)].bg), sel_style.bg);
+
+        // Terminal app without selection keeps cursor intact.
+        app.set_composer_selection(None);
+        terminal
+            .draw(|frame| draw(frame, &mut app, Rect::new(0, 0, 40, 6)))
+            .unwrap();
+        assert!(app.composer_view.cursor.is_some());
+    }
+
+    #[test]
+    fn app_clears_composer_selection_on_focus_modal_room_and_session_transitions() {
+        let mut app = App::demo();
+        app.composer.set_text("hello world");
+
+        // Rejected when Composer is not focused.
+        app.focus = Pane::Timeline;
+        app.set_composer_selection(Some((0, 5)));
+        assert_eq!(app.composer.selection(), None);
+
+        // Accepted when Composer is focused and uncovered.
+        app.focus = Pane::Composer;
+        app.set_composer_selection(Some((0, 5)));
+        assert_eq!(app.composer.selection(), Some((0, 5)));
+
+        // Cleared on FocusLost.
+        app.on_event(crate::input::InputEvent::FocusLost);
+        assert_eq!(app.composer.selection(), None);
+
+        // Cleared when changing focus away from Composer.
+        app.set_composer_selection(Some((0, 5)));
+        app.perform(Action::Focus(Pane::Timeline));
+        assert_eq!(app.composer.selection(), None);
+
+        // Cleared when opening help.
+        app.perform(Action::Focus(Pane::Composer));
+        app.set_composer_selection(Some((0, 5)));
+        app.perform(Action::ToggleHelp);
+        assert!(app.help_open);
+        assert_eq!(app.composer.selection(), None);
+        app.set_composer_selection(Some((0, 5)));
+        assert_eq!(app.composer.selection(), None);
+        app.perform(Action::ToggleHelp);
+
+        // Cleared when opening a modal.
+        app.set_composer_selection(Some((0, 5)));
+        app.perform(Action::OpenEmoji);
+        assert!(app.modal.is_some());
+        assert_eq!(app.composer.selection(), None);
+        app.on_event(crate::input::InputEvent::Key(crate::input::KeyEvent::new(
+            crate::input::KeyCode::Esc,
+            crate::input::KeyModifiers::NONE,
+        )));
+
+        // Cleared on LoggedOut and NeedLogin.
+        app.perform(Action::Focus(Pane::Composer));
+        app.composer.set_text("hello world");
+        app.set_composer_selection(Some((0, 5)));
+        app.on_matrix(crate::matrix::MatrixEvent::LoggedOut);
+        assert_eq!(app.composer.selection(), None);
+
+        app.composer.set_text("hello world");
+        app.set_composer_selection(Some((0, 5)));
+        app.on_matrix(crate::matrix::MatrixEvent::NeedLogin { reason: None });
+        assert_eq!(app.composer.selection(), None);
     }
 }

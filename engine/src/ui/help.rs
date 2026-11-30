@@ -161,6 +161,27 @@ pub(crate) fn sections(
         .collect()
 }
 
+fn help_version_title(app: &App, left_title: &str, popup_width: u16) -> Option<String> {
+    let left_w = crate::text::width(left_title) as u16;
+    let avail = usize::from(popup_width.saturating_sub(left_w + 4));
+    if avail < 3 {
+        return None;
+    }
+    let full = format!(" {} ", app.app_version_label());
+    if crate::text::width(&full) <= avail {
+        return Some(full);
+    }
+    let short_raw = app.version_label();
+    let short = format!(" {short_raw} ");
+    if crate::text::width(&short) <= avail {
+        return Some(short);
+    }
+    Some(format!(
+        " {} ",
+        crate::text::truncate(&short_raw, avail - 2)
+    ))
+}
+
 pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
     let theme = app.theme.clone();
 
@@ -244,17 +265,21 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
         Preset::Default => " Keys ".to_owned(),
         preset => format!(" Keys ({}) ", preset.name()),
     };
-    let block = Block::bordered()
+    let mut block = Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(theme.style(Role::OverlayBorder))
         .style(theme.style(Role::Text))
         .title(Line::from(Span::styled(
-            title,
+            title.clone(),
             theme.style(Role::TitleFocused),
         )))
         .title_bottom(
             Line::from(Span::styled(footer_text, theme.style(Role::Muted))).right_aligned(),
         );
+    if let Some(ver) = help_version_title(app, &title, popup.width) {
+        block =
+            block.title(Line::from(Span::styled(ver, theme.style(Role::Muted))).right_aligned());
+    }
     let inner = block.inner(popup);
     frame.render_widget(block, popup);
     let inner = Rect::new(

@@ -2,7 +2,7 @@
 source: engine/src/ui/mod.rs
 expression: v
 ---
-" ╭ Keys ───────────────────────────────╮ "
+" ╭ Keys ───────────── matrix-rat 1.2.0 ╮ "
 "╭│ Everywhere                          │╮"
 "││  Tab         Next pane              ││"
 "││  Shift-Tab   Previous pane          ││"
@@ -14,15 +14,15 @@ expression: v
 "││  Alt-2       Messages               ││"
 "││  Alt-3       Composer               ││"
 "││  Alt-R       Filter rooms           ││"
-"││  PgUp        Scroll messages up     ││"
-"││  PgDn        Scroll messages down   ││"
-"││  Esc         Close, cancel or go    ││"
-"││              back                   ││"
 "││ Ctrl/Alt: tap = next key, hold =    ││"
 "││ lock, tap = release                 ││"
 "╰╰─────────── ↑↓ scroll · Esc to close ╯╯"
-"Pst  Esc Tab Ctrl Alt  ←   ↑   ↓   →   ☰" Hidden by multi-width symbols: [(40, " ")]
-"╭ 3 Message ────────────────────╮        "
-"│ Type a message…         📎 🙂 │    ➤   " Hidden by multi-width symbols: [(27, " "), (30, " ")]
-"╰───────────────────────────────╯        "
+"                                         "
+"                                         "
+" ☰  Esc Tab Ctrl Alt  ←   ↑   ↓   →  Pst" Hidden by multi-width symbols: [(2, " ")]
+"                                         "
+"                                         "
+"╭ 3 Message ─────────────────────╮       "
+"│ Type a message…          📎 🙂 │   ➤   " Hidden by multi-width symbols: [(28, " "), (31, " ")]
+"╰────────────────────────────────╯       "
 " ● demo data  ☰ rooms       F3 rat-dark " Hidden by multi-width symbols: [(15, " ")]

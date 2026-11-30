@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use js_sys::Reflect;
-use matrix_rat_engine::engine::{MissedTickBehavior, interval, timeout};
+use matrix_rat_engine::engine::{MissedTickBehavior, UpdateBanner, interval, timeout};
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
@@ -42,6 +42,36 @@ thread_local! {
     /// The installing worker whose `statechange` is followed, so that `watch` and an
     /// `updatefound` that both see it attach one listener.
     static FOLLOWED: RefCell<Option<ServiceWorker>> = const { RefCell::new(None) };
+    /// Running shell listener notified whenever [`SHOWN`] changes.
+    static BANNER_LISTENER: RefCell<Option<BannerListener>> = const { RefCell::new(None) };
+}
+
+pub(crate) type BannerListener = Box<dyn FnMut(UpdateBanner)>;
+
+fn banner_for(prompt: Prompt) -> UpdateBanner {
+    match prompt {
+        Prompt::Nothing => UpdateBanner::None,
+        Prompt::Offer => UpdateBanner::Offer,
+        Prompt::AfterSending => UpdateBanner::AfterSending,
+        Prompt::Updating => UpdateBanner::Updating,
+    }
+}
+
+/// Registers or clears the running shell's update-banner listener and returns the
+/// current banner state.
+pub(crate) fn set_listener(listener: Option<BannerListener>) -> UpdateBanner {
+    BANNER_LISTENER.with(|slot| {
+        if let Ok(mut slot) = slot.try_borrow_mut() {
+            *slot = listener;
+        }
+    });
+    banner_for(SHOWN.get())
+}
+
+/// Triggers the waiting service worker to activate and reload the page (called when the
+/// user clicks or runs `Reload` from the engine's status line or command palette).
+pub(crate) fn choose_update() {
+    act(Update::choose);
 }
 
 /// The start's gate is passed (the page is not framed and it starts): the worker may be
@@ -390,8 +420,13 @@ fn show(prompt: Prompt) {
             };
         }
     }
-    // The prompt brings the top bar back while the keyboard layout hides it.
-    dom::sync_kb_bar();
+    BANNER_LISTENER.with(|slot| {
+        if let Ok(mut slot) = slot.try_borrow_mut()
+            && let Some(cb) = slot.as_mut()
+        {
+            cb(banner_for(prompt));
+        }
+    });
 }
 
 /// Tells the waiting build to take over.

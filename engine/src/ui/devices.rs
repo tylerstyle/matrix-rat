@@ -5,7 +5,7 @@ use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
 
 use super::hit::{HitId, InputTarget};
-use super::modal::{button, centered, field, popup, row};
+use super::modal::{button, centered, draw_paste_text, field, popup, row};
 use crate::action::Action;
 use crate::app::App;
 use crate::devices::{
@@ -52,6 +52,7 @@ struct Dialog<'a> {
     /// Buttons kept visible but drawn greyed out.
     disabled: &'static [Click],
     note: Option<(String, Role)>,
+    paste_text: bool,
 }
 
 fn draw_dialog(frame: &mut Frame, app: &mut App, area: Rect, dialog: Dialog) {
@@ -80,6 +81,7 @@ fn draw_dialog(frame: &mut Frame, app: &mut App, area: Rect, dialog: Dialog) {
         })
         .collect();
     let fields = dialog.fields.len() as u16;
+    let paste_rows = u16::from(dialog.paste_text);
     let height = 3
         + lines.len() as u16
         + if fields > 0 { fields + 1 } else { 0 }
@@ -88,7 +90,8 @@ fn draw_dialog(frame: &mut Frame, app: &mut App, area: Rect, dialog: Dialog) {
             0
         } else {
             note.len() as u16 + 1
-        };
+        }
+        + paste_rows;
     // Never so flat that it would not be drawn at all (a lone "Asking the server…").
     let Some(rect) = centered(area, DIALOG_WIDTH, height.max(6)) else {
         return;
@@ -103,14 +106,19 @@ fn draw_dialog(frame: &mut Frame, app: &mut App, area: Rect, dialog: Dialog) {
     if fields > 0 {
         y += 1;
         for spec in dialog.fields {
+            let field_row = row(inner, y);
             let (at, value_rect) = field(
                 frame,
                 &theme,
-                row(inner, y),
+                field_row,
                 spec.label,
                 spec.value,
                 spec.masked,
                 spec.focused,
+            );
+            app.hits.add(
+                field_row,
+                HitId::InputLabel(InputTarget::Devices(spec.slot)),
             );
             app.hits
                 .add(value_rect, HitId::Input(InputTarget::Devices(spec.slot)));
@@ -139,9 +147,16 @@ fn draw_dialog(frame: &mut Frame, app: &mut App, area: Rect, dialog: Dialog) {
         y += 1;
     }
     y += 1;
+    let note_limit = inner.height.saturating_sub(paste_rows);
     for line in note {
+        if y >= note_limit {
+            break;
+        }
         frame.render_widget(line, row(inner, y));
         y += 1;
+    }
+    if paste_rows == 1 && inner.height > 1 {
+        draw_paste_text(frame, app, row(inner, inner.height - 1));
     }
     if let Some(cursor) = cursor {
         frame.set_cursor_position(cursor);
@@ -189,6 +204,7 @@ pub fn draw_sessions(frame: &mut Frame, app: &mut App, area: Rect, state: &mut S
                 },
                 disabled: &[],
                 note,
+                paste_text: false,
             };
             draw_dialog(frame, app, area, dialog);
         }
@@ -252,6 +268,7 @@ pub fn draw_sessions(frame: &mut Frame, app: &mut App, area: Rect, state: &mut S
                 }
             }
             let typing = sign_out.typing();
+            let paste_text = app.platform.is_browser() && typing && sign_out.password.is_some();
             let note = sign_out.error.clone().map(|error| (error, Role::Error));
             let fields = match &mut sign_out.password {
                 Some(password) if typing => vec![FieldSpec {
@@ -271,6 +288,7 @@ pub fn draw_sessions(frame: &mut Frame, app: &mut App, area: Rect, state: &mut S
                 buttons,
                 disabled: &[],
                 note,
+                paste_text,
             };
             draw_dialog(frame, app, area, dialog);
         }
@@ -485,6 +503,7 @@ pub fn draw_keys(frame: &mut Frame, app: &mut App, area: Rect, state: &mut KeysP
                     &[Click::Export, Click::Import]
                 },
                 note,
+                paste_text: false,
             };
             draw_dialog(frame, app, area, dialog);
         }
@@ -554,6 +573,7 @@ pub fn draw_keys(frame: &mut Frame, app: &mut App, area: Rect, state: &mut KeysP
                 },
                 disabled: &[],
                 note,
+                paste_text: false,
             };
             draw_dialog(frame, app, area, dialog);
         }
@@ -609,6 +629,7 @@ pub fn draw_keys(frame: &mut Frame, app: &mut App, area: Rect, state: &mut KeysP
                 },
                 disabled: &[],
                 note,
+                paste_text: false,
             };
             draw_dialog(frame, app, area, dialog);
         }

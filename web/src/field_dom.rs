@@ -15,7 +15,9 @@ use web_sys::{
 };
 
 use crate::dom;
-use crate::field::{self, FieldElement, FieldMode, FieldPresentation, FieldTarget, GestureFocus};
+use crate::field::{
+    self, FieldElement, FieldMode, FieldPresentation, FieldSelection, FieldTarget, GestureFocus,
+};
 
 /// Live DOM handles and state for the native text field (`Overlay` on phones by default,
 /// or visible `Bar` with `mr.text_field=always`).
@@ -196,6 +198,29 @@ impl TextField {
         };
         let cursor = field::utf16_to_byte(&value, sel);
         Some((value, cursor))
+    }
+
+    /// Reads the active field's kind, current value, and grapheme-aligned selection
+    /// (collapsed caret or non-empty byte range).
+    pub(crate) fn read_selection(&self) -> Option<(TextKind, String, FieldSelection)> {
+        if !self.active() {
+            return None;
+        }
+        let kind = self.active_kind.get()?;
+        let (value, start, end) = match kind {
+            TextKind::Secret { .. } => (
+                self.secret.value(),
+                self.secret.selection_start().ok().flatten(),
+                self.secret.selection_end().ok().flatten(),
+            ),
+            TextKind::Composer | TextKind::Line => (
+                self.textarea.value(),
+                self.textarea.selection_start().ok().flatten(),
+                self.textarea.selection_end().ok().flatten(),
+            ),
+        };
+        let selection = field::field_selection_state(&value, start, end)?;
+        Some((kind, value, selection))
     }
 
     /// Mirrors `focus` (from `App::text_focus()`) into the DOM controls.

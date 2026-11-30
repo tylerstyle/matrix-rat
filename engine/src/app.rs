@@ -154,6 +154,19 @@ pub enum OsRequest {
     /// (`navigator.storage.estimate()`) for the doctor opened as `generation`; the shell
     /// answers with `App::on_storage_estimate`. The terminal never gets it.
     EstimateStorage { generation: u64 },
+    /// The browser's: tell the waiting service worker to activate the new build and reload
+    /// (`service_worker::choose_update`). The terminal never gets it.
+    ApplyUpdate,
+}
+
+/// What the browser's status line says about a new build from the service worker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UpdateBanner {
+    #[default]
+    None,
+    Offer,
+    AfterSending,
+    Updating,
 }
 
 /// Maximum number of concurrent in-flight `OsRequest::ReadClipboard` requests remembered
@@ -188,6 +201,7 @@ impl std::fmt::Debug for OsRequest {
             Self::EstimateStorage { generation } => {
                 return write!(f, "EstimateStorage({generation})");
             }
+            Self::ApplyUpdate => "ApplyUpdate",
         })
     }
 }
@@ -336,6 +350,12 @@ pub struct App {
     pub(crate) coarse_pointer: bool,
     /// Active `Ctrl`/`Alt` latch state for the phone key bar.
     pub(crate) key_bar_latch: crate::keybar::ModifierLatch,
+    /// Optional sanitized preview commit hash from the browser page's `<meta name="preview">`.
+    preview_commit: Option<String>,
+    /// Current browser service-worker update state mirrored into the status line.
+    pub(crate) update_banner: UpdateBanner,
+    /// Persistent browser page-level note (e.g. missing Web Locks or broken config fallback).
+    pub(crate) page_note: Option<&'static str>,
     /// Bounded queue of `(request_id, active text target)` pairs recorded when async
     /// `OsRequest::ReadClipboard { id }` calls were issued, so late or out-of-order
     /// clipboard reads are matched by ID, never mis-paired after a dropped/hung read,
@@ -429,11 +449,6 @@ pub struct App {
     /// What Enter does on a phone's own keyboard in the browser's message box (the
     /// setting "Enter on phones"; the terminal never reads it).
     pub(crate) phone_enter: crate::config::PhoneEnter,
-    /// The phone's soft keyboard is up and our message field has the focus: the browser
-    /// shell says so (`ShellCommand::SoftKeyboard`), and the layout makes room (the
-    /// rooms bar and the idle status line step aside, the message box is capped). Always
-    /// false in the terminal.
-    pub(crate) soft_keyboard: bool,
     /// Which opening of the doctor the measurements asked for belong to (each opening
     /// counts up; an answer for another is dropped).
     pub(crate) doctor_generation: u64,
@@ -608,13 +623,15 @@ impl std::fmt::Debug for App {
             .field("title_written", &self.title_written)
             .field("found", &self.found)
             .field("platform", &self.platform)
+            .field("preview_commit", &self.preview_commit.is_some())
+            .field("update_banner", &self.update_banner)
+            .field("page_note", &self.page_note.is_some())
             .field("notify_mode", &self.notify_mode)
             .field("notify_auto", &self.notify_auto)
             .field("notification_permission", &self.notification_permission)
             .field("pending_notices", &self.pending_notices.len())
             .field("link_previews", &self.link_previews)
             .field("phone_enter", &self.phone_enter)
-            .field("soft_keyboard", &self.soft_keyboard)
             .field("doctor_generation", &self.doctor_generation)
             .field("previews", &self.previews)
             .field("spaces", &self.spaces.len())
@@ -798,6 +815,9 @@ impl App {
             key_bar: false,
             coarse_pointer: false,
             key_bar_latch: crate::keybar::ModifierLatch::default(),
+            preview_commit: None,
+            update_banner: UpdateBanner::None,
+            page_note: None,
             pending_pastes: std::collections::VecDeque::new(),
             next_paste_id: 1,
             rooms: demo_rooms(),
@@ -854,7 +874,6 @@ impl App {
             room_previews: false,
             link_previews: crate::config::LinkPreviews::Off,
             phone_enter: crate::config::PhoneEnter::Newline,
-            soft_keyboard: false,
             doctor_generation: 0,
             previews: crate::previews::PreviewStore::default(),
             spaces: Vec::new(),
@@ -1084,6 +1103,66 @@ impl App {
         self.found.keyboard_enhanced = Some(enhanced);
     }
 
+    /// Sets the sanitized optional preview commit hash (trimmed, ASCII
+    /// alphanumeric/`-`/`_`/`.` only, capped at 32 chars) shown in Help and Doctor.
+    pub fn set_preview_commit(&mut self, commit: Option<&str>) {
+        let clean = commit
+            .map(str::trim)
+            .map(|s| {
+                s.chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+                    .take(32)
+                    .collect::<String>()
+            })
+            .filter(|s| !s.is_empty());
+        if self.preview_commit != clean {
+            self.preview_commit = clean;
+            self.dirty = true;
+        }
+    }
+
+    /// Version string for Help / Doctor (`"1.2.0"` or `"1.2.0 · preview <commit>"`).
+    pub(crate) fn version_label(&self) -> String {
+        let version = env!("CARGO_PKG_VERSION");
+        match &self.preview_commit {
+            Some(commit) => format!("{version} · preview {commit}"),
+            None => version.to_owned(),
+        }
+    }
+
+    /// App-prefixed version string (`"matrix-rat 1.2.0"` or `"matrix-rat 1.2.0 · preview <commit>"`).
+    pub(crate) fn app_version_label(&self) -> String {
+        format!("matrix-rat {}", self.version_label())
+    }
+
+    /// Mirrors the browser service worker's update banner into the engine's status line.
+    pub fn set_update_banner(&mut self, banner: UpdateBanner) {
+        if self.update_banner != banner {
+            self.update_banner = banner;
+            self.dirty = true;
+        }
+    }
+
+    /// Sets a persistent browser page note shown on the engine's status line.
+    pub fn set_page_note(&mut self, note: Option<&'static str>) {
+        if self.page_note != note {
+            self.page_note = note;
+            self.dirty = true;
+        }
+    }
+
+    /// Whether a persistent browser page note is already set.
+    pub fn has_page_note(&self) -> bool {
+        self.page_note.is_some()
+    }
+
+    /// Emits `OsRequest::ApplyUpdate` when running in the browser with an offered update.
+    fn apply_update(&mut self) {
+        if self.platform.is_browser() && self.update_banner == UpdateBanner::Offer {
+            self.os_requests.push(OsRequest::ApplyUpdate);
+        }
+    }
+
     /// Where the app runs (`Platform::Terminal` by default). Call once right after
     /// [`Self::new_in_scheme`] and before the first event, for every new `App`, in a
     /// non-terminal shell (`Platform::Browser`). Hides actions and settings the browser
@@ -1092,10 +1171,6 @@ impl App {
     /// them afterwards.
     pub fn set_platform(&mut self, platform: crate::platform::Platform) {
         self.platform = platform;
-        if !platform.is_browser() {
-            // The phone's keyboard is the browser's alone.
-            self.soft_keyboard = false;
-        }
         if platform.is_browser() {
             // Always on in the browser; the Mouse setting is hidden.
             self.mouse = true;
@@ -1418,7 +1493,8 @@ impl App {
                 | OsRequest::PickFiles { .. }
                 | OsRequest::Download { .. }
                 | OsRequest::ReadClipboard { .. }
-                | OsRequest::EstimateStorage { .. } => None,
+                | OsRequest::EstimateStorage { .. }
+                | OsRequest::ApplyUpdate => None,
             })
             .collect()
     }
@@ -2341,12 +2417,18 @@ impl App {
             // No chat is open: there are no messages and no composer to go to, and
             // the list's cursor stays where the user has it.
             self.focus = Pane::Sidebar;
+            if self.composer.set_selection(None) {
+                self.dirty = true;
+            }
             self.timeline.selected = None;
             self.sidebar.reveal_cursor = true;
             self.sync_completion();
             return;
         }
         self.focus = pane;
+        if pane != Pane::Composer && self.composer.set_selection(None) {
+            self.dirty = true;
+        }
         match pane {
             Pane::Timeline => {
                 // While reading older messages, focusing the pane (a click on empty
@@ -2378,6 +2460,7 @@ impl App {
         if index >= self.rooms.len() {
             return;
         }
+        self.composer.set_selection(None);
         self.auto_opened = false;
         // Whatever opens a room: the key for the newest active room starts afresh
         // (it notes its own room after this).
@@ -3674,6 +3757,9 @@ impl App {
             Action::ToggleHelp => {
                 self.help_open = !self.help_open;
                 self.help_scroll = 0;
+                if self.help_open {
+                    self.composer.set_selection(None);
+                }
             }
             Action::ToggleSidebar => {
                 self.sidebar.hidden = !self.sidebar.hidden;
@@ -4060,6 +4146,7 @@ impl App {
             Action::UserInfo => self.open_user_info_from_selection(),
             Action::MessageDetails => self.open_message_details(),
             Action::Doctor => self.open_doctor(),
+            Action::ApplyUpdate => self.apply_update(),
             Action::ArchiveRoom => self.open_archive(),
             Action::CatchUp => self.open_catch_up(),
             Action::CreatePoll => self.open_poll_create(""),
@@ -4083,6 +4170,7 @@ impl App {
         if !matches!(modal, Modal::Recovery(_)) {
             self.cancel_pending_jump();
         }
+        self.composer.set_selection(None);
         self.help_open = false;
         self.modal = Some(modal);
         self.prune_pending_pastes();
@@ -4506,6 +4594,7 @@ impl App {
         self.dirty = true;
         match event {
             MatrixEvent::NeedLogin { reason } => {
+                self.composer.set_selection(None);
                 self.reset_session();
                 self.remove_notes_file();
                 let form = LoginForm::new(reason).browser_login(self.browser_login);
@@ -4513,11 +4602,13 @@ impl App {
             }
             MatrixEvent::NeedReauth { target, reason } => {
                 // Soft logout: keep notes.json on disk until reauth, as with saved.json.
+                self.composer.set_selection(None);
                 self.reset_session();
                 let form = LoginForm::reauth(target, reason).browser_login(self.browser_login);
                 self.open_modal(Modal::Login(form));
             }
             MatrixEvent::LoggedOut => {
+                self.composer.set_selection(None);
                 self.forget_what_the_account_kept();
                 // The SDK holds the stores open until the page goes: the next start
                 // deletes them.
@@ -5177,11 +5268,27 @@ impl App {
                 self.stop_recording();
                 self.window_focused = false;
                 self.found.focus_reports = true;
+                if self.composer.set_selection(None) {
+                    self.dirty = true;
+                }
             }
             // A key coming up: only presses (and their repeats) count.
             InputEvent::Key(_) => {}
         }
         self.prune_pending_pastes();
+    }
+
+    /// Mirrors a non-collapsed DOM text selection (or clears it) in the focused composer
+    /// without moving the engine's caret.
+    pub fn set_composer_selection(&mut self, range: Option<(usize, usize)>) {
+        let allowed = self.focus == Pane::Composer
+            && self.modal.is_none()
+            && !self.help_open
+            && !self.images.viewer_open();
+        let next = if allowed { range } else { None };
+        if self.composer.set_selection(next) {
+            self.dirty = true;
+        }
     }
 
     /// Whether this key has a meaning in the current screen on [`self.platform`], so the
@@ -5779,8 +5886,10 @@ impl App {
                     Some(HitId::Input(target)) => {
                         let rel_col = hit_rect
                             .map_or(0, |(rect, _)| mouse.column.saturating_sub(rect.x) as usize);
-                        self.click_input(target, rel_col);
+                        self.click_input(target, Some(rel_col));
                     }
+                    // The label of a field: the field is focused, its caret stays.
+                    Some(HitId::InputLabel(target)) => self.click_input(target, None),
                     Some(HitId::Emoji(index)) => self.pick_emoji(index),
                     Some(HitId::Setting(index, delta)) => {
                         if let Some(Modal::Settings(menu)) = &mut self.modal
@@ -5939,6 +6048,7 @@ impl App {
                     Some(HitId::Toast) => self.click_forward_toast(),
                     Some(HitId::ToastDetails) => {
                         if let Some((text, _)) = &self.toast {
+                            self.composer.set_selection(None);
                             self.modal = Some(Modal::Toast(crate::modal::ToastPopup {
                                 text: text.clone(),
                             }));
@@ -5956,6 +6066,28 @@ impl App {
                     Some(HitId::DetailsFlip) => self.flip_details(),
                     Some(HitId::DetailsCopy) => self.copy_details(),
                     Some(HitId::DoctorCopy) => self.copy_doctor(),
+                    Some(HitId::PasteText) => {
+                        if self.current_paste_target().is_none() {
+                            match &mut self.modal {
+                                Some(Modal::Login(form))
+                                    if form.busy.is_none()
+                                        && !matches!(
+                                            &form.reauth,
+                                            Some(r) if r.kind == crate::matrix::ReauthKind::Browser
+                                        ) =>
+                                {
+                                    form.focus_slot(2);
+                                    self.dirty = true;
+                                }
+                                Some(Modal::Verify(popup)) if popup.has_field(&self.verify) => {
+                                    popup.field_focused = true;
+                                    self.dirty = true;
+                                }
+                                _ => {}
+                            }
+                        }
+                        self.request_clipboard_paste();
+                    }
                     Some(HitId::Collect(what)) => self.collect_click(what),
                     Some(HitId::ThreadRow(index)) => self.activate_thread_row(index),
                     Some(HitId::ThreadsMore) => self.click_threads_more(),
@@ -5967,6 +6099,7 @@ impl App {
                     Some(HitId::SavedRemove(index)) => self.remove_saved(Some(index)),
                     Some(HitId::ReminderChoice(row)) => self.click_reminder_choice(row),
                     Some(HitId::ReminderDue) => self.click_due_reminder(),
+                    Some(HitId::UpdateReload) => self.apply_update(),
                     // Between two marks: neither of them, and not the row.
                     Some(HitId::SavedGap | HitId::KeyBar(_)) => {}
                     Some(HitId::ComposerSend) => {
@@ -6118,7 +6251,9 @@ impl App {
         }
     }
 
-    fn click_input(&mut self, target: InputTarget, rel_col: usize) {
+    /// A click on a text field: its value (`rel_col` is the column in it, where the caret
+    /// goes) or its label (`None`: the field is focused, the caret stays).
+    fn click_input(&mut self, target: InputTarget, rel_col: Option<usize>) {
         match target {
             InputTarget::Devices(slot) => self.click_devices_field(slot, rel_col),
             InputTarget::Keyword => self.click_keywords_input(rel_col),
@@ -6129,7 +6264,7 @@ impl App {
                 {
                     form.focus_slot(slot);
                     if let Some(field) = form.field_at_mut(slot) {
-                        field.place(rel_col, slot == 2);
+                        field.place_at(rel_col, slot == 2);
                     }
                 }
             }
@@ -6137,35 +6272,35 @@ impl App {
                 if let Some(Modal::Recovery(form)) = &mut self.modal
                     && !form.busy
                 {
-                    form.key.place(rel_col, false);
+                    form.key.place_at(rel_col, false);
                 }
             }
             InputTarget::DownloadDir => {
                 if let Some(Modal::Settings(menu)) = &mut self.modal
                     && let Some(text) = &mut menu.editing
                 {
-                    text.place(rel_col, false);
+                    text.place_at(rel_col, false);
                 }
             }
             InputTarget::EmojiQuery => {
                 if let Some(Modal::Emoji(picker)) = &mut self.modal {
-                    picker.query.place(rel_col, false);
+                    picker.query.place_at(rel_col, false);
                     picker.goal = None;
                 }
             }
             InputTarget::PaletteQuery => {
                 if let Some(Modal::Palette(palette)) = &mut self.modal {
-                    palette.query.place(rel_col, false);
+                    palette.query.place_at(rel_col, false);
                 }
             }
             InputTarget::SearchQuery => {
                 if let Some(Modal::Search(bar)) = &mut self.modal {
-                    bar.query.place(rel_col, false);
+                    bar.query.place_at(rel_col, false);
                 }
             }
             InputTarget::GlobalSearchQuery => {
                 if let Some(Modal::GlobalSearch(search)) = &mut self.modal {
-                    search.query.place(rel_col, false);
+                    search.query.place_at(rel_col, false);
                 }
             }
             InputTarget::NewField(slot) => {
@@ -6176,7 +6311,7 @@ impl App {
                         popup.focus = slot;
                     }
                     if let Some(field) = popup.field_at_mut(slot) {
-                        field.place(rel_col, false);
+                        field.place_at(rel_col, false);
                     }
                 }
             }
@@ -6186,7 +6321,7 @@ impl App {
                     && let Some((editing_row, text)) = &mut popup.editing
                     && *editing_row == row
                 {
-                    text.place(rel_col, false);
+                    text.place_at(rel_col, false);
                 }
             }
             InputTarget::InfoFilter => {
@@ -6194,18 +6329,18 @@ impl App {
                     && popup.busy.is_none()
                     && popup.editing.is_none()
                 {
-                    popup.filter.place(rel_col, false);
+                    popup.filter.place_at(rel_col, false);
                 }
             }
             InputTarget::BanReason => match &mut self.modal {
                 Some(Modal::RoomInfo(popup)) => {
                     if let Some(prompt) = &mut popup.ban_prompt {
-                        prompt.reason.place(rel_col, false);
+                        prompt.reason.place_at(rel_col, false);
                     }
                 }
                 Some(Modal::UserInfo(popup)) => {
                     if let Some(prompt) = &mut popup.ban_prompt {
-                        prompt.reason.place(rel_col, false);
+                        prompt.reason.place_at(rel_col, false);
                     }
                 }
                 _ => {}
@@ -6217,30 +6352,30 @@ impl App {
                 {
                     popup.field_focused = true;
                     popup.focus = None;
-                    password.place(rel_col, true);
+                    password.place_at(rel_col, true);
                 }
             }
             InputTarget::IgnoredFilter => {
                 if let Some(Modal::IgnoredUsers(popup)) = &mut self.modal {
-                    popup.filter.place(rel_col, false);
+                    popup.filter.place_at(rel_col, false);
                 }
             }
             InputTarget::StickerFilter => {
                 if let Some(Modal::Stickers(picker)) = &mut self.modal {
-                    picker.filter.place(rel_col, false);
+                    picker.filter.place_at(rel_col, false);
                 }
             }
             InputTarget::ThreadsFilter => self.click_threads_filter(rel_col),
             InputTarget::ReportReason => {
                 if let Some(Modal::Report(form)) = &mut self.modal {
                     form.focus = ReportForm::REASON;
-                    form.reason.place(rel_col, false);
+                    form.reason.place_at(rel_col, false);
                 }
             }
             InputTarget::PollQuestion => {
                 if let Some(Modal::PollForm(form)) = &mut self.modal {
                     form.focus = 0;
-                    form.question.place(rel_col, false);
+                    form.question.place_at(rel_col, false);
                 }
             }
             InputTarget::PollAnswer(i) => {
@@ -6248,13 +6383,13 @@ impl App {
                     && i < form.answers.len()
                 {
                     form.focus = 1 + i;
-                    form.answers[i].place(rel_col, false);
+                    form.answers[i].place_at(rel_col, false);
                 }
             }
             InputTarget::ReasonConfirm => {
                 if let Some(Modal::ReasonConfirm(popup)) = &mut self.modal {
                     popup.focus_reason();
-                    popup.reason.place(rel_col, false);
+                    popup.reason.place_at(rel_col, false);
                 }
             }
             InputTarget::OwnProfileName => {
@@ -6262,7 +6397,7 @@ impl App {
                     && popup.busy.is_none()
                 {
                     popup.set_focus(crate::people::OwnProfilePopup::NAME_INPUT);
-                    popup.display_name.place(rel_col, false);
+                    popup.display_name.place_at(rel_col, false);
                 }
             }
             InputTarget::OwnProfileAvatar => {
@@ -6270,7 +6405,7 @@ impl App {
                     && popup.busy.is_none()
                 {
                     popup.set_focus(crate::people::OwnProfilePopup::AVATAR_PATH);
-                    popup.avatar_path.place(rel_col, false);
+                    popup.avatar_path.place_at(rel_col, false);
                     // In the browser the field is the file picker's.
                     if self.platform.is_browser() {
                         self.pick_files(true, false);
@@ -6287,7 +6422,7 @@ impl App {
                     }) = &mut info.setting_view
                 {
                     *focus = 0;
-                    confirm.place(rel_col, false);
+                    confirm.place_at(rel_col, false);
                 }
             }
             InputTarget::RoomSettingAvatar => {
@@ -6297,7 +6432,7 @@ impl App {
                         &mut info.setting_view
                 {
                     *focus = 0;
-                    path.place(rel_col, false);
+                    path.place_at(rel_col, false);
                     // In the browser the field is the file picker's.
                     if self.platform.is_browser() {
                         self.pick_files(true, false);
@@ -6311,7 +6446,7 @@ impl App {
                         &mut info.setting_view
                 {
                     *focus = 0;
-                    input.place(rel_col, false);
+                    input.place_at(rel_col, false);
                 }
             }
         }

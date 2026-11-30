@@ -85,6 +85,9 @@ pub(crate) const BROWSER_HIDDEN_SETTINGS: [Setting; 11] = [
 /// native configuration file is read and ignored there.
 pub(crate) const BROWSER_ONLY_SETTINGS: [Setting; 1] = [Setting::PhoneEnter];
 
+/// The 1 action offered only on [`Platform::Browser`] (service worker update reload).
+pub(crate) const BROWSER_ONLY_ACTIONS: [Action; 1] = [Action::ApplyUpdate];
+
 impl Action {
     /// Whether this action is offered on `platform`.
     pub fn available_on(self, platform: Platform) -> bool {
@@ -92,7 +95,7 @@ impl Action {
             return setting.available_on(platform);
         }
         match platform {
-            Platform::Terminal => true,
+            Platform::Terminal => !BROWSER_ONLY_ACTIONS.contains(&self),
             Platform::Browser => !BROWSER_HIDDEN_ACTIONS.contains(&self),
         }
     }
@@ -163,6 +166,20 @@ mod tests {
             assert!(setting.available_on(Platform::Browser));
             assert!(!Action::Setting(*setting).available_on(Platform::Terminal));
             assert!(Action::Setting(*setting).available_on(Platform::Browser));
+        }
+
+        assert_eq!(BROWSER_ONLY_ACTIONS.len(), 1);
+        for (i, action) in BROWSER_ONLY_ACTIONS.iter().enumerate() {
+            assert!(
+                !BROWSER_ONLY_ACTIONS[..i].contains(action),
+                "duplicate browser-only action: {action:?}"
+            );
+            assert!(
+                !BROWSER_HIDDEN_ACTIONS.contains(action),
+                "browser-only and hidden actions overlap: {action:?}"
+            );
+            assert!(!action.available_on(Platform::Terminal));
+            assert!(action.available_on(Platform::Browser));
         }
     }
 }

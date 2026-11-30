@@ -25,8 +25,8 @@ use std::time::Duration;
 use matrix_rat_engine::engine::{
     App, ColorScheme, Config, InputEvent, Instant, KeyEvent, MatrixEvent, MatrixHandle,
     MissedTickBehavior, NothingHere, NotificationFailure, NotificationPermission, OsRequest, Paths,
-    Picked, Platform, ReadyNotices, SecretStoreMode, ShellCommand, Storage, StorageEstimate,
-    TextKind, WorkerOptions, browser_login_offered, draw, interval, sleep_until, spawn_with,
+    Picked, Platform, ReadyNotices, SecretStoreMode, Storage, StorageEstimate, TextKind,
+    UpdateBanner, WorkerOptions, browser_login_offered, draw, interval, sleep_until, spawn_with,
 };
 use ratzilla::CellSized;
 use ratzilla::DomBackend;
@@ -284,6 +284,8 @@ pub(crate) static STOPPED: AtomicBool = AtomicBool::new(false);
 /// Something that happened, for the app.
 pub(crate) enum Work {
     Input(InputEvent),
+    /// Mirrors a non-collapsed DOM selection (or clears it) in the focused composer.
+    ComposerSelection(Option<(usize, usize)>),
     /// The 250 ms beat: `App::on_tick`.
     Tick,
     /// A search's debounce deadline may have come.
@@ -319,6 +321,8 @@ pub(crate) enum Work {
     NoticeClick(NoticeClick),
     /// Notifications could not be shown (after any worker wait and fallback attempt).
     NotificationFailed(NotificationFailure),
+    /// The browser service worker's update prompt changed.
+    UpdateBanner(UpdateBanner),
 }
 
 /// What the app asked for during a piece of work, carried out once it is no longer
@@ -378,8 +382,6 @@ pub(crate) struct Shell {
     coarse_pointer: Cell<bool>,
     /// Hardware-keyboard observation state for coarse-pointer composer Enter handling.
     hardware_keyboard: Cell<field::HardwareKeyboard>,
-    /// The soft-keyboard layout last told to the engine (`ShellCommand::SoftKeyboard`).
-    soft_keyboard_sent: Cell<bool>,
     /// Whether this shell runs the `?demo` room instead of a real Matrix session.
     demo: bool,
     /// The app quit: the page shows so, and nothing more is done.
@@ -428,14 +430,14 @@ impl Shell {
                 Box::new(BrowserStorage::new(MemoryStore::default()))
             }
         };
+        let mut page_note: Option<&'static str> = None;
         let config = Config::load_from(storage.as_ref()).unwrap_or_else(|_| {
             // The terminal stops on a configuration that is not TOML; a page that does
             // not start could not be mended here, so it starts with the defaults.
+            const BROKEN_CONFIG_NOTE: &str = "Settings could not be read: the defaults are used";
             dom::log_kind("the stored settings could not be read: the defaults are used");
-            dom::set_text(
-                "bar-note",
-                "Settings could not be read: the defaults are used",
-            );
+            dom::set_text("bar-note", BROKEN_CONFIG_NOTE);
+            page_note = Some(BROKEN_CONFIG_NOTE);
             Config::default()
         });
         // The worker and its session (matrix::auth::browser): the stores in IndexedDB,
@@ -477,6 +479,10 @@ impl Shell {
         app.on_notification_permission(dom::notification_permission());
         // The browser reports Shift-Enter and every modifier.
         app.set_keyboard_enhanced(true);
+        app.set_preview_commit(dom::meta("preview").as_deref());
+        if let Some(note) = page_note {
+            app.set_page_note(Some(note));
+        }
         if demo {
             // The demo, as `matrix-rat --demo`: nothing it changes is written (the
             // configuration and the saved messages are not stored).
@@ -504,6 +510,7 @@ impl Shell {
         // right visual-viewport and text-field height on startup and on every resize
         // (docs/WEB-PHASE-2.md §3).
         listen::install_viewport().map_err(|kind| failed(kind, worker.as_ref()))?;
+        dom::show_bar(false);
 
         let backend = DomBackend::new_by_id("term")
             .map_err(|_| failed("the grid could not be made", worker.as_ref()))?;
@@ -517,7 +524,7 @@ impl Shell {
         let mut initial_hw = field::HardwareKeyboard::default();
         if let Some(viewport) = dom::window().and_then(|w| w.visual_viewport()) {
             let m = dom::visual_viewport_metrics(&viewport);
-            initial_hw.observe_viewport_with_inner(m.width, m.height, dom::inner_height(), m.scale);
+            initial_hw.observe_viewport(m.width, m.height, m.scale);
         }
         let shell = Rc::new(Self {
             app: RefCell::new(app),
@@ -535,7 +542,6 @@ impl Shell {
             keybar_mode,
             coarse_pointer: Cell::new(coarse),
             hardware_keyboard: Cell::new(initial_hw),
-            soft_keyboard_sent: Cell::new(false),
             demo,
             closed: Cell::new(false),
             storage_kept: Cell::new(false),
@@ -571,6 +577,17 @@ impl Shell {
                     }
                 }
             });
+        }
+        {
+            let weak = Rc::downgrade(&shell);
+            let current = service_worker::set_listener(Some(Box::new(move |banner| {
+                if let Some(shell) = weak.upgrade() {
+                    shell.on_update_prompt(banner);
+                }
+            })));
+            if let Ok(mut app) = shell.app.try_borrow_mut() {
+                app.set_update_banner(current);
+            }
         }
         shell.beat();
         shell.ask_frame();
@@ -721,6 +738,13 @@ impl Shell {
             .is_ok_and(|app| app.is_text_hit(col, row))
     }
 
+    /// Whether the text target in focus holds exactly `text` (nothing is copied).
+    pub(crate) fn active_text_matches(&self, text: &str) -> bool {
+        self.app
+            .try_borrow()
+            .is_ok_and(|app| app.active_text_matches(text))
+    }
+
     /// Returns the grid key-bar button at `(col, row)`, if any.
     pub(crate) fn key_bar_hit(&self, col: u16, row: u16) -> Option<BarKey> {
         self.app
@@ -738,7 +762,7 @@ impl Shell {
 
     /// Updates engine key-bar visibility and `#field` presentation when the primary
     /// pointer coarseness changes (e.g. tablet docking/undocking a mouse).
-    pub(crate) fn update_coarse_pointer(self: &Rc<Self>, coarse: bool) {
+    pub(crate) fn update_coarse_pointer(&self, coarse: bool) {
         if self.stopped() {
             return;
         }
@@ -758,7 +782,6 @@ impl Shell {
         } else if bar_changed || was_overlay != self.field.is_overlay() {
             self.ask_frame();
         }
-        self.sync_soft_keyboard(self.field.is_dom_focused());
     }
 
     /// Re-positions `#field.mr-field-overlay` over the active text target's grid cells
@@ -827,45 +850,10 @@ impl Shell {
 
     /// Feeds a `visualViewport` size sample into the hardware-keyboard tracker so a
     /// returning soft-keyboard shrink resets coarse-pointer Enter back to newline.
-    pub(crate) fn observe_visual_viewport(
-        self: &Rc<Self>,
-        metrics: viewport::VisualViewportMetrics,
-    ) {
+    pub(crate) fn observe_visual_viewport(&self, metrics: viewport::VisualViewportMetrics) {
         let mut hw = self.hardware_keyboard.get();
-        hw.observe_viewport_with_inner(
-            metrics.width,
-            metrics.height,
-            dom::inner_height(),
-            metrics.scale,
-        );
+        hw.observe_viewport(metrics.width, metrics.height, metrics.scale);
         self.hardware_keyboard.set(hw);
-        self.sync_soft_keyboard(self.field.is_dom_focused());
-    }
-
-    /// The phone's keyboard layout (docs/WEB-PHASE-3.md, A): on while the pointer is
-    /// coarse, a soft keyboard shrank the visual viewport and one of our fields has the
-    /// focus. The page hides its top bar first (and measures the grid again), then the
-    /// engine hears of it, so the next frame is drawn once, at the new size. A `blur`
-    /// calls this with `false` at once, without waiting for the closing animation.
-    pub(crate) fn sync_soft_keyboard(self: &Rc<Self>, field_focused: bool) {
-        if self.stopped() {
-            return;
-        }
-        let active = field::soft_keyboard_active(
-            self.coarse_pointer.get(),
-            self.hardware_keyboard.get().soft_open(),
-            field_focused,
-        );
-        // Remembered before the page is touched: the `resize` that hiding the bar asks
-        // for comes back here (once the running listener has returned) and must find
-        // nothing to do.
-        let changed = self.soft_keyboard_sent.replace(active) != active;
-        dom::set_kb_bar_active(active);
-        if changed {
-            self.run(Work::Input(InputEvent::Shell(ShellCommand::SoftKeyboard(
-                active,
-            ))));
-        }
     }
 
     /// Routes a `keydown` inside `#field-text` or `#field-secret` using the active text
@@ -1025,6 +1013,26 @@ impl Shell {
         }
     }
 
+    /// Mirrors a non-collapsed DOM selection (or clears it) into `App`'s composer.
+    pub(crate) fn set_composer_selection(&self, range: Option<(usize, usize)>) {
+        if self.stopped() {
+            return;
+        }
+        if self.busy.get() {
+            self.queue
+                .borrow_mut()
+                .push_back((Work::ComposerSelection(range), GestureFocus::None));
+            return;
+        }
+        if let Ok(mut app) = self.app.try_borrow_mut() {
+            app.set_composer_selection(range);
+            if app.take_dirty() {
+                drop(app);
+                self.ask_frame();
+            }
+        }
+    }
+
     /// Handles a tap on the phone Send block beside the message box: submits the composer
     /// when enabled while preserving soft-keyboard focus state (no blur if open, no
     /// unsolicited open if the timeline was focused).
@@ -1091,11 +1099,13 @@ impl Shell {
             let force_sync = !matches!(
                 work,
                 Work::Input(InputEvent::Edit { .. })
+                    | Work::ComposerSelection(_)
                     | Work::Tick
                     | Work::Deadlines
                     | Work::Matrix(_)
                     | Work::Scheme(_)
                     | Work::StorageEstimate { .. }
+                    | Work::UpdateBanner(_)
             );
             let effects = {
                 let mut app = self.app.borrow_mut();
@@ -1109,6 +1119,7 @@ impl Shell {
                             app.on_notification_permission(dom::notification_permission());
                         }
                     }
+                    Work::ComposerSelection(range) => app.set_composer_selection(range),
                     Work::Tick => app.on_tick(),
                     // Each does its search only if its deadline has come.
                     Work::Deadlines => {
@@ -1139,6 +1150,7 @@ impl Shell {
                     Work::NotificationFailed(failure) => {
                         app.on_notification_failed(failure);
                     }
+                    Work::UpdateBanner(banner) => app.set_update_banner(banner),
                 }
                 Effects::take(&mut app)
             };
@@ -1310,6 +1322,7 @@ impl Shell {
                 OsRequest::Navigate(target) => dom::navigate(&target),
                 // After a logout: the page's start deletes the stores the SDK holds open.
                 OsRequest::Reload => dom::reload(),
+                OsRequest::ApplyUpdate => service_worker::choose_update(),
                 OsRequest::RaiseWindow(_) => dom::raise(),
                 // There is no cache of icon files in the browser.
                 OsRequest::ClearNoticeIcons => {}
@@ -1405,10 +1418,46 @@ impl Shell {
         self.stop(text);
     }
 
+    pub(crate) fn on_update_prompt(&self, banner: UpdateBanner) {
+        if self.stopped() {
+            return;
+        }
+        if self.busy.get() {
+            self.queue
+                .borrow_mut()
+                .push_back((Work::UpdateBanner(banner), GestureFocus::None));
+            return;
+        }
+        if let Ok(mut app) = self.app.try_borrow_mut() {
+            app.set_update_banner(banner);
+            if app.take_dirty() {
+                drop(app);
+                self.ask_frame();
+            }
+        }
+    }
+
+    pub(crate) fn set_page_note_if_none(&self, note: &'static str) {
+        if self.stopped() {
+            return;
+        }
+        if let Ok(mut app) = self.app.try_borrow_mut()
+            && !app.has_page_note()
+        {
+            app.set_page_note(Some(note));
+            if app.take_dirty() {
+                drop(app);
+                self.ask_frame();
+            }
+        }
+    }
+
     fn stop(&self, text: &str) {
         if self.closed.replace(true) {
             return;
         }
+        service_worker::set_listener(None);
+        dom::show_bar(true);
         dom::sync_grid_cursor(&mut self.cursor_el.borrow_mut(), None);
         self.dpr_watch.clear();
         if let Ok(mut notify_dom) = self.notify_dom.try_borrow_mut() {
@@ -1420,8 +1469,6 @@ impl Shell {
             avatars.clear();
         }
         self.field.clear_on_stop();
-        // The stopped page shows its top bar (the version, the update prompt).
-        dom::set_kb_bar_active(false);
         if let Ok(mut app) = self.app.try_borrow_mut() {
             app.set_key_bar_latch(ModifierLatch::default());
             app.shut_down_worker();
@@ -1491,6 +1538,12 @@ impl Shell {
             }
             run_from(&weak, Work::Deadlines);
         });
+    }
+}
+
+impl Drop for Shell {
+    fn drop(&mut self) {
+        service_worker::set_listener(None);
     }
 }
 

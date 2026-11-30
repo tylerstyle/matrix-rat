@@ -213,6 +213,9 @@ pub enum Action {
     /// Summarise what is unread in that room with the user's summary command, for
     /// the user alone.
     CatchUp,
+    /// Tell the waiting browser service worker to activate the new build and reload.
+    /// Browser-only (never bound in keymaps or offered in the terminal).
+    ApplyUpdate,
 }
 
 impl Action {
@@ -337,7 +340,8 @@ impl Action {
             // The saved messages are those of all rooms.
             | Action::OpenSaved
             // About the app and the terminal, not about a room.
-            | Action::Doctor => false,
+            | Action::Doctor
+            | Action::ApplyUpdate => false,
         }
     }
 }

@@ -4,7 +4,7 @@ use ratatui::text::{Line, Span};
 
 use super::hit::{Button, HitId};
 use crate::action::{Action, Dir, Pane};
-use crate::app::App;
+use crate::app::{App, UpdateBanner};
 use crate::keymap::Context;
 use crate::matrix::SyncStatus;
 use crate::model::FailedChange;
@@ -13,6 +13,18 @@ use crate::text::{truncate, width, wrap};
 use crate::theme::Role;
 
 const OPEN_PILL: &str = " Open → ";
+const RELOAD_PILL: &str = " Reload ";
+const UPDATE_OFFER: &str = "Update available";
+const UPDATE_OFFER_SHORT: &str = "New build";
+const UPDATE_AFTER_SEND: &str = "Updating when sending is done…";
+const UPDATE_AFTER_SEND_SHORT: &str = "Updating after send…";
+const UPDATE_UPDATING: &str = "Updating…";
+
+enum UpdateBannerLayout {
+    Inline,
+    WithPrefix,
+    FullRow { lines: Vec<String>, pill: bool },
+}
 
 /// Layout for a toast that does not fit alongside the status line's right-side buttons:
 /// the buttons (and left status prefix) give way so the toast gets the full width,
@@ -230,15 +242,92 @@ fn prefix_before_verify(app: &App, limit: u16) -> usize {
             cols += width(&label) + 2;
         }
     }
+    if app.update_banner == UpdateBanner::None
+        && let Some(note) = app.page_note
+    {
+        cols += width(note) + 2;
+    }
     cols
 }
 
+fn update_banner_layout(app: &App, area_width: u16, max_rows: u16) -> Option<UpdateBannerLayout> {
+    if app.toast.is_some() || app.update_banner == UpdateBanner::None || area_width == 0 {
+        return None;
+    }
+    let buttons = right_buttons(app);
+    let right = right_edge_after_buttons(area_width, &buttons);
+    let full = usize::from(area_width);
+    match app.update_banner {
+        UpdateBanner::None => None,
+        UpdateBanner::Offer => {
+            let pill_w = width(RELOAD_PILL);
+            let needed = width(UPDATE_OFFER) + 2 + pill_w;
+            if prefix_width(app, right) + needed <= usize::from(right) {
+                return Some(UpdateBannerLayout::Inline);
+            }
+            if prefix_width(app, area_width) + needed <= full {
+                return Some(UpdateBannerLayout::WithPrefix);
+            }
+            let line = if 1 + width(UPDATE_OFFER) + 2 + pill_w <= full {
+                format!(" {UPDATE_OFFER}  ")
+            } else if 1 + width(UPDATE_OFFER_SHORT) + 2 + pill_w <= full {
+                format!(" {UPDATE_OFFER_SHORT}  ")
+            } else if 1 + width(UPDATE_OFFER_SHORT) + 1 + pill_w <= full {
+                format!(" {UPDATE_OFFER_SHORT} ")
+            } else if full > pill_w + 2 {
+                format!(" {} ", truncate(UPDATE_OFFER_SHORT, full - pill_w - 2))
+            } else {
+                String::new()
+            };
+            Some(UpdateBannerLayout::FullRow {
+                lines: vec![line],
+                pill: full >= pill_w,
+            })
+        }
+        UpdateBanner::AfterSending => {
+            let needed = width(UPDATE_AFTER_SEND);
+            if prefix_width(app, right) + needed <= usize::from(right) {
+                return Some(UpdateBannerLayout::Inline);
+            }
+            if prefix_width(app, area_width) + needed <= full {
+                return Some(UpdateBannerLayout::WithPrefix);
+            }
+            let pad = usize::from(full >= 3) * 2;
+            let inner_w = full.saturating_sub(pad).max(1);
+            let lines = if width(UPDATE_AFTER_SEND) <= inner_w {
+                vec![UPDATE_AFTER_SEND.to_owned()]
+            } else if max_rows <= 1 {
+                vec![truncate(UPDATE_AFTER_SEND_SHORT, inner_w)]
+            } else {
+                wrap_two_lines(UPDATE_AFTER_SEND, inner_w, max_rows)
+            };
+            Some(UpdateBannerLayout::FullRow { lines, pill: false })
+        }
+        UpdateBanner::Updating => {
+            let needed = width(UPDATE_UPDATING);
+            if prefix_width(app, right) + needed <= usize::from(right) {
+                return Some(UpdateBannerLayout::Inline);
+            }
+            if prefix_width(app, area_width) + needed <= full {
+                return Some(UpdateBannerLayout::WithPrefix);
+            }
+            let pad = usize::from(full >= 3) * 2;
+            let inner_w = full.saturating_sub(pad).max(1);
+            Some(UpdateBannerLayout::FullRow {
+                lines: wrap_two_lines(UPDATE_UPDATING, inner_w, max_rows),
+                pill: false,
+            })
+        }
+    }
+}
+
 /// Returns `Some(FullWidthNotice)` when a status-line notice (verification/encryption
-/// hint, recording, DND, or due reminder) would be cut off by the right-side buttons,
-/// following the same rule as [`full_width_toast`]: buttons give way first, then the
-/// sync prefix too with wrapping up to two rows if it still does not fit on one.
+/// hint, recording, DND, due reminder, or browser page note) would be cut off by the
+/// right-side buttons, following the same rule as [`full_width_toast`]: buttons give way
+/// first, then the sync prefix too with wrapping up to two rows if it still does not fit
+/// on one.
 fn full_width_notice(app: &App, area_width: u16, max_rows: u16) -> Option<FullWidthNotice> {
-    if app.toast.is_some() || area_width == 0 {
+    if app.toast.is_some() || app.update_banner != UpdateBanner::None || area_width == 0 {
         return None;
     }
     let buttons = right_buttons(app);
@@ -266,7 +355,8 @@ fn full_width_notice(app: &App, area_width: u16, max_rows: u16) -> Option<FullWi
     }
 
     let due = app.reminders_due();
-    let has_other = app.recording().is_some() || app.do_not_disturb || due > 0;
+    let has_other =
+        app.recording().is_some() || app.do_not_disturb || due > 0 || app.page_note.is_some();
     if !has_other {
         return None;
     }
@@ -280,6 +370,9 @@ fn full_width_notice(app: &App, area_width: u16, max_rows: u16) -> Option<FullWi
     }
     if due > 0 {
         min_cols += width(&format!("{due} due")) + 2;
+    }
+    if let Some(note) = app.page_note {
+        min_cols += width(note) + 2;
     }
     let min_end = min_cols.saturating_sub(2);
     if min_end <= usize::from(right) {
@@ -302,6 +395,9 @@ fn full_width_notice(app: &App, area_width: u16, max_rows: u16) -> Option<FullWi
             format!("{due} reminders due")
         });
     }
+    if let Some(note) = app.page_note {
+        parts.push(note.to_owned());
+    }
     let lines = wrap_two_lines(&parts.join("  "), inner_w, max_rows);
     Some(FullWidthNotice::Wrapped {
         mark: None,
@@ -309,20 +405,6 @@ fn full_width_notice(app: &App, area_width: u16, max_rows: u16) -> Option<FullWi
         lines,
         hit: (due > 0).then_some(HitId::ReminderDue),
     })
-}
-
-/// Whether the status line has something to say that must not be hidden while the phone's
-/// soft keyboard is up: a toast, a connection that is down or failing, a recording, due
-/// reminders, a verification notice. Idle ("synced") it can step aside.
-pub fn has_urgent(app: &App) -> bool {
-    app.toast.is_some()
-        || matches!(
-            app.sync,
-            Some(SyncStatus::Offline | SyncStatus::Error(_) | SyncStatus::Stopped)
-        )
-        || app.recording().is_some()
-        || app.reminders_due() > 0
-        || super::verify::status_notice(&app.verify, &app.modal).is_some()
 }
 
 /// How many rows the status bar needs at `(area_width, area_height)`: normally `1`, or `2`
@@ -336,6 +418,11 @@ pub fn height(app: &App, area_width: u16, area_height: u16) -> u16 {
     }
     if let Some(layout) = full_width_toast(app, area_width, 2) {
         return u16::try_from(layout.lines.len()).unwrap_or(1).clamp(1, 2);
+    }
+    if let Some(UpdateBannerLayout::FullRow { lines, .. }) =
+        update_banner_layout(app, area_width, 2)
+    {
+        return u16::try_from(lines.len()).unwrap_or(1).clamp(1, 2);
     }
     match full_width_notice(app, area_width, 2) {
         Some(FullWidthNotice::Wrapped { lines, .. }) => {
@@ -403,6 +490,49 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
     let status = theme.style(Role::Status);
     let key = theme.style(Role::StatusKey);
 
+    let banner_layout = update_banner_layout(app, area.width, area.height);
+    if let Some(UpdateBannerLayout::FullRow { lines, pill }) = banner_layout {
+        let banner_style = theme.style(Role::Banner);
+        if pill {
+            let line = lines.into_iter().next().unwrap_or_default();
+            let row_rect = Rect::new(area.x, area.y, area.width, 1);
+            let mut spans = Vec::new();
+            let used = width(&line) as u16;
+            if !line.is_empty() {
+                spans.push(Span::styled(line, banner_style));
+            }
+            let pill_x = area.x + used;
+            let pill_w = width(RELOAD_PILL) as u16;
+            if pill_x + pill_w <= area.right() {
+                let pill_style = theme
+                    .style(Role::Pill)
+                    .add_modifier(ratatui::style::Modifier::BOLD);
+                spans.push(Span::styled(RELOAD_PILL, pill_style));
+                app.hits
+                    .add(Rect::new(pill_x, area.y, pill_w, 1), HitId::UpdateReload);
+            }
+            frame.render_widget(Line::from(spans), row_rect);
+            return;
+        }
+        let pad = area.width >= 3;
+        for (idx, line) in lines.iter().enumerate() {
+            let y = area.y + idx as u16;
+            if y >= area.bottom() {
+                break;
+            }
+            let row_rect = Rect::new(area.x, y, area.width, 1);
+            let mut spans = Vec::new();
+            if pad {
+                spans.push(Span::styled(" ", status));
+            }
+            if !line.is_empty() {
+                spans.push(Span::styled(line.clone(), banner_style));
+            }
+            frame.render_widget(Line::from(spans), row_rect);
+        }
+        return;
+    }
+
     let notice_layout = full_width_notice(app, area.width, area.height);
     if let Some(FullWidthNotice::Wrapped {
         mark,
@@ -450,7 +580,8 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
         }
         return;
     }
-    let notice_full_row = matches!(notice_layout, Some(FullWidthNotice::WithPrefix));
+    let notice_full_row = matches!(notice_layout, Some(FullWidthNotice::WithPrefix))
+        || matches!(banner_layout, Some(UpdateBannerLayout::WithPrefix));
 
     // Right side: essential clickable buttons. Palette is placed only into leftover slack
     // below so it never crowds toasts, security alerts, or context hints.
@@ -508,6 +639,11 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
             app.hits.add(Rect::new(x, area.y, w, 1), HitId::ReminderDue);
         }
     }
+    if app.update_banner == UpdateBanner::None
+        && let Some(note) = app.page_note
+    {
+        spans.push(Span::styled(format!("{note}  "), theme.style(Role::Banner)));
+    }
     super::verify::status_hint(
         &app.verify,
         &app.modal,
@@ -532,6 +668,32 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
                 spans.push(Span::styled(pill, pill_style));
                 app.hits
                     .add(Rect::new(pill_x, area.y, pill_w, 1), HitId::Toast);
+            }
+        }
+    } else if app.update_banner != UpdateBanner::None {
+        match app.update_banner {
+            UpdateBanner::None => {}
+            UpdateBanner::Offer => {
+                let label = format!("{UPDATE_OFFER}  ");
+                let pill_x = area.x
+                    + spans.iter().map(|s| width(&s.content) as u16).sum::<u16>()
+                    + width(&label) as u16;
+                let pill_w = width(RELOAD_PILL) as u16;
+                spans.push(Span::styled(label, theme.style(Role::Banner)));
+                if pill_x + pill_w <= right {
+                    let pill_style = theme
+                        .style(Role::Pill)
+                        .add_modifier(ratatui::style::Modifier::BOLD);
+                    spans.push(Span::styled(RELOAD_PILL, pill_style));
+                    app.hits
+                        .add(Rect::new(pill_x, area.y, pill_w, 1), HitId::UpdateReload);
+                }
+            }
+            UpdateBanner::AfterSending => {
+                spans.push(Span::styled(UPDATE_AFTER_SEND, theme.style(Role::Banner)));
+            }
+            UpdateBanner::Updating => {
+                spans.push(Span::styled(UPDATE_UPDATING, theme.style(Role::Banner)));
             }
         }
     } else if !notice_full_row {

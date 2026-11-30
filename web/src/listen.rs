@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use matrix_rat_engine::engine::{
     BarKey, InputEvent, Instant, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
-    ShellCommand, sleep_until,
+    ShellCommand, TextKind, sleep_until,
 };
 use wasm_bindgen::JsCast;
 use wasm_bindgen::closure::Closure;
@@ -22,7 +22,7 @@ use web_sys::{
 
 use crate::avatars::DprWatchState;
 use crate::dom;
-use crate::field::{BeforeInputAction, FieldKeyAction, GestureFocus};
+use crate::field::{BeforeInputAction, FieldKeyAction, FieldSelection, GestureFocus};
 use crate::files_dom;
 use crate::keys::{self, KeyDown, ReloadButtonKey};
 use crate::notify_dom;
@@ -414,8 +414,6 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
                 if !shell.stopped() {
                     shell.field().set_overlay_focused(true);
                     shell.run(Work::Input(InputEvent::Shell(ShellCommand::FocusText)));
-                    // The keyboard may be up already (the field took the focus later).
-                    shell.sync_soft_keyboard(true);
                 }
             }
         })?;
@@ -424,8 +422,7 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
             move |_| {
                 if !shell.stopped() {
                     shell.field().set_overlay_focused(false);
-                    // The keyboard layout ends at once, not after its closing animation.
-                    shell.sync_soft_keyboard(false);
+                    shell.set_composer_selection(None);
                 }
             }
         })?;
@@ -459,17 +456,6 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
     // ratzilla measures the grid again on a window resize (its own listener, added
     // before this one) and builds it in its next draw.
     on(&window, "resize", {
-        let (shell, window) = (shell.clone(), window.clone());
-        move |_| {
-            if let Some(viewport) = window.visual_viewport() {
-                shell.observe_visual_viewport(dom::visual_viewport_metrics(&viewport));
-            }
-            shell.sync_overlay_rect();
-            shell.ask_frame();
-        }
-    })?;
-    // Turning the phone: the heights of the other orientation come with it.
-    on(&window, "orientationchange", {
         let (shell, window) = (shell.clone(), window.clone());
         move |_| {
             if let Some(viewport) = window.visual_viewport() {
@@ -649,6 +635,9 @@ fn field_beforeinput(shell: &Rc<Shell>, event: &DomInputEvent) {
 }
 
 /// Pushes the native field's full text and grapheme-aligned caret to `App` as one `Edit`.
+/// Not when the field has lost the focus meanwhile and its text is the engine's already (a
+/// tap on a message commits an open word on blur): the caret the browser reports for a
+/// blurred field must not replace the engine's, nor take the focus back.
 fn field_input(shell: &Rc<Shell>) {
     if shell.stopped() {
         return;
@@ -656,10 +645,13 @@ fn field_input(shell: &Rc<Shell>) {
     let Some((text, cursor)) = shell.field().read_value_and_cursor() else {
         return;
     };
+    if !shell.field().is_dom_focused() && shell.active_text_matches(&text) {
+        return;
+    }
     shell.run(Work::Input(InputEvent::Edit { text, cursor }));
 }
 
-/// Pushes caret movement inside the focused native field to `App` (no-op when unchanged).
+/// Pushes caret movement or non-collapsed composer selection inside the focused native field to `App`.
 fn field_selection(shell: &Rc<Shell>) {
     if shell.stopped()
         || shell.is_busy()
@@ -669,10 +661,22 @@ fn field_selection(shell: &Rc<Shell>) {
     {
         return;
     }
-    let Some((text, cursor)) = shell.field().read_value_and_cursor() else {
+    let Some((kind, text, selection)) = shell.field().read_selection() else {
         return;
     };
-    shell.run(Work::Input(InputEvent::Edit { text, cursor }));
+    match selection {
+        FieldSelection::Caret(cursor) => {
+            shell.set_composer_selection(None);
+            shell.run(Work::Input(InputEvent::Edit { text, cursor }));
+        }
+        FieldSelection::Range(start, end) => {
+            if kind == TextKind::Composer {
+                shell.set_composer_selection(Some((start, end)));
+            } else {
+                shell.set_composer_selection(None);
+            }
+        }
+    }
 }
 
 /// A key: to the app, with the browser's own action stopped, only when the engine binds

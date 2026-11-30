@@ -147,8 +147,10 @@ impl App {
         }
     }
 
-    pub(super) fn click_threads_filter(&mut self, column: usize) {
-        if let Some(Modal::Threads(popup)) = &mut self.modal {
+    pub(super) fn click_threads_filter(&mut self, column: Option<usize>) {
+        if let Some(Modal::Threads(popup)) = &mut self.modal
+            && let Some(column) = column
+        {
             popup.filter.place(column, false);
         }
     }

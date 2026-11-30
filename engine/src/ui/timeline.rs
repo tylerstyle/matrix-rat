@@ -1600,6 +1600,7 @@ fn renumber_hit(id: HitId, to: usize) -> HitId {
         | HitId::ComposerText
         | HitId::Field(_)
         | HitId::Input(_)
+        | HitId::InputLabel(_)
         | HitId::Emoji(_)
         | HitId::Setting(..)
         | HitId::Splitter
@@ -1641,6 +1642,7 @@ fn renumber_hit(id: HitId, to: usize) -> HitId {
         | HitId::DetailsFlip
         | HitId::DetailsCopy
         | HitId::DoctorCopy
+        | HitId::PasteText
         | HitId::ThreadRow(_)
         | HitId::ThreadsMore
         | HitId::ThreadsMine
@@ -1653,6 +1655,7 @@ fn renumber_hit(id: HitId, to: usize) -> HitId {
         | HitId::SavedGap
         | HitId::ReminderChoice(_)
         | HitId::ReminderDue
+        | HitId::UpdateReload
         | HitId::KeyBar(_)
         | HitId::ComposerSend => id,
     }

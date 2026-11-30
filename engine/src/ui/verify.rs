@@ -5,7 +5,7 @@ use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
 
 use super::hit::{HitId, HitMap, InputTarget};
-use super::modal::{button, centered, field, popup, row};
+use super::modal::{button, centered, draw_paste_text, field, popup, row};
 use crate::action::Action;
 use crate::app::App;
 use crate::matrix::{DeviceTrust, SasEmoji, VerifyStage, VerifyUpdate};
@@ -92,13 +92,16 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, popup_state: &mut Veri
             Some(VerifyStage::Compare { .. })
         );
     let has_field = popup_state.has_field(state);
+    let show_paste = app.platform.is_browser() && has_field;
 
     // Lay the body out for the inner width first, to know how tall the popup must be:
-    // border, top padding, body, (blank and password field), gap, buttons, padding.
+    // border, top padding, body, (blank and password field), gap, buttons, padding (or Paste text).
     let inner_width = WIDTH.min(area.width.saturating_sub(2)).saturating_sub(4) as usize;
     let theme = &app.theme;
     let (mut lines, complete) = layout(rows, theme, inner_width);
-    let height = |lines: &[Line]| lines.len() as u16 + 6 + if has_field { 2 } else { 0 };
+    let height = |lines: &[Line]| {
+        lines.len() as u16 + 6 + if has_field { 2 } else { 0 } + u16::from(show_paste)
+    };
     let mut rect = centered(area, WIDTH, height(&lines));
     // Everything there is to compare must be on screen before "They match" is offered.
     let shown = comparing && complete && rect.is_some_and(|rect| rect.height == height(&lines));
@@ -127,17 +130,26 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, popup_state: &mut Veri
     let focused = popup_state.focused(state);
     let inner = popup(frame, app, area, rect, &title, footer);
     let theme = &app.theme;
-    let body_end = lines.len() as u16;
+    let paste_rows = u16::from(show_paste && inner.height >= 5);
+    let buttons_row_idx = inner.height.saturating_sub(2 + paste_rows);
+    let body_stop = if has_field {
+        buttons_row_idx.saturating_sub(2)
+    } else {
+        buttons_row_idx
+    };
+    let mut body_drawn = 0u16;
     for (n, line) in lines.into_iter().enumerate() {
         let at = row(inner, 1 + n as u16);
-        // Keep the last rows for the buttons when space is short.
-        if at.y + 2 >= inner.bottom() {
+        // Keep the last rows for the password field, buttons, and Paste text when space is short.
+        if at.y >= inner.y + body_stop {
             break;
         }
         frame.render_widget(line, at);
+        body_drawn = n as u16 + 1;
     }
     if has_field {
-        let at = row(inner, 2 + body_end);
+        let field_y = (2 + body_drawn).min(buttons_row_idx.saturating_sub(1));
+        let at = row(inner, field_y);
         let focused_field = popup_state.field_focused;
         if let Some(password) = popup_state.password.as_mut() {
             let (cursor, value_rect) =
@@ -151,7 +163,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, popup_state: &mut Veri
         }
     }
 
-    let buttons_row = row(inner, inner.height.saturating_sub(2));
+    let buttons_row = row(inner, buttons_row_idx);
     let mut x = buttons_row.x;
     for &choice in buttons {
         let label = choice.label();
@@ -162,6 +174,9 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, popup_state: &mut Veri
         button(frame, theme, rect, label, has_focus);
         app.hits.add(rect, HitId::Do(action));
         x += w + 2;
+    }
+    if paste_rows == 1 {
+        draw_paste_text(frame, app, row(inner, inner.height - 1));
     }
 }
 

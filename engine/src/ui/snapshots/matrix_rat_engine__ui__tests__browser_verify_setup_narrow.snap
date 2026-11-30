@@ -1,0 +1,27 @@
+---
+source: engine/src/ui/mod.rs
+expression: narrow_screen
+---
+" ╭ Set up encryption ──────────────────╮ "
+"╭│                                     │╮"
+"││ Your account has no cross-signing   ││"
+"││ keys yet. Create them now, on this  ││"
+"││ device?                             ││"
+"││                                     ││"
+"││ They let your other devices, and    ││"
+"││                                     ││"
+"││ Password     _____________________  ││"
+"││  Set up    Close                    ││"
+"││                                     ││"
+"││  Paste text                         ││"
+"│╰ Tab move · Enter choose · Esc close ╯│"
+"╰ carol is typing… ─────────────────────╯"
+"                                         "
+"                                         "
+" ☰  Esc Tab Ctrl Alt  ←   ↑   ↓   →  Pst" Hidden by multi-width symbols: [(2, " ")]
+"                                         "
+"                                         "
+"╭ 3 Message ─────────────────────╮       "
+"│ Type a message…          📎 🙂 │   ➤   " Hidden by multi-width symbols: [(28, " "), (31, " ")]
+"╰────────────────────────────────╯       "
+" ● demo data  ☰ rooms       F3 rat-dark " Hidden by multi-width symbols: [(15, " ")]

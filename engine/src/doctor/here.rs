@@ -129,6 +129,7 @@ impl Facts {
         Self {
             platform: crate::platform::Platform::Terminal,
             version: env!("CARGO_PKG_VERSION"),
+            preview: None,
             term: text("TERM"),
             term_program: text("TERM_PROGRAM"),
             size: None,
