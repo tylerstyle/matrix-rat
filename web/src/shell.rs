@@ -25,8 +25,8 @@ use std::time::Duration;
 use matrix_rat_engine::engine::{
     App, ColorScheme, Config, InputEvent, Instant, KeyEvent, MatrixEvent, MatrixHandle,
     MissedTickBehavior, NothingHere, NotificationFailure, NotificationPermission, OsRequest, Paths,
-    Picked, Platform, ReadyNotices, SecretStoreMode, ShellCommand, Storage, StorageEstimate,
-    TextKind, WorkerOptions, browser_login_offered, draw, interval, sleep_until, spawn_with,
+    Picked, Platform, ReadyNotices, SecretStoreMode, Storage, StorageEstimate, TextKind,
+    WorkerOptions, browser_login_offered, draw, interval, sleep_until, spawn_with,
 };
 use ratzilla::CellSized;
 use ratzilla::DomBackend;
