@@ -26,7 +26,7 @@ use matrix_rat_engine::engine::{
     App, ColorScheme, Config, InputEvent, Instant, KeyEvent, MatrixEvent, MatrixHandle,
     MissedTickBehavior, NothingHere, NotificationFailure, NotificationPermission, OsRequest, Paths,
     Picked, Platform, ReadyNotices, SecretStoreMode, Storage, StorageEstimate, TextKind,
-    WorkerOptions, browser_login_offered, draw, interval, sleep_until, spawn_with,
+    UpdateBanner, WorkerOptions, browser_login_offered, draw, interval, sleep_until, spawn_with,
 };
 use ratzilla::CellSized;
 use ratzilla::DomBackend;
@@ -319,6 +319,8 @@ pub(crate) enum Work {
     NoticeClick(NoticeClick),
     /// Notifications could not be shown (after any worker wait and fallback attempt).
     NotificationFailed(NotificationFailure),
+    /// The browser service worker's update prompt changed.
+    UpdateBanner(UpdateBanner),
 }
 
 /// What the app asked for during a piece of work, carried out once it is no longer
@@ -426,14 +428,14 @@ impl Shell {
                 Box::new(BrowserStorage::new(MemoryStore::default()))
             }
         };
+        let mut page_note: Option<&'static str> = None;
         let config = Config::load_from(storage.as_ref()).unwrap_or_else(|_| {
             // The terminal stops on a configuration that is not TOML; a page that does
             // not start could not be mended here, so it starts with the defaults.
+            const BROKEN_CONFIG_NOTE: &str = "Settings could not be read: the defaults are used";
             dom::log_kind("the stored settings could not be read: the defaults are used");
-            dom::set_text(
-                "bar-note",
-                "Settings could not be read: the defaults are used",
-            );
+            dom::set_text("bar-note", BROKEN_CONFIG_NOTE);
+            page_note = Some(BROKEN_CONFIG_NOTE);
             Config::default()
         });
         // The worker and its session (matrix::auth::browser): the stores in IndexedDB,
@@ -475,6 +477,10 @@ impl Shell {
         app.on_notification_permission(dom::notification_permission());
         // The browser reports Shift-Enter and every modifier.
         app.set_keyboard_enhanced(true);
+        app.set_preview_commit(dom::meta("preview").as_deref());
+        if let Some(note) = page_note {
+            app.set_page_note(Some(note));
+        }
         if demo {
             // The demo, as `matrix-rat --demo`: nothing it changes is written (the
             // configuration and the saved messages are not stored).
@@ -502,6 +508,7 @@ impl Shell {
         // right visual-viewport and text-field height on startup and on every resize
         // (docs/WEB-PHASE-2.md §3).
         listen::install_viewport().map_err(|kind| failed(kind, worker.as_ref()))?;
+        dom::show_bar(false);
 
         let backend = DomBackend::new_by_id("term")
             .map_err(|_| failed("the grid could not be made", worker.as_ref()))?;
@@ -568,6 +575,17 @@ impl Shell {
                     }
                 }
             });
+        }
+        {
+            let weak = Rc::downgrade(&shell);
+            let current = service_worker::set_listener(Some(Box::new(move |banner| {
+                if let Some(shell) = weak.upgrade() {
+                    shell.on_update_prompt(banner);
+                }
+            })));
+            if let Ok(mut app) = shell.app.try_borrow_mut() {
+                app.set_update_banner(current);
+            }
         }
         shell.beat();
         shell.ask_frame();
@@ -1064,6 +1082,7 @@ impl Shell {
                     | Work::Matrix(_)
                     | Work::Scheme(_)
                     | Work::StorageEstimate { .. }
+                    | Work::UpdateBanner(_)
             );
             let effects = {
                 let mut app = self.app.borrow_mut();
@@ -1107,6 +1126,7 @@ impl Shell {
                     Work::NotificationFailed(failure) => {
                         app.on_notification_failed(failure);
                     }
+                    Work::UpdateBanner(banner) => app.set_update_banner(banner),
                 }
                 Effects::take(&mut app)
             };
@@ -1278,6 +1298,7 @@ impl Shell {
                 OsRequest::Navigate(target) => dom::navigate(&target),
                 // After a logout: the page's start deletes the stores the SDK holds open.
                 OsRequest::Reload => dom::reload(),
+                OsRequest::ApplyUpdate => service_worker::choose_update(),
                 OsRequest::RaiseWindow(_) => dom::raise(),
                 // There is no cache of icon files in the browser.
                 OsRequest::ClearNoticeIcons => {}
@@ -1373,10 +1394,46 @@ impl Shell {
         self.stop(text);
     }
 
+    pub(crate) fn on_update_prompt(&self, banner: UpdateBanner) {
+        if self.stopped() {
+            return;
+        }
+        if self.busy.get() {
+            self.queue
+                .borrow_mut()
+                .push_back((Work::UpdateBanner(banner), GestureFocus::None));
+            return;
+        }
+        if let Ok(mut app) = self.app.try_borrow_mut() {
+            app.set_update_banner(banner);
+            if app.take_dirty() {
+                drop(app);
+                self.ask_frame();
+            }
+        }
+    }
+
+    pub(crate) fn set_page_note_if_none(&self, note: &'static str) {
+        if self.stopped() {
+            return;
+        }
+        if let Ok(mut app) = self.app.try_borrow_mut()
+            && !app.has_page_note()
+        {
+            app.set_page_note(Some(note));
+            if app.take_dirty() {
+                drop(app);
+                self.ask_frame();
+            }
+        }
+    }
+
     fn stop(&self, text: &str) {
         if self.closed.replace(true) {
             return;
         }
+        service_worker::set_listener(None);
+        dom::show_bar(true);
         dom::sync_grid_cursor(&mut self.cursor_el.borrow_mut(), None);
         self.dpr_watch.clear();
         if let Ok(mut notify_dom) = self.notify_dom.try_borrow_mut() {
@@ -1457,6 +1514,12 @@ impl Shell {
             }
             run_from(&weak, Work::Deadlines);
         });
+    }
+}
+
+impl Drop for Shell {
+    fn drop(&mut self) {
+        service_worker::set_listener(None);
     }
 }
 

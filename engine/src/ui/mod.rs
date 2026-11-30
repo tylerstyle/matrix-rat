@@ -4762,4 +4762,242 @@ mod tests {
         assert!(short.contains("Wrong recovery key"), "{short}");
         assert!(short.contains("Paste text"), "{short}");
     }
+
+    #[test]
+    fn help_and_doctor_show_version_and_preview_commit() {
+        use crate::platform::Platform;
+
+        let pkg_ver = env!("CARGO_PKG_VERSION");
+
+        let mut app = App::demo();
+        app.set_platform(Platform::Browser);
+        app.set_preview_commit(Some("  1a2b3c4!@#\n"));
+        assert_eq!(app.version_label(), format!("{pkg_ver} · preview 1a2b3c4"));
+        assert_eq!(
+            app.app_version_label(),
+            format!("matrix-rat {pkg_ver} · preview 1a2b3c4")
+        );
+        // Debug never prints raw preview_commit string.
+        assert!(!format!("{app:?}").contains("1a2b3c4"));
+
+        // Long commit is capped at 32 chars; blank/punctuation-only resets to None.
+        let mut long_app = App::demo();
+        long_app.set_preview_commit(Some(&"a".repeat(40)));
+        assert_eq!(
+            long_app.version_label(),
+            format!("{pkg_ver} · preview {}", "a".repeat(32))
+        );
+        long_app.set_preview_commit(Some("  !!!  "));
+        assert_eq!(long_app.version_label(), pkg_ver);
+
+        // Help top-right border shows version without adding vertical rows, wide & narrow.
+        for platform in [Platform::Terminal, Platform::Browser] {
+            let mut help_app = App::demo();
+            help_app.set_platform(platform);
+            help_app.help_open = true;
+            let screen = render(&mut help_app, 100, 30);
+            let top = screen.lines().next().unwrap();
+            assert!(
+                top.contains("Keys") && top.contains(&format!("matrix-rat {pkg_ver}")),
+                "{platform:?} help top border:\n{top}"
+            );
+        }
+
+        let mut preview_help = App::demo();
+        preview_help.set_platform(Platform::Browser);
+        preview_help.set_preview_commit(Some("1a2b3c4"));
+        preview_help.help_open = true;
+        let wide_help = render(&mut preview_help, 100, 30);
+        let wide_top = wide_help.lines().next().unwrap();
+        assert!(
+            wide_top.contains(&format!("matrix-rat {pkg_ver} · preview 1a2b3c4")),
+            "wide preview help top border:\n{wide_top}"
+        );
+
+        preview_help.set_key_bar(true);
+        let narrow_help = render(&mut preview_help, 36, 23);
+        let narrow_top = narrow_help
+            .lines()
+            .find(|l| l.contains("Keys"))
+            .expect("narrow help top border");
+        assert!(
+            narrow_top.contains("Keys") && narrow_top.contains(pkg_ver),
+            "narrow preview help must keep Keys and version:\n{narrow_top}"
+        );
+
+        // Doctor includes preview commit when set.
+        let mut doc_app = App::demo();
+        doc_app.set_platform(Platform::Browser);
+        doc_app.set_preview_commit(Some("1a2b3c4"));
+        doc_app.perform(Action::Doctor);
+        let doc_screen = render(&mut doc_app, 100, 30);
+        assert!(
+            doc_screen.contains(&format!("{pkg_ver} · preview 1a2b3c4")),
+            "browser doctor must include preview commit:\n{doc_screen}"
+        );
+    }
+
+    #[test]
+    fn status_line_update_banner_page_note_and_palette_reload() {
+        use crate::app::{OsRequest, UpdateBanner};
+        use crate::input::{MouseButton, MouseEvent, MouseEventKind};
+        use crate::modal::Modal;
+        use crate::palette::Target;
+        use crate::platform::Platform;
+        use crate::ui::hit::HitId;
+
+        // Browser offer on desktop (100x30) and phone (36x23, 41x23): single row + clickable Reload.
+        for (width, height, key_bar) in [(100u16, 30u16, false), (41, 23, true), (36, 23, true)] {
+            let mut app = App::demo();
+            app.set_platform(Platform::Browser);
+            app.set_key_bar(key_bar);
+            app.set_update_banner(UpdateBanner::Offer);
+            let screen = render(&mut app, width, height);
+            let last_line = screen.lines().last().unwrap();
+            assert!(
+                last_line.contains("Update available") && last_line.contains("Reload"),
+                "Offer must fit on 1 status row at {width}x{height}:\n{screen}"
+            );
+            let reload_rect = app
+                .hits
+                .rect_of(HitId::UpdateReload)
+                .expect("UpdateReload hit must be registered");
+            assert_eq!(reload_rect.y, height - 1);
+            assert!(reload_rect.right() <= width);
+
+            // Clicking Reload emits OsRequest::ApplyUpdate.
+            let _ = app.take_os_requests();
+            app.on_event(InputEvent::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: reload_rect.x + 1,
+                row: reload_rect.y,
+                modifiers: KeyModifiers::NONE,
+            }));
+            assert_eq!(app.take_os_requests(), vec![OsRequest::ApplyUpdate]);
+        }
+
+        // AfterSending and Updating on desktop and narrow phone.
+        let mut app = App::demo();
+        app.set_platform(Platform::Browser);
+        app.set_update_banner(UpdateBanner::AfterSending);
+        let after_desk = render(&mut app, 100, 30);
+        assert!(
+            after_desk
+                .lines()
+                .last()
+                .unwrap()
+                .contains("Updating when sending is done…"),
+            "{after_desk}"
+        );
+        app.set_key_bar(true);
+        let after_phone = render(&mut app, 36, 23);
+        assert!(
+            after_phone
+                .lines()
+                .last()
+                .unwrap()
+                .contains("Updating when sending is done…"),
+            "{after_phone}"
+        );
+        let after_tiny = render(&mut app, 24, 23);
+        assert!(
+            after_tiny
+                .lines()
+                .last()
+                .unwrap()
+                .contains("Updating after send…"),
+            "{after_tiny}"
+        );
+
+        app.set_update_banner(UpdateBanner::Updating);
+        let updating_phone = render(&mut app, 36, 23);
+        assert!(
+            updating_phone.lines().last().unwrap().contains("Updating…"),
+            "{updating_phone}"
+        );
+
+        // Active toast takes priority over UpdateBanner.
+        app.set_update_banner(UpdateBanner::Offer);
+        app.show_toast("Copied");
+        let toast_over = render(&mut app, 100, 30);
+        assert!(toast_over.lines().last().unwrap().contains("Copied"));
+        assert!(!toast_over.lines().last().unwrap().contains("Reload"));
+        assert!(app.hits.rect_of(HitId::UpdateReload).is_none());
+
+        // page_note renders when no toast or update_banner is active.
+        let mut note_app = App::demo();
+        note_app.set_platform(Platform::Browser);
+        note_app.set_page_note(Some("Open matrix-rat in one tab only"));
+        let note_desk = render(&mut note_app, 100, 30);
+        assert!(
+            note_desk
+                .lines()
+                .last()
+                .unwrap()
+                .contains("Open matrix-rat in one tab only"),
+            "{note_desk}"
+        );
+        note_app.set_key_bar(true);
+        let note_phone = render(&mut note_app, 36, 23);
+        assert!(
+            note_phone
+                .lines()
+                .last()
+                .unwrap()
+                .contains("Open matrix-rat in one tab only"),
+            "{note_phone}"
+        );
+
+        // Command palette entry: browser-only and only when Offer is active.
+        assert!(!Action::ApplyUpdate.available_on(Platform::Terminal));
+        assert!(Action::ApplyUpdate.available_on(Platform::Browser));
+
+        let mut term = App::demo();
+        term.set_platform(Platform::Terminal);
+        term.set_update_banner(UpdateBanner::Offer);
+        term.perform(Action::OpenPalette);
+        let Some(Modal::Palette(term_pal)) = &term.modal else {
+            panic!("palette should open");
+        };
+        assert!(
+            !term_pal
+                .entries
+                .iter()
+                .any(|e| matches!(e.target, Target::Action(Action::ApplyUpdate)))
+        );
+
+        let mut web_idle = App::demo();
+        web_idle.set_platform(Platform::Browser);
+        web_idle.perform(Action::OpenPalette);
+        let Some(Modal::Palette(idle_pal)) = &web_idle.modal else {
+            panic!("palette should open");
+        };
+        assert!(
+            !idle_pal
+                .entries
+                .iter()
+                .any(|e| matches!(e.target, Target::Action(Action::ApplyUpdate)))
+        );
+
+        let mut web_offer = App::demo();
+        web_offer.set_platform(Platform::Browser);
+        web_offer.set_update_banner(UpdateBanner::Offer);
+        web_offer.perform(Action::OpenPalette);
+        for c in "reload".chars() {
+            web_offer.on_event(key(KeyCode::Char(c)));
+        }
+        let Some(Modal::Palette(pal)) = &web_offer.modal else {
+            panic!("palette should be open");
+        };
+        assert_eq!(
+            pal.selected_entry().map(|e| (&e.title, e.target.clone())),
+            Some((
+                &"Reload for new build".to_owned(),
+                Target::Action(Action::ApplyUpdate)
+            ))
+        );
+        let _ = web_offer.take_os_requests();
+        web_offer.on_event(key(KeyCode::Enter));
+        assert_eq!(web_offer.take_os_requests(), vec![OsRequest::ApplyUpdate]);
+    }
 }

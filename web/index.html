@@ -19,8 +19,8 @@
     <meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content" />
     <meta name="robots" content="noindex" />
     <meta name="color-scheme" content="dark light" />
-    <meta id="theme-color-dark" name="theme-color" media="(prefers-color-scheme: dark)" content="#1f1f28" />
-    <meta id="theme-color-light" name="theme-color" media="(prefers-color-scheme: light)" content="#e9e5da" />
+    <meta id="theme-color-dark" name="theme-color" media="(prefers-color-scheme: dark)" content="#16161d" />
+    <meta id="theme-color-light" name="theme-color" media="(prefers-color-scheme: light)" content="#f4f1ea" />
     <!-- Build metadata filled in by tools/post_build.py: workspace version and commit,
          UTC build time, and for preview builds (MATRIX_RAT_PREVIEW) the short commit
          shown in the top bar ("· preview 1a2b3c4"). -->
@@ -47,10 +47,11 @@
     <link data-trunk rel="rust" data-wasm-opt="z" />
   </head>
   <body>
-    <!-- A thin bar of fixed height above the grid: the version, the page's own notes, and
-         at its end the update prompt ("Update available, reload?", src/service_worker.rs).
-         HTML, so the engine's layout is untouched. -->
-    <div id="bar"><span id="bar-version">matrix-rat</span><span id="bar-note"></span><span id="bar-update" hidden><span id="bar-update-text"></span><button id="bar-reload" type="button" hidden></button></span></div>
+    <!-- A thin bar of fixed height above #overlay when the app is stopped or blocked: the
+         version, the page's own notes, and at its end the update prompt ("Update
+         available, reload?", src/service_worker.rs). Hidden while the app runs so
+         #term-wrap fills 100% of the viewport. -->
+    <div id="bar" hidden><span id="bar-version">matrix-rat</span><span id="bar-note"></span><span id="bar-update" hidden><span id="bar-update-text"></span><button id="bar-reload" type="button" hidden></button></span></div>
     <!-- ratzilla builds the grid in #term (one <pre> per row); #avatars sits directly
          over it for browser avatar canvases (pointer-events: none, below #overlay). On
          phones (coarse pointer) or with mr.keybar=always, the engine draws the key bar

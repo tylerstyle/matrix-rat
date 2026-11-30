@@ -487,6 +487,8 @@ pub struct PaletteContext {
     /// pending knocks are labelled cleanly. Not always the open room; `None` if there is
     /// none.
     pub target: Option<(String, crate::model::RoomKind)>,
+    /// Whether a browser service-worker update is waiting (`UpdateBanner::Offer`).
+    pub update_offer: bool,
     /// Effective keymap for displaying dynamic shortcuts.
     pub keymap: keymap::Keymap,
 }
@@ -539,6 +541,7 @@ impl std::fmt::Debug for PaletteContext {
             .field("rooms", &self.rooms)
             .field("selection", &self.selection)
             .field("target", &self.target.as_ref().map(|(_, kind)| kind))
+            .field("update_offer", &self.update_offer)
             .finish_non_exhaustive()
     }
 }
@@ -782,6 +785,19 @@ fn push_entry(
 }
 
 fn collect_actions(ctx: &PaletteContext, out: &mut Vec<Entry>) {
+    if ctx.platform.is_browser() && ctx.update_offer {
+        push_entry(
+            out,
+            Target::Action(Action::ApplyUpdate),
+            Category::Action,
+            "Reload for new build",
+            None,
+            "Reload for new build",
+            &["reload", "update", "new build", "refresh"],
+            true,
+            0,
+        );
+    }
     // Contextual actions that are only meaningful when active and not bound in DEFAULT.
     if ctx.in_invite {
         push_entry(
@@ -1333,7 +1349,9 @@ fn include_keymap_action(action: Action) -> ActionInclusion {
         // "Line break" is pushed in `collect_actions`, only while the composer has the
         // text focus: never listed twice, never offered in the messages or the room list.
         | Action::Newline
-        | Action::SeekAudio(_) => ActionInclusion::Skip,
+        | Action::SeekAudio(_)
+        // "Reload for new build" is pushed in `collect_actions` only when offered.
+        | Action::ApplyUpdate => ActionInclusion::Skip,
         Action::Quit
         | Action::Suspend
         | Action::Focus(_)
@@ -1498,6 +1516,7 @@ fn action_enabled(action: Action, ctx: &PaletteContext) -> bool {
         Action::RoomInfo | Action::LeaveRoom => ctx.target.is_some(),
         Action::Search => ctx.has_room && !in_pending,
         Action::SpaceNext | Action::SpacePrev => !ctx.spaces.is_empty(),
+        Action::ApplyUpdate => ctx.platform.is_browser() && ctx.update_offer,
         Action::Quit
         | Action::Suspend
         | Action::FocusNext
@@ -1770,7 +1789,8 @@ fn action_meta<'a>(
         | Action::OpenSaved
         | Action::Doctor
         | Action::ArchiveRoom
-        | Action::CatchUp => (Cow::Borrowed(description), &[]),
+        | Action::CatchUp
+        | Action::ApplyUpdate => (Cow::Borrowed(description), &[]),
         Action::JumpToOldest => (
             Cow::Borrowed(description),
             &["oldest", "first message", "top", "start of room", "history"],
@@ -2553,6 +2573,7 @@ mod tests {
             backup_status: "unknown",
             ignored_users: 0,
             target: Some(("rust".to_owned(), crate::model::RoomKind::Room)),
+            update_offer: false,
             wanted_theme: "rat-dark".to_owned(),
             theme_dark: None,
             theme_light: None,

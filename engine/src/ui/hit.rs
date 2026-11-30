@@ -214,6 +214,8 @@ pub enum HitId {
     ReminderChoice(usize),
     /// "n reminders due" in the status line.
     ReminderDue,
+    /// " Reload " pill on the browser's status-line update offer (`UpdateBanner::Offer`).
+    UpdateReload,
     /// A key on the phone grid key bar (`Esc`, `Tab`, `Ctrl`, `Alt`, arrows, `☰`, `Paste`, submit).
     KeyBar(crate::keybar::BarKey),
     /// The phone Send block beside the message box (`➤`).

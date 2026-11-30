@@ -38,6 +38,7 @@ impl App {
     pub(super) fn doctor_facts(&self) -> Facts {
         Facts {
             platform: self.platform,
+            preview: self.preview_commit.clone(),
             size: Some((self.screen.width, self.screen.height)),
             truecolor: self.truecolor,
             no_color: self.no_color,

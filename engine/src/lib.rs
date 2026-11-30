@@ -110,7 +110,9 @@ mod watch;
 /// (players, recorders, programs, the editor, the clipboard's tools, the pictures'
 /// escape codes) stays the crate's.
 pub mod engine {
-    pub use crate::app::{App, EnterHint, OsRequest, ReadyNotices, TextFocus, TextKind};
+    pub use crate::app::{
+        App, EnterHint, OsRequest, ReadyNotices, TextFocus, TextKind, UpdateBanner,
+    };
     pub use crate::composer::floor_grapheme;
     pub use crate::config::Config;
     pub use crate::doctor::StorageEstimate;

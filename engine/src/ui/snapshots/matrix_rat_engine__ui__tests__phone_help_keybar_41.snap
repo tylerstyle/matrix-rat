@@ -2,7 +2,7 @@
 source: engine/src/ui/mod.rs
 expression: v
 ---
-" ╭ Keys ───────────────────────────────╮ "
+" ╭ Keys ───────────── matrix-rat 1.2.0 ╮ "
 "╭│ Everywhere                          │╮"
 "││  Tab         Next pane              ││"
 "││  Shift-Tab   Previous pane          ││"

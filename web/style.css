@@ -99,6 +99,9 @@ body {
   color: var(--mr-muted);
   background: var(--mr-surface);
 }
+#bar[hidden] {
+  display: none;
+}
 /* The version and the note give way (cut short) before the update prompt does. */
 #bar-version,
 #bar-note {

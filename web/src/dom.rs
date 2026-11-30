@@ -75,10 +75,23 @@ pub(crate) fn meta(name: &str) -> Option<String> {
         .filter(|content| !content.trim().is_empty())
 }
 
+/// Shows or hides `#bar` (kept hidden while the app runs so the grid fills the
+/// viewport, and unhidden while stopped or showing `#overlay`).
+pub(crate) fn show_bar(shown: bool) {
+    if let Some(bar) = element("bar") {
+        let _ = if shown {
+            bar.remove_attribute("hidden")
+        } else {
+            bar.set_attribute("hidden", "")
+        };
+    }
+}
+
 /// Shows the overlay over the whole page: `text`, and a link under it. A link, not a
 /// button with a listener: it works whatever state the module is in (after a panic the
 /// module runs no more).
 pub(crate) fn show_overlay(text: &str, link: Option<(&str, &str)>) {
+    show_bar(true);
     set_text("overlay-text", text);
     if let Some(button) = element("overlay-button") {
         let _ = button.set_attribute("hidden", "");
@@ -142,6 +155,7 @@ pub(crate) fn hide_overlay() {
     if let Some(overlay) = element("overlay") {
         let _ = overlay.set_attribute("hidden", "");
     }
+    show_bar(false);
 }
 
 /// A page shown again from the back-forward cache (`pageshow`, persisted) loads anew.
@@ -320,10 +334,10 @@ pub(crate) fn apply_page_colors(colors: PageColors) {
             }
         }
     }
-    let meta_rgb = colors.surface.or(colors.bg);
+    let meta_rgb = colors.bg.or(colors.surface);
     for (id, fallback) in [
-        ("theme-color-dark", "#1f1f28"),
-        ("theme-color-light", "#e9e5da"),
+        ("theme-color-dark", "#16161d"),
+        ("theme-color-light", "#f4f1ea"),
     ] {
         if let Some(meta) = element(id) {
             let value = match meta_rgb {

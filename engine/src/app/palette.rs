@@ -151,6 +151,7 @@ impl App {
             rooms,
             selection,
             target: self.manage_target(),
+            update_offer: self.update_banner == crate::app::UpdateBanner::Offer,
             keymap: self.keymap.clone(),
         }
     }

@@ -74,6 +74,8 @@ pub struct Report {
 pub struct Facts {
     pub platform: Platform,
     pub version: &'static str,
+    /// Optional sanitized preview commit hash from the browser's `<meta name="preview">`.
+    pub preview: Option<String>,
     pub term: String,
     pub term_program: String,
     /// Columns and rows; `None` where they are not known (not run in a terminal).
@@ -206,6 +208,7 @@ impl Facts {
         Self {
             platform: Platform::Browser,
             version: env!("CARGO_PKG_VERSION"),
+            preview: None,
             term: String::new(),
             term_program: String::new(),
             size: None,
@@ -502,9 +505,16 @@ impl Report {
     }
 }
 
+fn version_value(facts: &Facts) -> String {
+    match facts.preview.as_deref() {
+        Some(commit) => format!("{} · preview {commit}", facts.version),
+        None => facts.version.to_owned(),
+    }
+}
+
 fn browser(facts: &Facts) -> Section {
     let mut lines = vec![
-        fine("matrix-rat", facts.version),
+        fine("matrix-rat", version_value(facts)),
         match facts.size {
             Some((columns, rows)) => fine("Grid size", format!("{columns} x {rows}")),
             None => with("Grid size", "not known", Level::Fine, "not drawn yet"),
@@ -550,7 +560,7 @@ fn browser(facts: &Facts) -> Section {
 
 fn terminal(facts: &Facts) -> Section {
     let mut lines = vec![
-        fine("matrix-rat", facts.version),
+        fine("matrix-rat", version_value(facts)),
         fine("TERM", shown(&facts.term)),
         fine("TERM_PROGRAM", shown(&facts.term_program)),
         match facts.size {
@@ -1167,6 +1177,7 @@ pub(crate) fn sample() -> Facts {
     Facts {
         platform: Platform::Terminal,
         version: "1.2.3",
+        preview: None,
         term: "xterm-kitty".to_owned(),
         term_program: String::new(),
         size: Some((120, 40)),
@@ -1946,5 +1957,16 @@ mod tests {
         let mut popup = popup;
         popup.update_caches(|c| c.browser_origin = Some(Measure::Unavailable));
         assert_eq!(value_of(&popup.report, "Site storage"), "not available");
+    }
+
+    #[test]
+    fn doctor_report_includes_preview_commit_when_present() {
+        let mut facts = Facts::nothing_here();
+        facts.preview = Some("1a2b3c4".to_owned());
+        let text = Report::new(&facts).as_text();
+        assert!(
+            text.contains(&format!("matrix-rat: {} · preview 1a2b3c4", facts.version)),
+            "{text}"
+        );
     }
 }

@@ -154,6 +154,19 @@ pub enum OsRequest {
     /// (`navigator.storage.estimate()`) for the doctor opened as `generation`; the shell
     /// answers with `App::on_storage_estimate`. The terminal never gets it.
     EstimateStorage { generation: u64 },
+    /// The browser's: tell the waiting service worker to activate the new build and reload
+    /// (`service_worker::choose_update`). The terminal never gets it.
+    ApplyUpdate,
+}
+
+/// What the browser's status line says about a new build from the service worker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UpdateBanner {
+    #[default]
+    None,
+    Offer,
+    AfterSending,
+    Updating,
 }
 
 /// Maximum number of concurrent in-flight `OsRequest::ReadClipboard` requests remembered
@@ -188,6 +201,7 @@ impl std::fmt::Debug for OsRequest {
             Self::EstimateStorage { generation } => {
                 return write!(f, "EstimateStorage({generation})");
             }
+            Self::ApplyUpdate => "ApplyUpdate",
         })
     }
 }
@@ -336,6 +350,12 @@ pub struct App {
     pub(crate) coarse_pointer: bool,
     /// Active `Ctrl`/`Alt` latch state for the phone key bar.
     pub(crate) key_bar_latch: crate::keybar::ModifierLatch,
+    /// Optional sanitized preview commit hash from the browser page's `<meta name="preview">`.
+    preview_commit: Option<String>,
+    /// Current browser service-worker update state mirrored into the status line.
+    pub(crate) update_banner: UpdateBanner,
+    /// Persistent browser page-level note (e.g. missing Web Locks or broken config fallback).
+    pub(crate) page_note: Option<&'static str>,
     /// Bounded queue of `(request_id, active text target)` pairs recorded when async
     /// `OsRequest::ReadClipboard { id }` calls were issued, so late or out-of-order
     /// clipboard reads are matched by ID, never mis-paired after a dropped/hung read,
@@ -603,6 +623,9 @@ impl std::fmt::Debug for App {
             .field("title_written", &self.title_written)
             .field("found", &self.found)
             .field("platform", &self.platform)
+            .field("preview_commit", &self.preview_commit.is_some())
+            .field("update_banner", &self.update_banner)
+            .field("page_note", &self.page_note.is_some())
             .field("notify_mode", &self.notify_mode)
             .field("notify_auto", &self.notify_auto)
             .field("notification_permission", &self.notification_permission)
@@ -792,6 +815,9 @@ impl App {
             key_bar: false,
             coarse_pointer: false,
             key_bar_latch: crate::keybar::ModifierLatch::default(),
+            preview_commit: None,
+            update_banner: UpdateBanner::None,
+            page_note: None,
             pending_pastes: std::collections::VecDeque::new(),
             next_paste_id: 1,
             rooms: demo_rooms(),
@@ -1075,6 +1101,66 @@ impl App {
     /// protocol), for the doctor's report.
     pub fn set_keyboard_enhanced(&mut self, enhanced: bool) {
         self.found.keyboard_enhanced = Some(enhanced);
+    }
+
+    /// Sets the sanitized optional preview commit hash (trimmed, ASCII
+    /// alphanumeric/`-`/`_`/`.` only, capped at 32 chars) shown in Help and Doctor.
+    pub fn set_preview_commit(&mut self, commit: Option<&str>) {
+        let clean = commit
+            .map(str::trim)
+            .map(|s| {
+                s.chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+                    .take(32)
+                    .collect::<String>()
+            })
+            .filter(|s| !s.is_empty());
+        if self.preview_commit != clean {
+            self.preview_commit = clean;
+            self.dirty = true;
+        }
+    }
+
+    /// Version string for Help / Doctor (`"1.2.0"` or `"1.2.0 · preview <commit>"`).
+    pub(crate) fn version_label(&self) -> String {
+        let version = env!("CARGO_PKG_VERSION");
+        match &self.preview_commit {
+            Some(commit) => format!("{version} · preview {commit}"),
+            None => version.to_owned(),
+        }
+    }
+
+    /// App-prefixed version string (`"matrix-rat 1.2.0"` or `"matrix-rat 1.2.0 · preview <commit>"`).
+    pub(crate) fn app_version_label(&self) -> String {
+        format!("matrix-rat {}", self.version_label())
+    }
+
+    /// Mirrors the browser service worker's update banner into the engine's status line.
+    pub fn set_update_banner(&mut self, banner: UpdateBanner) {
+        if self.update_banner != banner {
+            self.update_banner = banner;
+            self.dirty = true;
+        }
+    }
+
+    /// Sets a persistent browser page note shown on the engine's status line.
+    pub fn set_page_note(&mut self, note: Option<&'static str>) {
+        if self.page_note != note {
+            self.page_note = note;
+            self.dirty = true;
+        }
+    }
+
+    /// Whether a persistent browser page note is already set.
+    pub fn has_page_note(&self) -> bool {
+        self.page_note.is_some()
+    }
+
+    /// Emits `OsRequest::ApplyUpdate` when running in the browser with an offered update.
+    fn apply_update(&mut self) {
+        if self.platform.is_browser() && self.update_banner == UpdateBanner::Offer {
+            self.os_requests.push(OsRequest::ApplyUpdate);
+        }
     }
 
     /// Where the app runs (`Platform::Terminal` by default). Call once right after
@@ -1407,7 +1493,8 @@ impl App {
                 | OsRequest::PickFiles { .. }
                 | OsRequest::Download { .. }
                 | OsRequest::ReadClipboard { .. }
-                | OsRequest::EstimateStorage { .. } => None,
+                | OsRequest::EstimateStorage { .. }
+                | OsRequest::ApplyUpdate => None,
             })
             .collect()
     }
@@ -4049,6 +4136,7 @@ impl App {
             Action::UserInfo => self.open_user_info_from_selection(),
             Action::MessageDetails => self.open_message_details(),
             Action::Doctor => self.open_doctor(),
+            Action::ApplyUpdate => self.apply_update(),
             Action::ArchiveRoom => self.open_archive(),
             Action::CatchUp => self.open_catch_up(),
             Action::CreatePoll => self.open_poll_create(""),
@@ -5959,6 +6047,7 @@ impl App {
                     Some(HitId::SavedRemove(index)) => self.remove_saved(Some(index)),
                     Some(HitId::ReminderChoice(row)) => self.click_reminder_choice(row),
                     Some(HitId::ReminderDue) => self.click_due_reminder(),
+                    Some(HitId::UpdateReload) => self.apply_update(),
                     // Between two marks: neither of them, and not the row.
                     Some(HitId::SavedGap | HitId::KeyBar(_)) => {}
                     Some(HitId::ComposerSend) => {

@@ -222,7 +222,9 @@ pub(crate) async fn run_here() {
         Taken::Unsupported => {
             dom::log_kind("no Web Locks here: other pages of matrix-rat are not noticed");
             dom::set_text("bar-note", page::ONE_TAB);
-            let _ = start_shell(false);
+            if let Ok(shell) = start_shell(false) {
+                shell.set_page_note_if_none(page::ONE_TAB);
+            }
         }
         Taken::Failed => {
             notify_dom::set_ownership_pending(false);
