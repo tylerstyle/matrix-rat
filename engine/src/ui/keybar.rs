@@ -110,9 +110,10 @@ fn arrow_text(key: BarKey, arrow_w: usize) -> String {
         let left_pad = (arrow_w - 1) / 2;
         let right_pad = arrow_w - 1 - left_pad;
         format!("{}{sym}{}", " ".repeat(left_pad), " ".repeat(right_pad))
-    } else {
-        // 2-cell minimum arrow chip (`" ←"`, `" ↑"`, `" ↓"`, `" →"`), never smaller.
+    } else if arrow_w == 2 {
         format!(" {sym}")
+    } else {
+        sym.to_owned()
     }
 }
 
@@ -136,11 +137,13 @@ fn arrow_text(key: BarKey, arrow_w: usize) -> String {
 /// 6. `" ☰ "` (4 cols) -> `"☰"` (2 cols; 39 cols)
 /// 7. `arrow_w = 2` (35 cols)
 /// 8. `"☰"` (2 cols) -> `"≡"` (1 col; 34 cols)
-/// 9. Drop `Paste` completely in both enabled & disabled states (30 cols) so all four
-///    arrows and `≡` stay visible whenever the bar without `Paste` fits.
+/// 9. `arrow_w = 1` (`← ↑ ↓ →`, 30..=33 cols; restores `"☰"` if `>= 31` cols, else `"≡"`). All 10 keys stay.
+/// 10. Drop `Tab` (26..=29 cols; `"☰"` if `>= 27` cols, else `"≡"`). Covers OnePlus 23-24 px (26-27 cols).
+/// 11. Drop `Ctrl` (21..=25 cols; `"☰"` if `>= 22` cols, else `"≡"`).
+/// 12. Drop `Alt` (17..=20 cols; `"☰"` if `>= 18` cols, else `"≡"`).
+/// 13. Drop `Pst` (`< 17` cols; `"☰"` if `>= 14` cols, else `"≡"`).
 ///
-/// Arrow chips never shrink below 2 cells. `Paste`/`Pst` sits flush at the right edge
-/// when present.
+/// `Paste`/`Pst` sits flush at the right edge when present.
 fn layout_keys(
     area: Rect,
     paste_enabled: bool,
@@ -152,65 +155,278 @@ fn layout_keys(
         return Vec::new();
     }
 
-    // Core `Esc Tab Ctrl Alt` = 3 + 1 + 3 + 1 + 4 + 1 + 3 = 16 columns.
-    const CORE_WIDTH: usize = 16;
-
     let mut pal_label: &'static str = WIDE_PALETTE_LABEL; // " ☰ " (width 4)
     let mut pal_gap: usize = 2;
     let mut alt_gap: usize = 2;
     let mut arrow_w: usize = 5;
     let mut paste_label: Option<&'static str> = Some("Paste");
     let mut paste_gap: usize = 2;
+    let mut show_tab = true;
+    let mut show_ctrl = true;
+    let mut show_alt = true;
+
+    let core_width = |tab: bool, ctrl: bool, alt: bool| -> usize {
+        // Esc (3) + optional 1-col gap + label for each modifier kept.
+        3 + usize::from(tab) * 4 + usize::from(ctrl) * 5 + usize::from(alt) * 4
+    };
 
     let needed = |pal_lbl: &str,
                   pal_g: usize,
                   alt_g: usize,
                   a_w: usize,
                   p_lbl: Option<&str>,
-                  p_g: usize|
+                  p_g: usize,
+                  tab: bool,
+                  ctrl: bool,
+                  alt: bool|
      -> usize {
         let arrows_part = 4 * a_w + 3;
         let p_part = p_lbl.map_or(0, |l| p_g + width(l));
-        width(pal_lbl) + pal_g + CORE_WIDTH + alt_g + arrows_part + p_part
+        width(pal_lbl) + pal_g + core_width(tab, ctrl, alt) + alt_g + arrows_part + p_part
     };
 
     // Step 1: alt_gap = 1, paste_gap = 1 (52 cols)
-    if needed(pal_label, pal_gap, alt_gap, arrow_w, paste_label, paste_gap) > avail {
+    if needed(
+        pal_label,
+        pal_gap,
+        alt_gap,
+        arrow_w,
+        paste_label,
+        paste_gap,
+        show_tab,
+        show_ctrl,
+        show_alt,
+    ) > avail
+    {
         alt_gap = 1;
         paste_gap = 1;
     }
     // Step 2: arrow_w = 4 (48 cols)
-    if needed(pal_label, pal_gap, alt_gap, arrow_w, paste_label, paste_gap) > avail {
+    if needed(
+        pal_label,
+        pal_gap,
+        alt_gap,
+        arrow_w,
+        paste_label,
+        paste_gap,
+        show_tab,
+        show_ctrl,
+        show_alt,
+    ) > avail
+    {
         arrow_w = 4;
     }
     // Step 3: pal_gap = 1 (47 cols)
-    if needed(pal_label, pal_gap, alt_gap, arrow_w, paste_label, paste_gap) > avail {
+    if needed(
+        pal_label,
+        pal_gap,
+        alt_gap,
+        arrow_w,
+        paste_label,
+        paste_gap,
+        show_tab,
+        show_ctrl,
+        show_alt,
+    ) > avail
+    {
         pal_gap = 1;
     }
     // Step 4: Paste -> Pst (45 cols)
-    if needed(pal_label, pal_gap, alt_gap, arrow_w, paste_label, paste_gap) > avail {
+    if needed(
+        pal_label,
+        pal_gap,
+        alt_gap,
+        arrow_w,
+        paste_label,
+        paste_gap,
+        show_tab,
+        show_ctrl,
+        show_alt,
+    ) > avail
+    {
         paste_label = Some("Pst");
     }
     // Step 5: arrow_w = 3 (41 cols)
-    if needed(pal_label, pal_gap, alt_gap, arrow_w, paste_label, paste_gap) > avail {
+    if needed(
+        pal_label,
+        pal_gap,
+        alt_gap,
+        arrow_w,
+        paste_label,
+        paste_gap,
+        show_tab,
+        show_ctrl,
+        show_alt,
+    ) > avail
+    {
         arrow_w = 3;
     }
     // Step 6: " ☰ " (4) -> "☰" (2) (39 cols)
-    if needed(pal_label, pal_gap, alt_gap, arrow_w, paste_label, paste_gap) > avail {
+    if needed(
+        pal_label,
+        pal_gap,
+        alt_gap,
+        arrow_w,
+        paste_label,
+        paste_gap,
+        show_tab,
+        show_ctrl,
+        show_alt,
+    ) > avail
+    {
         pal_label = BarKey::Palette.fixed_label();
     }
     // Step 7: arrow_w = 2 (35 cols)
-    if needed(pal_label, pal_gap, alt_gap, arrow_w, paste_label, paste_gap) > avail {
+    if needed(
+        pal_label,
+        pal_gap,
+        alt_gap,
+        arrow_w,
+        paste_label,
+        paste_gap,
+        show_tab,
+        show_ctrl,
+        show_alt,
+    ) > avail
+    {
         arrow_w = 2;
     }
     // Step 8: "☰" (2) -> "≡" (1) (34 cols)
-    if needed(pal_label, pal_gap, alt_gap, arrow_w, paste_label, paste_gap) > avail {
+    if needed(
+        pal_label,
+        pal_gap,
+        alt_gap,
+        arrow_w,
+        paste_label,
+        paste_gap,
+        show_tab,
+        show_ctrl,
+        show_alt,
+    ) > avail
+    {
         pal_label = COMPACT_PALETTE_GLYPH;
     }
-    // Step 9: Drop Paste before any arrow in both enabled & disabled states (30 cols).
-    if needed(pal_label, pal_gap, alt_gap, arrow_w, paste_label, paste_gap) > avail {
+    // Steps 9..=13 (< 34 cols): shrink arrows to 1 cell first, then drop Tab, Ctrl, Alt,
+    // and finally Pst, preferring 2-col "☰" whenever it fits without dropping another key.
+    let pick_pal =
+        |a_w: usize, p_lbl: Option<&str>, p_g: usize, tab: bool, ctrl: bool, alt: bool| {
+            let wide_pal = BarKey::Palette.fixed_label();
+            if needed(wide_pal, pal_gap, alt_gap, a_w, p_lbl, p_g, tab, ctrl, alt) <= avail {
+                wide_pal
+            } else {
+                COMPACT_PALETTE_GLYPH
+            }
+        };
+    if needed(
+        pal_label,
+        pal_gap,
+        alt_gap,
+        arrow_w,
+        paste_label,
+        paste_gap,
+        show_tab,
+        show_ctrl,
+        show_alt,
+    ) > avail
+    {
+        arrow_w = 1;
+        pal_label = pick_pal(
+            arrow_w,
+            paste_label,
+            paste_gap,
+            show_tab,
+            show_ctrl,
+            show_alt,
+        );
+    }
+    if needed(
+        pal_label,
+        pal_gap,
+        alt_gap,
+        arrow_w,
+        paste_label,
+        paste_gap,
+        show_tab,
+        show_ctrl,
+        show_alt,
+    ) > avail
+    {
+        show_tab = false;
+        pal_label = pick_pal(
+            arrow_w,
+            paste_label,
+            paste_gap,
+            show_tab,
+            show_ctrl,
+            show_alt,
+        );
+    }
+    if needed(
+        pal_label,
+        pal_gap,
+        alt_gap,
+        arrow_w,
+        paste_label,
+        paste_gap,
+        show_tab,
+        show_ctrl,
+        show_alt,
+    ) > avail
+    {
+        show_ctrl = false;
+        pal_label = pick_pal(
+            arrow_w,
+            paste_label,
+            paste_gap,
+            show_tab,
+            show_ctrl,
+            show_alt,
+        );
+    }
+    if needed(
+        pal_label,
+        pal_gap,
+        alt_gap,
+        arrow_w,
+        paste_label,
+        paste_gap,
+        show_tab,
+        show_ctrl,
+        show_alt,
+    ) > avail
+    {
+        show_alt = false;
+        pal_label = pick_pal(
+            arrow_w,
+            paste_label,
+            paste_gap,
+            show_tab,
+            show_ctrl,
+            show_alt,
+        );
+    }
+    if needed(
+        pal_label,
+        pal_gap,
+        alt_gap,
+        arrow_w,
+        paste_label,
+        paste_gap,
+        show_tab,
+        show_ctrl,
+        show_alt,
+    ) > avail
+    {
         paste_label = None;
         paste_gap = 0;
+        pal_label = pick_pal(
+            arrow_w,
+            paste_label,
+            paste_gap,
+            show_tab,
+            show_ctrl,
+            show_alt,
+        );
     }
 
     let paste_w = paste_label.map_or(0, width);
@@ -224,9 +440,15 @@ fn layout_keys(
     let mut entries: Vec<(BarKey, String, usize)> = Vec::with_capacity(9);
     entries.push((BarKey::Palette, pal_label.to_owned(), 0));
     entries.push((BarKey::Esc, BarKey::Esc.fixed_label().to_owned(), pal_gap));
-    entries.push((BarKey::Tab, BarKey::Tab.fixed_label().to_owned(), 1));
-    entries.push((BarKey::Ctrl, BarKey::Ctrl.fixed_label().to_owned(), 1));
-    entries.push((BarKey::Alt, BarKey::Alt.fixed_label().to_owned(), 1));
+    if show_tab {
+        entries.push((BarKey::Tab, BarKey::Tab.fixed_label().to_owned(), 1));
+    }
+    if show_ctrl {
+        entries.push((BarKey::Ctrl, BarKey::Ctrl.fixed_label().to_owned(), 1));
+    }
+    if show_alt {
+        entries.push((BarKey::Alt, BarKey::Alt.fixed_label().to_owned(), 1));
+    }
     entries.push((BarKey::Left, arrow_text(BarKey::Left, arrow_w), alt_gap));
     for arrow in [BarKey::Up, BarKey::Down, BarKey::Right] {
         entries.push((arrow, arrow_text(arrow, arrow_w), 1));
@@ -484,38 +706,152 @@ mod tests {
         assert_eq!(by_key(&p34, BarKey::Left).w, 2);
         assert_eq!(by_key(&p34, BarKey::Paste).text, "Pst");
 
-        // 33..=30 cols: Step 9 drops Paste in BOTH enabled & disabled states BEFORE any
-        // arrow; all four 2-cell arrows and `≡` stay intact.
+        // 33..=30 cols: Step 9 shrinks arrows to 1 cell ("←", "↑", "↓", "→") and keeps all
+        // 10 keys (including Pst), using "☰" at 33..=31 cols and "≡" at 30 cols.
         for w in [33u16, 32, 31, 30] {
             for paste_enabled in [true, false] {
                 let p = layout_keys(Rect::new(0, 0, w, 3), paste_enabled, &theme, latch);
-                assert_eq!(
-                    p.len(),
-                    9,
-                    "all 9 non-Paste keys must fit at {w} cols (paste={paste_enabled})"
-                );
-                assert!(p.iter().all(|k| k.key != BarKey::Paste));
+                assert_eq!(p.len(), 10, "all 10 keys must fit at {w} cols");
                 assert_eq!(by_key(&p, BarKey::Palette).x, 0);
-                assert_eq!(by_key(&p, BarKey::Palette).text, COMPACT_PALETTE_GLYPH);
+                assert_eq!(
+                    by_key(&p, BarKey::Palette).text,
+                    if w >= 31 {
+                        "☰"
+                    } else {
+                        COMPACT_PALETTE_GLYPH
+                    }
+                );
+                assert_eq!(by_key(&p, BarKey::Paste).text, "Pst");
+                assert_eq!(by_key(&p, BarKey::Paste).x, w - 3);
                 for a in [BarKey::Left, BarKey::Up, BarKey::Down, BarKey::Right] {
-                    assert_eq!(by_key(&p, a).w, 2, "{a:?} at {w} cols");
+                    assert_eq!(by_key(&p, a).w, 1, "{a:?} at {w} cols");
+                    assert_eq!(by_key(&p, a).text, a.fixed_label());
                 }
             }
         }
 
-        // 29 & 28 cols: Paste stays dropped and left-flowed keys never overlap.
-        for w in [29u16, 28] {
+        // 29..=26 cols (OnePlus 384px at 23px [27 cols] and 24px [26 cols]): Step 10 drops Tab
+        // first while keeping ☰/≡, Esc, Ctrl, Alt, all 4 arrows, and Pst.
+        for w in [29u16, 27, 26] {
             let p = layout_keys(Rect::new(0, 0, w, 3), true, &theme, latch);
-            assert!(p.iter().all(|k| k.key != BarKey::Paste));
-            assert_eq!(by_key(&p, BarKey::Palette).text, COMPACT_PALETTE_GLYPH);
-            assert_eq!(by_key(&p, BarKey::Palette).x, 0);
-            for pair in p.windows(2) {
-                assert!(
-                    pair[0].x + pair[0].w < pair[1].x,
-                    "overlap at {w}: {:?} vs {:?}",
-                    pair[0],
-                    pair[1]
-                );
+            let keys: Vec<BarKey> = p.iter().map(|k| k.key).collect();
+            assert_eq!(
+                keys,
+                vec![
+                    BarKey::Palette,
+                    BarKey::Esc,
+                    BarKey::Ctrl,
+                    BarKey::Alt,
+                    BarKey::Left,
+                    BarKey::Up,
+                    BarKey::Down,
+                    BarKey::Right,
+                    BarKey::Paste,
+                ],
+                "unexpected keys at {w} cols"
+            );
+            assert_eq!(
+                by_key(&p, BarKey::Palette).text,
+                if w >= 27 {
+                    "☰"
+                } else {
+                    COMPACT_PALETTE_GLYPH
+                }
+            );
+            assert_eq!(by_key(&p, BarKey::Paste).text, "Pst");
+            assert_eq!(by_key(&p, BarKey::Paste).x, w - 3);
+            let rects = hit_rects(Rect::new(0, 0, w, 3), &p);
+            assert_eq!(rects.len(), 9);
+            for pair in rects.windows(2) {
+                assert!(pair[0].0.right() <= pair[1].0.x, "overlap at {w}");
+            }
+        }
+
+        // 25..=21 cols (360px at 24px [24 cols]): Step 11 drops Ctrl next.
+        for w in [25u16, 24, 22, 21] {
+            let p = layout_keys(Rect::new(0, 0, w, 3), true, &theme, latch);
+            let keys: Vec<BarKey> = p.iter().map(|k| k.key).collect();
+            assert_eq!(
+                keys,
+                vec![
+                    BarKey::Palette,
+                    BarKey::Esc,
+                    BarKey::Alt,
+                    BarKey::Left,
+                    BarKey::Up,
+                    BarKey::Down,
+                    BarKey::Right,
+                    BarKey::Paste,
+                ],
+                "unexpected keys at {w} cols"
+            );
+            assert_eq!(
+                by_key(&p, BarKey::Palette).text,
+                if w >= 22 {
+                    "☰"
+                } else {
+                    COMPACT_PALETTE_GLYPH
+                }
+            );
+            assert_eq!(by_key(&p, BarKey::Paste).text, "Pst");
+        }
+
+        // 20..=17 cols: Step 12 drops Alt next.
+        for w in [20u16, 18, 17] {
+            let p = layout_keys(Rect::new(0, 0, w, 3), true, &theme, latch);
+            let keys: Vec<BarKey> = p.iter().map(|k| k.key).collect();
+            assert_eq!(
+                keys,
+                vec![
+                    BarKey::Palette,
+                    BarKey::Esc,
+                    BarKey::Left,
+                    BarKey::Up,
+                    BarKey::Down,
+                    BarKey::Right,
+                    BarKey::Paste,
+                ],
+                "unexpected keys at {w} cols"
+            );
+            assert_eq!(
+                by_key(&p, BarKey::Palette).text,
+                if w >= 18 {
+                    "☰"
+                } else {
+                    COMPACT_PALETTE_GLYPH
+                }
+            );
+            assert_eq!(by_key(&p, BarKey::Paste).text, "Pst");
+        }
+
+        // 16..=13 cols: Step 13 drops Pst last, keeping ☰/≡, Esc, and all 4 arrows.
+        for w in [16u16, 14, 13] {
+            let p = layout_keys(Rect::new(0, 0, w, 3), true, &theme, latch);
+            let keys: Vec<BarKey> = p.iter().map(|k| k.key).collect();
+            assert_eq!(
+                keys,
+                vec![
+                    BarKey::Palette,
+                    BarKey::Esc,
+                    BarKey::Left,
+                    BarKey::Up,
+                    BarKey::Down,
+                    BarKey::Right,
+                ],
+                "unexpected keys at {w} cols"
+            );
+            assert_eq!(
+                by_key(&p, BarKey::Palette).text,
+                if w >= 14 {
+                    "☰"
+                } else {
+                    COMPACT_PALETTE_GLYPH
+                }
+            );
+            let rects = hit_rects(Rect::new(0, 0, w, 3), &p);
+            assert_eq!(rects.len(), 6);
+            for pair in rects.windows(2) {
+                assert!(pair[0].0.right() <= pair[1].0.x, "overlap at {w}");
             }
         }
     }
@@ -525,7 +861,7 @@ mod tests {
         let theme = Theme::builtin("rat-dark").unwrap();
         let latch = ModifierLatch::default();
 
-        for w in 28u16..=62 {
+        for w in 13u16..=62 {
             let area = Rect::new(0, 5, w, 3);
             let with_text = layout_keys(area, true, &theme, latch);
             let without_text = layout_keys(area, false, &theme, latch);

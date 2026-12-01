@@ -28,6 +28,9 @@
 :root {
   --bar-height: 20px;
   --mr-font-size: 15px;
+  --mr-field-font-size: 16px;
+  --mr-field-scale: 0.9375;
+  --mr-field-inv-scale: 1.066667;
   --mr-wide-scale: 1;
   --mr-bg: #16161d;
   --mr-surface: #1f1f28;
@@ -178,7 +181,6 @@ body {
   user-select: none;
   -webkit-touch-callout: none;
 }
-#term.mr-viewer-open,
 #term.mr-page-zoomed {
   touch-action: pinch-zoom;
 }
@@ -359,10 +361,11 @@ body {
 #field.mr-field-overlay #field-secret {
   display: block;
   box-sizing: border-box;
-  /* Keep computed font-size >= 16px against iOS Safari auto-zoom, while scaling 15/16 so
-     horizontal advance and line height match the 15px MatrixRatMono grid cells. */
-  width: calc(100% * 16 / 15);
-  height: calc(100% * 16 / 15);
+  /* Keep computed font-size >= 16px against iOS Safari auto-zoom, while scaling to match
+     --mr-font-size horizontal advance and line height. Add < 0.5 cell slack so exact
+     N-char lines never wrap prematurely from Blink's caret margin while N+1 still wraps. */
+  width: calc((100% + var(--mr-cell-w, 9px) * 0.35) * var(--mr-field-inv-scale, 1.066667));
+  height: calc(100% * var(--mr-field-inv-scale, 1.066667));
   padding: 0;
   margin: 0;
   border: 0;
@@ -371,9 +374,9 @@ body {
   color: transparent;
   caret-color: transparent;
   font-family: "MatrixRatMono", monospace;
-  font-size: 16px;
-  line-height: calc(var(--mr-cell-h, 18px) * 16 / 15);
-  transform: scale(0.9375);
+  font-size: var(--mr-field-font-size, 16px);
+  line-height: calc(var(--mr-cell-h, 18px) * var(--mr-field-inv-scale, 1.066667));
+  transform: scale(var(--mr-field-scale, 0.9375));
   transform-origin: top left;
   white-space: pre-wrap;
   overflow-wrap: break-word;

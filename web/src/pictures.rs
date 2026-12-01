@@ -171,6 +171,150 @@ pub fn picture_band_rects(
     })
 }
 
+/// Zoom & pan transform for the full-screen picture viewer (`1.0..=5.0`, CSS px pan).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ViewerTransform {
+    pub scale: f64,
+    pub pan_x_css: f64,
+    pub pan_y_css: f64,
+}
+
+impl Default for ViewerTransform {
+    fn default() -> Self {
+        Self {
+            scale: 1.0,
+            pan_x_css: 0.0,
+            pan_y_css: 0.0,
+        }
+    }
+}
+
+impl ViewerTransform {
+    pub fn is_identity(&self) -> bool {
+        (!self.scale.is_finite() || self.scale <= 1.01)
+            && (!self.pan_x_css.is_finite() || self.pan_x_css.abs() < 1e-6)
+            && (!self.pan_y_css.is_finite() || self.pan_y_css.abs() < 1e-6)
+    }
+}
+
+/// Maximum backing pixel dimension for a zoomed viewer `<canvas>`.
+const VIEWER_MAX_BACKING: f64 = 2048.0;
+
+/// Computes backing store dimensions and source/destination `drawImage` rectangles for the
+/// picture viewer at `transform` (`scale` in `1.0..=5.0`, `(pan_x_css, pan_y_css)` pan).
+///
+/// When `transform.is_identity()`, delegates directly to [`picture_band_rects`]. When
+/// zoomed in, computes the zoomed & panned image rect inside the viewer's device-pixel box
+/// and maps the visible clipped region back to source `(sx, sy, sw, sh)` and destination
+/// `(dx, dy, dw, dh)` so the picture zooms inside its canvas without ever scaling the page.
+pub fn viewer_zoomed_rects(
+    src_w: u32,
+    src_h: u32,
+    w: u16,
+    h: u16,
+    scale: BackingScale,
+    transform: ViewerTransform,
+) -> Option<PictureBandRects> {
+    if transform.is_identity() {
+        return picture_band_rects(src_w, src_h, w, h, 0, h, scale);
+    }
+    if src_w == 0 || src_h == 0 || w == 0 || h == 0 {
+        return None;
+    }
+    let s = transform.scale.clamp(1.0, 5.0);
+    let cw = f64::from(scale.cell_w());
+    let ch = f64::from(scale.cell_h());
+    let (cw, ch, dpr) = if cw > 0.0 && ch > 0.0 {
+        (cw, ch, scale.dpr())
+    } else {
+        (10.0, 20.0, 1.0)
+    };
+
+    let vis_box_w = (f64::from(w) * cw * dpr).max(1.0);
+    let vis_box_h = (f64::from(h) * ch * dpr).max(1.0);
+
+    let max_src_w = f64::from(src_w) * s;
+    let max_src_h = f64::from(src_h) * s;
+    let cap = (max_src_w / vis_box_w)
+        .min(max_src_h / vis_box_h)
+        .min(VIEWER_MAX_BACKING / vis_box_w)
+        .min(VIEWER_MAX_BACKING / vis_box_h)
+        .min(1.0);
+    let canvas_w = (vis_box_w * cap).round().clamp(1.0, VIEWER_MAX_BACKING) as u32;
+    let canvas_h = (vis_box_h * cap).round().clamp(1.0, VIEWER_MAX_BACKING) as u32;
+
+    let bw_f = f64::from(src_w);
+    let bh_f = f64::from(src_h);
+    let fit_scale = (vis_box_w / bw_f).min(vis_box_h / bh_f);
+    let zoom_scale = fit_scale * s;
+    let zoom_w = bw_f * zoom_scale;
+    let zoom_h = bh_f * zoom_scale;
+
+    let pan_x = if transform.pan_x_css.is_finite() {
+        transform.pan_x_css * dpr
+    } else {
+        0.0
+    };
+    let pan_y = if transform.pan_y_css.is_finite() {
+        transform.pan_y_css * dpr
+    } else {
+        0.0
+    };
+    let cx = vis_box_w * 0.5 + pan_x;
+    let cy = vis_box_h * 0.5 + pan_y;
+    let zx0 = cx - zoom_w * 0.5;
+    let zx1 = cx + zoom_w * 0.5;
+    let zy0 = cy - zoom_h * 0.5;
+    let zy1 = cy + zoom_h * 0.5;
+
+    let vx0 = zx0.max(0.0);
+    let vx1 = zx1.min(vis_box_w);
+    let vy0 = zy0.max(0.0);
+    let vy1 = zy1.min(vis_box_h);
+
+    if vx1 <= vx0 + 1e-9 || vy1 <= vy0 + 1e-9 {
+        return Some(PictureBandRects {
+            canvas_w,
+            canvas_h,
+            sx: 0.0,
+            sy: 0.0,
+            sw: 0.0,
+            sh: 0.0,
+            dx: 0.0,
+            dy: 0.0,
+            dw: 0.0,
+            dh: 0.0,
+            non_empty: false,
+        });
+    }
+
+    let sx = ((vx0 - zx0) / zoom_scale).clamp(0.0, bw_f);
+    let sy = ((vy0 - zy0) / zoom_scale).clamp(0.0, bh_f);
+    let sw = ((vx1 - vx0) / zoom_scale).clamp(0.0, bw_f - sx);
+    let sh = ((vy1 - vy0) / zoom_scale).clamp(0.0, bh_f - sy);
+
+    let scale_x = f64::from(canvas_w) / vis_box_w;
+    let scale_y = f64::from(canvas_h) / vis_box_h;
+    let dx = (vx0 * scale_x).clamp(0.0, f64::from(canvas_w));
+    let dy = (vy0 * scale_y).clamp(0.0, f64::from(canvas_h));
+    let dw = ((vx1 - vx0) * scale_x).clamp(0.0, f64::from(canvas_w) - dx);
+    let dh = ((vy1 - vy0) * scale_y).clamp(0.0, f64::from(canvas_h) - dy);
+
+    Some(PictureBandRects {
+        canvas_w,
+        canvas_h,
+        sx,
+        sy,
+        sw,
+        sh,
+        dx,
+        dy,
+        dw,
+        dh,
+        non_empty: sw > 0.0 && sh > 0.0 && dw > 0.0 && dh > 0.0,
+    })
+}
+
 /// Filters `placements` to those whose ids did not fail canvas creation.
 pub fn placed_without_failed(
     placements: &[PicturePlacement],
@@ -310,6 +454,7 @@ pub trait PictureSlotOps<S> {
         key: PictureCanvasKey,
         geom: PictureGeometry,
         scale: BackingScale,
+        viewer_transform: ViewerTransform,
     ) -> Option<S>;
     fn repaint<H: PictureHost>(
         &mut self,
@@ -318,41 +463,63 @@ pub trait PictureSlotOps<S> {
         key: PictureCanvasKey,
         geom: PictureGeometry,
         scale: BackingScale,
+        viewer_transform: ViewerTransform,
     ) -> bool;
     fn destroy(&mut self, slot: S);
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct RepaintContext {
+    pub scale: BackingScale,
+    pub theme_changed: bool,
+    pub viewer_transform: ViewerTransform,
+    pub transform_changed: bool,
+}
+
 /// Whether a slot's current backing dimensions differ from the desired backing dimensions
-/// for `(key, geom, scale)` or its play-mark visibility changed on a width change.
+/// for `(key, geom, ctx)` or its play-mark visibility changed on a width change.
 pub fn needs_repaint<H: PictureHost>(
     host: &H,
     key: PictureCanvasKey,
     prev_geom: PictureGeometry,
     geom: PictureGeometry,
     current: (u32, u32),
-    scale: BackingScale,
-    theme_changed: bool,
+    ctx: RepaintContext,
 ) -> bool {
+    if key.is_viewer && ctx.transform_changed {
+        return true;
+    }
     let has_play_mark =
         key.play_mark && play_mark_visible(key.skip, geom.w, geom.h, key.total_rows);
     let had_play_mark =
         key.play_mark && play_mark_visible(key.skip, prev_geom.w, prev_geom.h, key.total_rows);
-    if has_play_mark != had_play_mark || (theme_changed && has_play_mark) {
+    if has_play_mark != had_play_mark || (ctx.theme_changed && has_play_mark) {
         return true;
     }
     let Some((src_w, src_h)) = host.bitmap_size(key.id) else {
         return false;
     };
-    picture_band_rects(
-        src_w,
-        src_h,
-        geom.w,
-        geom.h,
-        key.skip,
-        key.total_rows,
-        scale,
-    )
-    .is_some_and(|rects| (rects.canvas_w, rects.canvas_h) != current)
+    let rects = if key.is_viewer {
+        viewer_zoomed_rects(
+            src_w,
+            src_h,
+            geom.w,
+            geom.h,
+            ctx.scale,
+            ctx.viewer_transform,
+        )
+    } else {
+        picture_band_rects(
+            src_w,
+            src_h,
+            geom.w,
+            geom.h,
+            key.skip,
+            key.total_rows,
+            ctx.scale,
+        )
+    };
+    rects.is_some_and(|rects| (rects.canvas_w, rects.canvas_h) != current)
 }
 
 /// Pure DOM-free slot bookkeeping shared between the browser's `PictureLayer` and native
@@ -363,6 +530,7 @@ pub struct PictureSlots<S> {
     last_placements: Vec<PicturePlacement>,
     last_scale: Option<BackingScale>,
     last_theme_rev: Option<u64>,
+    last_viewer_transform: ViewerTransform,
     slots: HashMap<PictureCanvasKey, S>,
 }
 
@@ -372,6 +540,7 @@ impl<S> Default for PictureSlots<S> {
             last_placements: Vec::new(),
             last_scale: None,
             last_theme_rev: None,
+            last_viewer_transform: ViewerTransform::default(),
             slots: HashMap::new(),
         }
     }
@@ -385,6 +554,7 @@ impl<S> PictureSlots<S> {
         self.last_placements.clear();
         self.last_scale = None;
         self.last_theme_rev = None;
+        self.last_viewer_transform = ViewerTransform::default();
     }
 
     /// Whether `dpr` differs from the backing scale last synced while at least one picture
@@ -432,9 +602,10 @@ impl<S> PictureSlots<S> {
         cell_size: (f32, f32),
         dpr: f64,
         theme_rev: u64,
+        viewer_transform: ViewerTransform,
         ops: &mut O,
     ) -> Vec<u64> {
-        let (changed, failed) = self.sync(host, cell_size, dpr, theme_rev, ops);
+        let (changed, failed) = self.sync(host, cell_size, dpr, theme_rev, viewer_transform, ops);
         if changed {
             for &id in &failed {
                 host.report_picture_canvas_failed(id);
@@ -452,15 +623,23 @@ impl<S> PictureSlots<S> {
         cell_size: (f32, f32),
         dpr: f64,
         theme_rev: u64,
+        viewer_transform: ViewerTransform,
         ops: &mut O,
     ) -> (bool, Vec<u64>) {
         let placements = host.picture_placements();
         let scale = BackingScale::new(cell_size.0, cell_size.1, dpr);
         let scale_changed = self.last_scale != Some(scale);
         let theme_changed = self.last_theme_rev != Some(theme_rev);
+        let transform_changed = self.last_viewer_transform != viewer_transform;
+        let has_viewer = self.slots.keys().any(|k| k.is_viewer);
         let placements_same = self.last_placements == placements;
-        if placements_same && !scale_changed && (!theme_changed || self.slots.is_empty()) {
+        if placements_same
+            && !scale_changed
+            && (!theme_changed || self.slots.is_empty())
+            && (!transform_changed || !has_viewer)
+        {
             self.last_theme_rev = Some(theme_rev);
+            self.last_viewer_transform = viewer_transform;
             return (false, Vec::new());
         }
 
@@ -483,13 +662,18 @@ impl<S> PictureSlots<S> {
                     };
                     (O::geometry(slot), O::backing(slot))
                 };
-                if !needs_repaint(host, key, geom, geom, backing, scale, theme_changed) {
+                let repaint_ctx = RepaintContext {
+                    scale,
+                    theme_changed,
+                    viewer_transform,
+                    transform_changed,
+                };
+                if !needs_repaint(host, key, geom, geom, backing, repaint_ctx) {
                     continue;
                 }
-                let repainted = self
-                    .slots
-                    .get_mut(&key)
-                    .is_some_and(|slot| ops.repaint(slot, host, key, geom, scale));
+                let repainted = self.slots.get_mut(&key).is_some_and(|slot| {
+                    ops.repaint(slot, host, key, geom, scale, viewer_transform)
+                });
                 if !repainted {
                     record_failed(&mut failed, key.id);
                 }
@@ -497,6 +681,7 @@ impl<S> PictureSlots<S> {
             self.destroy_failed_slots(&failed, ops);
             self.last_scale = Some(scale);
             self.last_theme_rev = Some(theme_rev);
+            self.last_viewer_transform = viewer_transform;
             if !failed.is_empty() {
                 self.last_placements = placed_without_failed(placements, &failed);
             }
@@ -507,6 +692,7 @@ impl<S> PictureSlots<S> {
         let Some(diff) = diff_placements(&self.last_placements, &active, placements) else {
             self.last_scale = Some(scale);
             self.last_theme_rev = Some(theme_rev);
+            self.last_viewer_transform = viewer_transform;
             return (true, Vec::new());
         };
 
@@ -521,20 +707,29 @@ impl<S> PictureSlots<S> {
             }
             let prev = self.slots.get(&key).map(O::geometry);
             let needs_check = prev.is_some_and(|prev| {
-                scale_changed || prev.w != geom.w || prev.h != geom.h || theme_changed
+                scale_changed
+                    || prev.w != geom.w
+                    || prev.h != geom.h
+                    || theme_changed
+                    || (key.is_viewer && transform_changed)
             });
             if let Some(slot) = self.slots.get_mut(&key) {
                 ops.apply_geometry(slot, geom);
             }
+            let repaint_ctx = RepaintContext {
+                scale,
+                theme_changed,
+                viewer_transform,
+                transform_changed,
+            };
             if needs_check
                 && let Some(prev_geom) = prev
                 && let Some(backing) = self.slots.get(&key).map(O::backing)
-                && needs_repaint(host, key, prev_geom, geom, backing, scale, theme_changed)
+                && needs_repaint(host, key, prev_geom, geom, backing, repaint_ctx)
             {
-                let repainted = self
-                    .slots
-                    .get_mut(&key)
-                    .is_some_and(|slot| ops.repaint(slot, host, key, geom, scale));
+                let repainted = self.slots.get_mut(&key).is_some_and(|slot| {
+                    ops.repaint(slot, host, key, geom, scale, viewer_transform)
+                });
                 if !repainted {
                     record_failed(&mut failed, key.id);
                 }
@@ -544,7 +739,7 @@ impl<S> PictureSlots<S> {
             if failed.contains(&key.id) {
                 continue;
             }
-            if let Some(slot) = ops.create(host, key, geom, scale) {
+            if let Some(slot) = ops.create(host, key, geom, scale, viewer_transform) {
                 self.slots.insert(key, slot);
             } else {
                 record_failed(&mut failed, key.id);
@@ -554,6 +749,7 @@ impl<S> PictureSlots<S> {
         self.destroy_failed_slots(&failed, ops);
         self.last_scale = Some(scale);
         self.last_theme_rev = Some(theme_rev);
+        self.last_viewer_transform = viewer_transform;
         self.last_placements = placed_without_failed(placements, &failed);
         (true, failed)
     }
@@ -696,12 +892,17 @@ mod tests {
             key: PictureCanvasKey,
             geom: PictureGeometry,
             scale: BackingScale,
+            viewer_transform: ViewerTransform,
         ) -> Option<FakeSlot> {
             if self.fail_id == Some(key.id) {
                 return None;
             }
             let (sw, sh) = host.bitmap_size(key.id)?;
-            let r = picture_band_rects(sw, sh, geom.w, geom.h, key.skip, key.total_rows, scale)?;
+            let r = if key.is_viewer {
+                viewer_zoomed_rects(sw, sh, geom.w, geom.h, scale, viewer_transform)?
+            } else {
+                picture_band_rects(sw, sh, geom.w, geom.h, key.skip, key.total_rows, scale)?
+            };
             self.creates += 1;
             Some(FakeSlot {
                 geom,
@@ -715,6 +916,7 @@ mod tests {
             key: PictureCanvasKey,
             geom: PictureGeometry,
             scale: BackingScale,
+            viewer_transform: ViewerTransform,
         ) -> bool {
             if self.fail_id == Some(key.id) {
                 return false;
@@ -722,9 +924,11 @@ mod tests {
             let Some((sw, sh)) = host.bitmap_size(key.id) else {
                 return false;
             };
-            let Some(r) =
+            let Some(r) = (if key.is_viewer {
+                viewer_zoomed_rects(sw, sh, geom.w, geom.h, scale, viewer_transform)
+            } else {
                 picture_band_rects(sw, sh, geom.w, geom.h, key.skip, key.total_rows, scale)
-            else {
+            }) else {
                 return false;
             };
             slot.backing = (r.canvas_w, r.canvas_h);
@@ -746,15 +950,16 @@ mod tests {
             failed: Vec::new(),
             succeeded: Vec::new(),
         };
+        let id = ViewerTransform::default();
 
         // Frame 1: create 1 slot.
-        slots.sync_with_host(&mut host, (9.0, 18.0), 1.0, 1, &mut ops);
+        slots.sync_with_host(&mut host, (9.0, 18.0), 1.0, 1, id, &mut ops);
         assert_eq!(slots.len(), 1);
         assert_eq!(ops.creates, 1);
         assert_eq!(host.succeeded, vec![10]);
 
         // Frame 2: steady frame -> 0 DOM operations.
-        slots.sync_with_host(&mut host, (9.0, 18.0), 1.0, 1, &mut ops);
+        slots.sync_with_host(&mut host, (9.0, 18.0), 1.0, 1, id, &mut ops);
         assert_eq!(
             (ops.creates, ops.repaints, ops.geom_updates, ops.destroys),
             (1, 0, 0, 0)
@@ -762,7 +967,7 @@ mod tests {
 
         // Frame 3: whole picture scrolled up 3 rows -> updates CSS vars only, 0 repaints.
         host.placements = vec![inline(10, 26, 7, 20, 8, 0, 8)];
-        slots.sync_with_host(&mut host, (9.0, 18.0), 1.0, 1, &mut ops);
+        slots.sync_with_host(&mut host, (9.0, 18.0), 1.0, 1, id, &mut ops);
         assert_eq!(
             (ops.creates, ops.repaints, ops.geom_updates, ops.destroys),
             (1, 0, 1, 0)
@@ -770,7 +975,7 @@ mod tests {
 
         // Frame 4: clipped at top (skip = 2, h = 6) -> key changes, recreates band.
         host.placements = vec![inline(10, 26, 1, 20, 6, 2, 8)];
-        slots.sync_with_host(&mut host, (9.0, 18.0), 1.0, 1, &mut ops);
+        slots.sync_with_host(&mut host, (9.0, 18.0), 1.0, 1, id, &mut ops);
         assert_eq!((ops.creates, ops.repaints, ops.destroys), (2, 0, 1));
 
         // Frame 5: duplicate picture 20 fails -> destroys ALL slots of id 20 and reports failure.
@@ -779,10 +984,130 @@ mod tests {
             inline(20, 26, 2, 20, 4, 0, 4),
             inline(20, 26, 10, 20, 4, 0, 4),
         ];
-        let failed = slots.sync_with_host(&mut host, (9.0, 18.0), 1.0, 1, &mut ops);
+        let failed = slots.sync_with_host(&mut host, (9.0, 18.0), 1.0, 1, id, &mut ops);
         assert_eq!(failed, vec![20]);
         assert_eq!(host.failed, vec![20]);
         assert_eq!(slots.len(), 0);
         assert!(!slots.contains_id(20));
+    }
+
+    #[test]
+    fn viewer_zoomed_rects_handles_identity_zoom_pan_and_bounds() {
+        let scale = BackingScale::new(10.0, 20.0, 2.0);
+        // Box 20x10 cells -> 400x400 dev px. Image 4000x2000 (2:1).
+        let base = picture_band_rects(4000, 2000, 20, 10, 0, 10, scale).unwrap();
+        let ident =
+            viewer_zoomed_rects(4000, 2000, 20, 10, scale, ViewerTransform::default()).unwrap();
+        assert_eq!(ident, base);
+
+        // 2x centered zoom: 1x fit is 400x200 in 400x400; 2x is 800x400 -> fills full 400x400
+        // box, cropping left/right quarters of source (sx=1000, sw=2000, sy=0, sh=2000).
+        let z2 = viewer_zoomed_rects(
+            4000,
+            2000,
+            20,
+            10,
+            scale,
+            ViewerTransform {
+                scale: 2.0,
+                pan_x_css: 0.0,
+                pan_y_css: 0.0,
+            },
+        )
+        .unwrap();
+        assert!(z2.non_empty);
+        assert_eq!((z2.canvas_w, z2.canvas_h), (400, 400));
+        assert!((z2.sx - 1000.0).abs() < 1e-6, "{z2:?}");
+        assert!((z2.sw - 2000.0).abs() < 1e-6, "{z2:?}");
+        assert!((z2.sy - 0.0).abs() < 1e-6, "{z2:?}");
+        assert!((z2.sh - 2000.0).abs() < 1e-6, "{z2:?}");
+        assert!((z2.dx - 0.0).abs() < 1e-6, "{z2:?}");
+        assert!((z2.dy - 0.0).abs() < 1e-6, "{z2:?}");
+        assert!((z2.dw - 400.0).abs() < 1e-6, "{z2:?}");
+        assert!((z2.dh - 400.0).abs() < 1e-6, "{z2:?}");
+
+        // 5x centered zoom: zoom_w = 2000, zoom_h = 1000 -> crops center 400/2000 = 800 src_w,
+        // 400/1000 = 800 src_h (sx=1600, sy=600, sw=800, sh=800).
+        let z5 = viewer_zoomed_rects(
+            4000,
+            2000,
+            20,
+            10,
+            scale,
+            ViewerTransform {
+                scale: 5.0,
+                pan_x_css: 0.0,
+                pan_y_css: 0.0,
+            },
+        )
+        .unwrap();
+        assert!((z5.sx - 1600.0).abs() < 1e-6, "{z5:?}");
+        assert!((z5.sy - 600.0).abs() < 1e-6, "{z5:?}");
+        assert!((z5.sw - 800.0).abs() < 1e-6, "{z5:?}");
+        assert!((z5.sh - 800.0).abs() < 1e-6, "{z5:?}");
+
+        // Panning right (+100 CSS px = +200 dev px) shifts image right, showing more of the left
+        // side (sx decreases by 200 / (0.1 * 5) = 400 -> sx=1200).
+        let panned = viewer_zoomed_rects(
+            4000,
+            2000,
+            20,
+            10,
+            scale,
+            ViewerTransform {
+                scale: 5.0,
+                pan_x_css: 100.0,
+                pan_y_css: -50.0,
+            },
+        )
+        .unwrap();
+        assert!((panned.sx - 1200.0).abs() < 1e-6, "{panned:?}");
+        assert!((panned.sy - 800.0).abs() < 1e-6, "{panned:?}");
+        assert!((panned.sw - 800.0).abs() < 1e-6, "{panned:?}");
+        assert!((panned.sh - 800.0).abs() < 1e-6, "{panned:?}");
+
+        // Transform change repaints ONLY viewer slot without touching inline slots.
+        let mut slots = PictureSlots::default();
+        let mut ops = FakeOps::default();
+        let mut host = FakeHost {
+            placements: vec![
+                inline(10, 0, 0, 10, 5, 0, 5),
+                PicturePlacement {
+                    id: 99,
+                    x: 1,
+                    y: 1,
+                    width: 20,
+                    height: 10,
+                    skip: 0,
+                    total_rows: 10,
+                    kind: PictureKind::Viewer,
+                },
+            ],
+            sizes: HashMap::from([(10, (400, 300)), (99, (4000, 2000))]),
+            failed: Vec::new(),
+            succeeded: Vec::new(),
+        };
+        slots.sync_with_host(
+            &mut host,
+            (10.0, 20.0),
+            2.0,
+            1,
+            ViewerTransform::default(),
+            &mut ops,
+        );
+        assert_eq!((ops.creates, ops.repaints), (2, 0));
+        slots.sync_with_host(
+            &mut host,
+            (10.0, 20.0),
+            2.0,
+            1,
+            ViewerTransform {
+                scale: 2.0,
+                pan_x_css: 0.0,
+                pan_y_css: 0.0,
+            },
+            &mut ops,
+        );
+        assert_eq!((ops.creates, ops.repaints), (2, 1));
     }
 }

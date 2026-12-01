@@ -125,6 +125,17 @@ impl Update {
         self.next()
     }
 
+    /// Telling the waiting worker to take over failed (or no waiting worker was found):
+    /// clear `chosen`/`told` so the bar returns to offering `Reload` unless the page is
+    /// already reloading or taken over.
+    pub fn activation_failed(&mut self) {
+        if self.reloading || self.taken_over {
+            return;
+        }
+        self.chosen = false;
+        self.told = false;
+    }
+
     /// A new worker controls this page now.
     pub fn taken_over(&mut self) -> Step {
         self.taken_over = true;
@@ -355,6 +366,25 @@ mod tests {
         assert_eq!(update.prompt(), Prompt::Updating);
         assert_eq!(update.taken_over(), Step::Reload);
         update.stopped();
+        assert_eq!(update.prompt(), Prompt::Updating);
+    }
+
+    #[test]
+    fn activation_failed_returns_to_offer_unless_already_reloading_or_taken_over() {
+        let mut update = Update::default();
+        update.waiting();
+        assert_eq!(update.choose(), Step::Activate);
+        assert_eq!(update.prompt(), Prompt::Updating);
+
+        // Failure resets prompt back to Offer so the user can retry Reload.
+        update.activation_failed();
+        assert_eq!(update.prompt(), Prompt::Offer);
+        assert_eq!(update.prompt().button(), Some("Reload"));
+        assert_eq!(update.choose(), Step::Activate);
+
+        // Once taken over / reloading, activation_failed is a no-op.
+        assert_eq!(update.taken_over(), Step::Reload);
+        update.activation_failed();
         assert_eq!(update.prompt(), Prompt::Updating);
     }
 }

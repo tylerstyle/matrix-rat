@@ -16,7 +16,7 @@ use crate::bitmaps::BitmapStore;
 use crate::dom;
 use crate::pictures::{
     self, PictureBandRects, PictureCanvasKey, PictureGeometry, PictureHost, PictureSlotOps,
-    PictureSlots,
+    PictureSlots, ViewerTransform,
 };
 
 struct CanvasSlot {
@@ -79,11 +79,13 @@ impl PictureSlotOps<CanvasSlot> for DomOps<'_> {
         key: PictureCanvasKey,
         geom: PictureGeometry,
         scale: BackingScale,
+        viewer_transform: ViewerTransform,
     ) -> Option<CanvasSlot> {
         let bitmaps = self.bitmaps?;
         let document = dom::document()?;
         let canvas: HtmlCanvasElement = document.create_element("canvas").ok()?.dyn_into().ok()?;
-        let Some(backing) = paint_canvas(&canvas, bitmaps, key, geom, scale) else {
+        let Some(backing) = paint_canvas(&canvas, bitmaps, key, geom, scale, viewer_transform)
+        else {
             canvas.set_width(0);
             canvas.set_height(0);
             return None;
@@ -122,11 +124,12 @@ impl PictureSlotOps<CanvasSlot> for DomOps<'_> {
         key: PictureCanvasKey,
         geom: PictureGeometry,
         scale: BackingScale,
+        viewer_transform: ViewerTransform,
     ) -> bool {
         let Some(bitmaps) = self.bitmaps else {
             return false;
         };
-        match paint_canvas(&slot.canvas, bitmaps, key, geom, scale) {
+        match paint_canvas(&slot.canvas, bitmaps, key, geom, scale, viewer_transform) {
             Some(backing) => {
                 slot.backing = backing;
                 true
@@ -155,7 +158,7 @@ impl PictureLayer {
     }
 
     /// Mirrors `app.picture_placements()` into `#avatars` at the current `(cell_size, dpr)`,
-    /// skipping all DOM work when neither placements nor backing scale changed.
+    /// skipping all DOM work when neither placements nor backing scale nor viewer transform changed.
     pub(crate) fn sync(
         &mut self,
         app: &mut App,
@@ -163,14 +166,15 @@ impl PictureLayer {
         cell_size: (f32, f32),
         dpr: f64,
         theme_rev: u64,
+        viewer_transform: ViewerTransform,
     ) {
         let mut ops = DomOps {
             container: &self.container,
             bitmaps: Some(bitmaps),
         };
-        let _ = self
-            .state
-            .sync_with_host(app, cell_size, dpr, theme_rev, &mut ops);
+        let _ =
+            self.state
+                .sync_with_host(app, cell_size, dpr, theme_rev, viewer_transform, &mut ops);
     }
 
     /// Whether `dpr` differs from the backing scale last synced while picture canvases are
@@ -195,11 +199,19 @@ fn paint_canvas(
     key: PictureCanvasKey,
     geom: PictureGeometry,
     scale: BackingScale,
+    viewer_transform: ViewerTransform,
 ) -> Option<(u32, u32)> {
     let bitmap = bitmaps.get(key.id)?;
     let (bw, bh) = (bitmap.width(), bitmap.height());
-    let rects =
-        pictures::picture_band_rects(bw, bh, geom.w, geom.h, key.skip, key.total_rows, scale)?;
+    let rects = if key.is_viewer {
+        let zoom_str = format!("{:.2}", viewer_transform.scale.clamp(1.0, 5.0));
+        if canvas.get_attribute("data-zoom").as_deref() != Some(&zoom_str) {
+            let _ = canvas.set_attribute("data-zoom", &zoom_str);
+        }
+        pictures::viewer_zoomed_rects(bw, bh, geom.w, geom.h, scale, viewer_transform)?
+    } else {
+        pictures::picture_band_rects(bw, bh, geom.w, geom.h, key.skip, key.total_rows, scale)?
+    };
 
     canvas.set_width(rects.canvas_w);
     canvas.set_height(rects.canvas_h);

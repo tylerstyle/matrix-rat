@@ -38,6 +38,7 @@ pub struct TextFocus {
     submit_enabled: bool,
     enter: EnterHint,
     focused: bool,
+    auto_focus: bool,
 }
 
 impl TextFocus {
@@ -84,6 +85,12 @@ impl TextFocus {
     pub fn focused(&self) -> bool {
         self.focused
     }
+
+    /// Whether opening or switching to this field should auto-focus the native text
+    /// control (opening a mobile soft keyboard) without a direct tap on the field.
+    pub fn auto_focus(&self) -> bool {
+        self.auto_focus
+    }
 }
 
 /// Never prints the text, nor for a secret its length or caret.
@@ -101,6 +108,7 @@ impl fmt::Debug for TextFocus {
             .field("submit_enabled", &self.submit_enabled)
             .field("enter", &self.enter)
             .field("focused", &self.focused)
+            .field("auto_focus", &self.auto_focus)
             .finish()
     }
 }
@@ -254,6 +262,7 @@ impl App {
                 submit_enabled,
                 enter: EnterHint::Send,
                 focused,
+                auto_focus: false,
             },
             Focused::Line {
                 target,
@@ -277,6 +286,16 @@ impl App {
                 submit_enabled,
                 enter,
                 focused: true,
+                auto_focus: matches!(
+                    target,
+                    LineTarget::Input(
+                        InputTarget::PaletteQuery
+                            | InputTarget::SearchQuery
+                            | InputTarget::GlobalSearchQuery
+                            | InputTarget::InfoEdit(_)
+                            | InputTarget::DownloadDir
+                    )
+                ),
             },
         })
     }
@@ -424,6 +443,11 @@ impl App {
             }
         };
         Some((rect.x, rect.y, rect.width, rect.height))
+    }
+
+    /// First visible wrapped row of the composer from the last drawn frame.
+    pub fn composer_first_row(&self) -> usize {
+        self.composer_view.first_row
     }
 
     /// Tells the engine whether the browser reports a coarse primary pointer (phone/tablet).
@@ -3541,5 +3565,66 @@ mod tests {
             "PasteTarget Debug must never contain room_id: {dbg}"
         );
         assert!(dbg.contains("has_room: true"), "{dbg}");
+    }
+
+    #[test]
+    fn auto_focus_enabled_only_for_keyboard_first_and_inline_edit_targets() {
+        // Composer and Sidebar room filter never auto-focus.
+        let (mut app, _commands) = demo();
+        app.focus = Pane::Composer;
+        assert!(!app.text_focus().unwrap().auto_focus());
+        app.focus = Pane::Sidebar;
+        assert!(!app.text_focus().unwrap().auto_focus());
+
+        // Search and GlobalSearch auto-focus.
+        app.focus = Pane::Timeline;
+        app.screen = ratatui::layout::Rect::new(0, 0, 100, 30);
+        app.perform(Action::Search);
+        assert!(app.text_focus().unwrap().auto_focus());
+        app.modal = Some(Modal::GlobalSearch(
+            crate::app::global_search::GlobalSearch::new(1),
+        ));
+        assert!(app.text_focus().unwrap().auto_focus());
+
+        // InfoEdit and DownloadDir auto-focus.
+        let (mut app, _commands) = demo();
+        info(&mut app).editing = Some((InfoRow::Topic, LineEdit::from("old")));
+        assert!(app.text_focus().unwrap().auto_focus());
+
+        let (mut app, _commands) = demo();
+        let mut menu = SettingsMenu::select_on(
+            crate::modal::Setting::DownloadDir,
+            false,
+            crate::platform::Platform::Terminal,
+        );
+        menu.editing = Some(LineEdit::from("~/Down"));
+        app.modal = Some(Modal::Settings(menu));
+        assert!(app.text_focus().unwrap().auto_focus());
+
+        // Check every case in `cases()`: PaletteQuery, SearchQuery, GlobalSearchQuery,
+        // InfoEdit, and Settings DownloadDir auto-focus; Composer, Sidebar filter,
+        // RoomInfo filter, Login, Recovery, Emoji, Verify, New, PollForm, etc. are false.
+        for case in cases() {
+            let (mut app, _commands) = demo();
+            (case.setup)(&mut app);
+            let focus = app.text_focus().unwrap_or_else(|| panic!("{}", case.label));
+            let expected = matches!(
+                &app.modal,
+                Some(Modal::Palette(_) | Modal::Search(_) | Modal::GlobalSearch(_))
+            ) || matches!(
+                &app.modal,
+                Some(Modal::Settings(menu)) if menu.editing.is_some()
+            ) || matches!(
+                &app.modal,
+                Some(Modal::RoomInfo(info)) if info.editing.is_some()
+            );
+            assert_eq!(
+                focus.auto_focus(),
+                expected,
+                "auto_focus mismatch for {}: {:?}",
+                case.label,
+                focus
+            );
+        }
     }
 }

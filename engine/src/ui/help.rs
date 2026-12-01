@@ -206,8 +206,10 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
     }
     let rows = rows_of(&columns);
     let keybar_visible = app.key_bar_visible();
-    // Tight: the overlay may cover the status line too, for one more row of keys.
-    let most = if rows > room {
+    // Tight: the overlay may cover the status line too, for one more row of keys, unless
+    // the update-reload offer needs the status line visible and clickable.
+    let keep_status = matches!(app.update_banner, crate::app::UpdateBanner::Offer);
+    let most = if rows > room && !keep_status {
         area.height
     } else {
         area.height.saturating_sub(1)

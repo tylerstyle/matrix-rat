@@ -25,9 +25,9 @@ use std::time::Duration;
 use matrix_rat_engine::engine::{
     App, ColorScheme, Config, InputEvent, Instant, KeyCode, KeyEvent, KeyModifiers, MatrixEvent,
     MatrixHandle, MissedTickBehavior, MouseEvent, NothingHere, NotificationFailure,
-    NotificationPermission, OsRequest, PageColors, Paths, Picked, Platform, ReadyNotices,
-    SecretStoreMode, ShellCommand, Storage, StorageEstimate, TextKind, UpdateBanner, WorkerOptions,
-    browser_login_offered, draw, interval, sleep_until, spawn_with,
+    NotificationPermission, OsRequest, PageColors, Paths, Picked, PictureKind, Platform,
+    ReadyNotices, SecretStoreMode, ShellCommand, Storage, StorageEstimate, TextKind, UpdateBanner,
+    WorkerOptions, browser_login_offered, draw, interval, sleep_until, spawn_with,
 };
 use ratzilla::CellSized;
 use ratzilla::DomBackend;
@@ -440,6 +440,10 @@ pub(crate) struct Shell {
     pictures: RefCell<pictures_dom::PictureLayer>,
     /// Whether `#term` currently carries the `.mr-viewer-open` class.
     viewer_open: Cell<bool>,
+    /// Last active viewer picture ID, used to reset [`Self::viewer_zoom`] when switching pictures.
+    last_viewer_id: Cell<Option<u64>>,
+    /// Active pinch-to-zoom & 1-finger pan transform inside the picture viewer (`1.0x..=5.0x`).
+    viewer_zoom: RefCell<pointer::ViewerZoom>,
     /// Last `App::text_size()` mirrored to `:root`'s `--mr-font-size`.
     text_size: Cell<u8>,
     /// Active touch swipe inertia glide state.
@@ -619,6 +623,8 @@ impl Shell {
             avatars: RefCell::new(avatars),
             pictures: RefCell::new(pictures),
             viewer_open: Cell::new(false),
+            last_viewer_id: Cell::new(None),
+            viewer_zoom: RefCell::new(pointer::ViewerZoom::default()),
             text_size: Cell::new(initial_text_size),
             glide: RefCell::new(pointer::ScrollGlide::default()),
             glide_raf: Cell::new(None),
@@ -848,6 +854,143 @@ impl Shell {
             .map_or(self.viewer_open.get(), |app| app.viewer_open())
     }
 
+    /// CSS pixel rectangle `(left, top, width, height)` of the active viewer picture box,
+    /// falling back to `#term`'s rectangle when no placement is drawn yet.
+    pub(crate) fn viewer_box_css_rect(&self) -> (f64, f64, f64, f64) {
+        let Some(term) = dom::element("term") else {
+            return (0.0, 0.0, 1.0, 1.0);
+        };
+        let tr = term.get_bounding_client_rect();
+        let fallback = (
+            tr.left(),
+            tr.top(),
+            tr.width().max(1.0),
+            tr.height().max(1.0),
+        );
+        let Some((cw, ch)) = self.cell_metrics.get() else {
+            return fallback;
+        };
+        let Ok(app) = self.app.try_borrow() else {
+            return fallback;
+        };
+        let Some(vp) = app
+            .picture_placements()
+            .iter()
+            .find(|p| matches!(p.kind, PictureKind::Viewer))
+        else {
+            return fallback;
+        };
+        (
+            tr.left() + f64::from(vp.x) * f64::from(cw),
+            tr.top() + f64::from(vp.y) * f64::from(ch),
+            (f64::from(vp.width) * f64::from(cw)).max(1.0),
+            (f64::from(vp.height) * f64::from(ch)).max(1.0),
+        )
+    }
+
+    pub(crate) fn viewer_blocks_single_touch(&self) -> bool {
+        self.viewer_zoom
+            .try_borrow()
+            .is_ok_and(|vz| vz.blocks_single_touch())
+    }
+
+    pub(crate) fn viewer_reset_for_primary(&self, pointer: i32) {
+        if let Ok(mut vz) = self.viewer_zoom.try_borrow_mut() {
+            vz.reset_for_primary(pointer);
+        }
+    }
+
+    pub(crate) fn viewer_sync_no_active_touches(&self) {
+        if let Ok(mut vz) = self.viewer_zoom.try_borrow_mut() {
+            vz.sync_no_active_touches();
+        }
+    }
+
+    pub(crate) fn viewer_clear_gesture(&self) {
+        if let Ok(mut vz) = self.viewer_zoom.try_borrow_mut() {
+            vz.clear_gesture();
+        }
+    }
+
+    pub(crate) fn viewer_pointer_down(&self, pointer: i32, x: f64, y: f64) -> pointer::PinchStart {
+        let rect = self.viewer_box_css_rect();
+        self.viewer_zoom
+            .try_borrow_mut()
+            .map_or(pointer::PinchStart::None, |mut vz| {
+                vz.down(pointer, x, y, rect)
+            })
+    }
+
+    /// Feeds a touch `pointermove` into [`Self::viewer_zoom`], repainting the viewer canvas
+    /// immediately on transform change. Returns `(started_pan, blocks_single_touch)`.
+    pub(crate) fn viewer_pointer_move(&self, pointer: i32, x: f64, y: f64) -> (bool, bool) {
+        let rect = self.viewer_box_css_rect();
+        let (mv, blocked) = match self.viewer_zoom.try_borrow_mut() {
+            Ok(mut vz) => (vz.move_to(pointer, x, y, rect), vz.blocks_single_touch()),
+            Err(_) => return (false, false),
+        };
+        if mv.changed {
+            self.repaint_viewer_only();
+        }
+        (mv.started_pan, blocked)
+    }
+
+    pub(crate) fn viewer_pointer_up(&self, pointer: i32) -> bool {
+        self.viewer_zoom
+            .try_borrow_mut()
+            .is_ok_and(|mut vz| vz.up(pointer))
+    }
+
+    pub(crate) fn viewer_gesture_start(&self) {
+        if let Ok(mut vz) = self.viewer_zoom.try_borrow_mut() {
+            vz.start_scale();
+        }
+    }
+
+    pub(crate) fn viewer_gesture_change(&self, scale: f64, client_x: f64, client_y: f64) {
+        let rect = self.viewer_box_css_rect();
+        let changed = self
+            .viewer_zoom
+            .try_borrow_mut()
+            .is_ok_and(|mut vz| vz.feed_scale(scale, client_x, client_y, rect));
+        if changed {
+            self.repaint_viewer_only();
+        }
+    }
+
+    pub(crate) fn viewer_gesture_end(&self) {
+        if let Ok(mut vz) = self.viewer_zoom.try_borrow_mut() {
+            vz.end_scale();
+        }
+    }
+
+    fn repaint_viewer_only(&self) {
+        if self.stopped() {
+            return;
+        }
+        let Some(cell_size) = self.cell_metrics.get() else {
+            return;
+        };
+        let (Ok(mut app), Ok(bitmaps), Ok(mut pictures), Ok(vz)) = (
+            self.app.try_borrow_mut(),
+            self.bitmaps.try_borrow(),
+            self.pictures.try_borrow_mut(),
+            self.viewer_zoom.try_borrow(),
+        ) else {
+            self.ask_frame();
+            return;
+        };
+        let theme_rev = app.theme_rev();
+        pictures.sync(
+            &mut app,
+            &bitmaps,
+            cell_size,
+            dom::device_pixel_ratio(),
+            theme_rev,
+            vz.transform(),
+        );
+    }
+
     /// Nudges the Matrix worker's sync after returning from background or regaining
     /// connectivity, rate-limited to at most once every 2 seconds.
     pub(crate) fn nudge_sync(self: &Rc<Self>) {
@@ -1003,13 +1146,20 @@ impl Shell {
         let Ok(app) = self.app.try_borrow() else {
             return;
         };
-        self.sync_overlay_rect_for(app.text_focus_rect(), cell_size);
+        self.sync_overlay_rect_for(
+            app.text_focus_rect(),
+            cell_size,
+            app.composer_first_row(),
+            app.text_size(),
+        );
     }
 
     fn sync_overlay_rect_for(
         &self,
         focus_rect: Option<(u16, u16, u16, u16)>,
         cell_size: (f32, f32),
+        composer_first_row: usize,
+        text_size: u8,
     ) {
         if !self.field.is_overlay() {
             return;
@@ -1041,6 +1191,12 @@ impl Shell {
             ),
         };
         self.field.sync_overlay_rect(rect);
+        if self.field.active_kind() == Some(TextKind::Composer) {
+            let (_, _, inv_scale) = field::overlay_field_scale(text_size);
+            let scroll_top =
+                (composer_first_row as f64 * f64::from(cell_size.1) * inv_scale).round() as i32;
+            self.field.sync_composer_scroll_top(scroll_top);
+        }
     }
 
     fn set_latch(&self, latch: ModifierLatch) {
@@ -1235,9 +1391,7 @@ impl Shell {
             let gesture = if key == BarKey::Paste {
                 GestureFocus::Preserve
             } else {
-                GestureFocus::Gesture {
-                    tapped_text_hit: false,
-                }
+                GestureFocus::KeyOrBar
             };
             self.run_gesture(Work::Input(event), gesture);
         }
@@ -1351,6 +1505,10 @@ impl Shell {
                 }
                 if self.viewer_open.replace(false) {
                     dom::set_viewer_open(false);
+                }
+                self.last_viewer_id.set(None);
+                if let Ok(mut vz) = self.viewer_zoom.try_borrow_mut() {
+                    vz.reset();
                 }
                 if let Ok(mut queue) = self.decode_queue.try_borrow_mut() {
                     queue.clear();
@@ -1622,19 +1780,45 @@ impl Shell {
             terminal.backend().visible_cursor(),
         );
         self.avatars.borrow_mut().sync(&mut app, cell_size, dpr);
-        {
-            let bitmaps = self.bitmaps.borrow();
-            let theme_rev = app.theme_rev();
-            self.pictures
-                .borrow_mut()
-                .sync(&mut app, &bitmaps, cell_size, dpr, theme_rev);
-        }
         let viewer_open = app.viewer_open();
+        let active_viewer_id = if viewer_open {
+            app.picture_placements()
+                .iter()
+                .find(|p| matches!(p.kind, PictureKind::Viewer))
+                .map(|p| p.id)
+        } else {
+            None
+        };
         if self.viewer_open.get() != viewer_open {
             self.viewer_open.set(viewer_open);
             dom::set_viewer_open(viewer_open);
         }
-        self.sync_overlay_rect_for(app.text_focus_rect(), cell_size);
+        if (!viewer_open
+            || (active_viewer_id.is_some() && active_viewer_id != self.last_viewer_id.get()))
+            && let Ok(mut vz) = self.viewer_zoom.try_borrow_mut()
+        {
+            vz.reset();
+        }
+        self.last_viewer_id.set(active_viewer_id);
+        {
+            let bitmaps = self.bitmaps.borrow();
+            let theme_rev = app.theme_rev();
+            let viewer_transform = self.viewer_zoom.borrow().transform();
+            self.pictures.borrow_mut().sync(
+                &mut app,
+                &bitmaps,
+                cell_size,
+                dpr,
+                theme_rev,
+                viewer_transform,
+            );
+        }
+        self.sync_overlay_rect_for(
+            app.text_focus_rect(),
+            cell_size,
+            app.composer_first_row(),
+            app.text_size(),
+        );
         #[cfg(feature = "bench-pictures")]
         crate::bench::record_draw(crate::bench::now_ms() - started);
         app.after_draw();
@@ -1961,6 +2145,10 @@ impl Shell {
         }
         if self.viewer_open.replace(false) {
             dom::set_viewer_open(false);
+        }
+        self.last_viewer_id.set(None);
+        if let Ok(mut vz) = self.viewer_zoom.try_borrow_mut() {
+            vz.reset();
         }
         if let Ok(mut queue) = self.decode_queue.try_borrow_mut() {
             queue.clear();
