@@ -16,7 +16,8 @@ use web_sys::{
 
 use crate::dom;
 use crate::field::{
-    self, FieldElement, FieldMode, FieldPresentation, FieldSelection, FieldTarget, GestureFocus,
+    self, CompositionGuard, FieldElement, FieldMode, FieldPresentation, FieldSelection,
+    FieldTarget, GestureFocus, PendingCompositionRead, PointerModality,
 };
 
 /// Live DOM handles and state for the native text field (`Overlay` on phones by default,
@@ -29,6 +30,8 @@ pub(crate) struct TextField {
     mode: FieldMode,
     presentation: Cell<FieldPresentation>,
     composing: Cell<bool>,
+    composition_guard: Cell<CompositionGuard>,
+    pending_read: Cell<PendingCompositionRead>,
     last_target: Cell<Option<FieldTarget>>,
     active_kind: Cell<Option<TextKind>>,
     last_overlay_rect: Cell<Option<(f64, f64, f64, f64)>>,
@@ -58,6 +61,8 @@ impl TextField {
             mode,
             presentation: Cell::new(FieldPresentation::Hidden),
             composing: Cell::new(false),
+            composition_guard: Cell::new(CompositionGuard::default()),
+            pending_read: Cell::new(PendingCompositionRead::default()),
             last_target: Cell::new(None),
             active_kind: Cell::new(None),
             last_overlay_rect: Cell::new(None),
@@ -88,8 +93,45 @@ impl TextField {
         self.composing.get()
     }
 
-    pub(crate) fn set_composing(&self, composing: bool) {
-        self.composing.set(composing);
+    pub(crate) fn composition_guard(&self) -> CompositionGuard {
+        self.composition_guard.get()
+    }
+
+    pub(crate) fn on_composition_start(&self) {
+        self.composing.set(true);
+        let mut guard = self.composition_guard.get();
+        guard.on_composition_start();
+        self.composition_guard.set(guard);
+        let mut pending = self.pending_read.get();
+        pending.cancel();
+        self.pending_read.set(pending);
+    }
+
+    pub(crate) fn on_composition_end(&self, now_ms: f64) -> u64 {
+        self.composing.set(false);
+        let mut guard = self.composition_guard.get();
+        guard.on_composition_end(now_ms);
+        self.composition_guard.set(guard);
+        let mut pending = self.pending_read.get();
+        let generation = pending.arm();
+        self.pending_read.set(pending);
+        generation
+    }
+
+    pub(crate) fn take_composition_reread(&self, generation: u64) -> bool {
+        let mut pending = self.pending_read.get();
+        let taken = pending.take_if_armed(generation);
+        self.pending_read.set(pending);
+        taken
+    }
+
+    pub(crate) fn cancel_composition_state(&self) {
+        let mut guard = self.composition_guard.get();
+        guard.clear();
+        self.composition_guard.set(guard);
+        let mut pending = self.pending_read.get();
+        pending.cancel();
+        self.pending_read.set(pending);
     }
 
     pub(crate) fn active_kind(&self) -> Option<TextKind> {
@@ -97,15 +139,22 @@ impl TextField {
     }
 
     /// Updates `#field`'s presentation (`Hidden`, `Overlay`, or visible `Bar`) for
-    /// `coarse_pointer` and `keybar_visible`. Returns `true` when `#field` entered or left
-    /// flex layout height (caller should dispatch `window` `resize`).
-    pub(crate) fn update_visibility(&self, coarse_pointer: bool, keybar_visible: bool) -> bool {
+    /// `modality` and `keybar_suppressed` (`mr.keybar=never`). Returns `true` when `#field`
+    /// entered or left flex layout height (caller should dispatch `window` `resize`).
+    pub(crate) fn update_visibility(
+        &self,
+        modality: PointerModality,
+        keybar_suppressed: bool,
+    ) -> bool {
         let prev = self.presentation.get();
-        let next = self.mode.presentation(coarse_pointer, keybar_visible);
+        let next = self
+            .mode
+            .presentation_for_modality(modality, keybar_suppressed);
         self.presentation.set(next);
         let classes = self.container.class_list();
         match next {
             FieldPresentation::Hidden => {
+                self.cancel_composition_state();
                 self.wipe_secret();
                 self.blur_active();
                 let _ = classes.remove_1("mr-field-overlay");
@@ -258,6 +307,7 @@ impl TextField {
         let was_dom_focused = self.is_dom_focused();
         let classes = self.container.class_list();
         let Some(focus) = focus else {
+            self.cancel_composition_state();
             self.wipe_secret();
             if !self.textarea.value().is_empty() {
                 self.textarea.set_value("");
@@ -288,6 +338,9 @@ impl TextField {
 
         let target_changed =
             before.map(|b| (b.kind, b.label)) != Some((focus.kind(), focus.label()));
+        if target_changed {
+            self.cancel_composition_state();
+        }
 
         match attrs.element {
             FieldElement::SecretInput => {
@@ -306,10 +359,11 @@ impl TextField {
                 let _ = self.secret.remove_attribute("hidden");
                 self.secret.set_disabled(false);
 
-                if !self.composing.get()
-                    || target_changed
-                    || (force_sync && self.secret.value() != focus.text())
-                {
+                let text_diverged = force_sync && self.secret.value() != focus.text();
+                if text_diverged {
+                    self.cancel_composition_state();
+                }
+                if !self.composing.get() || target_changed || text_diverged {
                     self.composing.set(false);
                     sync_input_value(&self.secret, focus.text(), focus.cursor());
                 }
@@ -328,10 +382,11 @@ impl TextField {
                 let _ = self.textarea.remove_attribute("hidden");
                 self.textarea.set_disabled(false);
 
-                if !self.composing.get()
-                    || target_changed
-                    || (force_sync && self.textarea.value() != focus.text())
-                {
+                let text_diverged = force_sync && self.textarea.value() != focus.text();
+                if text_diverged {
+                    self.cancel_composition_state();
+                }
+                if !self.composing.get() || target_changed || text_diverged {
                     self.composing.set(false);
                     sync_textarea_value(&self.textarea, focus.text(), focus.cursor());
                 }
@@ -339,6 +394,7 @@ impl TextField {
         }
 
         if !focus.focused() {
+            self.cancel_composition_state();
             if was_dom_focused {
                 self.blur_active();
             }
@@ -366,6 +422,7 @@ impl TextField {
     /// Wipes any secret value, disables controls, and blurs on `Shell::stop`.
     pub(crate) fn clear_on_stop(&self) {
         self.composing.set(false);
+        self.cancel_composition_state();
         self.wipe_secret();
         self.textarea.set_disabled(true);
         self.secret.set_disabled(true);

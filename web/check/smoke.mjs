@@ -2316,7 +2316,7 @@ if (part("field")) {
   const overlayFont = (await phone.fieldState()).ta?.fontSize;
   if (line2Cell) {
     // 1. Tap on line 2 while #field-text is focused (pointer-events: auto -> native textarea hit-test).
-    await phone.click(line2Cell.x, line2Cell.y);
+    await phone.tap(line2Cell.x, line2Cell.y, 31);
     await sleep(100);
     overlaySel = await phone.eval("document.getElementById('field-text').selectionStart");
     // 2. Blur by tapping timeline (pointer-events: none), then tap exact same cell on #term
@@ -3013,6 +3013,158 @@ if (part("field")) {
     leftPass.activeId === "field-text",
     `loginRow=${loginKb.row}/${loginKb.rows}, compTop=${loginBoxBottom.compTop}, hasBottom=${loginBoxBottom.hasBottomBorder}, rectErr=(H:${homeErr.toFixed(1)},U:${userErr.toFixed(1)},P:${passErr.toFixed(1)}), pass=${onPass.activeId}/${passKb.paste?.label}, typedLen=${passTyped.sec?.valueLen}, leftLen=${leftPass.sec?.valueLen}`);
   await phone.close();
+
+  // --- Candidate 4 (web3-ime): Safari post-compositionend Enter guard, 1-tick re-read &
+  // cancellation, and hybrid pointerType modality ---
+  const imePage = await Page.open("ime-desktop", null, 1280, 800);
+  await imePage.navigate(pageUrl);
+  await imePage.eval("localStorage.setItem('mr.text_field', 'always')");
+  await imePage.navigate(demoUrl);
+  await imePage.waitText("3 Message", 5000);
+  await imePage.eval("document.getElementById('field-text').focus(); true");
+  await sleep(100);
+
+  // (a) Safari post-compositionend Enter guard (< 50 ms ignored, > 60 ms sends).
+  const earlyEnterPrevented = await imePage.eval(`(() => {
+    const ta = document.getElementById('field-text');
+    ta.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+    ta.value = 'safari-cjk';
+    ta.dispatchEvent(new CompositionEvent('compositionend', { data: 'safari-cjk', bubbles: true }));
+    const kd = new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, isComposing: false, cancelable: true, bubbles: true });
+    ta.dispatchEvent(kd);
+    return kd.defaultPrevented;
+  })()`);
+  await sleep(100);
+  const earlyNotSent = !(await imePage.text()).split("3 Message")[0].includes("safari-cjk");
+  const earlyVal = await imePage.eval("document.getElementById('field-text').value");
+  const lateEnterPrevented = await imePage.eval(`(() => {
+    const ta = document.getElementById('field-text');
+    const kd = new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, isComposing: false, cancelable: true, bubbles: true });
+    ta.dispatchEvent(kd);
+    return kd.defaultPrevented;
+  })()`);
+  await sleep(150);
+  const lateSent = (await imePage.text()).split("3 Message")[0].includes("safari-cjk");
+  const lateCleared = (await imePage.eval("document.getElementById('field-text').value")) === "";
+  ok("IME (a): Enter within 50 ms of compositionend is ignored without sending or newline; Enter after > 60 ms sends",
+    earlyEnterPrevented && earlyNotSent && earlyVal === "safari-cjk" &&
+    lateEnterPrevented && lateSent && lateCleared,
+    `earlyPrev=${earlyEnterPrevented}, earlyNotSent=${earlyNotSent}, val=${JSON.stringify(earlyVal)}, latePrev=${lateEnterPrevented}, lateSent=${lateSent}`);
+
+  // (d) 1-tick re-read after compositionend picks up late DOM updates; Send, Esc, and room
+  // change cancel the pending re-read so sent/discarded text is never resurrected.
+  await imePage.eval(`(() => {
+    const ta = document.getElementById('field-text');
+    ta.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+    ta.value = 'late-base';
+    ta.dispatchEvent(new CompositionEvent('compositionend', { data: 'late-base', bubbles: true }));
+    ta.value = 'ime-late-漢字';
+    return true;
+  })()`);
+  const latePickedUp = await imePage.waitFor((t) => /ime-late-漢\s*字/.test(t), "ime-late-漢字 in composer", 3000);
+  await imePage.key("c", "KeyC", 67, 2); // Ctrl-C clears draft before testing cancellations
+  await sleep(100);
+
+  // Send cancels pending re-read: mutate ta.value right after compositionend (before
+  // Submit) and verify Submit sends & clears it and the 1-tick re-read never brings it back.
+  const sendDiag = await imePage.eval(`(() => {
+    const ta = document.getElementById('field-text');
+    const sendBtn = document.getElementById('field-send');
+    ta.focus();
+    ta.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+    ta.value = 'send-clean';
+    ta.dispatchEvent(new CompositionEvent('compositionend', { data: 'send-clean', bubbles: true }));
+    ta.value = 'send-clean-late';
+    sendBtn.dispatchEvent(new PointerEvent('pointerdown', { pointerId: 1, pointerType: 'mouse', button: 0, bubbles: true, cancelable: true }));
+    return { valAfterSend: ta.value, active: document.activeElement?.id ?? '' };
+  })()`);
+  await sleep(150);
+  const sendText = await imePage.text();
+  const sendDelivered = sendText.split("3 Message")[0].includes("send-clean");
+  const sendNotResurrected = !sendText.split("3 Message")[1]?.includes("send-clean") &&
+    (await imePage.eval("document.getElementById('field-text').value")) === "";
+
+  // Esc cancels pending re-read when closing Command Palette (target changes back to Composer).
+  await imePage.key("p", "KeyP", 80, 2); // Ctrl-P opens Command palette
+  const escPalOpen = await imePage.waitText("Command palette", 3000);
+  await imePage.eval(`(() => {
+    const ta = document.getElementById('field-text');
+    ta.focus();
+    ta.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+    ta.value = 'esc-cmd';
+    ta.dispatchEvent(new CompositionEvent('compositionend', { data: 'esc-cmd', bubbles: true }));
+    ta.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, cancelable: true, bubbles: true }));
+    return true;
+  })()`);
+  const escClosed = await imePage.waitGone("Command palette", 3000);
+  await sleep(150);
+  const escGrid = await imePage.text();
+  const escNotResurrected = escPalOpen && escClosed && !escGrid.includes("esc-cmd") &&
+    (await imePage.eval("document.getElementById('field-text').value")) === "";
+
+  // Room change (#rust -> #design) cancels pending re-read before the 1-tick async wakeup runs.
+  const otherRoomPt = await imePage.find("design", 0, 35);
+  const roomDiag = await imePage.eval(`(() => {
+    const ta = document.getElementById('field-text');
+    ta.focus();
+    ta.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+    ta.value = 'room-draft';
+    ta.dispatchEvent(new CompositionEvent('compositionend', { data: 'room-draft', bubbles: true }));
+    const pt = ${JSON.stringify(otherRoomPt)};
+    if (pt) {
+      const term = document.getElementById('term');
+      term.dispatchEvent(new PointerEvent('pointerdown', { pointerId: 1, pointerType: 'mouse', button: 0, clientX: pt[0], clientY: pt[1], bubbles: true, cancelable: true }));
+      term.dispatchEvent(new PointerEvent('pointerup', { pointerId: 1, pointerType: 'mouse', button: 0, clientX: pt[0], clientY: pt[1], bubbles: true, cancelable: true }));
+    } else {
+      ta.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', code: 'ArrowDown', keyCode: 40, altKey: true, cancelable: true, bubbles: true }));
+    }
+    return { valAfterRoom: ta.value, activeAfterRoom: document.activeElement?.id ?? '' };
+  })()`);
+  await sleep(150);
+  const roomText = await imePage.text();
+  const roomSwitched = roomText.split("\n")[0]?.includes("#design") ?? false;
+  const roomNotResurrected = roomSwitched && !roomText.includes("room-draft") &&
+    (await imePage.eval("document.getElementById('field-text').value")) === "";
+  ok("IME (d): 1-tick post-compositionend re-read picks up late DOM value, and Send/Esc/room-change cancel it without resurrection",
+    latePickedUp && sendDelivered && sendNotResurrected && escNotResurrected && roomNotResurrected,
+    `late=${latePickedUp}, send=${sendDelivered}/${sendNotResurrected}(${JSON.stringify(sendDiag)}), esc=${escNotResurrected}, room=${roomSwitched}/${roomNotResurrected}(${JSON.stringify(roomDiag)})`);
+  await imePage.close();
+
+  // (b) Hybrid pointer modality on desktop (coarse === false, mr.text_field = auto):
+  // synthetic touch pointerdown activates #field overlay, and mouse pointerdown hides it again.
+  const hybrid = await Page.open("ime-hybrid", null, 1280, 800);
+  await hybrid.navigate(demoUrl);
+  await hybrid.waitText("3 Message", 5000);
+  const hybridCoarse = await hybrid.eval("window.matchMedia('(pointer: coarse)').matches");
+  const hybridBefore = await hybrid.fieldState();
+  const compPt = await hybrid.find("3 Message");
+  const geo = await hybrid.geometry();
+  const tapX = compPt ? compPt[0] : geo.term.left + geo.columns * 0.5 * geo.cellW;
+  const tapY = compPt ? compPt[1] + geo.cellH : geo.term.top + (geo.rows - 2.5) * geo.cellH;
+  await hybrid.eval(`(() => {
+    const term = document.getElementById('term');
+    term.dispatchEvent(new PointerEvent('pointerdown', { pointerId: 41, pointerType: 'touch', clientX: ${tapX}, clientY: ${tapY}, bubbles: true, cancelable: true }));
+    term.dispatchEvent(new PointerEvent('pointerup', { pointerId: 41, pointerType: 'touch', clientX: ${tapX}, clientY: ${tapY}, bubbles: true, cancelable: true }));
+    return true;
+  })()`);
+  await sleep(100);
+  const hybridTouch = await hybrid.fieldState();
+  await hybrid.eval(`(() => {
+    const target = document.activeElement?.id === 'field-text'
+      ? document.getElementById('field-text')
+      : document.getElementById('term');
+    target.dispatchEvent(new PointerEvent('pointerdown', { pointerId: 42, pointerType: 'mouse', button: 0, clientX: ${tapX}, clientY: ${tapY}, bubbles: true, cancelable: true }));
+    target.dispatchEvent(new PointerEvent('pointerup', { pointerId: 42, pointerType: 'mouse', button: 0, clientX: ${tapX}, clientY: ${tapY}, bubbles: true, cancelable: true }));
+    return true;
+  })()`);
+  await sleep(100);
+  const hybridMouse = await hybrid.fieldState();
+  ok("IME (b): hybrid pointerdown touch activates #field overlay on desktop and mouse hides it again",
+    hybridCoarse === false && hybridBefore.visible === false &&
+    hybridTouch.visible === true && hybridTouch.overlay === true && hybridTouch.activeId === "field-text" &&
+    hybridMouse.visible === false && hybridMouse.activeId !== "field-text",
+    `coarse=${hybridCoarse}, beforeVis=${hybridBefore.visible}, touch=${hybridTouch.visible}/${hybridTouch.overlay}/${hybridTouch.activeId}, mouse=${hybridMouse.visible}/${hybridMouse.activeId}`);
+  await hybrid.close();
 }
 
 // --- 2e. "Enter on phones" (D5) and OnePlus fixes (Task 178) ---

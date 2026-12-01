@@ -23,10 +23,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use matrix_rat_engine::engine::{
-    App, ColorScheme, Config, InputEvent, Instant, KeyEvent, KeyModifiers, MatrixEvent,
+    App, ColorScheme, Config, InputEvent, Instant, KeyCode, KeyEvent, KeyModifiers, MatrixEvent,
     MatrixHandle, MissedTickBehavior, MouseEvent, NothingHere, NotificationFailure,
     NotificationPermission, OsRequest, PageColors, Paths, Picked, Platform, ReadyNotices,
-    SecretStoreMode, Storage, StorageEstimate, TextKind, UpdateBanner, WorkerOptions,
+    SecretStoreMode, ShellCommand, Storage, StorageEstimate, TextKind, UpdateBanner, WorkerOptions,
     browser_login_offered, draw, interval, sleep_until, spawn_with,
 };
 use ratzilla::CellSized;
@@ -409,8 +409,9 @@ pub(crate) struct Shell {
     armed: Cell<Option<Instant>>,
     /// Visibility setting for the engine-drawn key bar (`auto`, `always`, `never`).
     keybar_mode: KeyBarMode,
-    /// Current primary pointer coarseness (`matchMedia("(pointer: coarse)")`).
-    coarse_pointer: Cell<bool>,
+    /// Primary pointer coarseness (`matchMedia("(pointer: coarse)")`) plus the most recent
+    /// observed `PointerEvent.pointerType` (`"touch"` vs `"mouse"`).
+    pointer_modality: Cell<field::PointerModality>,
     /// Hardware-keyboard observation state for coarse-pointer composer Enter handling.
     hardware_keyboard: Cell<field::HardwareKeyboard>,
     /// Whether this shell runs the `?demo` room instead of a real Matrix session.
@@ -429,6 +430,8 @@ pub(crate) struct Shell {
     notify_dom: RefCell<notify_dom::NotifyDom>,
     /// Last room ID observed open in the chat pane (for clearing room notifications).
     last_open_room: RefCell<Option<String>>,
+    /// Active room ID tracked across ticks/events so room switches cancel pending IME re-reads.
+    last_room_id: RefCell<Option<String>>,
     /// Native HTML text field (`#field-text`, `#field-secret`) and Send button (`#field-send`).
     field: field_dom::TextField,
     /// Browser picture avatar `<canvas>` overlay layer (`#avatars`).
@@ -545,12 +548,13 @@ impl Shell {
         }
 
         let coarse = dom::coarse_pointer();
+        let modality = field::PointerModality::new(coarse);
         let keybar_mode = KeyBarMode::parse(dom::local_get(keybar::STORAGE_KEY).as_deref());
         let bar_visible = keybar_mode.visible(coarse);
         app.set_coarse_pointer(coarse);
         app.set_key_bar(bar_visible);
         let field = field_dom::TextField::new().map_err(|kind| failed(kind, worker.as_ref()))?;
-        field.update_visibility(coarse, bar_visible);
+        field.update_visibility(modality, keybar_mode == KeyBarMode::Never);
         // Pin `body` to `visualViewport` and apply initial `--mr-font-size` BEFORE
         // `DomBackend::new_by_id("term")`, so ratzilla measures `#term` at the right
         // visual-viewport, font size, and text-field height on startup and on every resize
@@ -582,6 +586,7 @@ impl Shell {
             let m = dom::visual_viewport_metrics(&viewport);
             initial_hw.observe_viewport(m.width, m.height, m.scale);
         }
+        let initial_room_id = app.open_room_id().map(str::to_owned);
         let shell = Rc::new(Self {
             app: RefCell::new(app),
             terminal: RefCell::new(terminal),
@@ -599,7 +604,7 @@ impl Shell {
             default_colors: Cell::new(((255, 255, 255), (0, 0, 0))),
             armed: Cell::new(None),
             keybar_mode,
-            coarse_pointer: Cell::new(coarse),
+            pointer_modality: Cell::new(modality),
             hardware_keyboard: Cell::new(initial_hw),
             demo,
             closed: Cell::new(false),
@@ -609,6 +614,7 @@ impl Shell {
             notify: RefCell::new(DeliveryState::default()),
             notify_dom: RefCell::new(notify_dom::NotifyDom::default()),
             last_open_room: RefCell::new(None),
+            last_room_id: RefCell::new(initial_room_id),
             field,
             avatars: RefCell::new(avatars),
             pictures: RefCell::new(pictures),
@@ -932,7 +938,9 @@ impl Shell {
         if self.stopped() {
             return;
         }
-        self.coarse_pointer.set(coarse);
+        let mut modality = self.pointer_modality.get();
+        modality.on_coarse_media_change(coarse);
+        self.pointer_modality.set(modality);
         let bar_visible = self.keybar_mode.visible(coarse);
         let bar_changed = self.app.try_borrow_mut().is_ok_and(|mut app| {
             let before = app.key_bar_visible();
@@ -941,11 +949,43 @@ impl Shell {
             before != bar_visible
         });
         let was_overlay = self.field.is_overlay();
-        let field_layout_changed = self.field.update_visibility(coarse, bar_visible);
+        let field_layout_changed = self
+            .field
+            .update_visibility(modality, self.keybar_mode == KeyBarMode::Never);
         self.sync_field(GestureFocus::None, true);
+        if self.field.is_overlay() {
+            self.sync_overlay_rect();
+        }
         if field_layout_changed {
             dom::dispatch_resize();
         } else if bar_changed || was_overlay != self.field.is_overlay() {
+            self.ask_frame();
+        }
+    }
+
+    /// Updates hybrid-device pointer modality from `PointerEvent.pointerType` (`"touch"`
+    /// vs `"mouse"`), immediately switching `#field` between `Overlay` and `Hidden` (in
+    /// `FieldMode::Auto`) without touching the grid key bar.
+    pub(crate) fn observe_pointer_type(&self, pointer_type: &str) {
+        if self.stopped() {
+            return;
+        }
+        let mut modality = self.pointer_modality.get();
+        if !modality.observe_pointer_type(pointer_type) {
+            return;
+        }
+        self.pointer_modality.set(modality);
+        let was_overlay = self.field.is_overlay();
+        let field_layout_changed = self
+            .field
+            .update_visibility(modality, self.keybar_mode == KeyBarMode::Never);
+        self.sync_field(GestureFocus::None, true);
+        if self.field.is_overlay() {
+            self.sync_overlay_rect();
+        }
+        if field_layout_changed {
+            dom::dispatch_resize();
+        } else if was_overlay != self.field.is_overlay() {
             self.ask_frame();
         }
     }
@@ -1022,10 +1062,32 @@ impl Shell {
         self.hardware_keyboard.set(hw);
     }
 
+    pub(crate) fn on_composition_start(&self) {
+        if !self.stopped() {
+            self.field.on_composition_start();
+        }
+    }
+
+    pub(crate) fn on_composition_end(&self, now_ms: f64) -> u64 {
+        self.field.on_composition_end(now_ms)
+    }
+
+    pub(crate) fn take_composition_reread(&self, generation: u64) -> bool {
+        self.field.take_composition_reread(generation)
+    }
+
+    pub(crate) fn cancel_composition_state(&self) {
+        self.field.cancel_composition_state();
+    }
+
     /// Routes a `keydown` inside `#field-text` or `#field-secret` using the active text
-    /// kind, composition state, key-bar latch, pointer coarseness, and hardware-keyboard
-    /// tracker. Returns `(action, had_bar_modifier)`.
-    pub(crate) fn route_field_key(&self, down: &KeyDown<'_>) -> (FieldKeyAction, bool) {
+    /// kind, composition state, post-`compositionend` Enter guard, key-bar latch, effective
+    /// pointer modality, and hardware-keyboard tracker. Returns `(action, had_bar_modifier)`.
+    pub(crate) fn route_field_key(
+        &self,
+        down: &KeyDown<'_>,
+        now_ms: f64,
+    ) -> (FieldKeyAction, bool) {
         let mut latch = self.latch();
         let had_bar_modifier = latch.is_active();
         let kind = self.field.active_kind().unwrap_or(TextKind::Line);
@@ -1034,15 +1096,17 @@ impl Shell {
                 (app.completion_open(), app.phone_enter_sends())
             });
         let mut hw = self.hardware_keyboard.get();
-        let action = field::route_field_key_for(
+        let action = field::route_field_key_guarded(
             down,
             &mut latch,
             kind,
             self.field.is_composing(),
-            self.coarse_pointer.get(),
+            self.pointer_modality.get().effective_touch(),
             completion_open,
             &mut hw,
             phone_enter_sends,
+            self.field.composition_guard(),
+            now_ms,
         );
         self.hardware_keyboard.set(hw);
         self.set_latch(latch);
@@ -1066,7 +1130,7 @@ impl Shell {
                 (app.completion_open(), app.phone_enter_sends())
             });
         let phone = field::PhoneKeyboard {
-            coarse_pointer: self.coarse_pointer.get(),
+            coarse_pointer: self.pointer_modality.get().effective_touch(),
             hardware_active: self.hardware_keyboard.get().is_active(),
             enter_sends: phone_enter_sends,
         };
@@ -1279,6 +1343,7 @@ impl Shell {
                 )
             );
             if session_ended {
+                self.cancel_composition_state();
                 self.clear_badge();
                 notify_dom::clear_notice_key_cache();
                 if let Ok(mut pictures) = self.pictures.try_borrow_mut() {
@@ -1293,6 +1358,20 @@ impl Shell {
                 if let Ok(mut bitmaps) = self.bitmaps.try_borrow_mut() {
                     bitmaps.clear();
                 }
+            }
+            if matches!(
+                work,
+                Work::Input(
+                    InputEvent::Shell(ShellCommand::Submit | ShellCommand::SendComposer)
+                        | InputEvent::Key(KeyEvent {
+                            code: KeyCode::Esc | KeyCode::Enter,
+                            ..
+                        })
+                        | InputEvent::Paste(_)
+                        | InputEvent::FocusLost
+                )
+            ) {
+                self.cancel_composition_state();
             }
             let force_sync = !matches!(
                 work,
@@ -1310,7 +1389,7 @@ impl Shell {
                     | Work::FlushDraft
                     | Work::NudgeSync
             );
-            let effects = {
+            let (effects, room_changed) = {
                 let mut app = self.app.borrow_mut();
                 match work {
                     Work::Input(event) => {
@@ -1371,8 +1450,20 @@ impl Shell {
                     Work::FlushDraft => app.flush_draft(),
                     Work::NudgeSync => app.nudge_sync(),
                 }
-                self.take_effects(&mut app)
+                let room_changed = self.last_room_id.try_borrow_mut().is_ok_and(|mut prev| {
+                    let next_room = app.open_room_id();
+                    if prev.as_deref() != next_room {
+                        *prev = next_room.map(str::to_owned);
+                        true
+                    } else {
+                        false
+                    }
+                });
+                (self.take_effects(&mut app), room_changed)
             };
+            if room_changed {
+                self.cancel_composition_state();
+            }
             self.carry_out(effects);
             if logged_in && !self.storage_kept.replace(true) {
                 // A session is kept from here on: the browser is asked to keep it.

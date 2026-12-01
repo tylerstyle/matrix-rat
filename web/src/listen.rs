@@ -30,13 +30,14 @@ use crate::pointer::{self, PinchStart, PinchZoom, TouchEffect, TouchGesture, Whe
 use crate::shell::{Shell, Work};
 use crate::viewport;
 
-/// A mouse press on the grid, while it is held: the pointer, its button and the cell it
-/// was last at.
+/// A mouse press on the grid, while it is held: the pointer, its button, the cell it
+/// was last at, and whether a drag moved it to another cell.
 #[derive(Clone, Copy)]
 struct Press {
     pointer: i32,
     button: MouseButton,
     cell: (u16, u16),
+    moved: bool,
 }
 
 /// A mouse press held on `Ctrl` or `Alt` on the key bar: short release taps `Off <-> Latched`
@@ -436,6 +437,16 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
         shell.field().secret().clone().into(),
     ];
     for target in field_targets {
+        on(&target, "pointerdown", {
+            let shell = shell.clone();
+            move |event| {
+                if !shell.stopped()
+                    && let Some(event) = event.dyn_ref::<PointerEvent>()
+                {
+                    shell.observe_pointer_type(&event.pointer_type());
+                }
+            }
+        })?;
         on(&target, "beforeinput", {
             let shell = shell.clone();
             move |event| {
@@ -451,17 +462,25 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
         on(&target, "compositionstart", {
             let shell = shell.clone();
             move |_| {
-                if !shell.stopped() {
-                    shell.field().set_composing(true);
-                }
+                shell.on_composition_start();
             }
         })?;
         on(&target, "compositionend", {
             let shell = shell.clone();
             move |_| {
                 if !shell.stopped() {
-                    shell.field().set_composing(false);
+                    let generation = shell.on_composition_end(dom::now_ms());
                     field_input(&shell);
+                    let weak = Rc::downgrade(&shell);
+                    wasm_bindgen_futures::spawn_local(async move {
+                        matrix_rat_engine::engine::yield_turn().await;
+                        let Some(shell) = weak.upgrade() else {
+                            return;
+                        };
+                        if !shell.stopped() && shell.take_composition_reread(generation) {
+                            field_input(&shell);
+                        }
+                    });
                 }
             }
         })?;
@@ -478,6 +497,7 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
             let shell = shell.clone();
             move |_| {
                 if !shell.stopped() {
+                    shell.cancel_composition_state();
                     shell.field().set_overlay_focused(false);
                     shell.set_composer_selection(None);
                 }
@@ -699,6 +719,7 @@ fn field_send_down(shell: &Rc<Shell>, event: &PointerEvent) {
         Work::Input(InputEvent::Shell(ShellCommand::Submit)),
         GestureFocus::Preserve,
     );
+    shell.observe_pointer_type(&event.pointer_type());
 }
 
 /// Intercepts `beforeinput` on `#field-text` / `#field-secret` for step 14's latched
@@ -832,7 +853,7 @@ fn keydown(shell: &Rc<Shell>, event: &KeyboardEvent) {
         .as_ref()
         .is_some_and(|t| shell.field().is_field_target(t))
     {
-        let (action, had_bar_modifier) = shell.route_field_key(&down);
+        let (action, had_bar_modifier) = shell.route_field_key(&down, dom::now_ms());
         let key = match action {
             FieldKeyAction::Engine(key) => key,
             FieldKeyAction::Submit => {
@@ -842,6 +863,12 @@ fn keydown(shell: &Rc<Shell>, event: &KeyboardEvent) {
                     Work::Input(InputEvent::Shell(ShellCommand::Submit)),
                     GestureFocus::Preserve,
                 );
+                return;
+            }
+            FieldKeyAction::Ignore => {
+                // Safari's confirming Enter immediately after compositionend: neither send
+                // nor insert a stray newline.
+                event.prevent_default();
                 return;
             }
             FieldKeyAction::Native => return,
@@ -1005,6 +1032,7 @@ fn pointer_down(
         return;
     }
     shell.cancel_glide();
+    shell.observe_pointer_type(&event.pointer_type());
     if is_touch(event) {
         // One pointer at a time: ignore touch while a mouse drag or bar hold is active.
         if held.get().is_some() || bar_hold.get().is_some() {
@@ -1135,6 +1163,7 @@ fn pointer_down(
         pointer,
         button,
         cell,
+        moved: false,
     }));
     let gesture = if button == MouseButton::Left {
         GestureFocus::Gesture {
@@ -1210,7 +1239,11 @@ fn pointer_move(
     if cell == press.cell {
         return;
     }
-    held.set(Some(Press { cell, ..press }));
+    held.set(Some(Press {
+        cell,
+        moved: true,
+        ..press
+    }));
     shell.run(mouse(MouseEventKind::Drag(press.button), cell, event));
 }
 
@@ -1249,10 +1282,14 @@ fn pointer_up(
     if shell.stopped() {
         return;
     }
-    let cell = shell
-        .grid(term)
-        .and_then(|grid| grid.cell_near(event.client_x().into(), event.client_y().into()))
-        .unwrap_or(press.cell);
+    let cell = if press.moved {
+        shell
+            .grid(term)
+            .and_then(|grid| grid.cell_near(event.client_x().into(), event.client_y().into()))
+            .unwrap_or(press.cell)
+    } else {
+        press.cell
+    };
     shell.run(mouse(MouseEventKind::Up(press.button), cell, event));
 }
 

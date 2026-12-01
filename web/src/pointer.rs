@@ -1145,4 +1145,39 @@ mod tests {
         pinch.up(1);
         assert!(!pinch.blocks_single_touch());
     }
+
+    #[test]
+    fn touch_tap_locks_cell_at_pointerdown_even_if_grid_shrinks() {
+        let mut grid = Grid {
+            left: 0.0,
+            top: 0.0,
+            cell_width: 10.0,
+            cell_height: 20.0,
+            columns: 40,
+            rows: 30,
+        };
+        let mut touch = TouchGesture::default();
+        // Tap starts on row 25 (e.g. composer before soft keyboard rises).
+        let x = 155.0; // col 15
+        let y = 510.0; // row 25
+        let expected_cell = grid.cell_at(x, y).unwrap();
+        assert_eq!(expected_cell, (15, 25));
+
+        assert!(touch.down(1, x, y, 100.0, &grid).is_some());
+
+        // Soft keyboard rises before pointerup, shrinking the grid so row 25 is no longer
+        // inside it and (x, y) would map outside or to a different cell.
+        grid.rows = 15;
+        assert_eq!(grid.cell_at(x, y), None);
+
+        // Micro-jitter (< MOVE_TOLERANCE_PX) keeps tap pending and still emits the
+        // pointerdown cell on pointerup.
+        assert_eq!(touch.move_to(1, x + 2.0, y - 3.0, 115.0, &grid), None);
+        assert_eq!(
+            touch.up(1, 130.0),
+            Some(TouchEffect::Tap {
+                cell: expected_cell
+            })
+        );
+    }
 }
