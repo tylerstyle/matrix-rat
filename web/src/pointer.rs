@@ -815,6 +815,51 @@ struct ViewerPanTouch {
     panning: bool,
 }
 
+/// Viewer box geometry in CSS pixels plus the `1.0x` aspect-fitted picture dimensions
+/// inside it so pan clamping stops at the picture's actual edges instead of letting
+/// letterboxed images pan off-screen.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ViewerBox {
+    pub left: f64,
+    pub top: f64,
+    pub width: f64,
+    pub height: f64,
+    pub fit_width: f64,
+    pub fit_height: f64,
+}
+
+impl ViewerBox {
+    /// Creates a viewer box whose fitted image spans the full box (fallback before the
+    /// bitmap's dimensions are known).
+    pub fn from_rect(left: f64, top: f64, width: f64, height: f64) -> Self {
+        let width = width.max(1.0);
+        let height = height.max(1.0);
+        Self {
+            left,
+            top,
+            width,
+            height,
+            fit_width: width,
+            fit_height: height,
+        }
+    }
+
+    /// Computes the `1.0x` aspect-fitted image size inside `(self.width, self.height)` from
+    /// source pixel dimensions `(src_w, src_h)`.
+    pub fn with_image_size(mut self, src_w: u32, src_h: u32) -> Self {
+        if src_w > 0 && src_h > 0 {
+            let sw = f64::from(src_w);
+            let sh = f64::from(src_h);
+            let fit = (self.width / sw).min(self.height / sh);
+            if fit.is_finite() && fit > 0.0 {
+                self.fit_width = sw * fit;
+                self.fit_height = sh * fit;
+            }
+        }
+        self
+    }
+}
+
 /// Result of feeding a touch `pointermove` into [`ViewerZoom`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ViewerMove {
@@ -932,13 +977,7 @@ impl ViewerZoom {
     }
 
     /// Records a touch `pointerdown` while the picture viewer is open.
-    pub fn down(
-        &mut self,
-        pointer: i32,
-        x: f64,
-        y: f64,
-        _box_rect: (f64, f64, f64, f64),
-    ) -> PinchStart {
+    pub fn down(&mut self, pointer: i32, x: f64, y: f64, _box_rect: ViewerBox) -> PinchStart {
         if !x.is_finite() || !y.is_finite() {
             return PinchStart::None;
         }
@@ -986,13 +1025,7 @@ impl ViewerZoom {
     }
 
     /// Updates a touch pointer during `pointermove` while the picture viewer is open.
-    pub fn move_to(
-        &mut self,
-        pointer: i32,
-        x: f64,
-        y: f64,
-        box_rect: (f64, f64, f64, f64),
-    ) -> ViewerMove {
+    pub fn move_to(&mut self, pointer: i32, x: f64, y: f64, box_rect: ViewerBox) -> ViewerMove {
         if !x.is_finite() || !y.is_finite() {
             return ViewerMove::default();
         }
@@ -1114,7 +1147,7 @@ impl ViewerZoom {
         scale: f64,
         client_x: f64,
         client_y: f64,
-        box_rect: (f64, f64, f64, f64),
+        box_rect: ViewerBox,
     ) -> bool {
         if !scale.is_finite() || scale <= 0.0 {
             return false;
@@ -1122,12 +1155,12 @@ impl ViewerZoom {
         let cx = if client_x.is_finite() {
             client_x
         } else {
-            box_rect.0 + box_rect.2 * 0.5
+            box_rect.left + box_rect.width * 0.5
         };
         let cy = if client_y.is_finite() {
             client_y
         } else {
-            box_rect.1 + box_rect.3 * 0.5
+            box_rect.top + box_rect.height * 0.5
         };
         let anchor = *self.safari_anchor.get_or_insert(ViewerSafariAnchor {
             start_scale: self.scale,
@@ -1176,7 +1209,7 @@ impl ViewerZoom {
         ratio: f64,
         cur_mid_x: f64,
         cur_mid_y: f64,
-        box_rect: (f64, f64, f64, f64),
+        box_rect: ViewerBox,
     ) -> bool {
         if !ratio.is_finite() || ratio <= 0.0 {
             return false;
@@ -1191,8 +1224,8 @@ impl ViewerZoom {
             self.pan_y = 0.0;
             return changed;
         }
-        let box_cx = box_rect.0 + box_rect.2.max(0.0) * 0.5;
-        let box_cy = box_rect.1 + box_rect.3.max(0.0) * 0.5;
+        let box_cx = box_rect.left + box_rect.width.max(0.0) * 0.5;
+        let box_cy = box_rect.top + box_rect.height.max(0.0) * 0.5;
         let zoom_factor = raw_scale / start_scale.max(VIEWER_ZOOM_MIN);
         let next_pan_x = cur_mid_x - box_cx - (start_mid_x - box_cx - start_pan_x) * zoom_factor;
         let next_pan_y = cur_mid_y - box_cy - (start_mid_y - box_cy - start_pan_y) * zoom_factor;
@@ -1206,7 +1239,7 @@ impl ViewerZoom {
         changed
     }
 
-    fn apply_pan_delta(&mut self, dx: f64, dy: f64, box_rect: (f64, f64, f64, f64)) -> bool {
+    fn apply_pan_delta(&mut self, dx: f64, dy: f64, box_rect: ViewerBox) -> bool {
         let (nx, ny) = clamp_viewer_pan(self.pan_x + dx, self.pan_y + dy, self.scale, box_rect);
         let changed = (nx - self.pan_x).abs() > 1e-6 || (ny - self.pan_y).abs() > 1e-6;
         self.pan_x = nx;
@@ -1215,14 +1248,9 @@ impl ViewerZoom {
     }
 }
 
-fn clamp_viewer_pan(
-    pan_x: f64,
-    pan_y: f64,
-    scale: f64,
-    box_rect: (f64, f64, f64, f64),
-) -> (f64, f64) {
-    let max_x = (box_rect.2.max(0.0) * (scale - 1.0) * 0.5).max(0.0);
-    let max_y = (box_rect.3.max(0.0) * (scale - 1.0) * 0.5).max(0.0);
+fn clamp_viewer_pan(pan_x: f64, pan_y: f64, scale: f64, box_rect: ViewerBox) -> (f64, f64) {
+    let max_x = ((box_rect.fit_width.max(0.0) * scale - box_rect.width.max(0.0)) * 0.5).max(0.0);
+    let max_y = ((box_rect.fit_height.max(0.0) * scale - box_rect.height.max(0.0)) * 0.5).max(0.0);
     (pan_x.clamp(-max_x, max_x), pan_y.clamp(-max_y, max_y))
 }
 
@@ -1742,7 +1770,7 @@ mod tests {
     #[test]
     fn viewer_zoom_pinch_pan_bounds_snap_and_safari_gestures() {
         let mut vz = ViewerZoom::default();
-        let rect = (0.0, 20.0, 400.0, 600.0); // center (200, 320)
+        let rect = ViewerBox::from_rect(0.0, 20.0, 400.0, 600.0); // center (200, 320)
         assert!(!vz.is_zoomed());
         assert_eq!(vz.scale(), 1.0);
         assert_eq!(vz.pan_css(), (0.0, 0.0));
@@ -1859,5 +1887,35 @@ mod tests {
         assert!(!vz.blocks_single_touch());
         vz.reset();
         assert_eq!(vz.scale(), 1.0);
+
+        // Aspect-aware pan clamping: a wide 3:1 image (1200x400) inside a 400x600 portrait box
+        // fits at 400x(400/3). At 2.0x (zoom_h=266.67 < 600) vertical pan stays 0; at 5.0x
+        // (zoom_h=666.67) vertical pan clamps to (666.67 - 600) / 2 = 33.33, never off-screen.
+        let wide_box = ViewerBox::from_rect(0.0, 20.0, 400.0, 600.0).with_image_size(1200, 400);
+        vz.down(20, 150.0, 320.0, wide_box);
+        vz.down(21, 250.0, 320.0, wide_box);
+        vz.move_to(21, 350.0, 320.0, wide_box); // 2.0x
+        vz.up(20);
+        vz.up(21);
+        vz.down(22, 200.0, 320.0, wide_box);
+        vz.move_to(22, 900.0, 900.0, wide_box);
+        assert!((vz.pan_css().0 - 200.0).abs() < 1e-6);
+        assert!((vz.pan_css().1).abs() < 1e-6, "pan_y={}", vz.pan_css().1);
+        vz.up(22);
+
+        vz.down(23, 150.0, 320.0, wide_box);
+        vz.down(24, 250.0, 320.0, wide_box);
+        vz.move_to(24, 550.0, 320.0, wide_box); // >= 5.0x -> clamped 5.0x
+        vz.up(23);
+        vz.up(24);
+        vz.down(25, 200.0, 320.0, wide_box);
+        vz.move_to(25, 200.0, 900.0, wide_box);
+        let expected_max_y = (400.0 / 3.0 * 5.0 - 600.0) * 0.5;
+        assert!(
+            (vz.pan_css().1 - expected_max_y).abs() < 1e-6,
+            "pan_y={} expected={expected_max_y}",
+            vz.pan_css().1
+        );
+        vz.up(25);
     }
 }

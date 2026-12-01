@@ -233,11 +233,10 @@ pub fn viewer_zoomed_rects(
     let vis_box_w = (f64::from(w) * cw * dpr).max(1.0);
     let vis_box_h = (f64::from(h) * ch * dpr).max(1.0);
 
-    let max_src_w = f64::from(src_w) * s;
-    let max_src_h = f64::from(src_h) * s;
-    let cap = (max_src_w / vis_box_w)
-        .min(max_src_h / vis_box_h)
-        .min(VIEWER_MAX_BACKING / vis_box_w)
+    // Keep full device-pixel backing capped at VIEWER_MAX_BACKING (invariant to zoom
+    // scale so wide/tall images stay crisp on portrait/landscape viewports and pinching
+    // never reallocates the canvas backing store every frame).
+    let cap = (VIEWER_MAX_BACKING / vis_box_w)
         .min(VIEWER_MAX_BACKING / vis_box_h)
         .min(1.0);
     let canvas_w = (vis_box_w * cap).round().clamp(1.0, VIEWER_MAX_BACKING) as u32;
@@ -1065,6 +1064,39 @@ mod tests {
         assert!((panned.sy - 800.0).abs() < 1e-6, "{panned:?}");
         assert!((panned.sw - 800.0).abs() < 1e-6, "{panned:?}");
         assert!((panned.sh - 800.0).abs() < 1e-6, "{panned:?}");
+
+        // Wide 3:1 image (1200x400) inside a tall portrait phone box (1080x1920 dev px) keeps
+        // full device-pixel backing across zoom scales (never crushed by the short height axis
+        // and never reallocating backing dimensions as scale changes).
+        let phone = BackingScale::new(10.0, 20.0, 3.0);
+        let wide_15 = viewer_zoomed_rects(
+            1200,
+            400,
+            36,
+            32,
+            phone,
+            ViewerTransform {
+                scale: 1.5,
+                pan_x_css: 0.0,
+                pan_y_css: 0.0,
+            },
+        )
+        .unwrap();
+        let wide_30 = viewer_zoomed_rects(
+            1200,
+            400,
+            36,
+            32,
+            phone,
+            ViewerTransform {
+                scale: 3.0,
+                pan_x_css: 0.0,
+                pan_y_css: 0.0,
+            },
+        )
+        .unwrap();
+        assert_eq!((wide_15.canvas_w, wide_15.canvas_h), (1080, 1920));
+        assert_eq!((wide_30.canvas_w, wide_30.canvas_h), (1080, 1920));
 
         // Transform change repaints ONLY viewer slot without touching inline slots.
         let mut slots = PictureSlots::default();

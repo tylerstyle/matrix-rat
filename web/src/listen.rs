@@ -439,8 +439,13 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
                 return;
             };
             let count = touch_ev.touches().length();
-            if count == 1 && pinch.borrow().blocks_single_touch() {
-                pinch.borrow_mut().clear();
+            if count == 1 {
+                if pinch.borrow().blocks_single_touch() {
+                    pinch.borrow_mut().clear();
+                }
+                if shell.viewer_blocks_single_touch() {
+                    shell.viewer_clear_gesture();
+                }
             }
             if count >= 2 {
                 shell.cancel_glide();

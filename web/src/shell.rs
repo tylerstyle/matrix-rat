@@ -854,19 +854,14 @@ impl Shell {
             .map_or(self.viewer_open.get(), |app| app.viewer_open())
     }
 
-    /// CSS pixel rectangle `(left, top, width, height)` of the active viewer picture box,
+    /// CSS pixel geometry and aspect-fitted `1.0x` picture size of the active viewer box,
     /// falling back to `#term`'s rectangle when no placement is drawn yet.
-    pub(crate) fn viewer_box_css_rect(&self) -> (f64, f64, f64, f64) {
+    pub(crate) fn viewer_box(&self) -> pointer::ViewerBox {
         let Some(term) = dom::element("term") else {
-            return (0.0, 0.0, 1.0, 1.0);
+            return pointer::ViewerBox::from_rect(0.0, 0.0, 1.0, 1.0);
         };
         let tr = term.get_bounding_client_rect();
-        let fallback = (
-            tr.left(),
-            tr.top(),
-            tr.width().max(1.0),
-            tr.height().max(1.0),
-        );
+        let fallback = pointer::ViewerBox::from_rect(tr.left(), tr.top(), tr.width(), tr.height());
         let Some((cw, ch)) = self.cell_metrics.get() else {
             return fallback;
         };
@@ -880,12 +875,17 @@ impl Shell {
         else {
             return fallback;
         };
-        (
+        let vbox = pointer::ViewerBox::from_rect(
             tr.left() + f64::from(vp.x) * f64::from(cw),
             tr.top() + f64::from(vp.y) * f64::from(ch),
-            (f64::from(vp.width) * f64::from(cw)).max(1.0),
-            (f64::from(vp.height) * f64::from(ch)).max(1.0),
-        )
+            f64::from(vp.width) * f64::from(cw),
+            f64::from(vp.height) * f64::from(ch),
+        );
+        if let Some((src_w, src_h)) = app.picture_bitmap_size(vp.id) {
+            vbox.with_image_size(src_w, src_h)
+        } else {
+            vbox
+        }
     }
 
     pub(crate) fn viewer_blocks_single_touch(&self) -> bool {
@@ -913,20 +913,20 @@ impl Shell {
     }
 
     pub(crate) fn viewer_pointer_down(&self, pointer: i32, x: f64, y: f64) -> pointer::PinchStart {
-        let rect = self.viewer_box_css_rect();
+        let vbox = self.viewer_box();
         self.viewer_zoom
             .try_borrow_mut()
             .map_or(pointer::PinchStart::None, |mut vz| {
-                vz.down(pointer, x, y, rect)
+                vz.down(pointer, x, y, vbox)
             })
     }
 
     /// Feeds a touch `pointermove` into [`Self::viewer_zoom`], repainting the viewer canvas
     /// immediately on transform change. Returns `(started_pan, blocks_single_touch)`.
     pub(crate) fn viewer_pointer_move(&self, pointer: i32, x: f64, y: f64) -> (bool, bool) {
-        let rect = self.viewer_box_css_rect();
+        let vbox = self.viewer_box();
         let (mv, blocked) = match self.viewer_zoom.try_borrow_mut() {
-            Ok(mut vz) => (vz.move_to(pointer, x, y, rect), vz.blocks_single_touch()),
+            Ok(mut vz) => (vz.move_to(pointer, x, y, vbox), vz.blocks_single_touch()),
             Err(_) => return (false, false),
         };
         if mv.changed {
@@ -948,11 +948,11 @@ impl Shell {
     }
 
     pub(crate) fn viewer_gesture_change(&self, scale: f64, client_x: f64, client_y: f64) {
-        let rect = self.viewer_box_css_rect();
+        let vbox = self.viewer_box();
         let changed = self
             .viewer_zoom
             .try_borrow_mut()
-            .is_ok_and(|mut vz| vz.feed_scale(scale, client_x, client_y, rect));
+            .is_ok_and(|mut vz| vz.feed_scale(scale, client_x, client_y, vbox));
         if changed {
             self.repaint_viewer_only();
         }
