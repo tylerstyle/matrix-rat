@@ -76,6 +76,7 @@ fn snapshot_of(event: &MatrixEvent) -> Option<Snapshot<'_>> {
         | MatrixEvent::ActionFailed(_)
         | MatrixEvent::Error(_)
         | MatrixEvent::Image { .. }
+        | MatrixEvent::ImageBytes { .. }
         | MatrixEvent::Security(_)
         | MatrixEvent::Verification(_)
         | MatrixEvent::CrossSigningSetUp(_)

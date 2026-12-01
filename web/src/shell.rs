@@ -278,8 +278,8 @@ use crate::keys::KeyDown;
 use crate::notify::{DeliveryState, FallbackNote, NoticeClick};
 use crate::storage::{BrowserStorage, LocalStore, MemoryStore};
 use crate::{
-    avatars_dom, dom, field_dom, files_dom, listen, notify_dom, page, pointer, service_worker,
-    viewport,
+    avatars_dom, bitmaps, dom, field_dom, files_dom, listen, notify_dom, page, pointer,
+    service_worker, viewport,
 };
 
 /// The module stopped: a panic ran its hook (the module runs no more after it, but a
@@ -328,6 +328,16 @@ pub(crate) enum Work {
     NotificationFailed(NotificationFailure),
     /// The browser service worker's update prompt changed.
     UpdateBanner(UpdateBanner),
+    /// A browser `createImageBitmap` decode completed (`OsRequest::DecodeImage`).
+    BrowserImageDecoded {
+        id: u64,
+        result: Result<(u32, u32), String>,
+    },
+    /// Small RGBA pixels sampled from a browser `ImageBitmap` (`OsRequest::SampleBitmapRgba`).
+    BrowserImageRgba {
+        id: u64,
+        sampled: Option<(u32, u32, Vec<u8>)>,
+    },
 }
 
 /// What the app asked for during a piece of work, carried out once it is no longer
@@ -415,6 +425,10 @@ pub(crate) struct Shell {
     field: field_dom::TextField,
     /// Browser picture avatar `<canvas>` overlay layer (`#avatars`).
     avatars: RefCell<avatars_dom::AvatarLayer>,
+    /// Decoded `ImageBitmap` store for browser message pictures (`OsRequest::DecodeImage`).
+    bitmaps: RefCell<bitmaps::BitmapStore>,
+    /// Bounded concurrent `createImageBitmap` queue (max 2 concurrent decodes).
+    decode_queue: RefCell<bitmaps::DecodeQueue>,
     /// `matchMedia("(resolution: <dpr>dppx)")` watcher for DPR-only changes.
     dpr_watch: listen::DprWatch,
 }
@@ -563,6 +577,8 @@ impl Shell {
             last_open_room: RefCell::new(None),
             field,
             avatars: RefCell::new(avatars),
+            bitmaps: RefCell::new(bitmaps::BitmapStore::default()),
+            decode_queue: RefCell::new(bitmaps::DecodeQueue::default()),
             dpr_watch: listen::DprWatch::default(),
         });
         shell.sync_theme();
@@ -1121,6 +1137,12 @@ impl Shell {
             );
             if session_ended {
                 notify_dom::clear_notice_key_cache();
+                if let Ok(mut queue) = self.decode_queue.try_borrow_mut() {
+                    queue.clear();
+                }
+                if let Ok(mut bitmaps) = self.bitmaps.try_borrow_mut() {
+                    bitmaps.clear();
+                }
             }
             let force_sync = !matches!(
                 work,
@@ -1132,6 +1154,8 @@ impl Shell {
                     | Work::Scheme(_)
                     | Work::StorageEstimate { .. }
                     | Work::UpdateBanner(_)
+                    | Work::BrowserImageDecoded { .. }
+                    | Work::BrowserImageRgba { .. }
             );
             let effects = {
                 let mut app = self.app.borrow_mut();
@@ -1181,6 +1205,13 @@ impl Shell {
                         app.on_notification_failed(failure);
                     }
                     Work::UpdateBanner(banner) => app.set_update_banner(banner),
+                    Work::BrowserImageDecoded { id, result } => {
+                        app.on_browser_image_decoded(id, result);
+                    }
+                    Work::BrowserImageRgba { id, sampled } => match sampled {
+                        Some((w, h, rgba)) => app.on_browser_image_rgba(id, w, h, rgba),
+                        None => app.on_browser_image_rgba(id, 0, 0, Vec::new()),
+                    },
                 }
                 Effects::take(&mut app)
             };
@@ -1412,6 +1443,35 @@ impl Shell {
                         },
                     );
                 }
+                OsRequest::DecodeImage {
+                    id,
+                    bytes,
+                    mime,
+                    target,
+                } => {
+                    if let Ok(mut queue) = self.decode_queue.try_borrow_mut() {
+                        queue.enqueue(bitmaps::DecodeJob {
+                            id,
+                            bytes,
+                            mime,
+                            target,
+                        });
+                    }
+                    self.pump_decode_queue();
+                }
+                OsRequest::SampleBitmapRgba { id, max } => {
+                    let sampled = self
+                        .bitmaps
+                        .try_borrow_mut()
+                        .ok()
+                        .and_then(|mut store| store.sample_rgba(id, max));
+                    self.run(Work::BrowserImageRgba { id, sampled });
+                }
+                OsRequest::ReleaseImages(ids) => {
+                    if let Ok(mut store) = self.bitmaps.try_borrow_mut() {
+                        store.release(&ids);
+                    }
+                }
             }
         }
         if let Some(ready) = effects.notices {
@@ -1492,6 +1552,81 @@ impl Shell {
         }
     }
 
+    fn pump_decode_queue(self: &Rc<Self>) {
+        loop {
+            if self.stopped() {
+                return;
+            }
+            let next = self
+                .decode_queue
+                .try_borrow_mut()
+                .ok()
+                .and_then(|mut q| q.pop_ready());
+            let Some((generation, job)) = next else {
+                return;
+            };
+            let weak = Rc::downgrade(self);
+            wasm_bindgen_futures::spawn_local(async move {
+                matrix_rat_engine::engine::yield_turn().await;
+                let Some(shell) = weak.upgrade() else {
+                    return;
+                };
+                let stale = shell.stopped()
+                    || shell
+                        .decode_queue
+                        .try_borrow()
+                        .is_ok_and(|q| q.generation() != generation);
+                if stale {
+                    if let Ok(mut q) = shell.decode_queue.try_borrow_mut() {
+                        q.finish_one();
+                    }
+                    shell.pump_decode_queue();
+                    return;
+                }
+                let id = job.id;
+                let decoded = bitmaps::decode_bitmap(job.bytes, job.mime, job.target).await;
+                let result = if let Some(shell) = weak.upgrade() {
+                    let stale = shell.stopped()
+                        || shell
+                            .decode_queue
+                            .try_borrow()
+                            .is_ok_and(|q| q.generation() != generation);
+                    match decoded {
+                        Ok(bitmap) if stale => {
+                            bitmap.close();
+                            None
+                        }
+                        Ok(bitmap) => {
+                            let size = (bitmap.width(), bitmap.height());
+                            if let Ok(mut store) = shell.bitmaps.try_borrow_mut() {
+                                store.insert(id, bitmap);
+                            } else {
+                                bitmap.close();
+                            }
+                            Some(Ok(size))
+                        }
+                        Err(_) if stale => None,
+                        Err(reason) => Some(Err(reason)),
+                    }
+                } else {
+                    if let Ok(bitmap) = decoded {
+                        bitmap.close();
+                    }
+                    None
+                };
+                if let Some(shell) = weak.upgrade() {
+                    if let Ok(mut q) = shell.decode_queue.try_borrow_mut() {
+                        q.finish_one();
+                    }
+                    if let Some(result) = result {
+                        shell.run(Work::BrowserImageDecoded { id, result });
+                    }
+                    shell.pump_decode_queue();
+                }
+            });
+        }
+    }
+
     fn stop(&self, text: &str) {
         if self.closed.replace(true) {
             return;
@@ -1507,6 +1642,12 @@ impl Shell {
         notify_dom::clear_notice_key_cache();
         if let Ok(mut avatars) = self.avatars.try_borrow_mut() {
             avatars.clear();
+        }
+        if let Ok(mut queue) = self.decode_queue.try_borrow_mut() {
+            queue.clear();
+        }
+        if let Ok(mut bitmaps) = self.bitmaps.try_borrow_mut() {
+            bitmaps.clear();
         }
         self.field.clear_on_stop();
         if let Ok(mut app) = self.app.try_borrow_mut() {

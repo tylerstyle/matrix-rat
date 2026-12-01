@@ -11,7 +11,7 @@
 // to the dev homeserver at its own origin (`trunk serve`, web/Trunk.toml), on whose
 // test account it logs in.
 
-import { createHash } from "node:crypto";
+import { createCipheriv, createHash, randomBytes } from "node:crypto";
 import { existsSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { deflateSync } from "node:zlib";
@@ -253,7 +253,7 @@ async function evalInWorker(browserContextId, urlPrefix, expression) {
 const versionStates = new Map();
 const workerLog = [];
 // SMOKE_ONLY=<part>: only that part (plain, leftovers, demo, touch, keybar, viewport,
-// field, kb, doctor, framed, scheme, session, leftovers-live, avatars, links, files, worker).
+// field, kb, doctor, framed, scheme, session, leftovers-live, avatars, decode, links, files, worker).
 const only = process.env.SMOKE_ONLY || null;
 const part = (name) => !only || only === name;
 function send(method, params = {}, sessionId) {
@@ -7386,6 +7386,542 @@ if (sessionUrl && part("avatars")) {
   }
 } else if (part("avatars")) {
   info("the avatars check (part 5a-2) needs a session page URL: skipped");
+}
+
+// --- 5a-3. Browser createImageBitmap decode + header guard (Step 6): live homeserver ---
+
+if (sessionUrl && part("decode")) {
+  const homeserver = new URL(sessionUrl).origin;
+  const crcTable = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+    crcTable[n] = c >>> 0;
+  }
+  const crc32 = (buf) => {
+    let c = 0xffffffff;
+    for (const b of buf) c = crcTable[(c ^ b) & 0xff] ^ (c >>> 8);
+    return (c ^ 0xffffffff) >>> 0;
+  };
+  const pngChunk = (type, data) => {
+    const t = Buffer.from(type, "ascii");
+    const len = Buffer.alloc(4);
+    len.writeUInt32BE(data.length, 0);
+    const body = Buffer.concat([t, data]);
+    const crc = Buffer.alloc(4);
+    crc.writeUInt32BE(crc32(body), 0);
+    return Buffer.concat([len, body, crc]);
+  };
+  const makePng = (w, h, fill, border = fill) => {
+    const raw = Buffer.alloc((w * 4 + 1) * h);
+    for (let y = 0; y < h; y++) {
+      const row = y * (w * 4 + 1);
+      raw[row] = 0;
+      for (let x = 0; x < w; x++) {
+        const edge = x < 4 || y < 4 || x >= w - 4 || y >= h - 4;
+        const [r, g, b, a] = edge ? border : fill;
+        const p = row + 1 + x * 4;
+        raw[p] = r; raw[p + 1] = g; raw[p + 2] = b; raw[p + 3] = a;
+      }
+    }
+    const ihdr = Buffer.alloc(13);
+    ihdr.writeUInt32BE(w, 0);
+    ihdr.writeUInt32BE(h, 4);
+    ihdr[8] = 8; ihdr[9] = 6;
+    return Buffer.concat([
+      Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+      pngChunk("IHDR", ihdr),
+      pngChunk("IDAT", deflateSync(raw)),
+      pngChunk("IEND", Buffer.alloc(0)),
+    ]);
+  };
+  const makeBombPng = (w, h) => {
+    const ihdr = Buffer.alloc(13);
+    ihdr.writeUInt32BE(w, 0);
+    ihdr.writeUInt32BE(h, 4);
+    ihdr[8] = 8; ihdr[9] = 6;
+    return Buffer.concat([
+      Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+      pngChunk("IHDR", ihdr),
+      pngChunk("IDAT", deflateSync(Buffer.from([0, 0, 0, 0, 0]))),
+      pngChunk("IEND", Buffer.alloc(0)),
+    ]);
+  };
+  const makeBombJpeg = (w, h) => Buffer.from([
+    0xff, 0xd8, 0xff, 0xc0, 0x00, 0x0b, 0x08,
+    (h >> 8) & 0xff, h & 0xff, (w >> 8) & 0xff, w & 0xff,
+    0x01, 0x01, 0x11, 0x00, 0xff, 0xd9,
+  ]);
+  const makeGif = (w, h, [r, g, b]) => {
+    // Valid GIF89a with 2-color table and uncompressed 3-bit LZW codes (clear=4, pix=1, eoi=5).
+    const hdr = Buffer.alloc(19);
+    hdr.write("GIF89a", 0, "ascii");
+    hdr.writeUInt16LE(w, 6);
+    hdr.writeUInt16LE(h, 8);
+    hdr[10] = 0x80; // global color table, 2 entries
+    hdr[13] = 0; hdr[14] = 0; hdr[15] = 0;
+    hdr[16] = r; hdr[17] = g; hdr[18] = b;
+    const imgDesc = Buffer.alloc(11);
+    imgDesc[0] = 0x2c;
+    imgDesc.writeUInt16LE(w, 5);
+    imgDesc.writeUInt16LE(h, 7);
+    imgDesc[10] = 0x02; // LZW minimum code size = 2 (codes are 3 bits until clear)
+    // Pack 3-bit codes into bytes: start with clear(4), emit pixels (1) with periodic clear(4) every 3 pixels, end with eoi(5).
+    let bitBuf = 0;
+    let bitCnt = 0;
+    const stream = [];
+    const emit = (code) => {
+      bitBuf |= (code & 0x7) << bitCnt;
+      bitCnt += 3;
+      while (bitCnt >= 8) {
+        stream.push(bitBuf & 0xff);
+        bitBuf >>= 8;
+        bitCnt -= 8;
+      }
+    };
+    emit(4);
+    for (let i = 0; i < w * h; i++) {
+      emit(1);
+      // After clear(4), code 6 is added on pixel 2 and code 7 on pixel 3, which bumps LZW
+      // width from 3 bits to 4 bits; clear after every 2 pixels so codes stay 3-bit.
+      if ((i + 1) % 2 === 0) emit(4);
+    }
+    emit(5);
+    if (bitCnt > 0) stream.push(bitBuf & 0xff);
+    const subBlocks = [];
+    for (let off = 0; off < stream.length; off += 255) {
+      const slice = stream.slice(off, off + 255);
+      subBlocks.push(Buffer.from([slice.length]), Buffer.from(slice));
+    }
+    return Buffer.concat([hdr, imgDesc, ...subBlocks, Buffer.from([0x00, 0x3b])]);
+  };
+  const b64url = (buf) => buf.toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  const b64std = (buf) => buf.toString("base64").replace(/=+$/, "");
+  const cs = async (method, path, token, body, contentType = "application/json") => {
+    const headers = {};
+    if (token) headers.Authorization = `Bearer ${token}`;
+    if (body !== undefined) headers["Content-Type"] = contentType;
+    const res = await fetch(`${homeserver}${path}`, {
+      method,
+      headers,
+      body: body === undefined ? undefined : (Buffer.isBuffer(body) ? body : JSON.stringify(body)),
+    });
+    const json = await res.json().catch(() => null);
+    return { ok: res.ok, status: res.status, json };
+  };
+  const csLogin = async (user, password) => {
+    secret(password);
+    const r = await cs("POST", "/_matrix/client/v3/login", null, {
+      type: "m.login.password",
+      identifier: { type: "m.id.user", user },
+      password,
+      initial_device_display_name: "smoke decode setup",
+    });
+    if (r.json?.access_token) secret(r.json.access_token);
+    if (r.json?.device_id) secrets.push(r.json.device_id);
+    return r.json;
+  };
+  const csUploadEncrypted = async (token, name, plain) => {
+    const keyBytes = randomBytes(32);
+    const ivBytes = Buffer.concat([randomBytes(8), Buffer.alloc(8)]);
+    const cipher = createCipheriv("aes-256-ctr", keyBytes, ivBytes);
+    const ciphertext = Buffer.concat([cipher.update(plain), cipher.final()]);
+    const sha256 = createHash("sha256").update(ciphertext).digest();
+    const r = await cs(
+      "POST",
+      `/_matrix/media/v3/upload?filename=${encodeURIComponent(name)}`,
+      token,
+      ciphertext,
+      "application/octet-stream",
+    );
+    return {
+      url: r.json?.content_uri,
+      key: { kty: "oct", key_ops: ["encrypt", "decrypt"], alg: "A256CTR", k: b64url(keyBytes), ext: true },
+      iv: b64std(ivBytes),
+      hashes: { sha256: b64std(sha256) },
+      v: "v2",
+    };
+  };
+  const csUploadPlain = async (token, name, bytes, mime) => {
+    const r = await cs(
+      "POST",
+      `/_matrix/media/v3/upload?filename=${encodeURIComponent(name)}`,
+      token,
+      bytes,
+      mime,
+    );
+    return r.json?.content_uri ?? null;
+  };
+
+  let bobAuth = null;
+  const createdRooms = [];
+  const decPage = await Page.open("decode", sessionUrl, 1280, 800, "dark");
+
+  try {
+    // Generate real JPEG (240x80, left=red right=blue) and WebP (100x60) via Chromium's canvas.
+    const encodedFixtures = await decPage.eval(`(async () => {
+      const toBytes = (canvas, mime) => new Promise((resolve) => {
+        canvas.toBlob(async (blob) => {
+          const buf = new Uint8Array(await blob.arrayBuffer());
+          let bin = "";
+          for (let i = 0; i < buf.length; i++) bin += String.fromCharCode(buf[i]);
+          resolve(btoa(bin));
+        }, mime, 0.95);
+      });
+      const jc = document.createElement("canvas");
+      jc.width = 240; jc.height = 80;
+      const jctx = jc.getContext("2d");
+      jctx.fillStyle = "rgb(230, 30, 30)";
+      jctx.fillRect(0, 0, 120, 80);
+      jctx.fillStyle = "rgb(30, 60, 230)";
+      jctx.fillRect(120, 0, 120, 80);
+      const jpgB64 = await toBytes(jc, "image/jpeg");
+      jc.width = 0; jc.height = 0;
+
+      const wc = document.createElement("canvas");
+      wc.width = 100; wc.height = 60;
+      const wctx = wc.getContext("2d");
+      wctx.fillStyle = "rgb(40, 200, 120)";
+      wctx.fillRect(0, 0, 100, 60);
+      const webpB64 = await toBytes(wc, "image/webp");
+      wc.width = 0; wc.height = 0;
+      return { jpgB64, webpB64 };
+    })()`);
+    const rawJpg = Buffer.from(encodedFixtures.jpgB64, "base64");
+    const exifApp1 = Buffer.from([
+      0xff, 0xe1, 0x00, 0x22,
+      0x45, 0x78, 0x69, 0x66, 0x00, 0x00,
+      0x4d, 0x4d, 0x00, 0x2a,
+      0x00, 0x00, 0x00, 0x08,
+      0x00, 0x01,
+      0x01, 0x12, 0x00, 0x03, 0x00, 0x00, 0x00, 0x01, 0x00, 0x06, 0x00, 0x00,
+      0x00, 0x00, 0x00, 0x00,
+    ]);
+    const exifJpg = Buffer.concat([rawJpg.subarray(0, 2), exifApp1, rawJpg.subarray(2)]);
+    const webpBuf = Buffer.from(encodedFixtures.webpB64, "base64");
+    const pngBuf = makePng(120, 80, [224, 132, 48, 255], [48, 64, 128, 255]);
+    const gifBuf = makeGif(120, 80, [180, 90, 220]);
+    const bombPng = makeBombPng(30000, 30000);
+    const bombJpg = makeBombJpeg(30000, 30000);
+    const corruptBuf = Buffer.from("not a real image at all -- corrupt payload");
+
+    bobAuth = await csLogin("bob", "bobpass");
+    const bobToken = bobAuth?.access_token;
+    const bobId = bobAuth?.user_id;
+    if (bobId) secrets.push(bobId);
+
+    // Room 1: Valid PNG (plain), WebP (encrypted), GIF (encrypted).
+    const rValid = await cs("POST", "/_matrix/client/v3/createRoom", bobToken, {
+      name: "Decode Formats Room",
+      preset: "private_chat",
+    });
+    const validRoomId = rValid.json?.room_id;
+    if (validRoomId) {
+      createdRooms.push(validRoomId);
+      const pngMxc = await csUploadPlain(bobToken, "sample.png", pngBuf, "image/png");
+      const webpFile = await csUploadEncrypted(bobToken, "sample.webp", webpBuf);
+      const gifFile = await csUploadEncrypted(bobToken, "sample.gif", gifBuf);
+      await cs("PUT", `/_matrix/client/v3/rooms/${encodeURIComponent(validRoomId)}/send/m.room.message/dec-png`, bobToken, {
+        msgtype: "m.image", body: "sample.png", url: pngMxc, info: { mimetype: "image/png", w: 120, h: 80, size: pngBuf.length },
+      });
+      await cs("PUT", `/_matrix/client/v3/rooms/${encodeURIComponent(validRoomId)}/send/m.room.message/dec-webp`, bobToken, {
+        msgtype: "m.image", body: "sample.webp", file: webpFile, info: { mimetype: "image/webp", w: 100, h: 60, size: webpBuf.length },
+      });
+      await cs("PUT", `/_matrix/client/v3/rooms/${encodeURIComponent(validRoomId)}/send/m.room.message/dec-gif`, bobToken, {
+        msgtype: "m.image", body: "sample.gif", file: gifFile, info: { mimetype: "image/gif", w: 120, h: 80, size: gifBuf.length },
+      });
+    }
+
+    // Room 2: EXIF-rotated JPEG (240x80 raw + Rotate90 -> 80x240 portrait, NO w/h in info).
+    const rExif = await cs("POST", "/_matrix/client/v3/createRoom", bobToken, {
+      name: "Decode EXIF Room",
+      preset: "private_chat",
+    });
+    const exifRoomId = rExif.json?.room_id;
+    if (exifRoomId) {
+      createdRooms.push(exifRoomId);
+      const exifFile = await csUploadEncrypted(bobToken, "exif-portrait.jpg", exifJpg);
+      await cs("PUT", `/_matrix/client/v3/rooms/${encodeURIComponent(exifRoomId)}/send/m.room.message/dec-exif`, bobToken, {
+        msgtype: "m.image", body: "exif-portrait.jpg", file: exifFile, info: { mimetype: "image/jpeg", size: exifJpg.length },
+      });
+    }
+
+    // Room 3: Corrupt bytes, 30000x30000 PNG, 30000x30000 JPEG.
+    const rRefuse = await cs("POST", "/_matrix/client/v3/createRoom", bobToken, {
+      name: "Decode Refusal Room",
+      preset: "private_chat",
+    });
+    const refuseRoomId = rRefuse.json?.room_id;
+    if (refuseRoomId) {
+      createdRooms.push(refuseRoomId);
+      const bombPngFile = await csUploadEncrypted(bobToken, "bomb.png", bombPng);
+      const bombJpgFile = await csUploadEncrypted(bobToken, "bomb.jpg", bombJpg);
+      const corruptFile = await csUploadEncrypted(bobToken, "corrupt.png", corruptBuf);
+      await cs("PUT", `/_matrix/client/v3/rooms/${encodeURIComponent(refuseRoomId)}/send/m.room.message/dec-bomb-png`, bobToken, {
+        msgtype: "m.image", body: "bomb.png", file: bombPngFile, info: { mimetype: "image/png", size: bombPng.length },
+      });
+      await cs("PUT", `/_matrix/client/v3/rooms/${encodeURIComponent(refuseRoomId)}/send/m.room.message/dec-bomb-jpg`, bobToken, {
+        msgtype: "m.image", body: "bomb.jpg", file: bombJpgFile, info: { mimetype: "image/jpeg", size: bombJpg.length },
+      });
+      await cs("PUT", `/_matrix/client/v3/rooms/${encodeURIComponent(refuseRoomId)}/send/m.room.message/dec-corrupt`, bobToken, {
+        msgtype: "m.image", body: "corrupt.png", file: corruptFile, info: { mimetype: "image/png", size: corruptBuf.length },
+      });
+    }
+
+    // Room 4: 50 distinct encrypted PNGs to verify bounded wasm linear memory growth.
+    const rFifty = await cs("POST", "/_matrix/client/v3/createRoom", bobToken, {
+      name: "Decode 50 Room",
+      preset: "private_chat",
+    });
+    const fiftyRoomId = rFifty.json?.room_id;
+    if (fiftyRoomId) {
+      createdRooms.push(fiftyRoomId);
+      for (let i = 0; i < 50; i++) {
+        const img = makePng(120, 80, [(i * 5) % 255, (i * 11 + 40) % 255, (i * 17 + 80) % 255, 255]);
+        const name = `batch-${String(i).padStart(2, "0")}.png`;
+        const file = await csUploadEncrypted(bobToken, name, img);
+        await cs("PUT", `/_matrix/client/v3/rooms/${encodeURIComponent(fiftyRoomId)}/send/m.room.message/dec-50-${i}`, bobToken, {
+          msgtype: "m.image", body: name, file, info: { mimetype: "image/png", w: 120, h: 80, size: img.length },
+        });
+      }
+    }
+
+    // Log in as bob.
+    await decPage.waitText("Log in to Matrix", 60000);
+    await decPage.clearField();
+    await decPage.type(homeserver);
+    await decPage.key("Tab", "Tab", 9);
+    await decPage.type("bob");
+    await decPage.key("Tab", "Tab", 9);
+    await decPage.type("bobpass");
+    await decPage.key("Enter", "Enter", 13);
+    const syncedDec = await decPage.waitFor(
+      (t) => t.includes("● synced") && !t.includes("Log in to Matrix") && !t.includes("Re-authenticate"),
+      "synced session for browser decode",
+      60000,
+    );
+    const decSess = await decPage.eval(`(() => {
+      let r = null; try { r = JSON.parse(localStorage.getItem('mr.session')); } catch (e) {}
+      return { r, p: localStorage.getItem('mr.passphrase') };
+    })()`);
+    if (decSess?.r) {
+      secret(decSess.r.store, decSess.r.tokens?.access, decSess.r.tokens?.refresh);
+      secrets.push(decSess.r.user, decSess.r.device);
+    }
+    if (decSess?.p) secret(decSess.p);
+
+    const openRoomByQuickJump = async (roomName, filterToken) => {
+      const currentTop = (await decPage.text()).split("\n")[0] || "";
+      if (currentTop.includes(`#${roomName}`)) return true;
+      await decPage.key("k", "KeyK", 75, 2); // Ctrl-K Find a room (clears filter + focuses sidebar)
+      await decPage.type(filterToken);
+      const tokenLower = filterToken.toLowerCase();
+      await decPage.waitFor(
+        (t) => {
+          const lines = t.split("\n");
+          const filterLine = (lines[1] || "").slice(0, 24).toLowerCase();
+          const hasRoom = lines.slice(3).some((l) => l.slice(0, 24).toLowerCase().includes(tokenLower));
+          return filterLine.includes(tokenLower) && hasRoom;
+        },
+        `filtered room ${filterToken}`,
+        10000,
+      );
+      await decPage.key("Enter", "Enter", 13);
+      const opened = await decPage.waitFor(
+        (t) => t.split("\n")[0].includes(`#${roomName}`),
+        `opened ${roomName}`,
+        15000,
+      );
+      await decPage.key("k", "KeyK", 75, 2);
+      await decPage.key("Escape", "Escape", 27);
+      return opened;
+    };
+
+    const scanHalfblocks = () => decPage.eval(`(() => {
+      const g = ${GRID};
+      if (!g) return { count: 0, boxes: [], topColors: [], bottomColors: [] };
+      let count = 0;
+      let minX = 1e9, maxX = -1, minY = 1e9, maxY = -1;
+      const rows = [...g.children];
+      const byRow = [];
+      for (let y = 0; y < rows.length; y++) {
+        const spans = [...rows[y].children];
+        let rowCount = 0;
+        const rowColors = [];
+        for (let x = 0; x < spans.length; x++) {
+          const t = spans[x].textContent || '';
+          if (t === '▀' || t === '▄') {
+            count++;
+            rowCount++;
+            if (x < minX) minX = x;
+            if (x > maxX) maxX = x;
+            if (y < minY) minY = y;
+            if (y > maxY) maxY = y;
+            const cs = getComputedStyle(spans[x]);
+            rowColors.push(cs.color);
+          }
+        }
+        if (rowCount > 0) byRow.push({ y, rowCount, sample: rowColors[Math.floor(rowColors.length / 2)] });
+      }
+      return {
+        count,
+        cols: maxX >= minX ? (maxX - minX + 1) : 0,
+        rows: maxY >= minY ? (maxY - minY + 1) : 0,
+        byRow,
+      };
+    })()`);
+
+    // 1. Decode Formats Room: PNG, WebP, GIF all render as half-blocks without placeholders.
+    const openedFormats = await openRoomByQuickJump("Decode Formats Room", "formats");
+    let formatsReady = false;
+    let formatsSnap = null;
+    let lastFormatsTxt = "";
+    for (let i = 0; i < 120; i++) {
+      lastFormatsTxt = await decPage.text();
+      formatsSnap = await scanHalfblocks();
+      if (
+        !lastFormatsTxt.includes("An event this app cannot read") &&
+        !lastFormatsTxt.includes("sample.png") &&
+        !lastFormatsTxt.includes("sample.webp") &&
+        !lastFormatsTxt.includes("sample.gif") &&
+        formatsSnap.rows >= 10 &&
+        formatsSnap.count >= 115
+      ) {
+        formatsReady = true;
+        break;
+      }
+      await sleep(100);
+    }
+    ok("decode: PNG, WebP, and GIF decode via createImageBitmap and render half-blocks",
+      syncedDec && openedFormats && formatsReady,
+      `cells=${formatsSnap?.count ?? 0}, rows=${formatsSnap?.rows ?? 0}${formatsReady ? "" : " text=" + JSON.stringify(lastFormatsTxt)}`);
+
+    // 2. Decode EXIF Room: 240x80 JPEG + Rotate90 renders as 80x240 portrait (8x12 cells, top red, bottom blue) + viewer title 80x240.
+    const openedExif = await openRoomByQuickJump("Decode EXIF Room", "exif");
+    let exifReady = false;
+    let exifSnap = null;
+    for (let i = 0; i < 120; i++) {
+      const txt = await decPage.text();
+      exifSnap = await scanHalfblocks();
+      if (!txt.includes("exif-portrait.jpg") && exifSnap.count >= 60) {
+        exifReady = true;
+        break;
+      }
+      await sleep(100);
+    }
+    const parseRgb = (s) => {
+      const m = /rgb\((\d+),\s*(\d+),\s*(\d+)\)/.exec(s || "");
+      return m ? [+m[1], +m[2], +m[3]] : null;
+    };
+    const topRgb = parseRgb(exifSnap?.byRow?.[1]?.sample);
+    const botRgb = parseRgb(exifSnap?.byRow?.[exifSnap.byRow.length - 2]?.sample);
+    const exifPortraitShape = !!exifSnap && exifSnap.cols <= 10 && exifSnap.rows >= 10;
+    const exifTopRedBotBlue = !!topRgb && !!botRgb && topRgb[0] > 170 && topRgb[2] < 80 && botRgb[2] > 170 && botRgb[0] < 80;
+    // Open viewer on the EXIF picture using timeline Up + o.
+    await decPage.key("2", "Digit2", 50, 1); // Alt-2 focus timeline
+    await sleep(100);
+    await decPage.key("ArrowUp", "ArrowUp", 38);
+    await sleep(100);
+    await decPage.key("o", "KeyO", 79);
+    const exifViewerTitle = await decPage.waitText("exif-portrait.jpg · 80×240", 10000);
+    await decPage.key("Escape", "Escape", 27);
+    await decPage.waitGone("exif-portrait.jpg · 80×240");
+    ok("decode: EXIF Rotate90 JPEG renders oriented portrait (80x240, top red, bottom blue) and viewer shows 80x240",
+      openedExif && exifReady && exifPortraitShape && exifTopRedBotBlue && exifViewerTitle,
+      `cols=${exifSnap?.cols} rows=${exifSnap?.rows} top=${topRgb} bot=${botRgb} viewer=${exifViewerTitle}`);
+
+    // 3. Decode Refusal Room: 30000x30000 PNG, 30000x30000 JPEG, and corrupt bytes are refused cleanly and Save works.
+    if (downloadsDir) {
+      await send("Browser.setDownloadBehavior", {
+        behavior: "allow",
+        browserContextId: decPage.browserContextId,
+        downloadPath: downloadsDir,
+        eventsEnabled: true,
+      });
+    }
+    const openedRefuse = await openRoomByQuickJump("Decode Refusal Room", "refusal");
+    const bombPngRefused = await decPage.waitText("bomb.png — too large to show here", 15000);
+    const bombJpgRefused = await decPage.waitText("bomb.jpg — too large to show here", 15000);
+    const corruptRefused = await decPage.waitFor(
+      (t) => t.includes("corrupt.png — not a picture") || t.includes("corrupt.png — the file is damaged"),
+      "corrupt.png refused",
+      15000,
+    );
+    const refuseText = (bombPngRefused && bombJpgRefused && corruptRefused) ? "" : await decPage.text();
+    await decPage.key("2", "Digit2", 50, 1);
+    await sleep(100);
+    await decPage.key("ArrowUp", "ArrowUp", 38);
+    await sleep(100);
+    const saveDownloadP = waitEvent("Browser.downloadWillBegin", () => true, 15000).catch(() => null);
+    await decPage.key("s", "KeyS", 83);
+    const saveDownload = await saveDownloadP;
+    ok("decode: 30000x30000 PNG/JPEG and corrupt bytes are refused cleanly and Save stays usable",
+      openedRefuse && bombPngRefused && bombJpgRefused && corruptRefused && !!saveDownload,
+      `opened=${openedRefuse} bombPng=${bombPngRefused} bombJpg=${bombJpgRefused} corrupt=${corruptRefused} download=${saveDownload?.suggestedFilename ?? "none"}${refuseText ? " text=" + JSON.stringify(refuseText) : ""}`);
+
+    // 4. 50 distinct image decodes: verify bounded wasm linear memory growth.
+    const readWasmMem = async () => {
+      const proto = await decPage.cmd("Runtime.evaluate", {
+        expression: "WebAssembly.Memory.prototype",
+        returnByValue: false,
+      });
+      const objs = await decPage.cmd("Runtime.queryObjects", {
+        prototypeObjectId: proto.result.objectId,
+      });
+      const res = await decPage.cmd("Runtime.callFunctionOn", {
+        objectId: objs.objects.objectId,
+        functionDeclaration: "function() { return this.map((m) => m.buffer.byteLength); }",
+        returnByValue: true,
+      });
+      await decPage.cmd("Runtime.releaseObject", { objectId: proto.result.objectId }).catch(() => {});
+      await decPage.cmd("Runtime.releaseObject", { objectId: objs.objects.objectId }).catch(() => {});
+      const sizes = res?.result?.value ?? [];
+      return sizes.length ? Math.max(...sizes) : 0;
+    };
+
+    const memBefore = await readWasmMem();
+    const openedFifty = await openRoomByQuickJump("Decode 50 Room", "50 room");
+    // Wait for visible newest batch to decode, then PageUp through all 50 images so every
+    // single one is requested, header-checked, createImageBitmap-decoded, and sampled.
+    const waitNoSpinner = async () => {
+      for (let w = 0; w < 80; w++) {
+        const txt = await decPage.text();
+        if (txt.includes("An event this app cannot read")) return false;
+        if (!/[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] batch-\d+\.png/.test(txt) && !/\bbatch-\d+\.png\b/.test(txt)) {
+          const snap = await scanHalfblocks();
+          if (snap.count >= 40) return true;
+        }
+        await sleep(100);
+      }
+      return false;
+    };
+    let fiftyClean = await waitNoSpinner();
+    await decPage.key("2", "Digit2", 50, 1);
+    for (let step = 0; step < 18 && fiftyClean; step++) {
+      await decPage.key("PageUp", "PageUp", 33);
+      await sleep(150);
+      if (!(await waitNoSpinner())) {
+        fiftyClean = false;
+      }
+    }
+    const memAfter = await readWasmMem();
+    const memDelta = memAfter - memBefore;
+    ok("decode: 50 distinct image decodes leave wasm linear memory bounded (<= 4 MiB growth)",
+      openedFifty && fiftyClean && memBefore > 0 && memDelta <= 4 * 1024 * 1024,
+      `before=${(memBefore / 1048576).toFixed(2)} MiB after=${(memAfter / 1048576).toFixed(2)} MiB delta=${(memDelta / 1024).toFixed(1)} KiB`);
+  } finally {
+    const bobToken = bobAuth?.access_token;
+    if (bobToken) {
+      for (const roomId of createdRooms) {
+        await cs("POST", `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/leave`, bobToken, {}).catch(() => {});
+        await cs("POST", `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/forget`, bobToken, {}).catch(() => {});
+      }
+      await cs("POST", "/_matrix/client/v3/logout", bobToken, {}).catch(() => {});
+    }
+    await decPage.close().catch(() => {});
+  }
+} else if (part("decode")) {
+  info("the browser decode check (part 5a-3) needs a session page URL: skipped");
 }
 
 // --- 5b. The browser's answer about notifications, links and copy (step 18, part 1) --

@@ -94,7 +94,9 @@ impl Media {
     }
 
     /// Fetches and decodes in the background; the outcome arrives as
-    /// [`MatrixEvent::Image`]. A picture that is already on its way is not fetched twice.
+    /// [`MatrixEvent::Image`] (or [`MatrixEvent::ImageBytes`] on the browser when the
+    /// header check passes so `createImageBitmap` decodes off wasm linear memory).
+    /// A picture that is already on its way is not fetched twice.
     pub fn fetch(&self, key: String, media: MediaRef, size: Option<u64>, full: bool) {
         let id = (key, full);
         if !self.busy.lock().expect("not poisoned").insert(id.clone()) {
@@ -104,27 +106,55 @@ impl Media {
         let events = self.events.clone();
         let busy = self.busy.clone();
         let slots = self.slots.clone();
-        #[cfg(target_family = "wasm")]
-        let decode_slot = self.decode_slot.clone();
         let mut fetches = self.fetches.lock().expect("not poisoned");
         // Forget the ones that are done.
         while fetches.try_join_next().is_some() {}
         fetches.spawn(async move {
-            let result = async {
-                let _slot = slots.acquire().await.map_err(|_| FAILED.to_owned())?;
-                #[cfg(not(target_family = "wasm"))]
-                let work = load(&client, &media, size, full);
-                #[cfg(target_family = "wasm")]
-                let work = load(&client, &media, size, full, &decode_slot);
-                match rt::timeout(TIMEOUT, work).await {
-                    Ok(result) => result,
-                    Err(_) => Err("took too long to load".to_owned()),
+            #[cfg(not(target_family = "wasm"))]
+            let event = {
+                let result = async {
+                    let _slot = slots.acquire().await.map_err(|_| FAILED.to_owned())?;
+                    let work = load(&client, &media, size, full);
+                    match rt::timeout(TIMEOUT, work).await {
+                        Ok(result) => result,
+                        Err(_) => Err("took too long to load".to_owned()),
+                    }
                 }
-            }
-            .await;
-            busy.lock().expect("not poisoned").remove(&id);
-            let (key, full) = id;
-            let _ = events.send(MatrixEvent::Image { key, full, result });
+                .await;
+                busy.lock().expect("not poisoned").remove(&id);
+                let (key, full) = id;
+                MatrixEvent::Image { key, full, result }
+            };
+            #[cfg(target_family = "wasm")]
+            let event = {
+                let loaded = async {
+                    let _slot = slots.acquire().await.map_err(|_| FAILED.to_owned())?;
+                    let work = load_browser(&client, &media, size, full);
+                    match rt::timeout(TIMEOUT, work).await {
+                        Ok(result) => result,
+                        Err(_) => Err("took too long to load".to_owned()),
+                    }
+                }
+                .await;
+                busy.lock().expect("not poisoned").remove(&id);
+                let (key, full) = id;
+                match loaded {
+                    Ok(payload) => MatrixEvent::ImageBytes {
+                        key,
+                        full,
+                        bytes: payload.bytes,
+                        mime: payload.mime,
+                        original: payload.original,
+                        target: payload.target,
+                    },
+                    Err(reason) => MatrixEvent::Image {
+                        key,
+                        full,
+                        result: Err(reason),
+                    },
+                }
+            };
+            let _ = events.send(event);
         });
     }
 }
@@ -457,30 +487,51 @@ where
     f()
 }
 
+#[cfg(not(target_family = "wasm"))]
 async fn load(
     client: &Client,
     media: &MediaRef,
     size: Option<u64>,
     full: bool,
-    #[cfg(target_family = "wasm")] decode_slot: &Semaphore,
 ) -> Result<Decoded, String> {
-    const IS_BROWSER: bool = cfg!(target_family = "wasm");
     let bytes = download(client, media, size, full).await?;
-    let max = pixel_limit(IS_BROWSER, full);
+    let max = pixel_limit(false, full);
     // Decoding is CPU work and must not hold up the async threads.
-    #[cfg(not(target_family = "wasm"))]
-    {
-        tokio::task::spawn_blocking(move || images::decode(&bytes, max))
-            .await
-            .map_err(|err| {
-                tracing::warn!(why = %crate::logsafe::kind(&err), "image decoder crashed");
-                FAILED.to_owned()
-            })?
-    }
-    #[cfg(target_family = "wasm")]
-    {
-        decode_on_browser(decode_slot, move || images::decode(&bytes, max)).await
-    }
+    tokio::task::spawn_blocking(move || images::decode(&bytes, max))
+        .await
+        .map_err(|err| {
+            tracing::warn!(why = %crate::logsafe::kind(&err), "image decoder crashed");
+            FAILED.to_owned()
+        })?
+}
+
+#[cfg(target_family = "wasm")]
+struct BrowserImagePayload {
+    bytes: Vec<u8>,
+    mime: &'static str,
+    original: (u32, u32),
+    target: (u32, u32),
+}
+
+#[cfg(target_family = "wasm")]
+async fn load_browser(
+    client: &Client,
+    media: &MediaRef,
+    size: Option<u64>,
+    full: bool,
+) -> Result<BrowserImagePayload, String> {
+    let bytes = download(client, media, size, full).await?;
+    let header = images::check_browser_bitmap_header(&bytes)?;
+    let target = images::fit_within(
+        header.oriented_dimensions,
+        images::browser_bitmap_target(full),
+    );
+    Ok(BrowserImagePayload {
+        bytes,
+        mime: header.mime,
+        original: header.oriented_dimensions,
+        target,
+    })
 }
 
 /// A square thumbnail from the server; the file itself where the server has none.

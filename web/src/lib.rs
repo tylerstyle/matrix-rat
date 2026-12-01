@@ -29,6 +29,7 @@
 #![cfg_attr(test, allow(clippy::wildcard_enum_match_arm))]
 
 pub mod avatars;
+pub mod bitmaps;
 pub mod field;
 pub mod files;
 pub mod keybar;

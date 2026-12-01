@@ -8,11 +8,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
-use image::DynamicImage;
-#[cfg(not(target_family = "wasm"))]
-use image::RgbaImage;
 #[cfg(not(target_family = "wasm"))]
 use image::imageops::FilterType;
+use image::{DynamicImage, RgbaImage};
 use ratatui::buffer::Cell;
 use ratatui::layout::Rect;
 #[cfg(not(target_family = "wasm"))]
@@ -29,15 +27,16 @@ use ratatui_image::{FontSize, Resize};
 #[cfg(any(not(target_family = "wasm"), test))]
 use tokio::sync::mpsc::UnboundedSender;
 
-#[cfg(target_family = "wasm")]
-use super::BROWSER_THUMBNAIL_PIXELS;
+#[cfg(test)]
+use super::BROWSER_FULL_PIXELS;
 #[cfg(target_family = "wasm")]
 use super::halfblocks::HalfblockGrid;
 use super::{
-    Decoded, EMOTE_CELLS, EMOTE_IN_FLIGHT, Graphics, Pixels, Protocol, Request, STICKER_MAX_CELLS,
-    Slot, THUMBNAIL_PIXELS, UNKNOWN_CELLS, browser_skip_download_reason, demo_picture, fit_cells,
-    inline_limit,
+    BROWSER_THUMBNAIL_PIXELS, DecodeLimits, Decoded, EMOTE_CELLS, EMOTE_IN_FLIGHT, Graphics,
+    Pixels, Protocol, Request, STICKER_MAX_CELLS, Slot, THUMBNAIL_PIXELS, UNKNOWN_CELLS,
+    browser_bitmap_target, browser_skip_download_reason, demo_picture, fit_cells, inline_limit,
 };
+use crate::app::OsRequest;
 use crate::model::{DEMO_IMAGE, ImageInfo, ImageSource};
 use crate::platform::Platform;
 use crate::time::Instant;
@@ -300,8 +299,11 @@ enum State {
     },
     Failed(String),
     Ready {
-        pixels: Pixels,
+        pixels: Option<Pixels>,
         encoded: Option<Encoded>,
+        bitmap_id: Option<u64>,
+        bitmap_size: Option<(u32, u32)>,
+        sample_requested: bool,
     },
 }
 
@@ -314,8 +316,18 @@ struct Entry {
 impl Entry {
     fn bytes(&self) -> usize {
         match &self.state {
-            State::Ready { pixels, encoded } => {
-                pixels.as_bytes().len() + encoded.as_ref().map_or(0, |encoded| encoded.bytes)
+            State::Ready {
+                pixels,
+                encoded,
+                bitmap_size,
+                ..
+            } => {
+                let px_bytes = pixels.as_ref().map_or(0, |p| p.as_bytes().len());
+                let enc_bytes = encoded.as_ref().map_or(0, |e| e.bytes);
+                let bmp_bytes = bitmap_size.map_or(0, |(w, h)| {
+                    (w as usize).saturating_mul(h as usize).saturating_mul(4)
+                });
+                px_bytes + enc_bytes + bmp_bytes
             }
             State::Loading { .. } | State::Failed(_) => 0,
         }
@@ -325,7 +337,18 @@ impl Entry {
 enum ViewerState {
     Loading,
     Failed(String),
-    Ready(Pixels),
+    Ready {
+        pixels: Option<Pixels>,
+        bitmap_id: Option<u64>,
+        bitmap_size: Option<(u32, u32)>,
+        sample_requested: bool,
+    },
+}
+
+struct PendingBrowserDecode {
+    key: String,
+    full: bool,
+    original: (u32, u32),
 }
 
 /// The full-window view of one picture.
@@ -559,6 +582,14 @@ pub struct ImageStore {
     /// Where the app runs: enables browser-only pre-download size checks without altering
     /// native terminal behaviour.
     platform: Platform,
+    /// Monotonic non-zero id for browser `createImageBitmap` decodes (`OsRequest::DecodeImage`).
+    next_bitmap_id: u64,
+    /// In-flight browser `DecodeImage` requests awaiting `on_browser_image_decoded`.
+    pending_decodes: HashMap<u64, PendingBrowserDecode>,
+    /// Browser bitmap IDs to `.close()` and drop via `OsRequest::ReleaseImages`.
+    released_bitmaps: Vec<u64>,
+    /// Queued browser bitmap `DecodeImage` / `SampleBitmapRgba` requests.
+    bitmap_requests: Vec<OsRequest>,
 }
 
 impl std::fmt::Debug for ImageStore {
@@ -619,6 +650,10 @@ impl ImageStore {
             } else {
                 Platform::Terminal
             },
+            next_bitmap_id: 1,
+            pending_decodes: HashMap::new(),
+            released_bitmaps: Vec::new(),
+            bitmap_requests: Vec::new(),
         }
     }
 
@@ -792,8 +827,11 @@ impl ImageStore {
                 self.insert(
                     &info.key,
                     State::Ready {
-                        pixels,
+                        pixels: Some(pixels),
                         encoded: None,
+                        bitmap_id: None,
+                        bitmap_size: None,
+                        sample_requested: false,
                     },
                 );
             }
@@ -825,11 +863,16 @@ impl ImageStore {
             used: self.frame,
         };
         if let Some(Entry {
-            state: State::Ready { encoded, .. },
+            state: State::Ready {
+                encoded, bitmap_id, ..
+            },
             ..
         }) = self.entries.insert(key.to_owned(), entry)
         {
             Self::discard(&mut self.garbage, encoded);
+            if let Some(id) = bitmap_id {
+                self.released_bitmaps.push(id);
+            }
         }
         self.evict();
     }
@@ -851,7 +894,14 @@ impl ImageStore {
                 .map(|(key, _)| key.clone());
             let Some(key) = oldest else { return };
             match self.entries.remove(&key).map(|entry| entry.state) {
-                Some(State::Ready { encoded, .. }) => Self::discard(&mut self.garbage, encoded),
+                Some(State::Ready {
+                    encoded, bitmap_id, ..
+                }) => {
+                    Self::discard(&mut self.garbage, encoded);
+                    if let Some(id) = bitmap_id {
+                        self.released_bitmaps.push(id);
+                    }
+                }
                 // Its one line becomes space for a picture again: lay out anew.
                 Some(State::Failed(_)) => self.layout_rev += 1,
                 _ => {}
@@ -876,6 +926,17 @@ impl ImageStore {
     pub fn clear(&mut self) {
         self.close_viewer();
         self.forget_encoded();
+        for entry in self.entries.values() {
+            if let State::Ready {
+                bitmap_id: Some(id),
+                ..
+            } = entry.state
+            {
+                self.released_bitmaps.push(id);
+            }
+        }
+        self.pending_decodes.clear();
+        self.bitmap_requests.clear();
         self.entries.clear();
         self.learned.clear();
         self.requests.clear();
@@ -1478,8 +1539,11 @@ impl ImageStore {
                 self.insert(
                     key,
                     State::Ready {
-                        pixels: decoded.pixels,
+                        pixels: Some(decoded.pixels),
                         encoded: None,
+                        bitmap_id: None,
+                        bitmap_size: None,
+                        sample_requested: false,
                     },
                 );
             }
@@ -1511,7 +1575,19 @@ impl ImageStore {
                         _ => decoded.original,
                     });
                 }
-                viewer.state = ViewerState::Ready(decoded.pixels.clone());
+                if let ViewerState::Ready {
+                    bitmap_id: Some(old_id),
+                    ..
+                } = viewer.state
+                {
+                    self.released_bitmaps.push(old_id);
+                }
+                viewer.state = ViewerState::Ready {
+                    pixels: Some(decoded.pixels.clone()),
+                    bitmap_id: None,
+                    bitmap_size: None,
+                    sample_requested: false,
+                };
                 // A picture that failed between the messages gets a second chance.
                 if matches!(
                     self.entries.get(key),
@@ -1530,14 +1606,278 @@ impl ImageStore {
                     self.insert(
                         key,
                         State::Ready {
-                            pixels: small,
+                            pixels: Some(small),
                             encoded: None,
+                            bitmap_id: None,
+                            bitmap_size: None,
+                            sample_requested: false,
                         },
                     );
                 }
             }
-            Err(reason) => viewer.state = ViewerState::Failed(reason),
+            Err(reason) => {
+                if let ViewerState::Ready {
+                    bitmap_id: Some(old_id),
+                    ..
+                } = viewer.state
+                {
+                    self.released_bitmaps.push(old_id);
+                }
+                viewer.state = ViewerState::Failed(reason);
+            }
         }
+    }
+
+    /// Receives verified compressed image bytes from the browser worker and emits
+    /// `OsRequest::DecodeImage` if the inline or viewer slot is still waiting for `(key, full)`.
+    pub fn on_image_bytes(
+        &mut self,
+        key: &str,
+        full: bool,
+        bytes: Vec<u8>,
+        mime: &'static str,
+        original: (u32, u32),
+        target: (u32, u32),
+    ) {
+        let waiting = if full {
+            self.viewer
+                .as_ref()
+                .is_some_and(|v| v.info.key == key && matches!(v.state, ViewerState::Loading))
+        } else {
+            matches!(
+                self.entries.get(key),
+                Some(Entry {
+                    state: State::Loading { .. },
+                    ..
+                })
+            )
+        };
+        if !waiting {
+            return;
+        }
+        let id = self.next_bitmap_id;
+        self.next_bitmap_id = self.next_bitmap_id.wrapping_add(1).max(1);
+        self.pending_decodes.insert(
+            id,
+            PendingBrowserDecode {
+                key: key.to_owned(),
+                full,
+                original,
+            },
+        );
+        self.bitmap_requests.push(OsRequest::DecodeImage {
+            id,
+            bytes,
+            mime,
+            target,
+        });
+    }
+
+    /// Handles the outcome of `OsRequest::DecodeImage` from the browser shell.
+    /// Returns `true` when visible store state changed and a redraw is due.
+    pub fn on_browser_image_decoded(
+        &mut self,
+        id: u64,
+        result: Result<(u32, u32), String>,
+    ) -> bool {
+        let Some(pending) = self.pending_decodes.remove(&id) else {
+            if result.is_ok() {
+                self.released_bitmaps.push(id);
+            }
+            return false;
+        };
+        if pending.full {
+            let waiting = self.viewer.as_ref().is_some_and(|v| {
+                v.info.key == pending.key && matches!(v.state, ViewerState::Loading)
+            });
+            if !waiting {
+                if result.is_ok() {
+                    self.released_bitmaps.push(id);
+                }
+                return false;
+            }
+            match result {
+                Ok(bitmap_size) => {
+                    let reconciled = reconcile_oriented_size(pending.original, bitmap_size);
+                    let Some(viewer) = self.viewer.as_mut() else {
+                        self.released_bitmaps.push(id);
+                        return false;
+                    };
+                    if let ViewerState::Ready {
+                        bitmap_id: Some(old_id),
+                        ..
+                    } = viewer.state
+                    {
+                        self.released_bitmaps.push(old_id);
+                    }
+                    viewer.original = Some(match viewer.original {
+                        Some(known) if known.0 >= reconciled.0 && known.1 >= reconciled.1 => {
+                            reconcile_oriented_size(known, bitmap_size)
+                        }
+                        _ => reconciled,
+                    });
+                    viewer.state = ViewerState::Ready {
+                        pixels: None,
+                        bitmap_id: Some(id),
+                        bitmap_size: Some(bitmap_size),
+                        sample_requested: true,
+                    };
+                    self.bitmap_requests.push(OsRequest::SampleBitmapRgba {
+                        id,
+                        max: browser_bitmap_target(true),
+                    });
+                    true
+                }
+                Err(reason) => {
+                    if let Some(viewer) = self.viewer.as_mut() {
+                        viewer.state = ViewerState::Failed(reason);
+                    }
+                    true
+                }
+            }
+        } else {
+            let waiting = matches!(
+                self.entries.get(&pending.key),
+                Some(Entry {
+                    state: State::Loading { .. },
+                    ..
+                })
+            );
+            if !waiting {
+                if result.is_ok() {
+                    self.released_bitmaps.push(id);
+                }
+                return false;
+            }
+            self.layout_rev += 1;
+            match result {
+                Ok(bitmap_size) => {
+                    let reconciled = reconcile_oriented_size(pending.original, bitmap_size);
+                    self.learn(&pending.key, reconciled);
+                    self.insert(
+                        &pending.key,
+                        State::Ready {
+                            pixels: None,
+                            encoded: None,
+                            bitmap_id: Some(id),
+                            bitmap_size: Some(bitmap_size),
+                            sample_requested: true,
+                        },
+                    );
+                    self.bitmap_requests.push(OsRequest::SampleBitmapRgba {
+                        id,
+                        max: browser_bitmap_target(false),
+                    });
+                    true
+                }
+                Err(reason) => {
+                    self.insert(&pending.key, State::Failed(reason));
+                    true
+                }
+            }
+        }
+    }
+
+    /// Receives small sampled RGBA pixels from the shell (`OsRequest::SampleBitmapRgba`)
+    /// for half-block rendering. Returns `true` when an active entry or viewer updated.
+    pub fn on_browser_image_rgba(
+        &mut self,
+        id: u64,
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+    ) -> bool {
+        let valid_img =
+            (width > 0 && height > 0 && !DecodeLimits::BROWSER.exceeds_dimensions(width, height))
+                .then(|| RgbaImage::from_raw(width, height, rgba))
+                .flatten()
+                .map(|img| Arc::new(DynamicImage::ImageRgba8(img)));
+
+        if let Some(viewer) = self.viewer.as_mut()
+            && let ViewerState::Ready {
+                pixels,
+                bitmap_id: Some(vid),
+                ..
+            } = &mut viewer.state
+            && *vid == id
+        {
+            let Some(arc) = valid_img else {
+                self.released_bitmaps.push(id);
+                viewer.state = ViewerState::Failed("could not be loaded".to_owned());
+                return true;
+            };
+            *pixels = Some(Arc::clone(&arc));
+            viewer.encoded = None;
+            let key = viewer.info.key.clone();
+            let orig = viewer.original.unwrap_or((width, height));
+            if matches!(
+                self.entries.get(&key),
+                Some(Entry {
+                    state: State::Failed(_),
+                    ..
+                })
+            ) {
+                let small =
+                    Arc::new(arc.thumbnail(BROWSER_THUMBNAIL_PIXELS.0, BROWSER_THUMBNAIL_PIXELS.1));
+                self.learn(&key, orig);
+                self.layout_rev += 1;
+                self.insert(
+                    &key,
+                    State::Ready {
+                        pixels: Some(small),
+                        encoded: None,
+                        bitmap_id: None,
+                        bitmap_size: None,
+                        sample_requested: false,
+                    },
+                );
+            }
+            return true;
+        }
+
+        let matched_key = self
+            .entries
+            .iter()
+            .find_map(|(key, entry)| match &entry.state {
+                State::Ready {
+                    bitmap_id: Some(eid),
+                    ..
+                } if *eid == id => Some(key.clone()),
+                State::Loading { .. } | State::Failed(_) | State::Ready { .. } => None,
+            });
+        let Some(key) = matched_key else {
+            return false;
+        };
+        let Some(arc) = valid_img else {
+            self.layout_rev += 1;
+            self.insert(&key, State::Failed("could not be loaded".to_owned()));
+            return true;
+        };
+        if let Some(Entry {
+            state: State::Ready {
+                pixels, encoded, ..
+            },
+            ..
+        }) = self.entries.get_mut(&key)
+        {
+            Self::discard(&mut self.garbage, encoded.take());
+            *pixels = Some(arc);
+            self.evict();
+            return true;
+        }
+        false
+    }
+
+    /// Drains pending `DecodeImage`, `SampleBitmapRgba`, and `ReleaseImages` requests for
+    /// the browser shell.
+    pub fn take_os_requests(&mut self) -> Vec<OsRequest> {
+        let mut out = std::mem::take(&mut self.bitmap_requests);
+        if !self.released_bitmaps.is_empty() {
+            out.push(OsRequest::ReleaseImages(std::mem::take(
+                &mut self.released_bitmaps,
+            )));
+        }
+        out
     }
 
     /// Why the picture of a message could not be loaded, if it could not.
@@ -1553,7 +1893,12 @@ impl ImageStore {
         matches!(
             self.entries.get(key),
             Some(Entry {
-                state: State::Loading { .. },
+                state: State::Loading { .. }
+                    | State::Ready {
+                        pixels: None,
+                        bitmap_id: Some(_),
+                        ..
+                    },
                 ..
             })
         )
@@ -1566,10 +1911,38 @@ impl ImageStore {
         let graphics = self.graphics;
         let hold = covered && self.is_kitty();
         let frame = self.frame;
-        let stale = match &self.entries.get(key)?.state {
-            State::Ready { encoded, .. } => encoded.as_ref().is_none_or(|e| e.size != size),
-            State::Loading { .. } | State::Failed(_) => return None,
+        let (stale, need_sample) = match &self.entries.get(key)?.state {
+            State::Ready {
+                pixels: Some(_),
+                encoded,
+                ..
+            } => (encoded.as_ref().is_none_or(|e| e.size != size), None),
+            State::Ready {
+                pixels: None,
+                bitmap_id: Some(id),
+                sample_requested,
+                ..
+            } => (false, (!*sample_requested).then_some(*id)),
+            State::Ready { pixels: None, .. } | State::Loading { .. } | State::Failed(_) => {
+                return None;
+            }
         };
+        if let Some(bmp_id) = need_sample {
+            if let Some(entry) = self.entries.get_mut(key) {
+                entry.used = frame;
+                if let State::Ready {
+                    sample_requested, ..
+                } = &mut entry.state
+                {
+                    *sample_requested = true;
+                }
+            }
+            self.bitmap_requests.push(OsRequest::SampleBitmapRgba {
+                id: bmp_id,
+                max: browser_bitmap_target(false),
+            });
+            return None;
+        }
         let id = if stale && !hold { self.fresh_id() } else { 0 };
         let entry = self.entries.get_mut(key)?;
         entry.used = frame;
@@ -1586,7 +1959,12 @@ impl ImageStore {
                 self.redraw = true;
                 return None;
             }
-            if let State::Ready { pixels, encoded } = &mut entry.state {
+            if let State::Ready {
+                pixels: Some(pixels),
+                encoded,
+                ..
+            } = &mut entry.state
+            {
                 Self::discard(&mut self.garbage, encoded.take());
                 *encoded = encode(pixels, size, graphics, id);
                 self.encoded_this_frame += 1;
@@ -1596,10 +1974,12 @@ impl ImageStore {
             self.evict();
         }
         match &mut self.entries.get_mut(key)?.state {
-            State::Ready { encoded, .. } => {
-                encoded.as_mut().filter(|encoded| encoded.shown || !hold)
-            }
-            State::Loading { .. } | State::Failed(_) => None,
+            State::Ready {
+                pixels: Some(_),
+                encoded,
+                ..
+            } => encoded.as_mut().filter(|encoded| encoded.shown || !hold),
+            State::Ready { pixels: None, .. } | State::Loading { .. } | State::Failed(_) => None,
         }
     }
 
@@ -1780,7 +2160,12 @@ impl ImageStore {
                 let (w, h) = (1280, 720);
                 #[cfg(target_family = "wasm")]
                 let (w, h) = (320, 180);
-                viewer.state = ViewerState::Ready(Arc::new(demo_picture(w, h)));
+                viewer.state = ViewerState::Ready {
+                    pixels: Some(Arc::new(demo_picture(w, h))),
+                    bitmap_id: None,
+                    bitmap_size: None,
+                    sample_requested: false,
+                };
                 viewer.original = Some((1280, 720));
             }
             ImageSource::Matrix(media) => self.requests.push(Request {
@@ -1796,6 +2181,13 @@ impl ImageStore {
     pub fn close_viewer(&mut self) {
         if let Some(viewer) = self.viewer.take() {
             Self::discard(&mut self.garbage, viewer.encoded);
+            if let ViewerState::Ready {
+                bitmap_id: Some(id),
+                ..
+            } = viewer.state
+            {
+                self.released_bitmaps.push(id);
+            }
         }
     }
 
@@ -1807,11 +2199,25 @@ impl ImageStore {
         let viewer = self.viewer.as_ref()?;
         match &viewer.state {
             #[cfg(not(target_family = "wasm"))]
-            ViewerState::Ready(pixels) => Some((pixels.width(), pixels.height())),
+            ViewerState::Ready {
+                pixels: Some(pixels),
+                ..
+            } => Some((pixels.width(), pixels.height())),
+            #[cfg(not(target_family = "wasm"))]
+            ViewerState::Ready {
+                pixels: None,
+                bitmap_size,
+                ..
+            } => viewer.original.or(*bitmap_size),
             #[cfg(target_family = "wasm")]
-            ViewerState::Ready(pixels) => {
-                Some(viewer.original.unwrap_or((pixels.width(), pixels.height())))
-            }
+            ViewerState::Ready {
+                pixels,
+                bitmap_size,
+                ..
+            } => viewer
+                .original
+                .or(*bitmap_size)
+                .or_else(|| pixels.as_ref().map(|p| (p.width(), p.height()))),
             ViewerState::Loading | ViewerState::Failed(_) => None,
         }
     }
@@ -1821,19 +2227,52 @@ impl ImageStore {
     pub fn viewer_content(&mut self, size: (u16, u16), covered: bool) -> ViewerContent<'_> {
         let graphics = self.graphics;
         let hold = covered && self.is_kitty();
-        let needs_encoding = match self.viewer.as_ref() {
+        let (needs_encoding, need_sample) = match self.viewer.as_ref() {
             Some(Viewer {
-                state: ViewerState::Ready(_),
+                state:
+                    ViewerState::Ready {
+                        pixels: Some(_), ..
+                    },
                 encoded,
                 encoding,
                 ..
             }) => {
                 // One encoding at a time: while a window is dragged through many
                 // sizes, the next starts when the running one is done.
-                encoded.as_ref().is_none_or(|e| e.size != size) && encoding.is_none() && !hold
+                (
+                    encoded.as_ref().is_none_or(|e| e.size != size) && encoding.is_none() && !hold,
+                    None,
+                )
             }
-            _ => false,
+            Some(Viewer {
+                state:
+                    ViewerState::Ready {
+                        pixels: None,
+                        bitmap_id: Some(id),
+                        sample_requested,
+                        ..
+                    },
+                ..
+            }) => (false, (!*sample_requested).then_some(*id)),
+            _ => (false, None),
         };
+        if let Some(bmp_id) = need_sample {
+            if let Some(Viewer {
+                state:
+                    ViewerState::Ready {
+                        sample_requested, ..
+                    },
+                ..
+            }) = self.viewer.as_mut()
+            {
+                *sample_requested = true;
+            }
+            self.bitmap_requests.push(OsRequest::SampleBitmapRgba {
+                id: bmp_id,
+                max: browser_bitmap_target(true),
+            });
+            return ViewerContent::Preparing;
+        }
         let id = if needs_encoding { self.fresh_id() } else { 0 };
         #[cfg(any(not(target_family = "wasm"), test))]
         let encoder = self.encoder.clone();
@@ -1841,7 +2280,7 @@ impl ImageStore {
             return ViewerContent::Loading;
         };
         let ready_pixels = match &viewer.state {
-            ViewerState::Ready(pixels) => Some(pixels.clone()),
+            ViewerState::Ready { pixels, .. } => pixels.clone(),
             ViewerState::Loading | ViewerState::Failed(_) => None,
         };
         if let Some(pixels) = ready_pixels
@@ -1877,7 +2316,7 @@ impl ImageStore {
         match &viewer.state {
             ViewerState::Loading => return ViewerContent::Loading,
             ViewerState::Failed(reason) => return ViewerContent::Failed(reason),
-            ViewerState::Ready(_) => {}
+            ViewerState::Ready { .. } => {}
         }
         match viewer.encoded.as_mut() {
             Some(encoded) if encoded.size == size && (encoded.shown || !hold) => {
@@ -1908,6 +2347,19 @@ impl ImageStore {
             // For a viewer that is closed by now.
             _ => Self::discard(&mut self.garbage, done.encoded),
         }
+    }
+}
+
+/// Reconciles header-derived `original` dimensions with the decoded `bitmap_size`
+/// returned by `createImageBitmap`: if non-square aspect orientations disagree (e.g. an
+/// EXIF-rotated WebP or HEIC whose orientation wasn't parsed in Rust), swaps `original`.
+pub fn reconcile_oriented_size(original: (u32, u32), bitmap_size: (u32, u32)) -> (u32, u32) {
+    let (ow, oh) = original;
+    let (bw, bh) = bitmap_size;
+    if (ow > oh && bw < bh) || (ow < oh && bw > bh) {
+        (oh, ow)
+    } else {
+        (ow, oh)
     }
 }
 
@@ -2753,10 +3205,15 @@ mod tests {
             })),
             name: "photo.png".into(),
             caption: None,
-            dimensions: Some((4032, 3024)),
+            dimensions: Some((8000, 8000)),
             size: Some(2_200_000),
             mime: Some("image/png".into()),
             sticker: false,
+        };
+        let photo_12mp_no_thumb = ImageInfo {
+            key: "mxc://example.org/12mp".into(),
+            dimensions: Some((4032, 3024)),
+            ..huge_no_thumb.clone()
         };
         let huge_with_thumb = ImageInfo {
             key: "mxc://example.org/with-thumb".into(),
@@ -2767,11 +3224,16 @@ mod tests {
             ..huge_no_thumb.clone()
         };
 
-        // Browser: oversized encrypted picture without thumbnail fails immediately without
-        // emitting any inline or viewer fetch request.
+        // Browser: >50 MP encrypted picture without thumbnail fails immediately without
+        // emitting any inline or viewer fetch request, while 12 MP (<= 50 MP) is allowed
+        // for `createImageBitmap`.
         let mut browser = ImageStore::new(Graphics::halfblocks());
         browser.set_platform(Platform::Browser);
         browser.begin_frame();
+        assert!(matches!(
+            browser.slot(&photo_12mp_no_thumb, 80),
+            Slot::Cells(_, _)
+        ));
         assert_eq!(
             browser.slot(&huge_no_thumb, 80),
             Slot::Failed("too large to show here".to_owned())
@@ -3123,5 +3585,222 @@ mod tests {
             store.record_avatar_failure_at(id, Instant::now()),
             Duration::from_secs(1)
         );
+    }
+
+    #[test]
+    fn browser_bitmap_lifecycle_decodes_samples_reconciles_and_releases_without_leaks() {
+        let mut store = ImageStore::new(Graphics::halfblocks());
+        store.set_platform(Platform::Browser);
+
+        // 1. Inline decode -> SampleBitmapRgba -> halfblocks ready -> eviction releases id.
+        let info = remote_image("mxc://example.org/secret-inline", None);
+        store.begin_frame();
+        store.request(&info);
+        assert_eq!(store.take_requests().len(), 1);
+        assert!(store.is_loading(&info.key));
+
+        store.on_image_bytes(
+            &info.key,
+            false,
+            vec![1, 2, 3, 4],
+            "image/webp",
+            (400, 200),
+            (160, 80),
+        );
+        let reqs = store.take_os_requests();
+        assert_eq!(reqs.len(), 1);
+        let OsRequest::DecodeImage {
+            id: inline_id,
+            mime,
+            target,
+            ..
+        } = &reqs[0]
+        else {
+            panic!("expected DecodeImage, got {reqs:?}");
+        };
+        let inline_id = *inline_id;
+        assert_eq!(*mime, "image/webp");
+        assert_eq!(*target, (160, 80));
+
+        // Simulate browser returning EXIF-rotated portrait bitmap (80x160) -> reconciles
+        // oriented `learned` dimensions to (200, 400) and requests SampleBitmapRgba.
+        assert!(store.on_browser_image_decoded(inline_id, Ok((80, 160))));
+        assert_eq!(store.learned.get(&info.key), Some(&(200, 400)));
+        assert!(store.is_loading(&info.key));
+        assert_eq!(
+            store.take_os_requests(),
+            vec![OsRequest::SampleBitmapRgba {
+                id: inline_id,
+                max: BROWSER_THUMBNAIL_PIXELS,
+            }]
+        );
+
+        let rgba = vec![200u8; 80 * 120 * 4];
+        assert!(store.on_browser_image_rgba(inline_id, 80, 120, rgba));
+        assert!(!store.is_loading(&info.key));
+        assert!(store.inline(&info.key, (8, 6), false).is_some());
+
+        // Replacing the entry via re-load emits ReleaseImages([inline_id]).
+        store.begin_frame();
+        store.insert(
+            &info.key,
+            State::Loading {
+                since: Instant::now(),
+            },
+        );
+        assert_eq!(
+            store.take_os_requests(),
+            vec![OsRequest::ReleaseImages(vec![inline_id])]
+        );
+
+        // 2. Eviction (over CACHE_ENTRIES) releases evicted bitmap IDs without leaks.
+        let mut live_ids = Vec::new();
+        let mut evicted_released = Vec::new();
+        for n in 0..(CACHE_ENTRIES + 5) {
+            store.begin_frame();
+            let k = format!("mxc://example.org/ev-{n}");
+            let img = remote_image(&k, Some((160, 120)));
+            store.request(&img);
+            store.on_image_bytes(&k, false, vec![9], "image/png", (160, 120), (160, 120));
+            let mut decode_id = None;
+            for req in store.take_os_requests() {
+                match req {
+                    OsRequest::DecodeImage { id, .. } => decode_id = Some(id),
+                    OsRequest::ReleaseImages(ids) => evicted_released.extend(ids),
+                    _ => {}
+                }
+            }
+            let id = decode_id.expect("expected DecodeImage");
+            live_ids.push(id);
+            assert!(store.on_browser_image_decoded(id, Ok((160, 120))));
+            for req in store.take_os_requests() {
+                if let OsRequest::ReleaseImages(ids) = req {
+                    evicted_released.extend(ids);
+                }
+            }
+        }
+        // `info.key` (`State::Loading`) occupies 1 slot that cannot be evicted, so 6 ready
+        // entries (`live_ids[..6]`) are evicted across `CACHE_ENTRIES + 5` insertions.
+        assert_eq!(evicted_released.len(), 6);
+        for id in &evicted_released {
+            assert!(live_ids[..6].contains(id));
+        }
+
+        // 3. Viewer open -> DecodeImage -> decoded -> SampleBitmapRgba -> close_viewer releases id.
+        let v_info = remote_image("mxc://example.org/viewer-pic", Some((4032, 3024)));
+        store.open_viewer(&v_info);
+        let _ = store.take_requests();
+        store.on_image_bytes(
+            &v_info.key,
+            true,
+            vec![7, 8],
+            "image/heif",
+            (4032, 3024),
+            (480, 360),
+        );
+        let reqs = store.take_os_requests();
+        let [OsRequest::DecodeImage { id: viewer_id, .. }] = reqs.as_slice() else {
+            panic!("expected viewer DecodeImage");
+        };
+        let viewer_id = *viewer_id;
+        assert!(store.on_browser_image_decoded(viewer_id, Ok((360, 480))));
+        assert_eq!(store.viewer_pixels(), Some((3024, 4032)));
+        assert_eq!(
+            store.take_os_requests(),
+            vec![OsRequest::SampleBitmapRgba {
+                id: viewer_id,
+                max: BROWSER_FULL_PIXELS,
+            }]
+        );
+        assert!(store.on_browser_image_rgba(viewer_id, 90, 120, vec![50u8; 90 * 120 * 4]));
+        assert!(matches!(
+            store.viewer_content((40, 20), false),
+            ViewerContent::Ready(_)
+        ));
+        store.close_viewer();
+        assert_eq!(
+            store.take_os_requests(),
+            vec![OsRequest::ReleaseImages(vec![viewer_id])]
+        );
+
+        // 4. In-flight decode cleared on logout -> late Ok(size) emits immediate ReleaseImages.
+        let stale_info = remote_image("mxc://example.org/stale", Some((100, 100)));
+        store.begin_frame();
+        store.request(&stale_info);
+        store.on_image_bytes(
+            &stale_info.key,
+            false,
+            vec![1, 2],
+            "image/png",
+            (100, 100),
+            (100, 100),
+        );
+        let mut stale_id = None;
+        for req in store.take_os_requests() {
+            match req {
+                OsRequest::DecodeImage { id, .. } => stale_id = Some(id),
+                OsRequest::ReleaseImages(ids) => evicted_released.extend(ids),
+                _ => {}
+            }
+        }
+        let stale_id = stale_id.expect("expected stale DecodeImage");
+        store.clear();
+        let cleared_releases: Vec<u64> = store
+            .take_os_requests()
+            .into_iter()
+            .flat_map(|req| match req {
+                OsRequest::ReleaseImages(ids) => ids,
+                _ => Vec::new(),
+            })
+            .collect();
+        let mut all_released: Vec<u64> = evicted_released
+            .iter()
+            .copied()
+            .chain(cleared_releases.iter().copied())
+            .collect();
+        all_released.sort_unstable();
+        assert_eq!(all_released, live_ids);
+        assert!(!store.on_browser_image_decoded(stale_id, Ok((100, 100))));
+        assert_eq!(
+            store.take_os_requests(),
+            vec![OsRequest::ReleaseImages(vec![stale_id])]
+        );
+    }
+
+    #[test]
+    fn browser_bitmap_debug_redacts_keys_and_bytes() {
+        let ev = crate::matrix::MatrixEvent::ImageBytes {
+            key: "mxc://secret.example/private-media-id".into(),
+            full: true,
+            bytes: vec![0xAA; 1234],
+            mime: "image/png",
+            original: (4032, 3024),
+            target: (480, 360),
+        };
+        let ev_dbg = format!("{ev:?}");
+        assert!(ev_dbg.contains("ImageBytes"), "{ev_dbg}");
+        assert!(ev_dbg.contains("bytes_len: 1234"), "{ev_dbg}");
+        assert!(ev_dbg.contains("4032x3024"), "{ev_dbg}");
+        assert!(ev_dbg.contains("480x360"), "{ev_dbg}");
+        assert!(!ev_dbg.contains("secret.example"), "{ev_dbg}");
+        assert!(!ev_dbg.contains("private-media-id"), "{ev_dbg}");
+        assert!(!ev_dbg.contains("170"), "{ev_dbg}"); // 0xAA
+
+        let req_decode = OsRequest::DecodeImage {
+            id: 42,
+            bytes: vec![0xBB; 99],
+            mime: "image/jpeg",
+            target: (160, 120),
+        };
+        let dec_dbg = format!("{req_decode:?}");
+        assert!(dec_dbg.contains("DecodeImage"), "{dec_dbg}");
+        assert!(dec_dbg.contains("bytes_len: 99"), "{dec_dbg}");
+        assert!(dec_dbg.contains("image/jpeg"), "{dec_dbg}");
+        assert!(!dec_dbg.contains("187"), "{dec_dbg}"); // 0xBB
+
+        let req_rel = OsRequest::ReleaseImages(vec![7, 8]);
+        let rel_dbg = format!("{req_rel:?}");
+        assert!(rel_dbg.contains("ReleaseImages"), "{rel_dbg}");
+        assert!(rel_dbg.contains("count: 2"), "{rel_dbg}");
     }
 }

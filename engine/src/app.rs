@@ -157,6 +157,22 @@ pub enum OsRequest {
     /// The browser's: tell the waiting service worker to activate the new build and reload
     /// (`service_worker::choose_update`). The terminal never gets it.
     ApplyUpdate,
+    /// The browser's: decode compressed message image bytes off wasm linear memory via
+    /// `createImageBitmap`, scaled to fit `target`; answered with
+    /// [`App::on_browser_image_decoded`]. The terminal never gets it.
+    DecodeImage {
+        id: u64,
+        bytes: Vec<u8>,
+        mime: &'static str,
+        target: (u32, u32),
+    },
+    /// The browser's: sample a small RGBA buffer (`max` ceiling) from a decoded
+    /// `ImageBitmap` for half-block rendering; answered with [`App::on_browser_image_rgba`].
+    /// The terminal never gets it.
+    SampleBitmapRgba { id: u64, max: (u32, u32) },
+    /// The browser's: `.close()` and drop decoded `ImageBitmap`s that were evicted,
+    /// replaced, closed, or cleared. The terminal never gets it.
+    ReleaseImages(Vec<u64>),
 }
 
 /// What the browser's status line says about a new build from the service worker.
@@ -202,6 +218,34 @@ impl std::fmt::Debug for OsRequest {
                 return write!(f, "EstimateStorage({generation})");
             }
             Self::ApplyUpdate => "ApplyUpdate",
+            Self::DecodeImage {
+                id,
+                bytes,
+                mime,
+                target,
+            } => {
+                return f
+                    .debug_struct("DecodeImage")
+                    .field("id", id)
+                    .field("bytes_len", &bytes.len())
+                    .field("mime", mime)
+                    .field("target", target)
+                    .finish();
+            }
+            Self::SampleBitmapRgba { id, max } => {
+                return f
+                    .debug_struct("SampleBitmapRgba")
+                    .field("id", id)
+                    .field("max", max)
+                    .finish();
+            }
+            Self::ReleaseImages(ids) => {
+                return f
+                    .debug_struct("ReleaseImages")
+                    .field("count", &ids.len())
+                    .field("ids", ids)
+                    .finish();
+            }
         })
     }
 }
@@ -1067,7 +1111,9 @@ impl App {
 
     /// What the desktop is to do, for the event loop.
     pub fn take_os_requests(&mut self) -> Vec<OsRequest> {
-        std::mem::take(&mut self.os_requests)
+        let mut requests = std::mem::take(&mut self.os_requests);
+        requests.extend(self.images.take_os_requests());
+        requests
     }
 
     // ----- what the shell decides at start, and what it carries out each turn -------
@@ -1494,7 +1540,10 @@ impl App {
                 | OsRequest::Download { .. }
                 | OsRequest::ReadClipboard { .. }
                 | OsRequest::EstimateStorage { .. }
-                | OsRequest::ApplyUpdate => None,
+                | OsRequest::ApplyUpdate
+                | OsRequest::DecodeImage { .. }
+                | OsRequest::SampleBitmapRgba { .. }
+                | OsRequest::ReleaseImages(_) => None,
             })
             .collect()
     }
@@ -4824,6 +4873,17 @@ impl App {
             }
             MatrixEvent::Image { key, full, result } => {
                 self.images.on_loaded(&key, full, result);
+            }
+            MatrixEvent::ImageBytes {
+                key,
+                full,
+                bytes,
+                mime,
+                original,
+                target,
+            } => {
+                self.images
+                    .on_image_bytes(&key, full, bytes, mime, original, target);
             }
             MatrixEvent::Avatar { url, result } => self.images.on_avatar(&url, result),
             MatrixEvent::EmotePicture { url, result } => self.images.on_emote(&url, result),

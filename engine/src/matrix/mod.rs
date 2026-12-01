@@ -1002,6 +1002,16 @@ pub enum MatrixEvent {
         full: bool,
         result: Result<crate::images::Decoded, String>,
     },
+    /// Outcome of [`MatrixCmd::FetchImage`] in the browser: verified header metadata and
+    /// compressed bytes for the shell to decode via `createImageBitmap`.
+    ImageBytes {
+        key: String,
+        full: bool,
+        bytes: Vec<u8>,
+        mime: &'static str,
+        original: (u32, u32),
+        target: (u32, u32),
+    },
     /// The encryption status of this device changed.
     Security(Security),
     /// A device verification moved on.
@@ -1326,6 +1336,21 @@ impl MatrixEvent {
             } => (
                 "Image",
                 vec![Some(format!("full: {whole}")), ok(result.is_ok())],
+            ),
+            Self::ImageBytes {
+                full,
+                bytes,
+                original,
+                target,
+                ..
+            } => (
+                "ImageBytes",
+                vec![
+                    Some(format!("full: {full}")),
+                    Some(format!("bytes_len: {}", bytes.len())),
+                    Some(format!("original: {}x{}", original.0, original.1)),
+                    Some(format!("target: {}x{}", target.0, target.1)),
+                ],
             ),
             Self::Avatar { result, .. } => ("Avatar", vec![ok(result.is_ok())]),
             Self::EmotePicture { result, .. } => ("EmotePicture", vec![ok(result.is_ok())]),
