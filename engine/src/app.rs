@@ -493,6 +493,8 @@ pub struct App {
     /// What Enter does on a phone's own keyboard in the browser's message box (the
     /// setting "Enter on phones"; the terminal never reads it).
     pub(crate) phone_enter: crate::config::PhoneEnter,
+    /// Font size in pixels in the browser (10 to 24; the terminal never reads it).
+    pub(crate) text_size: u8,
     /// Which opening of the doctor the measurements asked for belong to (each opening
     /// counts up; an answer for another is dropped).
     pub(crate) doctor_generation: u64,
@@ -676,6 +678,7 @@ impl std::fmt::Debug for App {
             .field("pending_notices", &self.pending_notices.len())
             .field("link_previews", &self.link_previews)
             .field("phone_enter", &self.phone_enter)
+            .field("text_size", &self.text_size)
             .field("doctor_generation", &self.doctor_generation)
             .field("previews", &self.previews)
             .field("spaces", &self.spaces.len())
@@ -802,6 +805,9 @@ impl App {
         app.room_previews = config.room_previews;
         app.link_previews = config.link_previews;
         app.phone_enter = config.phone_enter;
+        app.text_size = config
+            .text_size
+            .clamp(crate::config::TEXT_SIZE_MIN, crate::config::TEXT_SIZE_MAX);
         app.notify_mode = config.notifications;
         app.notify_auto = app.probes.notify_auto();
         if config.notifications != crate::notify::NotifyMode::Off {
@@ -918,6 +924,7 @@ impl App {
             room_previews: false,
             link_previews: crate::config::LinkPreviews::Off,
             phone_enter: crate::config::PhoneEnter::Newline,
+            text_size: crate::config::TEXT_SIZE_DEFAULT,
             doctor_generation: 0,
             previews: crate::previews::PreviewStore::default(),
             spaces: Vec::new(),
@@ -1260,6 +1267,30 @@ impl App {
     /// "Enter on phones"); the default is a new line. The browser shell reads it.
     pub fn phone_enter_sends(&self) -> bool {
         self.phone_enter == crate::config::PhoneEnter::Send
+    }
+
+    /// The browser font size in CSS pixels (`10..=24`, default `15`).
+    pub fn text_size(&self) -> u8 {
+        self.text_size
+    }
+
+    /// Steps the browser font size by `delta` CSS pixels (clamped to `10..=24`), saving
+    /// `"text_size"` when it changes. Returns whether the size changed.
+    pub fn step_text_size(&mut self, delta: i8) -> bool {
+        if !self.platform.is_browser() {
+            return false;
+        }
+        let next = self
+            .text_size
+            .saturating_add_signed(delta)
+            .clamp(crate::config::TEXT_SIZE_MIN, crate::config::TEXT_SIZE_MAX);
+        if next == self.text_size {
+            return false;
+        }
+        self.text_size = next;
+        self.save_setting("text_size", i64::from(self.text_size));
+        self.dirty = true;
+        true
     }
 
     /// Where the app runs.
@@ -1880,6 +1911,7 @@ impl App {
             Setting::ThemeDark => self.theme_dark.as_deref().unwrap_or("(unset)").to_owned(),
             Setting::ThemeLight => self.theme_light.as_deref().unwrap_or("(unset)").to_owned(),
             Setting::SidebarWidth => self.sidebar.width.to_string(),
+            Setting::TextSize => format!("{} px", self.text_size),
             Setting::RoomPreviews => switch(self.room_previews),
             Setting::LinkPreviews => self.link_previews.label().to_owned(),
             Setting::PhoneEnter => self.phone_enter.label().to_owned(),
@@ -1951,6 +1983,11 @@ impl App {
                     let width = self.sidebar.width.saturating_add_signed(2 * delta as i16);
                     self.sidebar.width = width.clamp(SIDEBAR_MIN, max_sidebar(self.screen.width));
                     self.save_setting("sidebar_width", self.sidebar.width as i64);
+                }
+            }
+            Setting::TextSize => {
+                if delta != 0 {
+                    self.step_text_size(if delta < 0 { -1 } else { 1 });
                 }
             }
             Setting::Mouse => {
@@ -4598,6 +4635,7 @@ impl App {
                             Setting::SummaryCommand => self.set_summary_command(&text),
                             Setting::Theme
                             | Setting::SidebarWidth
+                            | Setting::TextSize
                             | Setting::RoomPreviews
                             | Setting::LinkPreviews
                             | Setting::PhoneEnter

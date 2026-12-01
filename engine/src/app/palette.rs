@@ -97,6 +97,7 @@ impl App {
             mouse: self.mouse,
             esc_closes_chat: self.esc_closes_chat,
             phone_enter: self.phone_enter,
+            text_size: self.text_size,
             rooms_bar: self.rooms_bar,
             typing_notices: self.typing_notices,
             read_receipts: self.read_receipts,
@@ -362,9 +363,11 @@ impl App {
                     )));
                 }
             }
-            Setting::Theme | Setting::ThemeDark | Setting::ThemeLight | Setting::SidebarWidth => {
-                self.change_setting(setting, 1)
-            }
+            Setting::Theme
+            | Setting::ThemeDark
+            | Setting::ThemeLight
+            | Setting::SidebarWidth
+            | Setting::TextSize => self.change_setting(setting, 1),
         }
     }
 }

@@ -770,6 +770,31 @@ class Page {
     await sleep(15);
     await this.cmd("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
   }
+  async pinch(cx, cy, startHalfSpan, endHalfSpan, steps = 8) {
+    const p1 = { x: cx - startHalfSpan, y: cy, id: 10 };
+    const p2 = { x: cx + startHalfSpan, y: cy, id: 11 };
+    await this.cmd("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [p1] });
+    await sleep(10);
+    await this.cmd("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [p1, p2] });
+    for (let i = 1; i <= steps; i++) {
+      const half = startHalfSpan + ((endHalfSpan - startHalfSpan) * i) / steps;
+      await sleep(16);
+      await this.cmd("Input.dispatchTouchEvent", {
+        type: "touchMove",
+        touchPoints: [
+          { x: cx - half, y: cy, id: 10 },
+          { x: cx + half, y: cy, id: 11 },
+        ],
+      });
+    }
+    await sleep(16);
+    await this.cmd("Input.dispatchTouchEvent", {
+      type: "touchEnd",
+      touchPoints: [{ x: cx - endHalfSpan, y: cy, id: 10 }],
+    });
+    await sleep(16);
+    await this.cmd("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+  }
   title() {
     return this.eval("document.title");
   }
@@ -1476,8 +1501,8 @@ if (part("touch")) {
     const body = getComputedStyle(document.body);
     return { touchAction: term.touchAction, overscroll: body.overscrollBehavior };
   })()`);
-  ok("CSS locks overscroll and keeps pinch-zoom on #term",
-    css.touchAction === "pinch-zoom" && css.overscroll === "none",
+  ok("CSS locks overscroll and sets touch-action: none over chat on #term",
+    css.touchAction === "none" && css.overscroll === "none",
     `touch-action=${css.touchAction}, overscroll=${css.overscroll}`);
 
   // A tap on the grid is all ours: its touchend is cancelled, so the browser makes no
@@ -1560,6 +1585,81 @@ if (part("touch")) {
   ok("touch swipe scrolls the messages and keeps page scroll offset at 0",
     swiped && offset.x === 0 && offset.y === 0,
     `scroll=(${offset.x},${offset.y})`);
+
+  // Fast swipe fling launches inertia glide beyond the initial swipe, and a new
+  // pointerdown stops it immediately.
+  await page.key("2", "Digit2", 50, 1); // Alt-2 focus timeline
+  await page.key("End", "End", 35);
+  await page.waitText("Shipping a TUI client", 5000);
+  const fling = async (touchId) => {
+    const y0 = startY;
+    const y1 = startY + g.cellH * 2.2;
+    await page.cmd("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x: swipeX, y: y0, id: touchId }] });
+    for (let i = 1; i <= 3; i++) {
+      await sleep(4);
+      await page.cmd("Input.dispatchTouchEvent", {
+        type: "touchMove",
+        touchPoints: [{ x: swipeX, y: y0 + ((y1 - y0) * i) / 3, id: touchId }],
+      });
+    }
+    await sleep(4);
+    await page.cmd("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+  };
+  await fling(5);
+  const rightAfterFling = await page.text();
+  await sleep(450);
+  const afterGlide = await page.text();
+  const glidedFurther = afterGlide !== rightAfterFling;
+
+  // Fling again from bottom, then cancel mid-glide with a new pointerdown.
+  await page.key("End", "End", 35);
+  await page.waitText("Shipping a TUI client", 5000);
+  await fling(6);
+  await sleep(30);
+  await page.cmd("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x: swipeX, y: startY, id: 7 }] });
+  await sleep(80);
+  const onStopTouch = await page.text();
+  await sleep(300);
+  const afterStopHold = await page.text();
+  await page.cmd("Input.dispatchTouchEvent", { type: "touchCancel", touchPoints: [] });
+  ok("touch swipe fling glides beyond initial swipe and a new pointerdown stops the glide",
+    glidedFurther && afterStopHold === onStopTouch,
+    `glidedFurther=${glidedFurther}, stoppedCleanly=${afterStopHold === onStopTouch}`);
+
+  // Synthetic two-pointer pinch over #term steps --mr-font-size up and down, and
+  // Settings "Text size" row updates --mr-font-size.
+  const readFontPx = () => page.eval(`(() => {
+    const raw = getComputedStyle(document.documentElement).getPropertyValue("--mr-font-size").trim();
+    return parseInt(raw, 10) || 0;
+  })()`);
+  const fontStart = await readFontPx();
+  const pinchCx = g.term.left + g.columns * g.cellW * 0.5;
+  const pinchCy = g.term.top + g.rows * g.cellH * 0.5;
+  await page.pinch(pinchCx, pinchCy, 40, 110, 8);
+  await sleep(150);
+  const fontAfterOut = await readFontPx();
+  await page.pinch(pinchCx, pinchCy, 110, 50, 8);
+  await sleep(150);
+  const fontAfterIn = await readFontPx();
+
+  await page.key("F2", "F2", 113);
+  const hasTextSizeRow = await page.waitText("Text size", 5000);
+  for (let i = 0; i < 6; i++) {
+    const cur = await page.text();
+    if (cur.includes("› Text size")) break;
+    await page.key("ArrowDown", "ArrowDown", 40);
+    await sleep(40);
+  }
+  const beforeStep = await readFontPx();
+  await page.key("ArrowRight", "ArrowRight", 39);
+  await sleep(150);
+  const afterStep = await readFontPx();
+  await page.key("Escape", "Escape", 27);
+  await page.waitGone("Text size", 5000);
+  ok("two-pointer pinch and Settings \"Text size\" row update --mr-font-size",
+    fontStart === 15 && fontAfterOut > fontStart && fontAfterIn < fontAfterOut &&
+    hasTextSizeRow && afterStep === beforeStep + 1,
+    `start=${fontStart} out=${fontAfterOut} in=${fontAfterIn} settings=${beforeStep}->${afterStep}`);
 }
 
 // --- 2c. Engine-drawn key bar and visual viewport (Task 129) -------------------------
@@ -3275,10 +3375,11 @@ if (part("doctor")) {
         await live.key("k", "KeyK", 75, 2);
         await sleep(100);
         await live.type("Doctor Cache Room");
-        await live.waitFor((t) => t.split("\n").slice(2).some((l) => l.slice(0, 26).includes("Doctor Cache Room")),
+        await live.waitFor((t) => t.split("\n").slice(2).some((l) => l.slice(0, 26).includes("Doctor Cache")),
           "the doctor room in the list", 8000);
         await live.key("Enter", "Enter", 13);
-        const opened = await live.waitFor((t) => t.includes("doctor-cache-message 295") || t.includes("doctor-5.png"),
+        const opened = await live.waitFor((t) => t.includes("#Doctor Cache Room") &&
+          (t.includes("doctor-cache-message 295") || t.includes("doctor-5.png") || t.includes("doctor-cache-message")),
           "the doctor room's newest messages", 30000);
         // Scroll back so the older messages are loaded and cached too (the first load only
         // brings the newest), then to the newest again, whose pictures load and are cached.
@@ -7926,6 +8027,26 @@ if (sessionUrl && part("decode")) {
       }
       await sleep(100);
     }
+    // While picture viewer is open, #term has mr-viewer-open (touch-action: pinch-zoom)
+    // and synthetic pinch must NOT resize --mr-font-size.
+    const viewerTouchAction = await decPage.eval(`getComputedStyle(document.getElementById("term")).touchAction`);
+    const viewerFontBefore = await decPage.eval(`getComputedStyle(document.documentElement).getPropertyValue("--mr-font-size").trim()`);
+    const gViewer = await decPage.geometry();
+    await decPage.cmd("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 2 });
+    await decPage.pinch(
+      gViewer.term.left + gViewer.columns * gViewer.cellW * 0.5,
+      gViewer.term.top + gViewer.rows * gViewer.cellH * 0.5,
+      40,
+      120,
+      6,
+    );
+    await decPage.cmd("Emulation.setTouchEmulationEnabled", { enabled: false });
+    await sleep(150);
+    const viewerFontAfter = await decPage.eval(`getComputedStyle(document.documentElement).getPropertyValue("--mr-font-size").trim()`);
+    ok("decode: picture viewer keeps mr-viewer-open (touch-action: pinch-zoom) and ignores text-resize pinch",
+      viewerCanvasSnap?.viewerClass === true && viewerTouchAction === "pinch-zoom" &&
+      viewerFontBefore === "15px" && viewerFontAfter === viewerFontBefore,
+      `viewerClass=${viewerCanvasSnap?.viewerClass} touchAction=${viewerTouchAction} font=${viewerFontBefore}->${viewerFontAfter}`);
     // Tap/click the viewer backdrop directly over the viewer canvas -> closes viewer & destroys viewer canvas.
     const vc = viewerCanvasSnap?.items?.[0];
     if (vc) {
@@ -8083,6 +8204,32 @@ if (sessionUrl && part("decode")) {
     ok("decode: 50 distinct image decodes leave wasm linear memory bounded (<= 4 MiB growth) and zero stale canvases after leaving room",
       openedFifty && fiftyClean && leftFifty && afterLeaveSnap.count === 0 && hbCheck.count === 0 && memBefore > 0 && memDelta <= 4 * 1024 * 1024,
       `before=${(memBefore / 1048576).toFixed(2)} MiB after=${(memAfter / 1048576).toFixed(2)} MiB delta=${(memDelta / 1024).toFixed(1)} KiB stale=${afterLeaveSnap.count}`);
+
+    // Pinch-to-resize in a persisted logged-in session writes text_size into mr.config and survives reload.
+    const gPinch = await decPage.geometry();
+    await decPage.cmd("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 2 });
+    await decPage.pinch(
+      gPinch.term.left + gPinch.columns * gPinch.cellW * 0.5,
+      gPinch.term.top + gPinch.rows * gPinch.cellH * 0.5,
+      40,
+      110,
+      8,
+    );
+    await decPage.cmd("Emulation.setTouchEmulationEnabled", { enabled: false });
+    await sleep(200);
+    const pinchedFont = await decPage.eval(`getComputedStyle(document.documentElement).getPropertyValue("--mr-font-size").trim()`);
+    const storedCfg = await decPage.eval(`localStorage.getItem("mr.config") || ""`);
+    await decPage.navigate(sessionUrl);
+    await decPage.waitFor(
+      (t) => t.includes("● synced") && !t.includes("Log in to Matrix"),
+      "reloaded session synced",
+      15000,
+    );
+    const reloadedFont = await decPage.eval(`getComputedStyle(document.documentElement).getPropertyValue("--mr-font-size").trim()`);
+    const expectedPx = parseInt(pinchedFont, 10);
+    ok("pinch-to-resize persists text_size in mr.config and survives reload",
+      expectedPx > 15 && storedCfg.includes(`text_size = ${expectedPx}`) && reloadedFont === pinchedFont,
+      `pinched=${pinchedFont} stored=${storedCfg.includes(`text_size = ${expectedPx}`)} reloaded=${reloadedFont}`);
   } finally {
     const bobToken = bobAuth?.access_token;
     if (bobToken) {

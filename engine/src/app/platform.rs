@@ -2196,4 +2196,53 @@ fn browser_only_settings_are_the_browsers_and_absent_in_the_terminal() {
     // What the debug output says is the enum, nothing private.
     let shown = format!("{term:?}");
     assert!(shown.contains("phone_enter: Send"), "{shown}");
+
+    // Browser-only TextSize: 15 px default, steps 10..=24, persists, ignored in Terminal.
+    let storage = MemStorage::default();
+    let mut app = App::new_in_scheme(
+        &Config::default(),
+        Box::new(storage.clone()),
+        Box::new(NothingHere),
+        None,
+        ColorScheme::Dark,
+    );
+    app.set_platform(Platform::Browser);
+    app.config_stored = true;
+    assert_eq!(app.text_size(), crate::config::TEXT_SIZE_DEFAULT);
+    assert_eq!(app.setting_value(Setting::TextSize), "15 px");
+    assert!(app.step_text_size(2));
+    assert_eq!(app.text_size(), 17);
+    assert_eq!(app.setting_value(Setting::TextSize), "17 px");
+    assert_eq!(Config::load_from(&storage).unwrap().text_size, 17);
+    // Clamps at bounds without spurious writes.
+    assert!(app.step_text_size(20));
+    assert_eq!(app.text_size(), crate::config::TEXT_SIZE_MAX);
+    assert!(!app.step_text_size(1));
+    assert!(app.step_text_size(-30));
+    assert_eq!(app.text_size(), crate::config::TEXT_SIZE_MIN);
+    assert!(!app.step_text_size(-1));
+    // Settings Left/Right step -1/+1, Enter (delta 0) leaves unchanged.
+    app.change_setting(Setting::TextSize, 1);
+    assert_eq!(app.text_size(), 11);
+    app.change_setting(Setting::TextSize, 0);
+    assert_eq!(app.text_size(), 11);
+    app.change_setting(Setting::TextSize, -1);
+    assert_eq!(app.text_size(), 10);
+    // Terminal ignores Setting::TextSize and step_text_size.
+    let term_storage = MemStorage::default();
+    let mut term = App::new_in_scheme(
+        &Config::parse("text_size = 20").unwrap(),
+        Box::new(term_storage.clone()),
+        Box::new(NothingHere),
+        None,
+        ColorScheme::Dark,
+    );
+    term.config_stored = true;
+    term.dirty = false;
+    term.perform(Action::Setting(Setting::TextSize));
+    term.change_setting(Setting::TextSize, 1);
+    assert!(!term.step_text_size(1));
+    assert!(!term.dirty, "terminal ignores text_size");
+    assert_eq!(term.text_size(), 20);
+    assert!(!term_storage.exists(&Key::Config), "nothing written");
 }

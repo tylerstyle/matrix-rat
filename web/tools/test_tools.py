@@ -3,16 +3,19 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
 import re
+import shutil
 import stat
 import struct
 import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 import unittest
 import zlib
 from pathlib import Path
@@ -1331,6 +1334,250 @@ class MaskableIconTests(unittest.TestCase):
                     tolerance,
                     msg=f"maskable icon foreground pixel at ({x}, {y}) outside 80% safe circle "
                     f"(rgb={(row[off], row[off+1], row[off+2])}, bg={bg})",
+                )
+
+
+def parse_sfnt_cmap(ttf_bytes: bytes) -> set[int]:
+    """Parses SFNT `cmap` format 4 and format 12 Unicode subtables from a TTF/OTF buffer."""
+    if len(ttf_bytes) < 12:
+        raise ValueError("SFNT buffer too short")
+    num_tables = struct.unpack_from(">H", ttf_bytes, 4)[0]
+    if len(ttf_bytes) < 12 + num_tables * 16:
+        raise ValueError("SFNT table directory truncated")
+    cmap_off: int | None = None
+    cmap_len = 0
+    for i in range(num_tables):
+        tag, _, off, length = struct.unpack_from(">4sIII", ttf_bytes, 12 + i * 16)
+        if tag == b"cmap":
+            cmap_off = off
+            cmap_len = length
+            break
+    if cmap_off is None or cmap_off + 4 > len(ttf_bytes) or cmap_off + cmap_len > len(ttf_bytes):
+        raise ValueError("missing or truncated cmap table")
+    num_subtables = struct.unpack_from(">H", ttf_bytes, cmap_off + 2)[0]
+    if cmap_off + 4 + num_subtables * 8 > len(ttf_bytes):
+        raise ValueError("truncated cmap subtable directory")
+    codepoints: set[int] = set()
+    for i in range(num_subtables):
+        pid, eid, sub_off = struct.unpack_from(">HHI", ttf_bytes, cmap_off + 4 + i * 8)
+        if not (pid == 0 or (pid == 3 and eid in (1, 10))):
+            continue
+        off = cmap_off + sub_off
+        if off + 4 > len(ttf_bytes):
+            raise ValueError("truncated cmap subtable header")
+        fmt = struct.unpack_from(">H", ttf_bytes, off)[0]
+        if fmt == 4:
+            if off + 14 > len(ttf_bytes):
+                raise ValueError("truncated cmap format 4 header")
+            seg_count_x2 = struct.unpack_from(">H", ttf_bytes, off + 6)[0]
+            seg_count = seg_count_x2 // 2
+            arrays_start = off + 14
+            arrays_end = arrays_start + 2 + 8 * seg_count
+            if arrays_end > len(ttf_bytes):
+                raise ValueError("truncated cmap format 4 arrays")
+            end_codes = struct.unpack_from(f">{seg_count}H", ttf_bytes, arrays_start)
+            start_codes = struct.unpack_from(
+                f">{seg_count}H", ttf_bytes, arrays_start + 2 + 2 * seg_count
+            )
+            id_deltas = struct.unpack_from(
+                f">{seg_count}h", ttf_bytes, arrays_start + 2 + 4 * seg_count
+            )
+            id_range_offsets = struct.unpack_from(
+                f">{seg_count}H", ttf_bytes, arrays_start + 2 + 6 * seg_count
+            )
+            id_range_base = arrays_start + 2 + 6 * seg_count
+            for idx in range(seg_count):
+                sc = start_codes[idx]
+                ec = end_codes[idx]
+                delta = id_deltas[idx]
+                ro = id_range_offsets[idx]
+                if sc == 0xFFFF and ec == 0xFFFF:
+                    continue
+                for cp in range(sc, ec + 1):
+                    if ro == 0:
+                        gid = (cp + delta) & 0xFFFF
+                    else:
+                        g_off = id_range_base + idx * 2 + ro + (cp - sc) * 2
+                        if g_off + 2 > len(ttf_bytes):
+                            raise ValueError("truncated cmap format 4 glyphIdArray")
+                        gid = struct.unpack_from(">H", ttf_bytes, g_off)[0]
+                        if gid != 0:
+                            gid = (gid + delta) & 0xFFFF
+                    if gid != 0:
+                        codepoints.add(cp)
+        elif fmt == 12:
+            if off + 16 > len(ttf_bytes):
+                raise ValueError("truncated cmap format 12 header")
+            n_groups = struct.unpack_from(">I", ttf_bytes, off + 12)[0]
+            if off + 16 + n_groups * 12 > len(ttf_bytes):
+                raise ValueError("truncated cmap format 12 groups")
+            for g in range(n_groups):
+                sc, ec, start_gid = struct.unpack_from(">III", ttf_bytes, off + 16 + g * 12)
+                for cp in range(sc, ec + 1):
+                    if start_gid + (cp - sc) != 0:
+                        codepoints.add(cp)
+    return codepoints
+
+
+def _build_synthetic_ttf(fmt4_ranges: list[tuple[int, int, int]], fmt12_groups: list[tuple[int, int, int]]) -> bytes:
+    """Builds a minimal valid SFNT binary containing a `cmap` table with format 4 and 12 subtables."""
+    # Format 4 subtable: endCount, reservedPad, startCount, idDelta, idRangeOffset (with sentinel 0xFFFF).
+    segs = [*fmt4_ranges, (0xFFFF, 0xFFFF, 1)]
+    seg_count = len(segs)
+    fmt4_len = 14 + 2 + 8 * seg_count
+    fmt4 = bytearray()
+    fmt4 += struct.pack(">HHHHHHH", 4, fmt4_len, 0, seg_count * 2, 0, 0, 0)
+    for _, ec, _ in segs:
+        fmt4 += struct.pack(">H", ec)
+    fmt4 += struct.pack(">H", 0)
+    for sc, _, _ in segs:
+        fmt4 += struct.pack(">H", sc)
+    for _, _, delta in segs:
+        fmt4 += struct.pack(">h", delta)
+    for _ in segs:
+        fmt4 += struct.pack(">H", 0)
+
+    fmt12_len = 16 + 12 * len(fmt12_groups)
+    fmt12 = bytearray(struct.pack(">HHIII", 12, 0, fmt12_len, 0, len(fmt12_groups)))
+    for sc, ec, gid in fmt12_groups:
+        fmt12 += struct.pack(">III", sc, ec, gid)
+
+    sub_off_4 = 4 + 2 * 8
+    sub_off_12 = sub_off_4 + len(fmt4)
+    cmap = (
+        struct.pack(">HH", 0, 2)
+        + struct.pack(">HHI", 3, 1, sub_off_4)
+        + struct.pack(">HHI", 3, 10, sub_off_12)
+        + bytes(fmt4)
+        + bytes(fmt12)
+    )
+    table_off = 12 + 16
+    sfnt_header = struct.pack(">IHHHH", 0x00010000, 1, 16, 0, 0)
+    table_record = struct.pack(">4sIII", b"cmap", 0, table_off, len(cmap))
+    return sfnt_header + table_record + cmap
+
+
+_RUST_TOKEN_RE = re.compile(
+    r"//[^\n]*"
+    r"|/\*(?:[^*]|\*(?!/))*\*/"
+    r'|"((?:[^"\\]|\\.)*)"'
+    r"|'(?:([^'\\])|\\(['\"\\nrt0]|x[0-9a-fA-F]{2}|u\{[0-9a-fA-F]+\}))'"
+)
+
+
+def scan_engine_ui_non_ascii_glyphs() -> set[str]:
+    """Scans non-test UI string/char literals in `engine/src/{ui/,keybar,images/store,manage,modal}`."""
+    src_root = REPO_ROOT / "engine" / "src"
+    paths = sorted((src_root / "ui").glob("*.rs")) + [
+        src_root / "keybar.rs",
+        src_root / "images" / "store.rs",
+        src_root / "manage.rs",
+        src_root / "modal.rs",
+    ]
+    glyphs: set[str] = set()
+    for path in paths:
+        src = path.read_text(encoding="utf-8")
+        test_mod = re.search(r"^\s*#\[cfg\(test\)\]\s*\n\s*mod\s+tests\b", src, re.MULTILINE)
+        if test_mod:
+            src = src[: test_mod.start()]
+        for tok in _RUST_TOKEN_RE.finditer(src):
+            lit = tok.group(1) or tok.group(2)
+            if not lit and tok.group(3):
+                lit = "\\" + tok.group(3)
+            if not lit:
+                continue
+            decoded = re.sub(r"\\u\{([0-9a-fA-F]+)\}", lambda m: chr(int(m.group(1), 16)), lit)
+            for ch in decoded:
+                if ord(ch) >= 128 and unicodedata.category(ch) not in ("Cf", "Mn", "Zs"):
+                    glyphs.add(ch)
+    return glyphs
+
+
+class BundledFontGlyphTests(unittest.TestCase):
+    CORE_REQUIRED_UI_GLYPHS = frozenset("●◌○✕➤≡·›←↑↓→▀▄█─│╭╮╰╯▸▾⌕▶■✓✗×¹²³⁴⁵⁶⁷⁸⁹⁰◂")
+    # Glyphs absent from DejaVu Sans Mono 2.37 that intentionally rely on system fallback
+    # (braille spinner, trigrams U+2630 ☰, and OS emoji / pictographs).
+    KNOWN_SYSTEM_FALLBACK_GLYPHS = frozenset(
+        "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+        "☰"
+        "✅🎉🎤👀👍💬📊📎🔊🔥🖼😀😂😢😮🙂🙏"
+    )
+    PINNED_WOFF2_SHA256 = {
+        "DejaVuSansMono.woff2": "7720ec4be60e15a9e55bfce7298f39e5c39f2d6c2ee824cde39134e514bec923",
+        "DejaVuSansMono-Bold.woff2": "c4be6617a205e0e9cd312d5f3542e1edcf6cc745fe10c63f320f7f6d02c78493",
+    }
+
+    def test_sfnt_cmap_parser_handles_format_4_and_12(self) -> None:
+        ttf = _build_synthetic_ttf(
+            fmt4_ranges=[(0x0041, 0x0043, -64), (0x25CF, 0x25CF, -9600)],
+            fmt12_groups=[(0x1F600, 0x1F602, 50)],
+        )
+        cps = parse_sfnt_cmap(ttf)
+        self.assertTrue({0x41, 0x42, 0x43, 0x25CF, 0x1F600, 0x1F601, 0x1F602}.issubset(cps))
+        self.assertNotIn(0x44, cps)
+        with self.assertRaises(ValueError):
+            parse_sfnt_cmap(b"not-a-font")
+
+    def test_bundled_fonts_cover_ui_glyphs(self) -> None:
+        fonts_dir = REPO_ROOT / "web" / "assets" / "fonts"
+        scanned = scan_engine_ui_non_ascii_glyphs()
+        self.assertTrue(scanned, "expected non-ASCII glyphs scanned from engine UI sources")
+
+        unexpected_fallbacks = scanned & self.KNOWN_SYSTEM_FALLBACK_GLYPHS
+        self.assertTrue(unexpected_fallbacks, "expected known fallback glyphs in engine UI scan")
+        required = set(self.CORE_REQUIRED_UI_GLYPHS) | (scanned - self.KNOWN_SYSTEM_FALLBACK_GLYPHS)
+        # Every scanned non-ASCII UI glyph must be either required in DejaVuSansMono or explicitly
+        # listed in KNOWN_SYSTEM_FALLBACK_GLYPHS.
+        self.assertEqual(
+            scanned - required - self.KNOWN_SYSTEM_FALLBACK_GLYPHS,
+            set(),
+        )
+
+        woff2_decompress = shutil.which("woff2_decompress")
+        for filename, expected_sha256 in self.PINNED_WOFF2_SHA256.items():
+            path = fonts_dir / filename
+            data = path.read_bytes()
+            self.assertTrue(data.startswith(b"wOF2"), f"{filename}: invalid WOFF2 magic")
+            actual_sha256 = hashlib.sha256(data).hexdigest()
+            self.assertEqual(
+                actual_sha256,
+                expected_sha256,
+                f"{filename}: SHA-256 changed; re-verify glyph coverage under woff2_decompress",
+            )
+
+        if woff2_decompress is None:
+            return
+
+        with tempfile.TemporaryDirectory() as td_str:
+            td = Path(td_str)
+            for filename in self.PINNED_WOFF2_SHA256:
+                dst = td / filename
+                shutil.copy2(fonts_dir / filename, dst)
+                subprocess.run(
+                    [woff2_decompress, str(dst)],
+                    check=True,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                )
+                ttf_path = dst.with_suffix(".ttf")
+                cps = parse_sfnt_cmap(ttf_path.read_bytes())
+                missing = sorted(
+                    f"U+{ord(ch):04X} ({ch})" for ch in required if ord(ch) not in cps
+                )
+                self.assertEqual(
+                    missing,
+                    [],
+                    f"{filename} missing required UI glyphs: {', '.join(missing)}",
+                )
+                unexpectedly_present = sorted(
+                    f"U+{ord(ch):04X} ({ch})"
+                    for ch in self.KNOWN_SYSTEM_FALLBACK_GLYPHS
+                    if ord(ch) in cps
+                )
+                self.assertEqual(
+                    unexpectedly_present,
+                    [],
+                    f"{filename} now contains fallback-listed glyphs: {', '.join(unexpectedly_present)}",
                 )
 
 

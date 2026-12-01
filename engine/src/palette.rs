@@ -437,6 +437,7 @@ pub struct PaletteContext {
     pub room_previews: bool,
     pub link_previews: crate::config::LinkPreviews,
     pub phone_enter: crate::config::PhoneEnter,
+    pub text_size: u8,
     pub notifications: bool,
     /// What the browser said about showing them (`Platform::Browser` only).
     pub notification_permission: crate::notify::NotificationPermission,
@@ -521,6 +522,7 @@ impl std::fmt::Debug for PaletteContext {
             .field("room_previews", &self.room_previews)
             .field("link_previews", &self.link_previews)
             .field("phone_enter", &self.phone_enter)
+            .field("text_size", &self.text_size)
             .field("notifications", &self.notifications)
             .field("notification_permission", &self.notification_permission)
             .field("recording", &self.recording)
@@ -2132,6 +2134,13 @@ fn collect_settings(ctx: &PaletteContext, out: &mut Vec<Entry>) {
             enabled: true,
         },
         SettingItem {
+            target: Target::Action(Action::Setting(Setting::TextSize)),
+            title: Setting::TextSize.label(),
+            hint: Some(format!("{} px", ctx.text_size)),
+            aliases: &["font size", "zoom", "pinch", "bigger", "smaller", "setting"],
+            enabled: true,
+        },
+        SettingItem {
             target: Target::Action(Action::Setting(Setting::PhoneEnter)),
             title: Setting::PhoneEnter.label(),
             hint: Some(ctx.phone_enter.label().to_owned()),
@@ -2552,6 +2561,7 @@ mod tests {
             room_previews: true,
             link_previews: crate::config::LinkPreviews::Off,
             phone_enter: crate::config::PhoneEnter::Newline,
+            text_size: crate::config::TEXT_SIZE_DEFAULT,
             notifications: true,
             notification_permission: crate::notify::NotificationPermission::Default,
             download_dir: "~/Downloads".to_owned(),

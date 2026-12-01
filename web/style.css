@@ -173,7 +173,7 @@ body {
   height: 100%;
   overflow: hidden;
   cursor: default;
-  touch-action: pinch-zoom;
+  touch-action: none;
   -webkit-user-select: none;
   user-select: none;
   -webkit-touch-callout: none;

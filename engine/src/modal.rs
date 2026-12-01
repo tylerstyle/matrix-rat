@@ -657,6 +657,8 @@ fn row_items(runs: &[Run], row: usize) -> std::ops::Range<usize> {
 pub enum Setting {
     Theme,
     SidebarWidth,
+    /// Font size in pixels in the browser (10 to 24). Offered only in the browser.
+    TextSize,
     RoomPreviews,
     /// Previews of the first link of a message, asked of the homeserver.
     LinkPreviews,
@@ -720,12 +722,13 @@ pub enum Setting {
 }
 
 impl Setting {
-    pub const ALL: [Setting; 36] = [
+    pub const ALL: [Setting; 37] = [
         Setting::Theme,
         Setting::ThemePairing,
         Setting::ThemeDark,
         Setting::ThemeLight,
         Setting::SidebarWidth,
+        Setting::TextSize,
         Setting::RoomPreviews,
         Setting::RoomsBar,
         Setting::LinkPreviews,
@@ -767,6 +770,7 @@ impl Setting {
             | Setting::ThemeDark
             | Setting::ThemeLight
             | Setting::SidebarWidth
+            | Setting::TextSize
             | Setting::RoomPreviews
             | Setting::RoomsBar
             | Setting::LinkPreviews => "Appearance",
@@ -807,6 +811,7 @@ impl Setting {
             Setting::ThemeDark => "Dark theme",
             Setting::ThemeLight => "Light theme",
             Setting::SidebarWidth => "Room list width",
+            Setting::TextSize => "Text size",
             Setting::RoomPreviews => "Room previews",
             Setting::LinkPreviews => "Link previews",
             Setting::Mouse => "Mouse",
@@ -866,6 +871,7 @@ impl Setting {
                 | Setting::ThemeDark
                 | Setting::ThemeLight
                 | Setting::SidebarWidth
+                | Setting::TextSize
                 | Setting::RoomPreviews
                 | Setting::LinkPreviews
                 | Setting::Mouse
@@ -904,6 +910,9 @@ impl Setting {
             Setting::ThemeDark => "Used when dark mode is active; (unset) follows Theme.",
             Setting::ThemeLight => "Used when light mode is active; (unset) follows Theme.",
             Setting::SidebarWidth => "You can also drag the line next to the room list.",
+            Setting::TextSize => {
+                "Font size in pixels (10 to 24). You can also pinch over the chat to resize."
+            }
             Setting::RoomPreviews => {
                 "Show the latest message under each room (and larger room pictures)."
             }

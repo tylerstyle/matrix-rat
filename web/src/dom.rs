@@ -411,8 +411,8 @@ pub(crate) fn viewport_css_px() -> (f64, f64) {
     (800.0, 600.0)
 }
 
-/// Toggles the `.mr-viewer-open` class on `#term` so browser pinch-zoom can stay enabled
-/// on the picture viewer once Candidate 3 sets `touch-action: none` over the chat.
+/// Toggles the `.mr-viewer-open` class on `#term` so browser pinch-zoom stays enabled
+/// on the picture viewer while `#term` uses `touch-action: none` over the chat.
 pub(crate) fn set_viewer_open(open: bool) {
     let Some(term) = element("term") else {
         return;
@@ -422,6 +422,19 @@ pub(crate) fn set_viewer_open(open: bool) {
         let _ = classes.add_1("mr-viewer-open");
     } else {
         let _ = classes.remove_1("mr-viewer-open");
+    }
+}
+
+/// Sets `--mr-font-size` on `:root` (`10px`..`24px`) so ratzilla measures and draws
+/// the grid at the configured text size.
+pub(crate) fn apply_text_size(px: u8) {
+    if let Some(root) = document()
+        .and_then(|document| document.document_element())
+        .and_then(|element| element.dyn_into::<HtmlElement>().ok())
+    {
+        let _ = root
+            .style()
+            .set_property("--mr-font-size", &format!("{px}px"));
     }
 }
 

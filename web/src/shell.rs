@@ -23,11 +23,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use matrix_rat_engine::engine::{
-    App, ColorScheme, Config, InputEvent, Instant, KeyEvent, MatrixEvent, MatrixHandle,
-    MissedTickBehavior, NothingHere, NotificationFailure, NotificationPermission, OsRequest,
-    PageColors, Paths, Picked, Platform, ReadyNotices, SecretStoreMode, Storage, StorageEstimate,
-    TextKind, UpdateBanner, WorkerOptions, browser_login_offered, draw, interval, sleep_until,
-    spawn_with,
+    App, ColorScheme, Config, InputEvent, Instant, KeyEvent, KeyModifiers, MatrixEvent,
+    MatrixHandle, MissedTickBehavior, MouseEvent, NothingHere, NotificationFailure,
+    NotificationPermission, OsRequest, PageColors, Paths, Picked, Platform, ReadyNotices,
+    SecretStoreMode, Storage, StorageEstimate, TextKind, UpdateBanner, WorkerOptions,
+    browser_login_offered, draw, interval, sleep_until, spawn_with,
 };
 use ratzilla::CellSized;
 use ratzilla::DomBackend;
@@ -328,6 +328,8 @@ pub(crate) enum Work {
     NotificationFailed(NotificationFailure),
     /// The browser service worker's update prompt changed.
     UpdateBanner(UpdateBanner),
+    /// Adjusts browser font size by `delta` CSS pixels (`10..=24`).
+    StepTextSize(i8),
     /// A browser `createImageBitmap` decode completed (`OsRequest::DecodeImage`).
     BrowserImageDecoded {
         id: u64,
@@ -429,6 +431,14 @@ pub(crate) struct Shell {
     pictures: RefCell<pictures_dom::PictureLayer>,
     /// Whether `#term` currently carries the `.mr-viewer-open` class.
     viewer_open: Cell<bool>,
+    /// Last `App::text_size()` mirrored to `:root`'s `--mr-font-size`.
+    text_size: Cell<u8>,
+    /// Active touch swipe inertia glide state.
+    glide: RefCell<pointer::ScrollGlide>,
+    /// Pending `requestAnimationFrame` ID for `glide`.
+    glide_raf: Cell<Option<i32>>,
+    /// The glide animation frame callback, created once.
+    on_glide_frame: OnceCell<Closure<dyn FnMut(f64)>>,
     /// Decoded `ImageBitmap` store for browser message pictures (`OsRequest::DecodeImage`).
     bitmaps: RefCell<bitmaps::BitmapStore>,
     /// Bounded concurrent `createImageBitmap` queue (max 2 concurrent decodes).
@@ -531,10 +541,12 @@ impl Shell {
         app.set_key_bar(bar_visible);
         let field = field_dom::TextField::new().map_err(|kind| failed(kind, worker.as_ref()))?;
         field.update_visibility(coarse, bar_visible);
-        // Pin `body` to `visualViewport` and install the early `window` `resize` sync
-        // BEFORE `DomBackend::new_by_id("term")`, so ratzilla measures `#term` at the
-        // right visual-viewport and text-field height on startup and on every resize
+        // Pin `body` to `visualViewport` and apply initial `--mr-font-size` BEFORE
+        // `DomBackend::new_by_id("term")`, so ratzilla measures `#term` at the right
+        // visual-viewport, font size, and text-field height on startup and on every resize
         // (docs/WEB-PHASE-2.md §3).
+        let initial_text_size = app.text_size();
+        dom::apply_text_size(initial_text_size);
         listen::install_viewport().map_err(|kind| failed(kind, worker.as_ref()))?;
         dom::show_bar(false);
 
@@ -591,6 +603,10 @@ impl Shell {
             avatars: RefCell::new(avatars),
             pictures: RefCell::new(pictures),
             viewer_open: Cell::new(false),
+            text_size: Cell::new(initial_text_size),
+            glide: RefCell::new(pointer::ScrollGlide::default()),
+            glide_raf: Cell::new(None),
+            on_glide_frame: OnceCell::new(),
             bitmaps: RefCell::new(bitmaps::BitmapStore::default()),
             decode_queue: RefCell::new(bitmaps::DecodeQueue::default()),
             dpr_watch: listen::DprWatch::default(),
@@ -601,6 +617,12 @@ impl Shell {
         let _ = shell.on_frame.set(Closure::new(move || {
             if let Some(shell) = weak.upgrade() {
                 shell.frame();
+            }
+        }));
+        let weak_glide = Rc::downgrade(&shell);
+        let _ = shell.on_glide_frame.set(Closure::new(move |now_ms: f64| {
+            if let Some(shell) = weak_glide.upgrade() {
+                shell.glide_frame(now_ms);
             }
         }));
         if let Err(kind) = listen::install(&shell) {
@@ -799,6 +821,83 @@ impl Shell {
         self.app
             .try_borrow()
             .is_ok_and(|app| app.is_composer_send_hit(col, row))
+    }
+
+    /// Whether the full-screen picture viewer is currently open.
+    pub(crate) fn viewer_open(&self) -> bool {
+        self.app
+            .try_borrow()
+            .map_or(self.viewer_open.get(), |app| app.viewer_open())
+    }
+
+    /// Starts an inertia scroll glide from a touch swipe release velocity (`px/ms`).
+    pub(crate) fn start_glide(
+        self: &Rc<Self>,
+        velocity_px_per_ms: f64,
+        cell: (u16, u16),
+        now_ms: f64,
+    ) {
+        if self.stopped() {
+            return;
+        }
+        self.cancel_glide();
+        if let Ok(mut glide) = self.glide.try_borrow_mut() {
+            glide.start(velocity_px_per_ms, cell, now_ms);
+        }
+        self.schedule_glide_frame();
+    }
+
+    /// Cancels any active inertia glide and its pending `requestAnimationFrame` callback.
+    pub(crate) fn cancel_glide(&self) {
+        if let Some(id) = self.glide_raf.take()
+            && let Some(window) = dom::window()
+        {
+            let _ = window.cancel_animation_frame(id);
+        }
+        if let Ok(mut glide) = self.glide.try_borrow_mut() {
+            glide.cancel();
+        }
+    }
+
+    fn schedule_glide_frame(&self) {
+        if self.stopped() || self.glide_raf.get().is_some() {
+            return;
+        }
+        let active = self.glide.try_borrow().is_ok_and(|g| g.is_active());
+        if !active {
+            return;
+        }
+        if let Some((cb, window)) = self.on_glide_frame.get().zip(dom::window())
+            && let Ok(id) = window.request_animation_frame(cb.as_ref().unchecked_ref())
+        {
+            self.glide_raf.set(Some(id));
+        }
+    }
+
+    fn glide_frame(self: &Rc<Self>, now_ms: f64) {
+        self.glide_raf.set(None);
+        if self.stopped() {
+            self.cancel_glide();
+            return;
+        }
+        let cell_height = self.cell_metrics.get().map_or(0.0, |(_, h)| f64::from(h));
+        let (step, still_active) = match self.glide.try_borrow_mut() {
+            Ok(mut glide) => (glide.step(now_ms, cell_height), glide.is_active()),
+            Err(_) => (None, false),
+        };
+        if let Some((kind, steps, cell)) = step {
+            for _ in 0..steps {
+                self.run(Work::Input(InputEvent::Mouse(MouseEvent {
+                    kind,
+                    column: cell.0,
+                    row: cell.1,
+                    modifiers: KeyModifiers::NONE,
+                })));
+            }
+        }
+        if still_active && !self.stopped() {
+            self.schedule_glide_frame();
+        }
     }
 
     /// Updates engine key-bar visibility and `#field` presentation when the primary
@@ -1174,6 +1273,7 @@ impl Shell {
                     | Work::Scheme(_)
                     | Work::StorageEstimate { .. }
                     | Work::UpdateBanner(_)
+                    | Work::StepTextSize(_)
                     | Work::BrowserImageDecoded { .. }
                     | Work::BrowserImageRgba { .. }
             );
@@ -1225,6 +1325,9 @@ impl Shell {
                         app.on_notification_failed(failure);
                     }
                     Work::UpdateBanner(banner) => app.set_update_banner(banner),
+                    Work::StepTextSize(delta) => {
+                        app.step_text_size(delta);
+                    }
                     Work::BrowserImageDecoded { id, result } => {
                         app.on_browser_image_decoded(id, result);
                     }
@@ -1264,7 +1367,7 @@ impl Shell {
         if self.stopped() {
             return;
         }
-        let (dirty, deadline, sending, theme_update, scheme_colors) = {
+        let (dirty, deadline, sending, theme_update, scheme_colors, text_size_update) = {
             let mut app = self.app.borrow_mut();
             let deadline = [
                 app.search_debounce_deadline(),
@@ -1281,18 +1384,28 @@ impl Shell {
             });
             let scheme_colors = (theme_update.is_none() && self.scheme_changed.replace(false))
                 .then(|| app.page_colors());
+            let next_text_size = app.text_size();
+            let text_size_update = (self.text_size.get() != next_text_size).then(|| {
+                self.text_size.set(next_text_size);
+                next_text_size
+            });
             (
                 app.take_dirty(),
                 deadline,
                 app.sends_out(),
                 theme_update,
                 scheme_colors,
+                text_size_update,
             )
         };
         if let Some(colors) = theme_update {
             self.apply_theme_colors(colors);
         } else if let Some(colors) = scheme_colors {
             self.apply_default_cell_colors(colors);
+        }
+        if let Some(px) = text_size_update {
+            dom::apply_text_size(px);
+            dom::dispatch_resize();
         }
         // An update waits while something is being sent.
         service_worker::sending(sending);
@@ -1674,6 +1787,7 @@ impl Shell {
         if self.closed.replace(true) {
             return;
         }
+        self.cancel_glide();
         service_worker::set_listener(None);
         dom::show_bar(true);
         dom::sync_grid_cursor(&mut self.cursor_el.borrow_mut(), None);
