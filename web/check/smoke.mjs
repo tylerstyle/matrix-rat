@@ -3628,6 +3628,41 @@ if (part("kb")) {
   await sleep(250);
   await tapComposer(88);
 
+  // Task 188: while the composer draft starts with "/" (a slash command, excluding "//"),
+  // phone autocorrect / spellcheck / autocapitalize turn off and flip right back on after.
+  await clearField();
+  const readCorrections = () => kb.eval(`(() => {
+    const ta = document.getElementById('field-text');
+    return {
+      autocorrect: ta?.getAttribute('autocorrect'),
+      spellcheck: ta?.getAttribute('spellcheck'),
+      autocapitalize: ta?.getAttribute('autocapitalize'),
+      val: ta?.value ?? '',
+    };
+  })()`);
+  const corrPlain = await readCorrections();
+  await kb.cmd("Input.insertText", { text: "/goto 2026-11-30" });
+  await kb.waitText("/goto 2026-11-30", 5000);
+  await sleep(80);
+  const corrCmd = await readCorrections();
+  await clearField();
+  await kb.cmd("Input.insertText", { text: "//literal" });
+  await kb.waitText("//literal", 5000);
+  await sleep(80);
+  const corrEsc = await readCorrections();
+  await clearField();
+  await kb.cmd("Input.insertText", { text: "/" });
+  await sleep(80);
+  const corrSlash = await readCorrections();
+  await clearField();
+  await sleep(80);
+  const corrCleared = await readCorrections();
+  const isOn = (c) => c.autocorrect === "on" && c.spellcheck === "true" && c.autocapitalize === "sentences";
+  const isOff = (c) => c.autocorrect === "off" && c.spellcheck === "false" && c.autocapitalize === "off";
+  ok("Task 188: composer disables autocorrect/spellcheck/autocapitalize during /commands and restores after (and for //)",
+    isOn(corrPlain) && isOff(corrCmd) && isOn(corrEsc) && isOff(corrSlash) && isOn(corrCleared),
+    `plain=${JSON.stringify(corrPlain)}, cmd=${JSON.stringify(corrCmd)}, esc=${JSON.stringify(corrEsc)}, slash=${JSON.stringify(corrSlash)}, cleared=${JSON.stringify(corrCleared)}`);
+
   const toastBack = await flipSetting(65, "Enter on phones: new line");
   await tapComposer(66);
   const backField = await kb.fieldState();

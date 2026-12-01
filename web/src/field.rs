@@ -516,6 +516,32 @@ pub const fn attrs_for_phone(
     }
 }
 
+/// Whether a composer draft is a slash command (`/…`, excluding the `//` literal-slash
+/// escape). While true, phone autocorrect, spellcheck, and autocapitalize are turned off
+/// so mobile keyboards (such as Gboard) do not rewrite commands like `/goto ` into `/go-to`.
+pub fn is_slash_command_draft(text: &str) -> bool {
+    let trimmed = text.trim_start();
+    trimmed.starts_with('/') && !trimmed.starts_with("//")
+}
+
+/// [`attrs_for_phone`] adjusted for the field's current draft text: while the composer
+/// holds a slash command (`/` but not `//`), autocorrect, spellcheck, and autocapitalize
+/// stay off on phones and flip back on once the draft is cleared, sent, or plain text.
+pub fn attrs_for_phone_text(
+    kind: TextKind,
+    enter: EnterHint,
+    phone_enter_sends: bool,
+    text: &str,
+) -> FieldAttrs {
+    let mut attrs = attrs_for_phone(kind, enter, phone_enter_sends);
+    if kind == TextKind::Composer && is_slash_command_draft(text) {
+        attrs.autocapitalize = "off";
+        attrs.autocorrect = "off";
+        attrs.spellcheck = "false";
+    }
+    attrs
+}
+
 /// How a `keydown` inside the native text field should be handled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FieldKeyAction {
@@ -1160,6 +1186,43 @@ mod tests {
         assert_eq!(recovery.input_type, "text");
         assert_eq!(recovery.autocorrect, "off");
         assert_eq!(recovery.spellcheck, "false");
+    }
+
+    #[test]
+    fn slash_command_draft_disables_autocorrect_and_restores_after() {
+        for plain in ["", "hello", "hello /goto", "//literal slash", "  //escaped"] {
+            assert!(!is_slash_command_draft(plain), "plain={plain:?}");
+            let attrs = attrs_for_phone_text(TextKind::Composer, EnterHint::Send, false, plain);
+            assert_eq!(attrs.autocorrect, "on", "plain={plain:?}");
+            assert_eq!(attrs.spellcheck, "true", "plain={plain:?}");
+            assert_eq!(attrs.autocapitalize, "sentences", "plain={plain:?}");
+            assert_eq!(attrs.enter_key_hint, "enter");
+        }
+        for cmd in ["/", "/goto", "/goto 2026-11-30", "  /topic new"] {
+            assert!(is_slash_command_draft(cmd), "cmd={cmd:?}");
+            let attrs = attrs_for_phone_text(TextKind::Composer, EnterHint::Send, false, cmd);
+            assert_eq!(attrs.autocorrect, "off", "cmd={cmd:?}");
+            assert_eq!(attrs.spellcheck, "false", "cmd={cmd:?}");
+            assert_eq!(attrs.autocapitalize, "off", "cmd={cmd:?}");
+            assert_eq!(attrs.enter_key_hint, "enter");
+
+            let attrs_send = attrs_for_phone_text(TextKind::Composer, EnterHint::Send, true, cmd);
+            assert_eq!(attrs_send.autocorrect, "off");
+            assert_eq!(attrs_send.spellcheck, "false");
+            assert_eq!(attrs_send.autocapitalize, "off");
+            assert_eq!(attrs_send.enter_key_hint, "send");
+        }
+        // One-line and secret fields stay off regardless of text.
+        for kind in [
+            TextKind::Line,
+            TextKind::Secret { masked: true },
+            TextKind::Secret { masked: false },
+        ] {
+            let attrs = attrs_for_phone_text(kind, EnterHint::Go, false, "plain");
+            assert_eq!(attrs.autocorrect, "off");
+            assert_eq!(attrs.spellcheck, "false");
+            assert_eq!(attrs.autocapitalize, "off");
+        }
     }
 
     #[test]
