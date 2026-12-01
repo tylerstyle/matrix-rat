@@ -1,0 +1,48 @@
+# Local patches to vendored `ratzilla` (`2f6f7ef`)
+
+Vendored from `https://github.com/ratatui/ratzilla` at commit `2f6f7eff05d966b9e9efcbacbca0027991123b5a` (`0.3.1` + `#189`, `#191`, `#192`).
+When updating `ratzilla`, walk every entry below, drop any whose upstream condition is met (strike it out or remove it), and re-apply the rest.
+
+## 1. Feature-gate `webgl2` (`beamterm-renderer`) and `canvas` off by default
+- **Files:** `Cargo.toml` (lines 15–62), `src/lib.rs` (lines 28–37), `src/error.rs` (lines 39–69), `src/backend/mod.rs` (lines 64–73), `src/backend/color.rs` (lines 1–60), `src/backend/event_callback.rs` (lines 106–119), `src/backend/utils.rs` (lines 1–20, 354–469), `src/render.rs` (lines 112–117)
+- **What:** Added `[features] default = []`, `webgl2 = [...]`, and `canvas = [...]`; made `beamterm-renderer`, `bitvec`, and `compact_str` optional; moved WebGL2/Canvas `web-sys` features under those features; added `web-sys/CssStyleDeclaration`; gated `CanvasBackend`, `WebGl2Backend`, `Error::WebGl2Error`, `MouseConfig::with_offset` / `with_cell_dimensions`, and canvas/webgl2 helpers under `#[cfg(feature = "...")]`; changed `WebEventHandler` doc example in `src/render.rs` from `CanvasBackend` to `DomBackend` so doctests compile with default features.
+- **Why:** `matrix-rat-web` uses only `DomBackend`. Pulling `beamterm-renderer`, `glow`, `slotmap`, and a second `hashbrown` into the build graph added unnecessary dependencies and wasm size.
+- **Upstream issue:** None tracked.
+- **Drop when:** Upstream makes `webgl2` and `canvas` optional Cargo features disabled by default (or `DomBackend` is available without `beamterm-renderer`) and adds `CssStyleDeclaration` to `web-sys`.
+
+## 2. Replace `set_inner_html` with `set_text_content`
+- **Files:** `src/backend/dom.rs` (lines 186, 231, 392, 404), `src/backend/utils.rs` (line 321)
+- **What:** Replaced all `set_inner_html(...)` calls in `DomBackend::new_with_options` (resize clear), `DomBackend::measure_cell_size`, `DomBackend::draw`, and `create_span` with `set_text_content(Some(...))`.
+- **Why:** Terminal cells contain plain text, never HTML; `set_text_content` avoids invoking the HTML parser on every cell and prevents accidental HTML interpretation of cell text.
+- **Upstream issue:** None tracked.
+- **Drop when:** Upstream replaces `set_inner_html` with `set_text_content` throughout `src/backend/dom.rs` and `src/backend/utils.rs`.
+
+## 3. Replace `set_attribute("style", ...)` / `remove_attribute("style")` with CSSOM `style()` calls and style diffing
+- **Files:** `src/backend/dom.rs` (lines 81–90, 221–240, 287–311, 344–413, 591–676), `src/backend/utils.rs` (lines 22–352, 479–545), `src/lib.rs` (line 36)
+- **What:**
+  - Stored `cells: Vec<HtmlElement>` and `last_styles: Vec<DomCellStyle>` on `DomBackend` (cleared in `reset_grid` / `populate`).
+  - Added pure, native-testable `DomCellStyle`, `TextDecoration`, `CssValue`, and `CssPropertyDiff` with `DomCellStyle::from_cell` and `DomCellStyle::diff` / `for_each_diff`, plus zero-allocation `apply_cell_style_diff`.
+  - Replaced `get_cell_style_as_css`, `set_attribute("style", ...)`, and `remove_attribute("style")` in `measure_cell_size`, `populate`, `draw`, `create_span`, `create_anchor`, `update_css_field`, and tests with `HtmlElement::style().set_property(...)` / `remove_property(...)`.
+  - Combined `Modifier::UNDERLINED` and `Modifier::CROSSED_OUT` into `"underline line-through"` so setting both does not clobber one.
+  - Dropped per-cell `display: inline-block; width: ...ch` from cell inline styles (constant grid cell layout lives in `web/style.css`; `measure_cell_size` sets them on its probe element via CSSOM).
+  - Guarded width-2 follower blanking with `x + 1 < self.size.width` and synced `last_styles[cell_position + 1]`.
+- **Why:** Allows removing `style-src-attr 'unsafe-inline'` from the Content-Security-Policy (CSSOM `style.setProperty` does not trigger `style-src-attr` violations) and skips all CSSOM writes when a cell's style did not change (e.g. scrolling plain text).
+- **Upstream issue:** None tracked.
+- **Drop when:** Upstream uses CSSOM `HtmlElement::style().set_property` / `remove_property` (with zero `set_attribute("style", ...)` / `remove_attribute("style")` calls) and diffs cell styles without emitting inline `style` attributes.
+
+## 4. `Modifier::DIM` via color mixing and theme-aware `default_fg` / `default_bg`
+- **Files:** `src/backend/dom.rs` (lines 85–90, 161–166, 386–410), `src/backend/utils.rs` (lines 100–126)
+- **What:**
+  - Added `default_fg: (u8, u8, u8)` (default `(255, 255, 255)`) and `default_bg: (u8, u8, u8)` (default `(0, 0, 0)`) on `DomBackend` with `DomBackend::set_default_colors(fg, bg)`.
+  - Resolved `Modifier::REVERSED` against `default_fg` / `default_bg` before swapping `(fg, bg)`.
+  - Replaced `opacity: 0.5` for `Modifier::DIM` with 50% sRGB channel mixing of `fg` toward `bg.unwrap_or(default_bg)` (`(u16::from(f) + u16::from(b)).div_ceil(2) as u8`), leaving `bg` intact.
+- **Why:** `opacity: 0.5` faded solid tile backgrounds and could create stacking contexts; color mixing keeps solid tiles opaque while dimming text accurately in both dark and light themes, and theme-aware defaults keep `REVERSED` and transparent `DIM` accurate on light themes.
+- **Upstream issue:** None tracked.
+- **Drop when:** Upstream renders `Modifier::DIM` by color mixing against the cell/default background instead of `opacity: 0.5` and allows configuring default `fg`/`bg` colors for `REVERSED`/`DIM`.
+
+## 5. Clippy & doc lint cleanups for workspace `-D warnings`
+- **Files:** `src/backend/dom.rs` (line 56), `src/backend/utils.rs` (line 378), `src/error.rs` (line 59), `src/render.rs` (lines 51, 66)
+- **What:** Fixed over-indented doc list item in `DomBackendOptions::grid_id`, replaced `io::Error::new(ErrorKind::Other, ...)` with `io::Error::other(...)`, and added `#[allow(clippy::unwrap_used)]` on upstream `get_raw_screen_size` and `WebRenderer::request_animation_frame` / `draw_web`.
+- **Why:** Path dependencies inside the repository are linted with `-D warnings` by `cargo clippy --workspace --all-targets -- -D warnings`.
+- **Upstream issue:** None tracked.
+- **Drop when:** Upstream passes `cargo clippy --all-targets -- -D warnings` with no `unwrap_used` or doc/style warnings.

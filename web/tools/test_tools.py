@@ -181,12 +181,16 @@ def decode_png_rgb(path: Path) -> tuple[int, int, int, list[bytearray]]:
 def communicate_after_stdin_closed(
     proc: subprocess.Popen[str], timeout: float
 ) -> tuple[str, str]:
-    """`proc.communicate()` for a process whose stdin the test has already closed.
+    """`proc.communicate()` for a process whose stdin is already closed or still open.
 
     Python 3.12's communicate() flushes stdin first and raises "I/O operation on closed
-    file" when it is closed (3.13 ignores that); GitHub's Ubuntu runner has 3.12. Without
-    stdin, it only reads stdout and stderr to the end and waits."""
-    proc.stdin = None
+    file" when it is closed (3.13 ignores that); GitHub's Ubuntu runner has 3.12. If
+    stdin is still open, close it cleanly first, then drop the reference so
+    communicate() only reads stdout and stderr to the end and waits."""
+    if proc.stdin is not None:
+        if not proc.stdin.closed:
+            proc.stdin.close()
+        proc.stdin = None
     return proc.communicate(timeout=timeout)
 
 
@@ -474,12 +478,22 @@ class PostBuildAndCheckDistTests(unittest.TestCase):
             self.assertIn("SHA256SUMS lists duplicate file:", joined)
 
     def test_check_dist_rejects_csp_mismatch_and_late_csp(self) -> None:
+        self.assertNotIn("style-src-attr", check_dist.EXPECTED_CSP)
         with tempfile.TemporaryDirectory() as td:
             stage = self._make_built_stage(Path(td))
             index = stage / "index.html"
             html = index.read_text(encoding="utf-8")
             index.write_text(
                 html.replace("object-src 'none'", "object-src 'self'"), encoding="utf-8"
+            )
+            ok, errors, _ = check_dist.check_dist(stage, require_sums=False)
+            self.assertFalse(ok)
+            self.assertIn("Content-Security-Policy does not match", "\n".join(errors))
+
+            # Old style-src-attr 'unsafe-inline' allowance must be rejected too.
+            index.write_text(
+                html.replace("style-src 'self';", "style-src 'self'; style-src-attr 'unsafe-inline';"),
+                encoding="utf-8",
             )
             ok, errors, _ = check_dist.check_dist(stage, require_sums=False)
             self.assertFalse(ok)
@@ -1256,6 +1270,34 @@ class PublishPreviewScriptTests(unittest.TestCase):
                 if proc_post2.poll() is None:
                     proc_post2.kill()
                     proc_post2.wait(timeout=5)
+
+
+class CommunicateHelperTests(unittest.TestCase):
+    def test_communicate_after_stdin_closed_handles_closed_and_open_stdin(self) -> None:
+        script = "import sys; sys.stdout.write(sys.stdin.read())"
+        for close_first in (True, False):
+            with self.subTest(close_first=close_first):
+                proc = subprocess.Popen(
+                    [sys.executable, "-c", script],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                try:
+                    assert proc.stdin is not None
+                    proc.stdin.write("hello\n")
+                    proc.stdin.flush()
+                    if close_first:
+                        proc.stdin.close()
+                    out, err = communicate_after_stdin_closed(proc, timeout=5)
+                    self.assertEqual(proc.returncode, 0)
+                    self.assertEqual(out, "hello\n")
+                    self.assertEqual(err, "")
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait(timeout=5)
 
 
 class MaskableIconTests(unittest.TestCase):

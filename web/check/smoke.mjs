@@ -1038,6 +1038,10 @@ if (part("leftovers")) {
 if (part("demo")) {
   const page = await Page.open("demo", demoUrl);
   const drawn = await page.waitText("Rooms");
+  const cspMeta = await page.eval(`document.querySelector('meta[http-equiv="Content-Security-Policy"]')?.getAttribute('content') ?? ''`);
+  ok("?demo: served Content-Security-Policy omits style-src-attr",
+    cspMeta.includes("style-src 'self'") && !cspMeta.includes("style-src-attr"),
+    cspMeta ? "checked" : "missing");
   const g = await page.geometry();
   ok("?demo: the grid is drawn and fills #term with #bar hidden", drawn && fits(g), sizeNote(g));
   const bar = await page.bar();
@@ -8033,6 +8037,10 @@ if (part("worker")) {
 
 // The network cut on purpose (section 5): the homeserver's request fails, as it should.
 const expected = (line) => line.startsWith("[offline] ") && /ERR_INTERNET_DISCONNECTED|Failed to fetch/i.test(line);
+const cspViolations = consoleLines.filter((line) => line.includes("csp-violation"));
+ok("zero securitypolicyviolation events across the entire run",
+  cspViolations.length === 0,
+  cspViolations.length ? cspViolations.join("; ") : "0 violations");
 const bad = consoleLines.filter((line) => !expected(line) && /exception|csp-violation|panic|\[error\]|(?:browser|worker) error/i.test(line));
 ok("no exception, CSP violation, panic or error on the console", bad.length === 0);
 // The browser's lines of failed requests: only the Matrix API's answers that something

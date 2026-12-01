@@ -24,9 +24,10 @@ use std::time::Duration;
 
 use matrix_rat_engine::engine::{
     App, ColorScheme, Config, InputEvent, Instant, KeyEvent, MatrixEvent, MatrixHandle,
-    MissedTickBehavior, NothingHere, NotificationFailure, NotificationPermission, OsRequest, Paths,
-    Picked, Platform, ReadyNotices, SecretStoreMode, Storage, StorageEstimate, TextKind,
-    UpdateBanner, WorkerOptions, browser_login_offered, draw, interval, sleep_until, spawn_with,
+    MissedTickBehavior, NothingHere, NotificationFailure, NotificationPermission, OsRequest,
+    PageColors, Paths, Picked, Platform, ReadyNotices, SecretStoreMode, Storage, StorageEstimate,
+    TextKind, UpdateBanner, WorkerOptions, browser_login_offered, draw, interval, sleep_until,
+    spawn_with,
 };
 use ratzilla::CellSized;
 use ratzilla::DomBackend;
@@ -93,6 +94,10 @@ impl GridBackend {
 
     fn cell_size_css_px(&self) -> (f32, f32) {
         self.inner.cell_size_css_px()
+    }
+
+    fn set_default_colors(&mut self, fg: (u8, u8, u8), bg: (u8, u8, u8)) {
+        self.inner.set_default_colors(fg, bg);
     }
 
     fn set_wide_classes(grid: &Element, x: u16, y: u16, width: u16, marked: bool) {
@@ -352,6 +357,8 @@ impl Effects {
     }
 }
 
+type DefaultCellColors = ((u8, u8, u8), (u8, u8, u8));
+
 pub(crate) struct Shell {
     app: RefCell<App>,
     terminal: RefCell<Terminal<GridBackend>>,
@@ -374,6 +381,12 @@ pub(crate) struct Shell {
     title_on: Cell<bool>,
     /// Last `App::theme_rev()` mirrored to `:root`'s `--mr-*` CSS custom properties.
     theme_rev: Cell<Option<u64>>,
+    /// Current browser color scheme (`prefers-color-scheme`).
+    color_scheme: Cell<ColorScheme>,
+    /// Set when `Work::Scheme` arrives so `terminal` theme can update fallback cell colors.
+    scheme_changed: Cell<bool>,
+    /// Last fallback `(fg, bg)` passed to `DomBackend::set_default_colors`.
+    default_colors: Cell<DefaultCellColors>,
     /// The search deadline a timer waits for.
     armed: Cell<Option<Instant>>,
     /// Visibility setting for the engine-drawn key bar (`auto`, `always`, `never`).
@@ -463,13 +476,8 @@ impl Shell {
         // player, recorder, editor, programs or desktop. A type of the shell's own
         // could not be one: `Probes` names the engine's own types.
         let worker = matrix.clone();
-        let mut app = App::new_in_scheme(
-            &config,
-            storage,
-            Box::new(NothingHere),
-            matrix,
-            dom::color_scheme(),
-        );
+        let scheme = dom::color_scheme();
+        let mut app = App::new_in_scheme(&config, storage, Box::new(NothingHere), matrix, scheme);
         // The browser: once, before the first event. It hides what the browser cannot
         // do (Quit, Suspend, the editor, the players, search everywhere, …) and the
         // settings that mean nothing here, and words the rest for it.
@@ -538,6 +546,9 @@ impl Shell {
             told: Cell::new(None),
             title_on: Cell::new(false),
             theme_rev: Cell::new(None),
+            color_scheme: Cell::new(scheme),
+            scheme_changed: Cell::new(false),
+            default_colors: Cell::new(((255, 255, 255), (0, 0, 0))),
             armed: Cell::new(None),
             keybar_mode,
             coarse_pointer: Cell::new(coarse),
@@ -927,7 +938,22 @@ impl Shell {
             })
         });
         if let Some(colors) = update {
-            dom::apply_page_colors(colors);
+            self.apply_theme_colors(colors);
+        }
+    }
+
+    fn apply_theme_colors(&self, colors: PageColors) {
+        dom::apply_page_colors(colors);
+        self.apply_default_cell_colors(colors);
+    }
+
+    fn apply_default_cell_colors(&self, colors: PageColors) {
+        let next = default_cell_colors(colors, self.color_scheme.get());
+        if self.default_colors.get() != next {
+            self.default_colors.set(next);
+            if let Ok(mut terminal) = self.terminal.try_borrow_mut() {
+                terminal.backend_mut().set_default_colors(next.0, next.1);
+            }
         }
     }
 
@@ -1127,7 +1153,11 @@ impl Shell {
                         app.tick_user_search();
                         app.tick_dir_search();
                     }
-                    Work::Scheme(scheme) => app.on_color_scheme(scheme),
+                    Work::Scheme(scheme) => {
+                        self.color_scheme.set(scheme);
+                        self.scheme_changed.set(true);
+                        app.on_color_scheme(scheme);
+                    }
                     Work::Matrix(event) => app.on_matrix(event),
                     Work::Files(files) => app.on_files(files),
                     Work::OpenRefused => app.on_open_refused(),
@@ -1179,7 +1209,7 @@ impl Shell {
         if self.stopped() {
             return;
         }
-        let (dirty, deadline, sending, theme_update) = {
+        let (dirty, deadline, sending, theme_update, scheme_colors) = {
             let mut app = self.app.borrow_mut();
             let deadline = [
                 app.search_debounce_deadline(),
@@ -1194,10 +1224,20 @@ impl Shell {
                 self.theme_rev.set(Some(rev));
                 app.page_colors()
             });
-            (app.take_dirty(), deadline, app.sends_out(), theme_update)
+            let scheme_colors = (theme_update.is_none() && self.scheme_changed.replace(false))
+                .then(|| app.page_colors());
+            (
+                app.take_dirty(),
+                deadline,
+                app.sends_out(),
+                theme_update,
+                scheme_colors,
+            )
         };
         if let Some(colors) = theme_update {
-            dom::apply_page_colors(colors);
+            self.apply_theme_colors(colors);
+        } else if let Some(colors) = scheme_colors {
+            self.apply_default_cell_colors(colors);
         }
         // An update waits while something is being sent.
         service_worker::sending(sending);
@@ -1545,6 +1585,16 @@ impl Drop for Shell {
     fn drop(&mut self) {
         service_worker::set_listener(None);
     }
+}
+
+fn default_cell_colors(colors: PageColors, scheme: ColorScheme) -> DefaultCellColors {
+    let (fallback_fg, fallback_bg) = match scheme {
+        ColorScheme::Light => ((0, 0, 0), (244, 241, 234)),
+        ColorScheme::Dark => ((220, 215, 186), (22, 22, 29)),
+    };
+    let fg = colors.fg.map_or(fallback_fg, |[r, g, b]| (r, g, b));
+    let bg = colors.bg.map_or(fallback_bg, |[r, g, b]| (r, g, b));
+    (fg, bg)
 }
 
 /// Runs `work` on the shell, if it is still there and going; whether it is.

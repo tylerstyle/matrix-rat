@@ -254,6 +254,7 @@ body {
   height: var(--mr-cell-h) !important;
   line-height: var(--mr-cell-h, normal);
   overflow: clip;
+  contain: layout paint style;
 }
 #term_ratzilla_grid pre > span {
   display: inline-block !important;

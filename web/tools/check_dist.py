@@ -39,7 +39,6 @@ EXPECTED_CSP = (
     "connect-src 'self' https:; "
     "img-src 'self' data: blob:; "
     "style-src 'self'; "
-    "style-src-attr 'unsafe-inline'; "
     "font-src 'self'; "
     "manifest-src 'self'; "
     "base-uri 'self'; "
