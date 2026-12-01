@@ -589,6 +589,7 @@ impl Hub {
             | MatrixEvent::CallStoppedRinging { .. }
             | MatrixEvent::CallDeclineResult { .. }
             | MatrixEvent::CallLink { .. }
+            | MatrixEvent::DateEvent { .. }
             | MatrixEvent::Collect(_) => {}
         }
         None

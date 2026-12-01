@@ -169,6 +169,8 @@ action_table! {
     Action::RoomPrev => ("room_prev", Context::Global, "Previous room"),
     Action::RoomNext => ("room_next", Context::Global, "Next room"),
     Action::RoomActive => ("room_active", Context::Global, "Newest room with notifications"),
+    Action::LastRoom => ("last_room", Context::Global, "Last visited room"),
+    Action::JumpToDate => ("jump_to_date", Context::Global, "Jump to date"),
     Action::OpenSettings => ("settings", Context::Global, "Settings"),
     Action::OpenPalette => ("palette", Context::Global, "Command palette"),
     Action::NewRoom => ("new_room", Context::Global, "New chat or room…"),
@@ -442,6 +444,14 @@ pub const DEFAULT: &[Binding] = &[
         Action::RoomActive,
         "Alt-N",
         "Newest room with notifications",
+    ),
+    bind(
+        Global,
+        Char('p'),
+        ALT,
+        Action::LastRoom,
+        "Alt-P",
+        "Last visited room",
     ),
     bind(
         Global,

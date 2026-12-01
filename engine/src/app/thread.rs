@@ -592,6 +592,7 @@ impl App {
                 | MatrixCmd::MeasureStores { .. }
                 | MatrixCmd::DeclineCall { .. }
                 | MatrixCmd::OpenCallLink { .. }
+                | MatrixCmd::EventByTimestamp { .. }
                 | MatrixCmd::Collect(_) => false,
                 #[cfg(not(target_family = "wasm"))]
                 MatrixCmd::Agent(_) => false,

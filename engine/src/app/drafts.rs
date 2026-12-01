@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use super::attach::Scope;
 use super::{App, ComposeMode};
+use crate::action::Pane;
 use crate::matrix::MatrixCmd;
 #[cfg(test)]
 use crate::model::RoomKind;
@@ -269,6 +270,26 @@ impl App {
         self.composer.set_text("");
         self.clear_completion_marks();
         self.restore_aside_draft()
+    }
+
+    /// Stashes any non-empty non-slash composer draft (and its marks) into
+    /// `self.drafts.aside`, sets the composer to `prefix`, focuses `Pane::Composer`,
+    /// and syncs completion.
+    pub(super) fn stash_draft_for_command(&mut self, prefix: &str) {
+        let text = self.composer.text();
+        if !text.trim().is_empty()
+            && !starts_with_slash(text)
+            && let Some(scope) = self.attach_scope()
+        {
+            let text = self.composer.take();
+            let marks = std::mem::take(&mut self.complete.marks);
+            self.drafts.aside.insert(scope, AsideDraft { text, marks });
+        } else {
+            self.clear_completion_marks();
+        }
+        self.composer.set_text(prefix);
+        self.set_focus(Pane::Composer);
+        self.sync_completion();
     }
 
     /// Looks at the draft again, to know whether and when it changed. Called after

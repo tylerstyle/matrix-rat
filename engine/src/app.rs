@@ -445,6 +445,8 @@ pub struct App {
     /// The room the "newest room with notifications" key opened last, while it is
     /// still the open one: the key goes on from there (see `open_active_room`).
     active_from: Option<String>,
+    /// Most recently visited room IDs, bounded at 32 entries, most recent at the back.
+    room_history: Vec<String>,
     /// False while the terminal window is in the background.
     window_focused: bool,
     /// The draft that was in the composer when an edit started.
@@ -596,6 +598,8 @@ pub struct App {
     search_gen: u64,
     /// Cross-room / event jump waiting for worker `/context` load.
     pending_jump: Option<global_search::PendingJump>,
+    /// Date jump waiting for worker `EventByTimestamp` lookup: `(request, room_id)`.
+    pub(super) pending_date_jump: Option<(u64, String)>,
     /// Matrix link or address passed on the command line, opened once after login/rooms arrive.
     pub(crate) startup_target: Option<String>,
     /// Since when the target's room has been missing from a list that counts as synced.
@@ -668,6 +672,7 @@ impl std::fmt::Debug for App {
             .field("window_title", &self.window_title)
             .field("rooms_bar", &self.rooms_bar)
             .field("active_from", &self.active_from.is_some())
+            .field("room_history", &self.room_history.len())
             .field("title_written", &self.title_written)
             .field("found", &self.found)
             .field("platform", &self.platform)
@@ -704,6 +709,7 @@ impl std::fmt::Debug for App {
             .field("complete", &self.complete)
             .field("manage", &self.manage)
             .field("pending_jump", &self.pending_jump)
+            .field("pending_date_jump", &self.pending_date_jump.is_some())
             .field("startup_target", &self.startup_target.is_some())
             .field("ignored_users", &self.ignored_users.len())
             .field("devices", &self.devices)
@@ -903,6 +909,7 @@ impl App {
             esc_closes_chat: true,
             rooms_bar: true,
             active_from: None,
+            room_history: Vec::new(),
             window_focused: true,
             edit_stash: None,
             typing_sent: None,
@@ -981,6 +988,7 @@ impl App {
             keymap: Keymap::default(),
             search_gen: 0,
             pending_jump: None,
+            pending_date_jump: None,
             startup_target: None,
             startup_missing_since: None,
             startup_room_wait: if cfg!(test) {
@@ -2513,6 +2521,7 @@ impl App {
         // The next session starts as every one does: its first room opens by itself.
         self.chat_closed = false;
         self.active_from = None;
+        self.room_history.clear();
         self.timeline = TimelineState::default();
         self.composer.take();
         self.compose_mode = ComposeMode::Normal;
@@ -2550,6 +2559,7 @@ impl App {
         self.own_profile = None;
         self.pending_pastes.clear();
         self.pending_jump = None;
+        self.pending_date_jump = None;
         self.rooms_received = false;
         self.search_gen += 1;
         // The next session's worker says again how far its fetch is.
@@ -2663,6 +2673,14 @@ impl App {
         let other = Some(index) != self.open_index();
         let fresh = opened || other;
         if other {
+            self.pending_date_jump = None;
+            if let Some(open) = self.open_index()
+                && let Some(prev) = self.rooms.get(open)
+                && prev.id != self.rooms[index].id
+            {
+                let prev_id = prev.id.clone();
+                self.record_room_history(prev_id);
+            }
             self.leave_open_room();
             let new_id = self.rooms[index].id.clone();
             let draft = std::mem::take(&mut self.rooms[index].draft);
@@ -2729,7 +2747,12 @@ impl App {
         let Some(left) = self.open_index() else {
             return;
         };
+        if let Some(room) = self.rooms.get(left) {
+            let left_id = room.id.clone();
+            self.record_room_history(left_id);
+        }
         self.cancel_pending_jump();
+        self.pending_date_jump = None;
         // A thread belongs to its room.
         self.leave_thread();
         self.leave_open_room();
@@ -3173,6 +3196,38 @@ impl App {
         if let Some(at) = self.visible_rooms().iter().position(|i| *i == index) {
             self.sidebar.cursor = at;
             self.sidebar.reveal_cursor = true;
+        }
+    }
+
+    const MAX_ROOM_HISTORY: usize = 32;
+
+    /// Records `room_id` at the back of the visited-room history, deduplicated and capped.
+    pub(super) fn record_room_history(&mut self, room_id: String) {
+        self.room_history.retain(|id| id != &room_id);
+        self.room_history.push(room_id);
+        if self.room_history.len() > Self::MAX_ROOM_HISTORY {
+            let excess = self.room_history.len() - Self::MAX_ROOM_HISTORY;
+            self.room_history.drain(..excess);
+        }
+    }
+
+    /// Index in `self.rooms` of the most recently visited room other than the open one,
+    /// automatically skipping left/missing rooms.
+    pub(super) fn last_room_index(&self) -> Option<usize> {
+        let current = self.room_id();
+        self.room_history.iter().rev().find_map(|id| {
+            if current.as_deref() == Some(id.as_str()) {
+                return None;
+            }
+            self.rooms.iter().position(|room| room.id == *id)
+        })
+    }
+
+    /// Switches back to the last visited room, exiting any space filter that hides it.
+    pub(super) fn open_last_room(&mut self) {
+        match self.last_room_index() {
+            Some(index) => self.show_room(index),
+            None => self.show_toast("No previous room"),
         }
     }
 
@@ -4263,6 +4318,8 @@ impl App {
             Action::RoomPrev => self.step_room(-1),
             Action::RoomNext => self.step_room(1),
             Action::RoomActive => self.open_active_room(),
+            Action::LastRoom => self.open_last_room(),
+            Action::JumpToDate => self.begin_date_jump(),
             Action::Save => {
                 if !self.save_attachment(false) {
                     self.show_toast("Nothing to save in this message");
@@ -5172,6 +5229,7 @@ impl App {
             | MatrixEvent::CallStoppedRinging { .. }
             | MatrixEvent::CallDeclineResult { .. }
             | MatrixEvent::CallLink { .. }
+            | MatrixEvent::DateEvent { .. }
                 if self.logged_out => {}
             MatrixEvent::CallRinging(ring) => {
                 self.ringing_call = Some(ring.clone());
@@ -5211,6 +5269,28 @@ impl App {
                 {
                     Some(url) => self.open_externally(url),
                     None => self.show_toast("Could not open call link"),
+                }
+            }
+            MatrixEvent::DateEvent {
+                request,
+                room_id,
+                result,
+            } => {
+                if self
+                    .pending_date_jump
+                    .as_ref()
+                    .is_some_and(|(req, rid)| *req == request && *rid == room_id)
+                {
+                    self.pending_date_jump = None;
+                    match result {
+                        Ok(event_id) => self.jump_to_event(room_id, event_id, None),
+                        Err(crate::matrix::DateJumpError::NotFound) => {
+                            self.show_toast("No messages on or after that date");
+                        }
+                        Err(crate::matrix::DateJumpError::Failed) => {
+                            self.show_toast("Could not look up that date");
+                        }
+                    }
                 }
             }
         }
@@ -13031,5 +13111,263 @@ mod tests {
             app.on_event(mouse(MouseEventKind::ScrollUp, 4, banner_y + 2));
             assert!(app.timeline.scroll > 0);
         }
+    }
+
+    #[test]
+    fn previous_room_tracks_history_skips_left_reopens_closed_and_redacts_debug() {
+        let mut app = App::demo();
+        app.rooms = vec![
+            Room::new("!alpha:example.org", "Alpha", RoomKind::Room),
+            Room::new("!beta:example.org", "Beta", RoomKind::Room),
+            Room::new("!gamma:example.org", "Gamma", RoomKind::Room),
+        ];
+        app.active = 0;
+
+        // No previous room yet -> plain toast.
+        app.perform(Action::LastRoom);
+        assert_eq!(
+            app.toast.as_ref().map(|(t, _)| t.as_str()),
+            Some("No previous room")
+        );
+        assert_eq!(app.open_index(), Some(0));
+
+        // A -> B -> LastRoom -> A -> LastRoom -> B.
+        app.show_room(1);
+        assert_eq!(app.open_index(), Some(1));
+        app.perform(Action::LastRoom);
+        assert_eq!(app.open_index(), Some(0));
+        // Also via Alt-P keybinding.
+        app.on_event(InputEvent::Key(KeyEvent::new(
+            KeyCode::Char('p'),
+            KeyModifiers::ALT,
+        )));
+        assert_eq!(app.open_index(), Some(1));
+
+        // Debug redacts all room IDs in history.
+        let dbg = format!("{app:?}");
+        assert!(dbg.contains("room_history: 2"), "{dbg}");
+        assert!(!dbg.contains("!alpha:example.org"), "{dbg}");
+        assert!(!dbg.contains("!beta:example.org"), "{dbg}");
+
+        // A -> B -> C, then B removed (left) -> LastRoom skips B and opens A.
+        app.show_room(2);
+        assert_eq!(app.open_index(), Some(2));
+        app.rooms.remove(1);
+        // `active` shifted from 2 to 1 after removing index 1.
+        app.active = 1;
+        app.perform(Action::LastRoom);
+        assert_eq!(
+            app.room().map(|r| r.id.as_str()),
+            Some("!alpha:example.org")
+        );
+
+        // close_chat -> LastRoom reopens the closed room.
+        app.perform(Action::CloseChat);
+        assert!(app.chat_closed);
+        assert_eq!(app.open_index(), None);
+        app.perform(Action::LastRoom);
+        assert!(!app.chat_closed);
+        assert_eq!(
+            app.room().map(|r| r.id.as_str()),
+            Some("!alpha:example.org")
+        );
+
+        // reset_session clears room history.
+        app.reset_session();
+        assert!(app.room_history.is_empty());
+        assert_eq!(app.last_room_index(), None);
+    }
+
+    #[test]
+    fn previous_room_bounded_at_32_and_palette_reflects_has_last_room() {
+        let mut app = App::demo();
+        assert!(!app.palette_context().has_last_room);
+        for i in 0..40 {
+            app.record_room_history(format!("!r{i}:example.org"));
+        }
+        assert_eq!(app.room_history.len(), 32);
+        assert_eq!(
+            app.room_history.first().map(String::as_str),
+            Some("!r8:example.org")
+        );
+        assert_eq!(
+            app.room_history.last().map(String::as_str),
+            Some("!r39:example.org")
+        );
+
+        // Palette entry disabled when no previous room, enabled once one exists.
+        let pal_none = crate::palette::Palette::open(app.palette_context());
+        let entry_none = pal_none
+            .entries
+            .iter()
+            .find(|e| e.target == crate::palette::Target::Action(Action::LastRoom))
+            .expect("LastRoom in palette");
+        assert!(!entry_none.enabled);
+
+        app.show_room(1);
+        let pal_some = crate::palette::Palette::open(app.palette_context());
+        let entry_some = pal_some
+            .entries
+            .iter()
+            .find(|e| e.target == crate::palette::Target::Action(Action::LastRoom))
+            .expect("LastRoom in palette");
+        assert!(entry_some.enabled);
+        assert_eq!(entry_some.hint.as_deref(), Some("Alt-P"));
+    }
+
+    #[test]
+    fn jump_to_date_action_and_date_event_handling() {
+        let (handle, mut commands) = MatrixHandle::for_test();
+        let mut app = App::new(&Config::default(), std::path::PathBuf::new(), Some(handle));
+        app.on_matrix(MatrixEvent::LoggedIn {
+            user_id: "@me:example.org".into(),
+        });
+        app.on_matrix(MatrixEvent::Rooms(vec![
+            RoomSummary {
+                id: "!a:example.org".into(),
+                name: "Alpha".into(),
+                category: crate::matrix::RoomCategory::Room,
+                notifications: 0,
+                server_notifications: 0,
+                mention: false,
+                unread: false,
+                marked_unread: false,
+                preview: None,
+                avatar: None,
+                alias: None,
+                direct: false,
+                muted: false,
+                encrypted: false,
+                call_participants: 0,
+            },
+            RoomSummary {
+                id: "!inv:example.org".into(),
+                name: "Invite".into(),
+                category: crate::matrix::RoomCategory::Invite,
+                notifications: 0,
+                server_notifications: 0,
+                mention: false,
+                unread: false,
+                marked_unread: false,
+                preview: None,
+                avatar: None,
+                alias: None,
+                direct: false,
+                muted: false,
+                encrypted: false,
+                call_participants: 0,
+            },
+        ]));
+        app.on_matrix(MatrixEvent::Timeline {
+            room_id: "!a:example.org".into(),
+            generation: app.generation,
+            messages: vec![Message {
+                id: "m1".into(),
+                item: Some(ItemRef::Event("$ev1:example.org".into())),
+                sender: "Alice".into(),
+                body: "hello".into(),
+                ..Message::default()
+            }],
+            reached_start: true,
+            detached: None,
+        });
+        while commands.try_recv().is_ok() {}
+
+        // Refuses while editing.
+        app.compose_mode = ComposeMode::Edit(0);
+        app.perform(Action::JumpToDate);
+        assert_eq!(
+            app.toast.as_ref().map(|(t, _)| t.as_str()),
+            Some("Finish or cancel the edit first")
+        );
+        app.compose_mode = ComposeMode::Normal;
+
+        // Refuses in an invite room (not joined).
+        app.show_room(1);
+        app.perform(Action::JumpToDate);
+        assert_ne!(app.composer.text(), "/goto ");
+        app.show_room(0);
+        while commands.try_recv().is_ok() {}
+
+        // Stashes non-empty non-slash draft + marks, sets `/goto `, Esc restores draft + marks.
+        app.composer.set_text("hello Bob");
+        app.complete.marks =
+            vec![crate::complete::MentionMark::user("Bob", "@bob:example.org").with_at(Some(6))];
+        app.set_focus(Pane::Timeline);
+        app.perform(Action::JumpToDate);
+        assert_eq!(app.focus, Pane::Composer);
+        assert_eq!(app.composer.text(), "/goto ");
+        assert!(app.complete.marks.is_empty());
+
+        app.perform(Action::Back);
+        assert_eq!(app.composer.text(), "hello Bob");
+        assert_eq!(app.complete.marks.len(), 1);
+
+        // Palette lists JumpToDate even unbound.
+        let pal = crate::palette::Palette::open(app.palette_context());
+        let jump_entry = pal
+            .entries
+            .iter()
+            .find(|e| e.target == crate::palette::Target::Action(Action::JumpToDate))
+            .expect("JumpToDate in palette");
+        assert!(jump_entry.enabled);
+        assert_eq!(jump_entry.title, "Jump to date");
+        assert_eq!(jump_entry.hint, None);
+
+        // Submit `/goto 2024-01-15`: sends EventByTimestamp, clears composer, restores draft.
+        app.perform(Action::JumpToDate);
+        app.composer.set_text("/goto 2024-01-15");
+        app.perform(Action::Send);
+        assert_eq!(app.composer.text(), "hello Bob");
+        assert_eq!(app.complete.marks.len(), 1);
+        let (req_id, sent_room) = match commands.try_recv() {
+            Ok(MatrixCmd::EventByTimestamp {
+                request, room_id, ..
+            }) => (request, room_id),
+            other => panic!("expected EventByTimestamp, got {other:?}"),
+        };
+        assert_eq!(sent_room, "!a:example.org");
+        assert!(format!("{app:?}").contains("pending_date_jump: true"));
+
+        // Stale request is ignored.
+        app.on_matrix(MatrixEvent::DateEvent {
+            request: req_id + 99,
+            room_id: "!a:example.org".into(),
+            result: Err(crate::matrix::DateJumpError::NotFound),
+        });
+        assert!(app.pending_date_jump.is_some());
+
+        // Ok(event_id) jumps to the event (selects loaded event or sends OpenEvent).
+        app.on_matrix(MatrixEvent::DateEvent {
+            request: req_id,
+            room_id: "!a:example.org".into(),
+            result: Ok("$ev1:example.org".into()),
+        });
+        assert!(app.pending_date_jump.is_none());
+        assert_eq!(app.focus, Pane::Timeline);
+        assert_eq!(app.timeline.selected, Some(0));
+
+        // NotFound and Failed toasts.
+        app.pending_date_jump = Some((500, "!a:example.org".into()));
+        app.on_matrix(MatrixEvent::DateEvent {
+            request: 500,
+            room_id: "!a:example.org".into(),
+            result: Err(crate::matrix::DateJumpError::NotFound),
+        });
+        assert_eq!(
+            app.toast.as_ref().map(|(t, _)| t.as_str()),
+            Some("No messages on or after that date")
+        );
+
+        app.pending_date_jump = Some((501, "!a:example.org".into()));
+        app.on_matrix(MatrixEvent::DateEvent {
+            request: 501,
+            room_id: "!a:example.org".into(),
+            result: Err(crate::matrix::DateJumpError::Failed),
+        });
+        assert_eq!(
+            app.toast.as_ref().map(|(t, _)| t.as_str()),
+            Some("Could not look up that date")
+        );
     }
 }

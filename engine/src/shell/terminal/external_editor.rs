@@ -126,6 +126,7 @@ fn snapshot_of(event: &MatrixEvent) -> Option<Snapshot<'_>> {
         | MatrixEvent::CallStoppedRinging { .. }
         | MatrixEvent::CallDeclineResult { .. }
         | MatrixEvent::CallLink { .. }
+        | MatrixEvent::DateEvent { .. }
         | MatrixEvent::Agent(_)
         | MatrixEvent::Collect(_) => None,
     }

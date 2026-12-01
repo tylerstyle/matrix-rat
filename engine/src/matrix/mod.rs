@@ -91,7 +91,7 @@ use sdk_error::SdkResult;
 pub use search::SearchHit;
 pub use search_history::HistoryRun;
 pub use session::{ReauthKind, ReauthTarget};
-pub use source::{EventSource, SOURCE_MAX, SourceKind};
+pub use source::{EventSource, ReactionSenders, SOURCE_MAX, SourceKind};
 pub use spaces::{SpaceChild, SpaceDetails, SpaceEdit, SpaceSummary};
 pub use threads::ThreadPage;
 pub use upload::OutgoingFile;
@@ -542,6 +542,13 @@ pub enum MatrixCmd {
     OpenCallLink {
         room_id: String,
     },
+    /// Look up the first event in `room_id` at or after `ts_ms` (Matrix 1.6).
+    /// Answered with [`MatrixEvent::DateEvent`].
+    EventByTimestamp {
+        request: u64,
+        room_id: String,
+        ts_ms: u64,
+    },
 }
 
 /// Never prints the password or the recovery key, nor a message, a path or an id of a
@@ -774,9 +781,22 @@ impl MatrixCmd {
             ),
             Self::DeclineCall { room_id, .. } => ("DeclineCall", vec![id(room_id)]),
             Self::OpenCallLink { room_id } => ("OpenCallLink", vec![id(room_id)]),
+            Self::EventByTimestamp {
+                request, room_id, ..
+            } => (
+                "EventByTimestamp",
+                vec![Some(format!("request {request}")), id(room_id)],
+            ),
         };
         crate::logsafe::shape(name, parts)
     }
+}
+
+/// Outcome error of [`MatrixCmd::EventByTimestamp`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DateJumpError {
+    NotFound,
+    Failed,
 }
 
 /// What became of a message after [`MatrixCmd::RetryDecryption`].
@@ -1269,6 +1289,12 @@ pub enum MatrixEvent {
         room_id: String,
         result: Result<String, String>,
     },
+    /// Outcome of [`MatrixCmd::EventByTimestamp`]: the first event ID at or after the requested timestamp.
+    DateEvent {
+        request: u64,
+        room_id: String,
+        result: Result<String, DateJumpError>,
+    },
 }
 
 /// Hand-written so that no message text, no error text (it can name rooms, people
@@ -1582,6 +1608,18 @@ impl MatrixEvent {
             Self::CallLink { room_id, result } => {
                 ("CallLink", vec![id(room_id), ok(result.is_ok())])
             }
+            Self::DateEvent {
+                request,
+                room_id,
+                result,
+            } => (
+                "DateEvent",
+                vec![
+                    Some(format!("request {request}")),
+                    id(room_id),
+                    ok(result.is_ok()),
+                ],
+            ),
         };
         crate::logsafe::shape(name, parts)
     }
@@ -2066,6 +2104,7 @@ impl Worker {
                 | MatrixCmd::MeasureStores { .. }
                 | MatrixCmd::DeclineCall { .. }
                 | MatrixCmd::OpenCallLink { .. }
+                | MatrixCmd::EventByTimestamp { .. }
                 | MatrixCmd::Collect(_) => continue,
                 #[cfg(not(target_family = "wasm"))]
                 MatrixCmd::Agent(_) => continue,
@@ -3186,6 +3225,42 @@ mod tests {
         previews.listen(&client, &rooms, &left);
         assert!(previews.listening.contains(kept));
         assert!(!previews.listening.contains(gone));
+    }
+
+    #[test]
+    fn event_by_timestamp_and_date_event_redact_debug() {
+        let cmd = MatrixCmd::EventByTimestamp {
+            request: 42,
+            room_id: "!secret-room:example.org".into(),
+            ts_ms: 1_735_689_600_000,
+        };
+        let cmd_dbg = format!("{cmd:?}");
+        assert_eq!(cmd_dbg, "EventByTimestamp(request 42)");
+        assert!(!cmd_dbg.contains("secret-room"), "{cmd_dbg}");
+        assert!(!cmd_dbg.contains("1735689600000"), "{cmd_dbg}");
+        let cmd_desc = cmd.describe();
+        assert!(cmd_desc.contains("!secret-room:example.org"), "{cmd_desc}");
+        assert!(!cmd_desc.contains("1735689600000"), "{cmd_desc}");
+
+        let ok_ev = MatrixEvent::DateEvent {
+            request: 42,
+            room_id: "!secret-room:example.org".into(),
+            result: Ok("$secret-event:example.org".into()),
+        };
+        let ok_dbg = format!("{ok_ev:?}");
+        assert_eq!(ok_dbg, "DateEvent(request 42, ok: true)");
+        assert!(!ok_dbg.contains("secret-room"), "{ok_dbg}");
+        assert!(!ok_dbg.contains("secret-event"), "{ok_dbg}");
+        let ok_desc = ok_ev.describe();
+        assert!(ok_desc.contains("!secret-room:example.org"), "{ok_desc}");
+        assert!(!ok_desc.contains("secret-event"), "{ok_desc}");
+
+        let err_ev = MatrixEvent::DateEvent {
+            request: 43,
+            room_id: "!secret-room:example.org".into(),
+            result: Err(DateJumpError::NotFound),
+        };
+        assert_eq!(format!("{err_ev:?}"), "DateEvent(request 43, ok: false)");
     }
 
     #[test]

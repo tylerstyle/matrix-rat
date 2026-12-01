@@ -1,9 +1,12 @@
 //! A message's source for the message details popup: its JSON as this device holds
 //! it, made safe to put on the screen and bounded in size.
 
-use matrix_sdk::ruma::{EventId, MilliSecondsSinceUnixEpoch};
-use matrix_sdk_ui::timeline::Timeline;
+use matrix_sdk::Room;
+use matrix_sdk::ruma::{EventId, MilliSecondsSinceUnixEpoch, OwnedUserId};
+use matrix_sdk_ui::timeline::{Timeline, TimelineItemContent};
+use tokio::sync::watch;
 
+use super::safety::IgnoredSet;
 use crate::model::ItemRef;
 
 /// One JSON document of the source may be this long; the rest is cut. Events are at
@@ -11,7 +14,28 @@ use crate::model::ItemRef;
 /// edit stay within 256 KB together.
 pub const SOURCE_MAX: usize = 128 * 1024;
 
+/// Maximum number of individual reaction senders resolved per emoji in message details.
+pub const MAX_REACTION_SENDERS: usize = 20;
+
 const NOT_SENT: &str = "This message has not reached the server yet, so it has no source";
+
+/// Who reacted with one reaction key (`key`), capped at [`MAX_REACTION_SENDERS`].
+#[derive(Clone, PartialEq, Eq)]
+pub struct ReactionSenders {
+    pub key: String,
+    pub senders: Vec<String>,
+    pub more: usize,
+}
+
+/// Counts only: reaction keys, user IDs, and display names stay out of logs.
+impl std::fmt::Debug for ReactionSenders {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReactionSenders")
+            .field("senders", &self.senders.len())
+            .field("more", &self.more)
+            .finish_non_exhaustive()
+    }
+}
 
 /// Which JSON the source shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,9 +60,11 @@ pub struct EventSource {
     pub edited_at: Option<u64>,
     /// Something was longer than [`SOURCE_MAX`] and is cut.
     pub cut: bool,
+    /// Who reacted to this message, grouped by reaction key.
+    pub reactions: Vec<ReactionSenders>,
 }
 
-/// Lengths only: the JSON is message content.
+/// Lengths only: the JSON is message content, and reactions name people.
 impl std::fmt::Debug for EventSource {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("EventSource")
@@ -47,13 +73,55 @@ impl std::fmt::Debug for EventSource {
             .field("edit_bytes", &self.edit_json.as_ref().map(String::len))
             .field("edited_at", &self.edited_at.is_some())
             .field("cut", &self.cut)
+            .field("reactions", &self.reactions.len())
             .finish()
     }
 }
 
+/// Collects visible reaction senders per key, filtering `ignored` and capping each key
+/// at [`MAX_REACTION_SENDERS`] resolved names.
+pub(super) async fn collect_reaction_senders<'a, F, Fut>(
+    reactions: impl IntoIterator<Item = (&'a String, impl IntoIterator<Item = &'a OwnedUserId>)>,
+    ignored: &IgnoredSet,
+    mut resolve_name: F,
+) -> Vec<ReactionSenders>
+where
+    F: FnMut(&'a OwnedUserId) -> Fut,
+    Fut: std::future::Future<Output = String>,
+{
+    let mut out = Vec::new();
+    for (key, senders) in reactions {
+        let visible: Vec<&'a OwnedUserId> = senders
+            .into_iter()
+            .filter(|user| !ignored.contains(*user))
+            .collect();
+        let total = visible.len();
+        if total == 0 {
+            continue;
+        }
+        let mut resolved = Vec::with_capacity(total.min(MAX_REACTION_SENDERS));
+        for user in visible.into_iter().take(MAX_REACTION_SENDERS) {
+            resolved.push(resolve_name(user).await);
+        }
+        let more = total.saturating_sub(resolved.len());
+        out.push(ReactionSenders {
+            key: key.clone(),
+            senders: resolved,
+            more,
+        });
+    }
+    out
+}
+
 /// The source of `item` in `timeline`, or why there is none. Only what the timeline
 /// holds already is used: nothing is asked of the server.
-pub(super) async fn fetch(timeline: &Timeline, item: &ItemRef) -> Result<EventSource, String> {
+pub(super) async fn fetch(
+    timeline: &Timeline,
+    room: Option<&Room>,
+    ignored: &watch::Receiver<IgnoredSet>,
+    item: &ItemRef,
+) -> Result<EventSource, String> {
+    let ignored_set = ignored.borrow().clone();
     let ItemRef::Event(event_id) = item else {
         return Err(NOT_SENT.to_owned());
     };
@@ -88,12 +156,29 @@ pub(super) async fn fetch(timeline: &Timeline, item: &ItemRef) -> Result<EventSo
         }
         None => (None, false),
     };
+    let reactions = if matches!(found.content(), TimelineItemContent::MsgLike(_)) {
+        let groups: Vec<(&String, Vec<&OwnedUserId>)> = found
+            .reactions()
+            .iter()
+            .map(|(key, map)| (key, map.keys().collect()))
+            .collect();
+        collect_reaction_senders(groups, &ignored_set, |user| async move {
+            match room {
+                Some(room) => super::search::member_name(room, user).await,
+                None => crate::text::sanitize_line(user.localpart()),
+            }
+        })
+        .await
+    } else {
+        Vec::new()
+    };
     Ok(EventSource {
         kind,
         json,
         edit_json,
         edited_at,
         cut: cut || edit_cut,
+        reactions,
     })
 }
 
@@ -187,8 +272,53 @@ mod tests {
             edit_json: Some("{\"body\":\"other secret\"}".into()),
             edited_at: Some(1),
             cut: false,
+            reactions: vec![ReactionSenders {
+                key: "👍".into(),
+                senders: vec!["Alice".into()],
+                more: 0,
+            }],
         };
         let debug = format!("{source:?}");
         assert!(!debug.contains("secret"), "{debug}");
+        assert!(!debug.contains("Alice"), "{debug}");
+        assert!(!debug.contains("👍"), "{debug}");
+        assert!(debug.contains("reactions: 1"), "{debug}");
+    }
+
+    #[tokio::test]
+    async fn reaction_senders_filter_ignored_and_cap_at_twenty() {
+        let ignored_user: OwnedUserId = "@ignored:example.org".try_into().unwrap();
+        let ignored: IgnoredSet =
+            std::sync::Arc::new(std::iter::once(ignored_user.clone()).collect());
+
+        let mut many_users: Vec<OwnedUserId> = (0..25)
+            .map(|i| format!("@u{i:02}:example.org").try_into().unwrap())
+            .collect();
+        many_users.push(ignored_user.clone());
+
+        let only_ignored = vec![ignored_user];
+        let reactions = [
+            ("👍".to_owned(), many_users),
+            ("👎".to_owned(), only_ignored),
+        ];
+
+        let collected = collect_reaction_senders(
+            reactions.iter().map(|(k, v)| (k, v.iter())),
+            &ignored,
+            |user| async move { format!("Name {}", user.localpart()) },
+        )
+        .await;
+
+        assert_eq!(collected.len(), 1);
+        assert_eq!(collected[0].key, "👍");
+        assert_eq!(collected[0].senders.len(), MAX_REACTION_SENDERS);
+        assert_eq!(collected[0].more, 5);
+        assert!(collected[0].senders.iter().all(|s| !s.contains("ignored")));
+
+        let r_dbg = format!("{:?}", collected[0]);
+        assert!(r_dbg.contains("senders: 20"), "{r_dbg}");
+        assert!(r_dbg.contains("more: 5"), "{r_dbg}");
+        assert!(!r_dbg.contains("👍"), "{r_dbg}");
+        assert!(!r_dbg.contains("Name "), "{r_dbg}");
     }
 }

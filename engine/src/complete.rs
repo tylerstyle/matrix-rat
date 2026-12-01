@@ -307,6 +307,10 @@ pub(crate) const COMMANDS: &[(&str, &str)] = &[
     ("/dm", "Open a direct chat with someone"),
     ("/msg", "Open a direct chat with someone"),
     ("/whois", "Show someone's profile"),
+    (
+        "/goto",
+        "Jump to messages on or after a date: /goto YYYY-MM-DD",
+    ),
     ("/archive", "Write this room's messages to a Markdown file"),
     ("/catchup", "Summarise unread, or the last N: /catchup [N]"),
     ("/help", "Show the keys and what they do"),

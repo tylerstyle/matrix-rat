@@ -1447,14 +1447,79 @@ impl Timelines {
                         result: result.map(Box::new),
                     });
                 };
+                let room = self.room(&room_id).ok();
+                let ignored = self.ignored.clone();
                 match self.active_timeline(&room_id).await {
                     Ok((timeline, _)) => {
                         self.spawn_lookup(async move {
-                            answer(super::source::fetch(&timeline, &item).await);
+                            answer(
+                                super::source::fetch(&timeline, room.as_ref(), &ignored, &item)
+                                    .await,
+                            );
                         });
                     }
                     Err(err) => answer(Err(format!("{err:#}"))),
                 }
+            }
+            MatrixCmd::EventByTimestamp {
+                request,
+                room_id,
+                ts_ms,
+            } => {
+                let events = self.events.clone();
+                let room = self.room(&room_id).ok();
+                let answer = move |result: std::result::Result<String, super::DateJumpError>| {
+                    let _ = events.send(MatrixEvent::DateEvent {
+                        request,
+                        room_id,
+                        result,
+                    });
+                };
+                let Some(room) = room.filter(|r| r.state() == matrix_sdk::RoomState::Joined) else {
+                    answer(Err(super::DateJumpError::Failed));
+                    return;
+                };
+                let Some(ts) = matrix_sdk::ruma::UInt::new(ts_ms) else {
+                    answer(Err(super::DateJumpError::Failed));
+                    return;
+                };
+                let client = self.client.clone();
+                let rid = room.room_id().to_owned();
+                let req =
+                    matrix_sdk::ruma::api::client::room::get_event_by_timestamp::v1::Request::since(
+                        rid,
+                        matrix_sdk::ruma::MilliSecondsSinceUnixEpoch(ts),
+                    );
+                self.spawn_lookup(async move {
+                    use matrix_sdk::ruma::api::error::ErrorKind;
+                    let outcome = match rt::timeout(Duration::from_secs(15), client.send(req)).await
+                    {
+                        Ok(Ok(resp)) => Ok(resp.event_id.to_string()),
+                        Ok(Err(err))
+                            if matches!(err.client_api_error_kind(), Some(ErrorKind::NotFound))
+                                || err.as_client_api_error().is_some_and(|api| {
+                                    api.status_code.as_u16() == 404 && api.error_kind().is_none()
+                                }) =>
+                        {
+                            Err(super::DateJumpError::NotFound)
+                        }
+                        Ok(Err(err)) => {
+                            tracing::warn!(
+                                why = %logsafe::kind(&err),
+                                "could not look up event by timestamp"
+                            );
+                            Err(super::DateJumpError::Failed)
+                        }
+                        Err(_) => {
+                            tracing::warn!(
+                                why = %logsafe::TIMED_OUT,
+                                "could not look up event by timestamp"
+                            );
+                            Err(super::DateJumpError::Failed)
+                        }
+                    };
+                    answer(outcome);
+                });
             }
             MatrixCmd::Typing { room_id, typing } => {
                 if let Ok(room) = self.room(&room_id) {
@@ -6631,5 +6696,394 @@ mod tests {
                 .any(|r| r.method == "PUT" && r.path.contains("/send/")),
             "the message went out before its file"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn event_by_timestamp_maps_ok_not_found_and_failures_over_http() {
+        use crate::matrix::left::LeftRooms;
+        use crate::matrix::spaces::fake;
+        use crate::matrix::{DateJumpError, MatrixCmd, MatrixEvent};
+
+        const ROOM: &str = "!date:localhost";
+        let server = fake::Server::answering(
+            serde_json::json!({ "join": { ROOM: fake::joined(false, vec![]) } }),
+            Box::new(|request| {
+                if request.method != "GET" || !request.path.contains("/timestamp_to_event") {
+                    return None;
+                }
+                if request.query.contains("ts=1000") {
+                    return Some(fake::Reply::Json(
+                        serde_json::json!({
+                            "event_id": "$found:localhost",
+                            "origin_server_ts": 1234
+                        })
+                        .to_string(),
+                    ));
+                }
+                if request.query.contains("ts=2000") {
+                    return Some(fake::Reply::Status(
+                        404,
+                        serde_json::json!({ "errcode": "M_NOT_FOUND", "error": "none" })
+                            .to_string(),
+                    ));
+                }
+                if request.query.contains("ts=3000") {
+                    return Some(fake::Reply::Status(404, "{}".to_owned()));
+                }
+                if request.query.contains("ts=4000") {
+                    return Some(fake::Reply::Status(
+                        404,
+                        serde_json::json!({ "errcode": "M_UNRECOGNIZED", "error": "unsupported" })
+                            .to_string(),
+                    ));
+                }
+                Some(fake::Reply::Status(
+                    403,
+                    serde_json::json!({ "errcode": "M_FORBIDDEN", "error": "forbidden" })
+                        .to_string(),
+                ))
+            }),
+        )
+        .await;
+        let client = fake_client_with_cache(&server.url).await;
+        let (mut timelines, mut events, _watches) =
+            live_timelines_of(client.clone(), &LeftRooms::default());
+
+        let cases = [
+            (1u64, 1000u64, Ok("$found:localhost".to_owned())),
+            (2, 2000, Err(DateJumpError::NotFound)),
+            (3, 3000, Err(DateJumpError::NotFound)),
+            (4, 4000, Err(DateJumpError::Failed)),
+            (5, 5000, Err(DateJumpError::Failed)),
+        ];
+        for (req, ts_ms, expected) in cases {
+            timelines
+                .handle(MatrixCmd::EventByTimestamp {
+                    request: req,
+                    room_id: ROOM.to_owned(),
+                    ts_ms,
+                })
+                .await;
+            let got = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if let Some(MatrixEvent::DateEvent {
+                        request,
+                        room_id,
+                        result,
+                    }) = events.recv().await
+                        && request == req
+                        && room_id == ROOM
+                    {
+                        break result;
+                    }
+                }
+            })
+            .await
+            .expect("timed out waiting for DateEvent");
+            assert_eq!(got, expected, "ts_ms={ts_ms}");
+        }
+        assert!(server.requests().iter().any(|r| {
+            r.method == "GET" && r.path.contains("/timestamp_to_event") && r.query.contains("dir=f")
+        }));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs a local homeserver"]
+    async fn reaction_senders_and_event_by_timestamp_against_server() {
+        use std::panic::AssertUnwindSafe;
+
+        use futures::FutureExt;
+
+        use crate::matrix::manage::tests::{ServerWorker, test_server_and_accounts};
+        use crate::matrix::manage::{ManageCmd, ManageEvent};
+        use crate::model::ItemRef;
+
+        let (hs, alice_user, alice_pass, bob_user, bob_pass) = test_server_and_accounts();
+        let mut alice = ServerWorker::login("extras-alice", &hs, &alice_user, &alice_pass).await;
+        let mut bob = ServerWorker::login("extras-bob", &hs, &bob_user, &bob_pass).await;
+        let mut cleanup_rooms = Vec::new();
+        let mut bob_cleanup_rooms = Vec::new();
+
+        let outcome = AssertUnwindSafe(async {
+            let tag = std::process::id();
+            alice.manage(ManageCmd::Create {
+                request: 1,
+                name: format!("matrix-rat extras {tag}"),
+                topic: None,
+                alias: None,
+                encrypted: false,
+            });
+            let room_id = loop {
+                if let MatrixEvent::Manage(ManageEvent::Opened { result, .. }) =
+                    tokio::time::timeout(Duration::from_secs(30), alice.events.recv())
+                        .await
+                        .expect("timed out waiting for room creation")
+                        .expect("alice worker stopped")
+                {
+                    break result.expect("room creation failed");
+                }
+            };
+            cleanup_rooms.push(room_id.clone());
+
+            alice.manage(ManageCmd::Invite {
+                room_id: room_id.clone(),
+                user_id: bob.user_id.clone(),
+            });
+            tokio::time::timeout(Duration::from_secs(30), async {
+                loop {
+                    if let Some(MatrixEvent::Manage(ManageEvent::Done { .. })) =
+                        alice.events.recv().await
+                    {
+                        break;
+                    }
+                }
+            })
+            .await
+            .expect("timed out waiting for invite");
+
+            // Bob waits for the invite, joins, and opens the room.
+            tokio::time::timeout(Duration::from_secs(30), async {
+                loop {
+                    if let Some(MatrixEvent::Rooms(rooms)) = bob.events.recv().await
+                        && rooms.iter().any(|r| r.id == room_id)
+                    {
+                        break;
+                    }
+                }
+            })
+            .await
+            .expect("timed out waiting for invite on bob");
+
+            bob.handle.send(MatrixCmd::Join {
+                room_id: room_id.clone(),
+            });
+            tokio::time::timeout(Duration::from_secs(30), async {
+                loop {
+                    if let Some(MatrixEvent::Rooms(rooms)) = bob.events.recv().await
+                        && rooms.iter().any(|r| {
+                            r.id == room_id && r.category == super::super::RoomCategory::Room
+                        })
+                    {
+                        break;
+                    }
+                }
+            })
+            .await
+            .expect("timed out waiting for bob to join");
+            bob_cleanup_rooms.push(room_id.clone());
+
+            alice.handle.send(MatrixCmd::OpenRoom {
+                room_id: room_id.clone(),
+                generation: 1,
+            });
+            bob.handle.send(MatrixCmd::OpenRoom {
+                room_id: room_id.clone(),
+                generation: 1,
+            });
+
+            // Alice sends a message.
+            let body = format!("extras test message {tag}");
+            alice.handle.send(MatrixCmd::Send {
+                room_id: room_id.clone(),
+                message: crate::format::Outgoing::Text {
+                    plain: body.clone(),
+                    html: None,
+                    mentions: Default::default(),
+                },
+                reply_to: None,
+            });
+
+            let target_item = tokio::time::timeout(Duration::from_secs(30), async {
+                loop {
+                    if let Some(MatrixEvent::Timeline {
+                        room_id: rid,
+                        messages,
+                        ..
+                    }) = alice.events.recv().await
+                        && rid == room_id
+                        && let Some(msg) = messages.iter().find(|m| m.body == body)
+                        && let Some(ItemRef::Event(id)) = &msg.item
+                    {
+                        break ItemRef::Event(id.clone());
+                    }
+                }
+            })
+            .await
+            .expect("timed out waiting for alice message");
+
+            // Wait for Bob to see the message too, then both react with 👍.
+            tokio::time::timeout(Duration::from_secs(30), async {
+                loop {
+                    if let Some(MatrixEvent::Timeline {
+                        room_id: rid,
+                        messages,
+                        ..
+                    }) = bob.events.recv().await
+                        && rid == room_id
+                        && messages
+                            .iter()
+                            .any(|m| m.body == body && matches!(m.item, Some(ItemRef::Event(_))))
+                    {
+                        break;
+                    }
+                }
+            })
+            .await
+            .expect("timed out waiting for bob to see message");
+
+            alice.handle.send(MatrixCmd::ToggleReaction {
+                room_id: room_id.clone(),
+                item: target_item.clone(),
+                key: "👍".into(),
+                shortcode: None,
+            });
+            bob.handle.send(MatrixCmd::ToggleReaction {
+                room_id: room_id.clone(),
+                item: target_item.clone(),
+                key: "👍".into(),
+                shortcode: None,
+            });
+
+            // Wait until Alice's timeline shows count == 2 for 👍.
+            tokio::time::timeout(Duration::from_secs(30), async {
+                loop {
+                    if let Some(MatrixEvent::Timeline {
+                        room_id: rid,
+                        messages,
+                        ..
+                    }) = alice.events.recv().await
+                        && rid == room_id
+                        && messages.iter().any(|m| {
+                            m.item.as_ref() == Some(&target_item)
+                                && m.reactions.iter().any(|r| r.key == "👍" && r.count == 2)
+                        })
+                    {
+                        break;
+                    }
+                }
+            })
+            .await
+            .expect("timed out waiting for both reactions");
+
+            // FetchSource must return EventSource.reactions naming both Alice and Bob.
+            alice.handle.send(MatrixCmd::FetchSource {
+                request: 77,
+                room_id: room_id.clone(),
+                item: target_item.clone(),
+            });
+            let src = tokio::time::timeout(Duration::from_secs(20), async {
+                loop {
+                    if let Some(MatrixEvent::Source {
+                        request: 77,
+                        result,
+                    }) = alice.events.recv().await
+                    {
+                        break result.expect("FetchSource failed");
+                    }
+                }
+            })
+            .await
+            .expect("timed out waiting for FetchSource");
+            let thumbs = src
+                .reactions
+                .iter()
+                .find(|r| r.key == "👍")
+                .expect("expected 👍 reaction senders");
+            assert_eq!(thumbs.more, 0);
+            assert_eq!(thumbs.senders.len(), 2, "{:?}", thumbs.senders);
+            assert!(
+                thumbs.senders.iter().any(|s| s
+                    .to_ascii_lowercase()
+                    .contains(&alice_user.to_ascii_lowercase())),
+                "alice missing from {:?}",
+                thumbs.senders
+            );
+            assert!(
+                thumbs.senders.iter().any(|s| s
+                    .to_ascii_lowercase()
+                    .contains(&bob_user.to_ascii_lowercase())),
+                "bob missing from {:?}",
+                thumbs.senders
+            );
+
+            // EventByTimestamp for today's local midnight returns an event ID in the room
+            // (or Err(Failed) on servers like Continuwuity 26.9.4 that omit Matrix 1.6 v1.6
+            // `timestamp_to_event` and answer 404 M_UNRECOGNIZED).
+            let today = chrono::Local::now().date_naive();
+            let today_ms = {
+                use chrono::TimeZone;
+                chrono::Local
+                    .from_local_datetime(&today.and_hms_opt(0, 0, 0).unwrap())
+                    .earliest()
+                    .unwrap()
+                    .timestamp_millis() as u64
+            };
+            alice.handle.send(MatrixCmd::EventByTimestamp {
+                request: 88,
+                room_id: room_id.clone(),
+                ts_ms: today_ms,
+            });
+            let today_res = tokio::time::timeout(Duration::from_secs(20), async {
+                loop {
+                    if let Some(MatrixEvent::DateEvent {
+                        request: 88,
+                        room_id: rid,
+                        result,
+                    }) = alice.events.recv().await
+                        && rid == room_id
+                    {
+                        break result;
+                    }
+                }
+            })
+            .await
+            .expect("timed out waiting for EventByTimestamp today");
+
+            // Far-future timestamp (year 2099) returns Err(NotFound) when supported,
+            // or Err(Failed) when the server does not implement the endpoint.
+            let future_ms = 4_070_908_800_000u64; // 2099-01-01T00:00:00Z
+            alice.handle.send(MatrixCmd::EventByTimestamp {
+                request: 89,
+                room_id: room_id.clone(),
+                ts_ms: future_ms,
+            });
+            let future_res = tokio::time::timeout(Duration::from_secs(20), async {
+                loop {
+                    if let Some(MatrixEvent::DateEvent {
+                        request: 89,
+                        room_id: rid,
+                        result,
+                    }) = alice.events.recv().await
+                        && rid == room_id
+                    {
+                        break result;
+                    }
+                }
+            })
+            .await
+            .expect("timed out waiting for EventByTimestamp future");
+
+            match today_res {
+                Ok(found_event) => {
+                    assert!(found_event.starts_with('$'), "{found_event}");
+                    assert_eq!(future_res, Err(super::super::DateJumpError::NotFound));
+                }
+                Err(super::super::DateJumpError::Failed) => {
+                    eprintln!(
+                        "note: homeserver returned Failed (404 M_UNRECOGNIZED / no Matrix 1.6 timestamp_to_event)"
+                    );
+                    assert_eq!(future_res, Err(super::super::DateJumpError::Failed));
+                }
+                Err(other) => panic!("unexpected today DateJumpError: {other:?}"),
+            }
+        })
+        .catch_unwind()
+        .await;
+
+        alice.cleanup(&cleanup_rooms).await;
+        bob.cleanup(&bob_cleanup_rooms).await;
+        if let Err(payload) = outcome {
+            std::panic::resume_unwind(payload);
+        }
     }
 }
