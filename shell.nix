@@ -21,5 +21,6 @@ pkgs.mkShell {
     dbus
     util-linux
     procps
+    woff2
   ];
 }

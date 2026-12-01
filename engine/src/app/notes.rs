@@ -871,6 +871,7 @@ impl App {
             Setting::SummaryCommand => Some(self.collect.summary_setting().to_owned()),
             Setting::Theme
             | Setting::SidebarWidth
+            | Setting::TextSize
             | Setting::RoomPreviews
             | Setting::LinkPreviews
             | Setting::Mouse

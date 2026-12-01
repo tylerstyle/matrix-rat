@@ -174,6 +174,7 @@ mod tests {
             alias: None,
             direct: false,
             muted: false,
+            call_participants: 0,
         }
     }
 
@@ -248,6 +249,7 @@ mod tests {
                 edit_json: None,
                 edited_at: None,
                 cut: false,
+                reactions: Vec::new(),
             })),
         });
     }
@@ -415,5 +417,32 @@ mod tests {
                 .iter()
                 .any(|entry| entry.title == "Message details")
         );
+    }
+
+    #[test]
+    fn details_ui_renders_reactions_cleanly() {
+        let (mut app, mut terminal, _commands) = connected();
+        app.perform(Action::Focus(crate::action::Pane::Timeline));
+        app.timeline.selected = Some(0);
+        app.perform(Action::MessageDetails);
+        let request = popup(&app).request;
+        app.on_matrix(MatrixEvent::Source {
+            request,
+            result: Ok(Box::new(EventSource {
+                kind: SourceKind::Decrypted,
+                json: "{}".into(),
+                edit_json: None,
+                edited_at: None,
+                cut: false,
+                reactions: vec![crate::matrix::ReactionSenders {
+                    key: "👍".into(),
+                    senders: vec!["Alice".into(), "Bob".into()],
+                    more: 2,
+                }],
+            })),
+        });
+        let text = screen(&mut app, &mut terminal);
+        assert!(text.contains("Reactions"), "{text}");
+        assert!(text.contains("Alice, Bob, and 2 more"), "{text}");
     }
 }

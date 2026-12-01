@@ -406,6 +406,7 @@ fn setting_status_text_role(
         | Setting::ThemeLight
         | Setting::ThemePairing
         | Setting::SidebarWidth
+        | Setting::TextSize
         | Setting::RoomPreviews
         | Setting::LinkPreviews
         | Setting::PhoneEnter
@@ -448,6 +449,7 @@ fn push_setting_visuals(
         | Setting::ThemeDark
         | Setting::ThemeLight
         | Setting::SidebarWidth
+        | Setting::TextSize
         | Setting::LinkPreviews
         | Setting::PhoneEnter => {
             if 4 + width(&value) <= widths.inline_room {
@@ -841,6 +843,7 @@ fn settings(frame: &mut Frame, app: &mut App, area: Rect, menu: &mut SettingsMen
                     | Setting::ThemeDark
                     | Setting::ThemeLight
                     | Setting::SidebarWidth
+                    | Setting::TextSize
                     | Setting::LinkPreviews
                     | Setting::PhoneEnter => {
                         spans.extend(cycle_spans(
@@ -1684,6 +1687,15 @@ fn emoji(frame: &mut Frame, app: &mut App, area: Rect, picker: &mut EmojiPicker)
         width,
         height,
     );
+    let global_enabled = picker
+        .selected_global_target()
+        .map(|(_, _, enabled)| enabled);
+    let footer = match (picker.react_to.is_some(), global_enabled.is_some()) {
+        (true, true) => "Enter react · Tab all rooms · Esc close",
+        (true, false) => "↑↓←→ move · Enter react · Esc close",
+        (false, true) => "Enter insert · Tab all rooms · Esc close",
+        (false, false) => "↑↓←→ move · Enter insert · Esc close",
+    };
     let inner = popup(
         frame,
         app,
@@ -1694,11 +1706,7 @@ fn emoji(frame: &mut Frame, app: &mut App, area: Rect, picker: &mut EmojiPicker)
         } else {
             "Emoji"
         },
-        if picker.react_to.is_some() {
-            "↑↓←→ move · Enter react · Esc close"
-        } else {
-            "↑↓←→ move · Enter insert · Esc close"
-        },
+        footer,
     );
     let theme = &app.theme;
     if inner.height < 3 || inner.width < EMOJI_CELL {
@@ -1832,13 +1840,46 @@ fn emoji(frame: &mut Frame, app: &mut App, area: Rect, picker: &mut EmojiPicker)
                 .map(|custom| format!(":{}:  {}", custom.shortcode, custom.pack_name))
                 .unwrap_or_default(),
         };
-        frame.render_widget(
-            Line::from(Span::styled(
-                truncate(&name, inner.width as usize),
-                theme.style(Role::Muted),
-            )),
-            row(inner, inner.height - 1),
-        );
+        let info_rect = row(inner, inner.height - 1);
+        let pill = global_enabled.map(|enabled| {
+            if enabled {
+                " ● all rooms "
+            } else {
+                " ○ all rooms "
+            }
+        });
+        if let Some(pill) = pill
+            && (info_rect.width as usize) >= crate::text::width(pill) + 4
+        {
+            let pill_w = crate::text::width(pill);
+            let name_w = (info_rect.width as usize).saturating_sub(pill_w + 1);
+            let shown_name = truncate(&name, name_w);
+            let pad =
+                (info_rect.width as usize).saturating_sub(crate::text::width(&shown_name) + pill_w);
+            frame.render_widget(
+                Line::from(vec![
+                    Span::styled(shown_name, theme.style(Role::Muted)),
+                    Span::raw(" ".repeat(pad)),
+                    Span::styled(pill, theme.style(Role::Pill)),
+                ]),
+                info_rect,
+            );
+            let pill_rect = Rect::new(
+                info_rect.right().saturating_sub(pill_w as u16),
+                info_rect.y,
+                pill_w as u16,
+                1,
+            );
+            app.hits.add(pill_rect, HitId::EmojiPackGlobal);
+        } else {
+            frame.render_widget(
+                Line::from(Span::styled(
+                    truncate(&name, inner.width as usize),
+                    theme.style(Role::Muted),
+                )),
+                info_rect,
+            );
+        }
     }
 }
 

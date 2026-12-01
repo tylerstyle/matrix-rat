@@ -38,7 +38,8 @@ pub use store::EncodeDone;
 #[cfg(target_family = "wasm")]
 pub use store::SlicedProtocol;
 pub use store::{
-    AvatarKind, AvatarPlacement, BROWSER_ENCODE_PER_FRAME, Encoded, ImageStore, ViewerContent,
+    AvatarKind, AvatarPlacement, BROWSER_ENCODE_PER_FRAME, Encoded, ImageStore, PictureKind,
+    PicturePlacement, ViewerContent,
 };
 pub(crate) use store::{BrowserAvatarGuard, SavedAvatarCell};
 
@@ -68,12 +69,16 @@ pub const MAX_DECODE_ALLOC: u64 = 256 * 1024 * 1024;
 /// Browser-only decode ceilings calibrated from 4× CPU-throttled Chromium measurements:
 /// 1.2 MP keeps worst-case single-task JPEG decode at <= ~230 ms at 4× (under the 250 ms
 /// budget) and peak RGBA allocation <= 4.8 MiB, while allowing Element-size 800×600
-/// (0.48 MP) and HD 1280×720 (0.92 MP) sender thumbnails. Above these ceilings, decoding
-/// refuses at the header with "too large to show here" while Save still downloads the
-/// original file.
+/// (0.48 MP) and HD 1280×720 (0.92 MP) sender thumbnails. Above these ceilings, wasm
+/// decoding refuses at the header with "too large to show here" while Save still
+/// downloads the original file.
 pub const BROWSER_MAX_DECODE_SIDE: u32 = 2048;
 pub const BROWSER_MAX_DECODE_PIXELS: u64 = 1_200_000;
 pub const BROWSER_MAX_DECODE_ALLOC: u64 = 64 * 1024 * 1024;
+/// Browser `createImageBitmap` header ceiling for message pictures: decoded outside wasm
+/// linear memory, allowing up to 50 MP (e.g. 48 MP phone camera photos) and
+/// [`MAX_DECODE_SIDE`] (16 384 px) per axis.
+pub const BROWSER_BITMAP_MAX_PIXELS: u64 = 50_000_000;
 
 /// Resource limits checked before decoding a picture's pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -93,11 +98,20 @@ impl DecodeLimits {
         too_large_reason: "too large to show",
     };
 
-    /// Browser limits: single-threaded wasm where linear memory never shrinks back.
+    /// Browser limits for wasm-decoded pixels (avatars, custom emoji, half-block RGBA).
     pub const BROWSER: Self = Self {
         max_side: BROWSER_MAX_DECODE_SIDE,
         max_pixels: BROWSER_MAX_DECODE_PIXELS,
         max_alloc: BROWSER_MAX_DECODE_ALLOC,
+        too_large_reason: "too large to show here",
+    };
+
+    /// Browser limits for message pictures decoded via `createImageBitmap` outside wasm
+    /// linear memory.
+    pub const BROWSER_BITMAP: Self = Self {
+        max_side: MAX_DECODE_SIDE,
+        max_pixels: BROWSER_BITMAP_MAX_PIXELS,
+        max_alloc: u64::MAX,
         too_large_reason: "too large to show here",
     };
 
@@ -121,15 +135,185 @@ impl DecodeLimits {
     }
 }
 
+/// Target ceiling for browser `createImageBitmap` decoding of message pictures.
+pub const fn browser_bitmap_target(full: bool) -> (u32, u32) {
+    if full {
+        BROWSER_FULL_PIXELS
+    } else {
+        BROWSER_THUMBNAIL_PIXELS
+    }
+}
+
+/// Verified header metadata for a browser message picture before handing compressed bytes
+/// to `createImageBitmap`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BrowserImageHeader {
+    pub dimensions: (u32, u32),
+    pub mime: &'static str,
+    pub oriented_dimensions: (u32, u32),
+}
+
+/// Reads only the image header (zero pixel allocation) and validates format and
+/// dimensions against [`DecodeLimits::BROWSER_BITMAP`] before handing compressed bytes to
+/// the browser's `createImageBitmap`.
+pub fn check_browser_bitmap_header(bytes: &[u8]) -> Result<BrowserImageHeader, String> {
+    let kind = imagesize::image_type(bytes).map_err(|err| match err {
+        imagesize::ImageError::NotSupported => "not a picture this app can read".to_owned(),
+        imagesize::ImageError::CorruptedImage | imagesize::ImageError::IoError(_) => {
+            "the file is damaged".to_owned()
+        }
+    })?;
+
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "foreign #[non_exhaustive] imagesize::ImageType"
+    )]
+    let mime = match kind {
+        imagesize::ImageType::Png => "image/png",
+        imagesize::ImageType::Jpeg => "image/jpeg",
+        imagesize::ImageType::Gif => "image/gif",
+        imagesize::ImageType::Webp => "image/webp",
+        imagesize::ImageType::Bmp => "image/bmp",
+        imagesize::ImageType::Ico => "image/x-icon",
+        imagesize::ImageType::Heif(imagesize::Compression::Av1) => "image/avif",
+        imagesize::ImageType::Heif(imagesize::Compression::Hevc | imagesize::Compression::Jpeg) => {
+            "image/heif"
+        }
+        _ => return Err("not a picture this app can read".to_owned()),
+    };
+
+    let swaps_axes = if matches!(kind, imagesize::ImageType::Jpeg) {
+        jpeg_header_exif_swaps(bytes)?
+    } else {
+        false
+    };
+
+    let size = imagesize::blob_size(bytes).map_err(|err| match err {
+        imagesize::ImageError::NotSupported => "not a picture this app can read".to_owned(),
+        imagesize::ImageError::CorruptedImage | imagesize::ImageError::IoError(_) => {
+            "the file is damaged".to_owned()
+        }
+    })?;
+
+    let (Ok(w), Ok(h)) = (u32::try_from(size.width), u32::try_from(size.height)) else {
+        return Err(DecodeLimits::BROWSER_BITMAP.too_large_reason.to_owned());
+    };
+    if w == 0 || h == 0 {
+        return Err("the file is damaged".to_owned());
+    }
+    if DecodeLimits::BROWSER_BITMAP.exceeds_dimensions(w, h) {
+        return Err(DecodeLimits::BROWSER_BITMAP.too_large_reason.to_owned());
+    }
+    let oriented_dimensions = if swaps_axes { (h, w) } else { (w, h) };
+    Ok(BrowserImageHeader {
+        dimensions: (w, h),
+        mime,
+        oriented_dimensions,
+    })
+}
+
+/// Validates JPEG segment framing up to `SOFn`/`SOS` (preventing malformed zero-length
+/// marker loops) and extracts whether an EXIF Orientation tag (`0x0112`) swaps width and
+/// height (values `5..=8`), without decoding any pixels.
+fn jpeg_header_exif_swaps(bytes: &[u8]) -> Result<bool, String> {
+    if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
+        return Err("the file is damaged".to_owned());
+    }
+    let mut pos = 2usize;
+    let mut swaps = false;
+    while pos < bytes.len() {
+        while pos < bytes.len() && bytes[pos] != 0xFF {
+            pos += 1;
+        }
+        while pos < bytes.len() && bytes[pos] == 0xFF {
+            pos += 1;
+        }
+        if pos >= bytes.len() {
+            break;
+        }
+        let marker = bytes[pos];
+        pos += 1;
+        // Stuffed zero byte, TEM, or RST0..RST7 carry no length field.
+        if marker == 0x00 || marker == 0x01 || (0xD0..=0xD7).contains(&marker) {
+            continue;
+        }
+        // Start of Scan or End of Image: header metadata is complete.
+        if marker == 0xDA || marker == 0xD9 {
+            break;
+        }
+        if pos + 2 > bytes.len() {
+            return Err("the file is damaged".to_owned());
+        }
+        let seg_len = u16::from_be_bytes([bytes[pos], bytes[pos + 1]]) as usize;
+        if seg_len < 2 || pos + seg_len > bytes.len() {
+            return Err("the file is damaged".to_owned());
+        }
+        if marker == 0xE1 && seg_len > 8 {
+            let payload = &bytes[pos + 2..pos + seg_len];
+            if let Some(orientation) = parse_exif_orientation(payload) {
+                swaps = matches!(orientation, 5..=8);
+            }
+        }
+        pos += seg_len;
+    }
+    Ok(swaps)
+}
+
+/// Parses EXIF `APP1` payload (`Exif\0\0` + TIFF header + IFD0) for tag `0x0112`
+/// (Orientation) with zero allocations.
+fn parse_exif_orientation(payload: &[u8]) -> Option<u16> {
+    let tiff = payload.strip_prefix(b"Exif\0\0")?;
+    if tiff.len() < 8 {
+        return None;
+    }
+    let le = match &tiff[0..4] {
+        b"II\x2a\x00" => true,
+        b"MM\x00\x2a" => false,
+        _ => return None,
+    };
+    let read_u16 = |offset: usize| -> Option<u16> {
+        let slice = tiff.get(offset..offset + 2)?;
+        let arr = [slice[0], slice[1]];
+        Some(if le {
+            u16::from_le_bytes(arr)
+        } else {
+            u16::from_be_bytes(arr)
+        })
+    };
+    let read_u32 = |offset: usize| -> Option<u32> {
+        let slice = tiff.get(offset..offset + 4)?;
+        let arr = [slice[0], slice[1], slice[2], slice[3]];
+        Some(if le {
+            u32::from_le_bytes(arr)
+        } else {
+            u32::from_be_bytes(arr)
+        })
+    };
+    let ifd0 = usize::try_from(read_u32(4)?).ok()?;
+    let count = usize::from(read_u16(ifd0)?).min(256);
+    for i in 0..count {
+        let entry = ifd0.checked_add(2 + i * 12)?;
+        let tag = read_u16(entry)?;
+        if tag == 0x0112 {
+            let kind = read_u16(entry + 2)?;
+            let val_count = read_u32(entry + 4)?;
+            if kind == 3 && val_count == 1 {
+                return read_u16(entry + 8);
+            }
+            return None;
+        }
+    }
+    None
+}
+
 /// Returns the user-facing refusal reason (`"too large to show here"`) when `platform`
 /// is [`Platform::Browser`], `info` has no usable thumbnail, and its event-declared
-/// dimensions already exceed [`DecodeLimits::BROWSER`] even after maximum JPEG DCT
-/// downscaling (1/8) when the image may be a JPEG.
+/// dimensions already exceed [`DecodeLimits::BROWSER_BITMAP`] (`16 384` side / `50 MP`).
 ///
 /// In that case the app skips downloading the image altogether (both inline and in the
 /// viewer) while keeping Save (`s`) working for the original file. The post-download
-/// header check in [`decode_with_limits`] still stays active because event-declared
-/// dimensions and MIME types are optional and untrusted.
+/// header check in [`check_browser_bitmap_header`] still runs because event-declared
+/// dimensions are optional and untrusted.
 pub fn browser_skip_download_reason(platform: Platform, info: &ImageInfo) -> Option<&'static str> {
     if !platform.is_browser() {
         return None;
@@ -148,9 +332,30 @@ pub fn browser_skip_download_reason(platform: Platform, info: &ImageInfo) -> Opt
     if has_usable_thumbnail {
         return None;
     }
-    // JPEGs decode via 1/8 DCT scaling (e.g. a 12 MP 4032x3024 camera photo decodes at
-    // 504x378 = 0.19 MP), so only pre-skip JPEGs that exceed MAX_DECODE_SIDE or still
-    // exceed BROWSER limits at 1/8 scale. Non-JPEGs (PNG/WebP/GIF) cannot DCT-scale.
+    DecodeLimits::BROWSER_BITMAP
+        .exceeds_dimensions(width, height)
+        .then_some(DecodeLimits::BROWSER_BITMAP.too_large_reason)
+}
+
+/// Pre-download check against wasm half-block [`DecodeLimits::BROWSER`] (`2048` side /
+/// `1.2 MP`, allowing 1/8 JPEG DCT scaling) for wasm-decoded pixel buffers.
+#[cfg(test)]
+pub fn browser_wasm_skip_download_reason(
+    platform: Platform,
+    info: &ImageInfo,
+) -> Option<&'static str> {
+    if !platform.is_browser() {
+        return None;
+    }
+    let ImageSource::Matrix(media) = &info.source else {
+        return None;
+    };
+    let (width, height) = info.dimensions?;
+    let has_usable_thumbnail =
+        matches!(media.full, MediaSource::Plain(_)) || media.thumbnail.is_some();
+    if has_usable_thumbnail {
+        return None;
+    }
     let too_large = if info.may_dct_scale() {
         width > MAX_DECODE_SIDE
             || height > MAX_DECODE_SIDE
@@ -256,7 +461,7 @@ pub fn decode(bytes: &[u8], max: (u32, u32)) -> Result<Decoded, String> {
 }
 
 /// Target dimensions fitting `original` inside `max` while keeping aspect ratio.
-fn fit_within(original: (u32, u32), max: (u32, u32)) -> (u32, u32) {
+pub fn fit_within(original: (u32, u32), max: (u32, u32)) -> (u32, u32) {
     let (w, h) = (original.0.max(1), original.1.max(1));
     let (mw, mh) = (max.0.max(1), max.1.max(1));
     if w <= mw && h <= mh {
@@ -532,6 +737,9 @@ pub struct Request {
     pub size: Option<u64>,
     /// The whole file for the viewer, not a small version.
     pub full: bool,
+    /// Dynamic device-pixel target for browser server-thumbnail requests and
+    /// `createImageBitmap` resizing (`None` outside the browser).
+    pub max_pixels: Option<(u32, u32)>,
 }
 
 /// How a picture message is laid out in the timeline.
@@ -1204,9 +1412,11 @@ mod tests {
             None
         );
 
-        // 3. Encrypted non-JPEG WITHOUT sender thumbnail within the browser limit -> allowed;
-        //    above 1.2 MP or 2048 px -> skips download immediately.
-        for dims in [(800, 600), (1200, 1000), (1280, 720), (2048, 500)] {
+        // 3. Encrypted non-JPEG WITHOUT sender thumbnail: under `BROWSER_BITMAP` (50 MP /
+        //    16 384 px), 12 MP PNGs are allowed for `createImageBitmap`, while >50 MP or
+        //    >16 384 px skips download immediately; `browser_wasm_skip_download_reason` still
+        //    enforces the 1.2 MP / 2048 px wasm half-block ceiling.
+        for dims in [(800, 600), (1200, 1000), (4032, 3024), (8064, 6048)] {
             let ok = make_info(
                 encrypted_source("mxc://example.org/enc-ok"),
                 None,
@@ -1217,16 +1427,10 @@ mod tests {
             assert_eq!(
                 browser_skip_download_reason(Platform::Browser, &ok),
                 None,
-                "{dims:?} PNG should be allowed"
+                "{dims:?} PNG should be allowed by BROWSER_BITMAP (50 MP / 16384)"
             );
         }
-        for dims in [
-            (4032, 3024),
-            (1600, 1200),
-            (1200, 1001),
-            (3000, 100),
-            (100, 2049),
-        ] {
+        for dims in [(8000, 8000), (16_385, 100), (100, 16_385), (30_000, 30_000)] {
             let huge = make_info(
                 encrypted_source("mxc://example.org/enc-huge"),
                 None,
@@ -1237,7 +1441,7 @@ mod tests {
             assert_eq!(
                 browser_skip_download_reason(Platform::Browser, &huge),
                 Some("too large to show here"),
-                "{dims:?} PNG should skip download in browser"
+                "{dims:?} PNG should skip download under BROWSER_BITMAP"
             );
             assert_eq!(
                 browser_skip_download_reason(Platform::Terminal, &huge),
@@ -1245,9 +1449,21 @@ mod tests {
                 "{dims:?} must never skip on Terminal"
             );
         }
+        // Wasm pixel-buffer limits (1.2 MP / 2048 px) remain separately verifiable.
+        let medium_png = make_info(
+            encrypted_source("mxc://example.org/enc-med"),
+            None,
+            "shot.png",
+            Some("image/png"),
+            Some((1600, 1200)),
+        );
+        assert_eq!(
+            browser_wasm_skip_download_reason(Platform::Browser, &medium_png),
+            Some("too large to show here")
+        );
 
-        // 4. Encrypted camera JPEG WITHOUT sender thumbnail: DCT 1/8 scaling covers up to
-        //    ~48+ MP, while colossal (>76 MP or >16384 px) JPEGs still pre-skip.
+        // 4. Encrypted camera JPEG WITHOUT sender thumbnail: under `BROWSER_BITMAP`
+        //    (50 MP / 16 384 px), <= 50 MP is allowed while > 50 MP or > 16 384 px skips.
         for dims in [(4032, 3024), (6000, 4000), (8064, 6048), (6000, 600)] {
             let cam = make_info(
                 encrypted_source("mxc://example.org/enc-cam"),
@@ -1259,10 +1475,10 @@ mod tests {
             assert_eq!(
                 browser_skip_download_reason(Platform::Browser, &cam),
                 None,
-                "{dims:?} JPEG should be allowed via 1/8 DCT scaling"
+                "{dims:?} JPEG should be allowed under BROWSER_BITMAP"
             );
         }
-        for dims in [(12000, 9000), (20000, 1000)] {
+        for dims in [(8000, 8000), (12000, 9000), (20000, 1000)] {
             let mega = make_info(
                 encrypted_source("mxc://example.org/enc-mega"),
                 None,
@@ -1273,7 +1489,7 @@ mod tests {
             assert_eq!(
                 browser_skip_download_reason(Platform::Browser, &mega),
                 Some("too large to show here"),
-                "{dims:?} JPEG exceeds even 1/8 DCT browser limits"
+                "{dims:?} JPEG exceeds BROWSER_BITMAP limits"
             );
         }
 
@@ -1303,5 +1519,228 @@ mod tests {
             sticker: false,
         };
         assert_eq!(browser_skip_download_reason(Platform::Browser, &demo), None);
+    }
+
+    fn iso_box(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let len = (8 + payload.len()) as u32;
+        let mut out = len.to_be_bytes().to_vec();
+        out.extend_from_slice(kind);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn minimal_heif(brand: &[u8; 4], width: u32, height: u32) -> Vec<u8> {
+        let mut ftyp_payload = Vec::new();
+        ftyp_payload.extend_from_slice(brand);
+        ftyp_payload.extend_from_slice(&0u32.to_be_bytes());
+        ftyp_payload.extend_from_slice(brand);
+        let ftyp = iso_box(b"ftyp", &ftyp_payload);
+
+        let mut ispe_payload = vec![0u8; 4];
+        ispe_payload.extend_from_slice(&width.to_be_bytes());
+        ispe_payload.extend_from_slice(&height.to_be_bytes());
+        let ispe = iso_box(b"ispe", &ispe_payload);
+        let ipco = iso_box(b"ipco", &ispe);
+        let iprp = iso_box(b"iprp", &ipco);
+        let mut meta_payload = vec![0u8; 4]; // version + flags
+        meta_payload.extend_from_slice(&iprp);
+        let meta = iso_box(b"meta", &meta_payload);
+
+        [ftyp, meta].concat()
+    }
+
+    #[test]
+    fn browser_bitmap_header_validates_formats_exif_and_bombs_without_pixel_decode() {
+        // 1. Valid PNG, WebP, GIF, BMP, JPEG.
+        let mut png = Vec::new();
+        demo_picture(32, 20)
+            .write_to(&mut Cursor::new(&mut png), ImageFormat::Png)
+            .unwrap();
+        assert_eq!(
+            check_browser_bitmap_header(&png).unwrap(),
+            BrowserImageHeader {
+                dimensions: (32, 20),
+                mime: "image/png",
+                oriented_dimensions: (32, 20),
+            }
+        );
+
+        let mut webp = Vec::new();
+        demo_picture(24, 18)
+            .to_rgba8()
+            .write_to(&mut Cursor::new(&mut webp), ImageFormat::WebP)
+            .unwrap();
+        assert_eq!(
+            check_browser_bitmap_header(&webp).unwrap(),
+            BrowserImageHeader {
+                dimensions: (24, 18),
+                mime: "image/webp",
+                oriented_dimensions: (24, 18),
+            }
+        );
+
+        let gif = animated_gif();
+        assert_eq!(
+            check_browser_bitmap_header(&gif).unwrap(),
+            BrowserImageHeader {
+                dimensions: ANIMATED,
+                mime: "image/gif",
+                oriented_dimensions: ANIMATED,
+            }
+        );
+
+        let mut bmp = Vec::new();
+        demo_picture(16, 12)
+            .to_rgb8()
+            .write_to(&mut Cursor::new(&mut bmp), ImageFormat::Bmp)
+            .unwrap();
+        assert_eq!(
+            check_browser_bitmap_header(&bmp).unwrap(),
+            BrowserImageHeader {
+                dimensions: (16, 12),
+                mime: "image/bmp",
+                oriented_dimensions: (16, 12),
+            }
+        );
+
+        let mut jpg = Vec::new();
+        demo_picture(40, 20)
+            .to_rgb8()
+            .write_to(&mut Cursor::new(&mut jpg), ImageFormat::Jpeg)
+            .unwrap();
+        assert_eq!(
+            check_browser_bitmap_header(&jpg).unwrap(),
+            BrowserImageHeader {
+                dimensions: (40, 20),
+                mime: "image/jpeg",
+                oriented_dimensions: (40, 20),
+            }
+        );
+
+        // 2. JPEG with EXIF Rotate90 (little-endian II* and big-endian MM*) swaps oriented_dimensions.
+        let mut exif_le = b"\xff\xe1\x00\x22Exif\0\0II*\0\x08\0\0\0\x01\0".to_vec();
+        exif_le.extend(b"\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0");
+        let mut jpg_le = jpg[..2].to_vec();
+        jpg_le.extend(&exif_le);
+        jpg_le.extend(&jpg[2..]);
+        assert_eq!(
+            check_browser_bitmap_header(&jpg_le).unwrap(),
+            BrowserImageHeader {
+                dimensions: (40, 20),
+                mime: "image/jpeg",
+                oriented_dimensions: (20, 40),
+            }
+        );
+
+        let exif_be: &[u8] = &[
+            0xFF, 0xE1, 0x00, 0x22, b'E', b'x', b'i', b'f', 0x00, 0x00, b'M', b'M', 0x00, 0x2A,
+            0x00, 0x00, 0x00, 0x08, 0x00, 0x01, 0x01, 0x12, 0x00, 0x03, 0x00, 0x00, 0x00, 0x01,
+            0x00, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        let mut jpg_be = jpg[..2].to_vec();
+        jpg_be.extend_from_slice(exif_be);
+        jpg_be.extend_from_slice(&jpg[2..]);
+        assert_eq!(
+            check_browser_bitmap_header(&jpg_be).unwrap(),
+            BrowserImageHeader {
+                dimensions: (40, 20),
+                mime: "image/jpeg",
+                oriented_dimensions: (20, 40),
+            }
+        );
+
+        // 3. Valid minimal HEIC and AVIF (`ftyp` + `meta/iprp/ipco/ispe`).
+        let heic = minimal_heif(b"heic", 4032, 3024);
+        assert_eq!(
+            check_browser_bitmap_header(&heic).unwrap(),
+            BrowserImageHeader {
+                dimensions: (4032, 3024),
+                mime: "image/heif",
+                oriented_dimensions: (4032, 3024),
+            }
+        );
+        let avif = minimal_heif(b"avif", 1920, 1080);
+        assert_eq!(
+            check_browser_bitmap_header(&avif).unwrap(),
+            BrowserImageHeader {
+                dimensions: (1920, 1080),
+                mime: "image/avif",
+                oriented_dimensions: (1920, 1080),
+            }
+        );
+
+        // Truncated HEIC whose `ispe` box is cut short fails cleanly.
+        let cut_heic = &heic[..heic.len() - 6];
+        assert!(check_browser_bitmap_header(cut_heic).is_err());
+
+        // Non-image MP4 `ftypmp42` is refused.
+        let mp4 = minimal_heif(b"mp42", 1920, 1080);
+        assert_eq!(
+            check_browser_bitmap_header(&mp4).err().as_deref(),
+            Some("not a picture this app can read")
+        );
+
+        // 4. 30000x30000 PNG refused with "too large to show here" (header only).
+        let mut bomb_png = png.clone();
+        bomb_png[16..20].copy_from_slice(&30_000u32.to_be_bytes());
+        bomb_png[20..24].copy_from_slice(&30_000u32.to_be_bytes());
+        let crc = crc32(&bomb_png[12..29]);
+        bomb_png[29..33].copy_from_slice(&crc.to_be_bytes());
+        assert_eq!(
+            check_browser_bitmap_header(&bomb_png).err().as_deref(),
+            Some("too large to show here")
+        );
+
+        // 5. 30000x30000 JPEG refused with "too large to show here" (header only: minimal SOF0).
+        let bomb_jpg: Vec<u8> = vec![
+            0xFF, 0xD8, // SOI
+            0xFF, 0xC0, // SOF0
+            0x00, 0x0B, // length 11
+            0x08, // 8-bit precision
+            0x75, 0x30, // height = 30000
+            0x75, 0x30, // width = 30000
+            0x01, 0x01, 0x11, 0x00, // 1 component
+            0xFF, 0xD9, // EOI
+        ];
+        assert_eq!(
+            check_browser_bitmap_header(&bomb_jpg).err().as_deref(),
+            Some("too large to show here")
+        );
+
+        // 6. >50 MP (8000x8000 = 64 MP) refused even though each side <= 16384.
+        let mut mp64_png = png.clone();
+        mp64_png[16..20].copy_from_slice(&8_000u32.to_be_bytes());
+        mp64_png[20..24].copy_from_slice(&8_000u32.to_be_bytes());
+        let crc = crc32(&mp64_png[12..29]);
+        mp64_png[29..33].copy_from_slice(&crc.to_be_bytes());
+        assert_eq!(
+            check_browser_bitmap_header(&mp64_png).err().as_deref(),
+            Some("too large to show here")
+        );
+
+        // 7. Zero dimensions, malformed zero-length JPEG marker, and corrupt/random bytes.
+        let mut zero_png = png;
+        zero_png[16..20].copy_from_slice(&0u32.to_be_bytes());
+        assert_eq!(
+            check_browser_bitmap_header(&zero_png).err().as_deref(),
+            Some("the file is damaged")
+        );
+        let bad_jpg = [0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x00, 0xFF, 0xD9];
+        assert_eq!(
+            check_browser_bitmap_header(&bad_jpg).err().as_deref(),
+            Some("the file is damaged")
+        );
+        assert!(check_browser_bitmap_header(b"not a picture at all").is_err());
+        assert!(check_browser_bitmap_header(&[]).is_err());
+    }
+
+    #[test]
+    fn fit_within_preserves_aspect_ratio_without_upscaling() {
+        assert_eq!(fit_within((80, 60), (160, 120)), (80, 60));
+        assert_eq!(fit_within((400, 200), (160, 120)), (160, 80));
+        assert_eq!(fit_within((200, 400), (160, 120)), (60, 120));
+        assert_eq!(fit_within((3024, 4032), (160, 120)), (90, 120));
+        assert_eq!(fit_within((10_000, 1), (160, 120)), (160, 1));
+        assert_eq!(fit_within((1, 10_000), (160, 120)), (1, 120));
     }
 }

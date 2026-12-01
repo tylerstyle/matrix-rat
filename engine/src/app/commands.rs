@@ -31,6 +31,7 @@ pub(super) enum RoomCommand {
     RoomName,
     DirectChat,
     Whois,
+    Goto,
     Archive,
     CatchUp,
     Help,
@@ -53,6 +54,7 @@ impl RoomCommand {
             "roomname" => Self::RoomName,
             "dm" | "msg" => Self::DirectChat,
             "whois" => Self::Whois,
+            "goto" => Self::Goto,
             "archive" => Self::Archive,
             "catchup" => Self::CatchUp,
             "help" => Self::Help,
@@ -73,6 +75,7 @@ impl RoomCommand {
             Self::RoomNick => ("a name", "<your name in this room>"),
             Self::Topic => ("some text", "<new topic>"),
             Self::RoomName => ("a name", "<new room name>"),
+            Self::Goto => return "/goto needs a date: /goto YYYY-MM-DD".into(),
             Self::Leave => return "/leave takes nothing after it: it leaves the open room".into(),
             Self::Help => return "/help takes nothing after it".into(),
             Self::Archive => {
@@ -150,6 +153,50 @@ fn last_count(arg: &str) -> Result<Option<usize>, String> {
         Some(count @ 1..=SUMMARY_MESSAGES) => Ok(Some(count)),
         Some(_) | None => Err(RoomCommand::CatchUp.usage("catchup")),
     }
+}
+
+/// Strictly parses `YYYY-MM-DD` (exact 10 ASCII bytes) into a [`chrono::NaiveDate`].
+pub(super) fn parse_goto_date(arg: &str) -> Result<chrono::NaiveDate, String> {
+    let trimmed = arg.trim();
+    let bytes = trimmed.as_bytes();
+    if bytes.len() != 10
+        || bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || !bytes[..4].iter().all(u8::is_ascii_digit)
+        || !bytes[5..7].iter().all(u8::is_ascii_digit)
+        || !bytes[8..10].iter().all(u8::is_ascii_digit)
+    {
+        return Err("/goto needs a date: /goto YYYY-MM-DD".to_owned());
+    }
+    let year = trimmed[0..4].parse::<i32>().ok();
+    let month = trimmed[5..7].parse::<u32>().ok();
+    let day = trimmed[8..10].parse::<u32>().ok();
+    match (year, month, day) {
+        (Some(y), Some(m), Some(d)) => chrono::NaiveDate::from_ymd_opt(y, m, d)
+            .ok_or_else(|| "/goto needs a date: /goto YYYY-MM-DD".to_owned()),
+        _ => Err("/goto needs a date: /goto YYYY-MM-DD".to_owned()),
+    }
+}
+
+/// Parses `YYYY-MM-DD` relative to `today`, returning local midnight in Unix milliseconds.
+pub(super) fn date_to_local_midnight_ms(
+    arg: &str,
+    today: chrono::NaiveDate,
+) -> Result<u64, String> {
+    use chrono::TimeZone;
+    let date = parse_goto_date(arg)?;
+    if date > today {
+        return Err("That date is in the future".to_owned());
+    }
+    let local_dt = [0u32, 1, 2]
+        .into_iter()
+        .find_map(|hour| {
+            date.and_hms_opt(hour, 0, 0)
+                .and_then(|naive| chrono::Local.from_local_datetime(&naive).earliest())
+        })
+        .ok_or_else(|| "/goto needs a date: /goto YYYY-MM-DD".to_owned())?;
+    let millis = local_dt.timestamp_millis();
+    u64::try_from(millis).map_err(|_| "Dates before 1970 are not supported".to_owned())
 }
 
 /// The person a command names.
@@ -398,6 +445,22 @@ impl App {
                 self.open_user_info(person.user_id, room_id, person.name);
                 Ok(false)
             }
+            RoomCommand::Goto => {
+                let room_id = self.open_room_or_say()?;
+                let ts_ms =
+                    date_to_local_midnight_ms(typed.arg, chrono::Local::now().date_naive())?;
+                if self.matrix.is_none() {
+                    return Err(NO_ACCOUNT.into());
+                }
+                let request = self.next_request();
+                self.pending_date_jump = Some((request, room_id.clone()));
+                self.send_matrix(MatrixCmd::EventByTimestamp {
+                    request,
+                    room_id,
+                    ts_ms,
+                });
+                Ok(false)
+            }
             RoomCommand::Nick => {
                 if self.matrix.is_none() {
                     return Err(NO_ACCOUNT.into());
@@ -513,6 +576,7 @@ impl App {
                 | RoomCommand::RoomName
                 | RoomCommand::DirectChat
                 | RoomCommand::Whois
+                | RoomCommand::Goto
                 | RoomCommand::Archive
                 | RoomCommand::CatchUp
                 | RoomCommand::Help => "That is you",
@@ -543,6 +607,7 @@ impl App {
                 | RoomCommand::RoomName
                 | RoomCommand::DirectChat
                 | RoomCommand::Whois
+                | RoomCommand::Goto
                 | RoomCommand::Archive
                 | RoomCommand::CatchUp
                 | RoomCommand::Help => (
@@ -566,6 +631,7 @@ impl App {
                 | RoomCommand::RoomName
                 | RoomCommand::DirectChat
                 | RoomCommand::Whois
+                | RoomCommand::Goto
                 | RoomCommand::Archive
                 | RoomCommand::CatchUp
                 | RoomCommand::Help => "unban",
@@ -606,6 +672,7 @@ impl App {
             | RoomCommand::Nick
             | RoomCommand::DirectChat
             | RoomCommand::Whois
+            | RoomCommand::Goto
             | RoomCommand::Archive
             | RoomCommand::CatchUp
             | RoomCommand::Help => InfoRow::OwnName,
@@ -621,12 +688,26 @@ impl App {
     }
 
     /// The open room's ID, or why there is nothing to act on.
-    fn open_room_or_say(&self) -> Result<String, String> {
+    pub(super) fn open_room_or_say(&self) -> Result<String, String> {
         let room = self.room().ok_or_else(|| "No room is open".to_owned())?;
         if room.is_pending() {
             return Err(room.kind.pending_hint().to_owned());
         }
         Ok(room.id.clone())
+    }
+
+    /// Pre-fills `/goto ` in the composer, stashing any draft, unless editing or
+    /// without a joined open room.
+    pub(super) fn begin_date_jump(&mut self) {
+        if matches!(self.compose_mode, super::ComposeMode::Edit(_)) {
+            self.show_toast("Finish or cancel the edit first");
+            return;
+        }
+        if let Err(why) = self.open_room_or_say() {
+            self.show_toast(why);
+            return;
+        }
+        self.stash_draft_for_command("/goto ");
     }
 
     /// The person the command's argument names, and what follows.
@@ -820,7 +901,8 @@ mod tests {
     fn every_room_command_is_offered_in_the_completions() {
         let names = [
             "join", "leave", "invite", "kick", "ban", "unban", "ignore", "unignore", "nick",
-            "roomnick", "topic", "roomname", "dm", "msg", "whois", "archive", "catchup", "help",
+            "roomnick", "topic", "roomname", "dm", "msg", "whois", "goto", "archive", "catchup",
+            "help",
         ];
         for name in names {
             assert!(parse(&format!("/{name}")).is_some(), "{name}");
@@ -869,6 +951,7 @@ mod tests {
                 alias: alias.map(str::to_owned),
                 direct: false,
                 muted: false,
+                call_participants: 0,
             }
         }
 
@@ -936,6 +1019,7 @@ mod tests {
                             | MatrixCmd::SetOwnDisplayName { .. }
                             | MatrixCmd::IgnoreUser { .. }
                             | MatrixCmd::UnignoreUser { .. }
+                            | MatrixCmd::EventByTimestamp { .. }
                     )
                 })
                 .collect()
@@ -1235,6 +1319,30 @@ mod tests {
             app.perform(Action::OpenRoom(0));
             assert_eq!(app.composer.text(), "rats real draft");
         }
+
+        #[test]
+        fn goto_command_validates_and_sends_timestamp() {
+            let (mut app, mut commands) = connected(false);
+            // Invalid syntax leaves draft in composer with usage toast.
+            app.composer.set_text("/goto not-a-date");
+            app.perform(Action::Send);
+            assert_eq!(app.composer.text(), "/goto not-a-date");
+            assert_eq!(toast(&app), "/goto needs a date: /goto YYYY-MM-DD");
+            assert!(sent(&mut commands).is_empty());
+
+            // Valid date sends EventByTimestamp and clears composer.
+            app.composer.set_text("/goto 2024-01-02");
+            app.perform(Action::Send);
+            assert_eq!(app.composer.text(), "");
+            let sent_cmds = sent(&mut commands);
+            assert!(
+                matches!(
+                    sent_cmds.as_slice(),
+                    [MatrixCmd::EventByTimestamp { room_id, .. }] if room_id == ROOM
+                ),
+                "{sent_cmds:?}"
+            );
+        }
     }
 
     #[test]
@@ -1249,5 +1357,53 @@ mod tests {
             !debug.contains("secret") && !debug.contains("Secret"),
             "{debug}"
         );
+    }
+
+    #[test]
+    fn goto_date_parsing_validation_and_local_midnight() {
+        use chrono::{NaiveDate, TimeZone};
+        let today = NaiveDate::from_ymd_opt(2026, 6, 15).unwrap();
+
+        for bad in [
+            "",
+            "2026-6-15",
+            "2026-06-5",
+            "26-06-15",
+            "2026/06/15",
+            "2026-02-29",
+            "2026-13-01",
+            "2026-01-32",
+            "2026-06-15 extra",
+            "today",
+        ] {
+            assert_eq!(
+                date_to_local_midnight_ms(bad, today),
+                Err("/goto needs a date: /goto YYYY-MM-DD".to_owned()),
+                "bad={bad:?}"
+            );
+        }
+
+        // Future date rejected.
+        assert_eq!(
+            date_to_local_midnight_ms("2026-06-16", today),
+            Err("That date is in the future".to_owned())
+        );
+
+        // Pre-1970 rejected.
+        assert_eq!(
+            date_to_local_midnight_ms("1969-12-31", today),
+            Err("Dates before 1970 are not supported".to_owned())
+        );
+
+        // Today and valid past date convert to local midnight ms.
+        let ms = date_to_local_midnight_ms("2024-02-29", today).unwrap();
+        let expected_date = NaiveDate::from_ymd_opt(2024, 2, 29).unwrap();
+        let expected_ms = chrono::Local
+            .from_local_datetime(&expected_date.and_hms_opt(0, 0, 0).unwrap())
+            .earliest()
+            .unwrap()
+            .timestamp_millis() as u64;
+        assert_eq!(ms, expected_ms);
+        assert!(date_to_local_midnight_ms("2026-06-15", today).is_ok());
     }
 }

@@ -6,7 +6,7 @@ use std::fmt::Display;
 
 use chrono::{DateTime, Local, TimeZone};
 
-use crate::matrix::{EventSource, SOURCE_MAX, SourceKind};
+use crate::matrix::{EventSource, ReactionSenders, SOURCE_MAX, SourceKind};
 use crate::model::{DeletedBy, ItemRef, Message, MsgKind, SendState, Shield};
 use crate::text::sanitize_line;
 
@@ -60,6 +60,8 @@ pub struct DetailsPopup {
     delivery: Vec<String>,
     readers: Vec<String>,
     more_readers: usize,
+    has_reactions: bool,
+    reactions: Vec<ReactionSenders>,
     pub source: SourceState,
     pub view: DetailsView,
     /// First line shown, and how many fit (as of the last draw).
@@ -192,6 +194,8 @@ impl DetailsPopup {
             delivery,
             readers,
             more_readers,
+            has_reactions: !message.reactions.is_empty(),
+            reactions: Vec::new(),
             source: SourceState::Loading,
             view: DetailsView::Facts,
             scroll: 0,
@@ -205,9 +209,29 @@ impl DetailsPopup {
         self.source = match result {
             Ok(source) => {
                 self.edited_at = source.edited_at.and_then(local).map(|at| exact(&at));
+                self.reactions = source
+                    .reactions
+                    .iter()
+                    .map(|group| {
+                        let key = if group.key.trim_start().starts_with("mxc://") {
+                            "(custom emoji)".to_owned()
+                        } else {
+                            crate::text::truncate(&sanitize_line(&group.key), 20)
+                        };
+                        let senders = group.senders.iter().map(|s| sanitize_line(s)).collect();
+                        ReactionSenders {
+                            key,
+                            senders,
+                            more: group.more,
+                        }
+                    })
+                    .collect();
                 SourceState::Ready(source)
             }
-            Err(reason) => SourceState::Missing(sanitize_line(&reason)),
+            Err(reason) => {
+                self.reactions.clear();
+                SourceState::Missing(sanitize_line(&reason))
+            }
         };
         self.wrapped = None;
     }
@@ -278,6 +302,18 @@ impl DetailsPopup {
                 format!("and {} more", self.more_readers),
                 Tone::Muted,
             ));
+        }
+        if !self.reactions.is_empty() {
+            for (n, group) in self.reactions.iter().enumerate() {
+                let label = if n == 0 { "Reactions" } else { "" };
+                let mut value = format!("{}  {}", group.key, group.senders.join(", "));
+                if group.more > 0 {
+                    value.push_str(&format!(", and {} more", group.more));
+                }
+                out.push(fact(label, value, Tone::Normal));
+            }
+        } else if self.has_reactions && matches!(self.source, SourceState::Loading) {
+            out.push(fact("Reactions", "asking who…".to_owned(), Tone::Muted));
         }
         out
     }
@@ -417,6 +453,7 @@ mod tests {
             edit_json: edit.then(|| "{\n  \"type\": \"edit\"\n}".into()),
             edited_at: edit.then_some(1_700_000_000_000),
             cut: false,
+            reactions: Vec::new(),
         })
     }
 
@@ -710,6 +747,67 @@ mod tests {
         popup.set_source(Ok(source(SourceKind::Plain, true)));
         let debug = format!("{popup:?}");
         for secret in ["Alice", "alice", "$ev", "secret", "m.room.message"] {
+            assert!(!debug.contains(secret), "{secret} in {debug}");
+        }
+    }
+
+    #[test]
+    fn reactions_show_loading_then_resolved_senders_with_custom_emoji_and_cap() {
+        let mut msg = message();
+        msg.reactions = vec![
+            crate::model::Reaction {
+                key: "👍".into(),
+                count: 25,
+                own: true,
+                failed: false,
+            },
+            crate::model::Reaction {
+                key: "mxc://example.org/custom".into(),
+                count: 1,
+                own: false,
+                failed: false,
+            },
+        ];
+
+        let mut popup = DetailsPopup::new(&msg, false, true, 1);
+        let loading_facts = popup.facts();
+        let loading_rxn = loading_facts
+            .iter()
+            .find(|f| f.label == "Reactions")
+            .expect("loading Reactions fact");
+        assert_eq!(loading_rxn.value, "asking who…");
+        assert_eq!(loading_rxn.tone, Tone::Muted);
+
+        let mut src = source(SourceKind::Plain, false);
+        src.reactions = vec![
+            ReactionSenders {
+                key: "👍".into(),
+                senders: vec!["Alice\u{1b}[31m".into(), "Bob".into()],
+                more: 5,
+            },
+            ReactionSenders {
+                key: "mxc://example.org/custom".into(),
+                senders: vec!["Carol".into()],
+                more: 0,
+            },
+        ];
+        popup.set_source(Ok(src));
+
+        let facts = popup.facts();
+        let rxn_rows: Vec<&Fact> = facts
+            .iter()
+            .skip_while(|f| f.label != "Reactions")
+            .take(2)
+            .collect();
+        assert_eq!(rxn_rows.len(), 2);
+        assert_eq!(rxn_rows[0].label, "Reactions");
+        assert_eq!(rxn_rows[0].value, "👍  Alice[31m, Bob, and 5 more");
+        assert_eq!(rxn_rows[0].tone, Tone::Normal);
+        assert_eq!(rxn_rows[1].label, "");
+        assert_eq!(rxn_rows[1].value, "(custom emoji)  Carol");
+
+        let debug = format!("{popup:?}");
+        for secret in ["Alice", "Bob", "Carol", "👍", "mxc://", "custom"] {
             assert!(!debug.contains(secret), "{secret} in {debug}");
         }
     }

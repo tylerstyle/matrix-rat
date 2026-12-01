@@ -26,6 +26,7 @@ rustPlatform.buildRustPackage {
       ./engine
       ./web/Cargo.toml
       ./web/src
+      ./web/vendor
       ./themes
       ./contrib
       ./assets
@@ -33,8 +34,6 @@ rustPlatform.buildRustPackage {
   };
   cargoLock = {
     lockFile = ./Cargo.lock;
-    # Crates from git (web/Cargo.toml): ratzilla's revision, until a crates.io release.
-    outputHashes."ratzilla-0.3.1" = "sha256-eiMkqJ6qEzyGSIJGo8tJ/suEVESnesBxgBb/9kezT/w=";
   };
 
   # aws-lc-rs (TLS) and the bundled SQLite compile C code.

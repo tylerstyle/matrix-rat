@@ -1,0 +1,64 @@
+[package]
+name = "ratzilla"
+version = "0.3.1"
+description = "Build terminal-themed web applications with Ratatui and WebAssembly"
+authors = ["Orhun Parmaksız <orhunparmaksiz@gmail.com>"]
+license = "MIT OR Apache-2.0"
+readme = "README.md"
+homepage = "https://github.com/ratatui/ratzilla"
+repository = "https://github.com/ratatui/ratzilla"
+keywords = ["tui", "webassembly", "ratatui"]
+categories = ["wasm"]
+include = ["src/**/*", "Cargo.*", "LICENSE", "README.md", "CHANGELOG.md"]
+edition = "2021"
+
+[features]
+default = []
+webgl2 = [
+    "dep:beamterm-renderer",
+    "dep:bitvec",
+    "dep:compact_str",
+    "web-sys/WebGl2RenderingContext",
+    "web-sys/WebGlBuffer",
+    "web-sys/WebGlProgram",
+    "web-sys/WebGlRenderingContext",
+    "web-sys/WebGlShader",
+    "web-sys/WebGlTexture",
+    "web-sys/WebGlUniformLocation",
+    "web-sys/WebGlVertexArrayObject",
+]
+canvas = [
+    "dep:bitvec",
+    "dep:compact_str",
+    "web-sys/CanvasRenderingContext2d",
+    "web-sys/HtmlCanvasElement",
+]
+
+[dependencies]
+web-sys = { version = "0.3.81", features = [
+    'console',
+    'CssStyleDeclaration',
+    'Document',
+    'DomRect',
+    'Element',
+    'HtmlElement',
+    'KeyboardEvent',
+    'Location',
+    'MouseEvent',
+    'Navigator',
+    'Node',
+    'Performance',
+    'Screen',
+    'Window',
+] }
+compact_str = { version = "0.9.0", optional = true }
+ratatui = { version = "0.30.1", default-features = false, features = ["all-widgets", "layout-cache"] }
+console_error_panic_hook = "0.1.7"
+thiserror = "2.0.18"
+bitvec = { version = "1.0.1", default-features = false, features = ["alloc", "std"], optional = true }
+beamterm-renderer = { version = "1", optional = true }
+unicode-width = "0.2.2"
+
+[dev-dependencies]
+wasm-bindgen-test = "0.3.58"
+critical-section = { version = "1.2", features = ["std"] }

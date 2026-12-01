@@ -1570,6 +1570,7 @@ mod tests {
             direct: false,
             muted: false,
             encrypted: false,
+            call_participants: 0,
         }]);
         assert_eq!(told(&mut request), Some(RecordControl::Cancel));
         assert_eq!(app.mic_button(), Mic::Idle);

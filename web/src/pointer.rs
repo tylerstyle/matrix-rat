@@ -25,6 +25,28 @@ const MAX_SCROLL_STEPS: usize = 24;
 /// multiples like `-100/18 - 8/18` do not fall short of `1.0` due to binary float rounding.
 const FLOAT_EPS: f64 = 1e-9;
 
+/// Number of recent vertical touch samples kept for swipe release velocity.
+const GLIDE_SAMPLE_COUNT: usize = 6;
+/// Maximum age (ms) of touch samples included in release velocity calculation.
+const GLIDE_SAMPLE_WINDOW_MS: f64 = 100.0;
+/// Maximum pause (ms) between the last move and lift before swipe inertia is suppressed.
+const GLIDE_PAUSE_CUTOFF_MS: f64 = 80.0;
+/// Minimum release velocity (`px/ms`) required to launch swipe inertia glide.
+pub const MIN_GLIDE_VELOCITY: f64 = 0.25;
+/// Maximum release velocity (`px/ms`) for swipe inertia glide.
+pub const MAX_GLIDE_VELOCITY: f64 = 4.0;
+/// Exponential decay time constant (`ms`) for swipe inertia glide.
+pub const GLIDE_TAU_MS: f64 = 240.0;
+/// Velocity (`px/ms`) below which swipe inertia glide stops.
+pub const GLIDE_STOP_VELOCITY: f64 = 0.05;
+/// Maximum per-tick frame delta (`ms`) integrated by [`ScrollGlide::step`].
+const GLIDE_MAX_DT_MS: f64 = 64.0;
+
+/// Minimum span (`px`) between two touch pointers before a pinch-to-resize locks on.
+pub const MIN_PINCH_SPAN_PX: f64 = 20.0;
+/// Hysteresis ratio (`1.12` / `1 / 1.12`) for stepping browser text size during a pinch.
+pub const PINCH_STEP_RATIO: f64 = 1.12;
+
 /// Where the grid is on the page and how it is cut, in CSS pixels: its top left corner
 /// (that of `#term`, where ratzilla puts it), a cell's size as ratzilla measured it, and
 /// the columns and rows.
@@ -171,7 +193,7 @@ impl WheelScroll {
 }
 
 /// What a touch gesture asks the shell to deliver to the engine.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum TouchEffect {
     /// A short tap: left click (`Down` + `Up`) at `cell`.
     Tap { cell: (u16, u16) },
@@ -184,6 +206,11 @@ pub enum TouchEffect {
         steps: usize,
         cell: (u16, u16),
     },
+    /// Swipe inertia glide started on lift with `velocity_px_per_ms` at `cell`.
+    GlideStart {
+        velocity_px_per_ms: f64,
+        cell: (u16, u16),
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -193,7 +220,7 @@ enum TouchPhase {
     /// Long press already fired: ignore further movement and the final lift.
     LongPressed,
     /// Moved at least [`MOVE_TOLERANCE_PX`]: vertical swipe scrolling, one step per cell
-    /// height moved, without inertia.
+    /// height moved, with release-velocity tracking for inertia.
     Swiping { remainder_y: f64 },
 }
 
@@ -203,12 +230,68 @@ struct ActiveTouch {
     start_x: f64,
     start_y: f64,
     last_y: f64,
+    last_time_ms: f64,
     start_cell: (u16, u16),
     phase: TouchPhase,
+    samples: [(f64, f64); GLIDE_SAMPLE_COUNT],
+    sample_len: usize,
+}
+
+impl ActiveTouch {
+    fn push_sample(&mut self, time_ms: f64, y: f64) {
+        if !time_ms.is_finite() || !y.is_finite() {
+            return;
+        }
+        if self.sample_len < GLIDE_SAMPLE_COUNT {
+            self.samples[self.sample_len] = (time_ms, y);
+            self.sample_len += 1;
+        } else {
+            self.samples.copy_within(1.., 0);
+            self.samples[GLIDE_SAMPLE_COUNT - 1] = (time_ms, y);
+        }
+    }
+
+    fn release_velocity(&self, up_time_ms: f64) -> Option<f64> {
+        if !up_time_ms.is_finite() || !self.last_time_ms.is_finite() {
+            return None;
+        }
+        let pause_ms = up_time_ms - self.last_time_ms;
+        if pause_ms < 0.0 || pause_ms > GLIDE_PAUSE_CUTOFF_MS {
+            return None;
+        }
+        let cutoff = up_time_ms - GLIDE_SAMPLE_WINDOW_MS;
+        let mut first: Option<(f64, f64)> = None;
+        let mut last: Option<(f64, f64)> = None;
+        let mut count = 0usize;
+        for &(t, y) in &self.samples[..self.sample_len] {
+            if t >= cutoff && t <= up_time_ms {
+                if first.is_none() {
+                    first = Some((t, y));
+                }
+                last = Some((t, y));
+                count += 1;
+            }
+        }
+        if count < 2 {
+            return None;
+        }
+        let (t0, y0) = first?;
+        let (t1, y1) = last?;
+        let dt = t1 - t0;
+        if dt < 1.0 {
+            return None;
+        }
+        let v = (y1 - y0) / dt;
+        if !v.is_finite() || v.abs() < MIN_GLIDE_VELOCITY {
+            return None;
+        }
+        Some(v.clamp(-MAX_GLIDE_VELOCITY, MAX_GLIDE_VELOCITY))
+    }
 }
 
 /// Pure state machine for a single active touch pointer: tap, 500 ms long press, and
-/// vertical swipe scrolling. Any second finger while one is active is ignored.
+/// vertical swipe scrolling with release inertia. Any second finger while one is active
+/// is ignored.
 #[derive(Debug, Default)]
 pub struct TouchGesture {
     active: Option<ActiveTouch>,
@@ -226,24 +309,29 @@ impl TouchGesture {
         self.active.is_some_and(|active| active.pointer == pointer)
     }
 
-    /// Starts tracking a touch at `(x, y)` inside `grid`. Returns the gesture's
-    /// generation token for the 500 ms long-press timer, or `None` if another touch is
-    /// already active or the point lies outside `grid`.
-    pub fn down(&mut self, pointer: i32, x: f64, y: f64, grid: &Grid) -> Option<u64> {
+    /// Starts tracking a touch at `(x, y)` at `time_ms` inside `grid`. Returns the
+    /// gesture's generation token for the 500 ms long-press timer, or `None` if another
+    /// touch is already active or the point lies outside `grid`.
+    pub fn down(&mut self, pointer: i32, x: f64, y: f64, time_ms: f64, grid: &Grid) -> Option<u64> {
         if self.active.is_some() {
             return None;
         }
         let start_cell = grid.cell_at(x, y)?;
         self.next_generation = self.next_generation.wrapping_add(1);
         let generation = self.next_generation;
-        self.active = Some(ActiveTouch {
+        let mut active = ActiveTouch {
             pointer,
             start_x: x,
             start_y: y,
             last_y: y,
+            last_time_ms: time_ms,
             start_cell,
             phase: TouchPhase::Pending { generation },
-        });
+            samples: [(0.0, 0.0); GLIDE_SAMPLE_COUNT],
+            sample_len: 0,
+        };
+        active.push_sample(time_ms, y);
+        self.active = Some(active);
         Some(generation)
     }
 
@@ -271,7 +359,14 @@ impl TouchGesture {
     /// pending tap / long press alive; moving further cancels it and emits one scroll
     /// event per cell height moved (natural scrolling: finger down scrolls up, finger up
     /// scrolls down).
-    pub fn move_to(&mut self, pointer: i32, x: f64, y: f64, grid: &Grid) -> Option<TouchEffect> {
+    pub fn move_to(
+        &mut self,
+        pointer: i32,
+        x: f64,
+        y: f64,
+        time_ms: f64,
+        grid: &Grid,
+    ) -> Option<TouchEffect> {
         if !x.is_finite() || !y.is_finite() {
             return None;
         }
@@ -285,14 +380,20 @@ impl TouchGesture {
                 let dx = x - active.start_x;
                 let dy_start = y - active.start_y;
                 if dx.hypot(dy_start) < MOVE_TOLERANCE_PX {
+                    active.last_time_ms = time_ms;
+                    active.push_sample(time_ms, y);
                     return None;
                 }
                 active.last_y = y;
+                active.last_time_ms = time_ms;
+                active.push_sample(time_ms, y);
                 (dy_start, 0.0)
             }
             TouchPhase::Swiping { remainder_y } => {
                 let dy = y - active.last_y;
                 active.last_y = y;
+                active.last_time_ms = time_ms;
+                active.push_sample(time_ms, y);
                 (dy, remainder_y)
             }
         };
@@ -339,9 +440,10 @@ impl TouchGesture {
         effect
     }
 
-    /// Ends the active touch. Emits [`TouchEffect::Tap`] only if it neither moved into a
-    /// swipe nor already triggered a long press.
-    pub fn up(&mut self, pointer: i32) -> Option<TouchEffect> {
+    /// Ends the active touch. Emits [`TouchEffect::Tap`] if it neither moved into a swipe
+    /// nor already triggered a long press, or [`TouchEffect::GlideStart`] if a swipe was
+    /// released with enough velocity without pausing.
+    pub fn up(&mut self, pointer: i32, time_ms: f64) -> Option<TouchEffect> {
         if !self.tracks(pointer) {
             return None;
         }
@@ -350,7 +452,15 @@ impl TouchGesture {
             TouchPhase::Pending { .. } => Some(TouchEffect::Tap {
                 cell: active.start_cell,
             }),
-            TouchPhase::LongPressed | TouchPhase::Swiping { .. } => None,
+            TouchPhase::LongPressed => None,
+            TouchPhase::Swiping { .. } => {
+                active
+                    .release_velocity(time_ms)
+                    .map(|velocity_px_per_ms| TouchEffect::GlideStart {
+                        velocity_px_per_ms,
+                        cell: active.start_cell,
+                    })
+            }
         }
     }
 
@@ -367,6 +477,273 @@ impl TouchGesture {
     /// Drops any active touch (e.g. window blur, hidden tab, or lost pointer capture).
     pub fn clear(&mut self) {
         self.active = None;
+    }
+}
+
+/// Pure exponential-decay inertia state machine for touch swipe scrolling.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct ScrollGlide {
+    active: bool,
+    velocity: f64,
+    remainder: f64,
+    cell: (u16, u16),
+    last_ms: f64,
+}
+
+impl ScrollGlide {
+    /// Whether an inertia glide is currently running.
+    pub fn is_active(&self) -> bool {
+        self.active
+    }
+
+    /// Launches a glide from `velocity_px_per_ms` at `cell` starting at `now_ms`.
+    pub fn start(&mut self, velocity_px_per_ms: f64, cell: (u16, u16), now_ms: f64) {
+        if !velocity_px_per_ms.is_finite()
+            || !now_ms.is_finite()
+            || velocity_px_per_ms.abs() < GLIDE_STOP_VELOCITY
+        {
+            self.cancel();
+            return;
+        }
+        self.active = true;
+        self.velocity = velocity_px_per_ms.clamp(-MAX_GLIDE_VELOCITY, MAX_GLIDE_VELOCITY);
+        self.remainder = 0.0;
+        self.cell = cell;
+        self.last_ms = now_ms;
+    }
+
+    /// Stops any active glide immediately.
+    pub fn cancel(&mut self) {
+        self.active = false;
+        self.velocity = 0.0;
+        self.remainder = 0.0;
+    }
+
+    /// Advances the glide to `now_ms` and returns any whole-line scroll steps for
+    /// `cell_height`, stopping once velocity decays below [`GLIDE_STOP_VELOCITY`].
+    pub fn step(
+        &mut self,
+        now_ms: f64,
+        cell_height: f64,
+    ) -> Option<(MouseEventKind, usize, (u16, u16))> {
+        if !self.active {
+            return None;
+        }
+        if !now_ms.is_finite() || !cell_height.is_finite() || cell_height <= 0.0 {
+            self.cancel();
+            return None;
+        }
+        let dt = (now_ms - self.last_ms).clamp(0.0, GLIDE_MAX_DT_MS);
+        self.last_ms = now_ms;
+        if dt == 0.0 {
+            return None;
+        }
+        let dy = self.velocity * dt;
+        self.velocity *= (-dt / GLIDE_TAU_MS).exp();
+        if !self.velocity.is_finite() || self.velocity.abs() < GLIDE_STOP_VELOCITY {
+            self.active = false;
+            self.velocity = 0.0;
+        }
+        if !dy.is_finite() || dy == 0.0 {
+            return None;
+        }
+        if self.remainder != 0.0 && (self.remainder > 0.0) != (dy > 0.0) {
+            self.remainder = 0.0;
+        }
+        self.remainder += dy;
+        let whole = (self.remainder.abs() / cell_height + FLOAT_EPS).floor();
+        if whole < 1.0 {
+            return None;
+        }
+        let sign = self.remainder.signum();
+        self.remainder -= sign * whole * cell_height;
+        if self.remainder.abs() < FLOAT_EPS * cell_height {
+            self.remainder = 0.0;
+        }
+        let steps = (whole as usize).min(MAX_SCROLL_STEPS);
+        let kind = if sign > 0.0 {
+            MouseEventKind::ScrollUp
+        } else {
+            MouseEventKind::ScrollDown
+        };
+        Some((kind, steps, self.cell))
+    }
+}
+
+/// Outcome of feeding a touch `pointerdown` into [`PinchZoom`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PinchStart {
+    /// Single touch or viewer open: no two-finger pinch started.
+    None,
+    /// Second touch arrived while `!viewer_open`: cancel any single-touch gesture or glide.
+    Started,
+}
+
+/// Pure two-pointer / Safari-gesture pinch state machine for resizing browser text size
+/// with hysteresis and cooldown until all touch pointers lift.
+#[derive(Debug, Default)]
+pub struct PinchZoom {
+    touches: Vec<(i32, f64, f64)>,
+    anchor_distance: Option<f64>,
+    cooldown: bool,
+    anchor_scale: Option<f64>,
+    safari_active: bool,
+}
+
+impl PinchZoom {
+    /// Number of currently down touch pointers tracked.
+    pub fn touch_count(&self) -> usize {
+        self.touches.len()
+    }
+
+    /// Whether a two-finger pinch is actively resizing.
+    pub fn is_pinching(&self) -> bool {
+        (self.touches.len() == 2 && self.anchor_distance.is_some()) || self.safari_active
+    }
+
+    /// Whether single-touch gestures (tap, long press, swipe, glide) must stay suppressed
+    /// because a pinch is active or one finger lifted while another finger is still down.
+    pub fn blocks_single_touch(&self) -> bool {
+        self.is_pinching() || self.cooldown
+    }
+
+    /// Records a touch `pointerdown`. When the second touch arrives with `!viewer_open`,
+    /// enters pinch cooldown and returns [`PinchStart::Started`] so the caller cancels
+    /// any pending tap, long press, swipe, or active [`ScrollGlide`].
+    pub fn down(&mut self, pointer: i32, x: f64, y: f64, viewer_open: bool) -> PinchStart {
+        if !x.is_finite() || !y.is_finite() {
+            return PinchStart::None;
+        }
+        if let Some(entry) = self.touches.iter_mut().find(|t| t.0 == pointer) {
+            entry.1 = x;
+            entry.2 = y;
+        } else {
+            self.touches.push((pointer, x, y));
+        }
+        if viewer_open {
+            return PinchStart::None;
+        }
+        if self.touches.len() >= 2 {
+            let was_blocked = self.cooldown || self.anchor_distance.is_some();
+            self.cooldown = true;
+            if self.touches.len() == 2 {
+                let span = self.current_span();
+                self.anchor_distance = span.filter(|&d| d >= MIN_PINCH_SPAN_PX);
+            } else {
+                self.anchor_distance = None;
+            }
+            if !was_blocked {
+                return PinchStart::Started;
+            }
+        }
+        PinchStart::None
+    }
+
+    /// Updates a touch pointer during `pointermove`, returning `-1`, `0`, or `+1` px
+    /// text-size steps with [`PINCH_STEP_RATIO`] hysteresis.
+    pub fn move_to(&mut self, pointer: i32, x: f64, y: f64, viewer_open: bool) -> i8 {
+        if !x.is_finite() || !y.is_finite() {
+            return 0;
+        }
+        if let Some(entry) = self.touches.iter_mut().find(|t| t.0 == pointer) {
+            entry.1 = x;
+            entry.2 = y;
+        } else {
+            return 0;
+        }
+        if viewer_open || self.safari_active || self.touches.len() != 2 {
+            return 0;
+        }
+        let Some(current) = self.current_span() else {
+            return 0;
+        };
+        if current < MIN_PINCH_SPAN_PX {
+            return 0;
+        }
+        let Some(anchor) = self.anchor_distance else {
+            self.anchor_distance = Some(current);
+            return 0;
+        };
+        let ratio = current / anchor;
+        if ratio >= PINCH_STEP_RATIO {
+            self.anchor_distance = Some(current);
+            1
+        } else if ratio <= 1.0 / PINCH_STEP_RATIO {
+            self.anchor_distance = Some(current);
+            -1
+        } else {
+            0
+        }
+    }
+
+    /// Ends or cancels a touch pointer. Keeps single-touch gestures suppressed until the
+    /// active touch count returns to zero.
+    pub fn up(&mut self, pointer: i32) {
+        self.touches.retain(|t| t.0 != pointer);
+        if self.touches.len() < 2 {
+            self.anchor_distance = None;
+        }
+        if self.touches.is_empty() {
+            self.cooldown = false;
+        }
+    }
+
+    /// Starts an iOS Safari `gesturestart` pinch sequence (unless `viewer_open`).
+    pub fn start_scale(&mut self, viewer_open: bool) {
+        if viewer_open {
+            return;
+        }
+        self.anchor_distance = None;
+        self.anchor_scale = Some(1.0);
+        self.safari_active = true;
+        self.cooldown = true;
+    }
+
+    /// Feeds `event.scale` from iOS Safari `gesturechange`, returning `-1`, `0`, or `+1`
+    /// with the same [`PINCH_STEP_RATIO`] hysteresis.
+    pub fn feed_scale(&mut self, scale: f64, viewer_open: bool) -> i8 {
+        if viewer_open || !scale.is_finite() || scale <= 0.0 {
+            return 0;
+        }
+        let anchor = self.anchor_scale.get_or_insert(1.0);
+        let ratio = scale / *anchor;
+        if ratio >= PINCH_STEP_RATIO {
+            *anchor = scale;
+            1
+        } else if ratio <= 1.0 / PINCH_STEP_RATIO {
+            *anchor = scale;
+            -1
+        } else {
+            0
+        }
+    }
+
+    /// Ends an iOS Safari `gestureend` pinch sequence.
+    pub fn end_scale(&mut self) {
+        self.anchor_scale = None;
+        self.safari_active = false;
+        if self.touches.is_empty() {
+            self.cooldown = false;
+        }
+    }
+
+    /// Clears all touch and Safari gesture tracking (e.g. blur / hidden tab).
+    pub fn clear(&mut self) {
+        self.touches.clear();
+        self.anchor_distance = None;
+        self.cooldown = false;
+        self.anchor_scale = None;
+        self.safari_active = false;
+    }
+
+    fn current_span(&self) -> Option<f64> {
+        if self.touches.len() != 2 {
+            return None;
+        }
+        let dx = self.touches[1].1 - self.touches[0].1;
+        let dy = self.touches[1].2 - self.touches[0].2;
+        let span = dx.hypot(dy);
+        span.is_finite().then_some(span)
     }
 }
 
@@ -512,15 +889,15 @@ mod tests {
         let mut touch = TouchGesture::default();
         assert!(!touch.is_active());
         // Outside the grid is ignored.
-        assert_eq!(touch.down(1, 10.0, 5.0, &GRID), None);
+        assert_eq!(touch.down(1, 10.0, 5.0, 0.0, &GRID), None);
         assert!(!touch.is_active());
 
-        let token = touch.down(1, 45.0, 76.0, &GRID).unwrap();
+        let token = touch.down(1, 45.0, 76.0, 10.0, &GRID).unwrap();
         assert!(touch.is_active());
         assert!(touch.tracks(1));
         // Small movement (< 10 px) keeps the tap alive.
-        assert_eq!(touch.move_to(1, 50.0, 81.0, &GRID), None);
-        assert_eq!(touch.up(1), Some(TouchEffect::Tap { cell: (5, 3) }));
+        assert_eq!(touch.move_to(1, 50.0, 81.0, 20.0, &GRID), None);
+        assert_eq!(touch.up(1, 30.0), Some(TouchEffect::Tap { cell: (5, 3) }));
         assert!(!touch.is_active());
         // A stale timer firing after lift does nothing.
         assert_eq!(touch.long_press(1, token), None);
@@ -529,9 +906,9 @@ mod tests {
     #[test]
     fn touch_long_press_fires_once_and_suppresses_tap_and_swipe() {
         let mut touch = TouchGesture::default();
-        let token = touch.down(7, 90.0, 112.0, &GRID).unwrap();
+        let token = touch.down(7, 90.0, 112.0, 0.0, &GRID).unwrap();
         // Slight jitter (< 10 px) still allows long press.
-        assert_eq!(touch.move_to(7, 93.0, 115.0, &GRID), None);
+        assert_eq!(touch.move_to(7, 93.0, 115.0, 50.0, &GRID), None);
         // Wrong pointer or wrong generation is ignored.
         assert_eq!(touch.long_press(8, token), None);
         assert_eq!(touch.long_press(7, token + 1), None);
@@ -540,22 +917,22 @@ mod tests {
             Some(TouchEffect::LongPress { cell: (10, 5) })
         );
         // Moving or lifting after long press does not swipe or tap.
-        assert_eq!(touch.move_to(7, 90.0, 200.0, &GRID), None);
-        assert_eq!(touch.up(7), None);
+        assert_eq!(touch.move_to(7, 90.0, 200.0, 520.0, &GRID), None);
+        assert_eq!(touch.up(7, 540.0), None);
         assert!(!touch.is_active());
     }
 
     #[test]
     fn touch_move_cancels_long_press_and_swipes_by_cell_heights() {
         let mut touch = TouchGesture::default();
-        let token = touch.down(2, 100.0, 200.0, &GRID).unwrap();
+        let token = touch.down(2, 100.0, 200.0, 0.0, &GRID).unwrap();
         // Moving >= 10 px enters swipe mode; 12 px < 18 px cell height so no scroll yet.
-        assert_eq!(touch.move_to(2, 100.0, 212.0, &GRID), None);
+        assert_eq!(touch.move_to(2, 100.0, 212.0, 100.0, &GRID), None);
         // Long press is now cancelled.
         assert_eq!(touch.long_press(2, token), None);
         // 6 px more down = 18 px total -> 1 ScrollUp (natural scrolling) at start_cell.
         assert_eq!(
-            touch.move_to(2, 100.0, 218.0, &GRID),
+            touch.move_to(2, 100.0, 218.0, 200.0, &GRID),
             Some(TouchEffect::Swipe {
                 kind: MouseEventKind::ScrollUp,
                 steps: 1,
@@ -564,7 +941,7 @@ mod tests {
         );
         // 36 px more down (drifting horizontally too) -> 2 ScrollUp steps still at start_cell.
         assert_eq!(
-            touch.move_to(2, 10.0, 254.0, &GRID),
+            touch.move_to(2, 10.0, 254.0, 300.0, &GRID),
             Some(TouchEffect::Swipe {
                 kind: MouseEventKind::ScrollUp,
                 steps: 2,
@@ -573,26 +950,26 @@ mod tests {
         );
         // Dragging up 54 px -> 3 ScrollDown steps still at start_cell.
         assert_eq!(
-            touch.move_to(2, 10.0, 200.0, &GRID),
+            touch.move_to(2, 10.0, 200.0, 400.0, &GRID),
             Some(TouchEffect::Swipe {
                 kind: MouseEventKind::ScrollDown,
                 steps: 3,
                 cell: (11, 9),
             })
         );
-        // Lifting after a swipe does not tap.
-        assert_eq!(touch.up(2), None);
+        // Lifting after pausing (> 80 ms) does not tap or glide.
+        assert_eq!(touch.up(2, 500.0), None);
         assert!(!touch.is_active());
     }
 
     #[test]
     fn second_finger_is_ignored_and_cancel_clears() {
         let mut touch = TouchGesture::default();
-        let token = touch.down(1, 50.0, 60.0, &GRID).unwrap();
+        let token = touch.down(1, 50.0, 60.0, 0.0, &GRID).unwrap();
         // A second finger is ignored completely.
-        assert_eq!(touch.down(2, 150.0, 160.0, &GRID), None);
-        assert_eq!(touch.move_to(2, 150.0, 260.0, &GRID), None);
-        assert_eq!(touch.up(2), None);
+        assert_eq!(touch.down(2, 150.0, 160.0, 10.0, &GRID), None);
+        assert_eq!(touch.move_to(2, 150.0, 260.0, 20.0, &GRID), None);
+        assert_eq!(touch.up(2, 30.0), None);
         assert!(!touch.cancel(2));
         assert!(touch.tracks(1));
 
@@ -600,10 +977,10 @@ mod tests {
         assert!(touch.cancel(1));
         assert!(!touch.is_active());
         assert_eq!(touch.long_press(1, token), None);
-        assert_eq!(touch.up(1), None);
+        assert_eq!(touch.up(1, 40.0), None);
 
         // A new touch gets a fresh token; the old token cannot fire it.
-        let token2 = touch.down(1, 50.0, 60.0, &GRID).unwrap();
+        let token2 = touch.down(1, 50.0, 60.0, 50.0, &GRID).unwrap();
         assert_ne!(token, token2);
         assert_eq!(touch.long_press(1, token), None);
         // Clearing (e.g. window blur / hidden tab) drops the touch and invalidates its timer.
@@ -611,10 +988,196 @@ mod tests {
         assert!(!touch.is_active());
         assert_eq!(touch.long_press(1, token2), None);
 
-        let token3 = touch.down(1, 50.0, 60.0, &GRID).unwrap();
+        let token3 = touch.down(1, 50.0, 60.0, 60.0, &GRID).unwrap();
         assert_eq!(
             touch.long_press(1, token3),
             Some(TouchEffect::LongPress { cell: (5, 2) })
+        );
+    }
+
+    #[test]
+    fn touch_swipe_fling_launches_glide_and_pause_or_slow_suppresses() {
+        let mut touch = TouchGesture::default();
+        // Fast downward fling (~1.5 px/ms): emits GlideStart with positive velocity.
+        touch.down(1, 100.0, 100.0, 1000.0, &GRID).unwrap();
+        touch.move_to(1, 100.0, 130.0, 1020.0, &GRID);
+        touch.move_to(1, 100.0, 160.0, 1040.0, &GRID);
+        touch.move_to(1, 100.0, 190.0, 1060.0, &GRID);
+        let effect = touch.up(1, 1065.0);
+        match effect {
+            Some(TouchEffect::GlideStart {
+                velocity_px_per_ms,
+                cell,
+            }) => {
+                assert!(
+                    (velocity_px_per_ms - 1.5).abs() < 1e-6,
+                    "{velocity_px_per_ms}"
+                );
+                assert_eq!(cell, (11, 4));
+            }
+            other => panic!("expected GlideStart, got {other:?}"),
+        }
+
+        // Fast fling capped at MAX_GLIDE_VELOCITY (4.0 px/ms).
+        touch.down(1, 100.0, 300.0, 2000.0, &GRID).unwrap();
+        touch.move_to(1, 100.0, 200.0, 2010.0, &GRID); // -10 px/ms -> capped -4.0
+        match touch.up(1, 2012.0) {
+            Some(TouchEffect::GlideStart {
+                velocity_px_per_ms, ..
+            }) => {
+                assert_eq!(velocity_px_per_ms, -MAX_GLIDE_VELOCITY);
+            }
+            other => panic!("expected capped GlideStart, got {other:?}"),
+        }
+
+        // Pausing >= 80 ms before lifting suppresses glide.
+        touch.down(1, 100.0, 100.0, 3000.0, &GRID).unwrap();
+        touch.move_to(1, 100.0, 160.0, 3020.0, &GRID);
+        assert_eq!(touch.up(1, 3110.0), None);
+
+        // Slow drag (< MIN_GLIDE_VELOCITY 0.25 px/ms) suppresses glide.
+        touch.down(1, 100.0, 100.0, 4000.0, &GRID).unwrap();
+        touch.move_to(1, 100.0, 112.0, 4080.0, &GRID);
+        assert_eq!(touch.up(1, 4085.0), None);
+    }
+
+    #[test]
+    fn scroll_glide_integrates_decays_stops_and_cancels() {
+        let mut glide = ScrollGlide::default();
+        assert!(!glide.is_active());
+        assert_eq!(glide.step(100.0, 18.0), None);
+
+        // Downward flick (+1.5 px/ms) -> ScrollUp (natural scrolling).
+        glide.start(1.5, (12, 8), 1000.0);
+        assert!(glide.is_active());
+        let mut total_up = 0usize;
+        let mut t = 1000.0;
+        for _ in 0..80 {
+            t += 16.0;
+            if let Some((kind, steps, cell)) = glide.step(t, 18.0) {
+                assert_eq!(kind, MouseEventKind::ScrollUp);
+                assert_eq!(cell, (12, 8));
+                total_up += steps;
+            }
+            if !glide.is_active() {
+                break;
+            }
+        }
+        assert!(!glide.is_active(), "glide must stop after decaying");
+        assert!(
+            total_up >= 10,
+            "expected substantial inertia steps, got {total_up}"
+        );
+
+        // Upward flick (-1.5 px/ms) -> ScrollDown.
+        glide.start(-1.5, (5, 4), 2000.0);
+        let first = glide.step(2016.0, 18.0);
+        assert_eq!(first, Some((MouseEventKind::ScrollDown, 1, (5, 4))));
+
+        // Cancel stops immediately and clears remainder.
+        glide.cancel();
+        assert!(!glide.is_active());
+        assert_eq!(glide.step(2032.0, 18.0), None);
+    }
+
+    #[test]
+    fn pinch_zoom_hysteresis_reanchor_cooldown_and_safari_scale() {
+        let mut pinch = PinchZoom::default();
+        assert!(!pinch.blocks_single_touch());
+
+        // Single finger does not start pinch.
+        assert_eq!(pinch.down(1, 100.0, 100.0, false), PinchStart::None);
+        assert!(!pinch.blocks_single_touch());
+
+        // Second finger (< 20 px span) still cancels single-touch gesture/glide and enters cooldown.
+        assert_eq!(pinch.down(2, 110.0, 100.0, false), PinchStart::Started);
+        assert!(pinch.blocks_single_touch());
+        // Moving within < 20 px does not step, once >= 20 px it anchors without stepping.
+        assert_eq!(pinch.move_to(2, 115.0, 100.0, false), 0);
+        assert_eq!(pinch.move_to(2, 200.0, 100.0, false), 0); // anchored at 100 px
+
+        // Jitter below 1.12 / above 1/1.12 produces 0 steps.
+        assert_eq!(pinch.move_to(2, 211.0, 100.0, false), 0); // 111 / 100 = 1.11
+        assert_eq!(pinch.move_to(2, 190.0, 100.0, false), 0); // 90 / 100 = 0.90 > 0.8928
+
+        // Crossing 1.12 steps +1 and re-anchors to current distance (112 px).
+        assert_eq!(pinch.move_to(2, 212.0, 100.0, false), 1);
+        // Hysteresis prevents immediate flip back on small inward jitter (112 -> 104, ratio 0.928).
+        assert_eq!(pinch.move_to(2, 204.0, 100.0, false), 0);
+        // Continuing outward past 112 * 1.12 = 125.44 steps +1 again and re-anchors.
+        assert_eq!(pinch.move_to(2, 226.0, 100.0, false), 1); // span 126
+        // Pinching inward past 126 / 1.12 = 112.5 steps -1.
+        assert_eq!(pinch.move_to(2, 212.0, 100.0, false), -1); // span 112
+
+        // Lifting ONE finger clears active pinch, but keeps single-touch blocked until ALL lift!
+        pinch.up(2);
+        assert!(!pinch.is_pinching());
+        assert!(pinch.blocks_single_touch());
+        assert_eq!(pinch.move_to(1, 100.0, 200.0, false), 0);
+        // Lifting the last finger clears cooldown.
+        pinch.up(1);
+        assert!(!pinch.blocks_single_touch());
+
+        // When viewer_open == true, two fingers do NOT start pinch or step text size.
+        assert_eq!(pinch.down(1, 100.0, 100.0, true), PinchStart::None);
+        assert_eq!(pinch.down(2, 200.0, 100.0, true), PinchStart::None);
+        assert!(!pinch.blocks_single_touch());
+        assert_eq!(pinch.move_to(2, 300.0, 100.0, true), 0);
+        pinch.up(1);
+        pinch.up(2);
+
+        // iOS Safari gesture* scale feed shares the same hysteresis and suppresses
+        // concurrent two-pointer move_to steps so Safari never double-steps.
+        assert_eq!(pinch.down(1, 100.0, 100.0, false), PinchStart::None);
+        assert_eq!(pinch.down(2, 200.0, 100.0, false), PinchStart::Started);
+        pinch.start_scale(false);
+        assert!(pinch.blocks_single_touch());
+        assert_eq!(pinch.move_to(2, 350.0, 100.0, false), 0); // suppressed while safari_active
+        assert_eq!(pinch.feed_scale(1.10, false), 0);
+        assert_eq!(pinch.feed_scale(1.13, false), 1);
+        assert_eq!(pinch.feed_scale(1.08, false), 0); // hysteresis
+        assert_eq!(pinch.feed_scale(1.27, false), 1); // 1.27 / 1.13 = 1.1239
+        assert_eq!(pinch.feed_scale(1.13, false), -1); // 1.13 / 1.27 = 0.8898
+        assert_eq!(pinch.feed_scale(2.0, true), 0); // ignored when viewer_open
+        pinch.end_scale();
+        assert!(pinch.blocks_single_touch()); // fingers still down
+        pinch.up(2);
+        pinch.up(1);
+        assert!(!pinch.blocks_single_touch());
+    }
+
+    #[test]
+    fn touch_tap_locks_cell_at_pointerdown_even_if_grid_shrinks() {
+        let mut grid = Grid {
+            left: 0.0,
+            top: 0.0,
+            cell_width: 10.0,
+            cell_height: 20.0,
+            columns: 40,
+            rows: 30,
+        };
+        let mut touch = TouchGesture::default();
+        // Tap starts on row 25 (e.g. composer before soft keyboard rises).
+        let x = 155.0; // col 15
+        let y = 510.0; // row 25
+        let expected_cell = grid.cell_at(x, y).unwrap();
+        assert_eq!(expected_cell, (15, 25));
+
+        assert!(touch.down(1, x, y, 100.0, &grid).is_some());
+
+        // Soft keyboard rises before pointerup, shrinking the grid so row 25 is no longer
+        // inside it and (x, y) would map outside or to a different cell.
+        grid.rows = 15;
+        assert_eq!(grid.cell_at(x, y), None);
+
+        // Micro-jitter (< MOVE_TOLERANCE_PX) keeps tap pending and still emits the
+        // pointerdown cell on pointerup.
+        assert_eq!(touch.move_to(1, x + 2.0, y - 3.0, 115.0, &grid), None);
+        assert_eq!(
+            touch.up(1, 130.0),
+            Some(TouchEffect::Tap {
+                cell: expected_cell
+            })
         );
     }
 }

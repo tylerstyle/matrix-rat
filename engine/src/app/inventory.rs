@@ -273,6 +273,14 @@ fn every_action_has_a_way_without_esc_ctrl_or_alt() {
         app.active = idx;
         collect_palette(&app, &mut palette_actions);
     }
+    app.ringing_call = Some(crate::matrix::RingingCall {
+        room_id: "!ring:example.org".into(),
+        room_name: "Ring".into(),
+        caller: "Alice".into(),
+        event_id: "$ring:example.org".into(),
+    });
+    collect_palette(&app, &mut palette_actions);
+    app.ringing_call = None;
 
     // Only keys present on a phone keyboard or the browser's key bar count as plain keys
     // (no Esc, Ctrl, Alt, Shift-Enter, F-keys, PgUp/PgDn, Del, Home/End, Insert, Menu,
@@ -1122,6 +1130,7 @@ fn fixtures() -> Vec<Fixture> {
                             size: None,
                             mime: None,
                         }],
+                        ..EmotePack::default()
                     }],
                 };
                 app.modal = Some(Modal::Stickers(StickerPicker::new(

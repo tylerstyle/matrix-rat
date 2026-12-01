@@ -437,6 +437,7 @@ pub struct PaletteContext {
     pub room_previews: bool,
     pub link_previews: crate::config::LinkPreviews,
     pub phone_enter: crate::config::PhoneEnter,
+    pub text_size: u8,
     pub notifications: bool,
     /// What the browser said about showing them (`Platform::Browser` only).
     pub notification_permission: crate::notify::NotificationPermission,
@@ -489,6 +490,12 @@ pub struct PaletteContext {
     pub target: Option<(String, crate::model::RoomKind)>,
     /// Whether a browser service-worker update is waiting (`UpdateBanner::Offer`).
     pub update_offer: bool,
+    /// Whether opening a call link is currently possible (active room call or ringing call).
+    pub can_open_call: bool,
+    /// Whether an incoming call is currently ringing.
+    pub ringing_call: bool,
+    /// Whether there is a previously visited room to switch back to.
+    pub has_last_room: bool,
     /// Effective keymap for displaying dynamic shortcuts.
     pub keymap: keymap::Keymap,
 }
@@ -521,6 +528,7 @@ impl std::fmt::Debug for PaletteContext {
             .field("room_previews", &self.room_previews)
             .field("link_previews", &self.link_previews)
             .field("phone_enter", &self.phone_enter)
+            .field("text_size", &self.text_size)
             .field("notifications", &self.notifications)
             .field("notification_permission", &self.notification_permission)
             .field("recording", &self.recording)
@@ -542,6 +550,9 @@ impl std::fmt::Debug for PaletteContext {
             .field("selection", &self.selection)
             .field("target", &self.target.as_ref().map(|(_, kind)| kind))
             .field("update_offer", &self.update_offer)
+            .field("can_open_call", &self.can_open_call)
+            .field("ringing_call", &self.ringing_call)
+            .field("has_last_room", &self.has_last_room)
             .finish_non_exhaustive()
     }
 }
@@ -922,6 +933,7 @@ fn collect_actions(ctx: &PaletteContext, out: &mut Vec<Entry>) {
         Action::LeaveRoom,
         Action::InviteUser,
         Action::CancelCompose,
+        Action::DeclineCall,
     ];
     for binding in active_bindings {
         if include_keymap_action(binding.action) == ActionInclusion::Skip {
@@ -990,11 +1002,13 @@ fn collect_actions(ctx: &PaletteContext, out: &mut Vec<Entry>) {
         );
     }
 
-    // Keep jump-to-extremes actions reachable in the palette even without the Vim preset.
+    // Keep jump-to-extremes actions reachable in the palette even without the Vim preset,
+    // and unbound navigation actions always reachable.
     for action in [
         Action::JumpToOldest,
         Action::SidebarTop,
         Action::SidebarBottom,
+        Action::JumpToDate,
     ] {
         if seen.contains(&action) {
             continue;
@@ -1271,6 +1285,19 @@ fn collect_actions(ctx: &PaletteContext, out: &mut Vec<Entry>) {
         true,
         1,
     );
+    if ctx.ringing_call || ctx.keymap.label_for(Action::DeclineCall).is_some() {
+        push_entry(
+            out,
+            Target::Action(Action::DeclineCall),
+            Category::Action,
+            "Decline call",
+            key_of(Action::DeclineCall),
+            "Decline call",
+            &["decline call", "reject call", "hang up", "ringing"],
+            action_enabled(Action::DeclineCall, ctx),
+            0,
+        );
+    }
     collect_room_text_actions(ctx, out);
 }
 
@@ -1437,7 +1464,11 @@ fn include_keymap_action(action: Action) -> ActionInclusion {
         | Action::OpenSaved
         | Action::Doctor
         | Action::ArchiveRoom
-        | Action::CatchUp => ActionInclusion::Include,
+        | Action::CatchUp
+        | Action::OpenCall
+        | Action::DeclineCall
+        | Action::LastRoom
+        | Action::JumpToDate => ActionInclusion::Include,
     }
 }
 
@@ -1517,6 +1548,15 @@ fn action_enabled(action: Action, ctx: &PaletteContext) -> bool {
         Action::Search => ctx.has_room && !in_pending,
         Action::SpaceNext | Action::SpacePrev => !ctx.spaces.is_empty(),
         Action::ApplyUpdate => ctx.platform.is_browser() && ctx.update_offer,
+        Action::OpenCall => ctx.can_open_call,
+        Action::DeclineCall => ctx.ringing_call,
+        Action::LastRoom => ctx.has_last_room,
+        Action::JumpToDate => {
+            ctx.has_room
+                && !in_pending
+                && !ctx.chat_closed
+                && !matches!(ctx.compose_mode, ComposeMode::Edit(_))
+        }
         Action::Quit
         | Action::Suspend
         | Action::FocusNext
@@ -1791,6 +1831,14 @@ fn action_meta<'a>(
         | Action::ArchiveRoom
         | Action::CatchUp
         | Action::ApplyUpdate => (Cow::Borrowed(description), &[]),
+        Action::OpenCall => (
+            Cow::Borrowed("Open call in browser"),
+            &["call", "join call", "voice", "video", "matrix.to"],
+        ),
+        Action::DeclineCall => (
+            Cow::Borrowed("Decline call"),
+            &["decline", "reject call", "hang up", "ringing"],
+        ),
         Action::JumpToOldest => (
             Cow::Borrowed(description),
             &["oldest", "first message", "top", "start of room", "history"],
@@ -1802,6 +1850,20 @@ fn action_meta<'a>(
         Action::SidebarBottom => (
             Cow::Borrowed(description),
             &["bottom", "last room", "room list", "sidebar"],
+        ),
+        Action::LastRoom => (
+            Cow::Borrowed("Last visited room"),
+            &[
+                "previous room",
+                "last room",
+                "back",
+                "switch back",
+                "alternate room",
+            ],
+        ),
+        Action::JumpToDate => (
+            Cow::Borrowed(description),
+            &["goto", "/goto", "date", "calendar", "history", "timestamp"],
         ),
     }
 }
@@ -1822,6 +1884,12 @@ fn note_title(offer: NoteOffer, kind: crate::notes::NoteKind) -> Cow<'static, st
 fn action_contextual(action: Action, ctx: &PaletteContext) -> bool {
     if action == Action::WithdrawKnock {
         return ctx.in_knock;
+    }
+    if action == Action::OpenCall {
+        return ctx.can_open_call;
+    }
+    if action == Action::DeclineCall {
+        return ctx.ringing_call;
     }
     match ctx.focus {
         Pane::Timeline => matches!(
@@ -2129,6 +2197,13 @@ fn collect_settings(ctx: &PaletteContext, out: &mut Vec<Entry>) {
             title: Setting::EscClosesChat.label(),
             hint: Some(switch(ctx.esc_closes_chat)),
             aliases: &["escape", "close chat", "no chat open", "setting"],
+            enabled: true,
+        },
+        SettingItem {
+            target: Target::Action(Action::Setting(Setting::TextSize)),
+            title: Setting::TextSize.label(),
+            hint: Some(format!("{} px", ctx.text_size)),
+            aliases: &["font size", "zoom", "pinch", "bigger", "smaller", "setting"],
             enabled: true,
         },
         SettingItem {
@@ -2552,6 +2627,7 @@ mod tests {
             room_previews: true,
             link_previews: crate::config::LinkPreviews::Off,
             phone_enter: crate::config::PhoneEnter::Newline,
+            text_size: crate::config::TEXT_SIZE_DEFAULT,
             notifications: true,
             notification_permission: crate::notify::NotificationPermission::Default,
             download_dir: "~/Downloads".to_owned(),
@@ -2574,6 +2650,9 @@ mod tests {
             ignored_users: 0,
             target: Some(("rust".to_owned(), crate::model::RoomKind::Room)),
             update_offer: false,
+            can_open_call: false,
+            ringing_call: false,
+            has_last_room: false,
             wanted_theme: "rat-dark".to_owned(),
             theme_dark: None,
             theme_light: None,

@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use super::attach::Scope;
 use super::{App, ComposeMode};
+use crate::action::Pane;
 use crate::matrix::MatrixCmd;
 #[cfg(test)]
 use crate::model::RoomKind;
@@ -271,6 +272,26 @@ impl App {
         self.restore_aside_draft()
     }
 
+    /// Stashes any non-empty non-slash composer draft (and its marks) into
+    /// `self.drafts.aside`, sets the composer to `prefix`, focuses `Pane::Composer`,
+    /// and syncs completion.
+    pub(super) fn stash_draft_for_command(&mut self, prefix: &str) {
+        let text = self.composer.text();
+        if !text.trim().is_empty()
+            && !starts_with_slash(text)
+            && let Some(scope) = self.attach_scope()
+        {
+            let text = self.composer.take();
+            let marks = std::mem::take(&mut self.complete.marks);
+            self.drafts.aside.insert(scope, AsideDraft { text, marks });
+        } else {
+            self.clear_completion_marks();
+        }
+        self.composer.set_text(prefix);
+        self.set_focus(Pane::Composer);
+        self.sync_completion();
+    }
+
     /// Looks at the draft again, to know whether and when it changed. Called after
     /// everything the user does, and before the draft is judged.
     pub(super) fn note_draft(&mut self) {
@@ -301,6 +322,15 @@ impl App {
     /// else. Called before the conversation is left and before quitting.
     pub(super) fn save_draft(&mut self) {
         self.write_draft(false);
+    }
+
+    /// Saves the active room or thread draft to the worker immediately if connected and
+    /// different from what is known to be stored (called when the browser tab is hidden
+    /// or unloading, without waiting for the idle pause).
+    pub fn flush_draft(&mut self) {
+        if !self.logged_out {
+            self.save_draft();
+        }
     }
 
     /// After a message was sent: its text is no draft any more. Unlike `save_draft`
@@ -761,6 +791,7 @@ mod tests {
             alias: None,
             direct: false,
             muted: false,
+            call_participants: 0,
         }
     }
 
@@ -1311,5 +1342,28 @@ mod tests {
         assert_eq!(saves(&mut commands), ["!a=remember milk\n\n//topic x"]);
         app.perform(Action::OpenRoom(0));
         assert_eq!(app.composer.text(), "//topic x");
+    }
+
+    #[test]
+    fn flush_draft_saves_dirty_draft_immediately_and_skips_unchanged_or_logged_out() {
+        let (mut app, mut commands) = connected();
+        // Clean empty composer: flush does nothing.
+        app.flush_draft();
+        assert!(saves(&mut commands).is_empty());
+
+        // Dirty typed draft: flush emits SaveDraft at once without waiting for IDLE.
+        type_text(&mut app, "halfway");
+        app.flush_draft();
+        assert_eq!(saves(&mut commands), ["!a=halfway"]);
+
+        // Second flush without edits is deduplicated.
+        app.flush_draft();
+        assert!(saves(&mut commands).is_empty());
+
+        // After logout, flush stays silent.
+        type_text(&mut app, " more");
+        app.on_matrix(MatrixEvent::NeedLogin { reason: None });
+        app.flush_draft();
+        assert!(saves(&mut commands).is_empty());
     }
 }

@@ -23,10 +23,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use matrix_rat_engine::engine::{
-    App, ColorScheme, Config, InputEvent, Instant, KeyEvent, MatrixEvent, MatrixHandle,
-    MissedTickBehavior, NothingHere, NotificationFailure, NotificationPermission, OsRequest, Paths,
-    Picked, Platform, ReadyNotices, SecretStoreMode, Storage, StorageEstimate, TextKind,
-    UpdateBanner, WorkerOptions, browser_login_offered, draw, interval, sleep_until, spawn_with,
+    App, ColorScheme, Config, InputEvent, Instant, KeyCode, KeyEvent, KeyModifiers, MatrixEvent,
+    MatrixHandle, MissedTickBehavior, MouseEvent, NothingHere, NotificationFailure,
+    NotificationPermission, OsRequest, PageColors, Paths, Picked, Platform, ReadyNotices,
+    SecretStoreMode, ShellCommand, Storage, StorageEstimate, TextKind, UpdateBanner, WorkerOptions,
+    browser_login_offered, draw, interval, sleep_until, spawn_with,
 };
 use ratzilla::CellSized;
 use ratzilla::DomBackend;
@@ -93,6 +94,10 @@ impl GridBackend {
 
     fn cell_size_css_px(&self) -> (f32, f32) {
         self.inner.cell_size_css_px()
+    }
+
+    fn set_default_colors(&mut self, fg: (u8, u8, u8), bg: (u8, u8, u8)) {
+        self.inner.set_default_colors(fg, bg);
     }
 
     fn set_wide_classes(grid: &Element, x: u16, y: u16, width: u16, marked: bool) {
@@ -273,8 +278,8 @@ use crate::keys::KeyDown;
 use crate::notify::{DeliveryState, FallbackNote, NoticeClick};
 use crate::storage::{BrowserStorage, LocalStore, MemoryStore};
 use crate::{
-    avatars_dom, dom, field_dom, files_dom, listen, notify_dom, page, pointer, service_worker,
-    viewport,
+    avatars_dom, bitmaps, dom, field_dom, files_dom, listen, notify_dom, page, pictures_dom,
+    pointer, service_worker, viewport,
 };
 
 /// The module stopped: a panic ran its hook (the module runs no more after it, but a
@@ -323,6 +328,22 @@ pub(crate) enum Work {
     NotificationFailed(NotificationFailure),
     /// The browser service worker's update prompt changed.
     UpdateBanner(UpdateBanner),
+    /// Adjusts browser font size by `delta` CSS pixels (`10..=24`).
+    StepTextSize(i8),
+    /// A browser `createImageBitmap` decode completed (`OsRequest::DecodeImage`).
+    BrowserImageDecoded {
+        id: u64,
+        result: Result<(u32, u32), String>,
+    },
+    /// Small RGBA pixels sampled from a browser `ImageBitmap` (`OsRequest::SampleBitmapRgba`).
+    BrowserImageRgba {
+        id: u64,
+        sampled: Option<(u32, u32, Vec<u8>)>,
+    },
+    /// Flush the active room or thread draft immediately (`visibilitychange(hidden)`, `pagehide`).
+    FlushDraft,
+    /// Wake or restart the Matrix worker's sync after returning from background / offline.
+    NudgeSync,
 }
 
 /// What the app asked for during a piece of work, carried out once it is no longer
@@ -334,6 +355,7 @@ struct Effects {
     open_room: Option<String>,
     copy: Option<String>,
     title: Option<String>,
+    badge: Option<u32>,
     quit: bool,
 }
 
@@ -347,10 +369,13 @@ impl Effects {
             open_room: app.open_room_id().map(str::to_owned),
             copy: app.take_pending_copy(),
             title: None,
+            badge: None,
             quit: app.should_quit(),
         }
     }
 }
+
+type DefaultCellColors = ((u8, u8, u8), (u8, u8, u8));
 
 pub(crate) struct Shell {
     app: RefCell<App>,
@@ -374,12 +399,19 @@ pub(crate) struct Shell {
     title_on: Cell<bool>,
     /// Last `App::theme_rev()` mirrored to `:root`'s `--mr-*` CSS custom properties.
     theme_rev: Cell<Option<u64>>,
+    /// Current browser color scheme (`prefers-color-scheme`).
+    color_scheme: Cell<ColorScheme>,
+    /// Set when `Work::Scheme` arrives so `terminal` theme can update fallback cell colors.
+    scheme_changed: Cell<bool>,
+    /// Last fallback `(fg, bg)` passed to `DomBackend::set_default_colors`.
+    default_colors: Cell<DefaultCellColors>,
     /// The search deadline a timer waits for.
     armed: Cell<Option<Instant>>,
     /// Visibility setting for the engine-drawn key bar (`auto`, `always`, `never`).
     keybar_mode: KeyBarMode,
-    /// Current primary pointer coarseness (`matchMedia("(pointer: coarse)")`).
-    coarse_pointer: Cell<bool>,
+    /// Primary pointer coarseness (`matchMedia("(pointer: coarse)")`) plus the most recent
+    /// observed `PointerEvent.pointerType` (`"touch"` vs `"mouse"`).
+    pointer_modality: Cell<field::PointerModality>,
     /// Hardware-keyboard observation state for coarse-pointer composer Enter handling.
     hardware_keyboard: Cell<field::HardwareKeyboard>,
     /// Whether this shell runs the `?demo` room instead of a real Matrix session.
@@ -398,12 +430,34 @@ pub(crate) struct Shell {
     notify_dom: RefCell<notify_dom::NotifyDom>,
     /// Last room ID observed open in the chat pane (for clearing room notifications).
     last_open_room: RefCell<Option<String>>,
+    /// Active room ID tracked across ticks/events so room switches cancel pending IME re-reads.
+    last_room_id: RefCell<Option<String>>,
     /// Native HTML text field (`#field-text`, `#field-secret`) and Send button (`#field-send`).
     field: field_dom::TextField,
     /// Browser picture avatar `<canvas>` overlay layer (`#avatars`).
     avatars: RefCell<avatars_dom::AvatarLayer>,
+    /// Browser real message and viewer `<canvas>` picture overlay layer (`#avatars`).
+    pictures: RefCell<pictures_dom::PictureLayer>,
+    /// Whether `#term` currently carries the `.mr-viewer-open` class.
+    viewer_open: Cell<bool>,
+    /// Last `App::text_size()` mirrored to `:root`'s `--mr-font-size`.
+    text_size: Cell<u8>,
+    /// Active touch swipe inertia glide state.
+    glide: RefCell<pointer::ScrollGlide>,
+    /// Pending `requestAnimationFrame` ID for `glide`.
+    glide_raf: Cell<Option<i32>>,
+    /// The glide animation frame callback, created once.
+    on_glide_frame: OnceCell<Closure<dyn FnMut(f64)>>,
+    /// Decoded `ImageBitmap` store for browser message pictures (`OsRequest::DecodeImage`).
+    bitmaps: RefCell<bitmaps::BitmapStore>,
+    /// Bounded concurrent `createImageBitmap` queue (max 2 concurrent decodes).
+    decode_queue: RefCell<bitmaps::DecodeQueue>,
     /// `matchMedia("(resolution: <dpr>dppx)")` watcher for DPR-only changes.
     dpr_watch: listen::DprWatch,
+    /// Last Badging API count sent to `navigator.setAppBadge` / `clearAppBadge`.
+    badge: Cell<page::BadgeSync>,
+    /// Rate-limiter for sync nudges on return from background (`<= once per 2 s`).
+    sync_nudge: Cell<page::SyncNudgeGate>,
 }
 
 /// A start that failed: its kind (for the console), and the handle of the worker it had
@@ -463,13 +517,8 @@ impl Shell {
         // player, recorder, editor, programs or desktop. A type of the shell's own
         // could not be one: `Probes` names the engine's own types.
         let worker = matrix.clone();
-        let mut app = App::new_in_scheme(
-            &config,
-            storage,
-            Box::new(NothingHere),
-            matrix,
-            dom::color_scheme(),
-        );
+        let scheme = dom::color_scheme();
+        let mut app = App::new_in_scheme(&config, storage, Box::new(NothingHere), matrix, scheme);
         // The browser: once, before the first event. It hides what the browser cannot
         // do (Quit, Suspend, the editor, the players, search everywhere, …) and the
         // settings that mean nothing here, and words the rest for it.
@@ -499,16 +548,19 @@ impl Shell {
         }
 
         let coarse = dom::coarse_pointer();
+        let modality = field::PointerModality::new(coarse);
         let keybar_mode = KeyBarMode::parse(dom::local_get(keybar::STORAGE_KEY).as_deref());
         let bar_visible = keybar_mode.visible(coarse);
         app.set_coarse_pointer(coarse);
         app.set_key_bar(bar_visible);
         let field = field_dom::TextField::new().map_err(|kind| failed(kind, worker.as_ref()))?;
-        field.update_visibility(coarse, bar_visible);
-        // Pin `body` to `visualViewport` and install the early `window` `resize` sync
-        // BEFORE `DomBackend::new_by_id("term")`, so ratzilla measures `#term` at the
-        // right visual-viewport and text-field height on startup and on every resize
+        field.update_visibility(modality, keybar_mode == KeyBarMode::Never);
+        // Pin `body` to `visualViewport` and apply initial `--mr-font-size` BEFORE
+        // `DomBackend::new_by_id("term")`, so ratzilla measures `#term` at the right
+        // visual-viewport, font size, and text-field height on startup and on every resize
         // (docs/WEB-PHASE-2.md §3).
+        let initial_text_size = app.text_size();
+        dom::apply_text_size(initial_text_size);
         listen::install_viewport().map_err(|kind| failed(kind, worker.as_ref()))?;
         dom::show_bar(false);
 
@@ -516,16 +568,25 @@ impl Shell {
             .map_err(|_| failed("the grid could not be made", worker.as_ref()))?;
         let initial_cell = backend.cell_size_css_px();
         dom::sync_grid_metrics(initial_cell.0, initial_cell.1);
+        app.set_browser_metrics(
+            initial_cell.0,
+            initial_cell.1,
+            dom::device_pixel_ratio(),
+            dom::viewport_css_px(),
+        );
         let terminal = Terminal::new(GridBackend::new(backend))
             .map_err(|_| failed("the grid could not be made", worker.as_ref()))?;
         let files = files_dom::Files::new().map_err(|kind| failed(kind, worker.as_ref()))?;
         let avatars =
             avatars_dom::AvatarLayer::new().map_err(|kind| failed(kind, worker.as_ref()))?;
+        let pictures =
+            pictures_dom::PictureLayer::new().map_err(|kind| failed(kind, worker.as_ref()))?;
         let mut initial_hw = field::HardwareKeyboard::default();
         if let Some(viewport) = dom::window().and_then(|w| w.visual_viewport()) {
             let m = dom::visual_viewport_metrics(&viewport);
             initial_hw.observe_viewport(m.width, m.height, m.scale);
         }
+        let initial_room_id = app.open_room_id().map(str::to_owned);
         let shell = Rc::new(Self {
             app: RefCell::new(app),
             terminal: RefCell::new(terminal),
@@ -538,9 +599,12 @@ impl Shell {
             told: Cell::new(None),
             title_on: Cell::new(false),
             theme_rev: Cell::new(None),
+            color_scheme: Cell::new(scheme),
+            scheme_changed: Cell::new(false),
+            default_colors: Cell::new(((255, 255, 255), (0, 0, 0))),
             armed: Cell::new(None),
             keybar_mode,
-            coarse_pointer: Cell::new(coarse),
+            pointer_modality: Cell::new(modality),
             hardware_keyboard: Cell::new(initial_hw),
             demo,
             closed: Cell::new(false),
@@ -550,9 +614,20 @@ impl Shell {
             notify: RefCell::new(DeliveryState::default()),
             notify_dom: RefCell::new(notify_dom::NotifyDom::default()),
             last_open_room: RefCell::new(None),
+            last_room_id: RefCell::new(initial_room_id),
             field,
             avatars: RefCell::new(avatars),
+            pictures: RefCell::new(pictures),
+            viewer_open: Cell::new(false),
+            text_size: Cell::new(initial_text_size),
+            glide: RefCell::new(pointer::ScrollGlide::default()),
+            glide_raf: Cell::new(None),
+            on_glide_frame: OnceCell::new(),
+            bitmaps: RefCell::new(bitmaps::BitmapStore::default()),
+            decode_queue: RefCell::new(bitmaps::DecodeQueue::default()),
             dpr_watch: listen::DprWatch::default(),
+            badge: Cell::new(page::BadgeSync::default()),
+            sync_nudge: Cell::new(page::SyncNudgeGate::default()),
         });
         shell.sync_theme();
         shell.sync_field(GestureFocus::None, true);
@@ -560,6 +635,12 @@ impl Shell {
         let _ = shell.on_frame.set(Closure::new(move || {
             if let Some(shell) = weak.upgrade() {
                 shell.frame();
+            }
+        }));
+        let weak_glide = Rc::downgrade(&shell);
+        let _ = shell.on_glide_frame.set(Closure::new(move |now_ms: f64| {
+            if let Some(shell) = weak_glide.upgrade() {
+                shell.glide_frame(now_ms);
             }
         }));
         if let Err(kind) = listen::install(&shell) {
@@ -760,13 +841,106 @@ impl Shell {
             .is_ok_and(|app| app.is_composer_send_hit(col, row))
     }
 
+    /// Whether the full-screen picture viewer is currently open.
+    pub(crate) fn viewer_open(&self) -> bool {
+        self.app
+            .try_borrow()
+            .map_or(self.viewer_open.get(), |app| app.viewer_open())
+    }
+
+    /// Nudges the Matrix worker's sync after returning from background or regaining
+    /// connectivity, rate-limited to at most once every 2 seconds.
+    pub(crate) fn nudge_sync(self: &Rc<Self>) {
+        if self.stopped() {
+            return;
+        }
+        let mut gate = self.sync_nudge.get();
+        if !gate.should_nudge(dom::now_ms()) {
+            return;
+        }
+        self.sync_nudge.set(gate);
+        self.run(Work::NudgeSync);
+    }
+
+    /// Starts an inertia scroll glide from a touch swipe release velocity (`px/ms`).
+    pub(crate) fn start_glide(
+        self: &Rc<Self>,
+        velocity_px_per_ms: f64,
+        cell: (u16, u16),
+        now_ms: f64,
+    ) {
+        if self.stopped() {
+            return;
+        }
+        self.cancel_glide();
+        if let Ok(mut glide) = self.glide.try_borrow_mut() {
+            glide.start(velocity_px_per_ms, cell, now_ms);
+        }
+        self.schedule_glide_frame();
+    }
+
+    /// Cancels any active inertia glide and its pending `requestAnimationFrame` callback.
+    pub(crate) fn cancel_glide(&self) {
+        if let Some(id) = self.glide_raf.take()
+            && let Some(window) = dom::window()
+        {
+            let _ = window.cancel_animation_frame(id);
+        }
+        if let Ok(mut glide) = self.glide.try_borrow_mut() {
+            glide.cancel();
+        }
+    }
+
+    fn schedule_glide_frame(&self) {
+        if self.stopped() || self.glide_raf.get().is_some() {
+            return;
+        }
+        let active = self.glide.try_borrow().is_ok_and(|g| g.is_active());
+        if !active {
+            return;
+        }
+        if let Some((cb, window)) = self.on_glide_frame.get().zip(dom::window())
+            && let Ok(id) = window.request_animation_frame(cb.as_ref().unchecked_ref())
+        {
+            self.glide_raf.set(Some(id));
+        }
+    }
+
+    fn glide_frame(self: &Rc<Self>, now_ms: f64) {
+        self.glide_raf.set(None);
+        if self.stopped() {
+            self.cancel_glide();
+            return;
+        }
+        let cell_height = self.cell_metrics.get().map_or(0.0, |(_, h)| f64::from(h));
+        let (step, still_active) = match self.glide.try_borrow_mut() {
+            Ok(mut glide) => (glide.step(now_ms, cell_height), glide.is_active()),
+            Err(_) => (None, false),
+        };
+        if let Some((kind, steps, cell)) = step {
+            for _ in 0..steps {
+                self.run(Work::Input(InputEvent::Mouse(MouseEvent {
+                    kind,
+                    column: cell.0,
+                    row: cell.1,
+                    modifiers: KeyModifiers::NONE,
+                })));
+            }
+        }
+        if still_active && !self.stopped() {
+            self.schedule_glide_frame();
+        }
+    }
+
     /// Updates engine key-bar visibility and `#field` presentation when the primary
     /// pointer coarseness changes (e.g. tablet docking/undocking a mouse).
     pub(crate) fn update_coarse_pointer(&self, coarse: bool) {
         if self.stopped() {
             return;
         }
-        self.coarse_pointer.set(coarse);
+        let mut modality = self.pointer_modality.get();
+        modality.on_coarse_media_change(coarse);
+        self.pointer_modality.set(modality);
         let bar_visible = self.keybar_mode.visible(coarse);
         let bar_changed = self.app.try_borrow_mut().is_ok_and(|mut app| {
             let before = app.key_bar_visible();
@@ -775,11 +949,43 @@ impl Shell {
             before != bar_visible
         });
         let was_overlay = self.field.is_overlay();
-        let field_layout_changed = self.field.update_visibility(coarse, bar_visible);
+        let field_layout_changed = self
+            .field
+            .update_visibility(modality, self.keybar_mode == KeyBarMode::Never);
         self.sync_field(GestureFocus::None, true);
+        if self.field.is_overlay() {
+            self.sync_overlay_rect();
+        }
         if field_layout_changed {
             dom::dispatch_resize();
         } else if bar_changed || was_overlay != self.field.is_overlay() {
+            self.ask_frame();
+        }
+    }
+
+    /// Updates hybrid-device pointer modality from `PointerEvent.pointerType` (`"touch"`
+    /// vs `"mouse"`), immediately switching `#field` between `Overlay` and `Hidden` (in
+    /// `FieldMode::Auto`) without touching the grid key bar.
+    pub(crate) fn observe_pointer_type(&self, pointer_type: &str) {
+        if self.stopped() {
+            return;
+        }
+        let mut modality = self.pointer_modality.get();
+        if !modality.observe_pointer_type(pointer_type) {
+            return;
+        }
+        self.pointer_modality.set(modality);
+        let was_overlay = self.field.is_overlay();
+        let field_layout_changed = self
+            .field
+            .update_visibility(modality, self.keybar_mode == KeyBarMode::Never);
+        self.sync_field(GestureFocus::None, true);
+        if self.field.is_overlay() {
+            self.sync_overlay_rect();
+        }
+        if field_layout_changed {
+            dom::dispatch_resize();
+        } else if was_overlay != self.field.is_overlay() {
             self.ask_frame();
         }
     }
@@ -856,10 +1062,32 @@ impl Shell {
         self.hardware_keyboard.set(hw);
     }
 
+    pub(crate) fn on_composition_start(&self) {
+        if !self.stopped() {
+            self.field.on_composition_start();
+        }
+    }
+
+    pub(crate) fn on_composition_end(&self, now_ms: f64) -> u64 {
+        self.field.on_composition_end(now_ms)
+    }
+
+    pub(crate) fn take_composition_reread(&self, generation: u64) -> bool {
+        self.field.take_composition_reread(generation)
+    }
+
+    pub(crate) fn cancel_composition_state(&self) {
+        self.field.cancel_composition_state();
+    }
+
     /// Routes a `keydown` inside `#field-text` or `#field-secret` using the active text
-    /// kind, composition state, key-bar latch, pointer coarseness, and hardware-keyboard
-    /// tracker. Returns `(action, had_bar_modifier)`.
-    pub(crate) fn route_field_key(&self, down: &KeyDown<'_>) -> (FieldKeyAction, bool) {
+    /// kind, composition state, post-`compositionend` Enter guard, key-bar latch, effective
+    /// pointer modality, and hardware-keyboard tracker. Returns `(action, had_bar_modifier)`.
+    pub(crate) fn route_field_key(
+        &self,
+        down: &KeyDown<'_>,
+        now_ms: f64,
+    ) -> (FieldKeyAction, bool) {
         let mut latch = self.latch();
         let had_bar_modifier = latch.is_active();
         let kind = self.field.active_kind().unwrap_or(TextKind::Line);
@@ -868,15 +1096,17 @@ impl Shell {
                 (app.completion_open(), app.phone_enter_sends())
             });
         let mut hw = self.hardware_keyboard.get();
-        let action = field::route_field_key_for(
+        let action = field::route_field_key_guarded(
             down,
             &mut latch,
             kind,
             self.field.is_composing(),
-            self.coarse_pointer.get(),
+            self.pointer_modality.get().effective_touch(),
             completion_open,
             &mut hw,
             phone_enter_sends,
+            self.field.composition_guard(),
+            now_ms,
         );
         self.hardware_keyboard.set(hw);
         self.set_latch(latch);
@@ -900,7 +1130,7 @@ impl Shell {
                 (app.completion_open(), app.phone_enter_sends())
             });
         let phone = field::PhoneKeyboard {
-            coarse_pointer: self.coarse_pointer.get(),
+            coarse_pointer: self.pointer_modality.get().effective_touch(),
             hardware_active: self.hardware_keyboard.get().is_active(),
             enter_sends: phone_enter_sends,
         };
@@ -927,7 +1157,22 @@ impl Shell {
             })
         });
         if let Some(colors) = update {
-            dom::apply_page_colors(colors);
+            self.apply_theme_colors(colors);
+        }
+    }
+
+    fn apply_theme_colors(&self, colors: PageColors) {
+        dom::apply_page_colors(colors);
+        self.apply_default_cell_colors(colors);
+    }
+
+    fn apply_default_cell_colors(&self, colors: PageColors) {
+        let next = default_cell_colors(colors, self.color_scheme.get());
+        if self.default_colors.get() != next {
+            self.default_colors.set(next);
+            if let Ok(mut terminal) = self.terminal.try_borrow_mut() {
+                terminal.backend_mut().set_default_colors(next.0, next.1);
+            }
         }
     }
 
@@ -1091,10 +1336,42 @@ impl Shell {
             let logged_in = matches!(work, Work::Matrix(MatrixEvent::LoggedIn { .. }));
             let session_ended = matches!(
                 work,
-                Work::Matrix(MatrixEvent::LoggedOut | MatrixEvent::NeedLogin { .. })
+                Work::Matrix(
+                    MatrixEvent::LoggedOut
+                        | MatrixEvent::NeedLogin { .. }
+                        | MatrixEvent::NeedReauth { .. }
+                )
             );
             if session_ended {
+                self.cancel_composition_state();
+                self.clear_badge();
                 notify_dom::clear_notice_key_cache();
+                if let Ok(mut pictures) = self.pictures.try_borrow_mut() {
+                    pictures.clear();
+                }
+                if self.viewer_open.replace(false) {
+                    dom::set_viewer_open(false);
+                }
+                if let Ok(mut queue) = self.decode_queue.try_borrow_mut() {
+                    queue.clear();
+                }
+                if let Ok(mut bitmaps) = self.bitmaps.try_borrow_mut() {
+                    bitmaps.clear();
+                }
+            }
+            if matches!(
+                work,
+                Work::Input(
+                    InputEvent::Shell(ShellCommand::Submit | ShellCommand::SendComposer)
+                        | InputEvent::Key(KeyEvent {
+                            code: KeyCode::Esc | KeyCode::Enter,
+                            ..
+                        })
+                        | InputEvent::Paste(_)
+                        | InputEvent::FocusLost
+                )
+            ) {
+                self.cancel_composition_state();
             }
             let force_sync = !matches!(
                 work,
@@ -1106,8 +1383,13 @@ impl Shell {
                     | Work::Scheme(_)
                     | Work::StorageEstimate { .. }
                     | Work::UpdateBanner(_)
+                    | Work::StepTextSize(_)
+                    | Work::BrowserImageDecoded { .. }
+                    | Work::BrowserImageRgba { .. }
+                    | Work::FlushDraft
+                    | Work::NudgeSync
             );
-            let effects = {
+            let (effects, room_changed) = {
                 let mut app = self.app.borrow_mut();
                 match work {
                     Work::Input(event) => {
@@ -1127,7 +1409,11 @@ impl Shell {
                         app.tick_user_search();
                         app.tick_dir_search();
                     }
-                    Work::Scheme(scheme) => app.on_color_scheme(scheme),
+                    Work::Scheme(scheme) => {
+                        self.color_scheme.set(scheme);
+                        self.scheme_changed.set(true);
+                        app.on_color_scheme(scheme);
+                    }
                     Work::Matrix(event) => app.on_matrix(event),
                     Work::Files(files) => app.on_files(files),
                     Work::OpenRefused => app.on_open_refused(),
@@ -1151,19 +1437,47 @@ impl Shell {
                         app.on_notification_failed(failure);
                     }
                     Work::UpdateBanner(banner) => app.set_update_banner(banner),
+                    Work::StepTextSize(delta) => {
+                        app.step_text_size(delta);
+                    }
+                    Work::BrowserImageDecoded { id, result } => {
+                        app.on_browser_image_decoded(id, result);
+                    }
+                    Work::BrowserImageRgba { id, sampled } => match sampled {
+                        Some((w, h, rgba)) => app.on_browser_image_rgba(id, w, h, rgba),
+                        None => app.on_browser_image_rgba(id, 0, 0, Vec::new()),
+                    },
+                    Work::FlushDraft => app.flush_draft(),
+                    Work::NudgeSync => app.nudge_sync(),
                 }
-                Effects::take(&mut app)
+                let room_changed = self.last_room_id.try_borrow_mut().is_ok_and(|mut prev| {
+                    let next_room = app.open_room_id();
+                    if prev.as_deref() != next_room {
+                        *prev = next_room.map(str::to_owned);
+                        true
+                    } else {
+                        false
+                    }
+                });
+                (self.take_effects(&mut app), room_changed)
             };
+            if room_changed {
+                self.cancel_composition_state();
+            }
             self.carry_out(effects);
             if logged_in && !self.storage_kept.replace(true) {
                 // A session is kept from here on: the browser is asked to keep it.
                 wasm_bindgen_futures::spawn_local(dom::keep_storage());
             }
             if is_tick
-                && self
+                && (self
                     .avatars
                     .try_borrow()
                     .is_ok_and(|avatars| avatars.dpr_changed(dom::device_pixel_ratio()))
+                    || self
+                        .pictures
+                        .try_borrow()
+                        .is_ok_and(|pictures| pictures.dpr_changed(dom::device_pixel_ratio())))
             {
                 // Fallback for environments (such as Chromium CDP's DPR-only metric override)
                 // where `devicePixelRatio` changes without dispatching `MediaQueryList.change`.
@@ -1179,7 +1493,7 @@ impl Shell {
         if self.stopped() {
             return;
         }
-        let (dirty, deadline, sending, theme_update) = {
+        let (dirty, deadline, sending, theme_update, scheme_colors, text_size_update) = {
             let mut app = self.app.borrow_mut();
             let deadline = [
                 app.search_debounce_deadline(),
@@ -1194,10 +1508,30 @@ impl Shell {
                 self.theme_rev.set(Some(rev));
                 app.page_colors()
             });
-            (app.take_dirty(), deadline, app.sends_out(), theme_update)
+            let scheme_colors = (theme_update.is_none() && self.scheme_changed.replace(false))
+                .then(|| app.page_colors());
+            let next_text_size = app.text_size();
+            let text_size_update = (self.text_size.get() != next_text_size).then(|| {
+                self.text_size.set(next_text_size);
+                next_text_size
+            });
+            (
+                app.take_dirty(),
+                deadline,
+                app.sends_out(),
+                theme_update,
+                scheme_colors,
+                text_size_update,
+            )
         };
         if let Some(colors) = theme_update {
-            dom::apply_page_colors(colors);
+            self.apply_theme_colors(colors);
+        } else if let Some(colors) = scheme_colors {
+            self.apply_default_cell_colors(colors);
+        }
+        if let Some(px) = text_size_update {
+            dom::apply_text_size(px);
+            dom::dispatch_resize();
         }
         // An update waits while something is being sent.
         service_worker::sending(sending);
@@ -1259,6 +1593,10 @@ impl Shell {
             self.told.set(Some(size));
             app.on_event(InputEvent::Resize(size.width, size.height));
         }
+        let dpr = dom::device_pixel_ratio();
+        let viewport_px = dom::viewport_css_px();
+        let cell_size = terminal.backend().cell_size_css_px();
+        app.set_browser_metrics(cell_size.0, cell_size.1, dpr, viewport_px);
         // This frame draws whatever changed so far.
         let _ = app.take_dirty();
         if app.take_repaint() {
@@ -1283,16 +1621,46 @@ impl Shell {
             &mut self.cursor_el.borrow_mut(),
             terminal.backend().visible_cursor(),
         );
-        self.avatars
-            .borrow_mut()
-            .sync(&mut app, cell_size, dom::device_pixel_ratio());
+        self.avatars.borrow_mut().sync(&mut app, cell_size, dpr);
+        {
+            let bitmaps = self.bitmaps.borrow();
+            let theme_rev = app.theme_rev();
+            self.pictures
+                .borrow_mut()
+                .sync(&mut app, &bitmaps, cell_size, dpr, theme_rev);
+        }
+        let viewer_open = app.viewer_open();
+        if self.viewer_open.get() != viewer_open {
+            self.viewer_open.set(viewer_open);
+            dom::set_viewer_open(viewer_open);
+        }
         self.sync_overlay_rect_for(app.text_focus_rect(), cell_size);
         #[cfg(feature = "bench-pictures")]
         crate::bench::record_draw(crate::bench::now_ms() - started);
         app.after_draw();
-        let mut effects = Effects::take(&mut app);
+        let mut effects = self.take_effects(&mut app);
         effects.title = self.title(&mut app);
         effects
+    }
+
+    fn take_effects(&self, app: &mut App) -> Effects {
+        let mut effects = Effects::take(app);
+        let mut badge = self.badge.get();
+        effects.badge = badge.update(
+            app.window_title_on(),
+            app.badge_unread_count(),
+            app.is_logged_out(),
+        );
+        self.badge.set(badge);
+        effects
+    }
+
+    fn clear_badge(&self) {
+        let mut badge = self.badge.get();
+        if badge.clear() {
+            self.badge.set(badge);
+            dom::clear_app_badge();
+        }
     }
 
     /// The tab's title to write after a frame, if it changed: the unread count while the
@@ -1308,8 +1676,17 @@ impl Shell {
     }
 
     /// Does what the app asked: links, the page's address, the clipboard, the title,
-    /// the end.
+    /// the badge, the end.
     fn carry_out(self: &Rc<Self>, effects: Effects) {
+        // Apply badge updates before `OsRequest::Reload` so logout clears any app badge
+        // prior to page navigation.
+        if let Some(count) = effects.badge {
+            if count == 0 {
+                dom::clear_app_badge();
+            } else {
+                dom::set_app_badge(count);
+            }
+        }
         for request in effects.requests {
             match request {
                 OsRequest::Open(target) => {
@@ -1371,6 +1748,38 @@ impl Shell {
                             run_from(&weak_err, Work::PasteFailed { id });
                         },
                     );
+                }
+                OsRequest::DecodeImage {
+                    id,
+                    bytes,
+                    mime,
+                    target,
+                } => {
+                    if let Ok(mut queue) = self.decode_queue.try_borrow_mut() {
+                        queue.enqueue(bitmaps::DecodeJob {
+                            id,
+                            bytes,
+                            mime,
+                            target,
+                        });
+                    }
+                    self.pump_decode_queue();
+                }
+                OsRequest::SampleBitmapRgba { id, max } => {
+                    let sampled = self
+                        .bitmaps
+                        .try_borrow_mut()
+                        .ok()
+                        .and_then(|mut store| store.sample_rgba(id, max));
+                    self.run(Work::BrowserImageRgba { id, sampled });
+                }
+                OsRequest::ReleaseImages(ids) => {
+                    if let Ok(mut queue) = self.decode_queue.try_borrow_mut() {
+                        queue.cancel(&ids);
+                    }
+                    if let Ok(mut store) = self.bitmaps.try_borrow_mut() {
+                        store.release(&ids);
+                    }
                 }
             }
         }
@@ -1452,10 +1861,89 @@ impl Shell {
         }
     }
 
+    fn pump_decode_queue(self: &Rc<Self>) {
+        loop {
+            if self.stopped() {
+                return;
+            }
+            let next = self
+                .decode_queue
+                .try_borrow_mut()
+                .ok()
+                .and_then(|mut q| q.pop_ready());
+            let Some((generation, job)) = next else {
+                return;
+            };
+            let weak = Rc::downgrade(self);
+            wasm_bindgen_futures::spawn_local(async move {
+                matrix_rat_engine::engine::yield_turn().await;
+                let Some(shell) = weak.upgrade() else {
+                    return;
+                };
+                let id = job.id;
+                let stale = shell.stopped()
+                    || shell
+                        .decode_queue
+                        .try_borrow()
+                        .is_ok_and(|q| q.generation() != generation);
+                if stale {
+                    if let Ok(mut q) = shell.decode_queue.try_borrow_mut() {
+                        let _ = q.finish_one(id);
+                    }
+                    shell.pump_decode_queue();
+                    return;
+                }
+                let decoded = bitmaps::decode_bitmap(job.bytes, job.mime, job.target).await;
+                let cancelled = shell
+                    .decode_queue
+                    .try_borrow_mut()
+                    .is_ok_and(|mut q| q.finish_one(id));
+                let result = if let Some(shell) = weak.upgrade() {
+                    let stale = cancelled
+                        || shell.stopped()
+                        || shell
+                            .decode_queue
+                            .try_borrow()
+                            .is_ok_and(|q| q.generation() != generation);
+                    match decoded {
+                        Ok(bitmap) if stale => {
+                            bitmap.close();
+                            None
+                        }
+                        Ok(bitmap) => {
+                            let size = (bitmap.width(), bitmap.height());
+                            if let Ok(mut store) = shell.bitmaps.try_borrow_mut() {
+                                store.insert(id, bitmap);
+                            } else {
+                                bitmap.close();
+                            }
+                            Some(Ok(size))
+                        }
+                        Err(_) if stale => None,
+                        Err(reason) => Some(Err(reason)),
+                    }
+                } else {
+                    if let Ok(bitmap) = decoded {
+                        bitmap.close();
+                    }
+                    None
+                };
+                if let Some(shell) = weak.upgrade() {
+                    if let Some(result) = result {
+                        shell.run(Work::BrowserImageDecoded { id, result });
+                    }
+                    shell.pump_decode_queue();
+                }
+            });
+        }
+    }
+
     fn stop(&self, text: &str) {
         if self.closed.replace(true) {
             return;
         }
+        self.cancel_glide();
+        self.clear_badge();
         service_worker::set_listener(None);
         dom::show_bar(true);
         dom::sync_grid_cursor(&mut self.cursor_el.borrow_mut(), None);
@@ -1467,6 +1955,18 @@ impl Shell {
         notify_dom::clear_notice_key_cache();
         if let Ok(mut avatars) = self.avatars.try_borrow_mut() {
             avatars.clear();
+        }
+        if let Ok(mut pictures) = self.pictures.try_borrow_mut() {
+            pictures.clear();
+        }
+        if self.viewer_open.replace(false) {
+            dom::set_viewer_open(false);
+        }
+        if let Ok(mut queue) = self.decode_queue.try_borrow_mut() {
+            queue.clear();
+        }
+        if let Ok(mut bitmaps) = self.bitmaps.try_borrow_mut() {
+            bitmaps.clear();
         }
         self.field.clear_on_stop();
         if let Ok(mut app) = self.app.try_borrow_mut() {
@@ -1545,6 +2045,16 @@ impl Drop for Shell {
     fn drop(&mut self) {
         service_worker::set_listener(None);
     }
+}
+
+fn default_cell_colors(colors: PageColors, scheme: ColorScheme) -> DefaultCellColors {
+    let (fallback_fg, fallback_bg) = match scheme {
+        ColorScheme::Light => ((0, 0, 0), (244, 241, 234)),
+        ColorScheme::Dark => ((220, 215, 186), (22, 22, 29)),
+    };
+    let fg = colors.fg.map_or(fallback_fg, |[r, g, b]| (r, g, b));
+    let bg = colors.bg.map_or(fallback_bg, |[r, g, b]| (r, g, b));
+    (fg, bg)
 }
 
 /// Runs `work` on the shell, if it is still there and going; whether it is.

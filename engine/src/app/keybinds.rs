@@ -401,7 +401,7 @@ mod tests {
             [keys.global]
             quit = "f10"
             settings = "f5"
-            palette = "alt-p"
+            palette = "alt-k"
             focus_composer = "alt-c"
             bogus_action = "f6"
             bad_syntax = "ctrl-c"
@@ -424,7 +424,7 @@ mod tests {
         app.focus = Pane::Sidebar;
         let screen = redraw(&mut app, &mut term);
         assert!(screen.contains("F5 settings"), "{screen}");
-        assert!(screen.contains("Alt-P palette"), "{screen}");
+        assert!(screen.contains("Alt-K palette"), "{screen}");
         assert!(screen.contains("press Alt-C to write"), "{screen}");
 
         // Help overlay reflects overridden keys.
@@ -433,11 +433,11 @@ mod tests {
         let help = redraw(&mut app, &mut terminal(100, 50));
         assert!(help.contains("F5          Settings"), "{help}");
         assert!(help.contains("F10         Quit"), "{help}");
-        assert!(help.contains("Alt-P       Command palette"), "{help}");
+        assert!(help.contains("Alt-K       Command palette"), "{help}");
         app.on_event(key(KeyCode::Esc));
 
         // Command palette shows overridden hints.
-        app.on_event(key_mod(KeyCode::Char('p'), KeyModifiers::ALT));
+        app.on_event(key_mod(KeyCode::Char('k'), KeyModifiers::ALT));
         let pal = redraw(&mut app, &mut term);
         assert!(pal.contains("F5"), "{pal}");
         assert!(pal.contains("R"), "{pal}");

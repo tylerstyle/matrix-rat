@@ -75,6 +75,7 @@ pub fn room(id: &str, name: &str) -> RoomSummary {
         direct: false,
         muted: false,
         encrypted: true,
+        call_participants: 0,
     }
 }
 

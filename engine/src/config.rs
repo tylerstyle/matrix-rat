@@ -11,6 +11,25 @@ use crate::storage::FsStorage;
 use crate::storage::{Key, Storage};
 use crate::theme::DEFAULT_THEME;
 
+/// Minimum browser font size in CSS pixels (`Setting::TextSize`).
+pub const TEXT_SIZE_MIN: u8 = 10;
+/// Maximum browser font size in CSS pixels (`Setting::TextSize`).
+pub const TEXT_SIZE_MAX: u8 = 24;
+/// Default browser font size in CSS pixels (`Setting::TextSize`).
+pub const TEXT_SIZE_DEFAULT: u8 = 15;
+
+fn deserialize_text_size<'de, D>(deserializer: D) -> std::result::Result<u8, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = u8::deserialize(deserializer)?;
+    if (TEXT_SIZE_MIN..=TEXT_SIZE_MAX).contains(&value) {
+        Ok(value)
+    } else {
+        Err(serde::de::Error::custom("text_size out of range"))
+    }
+}
+
 #[derive(Clone, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -66,6 +85,10 @@ pub struct Config {
     /// What Enter does on a phone's own keyboard in the browser's message box: "newline"
     /// (the default) or "send". The terminal app reads and ignores it.
     pub phone_enter: PhoneEnter,
+    /// Font size in pixels in the browser (10 to 24, default 15). The terminal app reads
+    /// and ignores it.
+    #[serde(deserialize_with = "deserialize_text_size")]
+    pub text_size: u8,
     /// Where saved attachments go. Empty: the desktop's download folder.
     pub download_dir: String,
     /// What plays voice and audio messages: "auto" (the first of mpv, ffplay, pw-play,
@@ -142,6 +165,7 @@ impl std::fmt::Debug for Config {
             .field("room_previews", &self.room_previews)
             .field("link_previews", &self.link_previews)
             .field("phone_enter", &self.phone_enter)
+            .field("text_size", &self.text_size)
             .field("download_dir", &!self.download_dir.is_empty())
             .field(
                 "audio_player_auto",
@@ -322,6 +346,7 @@ impl Default for Config {
             room_previews: true,
             link_previews: LinkPreviews::Off,
             phone_enter: PhoneEnter::Newline,
+            text_size: TEXT_SIZE_DEFAULT,
             download_dir: String::new(),
             audio_player: "auto".to_owned(),
             audio_recorder: "auto".to_owned(),
@@ -1045,6 +1070,30 @@ mod tests {
         assert!(!config.mouse);
         // Debug names the enum, nothing else of the file.
         assert!(format!("{:?}", Config::default()).contains("phone_enter: Newline"));
+    }
+
+    #[test]
+    fn text_size_defaults_validates_and_ignores_out_of_range() {
+        assert_eq!(Config::default().text_size, TEXT_SIZE_DEFAULT);
+        assert_eq!(TEXT_SIZE_DEFAULT, 15);
+        for px in TEXT_SIZE_MIN..=TEXT_SIZE_MAX {
+            let config = Config::parse(&format!("text_size = {px}")).unwrap();
+            assert_eq!(config.text_size, px);
+            assert!(config.ignored.is_empty(), "{:?}", config.ignored);
+        }
+        for bad in [
+            "text_size = 9",
+            "text_size = 25",
+            "text_size = -1",
+            "text_size = \"15\"",
+            "text_size = true",
+        ] {
+            let config = Config::parse(&format!("{bad}\nmouse = false")).unwrap();
+            assert_eq!(config.text_size, TEXT_SIZE_DEFAULT, "{bad}");
+            assert_eq!(config.ignored, vec!["text_size".to_owned()], "{bad}");
+            assert!(!config.mouse, "{bad}");
+        }
+        assert!(format!("{:?}", Config::default()).contains("text_size: 15"));
     }
 
     #[test]

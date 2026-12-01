@@ -536,6 +536,7 @@ impl App {
                 | MatrixCmd::Send { .. }
                 | MatrixCmd::SendPoll { .. }
                 | MatrixCmd::EnsureEmotePacks { .. }
+                | MatrixCmd::SetImagePackEnabledGlobally { .. }
                 | MatrixCmd::SendSticker { .. }
                 | MatrixCmd::Pin { .. }
                 | MatrixCmd::FetchPinned { .. }
@@ -548,6 +549,7 @@ impl App {
                 | MatrixCmd::Leave { .. }
                 | MatrixCmd::Logout
                 | MatrixCmd::Previews(_)
+                | MatrixCmd::NudgeSync
                 | MatrixCmd::Shutdown
                 | MatrixCmd::FetchImage { .. }
                 | MatrixCmd::Verification(_)
@@ -588,6 +590,9 @@ impl App {
                 | MatrixCmd::CancelDirectorySearch
                 | MatrixCmd::ListThreads { .. }
                 | MatrixCmd::MeasureStores { .. }
+                | MatrixCmd::DeclineCall { .. }
+                | MatrixCmd::OpenCallLink { .. }
+                | MatrixCmd::EventByTimestamp { .. }
                 | MatrixCmd::Collect(_) => false,
                 #[cfg(not(target_family = "wasm"))]
                 MatrixCmd::Agent(_) => false,
@@ -1134,6 +1139,7 @@ mod tests {
             alias: None,
             direct: false,
             muted: false,
+            call_participants: 0,
         }]));
         assert!(!app.thread_open());
         assert_eq!(app.rooms[app.active].id, "!b");

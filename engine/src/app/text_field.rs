@@ -2353,6 +2353,7 @@ mod tests {
                             name: "Pack".into(),
                             emojis: Vec::new(),
                             stickers: vec![sticker("cat"), sticker("dog")],
+                            ..EmotePack::default()
                         }],
                     };
                     app.modal = Some(Modal::Stickers(StickerPicker::new(

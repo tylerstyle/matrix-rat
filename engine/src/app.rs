@@ -157,6 +157,22 @@ pub enum OsRequest {
     /// The browser's: tell the waiting service worker to activate the new build and reload
     /// (`service_worker::choose_update`). The terminal never gets it.
     ApplyUpdate,
+    /// The browser's: decode compressed message image bytes off wasm linear memory via
+    /// `createImageBitmap`, scaled to fit `target`; answered with
+    /// [`App::on_browser_image_decoded`]. The terminal never gets it.
+    DecodeImage {
+        id: u64,
+        bytes: Vec<u8>,
+        mime: &'static str,
+        target: (u32, u32),
+    },
+    /// The browser's: sample a small RGBA buffer (`max` ceiling) from a decoded
+    /// `ImageBitmap` for half-block rendering; answered with [`App::on_browser_image_rgba`].
+    /// The terminal never gets it.
+    SampleBitmapRgba { id: u64, max: (u32, u32) },
+    /// The browser's: `.close()` and drop decoded `ImageBitmap`s that were evicted,
+    /// replaced, closed, or cleared. The terminal never gets it.
+    ReleaseImages(Vec<u64>),
 }
 
 /// What the browser's status line says about a new build from the service worker.
@@ -202,6 +218,34 @@ impl std::fmt::Debug for OsRequest {
                 return write!(f, "EstimateStorage({generation})");
             }
             Self::ApplyUpdate => "ApplyUpdate",
+            Self::DecodeImage {
+                id,
+                bytes,
+                mime,
+                target,
+            } => {
+                return f
+                    .debug_struct("DecodeImage")
+                    .field("id", id)
+                    .field("bytes_len", &bytes.len())
+                    .field("mime", mime)
+                    .field("target", target)
+                    .finish();
+            }
+            Self::SampleBitmapRgba { id, max } => {
+                return f
+                    .debug_struct("SampleBitmapRgba")
+                    .field("id", id)
+                    .field("max", max)
+                    .finish();
+            }
+            Self::ReleaseImages(ids) => {
+                return f
+                    .debug_struct("ReleaseImages")
+                    .field("count", &ids.len())
+                    .field("ids", ids)
+                    .finish();
+            }
         })
     }
 }
@@ -401,6 +445,8 @@ pub struct App {
     /// The room the "newest room with notifications" key opened last, while it is
     /// still the open one: the key goes on from there (see `open_active_room`).
     active_from: Option<String>,
+    /// Most recently visited room IDs, bounded at 32 entries, most recent at the back.
+    room_history: Vec<String>,
     /// False while the terminal window is in the background.
     window_focused: bool,
     /// The draft that was in the composer when an edit started.
@@ -449,6 +495,8 @@ pub struct App {
     /// What Enter does on a phone's own keyboard in the browser's message box (the
     /// setting "Enter on phones"; the terminal never reads it).
     pub(crate) phone_enter: crate::config::PhoneEnter,
+    /// Font size in pixels in the browser (10 to 24; the terminal never reads it).
+    pub(crate) text_size: u8,
     /// Which opening of the doctor the measurements asked for belong to (each opening
     /// counts up; an answer for another is dropped).
     pub(crate) doctor_generation: u64,
@@ -550,6 +598,8 @@ pub struct App {
     search_gen: u64,
     /// Cross-room / event jump waiting for worker `/context` load.
     pending_jump: Option<global_search::PendingJump>,
+    /// Date jump waiting for worker `EventByTimestamp` lookup: `(request, room_id)`.
+    pub(super) pending_date_jump: Option<(u64, String)>,
     /// Matrix link or address passed on the command line, opened once after login/rooms arrive.
     pub(crate) startup_target: Option<String>,
     /// Since when the target's room has been missing from a list that counts as synced.
@@ -583,6 +633,8 @@ pub struct App {
     notes: notes::NotesState,
     /// Archiving a room and catching up on it: the requests, and the summary command.
     collect: collect::CollectState,
+    /// Incoming call (`m.rtc.notification`) currently ringing.
+    pub(crate) ringing_call: Option<crate::matrix::RingingCall>,
     /// What the machine has (colours, programs, SSH), asked of the shell's probes at
     /// start and when a setting changes what is to be found.
     probes: Box<dyn Probes>,
@@ -620,6 +672,7 @@ impl std::fmt::Debug for App {
             .field("window_title", &self.window_title)
             .field("rooms_bar", &self.rooms_bar)
             .field("active_from", &self.active_from.is_some())
+            .field("room_history", &self.room_history.len())
             .field("title_written", &self.title_written)
             .field("found", &self.found)
             .field("platform", &self.platform)
@@ -632,6 +685,7 @@ impl std::fmt::Debug for App {
             .field("pending_notices", &self.pending_notices.len())
             .field("link_previews", &self.link_previews)
             .field("phone_enter", &self.phone_enter)
+            .field("text_size", &self.text_size)
             .field("doctor_generation", &self.doctor_generation)
             .field("previews", &self.previews)
             .field("spaces", &self.spaces.len())
@@ -655,6 +709,7 @@ impl std::fmt::Debug for App {
             .field("complete", &self.complete)
             .field("manage", &self.manage)
             .field("pending_jump", &self.pending_jump)
+            .field("pending_date_jump", &self.pending_date_jump.is_some())
             .field("startup_target", &self.startup_target.is_some())
             .field("ignored_users", &self.ignored_users.len())
             .field("devices", &self.devices)
@@ -664,6 +719,7 @@ impl std::fmt::Debug for App {
             .field("audio", &self.audio)
             .field("notes", &self.notes)
             .field("collect", &self.collect)
+            .field("ringing_call", &self.ringing_call)
             .field("os_requests", &self.os_requests)
             .finish_non_exhaustive()
     }
@@ -758,6 +814,9 @@ impl App {
         app.room_previews = config.room_previews;
         app.link_previews = config.link_previews;
         app.phone_enter = config.phone_enter;
+        app.text_size = config
+            .text_size
+            .clamp(crate::config::TEXT_SIZE_MIN, crate::config::TEXT_SIZE_MAX);
         app.notify_mode = config.notifications;
         app.notify_auto = app.probes.notify_auto();
         if config.notifications != crate::notify::NotifyMode::Off {
@@ -850,6 +909,7 @@ impl App {
             esc_closes_chat: true,
             rooms_bar: true,
             active_from: None,
+            room_history: Vec::new(),
             window_focused: true,
             edit_stash: None,
             typing_sent: None,
@@ -874,6 +934,7 @@ impl App {
             room_previews: false,
             link_previews: crate::config::LinkPreviews::Off,
             phone_enter: crate::config::PhoneEnter::Newline,
+            text_size: crate::config::TEXT_SIZE_DEFAULT,
             doctor_generation: 0,
             previews: crate::previews::PreviewStore::default(),
             spaces: Vec::new(),
@@ -927,6 +988,7 @@ impl App {
             keymap: Keymap::default(),
             search_gen: 0,
             pending_jump: None,
+            pending_date_jump: None,
             startup_target: None,
             startup_missing_since: None,
             startup_room_wait: if cfg!(test) {
@@ -947,6 +1009,7 @@ impl App {
             audio: Default::default(),
             notes: Default::default(),
             collect: Default::default(),
+            ringing_call: None,
             probes,
             os_requests: Vec::new(),
             storage,
@@ -1046,6 +1109,45 @@ impl App {
         self.chat_closed
     }
 
+    pub(crate) fn can_open_call(&self) -> bool {
+        self.ringing_call.is_some()
+            || self
+                .room()
+                .is_some_and(|room| !room.is_pending() && room.call_participants > 0)
+    }
+
+    fn open_call(&mut self) {
+        let room_id = self
+            .ringing_call
+            .take()
+            .map(|ring| ring.room_id)
+            .or_else(|| {
+                self.room()
+                    .filter(|room| !room.is_pending() && room.call_participants > 0)
+                    .map(|room| room.id.clone())
+            });
+        match room_id {
+            Some(room_id) => {
+                if self.matrix.is_some() {
+                    self.send_matrix(MatrixCmd::OpenCallLink { room_id });
+                }
+            }
+            None => self.show_toast("No call in progress"),
+        }
+    }
+
+    fn decline_call(&mut self) {
+        let Some(ring) = self.ringing_call.take() else {
+            return;
+        };
+        if self.matrix.is_some() {
+            self.send_matrix(MatrixCmd::DeclineCall {
+                room_id: ring.room_id,
+                event_id: ring.event_id,
+            });
+        }
+    }
+
     fn messages(&self) -> &[Message] {
         self.room().map_or(&[], |room| room.messages.as_slice())
     }
@@ -1067,7 +1169,9 @@ impl App {
 
     /// What the desktop is to do, for the event loop.
     pub fn take_os_requests(&mut self) -> Vec<OsRequest> {
-        std::mem::take(&mut self.os_requests)
+        let mut requests = std::mem::take(&mut self.os_requests);
+        requests.extend(self.images.take_os_requests());
+        requests
     }
 
     // ----- what the shell decides at start, and what it carries out each turn -------
@@ -1192,7 +1296,7 @@ impl App {
             if let Some(command) = &mut self.notification_click_command {
                 command.clear();
             }
-            // Browser draws pictures as half-block cells only (never terminal graphics
+            // Browser uses halfblocks as its fallback protocol (never terminal graphics
             // protocols like kitty); bound per-frame encodings so a screen of thumbnails
             // fills in progressively without stalling the page's single thread.
             if !matches!(
@@ -1203,6 +1307,9 @@ impl App {
             }
             self.images
                 .set_encode_budget(Some(crate::images::BROWSER_ENCODE_PER_FRAME));
+            self.images.set_browser_pictures(
+                self.found.image_mode != crate::config::ImageMode::Halfblocks,
+            );
         }
         self.images.set_platform(platform);
     }
@@ -1211,6 +1318,30 @@ impl App {
     /// "Enter on phones"); the default is a new line. The browser shell reads it.
     pub fn phone_enter_sends(&self) -> bool {
         self.phone_enter == crate::config::PhoneEnter::Send
+    }
+
+    /// The browser font size in CSS pixels (`10..=24`, default `15`).
+    pub fn text_size(&self) -> u8 {
+        self.text_size
+    }
+
+    /// Steps the browser font size by `delta` CSS pixels (clamped to `10..=24`), saving
+    /// `"text_size"` when it changes. Returns whether the size changed.
+    pub fn step_text_size(&mut self, delta: i8) -> bool {
+        if !self.platform.is_browser() {
+            return false;
+        }
+        let next = self
+            .text_size
+            .saturating_add_signed(delta)
+            .clamp(crate::config::TEXT_SIZE_MIN, crate::config::TEXT_SIZE_MAX);
+        if next == self.text_size {
+            return false;
+        }
+        self.text_size = next;
+        self.save_setting("text_size", i64::from(self.text_size));
+        self.dirty = true;
+        true
     }
 
     /// Where the app runs.
@@ -1274,6 +1405,54 @@ impl App {
     /// any retry backoff from earlier failures.
     pub fn on_browser_avatar_succeeded(&mut self, id: u64) {
         self.images.on_browser_avatar_succeeded(id);
+    }
+
+    /// Updates measured browser cell size, device pixel ratio, and viewport CSS pixel
+    /// dimensions for aspect-ratio picture layout and dynamic decode targets.
+    pub fn set_browser_metrics(
+        &mut self,
+        cell_w: f32,
+        cell_h: f32,
+        dpr: f64,
+        viewport_px: (f64, f64),
+    ) {
+        let rev_before = self.images.layout_rev;
+        self.images
+            .set_browser_metrics(cell_w, cell_h, dpr, viewport_px);
+        if self.images.layout_rev != rev_before {
+            self.dirty = true;
+        }
+    }
+
+    /// Real `<canvas>` message and viewer pictures placed over cells during the last
+    /// [`draw`](crate::ui::draw) frame (browser only; always empty on the terminal).
+    pub fn picture_placements(&self) -> &[crate::images::PicturePlacement] {
+        self.images.picture_placements()
+    }
+
+    /// Decoded `ImageBitmap` dimensions `(width, height)` for an active browser picture
+    /// `id` from [`Self::picture_placements`], or `None` if evicted or unknown.
+    pub fn picture_bitmap_size(&self, id: u64) -> Option<(u32, u32)> {
+        self.images.picture_bitmap_size(id)
+    }
+
+    /// The browser shell failed to create or paint a `<canvas>` for picture `id`: drop
+    /// it from active placements, enter exponential backoff (1 s -> 60 s) so half-blocks
+    /// fall back on demand, and redraw.
+    pub fn report_picture_canvas_failed(&mut self, id: u64) {
+        self.images.on_browser_picture_failed(id);
+        self.dirty = true;
+    }
+
+    /// The browser shell successfully synced `<canvas>` placement(s) for picture `id`,
+    /// resetting any retry backoff from earlier failures.
+    pub fn report_picture_canvas_ok(&mut self, id: u64) {
+        self.images.on_browser_picture_succeeded(id);
+    }
+
+    /// Whether the full-window picture viewer is currently open.
+    pub fn viewer_open(&self) -> bool {
+        self.images.viewer_open()
     }
 
     /// The shell could not open a link (the browser opens only web and mail links).
@@ -1451,6 +1630,19 @@ impl App {
         self.window_title
     }
 
+    /// Whether the session has ended (logged out or waiting on the login/reauth form).
+    pub fn is_logged_out(&self) -> bool {
+        self.logged_out
+    }
+
+    /// Asks the Matrix worker to wake or restart sync when returning from background or
+    /// regaining network connectivity.
+    pub fn nudge_sync(&mut self) {
+        if !self.logged_out {
+            self.send_matrix(MatrixCmd::NudgeSync);
+        }
+    }
+
     /// For tests: the configuration is the file at `file`, written to as the
     /// running app writes its own.
     #[cfg(test)]
@@ -1494,7 +1686,10 @@ impl App {
                 | OsRequest::Download { .. }
                 | OsRequest::ReadClipboard { .. }
                 | OsRequest::EstimateStorage { .. }
-                | OsRequest::ApplyUpdate => None,
+                | OsRequest::ApplyUpdate
+                | OsRequest::DecodeImage { .. }
+                | OsRequest::SampleBitmapRgba { .. }
+                | OsRequest::ReleaseImages(_) => None,
             })
             .collect()
     }
@@ -1780,6 +1975,7 @@ impl App {
             Setting::ThemeDark => self.theme_dark.as_deref().unwrap_or("(unset)").to_owned(),
             Setting::ThemeLight => self.theme_light.as_deref().unwrap_or("(unset)").to_owned(),
             Setting::SidebarWidth => self.sidebar.width.to_string(),
+            Setting::TextSize => format!("{} px", self.text_size),
             Setting::RoomPreviews => switch(self.room_previews),
             Setting::LinkPreviews => self.link_previews.label().to_owned(),
             Setting::PhoneEnter => self.phone_enter.label().to_owned(),
@@ -1851,6 +2047,11 @@ impl App {
                     let width = self.sidebar.width.saturating_add_signed(2 * delta as i16);
                     self.sidebar.width = width.clamp(SIDEBAR_MIN, max_sidebar(self.screen.width));
                     self.save_setting("sidebar_width", self.sidebar.width as i64);
+                }
+            }
+            Setting::TextSize => {
+                if delta != 0 {
+                    self.step_text_size(if delta < 0 { -1 } else { 1 });
                 }
             }
             Setting::Mouse => {
@@ -2320,6 +2521,7 @@ impl App {
         // The next session starts as every one does: its first room opens by itself.
         self.chat_closed = false;
         self.active_from = None;
+        self.room_history.clear();
         self.timeline = TimelineState::default();
         self.composer.take();
         self.compose_mode = ComposeMode::Normal;
@@ -2357,6 +2559,7 @@ impl App {
         self.own_profile = None;
         self.pending_pastes.clear();
         self.pending_jump = None;
+        self.pending_date_jump = None;
         self.rooms_received = false;
         self.search_gen += 1;
         // The next session's worker says again how far its fetch is.
@@ -2374,6 +2577,7 @@ impl App {
         self.bookmarks.notices.clear();
         self.bookmarks.confirm = None;
         self.reset_emotes();
+        self.ringing_call = None;
         if let Some(Modal::New(popup)) = &mut self.modal {
             popup.clear_user_search();
             popup.clear_dir_search();
@@ -2469,6 +2673,14 @@ impl App {
         let other = Some(index) != self.open_index();
         let fresh = opened || other;
         if other {
+            self.pending_date_jump = None;
+            if let Some(open) = self.open_index()
+                && let Some(prev) = self.rooms.get(open)
+                && prev.id != self.rooms[index].id
+            {
+                let prev_id = prev.id.clone();
+                self.record_room_history(prev_id);
+            }
             self.leave_open_room();
             let new_id = self.rooms[index].id.clone();
             let draft = std::mem::take(&mut self.rooms[index].draft);
@@ -2535,7 +2747,12 @@ impl App {
         let Some(left) = self.open_index() else {
             return;
         };
+        if let Some(room) = self.rooms.get(left) {
+            let left_id = room.id.clone();
+            self.record_room_history(left_id);
+        }
         self.cancel_pending_jump();
+        self.pending_date_jump = None;
         // A thread belongs to its room.
         self.leave_thread();
         self.leave_open_room();
@@ -2979,6 +3196,38 @@ impl App {
         if let Some(at) = self.visible_rooms().iter().position(|i| *i == index) {
             self.sidebar.cursor = at;
             self.sidebar.reveal_cursor = true;
+        }
+    }
+
+    const MAX_ROOM_HISTORY: usize = 32;
+
+    /// Records `room_id` at the back of the visited-room history, deduplicated and capped.
+    pub(super) fn record_room_history(&mut self, room_id: String) {
+        self.room_history.retain(|id| id != &room_id);
+        self.room_history.push(room_id);
+        if self.room_history.len() > Self::MAX_ROOM_HISTORY {
+            let excess = self.room_history.len() - Self::MAX_ROOM_HISTORY;
+            self.room_history.drain(..excess);
+        }
+    }
+
+    /// Index in `self.rooms` of the most recently visited room other than the open one,
+    /// automatically skipping left/missing rooms.
+    pub(super) fn last_room_index(&self) -> Option<usize> {
+        let current = self.room_id();
+        self.room_history.iter().rev().find_map(|id| {
+            if current.as_deref() == Some(id.as_str()) {
+                return None;
+            }
+            self.rooms.iter().position(|room| room.id == *id)
+        })
+    }
+
+    /// Switches back to the last visited room, exiting any space filter that hides it.
+    pub(super) fn open_last_room(&mut self) {
+        match self.last_room_index() {
+            Some(index) => self.show_room(index),
+            None => self.show_toast("No previous room"),
         }
     }
 
@@ -4069,6 +4318,8 @@ impl App {
             Action::RoomPrev => self.step_room(-1),
             Action::RoomNext => self.step_room(1),
             Action::RoomActive => self.open_active_room(),
+            Action::LastRoom => self.open_last_room(),
+            Action::JumpToDate => self.begin_date_jump(),
             Action::Save => {
                 if !self.save_attachment(false) {
                     self.show_toast("Nothing to save in this message");
@@ -4147,6 +4398,8 @@ impl App {
             Action::MessageDetails => self.open_message_details(),
             Action::Doctor => self.open_doctor(),
             Action::ApplyUpdate => self.apply_update(),
+            Action::OpenCall => self.open_call(),
+            Action::DeclineCall => self.decline_call(),
             Action::ArchiveRoom => self.open_archive(),
             Action::CatchUp => self.open_catch_up(),
             Action::CreatePoll => self.open_poll_create(""),
@@ -4457,6 +4710,7 @@ impl App {
                         let selected = picker.selected;
                         self.pick_emoji(selected);
                     }
+                    KeyCode::Tab if plain => self.toggle_selected_emoji_pack_global(),
                     KeyCode::Left if plain => picker.step(-1),
                     KeyCode::Right if plain => picker.step(1),
                     KeyCode::Up => picker.step_rows(-1),
@@ -4497,6 +4751,7 @@ impl App {
                             Setting::SummaryCommand => self.set_summary_command(&text),
                             Setting::Theme
                             | Setting::SidebarWidth
+                            | Setting::TextSize
                             | Setting::RoomPreviews
                             | Setting::LinkPreviews
                             | Setting::PhoneEnter
@@ -4824,6 +5079,17 @@ impl App {
             MatrixEvent::Image { key, full, result } => {
                 self.images.on_loaded(&key, full, result);
             }
+            MatrixEvent::ImageBytes {
+                key,
+                full,
+                bytes,
+                mime,
+                original,
+                target,
+            } => {
+                self.images
+                    .on_image_bytes(&key, full, bytes, mime, original, target);
+            }
             MatrixEvent::Avatar { url, result } => self.images.on_avatar(&url, result),
             MatrixEvent::EmotePicture { url, result } => self.images.on_emote(&url, result),
             MatrixEvent::LinkPreview { url, result } => self.on_link_preview(&url, result),
@@ -4889,6 +5155,13 @@ impl App {
             MatrixEvent::IgnoredUsers(users) => self.on_ignored_users_list(users),
             MatrixEvent::EmotePacks { .. } if self.logged_out => {}
             MatrixEvent::EmotePacks { room_id, catalog } => self.on_emote_packs(room_id, catalog),
+            MatrixEvent::ImagePackGlobalResult { .. } if self.logged_out => {}
+            MatrixEvent::ImagePackGlobalResult {
+                room_id,
+                state_key,
+                enabled,
+                result,
+            } => self.on_image_pack_global_result(&room_id, &state_key, enabled, result),
             MatrixEvent::Threads(page) => self.on_threads(page),
             MatrixEvent::ThreadsFailed {
                 room_id,
@@ -4952,6 +5225,74 @@ impl App {
             MatrixEvent::UserProfile { request, result } => {
                 self.on_user_profile(request, result.map(|p| *p));
             }
+            MatrixEvent::CallRinging(_)
+            | MatrixEvent::CallStoppedRinging { .. }
+            | MatrixEvent::CallDeclineResult { .. }
+            | MatrixEvent::CallLink { .. }
+            | MatrixEvent::DateEvent { .. }
+                if self.logged_out => {}
+            MatrixEvent::CallRinging(ring) => {
+                self.ringing_call = Some(ring.clone());
+                if !self.window_focused {
+                    self.on_notice(crate::matrix::Notice {
+                        room_id: ring.room_id,
+                        room: ring.room_name,
+                        sender: ring.caller,
+                        body: "Incoming call".to_owned(),
+                        highlight: true,
+                        thread: None,
+                    });
+                } else if self.chat_closed {
+                    self.show_toast(format!(
+                        "Incoming call from {} in {}",
+                        ring.caller, ring.room_name
+                    ));
+                }
+            }
+            MatrixEvent::CallStoppedRinging { room_id, event_id } => {
+                if self
+                    .ringing_call
+                    .as_ref()
+                    .is_some_and(|ring| ring.room_id == room_id && ring.event_id == event_id)
+                {
+                    self.ringing_call = None;
+                }
+            }
+            MatrixEvent::CallDeclineResult { result, .. } => match result {
+                Ok(()) => self.show_toast("Call declined"),
+                Err(_) => self.show_toast("Could not decline call"),
+            },
+            MatrixEvent::CallLink { result, .. } => {
+                match result
+                    .ok()
+                    .and_then(|url| crate::matrix::checked_matrix_to_url(&url))
+                {
+                    Some(url) => self.open_externally(url),
+                    None => self.show_toast("Could not open call link"),
+                }
+            }
+            MatrixEvent::DateEvent {
+                request,
+                room_id,
+                result,
+            } => {
+                if self
+                    .pending_date_jump
+                    .as_ref()
+                    .is_some_and(|(req, rid)| *req == request && *rid == room_id)
+                {
+                    self.pending_date_jump = None;
+                    match result {
+                        Ok(event_id) => self.jump_to_event(room_id, event_id, None),
+                        Err(crate::matrix::DateJumpError::NotFound) => {
+                            self.show_toast("No messages on or after that date");
+                        }
+                        Err(crate::matrix::DateJumpError::Failed) => {
+                            self.show_toast("Could not look up that date");
+                        }
+                    }
+                }
+            }
         }
         // A menu about something that is gone closes.
         self.menu_follow();
@@ -4988,6 +5329,7 @@ impl App {
         // Before the first list there is nothing to compare with: no news then.
         let had_rooms = !self.rooms.is_empty();
         let mut risen = Vec::new();
+        let mut ended_calls = Vec::new();
         let mut old: std::collections::HashMap<String, Room> = self
             .rooms
             .drain(..)
@@ -5027,6 +5369,7 @@ impl App {
                         highlight: summary.mention,
                     });
                 }
+                let had_call = known.as_ref().is_some_and(|r| r.call_participants > 0);
                 let mut room = known.unwrap_or_else(|| Room::new(&summary.id, &summary.name, kind));
                 room.server_count = summary.server_notifications;
                 room.name = summary.name;
@@ -5041,6 +5384,10 @@ impl App {
                 room.direct = summary.direct;
                 room.muted = summary.muted;
                 room.encrypted = summary.encrypted;
+                room.call_participants = summary.call_participants;
+                if had_call && summary.call_participants == 0 {
+                    ended_calls.push(room.id.clone());
+                }
                 room
             })
             .collect();
@@ -5052,6 +5399,11 @@ impl App {
             if self.cancel_recording_in(room_id) {
                 self.show_toast("That room is gone: the recording was discarded");
             }
+        }
+        if self.ringing_call.as_ref().is_some_and(|ring| {
+            ended_calls.contains(&ring.room_id) || old.contains_key(&ring.room_id)
+        }) {
+            self.ringing_call = None;
         }
 
         // Held back for a moment: if the full notification (with sender and text)
@@ -5891,6 +6243,7 @@ impl App {
                     // The label of a field: the field is focused, its caret stays.
                     Some(HitId::InputLabel(target)) => self.click_input(target, None),
                     Some(HitId::Emoji(index)) => self.pick_emoji(index),
+                    Some(HitId::EmojiPackGlobal) => self.toggle_selected_emoji_pack_global(),
                     Some(HitId::Setting(index, delta)) => {
                         if let Some(Modal::Settings(menu)) = &mut self.modal
                             && let Some(setting) = Setting::ALL.get(index).copied()
@@ -6063,6 +6416,7 @@ impl App {
                     Some(HitId::PollVoteBtn(true)) => self.submit_poll_vote(),
                     Some(HitId::PollVoteBtn(false)) => self.modal = None,
                     Some(HitId::StickerRow(index)) => self.send_sticker_at(index),
+                    Some(HitId::StickerPackGlobal) => self.toggle_selected_sticker_pack_global(),
                     Some(HitId::DetailsFlip) => self.flip_details(),
                     Some(HitId::DetailsCopy) => self.copy_details(),
                     Some(HitId::DoctorCopy) => self.copy_doctor(),
@@ -8216,6 +8570,7 @@ mod tests {
             alias: None,
             direct: category == RoomCategory::Person,
             muted: false,
+            call_participants: 0,
         }
     }
 
@@ -12460,5 +12815,559 @@ mod tests {
         }
         assert!(app.setting_text(Setting::Theme).is_none());
         assert!(app.setting_text(Setting::Doctor).is_none());
+    }
+
+    #[test]
+    fn nudge_sync_sends_command_only_when_connected_and_logged_in() {
+        let mut app = App::demo();
+        // Demo (no worker): no-op.
+        app.nudge_sync();
+
+        let (handle, mut commands) = MatrixHandle::for_test();
+        app.connect_for_test(handle);
+        app.nudge_sync();
+        assert!(matches!(commands.try_recv(), Ok(MatrixCmd::NudgeSync)));
+
+        // Logged out: no-op.
+        app.on_matrix(MatrixEvent::NeedLogin { reason: None });
+        assert!(app.is_logged_out());
+        app.nudge_sync();
+        assert!(commands.try_recv().is_err());
+    }
+
+    #[test]
+    fn active_room_call_renders_sidebar_mark_timeline_banner_and_opens_link() {
+        let (handle, mut commands) = MatrixHandle::for_test();
+        let mut app = App::new(&Config::default(), PathBuf::new(), Some(handle));
+        app.on_matrix(MatrixEvent::LoggedIn {
+            user_id: "@alice:example.org".into(),
+        });
+        let mut s = summary("!call:example.org", "Standup", RoomCategory::Room, 0);
+        s.call_participants = 2;
+        app.on_matrix(MatrixEvent::Rooms(vec![s]));
+        app.on_matrix(MatrixEvent::Timeline {
+            room_id: "!call:example.org".into(),
+            generation: app.generation,
+            messages: vec![Message {
+                id: "m1".into(),
+                sender: "alice".into(),
+                body: "hello".into(),
+                day: "Today".into(),
+                time: "10:00".into(),
+                ..Message::default()
+            }],
+            reached_start: true,
+            detached: None,
+        });
+        while commands.try_recv().is_ok() {}
+
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        redraw(&mut app, &mut terminal);
+        let screen = screen_text(&terminal);
+        assert!(screen.contains("● call"), "{screen}");
+        assert!(screen.contains("call in progress · 2 people"), "{screen}");
+        assert!(screen.contains("Open call"), "{screen}");
+        let baseline_page = app.timeline.page;
+
+        // Clicking `Open call` sends OpenCallLink.
+        let open_rect = app
+            .hits
+            .rect_of(HitId::Do(Action::OpenCall))
+            .expect("Open call button hit");
+        app.on_event(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            open_rect.x + 1,
+            open_rect.y,
+        ));
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(MatrixCmd::OpenCallLink { ref room_id }) if room_id == "!call:example.org"
+        ));
+
+        // Pressing `V` in Timeline also triggers OpenCall.
+        app.set_focus(Pane::Timeline);
+        app.on_event(key(KeyCode::Char('V')));
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(MatrixCmd::OpenCallLink { ref room_id }) if room_id == "!call:example.org"
+        ));
+
+        // Verified matrix.to link emits OsRequest::Open; unsafe or error result shows safe toast.
+        app.on_matrix(MatrixEvent::CallLink {
+            room_id: "!call:example.org".into(),
+            result: Ok("https://matrix.to/#/!call:example.org".into()),
+        });
+        assert_eq!(
+            app.take_os_requests(),
+            vec![OsRequest::Open(
+                "https://matrix.to/#/!call:example.org".to_owned()
+            )]
+        );
+        app.on_matrix(MatrixEvent::CallLink {
+            room_id: "!call:example.org".into(),
+            result: Ok("javascript:alert(1)".into()),
+        });
+        assert!(app.take_os_requests().is_empty());
+        assert_eq!(
+            app.toast.as_ref().map(|(t, _)| t.as_str()),
+            Some("Could not open call link")
+        );
+
+        // When the call ends, timeline viewport gains back the 1 banner row.
+        let end_summary = summary("!call:example.org", "Standup", RoomCategory::Room, 0);
+        app.on_matrix(MatrixEvent::Rooms(vec![end_summary]));
+        redraw(&mut app, &mut terminal);
+        let screen_after = screen_text(&terminal);
+        assert!(!screen_after.contains("call in progress"));
+        assert_eq!(app.timeline.page, baseline_page + 1);
+    }
+
+    #[test]
+    fn ringing_call_notice_banner_decline_and_cross_device_stop() {
+        let (handle, mut commands) = MatrixHandle::for_test();
+        let mut app = App::new(&Config::default(), PathBuf::new(), Some(handle));
+        app.notify_mode = crate::notify::NotifyMode::Terminal;
+        app.window_focused = false;
+        app.on_matrix(MatrixEvent::LoggedIn {
+            user_id: "@alice:example.org".into(),
+        });
+        app.on_matrix(MatrixEvent::Rooms(vec![
+            summary("!a:example.org", "Alpha", RoomCategory::Room, 0),
+            summary("!b:example.org", "Beta", RoomCategory::Room, 0),
+        ]));
+        while commands.try_recv().is_ok() {}
+
+        let ring = crate::matrix::RingingCall {
+            room_id: "!b:example.org".into(),
+            room_name: "Beta".into(),
+            caller: "Bob".into(),
+            event_id: "$ring1:example.org".into(),
+        };
+        app.on_matrix(MatrixEvent::CallRinging(ring));
+        assert!(app.ringing_call.is_some());
+        let palette = crate::palette::Palette::open(app.palette_context());
+        assert!(palette.entries.iter().any(|e| {
+            e.target == crate::palette::Target::Action(Action::OpenCall)
+                && e.title == "Open call in browser"
+                && e.enabled
+        }));
+        assert!(palette.entries.iter().any(|e| {
+            e.target == crate::palette::Target::Action(Action::DeclineCall)
+                && e.title == "Decline call"
+                && e.enabled
+        }));
+
+        // Unfocused + notifications enabled + not DND -> emits OS/browser notice.
+        let (notices, ..) = app.take_notices();
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].room_id, "!b:example.org");
+        assert_eq!(notices[0].sender, "Bob");
+        assert_eq!(notices[0].body, "Incoming call");
+
+        // Open room is Alpha (`!a`), so cross-room ringing banner shows `in Beta`.
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        redraw(&mut app, &mut terminal);
+        let screen = screen_text(&terminal);
+        assert!(
+            screen.contains("Incoming call from Bob in Beta"),
+            "{screen}"
+        );
+        assert!(app.hits.rect_of(HitId::Do(Action::OpenCall)).is_some());
+        let decline_rect = app
+            .hits
+            .rect_of(HitId::Do(Action::DeclineCall))
+            .expect("Decline hit");
+
+        // Clicking Decline clears ringing optimistically and sends MatrixCmd::DeclineCall.
+        app.on_event(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            decline_rect.x + 1,
+            decline_rect.y,
+        ));
+        assert!(app.ringing_call.is_none());
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(MatrixCmd::DeclineCall {
+                ref room_id,
+                ref event_id,
+            }) if room_id == "!b:example.org" && event_id == "$ring1:example.org"
+        ));
+        app.on_matrix(MatrixEvent::CallDeclineResult {
+            room_id: "!b:example.org".into(),
+            event_id: "$ring1:example.org".into(),
+            result: Ok(()),
+        });
+        assert_eq!(
+            app.toast.as_ref().map(|(t, _)| t.as_str()),
+            Some("Call declined")
+        );
+
+        // Focused window suppresses OS notice; CallStoppedRinging clears ringing from another device.
+        app.window_focused = true;
+        app.on_matrix(MatrixEvent::CallRinging(crate::matrix::RingingCall {
+            room_id: "!a:example.org".into(),
+            room_name: "Alpha".into(),
+            caller: "Carol".into(),
+            event_id: "$ring2:example.org".into(),
+        }));
+        assert!(app.take_notices().0.is_empty());
+        redraw(&mut app, &mut terminal);
+        let same_room_screen = screen_text(&terminal);
+        assert!(
+            same_room_screen.contains("Incoming call from Carol"),
+            "{same_room_screen}"
+        );
+        assert!(
+            !same_room_screen.contains("Incoming call from Carol in Alpha"),
+            "{same_room_screen}"
+        );
+        app.on_matrix(MatrixEvent::CallStoppedRinging {
+            room_id: "!a:example.org".into(),
+            event_id: "$ring2:example.org".into(),
+        });
+        assert!(app.ringing_call.is_none());
+
+        // Focused with chat closed (room list on phone) shows a toast; OpenCall stops ringing.
+        app.chat_closed = true;
+        app.on_matrix(MatrixEvent::CallRinging(crate::matrix::RingingCall {
+            room_id: "!b:example.org".into(),
+            room_name: "Beta".into(),
+            caller: "Dave".into(),
+            event_id: "$ring2b:example.org".into(),
+        }));
+        assert_eq!(
+            app.toast.as_ref().map(|(t, _)| t.as_str()),
+            Some("Incoming call from Dave in Beta")
+        );
+        app.perform(Action::OpenCall);
+        assert!(app.ringing_call.is_none());
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(MatrixCmd::OpenCallLink { ref room_id }) if room_id == "!b:example.org"
+        ));
+        app.chat_closed = false;
+
+        // Logout / account reset also clears ringing_call.
+        app.on_matrix(MatrixEvent::CallRinging(crate::matrix::RingingCall {
+            room_id: "!a:example.org".into(),
+            room_name: "Alpha".into(),
+            caller: "Carol".into(),
+            event_id: "$ring3:example.org".into(),
+        }));
+        assert!(app.ringing_call.is_some());
+        app.reset_session();
+        assert!(app.ringing_call.is_none());
+    }
+
+    #[test]
+    fn narrow_phone_call_banners_keep_buttons_clickable_and_viewport_aligned() {
+        for width in [36u16, 40u16] {
+            let mut app = App::demo();
+            app.set_platform(crate::platform::Platform::Browser);
+            app.set_focus(Pane::Composer);
+            app.rooms[0].call_participants = 2;
+
+            let mut terminal = Terminal::new(TestBackend::new(width, 28)).unwrap();
+            redraw(&mut app, &mut terminal);
+            let active_screen = screen_text(&terminal);
+            assert!(
+                active_screen.contains("Open call"),
+                "width={width}: {active_screen}"
+            );
+            let open_rect = app
+                .hits
+                .rect_of(HitId::Do(Action::OpenCall))
+                .expect("Open call clickable on phone");
+            assert!(open_rect.width >= 9, "{open_rect:?}");
+
+            app.ringing_call = Some(crate::matrix::RingingCall {
+                room_id: "!other:example.org".into(),
+                room_name: "Very Long Room Name".into(),
+                caller: "Alice Longname".into(),
+                event_id: "$ev:example.org".into(),
+            });
+            redraw(&mut app, &mut terminal);
+            let ring_screen = screen_text(&terminal);
+            assert!(
+                ring_screen.contains("Open call"),
+                "width={width}: {ring_screen}"
+            );
+            assert!(
+                ring_screen.contains("Decline"),
+                "width={width}: {ring_screen}"
+            );
+            let ring_open = app
+                .hits
+                .rect_of(HitId::Do(Action::OpenCall))
+                .expect("Open call clickable when ringing on phone");
+            let ring_decline = app
+                .hits
+                .rect_of(HitId::Do(Action::DeclineCall))
+                .expect("Decline clickable when ringing on phone");
+            assert!(ring_open.right() <= width, "{ring_open:?}");
+            assert!(ring_decline.right() <= width, "{ring_decline:?}");
+            assert_eq!(app.timeline.scroll, 0);
+            let banner_y = ring_open.y;
+            app.on_event(mouse(MouseEventKind::ScrollUp, 4, banner_y + 2));
+            assert!(app.timeline.scroll > 0);
+        }
+    }
+
+    #[test]
+    fn previous_room_tracks_history_skips_left_reopens_closed_and_redacts_debug() {
+        let mut app = App::demo();
+        app.rooms = vec![
+            Room::new("!alpha:example.org", "Alpha", RoomKind::Room),
+            Room::new("!beta:example.org", "Beta", RoomKind::Room),
+            Room::new("!gamma:example.org", "Gamma", RoomKind::Room),
+        ];
+        app.active = 0;
+
+        // No previous room yet -> plain toast.
+        app.perform(Action::LastRoom);
+        assert_eq!(
+            app.toast.as_ref().map(|(t, _)| t.as_str()),
+            Some("No previous room")
+        );
+        assert_eq!(app.open_index(), Some(0));
+
+        // A -> B -> LastRoom -> A -> LastRoom -> B.
+        app.show_room(1);
+        assert_eq!(app.open_index(), Some(1));
+        app.perform(Action::LastRoom);
+        assert_eq!(app.open_index(), Some(0));
+        // Also via Alt-P keybinding.
+        app.on_event(InputEvent::Key(KeyEvent::new(
+            KeyCode::Char('p'),
+            KeyModifiers::ALT,
+        )));
+        assert_eq!(app.open_index(), Some(1));
+
+        // Debug redacts all room IDs in history.
+        let dbg = format!("{app:?}");
+        assert!(dbg.contains("room_history: 2"), "{dbg}");
+        assert!(!dbg.contains("!alpha:example.org"), "{dbg}");
+        assert!(!dbg.contains("!beta:example.org"), "{dbg}");
+
+        // A -> B -> C, then B removed (left) -> LastRoom skips B and opens A.
+        app.show_room(2);
+        assert_eq!(app.open_index(), Some(2));
+        app.rooms.remove(1);
+        // `active` shifted from 2 to 1 after removing index 1.
+        app.active = 1;
+        app.perform(Action::LastRoom);
+        assert_eq!(
+            app.room().map(|r| r.id.as_str()),
+            Some("!alpha:example.org")
+        );
+
+        // close_chat -> LastRoom reopens the closed room.
+        app.perform(Action::CloseChat);
+        assert!(app.chat_closed);
+        assert_eq!(app.open_index(), None);
+        app.perform(Action::LastRoom);
+        assert!(!app.chat_closed);
+        assert_eq!(
+            app.room().map(|r| r.id.as_str()),
+            Some("!alpha:example.org")
+        );
+
+        // reset_session clears room history.
+        app.reset_session();
+        assert!(app.room_history.is_empty());
+        assert_eq!(app.last_room_index(), None);
+    }
+
+    #[test]
+    fn previous_room_bounded_at_32_and_palette_reflects_has_last_room() {
+        let mut app = App::demo();
+        assert!(!app.palette_context().has_last_room);
+        for i in 0..40 {
+            app.record_room_history(format!("!r{i}:example.org"));
+        }
+        assert_eq!(app.room_history.len(), 32);
+        assert_eq!(
+            app.room_history.first().map(String::as_str),
+            Some("!r8:example.org")
+        );
+        assert_eq!(
+            app.room_history.last().map(String::as_str),
+            Some("!r39:example.org")
+        );
+
+        // Palette entry disabled when no previous room, enabled once one exists.
+        let pal_none = crate::palette::Palette::open(app.palette_context());
+        let entry_none = pal_none
+            .entries
+            .iter()
+            .find(|e| e.target == crate::palette::Target::Action(Action::LastRoom))
+            .expect("LastRoom in palette");
+        assert!(!entry_none.enabled);
+
+        app.show_room(1);
+        let pal_some = crate::palette::Palette::open(app.palette_context());
+        let entry_some = pal_some
+            .entries
+            .iter()
+            .find(|e| e.target == crate::palette::Target::Action(Action::LastRoom))
+            .expect("LastRoom in palette");
+        assert!(entry_some.enabled);
+        assert_eq!(entry_some.hint.as_deref(), Some("Alt-P"));
+    }
+
+    #[test]
+    fn jump_to_date_action_and_date_event_handling() {
+        let (handle, mut commands) = MatrixHandle::for_test();
+        let mut app = App::new(&Config::default(), std::path::PathBuf::new(), Some(handle));
+        app.on_matrix(MatrixEvent::LoggedIn {
+            user_id: "@me:example.org".into(),
+        });
+        app.on_matrix(MatrixEvent::Rooms(vec![
+            RoomSummary {
+                id: "!a:example.org".into(),
+                name: "Alpha".into(),
+                category: crate::matrix::RoomCategory::Room,
+                notifications: 0,
+                server_notifications: 0,
+                mention: false,
+                unread: false,
+                marked_unread: false,
+                preview: None,
+                avatar: None,
+                alias: None,
+                direct: false,
+                muted: false,
+                encrypted: false,
+                call_participants: 0,
+            },
+            RoomSummary {
+                id: "!inv:example.org".into(),
+                name: "Invite".into(),
+                category: crate::matrix::RoomCategory::Invite,
+                notifications: 0,
+                server_notifications: 0,
+                mention: false,
+                unread: false,
+                marked_unread: false,
+                preview: None,
+                avatar: None,
+                alias: None,
+                direct: false,
+                muted: false,
+                encrypted: false,
+                call_participants: 0,
+            },
+        ]));
+        app.on_matrix(MatrixEvent::Timeline {
+            room_id: "!a:example.org".into(),
+            generation: app.generation,
+            messages: vec![Message {
+                id: "m1".into(),
+                item: Some(ItemRef::Event("$ev1:example.org".into())),
+                sender: "Alice".into(),
+                body: "hello".into(),
+                ..Message::default()
+            }],
+            reached_start: true,
+            detached: None,
+        });
+        while commands.try_recv().is_ok() {}
+
+        // Refuses while editing.
+        app.compose_mode = ComposeMode::Edit(0);
+        app.perform(Action::JumpToDate);
+        assert_eq!(
+            app.toast.as_ref().map(|(t, _)| t.as_str()),
+            Some("Finish or cancel the edit first")
+        );
+        app.compose_mode = ComposeMode::Normal;
+
+        // Refuses in an invite room (not joined).
+        app.show_room(1);
+        app.perform(Action::JumpToDate);
+        assert_ne!(app.composer.text(), "/goto ");
+        app.show_room(0);
+        while commands.try_recv().is_ok() {}
+
+        // Stashes non-empty non-slash draft + marks, sets `/goto `, Esc restores draft + marks.
+        app.composer.set_text("hello Bob");
+        app.complete.marks =
+            vec![crate::complete::MentionMark::user("Bob", "@bob:example.org").with_at(Some(6))];
+        app.set_focus(Pane::Timeline);
+        app.perform(Action::JumpToDate);
+        assert_eq!(app.focus, Pane::Composer);
+        assert_eq!(app.composer.text(), "/goto ");
+        assert!(app.complete.marks.is_empty());
+
+        app.perform(Action::Back);
+        assert_eq!(app.composer.text(), "hello Bob");
+        assert_eq!(app.complete.marks.len(), 1);
+
+        // Palette lists JumpToDate even unbound.
+        let pal = crate::palette::Palette::open(app.palette_context());
+        let jump_entry = pal
+            .entries
+            .iter()
+            .find(|e| e.target == crate::palette::Target::Action(Action::JumpToDate))
+            .expect("JumpToDate in palette");
+        assert!(jump_entry.enabled);
+        assert_eq!(jump_entry.title, "Jump to date");
+        assert_eq!(jump_entry.hint, None);
+
+        // Submit `/goto 2024-01-15`: sends EventByTimestamp, clears composer, restores draft.
+        app.perform(Action::JumpToDate);
+        app.composer.set_text("/goto 2024-01-15");
+        app.perform(Action::Send);
+        assert_eq!(app.composer.text(), "hello Bob");
+        assert_eq!(app.complete.marks.len(), 1);
+        let (req_id, sent_room) = match commands.try_recv() {
+            Ok(MatrixCmd::EventByTimestamp {
+                request, room_id, ..
+            }) => (request, room_id),
+            other => panic!("expected EventByTimestamp, got {other:?}"),
+        };
+        assert_eq!(sent_room, "!a:example.org");
+        assert!(format!("{app:?}").contains("pending_date_jump: true"));
+
+        // Stale request is ignored.
+        app.on_matrix(MatrixEvent::DateEvent {
+            request: req_id + 99,
+            room_id: "!a:example.org".into(),
+            result: Err(crate::matrix::DateJumpError::NotFound),
+        });
+        assert!(app.pending_date_jump.is_some());
+
+        // Ok(event_id) jumps to the event (selects loaded event or sends OpenEvent).
+        app.on_matrix(MatrixEvent::DateEvent {
+            request: req_id,
+            room_id: "!a:example.org".into(),
+            result: Ok("$ev1:example.org".into()),
+        });
+        assert!(app.pending_date_jump.is_none());
+        assert_eq!(app.focus, Pane::Timeline);
+        assert_eq!(app.timeline.selected, Some(0));
+
+        // NotFound and Failed toasts.
+        app.pending_date_jump = Some((500, "!a:example.org".into()));
+        app.on_matrix(MatrixEvent::DateEvent {
+            request: 500,
+            room_id: "!a:example.org".into(),
+            result: Err(crate::matrix::DateJumpError::NotFound),
+        });
+        assert_eq!(
+            app.toast.as_ref().map(|(t, _)| t.as_str()),
+            Some("No messages on or after that date")
+        );
+
+        app.pending_date_jump = Some((501, "!a:example.org".into()));
+        app.on_matrix(MatrixEvent::DateEvent {
+            request: 501,
+            room_id: "!a:example.org".into(),
+            result: Err(crate::matrix::DateJumpError::Failed),
+        });
+        assert_eq!(
+            app.toast.as_ref().map(|(t, _)| t.as_str()),
+            Some("Could not look up that date")
+        );
     }
 }

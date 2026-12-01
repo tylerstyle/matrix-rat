@@ -16,14 +16,15 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, area: Rect, picker: &mut St
     let Some(rect) = centered(area, 64, list_rows + 6) else {
         return;
     };
-    let inner = popup(
-        frame,
-        app,
-        area,
-        rect,
-        "Stickers",
-        "Enter send · ↑↓ select · Esc close",
-    );
+    let global_enabled = picker
+        .selected_global_target()
+        .map(|(_, _, enabled)| enabled);
+    let footer = if global_enabled.is_some() {
+        "Enter send · ↑↓ select · Tab all rooms · Esc close"
+    } else {
+        "Enter send · ↑↓ select · Esc close"
+    };
+    let inner = popup(frame, app, area, rect, "Stickers", footer);
     let theme = app.theme.clone();
     let filter_row = row(inner, 0);
     let (cursor, filter_rect) = field(
@@ -52,13 +53,56 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, area: Rect, picker: &mut St
     } else {
         format!("{} of {} matching", picker.filtered.len(), picker.all.len())
     };
-    frame.render_widget(
-        Line::from(Span::styled(
-            truncate(&count_line, inner.width as usize),
-            theme.style(Role::Muted),
-        )),
-        row(inner, 1),
-    );
+    let r1 = row(inner, 1);
+    let total_w = r1.width as usize;
+    let toggle = global_enabled.and_then(|enabled| {
+        let long = if enabled {
+            "● Used in all rooms"
+        } else {
+            "○ Use this pack in all rooms"
+        };
+        let short = if enabled {
+            "● All rooms"
+        } else {
+            "○ All rooms"
+        };
+        if width(&count_line) + 2 + width(long) <= total_w {
+            Some((long, enabled))
+        } else if total_w >= width(short) + 2 {
+            Some((short, enabled))
+        } else {
+            None
+        }
+    });
+    if let Some((toggle, enabled)) = toggle {
+        let toggle_w = width(toggle);
+        let count_w = total_w.saturating_sub(toggle_w + 1);
+        let count_shown = truncate(&count_line, count_w);
+        let pad = total_w.saturating_sub(width(&count_shown) + toggle_w);
+        let toggle_role = if enabled {
+            Role::StatusOk
+        } else {
+            Role::StatusKey
+        };
+        frame.render_widget(
+            Line::from(vec![
+                Span::styled(count_shown, theme.style(Role::Muted)),
+                Span::raw(" ".repeat(pad)),
+                Span::styled(toggle, theme.style(toggle_role)),
+            ]),
+            r1,
+        );
+        let toggle_rect = Rect::new(r1.right() - toggle_w as u16, r1.y, toggle_w as u16, 1);
+        app.hits.add(toggle_rect, HitId::StickerPackGlobal);
+    } else {
+        frame.render_widget(
+            Line::from(Span::styled(
+                truncate(&count_line, total_w),
+                theme.style(Role::Muted),
+            )),
+            r1,
+        );
+    }
 
     let list_y = 2u16;
     let rows = inner.height.saturating_sub(list_y) as usize;

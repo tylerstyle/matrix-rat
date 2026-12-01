@@ -972,6 +972,7 @@ mod tests {
                             media: media.clone(),
                             size: image.size,
                             full: true,
+                            max_pixels: None,
                         });
                     }
                     MatrixEvent::Image {
@@ -1129,6 +1130,7 @@ mod tests {
                             media: media.clone(),
                             size: image.size,
                             full: true,
+                            max_pixels: None,
                         });
                     }
                     MatrixEvent::Image {

@@ -179,6 +179,10 @@ pub enum HitId {
     PollVoteBtn(bool),
     /// A row of the sticker picker (index into its filtered list); clicking sends it.
     StickerRow(usize),
+    /// "Use this pack in all rooms" toggle in the sticker picker.
+    StickerPackGlobal,
+    /// "all rooms" toggle pill in the emoji picker.
+    EmojiPackGlobal,
     /// "View source" / "Back to details" in the message details popup.
     DetailsFlip,
     /// "Copy event ID" / "Copy JSON" in the message details popup.

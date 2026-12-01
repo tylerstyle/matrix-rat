@@ -747,6 +747,7 @@ mod tests {
             alias: None,
             direct: false,
             muted: false,
+            call_participants: 0,
         }
     }
 

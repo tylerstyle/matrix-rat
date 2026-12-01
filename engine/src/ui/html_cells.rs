@@ -445,6 +445,7 @@ fn message_details_and_the_source() {
             )),
             edited_at: None,
             cut: false,
+            reactions: Vec::new(),
         })));
         assert!(matches!(details.source, SourceState::Ready(_)));
         draw_and_check(&mut app, "the message details");
@@ -813,6 +814,7 @@ fn the_sticker_picker() {
                     sticker("sad", "</div> &lt;sad&gt;", "<b>pack</b>"),
                     sticker("happy", "<!-- happy -->", "<?pack?>"),
                 ],
+                ..EmotePack::default()
             }],
         },
     });

@@ -97,6 +97,7 @@ impl App {
             mouse: self.mouse,
             esc_closes_chat: self.esc_closes_chat,
             phone_enter: self.phone_enter,
+            text_size: self.text_size,
             rooms_bar: self.rooms_bar,
             typing_notices: self.typing_notices,
             read_receipts: self.read_receipts,
@@ -152,6 +153,9 @@ impl App {
             selection,
             target: self.manage_target(),
             update_offer: self.update_banner == crate::app::UpdateBanner::Offer,
+            can_open_call: self.can_open_call(),
+            ringing_call: self.ringing_call.is_some(),
+            has_last_room: self.last_room_index().is_some(),
             keymap: self.keymap.clone(),
         }
     }
@@ -362,9 +366,11 @@ impl App {
                     )));
                 }
             }
-            Setting::Theme | Setting::ThemeDark | Setting::ThemeLight | Setting::SidebarWidth => {
-                self.change_setting(setting, 1)
-            }
+            Setting::Theme
+            | Setting::ThemeDark
+            | Setting::ThemeLight
+            | Setting::SidebarWidth
+            | Setting::TextSize => self.change_setting(setting, 1),
         }
     }
 }

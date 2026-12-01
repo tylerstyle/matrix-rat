@@ -1131,6 +1131,7 @@ mod tests {
                 pack_name: "Mine".into(),
             }],
             stickers: Vec::new(),
+            ..EmotePack::default()
         }
     }
 

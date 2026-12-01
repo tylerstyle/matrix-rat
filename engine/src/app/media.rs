@@ -26,6 +26,21 @@ impl App {
         self.dirty = true;
     }
 
+    /// Outcome of a browser `createImageBitmap` decode (`OsRequest::DecodeImage`).
+    pub fn on_browser_image_decoded(&mut self, id: u64, result: Result<(u32, u32), String>) {
+        if self.images.on_browser_image_decoded(id, result) {
+            self.dirty = true;
+        }
+    }
+
+    /// Sampled RGBA pixels returned by the browser shell for half-block rendering
+    /// (`OsRequest::SampleBitmapRgba`). An empty or zero-sized buffer marks failure.
+    pub fn on_browser_image_rgba(&mut self, id: u64, width: u32, height: u32, rgba: Vec<u8>) {
+        if self.images.on_browser_image_rgba(id, width, height, rgba) {
+            self.dirty = true;
+        }
+    }
+
     /// Hands any pending room picture and custom emoji picture requests to the worker
     /// immediately.
     pub(super) fn send_avatar_requests(&mut self) {
@@ -45,6 +60,7 @@ impl App {
                 media: request.media,
                 size: request.size,
                 full: request.full,
+                max_pixels: request.max_pixels,
             });
         }
         self.send_avatar_requests();
@@ -1183,6 +1199,7 @@ mod tests {
                 alias: None,
                 direct: false,
                 muted: false,
+                call_participants: 0,
             })
             .collect();
         app.on_matrix(MatrixEvent::Rooms(rooms));
@@ -1605,14 +1622,14 @@ mod tests {
             (app, terminal, commands)
         };
 
-        // 1. Browser: encrypted 12 MP PNG without thumbnail (cannot DCT-scale) skips
-        //    download immediately, shows "too large to show here" inline and in the
-        //    viewer, and Save still works.
+        // 1. Browser: encrypted >50 MP PNG without thumbnail exceeds `DecodeLimits::BROWSER_BITMAP`
+        //    and skips download immediately, showing "too large to show here" inline and
+        //    in the viewer, while Save still works.
         let huge = make_encrypted(
             "mxc://example.org/huge",
             "screenshot.png",
             Some("image/png"),
-            Some((4032, 3024)),
+            Some((8000, 8000)),
             false,
         );
         let (mut app, mut terminal, mut commands) = app_on_platform(
@@ -1680,14 +1697,21 @@ mod tests {
         assert!(screen(&terminal).contains("mega.jpg — too large to show here"));
 
         // 3. Browser: cases that MUST still download (plain huge, encrypted 12 MP camera
-        //    JPEG without thumbnail via 1/8 DCT scaling, encrypted with sender thumb,
-        //    encrypted PNG within limit, encrypted with missing dimensions).
+        //    JPEG/PNG without thumbnail under BROWSER_BITMAP 50 MP, encrypted with sender
+        //    thumb, encrypted PNG within limit, encrypted with missing dimensions).
         let cases = vec![
             remote_image("mxc://example.org/plain-huge", Some((4032, 3024))),
             make_encrypted(
                 "mxc://example.org/enc-cam",
                 "phone-photo.jpg",
                 Some("image/jpeg"),
+                Some((4032, 3024)),
+                false,
+            ),
+            make_encrypted(
+                "mxc://example.org/enc-png-12mp",
+                "photo-12mp.png",
+                Some("image/png"),
                 Some((4032, 3024)),
                 false,
             ),

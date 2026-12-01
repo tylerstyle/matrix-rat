@@ -187,6 +187,50 @@ pub(crate) fn set_title(title: &str) {
     }
 }
 
+fn call_navigator_badge(method: &str, arg: Option<&JsValue>) {
+    let Some(window) = window() else {
+        return;
+    };
+    let navigator = window.navigator();
+    let Ok(Some(func)) =
+        Reflect::get(&navigator, &JsValue::from_str(method)).map(|v| v.dyn_into::<Function>().ok())
+    else {
+        return;
+    };
+    let result = match arg {
+        Some(arg) => func.call1(&navigator, arg),
+        None => func.call0(&navigator),
+    };
+    if let Ok(result) = result
+        && let Ok(promise) = result.dyn_into::<Promise>()
+    {
+        wasm_bindgen_futures::spawn_local(async move {
+            let _ = JsFuture::from(promise).await;
+        });
+    }
+}
+
+/// Updates the installed app's badge (`navigator.setAppBadge(count)`), silently ignoring
+/// browsers without the Badging API or rejected promises.
+pub(crate) fn set_app_badge(count: u32) {
+    call_navigator_badge("setAppBadge", Some(&JsValue::from(count)));
+}
+
+/// Clears the installed app's badge (`navigator.clearAppBadge()`), silently ignoring
+/// browsers without the Badging API or rejected promises.
+pub(crate) fn clear_app_badge() {
+    call_navigator_badge("clearAppBadge", None);
+}
+
+/// Monotonic millisecond timestamp from `performance.now()` (falling back to `Date.now()`).
+pub(crate) fn now_ms() -> f64 {
+    window()
+        .and_then(|w| w.performance())
+        .map(|p| p.now())
+        .filter(|t| t.is_finite() && *t >= 0.0)
+        .unwrap_or_else(js_sys::Date::now)
+}
+
 /// Whether the page runs inside a frame of another page. A `<meta>` content security
 /// policy cannot forbid that (no `frame-ancestors`), and GitHub Pages sends no header
 /// that would, so the page refuses to start in one (no clickjacking of its buttons). No
@@ -382,6 +426,60 @@ pub(crate) fn device_pixel_ratio() -> f64 {
         .map(|w| w.device_pixel_ratio())
         .filter(|dpr| dpr.is_finite() && *dpr > 0.0)
         .unwrap_or(1.0)
+}
+
+/// Current `#term` (or window inner) CSS pixel size `(width, height)`.
+pub(crate) fn viewport_css_px() -> (f64, f64) {
+    if let Some(term) = element("term") {
+        let rect = term.get_bounding_client_rect();
+        let (w, h) = (rect.width(), rect.height());
+        if w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0 {
+            return (w, h);
+        }
+    }
+    if let Some(win) = window() {
+        let w = win
+            .inner_width()
+            .ok()
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+        let h = win
+            .inner_height()
+            .ok()
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+        if w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0 {
+            return (w, h);
+        }
+    }
+    (800.0, 600.0)
+}
+
+/// Toggles the `.mr-viewer-open` class on `#term` so browser pinch-zoom stays enabled
+/// on the picture viewer while `#term` uses `touch-action: none` over the chat.
+pub(crate) fn set_viewer_open(open: bool) {
+    let Some(term) = element("term") else {
+        return;
+    };
+    let classes = term.class_list();
+    if open {
+        let _ = classes.add_1("mr-viewer-open");
+    } else {
+        let _ = classes.remove_1("mr-viewer-open");
+    }
+}
+
+/// Sets `--mr-font-size` on `:root` (`10px`..`24px`) so ratzilla measures and draws
+/// the grid at the configured text size.
+pub(crate) fn apply_text_size(px: u8) {
+    if let Some(root) = document()
+        .and_then(|document| document.document_element())
+        .and_then(|element| element.dyn_into::<HtmlElement>().ok())
+    {
+        let _ = root
+            .style()
+            .set_property("--mr-font-size", &format!("{px}px"));
+    }
 }
 
 /// Media query watching for a change away from `dpr` (e.g. moving a window between

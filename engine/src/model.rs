@@ -1259,6 +1259,8 @@ pub struct Room {
     pub power: RoomPower,
     /// Event IDs listed in `m.room.pinned_events` (server order).
     pub pinned_ids: Vec<String>,
+    /// Number of unique participants currently in an active room call (`m.call.member`).
+    pub call_participants: usize,
 }
 
 /// Hand-written: which room, its name, its messages and the draft stay out of logs.
@@ -1277,6 +1279,7 @@ impl fmt::Debug for Room {
             .field("encrypted", &self.encrypted)
             .field("power", &self.power)
             .field("pinned", &self.pinned_ids.len())
+            .field("call_participants", &self.call_participants)
             .finish_non_exhaustive()
     }
 }
@@ -1487,6 +1490,7 @@ fn room(name: &str, kind: RoomKind, unread: u32, messages: Vec<Message>) -> Room
         encrypted: true,
         power: RoomPower::default(),
         pinned_ids: Vec::new(),
+        call_participants: 0,
     }
 }
 
@@ -1934,6 +1938,7 @@ mod tests {
             encrypted: true,
             power: RoomPower::default(),
             pinned_ids: vec!["$event:example.org".into()],
+            call_participants: 0,
         };
         for text in [format!("{message:?}"), format!("{room:?}")] {
             for private in ["example.org", "secret", "Secret", "Alice", "Bob"] {

@@ -76,6 +76,7 @@ fn snapshot_of(event: &MatrixEvent) -> Option<Snapshot<'_>> {
         | MatrixEvent::ActionFailed(_)
         | MatrixEvent::Error(_)
         | MatrixEvent::Image { .. }
+        | MatrixEvent::ImageBytes { .. }
         | MatrixEvent::Security(_)
         | MatrixEvent::Verification(_)
         | MatrixEvent::CrossSigningSetUp(_)
@@ -116,10 +117,16 @@ fn snapshot_of(event: &MatrixEvent) -> Option<Snapshot<'_>> {
         | MatrixEvent::DirectoryResults(_)
         | MatrixEvent::DirectoryError { .. }
         | MatrixEvent::EmotePacks { .. }
+        | MatrixEvent::ImagePackGlobalResult { .. }
         | MatrixEvent::Threads(_)
         | MatrixEvent::ThreadsFailed { .. }
         | MatrixEvent::DoctorStoreSizes { .. }
         | MatrixEvent::DoctorMediaMetrics { .. }
+        | MatrixEvent::CallRinging(_)
+        | MatrixEvent::CallStoppedRinging { .. }
+        | MatrixEvent::CallDeclineResult { .. }
+        | MatrixEvent::CallLink { .. }
+        | MatrixEvent::DateEvent { .. }
         | MatrixEvent::Agent(_)
         | MatrixEvent::Collect(_) => None,
     }
@@ -269,6 +276,7 @@ mod tests {
             direct: false,
             muted: false,
             encrypted: true,
+            call_participants: 0,
         };
         MatrixEvent::Rooms((0..count).map(summary).collect())
     }

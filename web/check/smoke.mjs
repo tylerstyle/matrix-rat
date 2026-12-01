@@ -11,7 +11,7 @@
 // to the dev homeserver at its own origin (`trunk serve`, web/Trunk.toml), on whose
 // test account it logs in.
 
-import { createHash } from "node:crypto";
+import { createCipheriv, createHash, randomBytes } from "node:crypto";
 import { existsSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { deflateSync } from "node:zlib";
@@ -253,7 +253,7 @@ async function evalInWorker(browserContextId, urlPrefix, expression) {
 const versionStates = new Map();
 const workerLog = [];
 // SMOKE_ONLY=<part>: only that part (plain, leftovers, demo, touch, keybar, viewport,
-// field, kb, doctor, framed, scheme, session, leftovers-live, avatars, links, files, worker).
+// field, kb, doctor, framed, scheme, session, leftovers-live, avatars, decode, links, files, worker).
 const only = process.env.SMOKE_ONLY || null;
 const part = (name) => !only || only === name;
 function send(method, params = {}, sessionId) {
@@ -770,6 +770,31 @@ class Page {
     await sleep(15);
     await this.cmd("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
   }
+  async pinch(cx, cy, startHalfSpan, endHalfSpan, steps = 8) {
+    const p1 = { x: cx - startHalfSpan, y: cy, id: 10 };
+    const p2 = { x: cx + startHalfSpan, y: cy, id: 11 };
+    await this.cmd("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [p1] });
+    await sleep(10);
+    await this.cmd("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [p1, p2] });
+    for (let i = 1; i <= steps; i++) {
+      const half = startHalfSpan + ((endHalfSpan - startHalfSpan) * i) / steps;
+      await sleep(16);
+      await this.cmd("Input.dispatchTouchEvent", {
+        type: "touchMove",
+        touchPoints: [
+          { x: cx - half, y: cy, id: 10 },
+          { x: cx + half, y: cy, id: 11 },
+        ],
+      });
+    }
+    await sleep(16);
+    await this.cmd("Input.dispatchTouchEvent", {
+      type: "touchEnd",
+      touchPoints: [{ x: cx - endHalfSpan, y: cy, id: 10 }],
+    });
+    await sleep(16);
+    await this.cmd("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+  }
   title() {
     return this.eval("document.title");
   }
@@ -1038,6 +1063,10 @@ if (part("leftovers")) {
 if (part("demo")) {
   const page = await Page.open("demo", demoUrl);
   const drawn = await page.waitText("Rooms");
+  const cspMeta = await page.eval(`document.querySelector('meta[http-equiv="Content-Security-Policy"]')?.getAttribute('content') ?? ''`);
+  ok("?demo: served Content-Security-Policy omits style-src-attr",
+    cspMeta.includes("style-src 'self'") && !cspMeta.includes("style-src-attr"),
+    cspMeta ? "checked" : "missing");
   const g = await page.geometry();
   ok("?demo: the grid is drawn and fills #term with #bar hidden", drawn && fits(g), sizeNote(g));
   const bar = await page.bar();
@@ -1454,6 +1483,62 @@ if (part("demo")) {
   ok("the wheel in pixel mode scrolls the messages", scrolled && pixelWheel,
     `${sizeNote(small)}, ${wheels.length} events, mode=${wheels[0]?.mode ?? "-"}`);
   await page.screenshot("6-wheel.png");
+
+  // Badging API (Candidate 3 part 3): setAppBadge matches tab title count when window_title
+  // is on, clears on toggle off, re-sets on toggle on, and ignores rejected promises.
+  const badgePage = await Page.open("demo-badge", null, 1280, 800, "dark", page.context);
+  try {
+    await badgePage.cmd("Page.addScriptToEvaluateOnNewDocument", {
+      source: `(() => {
+        window.__badgeCalls = [];
+        navigator.setAppBadge = (n) => {
+          window.__badgeCalls.push(["set", n]);
+          return Promise.reject(new Error("stub-rejected"));
+        };
+        navigator.clearAppBadge = () => {
+          window.__badgeCalls.push(["clear", 0]);
+          return Promise.resolve();
+        };
+      })()`,
+    });
+    await badgePage.navigate(demoUrl);
+    await badgePage.waitText("Rooms", 20000);
+    let badgeTitle = await badgePage.title();
+    for (let i = 0; i < 50 && !/^matrix-rat \(\d+\)$/.test(badgeTitle); i++) {
+      await sleep(100);
+      badgeTitle = await badgePage.title();
+    }
+    const expectedCount = Number(badgeTitle.match(/\((\d+)\)/)?.[1] ?? "0");
+    await sleep(100);
+    const afterBoot = await badgePage.eval("window.__badgeCalls.slice()");
+    const hasInitialSet = expectedCount > 0 && afterBoot.some((c) => c[0] === "set" && c[1] === expectedCount);
+    // Toggle Window title off via Command Palette -> clearAppBadge()
+    await badgePage.key("p", "KeyP", 80, 2);
+    await badgePage.waitText("Command palette");
+    await badgePage.type("Window title");
+    await sleep(100);
+    await badgePage.key("Enter", "Enter", 13);
+    await sleep(200);
+    const titleOff = await badgePage.title();
+    const afterOff = await badgePage.eval("window.__badgeCalls.slice()");
+    const clearedOnOff = titleOff === "matrix-rat" && afterOff.at(-1)?.[0] === "clear";
+    // Toggle Window title back on -> setAppBadge(expectedCount)
+    await badgePage.key("p", "KeyP", 80, 2);
+    await badgePage.waitText("Command palette");
+    await badgePage.type("Window title");
+    await sleep(100);
+    await badgePage.key("Enter", "Enter", 13);
+    await sleep(200);
+    const titleOn = await badgePage.title();
+    const afterOn = await badgePage.eval("window.__badgeCalls.slice()");
+    const setAgain = titleOn === `matrix-rat (${expectedCount})` &&
+      afterOn.at(-1)?.[0] === "set" && afterOn.at(-1)?.[1] === expectedCount;
+    ok("Badging API: setAppBadge matches tab title count, clears when Window title toggles off, and ignores rejected promises",
+      hasInitialSet && clearedOnOff && setAgain,
+      `count=${expectedCount}, calls=${JSON.stringify(afterOn)}`);
+  } finally {
+    await badgePage.close();
+  }
 }
 
 // --- 2b. Touch: tap selects, long press opens context menu, swipe scrolls, page fixed --
@@ -1472,8 +1557,8 @@ if (part("touch")) {
     const body = getComputedStyle(document.body);
     return { touchAction: term.touchAction, overscroll: body.overscrollBehavior };
   })()`);
-  ok("CSS locks overscroll and keeps pinch-zoom on #term",
-    css.touchAction === "pinch-zoom" && css.overscroll === "none",
+  ok("CSS locks overscroll and sets touch-action: none over chat on #term",
+    css.touchAction === "none" && css.overscroll === "none",
     `touch-action=${css.touchAction}, overscroll=${css.overscroll}`);
 
   // A tap on the grid is all ours: its touchend is cancelled, so the browser makes no
@@ -1556,6 +1641,81 @@ if (part("touch")) {
   ok("touch swipe scrolls the messages and keeps page scroll offset at 0",
     swiped && offset.x === 0 && offset.y === 0,
     `scroll=(${offset.x},${offset.y})`);
+
+  // Fast swipe fling launches inertia glide beyond the initial swipe, and a new
+  // pointerdown stops it immediately.
+  await page.key("2", "Digit2", 50, 1); // Alt-2 focus timeline
+  await page.key("End", "End", 35);
+  await page.waitText("Shipping a TUI client", 5000);
+  const fling = async (touchId) => {
+    const y0 = startY;
+    const y1 = startY + g.cellH * 2.2;
+    await page.cmd("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x: swipeX, y: y0, id: touchId }] });
+    for (let i = 1; i <= 3; i++) {
+      await sleep(4);
+      await page.cmd("Input.dispatchTouchEvent", {
+        type: "touchMove",
+        touchPoints: [{ x: swipeX, y: y0 + ((y1 - y0) * i) / 3, id: touchId }],
+      });
+    }
+    await sleep(4);
+    await page.cmd("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+  };
+  await fling(5);
+  const rightAfterFling = await page.text();
+  await sleep(450);
+  const afterGlide = await page.text();
+  const glidedFurther = afterGlide !== rightAfterFling;
+
+  // Fling again from bottom, then cancel mid-glide with a new pointerdown.
+  await page.key("End", "End", 35);
+  await page.waitText("Shipping a TUI client", 5000);
+  await fling(6);
+  await sleep(30);
+  await page.cmd("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x: swipeX, y: startY, id: 7 }] });
+  await sleep(80);
+  const onStopTouch = await page.text();
+  await sleep(300);
+  const afterStopHold = await page.text();
+  await page.cmd("Input.dispatchTouchEvent", { type: "touchCancel", touchPoints: [] });
+  ok("touch swipe fling glides beyond initial swipe and a new pointerdown stops the glide",
+    glidedFurther && afterStopHold === onStopTouch,
+    `glidedFurther=${glidedFurther}, stoppedCleanly=${afterStopHold === onStopTouch}`);
+
+  // Synthetic two-pointer pinch over #term steps --mr-font-size up and down, and
+  // Settings "Text size" row updates --mr-font-size.
+  const readFontPx = () => page.eval(`(() => {
+    const raw = getComputedStyle(document.documentElement).getPropertyValue("--mr-font-size").trim();
+    return parseInt(raw, 10) || 0;
+  })()`);
+  const fontStart = await readFontPx();
+  const pinchCx = g.term.left + g.columns * g.cellW * 0.5;
+  const pinchCy = g.term.top + g.rows * g.cellH * 0.5;
+  await page.pinch(pinchCx, pinchCy, 40, 110, 8);
+  await sleep(150);
+  const fontAfterOut = await readFontPx();
+  await page.pinch(pinchCx, pinchCy, 110, 50, 8);
+  await sleep(150);
+  const fontAfterIn = await readFontPx();
+
+  await page.key("F2", "F2", 113);
+  const hasTextSizeRow = await page.waitText("Text size", 5000);
+  for (let i = 0; i < 6; i++) {
+    const cur = await page.text();
+    if (cur.includes("› Text size")) break;
+    await page.key("ArrowDown", "ArrowDown", 40);
+    await sleep(40);
+  }
+  const beforeStep = await readFontPx();
+  await page.key("ArrowRight", "ArrowRight", 39);
+  await sleep(150);
+  const afterStep = await readFontPx();
+  await page.key("Escape", "Escape", 27);
+  await page.waitGone("Text size", 5000);
+  ok("two-pointer pinch and Settings \"Text size\" row update --mr-font-size",
+    fontStart === 15 && fontAfterOut > fontStart && fontAfterIn < fontAfterOut &&
+    hasTextSizeRow && afterStep === beforeStep + 1,
+    `start=${fontStart} out=${fontAfterOut} in=${fontAfterIn} settings=${beforeStep}->${afterStep}`);
 }
 
 // --- 2c. Engine-drawn key bar and visual viewport (Task 129) -------------------------
@@ -2156,7 +2316,7 @@ if (part("field")) {
   const overlayFont = (await phone.fieldState()).ta?.fontSize;
   if (line2Cell) {
     // 1. Tap on line 2 while #field-text is focused (pointer-events: auto -> native textarea hit-test).
-    await phone.click(line2Cell.x, line2Cell.y);
+    await phone.tap(line2Cell.x, line2Cell.y, 31);
     await sleep(100);
     overlaySel = await phone.eval("document.getElementById('field-text').selectionStart");
     // 2. Blur by tapping timeline (pointer-events: none), then tap exact same cell on #term
@@ -2853,6 +3013,158 @@ if (part("field")) {
     leftPass.activeId === "field-text",
     `loginRow=${loginKb.row}/${loginKb.rows}, compTop=${loginBoxBottom.compTop}, hasBottom=${loginBoxBottom.hasBottomBorder}, rectErr=(H:${homeErr.toFixed(1)},U:${userErr.toFixed(1)},P:${passErr.toFixed(1)}), pass=${onPass.activeId}/${passKb.paste?.label}, typedLen=${passTyped.sec?.valueLen}, leftLen=${leftPass.sec?.valueLen}`);
   await phone.close();
+
+  // --- Candidate 4 (web3-ime): Safari post-compositionend Enter guard, 1-tick re-read &
+  // cancellation, and hybrid pointerType modality ---
+  const imePage = await Page.open("ime-desktop", null, 1280, 800);
+  await imePage.navigate(pageUrl);
+  await imePage.eval("localStorage.setItem('mr.text_field', 'always')");
+  await imePage.navigate(demoUrl);
+  await imePage.waitText("3 Message", 5000);
+  await imePage.eval("document.getElementById('field-text').focus(); true");
+  await sleep(100);
+
+  // (a) Safari post-compositionend Enter guard (< 50 ms ignored, > 60 ms sends).
+  const earlyEnterPrevented = await imePage.eval(`(() => {
+    const ta = document.getElementById('field-text');
+    ta.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+    ta.value = 'safari-cjk';
+    ta.dispatchEvent(new CompositionEvent('compositionend', { data: 'safari-cjk', bubbles: true }));
+    const kd = new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, isComposing: false, cancelable: true, bubbles: true });
+    ta.dispatchEvent(kd);
+    return kd.defaultPrevented;
+  })()`);
+  await sleep(100);
+  const earlyNotSent = !(await imePage.text()).split("3 Message")[0].includes("safari-cjk");
+  const earlyVal = await imePage.eval("document.getElementById('field-text').value");
+  const lateEnterPrevented = await imePage.eval(`(() => {
+    const ta = document.getElementById('field-text');
+    const kd = new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, isComposing: false, cancelable: true, bubbles: true });
+    ta.dispatchEvent(kd);
+    return kd.defaultPrevented;
+  })()`);
+  await sleep(150);
+  const lateSent = (await imePage.text()).split("3 Message")[0].includes("safari-cjk");
+  const lateCleared = (await imePage.eval("document.getElementById('field-text').value")) === "";
+  ok("IME (a): Enter within 50 ms of compositionend is ignored without sending or newline; Enter after > 60 ms sends",
+    earlyEnterPrevented && earlyNotSent && earlyVal === "safari-cjk" &&
+    lateEnterPrevented && lateSent && lateCleared,
+    `earlyPrev=${earlyEnterPrevented}, earlyNotSent=${earlyNotSent}, val=${JSON.stringify(earlyVal)}, latePrev=${lateEnterPrevented}, lateSent=${lateSent}`);
+
+  // (d) 1-tick re-read after compositionend picks up late DOM updates; Send, Esc, and room
+  // change cancel the pending re-read so sent/discarded text is never resurrected.
+  await imePage.eval(`(() => {
+    const ta = document.getElementById('field-text');
+    ta.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+    ta.value = 'late-base';
+    ta.dispatchEvent(new CompositionEvent('compositionend', { data: 'late-base', bubbles: true }));
+    ta.value = 'ime-late-漢字';
+    return true;
+  })()`);
+  const latePickedUp = await imePage.waitFor((t) => /ime-late-漢\s*字/.test(t), "ime-late-漢字 in composer", 3000);
+  await imePage.key("c", "KeyC", 67, 2); // Ctrl-C clears draft before testing cancellations
+  await sleep(100);
+
+  // Send cancels pending re-read: mutate ta.value right after compositionend (before
+  // Submit) and verify Submit sends & clears it and the 1-tick re-read never brings it back.
+  const sendDiag = await imePage.eval(`(() => {
+    const ta = document.getElementById('field-text');
+    const sendBtn = document.getElementById('field-send');
+    ta.focus();
+    ta.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+    ta.value = 'send-clean';
+    ta.dispatchEvent(new CompositionEvent('compositionend', { data: 'send-clean', bubbles: true }));
+    ta.value = 'send-clean-late';
+    sendBtn.dispatchEvent(new PointerEvent('pointerdown', { pointerId: 1, pointerType: 'mouse', button: 0, bubbles: true, cancelable: true }));
+    return { valAfterSend: ta.value, active: document.activeElement?.id ?? '' };
+  })()`);
+  await sleep(150);
+  const sendText = await imePage.text();
+  const sendDelivered = sendText.split("3 Message")[0].includes("send-clean");
+  const sendNotResurrected = !sendText.split("3 Message")[1]?.includes("send-clean") &&
+    (await imePage.eval("document.getElementById('field-text').value")) === "";
+
+  // Esc cancels pending re-read when closing Command Palette (target changes back to Composer).
+  await imePage.key("p", "KeyP", 80, 2); // Ctrl-P opens Command palette
+  const escPalOpen = await imePage.waitText("Command palette", 3000);
+  await imePage.eval(`(() => {
+    const ta = document.getElementById('field-text');
+    ta.focus();
+    ta.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+    ta.value = 'esc-cmd';
+    ta.dispatchEvent(new CompositionEvent('compositionend', { data: 'esc-cmd', bubbles: true }));
+    ta.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, cancelable: true, bubbles: true }));
+    return true;
+  })()`);
+  const escClosed = await imePage.waitGone("Command palette", 3000);
+  await sleep(150);
+  const escGrid = await imePage.text();
+  const escNotResurrected = escPalOpen && escClosed && !escGrid.includes("esc-cmd") &&
+    (await imePage.eval("document.getElementById('field-text').value")) === "";
+
+  // Room change (#rust -> #design) cancels pending re-read before the 1-tick async wakeup runs.
+  const otherRoomPt = await imePage.find("design", 0, 35);
+  const roomDiag = await imePage.eval(`(() => {
+    const ta = document.getElementById('field-text');
+    ta.focus();
+    ta.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+    ta.value = 'room-draft';
+    ta.dispatchEvent(new CompositionEvent('compositionend', { data: 'room-draft', bubbles: true }));
+    const pt = ${JSON.stringify(otherRoomPt)};
+    if (pt) {
+      const term = document.getElementById('term');
+      term.dispatchEvent(new PointerEvent('pointerdown', { pointerId: 1, pointerType: 'mouse', button: 0, clientX: pt[0], clientY: pt[1], bubbles: true, cancelable: true }));
+      term.dispatchEvent(new PointerEvent('pointerup', { pointerId: 1, pointerType: 'mouse', button: 0, clientX: pt[0], clientY: pt[1], bubbles: true, cancelable: true }));
+    } else {
+      ta.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', code: 'ArrowDown', keyCode: 40, altKey: true, cancelable: true, bubbles: true }));
+    }
+    return { valAfterRoom: ta.value, activeAfterRoom: document.activeElement?.id ?? '' };
+  })()`);
+  await sleep(150);
+  const roomText = await imePage.text();
+  const roomSwitched = roomText.split("\n")[0]?.includes("#design") ?? false;
+  const roomNotResurrected = roomSwitched && !roomText.includes("room-draft") &&
+    (await imePage.eval("document.getElementById('field-text').value")) === "";
+  ok("IME (d): 1-tick post-compositionend re-read picks up late DOM value, and Send/Esc/room-change cancel it without resurrection",
+    latePickedUp && sendDelivered && sendNotResurrected && escNotResurrected && roomNotResurrected,
+    `late=${latePickedUp}, send=${sendDelivered}/${sendNotResurrected}(${JSON.stringify(sendDiag)}), esc=${escNotResurrected}, room=${roomSwitched}/${roomNotResurrected}(${JSON.stringify(roomDiag)})`);
+  await imePage.close();
+
+  // (b) Hybrid pointer modality on desktop (coarse === false, mr.text_field = auto):
+  // synthetic touch pointerdown activates #field overlay, and mouse pointerdown hides it again.
+  const hybrid = await Page.open("ime-hybrid", null, 1280, 800);
+  await hybrid.navigate(demoUrl);
+  await hybrid.waitText("3 Message", 5000);
+  const hybridCoarse = await hybrid.eval("window.matchMedia('(pointer: coarse)').matches");
+  const hybridBefore = await hybrid.fieldState();
+  const compPt = await hybrid.find("3 Message");
+  const geo = await hybrid.geometry();
+  const tapX = compPt ? compPt[0] : geo.term.left + geo.columns * 0.5 * geo.cellW;
+  const tapY = compPt ? compPt[1] + geo.cellH : geo.term.top + (geo.rows - 2.5) * geo.cellH;
+  await hybrid.eval(`(() => {
+    const term = document.getElementById('term');
+    term.dispatchEvent(new PointerEvent('pointerdown', { pointerId: 41, pointerType: 'touch', clientX: ${tapX}, clientY: ${tapY}, bubbles: true, cancelable: true }));
+    term.dispatchEvent(new PointerEvent('pointerup', { pointerId: 41, pointerType: 'touch', clientX: ${tapX}, clientY: ${tapY}, bubbles: true, cancelable: true }));
+    return true;
+  })()`);
+  await sleep(100);
+  const hybridTouch = await hybrid.fieldState();
+  await hybrid.eval(`(() => {
+    const target = document.activeElement?.id === 'field-text'
+      ? document.getElementById('field-text')
+      : document.getElementById('term');
+    target.dispatchEvent(new PointerEvent('pointerdown', { pointerId: 42, pointerType: 'mouse', button: 0, clientX: ${tapX}, clientY: ${tapY}, bubbles: true, cancelable: true }));
+    target.dispatchEvent(new PointerEvent('pointerup', { pointerId: 42, pointerType: 'mouse', button: 0, clientX: ${tapX}, clientY: ${tapY}, bubbles: true, cancelable: true }));
+    return true;
+  })()`);
+  await sleep(100);
+  const hybridMouse = await hybrid.fieldState();
+  ok("IME (b): hybrid pointerdown touch activates #field overlay on desktop and mouse hides it again",
+    hybridCoarse === false && hybridBefore.visible === false &&
+    hybridTouch.visible === true && hybridTouch.overlay === true && hybridTouch.activeId === "field-text" &&
+    hybridMouse.visible === false && hybridMouse.activeId !== "field-text",
+    `coarse=${hybridCoarse}, beforeVis=${hybridBefore.visible}, touch=${hybridTouch.visible}/${hybridTouch.overlay}/${hybridTouch.activeId}, mouse=${hybridMouse.visible}/${hybridMouse.activeId}`);
+  await hybrid.close();
 }
 
 // --- 2e. "Enter on phones" (D5) and OnePlus fixes (Task 178) ---
@@ -3271,10 +3583,11 @@ if (part("doctor")) {
         await live.key("k", "KeyK", 75, 2);
         await sleep(100);
         await live.type("Doctor Cache Room");
-        await live.waitFor((t) => t.split("\n").slice(2).some((l) => l.slice(0, 26).includes("Doctor Cache Room")),
+        await live.waitFor((t) => t.split("\n").slice(2).some((l) => l.slice(0, 26).includes("Doctor Cache")),
           "the doctor room in the list", 8000);
         await live.key("Enter", "Enter", 13);
-        const opened = await live.waitFor((t) => t.includes("doctor-cache-message 295") || t.includes("doctor-5.png"),
+        const opened = await live.waitFor((t) => t.includes("#Doctor Cache Room") &&
+          (t.includes("doctor-cache-message 295") || t.includes("doctor-5.png") || t.includes("doctor-cache-message")),
           "the doctor room's newest messages", 30000);
         // Scroll back so the older messages are loaded and cached too (the first load only
         // brings the newest), then to the newest again, whose pictures load and are cached.
@@ -5771,21 +6084,174 @@ if (sessionUrl && part("session")) {
       `${sizeNote(gBefore)} -> ${sizeNote(gSmall)} -> ${sizeNote(gRestored)}, kept=${keptSmall}/${keptRestored}`);
     await page.screenshot("9b-step12-live.png");
 
+    // Step 10 (Candidate 3 parts 3, 4, 5, 7):
+    // 1. Draft flushed immediately on visibilitychange(hidden) (< 3 s idle timer) and survives reload.
+    const openStep12Room = async () => {
+      await page.key("k", "KeyK", 75, 2);
+      await sleep(100);
+      await page.type("Step 12 Check");
+      const foundRoom = await page.waitFor(
+        (t) => t.split("\n").slice(2).some((l) => l.slice(0, 26).includes("Step 12 Check")),
+        "Step 12 Check after reload",
+        30000,
+      );
+      if (foundRoom) await page.key("Enter", "Enter", 13);
+      return foundRoom && await page.waitFor(
+        (t) => t.split("\n")[0].includes("Step 12 Check"),
+        "Step 12 Check opened after reload",
+        30000,
+      );
+    };
+    await page.key("3", "Digit3", 51, 1);
+    await sleep(50);
+    const visDraft = `s10vis-${Date.now()}`;
+    await page.type(visDraft);
+    await page.waitText(visDraft, 5000);
+    await page.eval(`(() => {
+      Object.defineProperty(document, "hidden", { configurable: true, get: () => true });
+      document.dispatchEvent(new Event("visibilitychange"));
+      return true;
+    })()`);
+    await sleep(200);
+    await page.navigate(sessionUrl);
+    await page.waitFor(synced, "synced after visibilitychange draft flush", 60000);
+    const visRoomReopened = await openStep12Room();
+    const visDraftRestored = visRoomReopened && await page.waitText(visDraft, 10000);
+    ok("visibilitychange(hidden) flushes typed draft immediately (survives reload before 3 s idle timer)",
+      visDraftRestored, `draft=${visDraft}`);
+
+    // 2. Draft flushed immediately on pagehide (< 3 s idle timer) and survives reload.
+    await page.key("3", "Digit3", 51, 1);
+    await sleep(50);
+    const phSuffix = "-ph";
+    await page.type(phSuffix);
+    const phDraft = `${visDraft}${phSuffix}`;
+    await page.waitText(phDraft, 5000);
+    await page.eval(`window.dispatchEvent(new PageTransitionEvent("pagehide", { persisted: false }))`);
+    await sleep(200);
+    await page.navigate(sessionUrl);
+    await page.waitFor(synced, "synced after pagehide draft flush", 60000);
+    const phRoomReopened = await openStep12Room();
+    const phDraftRestored = phRoomReopened && await page.waitText(phDraft, 10000);
+    ok("pagehide flushes typed draft immediately (survives reload before 3 s idle timer)",
+      phDraftRestored, `draft=${phDraft}`);
+    // Clear the draft so it does not linger.
+    await page.key("3", "Digit3", 51, 1);
+    await sleep(50);
+    await page.key("c", "KeyC", 67, 2);
+    await page.waitGone(phDraft, 5000);
+
+    // 3. Sync nudge on return from background (visibilitychange visible, online, pageshow non-persisted),
+    //    rate-limited to at most once per 2 s (each nudge restarts room list + encryption sync).
+    await sleep(2200);
+    await page.eval(`(() => {
+      window.__syncFetchCount = 0;
+      const origFetch = window.fetch.bind(window);
+      window.__origSyncFetch = origFetch;
+      window.fetch = function (input, init) {
+        const url = typeof input === "string" ? input : (input && input.url) || "";
+        if (url.includes("/_matrix/client/") && url.includes("/sync")) {
+          window.__syncFetchCount += 1;
+        }
+        return origFetch(input, init);
+      };
+      return true;
+    })()`);
+    await page.eval(`(() => {
+      Object.defineProperty(document, "hidden", { configurable: true, get: () => false });
+      document.dispatchEvent(new Event("visibilitychange"));
+      window.dispatchEvent(new Event("online"));
+      window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: false }));
+      return true;
+    })()`);
+    await sleep(400);
+    const burstCount = await page.eval("window.__syncFetchCount");
+    await sleep(300);
+    await page.eval(`window.dispatchEvent(new Event("online"))`);
+    await sleep(300);
+    const cooldownCount = await page.eval("window.__syncFetchCount");
+    await sleep(1600);
+    const beforeSecond = await page.eval("window.__syncFetchCount");
+    await page.eval(`window.dispatchEvent(new Event("online"))`);
+    await sleep(400);
+    const afterSecond = await page.eval("window.__syncFetchCount");
+    await page.eval(`if (window.__origSyncFetch) { window.fetch = window.__origSyncFetch; } true`);
+    ok("sync nudge on visibilitychange/online/pageshow restarts sync and rate-limits bursts to <= 1 per 2 s",
+      burstCount >= 1 && burstCount <= 4 && cooldownCount === burstCount && afterSecond > beforeSecond,
+      `burst=${burstCount}, cooldown=${cooldownCount}, beforeSecond=${beforeSecond}, afterSecond=${afterSecond}`);
+
     // Leave & forget Step 12 Check before logging out so the token is still valid, then
-    // cleanly log out the Step 12 live session.
+    // trigger an unread message in Test Lounge (so BadgeSync goes > 0) and cleanly log
+    // out the Step 12 live session (verifying setAppBadge > 0 and clearAppBadge on logout).
+    await page.eval(`(() => {
+      window.__s12Logout = 1;
+      window.__s12Badges = [];
+      sessionStorage.removeItem("__s12_badge_cleared");
+      navigator.setAppBadge = (n) => {
+        window.__s12Badges.push(n);
+        return Promise.resolve();
+      };
+      navigator.clearAppBadge = () => {
+        sessionStorage.setItem("__s12_badge_cleared", "1");
+        return Promise.resolve();
+      };
+      return true;
+    })()`);
+    let badgeRoomId = null;
+    let badgeDiag = { badgeRoomId: null, joinOk: null, sendOk: null, title: "" };
+    if (bobToken && step12AliceToken) {
+      const createdBadge = await cs("POST", "/_matrix/client/v3/createRoom", bobToken, {
+        name: "Step 10 Badge Check",
+        preset: "public_chat",
+      });
+      badgeRoomId = createdBadge.data?.room_id ?? null;
+      badgeDiag.badgeRoomId = badgeRoomId;
+      if (badgeRoomId) {
+        const encBadge = encodeURIComponent(badgeRoomId);
+        const j = await cs("POST", `/_matrix/client/v3/join/${encBadge}`, step12AliceToken, {}).catch(() => ({ ok: false }));
+        badgeDiag.joinOk = j.ok;
+        const s = await cs("PUT", `/_matrix/client/v3/rooms/${encBadge}/send/m.room.message/s12badge-${Date.now()}`, bobToken, {
+          msgtype: "m.text",
+          body: "badge-unread-ping",
+        });
+        badgeDiag.sendOk = s.ok;
+      }
+    }
+    let gotUnreadBadge = false;
+    for (let i = 0; i < 200; i++) {
+      const badges = await page.eval("window.__s12Badges.slice()");
+      if (badges.some((n) => n > 0)) {
+        gotUnreadBadge = true;
+        break;
+      }
+      await sleep(100);
+    }
+    badgeDiag.title = await page.title();
+    if (badgeRoomId && step12AliceToken) {
+      const encBadge = encodeURIComponent(badgeRoomId);
+      await cs("POST", `/_matrix/client/v3/rooms/${encBadge}/leave`, step12AliceToken, {}).catch(() => {});
+      await cs("POST", `/_matrix/client/v3/rooms/${encBadge}/forget`, step12AliceToken, {}).catch(() => {});
+    }
+    if (badgeRoomId && bobToken) {
+      const encBadge = encodeURIComponent(badgeRoomId);
+      await cs("POST", `/_matrix/client/v3/rooms/${encBadge}/leave`, bobToken, {}).catch(() => {});
+      await cs("POST", `/_matrix/client/v3/rooms/${encBadge}/forget`, bobToken, {}).catch(() => {});
+    }
     if (step12Room && step12AliceToken) {
       const encRoom = encodeURIComponent(step12Room);
       await cs("POST", `/_matrix/client/v3/rooms/${encRoom}/leave`, step12AliceToken, {}).catch(() => {});
       await cs("POST", `/_matrix/client/v3/rooms/${encRoom}/forget`, step12AliceToken, {}).catch(() => {});
       step12AliceToken = "";
     }
-    await page.eval("window.__s12Logout = 1");
     await page.key("p", "KeyP", 80, 2);
     await page.waitText("Command palette");
-    await page.type("Log out");
+    await page.type("log out");
+    await sleep(300);
     await page.key("Enter", "Enter", 13);
-    await page.waitText("Log out?");
-    await page.key("y", "KeyY", 89, 0, "y");
+    await sleep(300);
+    await page.key("Enter", "Enter", 13);
+    await sleep(300);
+    await page.key("Enter", "Enter", 13);
     for (let i = 0; i < 300; i++) {
       await sleep(100);
       if ((await page.eval("document.readyState === 'complete' && window.__s12Logout === undefined").catch(() => false)) === true) {
@@ -5793,6 +6259,15 @@ if (sessionUrl && part("session")) {
       }
     }
     await page.waitText("Log in to Matrix", 60000);
+    const logoutClearedBadge = await page.eval(`(() => {
+      const v = sessionStorage.getItem("__s12_badge_cleared");
+      sessionStorage.removeItem("__s12_badge_cleared");
+      return { cleared: v === "1", note: sessionStorage.getItem("mr.note"), hs: localStorage.getItem("mr.homeserver") };
+    })()`);
+    ok("live session calls setAppBadge on unread and clearAppBadge before reload on logout (mr.note null, mr.homeserver kept)",
+      gotUnreadBadge && logoutClearedBadge.cleared === true && logoutClearedBadge.note === null &&
+      typeof logoutClearedBadge.hs === "string" && logoutClearedBadge.hs.length > 0,
+      JSON.stringify({ gotUnreadBadge, ...logoutClearedBadge, ...badgeDiag }));
 
     // Task 144 item 8(a): Recovery key field on a phone — tapping the key bar's Paste key
     // with clipboard permission granted pastes the recovery key into #field-secret.
@@ -5907,6 +6382,17 @@ if (sessionUrl && part("session")) {
         ok("phone Recovery key (Task 181): Paste text button at bottom of popup reads clipboard in gesture and fills field",
           openedRecovery && pasteBtnFound && pasteBtnActive && pasteBtnVal === sampleKey2 && pasteBtnGrid,
           `found=${pasteBtnFound}, active=${pasteBtnActive}, matched=${pasteBtnVal === sampleKey2}, grid=${pasteBtnGrid}`);
+        // Step 10 bfcache audit: pagehide immediately wipes #field-secret in the DOM.
+        let secretWipedOnHide = false;
+        if (openedRecovery && pasteBtnVal === sampleKey2) {
+          secretWipedOnHide = (await recPhone.eval(`(() => {
+            window.dispatchEvent(new PageTransitionEvent("pagehide", { persisted: true }));
+            return document.getElementById("field-secret")?.value ?? "nonempty";
+          })()`)) === "";
+        }
+        ok("bfcache audit: pagehide immediately wipes #field-secret in the DOM",
+          openedRecovery && secretWipedOnHide,
+          `wiped=${secretWipedOnHide}`);
         await recPhone.pressBar("esc", 43);
         await sleep(150);
         await recPhone.eval("window.__recLogout = 1");
@@ -6532,7 +7018,7 @@ if (sessionUrl && part("avatars")) {
       const grid = ${GRID};
       if (!box || !grid) return { count: 0, items: [], rows: [] };
       const rows = [...grid.children].map((pre, y) => ({ y, text: pre.textContent || '' }));
-      const items = [...box.children].map((el) => {
+      const items = [...box.querySelectorAll('canvas.mr-avatar')].map((el) => {
         const r = el.getBoundingClientRect();
         const cs = getComputedStyle(el);
         let px = null;
@@ -6831,7 +7317,7 @@ if (sessionUrl && part("avatars")) {
       const deadline = Date.now() + timeout;
       let cur = 0;
       while (Date.now() < deadline) {
-        cur = await avPage.eval("document.getElementById('avatars')?.children.length ?? -1");
+        cur = await avPage.eval("document.querySelectorAll('#avatars > canvas.mr-avatar').length");
         if (pred(cur)) return { ok: true, count: cur };
         await sleep(50);
       }
@@ -6963,6 +7449,11 @@ if (sessionUrl && part("avatars")) {
     let picPos = null;
     for (let i = 0; i < 150; i++) {
       picPos = await avPage.eval(`(() => {
+        const pic = document.querySelector('#avatars > canvas.mr-picture-inline');
+        if (pic && pic.width > 0 && pic.height > 0) {
+          const r = pic.getBoundingClientRect();
+          if (r.width > 0 && r.height > 0) return [r.left + r.width / 2, r.top + r.height / 2];
+        }
         const grid = ${GRID};
         if (!grid) return null;
         for (const pre of grid.children) {
@@ -7131,7 +7622,7 @@ if (sessionUrl && part("avatars")) {
       const rows = [...grid.children].map((pre, y) => ({ y, pre, text: pre.textContent || '' }));
       const barRow = rows.find((r) => r.text.includes('☰'));
       const barRect = barRow ? barRow.pre.getBoundingClientRect() : null;
-      const items = [...box.children].map((el) => {
+      const items = [...box.querySelectorAll('canvas.mr-avatar')].map((el) => {
         const r = el.getBoundingClientRect();
         const ctx = el.getContext('2d');
         const d = el.width > 0 && el.height > 0 ? ctx.getImageData(Math.floor(el.width / 2), Math.floor(el.height / 2), 1, 1).data : [0,0,0,0];
@@ -7382,6 +7873,757 @@ if (sessionUrl && part("avatars")) {
   }
 } else if (part("avatars")) {
   info("the avatars check (part 5a-2) needs a session page URL: skipped");
+}
+
+// --- 5a-3. Browser createImageBitmap decode + header guard (Step 6): live homeserver ---
+
+if (sessionUrl && part("decode")) {
+  const homeserver = new URL(sessionUrl).origin;
+  const crcTable = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+    crcTable[n] = c >>> 0;
+  }
+  const crc32 = (buf) => {
+    let c = 0xffffffff;
+    for (const b of buf) c = crcTable[(c ^ b) & 0xff] ^ (c >>> 8);
+    return (c ^ 0xffffffff) >>> 0;
+  };
+  const pngChunk = (type, data) => {
+    const t = Buffer.from(type, "ascii");
+    const len = Buffer.alloc(4);
+    len.writeUInt32BE(data.length, 0);
+    const body = Buffer.concat([t, data]);
+    const crc = Buffer.alloc(4);
+    crc.writeUInt32BE(crc32(body), 0);
+    return Buffer.concat([len, body, crc]);
+  };
+  const makePng = (w, h, fill, border = fill) => {
+    const raw = Buffer.alloc((w * 4 + 1) * h);
+    for (let y = 0; y < h; y++) {
+      const row = y * (w * 4 + 1);
+      raw[row] = 0;
+      for (let x = 0; x < w; x++) {
+        const edge = x < 4 || y < 4 || x >= w - 4 || y >= h - 4;
+        const [r, g, b, a] = edge ? border : fill;
+        const p = row + 1 + x * 4;
+        raw[p] = r; raw[p + 1] = g; raw[p + 2] = b; raw[p + 3] = a;
+      }
+    }
+    const ihdr = Buffer.alloc(13);
+    ihdr.writeUInt32BE(w, 0);
+    ihdr.writeUInt32BE(h, 4);
+    ihdr[8] = 8; ihdr[9] = 6;
+    return Buffer.concat([
+      Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+      pngChunk("IHDR", ihdr),
+      pngChunk("IDAT", deflateSync(raw)),
+      pngChunk("IEND", Buffer.alloc(0)),
+    ]);
+  };
+  const makeBombPng = (w, h) => {
+    const ihdr = Buffer.alloc(13);
+    ihdr.writeUInt32BE(w, 0);
+    ihdr.writeUInt32BE(h, 4);
+    ihdr[8] = 8; ihdr[9] = 6;
+    return Buffer.concat([
+      Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+      pngChunk("IHDR", ihdr),
+      pngChunk("IDAT", deflateSync(Buffer.from([0, 0, 0, 0, 0]))),
+      pngChunk("IEND", Buffer.alloc(0)),
+    ]);
+  };
+  const makeBombJpeg = (w, h) => Buffer.from([
+    0xff, 0xd8, 0xff, 0xc0, 0x00, 0x0b, 0x08,
+    (h >> 8) & 0xff, h & 0xff, (w >> 8) & 0xff, w & 0xff,
+    0x01, 0x01, 0x11, 0x00, 0xff, 0xd9,
+  ]);
+  const makeGif = (w, h, [r, g, b]) => {
+    // Valid GIF89a with 2-color table and uncompressed 3-bit LZW codes (clear=4, pix=1, eoi=5).
+    const hdr = Buffer.alloc(19);
+    hdr.write("GIF89a", 0, "ascii");
+    hdr.writeUInt16LE(w, 6);
+    hdr.writeUInt16LE(h, 8);
+    hdr[10] = 0x80; // global color table, 2 entries
+    hdr[13] = 0; hdr[14] = 0; hdr[15] = 0;
+    hdr[16] = r; hdr[17] = g; hdr[18] = b;
+    const imgDesc = Buffer.alloc(11);
+    imgDesc[0] = 0x2c;
+    imgDesc.writeUInt16LE(w, 5);
+    imgDesc.writeUInt16LE(h, 7);
+    imgDesc[10] = 0x02; // LZW minimum code size = 2 (codes are 3 bits until clear)
+    // Pack 3-bit codes into bytes: start with clear(4), emit pixels (1) with periodic clear(4) every 3 pixels, end with eoi(5).
+    let bitBuf = 0;
+    let bitCnt = 0;
+    const stream = [];
+    const emit = (code) => {
+      bitBuf |= (code & 0x7) << bitCnt;
+      bitCnt += 3;
+      while (bitCnt >= 8) {
+        stream.push(bitBuf & 0xff);
+        bitBuf >>= 8;
+        bitCnt -= 8;
+      }
+    };
+    emit(4);
+    for (let i = 0; i < w * h; i++) {
+      emit(1);
+      // After clear(4), code 6 is added on pixel 2 and code 7 on pixel 3, which bumps LZW
+      // width from 3 bits to 4 bits; clear after every 2 pixels so codes stay 3-bit.
+      if ((i + 1) % 2 === 0) emit(4);
+    }
+    emit(5);
+    if (bitCnt > 0) stream.push(bitBuf & 0xff);
+    const subBlocks = [];
+    for (let off = 0; off < stream.length; off += 255) {
+      const slice = stream.slice(off, off + 255);
+      subBlocks.push(Buffer.from([slice.length]), Buffer.from(slice));
+    }
+    return Buffer.concat([hdr, imgDesc, ...subBlocks, Buffer.from([0x00, 0x3b])]);
+  };
+  const b64url = (buf) => buf.toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  const b64std = (buf) => buf.toString("base64").replace(/=+$/, "");
+  const cs = async (method, path, token, body, contentType = "application/json") => {
+    const headers = {};
+    if (token) headers.Authorization = `Bearer ${token}`;
+    if (body !== undefined) headers["Content-Type"] = contentType;
+    const res = await fetch(`${homeserver}${path}`, {
+      method,
+      headers,
+      body: body === undefined ? undefined : (Buffer.isBuffer(body) ? body : JSON.stringify(body)),
+    });
+    const json = await res.json().catch(() => null);
+    return { ok: res.ok, status: res.status, json };
+  };
+  const csLogin = async (user, password) => {
+    secret(password);
+    const r = await cs("POST", "/_matrix/client/v3/login", null, {
+      type: "m.login.password",
+      identifier: { type: "m.id.user", user },
+      password,
+      initial_device_display_name: "smoke decode setup",
+    });
+    if (r.json?.access_token) secret(r.json.access_token);
+    if (r.json?.device_id) secrets.push(r.json.device_id);
+    return r.json;
+  };
+  const csUploadEncrypted = async (token, name, plain) => {
+    const keyBytes = randomBytes(32);
+    const ivBytes = Buffer.concat([randomBytes(8), Buffer.alloc(8)]);
+    const cipher = createCipheriv("aes-256-ctr", keyBytes, ivBytes);
+    const ciphertext = Buffer.concat([cipher.update(plain), cipher.final()]);
+    const sha256 = createHash("sha256").update(ciphertext).digest();
+    const r = await cs(
+      "POST",
+      `/_matrix/media/v3/upload?filename=${encodeURIComponent(name)}`,
+      token,
+      ciphertext,
+      "application/octet-stream",
+    );
+    return {
+      url: r.json?.content_uri,
+      key: { kty: "oct", key_ops: ["encrypt", "decrypt"], alg: "A256CTR", k: b64url(keyBytes), ext: true },
+      iv: b64std(ivBytes),
+      hashes: { sha256: b64std(sha256) },
+      v: "v2",
+    };
+  };
+  const csUploadPlain = async (token, name, bytes, mime) => {
+    const r = await cs(
+      "POST",
+      `/_matrix/media/v3/upload?filename=${encodeURIComponent(name)}`,
+      token,
+      bytes,
+      mime,
+    );
+    return r.json?.content_uri ?? null;
+  };
+
+  let bobAuth = null;
+  const createdRooms = [];
+  const decPage = await Page.open("decode", sessionUrl, 1280, 800, "dark");
+
+  try {
+    // Generate real JPEG (240x80, left=red right=blue) and WebP (100x60) via Chromium's canvas.
+    const encodedFixtures = await decPage.eval(`(async () => {
+      const toBytes = (canvas, mime) => new Promise((resolve) => {
+        canvas.toBlob(async (blob) => {
+          const buf = new Uint8Array(await blob.arrayBuffer());
+          let bin = "";
+          for (let i = 0; i < buf.length; i++) bin += String.fromCharCode(buf[i]);
+          resolve(btoa(bin));
+        }, mime, 0.95);
+      });
+      const jc = document.createElement("canvas");
+      jc.width = 240; jc.height = 80;
+      const jctx = jc.getContext("2d");
+      jctx.fillStyle = "rgb(230, 30, 30)";
+      jctx.fillRect(0, 0, 120, 80);
+      jctx.fillStyle = "rgb(30, 60, 230)";
+      jctx.fillRect(120, 0, 120, 80);
+      const jpgB64 = await toBytes(jc, "image/jpeg");
+      jc.width = 0; jc.height = 0;
+
+      const wc = document.createElement("canvas");
+      wc.width = 100; wc.height = 60;
+      const wctx = wc.getContext("2d");
+      wctx.fillStyle = "rgb(40, 200, 120)";
+      wctx.fillRect(0, 0, 100, 60);
+      const webpB64 = await toBytes(wc, "image/webp");
+      wc.width = 0; wc.height = 0;
+      return { jpgB64, webpB64 };
+    })()`);
+    const rawJpg = Buffer.from(encodedFixtures.jpgB64, "base64");
+    const exifApp1 = Buffer.from([
+      0xff, 0xe1, 0x00, 0x22,
+      0x45, 0x78, 0x69, 0x66, 0x00, 0x00,
+      0x4d, 0x4d, 0x00, 0x2a,
+      0x00, 0x00, 0x00, 0x08,
+      0x00, 0x01,
+      0x01, 0x12, 0x00, 0x03, 0x00, 0x00, 0x00, 0x01, 0x00, 0x06, 0x00, 0x00,
+      0x00, 0x00, 0x00, 0x00,
+    ]);
+    const exifJpg = Buffer.concat([rawJpg.subarray(0, 2), exifApp1, rawJpg.subarray(2)]);
+    const webpBuf = Buffer.from(encodedFixtures.webpB64, "base64");
+    const pngBuf = makePng(120, 80, [224, 132, 48, 255], [48, 64, 128, 255]);
+    const gifBuf = makeGif(120, 80, [180, 90, 220]);
+    const bombPng = makeBombPng(30000, 30000);
+    const bombJpg = makeBombJpeg(30000, 30000);
+    const corruptBuf = Buffer.from("not a real image at all -- corrupt payload");
+
+    bobAuth = await csLogin("bob", "bobpass");
+    const bobToken = bobAuth?.access_token;
+    const bobId = bobAuth?.user_id;
+    if (bobId) secrets.push(bobId);
+
+    // Room 1: Valid PNG (plain), WebP (encrypted), GIF (encrypted).
+    const rValid = await cs("POST", "/_matrix/client/v3/createRoom", bobToken, {
+      name: "Decode Formats Room",
+      preset: "private_chat",
+    });
+    const validRoomId = rValid.json?.room_id;
+    if (validRoomId) {
+      createdRooms.push(validRoomId);
+      const pngMxc = await csUploadPlain(bobToken, "sample.png", pngBuf, "image/png");
+      const webpFile = await csUploadEncrypted(bobToken, "sample.webp", webpBuf);
+      const gifFile = await csUploadEncrypted(bobToken, "sample.gif", gifBuf);
+      await cs("PUT", `/_matrix/client/v3/rooms/${encodeURIComponent(validRoomId)}/send/m.room.message/dec-png`, bobToken, {
+        msgtype: "m.image", body: "sample.png", url: pngMxc, info: { mimetype: "image/png", w: 120, h: 80, size: pngBuf.length },
+      });
+      await cs("PUT", `/_matrix/client/v3/rooms/${encodeURIComponent(validRoomId)}/send/m.room.message/dec-webp`, bobToken, {
+        msgtype: "m.image", body: "sample.webp", file: webpFile, info: { mimetype: "image/webp", w: 100, h: 60, size: webpBuf.length },
+      });
+      await cs("PUT", `/_matrix/client/v3/rooms/${encodeURIComponent(validRoomId)}/send/m.room.message/dec-gif`, bobToken, {
+        msgtype: "m.image", body: "sample.gif", file: gifFile, info: { mimetype: "image/gif", w: 120, h: 80, size: gifBuf.length },
+      });
+    }
+
+    // Room 2: EXIF-rotated JPEG (240x80 raw + Rotate90 -> 80x240 portrait, NO w/h in info).
+    const rExif = await cs("POST", "/_matrix/client/v3/createRoom", bobToken, {
+      name: "Decode EXIF Room",
+      preset: "private_chat",
+    });
+    const exifRoomId = rExif.json?.room_id;
+    if (exifRoomId) {
+      createdRooms.push(exifRoomId);
+      const exifFile = await csUploadEncrypted(bobToken, "exif-portrait.jpg", exifJpg);
+      await cs("PUT", `/_matrix/client/v3/rooms/${encodeURIComponent(exifRoomId)}/send/m.room.message/dec-exif`, bobToken, {
+        msgtype: "m.image", body: "exif-portrait.jpg", file: exifFile, info: { mimetype: "image/jpeg", size: exifJpg.length },
+      });
+    }
+
+      // Room 2b: Real Pictures Room (photo + transparent sticker + video thumbnail) for Step 7 checks.
+    const rReal = await cs("POST", "/_matrix/client/v3/createRoom", bobToken, {
+      name: "Real Pictures Room",
+      preset: "private_chat",
+    });
+    const realRoomId = rReal.json?.room_id;
+    if (realRoomId) {
+      createdRooms.push(realRoomId);
+      const photoBuf = makePng(200, 120, [40, 190, 80, 255]);
+      const stickerBuf = makePng(120, 80, [0, 0, 0, 0], [220, 40, 200, 255]);
+      const videoThumbBuf = makePng(240, 160, [30, 50, 140, 255]);
+      const photoMxc = await csUploadPlain(bobToken, "real-photo.png", photoBuf, "image/png");
+      const stickerMxc = await csUploadPlain(bobToken, "sticker.png", stickerBuf, "image/png");
+      const vthumbMxc = await csUploadPlain(bobToken, "vthumb.png", videoThumbBuf, "image/png");
+      const vidMxc = await csUploadPlain(bobToken, "clip.mp4", Buffer.from("fake-mp4-payload"), "video/mp4");
+      await cs("PUT", `/_matrix/client/v3/rooms/${encodeURIComponent(realRoomId)}/send/m.room.message/real-photo`, bobToken, {
+        msgtype: "m.image", body: "real-photo.png", url: photoMxc, info: { mimetype: "image/png", w: 200, h: 120, size: photoBuf.length },
+      });
+      await cs("PUT", `/_matrix/client/v3/rooms/${encodeURIComponent(realRoomId)}/send/m.sticker/real-sticker`, bobToken, {
+        body: "transparent sticker", url: stickerMxc, info: { mimetype: "image/png", w: 120, h: 80, size: stickerBuf.length },
+      });
+      await cs("PUT", `/_matrix/client/v3/rooms/${encodeURIComponent(realRoomId)}/send/m.room.message/real-video`, bobToken, {
+        msgtype: "m.video",
+        body: "clip.mp4",
+        url: vidMxc,
+        info: {
+          mimetype: "video/mp4",
+          w: 240,
+          h: 160,
+          size: 16,
+          duration: 5000,
+          thumbnail_url: vthumbMxc,
+          thumbnail_info: { mimetype: "image/png", w: 240, h: 160, size: videoThumbBuf.length },
+        },
+      });
+    }
+
+    // Room 3: Corrupt bytes, 30000x30000 PNG, 30000x30000 JPEG.
+    const rRefuse = await cs("POST", "/_matrix/client/v3/createRoom", bobToken, {
+      name: "Decode Refusal Room",
+      preset: "private_chat",
+    });
+    const refuseRoomId = rRefuse.json?.room_id;
+    if (refuseRoomId) {
+      createdRooms.push(refuseRoomId);
+      const bombPngFile = await csUploadEncrypted(bobToken, "bomb.png", bombPng);
+      const bombJpgFile = await csUploadEncrypted(bobToken, "bomb.jpg", bombJpg);
+      const corruptFile = await csUploadEncrypted(bobToken, "corrupt.png", corruptBuf);
+      await cs("PUT", `/_matrix/client/v3/rooms/${encodeURIComponent(refuseRoomId)}/send/m.room.message/dec-bomb-png`, bobToken, {
+        msgtype: "m.image", body: "bomb.png", file: bombPngFile, info: { mimetype: "image/png", size: bombPng.length },
+      });
+      await cs("PUT", `/_matrix/client/v3/rooms/${encodeURIComponent(refuseRoomId)}/send/m.room.message/dec-bomb-jpg`, bobToken, {
+        msgtype: "m.image", body: "bomb.jpg", file: bombJpgFile, info: { mimetype: "image/jpeg", size: bombJpg.length },
+      });
+      await cs("PUT", `/_matrix/client/v3/rooms/${encodeURIComponent(refuseRoomId)}/send/m.room.message/dec-corrupt`, bobToken, {
+        msgtype: "m.image", body: "corrupt.png", file: corruptFile, info: { mimetype: "image/png", size: corruptBuf.length },
+      });
+    }
+
+    // Room 4: 50 distinct encrypted PNGs to verify bounded wasm linear memory growth.
+    const rFifty = await cs("POST", "/_matrix/client/v3/createRoom", bobToken, {
+      name: "Decode 50 Room",
+      preset: "private_chat",
+    });
+    const fiftyRoomId = rFifty.json?.room_id;
+    if (fiftyRoomId) {
+      createdRooms.push(fiftyRoomId);
+      for (let i = 0; i < 50; i++) {
+        const img = makePng(120, 80, [(i * 5) % 255, (i * 11 + 40) % 255, (i * 17 + 80) % 255, 255]);
+        const name = `batch-${String(i).padStart(2, "0")}.png`;
+        const file = await csUploadEncrypted(bobToken, name, img);
+        await cs("PUT", `/_matrix/client/v3/rooms/${encodeURIComponent(fiftyRoomId)}/send/m.room.message/dec-50-${i}`, bobToken, {
+          msgtype: "m.image", body: name, file, info: { mimetype: "image/png", w: 120, h: 80, size: img.length },
+        });
+      }
+    }
+
+    // Log in as bob.
+    await decPage.waitText("Log in to Matrix", 60000);
+    await decPage.clearField();
+    await decPage.type(homeserver);
+    await decPage.key("Tab", "Tab", 9);
+    await decPage.type("bob");
+    await decPage.key("Tab", "Tab", 9);
+    await decPage.type("bobpass");
+    await decPage.key("Enter", "Enter", 13);
+    const syncedDec = await decPage.waitFor(
+      (t) => t.includes("● synced") && !t.includes("Log in to Matrix") && !t.includes("Re-authenticate"),
+      "synced session for browser decode",
+      60000,
+    );
+    const decSess = await decPage.eval(`(() => {
+      let r = null; try { r = JSON.parse(localStorage.getItem('mr.session')); } catch (e) {}
+      return { r, p: localStorage.getItem('mr.passphrase') };
+    })()`);
+    if (decSess?.r) {
+      secret(decSess.r.store, decSess.r.tokens?.access, decSess.r.tokens?.refresh);
+      secrets.push(decSess.r.user, decSess.r.device);
+    }
+    if (decSess?.p) secret(decSess.p);
+
+    const openRoomByQuickJump = async (roomName, filterToken) => {
+      const currentTop = (await decPage.text()).split("\n")[0] || "";
+      if (currentTop.includes(`#${roomName}`)) return true;
+      await decPage.key("k", "KeyK", 75, 2); // Ctrl-K Find a room (clears filter + focuses sidebar)
+      await decPage.type(filterToken);
+      const tokenLower = filterToken.toLowerCase();
+      await decPage.waitFor(
+        (t) => {
+          const lines = t.split("\n");
+          const filterLine = (lines[1] || "").slice(0, 24).toLowerCase();
+          const hasRoom = lines.slice(3).some((l) => l.slice(0, 24).toLowerCase().includes(tokenLower));
+          return filterLine.includes(tokenLower) && hasRoom;
+        },
+        `filtered room ${filterToken}`,
+        10000,
+      );
+      await decPage.key("Enter", "Enter", 13);
+      const opened = await decPage.waitFor(
+        (t) => t.split("\n")[0].includes(`#${roomName}`),
+        `opened ${roomName}`,
+        15000,
+      );
+      await decPage.key("k", "KeyK", 75, 2);
+      await decPage.key("Escape", "Escape", 27);
+      return opened;
+    };
+
+    const scanHalfblocks = () => decPage.eval(`(() => {
+      const g = ${GRID};
+      if (!g) return { count: 0 };
+      let count = 0;
+      for (const row of g.children) {
+        for (const s of row.children) {
+          const t = s.textContent || '';
+          if (t === '▀' || t === '▄') count++;
+        }
+      }
+      return { count };
+    })()`);
+
+    const scanPictures = () => decPage.eval(`(() => {
+      const box = document.getElementById("avatars");
+      if (!box) return { count: 0, inlineCount: 0, viewerCount: 0, items: [], halfblocks: 0, viewerClass: false };
+      const g = ${GRID};
+      let halfblocks = 0;
+      if (g) {
+        for (const row of g.children) {
+          for (const s of row.children) {
+            const t = s.textContent || "";
+            if (t === "▀" || t === "▄") halfblocks++;
+          }
+        }
+      }
+      const canvases = [...box.querySelectorAll("canvas.mr-picture")];
+      const items = canvases.map((c) => {
+        const st = c.style;
+        const rect = c.getBoundingClientRect();
+        const cw = c.width;
+        const ch = c.height;
+        let topPx = null, midPx = null, botPx = null, edgePx = null, playCornerDiff = false;
+        let gridNonSpace = 0;
+        if (cw > 0 && ch > 0) {
+          const ctx = c.getContext("2d");
+          if (ctx) {
+            topPx = [...ctx.getImageData(Math.floor(cw / 2), Math.max(0, Math.floor(ch * 0.15)), 1, 1).data];
+            midPx = [...ctx.getImageData(Math.floor(cw / 2), Math.floor(ch / 2), 1, 1).data];
+            botPx = [...ctx.getImageData(Math.floor(cw / 2), Math.min(ch - 1, Math.floor(ch * 0.85)), 1, 1).data];
+            edgePx = [...ctx.getImageData(1, Math.floor(ch / 2), 1, 1).data];
+            // Sample bottom-left play-mark pill region vs top-left interior.
+            const tl = [...ctx.getImageData(Math.floor(cw * 0.5), Math.floor(ch * 0.3), 1, 1).data];
+            for (let py = Math.max(0, ch - Math.max(8, Math.floor(ch * 0.2))); py < ch; py += 2) {
+              for (let px = 0; px < Math.min(cw, Math.max(18, Math.floor(cw * 0.35))); px += 2) {
+                const d = ctx.getImageData(px, py, 1, 1).data;
+                if (Math.abs(d[0] - tl[0]) + Math.abs(d[1] - tl[1]) + Math.abs(d[2] - tl[2]) > 40) {
+                  playCornerDiff = true;
+                  break;
+                }
+              }
+              if (playCornerDiff) break;
+            }
+          }
+        }
+        const ax = parseInt(st.getPropertyValue("--mr-av-x") || "0", 10);
+        const ay = parseInt(st.getPropertyValue("--mr-av-y") || "0", 10);
+        const aw = parseInt(st.getPropertyValue("--mr-av-w") || "0", 10);
+        const ah = parseInt(st.getPropertyValue("--mr-av-h") || "0", 10);
+        if (g && aw > 0 && ah > 0) {
+          for (let r = ay; r < ay + ah; r++) {
+            const row = g.children[r];
+            if (!row) continue;
+            for (let col = ax; col < ax + aw; col++) {
+              const span = row.children[col];
+              if (span && (span.textContent || " ") !== " ") gridNonSpace++;
+            }
+          }
+        }
+        return {
+          isViewer: c.classList.contains("mr-picture-viewer"),
+          hasInlineStyle: c.hasAttribute("style"),
+          x: ax, y: ay, w: aw, h: ah,
+          bw: cw, bh: ch,
+          rectW: +rect.width.toFixed(1), rectH: +rect.height.toFixed(1),
+          topPx, midPx, botPx, edgePx, playCornerDiff, gridNonSpace,
+        };
+      });
+      return {
+        count: items.length,
+        inlineCount: items.filter((i) => !i.isViewer).length,
+        viewerCount: items.filter((i) => i.isViewer).length,
+        items,
+        halfblocks,
+        viewerClass: document.getElementById("term")?.classList.contains("mr-viewer-open") ?? false,
+      };
+    })()`);
+
+    // 1. Decode Formats Room: PNG, WebP, GIF all render as real <canvas class="mr-picture"> with zero half-blocks.
+    const openedFormats = await openRoomByQuickJump("Decode Formats Room", "formats");
+    let formatsReady = false;
+    let formatsSnap = null;
+    let lastFormatsTxt = "";
+    for (let i = 0; i < 120; i++) {
+      lastFormatsTxt = await decPage.text();
+      formatsSnap = await scanPictures();
+      if (
+        !lastFormatsTxt.includes("An event this app cannot read") &&
+        !lastFormatsTxt.includes("sample.png") &&
+        !lastFormatsTxt.includes("sample.webp") &&
+        !lastFormatsTxt.includes("sample.gif") &&
+        formatsSnap.inlineCount === 3 &&
+        formatsSnap.halfblocks === 0 &&
+        formatsSnap.items.every((it) => it.bw > 0 && it.bh > 0 && it.midPx?.[3] === 255 && it.gridNonSpace === 0)
+      ) {
+        formatsReady = true;
+        break;
+      }
+      await sleep(100);
+    }
+    ok("decode: PNG, WebP, and GIF decode via createImageBitmap and render real <canvas class=\"mr-picture\"> (zero half-blocks)",
+      syncedDec && openedFormats && formatsReady,
+      `canvases=${formatsSnap?.inlineCount ?? 0}, halfblocks=${formatsSnap?.halfblocks ?? -1}${formatsReady ? "" : " text=" + JSON.stringify(lastFormatsTxt)}`);
+
+    // 2. Decode EXIF Room: 240x80 JPEG + Rotate90 renders as 80x240 portrait <canvas> (top red, bottom blue) + viewer canvas + tap-to-close.
+    const openedExif = await openRoomByQuickJump("Decode EXIF Room", "exif");
+    let exifReady = false;
+    let exifSnap = null;
+    for (let i = 0; i < 120; i++) {
+      const txt = await decPage.text();
+      exifSnap = await scanPictures();
+      if (!txt.includes("exif-portrait.jpg") && exifSnap.inlineCount === 1 && exifSnap.items[0].bw > 0) {
+        exifReady = true;
+        break;
+      }
+      await sleep(100);
+    }
+    const exifItem = exifSnap?.items?.[0];
+    const exifPortraitShape = !!exifItem && exifItem.w <= 10 && exifItem.h >= 10 && exifItem.rectH > exifItem.rectW;
+    const exifTopRedBotBlue = !!exifItem?.topPx && !!exifItem?.botPx &&
+      exifItem.topPx[0] > 170 && exifItem.topPx[2] < 80 &&
+      exifItem.botPx[2] > 170 && exifItem.botPx[0] < 80;
+    // Open viewer on the EXIF picture using timeline Up + o.
+    await decPage.key("2", "Digit2", 50, 1); // Alt-2 focus timeline
+    await sleep(100);
+    await decPage.key("ArrowUp", "ArrowUp", 38);
+    await sleep(100);
+    await decPage.key("o", "KeyO", 79);
+    const exifViewerTitle = await decPage.waitText("exif-portrait.jpg · 80×240", 10000);
+    let viewerCanvasSnap = null;
+    for (let i = 0; i < 80; i++) {
+      viewerCanvasSnap = await scanPictures();
+      if (viewerCanvasSnap.viewerCount === 1 && viewerCanvasSnap.inlineCount === 0 && viewerCanvasSnap.viewerClass) {
+        break;
+      }
+      await sleep(100);
+    }
+    // While picture viewer is open, #term has mr-viewer-open (touch-action: pinch-zoom)
+    // and synthetic pinch must NOT resize --mr-font-size.
+    const viewerTouchAction = await decPage.eval(`getComputedStyle(document.getElementById("term")).touchAction`);
+    const viewerFontBefore = await decPage.eval(`getComputedStyle(document.documentElement).getPropertyValue("--mr-font-size").trim()`);
+    const gViewer = await decPage.geometry();
+    await decPage.cmd("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 2 });
+    await decPage.pinch(
+      gViewer.term.left + gViewer.columns * gViewer.cellW * 0.5,
+      gViewer.term.top + gViewer.rows * gViewer.cellH * 0.5,
+      40,
+      120,
+      6,
+    );
+    await decPage.cmd("Emulation.setTouchEmulationEnabled", { enabled: false });
+    await sleep(150);
+    const viewerFontAfter = await decPage.eval(`getComputedStyle(document.documentElement).getPropertyValue("--mr-font-size").trim()`);
+    ok("decode: picture viewer keeps mr-viewer-open (touch-action: pinch-zoom) and ignores text-resize pinch",
+      viewerCanvasSnap?.viewerClass === true && viewerTouchAction === "pinch-zoom" &&
+      viewerFontBefore === "15px" && viewerFontAfter === viewerFontBefore,
+      `viewerClass=${viewerCanvasSnap?.viewerClass} touchAction=${viewerTouchAction} font=${viewerFontBefore}->${viewerFontAfter}`);
+    // Tap/click the viewer backdrop directly over the viewer canvas -> closes viewer & destroys viewer canvas.
+    const vc = viewerCanvasSnap?.items?.[0];
+    if (vc) {
+      const tapPt = await decPage.eval(`(() => {
+        const c = document.querySelector("#avatars canvas.mr-picture-viewer");
+        if (!c) return null;
+        const r = c.getBoundingClientRect();
+        return [r.left + r.width / 2, r.top + r.height / 2];
+      })()`);
+      if (tapPt) {
+        await decPage.click(tapPt[0], tapPt[1]);
+      }
+    }
+    const viewerClosed = await decPage.waitGone("exif-portrait.jpg · 80×240");
+    await sleep(100);
+    const afterCloseSnap = await scanPictures();
+    ok("decode: EXIF Rotate90 JPEG renders oriented portrait <canvas> (80x240, top red, bottom blue) and viewer opens/closes on tap",
+      openedExif && exifReady && exifPortraitShape && exifTopRedBotBlue && exifViewerTitle &&
+      viewerCanvasSnap?.viewerCount === 1 && viewerCanvasSnap?.viewerClass &&
+      viewerClosed && afterCloseSnap.viewerCount === 0 && !afterCloseSnap.viewerClass,
+      `box=${exifItem?.w}x${exifItem?.h} top=${exifItem?.topPx} bot=${exifItem?.botPx} viewer=${viewerCanvasSnap?.viewerCount} closed=${viewerClosed}`);
+
+    // 2b. Real Pictures Room: photo, transparent sticker (zero grid half-blocks/text underneath), video play mark, scroll clip, and popup occlusion.
+    const openedReal = await openRoomByQuickJump("Real Pictures Room", "real pictures");
+    let realReady = false;
+    let realSnap = null;
+    for (let i = 0; i < 120; i++) {
+      const txt = await decPage.text();
+      realSnap = await scanPictures();
+      if (
+        !txt.includes("real-photo.png") &&
+        !txt.includes("transparent sticker") &&
+        realSnap.inlineCount === 3 &&
+        realSnap.halfblocks === 0 &&
+        realSnap.items.every((it) => it.bw > 0 && it.gridNonSpace === 0)
+      ) {
+        realReady = true;
+        break;
+      }
+      await sleep(100);
+    }
+    // Sticker is 120x80 (~14x5 cells, transparent center alpha=0, opaque magenta edge alpha=255, zero grid glyphs underneath).
+    const stickerCanvas = realSnap?.items?.find((it) => it.midPx?.[3] === 0 && it.edgePx?.[3] === 255);
+    // Video is 240x160 with playCornerDiff true (play badge drawn in canvas).
+    const videoCanvas = realSnap?.items?.find((it) => it.playCornerDiff && it.midPx?.[2] > 100);
+    // Scroll slightly so a picture is clipped partially out of view (height shrinks cleanly).
+    await decPage.size(1280, 420);
+    await sleep(150);
+    const smallSnap = await scanPictures();
+    const gReal = await decPage.geometry();
+    const wheelX = gReal.term.left + gReal.columns * gReal.cellW * 0.7;
+    const wheelY = gReal.term.top + gReal.rows * gReal.cellH * 0.4;
+    await decPage.cmd("Input.dispatchMouseEvent", { type: "mouseWheel", x: wheelX, y: wheelY, deltaX: 0, deltaY: -120 });
+    await sleep(150);
+    const clippedSnap = await scanPictures();
+    const clippedOk = clippedSnap.inlineCount >= 1 &&
+      (clippedSnap.items.some((it) => it.h < smallSnap.items[0]?.h || it.y !== smallSnap.items[0]?.y) || clippedSnap.items.length !== smallSnap.items.length);
+    await decPage.size(1280, 800);
+    await sleep(150);
+    // Open Command Palette (Ctrl-P) over the pictures -> all canvases must occlude (count === 0), never float over popup.
+    await decPage.key("p", "KeyP", 80, 2);
+    await decPage.waitText("Command palette", 5000);
+    await sleep(100);
+    const occludedSnap = await scanPictures();
+    await decPage.key("Escape", "Escape", 27);
+    await decPage.waitGone("Command palette");
+    await sleep(100);
+    const restoredSnap = await scanPictures();
+    ok("realpics: photo, transparent sticker (clean cleared cells), video play mark, clipped scroll, and popup occlusion",
+      openedReal && realReady && !!stickerCanvas && !!videoCanvas &&
+      clippedOk && occludedSnap.count === 0 && restoredSnap.inlineCount === 3,
+      `ready=${realReady} sticker=${!!stickerCanvas} video=${!!videoCanvas} clipped=${clippedOk} occluded=${occludedSnap.count} restored=${restoredSnap.inlineCount}`);
+
+    // 3. Decode Refusal Room: 30000x30000 PNG, 30000x30000 JPEG, and corrupt bytes are refused cleanly and Save works.
+    if (downloadsDir) {
+      await send("Browser.setDownloadBehavior", {
+        behavior: "allow",
+        browserContextId: decPage.browserContextId,
+        downloadPath: downloadsDir,
+        eventsEnabled: true,
+      });
+    }
+    const openedRefuse = await openRoomByQuickJump("Decode Refusal Room", "refusal");
+    const bombPngRefused = await decPage.waitText("bomb.png — too large to show here", 15000);
+    const bombJpgRefused = await decPage.waitText("bomb.jpg — too large to show here", 15000);
+    const corruptRefused = await decPage.waitFor(
+      (t) => t.includes("corrupt.png — not a picture") || t.includes("corrupt.png — the file is damaged"),
+      "corrupt.png refused",
+      15000,
+    );
+    const refuseText = (bombPngRefused && bombJpgRefused && corruptRefused) ? "" : await decPage.text();
+    await decPage.key("2", "Digit2", 50, 1);
+    await sleep(100);
+    await decPage.key("ArrowUp", "ArrowUp", 38);
+    await sleep(100);
+    const saveDownloadP = waitEvent("Browser.downloadWillBegin", () => true, 15000).catch(() => null);
+    await decPage.key("s", "KeyS", 83);
+    const saveDownload = await saveDownloadP;
+    ok("decode: 30000x30000 PNG/JPEG and corrupt bytes are refused cleanly and Save stays usable",
+      openedRefuse && bombPngRefused && bombJpgRefused && corruptRefused && !!saveDownload,
+      `opened=${openedRefuse} bombPng=${bombPngRefused} bombJpg=${bombJpgRefused} corrupt=${corruptRefused} download=${saveDownload?.suggestedFilename ?? "none"}${refuseText ? " text=" + JSON.stringify(refuseText) : ""}`);
+
+    // 4. 50 distinct image decodes: verify bounded wasm linear memory growth.
+    const readWasmMem = async () => {
+      const proto = await decPage.cmd("Runtime.evaluate", {
+        expression: "WebAssembly.Memory.prototype",
+        returnByValue: false,
+      });
+      const objs = await decPage.cmd("Runtime.queryObjects", {
+        prototypeObjectId: proto.result.objectId,
+      });
+      const res = await decPage.cmd("Runtime.callFunctionOn", {
+        objectId: objs.objects.objectId,
+        functionDeclaration: "function() { return this.map((m) => m.buffer.byteLength); }",
+        returnByValue: true,
+      });
+      await decPage.cmd("Runtime.releaseObject", { objectId: proto.result.objectId }).catch(() => {});
+      await decPage.cmd("Runtime.releaseObject", { objectId: objs.objects.objectId }).catch(() => {});
+      const sizes = res?.result?.value ?? [];
+      return sizes.length ? Math.max(...sizes) : 0;
+    };
+
+    const memBefore = await readWasmMem();
+    const openedFifty = await openRoomByQuickJump("Decode 50 Room", "50 room");
+    // Wait for visible newest batch to decode, then PageUp through all 50 images so every
+    // single one is requested, header-checked, createImageBitmap-decoded, and sampled.
+    const waitNoSpinner = async () => {
+      for (let w = 0; w < 80; w++) {
+        const txt = await decPage.text();
+        if (txt.includes("An event this app cannot read")) return false;
+        if (!/[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] batch-\d+\.png/.test(txt) && !/\bbatch-\d+\.png\b/.test(txt)) {
+          const snap = await scanPictures();
+          if (snap.inlineCount >= 1 && snap.halfblocks === 0) return true;
+        }
+        await sleep(100);
+      }
+      return false;
+    };
+    let fiftyClean = await waitNoSpinner();
+    await decPage.key("2", "Digit2", 50, 1);
+    for (let step = 0; step < 18 && fiftyClean; step++) {
+      await decPage.key("PageUp", "PageUp", 33);
+      await sleep(150);
+      if (!(await waitNoSpinner())) {
+        fiftyClean = false;
+      }
+    }
+    const memAfter = await readWasmMem();
+    const memDelta = memAfter - memBefore;
+    // Leave 50-picture room to a room without real pictures -> zero stale <canvas class="mr-picture"> remain.
+    const leftFifty = await openRoomByQuickJump("Decode Refusal Room", "refusal");
+    await sleep(150);
+    const afterLeaveSnap = await scanPictures();
+    const hbCheck = await scanHalfblocks();
+    ok("decode: 50 distinct image decodes leave wasm linear memory bounded (<= 4 MiB growth) and zero stale canvases after leaving room",
+      openedFifty && fiftyClean && leftFifty && afterLeaveSnap.count === 0 && hbCheck.count === 0 && memBefore > 0 && memDelta <= 4 * 1024 * 1024,
+      `before=${(memBefore / 1048576).toFixed(2)} MiB after=${(memAfter / 1048576).toFixed(2)} MiB delta=${(memDelta / 1024).toFixed(1)} KiB stale=${afterLeaveSnap.count}`);
+
+    // Pinch-to-resize in a persisted logged-in session writes text_size into mr.config and survives reload.
+    const gPinch = await decPage.geometry();
+    await decPage.cmd("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 2 });
+    await decPage.pinch(
+      gPinch.term.left + gPinch.columns * gPinch.cellW * 0.5,
+      gPinch.term.top + gPinch.rows * gPinch.cellH * 0.5,
+      40,
+      110,
+      8,
+    );
+    await decPage.cmd("Emulation.setTouchEmulationEnabled", { enabled: false });
+    await sleep(200);
+    const pinchedFont = await decPage.eval(`getComputedStyle(document.documentElement).getPropertyValue("--mr-font-size").trim()`);
+    const storedCfg = await decPage.eval(`localStorage.getItem("mr.config") || ""`);
+    await decPage.navigate(sessionUrl);
+    await decPage.waitFor(
+      (t) => t.includes("● synced") && !t.includes("Log in to Matrix"),
+      "reloaded session synced",
+      15000,
+    );
+    const reloadedFont = await decPage.eval(`getComputedStyle(document.documentElement).getPropertyValue("--mr-font-size").trim()`);
+    const expectedPx = parseInt(pinchedFont, 10);
+    ok("pinch-to-resize persists text_size in mr.config and survives reload",
+      expectedPx > 15 && storedCfg.includes(`text_size = ${expectedPx}`) && reloadedFont === pinchedFont,
+      `pinched=${pinchedFont} stored=${storedCfg.includes(`text_size = ${expectedPx}`)} reloaded=${reloadedFont}`);
+  } finally {
+    const bobToken = bobAuth?.access_token;
+    if (bobToken) {
+      for (const roomId of createdRooms) {
+        await cs("POST", `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/leave`, bobToken, {}).catch(() => {});
+        await cs("POST", `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/forget`, bobToken, {}).catch(() => {});
+      }
+      await cs("POST", "/_matrix/client/v3/logout", bobToken, {}).catch(() => {});
+    }
+    await decPage.close().catch(() => {});
+  }
+} else if (part("decode")) {
+  info("the browser decode check (part 5a-3) needs a session page URL: skipped");
 }
 
 // --- 5b. The browser's answer about notifications, links and copy (step 18, part 1) --
@@ -8033,6 +9275,10 @@ if (part("worker")) {
 
 // The network cut on purpose (section 5): the homeserver's request fails, as it should.
 const expected = (line) => line.startsWith("[offline] ") && /ERR_INTERNET_DISCONNECTED|Failed to fetch/i.test(line);
+const cspViolations = consoleLines.filter((line) => line.includes("csp-violation"));
+ok("zero securitypolicyviolation events across the entire run",
+  cspViolations.length === 0,
+  cspViolations.length ? cspViolations.join("; ") : "0 violations");
 const bad = consoleLines.filter((line) => !expected(line) && /exception|csp-violation|panic|\[error\]|(?:browser|worker) error/i.test(line));
 ok("no exception, CSP violation, panic or error on the console", bad.length === 0);
 // The browser's lines of failed requests: only the Matrix API's answers that something

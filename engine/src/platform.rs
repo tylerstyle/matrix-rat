@@ -80,10 +80,10 @@ pub(crate) const BROWSER_HIDDEN_SETTINGS: [Setting; 11] = [
     Setting::SummaryCommand,
 ];
 
-/// The settings rows only the browser offers (`docs/WEB-PHASE-3.md`, "Enter on phones"):
-/// absent from the terminal's settings menu, palette and help; a value of one in a
-/// native configuration file is read and ignored there.
-pub(crate) const BROWSER_ONLY_SETTINGS: [Setting; 1] = [Setting::PhoneEnter];
+/// The settings rows only the browser offers (`docs/WEB-PHASE-3.md`, "Enter on phones",
+/// "Text size by pinching"): absent from the terminal's settings menu, palette and help;
+/// a value of one in a native configuration file is read and ignored there.
+pub(crate) const BROWSER_ONLY_SETTINGS: [Setting; 2] = [Setting::PhoneEnter, Setting::TextSize];
 
 /// The 1 action offered only on [`Platform::Browser`] (service worker update reload).
 pub(crate) const BROWSER_ONLY_ACTIONS: [Action; 1] = [Action::ApplyUpdate];
@@ -148,7 +148,7 @@ mod tests {
             assert!(!Action::Setting(*setting).available_on(Platform::Browser));
         }
 
-        assert_eq!(BROWSER_ONLY_SETTINGS.len(), 1);
+        assert_eq!(BROWSER_ONLY_SETTINGS.len(), 2);
         for (i, setting) in BROWSER_ONLY_SETTINGS.iter().enumerate() {
             assert!(
                 !BROWSER_ONLY_SETTINGS[..i].contains(setting),

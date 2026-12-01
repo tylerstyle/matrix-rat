@@ -1,0 +1,788 @@
+//! Pure keyed-reconciliation and aspect-preserving band geometry for the browser's
+//! message and viewer `<canvas>` picture layer (built and unit-tested natively in
+//! `cargo test --workspace`; DOM wiring lives in `pictures_dom`).
+
+use std::collections::{HashMap, HashSet};
+
+use matrix_rat_engine::engine::{App, PictureKind, PicturePlacement};
+
+use crate::avatars::BackingScale;
+
+/// Stable key for reusing a `<canvas class="mr-picture">` across frames (such as scrolling
+/// a room timeline). Moving a whole picture across grid cells updates only CSS custom
+/// properties without redrawing, while changing the visible clip slice, play-mark state,
+/// viewer kind, or reloading an evicted bitmap repaints cleanly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PictureCanvasKey {
+    pub id: u64,
+    pub skip: u16,
+    pub area_rows: u16,
+    pub total_rows: u16,
+    pub play_mark: bool,
+    pub is_viewer: bool,
+    pub occurrence: u16,
+}
+
+/// Grid-cell geometry of one placed picture `<canvas>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PictureGeometry {
+    pub x: u16,
+    pub y: u16,
+    pub w: u16,
+    pub h: u16,
+}
+
+impl PictureGeometry {
+    pub const fn from_placement(p: PicturePlacement) -> Self {
+        Self {
+            x: p.x,
+            y: p.y,
+            w: p.width,
+            h: p.height,
+        }
+    }
+}
+
+/// Computed backing store size plus source (`ImageBitmap`) and destination (`<canvas>`)
+/// rectangles for drawing a whole or vertically clipped picture band with zero cropping
+/// and exact aspect ratio preservation.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PictureBandRects {
+    pub canvas_w: u32,
+    pub canvas_h: u32,
+    pub sx: f64,
+    pub sy: f64,
+    pub sw: f64,
+    pub sh: f64,
+    pub dx: f64,
+    pub dy: f64,
+    pub dw: f64,
+    pub dh: f64,
+    pub non_empty: bool,
+}
+
+/// Whether a video's play badge should be painted into the bottom-left corner of the
+/// visible picture canvas: true when the bottom row of the picture is visible and the
+/// visible rect is at least `6×2` cells.
+pub const fn play_mark_visible(skip: u16, width: u16, height: u16, total_rows: u16) -> bool {
+    let total = if total_rows < height {
+        height
+    } else {
+        total_rows
+    };
+    height >= 2 && width >= 6 && skip.saturating_add(height) >= total
+}
+
+/// Computes the canvas backing dimensions and exact source/destination drawImage rectangles
+/// for a picture of `src_w × src_h` pixels placed in `w × total_rows` grid cells, showing
+/// only the visible band `[skip .. skip + h)` at `scale`.
+///
+/// Unlike avatars (`cover_crop`), pictures are NEVER cropped to fill: the full unclipped
+/// image is `contain`-fitted proportionally inside `(w * cell_w * dpr, total_rows * cell_h * dpr)`,
+/// centered within the full box, and intersected with the visible row band `[skip, skip + h)`.
+/// Canvas backing dimensions `(canvas_w, canvas_h)` keep the visible CSS box's aspect ratio
+/// and are capped so backing pixels never exceed `(src_w, src_h)`.
+pub fn picture_band_rects(
+    src_w: u32,
+    src_h: u32,
+    w: u16,
+    h: u16,
+    skip: u16,
+    total_rows: u16,
+    scale: BackingScale,
+) -> Option<PictureBandRects> {
+    if src_w == 0 || src_h == 0 || w == 0 || h == 0 {
+        return None;
+    }
+    let total = total_rows.max(skip.saturating_add(h)).max(1);
+    let cw = f64::from(scale.cell_w());
+    let ch = f64::from(scale.cell_h());
+    let (cw, ch, dpr) = if cw > 0.0 && ch > 0.0 {
+        (cw, ch, scale.dpr())
+    } else {
+        (10.0, 20.0, 1.0)
+    };
+
+    let full_box_w = (f64::from(w) * cw * dpr).max(1.0);
+    let full_box_h = (f64::from(total) * ch * dpr).max(1.0);
+    let vis_box_w = full_box_w;
+    let vis_box_h = (f64::from(h) * ch * dpr).max(1.0);
+
+    // Cap backing store dimensions uniformly so backing pixels stay <= source bitmap pixels
+    // while preserving the exact aspect ratio of the visible CSS cell box.
+    let cap = (f64::from(src_w) / vis_box_w)
+        .min(f64::from(src_h) / vis_box_h)
+        .min(1.0);
+    let canvas_w = (vis_box_w * cap).round().max(1.0).min(f64::from(src_w)) as u32;
+    let canvas_h = (vis_box_h * cap).round().max(1.0).min(f64::from(src_h)) as u32;
+
+    let bw_f = f64::from(src_w);
+    let bh_f = f64::from(src_h);
+    let fit_scale = (full_box_w / bw_f).min(full_box_h / bh_f);
+    let fit_w = bw_f * fit_scale;
+    let fit_h = bh_f * fit_scale;
+    let fit_x0 = (full_box_w - fit_w) * 0.5;
+    let fit_x1 = fit_x0 + fit_w;
+    let fit_y0 = (full_box_h - fit_h) * 0.5;
+    let fit_y1 = fit_y0 + fit_h;
+
+    let band_y0 = f64::from(skip) * ch * dpr;
+    let band_y1 = f64::from(skip.saturating_add(h)) * ch * dpr;
+    let vis_y0 = band_y0.max(fit_y0);
+    let vis_y1 = band_y1.min(fit_y1);
+
+    if vis_y1 <= vis_y0 + 1e-9 || fit_x1 <= fit_x0 + 1e-9 {
+        return Some(PictureBandRects {
+            canvas_w,
+            canvas_h,
+            sx: 0.0,
+            sy: 0.0,
+            sw: 0.0,
+            sh: 0.0,
+            dx: 0.0,
+            dy: 0.0,
+            dw: 0.0,
+            dh: 0.0,
+            non_empty: false,
+        });
+    }
+
+    let sy = ((vis_y0 - fit_y0) / fit_scale).clamp(0.0, bh_f);
+    let sh = ((vis_y1 - vis_y0) / fit_scale).clamp(0.0, bh_f - sy);
+    let scale_x = f64::from(canvas_w) / vis_box_w;
+    let scale_y = f64::from(canvas_h) / vis_box_h;
+    let dx = fit_x0 * scale_x;
+    let dy = (vis_y0 - band_y0) * scale_y;
+    let dw = (fit_x1 - fit_x0) * scale_x;
+    let dh = (vis_y1 - vis_y0) * scale_y;
+
+    Some(PictureBandRects {
+        canvas_w,
+        canvas_h,
+        sx: 0.0,
+        sy,
+        sw: bw_f,
+        sh,
+        dx,
+        dy,
+        dw,
+        dh,
+        non_empty: sh > 0.0 && dw > 0.0 && dh > 0.0,
+    })
+}
+
+/// Filters `placements` to those whose ids did not fail canvas creation.
+pub fn placed_without_failed(
+    placements: &[PicturePlacement],
+    failed_ids: &[u64],
+) -> Vec<PicturePlacement> {
+    if failed_ids.is_empty() {
+        placements.to_vec()
+    } else {
+        placements
+            .iter()
+            .copied()
+            .filter(|p| !failed_ids.contains(&p.id))
+            .collect()
+    }
+}
+
+/// Maps a frame's picture placements to unique [`PictureCanvasKey`]s and [`PictureGeometry`]s.
+pub fn keyed_slots(placements: &[PicturePlacement]) -> Vec<(PictureCanvasKey, PictureGeometry)> {
+    #[derive(Hash, PartialEq, Eq)]
+    struct Base {
+        id: u64,
+        skip: u16,
+        area_rows: u16,
+        total_rows: u16,
+        play_mark: bool,
+        is_viewer: bool,
+    }
+    let mut seen: HashMap<Base, u16> = HashMap::with_capacity(placements.len());
+    let mut out = Vec::with_capacity(placements.len());
+    for &p in placements {
+        let (play_mark, is_viewer) = match p.kind {
+            PictureKind::Inline { play_mark } => (play_mark, false),
+            PictureKind::Viewer => (false, true),
+        };
+        let total_rows = p.total_rows.max(p.height);
+        let base = Base {
+            id: p.id,
+            skip: p.skip,
+            area_rows: p.height,
+            total_rows,
+            play_mark,
+            is_viewer,
+        };
+        let count = seen.entry(base).or_insert(0);
+        let occurrence = *count;
+        *count = count.saturating_add(1);
+        out.push((
+            PictureCanvasKey {
+                id: p.id,
+                skip: p.skip,
+                area_rows: p.height,
+                total_rows,
+                play_mark,
+                is_viewer,
+                occurrence,
+            },
+            PictureGeometry::from_placement(p),
+        ));
+    }
+    out
+}
+
+/// Result of reconciling the previous frame's active picture keys against the current frame's
+/// placements.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct PictureDiff {
+    pub remove: Vec<PictureCanvasKey>,
+    pub create: Vec<(PictureCanvasKey, PictureGeometry)>,
+    pub update: Vec<(PictureCanvasKey, PictureGeometry)>,
+}
+
+/// Computes minimal DOM changes between `last_placements` and `next_placements`.
+/// Returns `None` when placements are identical so steady frames do zero DOM work.
+pub fn diff_placements(
+    last_placements: &[PicturePlacement],
+    active_keys: &HashSet<PictureCanvasKey>,
+    next_placements: &[PicturePlacement],
+) -> Option<PictureDiff> {
+    if last_placements == next_placements {
+        return None;
+    }
+    let next_slots = keyed_slots(next_placements);
+    let mut keep = HashSet::with_capacity(next_slots.len());
+    let mut diff = PictureDiff::default();
+    for (key, geom) in next_slots {
+        keep.insert(key);
+        if active_keys.contains(&key) {
+            diff.update.push((key, geom));
+        } else {
+            diff.create.push((key, geom));
+        }
+    }
+    for &key in active_keys {
+        if !keep.contains(&key) {
+            diff.remove.push(key);
+        }
+    }
+    Some(diff)
+}
+
+/// Minimal view of [`App`] needed by [`PictureSlots`] (implemented by [`App`] in
+/// production and by a lightweight mock in native unit tests).
+pub trait PictureHost {
+    fn picture_placements(&self) -> &[PicturePlacement];
+    fn bitmap_size(&self, id: u64) -> Option<(u32, u32)>;
+    fn report_picture_canvas_failed(&mut self, id: u64);
+    fn report_picture_canvas_ok(&mut self, id: u64);
+}
+
+impl PictureHost for App {
+    fn picture_placements(&self) -> &[PicturePlacement] {
+        App::picture_placements(self)
+    }
+
+    fn bitmap_size(&self, id: u64) -> Option<(u32, u32)> {
+        App::picture_bitmap_size(self, id)
+    }
+
+    fn report_picture_canvas_failed(&mut self, id: u64) {
+        App::report_picture_canvas_failed(self, id);
+    }
+
+    fn report_picture_canvas_ok(&mut self, id: u64) {
+        App::report_picture_canvas_ok(self, id);
+    }
+}
+
+/// Operations on concrete picture slots (DOM `<canvas>` elements on wasm; fake slots in
+/// native unit tests).
+pub trait PictureSlotOps<S> {
+    fn geometry(slot: &S) -> PictureGeometry;
+    fn backing(slot: &S) -> (u32, u32);
+    fn apply_geometry(&mut self, slot: &mut S, geom: PictureGeometry);
+    fn create<H: PictureHost>(
+        &mut self,
+        host: &H,
+        key: PictureCanvasKey,
+        geom: PictureGeometry,
+        scale: BackingScale,
+    ) -> Option<S>;
+    fn repaint<H: PictureHost>(
+        &mut self,
+        slot: &mut S,
+        host: &H,
+        key: PictureCanvasKey,
+        geom: PictureGeometry,
+        scale: BackingScale,
+    ) -> bool;
+    fn destroy(&mut self, slot: S);
+}
+
+/// Whether a slot's current backing dimensions differ from the desired backing dimensions
+/// for `(key, geom, scale)` or its play-mark visibility changed on a width change.
+pub fn needs_repaint<H: PictureHost>(
+    host: &H,
+    key: PictureCanvasKey,
+    prev_geom: PictureGeometry,
+    geom: PictureGeometry,
+    current: (u32, u32),
+    scale: BackingScale,
+    theme_changed: bool,
+) -> bool {
+    let has_play_mark =
+        key.play_mark && play_mark_visible(key.skip, geom.w, geom.h, key.total_rows);
+    let had_play_mark =
+        key.play_mark && play_mark_visible(key.skip, prev_geom.w, prev_geom.h, key.total_rows);
+    if has_play_mark != had_play_mark || (theme_changed && has_play_mark) {
+        return true;
+    }
+    let Some((src_w, src_h)) = host.bitmap_size(key.id) else {
+        return false;
+    };
+    picture_band_rects(
+        src_w,
+        src_h,
+        geom.w,
+        geom.h,
+        key.skip,
+        key.total_rows,
+        scale,
+    )
+    .is_some_and(|rects| (rects.canvas_w, rects.canvas_h) != current)
+}
+
+/// Pure DOM-free slot bookkeeping shared between the browser's `PictureLayer` and native
+/// unit tests: tracks active slots, reconciles placement diffs, destroys every slot of a
+/// failed `id` before updating `last_placements`, and notifies [`PictureHost`] of failed
+/// and succeeded picture ids.
+pub struct PictureSlots<S> {
+    last_placements: Vec<PicturePlacement>,
+    last_scale: Option<BackingScale>,
+    last_theme_rev: Option<u64>,
+    slots: HashMap<PictureCanvasKey, S>,
+}
+
+impl<S> Default for PictureSlots<S> {
+    fn default() -> Self {
+        Self {
+            last_placements: Vec::new(),
+            last_scale: None,
+            last_theme_rev: None,
+            slots: HashMap::new(),
+        }
+    }
+}
+
+impl<S> PictureSlots<S> {
+    pub fn clear<O: PictureSlotOps<S>>(&mut self, ops: &mut O) {
+        for (_, slot) in self.slots.drain() {
+            ops.destroy(slot);
+        }
+        self.last_placements.clear();
+        self.last_scale = None;
+        self.last_theme_rev = None;
+    }
+
+    /// Whether `dpr` differs from the backing scale last synced while at least one picture
+    /// slot is active.
+    pub fn dpr_changed(&self, dpr: f64) -> bool {
+        let dpr = BackingScale::new(1.0, 1.0, dpr).dpr();
+        !self.slots.is_empty()
+            && self
+                .last_scale
+                .is_some_and(|scale| scale.dpr().to_bits() != dpr.to_bits())
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.slots.len()
+    }
+
+    #[cfg(test)]
+    fn contains_id(&self, id: u64) -> bool {
+        self.slots.keys().any(|k| k.id == id)
+    }
+
+    fn destroy_failed_slots<O: PictureSlotOps<S>>(&mut self, failed: &[u64], ops: &mut O) {
+        if failed.is_empty() {
+            return;
+        }
+        let doomed: Vec<PictureCanvasKey> = self
+            .slots
+            .keys()
+            .copied()
+            .filter(|k| failed.contains(&k.id))
+            .collect();
+        for key in doomed {
+            if let Some(slot) = self.slots.remove(&key) {
+                ops.destroy(slot);
+            }
+        }
+    }
+
+    /// Reconciles `host.picture_placements()` into `self.slots` and reports any failed or
+    /// succeeded picture ids back to `host`.
+    pub fn sync_with_host<H: PictureHost, O: PictureSlotOps<S>>(
+        &mut self,
+        host: &mut H,
+        cell_size: (f32, f32),
+        dpr: f64,
+        theme_rev: u64,
+        ops: &mut O,
+    ) -> Vec<u64> {
+        let (changed, failed) = self.sync(host, cell_size, dpr, theme_rev, ops);
+        if changed {
+            for &id in &failed {
+                host.report_picture_canvas_failed(id);
+            }
+            for placement in &self.last_placements {
+                host.report_picture_canvas_ok(placement.id);
+            }
+        }
+        failed
+    }
+
+    fn sync<H: PictureHost, O: PictureSlotOps<S>>(
+        &mut self,
+        host: &H,
+        cell_size: (f32, f32),
+        dpr: f64,
+        theme_rev: u64,
+        ops: &mut O,
+    ) -> (bool, Vec<u64>) {
+        let placements = host.picture_placements();
+        let scale = BackingScale::new(cell_size.0, cell_size.1, dpr);
+        let scale_changed = self.last_scale != Some(scale);
+        let theme_changed = self.last_theme_rev != Some(theme_rev);
+        let placements_same = self.last_placements == placements;
+        if placements_same && !scale_changed && (!theme_changed || self.slots.is_empty()) {
+            self.last_theme_rev = Some(theme_rev);
+            return (false, Vec::new());
+        }
+
+        let mut failed: Vec<u64> = Vec::new();
+        let record_failed = |failed: &mut Vec<u64>, id: u64| {
+            if !failed.contains(&id) {
+                failed.push(id);
+            }
+        };
+
+        if placements_same {
+            let keys: Vec<PictureCanvasKey> = self.slots.keys().copied().collect();
+            for key in keys {
+                if failed.contains(&key.id) {
+                    continue;
+                }
+                let (geom, backing) = {
+                    let Some(slot) = self.slots.get(&key) else {
+                        continue;
+                    };
+                    (O::geometry(slot), O::backing(slot))
+                };
+                if !needs_repaint(host, key, geom, geom, backing, scale, theme_changed) {
+                    continue;
+                }
+                let repainted = self
+                    .slots
+                    .get_mut(&key)
+                    .is_some_and(|slot| ops.repaint(slot, host, key, geom, scale));
+                if !repainted {
+                    record_failed(&mut failed, key.id);
+                }
+            }
+            self.destroy_failed_slots(&failed, ops);
+            self.last_scale = Some(scale);
+            self.last_theme_rev = Some(theme_rev);
+            if !failed.is_empty() {
+                self.last_placements = placed_without_failed(placements, &failed);
+            }
+            return (true, failed);
+        }
+
+        let active: HashSet<PictureCanvasKey> = self.slots.keys().copied().collect();
+        let Some(diff) = diff_placements(&self.last_placements, &active, placements) else {
+            self.last_scale = Some(scale);
+            self.last_theme_rev = Some(theme_rev);
+            return (true, Vec::new());
+        };
+
+        for key in diff.remove {
+            if let Some(slot) = self.slots.remove(&key) {
+                ops.destroy(slot);
+            }
+        }
+        for (key, geom) in diff.update {
+            if failed.contains(&key.id) {
+                continue;
+            }
+            let prev = self.slots.get(&key).map(O::geometry);
+            let needs_check = prev.is_some_and(|prev| {
+                scale_changed || prev.w != geom.w || prev.h != geom.h || theme_changed
+            });
+            if let Some(slot) = self.slots.get_mut(&key) {
+                ops.apply_geometry(slot, geom);
+            }
+            if needs_check
+                && let Some(prev_geom) = prev
+                && let Some(backing) = self.slots.get(&key).map(O::backing)
+                && needs_repaint(host, key, prev_geom, geom, backing, scale, theme_changed)
+            {
+                let repainted = self
+                    .slots
+                    .get_mut(&key)
+                    .is_some_and(|slot| ops.repaint(slot, host, key, geom, scale));
+                if !repainted {
+                    record_failed(&mut failed, key.id);
+                }
+            }
+        }
+        for (key, geom) in diff.create {
+            if failed.contains(&key.id) {
+                continue;
+            }
+            if let Some(slot) = ops.create(host, key, geom, scale) {
+                self.slots.insert(key, slot);
+            } else {
+                record_failed(&mut failed, key.id);
+            }
+        }
+
+        self.destroy_failed_slots(&failed, ops);
+        self.last_scale = Some(scale);
+        self.last_theme_rev = Some(theme_rev);
+        self.last_placements = placed_without_failed(placements, &failed);
+        (true, failed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn inline(id: u64, x: u16, y: u16, w: u16, h: u16, skip: u16, total: u16) -> PicturePlacement {
+        PicturePlacement {
+            id,
+            x,
+            y,
+            width: w,
+            height: h,
+            skip,
+            total_rows: total,
+            kind: PictureKind::Inline { play_mark: false },
+        }
+    }
+
+    #[test]
+    fn band_rects_preserve_aspect_without_cropping_across_clips() {
+        let scale = BackingScale::new(9.0, 18.0, 2.0);
+        // 400x200 landscape bitmap in 20x10 cells (box 360x360 dev px at 2x).
+        // Fitted image inside 360x360: 360x180 centered vertically -> y0 = 90, y1 = 270.
+        let whole = picture_band_rects(400, 200, 20, 10, 0, 10, scale).unwrap();
+        assert!(whole.non_empty);
+        assert!(whole.canvas_w <= 400 && whole.canvas_h <= 200);
+        assert_eq!(
+            (whole.sx, whole.sy, whole.sw, whole.sh),
+            (0.0, 0.0, 400.0, 200.0)
+        );
+        let on_screen_aspect = (whole.dw / f64::from(whole.canvas_w) * 360.0)
+            / (whole.dh / f64::from(whole.canvas_h) * 360.0);
+        assert!((on_screen_aspect - 2.0).abs() < 0.05, "{on_screen_aspect}");
+
+        // Top-clipped (skip = 5, h = 5): visible band y in [180, 360], overlaps image [180, 270]
+        // -> bottom half of source bitmap (sy = 100, sh = 100), drawn at top of canvas (dy = 0).
+        let top_clipped = picture_band_rects(400, 200, 20, 5, 5, 10, scale).unwrap();
+        assert!(top_clipped.non_empty);
+        assert!(top_clipped.canvas_w <= 400 && top_clipped.canvas_h <= 200);
+        assert!((top_clipped.sy - 100.0).abs() < 1e-6, "{top_clipped:?}");
+        assert!((top_clipped.sh - 100.0).abs() < 1e-6, "{top_clipped:?}");
+        assert!((top_clipped.dy - 0.0).abs() < 1e-6, "{top_clipped:?}");
+        assert!((top_clipped.sw - 400.0).abs() < 1e-6, "{top_clipped:?}");
+
+        // Bottom-clipped (skip = 0, h = 5): visible band y in [0, 180], overlaps image [90, 180]
+        // -> top half of source bitmap (sy = 0, sh = 100), drawn at bottom half of canvas.
+        let bot_clipped = picture_band_rects(400, 200, 20, 5, 0, 10, scale).unwrap();
+        assert!(bot_clipped.non_empty);
+        assert!((bot_clipped.sy - 0.0).abs() < 1e-6, "{bot_clipped:?}");
+        assert!((bot_clipped.sh - 100.0).abs() < 1e-6, "{bot_clipped:?}");
+        assert!(bot_clipped.dy > 0.0, "{bot_clipped:?}");
+
+        // Both-clipped middle band (skip = 3, h = 4): visible band [108, 252], inside [90, 270].
+        let mid = picture_band_rects(400, 200, 20, 4, 3, 10, scale).unwrap();
+        assert!(mid.non_empty);
+        assert!((mid.sy - 20.0).abs() < 1e-6, "{mid:?}");
+        assert!((mid.sh - 160.0).abs() < 1e-6, "{mid:?}");
+        assert!((mid.dy - 0.0).abs() < 1e-6, "{mid:?}");
+        assert!((mid.dh - f64::from(mid.canvas_h)).abs() < 1e-6, "{mid:?}");
+
+        // Portrait 80x240 in 10x12 cells (180x432 dev px at 2x): never crops, never upscales backing.
+        let portrait = picture_band_rects(80, 240, 10, 12, 0, 12, scale).unwrap();
+        assert!(portrait.non_empty);
+        assert!(portrait.canvas_w <= 80 && portrait.canvas_h <= 240);
+        assert_eq!(
+            (portrait.sx, portrait.sy, portrait.sw, portrait.sh),
+            (0.0, 0.0, 80.0, 240.0)
+        );
+        let p_aspect = (portrait.dw / f64::from(portrait.canvas_w) * 180.0)
+            / (portrait.dh / f64::from(portrait.canvas_h) * 432.0);
+        assert!((p_aspect - (80.0 / 240.0)).abs() < 0.02, "{p_aspect}");
+    }
+
+    #[test]
+    fn play_mark_visibility_checks_bottom_row_and_minimum_box() {
+        assert!(play_mark_visible(0, 6, 2, 2));
+        assert!(play_mark_visible(8, 10, 2, 10));
+        assert!(!play_mark_visible(0, 10, 8, 10)); // bottom clipped
+        assert!(!play_mark_visible(0, 5, 2, 2)); // too narrow
+        assert!(!play_mark_visible(0, 10, 1, 1)); // too short
+    }
+
+    struct FakeHost {
+        placements: Vec<PicturePlacement>,
+        sizes: HashMap<u64, (u32, u32)>,
+        failed: Vec<u64>,
+        succeeded: Vec<u64>,
+    }
+
+    impl PictureHost for FakeHost {
+        fn picture_placements(&self) -> &[PicturePlacement] {
+            &self.placements
+        }
+        fn bitmap_size(&self, id: u64) -> Option<(u32, u32)> {
+            self.sizes.get(&id).copied()
+        }
+        fn report_picture_canvas_failed(&mut self, id: u64) {
+            self.failed.push(id);
+        }
+        fn report_picture_canvas_ok(&mut self, id: u64) {
+            self.succeeded.push(id);
+        }
+    }
+
+    #[derive(Clone)]
+    struct FakeSlot {
+        geom: PictureGeometry,
+        backing: (u32, u32),
+    }
+
+    #[derive(Default)]
+    struct FakeOps {
+        creates: usize,
+        repaints: usize,
+        geom_updates: usize,
+        destroys: usize,
+        fail_id: Option<u64>,
+    }
+
+    impl PictureSlotOps<FakeSlot> for FakeOps {
+        fn geometry(slot: &FakeSlot) -> PictureGeometry {
+            slot.geom
+        }
+        fn backing(slot: &FakeSlot) -> (u32, u32) {
+            slot.backing
+        }
+        fn apply_geometry(&mut self, slot: &mut FakeSlot, geom: PictureGeometry) {
+            if slot.geom != geom {
+                slot.geom = geom;
+                self.geom_updates += 1;
+            }
+        }
+        fn create<H: PictureHost>(
+            &mut self,
+            host: &H,
+            key: PictureCanvasKey,
+            geom: PictureGeometry,
+            scale: BackingScale,
+        ) -> Option<FakeSlot> {
+            if self.fail_id == Some(key.id) {
+                return None;
+            }
+            let (sw, sh) = host.bitmap_size(key.id)?;
+            let r = picture_band_rects(sw, sh, geom.w, geom.h, key.skip, key.total_rows, scale)?;
+            self.creates += 1;
+            Some(FakeSlot {
+                geom,
+                backing: (r.canvas_w, r.canvas_h),
+            })
+        }
+        fn repaint<H: PictureHost>(
+            &mut self,
+            slot: &mut FakeSlot,
+            host: &H,
+            key: PictureCanvasKey,
+            geom: PictureGeometry,
+            scale: BackingScale,
+        ) -> bool {
+            if self.fail_id == Some(key.id) {
+                return false;
+            }
+            let Some((sw, sh)) = host.bitmap_size(key.id) else {
+                return false;
+            };
+            let Some(r) =
+                picture_band_rects(sw, sh, geom.w, geom.h, key.skip, key.total_rows, scale)
+            else {
+                return false;
+            };
+            slot.backing = (r.canvas_w, r.canvas_h);
+            self.repaints += 1;
+            true
+        }
+        fn destroy(&mut self, _slot: FakeSlot) {
+            self.destroys += 1;
+        }
+    }
+
+    #[test]
+    fn keyed_reconciliation_reuses_on_scroll_repaints_on_clip_and_destroys_on_failure() {
+        let mut slots = PictureSlots::default();
+        let mut ops = FakeOps::default();
+        let mut host = FakeHost {
+            placements: vec![inline(10, 26, 10, 20, 8, 0, 8)],
+            sizes: HashMap::from([(10, (400, 300)), (20, (400, 300))]),
+            failed: Vec::new(),
+            succeeded: Vec::new(),
+        };
+
+        // Frame 1: create 1 slot.
+        slots.sync_with_host(&mut host, (9.0, 18.0), 1.0, 1, &mut ops);
+        assert_eq!(slots.len(), 1);
+        assert_eq!(ops.creates, 1);
+        assert_eq!(host.succeeded, vec![10]);
+
+        // Frame 2: steady frame -> 0 DOM operations.
+        slots.sync_with_host(&mut host, (9.0, 18.0), 1.0, 1, &mut ops);
+        assert_eq!(
+            (ops.creates, ops.repaints, ops.geom_updates, ops.destroys),
+            (1, 0, 0, 0)
+        );
+
+        // Frame 3: whole picture scrolled up 3 rows -> updates CSS vars only, 0 repaints.
+        host.placements = vec![inline(10, 26, 7, 20, 8, 0, 8)];
+        slots.sync_with_host(&mut host, (9.0, 18.0), 1.0, 1, &mut ops);
+        assert_eq!(
+            (ops.creates, ops.repaints, ops.geom_updates, ops.destroys),
+            (1, 0, 1, 0)
+        );
+
+        // Frame 4: clipped at top (skip = 2, h = 6) -> key changes, recreates band.
+        host.placements = vec![inline(10, 26, 1, 20, 6, 2, 8)];
+        slots.sync_with_host(&mut host, (9.0, 18.0), 1.0, 1, &mut ops);
+        assert_eq!((ops.creates, ops.repaints, ops.destroys), (2, 0, 1));
+
+        // Frame 5: duplicate picture 20 fails -> destroys ALL slots of id 20 and reports failure.
+        ops.fail_id = Some(20);
+        host.placements = vec![
+            inline(20, 26, 2, 20, 4, 0, 4),
+            inline(20, 26, 10, 20, 4, 0, 4),
+        ];
+        let failed = slots.sync_with_host(&mut host, (9.0, 18.0), 1.0, 1, &mut ops);
+        assert_eq!(failed, vec![20]);
+        assert_eq!(host.failed, vec![20]);
+        assert_eq!(slots.len(), 0);
+        assert!(!slots.contains_id(20));
+    }
+}

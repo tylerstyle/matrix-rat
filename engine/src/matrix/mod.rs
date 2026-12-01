@@ -5,6 +5,7 @@
 mod agent;
 mod auth;
 mod cache;
+mod calls;
 mod collect;
 mod convert;
 mod devices;
@@ -55,6 +56,7 @@ pub(crate) use auth::LOGGED_OUT_EXPIRED;
 // offered on this page.
 #[cfg(target_family = "wasm")]
 pub use auth::browser::{browser_login_offered, hand_over_oauth_answer, is_oauth_answer};
+pub use calls::{RingingCall, checked_matrix_to_url};
 pub use collect::{ARCHIVE_EVENTS, Archived, CollectCmd, CollectEvent, LAST_EVENTS, UnreadText};
 pub use devices::{
     BackupUpload, DevicesCmd, DevicesEvent, ServerBackup, Session, SessionList, SessionTrust,
@@ -74,7 +76,7 @@ pub use keywords::{KeywordsCmd, KeywordsEvent, MAX_KEYWORDS, shown_keywords};
 pub use manage::RoomSettingsPower;
 pub use manage::{
     Change, ManageCmd, ManageEvent, MemberRole, NotifyLevel, RoomDetails, RoomHistory,
-    RoomJoinRule, RoomKnockRequest, RoomMember, RoomPermissions,
+    RoomImagePackInfo, RoomJoinRule, RoomKnockRequest, RoomMember, RoomPermissions, RoomRetention,
 };
 pub use notify::Notice;
 // For `crate::logsafe` too.
@@ -89,7 +91,7 @@ use sdk_error::SdkResult;
 pub use search::SearchHit;
 pub use search_history::HistoryRun;
 pub use session::{ReauthKind, ReauthTarget};
-pub use source::{EventSource, SOURCE_MAX, SourceKind};
+pub use source::{EventSource, ReactionSenders, SOURCE_MAX, SourceKind};
 pub use spaces::{SpaceChild, SpaceDetails, SpaceEdit, SpaceSummary};
 pub use threads::ThreadPage;
 pub use upload::OutgoingFile;
@@ -215,6 +217,12 @@ pub enum MatrixCmd {
     EnsureEmotePacks {
         room_id: Option<String>,
     },
+    /// Enable or disable a stable `m.room.image_pack` pack globally (`m.image_pack.rooms`).
+    SetImagePackEnabledGlobally {
+        room_id: String,
+        state_key: String,
+        enabled: bool,
+    },
     /// Sends an `m.sticker` event to `room_id` (or the active thread when wrapped in `InThread`).
     SendSticker {
         room_id: String,
@@ -301,6 +309,8 @@ pub enum MatrixCmd {
     Logout,
     /// Whether the room list shows latest messages; without, they are not worked out.
     Previews(bool),
+    /// Wake or restart the sync service after returning from background or offline.
+    NudgeSync,
     Shutdown,
     /// Fetch and decode a picture; answered with [`MatrixEvent::Image`].
     FetchImage {
@@ -310,6 +320,9 @@ pub enum MatrixCmd {
         size: Option<u64>,
         /// The whole file, not a small version.
         full: bool,
+        /// Optional device-pixel target for browser server thumbnails and
+        /// `createImageBitmap` resizing (`None` uses platform defaults).
+        max_pixels: Option<(u32, u32)>,
     },
     /// Device verification and cross-signing.
     Verification(VerifyCmd),
@@ -520,6 +533,22 @@ pub enum MatrixCmd {
     MeasureStores {
         generation: u64,
     },
+    /// Decline an incoming `m.rtc.notification` call event.
+    DeclineCall {
+        room_id: String,
+        event_id: String,
+    },
+    /// Build a verified `https://matrix.to/#/...` permalink from the room's own ID/alias.
+    OpenCallLink {
+        room_id: String,
+    },
+    /// Look up the first event in `room_id` at or after `ts_ms` (Matrix 1.6).
+    /// Answered with [`MatrixEvent::DateEvent`].
+    EventByTimestamp {
+        request: u64,
+        room_id: String,
+        ts_ms: u64,
+    },
 }
 
 /// Never prints the password or the recovery key, nor a message, a path or an id of a
@@ -580,6 +609,12 @@ impl MatrixCmd {
                 "EnsureEmotePacks",
                 vec![Some(format!("has_room: {}", room_id.is_some()))],
             ),
+            Self::SetImagePackEnabledGlobally {
+                room_id, enabled, ..
+            } => (
+                "SetImagePackEnabledGlobally",
+                vec![id(room_id), Some(enabled.to_string())],
+            ),
             Self::SendSticker { dimensions, .. } => (
                 "SendSticker",
                 vec![Some(format!("has_dims: {}", dimensions.is_some()))],
@@ -615,6 +650,7 @@ impl MatrixCmd {
             Self::Leave { room_id } => ("Leave", vec![id(room_id)]),
             Self::Logout => ("Logout", vec![]),
             Self::Previews(wanted) => ("Previews", vec![Some(wanted.to_string())]),
+            Self::NudgeSync => ("NudgeSync", vec![]),
             Self::Shutdown => ("Shutdown", vec![]),
             // The source of an encrypted file carries its key.
             Self::FetchImage { full, .. } => ("FetchImage", vec![Some(format!("full: {full}"))]),
@@ -743,9 +779,24 @@ impl MatrixCmd {
                 "MeasureStores",
                 vec![Some(format!("generation {generation}"))],
             ),
+            Self::DeclineCall { room_id, .. } => ("DeclineCall", vec![id(room_id)]),
+            Self::OpenCallLink { room_id } => ("OpenCallLink", vec![id(room_id)]),
+            Self::EventByTimestamp {
+                request, room_id, ..
+            } => (
+                "EventByTimestamp",
+                vec![Some(format!("request {request}")), id(room_id)],
+            ),
         };
         crate::logsafe::shape(name, parts)
     }
+}
+
+/// Outcome error of [`MatrixCmd::EventByTimestamp`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DateJumpError {
+    NotFound,
+    Failed,
 }
 
 /// What became of a message after [`MatrixCmd::RetryDecryption`].
@@ -838,6 +889,8 @@ pub struct RoomSummary {
     pub muted: bool,
     /// Encrypted, or not known to be unencrypted yet.
     pub encrypted: bool,
+    /// Number of unique participants currently in an active room call (`m.call.member`).
+    pub call_participants: usize,
 }
 
 /// Hand-written: which room, its name and its latest message stay out of logs.
@@ -852,6 +905,7 @@ impl std::fmt::Debug for RoomSummary {
             .field("direct", &self.direct)
             .field("muted", &self.muted)
             .field("encrypted", &self.encrypted)
+            .field("call_participants", &self.call_participants)
             .finish_non_exhaustive()
     }
 }
@@ -989,6 +1043,16 @@ pub enum MatrixEvent {
         key: String,
         full: bool,
         result: Result<crate::images::Decoded, String>,
+    },
+    /// Outcome of [`MatrixCmd::FetchImage`] in the browser: verified header metadata and
+    /// compressed bytes for the shell to decode via `createImageBitmap`.
+    ImageBytes {
+        key: String,
+        full: bool,
+        bytes: Vec<u8>,
+        mime: &'static str,
+        original: (u32, u32),
+        target: (u32, u32),
     },
     /// The encryption status of this device changed.
     Security(Security),
@@ -1175,6 +1239,13 @@ pub enum MatrixEvent {
         room_id: Option<String>,
         catalog: EmoteCatalog,
     },
+    /// Outcome of [`MatrixCmd::SetImagePackEnabledGlobally`].
+    ImagePackGlobalResult {
+        room_id: String,
+        state_key: String,
+        enabled: bool,
+        result: Result<(), String>,
+    },
     /// A page of [`MatrixCmd::ListThreads`].
     Threads(ThreadPage),
     /// [`MatrixCmd::ListThreads`] got no answer: the server has no thread list, or
@@ -1199,6 +1270,30 @@ pub enum MatrixEvent {
     DoctorMediaMetrics {
         generation: u64,
         metrics: Option<crate::doctor::MediaCacheMetrics>,
+    },
+    /// An incoming call (`m.rtc.notification`) arrived while caught up.
+    CallRinging(RingingCall),
+    /// Another device declined the ringing `m.rtc.notification` event.
+    CallStoppedRinging {
+        room_id: String,
+        event_id: String,
+    },
+    /// Outcome of [`MatrixCmd::DeclineCall`].
+    CallDeclineResult {
+        room_id: String,
+        event_id: String,
+        result: Result<(), String>,
+    },
+    /// Outcome of [`MatrixCmd::OpenCallLink`]: verified `https://matrix.to/#/...` permalink.
+    CallLink {
+        room_id: String,
+        result: Result<String, String>,
+    },
+    /// Outcome of [`MatrixCmd::EventByTimestamp`]: the first event ID at or after the requested timestamp.
+    DateEvent {
+        request: u64,
+        room_id: String,
+        result: Result<String, DateJumpError>,
     },
 }
 
@@ -1307,6 +1402,21 @@ impl MatrixEvent {
             } => (
                 "Image",
                 vec![Some(format!("full: {whole}")), ok(result.is_ok())],
+            ),
+            Self::ImageBytes {
+                full,
+                bytes,
+                original,
+                target,
+                ..
+            } => (
+                "ImageBytes",
+                vec![
+                    Some(format!("full: {full}")),
+                    Some(format!("bytes_len: {}", bytes.len())),
+                    Some(format!("original: {}x{}", original.0, original.1)),
+                    Some(format!("target: {}x{}", target.0, target.1)),
+                ],
             ),
             Self::Avatar { result, .. } => ("Avatar", vec![ok(result.is_ok())]),
             Self::EmotePicture { result, .. } => ("EmotePicture", vec![ok(result.is_ok())]),
@@ -1463,6 +1573,15 @@ impl MatrixEvent {
                     Some(format!("{catalog:?}")),
                 ],
             ),
+            Self::ImagePackGlobalResult {
+                room_id,
+                enabled,
+                result,
+                ..
+            } => (
+                "ImagePackGlobalResult",
+                vec![id(room_id), Some(enabled.to_string()), ok(result.is_ok())],
+            ),
             Self::Threads(page) => ("Threads", vec![Some(format!("{page:?}"))]),
             Self::ThreadsFailed { generation: g, .. } => ("ThreadsFailed", vec![generation(g)]),
             // The inner event prints no room, no message and no reason.
@@ -1480,6 +1599,26 @@ impl MatrixEvent {
             } => (
                 "DoctorMediaMetrics",
                 vec![generation(g), ok(metrics.is_some())],
+            ),
+            Self::CallRinging(call) => ("CallRinging", vec![id(&call.room_id)]),
+            Self::CallStoppedRinging { room_id, .. } => ("CallStoppedRinging", vec![id(room_id)]),
+            Self::CallDeclineResult {
+                room_id, result, ..
+            } => ("CallDeclineResult", vec![id(room_id), ok(result.is_ok())]),
+            Self::CallLink { room_id, result } => {
+                ("CallLink", vec![id(room_id), ok(result.is_ok())])
+            }
+            Self::DateEvent {
+                request,
+                room_id,
+                result,
+            } => (
+                "DateEvent",
+                vec![
+                    Some(format!("request {request}")),
+                    id(room_id),
+                    ok(result.is_ok()),
+                ],
             ),
         };
         crate::logsafe::shape(name, parts)
@@ -1908,6 +2047,7 @@ impl Worker {
                 | MatrixCmd::VotePoll { .. }
                 | MatrixCmd::EndPoll { .. }
                 | MatrixCmd::EnsureEmotePacks { .. }
+                | MatrixCmd::SetImagePackEnabledGlobally { .. }
                 | MatrixCmd::SendSticker { .. }
                 | MatrixCmd::ToggleReaction { .. }
                 | MatrixCmd::Redact { .. }
@@ -1923,6 +2063,7 @@ impl Worker {
                 | MatrixCmd::Join { .. }
                 | MatrixCmd::Leave { .. }
                 | MatrixCmd::Previews(_)
+                | MatrixCmd::NudgeSync
                 | MatrixCmd::FetchImage { .. }
                 | MatrixCmd::Verification(_)
                 | MatrixCmd::SaveFile { .. }
@@ -1961,6 +2102,9 @@ impl Worker {
                 | MatrixCmd::CancelDirectorySearch
                 | MatrixCmd::ListThreads { .. }
                 | MatrixCmd::MeasureStores { .. }
+                | MatrixCmd::DeclineCall { .. }
+                | MatrixCmd::OpenCallLink { .. }
+                | MatrixCmd::EventByTimestamp { .. }
                 | MatrixCmd::Collect(_) => continue,
                 #[cfg(not(target_family = "wasm"))]
                 MatrixCmd::Agent(_) => continue,
@@ -2162,6 +2306,7 @@ impl Worker {
         // not missed; they wait in the channel until `people::follow_members` reads them.
         let room_updates = client.subscribe_to_all_room_updates();
         sync.start().await;
+        let mut sync_started_at = crate::time::Instant::now();
 
         let room_list = sync
             .room_list_service()
@@ -2217,7 +2362,15 @@ impl Worker {
             verifier.caught_up();
         }
         // Kept alive for the session: it follows the space hierarchy by itself.
-        let space_service = matrix_sdk_ui::spaces::SpaceService::new(client.clone()).await;
+        #[cfg_attr(
+            target_family = "wasm",
+            expect(
+                clippy::arc_with_non_send_sync,
+                reason = "the browser runs on one thread; SpaceService holds JS handles that are not Send, while natively the Arc is shared between tasks"
+            )
+        )]
+        let space_service =
+            std::sync::Arc::new(matrix_sdk_ui::spaces::SpaceService::new(client.clone()).await);
         let (mut space_filters, space_changes) = space_service.subscribe_to_space_filters().await;
         pin_mut!(space_changes);
         self.emit(MatrixEvent::Spaces(
@@ -2250,6 +2403,7 @@ impl Worker {
             left.clone(),
             notification_settings.clone(),
             relist.clone(),
+            space_service.clone(),
         );
         let mut devices = devices::Devices::new(client.clone(), self.events.clone());
         #[cfg(not(target_family = "wasm"))]
@@ -2265,9 +2419,36 @@ impl Worker {
             ignored.clone(),
             left.clone(),
         );
-        let mut emote_mgr =
-            emotes::EmoteManager::new(client.clone(), self.events.clone(), left.clone());
+        let mut emote_mgr = emotes::EmoteManager::new(
+            client.clone(),
+            self.events.clone(),
+            left.clone(),
+            space_service.clone(),
+            manager.refresh_signal(),
+        );
         let emote_handlers = emote_mgr.register_handlers(client);
+        let mut calls = calls::Calls::new(
+            client.clone(),
+            self.events.clone(),
+            ignored.clone(),
+            left.clone(),
+            caught_up_at_start,
+        );
+        let rtc_notify_handler = calls.register_handler();
+        let call_relist = relist.clone();
+        let call_member_handler = client.add_event_handler(
+            move |ev: matrix_sdk::ruma::serde::Raw<matrix_sdk::ruma::events::AnySyncStateEvent>| {
+                let relist = call_relist.clone();
+                async move {
+                    let Ok(Some(ev_type)) = ev.get_field::<String>("type") else {
+                        return;
+                    };
+                    if ev_type == "m.call.member" || ev_type == "org.matrix.msc3401.call.member" {
+                        relist.notify_one();
+                    }
+                }
+            },
+        );
         let power_events = self.events.clone();
         let manage_refresh = manager.refresh_signal();
         let power_spaces_poke = spaces_poke.clone();
@@ -2341,6 +2522,10 @@ impl Worker {
                 client,
                 &manager.refresh_signal(),
             ),
+            watch_room_state::<matrix_sdk::ruma::events::room::retention::SyncRoomRetentionEvent>(
+                client,
+                &manager.refresh_signal(),
+            ),
         ];
         // What a command started and left running here (a recovery, a report): it
         // holds the client, so it ends with the session.
@@ -2359,6 +2544,8 @@ impl Worker {
                     self.emit(MatrixEvent::Spaces(
                         spaces::summarize(client, &space_filters, left).await,
                     ));
+                    manage::bump_watched(&manager.refresh_signal());
+                    emote_mgr.space_changed();
                 }
                 () = spaces_poke.notified() => {
                     self.emit(MatrixEvent::Spaces(
@@ -2461,6 +2648,7 @@ impl Worker {
                         start_check.caught_up(client, left);
                         verifier.caught_up();
                         history.caught_up();
+                        calls.set_caught_up();
                         self.emit(MatrixEvent::CaughtUp);
                     }
                 }
@@ -2498,6 +2686,25 @@ impl Worker {
                     }
                     Some(MatrixCmd::Shutdown) | None => break SessionEnd::Shutdown,
                     Some(MatrixCmd::Logout) => break SessionEnd::LoggedOut,
+                    Some(MatrixCmd::NudgeSync) => {
+                        let current = sync.state().get();
+                        if matches!(current, State::Running) {
+                            if sync_started_at.elapsed() >= Duration::from_secs(2) {
+                                let _ = rt::timeout(Duration::from_secs(2), sync.stop()).await;
+                                sync.start().await;
+                                sync_started_at = crate::time::Instant::now();
+                            }
+                        } else {
+                            sync.start().await;
+                            sync_started_at = crate::time::Instant::now();
+                        }
+                        if offline {
+                            offline = false;
+                            back_online(client, &mut history).await;
+                        } else {
+                            client.send_queue().set_enabled(true).await;
+                        }
+                    }
                     Some(MatrixCmd::Previews(wanted)) => {
                         if previews.enabled != wanted {
                             previews.enabled = wanted;
@@ -2568,6 +2775,11 @@ impl Worker {
                     }
                     Some(MatrixCmd::CancelDirectorySearch) => dir_searcher.cancel(),
                     Some(MatrixCmd::EnsureEmotePacks { room_id }) => emote_mgr.ensure(room_id),
+                    Some(MatrixCmd::SetImagePackEnabledGlobally {
+                        room_id,
+                        state_key,
+                        enabled,
+                    }) => emote_mgr.set_enabled_globally(room_id, state_key, enabled),
                     Some(MatrixCmd::MeasureStores { generation }) => {
                         if let Some(old) = measuring.take() {
                             old.abort();
@@ -2579,12 +2791,20 @@ impl Worker {
                             measure_stores(client, events, generation).await;
                         }));
                     }
+                    Some(MatrixCmd::DeclineCall { room_id, event_id }) => {
+                        calls.decline_call(room_id, event_id);
+                    }
+                    Some(MatrixCmd::OpenCallLink { room_id }) => {
+                        calls.open_call_link(room_id);
+                    }
                     Some(command) => timelines.handle(command).await,
                 },
             }
         };
         client.remove_event_handler(power_handler);
         client.remove_event_handler(space_child_handler);
+        client.remove_event_handler(rtc_notify_handler);
+        client.remove_event_handler(call_member_handler);
         member_follower.abort_all();
         for handler in emote_handlers {
             client.remove_event_handler(handler);
@@ -2600,6 +2820,7 @@ impl Worker {
         #[cfg(not(target_family = "wasm"))]
         agent.stop();
         collector.stop();
+        calls.stop();
         emote_mgr.stop();
         searcher.cancel();
         history.stop();
@@ -2890,6 +3111,13 @@ async fn summarize(
         // fetching unread history for every room and would otherwise mask real unread
         // messages sitting before an ignored latest message.
         let notifications = room.num_unread_notifications();
+        let call_participants = if !invited && !knocked && room.has_active_room_call() {
+            let unique: std::collections::HashSet<_> =
+                room.active_room_call_participants().into_iter().collect();
+            unique.len().max(1)
+        } else {
+            0
+        };
         summaries.push(RoomSummary {
             id: room.room_id().to_string(),
             name: crate::text::sanitize_line(&name),
@@ -2910,6 +3138,7 @@ async fn summarize(
                 room.encryption_state(),
                 matrix_sdk::EncryptionState::NotEncrypted
             ),
+            call_participants,
         });
     }
     summaries
@@ -2999,6 +3228,42 @@ mod tests {
     }
 
     #[test]
+    fn event_by_timestamp_and_date_event_redact_debug() {
+        let cmd = MatrixCmd::EventByTimestamp {
+            request: 42,
+            room_id: "!secret-room:example.org".into(),
+            ts_ms: 1_735_689_600_000,
+        };
+        let cmd_dbg = format!("{cmd:?}");
+        assert_eq!(cmd_dbg, "EventByTimestamp(request 42)");
+        assert!(!cmd_dbg.contains("secret-room"), "{cmd_dbg}");
+        assert!(!cmd_dbg.contains("1735689600000"), "{cmd_dbg}");
+        let cmd_desc = cmd.describe();
+        assert!(cmd_desc.contains("!secret-room:example.org"), "{cmd_desc}");
+        assert!(!cmd_desc.contains("1735689600000"), "{cmd_desc}");
+
+        let ok_ev = MatrixEvent::DateEvent {
+            request: 42,
+            room_id: "!secret-room:example.org".into(),
+            result: Ok("$secret-event:example.org".into()),
+        };
+        let ok_dbg = format!("{ok_ev:?}");
+        assert_eq!(ok_dbg, "DateEvent(request 42, ok: true)");
+        assert!(!ok_dbg.contains("secret-room"), "{ok_dbg}");
+        assert!(!ok_dbg.contains("secret-event"), "{ok_dbg}");
+        let ok_desc = ok_ev.describe();
+        assert!(ok_desc.contains("!secret-room:example.org"), "{ok_desc}");
+        assert!(!ok_desc.contains("secret-event"), "{ok_desc}");
+
+        let err_ev = MatrixEvent::DateEvent {
+            request: 43,
+            room_id: "!secret-room:example.org".into(),
+            result: Err(DateJumpError::NotFound),
+        };
+        assert_eq!(format!("{err_ev:?}"), "DateEvent(request 43, ok: false)");
+    }
+
+    #[test]
     fn commands_and_events_print_no_ids_and_no_error_text() {
         let command = MatrixCmd::InThread {
             root: "$root:example.org".into(),
@@ -3016,6 +3281,8 @@ mod tests {
             room_id: "!room:example.org".into(),
         });
         assert_eq!(format!("{command:?}"), "Manage(Leave)");
+        assert_eq!(format!("{:?}", MatrixCmd::NudgeSync), "NudgeSync");
+        assert_eq!(MatrixCmd::NudgeSync.describe(), "NudgeSync");
         // Files: how many, and how many of them are voice messages. No path, no
         // caption, and nothing of the sound.
         let mut command = MatrixCmd::SendFiles {
@@ -3373,6 +3640,29 @@ mod tests {
             format!("{:?}", packs(None)),
             "EmotePacks(no room, EmoteCatalog { packs: 0 })"
         );
+        let cmd = MatrixCmd::SetImagePackEnabledGlobally {
+            room_id: "!packroom:example.org".into(),
+            state_key: "secret_state_key".into(),
+            enabled: true,
+        };
+        let cmd_dbg = format!("{cmd:?}");
+        assert_eq!(cmd_dbg, "SetImagePackEnabledGlobally(true)");
+        assert!(!cmd_dbg.contains("packroom"), "{cmd_dbg}");
+        assert!(!cmd_dbg.contains("secret_state_key"), "{cmd_dbg}");
+        assert!(cmd.describe().contains("!packroom:example.org"));
+
+        let res = MatrixEvent::ImagePackGlobalResult {
+            room_id: "!packroom:example.org".into(),
+            state_key: "secret_state_key".into(),
+            enabled: false,
+            result: Err("raw error detail".into()),
+        };
+        let res_dbg = format!("{res:?}");
+        assert_eq!(res_dbg, "ImagePackGlobalResult(false, ok: false)");
+        assert!(!res_dbg.contains("packroom"), "{res_dbg}");
+        assert!(!res_dbg.contains("secret_state_key"), "{res_dbg}");
+        assert!(!res_dbg.contains("raw error detail"), "{res_dbg}");
+        assert!(res.describe().contains("!packroom:example.org"));
     }
 
     #[tokio::test(flavor = "multi_thread")]

@@ -17,9 +17,10 @@ use crate::manage::{
     SettingSubview, Stage, address_entries, confirm_keys, notify_label, validate_permissions_draft,
 };
 use crate::matrix::{
-    PreviewMembership, RoomHistory, RoomJoinRule, RoomKnockRequest, RoomMember, SpaceChild,
+    PreviewMembership, RoomHistory, RoomJoinRule, RoomKnockRequest, RoomMember, RoomRetention,
+    SpaceChild,
 };
-use crate::text::{sanitize_line, truncate, width, wrap};
+use crate::text::{sanitize_line, truncate, width, wrap, wrap_at_spaces};
 use crate::theme::{Role, Theme};
 
 const USER_SEARCH_MAX_ROWS: usize = 5;
@@ -1192,6 +1193,92 @@ fn fact(theme: &Theme, label: &str, value: String, role: Role, room: usize) -> E
     ]))
 }
 
+fn wrapped_fact(theme: &Theme, label: &str, value: &str, role: Role, room: usize) -> Vec<Entry> {
+    let value_w = room.saturating_sub(FACT_LABEL).max(1);
+    let indent = " ".repeat(FACT_LABEL);
+    wrap_at_spaces(value, value_w)
+        .into_iter()
+        .enumerate()
+        .map(|(i, part)| {
+            let prefix = if i == 0 {
+                Span::styled(format!("{label:<FACT_LABEL$}"), theme.style(Role::Muted))
+            } else {
+                Span::raw(indent.clone())
+            };
+            Entry::Text(Line::from(vec![
+                prefix,
+                Span::styled(part, theme.style(role)),
+            ]))
+        })
+        .collect()
+}
+
+fn retention_unit(n: u64, singular: &str, plural: &str) -> String {
+    if n == 1 {
+        format!("1 {singular}")
+    } else {
+        format!("{n} {plural}")
+    }
+}
+
+pub(crate) fn format_retention_duration(d: std::time::Duration) -> String {
+    const MINUTE: u64 = 60;
+    const HOUR: u64 = 60 * MINUTE;
+    const DAY: u64 = 24 * HOUR;
+    const YEAR: u64 = 365 * DAY;
+
+    let secs = d.as_secs();
+    if secs == 0 {
+        return "0 seconds".to_owned();
+    }
+    if secs >= YEAR && secs.is_multiple_of(YEAR) {
+        return retention_unit(secs / YEAR, "year", "years");
+    }
+    let days = secs / DAY;
+    let hours = (secs % DAY) / HOUR;
+    let minutes = (secs % HOUR) / MINUTE;
+    let seconds = secs % MINUTE;
+
+    let mut parts = Vec::with_capacity(2);
+    for (value, singular, plural) in [
+        (days, "day", "days"),
+        (hours, "hour", "hours"),
+        (minutes, "minute", "minutes"),
+        (seconds, "second", "seconds"),
+    ] {
+        if value > 0 {
+            parts.push(retention_unit(value, singular, plural));
+            if parts.len() == 2 {
+                break;
+            }
+        }
+    }
+    parts.join(" ")
+}
+
+pub(crate) fn format_retention(retention: RoomRetention) -> Option<String> {
+    match (retention.min_lifetime, retention.max_lifetime) {
+        (None, None) => None,
+        (Some(min), None) => Some(format!(
+            "Messages kept for at least {}",
+            format_retention_duration(min)
+        )),
+        (None, Some(max)) => Some(format!(
+            "Messages kept for up to {}",
+            format_retention_duration(max)
+        )),
+        (Some(min), Some(max)) if min == max => Some(format!(
+            "Messages kept for {}",
+            format_retention_duration(max)
+        )),
+        (Some(min), Some(max)) => Some(format!(
+            "Messages kept for {} to {}",
+            format_retention_duration(min),
+            format_retention_duration(max)
+        )),
+    }
+}
+
 pub fn draw_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPopup) {
     let Some(rect) = centered(area, 74, area.height.saturating_sub(2).clamp(5, 40)) else {
         return;
@@ -1268,6 +1355,18 @@ pub fn draw_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPo
                 (joined, invited) => format!("{joined} · {invited} invited"),
             };
             entries.push(fact(&theme, "Members", members, Role::Text, room));
+            if !details.in_spaces.is_empty() {
+                entries.extend(wrapped_fact(
+                    &theme,
+                    "In spaces",
+                    &details.in_spaces.join(", "),
+                    Role::Text,
+                    room,
+                ));
+            }
+            if let Some(text) = details.retention.and_then(format_retention) {
+                entries.extend(wrapped_fact(&theme, "Retention", &text, Role::Text, room));
+            }
         }
         None => {
             entries.push(Entry::Text(Line::default()));
@@ -1283,6 +1382,7 @@ pub fn draw_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPo
     }
     entries.push(Entry::Text(Line::default()));
     let mut knock_heading_done = false;
+    let mut image_packs_heading_done = false;
     let mut heading_done = false;
     let mut banned_heading_done = false;
     for (index, row) in rows.iter().enumerate() {
@@ -1312,6 +1412,14 @@ pub fn draw_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPo
             entries.push(Entry::Text(Line::default()));
             entries.push(Entry::Text(Line::from(Span::styled(
                 heading,
+                theme.style(Role::SidebarSection),
+            ))));
+        }
+        if matches!(row, InfoRow::ImagePack(_)) && !image_packs_heading_done {
+            image_packs_heading_done = true;
+            entries.push(Entry::Text(Line::default()));
+            entries.push(Entry::Text(Line::from(Span::styled(
+                "Image packs",
                 theme.style(Role::SidebarSection),
             ))));
         }
@@ -1810,6 +1918,11 @@ fn status_text(info: &InfoPopup, current: Option<InfoRow>, joined: Option<bool>)
             }
             None => "",
         },
+        Some(row @ InfoRow::ImagePack(_)) => match info.image_pack(row) {
+            Some(pack) if pack.is_enabled_globally => "Used in all rooms — Enter to use only here.",
+            Some(_) => "Use this pack in all rooms — Enter to turn on.",
+            None => "",
+        },
         Some(InfoRow::Leave) if info.pending() => "",
         Some(InfoRow::Leave) => "Leaving also removes the room and its history from this device.",
         Some(InfoRow::SettingsToggle) => {
@@ -2012,6 +2125,33 @@ fn info_row(
         return None;
     }
 
+    if let Some(pack) = info.image_pack(row) {
+        app.hits.add(rect, hit(Click::Row(index)));
+        let clean_name = sanitize_line(&pack.name);
+        let (status, role) = if pack.is_enabled_globally {
+            ("● all rooms", Role::StatusOk)
+        } else if info.space {
+            ("○ this space", Role::Muted)
+        } else {
+            ("○ this room", Role::Muted)
+        };
+        let room = (rect.width as usize).saturating_sub(2);
+        let status_w = width(status);
+        let name_space = room.saturating_sub(status_w + 1);
+        let name = truncate(&clean_name, name_space);
+        let pad = room.saturating_sub(width(&name) + status_w);
+        finish(
+            frame,
+            vec![
+                marker,
+                Span::styled(name, label_style),
+                Span::raw(" ".repeat(pad)),
+                Span::styled(truncate(status, room), theme.style(role)),
+            ],
+        );
+        return None;
+    }
+
     if let Some(member) = info.member(row) {
         app.hits.add(rect, hit(Click::Select(index)));
         member_row(
@@ -2101,6 +2241,7 @@ fn info_row(
         ),
         InfoRow::SettingsToggle
         | InfoRow::KnockRequest(_)
+        | InfoRow::ImagePack(_)
         | InfoRow::Member(_)
         | InfoRow::Child(_) => ("", label_style),
     };
@@ -2281,6 +2422,7 @@ fn info_row(
         | InfoRow::KnockRequest(_)
         | InfoRow::AddChild
         | InfoRow::Child(_)
+        | InfoRow::ImagePack(_)
         | InfoRow::SettingsToggle
         | InfoRow::Member(_) => {}
     }
@@ -3572,4 +3714,300 @@ fn draw_subview_status(
         )),
         rect,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+
+    use super::*;
+    use crate::matrix::RoomDetails;
+    use crate::modal::Modal;
+
+    #[test]
+    fn retention_duration_formats_units_and_composites() {
+        assert_eq!(format_retention_duration(Duration::ZERO), "0 seconds");
+        assert_eq!(
+            format_retention_duration(Duration::from_millis(500)),
+            "0 seconds"
+        );
+        assert_eq!(
+            format_retention_duration(Duration::from_secs(1)),
+            "1 second"
+        );
+        assert_eq!(
+            format_retention_duration(Duration::from_secs(45)),
+            "45 seconds"
+        );
+        assert_eq!(
+            format_retention_duration(Duration::from_secs(60)),
+            "1 minute"
+        );
+        assert_eq!(
+            format_retention_duration(Duration::from_secs(120)),
+            "2 minutes"
+        );
+        assert_eq!(
+            format_retention_duration(Duration::from_secs(3600)),
+            "1 hour"
+        );
+        assert_eq!(
+            format_retention_duration(Duration::from_secs(7200)),
+            "2 hours"
+        );
+        assert_eq!(
+            format_retention_duration(Duration::from_secs(86_400)),
+            "1 day"
+        );
+        assert_eq!(
+            format_retention_duration(Duration::from_secs(7 * 86_400)),
+            "7 days"
+        );
+        assert_eq!(
+            format_retention_duration(Duration::from_secs(365 * 86_400)),
+            "1 year"
+        );
+        assert_eq!(
+            format_retention_duration(Duration::from_secs(2 * 365 * 86_400)),
+            "2 years"
+        );
+        assert_eq!(
+            format_retention_duration(Duration::from_secs(400 * 86_400)),
+            "400 days"
+        );
+        assert_eq!(
+            format_retention_duration(Duration::from_secs(86_400 + 12 * 3600)),
+            "1 day 12 hours"
+        );
+        assert_eq!(
+            format_retention_duration(Duration::from_secs(2 * 3600 + 30 * 60)),
+            "2 hours 30 minutes"
+        );
+        assert_eq!(
+            format_retention_duration(Duration::from_secs(86_400 + 2 * 3600 + 30 * 60 + 5)),
+            "1 day 2 hours"
+        );
+    }
+
+    #[test]
+    fn retention_wording_covers_all_combinations() {
+        assert_eq!(
+            format_retention(RoomRetention {
+                min_lifetime: None,
+                max_lifetime: None,
+            }),
+            None
+        );
+        assert_eq!(
+            format_retention(RoomRetention {
+                min_lifetime: Some(Duration::from_secs(86_400)),
+                max_lifetime: None,
+            })
+            .as_deref(),
+            Some("Messages kept for at least 1 day")
+        );
+        assert_eq!(
+            format_retention(RoomRetention {
+                min_lifetime: None,
+                max_lifetime: Some(Duration::from_secs(30 * 86_400)),
+            })
+            .as_deref(),
+            Some("Messages kept for up to 30 days")
+        );
+        assert_eq!(
+            format_retention(RoomRetention {
+                min_lifetime: Some(Duration::from_secs(7 * 86_400)),
+                max_lifetime: Some(Duration::from_secs(7 * 86_400)),
+            })
+            .as_deref(),
+            Some("Messages kept for 7 days")
+        );
+        assert_eq!(
+            format_retention(RoomRetention {
+                min_lifetime: Some(Duration::from_secs(86_400)),
+                max_lifetime: Some(Duration::from_secs(365 * 86_400)),
+            })
+            .as_deref(),
+            Some("Messages kept for 1 day to 1 year")
+        );
+    }
+
+    fn render_info_inner_lines(
+        details: RoomDetails,
+        screen_w: u16,
+        screen_h: u16,
+    ) -> (usize, Vec<String>) {
+        let mut app = App::demo();
+        let room = app.rooms[app.active].clone();
+        let mut info = InfoPopup::new(&room.id, &room.name, room.kind);
+        info.details = Some(details);
+        app.modal = Some(Modal::RoomInfo(Box::new(info)));
+        let mut terminal = Terminal::new(TestBackend::new(screen_w, screen_h)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        let overlay = app.hits.rect_of(HitId::Overlay).expect("room info overlay");
+        let buf = terminal.backend().buffer();
+        let inner_w = overlay.width.saturating_sub(4) as usize;
+        let lines = (overlay.y + 1..overlay.bottom().saturating_sub(1))
+            .map(|y| {
+                (overlay.x + 2..overlay.right().saturating_sub(2))
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect();
+        (inner_w, lines)
+    }
+
+    #[test]
+    fn draw_info_shows_and_wraps_spaces_and_retention_without_truncating() {
+        let (_, absent_lines) = render_info_inner_lines(
+            RoomDetails {
+                name: "rust".into(),
+                joined: 3,
+                ..RoomDetails::default()
+            },
+            80,
+            30,
+        );
+        let absent = absent_lines.join("\n");
+        assert!(!absent.contains("In spaces"), "{absent}");
+        assert!(!absent.contains("Retention"), "{absent}");
+        assert!(!absent.contains("Messages kept"), "{absent}");
+
+        let details = RoomDetails {
+            name: "rust".into(),
+            joined: 3,
+            in_spaces: vec![
+                "Engineering".into(),
+                "Rust Working Group".into(),
+                "Platform Team".into(),
+            ],
+            retention: Some(RoomRetention {
+                min_lifetime: Some(Duration::from_secs(7 * 86_400)),
+                max_lifetime: Some(Duration::from_secs(365 * 86_400)),
+            }),
+            ..RoomDetails::default()
+        };
+
+        // Screen widths 36 and 41 (phone viewports) plus 42 and 47 (where `inner.width` is 36 and 41).
+        for (screen_w, expected_inner_w) in [(36, 30), (41, 35), (42, 36), (47, 41)] {
+            let (inner_w, inner_lines) = render_info_inner_lines(details.clone(), screen_w, 30);
+            assert_eq!(inner_w, expected_inner_w);
+            for row in &inner_lines {
+                assert!(
+                    width(row.trim_end()) <= inner_w,
+                    "overflow at w={screen_w}: {row:?}"
+                );
+                if row.starts_with("In spaces")
+                    || row.starts_with("Retention")
+                    || row.starts_with("            ")
+                {
+                    assert!(!row.contains('…'), "truncated row at w={screen_w}: {row:?}");
+                }
+            }
+            let joined = inner_lines
+                .iter()
+                .map(|line| line.trim())
+                .filter(|line| !line.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
+            assert!(
+                joined.contains("In spaces   Engineering, Rust Working Group, Platform Team"),
+                "w={screen_w}: {inner_lines:?}"
+            );
+            assert!(
+                joined.contains("Retention   Messages kept for 7 days to 1 year"),
+                "w={screen_w}: {inner_lines:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn draw_info_shows_image_packs_section_and_redacts_debug() {
+        use crate::matrix::RoomImagePackInfo;
+
+        let pack_off = RoomImagePackInfo {
+            state_key: "secret_state_key".into(),
+            name: "Room Cats".into(),
+            emojis: 3,
+            stickers: 2,
+            is_enabled_globally: false,
+        };
+        let pack_on = RoomImagePackInfo {
+            state_key: "secret_global_key".into(),
+            name: "Global Rats".into(),
+            emojis: 1,
+            stickers: 4,
+            is_enabled_globally: true,
+        };
+        let dbg = format!("{pack_off:?}");
+        assert!(dbg.contains("emojis: 3"), "{dbg}");
+        assert!(dbg.contains("stickers: 2"), "{dbg}");
+        assert!(dbg.contains("is_enabled_globally: false"), "{dbg}");
+        assert!(!dbg.contains("secret_state_key"), "{dbg}");
+        assert!(!dbg.contains("Room Cats"), "{dbg}");
+
+        let details = RoomDetails {
+            name: "rust".into(),
+            joined: 3,
+            image_packs: vec![pack_off, pack_on],
+            ..RoomDetails::default()
+        };
+
+        let mut app = App::demo();
+        let room = app.rooms[app.active].clone();
+        let mut info = InfoPopup::new(&room.id, &room.name, room.kind);
+        info.details = Some(details);
+        info.select(InfoRow::ImagePack(0));
+        app.modal = Some(Modal::RoomInfo(Box::new(info)));
+        let mut terminal = Terminal::new(TestBackend::new(72, 34)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        let overlay = app.hits.rect_of(HitId::Overlay).expect("room info overlay");
+        let buf = terminal.backend().buffer();
+        let lines: Vec<String> = (overlay.y + 1..overlay.bottom().saturating_sub(1))
+            .map(|y| {
+                (overlay.x + 2..overlay.right().saturating_sub(2))
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect();
+        let text = lines.join("\n");
+        let packs_pos = text.find("Image packs").expect("Image packs heading");
+        let settings_pos = text.find("Room settings").expect("Room settings row");
+        assert!(packs_pos < settings_pos, "{text}");
+        assert!(text.contains("Room Cats"), "{text}");
+        assert!(text.contains("○ this room"), "{text}");
+        assert!(text.contains("Global Rats"), "{text}");
+        assert!(text.contains("● all rooms"), "{text}");
+        assert!(
+            text.contains("Use this pack in all rooms — Enter to turn on."),
+            "{text}"
+        );
+
+        if let Some(Modal::RoomInfo(info)) = &mut app.modal {
+            info.select(InfoRow::ImagePack(1));
+        }
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        let text2: String = (overlay.y + 1..overlay.bottom().saturating_sub(1))
+            .map(|y| {
+                (overlay.x + 2..overlay.right().saturating_sub(2))
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            text2.contains("Used in all rooms — Enter to use only here."),
+            "{text2}"
+        );
+    }
 }

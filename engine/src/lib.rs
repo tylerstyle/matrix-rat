@@ -121,7 +121,10 @@ pub mod engine {
     pub use crate::files::{LARGE_FILE, Picked, Source};
     #[cfg(feature = "bench-pictures")]
     pub use crate::images::bench as bench_pictures;
-    pub use crate::images::{AvatarKind, AvatarPlacement};
+    pub use crate::images::{
+        AvatarKind, AvatarPlacement, BrowserImageHeader, PictureKind, PicturePlacement,
+        check_browser_bitmap_header, fit_within,
+    };
     pub use crate::input::{
         InputEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MediaKeyCode, ModifierKeyCode,
         MouseButton, MouseEvent, MouseEventKind, ShellCommand,
@@ -143,6 +146,8 @@ pub mod engine {
     // The app's clock, and the timers its shell waits with: a tick for
     // `App::on_tick`, the debounce deadlines it gives (`App::search_debounce_deadline`),
     // and bounded waits such as service worker readiness.
+    #[cfg(target_family = "wasm")]
+    pub use crate::rt::yield_turn;
     pub use crate::rt::{MissedTickBehavior, interval, sleep_until, timeout};
     pub use crate::storage::{Aside, Key, Listing, Removal, Storage};
     pub use crate::text::width as display_width;

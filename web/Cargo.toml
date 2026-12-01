@@ -30,11 +30,8 @@ sha2 = { version = "0.11", default-features = false }
 
 # The page: its grid and the JS glue. Not built natively.
 [target.'cfg(target_family = "wasm")'.dependencies]
-# The grid in the DOM. Its `main` after 0.3.1, the revision the test build ran on the
-# phone: #189 (`size()` matches the grid it builds) and #191 (the grid is kept on a resize
-# that keeps its size). Until a release on crates.io has both (docs/WEB-PHASE-2.md §2);
-# then that release, and deny.toml's `allow-git` and default.nix's hash go.
-ratzilla = { git = "https://github.com/ratatui/ratzilla", rev = "2f6f7eff05d966b9e9efcbacbca0027991123b5a" }
+# The grid in the DOM (vendored and locally patched in web/vendor/ratzilla/, see PATCHES.md).
+ratzilla = { path = "vendor/ratzilla" }
 # Exactly the wasm-bindgen CLI of web/shell.nix and web/Trunk.toml (and Cargo.lock's): a
 # mismatch makes a page that does not start.
 wasm-bindgen = "=0.2.130"
@@ -72,6 +69,8 @@ web-sys = { version = "0.3.107", features = [
   "HtmlElement",
   "HtmlInputElement",
   "HtmlTextAreaElement",
+  "ImageBitmap",
+  "ImageBitmapOptions",
   "ImageData",
   "InputEvent",
   "KeyboardEvent",
@@ -85,6 +84,7 @@ web-sys = { version = "0.3.107", features = [
   "Performance",
   "PointerEvent",
   "RegistrationOptions",
+  "ResizeQuality",
   "ServiceWorker",
   "ServiceWorkerContainer",
   "ServiceWorkerRegistration",
@@ -98,3 +98,7 @@ web-sys = { version = "0.3.107", features = [
   "Window",
   "console",
 ] }
+
+# Native tests exercise ratzilla's pure CSSOM cell-style diffing and DIM color mixing.
+[dev-dependencies]
+ratzilla = { path = "vendor/ratzilla" }

@@ -6,10 +6,10 @@
          sends no headers of ours (docs/WEB-PHASE-2.md §5); frame-ancestors cannot be set
          this way, so the page refuses to run in a frame itself. Scripts: trunk's loader
          is moved into a file of its own by tools/post_build.py; 'wasm-unsafe-eval' lets
-         the page compile its wasm. style-src-attr: ratzilla colours every cell with a
-         style attribute. worker-src: the service worker, sw.js. -->
+         the page compile its wasm. Cell styles use CSSOM style.setProperty (no
+         style-src-attr inline allowance). worker-src: the service worker, sw.js. -->
     <meta http-equiv="Content-Security-Policy"
-          content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self' https:; img-src 'self' data: blob:; style-src 'self'; style-src-attr 'unsafe-inline'; font-src 'self'; manifest-src 'self'; base-uri 'self'; form-action 'none'; object-src 'none'" />
+          content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self' https:; img-src 'self' data: blob:; style-src 'self'; font-src 'self'; manifest-src 'self'; base-uri 'self'; form-action 'none'; object-src 'none'" />
     <!-- Right after it: an account service's answer is in the address until the start
          cleans it (its code and state); nothing the page loads is told the address. -->
     <meta name="referrer" content="no-referrer" />

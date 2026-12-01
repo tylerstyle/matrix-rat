@@ -24,6 +24,131 @@ use crate::viewport::ZOOM_EPSILON;
 /// width to count a `visualViewport` shrink as the soft keyboard opening.
 pub const SOFT_KEYBOARD_SHRINK_PX: f64 = 120.0;
 
+/// Window (milliseconds) after `compositionend` during which an `Enter` `keydown`
+/// with `isComposing == false` is ignored so Safari's candidate-confirming Return neither
+/// sends a message nor inserts a stray line break.
+pub const POST_COMPOSITION_ENTER_MS: f64 = 50.0;
+
+/// Guards against Safari sending `compositionend` immediately before the confirming
+/// `Enter` `keydown` (with `isComposing == false`).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct CompositionGuard {
+    last_end_ms: Option<f64>,
+}
+
+impl CompositionGuard {
+    /// Clears any prior `compositionend` timestamp when a new composition begins.
+    pub fn on_composition_start(&mut self) {
+        self.last_end_ms = None;
+    }
+
+    /// Records the `compositionend` timestamp (`performance.now()` / `Date.now()`).
+    pub fn on_composition_end(&mut self, now_ms: f64) {
+        self.last_end_ms = now_ms.is_finite().then_some(now_ms);
+    }
+
+    /// Whether an `Enter` keydown at `now_ms` falls within `[0, POST_COMPOSITION_ENTER_MS)`
+    /// milliseconds after `compositionend`.
+    pub fn ignores_enter(self, now_ms: f64) -> bool {
+        let Some(end_ms) = self.last_end_ms else {
+            return false;
+        };
+        if !now_ms.is_finite() || !end_ms.is_finite() {
+            return false;
+        }
+        let elapsed = now_ms - end_ms;
+        (0.0..POST_COMPOSITION_ENTER_MS).contains(&elapsed)
+    }
+
+    /// Resets the guard (on room change, send/submit, Esc, blur, or shell stop).
+    pub fn clear(&mut self) {
+        self.last_end_ms = None;
+    }
+}
+
+/// Generation-guarded one-tick post-`compositionend` DOM value re-read state.
+///
+/// Some mobile/CJK IMEs update `textarea.value` one microtask/tick after `compositionend`.
+/// Any send/submit, Esc, room change, target/focus change, new `compositionstart`, or
+/// shell stop cancels the pending re-read so sent or discarded text can never be
+/// resurrected.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PendingCompositionRead {
+    generation: u64,
+    armed: bool,
+}
+
+impl PendingCompositionRead {
+    /// Arms a one-tick re-read and returns the generation token for the async wakeup.
+    pub fn arm(&mut self) -> u64 {
+        self.generation = self.generation.wrapping_add(1);
+        self.armed = true;
+        self.generation
+    }
+
+    /// Cancels any armed re-read and invalidates outstanding generation tokens.
+    pub fn cancel(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.armed = false;
+    }
+
+    /// Consumes the armed re-read only if still armed with the matching `generation`.
+    pub fn take_if_armed(&mut self, generation: u64) -> bool {
+        if self.armed && self.generation == generation {
+            self.armed = false;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Hybrid-device pointer modality: combines `(pointer: coarse)` media state with the most
+/// recent observed `PointerEvent.pointerType` (`"touch"` vs `"mouse"`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PointerModality {
+    pub coarse_media: bool,
+    pub last_pointer_is_touch: Option<bool>,
+}
+
+impl PointerModality {
+    /// Creates modality state from initial `matchMedia("(pointer: coarse)")`.
+    pub const fn new(coarse_media: bool) -> Self {
+        Self {
+            coarse_media,
+            last_pointer_is_touch: None,
+        }
+    }
+
+    /// Effective touch modality (`last_pointer_is_touch`, falling back to `coarse_media`).
+    pub const fn effective_touch(self) -> bool {
+        match self.last_pointer_is_touch {
+            Some(touch) => touch,
+            None => self.coarse_media,
+        }
+    }
+
+    /// Updates from `PointerEvent.pointerType`; returns `true` if `last_pointer_is_touch`
+    /// changed. Leaves `"pen"` and unknown types untouched.
+    pub fn observe_pointer_type(&mut self, pointer_type: &str) -> bool {
+        let next = match pointer_type {
+            "touch" => Some(true),
+            "mouse" => Some(false),
+            _ => return false,
+        };
+        let changed = self.last_pointer_is_touch != next;
+        self.last_pointer_is_touch = next;
+        changed
+    }
+
+    /// Updates `coarse_media` when `matchMedia("(pointer: coarse)")` changes, resetting
+    /// `last_pointer_is_touch` until the next pointer event.
+    pub fn on_coarse_media_change(&mut self, coarse_media: bool) {
+        self.coarse_media = coarse_media;
+        self.last_pointer_is_touch = None;
+    }
+}
+
 /// Tracks whether a physical hardware keyboard has been observed typing on the native
 /// text field during this page session (Task 142).
 ///
@@ -168,6 +293,31 @@ impl FieldMode {
         }
     }
 
+    /// Presentation of `#field` given `coarse_media` and the most recent pointer type
+    /// (`Some(true)` for touch, `Some(false)` for mouse, `None` before pointer input or
+    /// after a `(pointer: coarse)` media-query change).
+    pub const fn presentation_for(
+        self,
+        coarse_media: bool,
+        last_pointer_is_touch: Option<bool>,
+    ) -> FieldPresentation {
+        let effective_touch = match last_pointer_is_touch {
+            Some(touch) => touch,
+            None => coarse_media,
+        };
+        match self {
+            Self::Auto => {
+                if effective_touch {
+                    FieldPresentation::Overlay
+                } else {
+                    FieldPresentation::Hidden
+                }
+            }
+            Self::Always => FieldPresentation::Bar,
+            Self::Never => FieldPresentation::Hidden,
+        }
+    }
+
     /// Presentation of `#field` given `coarse_pointer` and whether the engine-drawn key bar
     /// is visible.
     ///
@@ -179,21 +329,32 @@ impl FieldMode {
         coarse_pointer: bool,
         keybar_visible: bool,
     ) -> FieldPresentation {
-        match self {
-            Self::Auto => {
-                if coarse_pointer {
-                    if keybar_visible {
-                        FieldPresentation::Overlay
-                    } else {
-                        FieldPresentation::Bar
-                    }
-                } else {
-                    FieldPresentation::Hidden
-                }
-            }
-            Self::Always => FieldPresentation::Bar,
-            Self::Never => FieldPresentation::Hidden,
-        }
+        apply_keybar_fallback(self.presentation_for(coarse_pointer, None), !keybar_visible)
+    }
+
+    /// Presentation of `#field` for hybrid devices, following `modality` while keeping the
+    /// `mr.keybar=never` fallback to [`FieldPresentation::Bar`].
+    pub const fn presentation_for_modality(
+        self,
+        modality: PointerModality,
+        keybar_suppressed: bool,
+    ) -> FieldPresentation {
+        apply_keybar_fallback(
+            self.presentation_for(modality.coarse_media, modality.last_pointer_is_touch),
+            keybar_suppressed,
+        )
+    }
+}
+
+const fn apply_keybar_fallback(
+    presentation: FieldPresentation,
+    keybar_suppressed: bool,
+) -> FieldPresentation {
+    match presentation {
+        FieldPresentation::Overlay if keybar_suppressed => FieldPresentation::Bar,
+        FieldPresentation::Overlay => FieldPresentation::Overlay,
+        FieldPresentation::Hidden => FieldPresentation::Hidden,
+        FieldPresentation::Bar => FieldPresentation::Bar,
     }
 }
 
@@ -346,6 +507,9 @@ pub enum FieldKeyAction {
     /// Let the browser's text field handle it natively (typing, IME composition,
     /// Backspace/Delete, Left/Right/Home/End, copy/cut/paste/select-all/undo/word-moves).
     Native,
+    /// Suppress the key without forwarding it to the engine and without letting the
+    /// browser insert a newline (Safari's confirming `Enter` right after `compositionend`).
+    Ignore,
     /// Forward to the engine (caller still checks `keys::accepts(key, shell.binds(key))`).
     Engine(KeyEvent),
     /// The soft keyboard's Return sends the message (the setting "Enter on phones"):
@@ -417,6 +581,7 @@ pub fn route_field_key(
 /// (coarse pointer, no hardware keyboard) a plain Return in the composer sends
 /// ([`FieldKeyAction::Submit`]) instead of breaking the line. An open completion still
 /// takes Return, and so does a Ctrl or Alt chord (Alt-Enter is the line break).
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn route_field_key_for(
     down: &KeyDown<'_>,
@@ -428,6 +593,34 @@ pub fn route_field_key_for(
     hardware_keyboard: &mut HardwareKeyboard,
     phone_enter_sends: bool,
 ) -> FieldKeyAction {
+    route_field_key_guarded(
+        down,
+        latch,
+        kind,
+        composing,
+        coarse_pointer,
+        completion_open,
+        hardware_keyboard,
+        phone_enter_sends,
+        CompositionGuard::default(),
+        0.0,
+    )
+}
+
+/// [`route_field_key_for`] with Safari's post-`compositionend` Enter guard.
+#[allow(clippy::too_many_arguments)]
+pub fn route_field_key_guarded(
+    down: &KeyDown<'_>,
+    latch: &mut ModifierLatch,
+    kind: TextKind,
+    composing: bool,
+    coarse_pointer: bool,
+    completion_open: bool,
+    hardware_keyboard: &mut HardwareKeyboard,
+    phone_enter_sends: bool,
+    composition_guard: CompositionGuard,
+    now_ms: f64,
+) -> FieldKeyAction {
     if composing
         || down.composing
         || down.meta
@@ -435,6 +628,15 @@ pub fn route_field_key_for(
         || matches!(down.key, "Process" | "Unidentified" | "")
     {
         return FieldKeyAction::Native;
+    }
+
+    if down.key == "Enter"
+        && !down.ctrl
+        && !down.alt
+        && !down.shift
+        && composition_guard.ignores_enter(now_ms)
+    {
+        return FieldKeyAction::Ignore;
     }
 
     if latch.is_active() {
@@ -1945,5 +2147,161 @@ mod tests {
             ),
             BeforeInputAction::Allow
         );
+    }
+
+    #[test]
+    fn composition_guard_ignores_enter_within_50ms_of_compositionend() {
+        let mut guard = CompositionGuard::default();
+        assert!(!guard.ignores_enter(100.0));
+
+        guard.on_composition_end(1000.0);
+        // 0 ms and 10 ms after compositionend are ignored; 50 ms and 60 ms are not.
+        assert!(guard.ignores_enter(1000.0));
+        assert!(guard.ignores_enter(1010.0));
+        assert!(guard.ignores_enter(1049.9));
+        assert!(!guard.ignores_enter(1050.0));
+        assert!(!guard.ignores_enter(1060.0));
+        // Backwards clocks and NaN never match.
+        assert!(!guard.ignores_enter(999.0));
+        assert!(!guard.ignores_enter(f64::NAN));
+
+        // route_field_key_guarded returns FieldKeyAction::Ignore at +10ms (without
+        // touching the latch or submitting) and routes Enter normally at +60ms.
+        let mut latch = ModifierLatch {
+            ctrl: LatchState::Latched,
+            ..ModifierLatch::default()
+        };
+        let mut hw = HardwareKeyboard::default();
+        let enter = down("Enter", "Enter");
+        assert_eq!(
+            route_field_key_guarded(
+                &enter,
+                &mut latch,
+                TextKind::Composer,
+                false,
+                false,
+                false,
+                &mut hw,
+                false,
+                guard,
+                1010.0,
+            ),
+            FieldKeyAction::Ignore
+        );
+        assert_eq!(latch.ctrl, LatchState::Latched);
+        latch.clear_latched();
+        assert_eq!(
+            route_field_key_guarded(
+                &enter,
+                &mut latch,
+                TextKind::Composer,
+                false,
+                false,
+                false,
+                &mut hw,
+                false,
+                guard,
+                1060.0,
+            ),
+            FieldKeyAction::Engine(KeyEvent::new(KeyCode::Enter, NONE))
+        );
+
+        // New compositionstart or clear resets the guard.
+        guard.on_composition_start();
+        assert!(!guard.ignores_enter(1010.0));
+        guard.on_composition_end(2000.0);
+        assert!(guard.ignores_enter(2010.0));
+        guard.clear();
+        assert!(!guard.ignores_enter(2010.0));
+    }
+
+    #[test]
+    fn hybrid_pointer_modality_drives_auto_field_presentation() {
+        // Auto follows last_pointer_is_touch over coarse_media:
+        // - iPad + mouse: coarse_media=true, last_pointer_is_touch=Some(false) -> Hidden
+        // - touch laptop: coarse_media=false, last_pointer_is_touch=Some(true) -> Overlay
+        assert_eq!(
+            FieldMode::Auto.presentation_for(true, None),
+            FieldPresentation::Overlay
+        );
+        assert_eq!(
+            FieldMode::Auto.presentation_for(true, Some(false)),
+            FieldPresentation::Hidden
+        );
+        assert_eq!(
+            FieldMode::Auto.presentation_for(false, None),
+            FieldPresentation::Hidden
+        );
+        assert_eq!(
+            FieldMode::Auto.presentation_for(false, Some(true)),
+            FieldPresentation::Overlay
+        );
+        // Always and Never override both media and last pointer type.
+        for (coarse, touch) in [
+            (false, None),
+            (false, Some(true)),
+            (true, None),
+            (true, Some(false)),
+        ] {
+            assert_eq!(
+                FieldMode::Always.presentation_for(coarse, touch),
+                FieldPresentation::Bar
+            );
+            assert_eq!(
+                FieldMode::Never.presentation_for(coarse, touch),
+                FieldPresentation::Hidden
+            );
+        }
+
+        // PointerModality state transitions: unknown/pen ignored, media change resets override.
+        let mut modality = PointerModality::new(false);
+        assert!(!modality.effective_touch());
+        assert!(!modality.observe_pointer_type("pen"));
+        assert!(!modality.effective_touch());
+        assert!(modality.observe_pointer_type("touch"));
+        assert!(modality.effective_touch());
+        assert!(!modality.observe_pointer_type("touch"));
+        assert_eq!(
+            FieldMode::Auto.presentation_for_modality(modality, false),
+            FieldPresentation::Overlay
+        );
+        assert!(modality.observe_pointer_type("mouse"));
+        assert!(!modality.effective_touch());
+        assert_eq!(
+            FieldMode::Auto.presentation_for_modality(modality, false),
+            FieldPresentation::Hidden
+        );
+        modality.on_coarse_media_change(true);
+        assert!(modality.effective_touch());
+        assert_eq!(modality.last_pointer_is_touch, None);
+        // mr.keybar=never fallback still yields Bar when effective_touch is true.
+        assert_eq!(
+            FieldMode::Auto.presentation_for_modality(modality, true),
+            FieldPresentation::Bar
+        );
+    }
+
+    #[test]
+    fn pending_composition_read_handles_arm_take_and_cancel() {
+        let mut pending = PendingCompositionRead::default();
+        assert!(!pending.take_if_armed(0));
+        assert!(!pending.take_if_armed(1));
+
+        let g1 = pending.arm();
+        // Matching generation consumes once; second take fails.
+        assert!(!pending.take_if_armed(g1 + 1));
+        assert!(pending.take_if_armed(g1));
+        assert!(!pending.take_if_armed(g1));
+
+        // Cancel (e.g. Send, Esc, room change) prevents a late tick from consuming.
+        let g2 = pending.arm();
+        pending.cancel();
+        assert!(!pending.take_if_armed(g2));
+
+        // Re-arming yields a fresh generation distinct from prior ones.
+        let g3 = pending.arm();
+        assert_ne!(g3, g2);
+        assert!(!pending.take_if_armed(g2));
+        assert!(pending.take_if_armed(g3));
     }
 }

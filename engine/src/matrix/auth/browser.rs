@@ -158,17 +158,15 @@ fn keep_typed(reauth: bool, homeserver: Option<String>) {
 /// the page's next start, which comes with a reload: kept in this tab's
 /// `sessionStorage` under a code, never as text.
 pub fn keep_note(note: &str) {
-    if let (Some(code), Some(session)) = (record::note_code(note), PageStorage::session()) {
-        let _ = session.set(record::NOTE, code);
+    if let Some(session) = PageStorage::session() {
+        record::keep_note_in(&session, note);
     }
 }
 
 /// The note the page's previous start kept ([`keep_note`]), once.
 fn take_note() -> Option<&'static str> {
     let session = PageStorage::session()?;
-    let code = session.get(record::NOTE)?;
-    session.remove(record::NOTE);
-    record::note_text(&code)
+    record::take_note_from(&session)
 }
 
 /// The shell hands over the page's query when it holds an account service's answer

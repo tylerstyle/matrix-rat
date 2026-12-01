@@ -216,6 +216,14 @@ pub enum Action {
     /// Tell the waiting browser service worker to activate the new build and reload.
     /// Browser-only (never bound in keymaps or offered in the terminal).
     ApplyUpdate,
+    /// Open the active or ringing call's `matrix.to` permalink in the browser.
+    OpenCall,
+    /// Decline an incoming ringing call (`m.rtc.notification`).
+    DeclineCall,
+    /// Switch back to the most recently visited room (skipping left rooms).
+    LastRoom,
+    /// Pre-fill `/goto ` in the composer (stashing any existing draft) to jump to a date.
+    JumpToDate,
 }
 
 impl Action {
@@ -287,6 +295,7 @@ impl Action {
             | Action::DeclineInvite
             | Action::WithdrawKnock
             | Action::Search
+            | Action::JumpToDate
             | Action::ToggleUnread
             | Action::OpenPinned
             | Action::CloseChat => true,
@@ -341,7 +350,11 @@ impl Action {
             | Action::OpenSaved
             // About the app and the terminal, not about a room.
             | Action::Doctor
-            | Action::ApplyUpdate => false,
+            | Action::ApplyUpdate
+            // Calls can ring session-wide (even across rooms or when chat is closed).
+            | Action::OpenCall
+            | Action::DeclineCall
+            | Action::LastRoom => false,
         }
     }
 }
