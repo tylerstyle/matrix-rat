@@ -629,6 +629,8 @@ pub struct App {
     notes: notes::NotesState,
     /// Archiving a room and catching up on it: the requests, and the summary command.
     collect: collect::CollectState,
+    /// Incoming call (`m.rtc.notification`) currently ringing.
+    pub(crate) ringing_call: Option<crate::matrix::RingingCall>,
     /// What the machine has (colours, programs, SSH), asked of the shell's probes at
     /// start and when a setting changes what is to be found.
     probes: Box<dyn Probes>,
@@ -711,6 +713,7 @@ impl std::fmt::Debug for App {
             .field("audio", &self.audio)
             .field("notes", &self.notes)
             .field("collect", &self.collect)
+            .field("ringing_call", &self.ringing_call)
             .field("os_requests", &self.os_requests)
             .finish_non_exhaustive()
     }
@@ -998,6 +1001,7 @@ impl App {
             audio: Default::default(),
             notes: Default::default(),
             collect: Default::default(),
+            ringing_call: None,
             probes,
             os_requests: Vec::new(),
             storage,
@@ -1095,6 +1099,45 @@ impl App {
     /// room, and the room list has the focus.
     pub(crate) fn chat_closed(&self) -> bool {
         self.chat_closed
+    }
+
+    pub(crate) fn can_open_call(&self) -> bool {
+        self.ringing_call.is_some()
+            || self
+                .room()
+                .is_some_and(|room| !room.is_pending() && room.call_participants > 0)
+    }
+
+    fn open_call(&mut self) {
+        let room_id = self
+            .ringing_call
+            .as_ref()
+            .map(|ring| ring.room_id.clone())
+            .or_else(|| {
+                self.room()
+                    .filter(|room| !room.is_pending() && room.call_participants > 0)
+                    .map(|room| room.id.clone())
+            });
+        match room_id {
+            Some(room_id) => {
+                if self.matrix.is_some() {
+                    self.send_matrix(MatrixCmd::OpenCallLink { room_id });
+                }
+            }
+            None => self.show_toast("No call in progress"),
+        }
+    }
+
+    fn decline_call(&mut self) {
+        let Some(ring) = self.ringing_call.take() else {
+            return;
+        };
+        if self.matrix.is_some() {
+            self.send_matrix(MatrixCmd::DeclineCall {
+                room_id: ring.room_id,
+                event_id: ring.event_id,
+            });
+        }
     }
 
     fn messages(&self) -> &[Message] {
@@ -2524,6 +2567,7 @@ impl App {
         self.bookmarks.notices.clear();
         self.bookmarks.confirm = None;
         self.reset_emotes();
+        self.ringing_call = None;
         if let Some(Modal::New(popup)) = &mut self.modal {
             popup.clear_user_search();
             popup.clear_dir_search();
@@ -4297,6 +4341,8 @@ impl App {
             Action::MessageDetails => self.open_message_details(),
             Action::Doctor => self.open_doctor(),
             Action::ApplyUpdate => self.apply_update(),
+            Action::OpenCall => self.open_call(),
+            Action::DeclineCall => self.decline_call(),
             Action::ArchiveRoom => self.open_archive(),
             Action::CatchUp => self.open_catch_up(),
             Action::CreatePoll => self.open_poll_create(""),
@@ -5122,6 +5168,46 @@ impl App {
             MatrixEvent::UserProfile { request, result } => {
                 self.on_user_profile(request, result.map(|p| *p));
             }
+            MatrixEvent::CallRinging(_)
+            | MatrixEvent::CallStoppedRinging { .. }
+            | MatrixEvent::CallDeclineResult { .. }
+            | MatrixEvent::CallLink { .. }
+                if self.logged_out => {}
+            MatrixEvent::CallRinging(ring) => {
+                self.ringing_call = Some(ring.clone());
+                if !self.window_focused {
+                    self.on_notice(crate::matrix::Notice {
+                        room_id: ring.room_id,
+                        room: ring.room_name,
+                        sender: ring.caller,
+                        body: "Incoming call".to_owned(),
+                        highlight: true,
+                        thread: None,
+                    });
+                }
+            }
+            MatrixEvent::CallStoppedRinging { room_id, event_id } => {
+                if self
+                    .ringing_call
+                    .as_ref()
+                    .is_some_and(|ring| ring.room_id == room_id && ring.event_id == event_id)
+                {
+                    self.ringing_call = None;
+                }
+            }
+            MatrixEvent::CallDeclineResult { result, .. } => match result {
+                Ok(()) => self.show_toast("Call declined"),
+                Err(_) => self.show_toast("Could not decline call"),
+            },
+            MatrixEvent::CallLink { result, .. } => {
+                match result
+                    .ok()
+                    .and_then(|url| crate::matrix::checked_matrix_to_url(&url))
+                {
+                    Some(url) => self.open_externally(url),
+                    None => self.show_toast("Could not open call link"),
+                }
+            }
         }
         // A menu about something that is gone closes.
         self.menu_follow();
@@ -5158,6 +5244,7 @@ impl App {
         // Before the first list there is nothing to compare with: no news then.
         let had_rooms = !self.rooms.is_empty();
         let mut risen = Vec::new();
+        let mut ended_calls = Vec::new();
         let mut old: std::collections::HashMap<String, Room> = self
             .rooms
             .drain(..)
@@ -5197,6 +5284,7 @@ impl App {
                         highlight: summary.mention,
                     });
                 }
+                let had_call = known.as_ref().is_some_and(|r| r.call_participants > 0);
                 let mut room = known.unwrap_or_else(|| Room::new(&summary.id, &summary.name, kind));
                 room.server_count = summary.server_notifications;
                 room.name = summary.name;
@@ -5211,6 +5299,10 @@ impl App {
                 room.direct = summary.direct;
                 room.muted = summary.muted;
                 room.encrypted = summary.encrypted;
+                room.call_participants = summary.call_participants;
+                if had_call && summary.call_participants == 0 {
+                    ended_calls.push(room.id.clone());
+                }
                 room
             })
             .collect();
@@ -5222,6 +5314,11 @@ impl App {
             if self.cancel_recording_in(room_id) {
                 self.show_toast("That room is gone: the recording was discarded");
             }
+        }
+        if self.ringing_call.as_ref().is_some_and(|ring| {
+            ended_calls.contains(&ring.room_id) || old.contains_key(&ring.room_id)
+        }) {
+            self.ringing_call = None;
         }
 
         // Held back for a moment: if the full notification (with sender and text)
@@ -8388,6 +8485,7 @@ mod tests {
             alias: None,
             direct: category == RoomCategory::Person,
             muted: false,
+            call_participants: 0,
         }
     }
 
@@ -12650,5 +12748,263 @@ mod tests {
         assert!(app.is_logged_out());
         app.nudge_sync();
         assert!(commands.try_recv().is_err());
+    }
+
+    #[test]
+    fn active_room_call_renders_sidebar_mark_timeline_banner_and_opens_link() {
+        let (handle, mut commands) = MatrixHandle::for_test();
+        let mut app = App::new(&Config::default(), PathBuf::new(), Some(handle));
+        app.on_matrix(MatrixEvent::LoggedIn {
+            user_id: "@alice:example.org".into(),
+        });
+        let mut s = summary("!call:example.org", "Standup", RoomCategory::Room, 0);
+        s.call_participants = 2;
+        app.on_matrix(MatrixEvent::Rooms(vec![s]));
+        app.on_matrix(MatrixEvent::Timeline {
+            room_id: "!call:example.org".into(),
+            generation: app.generation,
+            messages: vec![Message {
+                id: "m1".into(),
+                sender: "alice".into(),
+                body: "hello".into(),
+                day: "Today".into(),
+                time: "10:00".into(),
+                ..Message::default()
+            }],
+            reached_start: true,
+            detached: None,
+        });
+        while commands.try_recv().is_ok() {}
+
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        redraw(&mut app, &mut terminal);
+        let screen = screen_text(&terminal);
+        assert!(screen.contains("● call"), "{screen}");
+        assert!(screen.contains("call in progress · 2 people"), "{screen}");
+        assert!(screen.contains("Open call"), "{screen}");
+        let baseline_page = app.timeline.page;
+
+        // Clicking `Open call` sends OpenCallLink.
+        let open_rect = app
+            .hits
+            .rect_of(HitId::Do(Action::OpenCall))
+            .expect("Open call button hit");
+        app.on_event(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            open_rect.x + 1,
+            open_rect.y,
+        ));
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(MatrixCmd::OpenCallLink { ref room_id }) if room_id == "!call:example.org"
+        ));
+
+        // Pressing `V` in Timeline also triggers OpenCall.
+        app.set_focus(Pane::Timeline);
+        app.on_event(key(KeyCode::Char('V')));
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(MatrixCmd::OpenCallLink { ref room_id }) if room_id == "!call:example.org"
+        ));
+
+        // Verified matrix.to link emits OsRequest::Open; unsafe or error result shows safe toast.
+        app.on_matrix(MatrixEvent::CallLink {
+            room_id: "!call:example.org".into(),
+            result: Ok("https://matrix.to/#/!call:example.org".into()),
+        });
+        assert_eq!(
+            app.take_os_requests(),
+            vec![OsRequest::Open(
+                "https://matrix.to/#/!call:example.org".to_owned()
+            )]
+        );
+        app.on_matrix(MatrixEvent::CallLink {
+            room_id: "!call:example.org".into(),
+            result: Ok("javascript:alert(1)".into()),
+        });
+        assert!(app.take_os_requests().is_empty());
+        assert_eq!(
+            app.toast.as_ref().map(|(t, _)| t.as_str()),
+            Some("Could not open call link")
+        );
+
+        // When the call ends, timeline viewport gains back the 1 banner row.
+        let end_summary = summary("!call:example.org", "Standup", RoomCategory::Room, 0);
+        app.on_matrix(MatrixEvent::Rooms(vec![end_summary]));
+        redraw(&mut app, &mut terminal);
+        let screen_after = screen_text(&terminal);
+        assert!(!screen_after.contains("call in progress"));
+        assert_eq!(app.timeline.page, baseline_page + 1);
+    }
+
+    #[test]
+    fn ringing_call_notice_banner_decline_and_cross_device_stop() {
+        let (handle, mut commands) = MatrixHandle::for_test();
+        let mut app = App::new(&Config::default(), PathBuf::new(), Some(handle));
+        app.notify_mode = crate::notify::NotifyMode::Terminal;
+        app.window_focused = false;
+        app.on_matrix(MatrixEvent::LoggedIn {
+            user_id: "@alice:example.org".into(),
+        });
+        app.on_matrix(MatrixEvent::Rooms(vec![
+            summary("!a:example.org", "Alpha", RoomCategory::Room, 0),
+            summary("!b:example.org", "Beta", RoomCategory::Room, 0),
+        ]));
+        while commands.try_recv().is_ok() {}
+
+        let ring = crate::matrix::RingingCall {
+            room_id: "!b:example.org".into(),
+            room_name: "Beta".into(),
+            caller: "Bob".into(),
+            event_id: "$ring1:example.org".into(),
+        };
+        app.on_matrix(MatrixEvent::CallRinging(ring));
+        assert!(app.ringing_call.is_some());
+        let palette = crate::palette::Palette::open(app.palette_context());
+        assert!(palette.entries.iter().any(|e| {
+            e.target == crate::palette::Target::Action(Action::OpenCall)
+                && e.title == "Open call in browser"
+                && e.enabled
+        }));
+        assert!(palette.entries.iter().any(|e| {
+            e.target == crate::palette::Target::Action(Action::DeclineCall)
+                && e.title == "Decline call"
+                && e.enabled
+        }));
+
+        // Unfocused + notifications enabled + not DND -> emits OS/browser notice.
+        let (notices, ..) = app.take_notices();
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].room_id, "!b:example.org");
+        assert_eq!(notices[0].sender, "Bob");
+        assert_eq!(notices[0].body, "Incoming call");
+
+        // Open room is Alpha (`!a`), so cross-room ringing banner shows `in Beta`.
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        redraw(&mut app, &mut terminal);
+        let screen = screen_text(&terminal);
+        assert!(
+            screen.contains("Incoming call from Bob in Beta"),
+            "{screen}"
+        );
+        assert!(app.hits.rect_of(HitId::Do(Action::OpenCall)).is_some());
+        let decline_rect = app
+            .hits
+            .rect_of(HitId::Do(Action::DeclineCall))
+            .expect("Decline hit");
+
+        // Clicking Decline clears ringing optimistically and sends MatrixCmd::DeclineCall.
+        app.on_event(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            decline_rect.x + 1,
+            decline_rect.y,
+        ));
+        assert!(app.ringing_call.is_none());
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(MatrixCmd::DeclineCall {
+                ref room_id,
+                ref event_id,
+            }) if room_id == "!b:example.org" && event_id == "$ring1:example.org"
+        ));
+        app.on_matrix(MatrixEvent::CallDeclineResult {
+            room_id: "!b:example.org".into(),
+            event_id: "$ring1:example.org".into(),
+            result: Ok(()),
+        });
+        assert_eq!(
+            app.toast.as_ref().map(|(t, _)| t.as_str()),
+            Some("Call declined")
+        );
+
+        // Focused window suppresses OS notice; CallStoppedRinging clears ringing from another device.
+        app.window_focused = true;
+        app.on_matrix(MatrixEvent::CallRinging(crate::matrix::RingingCall {
+            room_id: "!a:example.org".into(),
+            room_name: "Alpha".into(),
+            caller: "Carol".into(),
+            event_id: "$ring2:example.org".into(),
+        }));
+        assert!(app.take_notices().0.is_empty());
+        redraw(&mut app, &mut terminal);
+        let same_room_screen = screen_text(&terminal);
+        assert!(
+            same_room_screen.contains("Incoming call from Carol"),
+            "{same_room_screen}"
+        );
+        assert!(
+            !same_room_screen.contains("Incoming call from Carol in Alpha"),
+            "{same_room_screen}"
+        );
+        app.on_matrix(MatrixEvent::CallStoppedRinging {
+            room_id: "!a:example.org".into(),
+            event_id: "$ring2:example.org".into(),
+        });
+        assert!(app.ringing_call.is_none());
+
+        // Logout / account reset also clears ringing_call.
+        app.on_matrix(MatrixEvent::CallRinging(crate::matrix::RingingCall {
+            room_id: "!a:example.org".into(),
+            room_name: "Alpha".into(),
+            caller: "Carol".into(),
+            event_id: "$ring3:example.org".into(),
+        }));
+        assert!(app.ringing_call.is_some());
+        app.reset_session();
+        assert!(app.ringing_call.is_none());
+    }
+
+    #[test]
+    fn narrow_phone_call_banners_keep_buttons_clickable_and_viewport_aligned() {
+        for width in [36u16, 40u16] {
+            let mut app = App::demo();
+            app.set_platform(crate::platform::Platform::Browser);
+            app.set_focus(Pane::Composer);
+            app.rooms[0].call_participants = 2;
+
+            let mut terminal = Terminal::new(TestBackend::new(width, 28)).unwrap();
+            redraw(&mut app, &mut terminal);
+            let active_screen = screen_text(&terminal);
+            assert!(
+                active_screen.contains("Open call"),
+                "width={width}: {active_screen}"
+            );
+            let open_rect = app
+                .hits
+                .rect_of(HitId::Do(Action::OpenCall))
+                .expect("Open call clickable on phone");
+            assert!(open_rect.width >= 9, "{open_rect:?}");
+
+            app.ringing_call = Some(crate::matrix::RingingCall {
+                room_id: "!other:example.org".into(),
+                room_name: "Very Long Room Name".into(),
+                caller: "Alice Longname".into(),
+                event_id: "$ev:example.org".into(),
+            });
+            redraw(&mut app, &mut terminal);
+            let ring_screen = screen_text(&terminal);
+            assert!(
+                ring_screen.contains("Open call"),
+                "width={width}: {ring_screen}"
+            );
+            assert!(
+                ring_screen.contains("Decline"),
+                "width={width}: {ring_screen}"
+            );
+            let ring_open = app
+                .hits
+                .rect_of(HitId::Do(Action::OpenCall))
+                .expect("Open call clickable when ringing on phone");
+            let ring_decline = app
+                .hits
+                .rect_of(HitId::Do(Action::DeclineCall))
+                .expect("Decline clickable when ringing on phone");
+            assert!(ring_open.right() <= width, "{ring_open:?}");
+            assert!(ring_decline.right() <= width, "{ring_decline:?}");
+            assert_eq!(app.timeline.scroll, 0);
+            let banner_y = ring_open.y;
+            app.on_event(mouse(MouseEventKind::ScrollUp, 4, banner_y + 2));
+            assert!(app.timeline.scroll > 0);
+        }
     }
 }

@@ -490,6 +490,10 @@ pub struct PaletteContext {
     pub target: Option<(String, crate::model::RoomKind)>,
     /// Whether a browser service-worker update is waiting (`UpdateBanner::Offer`).
     pub update_offer: bool,
+    /// Whether opening a call link is currently possible (active room call or ringing call).
+    pub can_open_call: bool,
+    /// Whether an incoming call is currently ringing.
+    pub ringing_call: bool,
     /// Effective keymap for displaying dynamic shortcuts.
     pub keymap: keymap::Keymap,
 }
@@ -544,6 +548,8 @@ impl std::fmt::Debug for PaletteContext {
             .field("selection", &self.selection)
             .field("target", &self.target.as_ref().map(|(_, kind)| kind))
             .field("update_offer", &self.update_offer)
+            .field("can_open_call", &self.can_open_call)
+            .field("ringing_call", &self.ringing_call)
             .finish_non_exhaustive()
     }
 }
@@ -924,6 +930,7 @@ fn collect_actions(ctx: &PaletteContext, out: &mut Vec<Entry>) {
         Action::LeaveRoom,
         Action::InviteUser,
         Action::CancelCompose,
+        Action::DeclineCall,
     ];
     for binding in active_bindings {
         if include_keymap_action(binding.action) == ActionInclusion::Skip {
@@ -1273,6 +1280,19 @@ fn collect_actions(ctx: &PaletteContext, out: &mut Vec<Entry>) {
         true,
         1,
     );
+    if ctx.ringing_call || ctx.keymap.label_for(Action::DeclineCall).is_some() {
+        push_entry(
+            out,
+            Target::Action(Action::DeclineCall),
+            Category::Action,
+            "Decline call",
+            key_of(Action::DeclineCall),
+            "Decline call",
+            &["decline call", "reject call", "hang up", "ringing"],
+            action_enabled(Action::DeclineCall, ctx),
+            0,
+        );
+    }
     collect_room_text_actions(ctx, out);
 }
 
@@ -1439,7 +1459,9 @@ fn include_keymap_action(action: Action) -> ActionInclusion {
         | Action::OpenSaved
         | Action::Doctor
         | Action::ArchiveRoom
-        | Action::CatchUp => ActionInclusion::Include,
+        | Action::CatchUp
+        | Action::OpenCall
+        | Action::DeclineCall => ActionInclusion::Include,
     }
 }
 
@@ -1519,6 +1541,8 @@ fn action_enabled(action: Action, ctx: &PaletteContext) -> bool {
         Action::Search => ctx.has_room && !in_pending,
         Action::SpaceNext | Action::SpacePrev => !ctx.spaces.is_empty(),
         Action::ApplyUpdate => ctx.platform.is_browser() && ctx.update_offer,
+        Action::OpenCall => ctx.can_open_call,
+        Action::DeclineCall => ctx.ringing_call,
         Action::Quit
         | Action::Suspend
         | Action::FocusNext
@@ -1793,6 +1817,14 @@ fn action_meta<'a>(
         | Action::ArchiveRoom
         | Action::CatchUp
         | Action::ApplyUpdate => (Cow::Borrowed(description), &[]),
+        Action::OpenCall => (
+            Cow::Borrowed("Open call in browser"),
+            &["call", "join call", "voice", "video", "matrix.to"],
+        ),
+        Action::DeclineCall => (
+            Cow::Borrowed("Decline call"),
+            &["decline", "reject call", "hang up", "ringing"],
+        ),
         Action::JumpToOldest => (
             Cow::Borrowed(description),
             &["oldest", "first message", "top", "start of room", "history"],
@@ -1824,6 +1856,12 @@ fn note_title(offer: NoteOffer, kind: crate::notes::NoteKind) -> Cow<'static, st
 fn action_contextual(action: Action, ctx: &PaletteContext) -> bool {
     if action == Action::WithdrawKnock {
         return ctx.in_knock;
+    }
+    if action == Action::OpenCall {
+        return ctx.can_open_call;
+    }
+    if action == Action::DeclineCall {
+        return ctx.ringing_call;
     }
     match ctx.focus {
         Pane::Timeline => matches!(
@@ -2584,6 +2622,8 @@ mod tests {
             ignored_users: 0,
             target: Some(("rust".to_owned(), crate::model::RoomKind::Room)),
             update_offer: false,
+            can_open_call: false,
+            ringing_call: false,
             wanted_theme: "rat-dark".to_owned(),
             theme_dark: None,
             theme_light: None,

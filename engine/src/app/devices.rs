@@ -1072,6 +1072,7 @@ mod tests {
             alias: None,
             direct: false,
             muted: false,
+            call_participants: 0,
         }]));
         app.on_matrix(MatrixEvent::Timeline {
             room_id: ROOM.into(),

@@ -1716,6 +1716,85 @@ impl std::fmt::Debug for Anchor {
     }
 }
 
+/// Human-readable banner wording for an active room call.
+pub fn format_call_banner(participants: usize) -> String {
+    match participants {
+        1 => "call in progress · 1 person".to_owned(),
+        n => format!("call in progress · {n} people"),
+    }
+}
+
+fn draw_call_banner(
+    frame: &mut Frame,
+    hits: &mut crate::ui::hit::HitMap,
+    theme: &Theme,
+    banner_rect: Rect,
+    text: &str,
+    decline: bool,
+) {
+    let open_label = " Open call ";
+    let decline_label = " Decline ";
+    let open_w = width(open_label) as u16;
+    let decline_w = if decline {
+        width(decline_label) as u16
+    } else {
+        0
+    };
+    let gap = if decline { 1 } else { 0 };
+    let buttons_w = open_w + gap + decline_w;
+
+    if banner_rect.width > buttons_w {
+        let right_pad = u16::from(banner_rect.width >= buttons_w + 3);
+        let mut right = banner_rect.right() - right_pad;
+        if decline {
+            let decline_rect = Rect::new(right - decline_w, banner_rect.y, decline_w, 1);
+            frame.render_widget(
+                Line::from(Span::styled(decline_label, theme.style(Role::Pill))),
+                decline_rect,
+            );
+            hits.add(decline_rect, HitId::Do(Action::DeclineCall));
+            right = decline_rect.x - 1;
+        }
+        let open_rect = Rect::new(right - open_w, banner_rect.y, open_w, 1);
+        let text_w = open_rect.x.saturating_sub(banner_rect.x + 1);
+        let label = truncate(text, text_w as usize);
+        frame.render_widget(
+            Line::from(Span::styled(label, theme.style(Role::Banner))),
+            Rect::new(banner_rect.x, banner_rect.y, open_rect.x - banner_rect.x, 1),
+        );
+        frame.render_widget(
+            Line::from(Span::styled(open_label, theme.style(Role::Pill))),
+            open_rect,
+        );
+        hits.add(open_rect, HitId::Do(Action::OpenCall));
+    } else {
+        let open_fit = open_w.min(banner_rect.width);
+        let open_rect = Rect::new(banner_rect.x, banner_rect.y, open_fit, 1);
+        frame.render_widget(
+            Line::from(Span::styled(
+                truncate(open_label, open_fit as usize),
+                theme.style(Role::Pill),
+            )),
+            open_rect,
+        );
+        hits.add(open_rect, HitId::Do(Action::OpenCall));
+        if decline && banner_rect.width > open_fit + 1 {
+            let x = open_rect.right() + 1;
+            let rem = banner_rect.right() - x;
+            let dec_fit = decline_w.min(rem);
+            let decline_rect = Rect::new(x, banner_rect.y, dec_fit, 1);
+            frame.render_widget(
+                Line::from(Span::styled(
+                    truncate(decline_label, dec_fit as usize),
+                    theme.style(Role::Pill),
+                )),
+                decline_rect,
+            );
+            hits.add(decline_rect, HitId::Do(Action::DeclineCall));
+        }
+    }
+}
+
 /// Draws the timeline into `area`. `popup`: where the completion popup goes over it
 /// later in this frame.
 pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, popup: Option<Rect>) {
@@ -1766,6 +1845,29 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, popup: Option<Rect>) {
         return;
     }
     let theme = &app.theme;
+    if let Some(ring) = app.ringing_call.clone() {
+        let banner_rect = Rect::new(inner.x, inner.y, inner.width, 1);
+        let text = if ring.room_id == room.id {
+            format!(" Incoming call from {}", ring.caller)
+        } else {
+            format!(" Incoming call from {} in {}", ring.caller, ring.room_name)
+        };
+        draw_call_banner(frame, &mut app.hits, theme, banner_rect, &text, true);
+        inner.y += 1;
+        inner.height = inner.height.saturating_sub(1);
+        if inner.height == 0 {
+            return;
+        }
+    } else if !room.is_pending() && room.call_participants > 0 {
+        let banner_rect = Rect::new(inner.x, inner.y, inner.width, 1);
+        let text = format!(" {}", format_call_banner(room.call_participants));
+        draw_call_banner(frame, &mut app.hits, theme, banner_rect, &text, false);
+        inner.y += 1;
+        inner.height = inner.height.saturating_sub(1);
+        if inner.height == 0 {
+            return;
+        }
+    }
     if room.is_pending() {
         let (prompt, actions): (&str, &[(&str, Action)]) = if room.kind == RoomKind::Invite {
             (
@@ -3533,5 +3635,12 @@ mod tests {
         }
         // The first message's rows have no part of a sound, and no dot.
         assert!(rows_of(&rows, 0).iter().all(|row| !dotted(row)));
+    }
+
+    #[test]
+    fn format_call_banner_uses_singular_and_plural() {
+        assert_eq!(format_call_banner(1), "call in progress · 1 person");
+        assert_eq!(format_call_banner(2), "call in progress · 2 people");
+        assert_eq!(format_call_banner(5), "call in progress · 5 people");
     }
 }

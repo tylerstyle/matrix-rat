@@ -224,6 +224,7 @@ mod tests {
                     direct: false,
                     muted: false,
                     encrypted: false,
+                    call_participants: 0,
                 })
                 .collect(),
         )

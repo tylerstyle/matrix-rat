@@ -3697,6 +3697,7 @@ mod tests {
             alias: None,
             direct: category == RoomCategory::Person,
             muted: false,
+            call_participants: 0,
         }
     }
 

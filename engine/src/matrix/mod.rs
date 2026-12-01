@@ -5,6 +5,7 @@
 mod agent;
 mod auth;
 mod cache;
+mod calls;
 mod collect;
 mod convert;
 mod devices;
@@ -55,6 +56,7 @@ pub(crate) use auth::LOGGED_OUT_EXPIRED;
 // offered on this page.
 #[cfg(target_family = "wasm")]
 pub use auth::browser::{browser_login_offered, hand_over_oauth_answer, is_oauth_answer};
+pub use calls::{RingingCall, checked_matrix_to_url};
 pub use collect::{ARCHIVE_EVENTS, Archived, CollectCmd, CollectEvent, LAST_EVENTS, UnreadText};
 pub use devices::{
     BackupUpload, DevicesCmd, DevicesEvent, ServerBackup, Session, SessionList, SessionTrust,
@@ -531,6 +533,15 @@ pub enum MatrixCmd {
     MeasureStores {
         generation: u64,
     },
+    /// Decline an incoming `m.rtc.notification` call event.
+    DeclineCall {
+        room_id: String,
+        event_id: String,
+    },
+    /// Build a verified `https://matrix.to/#/...` permalink from the room's own ID/alias.
+    OpenCallLink {
+        room_id: String,
+    },
 }
 
 /// Never prints the password or the recovery key, nor a message, a path or an id of a
@@ -761,6 +772,8 @@ impl MatrixCmd {
                 "MeasureStores",
                 vec![Some(format!("generation {generation}"))],
             ),
+            Self::DeclineCall { room_id, .. } => ("DeclineCall", vec![id(room_id)]),
+            Self::OpenCallLink { room_id } => ("OpenCallLink", vec![id(room_id)]),
         };
         crate::logsafe::shape(name, parts)
     }
@@ -856,6 +869,8 @@ pub struct RoomSummary {
     pub muted: bool,
     /// Encrypted, or not known to be unencrypted yet.
     pub encrypted: bool,
+    /// Number of unique participants currently in an active room call (`m.call.member`).
+    pub call_participants: usize,
 }
 
 /// Hand-written: which room, its name and its latest message stay out of logs.
@@ -870,6 +885,7 @@ impl std::fmt::Debug for RoomSummary {
             .field("direct", &self.direct)
             .field("muted", &self.muted)
             .field("encrypted", &self.encrypted)
+            .field("call_participants", &self.call_participants)
             .finish_non_exhaustive()
     }
 }
@@ -1235,6 +1251,24 @@ pub enum MatrixEvent {
         generation: u64,
         metrics: Option<crate::doctor::MediaCacheMetrics>,
     },
+    /// An incoming call (`m.rtc.notification`) arrived while caught up.
+    CallRinging(RingingCall),
+    /// Another device declined the ringing `m.rtc.notification` event.
+    CallStoppedRinging {
+        room_id: String,
+        event_id: String,
+    },
+    /// Outcome of [`MatrixCmd::DeclineCall`].
+    CallDeclineResult {
+        room_id: String,
+        event_id: String,
+        result: Result<(), String>,
+    },
+    /// Outcome of [`MatrixCmd::OpenCallLink`]: verified `https://matrix.to/#/...` permalink.
+    CallLink {
+        room_id: String,
+        result: Result<String, String>,
+    },
 }
 
 /// Hand-written so that no message text, no error text (it can name rooms, people
@@ -1540,6 +1574,14 @@ impl MatrixEvent {
                 "DoctorMediaMetrics",
                 vec![generation(g), ok(metrics.is_some())],
             ),
+            Self::CallRinging(call) => ("CallRinging", vec![id(&call.room_id)]),
+            Self::CallStoppedRinging { room_id, .. } => ("CallStoppedRinging", vec![id(room_id)]),
+            Self::CallDeclineResult {
+                room_id, result, ..
+            } => ("CallDeclineResult", vec![id(room_id), ok(result.is_ok())]),
+            Self::CallLink { room_id, result } => {
+                ("CallLink", vec![id(room_id), ok(result.is_ok())])
+            }
         };
         crate::logsafe::shape(name, parts)
     }
@@ -2022,6 +2064,8 @@ impl Worker {
                 | MatrixCmd::CancelDirectorySearch
                 | MatrixCmd::ListThreads { .. }
                 | MatrixCmd::MeasureStores { .. }
+                | MatrixCmd::DeclineCall { .. }
+                | MatrixCmd::OpenCallLink { .. }
                 | MatrixCmd::Collect(_) => continue,
                 #[cfg(not(target_family = "wasm"))]
                 MatrixCmd::Agent(_) => continue,
@@ -2344,6 +2388,28 @@ impl Worker {
             manager.refresh_signal(),
         );
         let emote_handlers = emote_mgr.register_handlers(client);
+        let mut calls = calls::Calls::new(
+            client.clone(),
+            self.events.clone(),
+            ignored.clone(),
+            left.clone(),
+            caught_up_at_start,
+        );
+        let rtc_notify_handler = calls.register_handler();
+        let call_relist = relist.clone();
+        let call_member_handler = client.add_event_handler(
+            move |ev: matrix_sdk::ruma::serde::Raw<matrix_sdk::ruma::events::AnySyncStateEvent>| {
+                let relist = call_relist.clone();
+                async move {
+                    let Ok(Some(ev_type)) = ev.get_field::<String>("type") else {
+                        return;
+                    };
+                    if ev_type == "m.call.member" || ev_type == "org.matrix.msc3401.call.member" {
+                        relist.notify_one();
+                    }
+                }
+            },
+        );
         let power_events = self.events.clone();
         let manage_refresh = manager.refresh_signal();
         let power_spaces_poke = spaces_poke.clone();
@@ -2543,6 +2609,7 @@ impl Worker {
                         start_check.caught_up(client, left);
                         verifier.caught_up();
                         history.caught_up();
+                        calls.set_caught_up();
                         self.emit(MatrixEvent::CaughtUp);
                     }
                 }
@@ -2685,12 +2752,20 @@ impl Worker {
                             measure_stores(client, events, generation).await;
                         }));
                     }
+                    Some(MatrixCmd::DeclineCall { room_id, event_id }) => {
+                        calls.decline_call(room_id, event_id);
+                    }
+                    Some(MatrixCmd::OpenCallLink { room_id }) => {
+                        calls.open_call_link(room_id);
+                    }
                     Some(command) => timelines.handle(command).await,
                 },
             }
         };
         client.remove_event_handler(power_handler);
         client.remove_event_handler(space_child_handler);
+        client.remove_event_handler(rtc_notify_handler);
+        client.remove_event_handler(call_member_handler);
         member_follower.abort_all();
         for handler in emote_handlers {
             client.remove_event_handler(handler);
@@ -2706,6 +2781,7 @@ impl Worker {
         #[cfg(not(target_family = "wasm"))]
         agent.stop();
         collector.stop();
+        calls.stop();
         emote_mgr.stop();
         searcher.cancel();
         history.stop();
@@ -2996,6 +3072,13 @@ async fn summarize(
         // fetching unread history for every room and would otherwise mask real unread
         // messages sitting before an ignored latest message.
         let notifications = room.num_unread_notifications();
+        let call_participants = if !invited && !knocked && room.has_active_room_call() {
+            let unique: std::collections::HashSet<_> =
+                room.active_room_call_participants().into_iter().collect();
+            unique.len().max(1)
+        } else {
+            0
+        };
         summaries.push(RoomSummary {
             id: room.room_id().to_string(),
             name: crate::text::sanitize_line(&name),
@@ -3016,6 +3099,7 @@ async fn summarize(
                 room.encryption_state(),
                 matrix_sdk::EncryptionState::NotEncrypted
             ),
+            call_participants,
         });
     }
     summaries

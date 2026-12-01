@@ -122,6 +122,10 @@ fn snapshot_of(event: &MatrixEvent) -> Option<Snapshot<'_>> {
         | MatrixEvent::ThreadsFailed { .. }
         | MatrixEvent::DoctorStoreSizes { .. }
         | MatrixEvent::DoctorMediaMetrics { .. }
+        | MatrixEvent::CallRinging(_)
+        | MatrixEvent::CallStoppedRinging { .. }
+        | MatrixEvent::CallDeclineResult { .. }
+        | MatrixEvent::CallLink { .. }
         | MatrixEvent::Agent(_)
         | MatrixEvent::Collect(_) => None,
     }
@@ -271,6 +275,7 @@ mod tests {
             direct: false,
             muted: false,
             encrypted: true,
+            call_participants: 0,
         };
         MatrixEvent::Rooms((0..count).map(summary).collect())
     }

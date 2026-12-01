@@ -167,6 +167,10 @@ async fn notice(
             let Ok(event) = raw.deserialize() else {
                 return NoticeOutcome::Ignore;
             };
+            // `m.rtc.notification` is handled by `calls::Calls` as `CallRinging`.
+            if super::calls::is_rtc_notification(&event) {
+                return NoticeOutcome::Ignore;
+            }
             if Some(event.sender()) == client.user_id() {
                 return NoticeOutcome::Ignore;
             }

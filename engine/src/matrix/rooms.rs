@@ -1714,6 +1714,8 @@ impl Timelines {
             | MatrixCmd::Keywords(_)
             | MatrixCmd::Collect(_)
             | MatrixCmd::MeasureStores { .. }
+            | MatrixCmd::DeclineCall { .. }
+            | MatrixCmd::OpenCallLink { .. }
             | MatrixCmd::CancelUserSearch
             | MatrixCmd::SearchDirectory { .. }
             | MatrixCmd::DirectoryNextPage { .. }

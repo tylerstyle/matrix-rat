@@ -590,6 +590,8 @@ impl App {
                 | MatrixCmd::CancelDirectorySearch
                 | MatrixCmd::ListThreads { .. }
                 | MatrixCmd::MeasureStores { .. }
+                | MatrixCmd::DeclineCall { .. }
+                | MatrixCmd::OpenCallLink { .. }
                 | MatrixCmd::Collect(_) => false,
                 #[cfg(not(target_family = "wasm"))]
                 MatrixCmd::Agent(_) => false,
@@ -1136,6 +1138,7 @@ mod tests {
             alias: None,
             direct: false,
             muted: false,
+            call_participants: 0,
         }]));
         assert!(!app.thread_open());
         assert_eq!(app.rooms[app.active].id, "!b");

@@ -223,11 +223,23 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
                 let badge_width = width(&badge) as u16;
                 // A small coloured tile with the room's initial stands in for its
                 // picture: 1 column of margin, the tile, 1 of gap.
-                let name_width = (rect.width.saturating_sub(3 + tile_cols + badge_width)) as usize;
+                let avail = (rect.width.saturating_sub(3 + tile_cols + badge_width)) as usize;
+                let call_mark = if room.call_participants > 0 {
+                    if avail >= 12 {
+                        " ● call"
+                    } else if avail >= 4 {
+                        " ●"
+                    } else {
+                        ""
+                    }
+                } else {
+                    ""
+                };
+                let name_width = avail.saturating_sub(width(call_mark));
                 let name_style = theme.style(base);
                 let tile = tile_style(theme, &room.name);
                 let marker = row_marker(theme, active, cursor, true);
-                let line = Line::from(vec![
+                let mut spans = vec![
                     marker,
                     Span::styled(
                         if wide {
@@ -246,7 +258,19 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
                         }
                         .add_modifier(name_style.add_modifier),
                     ),
-                ]);
+                ];
+                if !call_mark.is_empty() {
+                    let ok_style = theme.style(Role::StatusOk);
+                    spans.push(Span::styled(
+                        call_mark,
+                        ratatui::style::Style {
+                            fg: ok_style.fg,
+                            ..ratatui::style::Style::new()
+                        }
+                        .add_modifier(ok_style.add_modifier),
+                    ));
+                }
+                let line = Line::from(spans);
                 frame.render_widget(&line, rect);
                 // The room's picture goes over the tile where the terminal can show one.
                 // With two lines per room it is drawn with the second line, unless that

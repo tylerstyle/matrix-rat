@@ -3055,7 +3055,7 @@ async fn watch(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::matrix::left::LeftRooms;
     use crate::matrix::left::testing::{BOB, Server};
@@ -4775,15 +4775,20 @@ mod tests {
         assert_eq!(parsed.knocks[1].reason.as_deref(), Some("let me in"));
     }
 
-    struct ServerWorker {
-        root: std::path::PathBuf,
-        handle: crate::matrix::MatrixHandle,
-        events: UnboundedReceiver<MatrixEvent>,
-        user_id: String,
+    pub(in crate::matrix) struct ServerWorker {
+        pub(in crate::matrix) root: std::path::PathBuf,
+        pub(in crate::matrix) handle: crate::matrix::MatrixHandle,
+        pub(in crate::matrix) events: UnboundedReceiver<MatrixEvent>,
+        pub(in crate::matrix) user_id: String,
     }
 
     impl ServerWorker {
-        async fn login(tag: &str, homeserver: &str, username: &str, password: &str) -> Self {
+        pub(in crate::matrix) async fn login(
+            tag: &str,
+            homeserver: &str,
+            username: &str,
+            password: &str,
+        ) -> Self {
             let root =
                 std::env::temp_dir().join(format!("matrix-rat-srv-{tag}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&root);
@@ -4820,11 +4825,11 @@ mod tests {
             }
         }
 
-        fn manage(&self, cmd: ManageCmd) {
+        pub(in crate::matrix) fn manage(&self, cmd: ManageCmd) {
             self.handle.send(MatrixCmd::Manage(cmd));
         }
 
-        async fn cleanup(mut self, room_ids: &[String]) {
+        pub(in crate::matrix) async fn cleanup(mut self, room_ids: &[String]) {
             self.manage(ManageCmd::StopInfo);
             for room_id in room_ids {
                 self.manage(ManageCmd::Leave {
@@ -4858,7 +4863,8 @@ mod tests {
         }
     }
 
-    fn test_server_and_accounts() -> (String, String, String, String, String) {
+    pub(in crate::matrix) fn test_server_and_accounts() -> (String, String, String, String, String)
+    {
         let hs = std::env::var("MATRIX_RAT_TEST_HOMESERVER")
             .unwrap_or_else(|_| "http://127.0.0.1:6167".to_owned());
         let alice_user = std::env::var("MATRIX_RAT_TEST_USER").expect("MATRIX_RAT_TEST_USER");

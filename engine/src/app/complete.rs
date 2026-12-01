@@ -585,6 +585,7 @@ mod tests {
             alias: alias.map(str::to_owned),
             direct: false,
             muted: false,
+            call_participants: 0,
         }
     }
 

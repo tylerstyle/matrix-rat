@@ -153,6 +153,8 @@ impl App {
             selection,
             target: self.manage_target(),
             update_offer: self.update_banner == crate::app::UpdateBanner::Offer,
+            can_open_call: self.can_open_call(),
+            ringing_call: self.ringing_call.is_some(),
             keymap: self.keymap.clone(),
         }
     }

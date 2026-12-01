@@ -585,6 +585,10 @@ impl Hub {
             | MatrixEvent::ThreadsFailed { .. }
             | MatrixEvent::DoctorStoreSizes { .. }
             | MatrixEvent::DoctorMediaMetrics { .. }
+            | MatrixEvent::CallRinging(_)
+            | MatrixEvent::CallStoppedRinging { .. }
+            | MatrixEvent::CallDeclineResult { .. }
+            | MatrixEvent::CallLink { .. }
             | MatrixEvent::Collect(_) => {}
         }
         None
