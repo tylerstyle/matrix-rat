@@ -6536,7 +6536,7 @@ if (sessionUrl && part("avatars")) {
       const grid = ${GRID};
       if (!box || !grid) return { count: 0, items: [], rows: [] };
       const rows = [...grid.children].map((pre, y) => ({ y, text: pre.textContent || '' }));
-      const items = [...box.children].map((el) => {
+      const items = [...box.querySelectorAll('canvas.mr-avatar')].map((el) => {
         const r = el.getBoundingClientRect();
         const cs = getComputedStyle(el);
         let px = null;
@@ -6835,7 +6835,7 @@ if (sessionUrl && part("avatars")) {
       const deadline = Date.now() + timeout;
       let cur = 0;
       while (Date.now() < deadline) {
-        cur = await avPage.eval("document.getElementById('avatars')?.children.length ?? -1");
+        cur = await avPage.eval("document.querySelectorAll('#avatars > canvas.mr-avatar').length");
         if (pred(cur)) return { ok: true, count: cur };
         await sleep(50);
       }
@@ -6967,6 +6967,11 @@ if (sessionUrl && part("avatars")) {
     let picPos = null;
     for (let i = 0; i < 150; i++) {
       picPos = await avPage.eval(`(() => {
+        const pic = document.querySelector('#avatars > canvas.mr-picture-inline');
+        if (pic && pic.width > 0 && pic.height > 0) {
+          const r = pic.getBoundingClientRect();
+          if (r.width > 0 && r.height > 0) return [r.left + r.width / 2, r.top + r.height / 2];
+        }
         const grid = ${GRID};
         if (!grid) return null;
         for (const pre of grid.children) {
@@ -7135,7 +7140,7 @@ if (sessionUrl && part("avatars")) {
       const rows = [...grid.children].map((pre, y) => ({ y, pre, text: pre.textContent || '' }));
       const barRow = rows.find((r) => r.text.includes('☰'));
       const barRect = barRow ? barRow.pre.getBoundingClientRect() : null;
-      const items = [...box.children].map((el) => {
+      const items = [...box.querySelectorAll('canvas.mr-avatar')].map((el) => {
         const r = el.getBoundingClientRect();
         const ctx = el.getContext('2d');
         const d = el.width > 0 && el.height > 0 ? ctx.getImageData(Math.floor(el.width / 2), Math.floor(el.height / 2), 1, 1).data : [0,0,0,0];
@@ -7646,6 +7651,43 @@ if (sessionUrl && part("decode")) {
       });
     }
 
+      // Room 2b: Real Pictures Room (photo + transparent sticker + video thumbnail) for Step 7 checks.
+    const rReal = await cs("POST", "/_matrix/client/v3/createRoom", bobToken, {
+      name: "Real Pictures Room",
+      preset: "private_chat",
+    });
+    const realRoomId = rReal.json?.room_id;
+    if (realRoomId) {
+      createdRooms.push(realRoomId);
+      const photoBuf = makePng(200, 120, [40, 190, 80, 255]);
+      const stickerBuf = makePng(120, 80, [0, 0, 0, 0], [220, 40, 200, 255]);
+      const videoThumbBuf = makePng(240, 160, [30, 50, 140, 255]);
+      const photoMxc = await csUploadPlain(bobToken, "real-photo.png", photoBuf, "image/png");
+      const stickerMxc = await csUploadPlain(bobToken, "sticker.png", stickerBuf, "image/png");
+      const vthumbMxc = await csUploadPlain(bobToken, "vthumb.png", videoThumbBuf, "image/png");
+      const vidMxc = await csUploadPlain(bobToken, "clip.mp4", Buffer.from("fake-mp4-payload"), "video/mp4");
+      await cs("PUT", `/_matrix/client/v3/rooms/${encodeURIComponent(realRoomId)}/send/m.room.message/real-photo`, bobToken, {
+        msgtype: "m.image", body: "real-photo.png", url: photoMxc, info: { mimetype: "image/png", w: 200, h: 120, size: photoBuf.length },
+      });
+      await cs("PUT", `/_matrix/client/v3/rooms/${encodeURIComponent(realRoomId)}/send/m.sticker/real-sticker`, bobToken, {
+        body: "transparent sticker", url: stickerMxc, info: { mimetype: "image/png", w: 120, h: 80, size: stickerBuf.length },
+      });
+      await cs("PUT", `/_matrix/client/v3/rooms/${encodeURIComponent(realRoomId)}/send/m.room.message/real-video`, bobToken, {
+        msgtype: "m.video",
+        body: "clip.mp4",
+        url: vidMxc,
+        info: {
+          mimetype: "video/mp4",
+          w: 240,
+          h: 160,
+          size: 16,
+          duration: 5000,
+          thumbnail_url: vthumbMxc,
+          thumbnail_info: { mimetype: "image/png", w: 240, h: 160, size: videoThumbBuf.length },
+        },
+      });
+    }
+
     // Room 3: Corrupt bytes, 30000x30000 PNG, 30000x30000 JPEG.
     const rRefuse = await cs("POST", "/_matrix/client/v3/createRoom", bobToken, {
       name: "Decode Refusal Room",
@@ -7739,84 +7781,136 @@ if (sessionUrl && part("decode")) {
 
     const scanHalfblocks = () => decPage.eval(`(() => {
       const g = ${GRID};
-      if (!g) return { count: 0, boxes: [], topColors: [], bottomColors: [] };
+      if (!g) return { count: 0 };
       let count = 0;
-      let minX = 1e9, maxX = -1, minY = 1e9, maxY = -1;
-      const rows = [...g.children];
-      const byRow = [];
-      for (let y = 0; y < rows.length; y++) {
-        const spans = [...rows[y].children];
-        let rowCount = 0;
-        const rowColors = [];
-        for (let x = 0; x < spans.length; x++) {
-          const t = spans[x].textContent || '';
-          if (t === '▀' || t === '▄') {
-            count++;
-            rowCount++;
-            if (x < minX) minX = x;
-            if (x > maxX) maxX = x;
-            if (y < minY) minY = y;
-            if (y > maxY) maxY = y;
-            const cs = getComputedStyle(spans[x]);
-            rowColors.push(cs.color);
+      for (const row of g.children) {
+        for (const s of row.children) {
+          const t = s.textContent || '';
+          if (t === '▀' || t === '▄') count++;
+        }
+      }
+      return { count };
+    })()`);
+
+    const scanPictures = () => decPage.eval(`(() => {
+      const box = document.getElementById("avatars");
+      if (!box) return { count: 0, inlineCount: 0, viewerCount: 0, items: [], halfblocks: 0, viewerClass: false };
+      const g = ${GRID};
+      let halfblocks = 0;
+      if (g) {
+        for (const row of g.children) {
+          for (const s of row.children) {
+            const t = s.textContent || "";
+            if (t === "▀" || t === "▄") halfblocks++;
           }
         }
-        if (rowCount > 0) byRow.push({ y, rowCount, sample: rowColors[Math.floor(rowColors.length / 2)] });
       }
+      const canvases = [...box.querySelectorAll("canvas.mr-picture")];
+      const items = canvases.map((c) => {
+        const st = c.style;
+        const rect = c.getBoundingClientRect();
+        const cw = c.width;
+        const ch = c.height;
+        let topPx = null, midPx = null, botPx = null, edgePx = null, playCornerDiff = false;
+        let gridNonSpace = 0;
+        if (cw > 0 && ch > 0) {
+          const ctx = c.getContext("2d");
+          if (ctx) {
+            topPx = [...ctx.getImageData(Math.floor(cw / 2), Math.max(0, Math.floor(ch * 0.15)), 1, 1).data];
+            midPx = [...ctx.getImageData(Math.floor(cw / 2), Math.floor(ch / 2), 1, 1).data];
+            botPx = [...ctx.getImageData(Math.floor(cw / 2), Math.min(ch - 1, Math.floor(ch * 0.85)), 1, 1).data];
+            edgePx = [...ctx.getImageData(1, Math.floor(ch / 2), 1, 1).data];
+            // Sample bottom-left play-mark pill region vs top-left interior.
+            const tl = [...ctx.getImageData(Math.floor(cw * 0.5), Math.floor(ch * 0.3), 1, 1).data];
+            for (let py = Math.max(0, ch - Math.max(8, Math.floor(ch * 0.2))); py < ch; py += 2) {
+              for (let px = 0; px < Math.min(cw, Math.max(18, Math.floor(cw * 0.35))); px += 2) {
+                const d = ctx.getImageData(px, py, 1, 1).data;
+                if (Math.abs(d[0] - tl[0]) + Math.abs(d[1] - tl[1]) + Math.abs(d[2] - tl[2]) > 40) {
+                  playCornerDiff = true;
+                  break;
+                }
+              }
+              if (playCornerDiff) break;
+            }
+          }
+        }
+        const ax = parseInt(st.getPropertyValue("--mr-av-x") || "0", 10);
+        const ay = parseInt(st.getPropertyValue("--mr-av-y") || "0", 10);
+        const aw = parseInt(st.getPropertyValue("--mr-av-w") || "0", 10);
+        const ah = parseInt(st.getPropertyValue("--mr-av-h") || "0", 10);
+        if (g && aw > 0 && ah > 0) {
+          for (let r = ay; r < ay + ah; r++) {
+            const row = g.children[r];
+            if (!row) continue;
+            for (let col = ax; col < ax + aw; col++) {
+              const span = row.children[col];
+              if (span && (span.textContent || " ") !== " ") gridNonSpace++;
+            }
+          }
+        }
+        return {
+          isViewer: c.classList.contains("mr-picture-viewer"),
+          hasInlineStyle: c.hasAttribute("style"),
+          x: ax, y: ay, w: aw, h: ah,
+          bw: cw, bh: ch,
+          rectW: +rect.width.toFixed(1), rectH: +rect.height.toFixed(1),
+          topPx, midPx, botPx, edgePx, playCornerDiff, gridNonSpace,
+        };
+      });
       return {
-        count,
-        cols: maxX >= minX ? (maxX - minX + 1) : 0,
-        rows: maxY >= minY ? (maxY - minY + 1) : 0,
-        byRow,
+        count: items.length,
+        inlineCount: items.filter((i) => !i.isViewer).length,
+        viewerCount: items.filter((i) => i.isViewer).length,
+        items,
+        halfblocks,
+        viewerClass: document.getElementById("term")?.classList.contains("mr-viewer-open") ?? false,
       };
     })()`);
 
-    // 1. Decode Formats Room: PNG, WebP, GIF all render as half-blocks without placeholders.
+    // 1. Decode Formats Room: PNG, WebP, GIF all render as real <canvas class="mr-picture"> with zero half-blocks.
     const openedFormats = await openRoomByQuickJump("Decode Formats Room", "formats");
     let formatsReady = false;
     let formatsSnap = null;
     let lastFormatsTxt = "";
     for (let i = 0; i < 120; i++) {
       lastFormatsTxt = await decPage.text();
-      formatsSnap = await scanHalfblocks();
+      formatsSnap = await scanPictures();
       if (
         !lastFormatsTxt.includes("An event this app cannot read") &&
         !lastFormatsTxt.includes("sample.png") &&
         !lastFormatsTxt.includes("sample.webp") &&
         !lastFormatsTxt.includes("sample.gif") &&
-        formatsSnap.rows >= 10 &&
-        formatsSnap.count >= 115
+        formatsSnap.inlineCount === 3 &&
+        formatsSnap.halfblocks === 0 &&
+        formatsSnap.items.every((it) => it.bw > 0 && it.bh > 0 && it.midPx?.[3] === 255 && it.gridNonSpace === 0)
       ) {
         formatsReady = true;
         break;
       }
       await sleep(100);
     }
-    ok("decode: PNG, WebP, and GIF decode via createImageBitmap and render half-blocks",
+    ok("decode: PNG, WebP, and GIF decode via createImageBitmap and render real <canvas class=\"mr-picture\"> (zero half-blocks)",
       syncedDec && openedFormats && formatsReady,
-      `cells=${formatsSnap?.count ?? 0}, rows=${formatsSnap?.rows ?? 0}${formatsReady ? "" : " text=" + JSON.stringify(lastFormatsTxt)}`);
+      `canvases=${formatsSnap?.inlineCount ?? 0}, halfblocks=${formatsSnap?.halfblocks ?? -1}${formatsReady ? "" : " text=" + JSON.stringify(lastFormatsTxt)}`);
 
-    // 2. Decode EXIF Room: 240x80 JPEG + Rotate90 renders as 80x240 portrait (8x12 cells, top red, bottom blue) + viewer title 80x240.
+    // 2. Decode EXIF Room: 240x80 JPEG + Rotate90 renders as 80x240 portrait <canvas> (top red, bottom blue) + viewer canvas + tap-to-close.
     const openedExif = await openRoomByQuickJump("Decode EXIF Room", "exif");
     let exifReady = false;
     let exifSnap = null;
     for (let i = 0; i < 120; i++) {
       const txt = await decPage.text();
-      exifSnap = await scanHalfblocks();
-      if (!txt.includes("exif-portrait.jpg") && exifSnap.count >= 60) {
+      exifSnap = await scanPictures();
+      if (!txt.includes("exif-portrait.jpg") && exifSnap.inlineCount === 1 && exifSnap.items[0].bw > 0) {
         exifReady = true;
         break;
       }
       await sleep(100);
     }
-    const parseRgb = (s) => {
-      const m = /rgb\((\d+),\s*(\d+),\s*(\d+)\)/.exec(s || "");
-      return m ? [+m[1], +m[2], +m[3]] : null;
-    };
-    const topRgb = parseRgb(exifSnap?.byRow?.[1]?.sample);
-    const botRgb = parseRgb(exifSnap?.byRow?.[exifSnap.byRow.length - 2]?.sample);
-    const exifPortraitShape = !!exifSnap && exifSnap.cols <= 10 && exifSnap.rows >= 10;
-    const exifTopRedBotBlue = !!topRgb && !!botRgb && topRgb[0] > 170 && topRgb[2] < 80 && botRgb[2] > 170 && botRgb[0] < 80;
+    const exifItem = exifSnap?.items?.[0];
+    const exifPortraitShape = !!exifItem && exifItem.w <= 10 && exifItem.h >= 10 && exifItem.rectH > exifItem.rectW;
+    const exifTopRedBotBlue = !!exifItem?.topPx && !!exifItem?.botPx &&
+      exifItem.topPx[0] > 170 && exifItem.topPx[2] < 80 &&
+      exifItem.botPx[2] > 170 && exifItem.botPx[0] < 80;
     // Open viewer on the EXIF picture using timeline Up + o.
     await decPage.key("2", "Digit2", 50, 1); // Alt-2 focus timeline
     await sleep(100);
@@ -7824,11 +7918,86 @@ if (sessionUrl && part("decode")) {
     await sleep(100);
     await decPage.key("o", "KeyO", 79);
     const exifViewerTitle = await decPage.waitText("exif-portrait.jpg · 80×240", 10000);
+    let viewerCanvasSnap = null;
+    for (let i = 0; i < 80; i++) {
+      viewerCanvasSnap = await scanPictures();
+      if (viewerCanvasSnap.viewerCount === 1 && viewerCanvasSnap.inlineCount === 0 && viewerCanvasSnap.viewerClass) {
+        break;
+      }
+      await sleep(100);
+    }
+    // Tap/click the viewer backdrop directly over the viewer canvas -> closes viewer & destroys viewer canvas.
+    const vc = viewerCanvasSnap?.items?.[0];
+    if (vc) {
+      const tapPt = await decPage.eval(`(() => {
+        const c = document.querySelector("#avatars canvas.mr-picture-viewer");
+        if (!c) return null;
+        const r = c.getBoundingClientRect();
+        return [r.left + r.width / 2, r.top + r.height / 2];
+      })()`);
+      if (tapPt) {
+        await decPage.click(tapPt[0], tapPt[1]);
+      }
+    }
+    const viewerClosed = await decPage.waitGone("exif-portrait.jpg · 80×240");
+    await sleep(100);
+    const afterCloseSnap = await scanPictures();
+    ok("decode: EXIF Rotate90 JPEG renders oriented portrait <canvas> (80x240, top red, bottom blue) and viewer opens/closes on tap",
+      openedExif && exifReady && exifPortraitShape && exifTopRedBotBlue && exifViewerTitle &&
+      viewerCanvasSnap?.viewerCount === 1 && viewerCanvasSnap?.viewerClass &&
+      viewerClosed && afterCloseSnap.viewerCount === 0 && !afterCloseSnap.viewerClass,
+      `box=${exifItem?.w}x${exifItem?.h} top=${exifItem?.topPx} bot=${exifItem?.botPx} viewer=${viewerCanvasSnap?.viewerCount} closed=${viewerClosed}`);
+
+    // 2b. Real Pictures Room: photo, transparent sticker (zero grid half-blocks/text underneath), video play mark, scroll clip, and popup occlusion.
+    const openedReal = await openRoomByQuickJump("Real Pictures Room", "real pictures");
+    let realReady = false;
+    let realSnap = null;
+    for (let i = 0; i < 120; i++) {
+      const txt = await decPage.text();
+      realSnap = await scanPictures();
+      if (
+        !txt.includes("real-photo.png") &&
+        !txt.includes("transparent sticker") &&
+        realSnap.inlineCount === 3 &&
+        realSnap.halfblocks === 0 &&
+        realSnap.items.every((it) => it.bw > 0 && it.gridNonSpace === 0)
+      ) {
+        realReady = true;
+        break;
+      }
+      await sleep(100);
+    }
+    // Sticker is 120x80 (~14x5 cells, transparent center alpha=0, opaque magenta edge alpha=255, zero grid glyphs underneath).
+    const stickerCanvas = realSnap?.items?.find((it) => it.midPx?.[3] === 0 && it.edgePx?.[3] === 255);
+    // Video is 240x160 with playCornerDiff true (play badge drawn in canvas).
+    const videoCanvas = realSnap?.items?.find((it) => it.playCornerDiff && it.midPx?.[2] > 100);
+    // Scroll slightly so a picture is clipped partially out of view (height shrinks cleanly).
+    await decPage.size(1280, 420);
+    await sleep(150);
+    const smallSnap = await scanPictures();
+    const gReal = await decPage.geometry();
+    const wheelX = gReal.term.left + gReal.columns * gReal.cellW * 0.7;
+    const wheelY = gReal.term.top + gReal.rows * gReal.cellH * 0.4;
+    await decPage.cmd("Input.dispatchMouseEvent", { type: "mouseWheel", x: wheelX, y: wheelY, deltaX: 0, deltaY: -120 });
+    await sleep(150);
+    const clippedSnap = await scanPictures();
+    const clippedOk = clippedSnap.inlineCount >= 1 &&
+      (clippedSnap.items.some((it) => it.h < smallSnap.items[0]?.h || it.y !== smallSnap.items[0]?.y) || clippedSnap.items.length !== smallSnap.items.length);
+    await decPage.size(1280, 800);
+    await sleep(150);
+    // Open Command Palette (Ctrl-P) over the pictures -> all canvases must occlude (count === 0), never float over popup.
+    await decPage.key("p", "KeyP", 80, 2);
+    await decPage.waitText("Command palette", 5000);
+    await sleep(100);
+    const occludedSnap = await scanPictures();
     await decPage.key("Escape", "Escape", 27);
-    await decPage.waitGone("exif-portrait.jpg · 80×240");
-    ok("decode: EXIF Rotate90 JPEG renders oriented portrait (80x240, top red, bottom blue) and viewer shows 80x240",
-      openedExif && exifReady && exifPortraitShape && exifTopRedBotBlue && exifViewerTitle,
-      `cols=${exifSnap?.cols} rows=${exifSnap?.rows} top=${topRgb} bot=${botRgb} viewer=${exifViewerTitle}`);
+    await decPage.waitGone("Command palette");
+    await sleep(100);
+    const restoredSnap = await scanPictures();
+    ok("realpics: photo, transparent sticker (clean cleared cells), video play mark, clipped scroll, and popup occlusion",
+      openedReal && realReady && !!stickerCanvas && !!videoCanvas &&
+      clippedOk && occludedSnap.count === 0 && restoredSnap.inlineCount === 3,
+      `ready=${realReady} sticker=${!!stickerCanvas} video=${!!videoCanvas} clipped=${clippedOk} occluded=${occludedSnap.count} restored=${restoredSnap.inlineCount}`);
 
     // 3. Decode Refusal Room: 30000x30000 PNG, 30000x30000 JPEG, and corrupt bytes are refused cleanly and Save works.
     if (downloadsDir) {
@@ -7888,8 +8057,8 @@ if (sessionUrl && part("decode")) {
         const txt = await decPage.text();
         if (txt.includes("An event this app cannot read")) return false;
         if (!/[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] batch-\d+\.png/.test(txt) && !/\bbatch-\d+\.png\b/.test(txt)) {
-          const snap = await scanHalfblocks();
-          if (snap.count >= 40) return true;
+          const snap = await scanPictures();
+          if (snap.inlineCount >= 1 && snap.halfblocks === 0) return true;
         }
         await sleep(100);
       }
@@ -7906,9 +8075,14 @@ if (sessionUrl && part("decode")) {
     }
     const memAfter = await readWasmMem();
     const memDelta = memAfter - memBefore;
-    ok("decode: 50 distinct image decodes leave wasm linear memory bounded (<= 4 MiB growth)",
-      openedFifty && fiftyClean && memBefore > 0 && memDelta <= 4 * 1024 * 1024,
-      `before=${(memBefore / 1048576).toFixed(2)} MiB after=${(memAfter / 1048576).toFixed(2)} MiB delta=${(memDelta / 1024).toFixed(1)} KiB`);
+    // Leave 50-picture room to a room without real pictures -> zero stale <canvas class="mr-picture"> remain.
+    const leftFifty = await openRoomByQuickJump("Decode Refusal Room", "refusal");
+    await sleep(150);
+    const afterLeaveSnap = await scanPictures();
+    const hbCheck = await scanHalfblocks();
+    ok("decode: 50 distinct image decodes leave wasm linear memory bounded (<= 4 MiB growth) and zero stale canvases after leaving room",
+      openedFifty && fiftyClean && leftFifty && afterLeaveSnap.count === 0 && hbCheck.count === 0 && memBefore > 0 && memDelta <= 4 * 1024 * 1024,
+      `before=${(memBefore / 1048576).toFixed(2)} MiB after=${(memAfter / 1048576).toFixed(2)} MiB delta=${(memDelta / 1024).toFixed(1)} KiB stale=${afterLeaveSnap.count}`);
   } finally {
     const bobToken = bobAuth?.access_token;
     if (bobToken) {

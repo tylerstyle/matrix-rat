@@ -316,6 +316,9 @@ pub enum MatrixCmd {
         size: Option<u64>,
         /// The whole file, not a small version.
         full: bool,
+        /// Optional device-pixel target for browser server thumbnails and
+        /// `createImageBitmap` resizing (`None` uses platform defaults).
+        max_pixels: Option<(u32, u32)>,
     },
     /// Device verification and cross-signing.
     Verification(VerifyCmd),

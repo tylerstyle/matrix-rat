@@ -802,7 +802,11 @@ fn four_config_fields_without_a_row_are_read_and_ignored_in_browser() {
     assert_eq!(
         app.images.graphics,
         crate::images::Graphics::halfblocks(),
-        "Browser always uses half-block pictures regardless of config.images"
+        "Browser always uses half-block fallback protocol regardless of config.images"
+    );
+    assert!(
+        !app.images.browser_pictures(),
+        "images = \"halfblocks\" disables real <canvas> pictures in browser"
     );
 }
 
@@ -816,6 +820,7 @@ fn browser_platform_enables_halfblock_pictures_and_disables_kitty() {
     assert!(!app.images.is_kitty());
     assert_eq!(app.images.graphics, crate::images::Graphics::halfblocks());
     assert!(app.images.enabled());
+    assert!(app.images.browser_pictures());
     assert!(!app.images.emote_pictures());
 }
 

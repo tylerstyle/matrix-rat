@@ -278,8 +278,8 @@ use crate::keys::KeyDown;
 use crate::notify::{DeliveryState, FallbackNote, NoticeClick};
 use crate::storage::{BrowserStorage, LocalStore, MemoryStore};
 use crate::{
-    avatars_dom, bitmaps, dom, field_dom, files_dom, listen, notify_dom, page, pointer,
-    service_worker, viewport,
+    avatars_dom, bitmaps, dom, field_dom, files_dom, listen, notify_dom, page, pictures_dom,
+    pointer, service_worker, viewport,
 };
 
 /// The module stopped: a panic ran its hook (the module runs no more after it, but a
@@ -425,6 +425,10 @@ pub(crate) struct Shell {
     field: field_dom::TextField,
     /// Browser picture avatar `<canvas>` overlay layer (`#avatars`).
     avatars: RefCell<avatars_dom::AvatarLayer>,
+    /// Browser real message and viewer `<canvas>` picture overlay layer (`#avatars`).
+    pictures: RefCell<pictures_dom::PictureLayer>,
+    /// Whether `#term` currently carries the `.mr-viewer-open` class.
+    viewer_open: Cell<bool>,
     /// Decoded `ImageBitmap` store for browser message pictures (`OsRequest::DecodeImage`).
     bitmaps: RefCell<bitmaps::BitmapStore>,
     /// Bounded concurrent `createImageBitmap` queue (max 2 concurrent decodes).
@@ -538,11 +542,19 @@ impl Shell {
             .map_err(|_| failed("the grid could not be made", worker.as_ref()))?;
         let initial_cell = backend.cell_size_css_px();
         dom::sync_grid_metrics(initial_cell.0, initial_cell.1);
+        app.set_browser_metrics(
+            initial_cell.0,
+            initial_cell.1,
+            dom::device_pixel_ratio(),
+            dom::viewport_css_px(),
+        );
         let terminal = Terminal::new(GridBackend::new(backend))
             .map_err(|_| failed("the grid could not be made", worker.as_ref()))?;
         let files = files_dom::Files::new().map_err(|kind| failed(kind, worker.as_ref()))?;
         let avatars =
             avatars_dom::AvatarLayer::new().map_err(|kind| failed(kind, worker.as_ref()))?;
+        let pictures =
+            pictures_dom::PictureLayer::new().map_err(|kind| failed(kind, worker.as_ref()))?;
         let mut initial_hw = field::HardwareKeyboard::default();
         if let Some(viewport) = dom::window().and_then(|w| w.visual_viewport()) {
             let m = dom::visual_viewport_metrics(&viewport);
@@ -577,6 +589,8 @@ impl Shell {
             last_open_room: RefCell::new(None),
             field,
             avatars: RefCell::new(avatars),
+            pictures: RefCell::new(pictures),
+            viewer_open: Cell::new(false),
             bitmaps: RefCell::new(bitmaps::BitmapStore::default()),
             decode_queue: RefCell::new(bitmaps::DecodeQueue::default()),
             dpr_watch: listen::DprWatch::default(),
@@ -1137,6 +1151,12 @@ impl Shell {
             );
             if session_ended {
                 notify_dom::clear_notice_key_cache();
+                if let Ok(mut pictures) = self.pictures.try_borrow_mut() {
+                    pictures.clear();
+                }
+                if self.viewer_open.replace(false) {
+                    dom::set_viewer_open(false);
+                }
                 if let Ok(mut queue) = self.decode_queue.try_borrow_mut() {
                     queue.clear();
                 }
@@ -1221,10 +1241,14 @@ impl Shell {
                 wasm_bindgen_futures::spawn_local(dom::keep_storage());
             }
             if is_tick
-                && self
+                && (self
                     .avatars
                     .try_borrow()
                     .is_ok_and(|avatars| avatars.dpr_changed(dom::device_pixel_ratio()))
+                    || self
+                        .pictures
+                        .try_borrow()
+                        .is_ok_and(|pictures| pictures.dpr_changed(dom::device_pixel_ratio())))
             {
                 // Fallback for environments (such as Chromium CDP's DPR-only metric override)
                 // where `devicePixelRatio` changes without dispatching `MediaQueryList.change`.
@@ -1330,6 +1354,10 @@ impl Shell {
             self.told.set(Some(size));
             app.on_event(InputEvent::Resize(size.width, size.height));
         }
+        let dpr = dom::device_pixel_ratio();
+        let viewport_px = dom::viewport_css_px();
+        let cell_size = terminal.backend().cell_size_css_px();
+        app.set_browser_metrics(cell_size.0, cell_size.1, dpr, viewport_px);
         // This frame draws whatever changed so far.
         let _ = app.take_dirty();
         if app.take_repaint() {
@@ -1354,9 +1382,19 @@ impl Shell {
             &mut self.cursor_el.borrow_mut(),
             terminal.backend().visible_cursor(),
         );
-        self.avatars
-            .borrow_mut()
-            .sync(&mut app, cell_size, dom::device_pixel_ratio());
+        self.avatars.borrow_mut().sync(&mut app, cell_size, dpr);
+        {
+            let bitmaps = self.bitmaps.borrow();
+            let theme_rev = app.theme_rev();
+            self.pictures
+                .borrow_mut()
+                .sync(&mut app, &bitmaps, cell_size, dpr, theme_rev);
+        }
+        let viewer_open = app.viewer_open();
+        if self.viewer_open.get() != viewer_open {
+            self.viewer_open.set(viewer_open);
+            dom::set_viewer_open(viewer_open);
+        }
         self.sync_overlay_rect_for(app.text_focus_rect(), cell_size);
         #[cfg(feature = "bench-pictures")]
         crate::bench::record_draw(crate::bench::now_ms() - started);
@@ -1468,6 +1506,9 @@ impl Shell {
                     self.run(Work::BrowserImageRgba { id, sampled });
                 }
                 OsRequest::ReleaseImages(ids) => {
+                    if let Ok(mut queue) = self.decode_queue.try_borrow_mut() {
+                        queue.cancel(&ids);
+                    }
                     if let Ok(mut store) = self.bitmaps.try_borrow_mut() {
                         store.release(&ids);
                     }
@@ -1571,6 +1612,7 @@ impl Shell {
                 let Some(shell) = weak.upgrade() else {
                     return;
                 };
+                let id = job.id;
                 let stale = shell.stopped()
                     || shell
                         .decode_queue
@@ -1578,15 +1620,19 @@ impl Shell {
                         .is_ok_and(|q| q.generation() != generation);
                 if stale {
                     if let Ok(mut q) = shell.decode_queue.try_borrow_mut() {
-                        q.finish_one();
+                        let _ = q.finish_one(id);
                     }
                     shell.pump_decode_queue();
                     return;
                 }
-                let id = job.id;
                 let decoded = bitmaps::decode_bitmap(job.bytes, job.mime, job.target).await;
+                let cancelled = shell
+                    .decode_queue
+                    .try_borrow_mut()
+                    .is_ok_and(|mut q| q.finish_one(id));
                 let result = if let Some(shell) = weak.upgrade() {
-                    let stale = shell.stopped()
+                    let stale = cancelled
+                        || shell.stopped()
                         || shell
                             .decode_queue
                             .try_borrow()
@@ -1615,9 +1661,6 @@ impl Shell {
                     None
                 };
                 if let Some(shell) = weak.upgrade() {
-                    if let Ok(mut q) = shell.decode_queue.try_borrow_mut() {
-                        q.finish_one();
-                    }
                     if let Some(result) = result {
                         shell.run(Work::BrowserImageDecoded { id, result });
                     }
@@ -1642,6 +1685,12 @@ impl Shell {
         notify_dom::clear_notice_key_cache();
         if let Ok(mut avatars) = self.avatars.try_borrow_mut() {
             avatars.clear();
+        }
+        if let Ok(mut pictures) = self.pictures.try_borrow_mut() {
+            pictures.clear();
+        }
+        if self.viewer_open.replace(false) {
+            dom::set_viewer_open(false);
         }
         if let Ok(mut queue) = self.decode_queue.try_borrow_mut() {
             queue.clear();

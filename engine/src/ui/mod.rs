@@ -352,7 +352,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         let keybar_top = (band.keybar_h > 0).then_some(band_top);
         let popup = complete::area(app, area, frame.area(), composer_area.y, keybar_top);
         if let Some(popup_rect) = popup {
-            image::occlude_browser_avatars(frame, app, popup_rect);
+            image::occlude_browser_overlays(frame, app, popup_rect);
         }
         timeline::draw(frame, app, timeline_area, popup);
         if band.keybar_h > 0 {

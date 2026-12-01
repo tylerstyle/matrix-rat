@@ -38,7 +38,8 @@ pub use store::EncodeDone;
 #[cfg(target_family = "wasm")]
 pub use store::SlicedProtocol;
 pub use store::{
-    AvatarKind, AvatarPlacement, BROWSER_ENCODE_PER_FRAME, Encoded, ImageStore, ViewerContent,
+    AvatarKind, AvatarPlacement, BROWSER_ENCODE_PER_FRAME, Encoded, ImageStore, PictureKind,
+    PicturePlacement, ViewerContent,
 };
 pub(crate) use store::{BrowserAvatarGuard, SavedAvatarCell};
 
@@ -736,6 +737,9 @@ pub struct Request {
     pub size: Option<u64>,
     /// The whole file for the viewer, not a small version.
     pub full: bool,
+    /// Dynamic device-pixel target for browser server-thumbnail requests and
+    /// `createImageBitmap` resizing (`None` outside the browser).
+    pub max_pixels: Option<(u32, u32)>,
 }
 
 /// How a picture message is laid out in the timeline.

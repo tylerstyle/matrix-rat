@@ -6,7 +6,76 @@
 //! fallback), stores bitmaps by opaque `u64` id, samples tiny RGBA buffers on demand for
 //! half-blocks, and `.close()`s bitmaps immediately on eviction, close, or logout.
 
+#[cfg(any(target_family = "wasm", test))]
+use std::collections::{HashSet, VecDeque};
+
 use matrix_rat_engine::engine::fit_within;
+
+#[cfg(any(target_family = "wasm", test))]
+pub(crate) const MAX_CONCURRENT_DECODES: usize = 2;
+
+#[cfg(any(target_family = "wasm", test))]
+pub(crate) struct DecodeJob {
+    pub id: u64,
+    pub bytes: Vec<u8>,
+    pub mime: &'static str,
+    pub target: (u32, u32),
+}
+
+#[cfg(any(target_family = "wasm", test))]
+#[derive(Default)]
+pub(crate) struct DecodeQueue {
+    active: HashSet<u64>,
+    cancelled: HashSet<u64>,
+    pending: VecDeque<DecodeJob>,
+    generation: u64,
+}
+
+#[cfg(any(target_family = "wasm", test))]
+impl DecodeQueue {
+    pub(crate) fn enqueue(&mut self, job: DecodeJob) {
+        self.cancelled.remove(&job.id);
+        self.pending.push_back(job);
+    }
+
+    pub(crate) fn pop_ready(&mut self) -> Option<(u64, DecodeJob)> {
+        if self.active.len() >= MAX_CONCURRENT_DECODES {
+            return None;
+        }
+        let job = self.pending.pop_front()?;
+        self.active.insert(job.id);
+        Some((self.generation, job))
+    }
+
+    pub(crate) fn cancel(&mut self, ids: &[u64]) {
+        if ids.is_empty() {
+            return;
+        }
+        if !self.pending.is_empty() {
+            self.pending.retain(|job| !ids.contains(&job.id));
+        }
+        for &id in ids {
+            if self.active.contains(&id) {
+                self.cancelled.insert(id);
+            }
+        }
+    }
+
+    pub(crate) fn finish_one(&mut self, id: u64) -> bool {
+        self.active.remove(&id);
+        self.cancelled.remove(&id)
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.pending.clear();
+        self.cancelled.clear();
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
+    }
+}
 
 /// Single-axis resize instruction passed to `ImageBitmapOptions` so `createImageBitmap`
 /// preserves aspect ratio even if EXIF orientation swaps width and height.
@@ -39,7 +108,7 @@ pub fn rescale_size(actual: (u32, u32), target: (u32, u32)) -> (u32, u32) {
 
 #[cfg(target_family = "wasm")]
 mod dom_impl {
-    use std::collections::{HashMap, VecDeque};
+    use std::collections::HashMap;
 
     use js_sys::{Array, Uint8Array};
     use wasm_bindgen::{JsCast, JsValue};
@@ -52,50 +121,6 @@ mod dom_impl {
     use super::{ResizeAxis, needs_rescale, rescale_size, single_axis_resize};
     use crate::dom;
 
-    pub(crate) const MAX_CONCURRENT_DECODES: usize = 2;
-
-    pub(crate) struct DecodeJob {
-        pub id: u64,
-        pub bytes: Vec<u8>,
-        pub mime: &'static str,
-        pub target: (u32, u32),
-    }
-
-    #[derive(Default)]
-    pub(crate) struct DecodeQueue {
-        active: usize,
-        pending: VecDeque<DecodeJob>,
-        generation: u64,
-    }
-
-    impl DecodeQueue {
-        pub(crate) fn enqueue(&mut self, job: DecodeJob) {
-            self.pending.push_back(job);
-        }
-
-        pub(crate) fn pop_ready(&mut self) -> Option<(u64, DecodeJob)> {
-            if self.active >= MAX_CONCURRENT_DECODES {
-                return None;
-            }
-            let job = self.pending.pop_front()?;
-            self.active += 1;
-            Some((self.generation, job))
-        }
-
-        pub(crate) fn finish_one(&mut self) {
-            self.active = self.active.saturating_sub(1);
-        }
-
-        pub(crate) fn clear(&mut self) {
-            self.pending.clear();
-            self.generation = self.generation.wrapping_add(1);
-        }
-
-        pub(crate) fn generation(&self) -> u64 {
-            self.generation
-        }
-    }
-
     #[derive(Default)]
     pub(crate) struct BitmapStore {
         bitmaps: HashMap<u64, ImageBitmap>,
@@ -103,6 +128,10 @@ mod dom_impl {
     }
 
     impl BitmapStore {
+        pub(crate) fn get(&self, id: u64) -> Option<&ImageBitmap> {
+            self.bitmaps.get(&id)
+        }
+
         pub(crate) fn insert(&mut self, id: u64, bitmap: ImageBitmap) {
             if let Some(old) = self.bitmaps.insert(id, bitmap) {
                 old.close();
@@ -311,7 +340,7 @@ mod dom_impl {
 }
 
 #[cfg(target_family = "wasm")]
-pub(crate) use dom_impl::{BitmapStore, DecodeJob, DecodeQueue, decode_bitmap};
+pub(crate) use dom_impl::{BitmapStore, decode_bitmap};
 
 #[cfg(test)]
 mod tests {
@@ -338,5 +367,48 @@ mod tests {
         // EXIF-rotated WebP/HEIC produced 480x960 for target (480, 240) -> rescales to (120, 240).
         assert!(needs_rescale((480, 960), (480, 240)));
         assert_eq!(rescale_size((480, 960), (480, 240)), (120, 240));
+    }
+
+    #[test]
+    fn decode_queue_cancel_prunes_pending_and_marks_active() {
+        let mut queue = DecodeQueue::default();
+        for id in [1, 2, 3, 4] {
+            queue.enqueue(DecodeJob {
+                id,
+                bytes: vec![id as u8],
+                mime: "image/png",
+                target: (100, 100),
+            });
+        }
+        // Pop 1 and 2 (active limit = 2).
+        let (_, j1) = queue.pop_ready().unwrap();
+        let (_, j2) = queue.pop_ready().unwrap();
+        assert_eq!((j1.id, j2.id), (1, 2));
+        assert!(queue.pop_ready().is_none());
+
+        // Cancel pending job 3 and in-flight job 2.
+        queue.cancel(&[2, 3]);
+        assert!(queue.finish_one(2)); // was cancelled while active
+        assert!(!queue.finish_one(1)); // completed normally
+
+        // Next ready job is 4 (3 was pruned before decode).
+        let (gen0, j4) = queue.pop_ready().unwrap();
+        assert_eq!(j4.id, 4);
+        assert_eq!(
+            (j4.bytes.as_slice(), j4.mime, j4.target),
+            (&[4][..], "image/png", (100, 100))
+        );
+        assert!(queue.pop_ready().is_none());
+
+        // `clear()` drops queued jobs and bumps generation so in-flight completions are ignored.
+        queue.enqueue(DecodeJob {
+            id: 5,
+            bytes: vec![5],
+            mime: "image/png",
+            target: (100, 100),
+        });
+        queue.clear();
+        assert_ne!(queue.generation(), gen0);
+        assert!(queue.pop_ready().is_none());
     }
 }

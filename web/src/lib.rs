@@ -36,6 +36,7 @@ pub mod keybar;
 pub mod keys;
 pub mod notify;
 pub mod page;
+pub mod pictures;
 pub mod pointer;
 pub mod storage;
 pub mod update;
@@ -57,6 +58,8 @@ mod listen;
 mod lock;
 #[cfg(target_family = "wasm")]
 mod notify_dom;
+#[cfg(target_family = "wasm")]
+mod pictures_dom;
 #[cfg(target_family = "wasm")]
 mod service_worker;
 #[cfg(target_family = "wasm")]

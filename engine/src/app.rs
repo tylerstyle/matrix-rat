@@ -1238,7 +1238,7 @@ impl App {
             if let Some(command) = &mut self.notification_click_command {
                 command.clear();
             }
-            // Browser draws pictures as half-block cells only (never terminal graphics
+            // Browser uses halfblocks as its fallback protocol (never terminal graphics
             // protocols like kitty); bound per-frame encodings so a screen of thumbnails
             // fills in progressively without stalling the page's single thread.
             if !matches!(
@@ -1249,6 +1249,9 @@ impl App {
             }
             self.images
                 .set_encode_budget(Some(crate::images::BROWSER_ENCODE_PER_FRAME));
+            self.images.set_browser_pictures(
+                self.found.image_mode != crate::config::ImageMode::Halfblocks,
+            );
         }
         self.images.set_platform(platform);
     }
@@ -1320,6 +1323,54 @@ impl App {
     /// any retry backoff from earlier failures.
     pub fn on_browser_avatar_succeeded(&mut self, id: u64) {
         self.images.on_browser_avatar_succeeded(id);
+    }
+
+    /// Updates measured browser cell size, device pixel ratio, and viewport CSS pixel
+    /// dimensions for aspect-ratio picture layout and dynamic decode targets.
+    pub fn set_browser_metrics(
+        &mut self,
+        cell_w: f32,
+        cell_h: f32,
+        dpr: f64,
+        viewport_px: (f64, f64),
+    ) {
+        let rev_before = self.images.layout_rev;
+        self.images
+            .set_browser_metrics(cell_w, cell_h, dpr, viewport_px);
+        if self.images.layout_rev != rev_before {
+            self.dirty = true;
+        }
+    }
+
+    /// Real `<canvas>` message and viewer pictures placed over cells during the last
+    /// [`draw`](crate::ui::draw) frame (browser only; always empty on the terminal).
+    pub fn picture_placements(&self) -> &[crate::images::PicturePlacement] {
+        self.images.picture_placements()
+    }
+
+    /// Decoded `ImageBitmap` dimensions `(width, height)` for an active browser picture
+    /// `id` from [`Self::picture_placements`], or `None` if evicted or unknown.
+    pub fn picture_bitmap_size(&self, id: u64) -> Option<(u32, u32)> {
+        self.images.picture_bitmap_size(id)
+    }
+
+    /// The browser shell failed to create or paint a `<canvas>` for picture `id`: drop
+    /// it from active placements, enter exponential backoff (1 s -> 60 s) so half-blocks
+    /// fall back on demand, and redraw.
+    pub fn report_picture_canvas_failed(&mut self, id: u64) {
+        self.images.on_browser_picture_failed(id);
+        self.dirty = true;
+    }
+
+    /// The browser shell successfully synced `<canvas>` placement(s) for picture `id`,
+    /// resetting any retry backoff from earlier failures.
+    pub fn report_picture_canvas_ok(&mut self, id: u64) {
+        self.images.on_browser_picture_succeeded(id);
+    }
+
+    /// Whether the full-window picture viewer is currently open.
+    pub fn viewer_open(&self) -> bool {
+        self.images.viewer_open()
     }
 
     /// The shell could not open a link (the browser opens only web and mail links).

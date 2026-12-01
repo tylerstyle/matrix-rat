@@ -97,7 +97,14 @@ impl Media {
     /// [`MatrixEvent::Image`] (or [`MatrixEvent::ImageBytes`] on the browser when the
     /// header check passes so `createImageBitmap` decodes off wasm linear memory).
     /// A picture that is already on its way is not fetched twice.
-    pub fn fetch(&self, key: String, media: MediaRef, size: Option<u64>, full: bool) {
+    pub fn fetch(
+        &self,
+        key: String,
+        media: MediaRef,
+        size: Option<u64>,
+        full: bool,
+        max_pixels: Option<(u32, u32)>,
+    ) {
         let id = (key, full);
         if !self.busy.lock().expect("not poisoned").insert(id.clone()) {
             return;
@@ -112,6 +119,7 @@ impl Media {
         fetches.spawn(async move {
             #[cfg(not(target_family = "wasm"))]
             let event = {
+                let _ = max_pixels;
                 let result = async {
                     let _slot = slots.acquire().await.map_err(|_| FAILED.to_owned())?;
                     let work = load(&client, &media, size, full);
@@ -129,7 +137,7 @@ impl Media {
             let event = {
                 let loaded = async {
                     let _slot = slots.acquire().await.map_err(|_| FAILED.to_owned())?;
-                    let work = load_browser(&client, &media, size, full);
+                    let work = load_browser(&client, &media, size, full, max_pixels);
                     match rt::timeout(TIMEOUT, work).await {
                         Ok(result) => result,
                         Err(_) => Err("took too long to load".to_owned()),
@@ -454,10 +462,13 @@ fn thumbnail_plan(
     full: bool,
     has_sender_thumb: bool,
     encrypted: bool,
+    browser_target: Option<(u32, u32)>,
 ) -> ThumbnailPlan {
     if !encrypted {
         if browser {
-            ThumbnailPlan::ServerThumbnail(pixel_limit(true, full))
+            ThumbnailPlan::ServerThumbnail(
+                browser_target.unwrap_or_else(|| pixel_limit(true, full)),
+            )
         } else if !full {
             if has_sender_thumb {
                 ThumbnailPlan::SenderThumbnail
@@ -519,13 +530,12 @@ async fn load_browser(
     media: &MediaRef,
     size: Option<u64>,
     full: bool,
+    max_pixels: Option<(u32, u32)>,
 ) -> Result<BrowserImagePayload, String> {
-    let bytes = download(client, media, size, full).await?;
+    let bytes = download_for(client, media, size, full, true, max_pixels).await?;
     let header = images::check_browser_bitmap_header(&bytes)?;
-    let target = images::fit_within(
-        header.oriented_dimensions,
-        images::browser_bitmap_target(full),
-    );
+    let ceiling = max_pixels.unwrap_or_else(|| images::browser_bitmap_target(full));
+    let target = images::fit_within(header.oriented_dimensions, ceiling);
     Ok(BrowserImagePayload {
         bytes,
         mime: header.mime,
@@ -829,14 +839,14 @@ async fn get(
 /// A small version if there is one (unless the whole file is wanted), else the file.
 /// Sizes stated by the sender only decide what is tried first; what bounds a transfer
 /// is always the count of bytes actually received.
+#[cfg(not(target_family = "wasm"))]
 async fn download(
     client: &Client,
     media: &MediaRef,
     size: Option<u64>,
     full: bool,
 ) -> Result<Vec<u8>, String> {
-    const IS_BROWSER: bool = cfg!(target_family = "wasm");
-    download_for(client, media, size, full, IS_BROWSER).await
+    download_for(client, media, size, full, false, None).await
 }
 
 async fn download_for(
@@ -845,6 +855,7 @@ async fn download_for(
     size: Option<u64>,
     full: bool,
     browser: bool,
+    browser_target: Option<(u32, u32)>,
 ) -> Result<Vec<u8>, String> {
     if fetch_small_file_directly(browser, size, full)
         && let Ok(bytes) = get(client, &media.full, None, SMALL_FILE_LIMIT).await
@@ -852,7 +863,13 @@ async fn download_for(
         return Ok(bytes);
     }
     let encrypted = matches!(media.full, MediaSource::Encrypted(_));
-    match thumbnail_plan(browser, full, media.thumbnail.is_some(), encrypted) {
+    match thumbnail_plan(
+        browser,
+        full,
+        media.thumbnail.is_some(),
+        encrypted,
+        browser_target,
+    ) {
         ThumbnailPlan::SenderThumbnail => {
             if let Some((thumbnail, _)) = &media.thumbnail
                 && let Ok(bytes) = get(client, thumbnail, None, MAX_DOWNLOAD).await
@@ -864,7 +881,9 @@ async fn download_for(
                 && let Ok(bytes) = get(
                     client,
                     &media.full,
-                    Some(Thumb::scale(pixel_limit(browser, false))),
+                    Some(Thumb::scale(
+                        browser_target.unwrap_or_else(|| pixel_limit(browser, false)),
+                    )),
                     MAX_DOWNLOAD,
                 )
                 .await
@@ -1315,23 +1334,23 @@ mod tests {
         };
 
         // First fetch for (key, full=true) reaches the server and pauses on the gate.
-        media.fetch("pic".to_owned(), pic.clone(), None, true);
+        media.fetch("pic".to_owned(), pic.clone(), None, true, None);
         tokio::time::timeout(Duration::from_secs(5), started_rx.recv())
             .await
             .unwrap()
             .unwrap();
 
         // A second fetch of the same (key, full=true) while in flight is dropped by `busy`.
-        media.fetch("pic".to_owned(), pic.clone(), None, true);
+        media.fetch("pic".to_owned(), pic.clone(), None, true, None);
 
         // The same key with `full=false` is tracked separately and starts its own request,
         // while a repeat of (key, full=false) while in flight is also dropped.
-        media.fetch("pic".to_owned(), pic.clone(), None, false);
+        media.fetch("pic".to_owned(), pic.clone(), None, false, None);
         tokio::time::timeout(Duration::from_secs(5), started_rx.recv())
             .await
             .unwrap()
             .unwrap();
-        media.fetch("pic".to_owned(), pic.clone(), None, false);
+        media.fetch("pic".to_owned(), pic.clone(), None, false, None);
 
         // Release both in-flight responses: one answer per (key, full), two HTTP requests total.
         let _ = release_tx.send(true);
@@ -1363,7 +1382,7 @@ mod tests {
         assert_eq!(requests.load(Ordering::SeqCst), 2);
 
         // Once finished, `busy` clears so a later fetch of the same picture answers again.
-        media.fetch("pic".to_owned(), pic, None, true);
+        media.fetch("pic".to_owned(), pic, None, true, None);
         let event = tokio::time::timeout(Duration::from_secs(5), answers.recv())
             .await
             .unwrap()
@@ -1436,61 +1455,69 @@ mod tests {
         // Thumbnail plan across native/browser, inline/viewer, plain/encrypted, and
         // presence of a sender thumbnail.
         assert_eq!(
-            thumbnail_plan(false, false, true, true),
+            thumbnail_plan(false, false, true, true, None),
             ThumbnailPlan::SenderThumbnail
         );
         assert_eq!(
-            thumbnail_plan(false, false, false, false),
+            thumbnail_plan(false, false, false, false, None),
             ThumbnailPlan::ServerThumbnail(THUMBNAIL_PIXELS)
         );
         assert_eq!(
-            thumbnail_plan(false, false, false, true),
+            thumbnail_plan(false, false, false, true, None),
             ThumbnailPlan::FullOnly
         );
         // Native viewer always fetches the whole file (even when a sender thumbnail exists).
         assert_eq!(
-            thumbnail_plan(false, true, true, true),
+            thumbnail_plan(false, true, true, true, None),
             ThumbnailPlan::FullOnly
         );
         assert_eq!(
-            thumbnail_plan(false, true, false, false),
+            thumbnail_plan(false, true, false, false, None),
             ThumbnailPlan::FullOnly
         );
-        // Browser inline: encrypted uses sender thumbnail, unencrypted prefers small
-        // 160x120 server thumbnail even when a sender thumbnail exists.
+        // Browser inline: encrypted uses sender thumbnail, unencrypted prefers bounded
+        // server thumbnail (160x120 by default, or dynamic device-pixel target).
         assert_eq!(
-            thumbnail_plan(true, false, true, true),
+            thumbnail_plan(true, false, true, true, None),
             ThumbnailPlan::SenderThumbnail
         );
         assert_eq!(
-            thumbnail_plan(true, false, true, false),
+            thumbnail_plan(true, false, true, false, None),
             ThumbnailPlan::ServerThumbnail(BROWSER_THUMBNAIL_PIXELS)
         );
         assert_eq!(
-            thumbnail_plan(true, false, false, false),
+            thumbnail_plan(true, false, false, false, None),
             ThumbnailPlan::ServerThumbnail(BROWSER_THUMBNAIL_PIXELS)
         );
         assert_eq!(
-            thumbnail_plan(true, false, false, true),
+            thumbnail_plan(true, false, false, false, Some((1080, 648))),
+            ThumbnailPlan::ServerThumbnail((1080, 648))
+        );
+        assert_eq!(
+            thumbnail_plan(true, false, false, true, None),
             ThumbnailPlan::FullOnly
         );
         // Browser viewer: encrypted uses sender thumbnail when present, full only when absent;
-        // unencrypted uses bounded 480x360 server thumbnail.
+        // unencrypted uses bounded server thumbnail (480x360 by default, or viewport device pixels).
         assert_eq!(
-            thumbnail_plan(true, true, true, true),
+            thumbnail_plan(true, true, true, true, None),
             ThumbnailPlan::SenderThumbnail
         );
         assert_eq!(
-            thumbnail_plan(true, true, false, true),
+            thumbnail_plan(true, true, false, true, None),
             ThumbnailPlan::FullOnly
         );
         assert_eq!(
-            thumbnail_plan(true, true, false, false),
+            thumbnail_plan(true, true, false, false, None),
             ThumbnailPlan::ServerThumbnail(BROWSER_FULL_PIXELS)
         );
         assert_eq!(
-            thumbnail_plan(true, true, true, false),
+            thumbnail_plan(true, true, true, false, None),
             ThumbnailPlan::ServerThumbnail(BROWSER_FULL_PIXELS)
+        );
+        assert_eq!(
+            thumbnail_plan(true, true, true, false, Some((1170, 2048))),
+            ThumbnailPlan::ServerThumbnail((1170, 2048))
         );
     }
 
@@ -1589,21 +1616,21 @@ mod tests {
 
         // Browser viewer with sender thumbnail: uses sender thumbnail instead of full original.
         assert_eq!(
-            download_for(&client, &with_thumb, Some(5_000_000), true, true)
+            download_for(&client, &with_thumb, Some(5_000_000), true, true, None)
                 .await
                 .unwrap(),
             b"THUMB-BYTES"
         );
         // Native viewer with sender thumbnail: still fetches the full original.
         assert_eq!(
-            download_for(&client, &with_thumb, Some(5_000_000), true, false)
+            download_for(&client, &with_thumb, Some(5_000_000), true, false, None)
                 .await
                 .unwrap(),
             b"FULL-ORIGINAL-BYTES"
         );
         // Browser viewer without a sender thumbnail: falls back to full original.
         assert_eq!(
-            download_for(&client, &without_thumb, Some(5_000_000), true, true)
+            download_for(&client, &without_thumb, Some(5_000_000), true, true, None)
                 .await
                 .unwrap(),
             b"FULL-ORIGINAL-BYTES"
@@ -1709,6 +1736,7 @@ mod tests {
                                     media: media.clone(),
                                     size: image.size,
                                     full,
+                                    max_pixels: None,
                                 });
                             }
                             handle.send(MatrixCmd::SaveFile {
@@ -1856,6 +1884,7 @@ mod tests {
                                 media: media.clone(),
                                 size: image.size,
                                 full: false,
+                                max_pixels: None,
                             });
                         }
                     }

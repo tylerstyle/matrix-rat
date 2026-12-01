@@ -51,6 +51,27 @@ pub fn draw_inline(frame: &mut Frame, images: &mut ImageStore, theme: &Theme, in
         width: area.width.min(size.0),
         ..area
     };
+    if images.place_inline_picture(&info.key, area, skip, size.1, play_mark, covered) {
+        // Render fallback placeholder first so occlusion/verify restoration brings back the
+        // framed label instead of blank cells, then clear to the row background sentinel.
+        placeholder(frame, theme, area, skip, size, None, &info.name);
+        let guard = clear_browser_cells(frame, theme, area, true, None);
+        images.set_last_picture_guard(guard);
+        return;
+    }
+    if covered && images.is_inline_picture_bitmap_ready(&info.key) {
+        placeholder(frame, theme, area, skip, size, None, &info.name);
+        if play_mark && area.height >= 2 && area.width >= 6 {
+            frame.buffer_mut().set_stringn(
+                area.x + 1,
+                area.bottom() - 1,
+                " ▶ ",
+                3,
+                theme.style(Role::UnreadBadge),
+            );
+        }
+        return;
+    }
     match images.inline(&info.key, size, covered) {
         Some(encoded) => {
             let pending = !encoded.shown;
@@ -176,7 +197,7 @@ fn effective_row_style(
 /// ratatui's `Clear` / `Cell::reset()` resets it to `Color::Reset`. Requiring this
 /// sentinel in [`is_cleared_avatar_cell`] distinguishes a cleared avatar cell on
 /// `terminal`/`NO_COLOR` (`" "`, `Reset`, `Reset`, empty modifiers) from a `Clear`ed
-/// popup interior so `verify` / `occlude_browser_avatars` never restore tile letters
+/// popup interior so `verify` / `occlude_browser_overlays` never restore tile letters
 /// inside an overlapping popup.
 const BROWSER_AVATAR_SENTINEL: Color = Color::Rgb(1, 2, 3);
 
@@ -197,15 +218,16 @@ fn is_cleared_avatar_cell(
     })
 }
 
-/// Clears the coloured initial tile beneath a placed browser avatar so the row's,
-/// bar's, or modal's real effective background shows cleanly around rounded corners and
-/// behind transparent avatar pixels without leaving the bold initial letter visible.
+/// Clears the cells beneath a placed browser avatar or picture so the row's, bar's, or
+/// modal's real effective background shows cleanly around rounded corners and behind
+/// transparent sticker/avatar pixels without leaving text or half-blocks visible.
 /// Returns the saved pre-clear cells and expected cleared cells for occlusion restore
 /// and end-of-frame verification.
-fn clear_browser_avatar_cells(
+fn clear_browser_cells(
     frame: &mut Frame,
     theme: &Theme,
     area: Rect,
+    prefer_left: bool,
     surface: Option<Style>,
 ) -> BrowserAvatarGuard {
     let frame_area = frame.area();
@@ -215,7 +237,15 @@ fn clear_browser_avatar_cells(
         cells: Vec::with_capacity(capacity),
     };
     for y in area.top()..area.bottom() {
-        let neighbour = if area.right() < frame_area.right() {
+        let neighbour = if prefer_left {
+            if area.left() > frame_area.left() {
+                buffer.cell((area.left() - 1, y))
+            } else if area.right() < frame_area.right() {
+                buffer.cell((area.right(), y))
+            } else {
+                None
+            }
+        } else if area.right() < frame_area.right() {
             buffer.cell((area.right(), y))
         } else if area.left() > frame_area.left() {
             buffer.cell((area.left() - 1, y))
@@ -245,16 +275,7 @@ fn clear_browser_avatar_cells(
     guard
 }
 
-/// Drops browser avatar placements intersecting `rect` and restores any cells that still
-/// hold the cleared sentinel back to their original coloured initial-tile cells before
-/// `rect` is drawn over them (e.g. a completion popup partly overlapping the composer's
-/// own-profile pill). Already-overwritten cells are left untouched.
-pub fn occlude_browser_avatars(frame: &mut Frame, app: &mut App, rect: Rect) {
-    let restored = app.images.occlude_avatars_restoring(rect);
-    if restored.is_empty() {
-        return;
-    }
-    let buffer = frame.buffer_mut();
+fn restore_cleared_cells(buffer: &mut ratatui::buffer::Buffer, restored: Vec<SavedAvatarCell>) {
     for entry in restored {
         if is_cleared_avatar_cell(
             buffer,
@@ -268,6 +289,18 @@ pub fn occlude_browser_avatars(frame: &mut Frame, app: &mut App, rect: Rect) {
             *cell = entry.saved;
         }
     }
+}
+
+/// Drops browser avatar and picture placements intersecting `rect` and restores any cells
+/// that still hold the cleared sentinel back to their original cells before `rect` is
+/// drawn over them (e.g. a completion popup). Already-overwritten cells are left
+/// untouched.
+pub fn occlude_browser_overlays(frame: &mut Frame, app: &mut App, rect: Rect) {
+    let restored = app.images.occlude_overlays_restoring(rect);
+    if restored.is_empty() {
+        return;
+    }
+    restore_cleared_cells(frame.buffer_mut(), restored);
 }
 
 /// Draws a room's or a person's picture over the cells of its coloured tile, once
@@ -289,7 +322,7 @@ pub fn draw_avatar(
     } = avatar;
     if images.browser_avatars() {
         if images.place_avatar(url, area, skip, size.1, kind, covered) {
-            let guard = clear_browser_avatar_cells(frame, theme, area, surface);
+            let guard = clear_browser_cells(frame, theme, area, false, surface);
             images.set_last_avatar_guard(guard);
         }
         return;
@@ -528,15 +561,30 @@ pub fn draw_viewer(frame: &mut Frame, app: &mut App, area: Rect) {
         .viewer_pixels()
         .map(|pixels| fit_cells(pixels, font, (inner.width, inner.height)))
         .unwrap_or((1, 1));
+    let rect = Rect::new(
+        inner.x + (inner.width - size.0.min(inner.width)) / 2,
+        inner.y + (inner.height - size.1.min(inner.height)) / 2,
+        size.0.min(inner.width),
+        size.1.min(inner.height),
+    );
+    if app.images.place_viewer_picture(rect, covered) {
+        let guard = clear_browser_cells(
+            frame,
+            &app.theme,
+            rect,
+            false,
+            Some(app.theme.style(Role::Text)),
+        );
+        app.images.set_last_picture_guard(guard);
+        return;
+    }
+    if covered && app.images.is_viewer_bitmap_ready() {
+        return;
+    }
+    let theme = &app.theme;
     let mut sent = None;
     let message = match app.images.viewer_content(size, covered) {
         ViewerContent::Ready(encoded) => {
-            let rect = Rect::new(
-                inner.x + (inner.width - size.0.min(inner.width)) / 2,
-                inner.y + (inner.height - size.1.min(inner.height)) / 2,
-                size.0.min(inner.width),
-                size.1.min(inner.height),
-            );
             render(frame, theme, encoded, rect, 0);
             if !encoded.shown {
                 sent = Some((rect.x, rect.y));
@@ -566,8 +614,8 @@ pub fn draw_viewer(frame: &mut Frame, app: &mut App, area: Rect) {
     }
 }
 
-/// Runs last in a frame: checks which picture transmissions and cleared browser avatar
-/// cells survived whatever was drawn after them.
+/// Runs last in a frame: checks which picture transmissions and cleared browser avatar /
+/// picture cells survived whatever was drawn after them.
 pub fn verify(frame: &mut Frame, app: &mut App) {
     let buffer = frame.buffer_mut();
     app.images.verify(|x, y| {
@@ -575,14 +623,16 @@ pub fn verify(frame: &mut Frame, app: &mut App) {
             .cell((x, y))
             .is_some_and(|cell| cell.symbol().starts_with('\x1b'))
     });
-    let restored = app.images.verify_browser_avatars(|x, y, fg, bg, modifier| {
+    let restored_avatars = app.images.verify_browser_avatars(|x, y, fg, bg, modifier| {
         is_cleared_avatar_cell(buffer, x, y, fg, bg, modifier)
     });
-    for entry in restored {
-        if let Some(cell) = buffer.cell_mut((entry.x, entry.y)) {
-            *cell = entry.saved;
-        }
-    }
+    restore_cleared_cells(buffer, restored_avatars);
+    let restored_pictures = app
+        .images
+        .verify_browser_pictures(|x, y, fg, bg, modifier| {
+            is_cleared_avatar_cell(buffer, x, y, fg, bg, modifier)
+        });
+    restore_cleared_cells(buffer, restored_pictures);
 }
 
 #[cfg(test)]
@@ -1245,7 +1295,7 @@ mod tests {
                 );
                 // Another widget already painted (5, 2) before occlusion runs.
                 frame.buffer_mut()[(5, 2)].set_symbol("X");
-                occlude_browser_avatars(frame, &mut app, Rect::new(4, 2, 1, 1));
+                occlude_browser_overlays(frame, &mut app, Rect::new(4, 2, 1, 1));
             })
             .unwrap();
 
@@ -1347,5 +1397,313 @@ mod tests {
         assert_eq!(buf[(5, 3)].symbol(), " ");
         assert_eq!(buf[(5, 3)].bg, Color::Reset);
         assert!(!buf[(5, 3)].modifier.contains(Modifier::BOLD));
+    }
+
+    #[test]
+    fn browser_real_pictures_clear_cells_occlude_verify_and_fall_back() {
+        use crate::images::PictureKind;
+        use crate::matrix::MatrixEvent;
+        use crate::platform::Platform;
+
+        let mut app = App::demo();
+        app.set_platform(Platform::Browser);
+        app.set_browser_metrics(9.0, 18.0, 2.0, (900.0, 600.0));
+        let mut info = remote_image("mxc://example.org/video-thumb", Some((360, 180)));
+        info.name = "clip.mp4".to_owned();
+
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+
+        // 1. First draw queues the fetch; placeholder shows while loading.
+        terminal
+            .draw(|frame| {
+                app.images.begin_frame();
+                let inline = Inline {
+                    info: &info,
+                    area: Rect::new(4, 2, 40, 6),
+                    skip: 0,
+                    size: (20, 6),
+                    play_mark: true,
+                    covered: false,
+                };
+                draw_inline(frame, &mut app.images, &app.theme, inline);
+            })
+            .unwrap();
+        assert!(app.picture_placements().is_empty());
+        let _ = app.images.take_requests();
+
+        // Deliver compressed bytes -> DecodeImage -> decoded bitmap (no SampleBitmapRgba).
+        app.on_matrix(MatrixEvent::ImageBytes {
+            key: info.key.clone(),
+            full: false,
+            bytes: vec![1, 2, 3],
+            mime: "image/png",
+            original: (360, 180),
+            target: (360, 180),
+        });
+        let os_reqs = app.take_os_requests();
+        let [crate::app::OsRequest::DecodeImage { id, .. }] = os_reqs.as_slice() else {
+            panic!("expected DecodeImage");
+        };
+        let id = *id;
+        app.on_browser_image_decoded(id, Ok((360, 180)));
+        assert!(app.take_os_requests().is_empty());
+
+        // 2. Second draw places PicturePlacement with play_mark, clears cells to sentinel
+        // matching the row's selected background, and does NOT draw text " ▶ " in grid cells.
+        let selected_bg = app
+            .theme
+            .style(Role::MessageSelected)
+            .bg
+            .unwrap_or(Color::Reset);
+        terminal
+            .draw(|frame| {
+                app.images.begin_frame();
+                let area = frame.area();
+                frame
+                    .buffer_mut()
+                    .set_style(area, app.theme.style(Role::Text));
+                for y in 2..8 {
+                    let row = Rect::new(0, y, 80, 1);
+                    frame
+                        .buffer_mut()
+                        .set_style(row, app.theme.style(Role::MessageSelected));
+                }
+                let inline = Inline {
+                    info: &info,
+                    area: Rect::new(4, 2, 40, 6),
+                    skip: 0,
+                    size: (20, 6),
+                    play_mark: true,
+                    covered: false,
+                };
+                draw_inline(frame, &mut app.images, &app.theme, inline);
+                verify(frame, &mut app);
+            })
+            .unwrap();
+        assert_eq!(app.picture_placements().len(), 1);
+        let p = app.picture_placements()[0];
+        assert_eq!(p.id, id);
+        assert_eq!((p.x, p.y, p.width, p.height), (4, 2, 20, 6));
+        assert_eq!(p.kind, PictureKind::Inline { play_mark: true });
+        let buf = terminal.backend().buffer();
+        for y in 2..8 {
+            for x in 4..24 {
+                assert_eq!(buf[(x, y)].symbol(), " ");
+                assert_eq!(buf[(x, y)].bg, selected_bg);
+                assert_eq!(buf[(x, y)].underline_color, BROWSER_AVATAR_SENTINEL);
+            }
+        }
+
+        // 3. Later draw overwriting one cell (e.g. a toast or pill) causes `verify` to drop
+        // the placement and restore untouched cells to the placeholder while keeping the overlay.
+        terminal
+            .draw(|frame| {
+                app.images.begin_frame();
+                let inline = Inline {
+                    info: &info,
+                    area: Rect::new(4, 2, 40, 6),
+                    skip: 0,
+                    size: (20, 6),
+                    play_mark: true,
+                    covered: false,
+                };
+                draw_inline(frame, &mut app.images, &app.theme, inline);
+                frame.buffer_mut()[(20, 7)].set_symbol("↓");
+                verify(frame, &mut app);
+            })
+            .unwrap();
+        assert!(app.picture_placements().is_empty());
+        let buf = terminal.backend().buffer();
+        assert_eq!(buf[(4, 2)].symbol(), "╭");
+        assert_eq!(buf[(20, 7)].symbol(), "↓");
+
+        // 4. Occlusion drops intersecting placement and restores sentinel cells before popup draw.
+        terminal
+            .draw(|frame| {
+                app.images.begin_frame();
+                let inline = Inline {
+                    info: &info,
+                    area: Rect::new(4, 2, 40, 6),
+                    skip: 0,
+                    size: (20, 6),
+                    play_mark: false,
+                    covered: false,
+                };
+                draw_inline(frame, &mut app.images, &app.theme, inline);
+                occlude_browser_overlays(frame, &mut app, Rect::new(10, 4, 15, 5));
+            })
+            .unwrap();
+        assert!(app.picture_placements().is_empty());
+        assert_eq!(terminal.backend().buffer()[(4, 2)].symbol(), "╭");
+
+        // 5. Canvas failure triggers SampleBitmapRgba half-block fallback on demand.
+        terminal
+            .draw(|frame| {
+                app.images.begin_frame();
+                let inline = Inline {
+                    info: &info,
+                    area: Rect::new(4, 2, 40, 6),
+                    skip: 0,
+                    size: (20, 6),
+                    play_mark: true,
+                    covered: false,
+                };
+                draw_inline(frame, &mut app.images, &app.theme, inline);
+            })
+            .unwrap();
+        app.report_picture_canvas_failed(id);
+        assert!(app.picture_placements().is_empty());
+        terminal
+            .draw(|frame| {
+                app.images.begin_frame();
+                let inline = Inline {
+                    info: &info,
+                    area: Rect::new(4, 2, 40, 6),
+                    skip: 0,
+                    size: (20, 6),
+                    play_mark: true,
+                    covered: false,
+                };
+                draw_inline(frame, &mut app.images, &app.theme, inline);
+            })
+            .unwrap();
+        assert!(matches!(
+            app.take_os_requests().as_slice(),
+            [crate::app::OsRequest::SampleBitmapRgba { id: sid, .. }] if *sid == id
+        ));
+    }
+
+    #[test]
+    fn browser_viewer_places_picture_and_hides_when_covered_without_rgba() {
+        use crate::action::Action;
+        use crate::images::PictureKind;
+        use crate::matrix::MatrixEvent;
+        use crate::platform::Platform;
+
+        let mut app = App::demo();
+        app.set_platform(Platform::Browser);
+        app.set_browser_metrics(9.0, 18.0, 2.0, (900.0, 600.0));
+        let info = remote_image("mxc://example.org/viewer-real", Some((800, 600)));
+        app.images.open_viewer(&info);
+        let _ = app.images.take_requests();
+        app.on_matrix(MatrixEvent::ImageBytes {
+            key: info.key.clone(),
+            full: true,
+            bytes: vec![1, 2, 3],
+            mime: "image/jpeg",
+            original: (800, 600),
+            target: (800, 600),
+        });
+        let os_reqs = app.take_os_requests();
+        let [crate::app::OsRequest::DecodeImage { id, .. }] = os_reqs.as_slice() else {
+            panic!("expected viewer DecodeImage");
+        };
+        let id = *id;
+        app.on_browser_image_decoded(id, Ok((800, 600)));
+        assert!(app.take_os_requests().is_empty());
+
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        assert_eq!(app.picture_placements().len(), 1);
+        assert_eq!(app.picture_placements()[0].id, id);
+        assert_eq!(app.picture_placements()[0].kind, PictureKind::Viewer);
+        assert!(app.viewer_open());
+
+        // Help on top of viewer drops the viewer placement without requesting RGBA.
+        app.perform(Action::ToggleHelp);
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        assert!(app.picture_placements().is_empty());
+        assert!(app.take_os_requests().is_empty());
+    }
+
+    #[test]
+    fn browser_timeline_corner_pill_overlapping_bottom_right_suppresses_picture_canvas() {
+        use crate::matrix::MatrixEvent;
+        use crate::model::{Message, Room, RoomKind, SendState};
+        use crate::platform::Platform;
+
+        let mut app = App::demo();
+        app.set_platform(Platform::Browser);
+        app.set_browser_metrics(9.0, 18.0, 1.0, (900.0, 500.0));
+        let info = remote_image("mxc://example.org/pill-cover", Some((360, 200)));
+        let mut room = Room::new("!pill:example.org", "pill", RoomKind::Room);
+        for i in 0..30 {
+            let mut msg = Message {
+                id: format!("m-{i}"),
+                state: SendState::Sent,
+                sender: "alice".into(),
+                time: "10:00".into(),
+                day: "Today".into(),
+                body: format!("message {i}"),
+                ..Message::default()
+            };
+            if i == 15 {
+                msg.image = Some(info.clone());
+            }
+            room.messages.push(msg);
+        }
+        app.rooms = vec![room];
+        app.active = 0;
+
+        let mut terminal = Terminal::new(TestBackend::new(80, 20)).unwrap();
+        // Scroll so picture message sits near bottom of timeline; corner_pills will show " ↓ newest ".
+        app.timeline.scroll = 10;
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        let _ = app.images.take_requests();
+        app.on_matrix(MatrixEvent::ImageBytes {
+            key: info.key.clone(),
+            full: false,
+            bytes: vec![1, 2, 3],
+            mime: "image/png",
+            original: (360, 200),
+            target: (360, 200),
+        });
+        let os_reqs = app.take_os_requests();
+        let [crate::app::OsRequest::DecodeImage { id, .. }] = os_reqs.as_slice() else {
+            panic!("expected DecodeImage");
+        };
+        let id = *id;
+        app.on_browser_image_decoded(id, Ok((360, 200)));
+        assert!(app.take_os_requests().is_empty());
+
+        // Adjust scroll: when the picture sits above the bottom row, it places cleanly; when
+        // its bottom-right corner intersects " ↓ newest " (while its top-left cell does NOT),
+        // `rect_under_overlay` suppresses the canvas without requesting RGBA.
+        let mut saw_placed = false;
+        let mut covered_by_pill = false;
+        for s in 1..30 {
+            app.timeline.scroll = s;
+            terminal
+                .draw(|frame| crate::ui::draw(frame, &mut app))
+                .unwrap();
+            let buf = terminal.backend().buffer();
+            let text: String = (0..20)
+                .map(|y| (0..80).map(|x| buf[(x, y)].symbol()).collect::<String>())
+                .collect::<Vec<_>>()
+                .join("\n");
+            if !app.picture_placements().is_empty() {
+                saw_placed = true;
+            }
+            if saw_placed
+                && text.contains("↓ newest")
+                && app.picture_placements().is_empty()
+                && (text.contains("cat.png") || text.contains("╭──") || text.contains("╰──"))
+            {
+                covered_by_pill = true;
+                break;
+            }
+        }
+        assert!(saw_placed, "picture should place when clear of corner pill");
+        assert!(
+            covered_by_pill,
+            "picture overlapping corner pill at bottom-right must be suppressed without RGBA"
+        );
+        assert!(app.take_os_requests().is_empty());
     }
 }

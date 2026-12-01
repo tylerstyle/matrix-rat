@@ -60,6 +60,7 @@ impl App {
                 media: request.media,
                 size: request.size,
                 full: request.full,
+                max_pixels: request.max_pixels,
             });
         }
         self.send_avatar_requests();

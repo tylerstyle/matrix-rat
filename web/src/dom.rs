@@ -384,6 +384,47 @@ pub(crate) fn device_pixel_ratio() -> f64 {
         .unwrap_or(1.0)
 }
 
+/// Current `#term` (or window inner) CSS pixel size `(width, height)`.
+pub(crate) fn viewport_css_px() -> (f64, f64) {
+    if let Some(term) = element("term") {
+        let rect = term.get_bounding_client_rect();
+        let (w, h) = (rect.width(), rect.height());
+        if w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0 {
+            return (w, h);
+        }
+    }
+    if let Some(win) = window() {
+        let w = win
+            .inner_width()
+            .ok()
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+        let h = win
+            .inner_height()
+            .ok()
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0);
+        if w.is_finite() && h.is_finite() && w > 0.0 && h > 0.0 {
+            return (w, h);
+        }
+    }
+    (800.0, 600.0)
+}
+
+/// Toggles the `.mr-viewer-open` class on `#term` so browser pinch-zoom can stay enabled
+/// on the picture viewer once Candidate 3 sets `touch-action: none` over the chat.
+pub(crate) fn set_viewer_open(open: bool) {
+    let Some(term) = element("term") else {
+        return;
+    };
+    let classes = term.class_list();
+    if open {
+        let _ = classes.add_1("mr-viewer-open");
+    } else {
+        let _ = classes.remove_1("mr-viewer-open");
+    }
+}
+
 /// Media query watching for a change away from `dpr` (e.g. moving a window between
 /// monitors or changing browser zoom without resizing the viewport).
 pub(crate) fn resolution_query(dpr: f64) -> Option<web_sys::MediaQueryList> {

@@ -178,9 +178,12 @@ body {
   user-select: none;
   -webkit-touch-callout: none;
 }
-/* Browser picture avatars over ratzilla's grid tiles (one <canvas> per active placement).
-   Pointer events pass straight through to #term; sits above wide cells (z-index: 1) and
-   below #overlay (z-index: 10). */
+#term.mr-viewer-open {
+  touch-action: pinch-zoom;
+}
+/* Browser picture avatars and real pictures over ratzilla's grid tiles (one <canvas> per
+   active placement). Pointer events pass straight through to #term; sits above wide
+   cells (z-index: 1) and below #overlay (z-index: 10). */
 #avatars {
   position: absolute;
   inset: 0;
@@ -188,7 +191,8 @@ body {
   pointer-events: none;
   overflow: hidden;
 }
-#avatars canvas.mr-avatar {
+#avatars canvas.mr-avatar,
+#avatars canvas.mr-picture {
   position: absolute;
   left: 0;
   top: 0;
@@ -199,10 +203,12 @@ body {
     calc(var(--mr-cell-w, 1ch) * var(--mr-av-x, 0)),
     calc(var(--mr-cell-h, 1.2em) * var(--mr-av-y, 0))
   );
-  object-fit: cover;
   pointer-events: none;
   -webkit-user-select: none;
   user-select: none;
+}
+#avatars canvas.mr-avatar {
+  object-fit: cover;
 }
 #avatars canvas.mr-avatar-user {
   border-radius: 50%;

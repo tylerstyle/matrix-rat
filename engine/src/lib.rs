@@ -122,7 +122,8 @@ pub mod engine {
     #[cfg(feature = "bench-pictures")]
     pub use crate::images::bench as bench_pictures;
     pub use crate::images::{
-        AvatarKind, AvatarPlacement, BrowserImageHeader, check_browser_bitmap_header, fit_within,
+        AvatarKind, AvatarPlacement, BrowserImageHeader, PictureKind, PicturePlacement,
+        check_browser_bitmap_header, fit_within,
     };
     pub use crate::input::{
         InputEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MediaKeyCode, ModifierKeyCode,

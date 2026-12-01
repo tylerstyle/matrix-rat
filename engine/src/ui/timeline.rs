@@ -3,7 +3,7 @@ mod notes;
 mod receipts;
 
 use ratatui::Frame;
-use ratatui::layout::{Position, Rect};
+use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Scrollbar, ScrollbarOrientation, ScrollbarState};
@@ -2113,12 +2113,9 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, popup: Option<Rect>) {
     let covered = app.modal.is_some() || app.help_open || app.images.viewer_open();
     let pills = corner_pills(app, content, scroll);
     let overlays: Vec<Rect> = pills.iter().map(|pill| pill.0).chain(popup).collect();
-    // A picture's data travels in its first cell.
-    let under_overlay = |x: u16, y: u16| {
-        overlays
-            .iter()
-            .any(|overlay| overlay.contains(Position::new(x, y)))
-    };
+    // Check the whole picture/emote rectangle against overlays so a canvas never floats
+    // over a corner pill or completion list even if its top-left cell is uncovered.
+    let rect_under_overlay = |area: Rect| overlays.iter().any(|overlay| overlay.intersects(area));
     let indent = INDENT.len() as u16;
     let last_visible = (top + height).min(rows.len());
     let mut n = top;
@@ -2141,13 +2138,14 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, popup: Option<Rect>) {
                 content.width.saturating_sub(indent),
                 count as u16,
             );
+            let pic_rect = Rect::new(rect.x, rect.y, rect.width.min(slot.cols), rect.height);
             let inline = super::image::Inline {
                 info,
                 area: rect,
                 skip: slot.row,
                 size: (slot.cols, slot.rows),
                 play_mark: msg.is_playable() && msg.state != SendState::Failed,
-                covered: covered || under_overlay(rect.x, rect.y),
+                covered: covered || rect_under_overlay(pic_rect),
             };
             super::image::draw_inline(frame, &mut app.images, theme, inline);
         }
@@ -2163,7 +2161,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, popup: Option<Rect>) {
             let x = content.x + spot.col;
             if x + EMOTE_CELLS.0 <= content.right() {
                 let rect = Rect::new(x, y, EMOTE_CELLS.0, EMOTE_CELLS.1);
-                let covered = covered || under_overlay(x, y);
+                let covered = covered || rect_under_overlay(rect);
                 super::image::draw_emote(frame, &mut app.images, theme, &spot.url, rect, covered);
             }
         }
