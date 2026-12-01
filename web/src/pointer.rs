@@ -651,7 +651,7 @@ impl PinchZoom {
         } else {
             return 0;
         }
-        if viewer_open || self.touches.len() != 2 {
+        if viewer_open || self.safari_active || self.touches.len() != 2 {
             return 0;
         }
         let Some(current) = self.current_span() else {
@@ -693,6 +693,7 @@ impl PinchZoom {
         if viewer_open {
             return;
         }
+        self.anchor_distance = None;
         self.anchor_scale = Some(1.0);
         self.safari_active = true;
         self.cooldown = true;
@@ -1125,9 +1126,13 @@ mod tests {
         pinch.up(1);
         pinch.up(2);
 
-        // iOS Safari gesture* scale feed shares the same hysteresis.
+        // iOS Safari gesture* scale feed shares the same hysteresis and suppresses
+        // concurrent two-pointer move_to steps so Safari never double-steps.
+        assert_eq!(pinch.down(1, 100.0, 100.0, false), PinchStart::None);
+        assert_eq!(pinch.down(2, 200.0, 100.0, false), PinchStart::Started);
         pinch.start_scale(false);
         assert!(pinch.blocks_single_touch());
+        assert_eq!(pinch.move_to(2, 350.0, 100.0, false), 0); // suppressed while safari_active
         assert_eq!(pinch.feed_scale(1.10, false), 0);
         assert_eq!(pinch.feed_scale(1.13, false), 1);
         assert_eq!(pinch.feed_scale(1.08, false), 0); // hysteresis
@@ -1135,6 +1140,9 @@ mod tests {
         assert_eq!(pinch.feed_scale(1.13, false), -1); // 1.13 / 1.27 = 0.8898
         assert_eq!(pinch.feed_scale(2.0, true), 0); // ignored when viewer_open
         pinch.end_scale();
+        assert!(pinch.blocks_single_touch()); // fingers still down
+        pinch.up(2);
+        pinch.up(1);
         assert!(!pinch.blocks_single_touch());
     }
 }
