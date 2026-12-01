@@ -309,6 +309,18 @@ impl TouchGesture {
         self.active.is_some_and(|active| active.pointer == pointer)
     }
 
+    /// Pointer ID of the currently tracked touch, if any.
+    pub fn active_pointer(&self) -> Option<i32> {
+        self.active.map(|active| active.pointer)
+    }
+
+    /// Clears any orphaned touch if a new primary touch pointer starts (`isPrimary: true`).
+    pub fn reset_for_primary(&mut self, pointer: i32) {
+        if self.active.is_some_and(|active| active.pointer != pointer) {
+            self.active = None;
+        }
+    }
+
     /// Starts tracking a touch at `(x, y)` at `time_ms` inside `grid`. Returns the
     /// gesture's generation token for the 500 ms long-press timer, or `None` if another
     /// touch is already active or the point lies outside `grid`.
@@ -688,6 +700,21 @@ impl PinchZoom {
         }
     }
 
+    /// Resets any stale pinch state when a new primary touch contact starts (`isPrimary: true`),
+    /// keeping only an entry for `pointer` if one exists.
+    pub fn reset_for_primary(&mut self, pointer: i32) {
+        self.touches.retain(|t| t.0 == pointer);
+        self.anchor_distance = None;
+        self.anchor_scale = None;
+        self.safari_active = false;
+        self.cooldown = false;
+    }
+
+    /// Reconciles pinch state when native `TouchEvent.touches.length == 0`.
+    pub fn sync_no_active_touches(&mut self) {
+        self.clear();
+    }
+
     /// Starts an iOS Safari `gesturestart` pinch sequence (unless `viewer_open`).
     pub fn start_scale(&mut self, viewer_open: bool) {
         if viewer_open {
@@ -719,12 +746,17 @@ impl PinchZoom {
     }
 
     /// Ends an iOS Safari `gestureend` pinch sequence.
+    ///
+    /// Clears all touch entries and cooldown unconditionally so a dropped `pointerup` /
+    /// `pointercancel` on iOS WebKit (e.g. when `reset_grid()` replaces `<span>` targets)
+    /// never locks single-touch input until reload. Safe because `TouchGesture::active`
+    /// was already cleared on `gesturestart`.
     pub fn end_scale(&mut self) {
+        self.touches.clear();
+        self.anchor_distance = None;
         self.anchor_scale = None;
         self.safari_active = false;
-        if self.touches.is_empty() {
-            self.cooldown = false;
-        }
+        self.cooldown = false;
     }
 
     /// Clears all touch and Safari gesture tracking (e.g. blur / hidden tab).
@@ -1140,9 +1172,88 @@ mod tests {
         assert_eq!(pinch.feed_scale(1.13, false), -1); // 1.13 / 1.27 = 0.8898
         assert_eq!(pinch.feed_scale(2.0, true), 0); // ignored when viewer_open
         pinch.end_scale();
-        assert!(pinch.blocks_single_touch()); // fingers still down
+        assert!(!pinch.blocks_single_touch());
         pinch.up(2);
         pinch.up(1);
+        assert!(!pinch.blocks_single_touch());
+    }
+
+    #[test]
+    fn safari_gesture_with_dropped_pointerup_unblocks_next_tap() {
+        let mut pinch = PinchZoom::default();
+        let mut touch = TouchGesture::default();
+
+        // First finger starts, second finger joins, Safari gesturestart clears touch.
+        assert!(touch.down(1, 50.0, 50.0, 0.0, &GRID).is_some());
+        assert_eq!(pinch.down(1, 50.0, 50.0, false), PinchStart::None);
+        assert_eq!(pinch.down(2, 150.0, 50.0, false), PinchStart::Started);
+        touch.clear();
+        pinch.start_scale(false);
+        assert_eq!(pinch.feed_scale(1.20, false), 1);
+        assert!(pinch.blocks_single_touch());
+
+        // Grid rebuild drops pointerup for both pointers; only gestureend arrives.
+        pinch.end_scale();
+        assert!(!pinch.blocks_single_touch());
+        assert_eq!(pinch.touch_count(), 0);
+
+        // Next tap works immediately.
+        assert!(touch.down(3, 60.0, 60.0, 100.0, &GRID).is_some());
+        assert_eq!(touch.up(3, 120.0), Some(TouchEffect::Tap { cell: (6, 2) }));
+    }
+
+    #[test]
+    fn two_pointer_pinch_with_dropped_pointerup_recovers_on_primary_and_no_active_touches() {
+        let mut pinch = PinchZoom::default();
+        assert_eq!(pinch.down(1, 100.0, 100.0, false), PinchStart::None);
+        assert_eq!(pinch.down(2, 200.0, 100.0, false), PinchStart::Started);
+        assert_eq!(pinch.move_to(2, 240.0, 100.0, false), 1);
+        assert!(pinch.blocks_single_touch());
+
+        // Dropped pointerup: reset_for_primary clears orphaned pointers and cooldown.
+        pinch.reset_for_primary(3);
+        assert!(!pinch.blocks_single_touch());
+        assert_eq!(pinch.touch_count(), 0);
+
+        // Re-pinch, drop pointerup again, and recover via sync_no_active_touches.
+        assert_eq!(pinch.down(3, 100.0, 100.0, false), PinchStart::None);
+        assert_eq!(pinch.down(4, 200.0, 100.0, false), PinchStart::Started);
+        assert!(pinch.blocks_single_touch());
+        pinch.sync_no_active_touches();
+        assert!(!pinch.blocks_single_touch());
+        assert_eq!(pinch.touch_count(), 0);
+    }
+
+    #[test]
+    fn touch_gesture_with_dropped_pointerup_recovers_on_primary() {
+        let mut touch = TouchGesture::default();
+        let token1 = touch.down(1, 45.0, 76.0, 10.0, &GRID).unwrap();
+        assert_eq!(touch.active_pointer(), Some(1));
+
+        // Pointer 1's pointerup was dropped; pointer 2 arrives as primary.
+        touch.reset_for_primary(2);
+        assert!(!touch.is_active());
+        assert_eq!(touch.active_pointer(), None);
+        // Old long-press timer for pointer 1 no longer fires.
+        assert_eq!(touch.long_press(1, token1), None);
+
+        assert!(touch.down(2, 90.0, 112.0, 50.0, &GRID).is_some());
+        assert_eq!(touch.up(2, 80.0), Some(TouchEffect::Tap { cell: (10, 5) }));
+    }
+
+    #[test]
+    fn normal_two_finger_pinch_still_steps_and_blocks_until_lift() {
+        let mut pinch = PinchZoom::default();
+        assert_eq!(pinch.down(10, 100.0, 100.0, false), PinchStart::None);
+        pinch.reset_for_primary(10); // primary pointer down keeps itself if already present
+        assert_eq!(pinch.down(11, 200.0, 100.0, false), PinchStart::Started);
+        assert!(pinch.blocks_single_touch());
+        assert_eq!(pinch.move_to(11, 230.0, 100.0, false), 1);
+        assert!(pinch.blocks_single_touch());
+        pinch.up(11);
+        // One finger still down -> still blocks single touch until it lifts.
+        assert!(pinch.blocks_single_touch());
+        pinch.up(10);
         assert!(!pinch.blocks_single_touch());
     }
 

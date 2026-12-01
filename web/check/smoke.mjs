@@ -1716,6 +1716,36 @@ if (part("touch")) {
     fontStart === 15 && fontAfterOut > fontStart && fontAfterIn < fontAfterOut &&
     hasTextSizeRow && afterStep === beforeStep + 1,
     `start=${fontStart} out=${fontAfterOut} in=${fontAfterIn} settings=${beforeStep}->${afterStep}`);
+
+  // Touch tap on the grid still works immediately after two-pointer pinch, and also
+  // after synthetic Safari gesturestart/gesturechange/gestureend with dropped pointerup.
+  const designPt = await page.find(" design", 0, 25);
+  if (designPt) await page.tap(designPt[0] + g.cellW * 2, designPt[1], 4);
+  const tappedAfterPinch = !!designPt && (await page.waitFor((t) => t.split("\n")[0].includes("#design"), "#design tapped after pinch", 5000));
+
+  const fontBeforeSafari = await readFontPx();
+  await page.eval(`(() => {
+    const term = document.getElementById("term");
+    const r = term.getBoundingClientRect();
+    const cx = r.left + r.width / 2;
+    const cy = r.top + r.height / 2;
+    term.dispatchEvent(new PointerEvent("pointerdown", { pointerType: "touch", pointerId: 91, isPrimary: true, clientX: cx - 30, clientY: cy, bubbles: true, cancelable: true }));
+    term.dispatchEvent(new PointerEvent("pointerdown", { pointerType: "touch", pointerId: 92, isPrimary: false, clientX: cx + 30, clientY: cy, bubbles: true, cancelable: true }));
+    document.dispatchEvent(new Event("gesturestart", { bubbles: true, cancelable: true }));
+    const gc = new Event("gesturechange", { bubbles: true, cancelable: true });
+    gc.scale = 1.25;
+    document.dispatchEvent(gc);
+    document.dispatchEvent(new Event("gestureend", { bubbles: true, cancelable: true }));
+    return true;
+  })()`);
+  await sleep(150);
+  const fontAfterSafari = await readFontPx();
+  const rustPt2 = await page.find(" rust", 0, 25);
+  if (rustPt2) await page.tap(rustPt2[0] + g.cellW * 2, rustPt2[1], 5);
+  const tappedAfterSafari = !!rustPt2 && (await page.waitFor((t) => t.split("\n")[0].includes("#rust"), "#rust tapped after Safari gesture", 5000));
+  ok("touch tap on grid still works after two-pointer pinch and Safari gesture* with dropped pointerup",
+    tappedAfterPinch && fontAfterSafari > fontBeforeSafari && tappedAfterSafari,
+    `afterPinch=${tappedAfterPinch}, safariFont=${fontBeforeSafari}->${fontAfterSafari}, afterSafari=${tappedAfterSafari}`);
 }
 
 // --- 2c. Engine-drawn key bar and visual viewport (Task 129) -------------------------
@@ -6001,8 +6031,8 @@ if (sessionUrl && part("session")) {
         await page.click(filePt[0], filePt[1]);
         await sleep(100);
         await page.key("m", "KeyM", 77, 0, "m");
-        const menuUp = await page.waitFor((t) => t.includes("Reply") && t.includes("Save"), "file message menu", 5000);
-        const savePt = menuUp ? await page.find("Save", 26) : null;
+        const menuUp = await page.waitFor((t) => t.includes("Reply") && t.includes("Download original"), "file message menu", 5000);
+        const savePt = menuUp ? await page.find("Download original", 26) : null;
         if (savePt) {
           const willBeginP = waitEvent("Browser.downloadWillBegin", () => true, 30000);
           const completedP = waitEvent(
@@ -8375,7 +8405,15 @@ if (sessionUrl && part("decode")) {
       syncedDec && openedFormats && formatsReady,
       `canvases=${formatsSnap?.inlineCount ?? 0}, halfblocks=${formatsSnap?.halfblocks ?? -1}${formatsReady ? "" : " text=" + JSON.stringify(lastFormatsTxt)}`);
 
-    // 2. Decode EXIF Room: 240x80 JPEG + Rotate90 renders as 80x240 portrait <canvas> (top red, bottom blue) + viewer canvas + tap-to-close.
+    // 2. Decode EXIF Room: 240x80 JPEG + Rotate90 renders as 80x240 portrait <canvas> (top red, bottom blue) + viewer canvas + Download original + tap-to-close.
+    if (downloadsDir) {
+      await send("Browser.setDownloadBehavior", {
+        behavior: "allow",
+        browserContextId: decPage.browserContextId,
+        downloadPath: downloadsDir,
+        eventsEnabled: true,
+      });
+    }
     const openedExif = await openRoomByQuickJump("Decode EXIF Room", "exif");
     let exifReady = false;
     let exifSnap = null;
@@ -8413,22 +8451,49 @@ if (sessionUrl && part("decode")) {
     const viewerTouchAction = await decPage.eval(`getComputedStyle(document.getElementById("term")).touchAction`);
     const viewerFontBefore = await decPage.eval(`getComputedStyle(document.documentElement).getPropertyValue("--mr-font-size").trim()`);
     const gViewer = await decPage.geometry();
+    const vcx = gViewer.term.left + gViewer.columns * gViewer.cellW * 0.5;
+    const vcy = gViewer.term.top + gViewer.rows * gViewer.cellH * 0.5;
     await decPage.cmd("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 2 });
-    await decPage.pinch(
-      gViewer.term.left + gViewer.columns * gViewer.cellW * 0.5,
-      gViewer.term.top + gViewer.rows * gViewer.cellH * 0.5,
-      40,
-      120,
-      6,
-    );
-    await decPage.cmd("Emulation.setTouchEmulationEnabled", { enabled: false });
+    await decPage.pinch(vcx, vcy, 40, 120, 6);
+    await sleep(100);
+    const zoomedVv = await decPage.eval(`({ scale: window.visualViewport?.scale ?? 1, cls: document.getElementById("term")?.className ?? "" })`);
+    await decPage.pinch(vcx, vcy, 120, 25, 8);
     await sleep(150);
     const viewerFontAfter = await decPage.eval(`getComputedStyle(document.documentElement).getPropertyValue("--mr-font-size").trim()`);
     ok("decode: picture viewer keeps mr-viewer-open (touch-action: pinch-zoom) and ignores text-resize pinch",
       viewerCanvasSnap?.viewerClass === true && viewerTouchAction === "pinch-zoom" &&
+      zoomedVv.scale > 1.01 && zoomedVv.cls.includes("mr-page-zoomed") &&
       viewerFontBefore === "15px" && viewerFontAfter === viewerFontBefore,
-      `viewerClass=${viewerCanvasSnap?.viewerClass} touchAction=${viewerTouchAction} font=${viewerFontBefore}->${viewerFontAfter}`);
-    // Tap/click the viewer backdrop directly over the viewer canvas -> closes viewer & destroys viewer canvas.
+      `viewerClass=${viewerCanvasSnap?.viewerClass} touchAction=${viewerTouchAction} zoomedScale=${zoomedVv.scale.toFixed(2)} font=${viewerFontBefore}->${viewerFontAfter}`);
+
+    // Touch tap on " Download original " triggers browser download with exact original bytes while keeping viewer open.
+    const dlBtnPt = await decPage.find("Download original");
+    let viewerDlBegin = null;
+    let viewerDlDone = null;
+    if (dlBtnPt) {
+      const willBeginP = waitEvent("Browser.downloadWillBegin", () => true, 30000);
+      const completedP = downloadsDir
+        ? waitEvent("Browser.downloadProgress", (d) => d.params.state === "completed" || d.params.state === "canceled", 30000)
+        : Promise.resolve(null);
+      await decPage.tap(dlBtnPt[0], dlBtnPt[1], 1);
+      viewerDlBegin = await willBeginP;
+      viewerDlDone = await completedP;
+    }
+    const viewerStillOpenAfterDl = (await decPage.text()).includes("exif-portrait.jpg · 80×240") &&
+      (await scanPictures()).viewerCount === 1;
+    const viewerSavedBytes = downloadsDir && viewerDlBegin?.suggestedFilename
+      ? (() => {
+          const p = join(downloadsDir, viewerDlBegin.suggestedFilename);
+          return existsSync(p) ? readFileSync(p) : null;
+        })()
+      : null;
+    const viewerBytesMatch = !downloadsDir || (viewerSavedBytes !== null && viewerSavedBytes.equals(exifJpg));
+    ok("decode: tapping \"Download original\" in picture viewer downloads exact original bytes and keeps viewer open",
+      !!dlBtnPt && viewerDlBegin?.suggestedFilename === "exif-portrait.jpg" &&
+      (!downloadsDir || viewerDlDone?.state === "completed") && viewerBytesMatch && viewerStillOpenAfterDl,
+      `btn=${!!dlBtnPt}, name=${viewerDlBegin?.suggestedFilename ?? "-"}, bytes=${viewerSavedBytes?.length ?? 0}/${exifJpg.length}, open=${viewerStillOpenAfterDl}`);
+
+    // Touch tap the viewer backdrop directly over the viewer canvas -> closes viewer & destroys viewer canvas.
     const vc = viewerCanvasSnap?.items?.[0];
     if (vc) {
       const tapPt = await decPage.eval(`(() => {
@@ -8438,17 +8503,28 @@ if (sessionUrl && part("decode")) {
         return [r.left + r.width / 2, r.top + r.height / 2];
       })()`);
       if (tapPt) {
-        await decPage.click(tapPt[0], tapPt[1]);
+        await decPage.tap(tapPt[0], tapPt[1], 2);
       }
     }
     const viewerClosed = await decPage.waitGone("exif-portrait.jpg · 80×240");
     await sleep(100);
     const afterCloseSnap = await scanPictures();
+    // Touch tap on the chat grid still works after viewer pinch + download + backdrop tap.
+    const formatsRoomPt = await decPage.find("Decode Formats", 0, 26);
+    if (formatsRoomPt) {
+      await decPage.tap(formatsRoomPt[0], formatsRoomPt[1], 3);
+    }
+    const tappedGridAfterViewer = !!formatsRoomPt && (await decPage.waitFor(
+      (t) => t.split("\n")[0].includes("#Decode Formats Room"),
+      "tapped Decode Formats Room after viewer",
+      5000,
+    ));
+    await decPage.cmd("Emulation.setTouchEmulationEnabled", { enabled: false });
     ok("decode: EXIF Rotate90 JPEG renders oriented portrait <canvas> (80x240, top red, bottom blue) and viewer opens/closes on tap",
       openedExif && exifReady && exifPortraitShape && exifTopRedBotBlue && exifViewerTitle &&
       viewerCanvasSnap?.viewerCount === 1 && viewerCanvasSnap?.viewerClass &&
-      viewerClosed && afterCloseSnap.viewerCount === 0 && !afterCloseSnap.viewerClass,
-      `box=${exifItem?.w}x${exifItem?.h} top=${exifItem?.topPx} bot=${exifItem?.botPx} viewer=${viewerCanvasSnap?.viewerCount} closed=${viewerClosed}`);
+      viewerClosed && afterCloseSnap.viewerCount === 0 && !afterCloseSnap.viewerClass && tappedGridAfterViewer,
+      `box=${exifItem?.w}x${exifItem?.h} top=${exifItem?.topPx} bot=${exifItem?.botPx} viewer=${viewerCanvasSnap?.viewerCount} closed=${viewerClosed} gridTap=${tappedGridAfterViewer}`);
 
     // 2b. Real Pictures Room: photo, transparent sticker (zero grid half-blocks/text underneath), video play mark, scroll clip, and popup occlusion.
     const openedReal = await openRoomByQuickJump("Real Pictures Room", "real pictures");

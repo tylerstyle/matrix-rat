@@ -573,17 +573,13 @@ pub fn message_items(message: &Message, facts: MessageFacts, keys: &Keymap) -> V
             ));
         }
     }
-    if message.attachment().is_some() {
-        let label = match &message.file {
-            Some(file) => match file.kind {
-                crate::model::MediaKind::Audio | crate::model::MediaKind::Voice => "Save audio",
-                crate::model::MediaKind::Video => "Save video",
-                crate::model::MediaKind::File | crate::model::MediaKind::Picture => "Save file",
-            },
-            None if message.image.is_some() => "Save picture",
-            None => "Save file",
-        };
-        items.push(Item::action(keys, label, Timeline, Action::Save));
+    if !deleted && message.attachment().is_some() {
+        items.push(Item::action(
+            keys,
+            "Download original",
+            Timeline,
+            Action::Save,
+        ));
     }
     if facts.read_markers && !message.read_by.is_empty() {
         items.push(Item::new("Read by…", "", Run::ReadBy));
@@ -1228,7 +1224,7 @@ mod tests {
         assert!(labels(&items).contains(&"Open thread"));
         assert!(!labels(&items).contains(&"Reply in thread"));
         assert!(labels(&items).contains(&"Open link"));
-        assert!(!labels(&items).contains(&"Save file"));
+        assert!(!labels(&items).contains(&"Download original"));
 
         // Inside a thread there is no thread to open.
         let in_thread = MessageFacts {
@@ -1254,13 +1250,38 @@ mod tests {
         assert!(labels(&items).contains(&"Open in system viewer"));
         // Pictures are not edited; the demo picture has no file to save.
         assert!(!labels(&items).contains(&"Edit"));
-        assert!(!labels(&items).contains(&"Save picture"));
+        assert!(!labels(&items).contains(&"Download original"));
+
+        // Real Matrix picture and sticker both offer "Download original".
+        let mut matrix_picture = text(false);
+        matrix_picture.image = Some(ImageInfo {
+            key: "mxc://example.org/pic".into(),
+            source: ImageSource::Matrix(Box::new(crate::model::MediaRef {
+                full: matrix_sdk::ruma::events::room::MediaSource::Plain(
+                    matrix_sdk::ruma::mxc_uri!("mxc://example.org/pic").to_owned(),
+                ),
+                thumbnail: None,
+            })),
+            name: "photo.jpg".into(),
+            caption: None,
+            dimensions: None,
+            size: None,
+            mime: None,
+            sticker: false,
+        });
+        let pic_items = message_items(&matrix_picture, CONNECTED, &keys());
+        assert!(labels(&pic_items).contains(&"Download original"));
+
+        let mut sticker = matrix_picture.clone();
+        sticker.image.as_mut().unwrap().sticker = true;
+        let sticker_items = message_items(&sticker, CONNECTED, &keys());
+        assert!(labels(&sticker_items).contains(&"Download original"));
 
         let mut with_file = text(false);
         with_file.file = Some(file());
         let items = message_items(&with_file, CONNECTED, &keys());
         assert!(labels(&items).contains(&"Open file"));
-        assert!(labels(&items).contains(&"Save file"));
+        assert!(labels(&items).contains(&"Download original"));
         assert!(!labels(&items).contains(&"Open link"));
 
         let mut voice = text(false);
@@ -1271,7 +1292,7 @@ mod tests {
         let voice_items = message_items(&voice, CONNECTED, &keys());
         let voice_labels = labels(&voice_items);
         assert!(voice_labels.contains(&"Play audio"));
-        assert!(voice_labels.contains(&"Save audio"));
+        assert!(voice_labels.contains(&"Download original"));
 
         let mut video = text(false);
         video.file = Some(Attachment {
@@ -1282,7 +1303,7 @@ mod tests {
         let video_items = message_items(&video, CONNECTED, &keys());
         let video_labels = labels(&video_items);
         assert!(video_labels.contains(&"Play video"));
-        assert!(video_labels.contains(&"Save video"));
+        assert!(video_labels.contains(&"Download original"));
         assert!(!video_labels.contains(&"View picture"));
     }
 

@@ -178,7 +178,8 @@ body {
   user-select: none;
   -webkit-touch-callout: none;
 }
-#term.mr-viewer-open {
+#term.mr-viewer-open,
+#term.mr-page-zoomed {
   touch-action: pinch-zoom;
 }
 /* Browser picture avatars and real pictures over ratzilla's grid tiles (one <canvas> per

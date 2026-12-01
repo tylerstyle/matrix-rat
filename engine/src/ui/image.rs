@@ -496,6 +496,7 @@ pub fn draw_viewer(frame: &mut Frame, app: &mut App, area: Rect) {
     };
     let theme = &app.theme;
     let name = viewer.info.name.clone();
+    let can_download = viewer.info.attachment().is_some();
     let mut title = name.clone();
     if let Some((w, h)) = viewer.original {
         title.push_str(&format!(" · {w}×{h}"));
@@ -505,16 +506,39 @@ pub fn draw_viewer(frame: &mut Frame, app: &mut App, area: Rect) {
     }
     let title = truncate(&title, usize::from(area.width.saturating_sub(6)));
     // The way to the system's viewer is named: in here a picture may be only blocks.
-    let hint = match app
+    let open_key = app
         .keymap
         .label_in(
             crate::keymap::Context::Timeline,
             crate::action::Action::OpenExternal,
         )
-        .filter(|_| crate::action::Action::OpenExternal.available_on(app.platform))
-    {
-        Some(key) => format!(" {key} system viewer · Esc close "),
-        None => " Esc close ".to_owned(),
+        .filter(|_| crate::action::Action::OpenExternal.available_on(app.platform));
+    let save_key = (!app.platform.is_browser() && can_download)
+        .then(|| {
+            app.keymap.label_in(
+                crate::keymap::Context::Timeline,
+                crate::action::Action::Save,
+            )
+        })
+        .flatten();
+    let full_hint = match (save_key, open_key) {
+        (Some(save), Some(open)) => format!(" {save} download · {open} system viewer · Esc close "),
+        (Some(save), None) => format!(" {save} download · Esc close "),
+        (None, Some(open)) => format!(" {open} system viewer · Esc close "),
+        (None, None) => " Esc close ".to_owned(),
+    };
+    let max_hint = usize::from(area.width.saturating_sub(2));
+    let hint = if crate::text::width(&full_hint) <= max_hint {
+        full_hint
+    } else if let (Some(save), Some(open)) = (save_key, open_key) {
+        let short = format!(" {save} save · {open} open · Esc close ");
+        if crate::text::width(&short) <= max_hint {
+            short
+        } else {
+            " Esc close ".to_owned()
+        }
+    } else {
+        " Esc close ".to_owned()
     };
     let hint_width = crate::text::width(&hint);
     let block = Block::bordered()
@@ -554,18 +578,41 @@ pub fn draw_viewer(frame: &mut Frame, app: &mut App, area: Rect) {
         return;
     }
 
+    let show_download = can_download && inner.height >= 3 && inner.width >= 12;
+    let pic_area = if show_download {
+        Rect::new(inner.x, inner.y, inner.width, inner.height - 1)
+    } else {
+        inner
+    };
+    if show_download {
+        let label = if inner.width < 21 {
+            " Download "
+        } else {
+            " Download original "
+        };
+        let btn_w = crate::text::width(label) as u16;
+        let btn_x = inner.x + inner.width.saturating_sub(btn_w) / 2;
+        let btn_rect = Rect::new(btn_x, inner.bottom() - 1, btn_w, 1);
+        frame.render_widget(
+            Line::from(Span::styled(label, app.theme.style(Role::Pill))),
+            btn_rect,
+        );
+        app.hits
+            .add(btn_rect, HitId::Do(crate::action::Action::Save));
+    }
+
     let covered = app.modal.is_some() || app.help_open;
     let font = app.images.graphics.font;
     let size = app
         .images
         .viewer_pixels()
-        .map(|pixels| fit_cells(pixels, font, (inner.width, inner.height)))
+        .map(|pixels| fit_cells(pixels, font, (pic_area.width, pic_area.height)))
         .unwrap_or((1, 1));
     let rect = Rect::new(
-        inner.x + (inner.width - size.0.min(inner.width)) / 2,
-        inner.y + (inner.height - size.1.min(inner.height)) / 2,
-        size.0.min(inner.width),
-        size.1.min(inner.height),
+        pic_area.x + (pic_area.width - size.0.min(pic_area.width)) / 2,
+        pic_area.y + (pic_area.height - size.1.min(pic_area.height)) / 2,
+        size.0.min(pic_area.width),
+        size.1.min(pic_area.height),
     );
     if app.images.place_viewer_picture(rect, covered) {
         let guard = clear_browser_cells(
@@ -604,12 +651,17 @@ pub fn draw_viewer(frame: &mut Frame, app: &mut App, area: Rect) {
         } else {
             text
         };
-        let text = truncate(&text, usize::from(inner.width));
+        let text = truncate(&text, usize::from(pic_area.width));
         let line =
             Line::from(Span::styled(text, app.theme.style(role))).alignment(Alignment::Center);
         frame.render_widget(
             line,
-            Rect::new(inner.x, inner.y + inner.height / 2, inner.width, 1),
+            Rect::new(
+                pic_area.x,
+                pic_area.y + pic_area.height / 2,
+                pic_area.width,
+                1,
+            ),
         );
     }
 }
@@ -1705,5 +1757,121 @@ mod tests {
             "picture overlapping corner pill at bottom-right must be suppressed without RGBA"
         );
         assert!(app.take_os_requests().is_empty());
+    }
+
+    #[test]
+    fn viewer_download_original_pill_renders_clicks_and_omits_for_demo() {
+        use crate::action::Action;
+        use crate::files::SaveTo;
+        use crate::input::{InputEvent, MouseButton, MouseEvent, MouseEventKind};
+        use crate::matrix::{MatrixCmd, MatrixHandle};
+        use crate::model::{ImageInfo, ImageSource};
+        use crate::platform::Platform;
+
+        let click = |app: &mut App, x: u16, y: u16| {
+            app.on_event(InputEvent::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: x,
+                row: y,
+                modifiers: crate::input::KeyModifiers::NONE,
+            }));
+        };
+
+        // 1. Matrix picture renders " Download original " at 36, 40, and 80 cols,
+        //    never overlaps picture canvas, triggers SaveTo::Download on Browser and
+        //    SaveTo::Dir on Terminal while keeping viewer_open(), and backdrop closes it.
+        for platform in [Platform::Browser, Platform::Terminal] {
+            for cols in [36u16, 40, 80] {
+                let mut app = App::demo();
+                app.set_platform(platform);
+                let (handle, mut commands) = MatrixHandle::for_test();
+                app.connect_for_test(handle);
+                app.set_browser_metrics(9.0, 18.0, 1.0, (f64::from(cols) * 9.0, 540.0));
+                let info = remote_image("mxc://example.org/dl-viewer", Some((800, 600)));
+                app.images.open_viewer(&info);
+                let _ = app.images.take_requests();
+
+                let mut terminal = Terminal::new(TestBackend::new(cols, 24)).unwrap();
+                terminal
+                    .draw(|frame| crate::ui::draw(frame, &mut app))
+                    .unwrap();
+                let screen = format!("{}", terminal.backend());
+                assert!(
+                    screen.contains("Download original"),
+                    "{platform:?} at {cols} cols:\n{screen}"
+                );
+                if platform.is_browser() {
+                    assert!(screen.contains("Esc close"), "{screen}");
+                    assert!(!screen.contains("s download"), "{screen}");
+                } else if cols >= 44 {
+                    assert!(screen.contains("s download"), "{screen}");
+                    assert!(screen.contains("system viewer"), "{screen}");
+                } else {
+                    assert!(screen.contains("Esc close"), "{screen}");
+                    assert!(screen.contains("s save · O open"), "{screen}");
+                }
+
+                let btn = app
+                    .hits
+                    .rect_of(HitId::Do(Action::Save))
+                    .expect("Download original hit rect");
+                click(&mut app, btn.x + 1, btn.y);
+                assert!(app.viewer_open(), "clicking pill must keep viewer open");
+                let sent: Vec<MatrixCmd> =
+                    std::iter::from_fn(|| commands.try_recv().ok()).collect();
+                let save = sent
+                    .iter()
+                    .find_map(|c| match c {
+                        MatrixCmd::SaveFile { to, open, .. } => Some((to, *open)),
+                        _ => None,
+                    })
+                    .expect("MatrixCmd::SaveFile sent");
+                assert!(!save.1);
+                match platform {
+                    Platform::Browser => assert!(matches!(save.0, SaveTo::Download)),
+                    Platform::Terminal => assert!(matches!(save.0, SaveTo::Dir(_))),
+                }
+
+                // Clicking backdrop outside the pill closes the viewer.
+                click(&mut app, 2, 2);
+                assert!(!app.viewer_open());
+            }
+        }
+
+        // 2. Demo picture omits the "Download original" pill.
+        let mut demo_app = App::demo();
+        demo_app.set_platform(Platform::Browser);
+        demo_app.images.open_viewer(&ImageInfo {
+            key: crate::model::DEMO_IMAGE.into(),
+            source: ImageSource::Demo,
+            name: "palette.png".into(),
+            caption: None,
+            dimensions: Some((160, 100)),
+            size: None,
+            mime: None,
+            sticker: false,
+        });
+        let mut terminal = Terminal::new(TestBackend::new(40, 24)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut demo_app))
+            .unwrap();
+        let screen = format!("{}", terminal.backend());
+        assert!(!screen.contains("Download original"), "{screen}");
+        assert!(demo_app.hits.rect_of(HitId::Do(Action::Save)).is_none());
+
+        // 3. Narrow inner width (< 21, >= 12) falls back to " Download ".
+        let mut narrow = App::demo();
+        narrow.set_platform(Platform::Browser);
+        narrow
+            .images
+            .open_viewer(&remote_image("mxc://example.org/narrow", Some((100, 100))));
+        let mut terminal = Terminal::new(TestBackend::new(20, 12)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut narrow))
+            .unwrap();
+        let screen = format!("{}", terminal.backend());
+        assert!(screen.contains("Download"), "{screen}");
+        assert!(!screen.contains("Download original"), "{screen}");
+        assert!(narrow.hits.rect_of(HitId::Do(Action::Save)).is_some());
     }
 }
