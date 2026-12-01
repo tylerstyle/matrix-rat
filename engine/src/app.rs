@@ -1111,8 +1111,8 @@ impl App {
     fn open_call(&mut self) {
         let room_id = self
             .ringing_call
-            .as_ref()
-            .map(|ring| ring.room_id.clone())
+            .take()
+            .map(|ring| ring.room_id)
             .or_else(|| {
                 self.room()
                     .filter(|room| !room.is_pending() && room.call_participants > 0)
@@ -5184,6 +5184,11 @@ impl App {
                         highlight: true,
                         thread: None,
                     });
+                } else if self.chat_closed {
+                    self.show_toast(format!(
+                        "Incoming call from {} in {}",
+                        ring.caller, ring.room_name
+                    ));
                 }
             }
             MatrixEvent::CallStoppedRinging { room_id, event_id } => {
@@ -12941,6 +12946,26 @@ mod tests {
             event_id: "$ring2:example.org".into(),
         });
         assert!(app.ringing_call.is_none());
+
+        // Focused with chat closed (room list on phone) shows a toast; OpenCall stops ringing.
+        app.chat_closed = true;
+        app.on_matrix(MatrixEvent::CallRinging(crate::matrix::RingingCall {
+            room_id: "!b:example.org".into(),
+            room_name: "Beta".into(),
+            caller: "Dave".into(),
+            event_id: "$ring2b:example.org".into(),
+        }));
+        assert_eq!(
+            app.toast.as_ref().map(|(t, _)| t.as_str()),
+            Some("Incoming call from Dave in Beta")
+        );
+        app.perform(Action::OpenCall);
+        assert!(app.ringing_call.is_none());
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(MatrixCmd::OpenCallLink { ref room_id }) if room_id == "!b:example.org"
+        ));
+        app.chat_closed = false;
 
         // Logout / account reset also clears ringing_call.
         app.on_matrix(MatrixEvent::CallRinging(crate::matrix::RingingCall {

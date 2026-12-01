@@ -185,10 +185,17 @@ impl Calls {
                     let decline_event_id = event_id.clone();
                     let decline_target = orig.event_id.clone();
                     let decline_slot = active_decline.clone();
+                    let own_user_id = client.user_id().map(ToOwned::to_owned);
                     let task = rt::spawn(async move {
                         loop {
                             match declines.recv().await {
-                                Ok(_decliner) => {
+                                Ok(decliner) => {
+                                    // Only our own decline (e.g. from another device) stops
+                                    // this device's ring; another member declining in a group
+                                    // room must not dismiss our banner.
+                                    if own_user_id.as_deref() != Some(decliner.as_ref()) {
+                                        continue;
+                                    }
                                     let _ = decline_events.send(MatrixEvent::CallStoppedRinging {
                                         room_id: decline_room_id,
                                         event_id: decline_event_id,
@@ -201,9 +208,16 @@ impl Calls {
                                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                             }
                         }
-                        let mut slot = lock(&decline_slot);
-                        if slot.as_ref().is_some_and(|w| w.event_id == decline_target) {
-                            drop(slot.take());
+                        let finished = {
+                            let mut slot = lock(&decline_slot);
+                            if slot.as_ref().is_some_and(|w| w.event_id == decline_target) {
+                                slot.take()
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(watch) = finished {
+                            drop(watch.guard);
                         }
                     });
                     let previous = lock(&active_decline).replace(ActiveDeclineWatch {
@@ -241,12 +255,15 @@ impl Calls {
             });
             return;
         };
-        {
+        let stale = {
             let mut slot = lock(&self.active_decline);
             if slot.as_ref().is_some_and(|w| w.event_id == eid) {
-                drop_decline_watch(slot.take());
+                slot.take()
+            } else {
+                None
             }
-        }
+        };
+        drop_decline_watch(stale);
         let Some(room) = self
             .client
             .get_room(&rid)
