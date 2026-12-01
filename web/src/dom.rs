@@ -313,6 +313,7 @@ pub(crate) fn visual_viewport_metrics(viewport: &VisualViewport) -> VisualViewpo
 /// Pins `body` to the visual viewport via CSS custom properties on `:root`, or removes
 /// them while pinch-zoomed so `body` keeps its full layout size (docs/WEB-PHASE-2.md §3).
 pub(crate) fn apply_viewport_pin(pin: Option<ViewportPin>) {
+    set_page_zoomed(is_page_zoomed());
     let Some(root) = document()
         .and_then(|document| document.document_element())
         .and_then(|element| element.dyn_into::<HtmlElement>().ok())
@@ -466,6 +467,30 @@ pub(crate) fn set_viewer_open(open: bool) {
         let _ = classes.add_1("mr-viewer-open");
     } else {
         let _ = classes.remove_1("mr-viewer-open");
+    }
+}
+
+/// Whether the browser's visual viewport is currently pinch-zoomed in past `1.0`.
+pub(crate) fn is_page_zoomed() -> bool {
+    window()
+        .and_then(|w| w.visual_viewport())
+        .is_some_and(|vv| {
+            let scale = vv.scale();
+            scale.is_finite() && scale > 1.0 + viewport::ZOOM_EPSILON
+        })
+}
+
+/// Toggles the `.mr-page-zoomed` class on `#term` so closing the viewer while zoomed
+/// keeps native `touch-action: pinch-zoom` active until the user zooms back out.
+pub(crate) fn set_page_zoomed(zoomed: bool) {
+    let Some(term) = element("term") else {
+        return;
+    };
+    let classes = term.class_list();
+    if zoomed {
+        let _ = classes.add_1("mr-page-zoomed");
+    } else {
+        let _ = classes.remove_1("mr-page-zoomed");
     }
 }
 

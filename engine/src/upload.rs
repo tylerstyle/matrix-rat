@@ -457,6 +457,7 @@ const BY_EXTENSION: &[(&str, &str)] = &[
     ("gif", "image/gif"),
     ("gz", "application/gzip"),
     ("heic", "image/heic"),
+    ("heif", "image/heif"),
     ("htm", "text/html"),
     ("html", "text/html"),
     ("ics", "text/calendar"),

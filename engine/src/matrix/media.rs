@@ -2407,4 +2407,181 @@ mod tests {
         let _ = own_room.leave().await;
         let _ = std::fs::remove_dir_all(root);
     }
+
+    /// Sends an encrypted picture (`m.image`, `MediaSource::Encrypted`) into an encrypted
+    /// room and verifies `MatrixCmd::SaveFile` decrypts and returns the exact original
+    /// bytes both for `SaveTo::Download` (`Saved::Bytes`) and `SaveTo::Dir` (`Saved::Path`).
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs a local homeserver"]
+    async fn encrypted_picture_is_saved_as_exact_original_bytes_and_file() {
+        use std::panic::AssertUnwindSafe;
+
+        use futures::FutureExt;
+
+        use super::super::MatrixCmd;
+        use super::super::manage::tests::{ServerWorker, test_server_and_accounts};
+        use super::super::manage::{ManageCmd, ManageEvent};
+        use crate::model::ImageSource;
+
+        let (hs, alice_user, alice_pass, _, _) = test_server_and_accounts();
+        let mut alice = ServerWorker::login("enc-pic-dl", &hs, &alice_user, &alice_pass).await;
+        let mut cleanup_rooms = Vec::new();
+        let dl_dir =
+            std::env::temp_dir().join(format!("matrix-rat-enc-pic-dl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dl_dir);
+        std::fs::create_dir_all(&dl_dir).unwrap();
+
+        let outcome = AssertUnwindSafe(async {
+            let tag = std::process::id();
+            alice.manage(ManageCmd::Create {
+                request: 1,
+                name: format!("matrix-rat enc-pic {tag}"),
+                topic: None,
+                alias: None,
+                encrypted: true,
+            });
+            let room_id = tokio::time::timeout(Duration::from_secs(60), async {
+                loop {
+                    match alice.events.recv().await.expect("worker stopped") {
+                        MatrixEvent::LoginFailed(err)
+                        | MatrixEvent::Error(err)
+                        | MatrixEvent::ActionFailed(err) => panic!("{err}"),
+                        MatrixEvent::Manage(ManageEvent::Opened { request: 1, result }) => {
+                            break result.expect("create encrypted room failed");
+                        }
+                        _ => {}
+                    }
+                }
+            })
+            .await
+            .expect("timed out creating encrypted room");
+            cleanup_rooms.push(room_id.clone());
+
+            alice.handle.send(MatrixCmd::OpenRoom {
+                room_id: room_id.clone(),
+                generation: 1,
+            });
+
+            let mut png = Vec::new();
+            crate::images::demo_picture(96, 64)
+                .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+                .unwrap();
+            let file_name = format!("enc-original-{tag}.png");
+            alice.handle.send(MatrixCmd::SendFiles {
+                send: 1,
+                room_id: room_id.clone(),
+                files: vec![
+                    crate::files::Source::Bytes {
+                        name: file_name.clone(),
+                        mime: "image/png".to_owned(),
+                        data: png.clone().into(),
+                    }
+                    .into(),
+                ],
+                caption: None,
+                reply_to: None,
+            });
+
+            let attachment = tokio::time::timeout(Duration::from_secs(60), async {
+                loop {
+                    match alice.events.recv().await.expect("worker stopped") {
+                        MatrixEvent::LoginFailed(err)
+                        | MatrixEvent::Error(err)
+                        | MatrixEvent::ActionFailed(err) => panic!("{err}"),
+                        MatrixEvent::Timeline {
+                            room_id: rid,
+                            messages,
+                            ..
+                        } if rid == room_id => {
+                            if let Some(info) = messages.iter().find_map(|m| {
+                                m.event_id()?;
+                                m.image.as_ref().filter(|img| img.name == file_name)
+                            }) {
+                                assert!(
+                                    matches!(
+                                        &info.source,
+                                        ImageSource::Matrix(src)
+                                            if matches!(src.full, MediaSource::Encrypted(_))
+                                    ),
+                                    "expected encrypted MediaSource, got {:?}",
+                                    info.source
+                                );
+                                let att = info.attachment().expect("encrypted image attachment");
+                                assert!(matches!(*att.source, MediaSource::Encrypted(_)));
+                                break att;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            })
+            .await
+            .expect("timed out waiting for encrypted picture in timeline");
+
+            // 1. SaveTo::Download -> Saved::Bytes with exact original bytes, name, safe image MIME.
+            alice.handle.send(MatrixCmd::SaveFile {
+                file: attachment.clone(),
+                to: SaveTo::Download,
+                open: false,
+            });
+            let downloaded = tokio::time::timeout(Duration::from_secs(60), async {
+                loop {
+                    match alice.events.recv().await.expect("worker stopped") {
+                        MatrixEvent::LoginFailed(err)
+                        | MatrixEvent::Error(err)
+                        | MatrixEvent::ActionFailed(err) => panic!("{err}"),
+                        MatrixEvent::FileSaved { open, result, .. } => {
+                            assert!(!open);
+                            break result.expect("SaveTo::Download failed");
+                        }
+                        _ => {}
+                    }
+                }
+            })
+            .await
+            .expect("timed out waiting for SaveTo::Download");
+            let Saved::Bytes { name, mime, data } = downloaded else {
+                panic!("expected Saved::Bytes, got {downloaded:?}");
+            };
+            assert_eq!(name, file_name);
+            assert_eq!(mime, "image/png");
+            assert_eq!(data, png);
+
+            // 2. SaveTo::Dir -> Saved::Path with exact original bytes on disk.
+            alice.handle.send(MatrixCmd::SaveFile {
+                file: attachment,
+                to: SaveTo::Dir(dl_dir.clone()),
+                open: false,
+            });
+            let written = tokio::time::timeout(Duration::from_secs(60), async {
+                loop {
+                    match alice.events.recv().await.expect("worker stopped") {
+                        MatrixEvent::LoginFailed(err)
+                        | MatrixEvent::Error(err)
+                        | MatrixEvent::ActionFailed(err) => panic!("{err}"),
+                        MatrixEvent::FileSaved { open, result, .. } => {
+                            assert!(!open);
+                            break result.expect("SaveTo::Dir failed");
+                        }
+                        _ => {}
+                    }
+                }
+            })
+            .await
+            .expect("timed out waiting for SaveTo::Dir");
+            let Saved::Path(path) = written else {
+                panic!("expected Saved::Path, got {written:?}");
+            };
+            assert!(path.starts_with(&dl_dir), "{}", path.display());
+            assert_eq!(std::fs::read(&path).unwrap(), png);
+        })
+        .catch_unwind()
+        .await;
+
+        let _ = std::fs::remove_dir_all(&dl_dir);
+        alice.cleanup(&cleanup_rooms).await;
+        if let Err(payload) = outcome {
+            std::panic::resume_unwind(payload);
+        }
+    }
 }

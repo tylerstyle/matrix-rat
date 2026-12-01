@@ -1798,7 +1798,6 @@ fn action_meta<'a>(
         | Action::SpaceNext
         | Action::SpacePrev
         | Action::SpaceInfo
-        | Action::Save
         | Action::Verify(_)
         | Action::CloseThread
         | Action::OpenPalette
@@ -1831,6 +1830,10 @@ fn action_meta<'a>(
         | Action::ArchiveRoom
         | Action::CatchUp
         | Action::ApplyUpdate => (Cow::Borrowed(description), &[]),
+        Action::Save => (
+            Cow::Borrowed(description),
+            &["download original", "download", "save original"],
+        ),
         Action::OpenCall => (
             Cow::Borrowed("Open call in browser"),
             &["call", "join call", "voice", "video", "matrix.to"],

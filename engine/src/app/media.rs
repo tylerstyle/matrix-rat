@@ -102,7 +102,7 @@ impl App {
         if self.platform.is_browser()
             && self.messages().get(index).is_some_and(Message::is_playable)
         {
-            self.show_toast("Playing comes in a later version; Save downloads it");
+            self.show_toast("Playing comes in a later version; use Download original");
             return;
         }
         let sound = self.messages().get(index).is_some_and(|m| m.is_sound());

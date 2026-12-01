@@ -966,7 +966,7 @@ fn browser_hides_note_and_voice_play_targets_and_shows_play_media_note() {
     click(&mut web, play_rect.x, play_rect.y);
     assert_eq!(
         web.toast.as_ref().map(|(t, _)| t.as_str()),
-        Some("Playing comes in a later version; Save downloads it")
+        Some("Playing comes in a later version; use Download original")
     );
 
     // --- NoteButton (transcribe / translate) drawn on Terminal, absent on Browser ---
