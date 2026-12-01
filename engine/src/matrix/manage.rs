@@ -758,6 +758,26 @@ impl RoomRetention {
     }
 }
 
+/// Summary of one stable `m.room.image_pack` state event defined in a room.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct RoomImagePackInfo {
+    pub state_key: String,
+    pub name: String,
+    pub emojis: usize,
+    pub stickers: usize,
+    pub is_enabled_globally: bool,
+}
+
+impl std::fmt::Debug for RoomImagePackInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RoomImagePackInfo")
+            .field("emojis", &self.emojis)
+            .field("stickers", &self.stickers)
+            .field("is_enabled_globally", &self.is_enabled_globally)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Everything the room info view shows. All text is safe to put on the screen.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct RoomDetails {
@@ -808,6 +828,8 @@ pub struct RoomDetails {
     pub in_spaces: Vec<String>,
     /// Effective message retention limits, if set and supported by the server.
     pub retention: Option<RoomRetention>,
+    /// Stable `m.room.image_pack` state events defined directly in this room/space.
+    pub image_packs: Vec<RoomImagePackInfo>,
     /// For a space: the rooms in it. `None` for every other room.
     pub space: Option<SpaceDetails>,
 }
@@ -817,11 +839,12 @@ impl std::fmt::Debug for RoomDetails {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "RoomDetails({} members, {} knocks, {} local_aliases, {} spaces, retention: {:?}, avatar: {}, loading: {}, space: {:?})",
+            "RoomDetails({} members, {} knocks, {} local_aliases, {} spaces, {} image_packs, retention: {:?}, avatar: {}, loading: {}, space: {:?})",
             self.members.len(),
             self.knock_requests.len(),
             self.local_aliases.len(),
             self.in_spaces.len(),
+            self.image_packs.len(),
             self.retention,
             self.avatar_url.is_some(),
             self.members_loading,
@@ -2836,6 +2859,12 @@ async fn watch(
         if joined {
             current.in_spaces =
                 joined_ancestor_space_names(&client, &space_service, room.room_id(), &left).await;
+            current.image_packs = rt::timeout(
+                Duration::from_secs(5),
+                super::emotes::room_stable_packs(&room),
+            )
+            .await
+            .unwrap_or_default();
         }
         current.retention = retention;
         if joined && room.is_space() {

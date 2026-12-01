@@ -536,6 +536,7 @@ impl App {
                 | MatrixCmd::Send { .. }
                 | MatrixCmd::SendPoll { .. }
                 | MatrixCmd::EnsureEmotePacks { .. }
+                | MatrixCmd::SetImagePackEnabledGlobally { .. }
                 | MatrixCmd::SendSticker { .. }
                 | MatrixCmd::Pin { .. }
                 | MatrixCmd::FetchPinned { .. }

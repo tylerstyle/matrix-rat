@@ -813,6 +813,7 @@ fn the_sticker_picker() {
                     sticker("sad", "</div> &lt;sad&gt;", "<b>pack</b>"),
                     sticker("happy", "<!-- happy -->", "<?pack?>"),
                 ],
+                ..EmotePack::default()
             }],
         },
     });

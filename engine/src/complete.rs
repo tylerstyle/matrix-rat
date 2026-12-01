@@ -1749,6 +1749,7 @@ mod tests {
                     })
                     .collect(),
                 stickers: Vec::new(),
+                ..EmotePack::default()
             }],
         }
     }

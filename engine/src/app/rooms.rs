@@ -1217,8 +1217,14 @@ impl App {
                 info.reveal = false;
             }
             KeyCode::End => info.step(isize::MAX / 2),
-            KeyCode::Left | KeyCode::Right if row == Some(InfoRow::Notify) && plain && !blind => {
-                self.info_activate(InfoRow::Notify, if code == KeyCode::Left { -1 } else { 1 });
+            KeyCode::Left | KeyCode::Right
+                if matches!(row, Some(InfoRow::Notify | InfoRow::ImagePack(_)))
+                    && plain
+                    && !blind =>
+            {
+                if let Some(row) = row {
+                    self.info_activate(row, if code == KeyCode::Left { -1 } else { 1 });
+                }
             }
             KeyCode::Left if row == Some(InfoRow::SettingsToggle) && plain && !blind => {
                 if info.settings_open {
@@ -1240,7 +1246,11 @@ impl App {
             KeyCode::Char(' ')
                 if matches!(
                     row,
-                    Some(InfoRow::SettingsToggle | InfoRow::Setting(RoomSetting::Direct))
+                    Some(
+                        InfoRow::SettingsToggle
+                            | InfoRow::Setting(RoomSetting::Direct)
+                            | InfoRow::ImagePack(_)
+                    )
                 ) && plain
                     && info.filter.is_empty() =>
             {
@@ -1289,7 +1299,10 @@ impl App {
             _ => {
                 let keys = EditKeys {
                     arrows: blind
-                        || (row != Some(InfoRow::Notify) && row != Some(InfoRow::SettingsToggle)),
+                        || !matches!(
+                            row,
+                            Some(InfoRow::Notify | InfoRow::SettingsToggle | InfoRow::ImagePack(_))
+                        ),
                     home_end: false,
                     delete: blind
                         || !matches!(
@@ -1607,6 +1620,7 @@ impl App {
                         | InfoRow::KnockRequest(_)
                         | InfoRow::AddChild
                         | InfoRow::Child(_)
+                        | InfoRow::ImagePack(_)
                         | InfoRow::SettingsToggle
                         | InfoRow::Setting(_)
                         | InfoRow::Member(_) => crate::text::sanitize_line(&details.topic),
@@ -1651,6 +1665,24 @@ impl App {
             }
             InfoRow::AddChild => return self.add_child_from_info(),
             InfoRow::Child(_) => return self.open_child(row),
+            InfoRow::ImagePack(idx) => {
+                let Some(pack) = info
+                    .details
+                    .as_mut()
+                    .and_then(|d| d.image_packs.get_mut(idx))
+                else {
+                    return;
+                };
+                let next = !pack.is_enabled_globally;
+                pack.is_enabled_globally = next;
+                let state_key = pack.state_key.clone();
+                self.send_matrix(MatrixCmd::SetImagePackEnabledGlobally {
+                    room_id,
+                    state_key,
+                    enabled: next,
+                });
+                return;
+            }
             InfoRow::SettingsToggle => {
                 info.settings_open = !info.settings_open;
                 info.reveal = true;
@@ -2110,6 +2142,7 @@ impl App {
             | InfoRow::KnockRequest(_)
             | InfoRow::AddChild
             | InfoRow::Child(_)
+            | InfoRow::ImagePack(_)
             | InfoRow::SettingsToggle
             | InfoRow::Setting(_)
             | InfoRow::Member(_) => crate::text::sanitize_line(&details.topic) == text,
@@ -3517,6 +3550,7 @@ pub(super) fn room_text_change(
         | InfoRow::KnockRequest(_)
         | InfoRow::AddChild
         | InfoRow::Child(_)
+        | InfoRow::ImagePack(_)
         | InfoRow::SettingsToggle
         | InfoRow::Setting(_)
         | InfoRow::Member(_) => Ok((

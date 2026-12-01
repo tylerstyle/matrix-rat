@@ -359,6 +359,9 @@ pub struct EmojiPicker {
     pub query: LineEdit,
     /// The custom emoji of the image packs, as they were when it was opened or since.
     pub custom: Vec<CustomEmoji>,
+    /// Parallel to `custom`: `(room_id, state_key, is_enabled_globally)` for custom emoji
+    /// from stable `m.room.image_pack` packs, or `None` for legacy/personal packs.
+    custom_targets: Vec<Option<(String, String, bool)>>,
     pub results: Vec<Pick>,
     pub selected: usize,
     /// First visible row of the grid.
@@ -397,6 +400,7 @@ impl Default for EmojiPicker {
             react_to: None,
             query: LineEdit::new(),
             custom: Vec::new(),
+            custom_targets: Vec::new(),
             results: emoji::search("").into_iter().map(Pick::Unicode).collect(),
             selected: 0,
             scroll: 0,
@@ -423,13 +427,18 @@ impl EmojiPicker {
     /// Packs that arrive while the picker is open leave the selection on the emoji it
     /// was on where that one is still offered, and the view where it was.
     pub fn set_custom(&mut self, catalog: &EmoteCatalog) {
-        let custom: Vec<CustomEmoji> = catalog.emojis().cloned().collect();
+        let items = catalog.emojis_with_targets();
+        let custom: Vec<CustomEmoji> = items.iter().map(|(e, _)| (*e).clone()).collect();
+        let custom_targets: Vec<Option<(String, String, bool)>> =
+            items.into_iter().map(|(_, t)| t).collect();
         if custom == self.custom {
+            self.custom_targets = custom_targets;
             return;
         }
         let chosen = self.selected().and_then(|pick| self.chosen(pick));
         let (selected, scroll, goal) = (self.selected, self.scroll, self.goal);
         self.custom = custom;
+        self.custom_targets = custom_targets;
         self.refilter();
         let found = chosen.and_then(|chosen| {
             self.results
@@ -441,6 +450,24 @@ impl EmojiPicker {
         self.scroll = scroll;
         self.goal = goal;
         self.reveal = true;
+    }
+
+    /// The `(room_id, state_key, is_enabled_globally)` of the selected custom emoji's stable
+    /// `m.room.image_pack` pack, or `None` when a Unicode or legacy/personal emoji is selected.
+    pub fn selected_global_target(&self) -> Option<(&str, &str, bool)> {
+        let Pick::Custom(at) = self.selected()? else {
+            return None;
+        };
+        let (room_id, state_key, enabled) = self.custom_targets.get(at)?.as_ref()?;
+        Some((room_id.as_str(), state_key.as_str(), *enabled))
+    }
+
+    pub fn set_global_enabled(&mut self, room_id: &str, state_key: &str, enabled: bool) {
+        for target in self.custom_targets.iter_mut().flatten() {
+            if target.0 == room_id && target.1 == state_key {
+                target.2 = enabled;
+            }
+        }
     }
 
     /// A result as what it is rather than where: for finding it again among new
@@ -2041,6 +2068,9 @@ pub struct StickerPicker {
     pub room_id: String,
     pub filter: LineEdit,
     pub all: Vec<StickerItem>,
+    /// Parallel to `all`: `(room_id, state_key, is_enabled_globally)` for stickers from
+    /// stable `m.room.image_pack` packs, or `None` for legacy/personal packs.
+    pack_targets: Vec<Option<(String, String, bool)>>,
     /// Indices into `all` that match the filter.
     pub filtered: Vec<usize>,
     pub selected: usize,
@@ -2070,6 +2100,7 @@ impl StickerPicker {
             room_id,
             filter: LineEdit::new().with_max_bytes(256),
             all: Vec::new(),
+            pack_targets: Vec::new(),
             filtered: Vec::new(),
             selected: 0,
             scroll: 0,
@@ -2085,9 +2116,27 @@ impl StickerPicker {
     /// Takes newly arrived packs, keeping the selected sticker where it still exists.
     pub fn set_catalog(&mut self, catalog: &EmoteCatalog, loading: bool) {
         let keep = self.selected_sticker().map(|s| s.url.clone());
-        self.all = catalog.stickers().into_iter().cloned().collect();
+        let items = catalog.stickers_with_targets();
+        self.all = items.iter().map(|(s, _)| (*s).clone()).collect();
+        self.pack_targets = items.into_iter().map(|(_, t)| t).collect();
         self.loading = loading;
         self.refilter_keeping(keep.as_deref());
+    }
+
+    /// The `(room_id, state_key, is_enabled_globally)` of the selected sticker's stable
+    /// `m.room.image_pack` pack, or `None` for legacy/personal packs or no selection.
+    pub fn selected_global_target(&self) -> Option<(&str, &str, bool)> {
+        let all_idx = *self.filtered.get(self.selected)?;
+        let (room_id, state_key, enabled) = self.pack_targets.get(all_idx)?.as_ref()?;
+        Some((room_id.as_str(), state_key.as_str(), *enabled))
+    }
+
+    pub fn set_global_enabled(&mut self, room_id: &str, state_key: &str, enabled: bool) {
+        for target in self.pack_targets.iter_mut().flatten() {
+            if target.0 == room_id && target.1 == state_key {
+                target.2 = enabled;
+            }
+        }
     }
 
     pub fn refilter(&mut self) {
@@ -2566,6 +2615,7 @@ mod tests {
                     size: None,
                     mime: None,
                 }],
+                ..crate::matrix::EmotePack::default()
             }],
         };
         let stickers =
@@ -2698,6 +2748,7 @@ mod tests {
                     .map(emoji)
                     .to_vec(),
                 stickers: Vec::new(),
+                ..crate::matrix::EmotePack::default()
             }],
         };
         let mut picker = EmojiPicker::for_reaction(0, "$m".into());
@@ -2771,6 +2822,7 @@ mod tests {
             name: "Blobs".into(),
             emojis: codes.iter().map(|code| emoji(code)).collect(),
             stickers: Vec::new(),
+            ..crate::matrix::EmotePack::default()
         };
         // For the draft, where custom emoji come first: scrolled down to an emoji.
         let mut picker = EmojiPicker::default();
@@ -2818,6 +2870,7 @@ mod tests {
                     .map(emoji)
                     .to_vec(),
                 stickers: Vec::new(),
+                ..crate::matrix::EmotePack::default()
             }],
         };
         // Row 0: ten quick reactions; rows 1 and 2: three custom emoji and one; then

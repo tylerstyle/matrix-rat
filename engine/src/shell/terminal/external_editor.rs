@@ -116,6 +116,7 @@ fn snapshot_of(event: &MatrixEvent) -> Option<Snapshot<'_>> {
         | MatrixEvent::DirectoryResults(_)
         | MatrixEvent::DirectoryError { .. }
         | MatrixEvent::EmotePacks { .. }
+        | MatrixEvent::ImagePackGlobalResult { .. }
         | MatrixEvent::Threads(_)
         | MatrixEvent::ThreadsFailed { .. }
         | MatrixEvent::DoctorStoreSizes { .. }

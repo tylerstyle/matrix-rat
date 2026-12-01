@@ -4457,6 +4457,7 @@ impl App {
                         let selected = picker.selected;
                         self.pick_emoji(selected);
                     }
+                    KeyCode::Tab if plain => self.toggle_selected_emoji_pack_global(),
                     KeyCode::Left if plain => picker.step(-1),
                     KeyCode::Right if plain => picker.step(1),
                     KeyCode::Up => picker.step_rows(-1),
@@ -4889,6 +4890,13 @@ impl App {
             MatrixEvent::IgnoredUsers(users) => self.on_ignored_users_list(users),
             MatrixEvent::EmotePacks { .. } if self.logged_out => {}
             MatrixEvent::EmotePacks { room_id, catalog } => self.on_emote_packs(room_id, catalog),
+            MatrixEvent::ImagePackGlobalResult { .. } if self.logged_out => {}
+            MatrixEvent::ImagePackGlobalResult {
+                room_id,
+                state_key,
+                enabled,
+                result,
+            } => self.on_image_pack_global_result(&room_id, &state_key, enabled, result),
             MatrixEvent::Threads(page) => self.on_threads(page),
             MatrixEvent::ThreadsFailed {
                 room_id,
@@ -5891,6 +5899,7 @@ impl App {
                     // The label of a field: the field is focused, its caret stays.
                     Some(HitId::InputLabel(target)) => self.click_input(target, None),
                     Some(HitId::Emoji(index)) => self.pick_emoji(index),
+                    Some(HitId::EmojiPackGlobal) => self.toggle_selected_emoji_pack_global(),
                     Some(HitId::Setting(index, delta)) => {
                         if let Some(Modal::Settings(menu)) = &mut self.modal
                             && let Some(setting) = Setting::ALL.get(index).copied()
@@ -6063,6 +6072,7 @@ impl App {
                     Some(HitId::PollVoteBtn(true)) => self.submit_poll_vote(),
                     Some(HitId::PollVoteBtn(false)) => self.modal = None,
                     Some(HitId::StickerRow(index)) => self.send_sticker_at(index),
+                    Some(HitId::StickerPackGlobal) => self.toggle_selected_sticker_pack_global(),
                     Some(HitId::DetailsFlip) => self.flip_details(),
                     Some(HitId::DetailsCopy) => self.copy_details(),
                     Some(HitId::DoctorCopy) => self.copy_doctor(),

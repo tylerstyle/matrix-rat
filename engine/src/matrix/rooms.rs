@@ -1717,6 +1717,7 @@ impl Timelines {
             | MatrixCmd::DirectoryNextPage { .. }
             | MatrixCmd::CancelDirectorySearch
             | MatrixCmd::EnsureEmotePacks { .. }
+            | MatrixCmd::SetImagePackEnabledGlobally { .. }
             | MatrixCmd::FetchUserProfile { .. }
             | MatrixCmd::SetOwnDisplayName { .. }
             | MatrixCmd::SetOwnAvatar { .. }

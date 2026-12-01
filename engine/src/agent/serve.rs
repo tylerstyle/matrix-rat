@@ -579,6 +579,7 @@ impl Hub {
             | MatrixEvent::DirectoryResults(_)
             | MatrixEvent::DirectoryError { .. }
             | MatrixEvent::EmotePacks { .. }
+            | MatrixEvent::ImagePackGlobalResult { .. }
             | MatrixEvent::Threads(_)
             | MatrixEvent::ThreadsFailed { .. }
             | MatrixEvent::DoctorStoreSizes { .. }

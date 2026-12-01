@@ -1639,6 +1639,8 @@ fn renumber_hit(id: HitId, to: usize) -> HitId {
         | HitId::PollVoteAnswer(_)
         | HitId::PollVoteBtn(_)
         | HitId::StickerRow(_)
+        | HitId::StickerPackGlobal
+        | HitId::EmojiPackGlobal
         | HitId::DetailsFlip
         | HitId::DetailsCopy
         | HitId::DoctorCopy
@@ -2342,6 +2344,7 @@ mod tests {
                     pack_name: "Mine".into(),
                 }],
                 stickers: Vec::new(),
+                ..EmotePack::default()
             }],
         };
         assert_eq!(reaction_label("👍", &emotes), "👍");

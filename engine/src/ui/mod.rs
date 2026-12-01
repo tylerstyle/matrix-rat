@@ -1200,6 +1200,7 @@ mod tests {
                     .map(emoji)
                     .to_vec(),
                 stickers: Vec::new(),
+                ..EmotePack::default()
             }],
         };
         // On an 80x24 terminal, reacting to a message: the quick reactions, then the

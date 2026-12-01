@@ -1382,6 +1382,7 @@ pub fn draw_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPo
     }
     entries.push(Entry::Text(Line::default()));
     let mut knock_heading_done = false;
+    let mut image_packs_heading_done = false;
     let mut heading_done = false;
     let mut banned_heading_done = false;
     for (index, row) in rows.iter().enumerate() {
@@ -1411,6 +1412,14 @@ pub fn draw_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPo
             entries.push(Entry::Text(Line::default()));
             entries.push(Entry::Text(Line::from(Span::styled(
                 heading,
+                theme.style(Role::SidebarSection),
+            ))));
+        }
+        if matches!(row, InfoRow::ImagePack(_)) && !image_packs_heading_done {
+            image_packs_heading_done = true;
+            entries.push(Entry::Text(Line::default()));
+            entries.push(Entry::Text(Line::from(Span::styled(
+                "Image packs",
                 theme.style(Role::SidebarSection),
             ))));
         }
@@ -1909,6 +1918,11 @@ fn status_text(info: &InfoPopup, current: Option<InfoRow>, joined: Option<bool>)
             }
             None => "",
         },
+        Some(row @ InfoRow::ImagePack(_)) => match info.image_pack(row) {
+            Some(pack) if pack.is_enabled_globally => "Used in all rooms — Enter to use only here.",
+            Some(_) => "Use this pack in all rooms — Enter to turn on.",
+            None => "",
+        },
         Some(InfoRow::Leave) if info.pending() => "",
         Some(InfoRow::Leave) => "Leaving also removes the room and its history from this device.",
         Some(InfoRow::SettingsToggle) => {
@@ -2111,6 +2125,33 @@ fn info_row(
         return None;
     }
 
+    if let Some(pack) = info.image_pack(row) {
+        app.hits.add(rect, hit(Click::Row(index)));
+        let clean_name = sanitize_line(&pack.name);
+        let (status, role) = if pack.is_enabled_globally {
+            ("● all rooms", Role::StatusOk)
+        } else if info.space {
+            ("○ this space", Role::Muted)
+        } else {
+            ("○ this room", Role::Muted)
+        };
+        let room = (rect.width as usize).saturating_sub(2);
+        let status_w = width(status);
+        let name_space = room.saturating_sub(status_w + 1);
+        let name = truncate(&clean_name, name_space);
+        let pad = room.saturating_sub(width(&name) + status_w);
+        finish(
+            frame,
+            vec![
+                marker,
+                Span::styled(name, label_style),
+                Span::raw(" ".repeat(pad)),
+                Span::styled(truncate(status, room), theme.style(role)),
+            ],
+        );
+        return None;
+    }
+
     if let Some(member) = info.member(row) {
         app.hits.add(rect, hit(Click::Select(index)));
         member_row(
@@ -2200,6 +2241,7 @@ fn info_row(
         ),
         InfoRow::SettingsToggle
         | InfoRow::KnockRequest(_)
+        | InfoRow::ImagePack(_)
         | InfoRow::Member(_)
         | InfoRow::Child(_) => ("", label_style),
     };
@@ -2380,6 +2422,7 @@ fn info_row(
         | InfoRow::KnockRequest(_)
         | InfoRow::AddChild
         | InfoRow::Child(_)
+        | InfoRow::ImagePack(_)
         | InfoRow::SettingsToggle
         | InfoRow::Member(_) => {}
     }
@@ -3881,5 +3924,90 @@ mod tests {
                 "w={screen_w}: {inner_lines:?}"
             );
         }
+    }
+
+    #[test]
+    fn draw_info_shows_image_packs_section_and_redacts_debug() {
+        use crate::matrix::RoomImagePackInfo;
+
+        let pack_off = RoomImagePackInfo {
+            state_key: "secret_state_key".into(),
+            name: "Room Cats".into(),
+            emojis: 3,
+            stickers: 2,
+            is_enabled_globally: false,
+        };
+        let pack_on = RoomImagePackInfo {
+            state_key: "secret_global_key".into(),
+            name: "Global Rats".into(),
+            emojis: 1,
+            stickers: 4,
+            is_enabled_globally: true,
+        };
+        let dbg = format!("{pack_off:?}");
+        assert!(dbg.contains("emojis: 3"), "{dbg}");
+        assert!(dbg.contains("stickers: 2"), "{dbg}");
+        assert!(dbg.contains("is_enabled_globally: false"), "{dbg}");
+        assert!(!dbg.contains("secret_state_key"), "{dbg}");
+        assert!(!dbg.contains("Room Cats"), "{dbg}");
+
+        let details = RoomDetails {
+            name: "rust".into(),
+            joined: 3,
+            image_packs: vec![pack_off, pack_on],
+            ..RoomDetails::default()
+        };
+
+        let mut app = App::demo();
+        let room = app.rooms[app.active].clone();
+        let mut info = InfoPopup::new(&room.id, &room.name, room.kind);
+        info.details = Some(details);
+        info.select(InfoRow::ImagePack(0));
+        app.modal = Some(Modal::RoomInfo(Box::new(info)));
+        let mut terminal = Terminal::new(TestBackend::new(72, 34)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        let overlay = app.hits.rect_of(HitId::Overlay).expect("room info overlay");
+        let buf = terminal.backend().buffer();
+        let lines: Vec<String> = (overlay.y + 1..overlay.bottom().saturating_sub(1))
+            .map(|y| {
+                (overlay.x + 2..overlay.right().saturating_sub(2))
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect();
+        let text = lines.join("\n");
+        let packs_pos = text.find("Image packs").expect("Image packs heading");
+        let settings_pos = text.find("Room settings").expect("Room settings row");
+        assert!(packs_pos < settings_pos, "{text}");
+        assert!(text.contains("Room Cats"), "{text}");
+        assert!(text.contains("○ this room"), "{text}");
+        assert!(text.contains("Global Rats"), "{text}");
+        assert!(text.contains("● all rooms"), "{text}");
+        assert!(
+            text.contains("Use this pack in all rooms — Enter to turn on."),
+            "{text}"
+        );
+
+        if let Some(Modal::RoomInfo(info)) = &mut app.modal {
+            info.select(InfoRow::ImagePack(1));
+        }
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        let buf = terminal.backend().buffer();
+        let text2: String = (overlay.y + 1..overlay.bottom().saturating_sub(1))
+            .map(|y| {
+                (overlay.x + 2..overlay.right().saturating_sub(2))
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            text2.contains("Used in all rooms — Enter to use only here."),
+            "{text2}"
+        );
     }
 }

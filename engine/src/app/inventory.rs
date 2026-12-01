@@ -1122,6 +1122,7 @@ fn fixtures() -> Vec<Fixture> {
                             size: None,
                             mime: None,
                         }],
+                        ..EmotePack::default()
                     }],
                 };
                 app.modal = Some(Modal::Stickers(StickerPicker::new(

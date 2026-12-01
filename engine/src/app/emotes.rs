@@ -149,6 +149,7 @@ impl App {
             (KeyCode::Down, _) | (KeyCode::Char('n'), KeyModifiers::CONTROL) => picker.step(1),
             (KeyCode::PageUp, _) => picker.step(-page),
             (KeyCode::PageDown, _) => picker.step(page),
+            (KeyCode::Tab, KeyModifiers::NONE) => self.toggle_selected_sticker_pack_global(),
             (KeyCode::Enter, _) => {
                 let selected = picker.selected;
                 self.send_sticker_at(selected);
@@ -205,6 +206,132 @@ impl App {
             mime: sticker.mime,
         });
         self.timeline.scroll = 0;
+    }
+
+    pub(super) fn toggle_selected_sticker_pack_global(&mut self) {
+        if self.matrix.is_none() {
+            self.show_toast(super::rooms::NO_ACCOUNT);
+            return;
+        }
+        let Some(Modal::Stickers(picker)) = &mut self.modal else {
+            return;
+        };
+        let Some((room_id, state_key, enabled)) = picker.selected_global_target() else {
+            return;
+        };
+        let room_id = room_id.to_owned();
+        let state_key = state_key.to_owned();
+        let next = !enabled;
+        picker.set_global_enabled(&room_id, &state_key, next);
+        self.send_matrix(MatrixCmd::SetImagePackEnabledGlobally {
+            room_id,
+            state_key,
+            enabled: next,
+        });
+    }
+
+    pub(super) fn toggle_selected_emoji_pack_global(&mut self) {
+        if self.matrix.is_none() {
+            self.show_toast(super::rooms::NO_ACCOUNT);
+            return;
+        }
+        let Some(Modal::Emoji(picker)) = &mut self.modal else {
+            return;
+        };
+        let Some((room_id, state_key, enabled)) = picker.selected_global_target() else {
+            return;
+        };
+        let room_id = room_id.to_owned();
+        let state_key = state_key.to_owned();
+        let next = !enabled;
+        picker.set_global_enabled(&room_id, &state_key, next);
+        self.send_matrix(MatrixCmd::SetImagePackEnabledGlobally {
+            room_id,
+            state_key,
+            enabled: next,
+        });
+    }
+
+    pub(super) fn on_image_pack_global_result(
+        &mut self,
+        room_id: &str,
+        state_key: &str,
+        enabled: bool,
+        result: Result<(), String>,
+    ) {
+        match result {
+            Ok(()) => {
+                let mut changed = false;
+                for pack in &mut self.emotes.catalog.packs {
+                    if pack.room_id.as_deref() == Some(room_id)
+                        && pack.state_key.as_deref() == Some(state_key)
+                        && pack.is_enabled_globally != enabled
+                    {
+                        pack.is_enabled_globally = enabled;
+                        changed = true;
+                    }
+                }
+                if changed {
+                    self.emotes.rev += 1;
+                }
+                match &mut self.modal {
+                    Some(Modal::Stickers(picker)) => {
+                        picker.set_global_enabled(room_id, state_key, enabled);
+                    }
+                    Some(Modal::Emoji(picker)) => {
+                        picker.set_global_enabled(room_id, state_key, enabled);
+                    }
+                    Some(Modal::RoomInfo(info)) if info.room_id == room_id => {
+                        if let Some(details) = &mut info.details {
+                            for pack in &mut details.image_packs {
+                                if pack.state_key == state_key {
+                                    pack.is_enabled_globally = enabled;
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                self.show_toast(if enabled {
+                    "Pack enabled in all rooms"
+                } else {
+                    "Pack used only in its room"
+                });
+            }
+            Err(_) => {
+                self.show_toast("Could not update image pack setting");
+                let authoritative = self
+                    .emotes
+                    .catalog
+                    .packs
+                    .iter()
+                    .find(|pack| {
+                        pack.room_id.as_deref() == Some(room_id)
+                            && pack.state_key.as_deref() == Some(state_key)
+                    })
+                    .map(|pack| pack.is_enabled_globally);
+                let reverted = authoritative.unwrap_or(!enabled);
+                match &mut self.modal {
+                    Some(Modal::Stickers(picker)) => {
+                        picker.set_global_enabled(room_id, state_key, reverted);
+                    }
+                    Some(Modal::Emoji(picker)) => {
+                        picker.set_global_enabled(room_id, state_key, reverted);
+                    }
+                    Some(Modal::RoomInfo(info)) if info.room_id == room_id => {
+                        if let Some(details) = &mut info.details {
+                            for pack in &mut details.image_packs {
+                                if pack.state_key == state_key {
+                                    pack.is_enabled_globally = reverted;
+                                }
+                            }
+                        }
+                        info.error = Some("Could not update image pack setting".to_owned());
+                    }
+                    _ => {}
+                }
+            }
+        }
     }
 }
 
@@ -274,6 +401,7 @@ mod tests {
                         "mxc://example.org/crab",
                         "Personal",
                     )],
+                    ..EmotePack::default()
                 },
                 EmotePack {
                     id: "room".into(),
@@ -283,6 +411,7 @@ mod tests {
                         sticker("Happy rat", "rat_happy", "mxc://example.org/rat1", "Rats"),
                         sticker("Sad rat", "rat_sad", "mxc://example.org/rat2", "Rats"),
                     ],
+                    ..EmotePack::default()
                 },
             ],
         }
@@ -586,5 +715,336 @@ mod tests {
         let debug = format!("{picker:?}");
         assert!(!debug.contains("example.org"), "{debug}");
         assert!(!debug.contains("rat"), "{debug}");
+    }
+
+    fn stable_catalog(enabled: bool) -> EmoteCatalog {
+        EmoteCatalog {
+            packs: vec![
+                EmotePack {
+                    id: "user".into(),
+                    name: "Personal".into(),
+                    emojis: vec![CustomEmoji {
+                        shortcode: "legacy_blob".into(),
+                        url: "mxc://example.org/legacy_blob".into(),
+                        body: None,
+                        pack_name: "Personal".into(),
+                    }],
+                    stickers: vec![sticker(
+                        "Legacy crab",
+                        "legacy_crab",
+                        "mxc://example.org/legacy_crab",
+                        "Personal",
+                    )],
+                    ..EmotePack::default()
+                },
+                EmotePack {
+                    id: format!("{ROOM}|stable_key"),
+                    name: "Stable Rats".into(),
+                    room_id: Some(ROOM.into()),
+                    state_key: Some("stable_key".into()),
+                    is_enabled_globally: enabled,
+                    emojis: vec![CustomEmoji {
+                        shortcode: "stable_rat".into(),
+                        url: "mxc://example.org/stable_rat".into(),
+                        body: None,
+                        pack_name: "Stable Rats".into(),
+                    }],
+                    stickers: vec![sticker(
+                        "Stable rat sticker",
+                        "stable_rat_s",
+                        "mxc://example.org/stable_rat_s",
+                        "Stable Rats",
+                    )],
+                },
+            ],
+        }
+    }
+
+    fn draw_frame(app: &mut App, w: u16, h: u16) -> String {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+        terminal.draw(|frame| crate::ui::draw(frame, app)).unwrap();
+        let buf = terminal.backend().buffer();
+        (0..h)
+            .map(|y| (0..w).map(|x| buf[(x, y)].symbol()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn click_hit(app: &mut App, id: crate::ui::hit::HitId) {
+        use crate::input::{MouseButton, MouseEvent, MouseEventKind};
+        let rect = app.hits.rect_of(id).expect("hit rect present");
+        app.on_event(InputEvent::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: rect.x,
+            row: rect.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+    }
+
+    #[test]
+    fn sticker_picker_toggles_only_stable_packs_and_handles_results() {
+        let (mut app, mut commands) = logged_in();
+        app.perform(Action::OpenStickers);
+        app.on_matrix(packs(ROOM, stable_catalog(false)));
+        let _ = sent(&mut commands);
+
+        // Row 0 is Personal (legacy/user): no global toggle, Tab is a no-op.
+        let screen = draw_frame(&mut app, 80, 24);
+        assert!(!screen.contains("Use this pack in all rooms"), "{screen}");
+        assert!(!screen.contains("Tab all rooms"), "{screen}");
+        assert!(
+            app.hits
+                .rect_of(crate::ui::hit::HitId::StickerPackGlobal)
+                .is_none()
+        );
+        app.on_event(key(KeyCode::Tab));
+        assert!(sent(&mut commands).is_empty());
+
+        // Row 1 is Stable Rats (stable m.room.image_pack): toggle visible, Tab emits cmd.
+        app.on_event(key(KeyCode::Down));
+        let screen = draw_frame(&mut app, 80, 24);
+        assert!(screen.contains("○ Use this pack in all rooms"), "{screen}");
+        assert!(screen.contains("Tab all rooms"), "{screen}");
+        assert!(
+            app.hits
+                .rect_of(crate::ui::hit::HitId::StickerPackGlobal)
+                .is_some()
+        );
+
+        // Redacted Debug must not leak room_id, state_key, pack name, or shortcodes.
+        if let Some(Modal::Stickers(picker)) = &app.modal {
+            let dbg = format!("{picker:?}");
+            for secret in ["example.org", "stable_key", "Stable Rats", "stable_rat"] {
+                assert!(!dbg.contains(secret), "{secret} leaked in {dbg}");
+            }
+        }
+
+        app.on_event(key(KeyCode::Tab));
+        assert!(matches!(
+            sent(&mut commands).as_slice(),
+            [MatrixCmd::SetImagePackEnabledGlobally {
+                room_id,
+                state_key,
+                enabled: true,
+            }] if room_id == ROOM && state_key == "stable_key"
+        ));
+        let screen = draw_frame(&mut app, 80, 24);
+        assert!(screen.contains("● Used in all rooms"), "{screen}");
+
+        // Server error reverts optimistic flag and shows toast.
+        app.on_matrix(MatrixEvent::ImagePackGlobalResult {
+            room_id: ROOM.into(),
+            state_key: "stable_key".into(),
+            enabled: true,
+            result: Err("boom".into()),
+        });
+        assert_eq!(
+            app.toast.as_ref().map(|(t, _)| t.as_str()),
+            Some("Could not update image pack setting")
+        );
+        let screen = draw_frame(&mut app, 80, 24);
+        assert!(screen.contains("○ Use this pack in all rooms"), "{screen}");
+
+        // Clicking the toggle emits the command again; Ok(()) updates catalog + toast.
+        click_hit(&mut app, crate::ui::hit::HitId::StickerPackGlobal);
+        assert!(matches!(
+            sent(&mut commands).as_slice(),
+            [MatrixCmd::SetImagePackEnabledGlobally { enabled: true, .. }]
+        ));
+        app.on_matrix(MatrixEvent::ImagePackGlobalResult {
+            room_id: ROOM.into(),
+            state_key: "stable_key".into(),
+            enabled: true,
+            result: Ok(()),
+        });
+        assert_eq!(
+            app.toast.as_ref().map(|(t, _)| t.as_str()),
+            Some("Pack enabled in all rooms")
+        );
+        assert!(app.emotes.catalog.packs[1].is_enabled_globally);
+    }
+
+    #[test]
+    fn emoji_picker_toggles_only_stable_packs_and_handles_results() {
+        let (mut app, mut commands) = logged_in();
+        app.perform(Action::OpenEmoji);
+        app.on_matrix(packs(ROOM, stable_catalog(false)));
+        let _ = sent(&mut commands);
+
+        // Draw once so grid geometry is populated, then move Up to `:legacy_blob:` (not stable).
+        let _ = draw_frame(&mut app, 80, 24);
+        app.on_event(key(KeyCode::Up));
+        let screen = draw_frame(&mut app, 80, 24);
+        assert!(!screen.contains("all rooms"), "{screen}");
+        assert!(
+            app.hits
+                .rect_of(crate::ui::hit::HitId::EmojiPackGlobal)
+                .is_none()
+        );
+        app.on_event(key(KeyCode::Tab));
+        assert!(sent(&mut commands).is_empty());
+
+        // Move right to `stable_rat` (from Stable Rats): pill appears, Tab & click toggle.
+        app.on_event(key(KeyCode::Right));
+        let screen = draw_frame(&mut app, 80, 24);
+        assert!(screen.contains("○ all rooms"), "{screen}");
+        assert!(screen.contains("Tab all rooms"), "{screen}");
+        assert!(
+            app.hits
+                .rect_of(crate::ui::hit::HitId::EmojiPackGlobal)
+                .is_some()
+        );
+
+        if let Some(Modal::Emoji(picker)) = &app.modal {
+            let dbg = format!("{picker:?}");
+            for secret in ["example.org", "stable_key", "Stable Rats", "stable_rat"] {
+                assert!(!dbg.contains(secret), "{secret} leaked in {dbg}");
+            }
+        }
+
+        click_hit(&mut app, crate::ui::hit::HitId::EmojiPackGlobal);
+        assert!(matches!(
+            sent(&mut commands).as_slice(),
+            [MatrixCmd::SetImagePackEnabledGlobally {
+                room_id,
+                state_key,
+                enabled: true,
+            }] if room_id == ROOM && state_key == "stable_key"
+        ));
+        let screen = draw_frame(&mut app, 80, 24);
+        assert!(screen.contains("● all rooms"), "{screen}");
+
+        app.on_matrix(MatrixEvent::ImagePackGlobalResult {
+            room_id: ROOM.into(),
+            state_key: "stable_key".into(),
+            enabled: true,
+            result: Ok(()),
+        });
+        assert_eq!(
+            app.toast.as_ref().map(|(t, _)| t.as_str()),
+            Some("Pack enabled in all rooms")
+        );
+
+        // Toggle back off with Tab.
+        app.on_event(key(KeyCode::Tab));
+        assert!(matches!(
+            sent(&mut commands).as_slice(),
+            [MatrixCmd::SetImagePackEnabledGlobally { enabled: false, .. }]
+        ));
+        app.on_matrix(MatrixEvent::ImagePackGlobalResult {
+            room_id: ROOM.into(),
+            state_key: "stable_key".into(),
+            enabled: false,
+            result: Ok(()),
+        });
+        assert_eq!(
+            app.toast.as_ref().map(|(t, _)| t.as_str()),
+            Some("Pack used only in its room")
+        );
+    }
+
+    #[test]
+    fn room_info_image_pack_row_toggles_and_guards_demo() {
+        use crate::manage::InfoRow;
+        use crate::matrix::{ManageEvent, RoomDetails, RoomImagePackInfo};
+
+        let (mut app, mut commands) = logged_in();
+        app.perform(Action::RoomInfo);
+        app.on_matrix(MatrixEvent::Manage(ManageEvent::Info {
+            room_id: ROOM.into(),
+            result: Ok(Box::new(RoomDetails {
+                name: "General".into(),
+                joined: 2,
+                image_packs: vec![RoomImagePackInfo {
+                    state_key: "pack_key".into(),
+                    name: "Cats".into(),
+                    emojis: 1,
+                    stickers: 1,
+                    is_enabled_globally: false,
+                }],
+                ..RoomDetails::default()
+            })),
+        }));
+        if let Some(Modal::RoomInfo(info)) = &mut app.modal {
+            info.select(InfoRow::ImagePack(0));
+        }
+        let _ = sent(&mut commands);
+
+        app.on_event(key(KeyCode::Enter));
+        assert!(matches!(
+            sent(&mut commands).as_slice(),
+            [MatrixCmd::SetImagePackEnabledGlobally {
+                room_id,
+                state_key,
+                enabled: true,
+            }] if room_id == ROOM && state_key == "pack_key"
+        ));
+        assert!(matches!(
+            &app.modal,
+            Some(Modal::RoomInfo(info))
+                if info.details.as_ref().unwrap().image_packs[0].is_enabled_globally
+        ));
+
+        // Failed result reverts optimistic flip and shows error.
+        app.on_matrix(MatrixEvent::ImagePackGlobalResult {
+            room_id: ROOM.into(),
+            state_key: "pack_key".into(),
+            enabled: true,
+            result: Err("nope".into()),
+        });
+        assert_eq!(
+            app.toast.as_ref().map(|(t, _)| t.as_str()),
+            Some("Could not update image pack setting")
+        );
+        assert!(matches!(
+            &app.modal,
+            Some(Modal::RoomInfo(info))
+                if !info.details.as_ref().unwrap().image_packs[0].is_enabled_globally
+                    && info.error.as_deref() == Some("Could not update image pack setting")
+        ));
+
+        // Space / Left / Right also toggle.
+        app.on_event(key(KeyCode::Char(' ')));
+        assert!(matches!(
+            sent(&mut commands).as_slice(),
+            [MatrixCmd::SetImagePackEnabledGlobally { enabled: true, .. }]
+        ));
+        app.on_event(key(KeyCode::Left));
+        assert!(matches!(
+            sent(&mut commands).as_slice(),
+            [MatrixCmd::SetImagePackEnabledGlobally { enabled: false, .. }]
+        ));
+        app.on_event(key(KeyCode::Right));
+        assert!(matches!(
+            sent(&mut commands).as_slice(),
+            [MatrixCmd::SetImagePackEnabledGlobally { enabled: true, .. }]
+        ));
+
+        // Demo mode blocks toggle cleanly.
+        let mut demo = App::demo();
+        demo.perform(Action::RoomInfo);
+        if let Some(Modal::RoomInfo(info)) = &mut demo.modal {
+            info.details = Some(RoomDetails {
+                name: "Demo".into(),
+                image_packs: vec![RoomImagePackInfo {
+                    state_key: "k".into(),
+                    name: "Demo Pack".into(),
+                    emojis: 1,
+                    stickers: 0,
+                    is_enabled_globally: false,
+                }],
+                ..RoomDetails::default()
+            });
+            info.select(InfoRow::ImagePack(0));
+        }
+        demo.on_event(key(KeyCode::Enter));
+        assert!(matches!(
+            &demo.modal,
+            Some(Modal::RoomInfo(info))
+                if info.error.is_some()
+                    && !info.details.as_ref().unwrap().image_packs[0].is_enabled_globally
+        ));
     }
 }

@@ -74,7 +74,7 @@ pub use keywords::{KeywordsCmd, KeywordsEvent, MAX_KEYWORDS, shown_keywords};
 pub use manage::RoomSettingsPower;
 pub use manage::{
     Change, ManageCmd, ManageEvent, MemberRole, NotifyLevel, RoomDetails, RoomHistory,
-    RoomJoinRule, RoomKnockRequest, RoomMember, RoomPermissions, RoomRetention,
+    RoomImagePackInfo, RoomJoinRule, RoomKnockRequest, RoomMember, RoomPermissions, RoomRetention,
 };
 pub use notify::Notice;
 // For `crate::logsafe` too.
@@ -214,6 +214,12 @@ pub enum MatrixCmd {
     /// Lazily loads MSC2545 / Matrix 1.19 image packs for the session and `room_id`.
     EnsureEmotePacks {
         room_id: Option<String>,
+    },
+    /// Enable or disable a stable `m.room.image_pack` pack globally (`m.image_pack.rooms`).
+    SetImagePackEnabledGlobally {
+        room_id: String,
+        state_key: String,
+        enabled: bool,
     },
     /// Sends an `m.sticker` event to `room_id` (or the active thread when wrapped in `InThread`).
     SendSticker {
@@ -579,6 +585,12 @@ impl MatrixCmd {
             Self::EnsureEmotePacks { room_id } => (
                 "EnsureEmotePacks",
                 vec![Some(format!("has_room: {}", room_id.is_some()))],
+            ),
+            Self::SetImagePackEnabledGlobally {
+                room_id, enabled, ..
+            } => (
+                "SetImagePackEnabledGlobally",
+                vec![id(room_id), Some(enabled.to_string())],
             ),
             Self::SendSticker { dimensions, .. } => (
                 "SendSticker",
@@ -1175,6 +1187,13 @@ pub enum MatrixEvent {
         room_id: Option<String>,
         catalog: EmoteCatalog,
     },
+    /// Outcome of [`MatrixCmd::SetImagePackEnabledGlobally`].
+    ImagePackGlobalResult {
+        room_id: String,
+        state_key: String,
+        enabled: bool,
+        result: Result<(), String>,
+    },
     /// A page of [`MatrixCmd::ListThreads`].
     Threads(ThreadPage),
     /// [`MatrixCmd::ListThreads`] got no answer: the server has no thread list, or
@@ -1462,6 +1481,15 @@ impl MatrixEvent {
                     },
                     Some(format!("{catalog:?}")),
                 ],
+            ),
+            Self::ImagePackGlobalResult {
+                room_id,
+                enabled,
+                result,
+                ..
+            } => (
+                "ImagePackGlobalResult",
+                vec![id(room_id), Some(enabled.to_string()), ok(result.is_ok())],
             ),
             Self::Threads(page) => ("Threads", vec![Some(format!("{page:?}"))]),
             Self::ThreadsFailed { generation: g, .. } => ("ThreadsFailed", vec![generation(g)]),
@@ -1908,6 +1936,7 @@ impl Worker {
                 | MatrixCmd::VotePoll { .. }
                 | MatrixCmd::EndPoll { .. }
                 | MatrixCmd::EnsureEmotePacks { .. }
+                | MatrixCmd::SetImagePackEnabledGlobally { .. }
                 | MatrixCmd::SendSticker { .. }
                 | MatrixCmd::ToggleReaction { .. }
                 | MatrixCmd::Redact { .. }
@@ -2274,8 +2303,13 @@ impl Worker {
             ignored.clone(),
             left.clone(),
         );
-        let mut emote_mgr =
-            emotes::EmoteManager::new(client.clone(), self.events.clone(), left.clone());
+        let mut emote_mgr = emotes::EmoteManager::new(
+            client.clone(),
+            self.events.clone(),
+            left.clone(),
+            space_service.clone(),
+            manager.refresh_signal(),
+        );
         let emote_handlers = emote_mgr.register_handlers(client);
         let power_events = self.events.clone();
         let manage_refresh = manager.refresh_signal();
@@ -2373,6 +2407,7 @@ impl Worker {
                         spaces::summarize(client, &space_filters, left).await,
                     ));
                     manage::bump_watched(&manager.refresh_signal());
+                    emote_mgr.space_changed();
                 }
                 () = spaces_poke.notified() => {
                     self.emit(MatrixEvent::Spaces(
@@ -2582,6 +2617,11 @@ impl Worker {
                     }
                     Some(MatrixCmd::CancelDirectorySearch) => dir_searcher.cancel(),
                     Some(MatrixCmd::EnsureEmotePacks { room_id }) => emote_mgr.ensure(room_id),
+                    Some(MatrixCmd::SetImagePackEnabledGlobally {
+                        room_id,
+                        state_key,
+                        enabled,
+                    }) => emote_mgr.set_enabled_globally(room_id, state_key, enabled),
                     Some(MatrixCmd::MeasureStores { generation }) => {
                         if let Some(old) = measuring.take() {
                             old.abort();
@@ -3387,6 +3427,29 @@ mod tests {
             format!("{:?}", packs(None)),
             "EmotePacks(no room, EmoteCatalog { packs: 0 })"
         );
+        let cmd = MatrixCmd::SetImagePackEnabledGlobally {
+            room_id: "!packroom:example.org".into(),
+            state_key: "secret_state_key".into(),
+            enabled: true,
+        };
+        let cmd_dbg = format!("{cmd:?}");
+        assert_eq!(cmd_dbg, "SetImagePackEnabledGlobally(true)");
+        assert!(!cmd_dbg.contains("packroom"), "{cmd_dbg}");
+        assert!(!cmd_dbg.contains("secret_state_key"), "{cmd_dbg}");
+        assert!(cmd.describe().contains("!packroom:example.org"));
+
+        let res = MatrixEvent::ImagePackGlobalResult {
+            room_id: "!packroom:example.org".into(),
+            state_key: "secret_state_key".into(),
+            enabled: false,
+            result: Err("raw error detail".into()),
+        };
+        let res_dbg = format!("{res:?}");
+        assert_eq!(res_dbg, "ImagePackGlobalResult(false, ok: false)");
+        assert!(!res_dbg.contains("packroom"), "{res_dbg}");
+        assert!(!res_dbg.contains("secret_state_key"), "{res_dbg}");
+        assert!(!res_dbg.contains("raw error detail"), "{res_dbg}");
+        assert!(res.describe().contains("!packroom:example.org"));
     }
 
     #[tokio::test(flavor = "multi_thread")]

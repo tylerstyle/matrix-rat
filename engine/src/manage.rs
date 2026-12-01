@@ -6,7 +6,8 @@ use matrix_sdk::ruma::{EventId, MatrixToUri, MatrixUri, RoomAliasId, RoomId, Ser
 
 use crate::lineedit::{EditOutcome, LineEdit};
 use crate::matrix::{
-    MemberRole, NotifyLevel, RoomDetails, RoomKnockRequest, RoomMember, RoomPermissions, SpaceChild,
+    MemberRole, NotifyLevel, RoomDetails, RoomImagePackInfo, RoomKnockRequest, RoomMember,
+    RoomPermissions, SpaceChild,
 };
 use crate::model::RoomKind;
 
@@ -882,6 +883,8 @@ pub enum InfoRow {
     AddChild,
     /// In a space: index into the details' list of its rooms.
     Child(usize),
+    /// Index into the details' stable `m.room.image_pack` packs.
+    ImagePack(usize),
     /// Collapsible `▸ Room settings` / `▾ Room settings` row right above `Members`.
     SettingsToggle,
     /// One setting row inside the expanded Room settings section.
@@ -909,6 +912,7 @@ impl InfoRow {
             | InfoRow::KnockRequest(_)
             | InfoRow::AddChild
             | InfoRow::Child(_)
+            | InfoRow::ImagePack(_)
             | InfoRow::SettingsToggle
             | InfoRow::Setting(_)
             | InfoRow::Member(_) => "Topic",
@@ -1405,6 +1409,7 @@ struct RowsKey {
     can_invite: bool,
     knocks: usize,
     children: Option<usize>,
+    image_packs: usize,
     members_ptr: usize,
     members_len: usize,
 }
@@ -1419,6 +1424,7 @@ impl RowsKey {
             can_invite,
             knocks,
             children,
+            image_packs,
             members_ptr,
             members_len,
         ) = match &popup.details {
@@ -1430,10 +1436,11 @@ impl RowsKey {
                 d.can_invite,
                 d.knock_requests.len(),
                 d.space.as_ref().map(|s| s.children.len()),
+                d.image_packs.len(),
                 d.members.as_ptr() as usize,
                 d.members.len(),
             ),
-            None => (false, false, false, false, false, 0, None, 0, 0),
+            None => (false, false, false, false, false, 0, None, 0, 0, 0),
         };
         Self {
             pending: popup.pending(),
@@ -1450,6 +1457,7 @@ impl RowsKey {
             can_invite,
             knocks,
             children,
+            image_packs,
             members_ptr,
             members_len,
         }
@@ -1475,6 +1483,7 @@ impl RowsKey {
                     && self.can_invite == d.can_invite
                     && self.knocks == d.knock_requests.len()
                     && self.children == d.space.as_ref().map(|s| s.children.len())
+                    && self.image_packs == d.image_packs.len()
                     && self.members_ptr == d.members.as_ptr() as usize
                     && self.members_len == d.members.len()
             }
@@ -1760,6 +1769,7 @@ impl InfoPopup {
                 rows.push(InfoRow::AddChild);
                 rows.extend((0..space.children.len()).map(InfoRow::Child));
             }
+            rows.extend((0..details.image_packs.len()).map(InfoRow::ImagePack));
             rows.push(InfoRow::SettingsToggle);
             if self.settings_open {
                 rows.extend(self.settings().into_iter().map(InfoRow::Setting));
@@ -1807,6 +1817,14 @@ impl InfoPopup {
 
     pub fn selected_knock_request(&self) -> Option<&RoomKnockRequest> {
         self.knock_request(self.current()?)
+    }
+
+    pub fn image_pack(&self, row: InfoRow) -> Option<&RoomImagePackInfo> {
+        if let InfoRow::ImagePack(index) = row {
+            self.details.as_ref()?.image_packs.get(index)
+        } else {
+            None
+        }
     }
 
     pub fn member(&self, row: InfoRow) -> Option<&RoomMember> {
@@ -1917,6 +1935,9 @@ impl InfoPopup {
         let child = row
             .and_then(|row| self.child(row))
             .map(|child| child.room_id.clone());
+        let image_pack = row
+            .and_then(|row| self.image_pack(row))
+            .map(|pack| pack.state_key.clone());
         self.name.clone_from(&details.name);
         self.details = Some(details);
         self.details_rev = self.details_rev.wrapping_add(1);
@@ -2038,18 +2059,21 @@ impl InfoPopup {
             _ => {}
         }
         let rows = self.rows();
-        let same = match (&member, &knock, &child, row) {
-            (Some(user_id), _, _, _) => rows.iter().position(
+        let same = match (&member, &knock, &child, &image_pack, row) {
+            (Some(user_id), _, _, _, _) => rows.iter().position(
                 |r| matches!(self.member(*r), Some(member) if member.user_id == *user_id),
             ),
-            (_, Some(user_id), _, _) => rows.iter().position(
+            (_, Some(user_id), _, _, _) => rows.iter().position(
                 |r| matches!(self.knock_request(*r), Some(req) if req.user_id == *user_id),
             ),
-            (_, _, Some(room_id), _) => rows
+            (_, _, Some(room_id), _, _) => rows
                 .iter()
                 .position(|r| matches!(self.child(*r), Some(child) if child.room_id == *room_id)),
-            (None, None, None, Some(row)) => rows.iter().position(|r| *r == row),
-            (None, None, None, None) => None,
+            (_, _, _, Some(state_key), _) => rows.iter().position(
+                |r| matches!(self.image_pack(*r), Some(pack) if pack.state_key == *state_key),
+            ),
+            (None, None, None, None, Some(row)) => rows.iter().position(|r| *r == row),
+            (None, None, None, None, None) => None,
         };
         self.selected = same.unwrap_or(self.selected.min(rows.len().saturating_sub(1)));
         if let Some(row) = self.wanted.take() {

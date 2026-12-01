@@ -7,16 +7,21 @@ use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use matrix_sdk::Client;
-use matrix_sdk::deserialized_responses::RawAnySyncOrStrippedState;
+use matrix_sdk::deserialized_responses::{RawAnySyncOrStrippedState, SyncOrStrippedState};
 use matrix_sdk::ruma::api::client::state::get_state_event_for_key;
-use matrix_sdk::ruma::events::{GlobalAccountDataEventType, StateEventType};
+use matrix_sdk::ruma::events::image_pack::rooms::ImagePackRoomsEventContent;
+use matrix_sdk::ruma::events::room::image_pack::RoomImagePackEventContent;
+use matrix_sdk::ruma::events::{GlobalAccountDataEventType, StateEventType, SyncStateEvent};
 use matrix_sdk::ruma::{MxcUri, RoomId};
+use matrix_sdk::{Client, Room, RoomState};
+use matrix_sdk_ui::image_packs::{ImagePack, image_packs};
+use matrix_sdk_ui::spaces::SpaceService;
 use serde_json::Value;
 use tokio::sync::{Notify, mpsc::UnboundedSender};
 
 use super::MatrixEvent;
 use super::left::LeftRooms;
+use super::manage::{Refresh, RoomImagePackInfo};
 use crate::rt;
 use crate::text::{is_blank, sanitize_line, truncate};
 
@@ -34,10 +39,13 @@ pub const MAX_SHORTCODE_LEN: usize = 64;
 const MAX_NAME_WIDTH: usize = 64;
 const MAX_MXC_LEN: usize = 255;
 const STATE_FETCH_TIMEOUT: Duration = Duration::from_secs(4);
+const SDK_PACKS_TIMEOUT: Duration = Duration::from_secs(5);
+const GLOBAL_TOGGLE_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// The room pack event types, the stable one first: it wins over the older one when a
-/// room has both under the same state key.
-const ROOM_PACK_TYPES: [&str; 2] = ["m.room.image_pack", "im.ponies.room_emotes"];
+/// Legacy room pack state event type (`im.ponies.room_emotes`); stable `m.room.image_pack`
+/// packs are loaded through `matrix_sdk_ui::image_packs`.
+const LEGACY_ROOM_PACK_TYPE: &str = "im.ponies.room_emotes";
+const HANDLED_ROOM_PACK_TYPES: [&str; 2] = ["m.room.image_pack", "im.ponies.room_emotes"];
 
 /// A custom emoji from an image pack.
 #[derive(Clone, PartialEq, Eq)]
@@ -86,19 +94,39 @@ impl fmt::Debug for StickerItem {
 pub struct EmotePack {
     pub id: String,
     pub name: String,
+    /// Stable `m.room.image_pack` source room id (`None` for legacy `im.ponies.*` or personal packs).
+    pub room_id: Option<String>,
+    /// Stable `m.room.image_pack` state key (`None` for legacy `im.ponies.*` or personal packs).
+    pub state_key: Option<String>,
+    /// Whether this stable pack is enabled globally via `m.image_pack.rooms`.
+    pub is_enabled_globally: bool,
     pub emojis: Vec<CustomEmoji>,
     pub stickers: Vec<StickerItem>,
 }
 
-/// Hand-written: the pack's id holds a room id.
+impl EmotePack {
+    /// The `(room_id, state_key)` pair for a stable `m.room.image_pack` pack that can be
+    /// toggled globally via `m.image_pack.rooms`; `None` for legacy `im.ponies.*` or personal
+    /// packs.
+    pub fn global_target(&self) -> Option<(&str, &str)> {
+        Some((self.room_id.as_deref()?, self.state_key.as_deref()?))
+    }
+}
+
+/// Hand-written: pack names, ids, room ids, and state keys stay out of logs.
 impl fmt::Debug for EmotePack {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("EmotePack")
+            .field("stable", &self.global_target().is_some())
+            .field("is_enabled_globally", &self.is_enabled_globally)
             .field("emojis", &self.emojis.len())
             .field("stickers", &self.stickers.len())
             .finish_non_exhaustive()
     }
 }
+
+/// `(room_id, state_key, is_enabled_globally)` for a stable `m.room.image_pack` pack.
+pub type PackGlobalTarget = (String, String, bool);
 
 /// The packs of the account and of the open room, most personal first.
 #[derive(Clone, PartialEq, Eq, Default)]
@@ -124,6 +152,23 @@ impl EmoteCatalog {
             .filter(move |emoji| seen.insert(emoji.shortcode.as_str()))
     }
 
+    /// Every custom emoji alongside its pack's global-toggle target `(room_id, state_key,
+    /// is_enabled_globally)` (`None` for legacy or personal packs), in the same order as
+    /// [`Self::emojis`].
+    pub fn emojis_with_targets(&self) -> Vec<(&CustomEmoji, Option<PackGlobalTarget>)> {
+        let mut seen = HashSet::new();
+        self.packs
+            .iter()
+            .flat_map(|pack| {
+                let target = pack
+                    .global_target()
+                    .map(|(rid, key)| (rid.to_owned(), key.to_owned(), pack.is_enabled_globally));
+                pack.emojis.iter().map(move |emoji| (emoji, target.clone()))
+            })
+            .filter(|(emoji, _)| seen.insert(emoji.shortcode.as_str()))
+            .collect()
+    }
+
     /// Every sticker, the same picture only once.
     pub fn stickers(&self) -> Vec<&StickerItem> {
         let mut seen = HashSet::new();
@@ -131,6 +176,25 @@ impl EmoteCatalog {
             .iter()
             .flat_map(|pack| &pack.stickers)
             .filter(|sticker| seen.insert(sticker.url.as_str()))
+            .collect()
+    }
+
+    /// Every sticker alongside its pack's global-toggle target `(room_id, state_key,
+    /// is_enabled_globally)` (`None` for legacy or personal packs), in the same order as
+    /// [`Self::stickers`].
+    pub fn stickers_with_targets(&self) -> Vec<(&StickerItem, Option<PackGlobalTarget>)> {
+        let mut seen = HashSet::new();
+        self.packs
+            .iter()
+            .flat_map(|pack| {
+                let target = pack
+                    .global_target()
+                    .map(|(rid, key)| (rid.to_owned(), key.to_owned(), pack.is_enabled_globally));
+                pack.stickers
+                    .iter()
+                    .map(move |sticker| (sticker, target.clone()))
+            })
+            .filter(|(sticker, _)| seen.insert(sticker.url.as_str()))
             .collect()
     }
 
@@ -327,9 +391,125 @@ pub fn parse_pack_json(raw: &Value, default_name: &str, pack_id: &str) -> Option
     Some(EmotePack {
         id: pack_id.to_owned(),
         name: pack_name,
+        room_id: None,
+        state_key: None,
+        is_enabled_globally: false,
         emojis,
         stickers,
     })
+}
+
+/// Converts a stable `m.room.image_pack` returned by `matrix_sdk_ui::image_packs` into an
+/// [`EmotePack`], enforcing all shortcode, `mxc://`, image count, and sanitization caps.
+pub fn convert_sdk_pack(sdk: &ImagePack) -> Option<EmotePack> {
+    if sdk.state_key.len() > 255 {
+        return None;
+    }
+    let pack_name = sdk
+        .content
+        .pack
+        .display_name
+        .as_deref()
+        .and_then(clean_name)
+        .unwrap_or_else(|| "Pack".to_owned());
+    let is_emote = sdk.is_emoticon_pack();
+    let is_sticker = sdk.is_sticker_pack();
+    if !is_emote && !is_sticker {
+        return None;
+    }
+
+    let mut emojis = Vec::new();
+    let mut stickers = Vec::new();
+    let mut taken = 0;
+
+    for (raw_key, img) in &sdk.content.images {
+        if taken >= MAX_IMAGES_PER_PACK {
+            break;
+        }
+        let Some(shortcode) = clean_shortcode(raw_key) else {
+            continue;
+        };
+        let url = img.url.as_str();
+        if !is_valid_mxc(url) {
+            continue;
+        }
+        taken += 1;
+        let body = img.body.as_deref().and_then(clean_name);
+        let dimensions = img.info.as_ref().and_then(|inf| {
+            let w = u32::try_from(u64::from(inf.width?)).ok()?;
+            let h = u32::try_from(u64::from(inf.height?)).ok()?;
+            (w > 0 && h > 0).then_some((w, h))
+        });
+        let size = img.info.as_ref().and_then(|inf| inf.size.map(u64::from));
+        let mime = img
+            .info
+            .as_ref()
+            .and_then(|inf| inf.mimetype.as_deref())
+            .and_then(clean_mime);
+
+        if is_emote {
+            emojis.push(CustomEmoji {
+                shortcode: shortcode.clone(),
+                url: url.to_owned(),
+                body: body.clone(),
+                pack_name: pack_name.clone(),
+            });
+        }
+        if is_sticker {
+            stickers.push(StickerItem {
+                name: body.unwrap_or_else(|| shortcode.clone()),
+                shortcode,
+                url: url.to_owned(),
+                pack_name: pack_name.clone(),
+                dimensions,
+                size,
+                mime,
+            });
+        }
+    }
+
+    if emojis.is_empty() && stickers.is_empty() {
+        return None;
+    }
+    Some(EmotePack {
+        id: format!("{}|{}", sdk.room_id, sdk.state_key),
+        name: pack_name,
+        room_id: Some(sdk.room_id.to_string()),
+        state_key: Some(sdk.state_key.clone()),
+        is_enabled_globally: sdk.is_enabled_globally,
+        emojis,
+        stickers,
+    })
+}
+
+/// Merges personal, SDK stable, and legacy `im.ponies.room_emotes` packs into one catalog.
+///
+/// Order: (1) personal `user_pack`, (2) `sdk_packs` in SDK's spec order (deduped by `id`),
+/// (3) `legacy_room_packs` whose `id` (`"{room_id}|{state_key}"`) is not already present —
+/// so stable SDK packs always win on a `(room_id, state_key)` clash. Capped at `MAX_PACKS`.
+pub(crate) fn merge_packs(
+    user_pack: Option<EmotePack>,
+    sdk_packs: Vec<EmotePack>,
+    legacy_room_packs: Vec<EmotePack>,
+) -> EmoteCatalog {
+    let mut packs = Vec::new();
+    let mut seen = HashSet::new();
+    if let Some(user_pack) = user_pack {
+        seen.insert(user_pack.id.clone());
+        packs.push(user_pack);
+    }
+    for pack in sdk_packs {
+        if seen.insert(pack.id.clone()) {
+            packs.push(pack);
+        }
+    }
+    for pack in legacy_room_packs {
+        if seen.insert(pack.id.clone()) {
+            packs.push(pack);
+        }
+    }
+    packs.truncate(MAX_PACKS);
+    EmoteCatalog { packs }
 }
 
 /// Reads `im.ponies.emote_rooms` or `m.image_pack.rooms` account data: the rooms whose
@@ -387,15 +567,27 @@ fn lock(state: &Mutex<CacheState>) -> MutexGuard<'_, CacheState> {
 
 /// Loads the packs when asked to, and again when they change.
 pub(super) struct EmoteManager {
+    client: Client,
+    events: UnboundedSender<MatrixEvent>,
     state: Arc<Mutex<CacheState>>,
     poke: Arc<Notify>,
+    manage_refresh: Arc<Refresh>,
     task: Option<rt::JoinHandle<()>>,
+    tasks: rt::JoinSet<()>,
 }
 
 impl EmoteManager {
-    pub fn new(client: Client, events: UnboundedSender<MatrixEvent>, left: LeftRooms) -> Self {
+    pub fn new(
+        client: Client,
+        events: UnboundedSender<MatrixEvent>,
+        left: LeftRooms,
+        space_service: Arc<SpaceService>,
+        manage_refresh: Arc<Refresh>,
+    ) -> Self {
         let state = Arc::new(Mutex::new(CacheState::default()));
         let poke = Arc::new(Notify::new());
+        let task_client = client.clone();
+        let task_events = events.clone();
         let task_state = state.clone();
         let task_poke = poke.clone();
         let task = rt::spawn(async move {
@@ -408,20 +600,30 @@ impl EmoteManager {
                 if !requested {
                     continue;
                 }
-                let catalog =
-                    load_catalog(&client, &left, &task_state, active_room.as_deref()).await;
+                let catalog = load_catalog(
+                    &task_client,
+                    &left,
+                    &space_service,
+                    &task_state,
+                    active_room.as_deref(),
+                )
+                .await;
                 // Tagged with the room: the UI drops it if another room was opened
                 // while it was being loaded.
-                let _ = events.send(MatrixEvent::EmotePacks {
+                let _ = task_events.send(MatrixEvent::EmotePacks {
                     room_id: active_room,
                     catalog,
                 });
             }
         });
         Self {
+            client,
+            events,
             state,
             poke,
+            manage_refresh,
             task: Some(task),
+            tasks: rt::JoinSet::new(),
         }
     }
 
@@ -431,8 +633,66 @@ impl EmoteManager {
         self.poke.notify_one();
     }
 
+    /// Wakes the loader when space membership/hierarchy changes, if packs are in use.
+    pub fn space_changed(&self) {
+        if lock(&self.state).requested {
+            self.poke.notify_one();
+        }
+    }
+
+    /// Toggles a stable `m.room.image_pack` pack globally in `m.image_pack.rooms`.
+    pub fn set_enabled_globally(&mut self, room_id: String, state_key: String, enabled: bool) {
+        while self.tasks.try_join_next().is_some() {}
+        let client = self.client.clone();
+        let events = self.events.clone();
+        let state = self.state.clone();
+        let poke = self.poke.clone();
+        let manage_refresh = self.manage_refresh.clone();
+        self.tasks.spawn(async move {
+            let result = match RoomId::parse(&room_id) {
+                Ok(rid) => {
+                    match rt::timeout(
+                        GLOBAL_TOGGLE_TIMEOUT,
+                        client
+                            .account()
+                            .set_image_pack_enabled_globally(&rid, &state_key, enabled),
+                    )
+                    .await
+                    {
+                        Ok(Ok(())) => Ok(()),
+                        Ok(Err(err)) => {
+                            tracing::warn!(
+                                why = %crate::logsafe::kind(&err),
+                                "could not update image pack setting"
+                            );
+                            Err("Could not update image pack setting".to_owned())
+                        }
+                        Err(_) => {
+                            tracing::warn!("timed out updating image pack setting");
+                            Err("Could not update image pack setting".to_owned())
+                        }
+                    }
+                }
+                Err(_) => Err("Could not update image pack setting".to_owned()),
+            };
+            if result.is_ok() {
+                if lock(&state).requested {
+                    poke.notify_one();
+                }
+                super::manage::bump_refresh(&manage_refresh, &room_id);
+            }
+            let _ = events.send(MatrixEvent::ImagePackGlobalResult {
+                room_id,
+                state_key,
+                enabled,
+                result,
+            });
+        });
+    }
+
     /// Drops what changed from the cache when pack events arrive, and loads again if the
-    /// packs are in use.
+    /// packs are in use. Also refreshes Room Info for `m.room.image_pack` and
+    /// `m.image_pack.rooms`.
     pub fn register_handlers(
         &self,
         client: &Client,
@@ -442,24 +702,29 @@ impl EmoteManager {
 
         let state = self.state.clone();
         let poke = self.poke.clone();
+        let manage_refresh = self.manage_refresh.clone();
         let global_handle = client.add_event_handler(move |ev: Raw<AnyGlobalAccountDataEvent>| {
             let state = state.clone();
             let poke = poke.clone();
+            let manage_refresh = manage_refresh.clone();
             async move {
                 let Ok(Some(ev_type)) = ev.get_field::<String>("type") else {
                     return;
                 };
                 let is_user = ev_type == "im.ponies.user_emotes";
-                let is_rooms =
-                    ev_type == "im.ponies.emote_rooms" || ev_type == "m.image_pack.rooms";
-                if !is_user && !is_rooms {
+                let is_legacy_rooms = ev_type == "im.ponies.emote_rooms";
+                let is_stable_rooms = ev_type == "m.image_pack.rooms";
+                if !is_user && !is_legacy_rooms && !is_stable_rooms {
                     return;
+                }
+                if is_stable_rooms {
+                    super::manage::bump_watched(&manage_refresh);
                 }
                 let requested = {
                     let mut guard = lock(&state);
                     if is_user {
                         guard.user_pack = None;
-                    } else {
+                    } else if is_legacy_rooms {
                         guard.emote_rooms = None;
                     }
                     guard.requested
@@ -472,20 +737,27 @@ impl EmoteManager {
 
         let state = self.state.clone();
         let poke = self.poke.clone();
+        let manage_refresh = self.manage_refresh.clone();
         let room_handle =
             client.add_event_handler(move |ev: Raw<AnySyncStateEvent>, room: matrix_sdk::Room| {
                 let state = state.clone();
                 let poke = poke.clone();
+                let manage_refresh = manage_refresh.clone();
                 async move {
                     let Ok(Some(ev_type)) = ev.get_field::<String>("type") else {
                         return;
                     };
-                    if !ROOM_PACK_TYPES.contains(&ev_type.as_str()) {
+                    if !HANDLED_ROOM_PACK_TYPES.contains(&ev_type.as_str()) {
                         return;
+                    }
+                    if ev_type == "m.room.image_pack" {
+                        super::manage::bump_refresh(&manage_refresh, room.room_id().as_str());
                     }
                     let requested = {
                         let mut guard = lock(&state);
-                        guard.room_packs.remove(room.room_id().as_str());
+                        if ev_type == LEGACY_ROOM_PACK_TYPE {
+                            guard.room_packs.remove(room.room_id().as_str());
+                        }
                         guard.requested
                     };
                     if requested {
@@ -501,6 +773,7 @@ impl EmoteManager {
         if let Some(task) = self.task.take() {
             task.abort();
         }
+        self.tasks.abort_all();
     }
 }
 
@@ -515,10 +788,171 @@ async fn fetch_global_json(client: &Client, event_type: &str) -> Option<Value> {
     serde_json::from_str(raw.json().get()).ok()
 }
 
-/// The packs of one room, with their state keys. What the store has is used first; the
-/// sliding sync does not bring these events along, so the usual state keys (the empty
-/// one, and those the account data names) are then asked for one by one: the whole
-/// state of a big room would be megabytes.
+/// Reads the stable `m.room.image_pack` events directly in `room` from the local store,
+/// for Room Info.
+pub(super) async fn room_stable_packs(room: &Room) -> Vec<RoomImagePackInfo> {
+    let Ok(events) = room
+        .get_state_events_static::<RoomImagePackEventContent>()
+        .await
+    else {
+        return Vec::new();
+    };
+    let enabled_rooms = match room
+        .client()
+        .account()
+        .account_data::<ImagePackRoomsEventContent>()
+        .await
+    {
+        Ok(Some(raw)) => raw.deserialize().map(|c| c.rooms).unwrap_or_default(),
+        _ => Default::default(),
+    };
+    let enabled_keys = enabled_rooms.get(room.room_id());
+    let mut sdk_packs: Vec<ImagePack> = events
+        .into_iter()
+        .filter_map(|raw| match raw.deserialize() {
+            Ok(SyncOrStrippedState::Sync(SyncStateEvent::Original(mut event)))
+                if !event.content.images.is_empty() =>
+            {
+                let is_enabled_globally =
+                    enabled_keys.is_some_and(|keys| keys.contains_key(&event.state_key));
+                let meta = &mut event.content.pack;
+                meta.display_name = meta.display_name.take().or_else(|| room.name());
+                meta.avatar_url = meta.avatar_url.take().or_else(|| room.avatar_url());
+                Some(ImagePack {
+                    room_id: room.room_id().to_owned(),
+                    state_key: event.state_key,
+                    content: event.content,
+                    is_enabled_globally,
+                })
+            }
+            _ => None,
+        })
+        .collect();
+    sdk_packs.sort_by(|a, b| a.state_key.cmp(&b.state_key));
+    sdk_packs
+        .iter()
+        .filter_map(convert_sdk_pack)
+        .take(MAX_PACKS_PER_ROOM)
+        .map(|pack| RoomImagePackInfo {
+            state_key: pack.state_key.unwrap_or_default(),
+            name: pack.name,
+            emojis: pack.emojis.len(),
+            stickers: pack.stickers.len(),
+            is_enabled_globally: pack.is_enabled_globally,
+        })
+        .collect()
+}
+
+/// Reads globally enabled stable packs from local `m.image_pack.rooms` account data when
+/// there is no active joined room.
+async fn load_global_stable_packs(client: &Client, left: &LeftRooms) -> Vec<EmotePack> {
+    let Ok(Ok(Some(raw))) = rt::timeout(
+        SDK_PACKS_TIMEOUT,
+        client
+            .account()
+            .account_data::<ImagePackRoomsEventContent>(),
+    )
+    .await
+    else {
+        return Vec::new();
+    };
+    let Ok(content) = raw.deserialize() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (room_id, state_keys) in content.rooms.into_iter().take(MAX_PACK_ROOMS) {
+        let Some(pack_room) = client
+            .get_room(&room_id)
+            .filter(|room| room.state() == RoomState::Joined && !left.gone(room))
+        else {
+            continue;
+        };
+        let keys: Vec<String> = state_keys
+            .into_keys()
+            .filter(|k| k.len() <= 255)
+            .take(MAX_PACKS_PER_ROOM)
+            .collect();
+        if keys.is_empty() {
+            continue;
+        }
+        let Ok(events) = pack_room
+            .get_state_events_for_keys_static::<RoomImagePackEventContent, _, _>(keys.iter())
+            .await
+        else {
+            continue;
+        };
+        let mut sdk_packs: Vec<ImagePack> = events
+            .into_iter()
+            .filter_map(|raw| match raw.deserialize() {
+                Ok(SyncOrStrippedState::Sync(SyncStateEvent::Original(mut event)))
+                    if !event.content.images.is_empty() =>
+                {
+                    let meta = &mut event.content.pack;
+                    meta.display_name = meta.display_name.take().or_else(|| pack_room.name());
+                    meta.avatar_url = meta.avatar_url.take().or_else(|| pack_room.avatar_url());
+                    Some(ImagePack {
+                        room_id: pack_room.room_id().to_owned(),
+                        state_key: event.state_key,
+                        content: event.content,
+                        is_enabled_globally: true,
+                    })
+                }
+                _ => None,
+            })
+            .collect();
+        sdk_packs.sort_by(|a, b| a.state_key.cmp(&b.state_key));
+        for sdk in &sdk_packs {
+            if let Some(pack) = convert_sdk_pack(sdk) {
+                out.push(pack);
+                if out.len() >= MAX_PACKS {
+                    return out;
+                }
+            }
+        }
+    }
+    out
+}
+
+async fn load_sdk_packs(
+    client: &Client,
+    left: &LeftRooms,
+    space_service: &SpaceService,
+    active_room: Option<&str>,
+) -> Vec<EmotePack> {
+    if let Some(rid) = active_room
+        && let Ok(room_id) = RoomId::parse(rid)
+        && let Some(room) = client.get_room(&room_id)
+        && room.state() == RoomState::Joined
+        && !left.gone(&room)
+    {
+        return match rt::timeout(SDK_PACKS_TIMEOUT, image_packs(&room, space_service)).await {
+            Ok(Ok(packs)) => packs
+                .into_iter()
+                .filter(|pack| {
+                    !client
+                        .get_room(&pack.room_id)
+                        .is_some_and(|r| left.gone(&r))
+                })
+                .filter_map(|pack| convert_sdk_pack(&pack))
+                .take(MAX_PACKS)
+                .collect(),
+            Ok(Err(err)) => {
+                tracing::warn!(why = %crate::logsafe::kind(&err), "could not load SDK image packs");
+                Vec::new()
+            }
+            Err(_) => {
+                tracing::warn!("timed out loading SDK image packs");
+                Vec::new()
+            }
+        };
+    }
+    load_global_stable_packs(client, left).await
+}
+
+/// The legacy `im.ponies.room_emotes` packs of one room, with their state keys. What the
+/// store has is used first; the sliding sync does not bring these events along, so the
+/// usual state keys (the empty one, and those the account data names) are then asked for
+/// one by one: the whole state of a big room would be megabytes.
 async fn load_room_packs(
     client: &Client,
     left: &LeftRooms,
@@ -540,10 +974,10 @@ async fn load_room_packs(
 
     let mut found: Vec<(String, Value)> = Vec::new();
     let mut seen = HashSet::new();
-    for ty in ROOM_PACK_TYPES {
-        let Ok(events) = room.get_state_events(StateEventType::from(ty)).await else {
-            continue;
-        };
+    if let Ok(events) = room
+        .get_state_events(StateEventType::from(LEGACY_ROOM_PACK_TYPE))
+        .await
+    {
         for raw in events {
             let json = match &raw {
                 RawAnySyncOrStrippedState::Sync(raw) => raw.json(),
@@ -570,22 +1004,20 @@ async fn load_room_packs(
     }
     keys.truncate(MAX_PACKS_PER_ROOM);
     for key in keys {
-        for ty in ROOM_PACK_TYPES {
-            if seen.contains(&key) || found.len() >= MAX_PACKS_PER_ROOM {
-                continue;
-            }
-            let request = get_state_event_for_key::v3::Request::new(
-                room_id.clone(),
-                StateEventType::from(ty),
-                key.clone(),
-            );
-            let response = rt::timeout(STATE_FETCH_TIMEOUT, client.send(request)).await;
-            if let Ok(Ok(response)) = response
-                && let Ok(content) = serde_json::from_str::<Value>(response.event_or_content.get())
-            {
-                seen.insert(key.clone());
-                found.push((key.clone(), content));
-            }
+        if seen.contains(&key) || found.len() >= MAX_PACKS_PER_ROOM {
+            continue;
+        }
+        let request = get_state_event_for_key::v3::Request::new(
+            room_id.clone(),
+            StateEventType::from(LEGACY_ROOM_PACK_TYPE),
+            key.clone(),
+        );
+        let response = rt::timeout(STATE_FETCH_TIMEOUT, client.send(request)).await;
+        if let Ok(Ok(response)) = response
+            && let Ok(content) = serde_json::from_str::<Value>(response.event_or_content.get())
+        {
+            seen.insert(key.clone());
+            found.push((key.clone(), content));
         }
     }
 
@@ -601,6 +1033,7 @@ async fn load_room_packs(
 async fn load_catalog(
     client: &Client,
     left: &LeftRooms,
+    space_service: &SpaceService,
     state: &Mutex<CacheState>,
     active_room: Option<&str>,
 ) -> EmoteCatalog {
@@ -612,23 +1045,10 @@ async fn load_catalog(
     }
 
     if lock(state).emote_rooms.is_none() {
-        let mut rooms = Vec::new();
-        if let Some(val) = fetch_global_json(client, "m.image_pack.rooms").await {
-            rooms.extend(parse_emote_rooms_json(&val));
-        }
-        if let Some(val) = fetch_global_json(client, "im.ponies.emote_rooms").await {
-            for (rid, keys) in parse_emote_rooms_json(&val) {
-                if let Some((_, existing)) = rooms.iter_mut().find(|(r, _)| *r == rid) {
-                    for k in keys {
-                        if !existing.contains(&k) && existing.len() < MAX_PACKS_PER_ROOM {
-                            existing.push(k);
-                        }
-                    }
-                } else {
-                    rooms.push((rid, keys));
-                }
-            }
-        }
+        let mut rooms = fetch_global_json(client, "im.ponies.emote_rooms")
+            .await
+            .map(|val| parse_emote_rooms_json(&val))
+            .unwrap_or_default();
         rooms.truncate(MAX_PACK_ROOMS);
         lock(state).emote_rooms = Some(rooms);
     }
@@ -655,35 +1075,33 @@ async fn load_catalog(
         }
     }
 
-    let guard = lock(state);
-    let mut packs = Vec::new();
-    let mut seen = HashSet::new();
-    if let Some(Some(user_pack)) = &guard.user_pack {
-        seen.insert(user_pack.id.clone());
-        packs.push(user_pack.clone());
-    }
-    // The open room's packs all count; elsewhere only those the user switched on.
-    if let Some(rid) = active_room
-        && let Some(room_packs) = guard.room_packs.get(rid)
-    {
-        for (_, pack) in room_packs {
-            if seen.insert(pack.id.clone()) {
-                packs.push(pack.clone());
+    let sdk_packs = load_sdk_packs(client, left, space_service, active_room).await;
+
+    let (user_pack, legacy_room_packs) = {
+        let guard = lock(state);
+        let user_pack = guard.user_pack.as_ref().and_then(Clone::clone);
+        let mut legacy = Vec::new();
+        // The open room's legacy packs all count; elsewhere only those the user switched on.
+        if let Some(rid) = active_room
+            && let Some(room_packs) = guard.room_packs.get(rid)
+        {
+            for (_, pack) in room_packs {
+                legacy.push(pack.clone());
             }
         }
-    }
-    for (rid, keys) in &emote_rooms {
-        let Some(room_packs) = guard.room_packs.get(rid) else {
-            continue;
-        };
-        for (key, pack) in room_packs {
-            if (keys.is_empty() || keys.contains(key)) && seen.insert(pack.id.clone()) {
-                packs.push(pack.clone());
+        for (rid, keys) in &emote_rooms {
+            let Some(room_packs) = guard.room_packs.get(rid) else {
+                continue;
+            };
+            for (key, pack) in room_packs {
+                if keys.is_empty() || keys.contains(key) {
+                    legacy.push(pack.clone());
+                }
             }
         }
-    }
-    packs.truncate(MAX_PACKS);
-    EmoteCatalog { packs }
+        (user_pack, legacy)
+    };
+    merge_packs(user_pack, sdk_packs, legacy_room_packs)
 }
 
 #[cfg(test)]
@@ -754,6 +1172,24 @@ mod tests {
             "debug leaked a shortcode or address: {dbg}"
         );
         assert!(!dbg.contains("room1"), "debug leaked the pack id: {dbg}");
+
+        let stable = EmotePack {
+            id: "!secretroom:example.org|secret_key".into(),
+            name: "Secret Pack Name".into(),
+            room_id: Some("!secretroom:example.org".into()),
+            state_key: Some("secret_key".into()),
+            is_enabled_globally: true,
+            ..EmotePack::default()
+        };
+        let stable_dbg = format!("{stable:?}");
+        assert!(stable_dbg.contains("stable: true"), "{stable_dbg}");
+        assert!(
+            stable_dbg.contains("is_enabled_globally: true"),
+            "{stable_dbg}"
+        );
+        assert!(!stable_dbg.contains("secretroom"), "{stable_dbg}");
+        assert!(!stable_dbg.contains("secret_key"), "{stable_dbg}");
+        assert!(!stable_dbg.contains("Secret Pack Name"), "{stable_dbg}");
     }
 
     #[test]
@@ -903,6 +1339,7 @@ mod tests {
                 size: None,
                 mime: None,
             }],
+            ..EmotePack::default()
         };
         let catalog = EmoteCatalog {
             packs: vec![
@@ -947,8 +1384,634 @@ mod tests {
         let packs = load_room_packs(&client, &left, room.as_str(), &[]).await;
         assert!(packs.is_empty());
         assert!(!asked(), "nothing is asked about a room left here");
-        // Not left: the usual pack is asked for.
+        // Not left: the usual legacy pack is asked for (never m.room.image_pack).
         load_room_packs(&client, &LeftRooms::default(), room.as_str(), &[]).await;
         assert!(asked());
+        assert!(
+            seen.lock()
+                .unwrap()
+                .iter()
+                .all(|path| !path.contains("m.room.image_pack")),
+            "legacy loader must not fetch m.room.image_pack: {:?}",
+            seen.lock().unwrap()
+        );
+    }
+
+    #[test]
+    fn convert_sdk_pack_enforces_limits_usage_and_sanitization() {
+        use std::collections::{BTreeMap, BTreeSet};
+
+        use matrix_sdk::ruma::events::room::ImageInfo;
+        use matrix_sdk::ruma::events::room::image_pack::{
+            ImagePackImage, PackUsage, RoomImagePackEventContent,
+        };
+        use matrix_sdk::ruma::{OwnedMxcUri, UInt, owned_room_id};
+
+        let make_img = |url: &str| ImagePackImage::new(OwnedMxcUri::from(url));
+
+        // 1. State key > 255 is rejected.
+        let mut too_long_key = ImagePack {
+            room_id: owned_room_id!("!pack:example.org"),
+            state_key: "k".repeat(256),
+            content: RoomImagePackEventContent::new(BTreeMap::from([(
+                "blob".into(),
+                make_img("mxc://example.org/blob"),
+            )])),
+            is_enabled_globally: false,
+        };
+        assert!(convert_sdk_pack(&too_long_key).is_none());
+
+        // 2. Empty pack or unknown-only usage returns None.
+        too_long_key.state_key = "valid".into();
+        too_long_key.content.pack.usage = BTreeSet::from([PackUsage::from("other_usage")]);
+        assert!(convert_sdk_pack(&too_long_key).is_none());
+        too_long_key.content.pack.usage.clear();
+        too_long_key.content.images.clear();
+        assert!(convert_sdk_pack(&too_long_key).is_none());
+
+        // 3. Emoticon-only vs Sticker-only vs empty-usage (both), plus display_name fallback.
+        let mut emote_only = ImagePack {
+            room_id: owned_room_id!("!pack:example.org"),
+            state_key: "emotes".into(),
+            content: RoomImagePackEventContent::new(BTreeMap::from([(
+                "wave".into(),
+                make_img("mxc://example.org/wave"),
+            )])),
+            is_enabled_globally: true,
+        };
+        emote_only.content.pack.usage = BTreeSet::from([PackUsage::Emoticon]);
+        let converted = convert_sdk_pack(&emote_only).expect("emoticon pack");
+        assert_eq!(converted.name, "Pack");
+        assert_eq!(converted.id, "!pack:example.org|emotes");
+        assert_eq!(
+            converted.global_target(),
+            Some(("!pack:example.org", "emotes"))
+        );
+        assert!(converted.is_enabled_globally);
+        assert_eq!(converted.emojis.len(), 1);
+        assert!(converted.stickers.is_empty());
+
+        let mut sticker_only = emote_only.clone();
+        sticker_only.content.pack.usage = BTreeSet::from([PackUsage::Sticker]);
+        sticker_only.content.pack.display_name = Some("  \u{200b}  ".into());
+        let converted = convert_sdk_pack(&sticker_only).expect("sticker pack");
+        assert_eq!(converted.name, "Pack");
+        assert!(converted.emojis.is_empty());
+        assert_eq!(converted.stickers.len(), 1);
+
+        // 4. Cap at MAX_IMAGES_PER_PACK (300) and sanitize/validate hostile entries.
+        let mut images = BTreeMap::new();
+        for n in 0..(MAX_IMAGES_PER_PACK + 40) {
+            images.insert(
+                format!("e{n:04}"),
+                make_img(&format!("mxc://example.org/m{n}")),
+            );
+        }
+        let long_code = "x".repeat(MAX_SHORTCODE_LEN + 1);
+        let long_mxc = format!("mxc://example.org/{}", "a".repeat(MAX_MXC_LEN));
+        images.insert(long_code, make_img("mxc://example.org/longcode"));
+        images.insert("two words".into(), make_img("mxc://example.org/spaces"));
+        images.insert(":col:ons:".into(), make_img("mxc://example.org/colons"));
+        images.insert("\u{200b}".into(), make_img("mxc://example.org/blank"));
+        images.insert("aaa_badurl".into(), make_img("https://example.org/x.png"));
+        images.insert("aaa_longurl".into(), make_img(&long_mxc));
+
+        let mut good_img = make_img("mxc://example.org/ok");
+        good_img.body = Some("Line\none\u{1b}[31m".into());
+        let mut info = ImageInfo::new();
+        info.width = Some(UInt::new(128).unwrap());
+        info.height = Some(UInt::new(64).unwrap());
+        info.size = Some(UInt::new(4096).unwrap());
+        info.mimetype = Some("image/png\"><bad>".into());
+        good_img.info = Some(info);
+        images.insert("aaa_ok".into(), good_img);
+
+        let mut valid_mime_img = make_img("mxc://example.org/ok2");
+        let mut info2 = ImageInfo::new();
+        info2.mimetype = Some("image/webp".into());
+        valid_mime_img.info = Some(info2);
+        images.insert("aaa_ok2".into(), valid_mime_img);
+
+        let mut content = RoomImagePackEventContent::new(images);
+        content.pack.display_name = Some(format!("Evil\u{7}{}", "n".repeat(200)));
+        let hostile = ImagePack {
+            room_id: owned_room_id!("!hostile:example.org"),
+            state_key: String::new(),
+            content,
+            is_enabled_globally: false,
+        };
+        let pack = convert_sdk_pack(&hostile).expect("converted");
+        assert_eq!(pack.emojis.len(), MAX_IMAGES_PER_PACK);
+        assert_eq!(pack.stickers.len(), MAX_IMAGES_PER_PACK);
+        assert!(pack.name.starts_with("Eviln"), "{}", pack.name);
+        assert!(crate::text::width(&pack.name) <= MAX_NAME_WIDTH);
+        let ok = pack
+            .stickers
+            .iter()
+            .find(|s| s.shortcode == "aaa_ok")
+            .expect("ok sticker kept");
+        assert_eq!(ok.name, "Line one[31m");
+        assert_eq!(ok.dimensions, Some((128, 64)));
+        assert_eq!(ok.size, Some(4096));
+        assert_eq!(ok.mime, None);
+        let ok2 = pack
+            .stickers
+            .iter()
+            .find(|s| s.shortcode == "aaa_ok2")
+            .expect("ok2 sticker kept");
+        assert_eq!(ok2.mime.as_deref(), Some("image/webp"));
+    }
+
+    #[test]
+    fn merge_packs_orders_prefers_sdk_on_clash_and_caps_at_max() {
+        let mk = |id: &str, name: &str, stable: bool| EmotePack {
+            id: id.into(),
+            name: name.into(),
+            room_id: stable.then(|| id.split('|').next().unwrap_or(id).to_owned()),
+            state_key: stable.then(|| id.split('|').nth(1).unwrap_or("").to_owned()),
+            is_enabled_globally: false,
+            ..EmotePack::default()
+        };
+
+        let user = mk("user", "Personal", false);
+        let sdk = vec![
+            mk("!a:example.org|shared", "SDK Shared", true),
+            mk("!b:example.org|space", "SDK Space", true),
+        ];
+        let legacy = vec![
+            mk("!a:example.org|shared", "Legacy Shared", false),
+            mk("!c:example.org|legacy", "Legacy Distinct", false),
+        ];
+
+        let catalog = merge_packs(Some(user), sdk, legacy);
+        let names: Vec<&str> = catalog.packs.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["Personal", "SDK Shared", "SDK Space", "Legacy Distinct"]
+        );
+        assert!(catalog.packs[1].global_target().is_some());
+        assert!(catalog.packs[3].global_target().is_none());
+
+        // Capped at MAX_PACKS (24).
+        let many_sdk: Vec<_> = (0..30)
+            .map(|i| mk(&format!("!r{i}:example.org|k"), &format!("P{i}"), true))
+            .collect();
+        let capped = merge_packs(Some(mk("user", "Personal", false)), many_sdk, Vec::new());
+        assert_eq!(capped.packs.len(), MAX_PACKS);
+        assert_eq!(capped.packs[0].id, "user");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs a local homeserver"]
+    async fn sdk_image_packs_space_inheritance_and_global_toggle_round_trip() {
+        use std::collections::BTreeMap;
+        use std::panic::AssertUnwindSafe;
+
+        use futures::FutureExt;
+        use matrix_sdk::ruma::events::room::image_pack::{
+            ImagePackImage, RoomImagePackEventContent,
+        };
+        use matrix_sdk::ruma::{OwnedMxcUri, RoomId};
+
+        use super::super::manage::{ManageCmd, ManageEvent};
+        use super::super::spaces::SpaceEdit;
+        use super::super::{MatrixCmd, Paths, spawn};
+
+        let hs = std::env::var("MATRIX_RAT_TEST_HOMESERVER")
+            .unwrap_or_else(|_| "http://127.0.0.1:6167".to_owned());
+        let user = std::env::var("MATRIX_RAT_TEST_USER").expect("MATRIX_RAT_TEST_USER");
+        let pass = std::env::var("MATRIX_RAT_TEST_PASSWORD").expect("MATRIX_RAT_TEST_PASSWORD");
+
+        let root = std::env::temp_dir().join(format!("matrix-rat-packs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = Paths {
+            config_dir: root.join("config"),
+            data_dir: root.join("data"),
+            log_dir: root.join("log"),
+            runtime_dir: root.join("run"),
+            profile: "it".into(),
+        };
+        paths.create_dirs().unwrap();
+        let (handle, mut events) = spawn(paths);
+        handle.send(MatrixCmd::LoginPassword {
+            homeserver: hs.clone(),
+            username: user.clone(),
+            password: pass.clone().into(),
+        });
+        loop {
+            match tokio::time::timeout(Duration::from_secs(60), events.recv())
+                .await
+                .expect("timed out logging in")
+                .expect("worker stopped")
+            {
+                MatrixEvent::LoggedIn { .. } => break,
+                MatrixEvent::LoginFailed(err) | MatrixEvent::Error(err) => panic!("{err}"),
+                _ => {}
+            }
+        }
+
+        // Separate lightweight client using the same account to send `m.room.image_pack`
+        // state events directly to the homeserver while the worker syncs via RoomListService.
+        let writer = Client::builder()
+            .homeserver_url(&hs)
+            .build()
+            .await
+            .expect("build writer client");
+        writer
+            .matrix_auth()
+            .login_username(&user, &pass)
+            .await
+            .expect("writer login");
+
+        let mut cleanup_rooms = Vec::new();
+        let mut toggled_on: Option<(String, String)> = None;
+
+        let outcome = AssertUnwindSafe(async {
+            let tag = std::process::id();
+            let space_name = format!("matrix-rat pack space {tag}");
+            handle.send(MatrixCmd::Manage(ManageCmd::CreateSpace {
+                request: 1,
+                name: space_name.clone(),
+                topic: None,
+                alias: None,
+            }));
+            let space_id = tokio::time::timeout(Duration::from_secs(30), async {
+                loop {
+                    if let Some(MatrixEvent::Manage(ManageEvent::SpaceCreated {
+                        request: 1,
+                        result,
+                    })) = events.recv().await
+                    {
+                        break result.expect("create space");
+                    }
+                }
+            })
+            .await
+            .expect("space created timeout");
+            cleanup_rooms.push(space_id.clone());
+
+            // Wait for space to sync before adding a child.
+            handle.send(MatrixCmd::Manage(ManageCmd::Info {
+                room_id: space_id.clone(),
+            }));
+            tokio::time::timeout(Duration::from_secs(30), async {
+                loop {
+                    if let Some(MatrixEvent::Manage(ManageEvent::Info {
+                        room_id,
+                        result: Ok(d),
+                    })) = events.recv().await
+                        && room_id == space_id
+                        && d.space.is_some()
+                        && d.joined == 1
+                    {
+                        break;
+                    }
+                }
+            })
+            .await
+            .expect("space info sync timeout");
+
+            let create_room = |req: u64, name: String| {
+                handle.send(MatrixCmd::Manage(ManageCmd::Create {
+                    request: req,
+                    name,
+                    topic: None,
+                    alias: None,
+                    encrypted: false,
+                }));
+            };
+            create_room(2, format!("matrix-rat pack room A {tag}"));
+            let room_a = tokio::time::timeout(Duration::from_secs(30), async {
+                loop {
+                    if let Some(MatrixEvent::Manage(ManageEvent::Opened { request: 2, result })) =
+                        events.recv().await
+                    {
+                        break result.expect("create room A");
+                    }
+                }
+            })
+            .await
+            .expect("room A created timeout");
+            cleanup_rooms.push(room_a.clone());
+
+            create_room(3, format!("matrix-rat pack room B {tag}"));
+            let room_b = tokio::time::timeout(Duration::from_secs(30), async {
+                loop {
+                    if let Some(MatrixEvent::Manage(ManageEvent::Opened { request: 3, result })) =
+                        events.recv().await
+                    {
+                        break result.expect("create room B");
+                    }
+                }
+            })
+            .await
+            .expect("room B created timeout");
+            cleanup_rooms.push(room_b.clone());
+
+            handle.send(MatrixCmd::Manage(ManageCmd::EditSpace {
+                request: 4,
+                space_id: space_id.clone(),
+                child_id: room_a.clone(),
+                edit: SpaceEdit::Add,
+            }));
+            tokio::time::timeout(Duration::from_secs(30), async {
+                loop {
+                    if let Some(MatrixEvent::Manage(ManageEvent::SpaceEdited {
+                        request: 4,
+                        result,
+                        ..
+                    })) = events.recv().await
+                    {
+                        result.expect("add room A to space");
+                        break;
+                    }
+                }
+            })
+            .await
+            .expect("space edited timeout");
+
+            // Wait for SpaceService to see Room A as a child of Space S.
+            handle.send(MatrixCmd::Manage(ManageCmd::Info {
+                room_id: room_a.clone(),
+            }));
+            tokio::time::timeout(Duration::from_secs(30), async {
+                loop {
+                    if let Some(MatrixEvent::Manage(ManageEvent::Info {
+                        room_id,
+                        result: Ok(d),
+                    })) = events.recv().await
+                        && room_id == room_a
+                        && d.in_spaces.iter().any(|s| s == &space_name)
+                    {
+                        break;
+                    }
+                }
+            })
+            .await
+            .expect("room A space ancestor sync timeout");
+
+            // Sync writer once so it knows the rooms, then send m.room.image_pack events.
+            writer
+                .sync_once(Default::default())
+                .await
+                .expect("writer sync");
+
+            let make_pack_content = |display: &str, code: &str, mxc: &str| {
+                let mut images = BTreeMap::new();
+                images.insert(code.to_owned(), ImagePackImage::new(OwnedMxcUri::from(mxc)));
+                let mut content = RoomImagePackEventContent::new(images);
+                content.pack.display_name = Some(display.to_owned());
+                content
+            };
+
+            let space_rid = RoomId::parse(&space_id).unwrap();
+            let room_a_rid = RoomId::parse(&room_a).unwrap();
+            let space_joined = writer.get_room(&space_rid).expect("writer space");
+            let room_a_joined = writer.get_room(&room_a_rid).expect("writer room A");
+
+            space_joined
+                .send_state_event_for_key(
+                    "space_pack",
+                    make_pack_content("Space Pack", "space_blob", "mxc://localhost/space1"),
+                )
+                .await
+                .expect("send space_pack");
+            room_a_joined
+                .send_state_event_for_key(
+                    "room_pack",
+                    make_pack_content("Room Pack", "room_blob", "mxc://localhost/room1"),
+                )
+                .await
+                .expect("send room_pack");
+
+            // 4. Request packs for Room A -> verify room_pack then space_pack via SDK.
+            handle.send(MatrixCmd::EnsureEmotePacks {
+                room_id: Some(room_a.clone()),
+            });
+            let catalog_a = tokio::time::timeout(Duration::from_secs(30), async {
+                loop {
+                    if let Some(MatrixEvent::EmotePacks {
+                        room_id: Some(rid),
+                        catalog,
+                    }) = events.recv().await
+                        && rid == room_a
+                    {
+                        let has_room = catalog
+                            .packs
+                            .iter()
+                            .any(|p| p.global_target() == Some((room_a.as_str(), "room_pack")));
+                        let has_space = catalog
+                            .packs
+                            .iter()
+                            .any(|p| p.global_target() == Some((space_id.as_str(), "space_pack")));
+                        if has_room && has_space {
+                            break catalog;
+                        }
+                    }
+                }
+            })
+            .await
+            .expect("timed out waiting for room_pack and space_pack through RoomListService");
+
+            let room_pos = catalog_a
+                .packs
+                .iter()
+                .position(|p| p.global_target() == Some((room_a.as_str(), "room_pack")))
+                .unwrap();
+            let space_pos = catalog_a
+                .packs
+                .iter()
+                .position(|p| p.global_target() == Some((space_id.as_str(), "space_pack")))
+                .unwrap();
+            assert!(
+                room_pos < space_pos,
+                "room pack must precede space pack: {room_pos} vs {space_pos}"
+            );
+            assert!(!catalog_a.packs[room_pos].is_enabled_globally);
+            assert!(!catalog_a.packs[space_pos].is_enabled_globally);
+
+            // Also verify ManageCmd::Info on Room A reports room_pack in RoomDetails.image_packs.
+            let details_a = tokio::time::timeout(Duration::from_secs(30), async {
+                loop {
+                    if let Some(MatrixEvent::Manage(ManageEvent::Info {
+                        room_id,
+                        result: Ok(d),
+                    })) = events.recv().await
+                        && room_id == room_a
+                        && d.image_packs.iter().any(|p| p.state_key == "room_pack")
+                    {
+                        break d;
+                    }
+                }
+            })
+            .await
+            .expect("RoomDetails.image_packs did not report room_pack");
+            let info_pack = details_a
+                .image_packs
+                .iter()
+                .find(|p| p.state_key == "room_pack")
+                .unwrap();
+            assert_eq!(info_pack.name, "Room Pack");
+            assert!(!info_pack.is_enabled_globally);
+
+            // 5. Request packs for Room B -> neither pack appears.
+            handle.send(MatrixCmd::EnsureEmotePacks {
+                room_id: Some(room_b.clone()),
+            });
+            let catalog_b_before = tokio::time::timeout(Duration::from_secs(30), async {
+                loop {
+                    if let Some(MatrixEvent::EmotePacks {
+                        room_id: Some(rid),
+                        catalog,
+                    }) = events.recv().await
+                        && rid == room_b
+                    {
+                        break catalog;
+                    }
+                }
+            })
+            .await
+            .expect("room B catalog before toggle");
+            assert!(
+                !catalog_b_before.packs.iter().any(|p| {
+                    p.global_target() == Some((room_a.as_str(), "room_pack"))
+                        || p.global_target() == Some((space_id.as_str(), "space_pack"))
+                }),
+                "Room B must not inherit Room A or Space S packs before global toggle"
+            );
+
+            // 6. Toggle room_pack globally ON.
+            toggled_on = Some((room_a.clone(), "room_pack".to_owned()));
+            handle.send(MatrixCmd::SetImagePackEnabledGlobally {
+                room_id: room_a.clone(),
+                state_key: "room_pack".to_owned(),
+                enabled: true,
+            });
+            let mut saw_result = false;
+            let mut saw_catalog = false;
+            tokio::time::timeout(Duration::from_secs(30), async {
+                while !saw_result || !saw_catalog {
+                    match events.recv().await {
+                        Some(MatrixEvent::ImagePackGlobalResult {
+                            room_id,
+                            state_key,
+                            enabled: true,
+                            result,
+                        }) if room_id == room_a && state_key == "room_pack" => {
+                            result.expect("global toggle ON");
+                            saw_result = true;
+                        }
+                        Some(MatrixEvent::EmotePacks {
+                            room_id: Some(rid),
+                            catalog,
+                        }) if rid == room_b => {
+                            if let Some(pack) = catalog
+                                .packs
+                                .iter()
+                                .find(|p| p.global_target() == Some((room_a.as_str(), "room_pack")))
+                                && pack.is_enabled_globally
+                            {
+                                saw_catalog = true;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            })
+            .await
+            .expect("timed out waiting for global ON in Room B");
+
+            // 7. Toggle room_pack globally OFF.
+            handle.send(MatrixCmd::SetImagePackEnabledGlobally {
+                room_id: room_a.clone(),
+                state_key: "room_pack".to_owned(),
+                enabled: false,
+            });
+            toggled_on = None;
+            let mut saw_off_result = false;
+            let mut saw_off_catalog = false;
+            tokio::time::timeout(Duration::from_secs(30), async {
+                while !saw_off_result || !saw_off_catalog {
+                    match events.recv().await {
+                        Some(MatrixEvent::ImagePackGlobalResult {
+                            room_id,
+                            state_key,
+                            enabled: false,
+                            result,
+                        }) if room_id == room_a && state_key == "room_pack" => {
+                            result.expect("global toggle OFF");
+                            saw_off_result = true;
+                        }
+                        Some(MatrixEvent::EmotePacks {
+                            room_id: Some(rid),
+                            catalog,
+                        }) if rid == room_b => {
+                            let still_has = catalog
+                                .packs
+                                .iter()
+                                .any(|p| p.global_target() == Some((room_a.as_str(), "room_pack")));
+                            if !still_has {
+                                saw_off_catalog = true;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            })
+            .await
+            .expect("timed out waiting for global OFF in Room B");
+        })
+        .catch_unwind()
+        .await;
+
+        if let Some((rid, key)) = toggled_on {
+            handle.send(MatrixCmd::SetImagePackEnabledGlobally {
+                room_id: rid,
+                state_key: key,
+                enabled: false,
+            });
+            let _ = tokio::time::timeout(Duration::from_secs(10), async {
+                while let Some(ev) = events.recv().await {
+                    if matches!(ev, MatrixEvent::ImagePackGlobalResult { .. }) {
+                        break;
+                    }
+                }
+            })
+            .await;
+        }
+        handle.send(MatrixCmd::Manage(ManageCmd::StopInfo));
+        for rid in &cleanup_rooms {
+            handle.send(MatrixCmd::Manage(ManageCmd::Leave {
+                room_id: rid.clone(),
+            }));
+            let _ = tokio::time::timeout(Duration::from_secs(15), async {
+                while let Some(ev) = events.recv().await {
+                    if matches!(
+                        ev,
+                        MatrixEvent::Manage(ManageEvent::Left { room_id, .. }) if room_id == *rid
+                    ) {
+                        break;
+                    }
+                }
+            })
+            .await;
+        }
+        let _ = writer.matrix_auth().logout().await;
+        handle.send(MatrixCmd::Logout);
+        let _ = tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(ev) = events.recv().await {
+                if matches!(ev, MatrixEvent::NeedLogin { .. }) {
+                    break;
+                }
+            }
+        })
+        .await;
+        handle.send(MatrixCmd::Shutdown);
+        while events.recv().await.is_some() {}
+        let _ = std::fs::remove_dir_all(&root);
+
+        if let Err(payload) = outcome {
+            std::panic::resume_unwind(payload);
+        }
     }
 }
