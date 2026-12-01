@@ -375,7 +375,7 @@ impl TextField {
         let _ = self.container.class_list().remove_1("mr-field-line");
     }
 
-    fn wipe_secret(&self) {
+    pub(crate) fn wipe_secret(&self) {
         if !self.secret.value().is_empty() {
             self.secret.set_value("");
         }

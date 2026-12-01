@@ -1699,6 +1699,7 @@ impl Timelines {
             | MatrixCmd::Recover { .. }
             | MatrixCmd::Logout
             | MatrixCmd::Previews(_)
+            | MatrixCmd::NudgeSync
             | MatrixCmd::Shutdown
             | MatrixCmd::Verification(_)
             | MatrixCmd::Manage(_)

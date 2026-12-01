@@ -398,6 +398,22 @@ pub(crate) fn note_text(code: &str) -> Option<&'static str> {
         .map(|(_, text)| text)
 }
 
+/// Stores `note` in `sessionStorage` under [`NOTE`] as a closed enum code when it is one
+/// of [`NOTES`]; any other text is ignored.
+pub(crate) fn keep_note_in(session: &dyn Kv, note: &str) {
+    if let Some(code) = note_code(note) {
+        let _ = session.set(NOTE, code);
+    }
+}
+
+/// Consumes and removes [`NOTE`] from `sessionStorage` once, translating only known codes
+/// so a reload or bfcache restore never replays a stale or arbitrary note.
+pub(crate) fn take_note_from(session: &dyn Kv) -> Option<&'static str> {
+    let code = session.get(NOTE)?;
+    session.remove(NOTE);
+    note_text(&code)
+}
+
 /// A new store's name, from [`STORE_RANDOM`] random bytes.
 pub(crate) fn new_store_prefix(random: &[u8; STORE_RANDOM]) -> String {
     format!("{STORE_PREFIX}{}", hex(random))
@@ -1046,6 +1062,23 @@ mod tests {
         assert_eq!(note_code("Something else."), None);
         assert_eq!(note_text("Something else."), None);
         assert_eq!(note_text(""), None);
+
+        // Consuming `mr.note` clears it so a reload / bfcache restore never replays it,
+        // and unknown raw text is never stored or returned.
+        let session = MemoryKv::default();
+        keep_note_in(&session, "raw untrusted text <script>");
+        assert_eq!(session.get(NOTE), None);
+
+        keep_note_in(&session, LOGGED_OUT_UNTOLD);
+        assert_eq!(session.get(NOTE).as_deref(), Some("logged-out-untold"));
+        assert_eq!(take_note_from(&session), Some(LOGGED_OUT_UNTOLD));
+        assert_eq!(session.get(NOTE), None);
+        assert_eq!(take_note_from(&session), None);
+
+        // Even a planted arbitrary mr.note value is deleted and yields None.
+        session.set(NOTE, "user@example.org secret").unwrap();
+        assert_eq!(take_note_from(&session), None);
+        assert_eq!(session.get(NOTE), None);
     }
 
     #[test]

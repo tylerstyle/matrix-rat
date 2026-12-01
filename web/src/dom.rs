@@ -187,6 +187,50 @@ pub(crate) fn set_title(title: &str) {
     }
 }
 
+fn call_navigator_badge(method: &str, arg: Option<&JsValue>) {
+    let Some(window) = window() else {
+        return;
+    };
+    let navigator = window.navigator();
+    let Ok(Some(func)) =
+        Reflect::get(&navigator, &JsValue::from_str(method)).map(|v| v.dyn_into::<Function>().ok())
+    else {
+        return;
+    };
+    let result = match arg {
+        Some(arg) => func.call1(&navigator, arg),
+        None => func.call0(&navigator),
+    };
+    if let Ok(result) = result
+        && let Ok(promise) = result.dyn_into::<Promise>()
+    {
+        wasm_bindgen_futures::spawn_local(async move {
+            let _ = JsFuture::from(promise).await;
+        });
+    }
+}
+
+/// Updates the installed app's badge (`navigator.setAppBadge(count)`), silently ignoring
+/// browsers without the Badging API or rejected promises.
+pub(crate) fn set_app_badge(count: u32) {
+    call_navigator_badge("setAppBadge", Some(&JsValue::from(count)));
+}
+
+/// Clears the installed app's badge (`navigator.clearAppBadge()`), silently ignoring
+/// browsers without the Badging API or rejected promises.
+pub(crate) fn clear_app_badge() {
+    call_navigator_badge("clearAppBadge", None);
+}
+
+/// Monotonic millisecond timestamp from `performance.now()` (falling back to `Date.now()`).
+pub(crate) fn now_ms() -> f64 {
+    window()
+        .and_then(|w| w.performance())
+        .map(|p| p.now())
+        .filter(|t| t.is_finite() && *t >= 0.0)
+        .unwrap_or_else(js_sys::Date::now)
+}
+
 /// Whether the page runs inside a frame of another page. A `<meta>` content security
 /// policy cannot forbid that (no `frame-ancestors`), and GitHub Pages sends no header
 /// that would, so the page refuses to start in one (no clickjacking of its buttons). No

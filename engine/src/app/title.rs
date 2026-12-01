@@ -50,6 +50,15 @@ impl App {
         Some(title)
     }
 
+    /// The unread count for the browser's Badging API, matching the tab title's count
+    /// (`0` when logged out).
+    pub fn badge_unread_count(&self) -> u32 {
+        if self.logged_out {
+            return 0;
+        }
+        u32::try_from(unread_count(&self.rooms)).unwrap_or(u32::MAX)
+    }
+
     /// The terminal was handed back and taken again (Ctrl-Z, the editor), and has the
     /// title from before again: ours is written anew.
     pub fn window_title_lost(&mut self) {
@@ -168,5 +177,23 @@ mod tests {
         app.perform(Action::Setting(Setting::WindowTitle));
         assert_eq!(app.take_window_title().as_deref(), Some("matrix-rat (3)"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn badge_unread_count_matches_title_count_and_clears_when_logged_out() {
+        let mut app = App::demo();
+        let mut muted = room("!m", RoomKind::Room, 7);
+        muted.muted = true;
+        app.rooms = vec![
+            room("!a", RoomKind::Room, 2),
+            room("!b", RoomKind::Person, 3),
+            muted,
+        ];
+        assert_eq!(app.badge_unread_count(), 5);
+        assert_eq!(app.take_window_title().as_deref(), Some("matrix-rat (5)"));
+
+        app.on_matrix(crate::matrix::MatrixEvent::NeedLogin { reason: None });
+        assert!(app.is_logged_out());
+        assert_eq!(app.badge_unread_count(), 0);
     }
 }

@@ -100,6 +100,86 @@ pub fn place(file: &str) -> &str {
     file.rsplit('/').next().unwrap_or(file)
 }
 
+/// Minimum interval between sync nudges on return from background (`visibilitychange`,
+/// `online`, non-persisted `pageshow`), in milliseconds.
+pub const MIN_SYNC_NUDGE_INTERVAL_MS: f64 = 2000.0;
+
+/// Rate-limiter for sync nudges so rapid visibility/online bursts trigger at most one
+/// worker nudge every [`MIN_SYNC_NUDGE_INTERVAL_MS`] ms.
+#[derive(Default, Clone, Copy, Debug, PartialEq)]
+pub struct SyncNudgeGate {
+    last_ms: Option<f64>,
+}
+
+impl SyncNudgeGate {
+    /// Returns `true` on the first return or once at least [`MIN_SYNC_NUDGE_INTERVAL_MS`]
+    /// has elapsed since the previous nudge, updating `last_ms`. Non-finite, negative, or
+    /// backwards timestamps return `false`.
+    pub fn should_nudge(&mut self, now_ms: f64) -> bool {
+        if !now_ms.is_finite() || now_ms < 0.0 {
+            return false;
+        }
+        match self.last_ms {
+            None => {
+                self.last_ms = Some(now_ms);
+                true
+            }
+            Some(last) if now_ms >= last && (now_ms - last) >= MIN_SYNC_NUDGE_INTERVAL_MS => {
+                self.last_ms = Some(now_ms);
+                true
+            }
+            Some(_) => false,
+        }
+    }
+}
+
+/// Computes the target Badging API count (`0` means `clearAppBadge()`, `> 0` means
+/// `setAppBadge(count)`), matching the tab title's unread count when `window_title_on`
+/// is enabled and clearing whenever `logged_out` or `!window_title_on`.
+pub const fn badge_count(window_title_on: bool, unread_count: u32, logged_out: bool) -> u32 {
+    if logged_out || !window_title_on {
+        0
+    } else {
+        unread_count
+    }
+}
+
+/// Tracks the last count sent to `navigator.setAppBadge` / `navigator.clearAppBadge` so
+/// steady frames make zero JS/DOM calls.
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BadgeSync {
+    last_sent: Option<u32>,
+}
+
+impl BadgeSync {
+    /// Returns `Some(count)` only when the target badge count changed (`Some(0)` ->
+    /// `clearAppBadge()`, `Some(n)` -> `setAppBadge(n)`).
+    pub fn update(
+        &mut self,
+        window_title_on: bool,
+        unread_count: u32,
+        logged_out: bool,
+    ) -> Option<u32> {
+        let next = badge_count(window_title_on, unread_count, logged_out);
+        if self.last_sent == Some(next) {
+            None
+        } else {
+            self.last_sent = Some(next);
+            Some(next)
+        }
+    }
+
+    /// Marks the badge cleared (`0`) and returns `true` if `clearAppBadge()` needs to run.
+    pub fn clear(&mut self) -> bool {
+        if self.last_sent == Some(0) {
+            false
+        } else {
+            self.last_sent = Some(0);
+            true
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -217,5 +297,53 @@ mod tests {
             "ratzilla-7e2b124d88432e8b/2f6f7ef/src/backend/dom.rs"
         );
         assert_eq!(place("/home/someone/elsewhere/lib.rs"), "lib.rs");
+    }
+
+    #[test]
+    fn badge_count_and_sync_deduplicate_and_clear_when_off_or_logged_out() {
+        assert_eq!(badge_count(true, 0, false), 0);
+        assert_eq!(badge_count(true, 4, false), 4);
+        assert_eq!(badge_count(false, 4, false), 0);
+        assert_eq!(badge_count(true, 4, true), 0);
+
+        let mut sync = BadgeSync::default();
+        // Initial 0 clears any leftover badge once, then steady frames emit nothing.
+        assert_eq!(sync.update(true, 0, false), Some(0));
+        assert_eq!(sync.update(true, 0, false), None);
+
+        // Unread count grows -> set once, steady -> None.
+        assert_eq!(sync.update(true, 3, false), Some(3));
+        assert_eq!(sync.update(true, 3, false), None);
+
+        // window_title off -> clear once, then steady None; back on -> set again.
+        assert_eq!(sync.update(false, 3, false), Some(0));
+        assert_eq!(sync.update(false, 5, false), None);
+        assert_eq!(sync.update(true, 5, false), Some(5));
+
+        // Logout -> clear once, steady -> None, explicit clear() -> false.
+        assert_eq!(sync.update(true, 5, true), Some(0));
+        assert!(!sync.clear());
+
+        // Non-zero -> explicit clear() returns true once.
+        assert_eq!(sync.update(true, 2, false), Some(2));
+        assert!(sync.clear());
+        assert!(!sync.clear());
+    }
+
+    #[test]
+    fn sync_nudge_gate_rate_limits_to_two_seconds_and_rejects_bad_timestamps() {
+        let mut gate = SyncNudgeGate::default();
+        assert!(!gate.should_nudge(f64::NAN));
+        assert!(!gate.should_nudge(f64::INFINITY));
+        assert!(!gate.should_nudge(-1.0));
+
+        assert!(gate.should_nudge(0.0));
+        assert!(!gate.should_nudge(500.0));
+        assert!(!gate.should_nudge(1999.0));
+        assert!(gate.should_nudge(2000.0));
+        // Backwards timestamp is ignored without resetting the gate.
+        assert!(!gate.should_nudge(1500.0));
+        assert!(!gate.should_nudge(3999.0));
+        assert!(gate.should_nudge(4000.0));
     }
 }

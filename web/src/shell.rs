@@ -340,6 +340,10 @@ pub(crate) enum Work {
         id: u64,
         sampled: Option<(u32, u32, Vec<u8>)>,
     },
+    /// Flush the active room or thread draft immediately (`visibilitychange(hidden)`, `pagehide`).
+    FlushDraft,
+    /// Wake or restart the Matrix worker's sync after returning from background / offline.
+    NudgeSync,
 }
 
 /// What the app asked for during a piece of work, carried out once it is no longer
@@ -351,6 +355,7 @@ struct Effects {
     open_room: Option<String>,
     copy: Option<String>,
     title: Option<String>,
+    badge: Option<u32>,
     quit: bool,
 }
 
@@ -364,6 +369,7 @@ impl Effects {
             open_room: app.open_room_id().map(str::to_owned),
             copy: app.take_pending_copy(),
             title: None,
+            badge: None,
             quit: app.should_quit(),
         }
     }
@@ -445,6 +451,10 @@ pub(crate) struct Shell {
     decode_queue: RefCell<bitmaps::DecodeQueue>,
     /// `matchMedia("(resolution: <dpr>dppx)")` watcher for DPR-only changes.
     dpr_watch: listen::DprWatch,
+    /// Last Badging API count sent to `navigator.setAppBadge` / `clearAppBadge`.
+    badge: Cell<page::BadgeSync>,
+    /// Rate-limiter for sync nudges on return from background (`<= once per 2 s`).
+    sync_nudge: Cell<page::SyncNudgeGate>,
 }
 
 /// A start that failed: its kind (for the console), and the handle of the worker it had
@@ -610,6 +620,8 @@ impl Shell {
             bitmaps: RefCell::new(bitmaps::BitmapStore::default()),
             decode_queue: RefCell::new(bitmaps::DecodeQueue::default()),
             dpr_watch: listen::DprWatch::default(),
+            badge: Cell::new(page::BadgeSync::default()),
+            sync_nudge: Cell::new(page::SyncNudgeGate::default()),
         });
         shell.sync_theme();
         shell.sync_field(GestureFocus::None, true);
@@ -828,6 +840,20 @@ impl Shell {
         self.app
             .try_borrow()
             .map_or(self.viewer_open.get(), |app| app.viewer_open())
+    }
+
+    /// Nudges the Matrix worker's sync after returning from background or regaining
+    /// connectivity, rate-limited to at most once every 2 seconds.
+    pub(crate) fn nudge_sync(self: &Rc<Self>) {
+        if self.stopped() {
+            return;
+        }
+        let mut gate = self.sync_nudge.get();
+        if !gate.should_nudge(dom::now_ms()) {
+            return;
+        }
+        self.sync_nudge.set(gate);
+        self.run(Work::NudgeSync);
     }
 
     /// Starts an inertia scroll glide from a touch swipe release velocity (`px/ms`).
@@ -1246,9 +1272,14 @@ impl Shell {
             let logged_in = matches!(work, Work::Matrix(MatrixEvent::LoggedIn { .. }));
             let session_ended = matches!(
                 work,
-                Work::Matrix(MatrixEvent::LoggedOut | MatrixEvent::NeedLogin { .. })
+                Work::Matrix(
+                    MatrixEvent::LoggedOut
+                        | MatrixEvent::NeedLogin { .. }
+                        | MatrixEvent::NeedReauth { .. }
+                )
             );
             if session_ended {
+                self.clear_badge();
                 notify_dom::clear_notice_key_cache();
                 if let Ok(mut pictures) = self.pictures.try_borrow_mut() {
                     pictures.clear();
@@ -1276,6 +1307,8 @@ impl Shell {
                     | Work::StepTextSize(_)
                     | Work::BrowserImageDecoded { .. }
                     | Work::BrowserImageRgba { .. }
+                    | Work::FlushDraft
+                    | Work::NudgeSync
             );
             let effects = {
                 let mut app = self.app.borrow_mut();
@@ -1335,8 +1368,10 @@ impl Shell {
                         Some((w, h, rgba)) => app.on_browser_image_rgba(id, w, h, rgba),
                         None => app.on_browser_image_rgba(id, 0, 0, Vec::new()),
                     },
+                    Work::FlushDraft => app.flush_draft(),
+                    Work::NudgeSync => app.nudge_sync(),
                 }
-                Effects::take(&mut app)
+                self.take_effects(&mut app)
             };
             self.carry_out(effects);
             if logged_in && !self.storage_kept.replace(true) {
@@ -1512,9 +1547,29 @@ impl Shell {
         #[cfg(feature = "bench-pictures")]
         crate::bench::record_draw(crate::bench::now_ms() - started);
         app.after_draw();
-        let mut effects = Effects::take(&mut app);
+        let mut effects = self.take_effects(&mut app);
         effects.title = self.title(&mut app);
         effects
+    }
+
+    fn take_effects(&self, app: &mut App) -> Effects {
+        let mut effects = Effects::take(app);
+        let mut badge = self.badge.get();
+        effects.badge = badge.update(
+            app.window_title_on(),
+            app.badge_unread_count(),
+            app.is_logged_out(),
+        );
+        self.badge.set(badge);
+        effects
+    }
+
+    fn clear_badge(&self) {
+        let mut badge = self.badge.get();
+        if badge.clear() {
+            self.badge.set(badge);
+            dom::clear_app_badge();
+        }
     }
 
     /// The tab's title to write after a frame, if it changed: the unread count while the
@@ -1530,8 +1585,17 @@ impl Shell {
     }
 
     /// Does what the app asked: links, the page's address, the clipboard, the title,
-    /// the end.
+    /// the badge, the end.
     fn carry_out(self: &Rc<Self>, effects: Effects) {
+        // Apply badge updates before `OsRequest::Reload` so logout clears any app badge
+        // prior to page navigation.
+        if let Some(count) = effects.badge {
+            if count == 0 {
+                dom::clear_app_badge();
+            } else {
+                dom::set_app_badge(count);
+            }
+        }
         for request in effects.requests {
             match request {
                 OsRequest::Open(target) => {
@@ -1788,6 +1852,7 @@ impl Shell {
             return;
         }
         self.cancel_glide();
+        self.clear_badge();
         service_worker::set_listener(None);
         dom::show_bar(true);
         dom::sync_grid_cursor(&mut self.cursor_el.borrow_mut(), None);

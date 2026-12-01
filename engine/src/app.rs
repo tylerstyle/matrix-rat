@@ -1579,6 +1579,19 @@ impl App {
         self.window_title
     }
 
+    /// Whether the session has ended (logged out or waiting on the login/reauth form).
+    pub fn is_logged_out(&self) -> bool {
+        self.logged_out
+    }
+
+    /// Asks the Matrix worker to wake or restart sync when returning from background or
+    /// regaining network connectivity.
+    pub fn nudge_sync(&mut self) {
+        if !self.logged_out {
+            self.send_matrix(MatrixCmd::NudgeSync);
+        }
+    }
+
     /// For tests: the configuration is the file at `file`, written to as the
     /// running app writes its own.
     #[cfg(test)]
@@ -12619,5 +12632,23 @@ mod tests {
         }
         assert!(app.setting_text(Setting::Theme).is_none());
         assert!(app.setting_text(Setting::Doctor).is_none());
+    }
+
+    #[test]
+    fn nudge_sync_sends_command_only_when_connected_and_logged_in() {
+        let mut app = App::demo();
+        // Demo (no worker): no-op.
+        app.nudge_sync();
+
+        let (handle, mut commands) = MatrixHandle::for_test();
+        app.connect_for_test(handle);
+        app.nudge_sync();
+        assert!(matches!(commands.try_recv(), Ok(MatrixCmd::NudgeSync)));
+
+        // Logged out: no-op.
+        app.on_matrix(MatrixEvent::NeedLogin { reason: None });
+        assert!(app.is_logged_out());
+        app.nudge_sync();
+        assert!(commands.try_recv().is_err());
     }
 }

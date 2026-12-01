@@ -1483,6 +1483,62 @@ if (part("demo")) {
   ok("the wheel in pixel mode scrolls the messages", scrolled && pixelWheel,
     `${sizeNote(small)}, ${wheels.length} events, mode=${wheels[0]?.mode ?? "-"}`);
   await page.screenshot("6-wheel.png");
+
+  // Badging API (Candidate 3 part 3): setAppBadge matches tab title count when window_title
+  // is on, clears on toggle off, re-sets on toggle on, and ignores rejected promises.
+  const badgePage = await Page.open("demo-badge", null, 1280, 800, "dark", page.context);
+  try {
+    await badgePage.cmd("Page.addScriptToEvaluateOnNewDocument", {
+      source: `(() => {
+        window.__badgeCalls = [];
+        navigator.setAppBadge = (n) => {
+          window.__badgeCalls.push(["set", n]);
+          return Promise.reject(new Error("stub-rejected"));
+        };
+        navigator.clearAppBadge = () => {
+          window.__badgeCalls.push(["clear", 0]);
+          return Promise.resolve();
+        };
+      })()`,
+    });
+    await badgePage.navigate(demoUrl);
+    await badgePage.waitText("Rooms", 20000);
+    let badgeTitle = await badgePage.title();
+    for (let i = 0; i < 50 && !/^matrix-rat \(\d+\)$/.test(badgeTitle); i++) {
+      await sleep(100);
+      badgeTitle = await badgePage.title();
+    }
+    const expectedCount = Number(badgeTitle.match(/\((\d+)\)/)?.[1] ?? "0");
+    await sleep(100);
+    const afterBoot = await badgePage.eval("window.__badgeCalls.slice()");
+    const hasInitialSet = expectedCount > 0 && afterBoot.some((c) => c[0] === "set" && c[1] === expectedCount);
+    // Toggle Window title off via Command Palette -> clearAppBadge()
+    await badgePage.key("p", "KeyP", 80, 2);
+    await badgePage.waitText("Command palette");
+    await badgePage.type("Window title");
+    await sleep(100);
+    await badgePage.key("Enter", "Enter", 13);
+    await sleep(200);
+    const titleOff = await badgePage.title();
+    const afterOff = await badgePage.eval("window.__badgeCalls.slice()");
+    const clearedOnOff = titleOff === "matrix-rat" && afterOff.at(-1)?.[0] === "clear";
+    // Toggle Window title back on -> setAppBadge(expectedCount)
+    await badgePage.key("p", "KeyP", 80, 2);
+    await badgePage.waitText("Command palette");
+    await badgePage.type("Window title");
+    await sleep(100);
+    await badgePage.key("Enter", "Enter", 13);
+    await sleep(200);
+    const titleOn = await badgePage.title();
+    const afterOn = await badgePage.eval("window.__badgeCalls.slice()");
+    const setAgain = titleOn === `matrix-rat (${expectedCount})` &&
+      afterOn.at(-1)?.[0] === "set" && afterOn.at(-1)?.[1] === expectedCount;
+    ok("Badging API: setAppBadge matches tab title count, clears when Window title toggles off, and ignores rejected promises",
+      hasInitialSet && clearedOnOff && setAgain,
+      `count=${expectedCount}, calls=${JSON.stringify(afterOn)}`);
+  } finally {
+    await badgePage.close();
+  }
 }
 
 // --- 2b. Touch: tap selects, long press opens context menu, swipe scrolls, page fixed --
@@ -5876,21 +5932,174 @@ if (sessionUrl && part("session")) {
       `${sizeNote(gBefore)} -> ${sizeNote(gSmall)} -> ${sizeNote(gRestored)}, kept=${keptSmall}/${keptRestored}`);
     await page.screenshot("9b-step12-live.png");
 
+    // Step 10 (Candidate 3 parts 3, 4, 5, 7):
+    // 1. Draft flushed immediately on visibilitychange(hidden) (< 3 s idle timer) and survives reload.
+    const openStep12Room = async () => {
+      await page.key("k", "KeyK", 75, 2);
+      await sleep(100);
+      await page.type("Step 12 Check");
+      const foundRoom = await page.waitFor(
+        (t) => t.split("\n").slice(2).some((l) => l.slice(0, 26).includes("Step 12 Check")),
+        "Step 12 Check after reload",
+        30000,
+      );
+      if (foundRoom) await page.key("Enter", "Enter", 13);
+      return foundRoom && await page.waitFor(
+        (t) => t.split("\n")[0].includes("Step 12 Check"),
+        "Step 12 Check opened after reload",
+        30000,
+      );
+    };
+    await page.key("3", "Digit3", 51, 1);
+    await sleep(50);
+    const visDraft = `s10vis-${Date.now()}`;
+    await page.type(visDraft);
+    await page.waitText(visDraft, 5000);
+    await page.eval(`(() => {
+      Object.defineProperty(document, "hidden", { configurable: true, get: () => true });
+      document.dispatchEvent(new Event("visibilitychange"));
+      return true;
+    })()`);
+    await sleep(200);
+    await page.navigate(sessionUrl);
+    await page.waitFor(synced, "synced after visibilitychange draft flush", 60000);
+    const visRoomReopened = await openStep12Room();
+    const visDraftRestored = visRoomReopened && await page.waitText(visDraft, 10000);
+    ok("visibilitychange(hidden) flushes typed draft immediately (survives reload before 3 s idle timer)",
+      visDraftRestored, `draft=${visDraft}`);
+
+    // 2. Draft flushed immediately on pagehide (< 3 s idle timer) and survives reload.
+    await page.key("3", "Digit3", 51, 1);
+    await sleep(50);
+    const phSuffix = "-ph";
+    await page.type(phSuffix);
+    const phDraft = `${visDraft}${phSuffix}`;
+    await page.waitText(phDraft, 5000);
+    await page.eval(`window.dispatchEvent(new PageTransitionEvent("pagehide", { persisted: false }))`);
+    await sleep(200);
+    await page.navigate(sessionUrl);
+    await page.waitFor(synced, "synced after pagehide draft flush", 60000);
+    const phRoomReopened = await openStep12Room();
+    const phDraftRestored = phRoomReopened && await page.waitText(phDraft, 10000);
+    ok("pagehide flushes typed draft immediately (survives reload before 3 s idle timer)",
+      phDraftRestored, `draft=${phDraft}`);
+    // Clear the draft so it does not linger.
+    await page.key("3", "Digit3", 51, 1);
+    await sleep(50);
+    await page.key("c", "KeyC", 67, 2);
+    await page.waitGone(phDraft, 5000);
+
+    // 3. Sync nudge on return from background (visibilitychange visible, online, pageshow non-persisted),
+    //    rate-limited to at most once per 2 s (each nudge restarts room list + encryption sync).
+    await sleep(2200);
+    await page.eval(`(() => {
+      window.__syncFetchCount = 0;
+      const origFetch = window.fetch.bind(window);
+      window.__origSyncFetch = origFetch;
+      window.fetch = function (input, init) {
+        const url = typeof input === "string" ? input : (input && input.url) || "";
+        if (url.includes("/_matrix/client/") && url.includes("/sync")) {
+          window.__syncFetchCount += 1;
+        }
+        return origFetch(input, init);
+      };
+      return true;
+    })()`);
+    await page.eval(`(() => {
+      Object.defineProperty(document, "hidden", { configurable: true, get: () => false });
+      document.dispatchEvent(new Event("visibilitychange"));
+      window.dispatchEvent(new Event("online"));
+      window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: false }));
+      return true;
+    })()`);
+    await sleep(400);
+    const burstCount = await page.eval("window.__syncFetchCount");
+    await sleep(300);
+    await page.eval(`window.dispatchEvent(new Event("online"))`);
+    await sleep(300);
+    const cooldownCount = await page.eval("window.__syncFetchCount");
+    await sleep(1600);
+    const beforeSecond = await page.eval("window.__syncFetchCount");
+    await page.eval(`window.dispatchEvent(new Event("online"))`);
+    await sleep(400);
+    const afterSecond = await page.eval("window.__syncFetchCount");
+    await page.eval(`if (window.__origSyncFetch) { window.fetch = window.__origSyncFetch; } true`);
+    ok("sync nudge on visibilitychange/online/pageshow restarts sync and rate-limits bursts to <= 1 per 2 s",
+      burstCount >= 1 && burstCount <= 4 && cooldownCount === burstCount && afterSecond > beforeSecond,
+      `burst=${burstCount}, cooldown=${cooldownCount}, beforeSecond=${beforeSecond}, afterSecond=${afterSecond}`);
+
     // Leave & forget Step 12 Check before logging out so the token is still valid, then
-    // cleanly log out the Step 12 live session.
+    // trigger an unread message in Test Lounge (so BadgeSync goes > 0) and cleanly log
+    // out the Step 12 live session (verifying setAppBadge > 0 and clearAppBadge on logout).
+    await page.eval(`(() => {
+      window.__s12Logout = 1;
+      window.__s12Badges = [];
+      sessionStorage.removeItem("__s12_badge_cleared");
+      navigator.setAppBadge = (n) => {
+        window.__s12Badges.push(n);
+        return Promise.resolve();
+      };
+      navigator.clearAppBadge = () => {
+        sessionStorage.setItem("__s12_badge_cleared", "1");
+        return Promise.resolve();
+      };
+      return true;
+    })()`);
+    let badgeRoomId = null;
+    let badgeDiag = { badgeRoomId: null, joinOk: null, sendOk: null, title: "" };
+    if (bobToken && step12AliceToken) {
+      const createdBadge = await cs("POST", "/_matrix/client/v3/createRoom", bobToken, {
+        name: "Step 10 Badge Check",
+        preset: "public_chat",
+      });
+      badgeRoomId = createdBadge.data?.room_id ?? null;
+      badgeDiag.badgeRoomId = badgeRoomId;
+      if (badgeRoomId) {
+        const encBadge = encodeURIComponent(badgeRoomId);
+        const j = await cs("POST", `/_matrix/client/v3/join/${encBadge}`, step12AliceToken, {}).catch(() => ({ ok: false }));
+        badgeDiag.joinOk = j.ok;
+        const s = await cs("PUT", `/_matrix/client/v3/rooms/${encBadge}/send/m.room.message/s12badge-${Date.now()}`, bobToken, {
+          msgtype: "m.text",
+          body: "badge-unread-ping",
+        });
+        badgeDiag.sendOk = s.ok;
+      }
+    }
+    let gotUnreadBadge = false;
+    for (let i = 0; i < 200; i++) {
+      const badges = await page.eval("window.__s12Badges.slice()");
+      if (badges.some((n) => n > 0)) {
+        gotUnreadBadge = true;
+        break;
+      }
+      await sleep(100);
+    }
+    badgeDiag.title = await page.title();
+    if (badgeRoomId && step12AliceToken) {
+      const encBadge = encodeURIComponent(badgeRoomId);
+      await cs("POST", `/_matrix/client/v3/rooms/${encBadge}/leave`, step12AliceToken, {}).catch(() => {});
+      await cs("POST", `/_matrix/client/v3/rooms/${encBadge}/forget`, step12AliceToken, {}).catch(() => {});
+    }
+    if (badgeRoomId && bobToken) {
+      const encBadge = encodeURIComponent(badgeRoomId);
+      await cs("POST", `/_matrix/client/v3/rooms/${encBadge}/leave`, bobToken, {}).catch(() => {});
+      await cs("POST", `/_matrix/client/v3/rooms/${encBadge}/forget`, bobToken, {}).catch(() => {});
+    }
     if (step12Room && step12AliceToken) {
       const encRoom = encodeURIComponent(step12Room);
       await cs("POST", `/_matrix/client/v3/rooms/${encRoom}/leave`, step12AliceToken, {}).catch(() => {});
       await cs("POST", `/_matrix/client/v3/rooms/${encRoom}/forget`, step12AliceToken, {}).catch(() => {});
       step12AliceToken = "";
     }
-    await page.eval("window.__s12Logout = 1");
     await page.key("p", "KeyP", 80, 2);
     await page.waitText("Command palette");
-    await page.type("Log out");
+    await page.type("log out");
+    await sleep(300);
     await page.key("Enter", "Enter", 13);
-    await page.waitText("Log out?");
-    await page.key("y", "KeyY", 89, 0, "y");
+    await sleep(300);
+    await page.key("Enter", "Enter", 13);
+    await sleep(300);
+    await page.key("Enter", "Enter", 13);
     for (let i = 0; i < 300; i++) {
       await sleep(100);
       if ((await page.eval("document.readyState === 'complete' && window.__s12Logout === undefined").catch(() => false)) === true) {
@@ -5898,6 +6107,15 @@ if (sessionUrl && part("session")) {
       }
     }
     await page.waitText("Log in to Matrix", 60000);
+    const logoutClearedBadge = await page.eval(`(() => {
+      const v = sessionStorage.getItem("__s12_badge_cleared");
+      sessionStorage.removeItem("__s12_badge_cleared");
+      return { cleared: v === "1", note: sessionStorage.getItem("mr.note"), hs: localStorage.getItem("mr.homeserver") };
+    })()`);
+    ok("live session calls setAppBadge on unread and clearAppBadge before reload on logout (mr.note null, mr.homeserver kept)",
+      gotUnreadBadge && logoutClearedBadge.cleared === true && logoutClearedBadge.note === null &&
+      typeof logoutClearedBadge.hs === "string" && logoutClearedBadge.hs.length > 0,
+      JSON.stringify({ gotUnreadBadge, ...logoutClearedBadge, ...badgeDiag }));
 
     // Task 144 item 8(a): Recovery key field on a phone — tapping the key bar's Paste key
     // with clipboard permission granted pastes the recovery key into #field-secret.
@@ -6012,6 +6230,17 @@ if (sessionUrl && part("session")) {
         ok("phone Recovery key (Task 181): Paste text button at bottom of popup reads clipboard in gesture and fills field",
           openedRecovery && pasteBtnFound && pasteBtnActive && pasteBtnVal === sampleKey2 && pasteBtnGrid,
           `found=${pasteBtnFound}, active=${pasteBtnActive}, matched=${pasteBtnVal === sampleKey2}, grid=${pasteBtnGrid}`);
+        // Step 10 bfcache audit: pagehide immediately wipes #field-secret in the DOM.
+        let secretWipedOnHide = false;
+        if (openedRecovery && pasteBtnVal === sampleKey2) {
+          secretWipedOnHide = (await recPhone.eval(`(() => {
+            window.dispatchEvent(new PageTransitionEvent("pagehide", { persisted: true }));
+            return document.getElementById("field-secret")?.value ?? "nonempty";
+          })()`)) === "";
+        }
+        ok("bfcache audit: pagehide immediately wipes #field-secret in the DOM",
+          openedRecovery && secretWipedOnHide,
+          `wiped=${secretWipedOnHide}`);
         await recPhone.pressBar("esc", 43);
         await sleep(150);
         await recPhone.eval("window.__recLogout = 1");

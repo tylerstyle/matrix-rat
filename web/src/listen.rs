@@ -17,7 +17,7 @@ use wasm_bindgen::{JsCast, JsValue};
 use web_sys::{
     AddEventListenerOptions, BeforeUnloadEvent, ClipboardEvent, DragEvent, Element, Event,
     EventTarget, HtmlElement, InputEvent as DomInputEvent, KeyboardEvent, MediaQueryList,
-    PointerEvent, WheelEvent,
+    PageTransitionEvent, PointerEvent, WheelEvent,
 };
 
 use crate::avatars::DprWatchState;
@@ -577,11 +577,42 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
                 pinch.borrow_mut().clear();
                 let _ = shell.clear_latched();
                 shell.run(Work::Input(InputEvent::FocusLost));
+                shell.run(Work::FlushDraft);
             } else {
                 shell.close_open_room_notifications();
+                shell.nudge_sync();
                 if document.has_focus().unwrap_or(false) {
                     shell.run(Work::Input(InputEvent::FocusGained));
                 }
+            }
+        }
+    })?;
+
+    // Save the active draft immediately and clear any typed secret before the page
+    // suspends into the back-forward cache or unloads.
+    on(&window, "pagehide", {
+        let shell = shell.clone();
+        move |_| {
+            if !shell.stopped() {
+                shell.run(Work::FlushDraft);
+                shell.field().wipe_secret();
+            }
+        }
+    })?;
+
+    // Returning from background or regaining connectivity nudges sync (at most once per 2 s).
+    on(&window, "online", {
+        let shell = shell.clone();
+        move |_| shell.nudge_sync()
+    })?;
+    on(&window, "pageshow", {
+        let shell = shell.clone();
+        move |event| {
+            if !event
+                .dyn_ref::<PageTransitionEvent>()
+                .is_some_and(PageTransitionEvent::persisted)
+            {
+                shell.nudge_sync();
             }
         }
     })?;

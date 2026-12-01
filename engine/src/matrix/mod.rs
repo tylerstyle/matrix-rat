@@ -307,6 +307,8 @@ pub enum MatrixCmd {
     Logout,
     /// Whether the room list shows latest messages; without, they are not worked out.
     Previews(bool),
+    /// Wake or restart the sync service after returning from background or offline.
+    NudgeSync,
     Shutdown,
     /// Fetch and decode a picture; answered with [`MatrixEvent::Image`].
     FetchImage {
@@ -630,6 +632,7 @@ impl MatrixCmd {
             Self::Leave { room_id } => ("Leave", vec![id(room_id)]),
             Self::Logout => ("Logout", vec![]),
             Self::Previews(wanted) => ("Previews", vec![Some(wanted.to_string())]),
+            Self::NudgeSync => ("NudgeSync", vec![]),
             Self::Shutdown => ("Shutdown", vec![]),
             // The source of an encrypted file carries its key.
             Self::FetchImage { full, .. } => ("FetchImage", vec![Some(format!("full: {full}"))]),
@@ -1980,6 +1983,7 @@ impl Worker {
                 | MatrixCmd::Join { .. }
                 | MatrixCmd::Leave { .. }
                 | MatrixCmd::Previews(_)
+                | MatrixCmd::NudgeSync
                 | MatrixCmd::FetchImage { .. }
                 | MatrixCmd::Verification(_)
                 | MatrixCmd::SaveFile { .. }
@@ -2219,6 +2223,7 @@ impl Worker {
         // not missed; they wait in the channel until `people::follow_members` reads them.
         let room_updates = client.subscribe_to_all_room_updates();
         sync.start().await;
+        let mut sync_started_at = crate::time::Instant::now();
 
         let room_list = sync
             .room_list_service()
@@ -2575,6 +2580,25 @@ impl Worker {
                     }
                     Some(MatrixCmd::Shutdown) | None => break SessionEnd::Shutdown,
                     Some(MatrixCmd::Logout) => break SessionEnd::LoggedOut,
+                    Some(MatrixCmd::NudgeSync) => {
+                        let current = sync.state().get();
+                        if matches!(current, State::Running) {
+                            if sync_started_at.elapsed() >= Duration::from_secs(2) {
+                                let _ = rt::timeout(Duration::from_secs(2), sync.stop()).await;
+                                sync.start().await;
+                                sync_started_at = crate::time::Instant::now();
+                            }
+                        } else {
+                            sync.start().await;
+                            sync_started_at = crate::time::Instant::now();
+                        }
+                        if offline {
+                            offline = false;
+                            back_online(client, &mut history).await;
+                        } else {
+                            client.send_queue().set_enabled(true).await;
+                        }
+                    }
                     Some(MatrixCmd::Previews(wanted)) => {
                         if previews.enabled != wanted {
                             previews.enabled = wanted;
@@ -3098,6 +3122,8 @@ mod tests {
             room_id: "!room:example.org".into(),
         });
         assert_eq!(format!("{command:?}"), "Manage(Leave)");
+        assert_eq!(format!("{:?}", MatrixCmd::NudgeSync), "NudgeSync");
+        assert_eq!(MatrixCmd::NudgeSync.describe(), "NudgeSync");
         // Files: how many, and how many of them are voice messages. No path, no
         // caption, and nothing of the sound.
         let mut command = MatrixCmd::SendFiles {

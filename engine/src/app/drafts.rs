@@ -303,6 +303,15 @@ impl App {
         self.write_draft(false);
     }
 
+    /// Saves the active room or thread draft to the worker immediately if connected and
+    /// different from what is known to be stored (called when the browser tab is hidden
+    /// or unloading, without waiting for the idle pause).
+    pub fn flush_draft(&mut self) {
+        if !self.logged_out {
+            self.save_draft();
+        }
+    }
+
     /// After a message was sent: its text is no draft any more. Unlike `save_draft`
     /// this also clears a stored draft the worker has not reported yet.
     pub(super) fn forget_sent_draft(&mut self) {
@@ -1311,5 +1320,28 @@ mod tests {
         assert_eq!(saves(&mut commands), ["!a=remember milk\n\n//topic x"]);
         app.perform(Action::OpenRoom(0));
         assert_eq!(app.composer.text(), "//topic x");
+    }
+
+    #[test]
+    fn flush_draft_saves_dirty_draft_immediately_and_skips_unchanged_or_logged_out() {
+        let (mut app, mut commands) = connected();
+        // Clean empty composer: flush does nothing.
+        app.flush_draft();
+        assert!(saves(&mut commands).is_empty());
+
+        // Dirty typed draft: flush emits SaveDraft at once without waiting for IDLE.
+        type_text(&mut app, "halfway");
+        app.flush_draft();
+        assert_eq!(saves(&mut commands), ["!a=halfway"]);
+
+        // Second flush without edits is deduplicated.
+        app.flush_draft();
+        assert!(saves(&mut commands).is_empty());
+
+        // After logout, flush stays silent.
+        type_text(&mut app, " more");
+        app.on_matrix(MatrixEvent::NeedLogin { reason: None });
+        app.flush_draft();
+        assert!(saves(&mut commands).is_empty());
     }
 }
