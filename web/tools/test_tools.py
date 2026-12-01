@@ -892,7 +892,13 @@ class PublishPreviewScriptTests(unittest.TestCase):
         make_fake_repo(repo)
         cargo_toml = repo / "Cargo.toml"
         cargo_toml.write_text(
-            cargo_toml.read_text(encoding="utf-8").replace('version = "1.2.0"', f'version = "{version}"'),
+            re.sub(
+                r'^version = "[^"]+"',
+                f'version = "{version}"',
+                cargo_toml.read_text(encoding="utf-8"),
+                count=1,
+                flags=re.MULTILINE,
+            ),
             encoding="utf-8",
         )
         tools_dst = repo / "web" / "tools"
