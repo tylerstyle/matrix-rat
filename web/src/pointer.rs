@@ -779,6 +779,481 @@ impl PinchZoom {
     }
 }
 
+/// Minimum zoom scale inside the picture viewer (`1.0x`).
+pub const VIEWER_ZOOM_MIN: f64 = 1.0;
+/// Maximum zoom scale inside the picture viewer (`5.0x`).
+pub const VIEWER_ZOOM_MAX: f64 = 5.0;
+/// Zoom scale at or below which the viewer snaps cleanly back to `1.0x` centered.
+pub const VIEWER_ZOOM_SNAP: f64 = 1.01;
+
+#[derive(Debug, Clone, Copy)]
+struct ViewerPinchAnchor {
+    start_dist: f64,
+    start_scale: f64,
+    start_pan_x: f64,
+    start_pan_y: f64,
+    start_mid_x: f64,
+    start_mid_y: f64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ViewerSafariAnchor {
+    start_scale: f64,
+    start_pan_x: f64,
+    start_pan_y: f64,
+    start_x: f64,
+    start_y: f64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ViewerPanTouch {
+    pointer: i32,
+    start_x: f64,
+    start_y: f64,
+    last_x: f64,
+    last_y: f64,
+    panning: bool,
+}
+
+/// Viewer box geometry in CSS pixels plus the `1.0x` aspect-fitted picture dimensions
+/// inside it so pan clamping stops at the picture's actual edges instead of letting
+/// letterboxed images pan off-screen.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ViewerBox {
+    pub left: f64,
+    pub top: f64,
+    pub width: f64,
+    pub height: f64,
+    pub fit_width: f64,
+    pub fit_height: f64,
+}
+
+impl ViewerBox {
+    /// Creates a viewer box whose fitted image spans the full box (fallback before the
+    /// bitmap's dimensions are known).
+    pub fn from_rect(left: f64, top: f64, width: f64, height: f64) -> Self {
+        let width = width.max(1.0);
+        let height = height.max(1.0);
+        Self {
+            left,
+            top,
+            width,
+            height,
+            fit_width: width,
+            fit_height: height,
+        }
+    }
+
+    /// Computes the `1.0x` aspect-fitted image size inside `(self.width, self.height)` from
+    /// source pixel dimensions `(src_w, src_h)`.
+    pub fn with_image_size(mut self, src_w: u32, src_h: u32) -> Self {
+        if src_w > 0 && src_h > 0 {
+            let sw = f64::from(src_w);
+            let sh = f64::from(src_h);
+            let fit = (self.width / sw).min(self.height / sh);
+            if fit.is_finite() && fit > 0.0 {
+                self.fit_width = sw * fit;
+                self.fit_height = sh * fit;
+            }
+        }
+        self
+    }
+}
+
+/// Result of feeding a touch `pointermove` into [`ViewerZoom`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ViewerMove {
+    /// Whether `(scale, pan_x, pan_y)` changed and the viewer canvas should repaint.
+    pub changed: bool,
+    /// True on the exact move that transitioned a zoomed 1-finger touch into panning
+    /// (caller clears any pending tap in [`TouchGesture`]).
+    pub started_pan: bool,
+}
+
+/// Pure two-pointer / Safari-gesture pinch-and-pan state machine for zooming the picture
+/// inside the full-screen viewer (`1.0x..=5.0x`) without ever zooming the whole browser page.
+#[derive(Debug, Clone)]
+pub struct ViewerZoom {
+    scale: f64,
+    pan_x: f64,
+    pan_y: f64,
+    touches: Vec<(i32, f64, f64)>,
+    pinch_anchor: Option<ViewerPinchAnchor>,
+    safari_anchor: Option<ViewerSafariAnchor>,
+    safari_active: bool,
+    cooldown: bool,
+    pan_touch: Option<ViewerPanTouch>,
+}
+
+impl Default for ViewerZoom {
+    fn default() -> Self {
+        Self {
+            scale: VIEWER_ZOOM_MIN,
+            pan_x: 0.0,
+            pan_y: 0.0,
+            touches: Vec::new(),
+            pinch_anchor: None,
+            safari_anchor: None,
+            safari_active: false,
+            cooldown: false,
+            pan_touch: None,
+        }
+    }
+}
+
+impl ViewerZoom {
+    pub fn scale(&self) -> f64 {
+        self.scale
+    }
+
+    pub fn pan_css(&self) -> (f64, f64) {
+        (self.pan_x, self.pan_y)
+    }
+
+    pub fn is_zoomed(&self) -> bool {
+        self.scale > VIEWER_ZOOM_SNAP
+    }
+
+    pub fn transform(&self) -> crate::pictures::ViewerTransform {
+        crate::pictures::ViewerTransform {
+            scale: self.scale,
+            pan_x_css: self.pan_x,
+            pan_y_css: self.pan_y,
+        }
+    }
+
+    pub fn touch_count(&self) -> usize {
+        self.touches.len()
+    }
+
+    pub fn is_panning(&self) -> bool {
+        self.pan_touch.is_some_and(|p| p.panning)
+    }
+
+    pub fn is_pinching(&self) -> bool {
+        (self.touches.len() >= 2 && self.pinch_anchor.is_some()) || self.safari_active
+    }
+
+    /// Whether single-touch tap/long-press must remain suppressed (active 2-finger pinch,
+    /// post-pinch cooldown while another finger is still down, or active 1-finger pan).
+    pub fn blocks_single_touch(&self) -> bool {
+        self.is_pinching() || self.cooldown || self.is_panning()
+    }
+
+    /// Resets zoom to `1.0x` centered and clears all active gesture state (on viewer close
+    /// or image switch).
+    pub fn reset(&mut self) {
+        self.scale = VIEWER_ZOOM_MIN;
+        self.pan_x = 0.0;
+        self.pan_y = 0.0;
+        self.clear_gesture();
+    }
+
+    /// Clears active touch/pinch/pan gesture tracking while preserving current zoom/pan.
+    pub fn clear_gesture(&mut self) {
+        self.touches.clear();
+        self.pinch_anchor = None;
+        self.safari_anchor = None;
+        self.safari_active = false;
+        self.cooldown = false;
+        self.pan_touch = None;
+    }
+
+    /// Clears any orphaned touch/cooldown state when a new primary touch contact starts.
+    pub fn reset_for_primary(&mut self, pointer: i32) {
+        self.touches.retain(|t| t.0 == pointer);
+        self.pinch_anchor = None;
+        self.safari_anchor = None;
+        self.safari_active = false;
+        self.cooldown = false;
+        if self.pan_touch.is_some_and(|p| p.pointer != pointer) {
+            self.pan_touch = None;
+        }
+    }
+
+    /// Reconciles active touches when native `TouchEvent.touches.length == 0`.
+    pub fn sync_no_active_touches(&mut self) {
+        self.clear_gesture();
+    }
+
+    /// Records a touch `pointerdown` while the picture viewer is open.
+    pub fn down(&mut self, pointer: i32, x: f64, y: f64, _box_rect: ViewerBox) -> PinchStart {
+        if !x.is_finite() || !y.is_finite() {
+            return PinchStart::None;
+        }
+        if let Some(entry) = self.touches.iter_mut().find(|t| t.0 == pointer) {
+            entry.1 = x;
+            entry.2 = y;
+        } else {
+            self.touches.push((pointer, x, y));
+        }
+        if self.touches.len() == 1 {
+            if self.is_zoomed() && !self.cooldown && !self.safari_active {
+                self.pan_touch = Some(ViewerPanTouch {
+                    pointer,
+                    start_x: x,
+                    start_y: y,
+                    last_x: x,
+                    last_y: y,
+                    panning: false,
+                });
+            }
+            return PinchStart::None;
+        }
+        self.pan_touch = None;
+        let was_blocked = self.cooldown || self.pinch_anchor.is_some();
+        self.cooldown = true;
+        if self.touches.len() == 2 {
+            self.pinch_anchor = self.current_pair().and_then(|(dist, mid_x, mid_y)| {
+                (dist >= MIN_PINCH_SPAN_PX).then_some(ViewerPinchAnchor {
+                    start_dist: dist,
+                    start_scale: self.scale,
+                    start_pan_x: self.pan_x,
+                    start_pan_y: self.pan_y,
+                    start_mid_x: mid_x,
+                    start_mid_y: mid_y,
+                })
+            });
+        } else {
+            self.pinch_anchor = None;
+        }
+        if !was_blocked {
+            PinchStart::Started
+        } else {
+            PinchStart::None
+        }
+    }
+
+    /// Updates a touch pointer during `pointermove` while the picture viewer is open.
+    pub fn move_to(&mut self, pointer: i32, x: f64, y: f64, box_rect: ViewerBox) -> ViewerMove {
+        if !x.is_finite() || !y.is_finite() {
+            return ViewerMove::default();
+        }
+        if let Some(entry) = self.touches.iter_mut().find(|t| t.0 == pointer) {
+            entry.1 = x;
+            entry.2 = y;
+        } else {
+            return ViewerMove::default();
+        }
+        if self.safari_active {
+            return ViewerMove::default();
+        }
+        if self.touches.len() == 2 {
+            let Some((dist, mid_x, mid_y)) = self.current_pair() else {
+                return ViewerMove::default();
+            };
+            if dist < MIN_PINCH_SPAN_PX {
+                return ViewerMove::default();
+            }
+            let Some(anchor) = self.pinch_anchor else {
+                self.pinch_anchor = Some(ViewerPinchAnchor {
+                    start_dist: dist,
+                    start_scale: self.scale,
+                    start_pan_x: self.pan_x,
+                    start_pan_y: self.pan_y,
+                    start_mid_x: mid_x,
+                    start_mid_y: mid_y,
+                });
+                return ViewerMove::default();
+            };
+            let ratio = dist / anchor.start_dist;
+            let changed = self.apply_anchored_zoom(
+                anchor.start_scale,
+                anchor.start_pan_x,
+                anchor.start_pan_y,
+                anchor.start_mid_x,
+                anchor.start_mid_y,
+                ratio,
+                mid_x,
+                mid_y,
+                box_rect,
+            );
+            return ViewerMove {
+                changed,
+                started_pan: false,
+            };
+        }
+        if self.touches.len() == 1
+            && !self.cooldown
+            && let Some(mut pan) = self.pan_touch
+            && pan.pointer == pointer
+            && self.is_zoomed()
+        {
+            if !pan.panning {
+                if (x - pan.start_x).hypot(y - pan.start_y) < MOVE_TOLERANCE_PX {
+                    pan.last_x = x;
+                    pan.last_y = y;
+                    self.pan_touch = Some(pan);
+                    return ViewerMove::default();
+                }
+                pan.panning = true;
+                let dx = x - pan.start_x;
+                let dy = y - pan.start_y;
+                pan.last_x = x;
+                pan.last_y = y;
+                self.pan_touch = Some(pan);
+                let changed = self.apply_pan_delta(dx, dy, box_rect);
+                return ViewerMove {
+                    changed,
+                    started_pan: true,
+                };
+            }
+            let dx = x - pan.last_x;
+            let dy = y - pan.last_y;
+            pan.last_x = x;
+            pan.last_y = y;
+            self.pan_touch = Some(pan);
+            let changed = self.apply_pan_delta(dx, dy, box_rect);
+            return ViewerMove {
+                changed,
+                started_pan: false,
+            };
+        }
+        ViewerMove::default()
+    }
+
+    /// Ends or cancels a touch pointer. Returns `true` when that pointer was performing an
+    /// active 1-finger pan (so lifting it must never emit a stray tap).
+    pub fn up(&mut self, pointer: i32) -> bool {
+        let was_panning = self
+            .pan_touch
+            .is_some_and(|p| p.pointer == pointer && p.panning);
+        if self.pan_touch.is_some_and(|p| p.pointer == pointer) {
+            self.pan_touch = None;
+        }
+        self.touches.retain(|t| t.0 != pointer);
+        if self.touches.len() < 2 {
+            self.pinch_anchor = None;
+        }
+        if self.touches.is_empty() {
+            self.cooldown = false;
+        }
+        was_panning
+    }
+
+    /// Starts an iOS Safari `gesturestart` pinch inside the picture viewer.
+    pub fn start_scale(&mut self) {
+        self.pan_touch = None;
+        self.pinch_anchor = None;
+        self.safari_anchor = None;
+        self.safari_active = true;
+        self.cooldown = true;
+    }
+
+    /// Feeds `event.scale` and gesture center `(client_x, client_y)` from iOS Safari
+    /// `gesturechange` inside the viewer; returns `true` when zoom/pan changed.
+    pub fn feed_scale(
+        &mut self,
+        scale: f64,
+        client_x: f64,
+        client_y: f64,
+        box_rect: ViewerBox,
+    ) -> bool {
+        if !scale.is_finite() || scale <= 0.0 {
+            return false;
+        }
+        let cx = if client_x.is_finite() {
+            client_x
+        } else {
+            box_rect.left + box_rect.width * 0.5
+        };
+        let cy = if client_y.is_finite() {
+            client_y
+        } else {
+            box_rect.top + box_rect.height * 0.5
+        };
+        let anchor = *self.safari_anchor.get_or_insert(ViewerSafariAnchor {
+            start_scale: self.scale,
+            start_pan_x: self.pan_x,
+            start_pan_y: self.pan_y,
+            start_x: cx,
+            start_y: cy,
+        });
+        self.apply_anchored_zoom(
+            anchor.start_scale,
+            anchor.start_pan_x,
+            anchor.start_pan_y,
+            anchor.start_x,
+            anchor.start_y,
+            scale,
+            cx,
+            cy,
+            box_rect,
+        )
+    }
+
+    /// Ends an iOS Safari `gestureend` pinch inside the picture viewer.
+    pub fn end_scale(&mut self) {
+        self.clear_gesture();
+    }
+
+    fn current_pair(&self) -> Option<(f64, f64, f64)> {
+        if self.touches.len() != 2 {
+            return None;
+        }
+        let (x0, y0) = (self.touches[0].1, self.touches[0].2);
+        let (x1, y1) = (self.touches[1].1, self.touches[1].2);
+        let dist = (x1 - x0).hypot(y1 - y0);
+        dist.is_finite()
+            .then_some((dist, (x0 + x1) * 0.5, (y0 + y1) * 0.5))
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn apply_anchored_zoom(
+        &mut self,
+        start_scale: f64,
+        start_pan_x: f64,
+        start_pan_y: f64,
+        start_mid_x: f64,
+        start_mid_y: f64,
+        ratio: f64,
+        cur_mid_x: f64,
+        cur_mid_y: f64,
+        box_rect: ViewerBox,
+    ) -> bool {
+        if !ratio.is_finite() || ratio <= 0.0 {
+            return false;
+        }
+        let raw_scale = (start_scale * ratio).clamp(VIEWER_ZOOM_MIN, VIEWER_ZOOM_MAX);
+        if raw_scale <= VIEWER_ZOOM_SNAP {
+            let changed = (self.scale - VIEWER_ZOOM_MIN).abs() > 1e-9
+                || self.pan_x != 0.0
+                || self.pan_y != 0.0;
+            self.scale = VIEWER_ZOOM_MIN;
+            self.pan_x = 0.0;
+            self.pan_y = 0.0;
+            return changed;
+        }
+        let box_cx = box_rect.left + box_rect.width.max(0.0) * 0.5;
+        let box_cy = box_rect.top + box_rect.height.max(0.0) * 0.5;
+        let zoom_factor = raw_scale / start_scale.max(VIEWER_ZOOM_MIN);
+        let next_pan_x = cur_mid_x - box_cx - (start_mid_x - box_cx - start_pan_x) * zoom_factor;
+        let next_pan_y = cur_mid_y - box_cy - (start_mid_y - box_cy - start_pan_y) * zoom_factor;
+        let (clamped_x, clamped_y) = clamp_viewer_pan(next_pan_x, next_pan_y, raw_scale, box_rect);
+        let changed = (self.scale - raw_scale).abs() > 1e-9
+            || (self.pan_x - clamped_x).abs() > 1e-6
+            || (self.pan_y - clamped_y).abs() > 1e-6;
+        self.scale = raw_scale;
+        self.pan_x = clamped_x;
+        self.pan_y = clamped_y;
+        changed
+    }
+
+    fn apply_pan_delta(&mut self, dx: f64, dy: f64, box_rect: ViewerBox) -> bool {
+        let (nx, ny) = clamp_viewer_pan(self.pan_x + dx, self.pan_y + dy, self.scale, box_rect);
+        let changed = (nx - self.pan_x).abs() > 1e-6 || (ny - self.pan_y).abs() > 1e-6;
+        self.pan_x = nx;
+        self.pan_y = ny;
+        changed
+    }
+}
+
+fn clamp_viewer_pan(pan_x: f64, pan_y: f64, scale: f64, box_rect: ViewerBox) -> (f64, f64) {
+    let max_x = ((box_rect.fit_width.max(0.0) * scale - box_rect.width.max(0.0)) * 0.5).max(0.0);
+    let max_y = ((box_rect.fit_height.max(0.0) * scale - box_rect.height.max(0.0)) * 0.5).max(0.0);
+    (pan_x.clamp(-max_x, max_x), pan_y.clamp(-max_y, max_y))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1290,5 +1765,157 @@ mod tests {
                 cell: expected_cell
             })
         );
+    }
+
+    #[test]
+    fn viewer_zoom_pinch_pan_bounds_snap_and_safari_gestures() {
+        let mut vz = ViewerZoom::default();
+        let rect = ViewerBox::from_rect(0.0, 20.0, 400.0, 600.0); // center (200, 320)
+        assert!(!vz.is_zoomed());
+        assert_eq!(vz.scale(), 1.0);
+        assert_eq!(vz.pan_css(), (0.0, 0.0));
+
+        // Single touch at 1x does not start pinch or pan.
+        assert_eq!(vz.down(0, 150.0, 320.0, rect), PinchStart::None);
+        assert!(!vz.blocks_single_touch());
+        assert_eq!(
+            vz.move_to(0, 180.0, 320.0, rect),
+            ViewerMove {
+                changed: false,
+                started_pan: false
+            }
+        );
+        assert!(!vz.up(0));
+
+        // Second finger starts pinch and blocks single touch.
+        assert_eq!(vz.down(1, 150.0, 320.0, rect), PinchStart::None);
+        assert_eq!(vz.down(2, 250.0, 320.0, rect), PinchStart::Started);
+        assert!(vz.blocks_single_touch());
+        assert!(vz.is_pinching());
+
+        // Pinch out from span 100 to span 250 around center -> scale 2.5, centered pan (0, 0).
+        let mv = vz.move_to(2, 325.0, 320.0, rect);
+        let mv2 = vz.move_to(1, 75.0, 320.0, rect);
+        assert!(mv.changed || mv2.changed);
+        assert!((vz.scale() - 2.5).abs() < 1e-6, "scale={}", vz.scale());
+        assert!(vz.is_zoomed());
+        assert!((vz.pan_css().0).abs() < 1e-6);
+        assert!((vz.pan_css().1).abs() < 1e-6);
+
+        // Lifting 1 finger keeps cooldown active until the 2nd finger lifts (no stray tap).
+        assert!(!vz.up(2));
+        assert!(vz.blocks_single_touch());
+        assert!(!vz.up(1));
+        assert!(!vz.blocks_single_touch());
+
+        // Zoomed 1-finger small jitter (< MOVE_TOLERANCE_PX) keeps tap alive!
+        assert_eq!(vz.down(3, 200.0, 320.0, rect), PinchStart::None);
+        assert_eq!(
+            vz.move_to(3, 204.0, 323.0, rect),
+            ViewerMove {
+                changed: false,
+                started_pan: false
+            }
+        );
+        assert!(!vz.blocks_single_touch());
+        assert!(!vz.up(3)); // not panning -> caller emits Tap normally
+
+        // Zoomed 1-finger drag (>= MOVE_TOLERANCE_PX) enters pan mode, clamps to bounds, and
+        // reports was_panning=true on lift so tap is suppressed.
+        assert_eq!(vz.down(4, 200.0, 320.0, rect), PinchStart::None);
+        let pan1 = vz.move_to(4, 250.0, 360.0, rect);
+        assert_eq!(
+            pan1,
+            ViewerMove {
+                changed: true,
+                started_pan: true
+            }
+        );
+        assert!(vz.blocks_single_touch());
+        assert!((vz.pan_css().0 - 50.0).abs() < 1e-6);
+        assert!((vz.pan_css().1 - 40.0).abs() < 1e-6);
+        // Drag past max pan -> clamped to box_w*(scale-1)/2 = 300, box_h*(scale-1)/2 = 450.
+        let pan2 = vz.move_to(4, 1200.0, 1200.0, rect);
+        assert!(pan2.changed);
+        assert!((vz.pan_css().0 - 300.0).abs() < 1e-6);
+        assert!((vz.pan_css().1 - 450.0).abs() < 1e-6);
+        assert!(vz.up(4));
+        assert!(!vz.blocks_single_touch());
+
+        // Pinching beyond 5.0 clamps to VIEWER_ZOOM_MAX; pinching back to <= 1.01 snaps to 1.0.
+        vz.down(5, 100.0, 320.0, rect);
+        vz.down(6, 200.0, 320.0, rect);
+        vz.move_to(6, 500.0, 320.0, rect); // ratio 4.0 * 2.5 = 10 -> clamped 5.0
+        assert_eq!(vz.scale(), VIEWER_ZOOM_MAX);
+        vz.move_to(6, 130.0, 320.0, rect); // ratio 0.3 * 2.5 = 0.75 -> snapped 1.0, pan (0,0)
+        assert_eq!(vz.scale(), 1.0);
+        assert_eq!(vz.pan_css(), (0.0, 0.0));
+        assert!(!vz.is_zoomed());
+        vz.up(5);
+        vz.up(6);
+
+        // Safari gesture* suppresses concurrent pointermove double-stepping and clears cleanly.
+        vz.down(7, 150.0, 320.0, rect);
+        vz.down(8, 250.0, 320.0, rect);
+        vz.start_scale();
+        assert!(vz.blocks_single_touch());
+        assert_eq!(
+            vz.move_to(8, 350.0, 320.0, rect),
+            ViewerMove {
+                changed: false,
+                started_pan: false
+            }
+        );
+        assert!(vz.feed_scale(2.0, 200.0, 320.0, rect));
+        assert!((vz.scale() - 2.0).abs() < 1e-6);
+        vz.end_scale();
+        assert!(!vz.blocks_single_touch());
+        assert_eq!(vz.touch_count(), 0);
+
+        // Dropped pointerup recovery via reset_for_primary and sync_no_active_touches.
+        vz.down(9, 150.0, 320.0, rect);
+        vz.down(10, 250.0, 320.0, rect);
+        assert!(vz.blocks_single_touch());
+        vz.reset_for_primary(11);
+        assert!(!vz.blocks_single_touch());
+        assert_eq!(vz.touch_count(), 0);
+
+        vz.down(11, 150.0, 320.0, rect);
+        vz.down(12, 250.0, 320.0, rect);
+        assert!(vz.blocks_single_touch());
+        vz.sync_no_active_touches();
+        assert!(!vz.blocks_single_touch());
+        vz.reset();
+        assert_eq!(vz.scale(), 1.0);
+
+        // Aspect-aware pan clamping: a wide 3:1 image (1200x400) inside a 400x600 portrait box
+        // fits at 400x(400/3). At 2.0x (zoom_h=266.67 < 600) vertical pan stays 0; at 5.0x
+        // (zoom_h=666.67) vertical pan clamps to (666.67 - 600) / 2 = 33.33, never off-screen.
+        let wide_box = ViewerBox::from_rect(0.0, 20.0, 400.0, 600.0).with_image_size(1200, 400);
+        vz.down(20, 150.0, 320.0, wide_box);
+        vz.down(21, 250.0, 320.0, wide_box);
+        vz.move_to(21, 350.0, 320.0, wide_box); // 2.0x
+        vz.up(20);
+        vz.up(21);
+        vz.down(22, 200.0, 320.0, wide_box);
+        vz.move_to(22, 900.0, 900.0, wide_box);
+        assert!((vz.pan_css().0 - 200.0).abs() < 1e-6);
+        assert!((vz.pan_css().1).abs() < 1e-6, "pan_y={}", vz.pan_css().1);
+        vz.up(22);
+
+        vz.down(23, 150.0, 320.0, wide_box);
+        vz.down(24, 250.0, 320.0, wide_box);
+        vz.move_to(24, 550.0, 320.0, wide_box); // >= 5.0x -> clamped 5.0x
+        vz.up(23);
+        vz.up(24);
+        vz.down(25, 200.0, 320.0, wide_box);
+        vz.move_to(25, 200.0, 900.0, wide_box);
+        let expected_max_y = (400.0 / 3.0 * 5.0 - 600.0) * 0.5;
+        assert!(
+            (vz.pan_css().1 - expected_max_y).abs() < 1e-6,
+            "pan_y={} expected={expected_max_y}",
+            vz.pan_css().1
+        );
+        vz.up(25);
     }
 }

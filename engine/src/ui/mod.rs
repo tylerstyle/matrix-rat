@@ -369,6 +369,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         complete::draw(frame, app, area, composer_area.y, keybar_top);
     }
     status::draw(frame, app, status_area);
+    let update_reload_rect = app.hits.rect_of(HitId::UpdateReload);
     let bottom_active = bottom_band.map(|b_band| {
         let [top_margin_area, bottom_kb_area] = Layout::vertical([
             Constraint::Length(b_band.top_margin),
@@ -437,6 +438,27 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         keybar::draw(frame, app, active.kb);
     } else if let Some(active) = bottom_active {
         keybar::draw(frame, app, active.kb);
+    }
+    if let Some(reload_rect) = update_reload_rect
+        && app
+            .hits
+            .at_rect(reload_rect.x, reload_rect.y)
+            .is_some_and(|(_, id)| id == HitId::Backdrop)
+    {
+        let buf = frame.buffer_mut();
+        for col in status_area.x..status_area.right() {
+            for row in status_area.y..status_area.bottom() {
+                if app
+                    .hits
+                    .at_rect(col, row)
+                    .is_some_and(|(_, id)| id == HitId::Backdrop)
+                    && let Some(cell) = buf.cell_mut((col, row))
+                {
+                    cell.modifier.remove(ratatui::style::Modifier::DIM);
+                }
+            }
+        }
+        app.hits.add(reload_rect, HitId::UpdateReload);
     }
     image::verify(frame, app);
 }
@@ -5056,6 +5078,62 @@ mod tests {
                 modifiers: KeyModifiers::NONE,
             }));
             assert_eq!(app.take_os_requests(), vec![OsRequest::ApplyUpdate]);
+        }
+
+        // Update Reload pill stays un-dimmed and clickable when modals with a backdrop
+        // (Login, Recovery, Help) are open at both phone (41x25, keybar on) and desktop
+        // (100x30, keybar off).
+        use crate::modal::{LoginForm, RecoveryForm};
+        use ratatui::style::Modifier;
+        for (width, height, key_bar) in [(41u16, 25u16, true), (100u16, 30u16, false)] {
+            for kind in ["login", "recovery", "help"] {
+                let mut app = App::demo();
+                app.set_platform(Platform::Browser);
+                app.set_key_bar(key_bar);
+                app.set_update_banner(UpdateBanner::Offer);
+                match kind {
+                    "login" => {
+                        app.modal = Some(Modal::Login(LoginForm::new(None)));
+                    }
+                    "recovery" => {
+                        app.modal = Some(Modal::Recovery(RecoveryForm::default()));
+                    }
+                    "help" => {
+                        app.help_open = true;
+                    }
+                    _ => unreachable!(),
+                }
+                let mut term = Terminal::new(TestBackend::new(width, height)).unwrap();
+                term.draw(|frame| super::draw(frame, &mut app)).unwrap();
+                let reload_rect = app.hits.rect_of(HitId::UpdateReload).unwrap_or_else(|| {
+                    panic!("missing UpdateReload over {kind} at {width}x{height}")
+                });
+                assert_eq!(reload_rect.y, height - 1);
+                assert_eq!(
+                    app.hits.at(reload_rect.x, reload_rect.y),
+                    Some(HitId::UpdateReload),
+                    "{kind} at {width}x{height}"
+                );
+                let buf = term.backend().buffer();
+                for col in reload_rect.x..reload_rect.right() {
+                    assert!(
+                        !buf[(col, reload_rect.y)].modifier.contains(Modifier::DIM),
+                        "Reload pill dimmed over {kind} at {width}x{height} col={col}"
+                    );
+                }
+                let _ = app.take_os_requests();
+                app.on_event(InputEvent::Mouse(MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    column: reload_rect.x,
+                    row: reload_rect.y,
+                    modifiers: KeyModifiers::NONE,
+                }));
+                assert_eq!(
+                    app.take_os_requests(),
+                    vec![OsRequest::ApplyUpdate],
+                    "clicking Reload over {kind} at {width}x{height}"
+                );
+            }
         }
 
         // AfterSending and Updating on desktop and narrow phone.

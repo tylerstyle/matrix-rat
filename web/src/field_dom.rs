@@ -202,6 +202,17 @@ impl TextField {
         dom::apply_field_rect(rect.0, rect.1, rect.2, rect.3);
     }
 
+    /// Keeps `#field-text.scrollTop` synchronized with the engine's `composer_view.first_row`
+    /// in `Overlay` mode so taps on scrolled multi-line drafts land on the visible row.
+    pub(crate) fn sync_composer_scroll_top(&self, scroll_top: i32) {
+        if !self.is_overlay() {
+            return;
+        }
+        if self.textarea.scroll_top() != scroll_top {
+            self.textarea.set_scroll_top(scroll_top);
+        }
+    }
+
     /// Whether `target` is `#field-text` or `#field-secret`.
     pub(crate) fn is_field_target(&self, target: &EventTarget) -> bool {
         target
@@ -293,6 +304,7 @@ impl TextField {
             kind: f.kind(),
             label: f.label(),
             focused: f.focused(),
+            auto_focus: f.auto_focus(),
         });
         self.last_target.set(after);
         self.active_kind.set(focus.map(TextFocus::kind));
@@ -398,6 +410,13 @@ impl TextField {
             if was_dom_focused {
                 self.blur_active();
             }
+            self.set_overlay_focused(false);
+            return;
+        }
+
+        if field::should_blur_after_gesture(before, after, gesture, was_dom_focused) {
+            self.cancel_composition_state();
+            self.blur_active();
             self.set_overlay_focused(false);
             return;
         }

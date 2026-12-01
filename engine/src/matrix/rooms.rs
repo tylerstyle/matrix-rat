@@ -1492,9 +1492,13 @@ impl Timelines {
                     );
                 self.spawn_lookup(async move {
                     use matrix_sdk::ruma::api::error::ErrorKind;
-                    let outcome = match rt::timeout(Duration::from_secs(15), client.send(req)).await
-                    {
+                    let deadline = Instant::now() + DATE_LOOKUP_TIMEOUT;
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    let outcome = match rt::timeout(remaining, client.send(req)).await {
                         Ok(Ok(resp)) => Ok(resp.event_id.to_string()),
+                        Ok(Err(err)) if is_timestamp_unrecognized(&err) => {
+                            event_by_timestamp_messages_fallback(&room, ts_ms, deadline).await
+                        }
                         Ok(Err(err))
                             if matches!(err.client_api_error_kind(), Some(ErrorKind::NotFound))
                                 || err.as_client_api_error().is_some_and(|api| {
@@ -2456,6 +2460,107 @@ async fn mark_room_read(
     receipt.sdk()?;
     marker.sdk()?;
     Ok(())
+}
+
+/// Total deadline shared between `/timestamp_to_event` and any backward `/messages` fallback.
+const DATE_LOOKUP_TIMEOUT: Duration = Duration::from_secs(15);
+/// Page size and maximum backward pages when falling back to `/messages` on servers without
+/// Matrix v1.6 `timestamp_to_event` (e.g. Continuwuity 26.9.4).
+const DATE_FALLBACK_PAGE_LIMIT: u32 = 100;
+const MAX_DATE_FALLBACK_PAGES: usize = 30;
+
+fn is_timestamp_unrecognized(err: &matrix_sdk::HttpError) -> bool {
+    use matrix_sdk::ruma::api::error::ErrorKind;
+    matches!(err.client_api_error_kind(), Some(ErrorKind::Unrecognized))
+        || err.as_client_api_error().is_some_and(|api| {
+            matches!(api.status_code.as_u16(), 404 | 405)
+                && api.error_kind() == Some(&ErrorKind::Unrecognized)
+        })
+}
+
+fn date_event_info(raw_json: &str) -> Option<(String, u64, bool)> {
+    let val: serde_json::Value = serde_json::from_str(raw_json).ok()?;
+    let event_id = val.get("event_id")?.as_str()?.to_owned();
+    let ts = val.get("origin_server_ts")?.as_u64()?;
+    let ty = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    let is_message_like = matches!(
+        ty,
+        "m.room.message"
+            | "m.room.encrypted"
+            | "m.sticker"
+            | "m.poll.start"
+            | "org.matrix.msc3381.poll.start"
+    );
+    Some((event_id, ts, is_message_like))
+}
+
+async fn event_by_timestamp_messages_fallback(
+    room: &Room,
+    ts_ms: u64,
+    deadline: Instant,
+) -> std::result::Result<String, super::DateJumpError> {
+    let mut from: Option<String> = None;
+    let mut best_msg: Option<String> = None;
+    let mut best_any: Option<String> = None;
+
+    for _page in 0..MAX_DATE_FALLBACK_PAGES {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            tracing::warn!(
+                why = %logsafe::TIMED_OUT,
+                "could not look up event by timestamp via messages fallback"
+            );
+            return Err(super::DateJumpError::Failed);
+        }
+        let mut options = matrix_sdk::room::MessagesOptions::backward();
+        options.limit = matrix_sdk::ruma::UInt::from(DATE_FALLBACK_PAGE_LIMIT);
+        options.from = from.clone();
+
+        let resp = match rt::timeout(remaining, room.messages(options)).await {
+            Ok(Ok(resp)) => resp,
+            Ok(Err(err)) => {
+                tracing::warn!(
+                    why = %logsafe::kind(&err),
+                    "could not look up event by timestamp via messages fallback"
+                );
+                return Err(super::DateJumpError::Failed);
+            }
+            Err(_) => {
+                tracing::warn!(
+                    why = %logsafe::TIMED_OUT,
+                    "could not look up event by timestamp via messages fallback"
+                );
+                return Err(super::DateJumpError::Failed);
+            }
+        };
+
+        let mut crossed = false;
+        for event in &resp.chunk {
+            let Some((event_id, ev_ts, is_message_like)) =
+                date_event_info(event.raw().json().get())
+            else {
+                continue;
+            };
+            if ev_ts >= ts_ms {
+                if is_message_like {
+                    best_msg = Some(event_id.clone());
+                }
+                best_any = Some(event_id);
+            } else {
+                crossed = true;
+                break;
+            }
+        }
+        if crossed {
+            return best_msg.or(best_any).ok_or(super::DateJumpError::NotFound);
+        }
+        if resp.chunk.is_empty() || resp.end.is_none() || resp.end == from {
+            return best_msg.or(best_any).ok_or(super::DateJumpError::NotFound);
+        }
+        from = resp.end;
+    }
+
+    Err(super::DateJumpError::Unsupported)
 }
 
 /// Finds the newest event id in `room` when its timeline holds no visible message items.
@@ -6708,6 +6813,11 @@ mod tests {
         let server = fake::Server::answering(
             serde_json::json!({ "join": { ROOM: fake::joined(false, vec![]) } }),
             Box::new(|request| {
+                if request.method == "GET" && request.path.contains("/messages") {
+                    return Some(fake::Reply::Json(
+                        serde_json::json!({ "start": "s0", "chunk": [] }).to_string(),
+                    ));
+                }
                 if request.method != "GET" || !request.path.contains("/timestamp_to_event") {
                     return None;
                 }
@@ -6753,7 +6863,7 @@ mod tests {
             (1u64, 1000u64, Ok("$found:localhost".to_owned())),
             (2, 2000, Err(DateJumpError::NotFound)),
             (3, 3000, Err(DateJumpError::NotFound)),
-            (4, 4000, Err(DateJumpError::Failed)),
+            (4, 4000, Err(DateJumpError::NotFound)),
             (5, 5000, Err(DateJumpError::Failed)),
         ];
         for (req, ts_ms, expected) in cases {
@@ -6785,6 +6895,198 @@ mod tests {
         assert!(server.requests().iter().any(|r| {
             r.method == "GET" && r.path.contains("/timestamp_to_event") && r.query.contains("dir=f")
         }));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn event_by_timestamp_falls_back_to_backward_messages_when_unrecognized() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use crate::matrix::left::LeftRooms;
+        use crate::matrix::spaces::fake;
+        use crate::matrix::{DateJumpError, MatrixCmd, MatrixEvent};
+
+        const ROOM: &str = "!datefb:localhost";
+        let mode = std::sync::Arc::new(AtomicUsize::new(0));
+        let mode_srv = mode.clone();
+        let make_ev = |id: &str, ty: &str, ts: u64| {
+            serde_json::json!({
+                "event_id": id,
+                "type": ty,
+                "sender": "@alice:localhost",
+                "origin_server_ts": ts,
+                "content": {},
+            })
+        };
+
+        let server = fake::Server::answering(
+            serde_json::json!({ "join": { ROOM: fake::joined(false, vec![]) } }),
+            Box::new(move |request| {
+                if request.method == "GET" && request.path.contains("/timestamp_to_event") {
+                    return Some(fake::Reply::Status(
+                        404,
+                        serde_json::json!({ "errcode": "M_UNRECOGNIZED", "error": "unsupported" })
+                            .to_string(),
+                    ));
+                }
+                if request.method != "GET" || !request.path.contains("/messages") {
+                    return None;
+                }
+                let m = mode_srv.load(Ordering::Relaxed);
+                let from_q = request
+                    .query
+                    .split('&')
+                    .find_map(|p| p.strip_prefix("from="))
+                    .unwrap_or("");
+                match m {
+                    // Mode 0: multi-page plain messages (page 1 -> t2, page 2 -> msg_earliest + old).
+                    0 => {
+                        if from_q.is_empty() {
+                            Some(fake::Reply::Json(
+                                serde_json::json!({
+                                    "start": "s0",
+                                    "end": "p2",
+                                    "chunk": [make_ev("$msg_new:localhost", "m.room.message", 3000)],
+                                })
+                                .to_string(),
+                            ))
+                        } else {
+                            Some(fake::Reply::Json(
+                                serde_json::json!({
+                                    "start": "p2",
+                                    "end": "p3",
+                                    "chunk": [
+                                        make_ev("$msg_early:localhost", "m.room.message", 2000),
+                                        make_ev("$state_in_range:localhost", "m.room.name", 1900),
+                                        make_ev("$before:localhost", "m.room.message", 1000),
+                                    ],
+                                })
+                                .to_string(),
+                            ))
+                        }
+                    }
+                    // Mode 1: encrypted event is recognized as message-like.
+                    1 => Some(fake::Reply::Json(
+                        serde_json::json!({
+                            "start": "s0",
+                            "end": "p2",
+                            "chunk": [
+                                make_ev("$enc_target:localhost", "m.room.encrypted", 5000),
+                                make_ev("$enc_old:localhost", "m.room.encrypted", 1000),
+                            ],
+                        })
+                        .to_string(),
+                    )),
+                    // Mode 2: start-of-room reached (`end: null`) with events >= ts_ms -> earliest.
+                    2 => Some(fake::Reply::Json(
+                        serde_json::json!({
+                            "start": "s0",
+                            "end": serde_json::Value::Null,
+                            "chunk": [
+                                make_ev("$latest:localhost", "m.room.message", 8000),
+                                make_ev("$first_msg:localhost", "m.room.message", 6000),
+                                make_ev("$create:localhost", "m.room.create", 5500),
+                            ],
+                        })
+                        .to_string(),
+                    )),
+                    // Mode 3: exceeds MAX_DATE_FALLBACK_PAGES without crossing ts_ms -> Unsupported.
+                    3 => {
+                        let next = from_q.parse::<usize>().unwrap_or(0) + 1;
+                        Some(fake::Reply::Json(
+                            serde_json::json!({
+                                "start": from_q,
+                                "end": next.to_string(),
+                                "chunk": [make_ev(&format!("$p{next}:localhost"), "m.room.message", 9000)],
+                            })
+                            .to_string(),
+                        ))
+                    }
+                    // Mode 4: /messages HTTP 4xx error -> Failed (avoids 5xx backoff retries).
+                    _ => Some(fake::Reply::Status(
+                        403,
+                        serde_json::json!({ "errcode": "M_FORBIDDEN", "error": "forbidden" })
+                            .to_string(),
+                    )),
+                }
+            }),
+        )
+        .await;
+        let client = fake_client_with_cache(&server.url).await;
+        let (mut timelines, mut events, _watches) =
+            live_timelines_of(client.clone(), &LeftRooms::default());
+
+        async fn run_case(
+            timelines: &mut super::Timelines,
+            events: &mut tokio::sync::mpsc::UnboundedReceiver<MatrixEvent>,
+            req: u64,
+            ts_ms: u64,
+        ) -> std::result::Result<String, DateJumpError> {
+            timelines
+                .handle(MatrixCmd::EventByTimestamp {
+                    request: req,
+                    room_id: ROOM.to_owned(),
+                    ts_ms,
+                })
+                .await;
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if let Some(MatrixEvent::DateEvent {
+                        request,
+                        room_id,
+                        result,
+                    }) = events.recv().await
+                        && request == req
+                        && room_id == ROOM
+                    {
+                        break result;
+                    }
+                }
+            })
+            .await
+            .expect("timed out waiting for DateEvent")
+        }
+
+        // 1. Multi-page backward search finds earliest message-like event >= 1500 (prefers
+        //    m.room.message over state event m.room.name at 1900).
+        mode.store(0, Ordering::Relaxed);
+        assert_eq!(
+            run_case(&mut timelines, &mut events, 1, 1500).await,
+            Ok("$msg_early:localhost".to_owned())
+        );
+
+        // 2. Future timestamp returns NotFound immediately on page 1.
+        assert_eq!(
+            run_case(&mut timelines, &mut events, 2, 999_999).await,
+            Err(DateJumpError::NotFound)
+        );
+
+        // 3. Encrypted m.room.encrypted event matches.
+        mode.store(1, Ordering::Relaxed);
+        assert_eq!(
+            run_case(&mut timelines, &mut events, 3, 4000).await,
+            Ok("$enc_target:localhost".to_owned())
+        );
+
+        // 4. Start-of-room (`end: null`) returns earliest message-like event.
+        mode.store(2, Ordering::Relaxed);
+        assert_eq!(
+            run_case(&mut timelines, &mut events, 4, 5000).await,
+            Ok("$first_msg:localhost".to_owned())
+        );
+
+        // 5. Exceeding page cap returns Unsupported.
+        mode.store(3, Ordering::Relaxed);
+        assert_eq!(
+            run_case(&mut timelines, &mut events, 5, 1000).await,
+            Err(DateJumpError::Unsupported)
+        );
+
+        // 6. /messages server failure returns Failed.
+        mode.store(4, Ordering::Relaxed);
+        assert_eq!(
+            run_case(&mut timelines, &mut events, 6, 1000).await,
+            Err(DateJumpError::Failed)
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -7063,19 +7365,11 @@ mod tests {
             .await
             .expect("timed out waiting for EventByTimestamp future");
 
-            match today_res {
-                Ok(found_event) => {
-                    assert!(found_event.starts_with('$'), "{found_event}");
-                    assert_eq!(future_res, Err(super::super::DateJumpError::NotFound));
-                }
-                Err(super::super::DateJumpError::Failed) => {
-                    eprintln!(
-                        "note: homeserver returned Failed (404 M_UNRECOGNIZED / no Matrix 1.6 timestamp_to_event)"
-                    );
-                    assert_eq!(future_res, Err(super::super::DateJumpError::Failed));
-                }
-                Err(other) => panic!("unexpected today DateJumpError: {other:?}"),
-            }
+            let found_event = today_res.expect(
+                "EventByTimestamp for today must succeed (via endpoint or /messages fallback)",
+            );
+            assert!(found_event.starts_with('$'), "{found_event}");
+            assert_eq!(future_res, Err(super::super::DateJumpError::NotFound));
         })
         .catch_unwind()
         .await;

@@ -796,6 +796,7 @@ impl MatrixCmd {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DateJumpError {
     NotFound,
+    Unsupported,
     Failed,
 }
 

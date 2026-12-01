@@ -39,6 +39,9 @@ thread_local! {
     /// The page's registration, once registered (`notify_dom` sends `showNotification`
     /// through it).
     static REGISTRATION: RefCell<Option<ServiceWorkerRegistration>> = const { RefCell::new(None) };
+    /// Initial `navigator.serviceWorker.controller` captured at `register()` so `activate()`
+    /// can detect a controller switch even if `controllerchange` fired before/without notice.
+    static INITIAL_CONTROLLER: RefCell<Option<ServiceWorker>> = const { RefCell::new(None) };
     /// The installing worker whose `statechange` is followed, so that `watch` and an
     /// `updatefound` that both see it attach one listener.
     static FOLLOWED: RefCell<Option<ServiceWorker>> = const { RefCell::new(None) };
@@ -101,7 +104,13 @@ pub(crate) fn register() {
     // A page loaded through the worker. Only such a page is offered an update: a page
     // that came from the network (the first visit, a forced reload) gets the newest
     // build at its next load anyway, and no worker would take it over.
-    let controlled = container.controller().is_some();
+    let initial_controller = container.controller();
+    let controlled = initial_controller.is_some();
+    INITIAL_CONTROLLER.with(|slot| {
+        if let Ok(mut slot) = slot.try_borrow_mut() {
+            *slot = initial_controller;
+        }
+    });
     if controlled {
         let installed =
             on(&container, "controllerchange", |_| act(Update::taken_over)).and_then(|()| {
@@ -429,19 +438,41 @@ fn show(prompt: Prompt) {
     });
 }
 
-/// Tells the waiting build to take over.
+/// Tells the waiting build to take over, or returns to offering `Reload` if no waiting
+/// worker is available or posting fails (and triggers a registration update check).
 fn activate() {
-    let waiting = REGISTRATION.with(|registration| {
-        registration.try_borrow().ok().and_then(|registration| {
-            registration
-                .as_ref()
-                .and_then(ServiceWorkerRegistration::waiting)
+    let current_controller = container().and_then(|c| c.controller());
+    let controller_changed = current_controller.as_ref().is_some_and(|cur| {
+        INITIAL_CONTROLLER.with(|initial| {
+            initial.try_borrow().ok().is_some_and(|initial| {
+                initial
+                    .as_ref()
+                    .is_none_or(|init| !js_sys::Object::is(init.as_ref(), cur.as_ref()))
+            })
         })
     });
+    if controller_changed {
+        act(Update::taken_over);
+        return;
+    }
+    let reg = REGISTRATION.with(|registration| {
+        registration
+            .try_borrow()
+            .ok()
+            .and_then(|registration| registration.clone())
+    });
+    let waiting = reg.as_ref().and_then(ServiceWorkerRegistration::waiting);
     let told =
         waiting.is_some_and(|worker| worker.post_message(&JsValue::from_str("activate")).is_ok());
     if !told {
         dom::log_kind("the new build could not be told to take over");
+        act(|update| {
+            update.activation_failed();
+            Step::Wait
+        });
+        if let Some(reg) = reg {
+            ask(&reg);
+        }
     }
 }
 

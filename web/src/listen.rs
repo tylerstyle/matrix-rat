@@ -297,13 +297,19 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
         }
     })?;
     on(&term, "pointercancel", {
-        let (held, bar_hold, touch, pinch) =
-            (held.clone(), bar_hold.clone(), touch.clone(), pinch.clone());
+        let (shell, held, bar_hold, touch, pinch) = (
+            shell.clone(),
+            held.clone(),
+            bar_hold.clone(),
+            touch.clone(),
+            pinch.clone(),
+        );
         move |event| {
             if let Some(event) = event.dyn_ref::<PointerEvent>() {
                 if is_touch(event) {
                     let id = event.pointer_id();
                     pinch.borrow_mut().up(id);
+                    let _ = shell.viewer_pointer_up(id);
                     touch.borrow_mut().cancel(id);
                 } else {
                     if bar_hold
@@ -322,25 +328,27 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
     // Window fallback for touch pointerup/pointercancel: catches pointers whose target
     // <span> was replaced mid-gesture by ratzilla's resize rebuild or that lifted outside #term.
     on(&window, "pointerup", {
-        let (touch, pinch) = (touch.clone(), pinch.clone());
+        let (shell, touch, pinch) = (shell.clone(), touch.clone(), pinch.clone());
         move |event| {
             if let Some(event) = event.dyn_ref::<PointerEvent>()
                 && is_touch(event)
             {
                 let id = event.pointer_id();
                 pinch.borrow_mut().up(id);
+                let _ = shell.viewer_pointer_up(id);
                 touch.borrow_mut().cancel(id);
             }
         }
     })?;
     on(&window, "pointercancel", {
-        let (touch, pinch) = (touch.clone(), pinch.clone());
+        let (shell, touch, pinch) = (shell.clone(), touch.clone(), pinch.clone());
         move |event| {
             if let Some(event) = event.dyn_ref::<PointerEvent>()
                 && is_touch(event)
             {
                 let id = event.pointer_id();
                 pinch.borrow_mut().up(id);
+                let _ = shell.viewer_pointer_up(id);
                 touch.borrow_mut().cancel(id);
             }
         }
@@ -353,34 +361,35 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
     on_active(&term, "touchend", {
         let shell = shell.clone();
         move |event| {
-            if !shell.stopped()
-                && !shell.viewer_open()
-                && !dom::is_page_zoomed()
-                && event.cancelable()
-            {
+            if !shell.stopped() && !dom::is_page_zoomed() && event.cancelable() {
                 event.prevent_default();
             }
         }
     })?;
     // iOS Safari pinch gestures (`gesturestart`, `gesturechange`, `gestureend`) on
-    // `document`: intercept over the chat to step text size (including when a finger
-    // lands on `#field`); leave alone when the picture viewer is open or page-zoomed.
+    // `document`: intercept over the chat to step text size, or over the picture viewer
+    // to zoom the picture itself; leave alone when externally page-zoomed.
     on_active(&document, "gesturestart", {
         let (shell, touch, pinch) = (shell.clone(), touch.clone(), pinch.clone());
         move |event| {
-            if shell.stopped() || shell.viewer_open() || dom::is_page_zoomed() {
+            if shell.stopped() || dom::is_page_zoomed() {
                 return;
             }
             event.prevent_default();
             shell.cancel_glide();
             touch.borrow_mut().clear();
-            pinch.borrow_mut().start_scale(false);
+            if shell.viewer_open() {
+                pinch.borrow_mut().clear();
+                shell.viewer_gesture_start();
+            } else {
+                pinch.borrow_mut().start_scale(false);
+            }
         }
     })?;
     on_active(&document, "gesturechange", {
         let (shell, pinch) = (shell.clone(), pinch.clone());
         move |event| {
-            if shell.stopped() || shell.viewer_open() || dom::is_page_zoomed() {
+            if shell.stopped() || dom::is_page_zoomed() {
                 return;
             }
             event.prevent_default();
@@ -388,9 +397,21 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
                 .ok()
                 .and_then(|v| v.as_f64());
             if let Some(scale) = scale {
-                let delta = pinch.borrow_mut().feed_scale(scale, false);
-                if delta != 0 {
-                    shell.run(Work::StepTextSize(delta));
+                if shell.viewer_open() {
+                    let cx = js_sys::Reflect::get(&event, &JsValue::from_str("clientX"))
+                        .ok()
+                        .and_then(|v| v.as_f64())
+                        .unwrap_or(f64::NAN);
+                    let cy = js_sys::Reflect::get(&event, &JsValue::from_str("clientY"))
+                        .ok()
+                        .and_then(|v| v.as_f64())
+                        .unwrap_or(f64::NAN);
+                    shell.viewer_gesture_change(scale, cx, cy);
+                } else {
+                    let delta = pinch.borrow_mut().feed_scale(scale, false);
+                    if delta != 0 {
+                        shell.run(Work::StepTextSize(delta));
+                    }
                 }
             }
         }
@@ -398,14 +419,16 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
     on_active(&document, "gestureend", {
         let (shell, pinch) = (shell.clone(), pinch.clone());
         move |event| {
-            if !shell.stopped() && !shell.viewer_open() && !dom::is_page_zoomed() {
+            if !shell.stopped() && !dom::is_page_zoomed() {
                 event.prevent_default();
             }
             pinch.borrow_mut().end_scale();
+            shell.viewer_gesture_end();
         }
     })?;
     // Native TouchEvent ground-truth reconciliation: catches dropped pointerup/pointercancel
-    // events when the DOM grid rebuilds mid-pinch and blocks Safari page-zoom over the chat.
+    // events when the DOM grid rebuilds mid-pinch and blocks Safari page-zoom over the chat
+    // and picture viewer.
     on_active(&document, "touchstart", {
         let (shell, touch, pinch) = (shell.clone(), touch.clone(), pinch.clone());
         move |event| {
@@ -416,13 +439,18 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
                 return;
             };
             let count = touch_ev.touches().length();
-            if count == 1 && pinch.borrow().blocks_single_touch() {
-                pinch.borrow_mut().clear();
+            if count == 1 {
+                if pinch.borrow().blocks_single_touch() {
+                    pinch.borrow_mut().clear();
+                }
+                if shell.viewer_blocks_single_touch() {
+                    shell.viewer_clear_gesture();
+                }
             }
             if count >= 2 {
                 shell.cancel_glide();
                 touch.borrow_mut().clear();
-                if !shell.viewer_open() && !dom::is_page_zoomed() && touch_ev.cancelable() {
+                if !dom::is_page_zoomed() && touch_ev.cancelable() {
                     touch_ev.prevent_default();
                 }
             }
@@ -431,7 +459,7 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
     on_active(&document, "touchmove", {
         let shell = shell.clone();
         move |event| {
-            if shell.stopped() || shell.viewer_open() || dom::is_page_zoomed() {
+            if shell.stopped() || dom::is_page_zoomed() {
                 return;
             }
             let Some(touch_ev) = event.dyn_ref::<TouchEvent>() else {
@@ -443,13 +471,14 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
         }
     })?;
     on(&window, "touchend", {
-        let (touch, pinch) = (touch.clone(), pinch.clone());
+        let (shell, touch, pinch) = (shell.clone(), touch.clone(), pinch.clone());
         move |event| {
             let Some(touch_ev) = event.dyn_ref::<TouchEvent>() else {
                 return;
             };
             if touch_ev.touches().length() == 0 {
                 pinch.borrow_mut().sync_no_active_touches();
+                shell.viewer_sync_no_active_touches();
                 if let Some(ptr) = touch.borrow().active_pointer() {
                     let touch_ref = touch.clone();
                     wasm_bindgen_futures::spawn_local(async move {
@@ -463,13 +492,14 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
         }
     })?;
     on(&window, "touchcancel", {
-        let (touch, pinch) = (touch.clone(), pinch.clone());
+        let (shell, touch, pinch) = (shell.clone(), touch.clone(), pinch.clone());
         move |event| {
             let Some(touch_ev) = event.dyn_ref::<TouchEvent>() else {
                 return;
             };
             if touch_ev.touches().length() == 0 {
                 pinch.borrow_mut().sync_no_active_touches();
+                shell.viewer_sync_no_active_touches();
                 touch.borrow_mut().clear();
             }
         }
@@ -477,13 +507,19 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
     // If capture is lost without a normal up/cancel, drop the gesture so other pointers
     // are never locked out and no stale long press fires.
     on(&term, "lostpointercapture", {
-        let (held, bar_hold, touch, pinch) =
-            (held.clone(), bar_hold.clone(), touch.clone(), pinch.clone());
+        let (shell, held, bar_hold, touch, pinch) = (
+            shell.clone(),
+            held.clone(),
+            bar_hold.clone(),
+            touch.clone(),
+            pinch.clone(),
+        );
         move |event| {
             if let Some(event) = event.dyn_ref::<PointerEvent>() {
                 if is_touch(event) {
                     let id = event.pointer_id();
                     pinch.borrow_mut().up(id);
+                    let _ = shell.viewer_pointer_up(id);
                     touch.borrow_mut().cancel(id);
                 } else {
                     if bar_hold
@@ -578,8 +614,11 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
                         let Some(shell) = weak.upgrade() else {
                             return;
                         };
-                        if !shell.stopped() && shell.take_composition_reread(generation) {
-                            field_input(&shell);
+                        if !shell.stopped() {
+                            if shell.take_composition_reread(generation) {
+                                field_input(&shell);
+                            }
+                            field_selection(&shell);
                         }
                     });
                 }
@@ -605,6 +644,10 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
             }
         })?;
         on(&target, "select", {
+            let shell = shell.clone();
+            move |_| field_selection(&shell)
+        })?;
+        on(&target, "click", {
             let shell = shell.clone();
             move |_| field_selection(&shell)
         })?;
@@ -676,6 +719,7 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
             bar_hold.set(None);
             touch.borrow_mut().clear();
             pinch.borrow_mut().clear();
+            shell.viewer_clear_gesture();
             let _ = shell.clear_latched();
             shell.run(Work::Input(InputEvent::FocusLost));
         }
@@ -696,6 +740,7 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
                 bar_hold.set(None);
                 touch.borrow_mut().clear();
                 pinch.borrow_mut().clear();
+                shell.viewer_clear_gesture();
                 let _ = shell.clear_latched();
                 shell.run(Work::Input(InputEvent::FocusLost));
                 shell.run(Work::FlushDraft);
@@ -837,12 +882,7 @@ fn field_beforeinput(shell: &Rc<Shell>, event: &DomInputEvent) {
         BeforeInputAction::Key(key) => {
             event.prevent_default();
             if keys::accepts(key, shell.binds(key)) {
-                shell.run_gesture(
-                    Work::Input(InputEvent::Key(key)),
-                    GestureFocus::Gesture {
-                        tapped_text_hit: false,
-                    },
-                );
+                shell.run_gesture(Work::Input(InputEvent::Key(key)), GestureFocus::KeyOrBar);
             }
         }
         BeforeInputAction::Submit => {
@@ -981,12 +1021,7 @@ fn keydown(shell: &Rc<Shell>, event: &KeyboardEvent) {
             return;
         }
         event.prevent_default();
-        shell.run_gesture(
-            Work::Input(InputEvent::Key(key)),
-            GestureFocus::Gesture {
-                tapped_text_hit: false,
-            },
-        );
+        shell.run_gesture(Work::Input(InputEvent::Key(key)), GestureFocus::KeyOrBar);
         return;
     }
     let had_bar_modifier = shell.latch_active();
@@ -1000,12 +1035,7 @@ fn keydown(shell: &Rc<Shell>, event: &KeyboardEvent) {
         return;
     }
     event.prevent_default();
-    shell.run_gesture(
-        Work::Input(InputEvent::Key(key)),
-        GestureFocus::Gesture {
-            tapped_text_hit: false,
-        },
-    );
+    shell.run_gesture(Work::Input(InputEvent::Key(key)), GestureFocus::KeyOrBar);
 }
 
 /// Pasted files and pictures go to `App::on_files`; otherwise pasted text becomes
@@ -1074,7 +1104,7 @@ fn emit_touch(shell: &Rc<Shell>, effect: TouchEffect, time_ms: f64) {
             let tapped_text_hit = shell.is_text_hit(cell.0, cell.1);
             shell.run_gesture(
                 touch_mouse(MouseEventKind::Down(MouseButton::Left), cell),
-                GestureFocus::Gesture { tapped_text_hit },
+                GestureFocus::GridTap { tapped_text_hit },
             );
             shell.run(touch_mouse(MouseEventKind::Up(MouseButton::Left), cell));
         }
@@ -1180,10 +1210,10 @@ fn pointer_down(
         let pointer = event.pointer_id();
         if event.is_primary() {
             pinch.borrow_mut().reset_for_primary(pointer);
+            shell.viewer_reset_for_primary(pointer);
             touch.borrow_mut().reset_for_primary(pointer);
         }
-        let native_zoom = shell.viewer_open() || dom::is_page_zoomed();
-        if native_zoom {
+        if dom::is_page_zoomed() {
             pinch.borrow_mut().clear();
             if !event.is_primary() || touch.borrow().is_active() {
                 touch.borrow_mut().clear();
@@ -1196,6 +1226,31 @@ fn pointer_down(
             let Some(generation) = touch.borrow_mut().down(pointer, x, y, time_ms, &grid) else {
                 return;
             };
+            spawn_long_press(shell, touch, pointer, generation, start_cell);
+            return;
+        }
+        if shell.viewer_open() {
+            pinch.borrow_mut().clear();
+            let pinch_start = shell.viewer_pointer_down(pointer, x, y);
+            if pinch_start == PinchStart::Started {
+                touch.borrow_mut().clear();
+                event.prevent_default();
+                let _ = term.set_pointer_capture(pointer);
+                return;
+            }
+            if shell.viewer_blocks_single_touch() {
+                event.prevent_default();
+                return;
+            }
+            let Some(grid) = shell.grid(term) else {
+                return;
+            };
+            let start_cell = grid.cell_at(x, y);
+            let Some(generation) = touch.borrow_mut().down(pointer, x, y, time_ms, &grid) else {
+                return;
+            };
+            event.prevent_default();
+            let _ = term.set_pointer_capture(pointer);
             spawn_long_press(shell, touch, pointer, generation, start_cell);
             return;
         }
@@ -1226,6 +1281,7 @@ fn pointer_down(
     // Another pointer is dragging (touch, pinch, or another mouse/pen): this one waits.
     if touch.borrow().is_active()
         || pinch.borrow().blocks_single_touch()
+        || shell.viewer_blocks_single_touch()
         || bar_hold
             .get()
             .is_some_and(|h| h.pointer != event.pointer_id())
@@ -1297,7 +1353,7 @@ fn pointer_down(
         moved: false,
     }));
     let gesture = if button == MouseButton::Left {
-        GestureFocus::Gesture {
+        GestureFocus::GridTap {
             tapped_text_hit: shell.is_text_hit(cell.0, cell.1),
         }
     } else {
@@ -1323,19 +1379,30 @@ fn pointer_move(
         let x = f64::from(event.client_x());
         let y = f64::from(event.client_y());
         let time_ms = event.time_stamp();
-        let native_zoom = shell.viewer_open() || dom::is_page_zoomed();
-        let (delta, blocked) = {
-            let mut p = pinch.borrow_mut();
-            (
-                p.move_to(pointer, x, y, native_zoom),
-                p.blocks_single_touch(),
-            )
-        };
-        if delta != 0 {
-            shell.run(Work::StepTextSize(delta));
-        }
-        if blocked {
-            return;
+        let page_zoomed = dom::is_page_zoomed();
+        if !page_zoomed && shell.viewer_open() {
+            pinch.borrow_mut().clear();
+            let (started_pan, blocked) = shell.viewer_pointer_move(pointer, x, y);
+            if started_pan {
+                touch.borrow_mut().clear();
+            }
+            if blocked {
+                return;
+            }
+        } else {
+            let (delta, blocked) = {
+                let mut p = pinch.borrow_mut();
+                (
+                    p.move_to(pointer, x, y, page_zoomed || shell.viewer_open()),
+                    p.blocks_single_touch(),
+                )
+            };
+            if delta != 0 {
+                shell.run(Work::StepTextSize(delta));
+            }
+            if blocked {
+                return;
+            }
         }
         let Some(grid) = shell.grid(term) else {
             return;
@@ -1391,7 +1458,13 @@ fn pointer_up(
         let pointer = event.pointer_id();
         let time_ms = event.time_stamp();
         pinch.borrow_mut().up(pointer);
-        let effect = touch.borrow_mut().up(pointer, time_ms);
+        let was_panning = shell.viewer_pointer_up(pointer);
+        let effect = if was_panning {
+            touch.borrow_mut().cancel(pointer);
+            None
+        } else {
+            touch.borrow_mut().up(pointer, time_ms)
+        };
         if !shell.stopped()
             && let Some(effect) = effect
         {

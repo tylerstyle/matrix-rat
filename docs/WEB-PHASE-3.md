@@ -137,8 +137,12 @@ below the 3-row helper keys), and `6×3` square Send block.
   width of their letters (`3`, `3`, `4`, `3` cols = `16` cols with 1-col gaps), then the
   four rectangular **`← ↑ ↓ →`** arrow boxes (`5×3` = `45 × 54 px` at `>= 54` cols, `4×3`
   at `45–53` cols, `3×3` = `27 × 54 px` at `41–44` cols, `2×3` = `18 × 54 px` at `34–38`
-  cols), then **`Paste`/`Pst`** anchored flush right above Send (dimmed and inert whenever
-  no text target is focused; keys never shift horizontally on focus changes).
+  cols, `1×3` at `<= 33` cols), then **`Paste`/`Pst`** anchored flush right above Send
+  (dimmed and inert whenever no text target is focused; keys never shift horizontally on
+  focus changes). At very narrow widths (`< 30` cols, e.g. 23–24 px text size on a 384 px
+  phone), keys drop strictly in order: `Tab` (`26–29` cols), then `Ctrl` (`21–25` cols),
+  then `Alt` (`17–20` cols), then `Pst` (`< 17` cols), keeping `☰`/`≡`, `Esc`, and all
+  four arrows intact.
 - **Margins (Reading 2):** **1 blank inert row (`18 px`, `HitId::Overlay`) above** the
   3-row key bar (below the timeline's bottom border `╰───╯`) AND **1 blank inert row
   (`18 px`, `HitId::Overlay`) below** the 3-row key bar down to the message box + Send.

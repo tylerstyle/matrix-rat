@@ -5287,6 +5287,11 @@ impl App {
                         Err(crate::matrix::DateJumpError::NotFound) => {
                             self.show_toast("No messages on or after that date");
                         }
+                        Err(crate::matrix::DateJumpError::Unsupported) => {
+                            self.show_toast(
+                                "Homeserver does not support jumping that far back by date",
+                            );
+                        }
                         Err(crate::matrix::DateJumpError::Failed) => {
                             self.show_toast("Could not look up that date");
                         }
@@ -13347,7 +13352,7 @@ mod tests {
         assert_eq!(app.focus, Pane::Timeline);
         assert_eq!(app.timeline.selected, Some(0));
 
-        // NotFound and Failed toasts.
+        // NotFound, Unsupported, and Failed toasts.
         app.pending_date_jump = Some((500, "!a:example.org".into()));
         app.on_matrix(MatrixEvent::DateEvent {
             request: 500,
@@ -13357,6 +13362,17 @@ mod tests {
         assert_eq!(
             app.toast.as_ref().map(|(t, _)| t.as_str()),
             Some("No messages on or after that date")
+        );
+
+        app.pending_date_jump = Some((502, "!a:example.org".into()));
+        app.on_matrix(MatrixEvent::DateEvent {
+            request: 502,
+            room_id: "!a:example.org".into(),
+            result: Err(crate::matrix::DateJumpError::Unsupported),
+        });
+        assert_eq!(
+            app.toast.as_ref().map(|(t, _)| t.as_str()),
+            Some("Homeserver does not support jumping that far back by date")
         );
 
         app.pending_date_jump = Some((501, "!a:example.org".into()));

@@ -528,7 +528,7 @@ class Page {
       let line = '';
       for (let r = rows.length - 1; r >= 0; r--) {
         const t = rowText(r);
-        if (t.includes('Esc') && t.includes('Tab') && t.includes('Ctrl') && t.includes('Alt') && (t.includes('☰') || t.includes('≡'))) {
+        if (t.includes('Esc') && t.includes('←') && t.includes('→') && (t.includes('☰') || t.includes('≡'))) {
           found = r;
           line = t;
           break;
@@ -3454,6 +3454,176 @@ if (part("kb")) {
     o5Poll && o5Answer.blurred && o5Answer.active === "field-text" && o5Answer.placeholder === "Answer" &&
     o5Question.blurred && o5Question.active === "field-text" && o5Question.placeholder === "Question",
     `topic=${o5Topic.active}/${o5Topic.placeholder}, name=${o5Name.active}/${o5Name.placeholder}, answer=${o5Answer.active}/${o5Answer.placeholder}, question=${o5Question.active}/${o5Question.placeholder}`);
+
+  // Fix 1 (Report C): at OnePlus geometry (384x725, 15px, 41 cols, 25-col composer box),
+  // a full 25-char line "Select these words please" must NOT wrap onto line 2 or scroll
+  // scrollTop down, and tapping at chars 5, 12, 20, 8 must move BOTH textarea.selectionStart
+  // AND engine cursor to those exact positions (both at 15px and 23px).
+  await kb.size(384, 725, true);
+  await sleep(250);
+  await tapComposer(88);
+  await clearField();
+  const sample25 = "Select these words please";
+  await kb.cmd("Input.insertText", { text: sample25 });
+  await kb.waitText(sample25, 5000);
+  await sleep(120);
+  const boxMetrics15 = await kb.eval(`(() => {
+    const ta = document.getElementById('field-text');
+    return { scrollTop: ta.scrollTop, scrollHeight: ta.scrollHeight, clientHeight: ta.clientHeight };
+  })()`);
+  const tapPositions15 = [];
+  for (const pos of [5, 12, 20, 8]) {
+    const pt = await kb.eval(`(() => {
+      const g = ${GRID}; if (!g) return null;
+      for (const row of g.children) {
+        const cells = [...row.children];
+        const line = cells.map(s => s.textContent || ' ').join('');
+        const idx = line.indexOf(${JSON.stringify(sample25)});
+        if (idx >= 0) {
+          const r = cells[idx + ${pos}].getBoundingClientRect();
+          return { x: r.left + r.width * 0.25, y: r.top + r.height * 0.5, startCol: idx };
+        }
+      }
+      return null;
+    })()`);
+    if (pt) {
+      await kb.tap(pt.x, pt.y, 90 + pos);
+      await sleep(120);
+      const st = await fieldNow();
+      const cur = await kb.gridCursor();
+      tapPositions15.push({ pos, sel: st.start, curX: cur?.x ?? -1, expectedX: pt.startCol + pos });
+    }
+  }
+  await kb.cmd("Input.insertText", { text: "!" });
+  await sleep(100);
+  const afterInsertAt8 = (await fieldNow()).value;
+  const caret15Ok = boxMetrics15.scrollTop === 0 &&
+    boxMetrics15.scrollHeight <= boxMetrics15.clientHeight + 2 &&
+    tapPositions15.length === 4 &&
+    tapPositions15.every((p) => p.sel === p.pos && p.curX === p.expectedX) &&
+    afterInsertAt8 === "Select t!hese words please";
+  ok("OnePlus Fix 1 (15px, 25-col box): 25-char line stays single-line (scrollTop=0) and taps at 5,12,20,8 place caret & insert accurately",
+    caret15Ok,
+    `scroll=${boxMetrics15.scrollTop}/${boxMetrics15.scrollHeight}vs${boxMetrics15.clientHeight}, taps=${JSON.stringify(tapPositions15)}, inserted=${JSON.stringify(afterInsertAt8)}`);
+  await clearField();
+
+  // Step text size to 23px via F2 Settings ("Text size") -> check Fix 4 (27-col keybar keeps
+  // ☰ Esc Ctrl Alt ← ↑ ↓ → Pst) AND Fix 1 at 23px (wrapped multi-line tap accuracy).
+  const stepTextSize = async (steps) => {
+    await kb.key("F2", "F2", 113);
+    await kb.waitText("Text size", 5000);
+    for (let i = 0; i < 8; i++) {
+      if ((await kb.text()).includes("› Text size")) break;
+      await kb.key("ArrowDown", "ArrowDown", 40);
+      await sleep(40);
+    }
+    const key = steps > 0 ? ["ArrowRight", 39] : ["ArrowLeft", 37];
+    for (let i = 0; i < Math.abs(steps); i++) {
+      await kb.key(key[0], key[0], key[1]);
+      await sleep(30);
+    }
+    await kb.key("Escape", "Escape", 27);
+    await kb.waitGone("Text size", 5000);
+    await sleep(200);
+  };
+  await stepTextSize(8); // 15 -> 23px
+  const g23 = await kb.waitGeometry((x) => x.columns >= 25 && x.columns <= 29 && fits(x));
+  await sleep(100);
+  const kb23 = await kb.keybarState();
+  const kb23Keys = ["palette", "esc", "ctrl", "alt", "left", "up", "down", "right", "paste"];
+  const kb23All = kb23Keys.every((k) => Array.isArray(kb23.keys[k]));
+  const kb23RightHittable = kb23.keys.right ? await kb.eval(`(() => {
+    const el = document.elementFromPoint(${kb23.keys.right[0]}, ${kb23.keys.right[1]});
+    return !!el && document.getElementById('term')?.contains(el) === true;
+  })()`) : false;
+  ok("OnePlus Fix 4 (384px at 23px, ~27 cols): key bar drops Tab first and keeps ☰ Esc Ctrl Alt ← ↑ ↓ → Pst visible & hittable",
+    g23.columns >= 25 && g23.columns <= 29 && kb23.visible && kb23All &&
+    kb23.cols.tab === undefined && kb23.paste?.label === "Pst" && kb23RightHittable,
+    `${sizeNote(g23)}, cols=${JSON.stringify(kb23.cols)}, line=${JSON.stringify(kb23.line)}`);
+
+  const sample23 = "Select bright words please";
+  await tapComposer(115);
+  await kb.cmd("Input.insertText", { text: sample23 });
+  await kb.waitText("words", 5000);
+  await sleep(120);
+  const tap23 = await kb.eval(`(() => {
+    const g = ${GRID}; if (!g) return null;
+    for (const row of g.children) {
+      const cells = [...row.children];
+      const line = cells.map(s => s.textContent || ' ').join('');
+      const idx = line.indexOf('words');
+      if (idx >= 0) {
+        const r = cells[idx + 2].getBoundingClientRect(); // 'r' in 'words' -> char 16
+        return { x: r.left + r.width * 0.25, y: r.top + r.height * 0.5, col: idx + 2 };
+      }
+    }
+    return null;
+  })()`);
+  let tap23Sel = -1;
+  let tap23CurX = -1;
+  if (tap23) {
+    await kb.tap(tap23.x, tap23.y, 116);
+    await sleep(120);
+    tap23Sel = (await fieldNow()).start;
+    tap23CurX = (await kb.gridCursor())?.x ?? -1;
+  }
+  ok("OnePlus Fix 1 (23px): wrapped multi-line tap in composer places caret & cursor accurately",
+    !!tap23 && tap23Sel === 16 && tap23CurX === tap23.col,
+    `sel=${tap23Sel}, curX=${tap23CurX}/${tap23?.col}`);
+  await clearField();
+  await stepTextSize(-8); // 23 -> 15px
+  await kb.waitGeometry((x) => x.columns >= 40 && fits(x));
+  await sleep(100);
+
+  // Fix 6 (Report F): Room info & "▸ Room settings" on phone viewport (384x725):
+  // - Opening Room info (from Palette AND from closed keyboard) does NOT auto-focus Filter
+  // - Tapping "▸ Room settings" keeps keyboard closed
+  // - Tapping "Members" filter focuses field-text; tapping "▸ Room settings" blurs it again.
+  await tapMessage(117);
+  await sleep(150);
+  const openRoomInfoFromPalette = await openFromPalette("room info", "Room info", 118);
+  await sleep(150);
+  const infoFromPalFocus = (await fieldNow()).active;
+  const settingsExpandPt = await kb.find("Room settings");
+  if (settingsExpandPt) await kb.tap(settingsExpandPt[0], settingsExpandPt[1], 119);
+  const whoCanJoinShown = await kb.waitText("Who can join", 5000);
+  await sleep(150);
+  const afterExpandFocus = (await fieldNow()).active;
+  const settingsCollapsePt = await kb.find("Room settings");
+  if (settingsCollapsePt) await kb.tap(settingsCollapsePt[0], settingsCollapsePt[1], 120);
+  const whoCanJoinGone = await kb.waitGone("Who can join", 5000);
+  await sleep(150);
+  const membersFilterPt = (await kb.find("type to filter")) ?? (await kb.find("Members  ⌕"));
+  if (membersFilterPt) await kb.tap(membersFilterPt[0], membersFilterPt[1], 121);
+  await sleep(150);
+  const afterMembersFocus = (await fieldNow()).active;
+  const settingsReexpandPt = await kb.find("Room settings");
+  if (settingsReexpandPt) await kb.tap(settingsReexpandPt[0], settingsReexpandPt[1], 122);
+  const whoCanJoinReopened = await kb.waitText("Who can join", 5000);
+  await sleep(150);
+  const afterCollapseFocus = (await fieldNow()).active;
+  await kb.key("Escape", "Escape", 27);
+  await kb.waitGone("Room info", 5000);
+  // Also verify opening Room info when keyboard starts closed (tapping Room info in palette).
+  await kb.pressBar("palette", 123);
+  await kb.waitText("Command palette", 5000);
+  await kb.cmd("Input.insertText", { text: "room info" });
+  await sleep(150);
+  const infoPalRow = await kb.find("Room info");
+  if (infoPalRow) await kb.tap(infoPalRow[0], infoPalRow[1], 124);
+  const infoFromClosedOpen = await kb.waitText("Room info", 5000);
+  await sleep(150);
+  const infoFromClosedFocus = (await fieldNow()).active;
+  await kb.key("Escape", "Escape", 27);
+  await kb.waitGone("Room info", 5000);
+  ok("OnePlus Fix 6: Room info & Room settings never auto-focus Filter, Members filter tap focuses, and non-text row blurs",
+    openRoomInfoFromPalette && infoFromPalFocus !== "field-text" &&
+    whoCanJoinShown && afterExpandFocus !== "field-text" &&
+    whoCanJoinGone && afterMembersFocus === "field-text" &&
+    whoCanJoinReopened && afterCollapseFocus !== "field-text" &&
+    infoFromClosedOpen && infoFromClosedFocus !== "field-text",
+    `pal=${infoFromPalFocus || "-"}, expand=${afterExpandFocus || "-"}, members=${afterMembersFocus || "-"}, blurOnSettings=${afterCollapseFocus || "-"}, tapOpen=${infoFromClosedFocus || "-"}`);
+
   await kb.size(390, 844, true);
   await sleep(250);
   await tapComposer(88);
@@ -5654,6 +5824,40 @@ if (sessionUrl && part("session")) {
   ok("logging in again keeps the device and the stores; the mark goes", back &&
     renewed.r?.device === record?.device && renewed.r?.store === record?.store &&
     !renewed.r?.soft_logout && !!renewed.r?.tokens?.access && renewed.p === passphrase);
+
+  // Fix 5 (Report E): /goto YYYY-MM-DD on live Continuwuity via /messages fallback.
+  await page.key("k", "KeyK", 75, 2);
+  await page.type("test lounge");
+  await page.waitText("Test Lounge", 10000);
+  await page.key("Enter", "Enter", 13);
+  await page.waitFor((t) => t.split("\n")[0].includes("Test Lounge"), "Test Lounge open for /goto", 15000);
+  await page.key("k", "KeyK", 75, 2);
+  await page.key("Escape", "Escape", 27);
+  await page.key("3", "Digit3", 51, 1); // Alt-3 focus composer
+  await sleep(100);
+  await page.type("goto-check-msg");
+  await page.key("Enter", "Enter", 13);
+  await page.waitText("goto-check-msg", 15000);
+  const nowDate = new Date();
+  const todayIso = `${nowDate.getFullYear()}-${String(nowDate.getMonth() + 1).padStart(2, "0")}-${String(nowDate.getDate()).padStart(2, "0")}`;
+  await page.type(`/goto ${todayIso}`);
+  await page.key("Enter", "Enter", 13);
+  await page.waitGone(`/goto ${todayIso}`, 5000);
+  await sleep(1000);
+  const gotoTodayText = await page.text();
+  const gotoTodayOk = gotoTodayText.includes("Test Lounge") &&
+    !gotoTodayText.includes("Could not look up that date") &&
+    !gotoTodayText.includes("Homeserver does not support");
+  await page.key("3", "Digit3", 51, 1); // Alt-3 focus composer again
+  await sleep(100);
+  await page.type("/goto 2099-01-01");
+  await page.key("Enter", "Enter", 13);
+  const gotoFutureToast = await page.waitText("That date is in the future", 15000);
+  await page.key("c", "KeyC", 67, 2); // Ctrl-C clear composer draft
+  await sleep(100);
+  ok("/goto YYYY-MM-DD works on Continuwuity via /messages fallback (today succeeds, 2099-01-01 shows future toast)",
+    gotoTodayOk && gotoFutureToast,
+    `todayOk=${gotoTodayOk}, futureToast=${gotoFutureToast}`);
 
   // Logout: the palette's Log out, confirmed. The page reloads itself, and its start
   // deletes the stores.
@@ -8446,8 +8650,9 @@ if (sessionUrl && part("decode")) {
       }
       await sleep(100);
     }
-    // While picture viewer is open, #term has mr-viewer-open (touch-action: pinch-zoom)
-    // and synthetic pinch must NOT resize --mr-font-size.
+    // Fix 2 (Report B): while picture viewer is open, #term keeps touch-action: none (NEVER
+    // browser page pinch-zoom), two-finger pinch zooms ONLY canvas.mr-picture-viewer (data-zoom
+    // > 1.5) with visualViewport.scale === 1, and --mr-font-size stays unchanged.
     const viewerTouchAction = await decPage.eval(`getComputedStyle(document.getElementById("term")).touchAction`);
     const viewerFontBefore = await decPage.eval(`getComputedStyle(document.documentElement).getPropertyValue("--mr-font-size").trim()`);
     const gViewer = await decPage.geometry();
@@ -8455,16 +8660,22 @@ if (sessionUrl && part("decode")) {
     const vcy = gViewer.term.top + gViewer.rows * gViewer.cellH * 0.5;
     await decPage.cmd("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 2 });
     await decPage.pinch(vcx, vcy, 40, 120, 6);
-    await sleep(100);
-    const zoomedVv = await decPage.eval(`({ scale: window.visualViewport?.scale ?? 1, cls: document.getElementById("term")?.className ?? "" })`);
-    await decPage.pinch(vcx, vcy, 120, 25, 8);
     await sleep(150);
+    const zoomedState = await decPage.eval(`(() => {
+      const c = document.querySelector("#avatars canvas.mr-picture-viewer");
+      return {
+        zoom: parseFloat(c?.getAttribute("data-zoom") ?? "0"),
+        vvScale: window.visualViewport?.scale ?? 1,
+        cls: document.getElementById("term")?.className ?? "",
+      };
+    })()`);
     const viewerFontAfter = await decPage.eval(`getComputedStyle(document.documentElement).getPropertyValue("--mr-font-size").trim()`);
-    ok("decode: picture viewer keeps mr-viewer-open (touch-action: pinch-zoom) and ignores text-resize pinch",
-      viewerCanvasSnap?.viewerClass === true && viewerTouchAction === "pinch-zoom" &&
-      zoomedVv.scale > 1.01 && zoomedVv.cls.includes("mr-page-zoomed") &&
+    ok("decode: picture viewer keeps touch-action: none, pinch zooms picture canvas (data-zoom > 1.5), and leaves visualViewport.scale === 1 & --mr-font-size unchanged",
+      viewerCanvasSnap?.viewerClass === true && viewerTouchAction === "none" &&
+      zoomedState.zoom > 1.5 && Math.abs(zoomedState.vvScale - 1.0) < 0.01 &&
+      !zoomedState.cls.includes("mr-page-zoomed") &&
       viewerFontBefore === "15px" && viewerFontAfter === viewerFontBefore,
-      `viewerClass=${viewerCanvasSnap?.viewerClass} touchAction=${viewerTouchAction} zoomedScale=${zoomedVv.scale.toFixed(2)} font=${viewerFontBefore}->${viewerFontAfter}`);
+      `viewerClass=${viewerCanvasSnap?.viewerClass} touchAction=${viewerTouchAction} dataZoom=${zoomedState.zoom} vvScale=${zoomedState.vvScale} font=${viewerFontBefore}->${viewerFontAfter}`);
 
     // Touch tap on " Download original " triggers browser download with exact original bytes while keeping viewer open.
     const dlBtnPt = await decPage.find("Download original");
@@ -8493,7 +8704,8 @@ if (sessionUrl && part("decode")) {
       (!downloadsDir || viewerDlDone?.state === "completed") && viewerBytesMatch && viewerStillOpenAfterDl,
       `btn=${!!dlBtnPt}, name=${viewerDlBegin?.suggestedFilename ?? "-"}, bytes=${viewerSavedBytes?.length ?? 0}/${exifJpg.length}, open=${viewerStillOpenAfterDl}`);
 
-    // Touch tap the viewer backdrop directly over the viewer canvas -> closes viewer & destroys viewer canvas.
+    // Touch tap the viewer backdrop directly over the viewer canvas -> closes viewer & destroys viewer canvas,
+    // leaving visualViewport.scale === 1 and grid taps working immediately.
     const vc = viewerCanvasSnap?.items?.[0];
     if (vc) {
       const tapPt = await decPage.eval(`(() => {
@@ -8508,6 +8720,7 @@ if (sessionUrl && part("decode")) {
     }
     const viewerClosed = await decPage.waitGone("exif-portrait.jpg · 80×240");
     await sleep(100);
+    const vvAfterViewerClose = await decPage.eval(`window.visualViewport?.scale ?? 1`);
     const afterCloseSnap = await scanPictures();
     // Touch tap on the chat grid still works after viewer pinch + download + backdrop tap.
     const formatsRoomPt = await decPage.find("Decode Formats", 0, 26);
@@ -8523,8 +8736,9 @@ if (sessionUrl && part("decode")) {
     ok("decode: EXIF Rotate90 JPEG renders oriented portrait <canvas> (80x240, top red, bottom blue) and viewer opens/closes on tap",
       openedExif && exifReady && exifPortraitShape && exifTopRedBotBlue && exifViewerTitle &&
       viewerCanvasSnap?.viewerCount === 1 && viewerCanvasSnap?.viewerClass &&
-      viewerClosed && afterCloseSnap.viewerCount === 0 && !afterCloseSnap.viewerClass && tappedGridAfterViewer,
-      `box=${exifItem?.w}x${exifItem?.h} top=${exifItem?.topPx} bot=${exifItem?.botPx} viewer=${viewerCanvasSnap?.viewerCount} closed=${viewerClosed} gridTap=${tappedGridAfterViewer}`);
+      viewerClosed && Math.abs(vvAfterViewerClose - 1.0) < 0.01 &&
+      afterCloseSnap.viewerCount === 0 && !afterCloseSnap.viewerClass && tappedGridAfterViewer,
+      `box=${exifItem?.w}x${exifItem?.h} top=${exifItem?.topPx} bot=${exifItem?.botPx} viewer=${viewerCanvasSnap?.viewerCount} closed=${viewerClosed} vv=${vvAfterViewerClose} gridTap=${tappedGridAfterViewer}`);
 
     // 2b. Real Pictures Room: photo, transparent sticker (zero grid half-blocks/text underneath), video play mark, scroll clip, and popup occlusion.
     const openedReal = await openRoomByQuickJump("Real Pictures Room", "real pictures");
@@ -9220,10 +9434,15 @@ if (part("worker")) {
         const cx = (first.left + end.right) / 2;
         const cy = (first.top + first.bottom) / 2;
         const hit = document.elementFromPoint(cx, cy);
+        const dimmed = cells.slice(idx, idx + ' Reload '.length)
+          .some((c) => parseFloat(getComputedStyle(c).opacity) < 0.8);
         reload = {
           left: first.left,
           right: end.right,
+          cx,
+          cy,
           width: innerWidth,
+          dimmed,
           hittable: !!hit && document.getElementById('term')?.contains(hit) === true,
         };
       }
@@ -9302,14 +9521,33 @@ if (part("worker")) {
         stillDrawn && still.hasOffer && still.bar.version === barText(built) && waiting,
         `${still.bar.version} | waiting: ${waiting}`);
 
-      // Reload from the keyboard via Command Palette (Ctrl-P -> "reload" -> Enter):
-      // activates Build 2 and reloads both tabs so Help shows Build 2's version.
+      // Command Palette offers 'Reload for new build' while an update is waiting.
       await page.key("p", "KeyP", 80, 2);
       await page.waitText("Command palette");
       await page.type("reload");
       const reloadChoice = await page.waitText("Reload for new build");
       ok("Command Palette offers 'Reload for new build' while an update is waiting", reloadChoice);
-      await page.key("Enter", "Enter", 13);
+      await page.key("Escape", "Escape", 27);
+      await page.waitGone("Command palette");
+
+      // Fix 3 (Report A): status-line Update Reload pill remains un-dimmed and clickable
+      // even while a modal with a backdrop (Help) is open; clicking Reload activates Build 2.
+      await page.key("F1", "F1", 112);
+      await page.waitText("This help");
+      await sleep(100);
+      const modalOffer = await statusOffer(page);
+      ok("status-line Update Reload pill stays un-dimmed and hittable over an open modal with backdrop",
+        modalOffer.hasOffer && modalOffer.reload !== null && !modalOffer.reload.dimmed && modalOffer.reload.hittable,
+        JSON.stringify(modalOffer));
+      if (modalOffer.reload) {
+        await page.click(modalOffer.reload.cx, modalOffer.reload.cy);
+      } else {
+        await page.key("p", "KeyP", 80, 2);
+        await page.waitText("Command palette");
+        await page.type("reload");
+        await page.waitText("Reload for new build");
+        await page.key("Enter", "Enter", 13);
+      }
       const updated = async (tab) => {
         let bar = null;
         for (let i = 0; i < 300 && bar?.version !== barText(nextBuilt); i++) {

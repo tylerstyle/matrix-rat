@@ -262,6 +262,21 @@ impl FieldPresentation {
     }
 }
 
+/// Overlay `<textarea>`/`<input>` font size and transform scale for `font_px`
+/// (`10..=24` clamped `>= 10`) so computed `font-size` stays `>= 16px` against iOS Safari
+/// focus zoom while visual advance matches `font_px`.
+///
+/// Returns `(field_font_px, scale, inv_scale)`.
+pub fn overlay_field_scale(font_px: u8) -> (u8, f64, f64) {
+    let px = font_px.max(10);
+    if px < 16 {
+        let f = f64::from(px);
+        (16, f / 16.0, 16.0 / f)
+    } else {
+        (px, 1.0, 1.0)
+    }
+}
+
 /// When and how the native HTML text field is shown (docs/WEB-PHASE-2.md §3, Task 129).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum FieldMode {
@@ -849,6 +864,7 @@ pub struct FieldTarget {
     pub kind: TextKind,
     pub label: &'static str,
     pub focused: bool,
+    pub auto_focus: bool,
 }
 
 /// How the current shell work relates to a user gesture for focusing the native field.
@@ -861,16 +877,19 @@ pub enum GestureFocus {
     /// keep an open keyboard open across `<textarea>` <-> `<input>` swaps, and never
     /// open a closed keyboard.
     Preserve,
-    /// User gesture on the grid, key bar, or keyboard; `tapped_text_hit` is true when
-    /// the tap landed directly on a text input or the composer.
-    Gesture { tapped_text_hit: bool },
+    /// Hardware/software keydown, latched `beforeinput` chord, or key-bar button (`☰`,
+    /// `Tab`, `Enter`, arrows).
+    KeyOrBar,
+    /// Mouse click or touch tap on `#term`; `tapped_text_hit` is true when the tap
+    /// landed directly on a text input, its label, or the composer.
+    GridTap { tapped_text_hit: bool },
 }
 
 /// Whether the shell should synchronously call `.focus()` on the active native text field
 /// inside the current user gesture so mobile soft keyboards open (and stay open across
 /// `<textarea>` <-> `<input type=password>` swaps) without popping up unasked when
-/// tapping rooms, returning to the room list, closing a viewer, or tapping Send with the
-/// keyboard closed.
+/// opening passive/non-auto-focus popups, tapping rooms, returning to the room list,
+/// closing a viewer, or tapping Send with the keyboard closed.
 pub fn should_focus_after_gesture(
     before: Option<FieldTarget>,
     after: Option<FieldTarget>,
@@ -889,20 +908,55 @@ pub fn should_focus_after_gesture(
     match gesture {
         GestureFocus::None => false,
         GestureFocus::Preserve => was_dom_focused && element_swapped,
-        GestureFocus::Gesture { tapped_text_hit } => {
-            if tapped_text_hit {
-                return true;
-            }
+        GestureFocus::GridTap {
+            tapped_text_hit: true,
+        } => true,
+        GestureFocus::GridTap {
+            tapped_text_hit: false,
+        } => !was_dom_focused && after.auto_focus && before != Some(after),
+        GestureFocus::KeyOrBar => {
             if was_dom_focused {
-                return element_swapped;
+                element_swapped
+            } else {
+                after.auto_focus && before != Some(after)
             }
-            // Not previously focused and did not tap a text hit directly: focus only when
-            // a popup/modal text field (e.g. Command palette via ☰, Find in room, New
-            // room form) newly took focus — never for plain pane switches (tapping a room
-            // in the sidebar, going back to "Filter rooms", or closing Help / viewer).
-            let is_modal_input = after.kind != TextKind::Composer && after.label != "Filter rooms";
-            is_modal_input && before != Some(after)
         }
+    }
+}
+
+/// Whether the shell should explicitly blur an already-focused native text field after
+/// `gesture` (for example, tapping a non-text row such as `"▸ Room settings"` or opening
+/// `Room info` from the command palette, so Android Chrome closes / does not re-pop the
+/// soft keyboard).
+pub fn should_blur_after_gesture(
+    before: Option<FieldTarget>,
+    after: Option<FieldTarget>,
+    gesture: GestureFocus,
+    was_dom_focused: bool,
+) -> bool {
+    if !was_dom_focused {
+        return false;
+    }
+    let Some(after) = after else {
+        return false;
+    };
+    match gesture {
+        GestureFocus::GridTap {
+            tapped_text_hit: false,
+        } => {
+            !after.auto_focus
+                && !(after.kind == TextKind::Composer
+                    && before.is_some_and(|b| b.label == "Find a command"))
+        }
+        GestureFocus::KeyOrBar | GestureFocus::Preserve => {
+            !after.auto_focus
+                && before != Some(after)
+                && matches!(after.label, "Filter" | "Filter rooms")
+        }
+        GestureFocus::None
+        | GestureFocus::GridTap {
+            tapped_text_hit: true,
+        } => false,
     }
 }
 
@@ -1752,76 +1806,81 @@ mod tests {
     }
 
     #[test]
-    fn gesture_focus_opens_keyboard_on_text_taps_and_popups_but_not_room_switches() {
-        let composer_on = FieldTarget {
-            kind: TextKind::Composer,
-            label: "Message",
-            focused: true,
-        };
-        let composer_off = FieldTarget {
-            kind: TextKind::Composer,
-            label: "Message",
-            focused: false,
-        };
-        let filter = FieldTarget {
-            kind: TextKind::Line,
-            label: "Filter rooms",
-            focused: true,
-        };
-        let palette = FieldTarget {
-            kind: TextKind::Line,
-            label: "Find a command",
-            focused: true,
-        };
-        let login_user = FieldTarget {
-            kind: TextKind::Line,
-            label: "Username",
-            focused: true,
-        };
-        let login_pass = FieldTarget {
-            kind: TextKind::Secret { masked: true },
-            label: "Password",
-            focused: true,
-        };
+    fn overlay_field_scale_keeps_minimum_16px_and_exact_scale() {
+        for (px, exp_font, exp_scale, exp_inv) in [
+            (10u8, 16u8, 10.0 / 16.0, 16.0 / 10.0),
+            (15, 16, 0.9375, 16.0 / 15.0),
+            (16, 16, 1.0, 1.0),
+            (23, 23, 1.0, 1.0),
+            (24, 24, 1.0, 1.0),
+        ] {
+            let (font, scale, inv) = overlay_field_scale(px);
+            assert_eq!(font, exp_font, "px={px}");
+            assert!((scale - exp_scale).abs() < 1e-12, "px={px} scale={scale}");
+            assert!((inv - exp_inv).abs() < 1e-12, "px={px} inv={inv}");
+            assert!((scale * inv - 1.0).abs() < 1e-12, "px={px}");
+        }
+        assert_eq!(overlay_field_scale(6), overlay_field_scale(10));
+    }
 
-        let tap_text = GestureFocus::Gesture {
+    #[test]
+    fn gesture_focus_opens_keyboard_on_text_taps_and_auto_focus_popups_and_blurs_passive_rows() {
+        let target = |kind, label, focused, auto_focus| FieldTarget {
+            kind,
+            label,
+            focused,
+            auto_focus,
+        };
+        let composer_on = target(TextKind::Composer, "Message", true, false);
+        let composer_off = target(TextKind::Composer, "Message", false, false);
+        let filter = target(TextKind::Line, "Filter rooms", true, false);
+        let palette = target(TextKind::Line, "Find a command", true, true);
+        let info_filter = target(TextKind::Line, "Filter", true, false);
+        let info_edit = target(TextKind::Line, "Room name", true, true);
+        let room_addr = target(TextKind::Line, "Address", true, false);
+        let room_encrypt = target(TextKind::Line, "Type ENCRYPT", true, false);
+        let login_user = target(TextKind::Line, "Username", true, false);
+        let login_pass = target(TextKind::Secret { masked: true }, "Password", true, false);
+
+        let tap_text = GestureFocus::GridTap {
             tapped_text_hit: true,
         };
-        let tap_other = GestureFocus::Gesture {
+        let tap_other = GestureFocus::GridTap {
             tapped_text_hit: false,
         };
 
-        // Background work never focuses.
+        // Background work never focuses or blurs.
         assert!(!should_focus_after_gesture(
             None,
             Some(login_user),
             GestureFocus::None,
             false
         ));
-
-        // Tapping an already-focused text hit (Login field, RoomFilter, or Composer after
-        // closing keyboard) always focuses synchronously so iOS/Android open the keyboard.
-        assert!(should_focus_after_gesture(
-            Some(login_user),
-            Some(login_user),
-            tap_text,
-            false
-        ));
-        assert!(should_focus_after_gesture(
-            Some(composer_on),
-            Some(composer_on),
-            tap_text,
-            false
-        ));
-        assert!(should_focus_after_gesture(
-            Some(filter),
-            Some(filter),
-            tap_text,
-            false
+        assert!(!should_blur_after_gesture(
+            Some(info_filter),
+            Some(info_filter),
+            GestureFocus::None,
+            true
         ));
 
-        // Tapping a room in the sidebar (Filter rooms -> Message), tapping ← back to the
-        // room list (Message -> Filter rooms), or closing Help/viewer (None -> Message)
+        // Tapping an already-focused text hit (Login field, RoomFilter, Members filter,
+        // or Composer after closing keyboard) always focuses and never blurs.
+        for ft in [login_user, composer_on, filter, info_filter] {
+            assert!(should_focus_after_gesture(
+                Some(ft),
+                Some(ft),
+                tap_text,
+                false
+            ));
+            assert!(!should_blur_after_gesture(
+                Some(ft),
+                Some(ft),
+                tap_text,
+                true
+            ));
+        }
+
+        // Tapping a room in the sidebar, returning to "Filter rooms", or closing Help/viewer
         // does NOT pop up the keyboard.
         assert!(!should_focus_after_gesture(
             Some(filter),
@@ -1842,47 +1901,133 @@ mod tests {
             false
         ));
 
-        // Send button (`Preserve`): closed stays closed even when advancing Username ->
-        // Password; open stays open and refocuses when swapping textarea -> input[password].
+        // Opening RoomInfo (from closed keyboard or Palette) must NOT auto-focus; opening
+        // RoomInfo from Palette via Enter/key or tap BLURS the Palette keyboard!
         assert!(!should_focus_after_gesture(
-            Some(composer_on),
-            Some(composer_on),
-            GestureFocus::Preserve,
+            Some(composer_off),
+            Some(info_filter),
+            GestureFocus::KeyOrBar,
             false
         ));
         assert!(!should_focus_after_gesture(
-            Some(login_user),
-            Some(login_pass),
-            GestureFocus::Preserve,
+            Some(composer_off),
+            Some(info_filter),
+            tap_other,
             false
         ));
-        assert!(!should_focus_after_gesture(
-            Some(composer_on),
-            Some(composer_on),
-            GestureFocus::Preserve,
+        assert!(should_blur_after_gesture(
+            Some(palette),
+            Some(info_filter),
+            GestureFocus::KeyOrBar,
             true
         ));
-        assert!(should_focus_after_gesture(
-            Some(login_user),
-            Some(login_pass),
-            GestureFocus::Preserve,
-            true
-        ));
-
-        // Advancing Username -> Password via key/bar while focused also refocuses.
-        assert!(should_focus_after_gesture(
-            Some(login_user),
-            Some(login_pass),
+        assert!(should_blur_after_gesture(
+            Some(palette),
+            Some(info_filter),
             tap_other,
             true
         ));
 
-        // Opening Palette (☰) opens the keyboard.
+        // Tapping "▸ Room settings" (both with closed keyboard AND stale was_dom_focused=true),
+        // or opening Room settings subviews (Addresses / EncryptConfirm), never focuses and
+        // blurs any stale DOM focus.
+        for after in [info_filter, room_addr, room_encrypt] {
+            assert!(!should_focus_after_gesture(
+                Some(info_filter),
+                Some(after),
+                tap_other,
+                false
+            ));
+            assert!(should_blur_after_gesture(
+                Some(info_filter),
+                Some(after),
+                tap_other,
+                true
+            ));
+        }
+
+        // Inline edit row (e.g. InfoEdit) auto-focuses without needing a second tap.
+        assert!(should_focus_after_gesture(
+            Some(info_filter),
+            Some(info_edit),
+            tap_other,
+            false
+        ));
+        assert!(!should_blur_after_gesture(
+            Some(info_filter),
+            Some(info_edit),
+            tap_other,
+            true
+        ));
+
+        // Send / soft-keyboard Submit (`Preserve`): Login Username -> Password keeps focus
+        // open across textarea -> input[password], and stays closed when keyboard was closed.
+        assert!(!should_focus_after_gesture(
+            Some(composer_on),
+            Some(composer_on),
+            GestureFocus::Preserve,
+            false
+        ));
+        assert!(!should_focus_after_gesture(
+            Some(login_user),
+            Some(login_pass),
+            GestureFocus::Preserve,
+            false
+        ));
+        assert!(!should_focus_after_gesture(
+            Some(composer_on),
+            Some(composer_on),
+            GestureFocus::Preserve,
+            true
+        ));
+        assert!(should_focus_after_gesture(
+            Some(login_user),
+            Some(login_pass),
+            GestureFocus::Preserve,
+            true
+        ));
+        assert!(!should_blur_after_gesture(
+            Some(login_user),
+            Some(login_pass),
+            GestureFocus::Preserve,
+            true
+        ));
+
+        // Advancing Username -> Password via key/bar while focused refocuses without blurring.
+        assert!(should_focus_after_gesture(
+            Some(login_user),
+            Some(login_pass),
+            GestureFocus::KeyOrBar,
+            true
+        ));
+        assert!(!should_blur_after_gesture(
+            Some(login_user),
+            Some(login_pass),
+            GestureFocus::KeyOrBar,
+            true
+        ));
+
+        // Opening Palette (☰) opens the keyboard (`auto_focus: true`).
         assert!(should_focus_after_gesture(
             Some(composer_on),
             Some(palette),
-            tap_other,
+            GestureFocus::KeyOrBar,
             false
+        ));
+        // Tapping "Line break" in Palette returns to Composer and keeps its focus.
+        assert!(!should_blur_after_gesture(
+            Some(palette),
+            Some(composer_on),
+            tap_other,
+            true
+        ));
+
+        // Returning to "Filter rooms" from Palette via Enter/key blurs Palette keyboard.
+        assert!(should_blur_after_gesture(
+            Some(palette),
+            Some(filter),
+            GestureFocus::KeyOrBar,
+            true
         ));
 
         // Moving to Timeline (`focused: false`) or a popup without text (`None`) never focuses.
