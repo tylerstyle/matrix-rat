@@ -174,6 +174,11 @@ Rust 1.99 or newer.
 | 2026-11-26 | The web app is served by GitHub Pages from this repository; only the app's files are there, all data stays on the device. |
 | 2026-11-26 | The test build is hosted locally first (the dev host; desktop by ssh tunnel, phones on the Wi-Fi); notifications while the web app is closed wait (phase 4). |
 | 2026-11-26 | No unlock prompt for the web app ("Almost no one is doing that to any other messenger they use"), as no lock screen for the terminal app. |
+| 2026-12-02 | 1.3.0 released at once ("When something is wrong it goes into the next release"). |
+| 2026-12-02 | 1.4.0 browser bars: monitor option B; on phones `‹ Rooms` at the top (no second rooms button), the connection state only in Settings, the bottom row only for what is relevant and centred. |
+| 2026-12-02 | Voice: playback in the browser now; recording waits for a way that works on all platforms. Push (notifications while closed) moves to 1.5. |
+| 2026-12-02 | Stay on Tuwunel (the user's server); the server tests run against it too. |
+| 2026-12-02 | The project's home is the user's own Forgejo, GitHub a push mirror; a landing page on the project's own site; from 1.4.0 the browser app is served there, deployed as a pinned Nix package with the server's update (no deploy key in CI); the ARM64 build is cross-compiled on the own runner. |
 
 ## 6. What comes next
 
@@ -181,43 +186,44 @@ What 0.8, 0.9 and 1.0 were planned as is kept in
 [`history/0.8-ideas-from-faro.md`](history/0.8-ideas-from-faro.md),
 [`history/0.9-agent-channel.md`](history/0.9-agent-channel.md) and
 [`history/1.0-road.md`](history/1.0-road.md) (features first, then the passes over the code as
-it would ship: the user, 2026-11-20); the plans of 1.1.0 and 1.2.0 in
-[`history/1.1-plan.md`](history/1.1-plan.md) and [`history/1.2-plan.md`](history/1.2-plan.md).
+it would ship: the user, 2026-11-20); the plans of 1.1.0, 1.2.0 and 1.3.0 in
+[`history/1.1-plan.md`](history/1.1-plan.md), [`history/1.2-plan.md`](history/1.2-plan.md) and
+[`history/1.3-plan.md`](history/1.3-plan.md).
 
-### 6.1 1.3.0 (prepared): the phone version (phase 3)
+### 6.1 1.4.0 (in work): phase 4
 
-Decided by the user on 2026-11-27 (1.2.0 is phase 2, the web app; 1.3.0 is phase 3, the phone
-version). What 1.2.0 was planned as, with the phone tests behind it, is kept in
-[`history/1.2-plan.md`](history/1.2-plan.md); how it was built in
-[`WEB-PHASE-2.md`](WEB-PHASE-2.md), whose "Not in phase 2" lists what is left. How 1.3.0
-was built is in [`WEB-PHASE-3.md`](WEB-PHASE-3.md) (all approved candidates shipped in 1.3.0,
-with previews kept local; invite blocking was dropped on 2026-11-30).
+Decided by the user on 2026-12-02, after the roadmap with mock-ups and the research on push,
+voice and homeservers. The plan of 1.3.0 is kept in [`history/1.3-plan.md`](history/1.3-plan.md).
 
-- **The phone version (shipped in 1.3.0):** the keyboard-hiding compact layout (hiding the top bar, rooms bar,
-  and idle status line when the soft keyboard opens) was tried in step 1 and dropped on
-  2026-11-30 after phone testing; instead the browser top bar (`#bar`) stays hidden while running
-  so the grid fills 100% of the viewport, and when the keyboard opens the screen shrinks as in 1.2.0.
-  The key bar (`☰ · Esc Tab Ctrl Alt · ← ↑ ↓ → · Paste`), taller tiles, square `➤` Send block,
-  `"Paste text"` in password/recovery popups, `"Enter on phones"`, pinch-to-resize `"Text size"`,
-  swipe inertia, Badging API, hide-time draft flush, sync nudge, `pagehide` secret wipe, IME &
-  hybrid `pointerType` fixes, and mirrored native text selection are all in 1.3.0; the terminal app is untouched.
-- **From matrix-sdk 0.20 (shipped in 1.3.0):** image packs through the SDK (`image_packs()`)
-  and `"Use this pack in all rooms"` (`set_image_pack_enabled_globally`); in room info the spaces
-  a room belongs to (`joined_ancestors_of`) and the server's retention policy (MSC1763); in the doctor screen
-  the disk the caches and the search index take (`get_store_sizes`, `media_metrics`); plus active
-  room calls, ringing/decline, `V` / `"Open call"`, `Alt-P` (`last_room`), `/goto YYYY-MM-DD`, and who reacted
-  in Message details. Who may invite you (`m.invite_permission_config`) was dropped on 2026-11-30 (final).
-- **Real pictures in the browser (shipped in 1.3.0):** inline pictures and the viewer as
-  `<canvas>` overlays over cleared grid cells (`ImageBitmap` via `createImageBitmap`, `imagesize` header guards,
-  16 MB inline LRU, HEIC on Safari, half-blocks as fallback) plus `"Download original"`.
-- **Previews stay local** (the user, 2026-11-30): the Pages site serves only releases, so
-  no preview shares its origin and the `mr-next.` storage prefix is not needed
-  ([`WEB-PHASE-3.md`](WEB-PHASE-3.md)). The user tries phones against a server on the local
-  network: the OnePlus at `http://localhost:8170` over adb, the iPhone and iPad at
-  `https://<lan-host>:8443/matrix-rat/`.
-- **Phase 4, next:** voice (playing and recording), notifications while the
-  app is closed (push: a gateway from the homeserver's push to Web Push, reachable from the
-  internet; "Keep notifications for later", the user, 2026-11-26), the app stores.
+- **The browser's bottom bars (built, merged):** on a monitor, what is going on at the left
+  (mentions elsewhere, playing and recording, uploads, due reminders, do not disturb, the
+  connection only when it is not synced; each a click target) and one fixed set of hints at the
+  right (`Ctrl-P commands`, `F1`, `F2`, `F3`). On a phone, the rooms button at the top reads
+  `‹ Rooms`; the bottom row shows only what is relevant right now, in short forms, centred clear
+  of rounded corners, and keeps its row when empty; the connection state moves into Settings
+  (`Connection`). The terminal's status line stays as it is.
+- **Voice and audio playback in the browser (built; in review):** one audio element fed a
+  `Blob` of the decrypted file, unlocked inside the tap that starts it (iOS), the terminal's
+  player state, waveform and keys; the lock screen shows only "Voice message" / "Audio"; formats
+  the browser cannot play get a toast and are not fetched. Checked on an iPhone (iOS 18.4+:
+  Element's Ogg/Opus plays, also in silent mode and from the lock screen) on 2026-12-02.
+  **Recording in the browser waits** for a way that works on all platforms (each browser records
+  its own format; Ogg/Opus everywhere needs an encoder in wasm).
+- **Server tests against Tuwunel too (merged):** `scripts/dev-homeserver.sh tuwunel`; the server
+  suite runs against Continuwuity and Tuwunel before each release (the user's server runs Tuwunel).
+- **Hosting:** the project's home moved to the user's own Forgejo on 2026-12-02 (imported with
+  history, tags, releases and issues); GitHub is a push mirror of branches and tags, so nothing
+  is pushed to GitHub directly. A landing page is live on the project's own site. From 1.4.0 the
+  browser app is served there by the site's web server with real security headers, as a Nix
+  package pinned in the NUR next to `matrix-rat` (no deploy key in CI); github.io gets a notice
+  pointing to the new address (a new origin: everyone logs in once).
+- **CI and releases on Forgejo (to design):** the checks on every push and the release workflow
+  (x86-64 and cross-compiled ARM64 archives, the web app's archive with `SHA256SUMS`) on the
+  Forgejo runner; GitHub's Pages and release workflows and Dependabot go away.
+- **The matrix-sdk upgrade (being researched):** 0.20 speaks the unstable sliding sync;
+  MSC4186 was accepted in June 2026 with breaking changes. Likely a point release of its own.
+- **Not in 1.4.0:** notifications while the app is closed (push) moved to 1.5 for more research
+  and thought (the user, 2026-12-02); the app stores.
 
 ### 6.2 Later, after 1.0.0 or by demand
 
