@@ -5013,15 +5013,27 @@ mod tests {
             .unwrap()
             .response
             .event_id;
-        let _r_dup2 = carol_room
+        // Continuwuity allows duplicate reactions by the same sender (testing dedup +
+        // redacting one copy); Tuwunel 2.x enforces Matrix M_DUPLICATE_ANNOTATION, in
+        // which case `r_dup1` stays unredacted so Carol's single 👍 remains.
+        let duplicate_accepted = match carol_room
             .send(ReactionEventContent::new(Annotation::new(
                 m_rxn.clone(),
                 "👍".to_owned(),
             )))
             .await
-            .unwrap()
-            .response
-            .event_id;
+        {
+            Ok(_) => true,
+            Err(err)
+                if matches!(
+                    err.client_api_error_kind(),
+                    Some(matrix_sdk::ruma::api::error::ErrorKind::DuplicateAnnotation)
+                ) =>
+            {
+                false
+            }
+            Err(err) => panic!("unexpected duplicate reaction error: {err}"),
+        };
         bob_room
             .send(ReactionEventContent::new(Annotation::new(
                 m_rxn.clone(),
@@ -5039,7 +5051,9 @@ mod tests {
             .response
             .event_id;
         carol_room.redact(&r_party, None, None).await.unwrap();
-        carol_room.redact(&r_dup1, None, None).await.unwrap();
+        if duplicate_accepted {
+            carol_room.redact(&r_dup1, None, None).await.unwrap();
+        }
         troll_room
             .send(ReactionEventContent::new(Annotation::new(
                 m_rxn.clone(),

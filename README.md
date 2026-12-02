@@ -1175,7 +1175,7 @@ where that is good enough.
 ```sh
 nix-shell                      # toolchain and C dependencies (or bring your own)
 scripts/check.sh               # fmt, clippy -D warnings, tests, build
-scripts/dev-homeserver.sh      # a throwaway local homeserver for the server-backed tests
+scripts/dev-homeserver.sh      # a throwaway local homeserver (continuwuity default, or `tuwunel`)
 MATRIX_RAT_TEST_USER=alice MATRIX_RAT_TEST_PASSWORD=alicepass \
   cargo test matrix:: -- --ignored --test-threads=1 --skip measure_
 cargo test write_screenshots -- --ignored   # regenerate the pictures above

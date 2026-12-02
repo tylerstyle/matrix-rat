@@ -2703,10 +2703,16 @@ fn friendly_jump_error(err: &matrix_sdk_ui::timeline::Error) -> String {
 }
 
 fn friendly_jump_message(msg: &str) -> String {
-    if msg.contains("404") || msg.contains("M_NOT_FOUND") {
-        "Message could not be found.".to_owned()
-    } else if msg.contains("SENDER_IGNORED") || msg.contains("You have ignored this sender") {
+    // Check ignored-sender markers before 404/403: Tuwunel returns HTTP 404 with
+    // `M_SENDER_IGNORED` ("You have ignored the user that sent this event"), whereas
+    // Continuwuity returns HTTP 403/M_UNKNOWN with `SENDER_IGNORED`.
+    if msg.contains("SENDER_IGNORED")
+        || msg.contains("You have ignored this sender")
+        || msg.contains("You have ignored the user that sent this event")
+    {
         "That message is from an ignored user.".to_owned()
+    } else if msg.contains("404") || msg.contains("M_NOT_FOUND") {
+        "Message could not be found.".to_owned()
     } else if msg.contains("403") || msg.contains("M_FORBIDDEN") {
         "You do not have permission to view that message.".to_owned()
     } else {
@@ -7274,6 +7280,32 @@ mod tests {
         assert_eq!(
             run_case(&mut timelines, &mut events, 6, 1000).await,
             Err(DateJumpError::Failed)
+        );
+    }
+
+    #[test]
+    fn friendly_jump_message_recognises_ignored_sender_over_404() {
+        use super::friendly_jump_message;
+
+        // Tuwunel 2.x wraps `M_SENDER_IGNORED` inside an HTTP 404 response.
+        assert_eq!(
+            friendly_jump_message(
+                "404 Not Found: {\"errcode\":\"M_SENDER_IGNORED\",\"error\":\"You have ignored the user that sent this event\"}"
+            ),
+            "That message is from an ignored user."
+        );
+        // Continuwuity MSC4406 wording.
+        assert_eq!(
+            friendly_jump_message("M_UNKNOWN: You have ignored this sender"),
+            "That message is from an ignored user."
+        );
+        assert_eq!(
+            friendly_jump_message("404 Not Found: M_NOT_FOUND"),
+            "Message could not be found."
+        );
+        assert_eq!(
+            friendly_jump_message("403 Forbidden: M_FORBIDDEN"),
+            "You do not have permission to view that message."
         );
     }
 
