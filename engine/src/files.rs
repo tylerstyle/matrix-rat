@@ -64,6 +64,7 @@ mod write {
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 pub use home::{display, resolve_dir};
 pub use write::{NewFile, write_new};
@@ -73,6 +74,49 @@ use crate::text::sanitize_line;
 /// Asked about once before a download this large starts natively. Also the most the
 /// browser takes in memory for a file to send or save (docs/WEB-PHASE-2.md §4).
 pub const LARGE_FILE: u64 = 100 * 1000 * 1000;
+
+/// Poster thumbnail extracted from a video frame in the browser before upload.
+#[derive(Clone, PartialEq, Eq)]
+pub struct VideoThumbnail {
+    pub width: u32,
+    pub height: u32,
+    pub mime: &'static str,
+    pub bytes: Arc<[u8]>,
+}
+
+/// Hand-written: thumbnail bytes are message content; print dimensions and length only.
+impl std::fmt::Debug for VideoThumbnail {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VideoThumbnail")
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("mime", &self.mime)
+            .field("bytes_len", &self.bytes.len())
+            .finish()
+    }
+}
+
+/// Optional video dimensions, duration and poster thumbnail extracted in the browser
+/// before upload (fail-open: absent whenever decoding is skipped or fails).
+#[derive(Clone, PartialEq, Eq)]
+pub struct VideoMeta {
+    pub width: u32,
+    pub height: u32,
+    pub duration: Option<Duration>,
+    pub thumbnail: Option<VideoThumbnail>,
+}
+
+/// Hand-written: print only bounds/shape, never thumbnail bytes.
+impl std::fmt::Debug for VideoMeta {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VideoMeta")
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("duration", &self.duration)
+            .field("thumbnail", &self.thumbnail)
+            .finish()
+    }
+}
 
 /// Where a file to send comes from: a path on this machine's disk (the terminal: typed,
 /// dropped, pasted, recorded), or its bytes in memory (the browser: its file picker, a
@@ -93,6 +137,9 @@ pub enum Source {
         /// Shared: the chip, the command and what waits for the worker's answer hold the
         /// same bytes.
         data: Arc<[u8]>,
+        /// Optional video dimensions, duration and poster frame extracted in the browser
+        /// when the picked file is a video (fail-open: `None` on any decode/codec failure).
+        video: Option<VideoMeta>,
     },
 }
 

@@ -3826,6 +3826,7 @@ mod tests {
                 name: "photo.png".into(),
                 mime: "image/png".into(),
                 data: Arc::from(&b"png"[..]),
+                video: None,
             })]);
             let v_file = render(&mut with_file, width, 23);
             assert!(v_file.contains("Add a caption"), "{width}:\n{v_file}");

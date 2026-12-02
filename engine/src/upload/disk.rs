@@ -235,7 +235,7 @@ pub fn prepare_as(path: &Path, name: String, limit: Option<u64>) -> Result<Prepa
     if let Some(reason) = too_large(&name, bytes.len() as u64, limit) {
         return Err(reason);
     }
-    Ok(prepared(name, bytes, None))
+    Ok(prepared(name, bytes, None, None))
 }
 
 #[cfg(test)]

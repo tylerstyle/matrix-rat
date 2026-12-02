@@ -352,6 +352,9 @@ fn attachment(
             ..Default::default()
         }),
         mime::VIDEO => AttachmentInfo::Video(BaseVideoInfo {
+            width: prepared.video.as_ref().map(|v| v.width.into()),
+            height: prepared.video.as_ref().map(|v| v.height.into()),
+            duration: prepared.video.as_ref().and_then(|v| v.duration),
             size,
             ..Default::default()
         }),
@@ -361,18 +364,20 @@ fn attachment(
         }),
         _ => AttachmentInfo::File(BaseFileInfo { size }),
     };
-    let thumbnail = prepared
-        .picture
-        .and_then(|picture| picture.thumbnail)
-        .and_then(|small| {
-            Some(Thumbnail {
-                size: UInt::new(small.bytes.len() as u64)?,
-                data: small.bytes,
-                content_type: small.mime.parse().ok()?,
-                width: small.width.into(),
-                height: small.height.into(),
-            })
-        });
+    let small = match mime.type_() {
+        mime::IMAGE => prepared.picture.and_then(|picture| picture.thumbnail),
+        mime::VIDEO => prepared.video.and_then(|video| video.thumbnail),
+        _ => None,
+    };
+    let thumbnail = small.and_then(|small| {
+        Some(Thumbnail {
+            size: UInt::new(small.bytes.len() as u64)?,
+            data: small.bytes,
+            content_type: small.mime.parse().ok()?,
+            width: small.width.into(),
+            height: small.height.into(),
+        })
+    });
     let config = AttachmentConfig {
         info: Some(info),
         thumbnail,
@@ -438,6 +443,7 @@ mod tests {
             bytes: vec![1, 2, 3],
             mime: mime.to_owned(),
             picture,
+            video: None,
         };
         let (source, mime, config) = attachment(
             prepared(
@@ -512,6 +518,72 @@ mod tests {
     }
 
     #[test]
+    fn video_source_populates_base_video_info_and_thumbnail_and_fails_open() {
+        use crate::files::{VideoMeta, VideoThumbnail};
+
+        let poster_bytes: Arc<[u8]> = vec![0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46].into();
+        let with_poster: OutgoingFile = Source::Bytes {
+            name: "videos/../clip.webm".to_owned(),
+            mime: "video/webm".to_owned(),
+            data: b"\x1a\x45\xdf\xa3fake-webm".as_slice().into(),
+            video: Some(VideoMeta {
+                width: 1280,
+                height: 720,
+                duration: Some(Duration::from_millis(3_500)),
+                thumbnail: Some(VideoThumbnail {
+                    width: 800,
+                    height: 450,
+                    mime: "image/jpeg",
+                    bytes: poster_bytes.clone(),
+                }),
+            }),
+        }
+        .into();
+        let (told, source, mime, config) = ready(with_poster, None).unwrap();
+        assert_eq!(told, "clip.webm");
+        assert_eq!(mime, "video/webm");
+        assert!(matches!(
+            source,
+            AttachmentSource::Data { ref filename, ref bytes }
+                if filename == "clip.webm" && bytes.len() == 13
+        ));
+        let Some(AttachmentInfo::Video(info)) = config.info else {
+            panic!("expected AttachmentInfo::Video");
+        };
+        assert_eq!(info.width, UInt::new(1280));
+        assert_eq!(info.height, UInt::new(720));
+        assert_eq!(info.duration, Some(Duration::from_millis(3_500)));
+        assert_eq!(info.size, UInt::new(13));
+        let thumb = config.thumbnail.expect("video poster thumbnail");
+        assert_eq!(thumb.content_type, mime::IMAGE_JPEG);
+        assert_eq!(u64::from(thumb.width), 800);
+        assert_eq!(u64::from(thumb.height), 450);
+        assert_eq!(u64::from(thumb.size), poster_bytes.len() as u64);
+        assert_eq!(thumb.data, &*poster_bytes);
+
+        // Fail-open: without extracted VideoMeta (e.g. unsupported codec / timeout),
+        // the video still uploads cleanly with size only and no thumbnail.
+        let fail_open: OutgoingFile = Source::Bytes {
+            name: "corrupt.mp4".to_owned(),
+            mime: "video/mp4".to_owned(),
+            data: b"not-a-valid-mp4".as_slice().into(),
+            video: None,
+        }
+        .into();
+        let (told, _, mime, config) = ready(fail_open, None).unwrap();
+        assert_eq!(told, "corrupt.mp4");
+        assert_eq!(mime, "video/mp4");
+        let Some(AttachmentInfo::Video(info)) = config.info else {
+            panic!("expected AttachmentInfo::Video");
+        };
+        assert_eq!(info.width, None);
+        assert_eq!(info.height, None);
+        assert_eq!(info.duration, None);
+        assert_eq!(info.size, UInt::new(15));
+        assert!(config.thumbnail.is_none());
+    }
+
+    #[test]
     fn a_file_with_voice_details_goes_out_as_a_voice_message() {
         // As the recorder leaves it: a name of its own, and a type guessed from that.
         let recorded = |mime: &str| Prepared {
@@ -519,6 +591,7 @@ mod tests {
             bytes: ogg(40),
             mime: mime.to_owned(),
             picture: None,
+            video: None,
         };
         let voice = VoiceMeta {
             duration: Duration::from_millis(12_340),
@@ -556,6 +629,7 @@ mod tests {
                 bytes: ogg(4),
                 mime: "audio/ogg".to_owned(),
                 picture: None,
+                video: None,
             };
             let (_, _, config) = attachment(prepared, Some(voice)).unwrap();
             let Some(AttachmentInfo::Voice(info)) = config.info else {
@@ -594,6 +668,7 @@ mod tests {
             bytes,
             mime: "audio/ogg".to_owned(),
             picture: None,
+            video: None,
         };
         let voice = |duration| {
             Some(VoiceMeta {
@@ -717,6 +792,7 @@ mod tests {
                 name: name.to_owned(),
                 mime: mime.to_owned(),
                 data: data.into(),
+                video: None,
             }
             .into()
         };
@@ -1035,6 +1111,7 @@ mod tests {
                 name,
                 mime: mime.to_owned(),
                 data: data.into(),
+                video: None,
             }
             .into()
         };

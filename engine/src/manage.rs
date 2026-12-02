@@ -3157,6 +3157,7 @@ mod tests {
                     name: "secret-picked.png".into(),
                     mime: "image/png".into(),
                     data: b"SECRET_BYTES".to_vec().into(),
+                    video: None,
                 }),
             },
             SettingSubview::Addresses {

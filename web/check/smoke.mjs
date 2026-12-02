@@ -12,7 +12,8 @@
 // test account it logs in.
 
 import { createCipheriv, createHash, randomBytes } from "node:crypto";
-import { existsSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { deflateSync } from "node:zlib";
 
@@ -254,7 +255,7 @@ const versionStates = new Map();
 const workerLog = [];
 // SMOKE_ONLY=<part>: only that part (plain, leftovers, demo, touch, keybar, viewport,
 // field, kb, doctor, framed, scheme, session, leftovers-live, avatars, decode, playback,
-// links, files, worker).
+// video-poster, links, files, worker).
 const only = process.env.SMOKE_ONLY || null;
 const part = (name) => !only || only === name;
 function send(method, params = {}, sessionId) {
@@ -9727,6 +9728,284 @@ if (sessionUrl && part("playback")) {
   }
 } else if (part("playback")) {
   info("the browser playback check (part 5a-4) needs a session page URL: skipped");
+}
+
+// --- 5a-5. Video poster frame on upload (Task 199) -----------------------------------
+// A real 960x540 VP8 WebM video (recorded in headless Chromium via canvas.captureStream
+// + MediaRecorder) uploaded from the browser extracts video dimensions and a JPEG poster
+// capped at THUMBNAIL (800x450), revokes its blob: URL and drops the detached <video>.
+// A corrupt .mp4 fails open: revokes its blob: URL and uploads without poster or error.
+
+if (sessionUrl && part("video-poster")) {
+  const homeserver = new URL(sessionUrl).origin;
+  const cs = async (method, path, token, body, contentType = "application/json") => {
+    const headers = {};
+    if (token) headers.Authorization = `Bearer ${token}`;
+    if (body !== undefined) headers["Content-Type"] = contentType;
+    const res = await fetch(`${homeserver}${path}`, {
+      method,
+      headers,
+      body: body === undefined ? undefined : (Buffer.isBuffer(body) ? body : JSON.stringify(body)),
+    });
+    const json = await res.json().catch(() => null);
+    return { ok: res.ok, status: res.status, json };
+  };
+  const VIDEO_WATCH = `(() => {
+    const log = window.__mrVideo = { created: [], revoked: [], videos: [] };
+    const create = URL.createObjectURL;
+    URL.createObjectURL = function (object) {
+      const url = create.call(URL, object);
+      log.created.push({ url, type: (object && object.type) || "" });
+      return url;
+    };
+    const revoke = URL.revokeObjectURL;
+    URL.revokeObjectURL = function (url) {
+      log.revoked.push(url);
+      return revoke.call(URL, url);
+    };
+    const origCreateEl = Document.prototype.createElement;
+    Document.prototype.createElement = function (tag, opts) {
+      const el = origCreateEl.call(this, tag, opts);
+      if (String(tag).toLowerCase() === "video") log.videos.push(el);
+      return el;
+    };
+  })();`;
+  const videoWatchState = (page) => page.eval(`(() => {
+    const log = window.__mrVideo;
+    const vUrls = log ? log.created.filter((c) => /^video\\//i.test(c.type)) : [];
+    const revokedSet = new Set(log ? log.revoked : []);
+    return {
+      videoUrlsCreated: vUrls.length,
+      videoUrlsRevoked: vUrls.filter((c) => revokedSet.has(c.url)).length,
+      videosCreated: log ? log.videos.length : 0,
+      anyConnected: log ? log.videos.some((v) => v.isConnected) : false,
+      anyHasSrc: log ? log.videos.some((v) => v.hasAttribute("src")) : false,
+    };
+  })()`);
+
+  const posterDir = mkdtempSync(join(tmpdir(), "mr-video-poster-"));
+  let bobAuth = null;
+  let roomId = null;
+  const genPage = await Page.open("video-gen", "about:blank", 640, 480, "dark");
+  const videoPage = await Page.open("video-poster", null, 1280, 800, "dark");
+  try {
+    // Record a real 960x540 VP8 WebM clip in headless Chromium so no external tool is needed.
+    const webmB64 = await genPage.eval(`(async () => {
+      const c = document.createElement("canvas");
+      c.width = 960;
+      c.height = 540;
+      const ctx = c.getContext("2d");
+      const paint = (i) => {
+        ctx.fillStyle = i % 2 === 0 ? "#2d6cdf" : "#e06c3a";
+        ctx.fillRect(0, 0, c.width, c.height);
+        ctx.fillStyle = "#f4f1ea";
+        ctx.fillRect(120 + i * 30, 120, 240, 240);
+      };
+      paint(0);
+      const stream = c.captureStream(15);
+      const mime = MediaRecorder.isTypeSupported("video/webm;codecs=vp8")
+        ? "video/webm;codecs=vp8"
+        : "video/webm";
+      const rec = new MediaRecorder(stream, { mimeType: mime });
+      const chunks = [];
+      rec.ondataavailable = (e) => { if (e.data && e.data.size > 0) chunks.push(e.data); };
+      const stopped = new Promise((resolve) => { rec.onstop = resolve; });
+      rec.start();
+      for (let i = 1; i <= 6; i++) {
+        await new Promise((r) => setTimeout(r, 60));
+        paint(i);
+      }
+      rec.stop();
+      await stopped;
+      stream.getTracks().forEach((t) => t.stop());
+      const buf = new Uint8Array(await new Blob(chunks, { type: "video/webm" }).arrayBuffer());
+      let bin = "";
+      for (let i = 0; i < buf.length; i++) bin += String.fromCharCode(buf[i]);
+      return btoa(bin);
+    })()`);
+    await genPage.close().catch(() => {});
+    const webmBytes = Buffer.from(webmB64 || "", "base64");
+    const webmPath = join(posterDir, "clip.webm");
+    writeFileSync(webmPath, webmBytes);
+    const corruptBytes = Buffer.from("not a valid mp4 container at all");
+    const corruptPath = join(posterDir, "corrupt.mp4");
+    writeFileSync(corruptPath, corruptBytes);
+    ok("video-poster: synthetic 960x540 WebM fixture created in Chromium",
+      webmBytes.length > 256 && webmBytes[0] === 0x1a && webmBytes[1] === 0x45,
+      `${webmBytes.length} B`);
+
+    await videoPage.cmd("Page.addScriptToEvaluateOnNewDocument", { source: VIDEO_WATCH });
+    secret("bobpass");
+    bobAuth = (await cs("POST", "/_matrix/client/v3/login", null, {
+      type: "m.login.password",
+      identifier: { type: "m.id.user", user: "bob" },
+      password: "bobpass",
+      initial_device_display_name: "smoke video-poster setup",
+    })).json;
+    const bobToken = bobAuth?.access_token;
+    if (bobToken) secret(bobToken);
+    if (bobAuth?.device_id) secrets.push(bobAuth.device_id);
+    if (bobAuth?.user_id) secrets.push(bobAuth.user_id);
+    const created = await cs("POST", "/_matrix/client/v3/createRoom", bobToken, {
+      name: "Video Poster Room",
+      preset: "private_chat",
+    });
+    roomId = created.json?.room_id;
+    if (roomId) secrets.push(roomId);
+
+    await videoPage.navigate(sessionUrl);
+    await videoPage.waitText("Log in to Matrix", 60000);
+    await videoPage.clearField();
+    await videoPage.type(homeserver);
+    await videoPage.key("Tab", "Tab", 9);
+    await videoPage.type("bob");
+    await videoPage.key("Tab", "Tab", 9);
+    await videoPage.type("bobpass");
+    await videoPage.key("Enter", "Enter", 13);
+    const synced = await videoPage.waitFor(
+      (t) => isSyncedScreen(t),
+      "synced session for video-poster",
+      60000,
+    );
+    const sess = await videoPage.eval(`(() => {
+      let r = null; try { r = JSON.parse(localStorage.getItem('mr.session')); } catch (e) {}
+      return { r, p: localStorage.getItem('mr.passphrase') };
+    })()`);
+    if (sess?.r) {
+      secret(sess.r.store, sess.r.tokens?.access, sess.r.tokens?.refresh);
+      secrets.push(sess.r.user, sess.r.device);
+    }
+    if (sess?.p) secret(sess.p);
+
+    await videoPage.key("k", "KeyK", 75, 2);
+    await videoPage.type("video poster");
+    await videoPage.waitFor(
+      (t) => t.split("\n").slice(3).some((l) => l.slice(0, 24).toLowerCase().includes("video poster")),
+      "filtered video poster room",
+      15000,
+    );
+    await videoPage.key("Enter", "Enter", 13);
+    const opened = synced && (await videoPage.waitFor(
+      (t) => t.split("\n")[0].includes("#Video Poster Room"),
+      "opened video poster room",
+      15000,
+    ));
+
+    await videoPage.cmd("DOM.enable");
+    await videoPage.cmd("Page.setInterceptFileChooserDialog", { enabled: true });
+
+    const waitEventInRoom = async (bodyName, timeoutMs = 20000) => {
+      const end = Date.now() + timeoutMs;
+      while (Date.now() < end) {
+        const res = await cs(
+          "GET",
+          `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/messages?dir=b&limit=10`,
+          bobToken,
+        );
+        const ev = (res.json?.chunk || []).find(
+          (e) => e.type === "m.room.message" && e.content?.body === bodyName,
+        );
+        if (ev) return ev;
+        await sleep(250);
+      }
+      return null;
+    };
+
+    // 1. Real 960x540 WebM -> poster extracted, scaled to 800x450 JPEG, URL revoked, <video> dropped.
+    const chooser1P = waitEvent("Page.fileChooserOpened", (d) => d.sessionId === videoPage.sessionId);
+    await videoPage.key("a", "KeyA", 65, 1); // Alt-A
+    const chooser1 = await chooser1P.catch(() => null);
+    if (chooser1) {
+      await videoPage.cmd("DOM.setFileInputFiles", {
+        backendNodeId: chooser1.backendNodeId,
+        files: [webmPath],
+      });
+    }
+    const webmChip = opened && !!chooser1 && (await videoPage.waitFor(
+      (t) => t.includes("clip.webm") && t.includes("✕"),
+      "clip.webm attached",
+      15000,
+    ));
+    const watchAfterWebm = await videoWatchState(videoPage);
+    ok("video-poster: picking WebM extracts poster, revokes blob URL and drops detached <video>",
+      webmChip && watchAfterWebm.videoUrlsCreated === 1 && watchAfterWebm.videoUrlsRevoked === 1 &&
+        watchAfterWebm.videosCreated === 1 && !watchAfterWebm.anyConnected && !watchAfterWebm.anyHasSrc,
+      JSON.stringify(watchAfterWebm));
+
+    await videoPage.key("Enter", "Enter", 13);
+    await videoPage.waitGone("✕", 10000);
+    const webmEv = roomId ? await waitEventInRoom("clip.webm", 20000) : null;
+    const wInfo = webmEv?.content?.info || {};
+    const tInfo = wInfo.thumbnail_info || {};
+    const thumbUrl = wInfo.thumbnail_url || "";
+    let thumbIsJpeg = false;
+    if (thumbUrl.startsWith("mxc://") && bobToken) {
+      const mxcParts = thumbUrl.slice("mxc://".length).split("/");
+      if (mxcParts.length === 2) {
+        secrets.push(mxcParts[1]);
+        const dl = await fetch(
+          `${homeserver}/_matrix/client/v1/media/download/${encodeURIComponent(mxcParts[0])}/${encodeURIComponent(mxcParts[1])}`,
+          { headers: { Authorization: `Bearer ${bobToken}` } },
+        );
+        if (dl.ok) {
+          const bytes = Buffer.from(await dl.arrayBuffer());
+          thumbIsJpeg = bytes.length > 32 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff;
+        }
+      }
+    }
+    ok("video-poster: uploaded WebM m.video carries 960x540 dims and 800x450 JPEG poster thumbnail",
+      webmEv?.content?.msgtype === "m.video" &&
+        wInfo.w === 960 && wInfo.h === 540 && wInfo.size === webmBytes.length &&
+        tInfo.mimetype === "image/jpeg" && tInfo.w === 800 && tInfo.h === 450 &&
+        Number(tInfo.size) > 0 && thumbIsJpeg,
+      `msgtype=${webmEv?.content?.msgtype} dims=${wInfo.w}x${wInfo.h} thumb=${tInfo.w}x${tInfo.h} ${tInfo.mimetype} (${tInfo.size} B, jpeg=${thumbIsJpeg})`);
+
+    // 2. Corrupt MP4 -> fails open cleanly, revokes blob URL, uploads m.video without poster.
+    const chooser2P = waitEvent("Page.fileChooserOpened", (d) => d.sessionId === videoPage.sessionId);
+    await videoPage.key("a", "KeyA", 65, 1); // Alt-A
+    const chooser2 = await chooser2P.catch(() => null);
+    if (chooser2) {
+      await videoPage.cmd("DOM.setFileInputFiles", {
+        backendNodeId: chooser2.backendNodeId,
+        files: [corruptPath],
+      });
+    }
+    const corruptChip = opened && !!chooser2 && (await videoPage.waitFor(
+      (t) => t.includes("corrupt.mp4") && t.includes("✕"),
+      "corrupt.mp4 attached",
+      10000,
+    ));
+    const watchAfterCorrupt = await videoWatchState(videoPage);
+    ok("video-poster: corrupt video fails open, revokes blob URL and drops detached <video>",
+      corruptChip && watchAfterCorrupt.videoUrlsCreated === 2 && watchAfterCorrupt.videoUrlsRevoked === 2 &&
+        watchAfterCorrupt.videosCreated === 2 && !watchAfterCorrupt.anyConnected && !watchAfterCorrupt.anyHasSrc,
+      JSON.stringify(watchAfterCorrupt));
+
+    await videoPage.key("Enter", "Enter", 13);
+    await videoPage.waitGone("✕", 10000);
+    const corruptEv = roomId ? await waitEventInRoom("corrupt.mp4", 20000) : null;
+    const cInfo = corruptEv?.content?.info || {};
+    ok("video-poster: corrupt video uploads normally as m.video without poster or bogus dims",
+      corruptEv?.content?.msgtype === "m.video" &&
+        cInfo.size === corruptBytes.length &&
+        cInfo.w === undefined && cInfo.h === undefined &&
+        !cInfo.thumbnail_url && !cInfo.thumbnail_file && !cInfo.thumbnail_info,
+      `msgtype=${corruptEv?.content?.msgtype} size=${cInfo.size} w=${cInfo.w} thumb=${!!cInfo.thumbnail_url}`);
+  } finally {
+    await genPage.close().catch(() => {});
+    await videoPage.close().catch(() => {});
+    const bobToken = bobAuth?.access_token;
+    if (bobToken) {
+      if (roomId) {
+        await cs("POST", `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/leave`, bobToken, {}).catch(() => {});
+        await cs("POST", `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/forget`, bobToken, {}).catch(() => {});
+      }
+      await cs("POST", "/_matrix/client/v3/logout", bobToken, {}).catch(() => {});
+    }
+    rmSync(posterDir, { recursive: true, force: true });
+  }
+} else if (part("video-poster")) {
+  info("the browser video-poster check (part 5a-5) needs a session page URL: skipped");
 }
 
 // --- 5b. The browser's answer about notifications, links and copy (step 18, part 1) --

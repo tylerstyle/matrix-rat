@@ -43,6 +43,7 @@ pub mod pictures;
 pub mod pointer;
 pub mod storage;
 pub mod update;
+pub mod video_poster;
 pub mod viewport;
 
 #[cfg(target_family = "wasm")]
@@ -71,6 +72,8 @@ mod service_worker;
 mod shell;
 #[cfg(target_family = "wasm")]
 mod start;
+#[cfg(target_family = "wasm")]
+mod video_poster_dom;
 
 #[cfg(test)]
 mod ratzilla_tests {
