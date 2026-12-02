@@ -24,8 +24,10 @@ toggle, and store sizes in Doctor.
     `outputHashes` and adds `./web/vendor` to its source `fileset`. Its optional `webgl2`
     (`beamterm-renderer`) and `canvas` features are disabled by default so they are not
     compiled into `matrix-rat-web` (their optional/dev entries remain in `Cargo.lock`).
-  - `matrix-rat-engine` adds one new direct dependency: `imagesize 0.15.0` (MIT, zero
-    dependencies) for header-only dimension guards before browser decoding.
+  - `matrix-rat-engine` adds one new crate dependency: `imagesize 0.15.0` (MIT, zero
+    dependencies) for header-only dimension guards before browser decoding, and uses
+    `gif 0.14` directly (already in `Cargo.lock` via `image 0.25`) without pixel decoding
+    to bound GIF first-frame extents. `sha2` is updated from `0.11.2` (yanked) to `0.11.3`.
   - `matrix-sdk`, `matrix-sdk-ui`, and `matrix-sdk-base` remain pinned at `=0.20.0`.
 
 ## New
@@ -33,10 +35,12 @@ toggle, and store sizes in Doctor.
 - **Real pictures in the browser.** Inline pictures and the picture viewer draw into
   `<canvas class="mr-picture">` overlays using `drawImage` from shell-owned
   `ImageBitmap`s decoded via `createImageBitmap`, keeping large RGBA pixel buffers out of
-  wasm linear memory. Backed by a 16 MB inline LRU cache, `imagesize` header dimension
-  guards (up to 16 384 px per side and 50 MP), HEIC support on Safari, transparent
-  stickers with cleared grid cells, a play mark drawn in the canvas for videos, occlusion
-  and end-of-frame verification over popups and pills, and half-blocks kept as fallback.
+  wasm linear memory. Backed by a 16 MB inline LRU cache (with inline bitmaps released
+  when leaving a room), header dimension guards via `imagesize` and `gif` first-frame
+  extents (up to 16 384 px per side and 50 MP; ICO refused), HEIC support on Safari,
+  transparent stickers with cleared grid cells, a play mark drawn in the canvas for videos
+  (omitted safely on tiny thumbnails), occlusion and end-of-frame verification over popups
+  and pills, and half-blocks kept as fallback.
 - **Download original.** The picture viewer now shows a tappable `" Download original "`
   pill above its bottom border while keeping the viewer open, and the message context menu
   offers a unified `"Download original"` across pictures, stickers, videos, audio/voice
@@ -44,24 +48,31 @@ toggle, and store sizes in Doctor.
   iOS, `DownloadDir` in the terminal).
 - **Calls, step 0 (both apps).** Rooms with an active call show `● call` in the room
   list and a `"call in progress · N people"` banner with `" Open call "`. Incoming
-  `m.rtc.notification` rings show a ringing banner/notice with `" Decline "` (syncing
-  declines from your other devices). Pressing `V` or choosing `" Open call "` opens the
-  room's verified `https://matrix.to/#/...` permalink in the browser (built from the
+  `m.rtc.notification` events respect room mute settings and MSC4075 freshness
+  (`sender_ts + lifetime`): muted rooms never ring, `"notification"` call events never
+  ring (at most a normal notice according to the room's notification mode), and `"ring"`
+  events ring only for direct chats or explicit user/`room` mentions — showing a ringing
+  banner with `" Decline "` (syncing declines from your other devices), an in-app toast
+  whenever the timeline banner is hidden (one-pane room list, picture viewer, help, or a
+  popup), and an OS notice when unfocused. Pressing `V` or choosing `" Open call "` opens
+  the room's verified `https://matrix.to/#/...` permalink in the browser (built from the
   room's ID or alias only).
 - **Previous room (`Alt-P`, `last_room`).** Switches back to the most recently visited
   room, skipping left rooms (and reopening a closed chat).
 - **Jump to date (`/goto YYYY-MM-DD`).** Jumps to the first event at or after local
   midnight (via Matrix 1.6 `get_event_by_timestamp`, falling back to bounded backward
-  `/messages` paging on homeservers such as Continuwuity that omit `timestamp_to_event`),
-  also reachable as `"Jump to date"` in the command palette (`Ctrl-P`), with plain notes
-  for future dates, empty ranges, or unsupported deep history.
+  `/messages` paging on homeservers such as Continuwuity or proxies that omit
+  `timestamp_to_event`, tolerating out-of-order federated timestamps), also reachable as
+  `"Jump to date"` in the command palette (`Ctrl-P`), with plain notes for future dates,
+  empty ranges, or unsupported deep history.
 - **Who reacted.** Message details (`i`) lists who reacted per emoji (omitting ignored
   users, capped at 20 senders per emoji, and never logged in `Debug`).
 - **Room info (`F4`): spaces & retention.** Shows joined ancestor spaces (`"In spaces"`)
   and the server's effective message retention policy (MSC1763, `"Messages kept for …"`)
   when advertised.
 - **Image packs through the SDK & global toggle.** Stable `m.room.image_pack` packs load
-  through `matrix-sdk-ui::image_packs` (keeping the `im.ponies.*` fallback and all size,
+  through `matrix-sdk-ui::image_packs` (with lenient raw-JSON fallback when a pack has a
+  malformed entry or unknown `usage`, keeping the `im.ponies.*` fallback and all size,
   length, and sanitisation limits), with a **"Use this pack in all rooms"** toggle on
   stable packs in Room info, the Sticker Picker, and the Emoji Picker.
 - **Doctor store sizes.** In-app Doctor (Command Palette `Ctrl-P` → `"What the app found here"`;
@@ -84,18 +95,22 @@ toggle, and store sizes in Doctor.
   Paste`) to keep the menu away from the matching square `➤` Send block, and an extended
   narrow-width cascade (down to ~27 cols at `23–24` px text size) that keeps all four
   arrows and `Pst` accessible. Browser password and recovery popups (login/re-auth, UIAA
-  verification, session sign-out, recovery key) now offer a `"Paste text"` button. Native
+  verification, session sign-out, recovery key) now offer a `"Paste text"` button that
+  keeps a focused field focused (keyboard stays open). Native
   text selection mirrors into the grid on iOS/Android with exact tap-to-caret placement
-  across all text sizes (`10`–`24` px).
+  across all text sizes (`10`–`24` px) and suppressed overlay spellcheck squiggles.
 - **Phone feel, IME & hybrid devices.** Added swipe inertia glide, pinch-to-resize text
   (`10`–`24` px; inside the picture viewer, pinching zooms and pans the picture up to 5×
-  inside its canvas without scaling the page, resetting when closed), Badging
+  inside its canvas without scaling the page, preserved across popups and resetting on
+  close or picture switch), Badging
   API (`setAppBadge`/`clearAppBadge` synced to the unread count and cleared on logout),
-  immediate draft flush on hide/`pagehide`, a 2 s rate-limited sync nudge on
-  return/`online`/`pageshow`, immediate `#field-secret` wiping on `pagehide`, and a live
+  immediate draft flush on hide/`pagehide`, a rate-limited sync nudge on
+  return/`online`/`pageshow` (restarting only when sync has been idle for ≥ 10 s),
+  immediate `#field-secret` wiping on `pagehide`, and a live
   bundled-font glyph coverage check against `DejaVuSansMono.woff2`. Hybrid devices (iPads
   with keyboards, touch laptops) track `pointerType` modality; taps lock their cell on
-  `pointerdown`; Safari's 50 ms post-`compositionend` Enter is guarded; and a
+  `pointerdown`; desktop Safari's 50 ms post-`compositionend` Enter is guarded (leaving
+  Chromium/Gboard immediate Enter untouched); and a
   generation-guarded 1-tick post-`compositionend` re-read (cancelled by Send/Esc/room
   switch) catches late IME edits.
 - **Vendored patched ratzilla & stricter CSP.** Cell styling uses CSSOM
@@ -147,16 +162,18 @@ toggle, and store sizes in Doctor.
 - **Size**: the first visit loads about 7.05 MiB compressed (6.68 MiB for the
   17.39 MiB WebAssembly module; 17.89 MiB uncompressed across 17 published files); later
   visits start from the browser's cache.
-- **Testing**: 2,174 unit tests (`matrix-rat`, `matrix-rat-engine`, `matrix-rat-web`, plus
+- **Testing**: 2,193 unit tests (`matrix-rat`, `matrix-rat-engine`, `matrix-rat-web`, plus
   3 unit and 6 doc-tests in vendored `ratzilla`), 75 tests against a real Continuwuity
-  homeserver (89/89 ignored tests passing), 40 browser-tool tests (including bundled font
-  glyph coverage), and 275 headless Chromium smoke checks (0 CSP violations, 0 console
-  errors), plus live phone testing on iPhone and OnePlus 8 Pro.
+  homeserver (89/89 ignored tests passing), 41 browser-tool tests (including bundled font
+  glyph coverage and the 20 MiB wasm size limit), and 277 headless Chromium smoke checks
+  (0 CSP violations, 0 console errors), plus live phone testing on iPhone and OnePlus 8 Pro.
 
 ## Dependencies
 
 - New in `matrix-rat-engine` (both apps): `imagesize 0.15.0` (MIT, zero transitive
-  dependencies).
+  dependencies); `gif 0.14` is now used directly (already in `Cargo.lock` via `image 0.25`)
+  for header-only GIF first-frame extent checks.
+- Updated: `sha2` `0.11.2` → `0.11.3` (replaces yanked release; zero yanked crates).
 - Changed for the browser only (`matrix-rat-web`): `ratzilla` (`2f6f7ef`) is now vendored
   under `web/vendor/ratzilla/` with `webgl2`/`canvas` features disabled by default;
   `Cargo.lock` has no git sources.
