@@ -441,6 +441,30 @@ def finalize(args: argparse.Namespace) -> None:
     print(f"published {release['name']}: {published.get('html_url', '')}")
 
 
+def pick_machine(runners: list[dict], label: str) -> bool:
+    """Whether a runner with `label` is online (idle or busy)."""
+    return any(r.get("status") in ("idle", "active") and label in (r.get("labels") or []) for r in runners)
+
+
+def machine(args: argparse.Namespace) -> None:
+    """Where the builds run: on the fast machine (labels *-fast) when a runner of it is
+    online, else on the always-on one (*-heavy). `--choose` fast or heavy overrides."""
+    choice = args.choose
+    if choice == "auto":
+        choice = "heavy"
+        try:
+            api = Api()
+            _, data = api.request("GET", f"{api.repo}/actions/runners?limit=50")
+            if pick_machine(json.loads(data), args.probe_label):
+                choice = "fast"
+            else:
+                print("no fast runner is online: the builds go to the always-on runner")
+        except (ApiError, ValueError) as err:
+            print(f"release: could not ask which runners are online ({err}); the builds go to the always-on runner",
+                  file=sys.stderr)
+    output(machine=choice)
+
+
 def take(args: argparse.Namespace) -> None:
     """Copies a file or a folder out of `--user`'s home into `dst` (new, root's), following
     no link at any level: every folder and file is opened with O_NOFOLLOW relative to the
@@ -570,6 +594,9 @@ def main() -> None:
     p.add_argument("--prerelease", choices=("true", "false"), required=True)
     p.add_argument("--sha", required=True)
     p.add_argument("--out", required=True)
+    p = sub.add_parser("machine")
+    p.add_argument("--choose", choices=("auto", "fast", "heavy"), default="auto")
+    p.add_argument("--probe-label", default="ubuntu-22.04-fast")
     p = sub.add_parser("take")
     p.add_argument("--user", required=True)
     p.add_argument("--exec", action="store_true", help="the file is a program (0755)")
@@ -577,7 +604,8 @@ def main() -> None:
     p.add_argument("dst")
     args = parser.parse_args()
     try:
-        steps = {"preflight": preflight, "upload": upload, "verify": verify, "finalize": finalize, "take": take}
+        steps = {"preflight": preflight, "upload": upload, "verify": verify, "finalize": finalize, "machine": machine,
+                 "take": take}
         steps[args.step](args)
     except ApiError as err:
         die(str(err))

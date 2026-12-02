@@ -111,6 +111,18 @@ class TokenStaysHome(unittest.TestCase):
         dies(self, release.Api)
 
 
+class Machine(unittest.TestCase):
+    def test_the_fast_machine_only_when_its_runner_is_online(self) -> None:
+        fast = {"labels": ["ubuntu-22.04-fast", "ubuntu-24.04-fast"]}
+        heavy = {"labels": ["ubuntu-22.04-heavy", "ubuntu-24.04-heavy"], "status": "idle"}
+        label = "ubuntu-22.04-fast"
+        self.assertFalse(release.pick_machine([], label))
+        self.assertFalse(release.pick_machine([heavy, {**fast, "status": "offline"}], label))
+        self.assertTrue(release.pick_machine([heavy, {**fast, "status": "idle"}], label))
+        self.assertTrue(release.pick_machine([{**fast, "status": "active"}], label))
+        self.assertFalse(release.pick_machine([{"labels": None, "status": "idle"}], label))
+
+
 class Archives(unittest.TestCase):
     def setUp(self) -> None:
         self.dir = tempfile.TemporaryDirectory()

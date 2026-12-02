@@ -11,7 +11,9 @@
 # So code from crates (build scripts, proc-macros) only runs as the unprivileged user of
 # .forgejo/as-builder.sh, with no token; root steps only install packages, pack and upload,
 # and take the build's output with release.py take, which follows no link.
-# The builds run on the heavy runner (one release build of aarch64 needs about 15 GB).
+# The builds run on the fast machine when its runner is online (labels *-fast), else on the
+# always-on one (*-heavy); preflight asks Forgejo before they start. One release build of
+# aarch64 needs about 15 GB.
 # No third-party action: tools are pinned by version and sha256. .forgejo/release.py has
 # the steps that talk to Forgejo.
 name: Release
@@ -23,6 +25,12 @@ on:
     branches: [ci-forgejo]
     paths: [".forgejo/workflows/release.yml", ".forgejo/release.py", ".forgejo/as-builder.sh"]
   workflow_dispatch:
+    inputs:
+      machine:
+        description: "Where the builds run: auto (the fast machine when it is online), fast or heavy"
+        type: choice
+        options: [auto, fast, heavy]
+        default: auto
 
 enable-email-notifications: true
 
@@ -63,6 +71,7 @@ jobs:
       commit: ${{ steps.draft.outputs.commit }}
       prerelease: ${{ steps.draft.outputs.prerelease }}
       release_id: ${{ steps.draft.outputs.release_id }}
+      machine: ${{ steps.machine.outputs.machine }}
     steps:
       - name: Source
         run: |
@@ -87,10 +96,17 @@ jobs:
           python3 -I .forgejo/release.py preflight --event "$EVENT" --ref-type "$REF_TYPE"
           --ref-name "$REF_NAME" --sha "$SHA" --run-id "$RUN_ID"
 
+      - name: Where the builds run
+        id: machine
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CHOOSE: ${{ inputs.machine || 'auto' }}
+        run: python3 -I .forgejo/release.py machine --choose "$CHOOSE"
+
   binaries:
     name: Linux binaries
     needs: preflight
-    runs-on: ubuntu-22.04-heavy
+    runs-on: ${{ format('ubuntu-22.04-{0}', needs.preflight.outputs.machine) }}
     timeout-minutes: 150
     env:
       VERSION: ${{ needs.preflight.outputs.version }}
@@ -201,7 +217,7 @@ jobs:
   web:
     name: Browser app
     needs: preflight
-    runs-on: ubuntu-24.04-heavy
+    runs-on: ${{ format('ubuntu-24.04-{0}', needs.preflight.outputs.machine) }}
     timeout-minutes: 90
     env:
       VERSION: ${{ needs.preflight.outputs.version }}
