@@ -2704,12 +2704,11 @@ fn friendly_jump_error(err: &matrix_sdk_ui::timeline::Error) -> String {
 
 fn friendly_jump_message(msg: &str) -> String {
     // Check ignored-sender markers before 404/403: Tuwunel returns HTTP 404 with
-    // `M_SENDER_IGNORED` ("You have ignored the user that sent this event"), whereas
-    // Continuwuity returns HTTP 403/M_UNKNOWN with `SENDER_IGNORED`.
-    if msg.contains("SENDER_IGNORED")
-        || msg.contains("You have ignored this sender")
-        || msg.contains("You have ignored the user that sent this event")
-    {
+    // `M_SENDER_IGNORED` ("You have ignored the user that sent this event"), Continuwuity
+    // 26.9 HTTP 403/M_UNKNOWN with `SENDER_IGNORED` ("You have ignored this sender"), and
+    // 26.11 HTTP 404/M_NOT_FOUND with only the words ("You have ignored the sender of this
+    // event."). Every wording so far starts with "You have ignored".
+    if msg.contains("SENDER_IGNORED") || msg.contains("You have ignored") {
         "That message is from an ignored user.".to_owned()
     } else if msg.contains("404") || msg.contains("M_NOT_FOUND") {
         "Message could not be found.".to_owned()
@@ -7294,9 +7293,16 @@ mod tests {
             ),
             "That message is from an ignored user."
         );
-        // Continuwuity MSC4406 wording.
+        // Continuwuity MSC4406 wording (26.9).
         assert_eq!(
             friendly_jump_message("M_UNKNOWN: You have ignored this sender"),
+            "That message is from an ignored user."
+        );
+        // Continuwuity 26.11: a plain 404 M_NOT_FOUND, the reason only in the words.
+        assert_eq!(
+            friendly_jump_message(
+                "the server returned an error: [404 / M_NOT_FOUND] You have ignored the sender of this event."
+            ),
             "That message is from an ignored user."
         );
         assert_eq!(
