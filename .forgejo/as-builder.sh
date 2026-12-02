@@ -26,7 +26,7 @@ as_builder() {
 # job container's first process (tail -f /dev/null) reaps no child, so a killed process whose
 # parent is gone stays a zombie of builder's until the job ends.
 alive() {
-  ps -u builder -o stat= 2>/dev/null | grep -q -v '^Z'
+  ps -u builder -o stat= 2>/dev/null | grep -q -v '^[[:space:]]*Z'
 }
 
 # Ends every process of builder (again for any that forked meanwhile) until none is left.

@@ -11,8 +11,8 @@
 # So code from crates (build scripts, proc-macros) only runs as the unprivileged user of
 # .forgejo/as-builder.sh, with no token; root steps only install packages, pack and upload,
 # and take the build's output with release.py take, which follows no link.
-# The builds run on the fast machine when its runner is online (labels *-fast), else on the
-# always-on one (*-heavy); preflight asks Forgejo before they start. One release build of
+# The builds run on the fast machine when its runner was in touch with Forgejo lately (labels
+# *-fast), else on the always-on one (*-heavy); preflight decides before they start. One release build of
 # aarch64 needs about 15 GB.
 # No third-party action: tools are pinned by version and sha256. .forgejo/release.py has
 # the steps that talk to Forgejo.
@@ -96,12 +96,15 @@ jobs:
           python3 -I .forgejo/release.py preflight --event "$EVENT" --ref-type "$REF_TYPE"
           --ref-name "$REF_NAME" --sha "$SHA" --run-id "$RUN_ID"
 
+      # The job's token may not list runners (Forgejo: the owner only); a timer on the Forgejo
+      # server writes the fast runner's last contact (unix seconds) into FAST_RUNNER_SEEN.
+      # If the fast machine goes off after this, its jobs wait: cancel and rerun the whole run.
       - name: Where the builds run
         id: machine
         env:
-          TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CHOOSE: ${{ inputs.machine || 'auto' }}
-        run: python3 -I .forgejo/release.py machine --choose "$CHOOSE"
+          SEEN: ${{ vars.FAST_RUNNER_SEEN }}
+        run: python3 -I .forgejo/release.py machine --choose "$CHOOSE" --seen "$SEEN"
 
   binaries:
     name: Linux binaries

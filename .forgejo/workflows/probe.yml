@@ -83,20 +83,3 @@ jobs:
           sh .forgejo/as-builder.sh sh -c 'setsid sleep 600 >/dev/null 2>&1 < /dev/null &'
           echo "builder processes after a call: $(ps -u builder -o stat= | grep -c -v '^Z') running, $(ps -u builder -o stat= | grep -c '^Z') zombies"
           sh .forgejo/as-builder.sh grep -E 'CapBnd|NoNewPrivs' /proc/self/status | tr -s '\t' ' '
-
-      # Whether a release can ask, before its builds start, which runners are online (to
-      # prefer the faster machine when it is on). Prints status codes, states and labels only.
-      - name: Whether the job's token can see the repository's runners
-        env:
-          TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          SERVER: ${{ github.server_url }}
-          REPOSITORY: ${{ github.repository }}
-        run: |
-          set -u
-          out=$(mktemp)
-          code=$(curl -s -o "$out" -w '%{http_code}' -H "Authorization: token $TOKEN" "$SERVER/api/v1/repos/$REPOSITORY/actions/runners")
-          echo "runners API: $code"
-          if [ "$code" = 200 ]; then
-            python3 -I -c 'import json, sys; print("runners:", sorted((r.get("status"), sorted(r.get("labels") or [])) for r in json.load(open(sys.argv[1]))))' "$out"
-          fi
-          rm -f "$out"

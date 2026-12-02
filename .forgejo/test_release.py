@@ -113,15 +113,23 @@ class TokenStaysHome(unittest.TestCase):
 
 
 class Machine(unittest.TestCase):
-    def test_the_fast_machine_only_when_its_runner_is_online(self) -> None:
-        fast = {"labels": ["ubuntu-22.04-fast", "ubuntu-24.04-fast"]}
-        heavy = {"labels": ["ubuntu-22.04-heavy", "ubuntu-24.04-heavy"], "status": "idle"}
-        label = "ubuntu-22.04-fast"
-        self.assertFalse(release.pick_machine([], label))
-        self.assertFalse(release.pick_machine([heavy, {**fast, "status": "offline"}], label))
-        self.assertTrue(release.pick_machine([heavy, {**fast, "status": "idle"}], label))
-        self.assertTrue(release.pick_machine([{**fast, "status": "active"}], label))
-        self.assertFalse(release.pick_machine([{"labels": None, "status": "idle"}], label))
+    def test_the_fast_machine_only_when_its_runner_was_in_touch_lately(self) -> None:
+        now = 1_800_000_000.0
+        self.assertTrue(release.seen_recently(str(int(now) - 60), 180, now))
+        self.assertTrue(release.seen_recently(str(int(now) + 30), 180, now))  # a clock a little ahead
+        self.assertFalse(release.seen_recently(str(int(now) - 181), 180, now))
+        self.assertFalse(release.seen_recently(str(int(now) + 3600), 180, now))
+        for bad in ("", "0x10", "-5", "1e9", " 1800000000", "1800000000.5", "9" * 13):
+            with self.subTest(bad=bad):
+                self.assertFalse(release.seen_recently(bad, 180, now))
+
+    def test_the_choice_is_an_output(self) -> None:
+        args = argparse.Namespace(choose="auto", seen="", max_age=180)
+        self.assertEqual(outputs_of(release.machine, args), {"machine": "heavy"})
+        args.seen = str(int(__import__("time").time()))
+        self.assertEqual(outputs_of(release.machine, args), {"machine": "fast"})
+        args.choose = "heavy"
+        self.assertEqual(outputs_of(release.machine, args), {"machine": "heavy"})
 
 
 class Archives(unittest.TestCase):
@@ -312,6 +320,8 @@ class FakeApi:
 
     def json(self, method: str, path: str, payload: object | None = None, retries: int = 3) -> object:
         self.calls.append((method, payload))
+        if method == "PATCH" and payload == {"draft": True} and getattr(self, "revert_fails", False):
+            raise release.ApiError("PATCH: no connection")
         if method == "PATCH":
             self.draft = payload["draft"]
             return {}
@@ -320,9 +330,10 @@ class FakeApi:
     def tag_commit(self, tag: str) -> str:
         return "a" * 40
 
-    def download(self, url: str, out: Path) -> None:
-        name = url.rsplit("/", 1)[1]
-        out.write_bytes(self.served.get(name, self.files[name]))
+    def download_public(self, url: str, out: Path) -> tuple[int, str]:
+        data = self.served.get(url.rsplit("/", 1)[1], self.files[url.rsplit("/", 1)[1]])
+        out.write_bytes(data)
+        return len(data), __import__("hashlib").sha256(data).hexdigest()
 
 
 class CheckThenPublish(unittest.TestCase):
@@ -405,6 +416,22 @@ class CheckThenPublish(unittest.TestCase):
             self.finalize(api, out)
         self.assertTrue(api.draft)
         self.assertEqual(api.calls[-1], ("PATCH", {"draft": True}))
+
+    def test_a_failed_revert_says_so_and_keeps_the_first_error(self) -> None:
+        records = self.records()
+        files = self.files()
+        name = f"matrix-rat-web-{VERSION}.sha256"
+        api = FakeApi(files, served={name: b"x" * len(files[name])})
+        out = self.verify(api, records)
+        api.revert_fails = True
+        err = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err), \
+                self.assertRaises(SystemExit):
+            release.Api = lambda: api
+            release.finalize(argparse.Namespace(release_id=5, mode="release", prerelease="false", sha="a" * 40,
+                                                out=str(out)))
+        self.assertIn("the published file is not the one its build checked", err.getvalue())
+        self.assertIn("CRITICAL", err.getvalue())
 
 
 class Preflight(unittest.TestCase):

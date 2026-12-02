@@ -21,7 +21,6 @@ Prints no token, no response body beyond Forgejo's error message, and nothing se
 from __future__ import annotations
 
 import argparse
-import base64
 import hashlib
 import json
 import os
@@ -116,21 +115,16 @@ class Api:
         self.repo = f"{server}/api/v1/repos/{repository}"
 
     def request(self, method: str, url: str, body: bytes | None = None, content_type: str | None = None,
-                retries: int = 3, basic: bool = False, missing_ok: bool = False) -> tuple[int, bytes]:
+                retries: int = 3, missing_ok: bool = False) -> tuple[int, bytes]:
         """Sends a request; retries a refused connection or a 5xx answer `retries` times
         in all (a POST that may not run twice passes 1). Returns (status, body) for 2xx (and
-        for 404 with `missing_ok`) and raises ApiError else. `basic`: the token as Basic
-        auth, which Forgejo takes on `releases/download/` (a web path, not the API)."""
+        for 404 with `missing_ok`) and raises ApiError else."""
         if not url.startswith(self.server + "/"):
             raise ApiError("refusing to send the token to another server")
         path = urllib.parse.urlsplit(url).path
         for attempt in range(1, retries + 1):
             req = urllib.request.Request(url, data=body, method=method)
-            if basic:
-                pair = base64.b64encode(f"x-access-token:{self.token}".encode()).decode()
-                req.add_header("Authorization", f"Basic {pair}")
-            else:
-                req.add_header("Authorization", f"token {self.token}")
+            req.add_header("Authorization", f"token {self.token}")
             req.add_header("Accept", "application/json")
             if content_type:
                 req.add_header("Content-Type", content_type)
@@ -220,9 +214,36 @@ class Api:
             print(f"uploaded {name} ({len(data)} bytes)")
             return
 
-    def download(self, url: str, out: Path) -> None:
-        _, data = self.request("GET", url, basic=True)
-        out.write_bytes(data)
+    def download_public(self, url: str, out: Path, retries: int = 3) -> tuple[int, str]:
+        """Downloads a public file into `out` (new) as anyone would: without the token, no
+        redirect followed, from this server only. Returns its size and sha256."""
+        if not url.startswith(self.server + "/"):
+            raise ApiError("refusing to download from another server")
+        path = urllib.parse.urlsplit(url).path
+        for attempt in range(1, retries + 1):
+            try:
+                digest, size = hashlib.sha256(), 0
+                with OPENER.open(urllib.request.Request(url, method="GET"), timeout=300) as resp, \
+                        open(out, "wb") as f:
+                    while chunk := resp.read(1 << 20):
+                        digest.update(chunk)
+                        f.write(chunk)
+                        size += len(chunk)
+                return size, digest.hexdigest()
+            except urllib.error.HTTPError as err:
+                err.close()
+                if err.code >= 500 and attempt < retries:
+                    print(f"release: GET {path}: {err.code}, again in {10 * attempt} s", file=sys.stderr)
+                    time.sleep(10 * attempt)
+                    continue
+                raise ApiError(f"GET {path}: {err.code}") from None
+            except (urllib.error.URLError, TimeoutError, ConnectionError) as err:
+                if attempt < retries:
+                    print(f"release: GET: no connection ({type(err).__name__}), again in {10 * attempt} s", file=sys.stderr)
+                    time.sleep(10 * attempt)
+                    continue
+                raise ApiError(f"GET {path}: no connection ({type(err).__name__})") from None
+        raise AssertionError("unreachable")
 
 
 # --- the steps -------------------------------------------------------------------------
@@ -494,11 +515,10 @@ def check_published(api: Api, published: dict, built: dict[str, list], folder: P
         die("the published release does not hold exactly the built assets")
     folder.mkdir(parents=True, exist_ok=False)
     for asset in assets:
-        path = folder / asset["name"]
-        api.download(asset["browser_download_url"], path)
-        size, digest = built[asset["name"]]
-        if path.stat().st_size != size or sha256(path) != digest:
-            die(f"{asset['name']}: the published file is not the one its build checked")
+        got = api.download_public(asset["browser_download_url"], folder / asset["name"])
+        if got != tuple(built[asset["name"]]):
+            die(f"{asset['name']}: the published file is not the one its build checked (rerun the whole"
+                " workflow: it builds and uploads again; rerunning only this job publishes the same file)")
     print(f"downloaded the {len(assets)} published assets: each is the file its build checked")
 
 
@@ -525,42 +545,44 @@ def finalize(args: argparse.Namespace) -> None:
         die("a release is never published for a rehearsal's tag")
     if api.tag_commit(tag) != args.sha:
         die(f"the tag {tag} does not point at the commit this run built")
-    api.json("PATCH", f"/releases/{args.release_id}", {"draft": False, "prerelease": args.prerelease == "true"})
     try:
+        api.json("PATCH", f"/releases/{args.release_id}", {"draft": False, "prerelease": args.prerelease == "true"})
         published = api.json("GET", f"/releases/tags/{urllib.parse.quote(tag, safe='')}")
         if published.get("id") != args.release_id or published.get("draft"):
             die("the release did not come out as published")
         check_published(api, published, built, Path(args.out) / "published")
     except (Exception, SystemExit):
-        # Anything wrong with what is public: back to a draft, so nobody downloads it; a
-        # rerun of the publish job checks and publishes again.
-        api.json("PATCH", f"/releases/{args.release_id}", {"draft": True})
-        print("release: the release is a draft again", file=sys.stderr)
+        # Anything wrong (even a publish whose answer was lost): back to a draft, so nobody
+        # downloads it. A rerun of the whole workflow takes the draft up again.
+        try:
+            api.json("PATCH", f"/releases/{args.release_id}", {"draft": True})
+            print("release: the release is a draft again", file=sys.stderr)
+        except Exception as err:  # noqa: BLE001 - the first error is the one to raise
+            print(f"release: CRITICAL: release {args.release_id} could not be made a draft again ({err});"
+                  " hide it by hand", file=sys.stderr)
         raise
     print(f"published {release['name']}: {published.get('html_url', '')}")
 
 
-def pick_machine(runners: list[dict], label: str) -> bool:
-    """Whether a runner with `label` is online (idle or busy)."""
-    return any(r.get("status") in ("idle", "active") and label in (r.get("labels") or []) for r in runners)
+def seen_recently(seen: str, max_age: int, now: float) -> bool:
+    """Whether the fast runner's last contact (unix seconds) is at most `max_age` old."""
+    if not re.fullmatch(r"[0-9]{1,12}", seen or ""):
+        return False
+    age = now - int(seen)
+    return -60 <= age <= max_age
 
 
 def machine(args: argparse.Namespace) -> None:
-    """Where the builds run: on the fast machine (labels *-fast) when a runner of it is
-    online, else on the always-on one (*-heavy). `--choose` fast or heavy overrides."""
+    """Where the builds run: on the fast machine (labels *-fast) when its runner was in
+    touch with Forgejo within --max-age seconds, else on the always-on one (*-heavy).
+    The job's token may not list runners (Forgejo: the owner only), so a timer on the
+    Forgejo server writes the fast runner's last contact into the repository variable
+    FAST_RUNNER_SEEN, passed here as --seen. `--choose` fast or heavy overrides."""
     choice = args.choose
     if choice == "auto":
-        choice = "heavy"
-        try:
-            api = Api()
-            _, data = api.request("GET", f"{api.repo}/actions/runners?limit=50")
-            if pick_machine(json.loads(data), args.probe_label):
-                choice = "fast"
-            else:
-                print("no fast runner is online: the builds go to the always-on runner")
-        except (ApiError, ValueError) as err:
-            print(f"release: could not ask which runners are online ({err}); the builds go to the always-on runner",
-                  file=sys.stderr)
+        choice = "fast" if seen_recently(args.seen, args.max_age, time.time()) else "heavy"
+        if choice == "heavy":
+            print("the fast runner was not in touch lately: the builds go to the always-on runner")
     output(machine=choice)
 
 
@@ -659,7 +681,7 @@ def take_from(home: Path, uid: int, src: Path, dst: Path, program: bool) -> None
             print(f"took a file of {copy_file(fd, name, dst, 0o755 if program else 0o644)} bytes")
         else:
             die("take: the source is no plain file or folder")
-    except SystemExit:
+    except BaseException:
         # Nothing half-copied stays behind.
         if os.path.isdir(dst) and not os.path.islink(dst):
             shutil.rmtree(dst)
@@ -701,7 +723,8 @@ def main() -> None:
     p.add_argument("--out", required=True)
     p = sub.add_parser("machine")
     p.add_argument("--choose", choices=("auto", "fast", "heavy"), default="auto")
-    p.add_argument("--probe-label", default="ubuntu-22.04-fast")
+    p.add_argument("--seen", default="")
+    p.add_argument("--max-age", type=int, default=180)
     p = sub.add_parser("take")
     p.add_argument("--user", required=True)
     p.add_argument("--exec", action="store_true", help="the file is a program (0755)")
