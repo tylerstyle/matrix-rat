@@ -1496,14 +1496,11 @@ impl Timelines {
                     let remaining = deadline.saturating_duration_since(Instant::now());
                     let outcome = match rt::timeout(remaining, client.send(req)).await {
                         Ok(Ok(resp)) => Ok(resp.event_id.to_string()),
-                        Ok(Err(err)) if is_timestamp_unrecognized(&err) => {
+                        Ok(Err(err)) if is_timestamp_unsupported_http(&err) => {
                             event_by_timestamp_messages_fallback(&room, ts_ms, deadline).await
                         }
                         Ok(Err(err))
-                            if matches!(err.client_api_error_kind(), Some(ErrorKind::NotFound))
-                                || err.as_client_api_error().is_some_and(|api| {
-                                    api.status_code.as_u16() == 404 && api.error_kind().is_none()
-                                }) =>
+                            if matches!(err.client_api_error_kind(), Some(ErrorKind::NotFound)) =>
                         {
                             Err(super::DateJumpError::NotFound)
                         }
@@ -2469,13 +2466,20 @@ const DATE_LOOKUP_TIMEOUT: Duration = Duration::from_secs(15);
 const DATE_FALLBACK_PAGE_LIMIT: u32 = 100;
 const MAX_DATE_FALLBACK_PAGES: usize = 30;
 
-fn is_timestamp_unrecognized(err: &matrix_sdk::HttpError) -> bool {
-    use matrix_sdk::ruma::api::error::ErrorKind;
+fn is_timestamp_unsupported_http(err: &matrix_sdk::HttpError) -> bool {
+    use matrix_sdk::ruma::api::error::{ErrorKind, FromHttpResponseError};
+    if let matrix_sdk::HttpError::Cached(inner) = err {
+        return is_timestamp_unsupported_http(inner);
+    }
     matches!(err.client_api_error_kind(), Some(ErrorKind::Unrecognized))
         || err.as_client_api_error().is_some_and(|api| {
-            matches!(api.status_code.as_u16(), 404 | 405)
-                && api.error_kind() == Some(&ErrorKind::Unrecognized)
+            matches!(api.status_code.as_u16(), 404 | 405) && api.error_kind().is_none()
         })
+        || matches!(
+            err,
+            matrix_sdk::HttpError::Api(boxed)
+                if matches!(boxed.as_ref(), FromHttpResponseError::Deserialization(_))
+        )
 }
 
 fn date_event_info(raw_json: &str) -> Option<(String, u64, bool)> {
@@ -2494,14 +2498,61 @@ fn date_event_info(raw_json: &str) -> Option<(String, u64, bool)> {
     Some((event_id, ts, is_message_like))
 }
 
+struct DateFallbackScan {
+    ts_ms: u64,
+    best_msg: Option<(u64, String)>,
+    best_any: Option<(u64, String)>,
+}
+
+impl DateFallbackScan {
+    fn new(ts_ms: u64) -> Self {
+        Self {
+            ts_ms,
+            best_msg: None,
+            best_any: None,
+        }
+    }
+
+    fn record(slot: &mut Option<(u64, String)>, ev_ts: u64, event_id: String) {
+        if slot.as_ref().is_none_or(|(prev_ts, _)| ev_ts <= *prev_ts) {
+            *slot = Some((ev_ts, event_id));
+        }
+    }
+
+    /// Scans every event on one backward `/messages` page, tolerating out-of-order
+    /// federated timestamps. Returns `true` only when a non-empty timestamped page had
+    /// zero events with `origin_server_ts >= ts_ms`.
+    fn scan_page<'a>(&mut self, raw_events: impl IntoIterator<Item = &'a str>) -> bool {
+        let mut saw_timestamp = false;
+        let mut saw_ge_ts = false;
+        for raw_json in raw_events {
+            let Some((event_id, ev_ts, is_message_like)) = date_event_info(raw_json) else {
+                continue;
+            };
+            saw_timestamp = true;
+            if ev_ts >= self.ts_ms {
+                saw_ge_ts = true;
+                if is_message_like {
+                    Self::record(&mut self.best_msg, ev_ts, event_id.clone());
+                }
+                Self::record(&mut self.best_any, ev_ts, event_id);
+            }
+        }
+        saw_timestamp && !saw_ge_ts
+    }
+
+    fn finish(self) -> Option<String> {
+        self.best_msg.or(self.best_any).map(|(_, id)| id)
+    }
+}
+
 async fn event_by_timestamp_messages_fallback(
     room: &Room,
     ts_ms: u64,
     deadline: Instant,
 ) -> std::result::Result<String, super::DateJumpError> {
     let mut from: Option<String> = None;
-    let mut best_msg: Option<String> = None;
-    let mut best_any: Option<String> = None;
+    let mut scan = DateFallbackScan::new(ts_ms);
 
     for _page in 0..MAX_DATE_FALLBACK_PAGES {
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -2534,28 +2585,9 @@ async fn event_by_timestamp_messages_fallback(
             }
         };
 
-        let mut crossed = false;
-        for event in &resp.chunk {
-            let Some((event_id, ev_ts, is_message_like)) =
-                date_event_info(event.raw().json().get())
-            else {
-                continue;
-            };
-            if ev_ts >= ts_ms {
-                if is_message_like {
-                    best_msg = Some(event_id.clone());
-                }
-                best_any = Some(event_id);
-            } else {
-                crossed = true;
-                break;
-            }
-        }
-        if crossed {
-            return best_msg.or(best_any).ok_or(super::DateJumpError::NotFound);
-        }
-        if resp.chunk.is_empty() || resp.end.is_none() || resp.end == from {
-            return best_msg.or(best_any).ok_or(super::DateJumpError::NotFound);
+        let all_older = scan.scan_page(resp.chunk.iter().map(|event| event.raw().json().get()));
+        if all_older || resp.chunk.is_empty() || resp.end.is_none() || resp.end == from {
+            return scan.finish().ok_or(super::DateJumpError::NotFound);
         }
         from = resp.end;
     }
@@ -6803,6 +6835,133 @@ mod tests {
         );
     }
 
+    #[test]
+    fn is_timestamp_unsupported_http_classifies_http_errors() {
+        use super::is_timestamp_unsupported_http;
+        use matrix_sdk::HttpError;
+        use matrix_sdk::reqwest::StatusCode;
+        use matrix_sdk::ruma::api::error::{
+            ErrorBody, ErrorKind, FromHttpResponseError, StandardErrorBody,
+        };
+
+        let unrecognized = HttpError::from(FromHttpResponseError::Server(
+            matrix_sdk::RumaApiError::MatrixError(matrix_sdk::ruma::api::error::Error::new(
+                StatusCode::NOT_FOUND,
+                ErrorBody::Standard(StandardErrorBody::new(
+                    ErrorKind::Unrecognized,
+                    "unrecognized".to_owned(),
+                )),
+            )),
+        ));
+        assert!(is_timestamp_unsupported_http(&unrecognized));
+
+        let bare_404 = HttpError::from(FromHttpResponseError::Server(
+            matrix_sdk::RumaApiError::MatrixError(matrix_sdk::ruma::api::error::Error::new(
+                StatusCode::NOT_FOUND,
+                ErrorBody::Json(serde_json::json!({})),
+            )),
+        ));
+        assert!(is_timestamp_unsupported_http(&bare_404));
+
+        let bare_405 = HttpError::from(FromHttpResponseError::Server(
+            matrix_sdk::RumaApiError::MatrixError(matrix_sdk::ruma::api::error::Error::new(
+                StatusCode::METHOD_NOT_ALLOWED,
+                ErrorBody::Json(serde_json::json!({})),
+            )),
+        ));
+        assert!(is_timestamp_unsupported_http(&bare_405));
+
+        let html_404 = HttpError::from(FromHttpResponseError::Server(
+            matrix_sdk::RumaApiError::MatrixError(matrix_sdk::ruma::api::error::Error::new(
+                StatusCode::NOT_FOUND,
+                ErrorBody::NotJson {
+                    bytes: b"<html>404</html>".as_slice().into(),
+                    deserialization_error: std::sync::Arc::new(
+                        serde_json::from_str::<serde_json::Value>("<html>").unwrap_err(),
+                    ),
+                },
+            )),
+        ));
+        assert!(is_timestamp_unsupported_http(&html_404));
+
+        let deser = HttpError::from(
+            FromHttpResponseError::<matrix_sdk::RumaApiError>::Deserialization(
+                serde_json::from_str::<serde_json::Value>("<html>")
+                    .unwrap_err()
+                    .into(),
+            ),
+        );
+        assert!(is_timestamp_unsupported_http(&deser));
+
+        let not_found = HttpError::from(FromHttpResponseError::Server(
+            matrix_sdk::RumaApiError::MatrixError(matrix_sdk::ruma::api::error::Error::new(
+                StatusCode::NOT_FOUND,
+                ErrorBody::Standard(StandardErrorBody::new(
+                    ErrorKind::NotFound,
+                    "not found".to_owned(),
+                )),
+            )),
+        ));
+        assert!(!is_timestamp_unsupported_http(&not_found));
+
+        let forbidden = HttpError::from(FromHttpResponseError::Server(
+            matrix_sdk::RumaApiError::MatrixError(matrix_sdk::ruma::api::error::Error::new(
+                StatusCode::FORBIDDEN,
+                ErrorBody::Standard(StandardErrorBody::new(
+                    ErrorKind::Forbidden,
+                    "forbidden".to_owned(),
+                )),
+            )),
+        ));
+        assert!(!is_timestamp_unsupported_http(&forbidden));
+    }
+
+    #[test]
+    fn date_fallback_scan_handles_out_of_order_timestamps_whole_older_page_and_future_date() {
+        use super::DateFallbackScan;
+
+        let ev = |id: &str, ty: &str, ts: u64| {
+            serde_json::json!({
+                "event_id": id,
+                "type": ty,
+                "origin_server_ts": ts,
+            })
+            .to_string()
+        };
+
+        // Out-of-order federated timestamps: a skewed older event (1000) before valid >= 1500
+        // events on the same page must not abort scanning that page; earliest >= ts_ms wins,
+        // ties prefer the later-scanned (earlier in timeline) event, and message-like wins over state.
+        let mut scan = DateFallbackScan::new(1500);
+        let page1 = [
+            ev("$skewed_old:remote", "m.room.message", 1000),
+            ev("$newer:local", "m.room.message", 2500),
+            ev("$tie_later_in_tl:local", "m.room.message", 2000),
+            ev("$tie_earlier_in_tl:local", "m.room.message", 2000),
+            ev("$state_earlier:local", "m.room.name", 1900),
+        ];
+        assert!(!scan.scan_page(page1.iter().map(String::as_str)));
+
+        // A whole page strictly older than ts_ms stops paging cleanly.
+        let page2 = [
+            ev("$old_a:local", "m.room.message", 1499),
+            ev("$old_b:local", "m.room.message", 1200),
+        ];
+        assert!(scan.scan_page(page2.iter().map(String::as_str)));
+        assert_eq!(scan.finish().as_deref(), Some("$tie_earlier_in_tl:local"));
+
+        // Future date: first page has only older events -> stops immediately with None (NotFound).
+        let mut future_scan = DateFallbackScan::new(999_999);
+        assert!(
+            future_scan.scan_page(
+                [ev("$latest:local", "m.room.message", 5000)]
+                    .iter()
+                    .map(String::as_str)
+            )
+        );
+        assert_eq!(future_scan.finish(), None);
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn event_by_timestamp_maps_ok_not_found_and_failures_over_http() {
         use crate::matrix::left::LeftRooms;
@@ -6815,7 +6974,18 @@ mod tests {
             Box::new(|request| {
                 if request.method == "GET" && request.path.contains("/messages") {
                     return Some(fake::Reply::Json(
-                        serde_json::json!({ "start": "s0", "chunk": [] }).to_string(),
+                        serde_json::json!({
+                            "start": "s0",
+                            "end": serde_json::Value::Null,
+                            "chunk": [{
+                                "event_id": "$fallback:localhost",
+                                "type": "m.room.message",
+                                "sender": "@alice:localhost",
+                                "origin_server_ts": 5000,
+                                "content": {}
+                            }]
+                        })
+                        .to_string(),
                     ));
                 }
                 if request.method != "GET" || !request.path.contains("/timestamp_to_event") {
@@ -6847,6 +7017,21 @@ mod tests {
                             .to_string(),
                     ));
                 }
+                if request.query.contains("ts=4050") {
+                    return Some(fake::Reply::Status(
+                        405,
+                        "<html>405 Not Allowed</html>".to_owned(),
+                    ));
+                }
+                if request.query.contains("ts=4060") {
+                    return Some(fake::Reply::Status(
+                        404,
+                        "<html>404 Not Found</html>".to_owned(),
+                    ));
+                }
+                if request.query.contains("ts=4070") {
+                    return Some(fake::Reply::Json("<html>200 Proxy Error</html>".to_owned()));
+                }
                 Some(fake::Reply::Status(
                     403,
                     serde_json::json!({ "errcode": "M_FORBIDDEN", "error": "forbidden" })
@@ -6862,9 +7047,12 @@ mod tests {
         let cases = [
             (1u64, 1000u64, Ok("$found:localhost".to_owned())),
             (2, 2000, Err(DateJumpError::NotFound)),
-            (3, 3000, Err(DateJumpError::NotFound)),
-            (4, 4000, Err(DateJumpError::NotFound)),
-            (5, 5000, Err(DateJumpError::Failed)),
+            (3, 3000, Ok("$fallback:localhost".to_owned())),
+            (4, 4000, Ok("$fallback:localhost".to_owned())),
+            (5, 4050, Ok("$fallback:localhost".to_owned())),
+            (6, 4060, Ok("$fallback:localhost".to_owned())),
+            (7, 4070, Ok("$fallback:localhost".to_owned())),
+            (8, 5000, Err(DateJumpError::Failed)),
         ];
         for (req, ts_ms, expected) in cases {
             timelines

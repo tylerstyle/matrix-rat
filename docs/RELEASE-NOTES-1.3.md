@@ -13,6 +13,11 @@ toggle, and store sizes in Doctor.
 - **Nothing changes in your profile.** 1.3.0 reads and writes the profile as 1.2.0 did;
   going back to 1.2.x with the same profile works (browser-only settings added in 1.3.0,
   such as `phone_enter` and `text_size`, are ignored or noted once on older versions).
+- **Two new default shortcuts (`Alt-P` and `V`).** `Alt-P` (`last_room`, Previous room)
+  works everywhere and `V` (`open_call`, Open call) works in the timeline: if your 1.2
+  `config.toml` `[keys]` section already binds either key, your binding wins (with a
+  startup warning) and you can bind `last_room` / `open_call` under `[keys]` or invoke
+  them via the Command Palette (`Ctrl-P`).
 - **For packagers: `Cargo.lock` has no git sources anymore.**
   - `ratzilla` (commit `2f6f7ef`) is now vendored under `web/vendor/ratzilla/` with
     `PATCHES.md` and both `LICENSE-MIT` and `LICENSE-APACHE`. `default.nix` drops
@@ -59,7 +64,8 @@ toggle, and store sizes in Doctor.
   through `matrix-sdk-ui::image_packs` (keeping the `im.ponies.*` fallback and all size,
   length, and sanitisation limits), with a **"Use this pack in all rooms"** toggle on
   stable packs in Room info, the Sticker Picker, and the Emoji Picker.
-- **Doctor store sizes.** In-app Doctor (`F2` / `Ctrl-P`) shows SQLite/IndexedDB store
+- **Doctor store sizes.** In-app Doctor (Command Palette `Ctrl-P` → `"What the app found here"`;
+  no default shortcut) shows SQLite/IndexedDB store
   sizes, browser `navigator.storage.estimate()`, and asynchronous media cache metrics
   (displaying `"measuring…"` until measurement finishes).
 - **Enter on phones & Text size.** **Settings → Enter on phones** (`new line` by default,

@@ -1,7 +1,7 @@
 # M30 Review — Space Management
 
 - **Branch / Worktree:** `spaces` (`.claude/worktrees/spaces`, `git diff main...spaces`: 3 commits `215ea84`, `4e9dd8c`, `fdff607`; 25 files, `+3643/-130`)
-- **Review Scope:** Static code & diff review only (no `cargo build` or `cargo test` run here; `hpfury` reported 854 unit tests green on the branch).
+- **Review Scope:** Static code & diff review only (no `cargo build` or `cargo test` run here; the build host reported 854 unit tests green on the branch).
 - **Verdict:** **Changes requested (targeted fixes, no architectural issues).** The core state design, raw empty-content `m.space.child` removal, real-ID state keys, `Debug`/`describe()` privacy discipline, and demo integration are solid. There are eight functional/edge-case issues worth addressing plus a few minor polish notes, and both pre-existing bugs flagged by the helper are confirmed.
 
 ---
@@ -85,7 +85,7 @@
 
 ## Re-check (`e7f086b..HEAD`, 10 commits: `dc179ba..0faa468`)
 
-**Verdict: Changes requested (one remaining gap in Finding #6 / `1f40100`).** Review only; no builds or tests run (`hpfury` reported 871 unit tests green). Findings #1–#5, #7, #8, existing-code bug #1 (`0e58d20` / `0faa468`), and all five minor notes (`a4add57`) are cleanly closed, and the `#[cfg(test)]` loopback `fake::Server` (`src/matrix/spaces.rs` `mod fake`) is sound. In `1f40100`, `Space`, `Left`, `Right`, and `Delete` are fixed, but `KeyCode::Enter` (plus `Alt-B` on `KnockRequest` and `Up`/`PageUp` from `selected == 0`) still miss `blind` guards.
+**Verdict: Changes requested (one remaining gap in Finding #6 / `1f40100`).** Review only; no builds or tests run (the build host reported 871 unit tests green). Findings #1–#5, #7, #8, existing-code bug #1 (`0e58d20` / `0faa468`), and all five minor notes (`a4add57`) are cleanly closed, and the `#[cfg(test)]` loopback `fake::Server` (`src/matrix/spaces.rs` `mod fake`) is sound. In `1f40100`, `Space`, `Left`, `Right`, and `Delete` are fixed, but `KeyCode::Enter` (plus `Alt-B` on `KnockRequest` and `Up`/`PageUp` from `selected == 0`) still miss `blind` guards.
 
 ### Findings & Notes Verification
 
@@ -117,7 +117,7 @@
 
 ### Follow-up (`d5634bc`)
 
-**Verdict: M30 ok — all remaining gaps in Finding #6 (`1f40100`) are closed.** Review only; no builds run (`hpfury`: 871 unit tests green).
+**Verdict: M30 ok — all remaining gaps in Finding #6 (`1f40100`) are closed.** Review only; no builds run (the build host: 871 unit tests green).
 
 - [`src/app/rooms.rs:1201-1206`](../../src/app/rooms.rs#L1201-L1206): `KeyCode::Enter if !blind` leaves `Enter` ignored when `typing_blind()` is true (`LineEdit::handle_key` returns `EditOutcome::Ignored`).
 - [`src/app/rooms.rs:1226-1232`](../../src/app/rooms.rs#L1226-L1232): `KeyCode::Char('b') if mods == KeyModifiers::ALT && !blind && ...` routes `Alt-B` to `LineEdit::word_left()` while `typing_blind()`.

@@ -1,12 +1,13 @@
 //! The service worker (`sw.js`, docs/WEB-PHASE-2.md §5): registered once the app has
-//! started, and the top bar's update prompt fed from it ([`crate::update`]).
+//! started, and the update prompt in the status line (and `#bar` while stopped) fed from
+//! it ([`crate::update`]).
 //!
 //! A page the worker controls runs the build in the worker's cache. When the browser
 //! finds a new build (at a page load, and here once an hour while the page is visible),
-//! its worker installs and waits; the bar offers it. Reload tells it to take over
-//! ("activate"), and `controllerchange` loads the page again, unless something is being
-//! sent: then both wait until sending is done (the shell says so after each piece of
-//! work, [`sending`]).
+//! its worker installs and waits; the status line (and `#bar` while stopped) offers it.
+//! Reload tells it to take over ("activate"), and `controllerchange` loads the page again,
+//! unless something is being sent: then both wait until sending is done (the shell says so
+//! after each piece of work, [`sending`]).
 
 use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -34,7 +35,7 @@ thread_local! {
     static LAST_ASKED: Cell<Option<f64>> = const { Cell::new(None) };
     /// What is known about an update.
     static UPDATE: RefCell<Update> = RefCell::new(Update::default());
-    /// What the bar says now.
+    /// What the update prompt in the status line (and `#bar` while stopped) says now.
     static SHOWN: Cell<Prompt> = const { Cell::new(Prompt::Nothing) };
     /// The page's registration, once registered (`notify_dom` sends `showNotification`
     /// through it).
@@ -156,10 +157,10 @@ pub(crate) fn sending(sending: bool) {
 }
 
 /// The app stopped (a panic, or it quit): no piece of work will say that sending is
-/// over, so the bar must not wait for it, and Reload activates at once (it never reloads
+/// over, so `#bar` must not wait for it, and Reload activates at once (it never reloads
 /// by itself here: a build that panics at every start would loop). If the start panicked
 /// before the worker was registered, it is registered now, so that a build that mends it
-/// is still offered in the bar. Never panics itself: a state that is borrowed is left as
+/// is still offered in `#bar`. Never panics itself: a state that is borrowed is left as
 /// it is.
 pub(crate) fn on_stopped() {
     let prompt = UPDATE.with(|update| {
@@ -337,7 +338,7 @@ fn follow(registration: &ServiceWorkerRegistration) {
     });
 }
 
-/// A new build waits: the bar offers it.
+/// A new build waits: the status line (and `#bar` while stopped) offers it.
 fn look(registration: &ServiceWorkerRegistration) {
     if registration.waiting().is_some() {
         act(Update::waiting);
@@ -413,7 +414,7 @@ fn act(change: impl FnOnce(&mut Update) -> Step) {
     }
 }
 
-/// The bar's prompt: its words and the Reload button's (as text only).
+/// Updates `#bar` (for when stopped) and notifies the running shell's status-line listener.
 fn show(prompt: Prompt) {
     dom::set_text("bar-update-text", prompt.text());
     dom::set_text("bar-reload", prompt.button().unwrap_or_default());

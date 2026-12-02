@@ -102,8 +102,8 @@ There are **four `[MEDIUM]`** issues and **seven `[LOW]`** issues / gaps worth f
 
 ## Verification
 
-- Checked `git -C /home/tylerstyle/git/matrix-rat status --short` (no tracked source edits in main checkout) at `4f23c15`.
-- Ran `cargo test --quiet --manifest-path /home/tylerstyle/git/matrix-rat/Cargo.toml`:
+- Checked `git -C <repo> status --short` (no tracked source edits in main checkout) at `4f23c15`.
+- Ran `cargo test --quiet --manifest-path Cargo.toml`:
   - `389 passed; 0 failed; 16 ignored; 0 measured; 0 filtered out` (the 16 ignored tests are server-backed integration tests).
 
 ---

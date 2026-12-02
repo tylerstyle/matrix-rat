@@ -124,7 +124,7 @@
 
 ## Verification
 
-- Ran `./scripts/check.sh` on `/home/tylerstyle/git/matrix-rat` (`f01055b`, clean tree):
+- Ran `./scripts/check.sh` on `<repo>` (`f01055b`, clean tree):
   - `cargo fmt --check`: passed
   - `cargo clippy --all-targets -- -D warnings`: passed
   - `cargo test`: `427 passed; 0 failed; 18 ignored; 0 measured; 0 filtered out`

@@ -130,7 +130,7 @@ However, there are several high-severity issues to fix before release: an input-
 
 ## Verification
 
-- Ran `./scripts/check.sh` on `/home/tylerstyle/git/matrix-rat` (`HEAD` `17060ca`, which includes `610d4fe` with no local source changes): passed (`cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`: `288 passed; 0 failed; 14 ignored; finished in 4.85s`, `cargo build`). Note the 14 server-backed integration tests (including `matrix::manage::tests::a_room_from_creation_to_forgetting`) are `#[ignore]` offline.
+- Ran `./scripts/check.sh` on `<repo>` (`HEAD` `17060ca`, which includes `610d4fe` with no local source changes): passed (`cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`: `288 passed; 0 failed; 14 ignored; finished in 4.85s`, `cargo build`). Note the 14 server-backed integration tests (including `matrix::manage::tests::a_room_from_creation_to_forgetting`) are `#[ignore]` offline.
 
 ---
 

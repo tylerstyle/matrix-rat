@@ -1142,6 +1142,50 @@ impl ImageStore {
         self.emote_rev += 1;
     }
 
+    /// Releases cached inline browser bitmaps when leaving a room, keeping learned
+    /// dimensions, avatars, emotes, and any open viewer bitmap intact.
+    pub fn release_inline_bitmaps(&mut self) {
+        let mut dropped_pending_keys = std::collections::HashSet::new();
+        let mut dropped_ids = std::collections::HashSet::new();
+        self.pending_decodes.retain(|&id, pending| {
+            if !pending.full {
+                dropped_pending_keys.insert(pending.key.clone());
+                dropped_ids.insert(id);
+                self.released_bitmaps.push(id);
+                self.picture_retries.remove(&id);
+                false
+            } else {
+                true
+            }
+        });
+        if !dropped_ids.is_empty() {
+            self.bitmap_requests.retain(|req| {
+                !matches!(
+                    req,
+                    OsRequest::DecodeImage { id, .. } | OsRequest::SampleBitmapRgba { id, .. }
+                        if dropped_ids.contains(id)
+                )
+            });
+        }
+        self.entries.retain(|key, entry| {
+            if let State::Ready {
+                bitmap_id: Some(id),
+                encoded,
+                ..
+            } = &mut entry.state
+            {
+                let id = *id;
+                Self::discard(&mut self.garbage, encoded.take());
+                self.released_bitmaps.push(id);
+                self.picture_retries.remove(&id);
+                false
+            } else {
+                !(matches!(entry.state, State::Loading { .. })
+                    && dropped_pending_keys.contains(key))
+            }
+        });
+    }
+
     // ----- room pictures -------------------------------------------------------------
 
     fn queue_avatar_if_needed(&mut self, url: &str) -> bool {
@@ -2167,6 +2211,16 @@ impl ImageStore {
                             id,
                             max: browser_bitmap_target(true),
                         });
+                    }
+                    if matches!(
+                        self.entries.get(&pending.key),
+                        Some(Entry {
+                            state: State::Failed(_),
+                            ..
+                        })
+                    ) {
+                        self.entries.remove(&pending.key);
+                        self.layout_rev += 1;
                     }
                     true
                 }
@@ -4488,5 +4542,172 @@ mod tests {
         let rel_dbg = format!("{req_rel:?}");
         assert!(rel_dbg.contains("ReleaseImages"), "{rel_dbg}");
         assert!(rel_dbg.contains("count: 2"), "{rel_dbg}");
+    }
+
+    #[test]
+    fn viewer_decode_ok_clears_inline_failed_entry_and_bumps_layout_rev() {
+        let mut store = ImageStore::new(Graphics::halfblocks());
+        store.set_platform(Platform::Browser);
+        store.set_browser_metrics(9.0, 18.0, 2.0, (800.0, 600.0));
+
+        let info = remote_image("mxc://example.org/retry-inline", Some((800, 600)));
+        store.begin_frame();
+        store.request(&info);
+        let _ = store.take_requests();
+        store.on_image_bytes(
+            &info.key,
+            false,
+            vec![1, 2],
+            "image/png",
+            (800, 600),
+            (400, 300),
+        );
+        let reqs = store.take_os_requests();
+        let [OsRequest::DecodeImage { id: inline_id, .. }] = reqs.as_slice() else {
+            panic!("expected inline DecodeImage");
+        };
+        let inline_id = *inline_id;
+        assert!(store.on_browser_image_decoded(inline_id, Err("decode failed".into())));
+        assert!(matches!(
+            store.entries.get(&info.key),
+            Some(Entry {
+                state: State::Failed(_),
+                ..
+            })
+        ));
+
+        store.open_viewer(&info);
+        let _ = store.take_requests();
+        store.on_image_bytes(
+            &info.key,
+            true,
+            vec![1, 2, 3],
+            "image/png",
+            (800, 600),
+            (800, 600),
+        );
+        let reqs = store.take_os_requests();
+        let [OsRequest::DecodeImage { id: viewer_id, .. }] = reqs.as_slice() else {
+            panic!("expected viewer DecodeImage");
+        };
+        let viewer_id = *viewer_id;
+        let rev_before = store.layout_rev;
+        assert!(store.on_browser_image_decoded(viewer_id, Ok((800, 600))));
+        assert!(!store.entries.contains_key(&info.key));
+        assert_eq!(store.layout_rev, rev_before + 1);
+    }
+
+    #[test]
+    fn release_inline_bitmaps_preserves_learned_viewer_avatars_and_emotes() {
+        let mut store = ImageStore::new(Graphics::halfblocks());
+        store.set_platform(Platform::Browser);
+        store.set_browser_metrics(9.0, 18.0, 2.0, (800.0, 600.0));
+
+        // 1. Ready inline bitmap with learned dimensions.
+        let ready_info = remote_image("mxc://example.org/ready-inline", None);
+        store.begin_frame();
+        store.request(&ready_info);
+        let _ = store.take_requests();
+        store.on_image_bytes(
+            &ready_info.key,
+            false,
+            vec![1],
+            "image/png",
+            (640, 480),
+            (320, 240),
+        );
+        let reqs = store.take_os_requests();
+        let [OsRequest::DecodeImage { id: ready_id, .. }] = reqs.as_slice() else {
+            panic!("expected ready inline DecodeImage");
+        };
+        let ready_id = *ready_id;
+        assert!(store.on_browser_image_decoded(ready_id, Ok((320, 240))));
+        assert_eq!(store.learned.get(&ready_info.key), Some(&(640, 480)));
+
+        // 2. Pending (in-flight) inline decode.
+        let pending_info = remote_image("mxc://example.org/pending-inline", Some((200, 200)));
+        store.begin_frame();
+        store.request(&pending_info);
+        let _ = store.take_requests();
+        store.on_image_bytes(
+            &pending_info.key,
+            false,
+            vec![2],
+            "image/png",
+            (200, 200),
+            (200, 200),
+        );
+        let reqs = store.take_os_requests();
+        let [
+            OsRequest::DecodeImage {
+                id: pending_inline_id,
+                ..
+            },
+        ] = reqs.as_slice()
+        else {
+            panic!("expected pending inline DecodeImage");
+        };
+        let pending_inline_id = *pending_inline_id;
+
+        // 3. Ready viewer bitmap.
+        let viewer_info = remote_image("mxc://example.org/viewer", Some((1200, 900)));
+        store.open_viewer(&viewer_info);
+        let _ = store.take_requests();
+        store.on_image_bytes(
+            &viewer_info.key,
+            true,
+            vec![3],
+            "image/jpeg",
+            (1200, 900),
+            (800, 600),
+        );
+        let reqs = store.take_os_requests();
+        let [OsRequest::DecodeImage { id: viewer_id, .. }] = reqs.as_slice() else {
+            panic!("expected viewer DecodeImage");
+        };
+        let viewer_id = *viewer_id;
+        assert!(store.on_browser_image_decoded(viewer_id, Ok((800, 600))));
+
+        // 4. Avatar and emote entries remain intact.
+        store.request_avatar("mxc://example.org/av");
+        store.emotes.insert(
+            "mxc://example.org/em".to_owned(),
+            Small {
+                state: SmallState::Loading {
+                    since: Instant::now(),
+                },
+                used: store.frame,
+                failures: 0,
+            },
+        );
+        let _ = store.take_os_requests();
+
+        store.release_inline_bitmaps();
+
+        let mut released: Vec<u64> = store
+            .take_os_requests()
+            .into_iter()
+            .flat_map(|req| match req {
+                OsRequest::ReleaseImages(ids) => ids,
+                _ => Vec::new(),
+            })
+            .collect();
+        released.sort_unstable();
+        let mut expected = vec![ready_id, pending_inline_id];
+        expected.sort_unstable();
+        assert_eq!(released, expected);
+
+        assert!(!store.entries.contains_key(&ready_info.key));
+        assert!(!store.pending_decodes.contains_key(&pending_inline_id));
+        assert_eq!(store.learned.get(&ready_info.key), Some(&(640, 480)));
+        assert!(matches!(
+            store.viewer.as_ref().map(|v| &v.state),
+            Some(ViewerState::Ready {
+                bitmap_id: Some(id),
+                ..
+            }) if *id == viewer_id
+        ));
+        assert!(store.avatars.contains_key("mxc://example.org/av"));
+        assert!(store.emotes.contains_key("mxc://example.org/em"));
     }
 }

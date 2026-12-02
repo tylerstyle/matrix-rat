@@ -94,7 +94,7 @@ Draft persistence across clean quit (`Ctrl-Q`, `SIGINT`, `SIGTERM`, `SIGHUP`), `
 
 ## Re-check (`635ed60`)
 
-**Diff inspected:** `git diff ca3b85f..635ed60` on `drafts-edit` (11 files, `+439` / `-24`, checked cleanly in `/home/tylerstyle/git/matrix-rat/.claude/worktrees/agent-a43c2f5fda87dc4be`).
+**Diff inspected:** `git diff ca3b85f..635ed60` on `drafts-edit` (11 files, `+439` / `-24`, checked cleanly in `.claude/worktrees/agent-a43c2f5fda87dc4be`).
 
 ### Verdict: **M14 ok — Approved for merge.**
 

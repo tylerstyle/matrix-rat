@@ -825,6 +825,14 @@ impl Shell {
             .is_ok_and(|app| app.is_text_hit(col, row))
     }
 
+    /// Whether grid cell `(col, row)` sits on a `"Paste text"` button in a password or
+    /// recovery modal.
+    pub(crate) fn is_paste_text_hit(&self, col: u16, row: u16) -> bool {
+        self.app
+            .try_borrow()
+            .is_ok_and(|app| app.is_paste_text_hit(col, row))
+    }
+
     /// Whether the text target in focus holds exactly `text` (nothing is copied).
     pub(crate) fn active_text_matches(&self, text: &str) -> bool {
         self.app
@@ -1793,13 +1801,13 @@ impl Shell {
             self.viewer_open.set(viewer_open);
             dom::set_viewer_open(viewer_open);
         }
-        if (!viewer_open
-            || (active_viewer_id.is_some() && active_viewer_id != self.last_viewer_id.get()))
-            && let Ok(mut vz) = self.viewer_zoom.try_borrow_mut()
-        {
+        let mut last_viewer_id = self.last_viewer_id.get();
+        let reset_zoom =
+            pointer::sync_viewer_zoom_id(&mut last_viewer_id, viewer_open, active_viewer_id);
+        self.last_viewer_id.set(last_viewer_id);
+        if reset_zoom && let Ok(mut vz) = self.viewer_zoom.try_borrow_mut() {
             vz.reset();
         }
-        self.last_viewer_id.set(active_viewer_id);
         {
             let bitmaps = self.bitmaps.borrow();
             let theme_rev = app.theme_rev();

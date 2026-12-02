@@ -61,7 +61,7 @@ impl TextField {
             mode,
             presentation: Cell::new(FieldPresentation::Hidden),
             composing: Cell::new(false),
-            composition_guard: Cell::new(CompositionGuard::default()),
+            composition_guard: Cell::new(CompositionGuard::new(dom::is_desktop_safari())),
             pending_read: Cell::new(PendingCompositionRead::default()),
             last_target: Cell::new(None),
             active_kind: Cell::new(None),

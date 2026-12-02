@@ -11,9 +11,12 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use matrix_sdk::event_handler::{EventHandlerDropGuard, EventHandlerHandle};
+use matrix_sdk::notification_settings::{NotificationSettings, RoomNotificationMode};
+use matrix_sdk::ruma::events::Mentions;
+use matrix_sdk::ruma::events::rtc::notification::NotificationType;
 use matrix_sdk::ruma::events::{AnySyncMessageLikeEvent, AnySyncTimelineEvent};
 use matrix_sdk::ruma::serde::Raw;
-use matrix_sdk::ruma::{EventId, OwnedEventId, RoomId};
+use matrix_sdk::ruma::{EventId, OwnedEventId, RoomId, UserId};
 use matrix_sdk::{Client, Room, RoomState};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::watch;
@@ -27,6 +30,8 @@ use crate::time::{SystemTime, UNIX_EPOCH};
 
 /// Notifications older than this when they arrive are history catching up, not live rings.
 const FRESH: Duration = Duration::from_secs(120);
+/// Maximum allowed skew between `sender_ts` and `origin_server_ts` per MSC4075.
+const MAX_SENDER_TS_SKEW_MS: u64 = 20_000;
 const CALL_CMD_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// An incoming call ringing from `m.rtc.notification`.
@@ -74,6 +79,70 @@ fn drop_decline_watch(watch: Option<ActiveDeclineWatch>) {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RtcNotificationAction {
+    Ignore,
+    NormalNotice { highlight: bool },
+    Ring,
+}
+
+/// Checks whether an `m.rtc.notification` is still live under MSC4075 (`sender_ts +
+/// lifetime`, falling back to `origin_server_ts` beyond 20 s of skew, capped at `FRESH`).
+pub(super) fn rtc_notification_is_fresh(
+    sender_ts_ms: u64,
+    origin_server_ts_ms: u64,
+    lifetime: Duration,
+    now_ms: u64,
+) -> bool {
+    let start_ts = if sender_ts_ms.abs_diff(origin_server_ts_ms) > MAX_SENDER_TS_SKEW_MS {
+        origin_server_ts_ms
+    } else {
+        sender_ts_ms
+    };
+    let lifetime_ms = u64::try_from(lifetime.as_millis())
+        .unwrap_or(u64::MAX)
+        .min(FRESH.as_millis() as u64);
+    lifetime_ms > 0 && now_ms < start_ts.saturating_add(lifetime_ms)
+}
+
+/// Decides whether an incoming `m.rtc.notification` should ring, notify normally, or be
+/// ignored based on its type, room notification mode, DM status, and mentions.
+pub(super) fn classify_rtc_notification(
+    notification_type: &NotificationType,
+    is_direct: bool,
+    mentions: Option<&Mentions>,
+    own_user_id: &UserId,
+    room_mode: RoomNotificationMode,
+) -> RtcNotificationAction {
+    if room_mode == RoomNotificationMode::Mute {
+        return RtcNotificationAction::Ignore;
+    }
+    let mentioned = mentions.is_some_and(|m| m.room || m.user_ids.contains(own_user_id));
+    match notification_type {
+        NotificationType::Ring => {
+            if is_direct || mentioned {
+                RtcNotificationAction::Ring
+            } else {
+                RtcNotificationAction::Ignore
+            }
+        }
+        NotificationType::Notification => match room_mode {
+            RoomNotificationMode::AllMessages => RtcNotificationAction::NormalNotice {
+                highlight: mentioned,
+            },
+            RoomNotificationMode::MentionsAndKeywordsOnly => {
+                if mentioned {
+                    RtcNotificationAction::NormalNotice { highlight: true }
+                } else {
+                    RtcNotificationAction::Ignore
+                }
+            }
+            RoomNotificationMode::Mute => RtcNotificationAction::Ignore,
+        },
+        _ => RtcNotificationAction::Ignore,
+    }
+}
+
 /// Coordinates incoming call rings, cross-device decline tracking, and call links.
 pub(super) struct Calls {
     client: Client,
@@ -81,6 +150,7 @@ pub(super) struct Calls {
     ignored: watch::Receiver<IgnoredSet>,
     left: LeftRooms,
     caught_up: Arc<AtomicBool>,
+    notification_settings: NotificationSettings,
     active_decline: Arc<Mutex<Option<ActiveDeclineWatch>>>,
     tasks: rt::JoinSet<()>,
 }
@@ -92,6 +162,7 @@ impl Calls {
         ignored: watch::Receiver<IgnoredSet>,
         left: LeftRooms,
         caught_up_at_start: bool,
+        notification_settings: NotificationSettings,
     ) -> Self {
         Self {
             client,
@@ -99,6 +170,7 @@ impl Calls {
             ignored,
             left,
             caught_up: Arc::new(AtomicBool::new(caught_up_at_start)),
+            notification_settings,
             #[cfg_attr(
                 target_family = "wasm",
                 expect(
@@ -122,6 +194,7 @@ impl Calls {
         let ignored = self.ignored.clone();
         let left = self.left.clone();
         let caught_up = self.caught_up.clone();
+        let notification_settings = self.notification_settings.clone();
         let active_decline = self.active_decline.clone();
 
         self.client
@@ -131,6 +204,7 @@ impl Calls {
                 let ignored = ignored.clone();
                 let left = left.clone();
                 let caught_up = caught_up.clone();
+                let notification_settings = notification_settings.clone();
                 let active_decline = active_decline.clone();
                 async move {
                     if !caught_up.load(Ordering::Acquire) {
@@ -154,20 +228,46 @@ impl Calls {
                     let Some(orig) = notify.as_original() else {
                         return;
                     };
-                    if client.user_id() == Some(orig.sender.as_ref()) {
+                    let Some(own_user_id) = client.user_id().map(ToOwned::to_owned) else {
+                        return;
+                    };
+                    if own_user_id == orig.sender {
                         return;
                     }
                     if is_ignored_in(&ignored, &orig.sender) {
                         return;
                     }
-                    let sent = UNIX_EPOCH + Duration::from_millis(orig.origin_server_ts.0.into());
-                    let age = SystemTime::now().duration_since(sent).unwrap_or_default();
-                    if age > FRESH {
+                    let now_ms = u64::try_from(
+                        SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_millis(),
+                    )
+                    .unwrap_or(u64::MAX);
+                    if !rtc_notification_is_fresh(
+                        u64::from(orig.content.sender_ts.0),
+                        u64::from(orig.origin_server_ts.0),
+                        orig.content.lifetime,
+                        now_ms,
+                    ) {
+                        return;
+                    }
+                    let room_mode = super::manage::notification_mode(&notification_settings, &room)
+                        .await
+                        .unwrap_or(RoomNotificationMode::AllMessages);
+                    let is_direct = room.is_direct().await.unwrap_or(false);
+                    let action = classify_rtc_notification(
+                        &orig.content.notification_type,
+                        is_direct,
+                        orig.content.mentions.as_ref(),
+                        &own_user_id,
+                        room_mode,
+                    );
+                    if matches!(action, RtcNotificationAction::Ignore) {
                         return;
                     }
 
                     let room_id = room.room_id().to_string();
-                    let event_id = orig.event_id.to_string();
                     let room_name = match room.cached_display_name() {
                         Some(name) => name.to_string(),
                         None => room
@@ -178,61 +278,82 @@ impl Calls {
                     };
                     let caller = super::search::member_name(&room, &orig.sender).await;
 
-                    let (guard, mut declines) =
-                        room.subscribe_to_call_decline_events(&orig.event_id);
-                    let decline_events = events.clone();
-                    let decline_room_id = room_id.clone();
-                    let decline_event_id = event_id.clone();
-                    let decline_target = orig.event_id.clone();
-                    let decline_slot = active_decline.clone();
-                    let own_user_id = client.user_id().map(ToOwned::to_owned);
-                    let task = rt::spawn(async move {
-                        loop {
-                            match declines.recv().await {
-                                Ok(decliner) => {
-                                    // Only our own decline (e.g. from another device) stops
-                                    // this device's ring; another member declining in a group
-                                    // room must not dismiss our banner.
-                                    if own_user_id.as_deref() != Some(decliner.as_ref()) {
-                                        continue;
+                    match action {
+                        RtcNotificationAction::Ignore => {}
+                        RtcNotificationAction::NormalNotice { highlight } => {
+                            let _ = events.send(MatrixEvent::Notice(super::Notice {
+                                room_id,
+                                room: sanitize_line(&room_name),
+                                sender: sanitize_line(&caller),
+                                body: "Started a call".to_owned(),
+                                highlight,
+                                thread: None,
+                            }));
+                        }
+                        RtcNotificationAction::Ring => {
+                            let event_id = orig.event_id.to_string();
+                            let (guard, mut declines) =
+                                room.subscribe_to_call_decline_events(&orig.event_id);
+                            let decline_events = events.clone();
+                            let decline_room_id = room_id.clone();
+                            let decline_event_id = event_id.clone();
+                            let decline_target = orig.event_id.clone();
+                            let decline_slot = active_decline.clone();
+                            let task = rt::spawn(async move {
+                                loop {
+                                    match declines.recv().await {
+                                        Ok(decliner) => {
+                                            // Only our own decline (e.g. from another device) stops
+                                            // this device's ring; another member declining in a group
+                                            // room must not dismiss our banner.
+                                            if own_user_id != decliner {
+                                                continue;
+                                            }
+                                            let _ = decline_events.send(
+                                                MatrixEvent::CallStoppedRinging {
+                                                    room_id: decline_room_id,
+                                                    event_id: decline_event_id,
+                                                },
+                                            );
+                                            break;
+                                        }
+                                        Err(tokio::sync::broadcast::error::RecvError::Lagged(
+                                            _,
+                                        )) => {
+                                            continue;
+                                        }
+                                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                                            break;
+                                        }
                                     }
-                                    let _ = decline_events.send(MatrixEvent::CallStoppedRinging {
-                                        room_id: decline_room_id,
-                                        event_id: decline_event_id,
-                                    });
-                                    break;
                                 }
-                                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                                    continue;
+                                let finished = {
+                                    let mut slot = lock(&decline_slot);
+                                    if slot.as_ref().is_some_and(|w| w.event_id == decline_target) {
+                                        slot.take()
+                                    } else {
+                                        None
+                                    }
+                                };
+                                if let Some(watch) = finished {
+                                    drop(watch.guard);
                                 }
-                                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                            }
-                        }
-                        let finished = {
-                            let mut slot = lock(&decline_slot);
-                            if slot.as_ref().is_some_and(|w| w.event_id == decline_target) {
-                                slot.take()
-                            } else {
-                                None
-                            }
-                        };
-                        if let Some(watch) = finished {
-                            drop(watch.guard);
-                        }
-                    });
-                    let previous = lock(&active_decline).replace(ActiveDeclineWatch {
-                        event_id: orig.event_id.clone(),
-                        guard,
-                        abort: task.abort_handle(),
-                    });
-                    drop_decline_watch(previous);
+                            });
+                            let previous = lock(&active_decline).replace(ActiveDeclineWatch {
+                                event_id: orig.event_id.clone(),
+                                guard,
+                                abort: task.abort_handle(),
+                            });
+                            drop_decline_watch(previous);
 
-                    let _ = events.send(MatrixEvent::CallRinging(RingingCall {
-                        room_id,
-                        room_name: sanitize_line(&room_name),
-                        caller: sanitize_line(&caller),
-                        event_id,
-                    }));
+                            let _ = events.send(MatrixEvent::CallRinging(RingingCall {
+                                room_id,
+                                room_name: sanitize_line(&room_name),
+                                caller: sanitize_line(&caller),
+                                event_id,
+                            }));
+                        }
+                    }
                 }
             })
     }
@@ -347,8 +468,207 @@ pub(super) fn is_rtc_notification(event: &AnySyncTimelineEvent) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use matrix_sdk::ruma::{owned_user_id, user_id};
+
     use super::*;
     use crate::matrix::{MatrixCmd, MatrixEvent};
+
+    #[test]
+    fn rtc_notification_freshness_respects_skew_fallback_and_lifetime_cap() {
+        // Fresh within sender_ts + lifetime, expired at exact boundary and beyond.
+        assert!(rtc_notification_is_fresh(
+            100_000,
+            100_500,
+            Duration::from_secs(30),
+            129_999
+        ));
+        assert!(!rtc_notification_is_fresh(
+            100_000,
+            100_500,
+            Duration::from_secs(30),
+            130_000
+        ));
+        assert!(!rtc_notification_is_fresh(
+            100_000,
+            100_500,
+            Duration::from_secs(30),
+            140_000
+        ));
+
+        // Zero lifetime is never fresh.
+        assert!(!rtc_notification_is_fresh(
+            100_000,
+            100_000,
+            Duration::ZERO,
+            100_000
+        ));
+
+        // 20 s skew boundary: abs_diff == 20_000 uses sender_ts; > 20_000 falls back to origin_server_ts.
+        assert!(rtc_notification_is_fresh(
+            120_000,
+            100_000,
+            Duration::from_secs(10),
+            125_000
+        ));
+        assert!(!rtc_notification_is_fresh(
+            120_001,
+            100_000,
+            Duration::from_secs(10),
+            125_000
+        ));
+        assert!(rtc_notification_is_fresh(
+            79_999,
+            100_000,
+            Duration::from_secs(10),
+            105_000
+        ));
+
+        // Huge lifetime is capped at 120 s (FRESH).
+        assert!(rtc_notification_is_fresh(
+            100_000,
+            100_000,
+            Duration::from_secs(3600),
+            219_999
+        ));
+        assert!(!rtc_notification_is_fresh(
+            100_000,
+            100_000,
+            Duration::from_secs(3600),
+            220_000
+        ));
+    }
+
+    #[test]
+    fn classify_rtc_notification_respects_type_room_mode_dm_and_mentions() {
+        let me = user_id!("@me:example.org");
+        let bob = owned_user_id!("@bob:example.org");
+        let user_mention = Mentions::with_user_ids([me.to_owned()]);
+        let other_mention = Mentions::with_user_ids([bob]);
+        let room_mention = Mentions::with_room_mention();
+
+        // Muted rooms never ring and never notify.
+        assert_eq!(
+            classify_rtc_notification(
+                &NotificationType::Ring,
+                true,
+                Some(&user_mention),
+                me,
+                RoomNotificationMode::Mute,
+            ),
+            RtcNotificationAction::Ignore
+        );
+        assert_eq!(
+            classify_rtc_notification(
+                &NotificationType::Notification,
+                true,
+                Some(&room_mention),
+                me,
+                RoomNotificationMode::Mute,
+            ),
+            RtcNotificationAction::Ignore
+        );
+
+        // Ring: DM or explicit/room mention rings; unmentioned group room ignores.
+        assert_eq!(
+            classify_rtc_notification(
+                &NotificationType::Ring,
+                true,
+                None,
+                me,
+                RoomNotificationMode::AllMessages,
+            ),
+            RtcNotificationAction::Ring
+        );
+        assert_eq!(
+            classify_rtc_notification(
+                &NotificationType::Ring,
+                false,
+                None,
+                me,
+                RoomNotificationMode::AllMessages,
+            ),
+            RtcNotificationAction::Ignore
+        );
+        assert_eq!(
+            classify_rtc_notification(
+                &NotificationType::Ring,
+                false,
+                Some(&other_mention),
+                me,
+                RoomNotificationMode::AllMessages,
+            ),
+            RtcNotificationAction::Ignore
+        );
+        assert_eq!(
+            classify_rtc_notification(
+                &NotificationType::Ring,
+                false,
+                Some(&user_mention),
+                me,
+                RoomNotificationMode::MentionsAndKeywordsOnly,
+            ),
+            RtcNotificationAction::Ring
+        );
+        assert_eq!(
+            classify_rtc_notification(
+                &NotificationType::Ring,
+                false,
+                Some(&room_mention),
+                me,
+                RoomNotificationMode::AllMessages,
+            ),
+            RtcNotificationAction::Ring
+        );
+
+        // Notification: never rings; respects AllMessages / MentionsAndKeywordsOnly / Mute.
+        assert_eq!(
+            classify_rtc_notification(
+                &NotificationType::Notification,
+                true,
+                None,
+                me,
+                RoomNotificationMode::AllMessages,
+            ),
+            RtcNotificationAction::NormalNotice { highlight: false }
+        );
+        assert_eq!(
+            classify_rtc_notification(
+                &NotificationType::Notification,
+                false,
+                Some(&user_mention),
+                me,
+                RoomNotificationMode::AllMessages,
+            ),
+            RtcNotificationAction::NormalNotice { highlight: true }
+        );
+        assert_eq!(
+            classify_rtc_notification(
+                &NotificationType::Notification,
+                false,
+                None,
+                me,
+                RoomNotificationMode::MentionsAndKeywordsOnly,
+            ),
+            RtcNotificationAction::Ignore
+        );
+        assert_eq!(
+            classify_rtc_notification(
+                &NotificationType::Notification,
+                false,
+                Some(&room_mention),
+                me,
+                RoomNotificationMode::MentionsAndKeywordsOnly,
+            ),
+            RtcNotificationAction::NormalNotice { highlight: true }
+        );
+
+        // Unknown notification_type is ignored.
+        let custom = NotificationType::from("org.example.custom");
+        assert_eq!(
+            classify_rtc_notification(&custom, true, None, me, RoomNotificationMode::AllMessages),
+            RtcNotificationAction::Ignore
+        );
+    }
 
     #[test]
     fn checked_matrix_to_url_accepts_only_matrix_to_permalinks() {

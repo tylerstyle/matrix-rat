@@ -1,7 +1,7 @@
 # M22 review — `colours` (`e9652c8`)
 
 - **Branch / Commit:** `colours` at `e9652c8` (`git show e9652c8`, on top of `comforts`).
-- **Tests:** 701 unit tests green on `hpfury` (per handover; not re-run locally).
+- **Tests:** 701 unit tests green on the build host (per handover; not re-run locally).
 - **Verdict:** **Approved** (with three small `[LOW]` notes on `src/highlight.rs` bounds below).
 
 ---

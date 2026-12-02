@@ -8,7 +8,7 @@
 
 **Hold release sign-off — problems found.**
 
-`.claude/fury-check.sh --server /home/tylerstyle/git/matrix-rat` passed `cargo clippy` (0 warnings), `cargo test` unit suite (`627 passed; 0 failed; 40 ignored`), and `cargo build`, **but failed 1 of 39 server tests** (`matrix::people::tests::own_profile_room_name_avatar_and_user_info_sync`), alongside new `0.4.0` `Debug`/logging privacy leaks in `devices`, `80×24` Settings popup layout regressions, and several `README.md` inaccuracies.
+`.claude/fury-check.sh --server <repo>` passed `cargo clippy` (0 warnings), `cargo test` unit suite (`627 passed; 0 failed; 40 ignored`), and `cargo build`, **but failed 1 of 39 server tests** (`matrix::people::tests::own_profile_room_name_avatar_and_user_info_sync`), alongside new `0.4.0` `Debug`/logging privacy leaks in `devices`, `80×24` Settings popup layout regressions, and several `README.md` inaccuracies.
 
 ---
 
@@ -16,7 +16,7 @@
 
 ### 1. [HIGH] Server test `own_profile_room_name_avatar_and_user_info_sync` failed on `5f20440` (`shared_rooms` race)
 - **Where:** `src/matrix/people.rs:528-560` (`collect_shared_rooms`), `src/matrix/people.rs:479-485` (`context_room_info`), `src/matrix/rooms.rs:244-251` (`spawn_members_if_needed`), `src/matrix/people.rs:1089-1245` (`own_profile_room_name_avatar_and_user_info_sync`)
-- **What happened:** In `.claude/fury-check.sh --server /home/tylerstyle/git/matrix-rat`, `matrix::people::tests::own_profile_room_name_avatar_and_user_info_sync` panicked at `src/matrix/people.rs:1239:9`:
+- **What happened:** In `.claude/fury-check.sh --server <repo>`, `matrix::people::tests::own_profile_room_name_avatar_and_user_info_sync` panicked at `src/matrix/people.rs:1239:9`:
   `assertion failed: profile.shared_rooms.iter().any(|r| r.room_id == room_id)`.
 - **Why:**
   - After Bob joins `room_id`, the test polls `ManageCmd::Info` (`src/matrix/people.rs:1091-1110`), which now fetches `/members` directly over HTTP (`server_members` in `src/matrix/manage.rs`) without updating `matrix-sdk`'s local room member store (`room.get_member_no_sync`).
@@ -67,7 +67,7 @@
 - **`default.nix` & `Cargo.lock`:** `git diff v0.3.0..HEAD -- Cargo.toml default.nix shell.nix Cargo.lock` adds only `"zeroize"` to `matrix-rat` (`Cargo.toml:45`; `zeroize` was already present transitively in `Cargo.lock`). Zero new crates and zero new `-sys` crates; `default.nix` needs no new inputs.
 - **Help overlay & Key-binding editor:** All 4 new `Action` variants (`WithdrawKnock`, `Devices`, `RetryDecryption`, `UserInfo` in `src/action.rs`) are coherently mapped in `src/keymap.rs` and `src/menu.rs`. Help switches cleanly to 1 scrollable column at `80×24` (tested in `every_key_in_the_help_can_be_reached` at `(80, 24)`), and Keybinds fits at `76×23` (`17` list rows).
 
-## Check Output (`.claude/fury-check.sh --server /home/tylerstyle/git/matrix-rat`)
+## Check Output (`.claude/fury-check.sh --server <repo>`)
 - `cargo clippy`: passed (`0` warnings, `29.29s`)
 - `cargo test` (unit): `627 passed; 0 failed; 40 ignored; 0 measured; 0 filtered out; finished in 5.21s`
 - `cargo build`: passed (`1m 14s`)

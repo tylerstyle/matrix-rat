@@ -172,7 +172,7 @@ Rust 1.99 or newer.
 | 2026-11-23 | Several messages of one person in a row: a muted `·` in the indent on the first line of each further message, under the header's `●` (1.1.0, [`history/1.1-plan.md`](history/1.1-plan.md)). |
 | 2026-11-26 | matrix-rat in the browser and as a phone app (a PWA, iOS and Android) with ratzilla: the main goal of 1.2.0 ([`history/1.2-plan.md`](history/1.2-plan.md)). A test build (phase 0) runs beside 1.1.0 first and decides go or no-go. |
 | 2026-11-26 | The web app is served by GitHub Pages from this repository; only the app's files are there, all data stays on the device. |
-| 2026-11-26 | The test build is hosted locally first (hpserver; desktop by ssh tunnel, phones on the Wi-Fi); notifications while the web app is closed wait (phase 4). |
+| 2026-11-26 | The test build is hosted locally first (the dev host; desktop by ssh tunnel, phones on the Wi-Fi); notifications while the web app is closed wait (phase 4). |
 | 2026-11-26 | No unlock prompt for the web app ("Almost no one is doing that to any other messenger they use"), as no lock screen for the terminal app. |
 
 ## 6. What comes next
@@ -214,7 +214,7 @@ with previews kept local; invite blocking was dropped on 2026-11-30).
   no preview shares its origin and the `mr-next.` storage prefix is not needed
   ([`WEB-PHASE-3.md`](WEB-PHASE-3.md)). The user tries phones against a server on the local
   network: the OnePlus at `http://localhost:8170` over adb, the iPhone and iPad at
-  `https://hpfury.local:8443/matrix-rat/`.
+  `https://<lan-host>:8443/matrix-rat/`.
 - **Phase 4, next:** voice (playing and recording), notifications while the
   app is closed (push: a gateway from the homeserver's push to Web Push, reachable from the
   internet; "Keep notifications for later", the user, 2026-11-26), the app stores.

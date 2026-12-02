@@ -1,6 +1,6 @@
 # Jump to Unloaded Message Handover (branch `agy/jump`)
 
-- **Worktree:** `/home/tylerstyle/git/matrix-rat/.claude/worktrees/agy-jump`
+- **Worktree:** `.claude/worktrees/agy-jump`
 - **Base commit (`f500e60`):** `next` (`main` + `drafts-edit` merged)
 
 ## Design & Architecture

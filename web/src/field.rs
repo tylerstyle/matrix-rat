@@ -25,31 +25,81 @@ use crate::viewport::ZOOM_EPSILON;
 pub const SOFT_KEYBOARD_SHRINK_PX: f64 = 120.0;
 
 /// Window (milliseconds) after `compositionend` during which an `Enter` `keydown`
-/// with `isComposing == false` is ignored so Safari's candidate-confirming Return neither
-/// sends a message nor inserts a stray line break.
+/// with `isComposing == false` is ignored so desktop Safari's candidate-confirming Return
+/// neither sends a message nor inserts a stray line break.
 pub const POST_COMPOSITION_ENTER_MS: f64 = 50.0;
 
-/// Guards against Safari sending `compositionend` immediately before the confirming
+/// Whether `user_agent` and `max_touch_points` identify desktop Safari (`safari && !ios`),
+/// excluding Chromium/Firefox/Edge/Opera browsers, iOS/Android UAs, and iPadOS desktop-mode
+/// Safari (`Macintosh` with `max_touch_points > 1`).
+pub fn is_desktop_safari_ua(user_agent: &str, max_touch_points: i32) -> bool {
+    if !user_agent.contains("Safari/") || !user_agent.contains("AppleWebKit/") {
+        return false;
+    }
+    const EXCLUDED: &[&str] = &[
+        "Chrome/",
+        "Chromium/",
+        "CriOS/",
+        "FxiOS/",
+        "Edg/",
+        "EdgA/",
+        "EdgiOS/",
+        "OPR/",
+        "Android",
+        "iPhone",
+        "iPad",
+        "iPod",
+    ];
+    if EXCLUDED.iter().any(|token| user_agent.contains(token)) {
+        return false;
+    }
+    !(user_agent.contains("Macintosh") && max_touch_points > 1)
+}
+
+/// Guards against desktop Safari sending `compositionend` immediately before the confirming
 /// `Enter` `keydown` (with `isComposing == false`).
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CompositionGuard {
+    enabled: bool,
     last_end_ms: Option<f64>,
 }
 
+impl Default for CompositionGuard {
+    fn default() -> Self {
+        Self::new(true)
+    }
+}
+
 impl CompositionGuard {
+    /// Creates a guard; `enabled` is `true` only on desktop Safari (`!ios`).
+    pub const fn new(enabled: bool) -> Self {
+        Self {
+            enabled,
+            last_end_ms: None,
+        }
+    }
+
     /// Clears any prior `compositionend` timestamp when a new composition begins.
     pub fn on_composition_start(&mut self) {
         self.last_end_ms = None;
     }
 
-    /// Records the `compositionend` timestamp (`performance.now()` / `Date.now()`).
+    /// Records the `compositionend` timestamp (`performance.now()` / `Date.now()`) when
+    /// enabled.
     pub fn on_composition_end(&mut self, now_ms: f64) {
+        if !self.enabled {
+            self.last_end_ms = None;
+            return;
+        }
         self.last_end_ms = now_ms.is_finite().then_some(now_ms);
     }
 
     /// Whether an `Enter` keydown at `now_ms` falls within `[0, POST_COMPOSITION_ENTER_MS)`
     /// milliseconds after `compositionend`.
     pub fn ignores_enter(self, now_ms: f64) -> bool {
+        if !self.enabled {
+            return false;
+        }
         let Some(end_ms) = self.last_end_ms else {
             return false;
         };
@@ -2511,5 +2561,138 @@ mod tests {
         assert_ne!(g3, g2);
         assert!(!pending.take_if_armed(g2));
         assert!(pending.take_if_armed(g3));
+    }
+
+    #[test]
+    fn desktop_safari_ua_detection_excludes_ios_and_non_safari() {
+        assert!(is_desktop_safari_ua(
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.6 Safari/605.1.15",
+            0,
+        ));
+        // iPadOS desktop-mode Safari reports Macintosh + maxTouchPoints > 1.
+        assert!(!is_desktop_safari_ua(
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.6 Safari/605.1.15",
+            5,
+        ));
+        // iPhone / iPad / iPod Safari.
+        assert!(!is_desktop_safari_ua(
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 17_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.6 Mobile/15E148 Safari/604.1",
+            5,
+        ));
+        assert!(!is_desktop_safari_ua(
+            "Mozilla/5.0 (iPad; CPU OS 17_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.6 Mobile/15E148 Safari/604.1",
+            5,
+        ));
+        // Android Chrome, desktop Chrome, Chromium, Firefox, Edge, Opera, iOS CriOS/FxiOS/EdgiOS.
+        assert!(!is_desktop_safari_ua(
+            "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36",
+            5,
+        ));
+        assert!(!is_desktop_safari_ua(
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+            0,
+        ));
+        assert!(!is_desktop_safari_ua(
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chromium/126.0.0.0 Safari/537.36",
+            0,
+        ));
+        assert!(!is_desktop_safari_ua(
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:128.0) Gecko/20100101 Firefox/128.0",
+            0,
+        ));
+        assert!(!is_desktop_safari_ua(
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36 Edg/126.0.0.0",
+            0,
+        ));
+        assert!(!is_desktop_safari_ua(
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 17_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/126.0.0.0 Mobile/15E148 Safari/604.1",
+            5,
+        ));
+        assert!(!is_desktop_safari_ua(
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 17_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) FxiOS/128.0 Mobile/15E148 Safari/605.1.15",
+            5,
+        ));
+        assert!(!is_desktop_safari_ua(
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36 OPR/112.0.0.0",
+            0,
+        ));
+    }
+
+    #[test]
+    fn disabled_composition_guard_never_ignores_immediate_post_compositionend_enter() {
+        let mut guard = CompositionGuard::new(false);
+        guard.on_composition_start();
+        guard.on_composition_end(1000.0);
+        assert!(!guard.ignores_enter(1000.0));
+        assert!(!guard.ignores_enter(1005.0));
+
+        // Chrome / Android Gboard order: immediate keydown("Enter", isComposing=false) within 5 ms
+        // routes normally instead of being dropped.
+        let mut latch = ModifierLatch::default();
+        let mut hw = HardwareKeyboard::default();
+        let enter = KeyDown {
+            key_code: 13,
+            ..down("Enter", "Enter")
+        };
+        assert_eq!(
+            route_field_key_guarded(
+                &enter,
+                &mut latch,
+                TextKind::Composer,
+                false,
+                false,
+                false,
+                &mut hw,
+                false,
+                guard,
+                1005.0,
+            ),
+            FieldKeyAction::Engine(KeyEvent::new(KeyCode::Enter, NONE))
+        );
+        assert_eq!(
+            route_field_key_guarded(
+                &enter,
+                &mut latch,
+                TextKind::Composer,
+                false,
+                true,
+                false,
+                &mut hw,
+                true,
+                guard,
+                1005.0,
+            ),
+            FieldKeyAction::Submit
+        );
+    }
+
+    #[test]
+    fn paste_text_preserve_keeps_secret_focus_and_does_not_pop_unfocused_keyboard() {
+        let password = FieldTarget {
+            kind: TextKind::Secret { masked: true },
+            label: "Password",
+            focused: true,
+            auto_focus: false,
+        };
+        let recovery = FieldTarget {
+            kind: TextKind::Secret { masked: false },
+            label: "Recovery key",
+            focused: true,
+            auto_focus: false,
+        };
+        for target in [password, recovery] {
+            assert!(!should_blur_after_gesture(
+                Some(target),
+                Some(target),
+                GestureFocus::Preserve,
+                true,
+            ));
+            assert!(!should_focus_after_gesture(
+                Some(target),
+                Some(target),
+                GestureFocus::Preserve,
+                false,
+            ));
+        }
     }
 }

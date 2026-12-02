@@ -1109,6 +1109,16 @@ impl App {
         self.chat_closed
     }
 
+    /// Whether the timeline call banner can currently be seen on screen.
+    fn call_banner_visible(&self) -> bool {
+        !self.chat_closed
+            && self.room_id().is_some()
+            && !(crate::ui::one_pane(self, self.screen.width) && self.focus == Pane::Sidebar)
+            && !self.images.viewer_open()
+            && !self.help_open
+            && self.modal.is_none()
+    }
+
     pub(crate) fn can_open_call(&self) -> bool {
         self.ringing_call.is_some()
             || self
@@ -2735,6 +2745,9 @@ impl App {
             let old_id = room.id.clone();
             room.draft = draft;
             self.save_room_marks(&old_id);
+        }
+        if self.images.browser_pictures() {
+            self.images.release_inline_bitmaps();
         }
     }
 
@@ -5235,14 +5248,15 @@ impl App {
                 self.ringing_call = Some(ring.clone());
                 if !self.window_focused {
                     self.on_notice(crate::matrix::Notice {
-                        room_id: ring.room_id,
-                        room: ring.room_name,
-                        sender: ring.caller,
+                        room_id: ring.room_id.clone(),
+                        room: ring.room_name.clone(),
+                        sender: ring.caller.clone(),
                         body: "Incoming call".to_owned(),
                         highlight: true,
                         thread: None,
                     });
-                } else if self.chat_closed {
+                }
+                if !self.call_banner_visible() {
                     self.show_toast(format!(
                         "Incoming call from {} in {}",
                         ring.caller, ring.room_name
@@ -13062,6 +13076,117 @@ mod tests {
         assert!(app.ringing_call.is_some());
         app.reset_session();
         assert!(app.ringing_call.is_none());
+    }
+
+    #[test]
+    fn incoming_call_toast_fires_whenever_banner_is_hidden_and_wide_banner_renders_buttons() {
+        let mk_ring = |id: &str| crate::matrix::RingingCall {
+            room_id: "!b:example.org".into(),
+            room_name: "Beta".into(),
+            caller: "Bob".into(),
+            event_id: id.into(),
+        };
+        let setup = || {
+            let (handle, mut commands) = MatrixHandle::for_test();
+            let mut app = App::new(&Config::default(), PathBuf::new(), Some(handle));
+            app.notify_mode = crate::notify::NotifyMode::Terminal;
+            app.on_matrix(MatrixEvent::LoggedIn {
+                user_id: "@alice:example.org".into(),
+            });
+            app.on_matrix(MatrixEvent::Rooms(vec![
+                summary("!a:example.org", "Alpha", RoomCategory::Room, 0),
+                summary("!b:example.org", "Beta", RoomCategory::Room, 0),
+            ]));
+            while commands.try_recv().is_ok() {}
+            app
+        };
+
+        // 1. One-pane sidebar focused -> toast shown.
+        let mut app = setup();
+        app.screen = Rect::new(0, 0, 40, 24);
+        app.set_focus(Pane::Sidebar);
+        assert!(!app.call_banner_visible());
+        app.on_matrix(MatrixEvent::CallRinging(mk_ring("$r1")));
+        assert_eq!(
+            app.toast.as_ref().map(|(t, _)| t.as_str()),
+            Some("Incoming call from Bob in Beta")
+        );
+
+        // 2. Picture viewer open -> toast shown.
+        let mut app = setup();
+        app.screen = Rect::new(0, 0, 120, 30);
+        app.set_focus(Pane::Timeline);
+        app.images.open_viewer(&crate::model::ImageInfo {
+            key: crate::model::DEMO_IMAGE.into(),
+            source: crate::model::ImageSource::Demo,
+            name: "pic.png".into(),
+            caption: None,
+            dimensions: Some((100, 100)),
+            size: Some(10),
+            mime: None,
+            sticker: false,
+        });
+        assert!(!app.call_banner_visible());
+        app.on_matrix(MatrixEvent::CallRinging(mk_ring("$r2")));
+        assert_eq!(
+            app.toast.as_ref().map(|(t, _)| t.as_str()),
+            Some("Incoming call from Bob in Beta")
+        );
+
+        // 3. Help overlay open -> toast shown.
+        let mut app = setup();
+        app.screen = Rect::new(0, 0, 120, 30);
+        app.set_focus(Pane::Timeline);
+        app.help_open = true;
+        assert!(!app.call_banner_visible());
+        app.on_matrix(MatrixEvent::CallRinging(mk_ring("$r3")));
+        assert_eq!(
+            app.toast.as_ref().map(|(t, _)| t.as_str()),
+            Some("Incoming call from Bob in Beta")
+        );
+
+        // 4. Modal open -> toast shown.
+        let mut app = setup();
+        app.screen = Rect::new(0, 0, 120, 30);
+        app.set_focus(Pane::Timeline);
+        app.perform(Action::OpenPalette);
+        assert!(app.modal.is_some());
+        assert!(!app.call_banner_visible());
+        app.on_matrix(MatrixEvent::CallRinging(mk_ring("$r4")));
+        assert_eq!(
+            app.toast.as_ref().map(|(t, _)| t.as_str()),
+            Some("Incoming call from Bob in Beta")
+        );
+
+        // 5. Wide visible timeline -> banner drawn with Open call & Decline, no toast.
+        let mut app = setup();
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        redraw(&mut app, &mut terminal);
+        assert!(app.call_banner_visible());
+        app.on_matrix(MatrixEvent::CallRinging(mk_ring("$r5")));
+        assert!(app.toast.is_none());
+        redraw(&mut app, &mut terminal);
+        let screen = screen_text(&terminal);
+        assert!(
+            screen.contains("Incoming call from Bob in Beta"),
+            "{screen}"
+        );
+        assert!(screen.contains(" Open call "), "{screen}");
+        assert!(screen.contains(" Decline "), "{screen}");
+
+        // 6. Unfocused -> OS notice emitted (and toast fires too when banner is hidden).
+        let mut app = setup();
+        app.screen = Rect::new(0, 0, 120, 30);
+        app.window_focused = false;
+        app.help_open = true;
+        app.on_matrix(MatrixEvent::CallRinging(mk_ring("$r6")));
+        let (notices, ..) = app.take_notices();
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].body, "Incoming call");
+        assert_eq!(
+            app.toast.as_ref().map(|(t, _)| t.as_str()),
+            Some("Incoming call from Bob in Beta")
+        );
     }
 
     #[test]

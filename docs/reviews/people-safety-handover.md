@@ -1,6 +1,6 @@
 # People and Safety (branch `agy/people-safety`)
 
-- **Worktree:** `/home/tylerstyle/git/matrix-rat/.claude/worktrees/agy-people-safety`
+- **Worktree:** `.claude/worktrees/agy-people-safety`
 - **Branch:** `agy/people-safety`
 - **Merged `main`:** `cf6ea67` (v0.2.0, including unread handling and clickable notifications) into `agy/people-safety` (`ca30abd`)
 

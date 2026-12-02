@@ -1,6 +1,6 @@
 # Configurable Key Bindings Handover (branch `agy/keybinds`)
 
-- **Worktree:** `/home/tylerstyle/git/matrix-rat/.claude/worktrees/agy-palette`
+- **Worktree:** `.claude/worktrees/agy-palette`
 - **Branched from:** `de5a77c` (`main`)
 - **Implementation commit:** `12ca8a4`
 

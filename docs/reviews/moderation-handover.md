@@ -1,6 +1,6 @@
 # Moderation, Pins & Forward (branch `agy/moderation`)
 
-- **Worktree:** `/home/tylerstyle/git/matrix-rat/.claude/worktrees/agy-moderation`
+- **Worktree:** `.claude/worktrees/agy-moderation`
 - **Branch:** `agy/moderation`
 - **Base (`main`):** `992560d`
 - **Cherry-picked prerequisite:** `ec431ab` (cherry-pick of `notify-timeout` `12d348f` touching only [src/notify.rs](../../src/notify.rs); the stray 0-byte `src/focus.rs` from `12d348f` was omitted).
@@ -89,7 +89,7 @@
 
 ## Verification
 
-Run on `hpfury` via `.claude/fury-check.sh --server /home/tylerstyle/git/matrix-rat/.claude/worktrees/agy-moderation` after all code, README, and snapshot edits (with local Continuwuity at `127.0.0.1:6167` forwarded over SSH):
+Run on the build host via `.claude/fury-check.sh --server .claude/worktrees/agy-moderation` after all code, README, and snapshot edits (with local Continuwuity at `127.0.0.1:6167` forwarded over SSH):
 - `nix-shell shell.nix --run scripts/check.sh` (`cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, `cargo build`) exited `0`:
   - `cargo test`: `test result: ok. 553 passed; 0 failed; 30 ignored; 0 measured; 0 filtered out; finished in 3.49s`
   - `find src -name '*.snap.new'`: empty (zero unreviewed `.snap.new` files)
