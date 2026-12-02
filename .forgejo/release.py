@@ -23,6 +23,7 @@ import os
 import pwd
 import re
 import secrets
+import shutil
 import stat
 import sys
 import tarfile
@@ -332,6 +333,8 @@ def check_members(archive: Path, top: str) -> list[tarfile.TarInfo]:
     if len(set(names)) != len(names):
         die(f"{archive.name}: a path twice")
     for m in members:
+        if any(part in ("", ".") for part in m.name.split("/")):
+            die(f"{archive.name}: a path with an empty or . part")
         if "\\" in m.name or any(ord(c) < 0x20 or ord(c) == 0x7F for c in m.name):
             die(f"{archive.name}: a path with a backslash or a control character")
         parts = Path(m.name).parts
@@ -441,9 +444,10 @@ def finalize(args: argparse.Namespace) -> None:
 def take(args: argparse.Namespace) -> None:
     """Copies a file or a folder out of `--user`'s home into `dst` (new, root's), following
     no link at any level: every folder and file is opened with O_NOFOLLOW relative to the
-    one above it, and must be a plain folder or file of that user's, a file with one link
-    only (no hard link to a file of root's). Files come out 0644 (0755 with --exec), folders
-    0755; anything else (a link, a pipe, a device) stops the copy."""
+    one above it, and must be a plain folder or file of that user's (a hard link shares its
+    file's owner, so one to a file of root's is refused too; cargo's own hard links pass).
+    Files come out 0644 (0755 with --exec), folders 0755; anything else (a link, a pipe, a
+    device) stops the copy, and what was copied by then is removed."""
     user = pwd.getpwnam(args.user)
     take_from(Path(user.pw_dir), user.pw_uid, Path(args.src), Path(args.dst), args.exec)
 
@@ -481,13 +485,13 @@ def take_from(home: Path, uid: int, src: Path, dst: Path, program: bool) -> None
             die("take: a file is a link or cannot be opened")
         try:
             st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode) or st.st_uid != uid or st.st_nlink != 1:
+            if not stat.S_ISREG(st.st_mode) or st.st_uid != uid:
                 die("take: something that is no plain file of the user's")
             out = os.open(to, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, mode)
+            os.fchmod(out, mode)
             with os.fdopen(fd, "rb", closefd=False) as f, os.fdopen(out, "wb") as g:
                 while chunk := f.read(1 << 20):
                     g.write(chunk)
-            os.chmod(to, mode)
             return st.st_size
         finally:
             os.close(fd)
@@ -499,7 +503,7 @@ def take_from(home: Path, uid: int, src: Path, dst: Path, program: bool) -> None
             os.chmod(to, 0o755)
             count = 0
             for entry in sorted(os.listdir(fd)):
-                st = os.stat(entry, dir_fd=fd, follow_symlinks=False)
+                st = lstat_at(entry, fd)
                 if stat.S_ISDIR(st.st_mode):
                     count += copy_dir(fd, entry, to / entry)
                 elif stat.S_ISREG(st.st_mode):
@@ -511,6 +515,13 @@ def take_from(home: Path, uid: int, src: Path, dst: Path, program: bool) -> None
         finally:
             os.close(fd)
 
+    def lstat_at(name: str, dir_fd: int) -> os.stat_result:
+        try:
+            return os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+        except OSError:
+            die("take: something is missing or cannot be read")
+            raise
+
     fd = open_dir(str(home), None)
     try:
         for part in rel.parts[:-1]:
@@ -518,13 +529,20 @@ def take_from(home: Path, uid: int, src: Path, dst: Path, program: bool) -> None
             os.close(fd)
             fd = nfd
         name = rel.parts[-1]
-        st = os.stat(name, dir_fd=fd, follow_symlinks=False)
+        st = lstat_at(name, fd)
         if stat.S_ISDIR(st.st_mode):
             print(f"took a folder of {copy_dir(fd, name, dst)} files")
         elif stat.S_ISREG(st.st_mode):
             print(f"took a file of {copy_file(fd, name, dst, 0o755 if program else 0o644)} bytes")
         else:
             die("take: the source is no plain file or folder")
+    except SystemExit:
+        # Nothing half-copied stays behind.
+        if os.path.isdir(dst) and not os.path.islink(dst):
+            shutil.rmtree(dst)
+        elif os.path.lexists(dst):
+            os.unlink(dst)
+        raise
     finally:
         os.close(fd)
 

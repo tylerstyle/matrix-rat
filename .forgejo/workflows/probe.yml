@@ -66,18 +66,20 @@ jobs:
       - name: Whether builder can write the runner's step files
         run: |
           set -u
-          if sh .forgejo/as-builder.sh sh -c 'printf "PROBE_INJECTED=yes\n" >> "$1"' sh "$GITHUB_ENV" 2>/dev/null; then
+          sh .forgejo/as-builder.sh true
+          if sh .forgejo/as-builder.sh sh -c 'printf "PROBE_INJECTED=yes\n" 2>/dev/null >> "$1"' sh "$GITHUB_ENV"; then
             echo "envs.txt: WRITTEN by builder"
           else
             echo "envs.txt: not writable by builder"
           fi
-          echo "act folder: $(stat -c '%U %a' "$(dirname "$(dirname "$GITHUB_ENV")")")"
+          stat -c '%n: %U %a' "$(dirname "$(dirname "$GITHUB_ENV")")" "$(dirname "$GITHUB_ENV")" "$GITHUB_ENV"
 
       - name: The step after it
         run: |
           set -u
           echo "injected variable: ${PROBE_INJECTED:-absent}"
-          echo "act folder at this step's start: $(stat -c '%U %a' "$(dirname "$(dirname "$GITHUB_ENV")")")"
+          echo "at this step's start:"
+          stat -c '%n: %U %a' "$(dirname "$(dirname "$GITHUB_ENV")")" "$(dirname "$GITHUB_ENV")" "$GITHUB_ENV"
           sh .forgejo/as-builder.sh sh -c 'setsid sleep 600 >/dev/null 2>&1 < /dev/null &'
           echo "builder processes after a call: $(pgrep -u builder | wc -l)"
           sh .forgejo/as-builder.sh grep -E 'CapBnd|NoNewPrivs' /proc/self/status | tr -s '\t' ' '

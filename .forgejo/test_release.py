@@ -144,6 +144,8 @@ class Archives(unittest.TestCase):
             "twice": [("top/a", "file", b"1"), ("top/a", "file", b"2")],
             "backslash": [("top/a\\b", "file", b"1")],
             "control": [("top/a\x1bb", "file", b"1")],
+            "dot": [("top/./a", "file", b"1")],
+            "empty part": [("top//a", "file", b"1")],
         }
         for name, entries in bad.items():
             with self.subTest(name):
@@ -212,14 +214,18 @@ class Take(unittest.TestCase):
         (dist / "leak").symlink_to(self.secret)
         self.refused(self.home / "src" / "web-real" / "dist")
 
-    def test_no_hard_link_pipe_or_outside_path(self) -> None:
+    def test_own_hard_links_pass_but_no_pipe_or_outside_path(self) -> None:
+        # Cargo hard-links the binary into deps/: a file of the user's with two links.
+        exe = self.home / "src" / "target" / "release" / "matrix-rat"
+        os.link(exe, exe.with_name("matrix_rat-0123"))
+        self.take(exe, self.out / "bin", program=True)
+        self.assertEqual((self.out / "bin").read_bytes(), b"\x7fELF")
         dist = self.home / "src" / "web" / "dist"
-        os.link(dist / "index.html", dist / "copy.html")
-        self.refused(dist)
-        (dist / "copy.html").unlink()
         os.mkfifo(dist / "pipe")
         self.refused(dist)
+        self.assertFalse(os.path.lexists(self.out / "x"), "a half copy stays behind")
         (dist / "pipe").unlink()
+        self.refused(dist / "missing")
         self.refused(self.secret)
         self.refused(self.home / "src" / ".." / ".." / "secret")
         self.refused(self.home)

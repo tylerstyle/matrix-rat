@@ -21,11 +21,11 @@ as_builder() {
     --inh-caps=-all --bounding-set=-all --reset-env -- "$@"
 }
 
-# Ends every process of builder (and waits until they are gone).
+# Ends every process of builder (again for any that forked meanwhile) until none is left.
 stop() {
-  pkill -KILL -u builder 2>/dev/null || true
   i=0
   while pgrep -u builder >/dev/null 2>&1; do
+    pkill -KILL -u builder 2>/dev/null || true
     i=$((i + 1))
     if [ "$i" -gt 100 ]; then
       echo "as-builder: processes of builder do not end" >&2
@@ -35,13 +35,23 @@ stop() {
   done
 }
 
-# Makes the runner's step folder root's only and checks that builder can write none of the
+# Makes a folder root's only, unless it is a system folder.
+private() {
+  case "$1" in
+    / | /tmp | /var | /var/tmp | /run | /var/run | /home | /root | /usr | /etc | /dev | /proc) ;;
+    *) chmod 0700 "$1" ;;
+  esac
+}
+
+# Makes the runner's step folders root's only and checks that builder can write none of the
 # step files whose paths this step was given.
 lock() {
-  for f in "${GITHUB_ENV:-}" "${GITHUB_PATH:-}" "${GITHUB_OUTPUT:-}" "${GITHUB_STATE:-}"; do
+  for f in "${GITHUB_ENV:-}" "${GITHUB_PATH:-}" "${GITHUB_OUTPUT:-}" "${GITHUB_STATE:-}" \
+    "${GITHUB_STEP_SUMMARY:-}"; do
     if [ -n "$f" ]; then
-      d=$(dirname "$(dirname "$f")")
-      chmod 0700 "$d"
+      # The files' folder (act's workflow/) and act's own folder above it.
+      private "$(dirname "$f")"
+      private "$(dirname "$(dirname "$f")")"
     fi
   done
   for d in /run/act /var/run/act; do
@@ -79,7 +89,7 @@ status=0
 as_builder /bin/sh -c '
   home=$1
   shift
-  cd "$home/src"
+  cd "$home/src" || exit 125
   exec env -i HOME="$home" USER=builder LOGNAME=builder LANG=C.UTF-8 \
     PATH="$home/.cargo/bin:/usr/local/bin:/usr/bin:/bin" CARGO_TERM_COLOR=never "$@"' \
   sh "$home" "$@" || status=$?
