@@ -19,6 +19,7 @@ import unicodedata
 import unittest
 import zlib
 from pathlib import Path
+from unittest import mock
 
 TOOLS_DIR = Path(__file__).resolve().parent
 REPO_ROOT = TOOLS_DIR.parent.parent
@@ -677,6 +678,40 @@ class PostBuildAndCheckDistTests(unittest.TestCase):
             self.assertIn("leaked local path (/home/)", joined)
             # Never echo the private path itself.
             self.assertNotIn("/home/alice", joined)
+
+    def test_check_dist_leaked_paths_need_a_path_boundary(self) -> None:
+        # Run 11: as root (HOME=/root) the check flagged vodozemac's src/olm/session/root_key.rs.
+        cases = [
+            (b"vodozemac-0.11.2/src/olm/session/root_key.rs\x00/run/actions-x\x00", True),
+            (b"/root/.cargo/registry/src/x.rs\x00", False),
+            (b"/run/act/workflow/envs.txt\x00", False),
+            (b"cd /root\x00", False),
+        ]
+        for extra, clean in cases:
+            with self.subTest(extra=extra[:30]), tempfile.TemporaryDirectory() as td:
+                root = Path(td) / "repo"
+                stage = Path(td) / "dist"
+                make_fake_repo(root)
+                make_staged_site(stage)
+                wasm_file = stage / "matrix-rat-web-12345678_bg.wasm"
+                wasm_file.write_bytes(VALID_WASM + extra)
+                html_file = stage / "index.html"
+                html_file.write_text(
+                    html_file.read_text(encoding="utf-8").replace(
+                        post_build.sri(VALID_WASM), post_build.sri(wasm_file.read_bytes())
+                    ),
+                    encoding="utf-8",
+                )
+                post_build.run_post_build(
+                    stage,
+                    root,
+                    {"TRUNK_PUBLIC_URL": "/matrix-rat/", "MATRIX_RAT_BUILD_COMMIT": "1a2b3c4"},
+                )
+                check_dist.write_sums(stage)
+                with mock.patch.dict(os.environ, {"HOME": "/root"}):
+                    ok, errors, _ = check_dist.check_dist(stage, require_sums=True, forbid_paths=["/run/act"])
+                leaks = [e for e in errors if "leaked local path" in e]
+                self.assertEqual(leaks == [], clean, msg="\n".join(errors))
 
     def test_check_dist_detects_inline_handler(self) -> None:
         with tempfile.TemporaryDirectory() as td:

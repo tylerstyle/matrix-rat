@@ -670,12 +670,19 @@ def check_dist(
         if len(cleaned) >= 4:
             dynamic_forbidden.append((cleaned.encode("utf-8"), f"--forbid-path[{idx}]"))
 
+    # A static prefix ends in "/"; a dynamic path ($HOME, --forbid-path) counts only where no
+    # further file-name character follows it: root's HOME /root must not match a crate's
+    # src/olm/session/root_key.rs, but /root/.cargo/... and a bare /root still do.
+    patterns = [
+        (re.compile(re.escape(needle) + (rb"" if needle.endswith(b"/") else rb"(?![A-Za-z0-9._~+-])")), label)
+        for needle, label in dynamic_forbidden
+    ]
     for rel in files:
         if rel == "SHA256SUMS":
             continue
         data = (dist_dir / rel).read_bytes()
-        for needle, label in dynamic_forbidden:
-            if needle in data:
+        for pattern, label in patterns:
+            if pattern.search(data):
                 errors.append(f"leaked local path ({label}) in {rel}")
 
     # 7. SHA256SUMS verification.
