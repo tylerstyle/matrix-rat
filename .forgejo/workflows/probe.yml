@@ -1,47 +1,62 @@
-# TEMPORARY (removed before the merge): what the automatic token of a job is and may do on
-# this Forgejo, for the release workflow's design (.claude/agy/design-forgejo-ci.md, H1).
-# Prints only variable NAMES and HTTP status codes, never a value.
+# TEMPORARY (removed before the merge): whether .forgejo/as-builder.sh keeps the job's
+# automatic token away from crate code (.claude/agy/design-forgejo-ci.md, H1). Run 3 found:
+# every step runs as root and sees FORGEJO_TOKEN/GITHUB_TOKEN; the token may push and make
+# and delete releases. Prints only names, container paths, counts and status codes.
 name: Probe
 
 on:
   push:
     branches: [ci-forgejo]
-    paths: [".forgejo/workflows/probe.yml"]
+    paths: [".forgejo/workflows/probe.yml", ".forgejo/as-builder.sh"]
 
 jobs:
   probe:
     runs-on: ubuntu-24.04
     steps:
-      - name: Names of the variables a step sees
-        run: |
-          env | cut -d= -f1 | sort | grep -E 'TOKEN|SECRET|ACTIONS_|FORGEJO|GITHUB|GITEA|RUNNER' || true
-          echo "uid: $(id -u)"
-
-      - name: What the automatic token may do
+      - name: Source and the builder user
         env:
-          TOKEN: ${{ secrets.GITHUB_TOKEN }}
           SERVER: ${{ github.server_url }}
           REPOSITORY: ${{ github.repository }}
           SHA: ${{ github.sha }}
         run: |
+          set -eu
+          git init -q .
+          git fetch -q --depth 1 "$SERVER/$REPOSITORY.git" "$SHA"
+          git checkout -q --detach FETCH_HEAD
+          sh .forgejo/as-builder.sh setup
+          echo "setpriv: $(setpriv --version | head -1)"
+
+      - name: What builder sees
+        run: |
           set -u
-          api="$SERVER/api/v1/repos/$REPOSITORY"
-          auth="Authorization: token $TOKEN"
-          code() { curl -s -o /tmp/body -w '%{http_code}' "$@"; }
-          echo "token present: $([ -n "$TOKEN" ] && echo yes || echo no)"
-          echo "GET repo: $(code -H "$auth" "$api")"
-          echo "GET releases: $(code -H "$auth" "$api/releases?limit=1")"
-          # Write over git, without pushing anything: the refs advertisement of receive-pack
-          # needs write access.
-          if git -c http.extraHeader="$auth" ls-remote "$SERVER/$REPOSITORY.git" HEAD >/dev/null 2>&1; then echo "git read: ok"; else echo "git read: refused"; fi
-          rp=$(curl -s -o /dev/null -w '%{http_code}' -H "$auth" "$SERVER/$REPOSITORY.git/info/refs?service=git-receive-pack")
-          echo "git receive-pack advertisement: $rp"
-          # A draft release for a tag that does not exist (a draft makes no tag), deleted at once.
-          body=$(printf '{"tag_name":"ci-probe-draft-%s","target_commitish":"%s","name":"ci probe (deleted at once)","draft":true}' "$GITHUB_RUN_NUMBER" "$SHA")
-          created=$(code -X POST -H "$auth" -H "Content-Type: application/json" -d "$body" "$api/releases")
-          echo "POST draft release: $created"
-          if [ "$created" = 201 ]; then
-            id=$(python3 -c 'import json; print(json.load(open("/tmp/body"))["id"])')
-            echo "DELETE draft release: $(code -X DELETE -H "$auth" "$api/releases/$id")"
-            echo "tag left behind: $(code "$api/tags/ci-probe-draft-$GITHUB_RUN_NUMBER")"
-          fi
+          sh .forgejo/as-builder.sh sh -c '
+            echo "uid: $(id -u) groups: $(id -G)"
+            echo "variables: $(env | cut -d= -f1 | sort | tr "\n" " ")"
+            n=0; r=0
+            for p in /proc/[0-9]*; do
+              [ "$(stat -c %u "$p" 2>/dev/null)" = 0 ] || continue
+              n=$((n + 1))
+              cat "$p/environ" >/dev/null 2>&1 && r=$((r + 1))
+            done
+            echo "root processes: $n, environment readable: $r"
+            if sudo -n true 2>/dev/null; then echo "sudo: WORKS"; else echo "sudo: refused"; fi
+            if [ -e /var/run/docker.sock ]; then echo "docker.sock: present"; else echo "docker.sock: absent"; fi
+            echo "NoNewPrivs: $(grep NoNewPrivs /proc/self/status | tr -s "\t " " ")"
+          '
+
+      - name: Where the token is written, and whether builder can read it there
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -u
+          files=$(find / \( -path /proc -o -path /sys -o -path /dev \) -prune -o -type f -mmin -90 -size -20M -print0 2>/dev/null \
+            | xargs -0 grep -lF -- "$TOKEN" 2>/dev/null || true)
+          if [ -z "$files" ]; then echo "the token is in no recent file"; fi
+          for f in $files; do
+            if sh .forgejo/as-builder.sh test -r "$f"; then echo "$f: READABLE by builder"; else echo "$f: not readable by builder"; fi
+          done
+          # The same check over the job's own folders, whatever their age.
+          for d in /var/run/act /run/act "$PWD" /tmp /root; do
+            [ -d "$d" ] || continue
+            echo "$d: $(stat -c '%U %a' "$d"), files with the token: $(grep -rlF -- "$TOKEN" "$d" 2>/dev/null | wc -l)"
+          done
