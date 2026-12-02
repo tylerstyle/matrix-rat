@@ -186,6 +186,14 @@ no analytics, and nothing loaded from another origin.
   into `<canvas>` overlays (keeping half-blocks as fallback); tap `" Download original "`
   in the viewer or choose `"Download original"` in a message's menu to download and
   decrypt the original file.
+- **Voice and audio messages play in the page.** Tap a voice or audio message's `▶` (or
+  select it and press `x`): it plays with its waveform and clock as in the terminal app;
+  `Space` pauses, `←` `→` go 5 seconds back or on, and `x` stops it. It goes on while the
+  screen is locked, where the lock screen shows only "Voice message" (or "Audio") by
+  "matrix-rat", never who sent it or the room. A kind of file the browser cannot play is
+  not downloaded: a message says so (Safari before iOS 18.4 plays no Ogg/Opus, which is
+  what most Matrix voice messages are; there use `"Download original"`). Videos do not
+  play in the browser yet.
 - **Updates, full viewport, and offline use.** While running, the top bar is hidden so the
   grid fills the whole viewport (the version is in Help `F1` and Doctor). When a new
   version is ready, the status line offers to reload (waiting until any outgoing sends
@@ -215,7 +223,7 @@ no analytics, and nothing loaded from another origin.
   Installed apps also sync their unread count via the Badging API (and clear it on log
   out). There is no push yet: a closed tab gets none, and Android may pause a tab in the
   background.
-- **Terminal-only features** stay in the terminal app: voice recording and playback, local
+- **Terminal-only features** stay in the terminal app: voice recording, local
   transcripts, translations and summaries, writing in `$EDITOR`, searching across all rooms
   (`Ctrl-G`), opening a picture or file in the system's viewer (`O`; the browser offers
   `"Download original"`), theme files of your own, and the agent commands (`serve`, `mcp`).
@@ -253,7 +261,7 @@ You need an existing Matrix account; matrix-rat does not register new ones.
 | Key | Does |
 |---|---|
 | `Enter` / `Shift-Enter` | send / line break |
-| `↑` from the composer | walk into the messages (from the first line of the composer); then `Enter` reply, `e` edit, `r` react, `t` thread, `p` replied message, `P` pinned messages, `T` the room's threads, `b` save for later, `B` saved messages and reminders, `o` open, `v` view picture, `V` open call in browser, `s` save, `O` open a picture or file in the system's viewer, `x` play or stop a voice or audio message (with mpv: `Space` pause, `←` `→` 5 seconds back or on), `W` transcribe a voice or audio message, `L` translate a message (both only once set up, see Good to know), `c` copy, `C` copy a code block, `d` try decrypting again, `i` details, `m` menu, `Del` delete, `End` newest |
+| `↑` from the composer | walk into the messages (from the first line of the composer); then `Enter` reply, `e` edit, `r` react, `t` thread, `p` replied message, `P` pinned messages, `T` the room's threads, `b` save for later, `B` saved messages and reminders, `o` open, `v` view picture, `V` open call in browser, `s` save, `O` open a picture or file in the system's viewer, `x` play or stop a voice or audio message (with mpv or in the browser: `Space` pause, `←` `→` 5 seconds back or on), `W` transcribe a voice or audio message, `L` translate a message (both only once set up, see Good to know), `c` copy, `C` copy a code block, `d` try decrypting again, `i` details, `m` menu, `Del` delete, `End` newest |
 | `Tab`, `Alt-1`…`3`, `Alt-←→↑↓` | move between room list, messages and composer |
 | `Ctrl-↑` / `Ctrl-↓` | previous / next room |
 | `Alt-N` | open the room with the newest notifications (the first one in the rooms bar); again for the next one, round through all of them |
