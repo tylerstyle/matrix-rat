@@ -20,8 +20,12 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo clippy --target wasm32-unknown-unknown -p matrix-rat-engine -p matrix-rat-web --lib -- -D warnings  # the engine and its shell for the browser (docs/WEB-PHASE-2.md)
 cargo deny --workspace check  # every crate as a root, the browser's too
-# Server-backed ignored tests (requires local dev homeserver):
-cargo test -- --ignored --test-threads=1
+# Server-backed ignored tests — run against BOTH Continuwuity and Tuwunel before each release:
+#   scripts/dev-homeserver.sh              # Continuwuity (default; data in target/dev-homeserver)
+#   scripts/dev-homeserver.sh tuwunel      # Tuwunel (data in target/dev-homeserver-tuwunel)
+# Clean stale test devices/rooms between runs with `scripts/dev-homeserver-clean.sh`, then run:
+MATRIX_RAT_TEST_USER=alice MATRIX_RAT_TEST_PASSWORD=alicepass \
+  cargo test matrix:: -- --ignored --test-threads=1 --skip measure_
 ```
 
 ## Key Rules & Safety

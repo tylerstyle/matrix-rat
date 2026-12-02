@@ -12,6 +12,6 @@ cargo clippy --workspace --all-targets -- -D warnings  # clippy.toml: no blockin
 # nixpkgs' rustc has the browser's standard library, and clippy needs no linker.
 # `-D warnings` after `--` leaves RUSTFLAGS alone so dependencies are not rebuilt.
 cargo clippy --target wasm32-unknown-unknown -p matrix-rat-engine -p matrix-rat-web --lib -- -D warnings
-cargo test --workspace  # the server-backed tests are extra: cargo test -- --ignored --test-threads=1
+cargo test --workspace  # server-backed tests are extra — run against BOTH Continuwuity (`scripts/dev-homeserver.sh`) and Tuwunel (`scripts/dev-homeserver.sh tuwunel`) before each release: cargo test matrix:: -- --ignored --test-threads=1 --skip measure_
 python3 -I -B web/tools/test_tools.py
 cargo build  # keep target/debug/matrix-rat current for manual runs
