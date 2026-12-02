@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <!-- First, so it covers everything after it. A meta element because GitHub Pages
+         sends no headers of ours (docs/WEB-PHASE-2.md §5); frame-ancestors cannot be set
+         this way, so the page refuses to run in a frame itself. Scripts: trunk's loader
+         is moved into a file of its own by tools/post_build.py; 'wasm-unsafe-eval' lets
+         the page compile its wasm. Cell styles use CSSOM style.setProperty (no
+         style-src-attr inline allowance). worker-src: the service worker, sw.js. -->
+    <meta http-equiv="Content-Security-Policy"
+          content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self' https:; img-src 'self' data: blob:; style-src 'self'; font-src 'self'; manifest-src 'self'; base-uri 'self'; form-action 'none'; object-src 'none'" />
+    <!-- Right after it: an account service's answer is in the address until the start
+         cleans it (its code and state); nothing the page loads is told the address. -->
+    <meta name="referrer" content="no-referrer" />
+    <!-- trunk fills in the public URL (/ locally, /matrix-rat/ on GitHub Pages). Before
+         every relative link below, which it is the base of. -->
+    <base href="/matrix-rat/" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content" />
+    <meta name="robots" content="noindex" />
+    <meta name="color-scheme" content="dark light" />
+    <meta id="theme-color-dark" name="theme-color" media="(prefers-color-scheme: dark)" content="#16161d" />
+    <meta id="theme-color-light" name="theme-color" media="(prefers-color-scheme: light)" content="#f4f1ea" />
+    <!-- Build metadata filled in by tools/post_build.py: workspace version and commit,
+         UTC build time, and for preview builds (MATRIX_RAT_PREVIEW) the short commit
+         shown in the top bar ("· preview 1a2b3c4"). -->
+    <meta name="build" content="1.3.0+81026fc" />
+    <meta name="build-time" content="2026-12-02T10:31Z" />
+    <meta name="preview" content="" />
+    <title>matrix-rat</title>
+    <!-- Home screen and tab icons (rendered once from assets/icon.svg and
+         assets/avatar.svg into web/assets/icons/) and the web app manifest written by
+         tools/post_build.py. -->
+    <link rel="manifest" href="manifest.webmanifest" />
+    <link rel="icon" type="image/png" sizes="192x192" href="icons/icon-192.png" />
+    <link rel="apple-touch-icon" sizes="180x180" href="icons/apple-touch-icon.png" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black" />
+    <meta name="apple-mobile-web-app-title" content="matrix-rat" />
+    <!-- The bundled font (assets/fonts, DejaVu Sans Mono): loaded at once, since the grid
+         waits for it. -->
+    <link rel="preload" href="fonts/DejaVuSansMono.woff2" as="font" type="font/woff2" crossorigin />
+    <link rel="stylesheet" href="/matrix-rat/style-d8b15bf7de6ce057.css" integrity="sha384-djK9b3ZuMLcyzKzNH44tNZ8pSUylSWr3Ywxumwa8aqltB584NVsTimwu28U+CMM4"/>
+    
+    
+    
+<script type="module" src="/matrix-rat/loader-356998453c91fd1a.js" integrity="sha384-DxdatxmzzgFgR5r47MGq5KlJbYl6+zU9x+0xdAovLQjkrJkgIBBdD8IbNj+0yB+R" crossorigin="anonymous"></script>
+  <link rel="modulepreload" href="/matrix-rat/matrix-rat-web-46269e8c59aa4432.js" crossorigin="anonymous" integrity="sha384-zwg3pm6xfF4JajdeYKiT9kqILj6JAxieSL/AyTe9my/g9r5oldo2bYiQXoXQMRKv"><link rel="preload" href="/matrix-rat/matrix-rat-web-46269e8c59aa4432_bg.wasm" crossorigin="anonymous" integrity="sha384-jUuTxHKS5rtwIwb+ZxKtdOFmtoMgQWx5nhQv4b/4WfEEa4mL5fkI3KaK90I4m+Dl" as="fetch" type="application/wasm"></head>
+  <body>
+    <!-- A thin bar of fixed height above #overlay when the app is stopped or blocked: the
+         version, the page's own notes, and at its end the update prompt ("Update
+         available, reload?", src/service_worker.rs). Hidden while the app runs so
+         #term-wrap fills 100% of the viewport. -->
+    <div id="bar" hidden><span id="bar-version">matrix-rat</span><span id="bar-note"></span><span id="bar-update" hidden><span id="bar-update-text"></span><button id="bar-reload" type="button" hidden></button></span></div>
+    <!-- ratzilla builds the grid in #term (one <pre> per row); #avatars sits directly
+         over it for browser avatar canvases (pointer-events: none, below #overlay). On
+         phones (coarse pointer) or with mr.keybar=always, the engine draws the key bar
+         row directly inside the grid above the "3 Message" composer box (or above the
+         status line on full-screen views). -->
+    <div id="term-wrap"><div id="term"></div><div id="avatars" aria-hidden="true"></div></div>
+    <!-- Native text field (Task 129 / step 15): on phones (mr.text_field=auto) this stays
+         invisible (opacity 0, class mr-field-overlay) over the focused text's grid cells
+         so soft keyboards, autocorrect, dictation, IME, and paste callouts work while text
+         and cursor draw in the grid. With mr.text_field=always it shows step 15's visible
+         52 px row and Send button below #term-wrap. -->
+    <div id="field" hidden>
+      <textarea id="field-text" rows="1" autocomplete="off" autocapitalize="sentences"
+                autocorrect="on" spellcheck="true" enterkeyhint="enter"
+                placeholder="Message" aria-label="Message"></textarea>
+      <input id="field-secret" type="password" autocomplete="off" autocapitalize="off"
+             autocorrect="off" spellcheck="false" enterkeyhint="go"
+             placeholder="Password" aria-label="Password" hidden />
+      <button id="field-send" type="button" tabindex="-1" disabled>Send</button>
+    </div>
+    <!-- Hidden file picker (step 16): clicked inside the user's gesture when the app asks
+         to attach files or pick an avatar. Kept attached to the document so iOS Safari
+         fires change and cancel reliably. -->
+    <input id="file-picker" type="file" hidden tabindex="-1" aria-hidden="true" />
+    <!-- When the app cannot go on, or does not start: the reason, and a link (to load the
+         page again) or a button ("Use here", when another page runs the session). Text
+         only, put in with textContent. -->
+    <div id="overlay" hidden>
+      <p id="overlay-text"></p>
+      <p><a id="overlay-link" hidden></a></p>
+      <p><button id="overlay-button" type="button" hidden></button></p>
+    </div>
+    <noscript><p class="noscript">matrix-rat needs JavaScript and WebAssembly.</p></noscript>
+  </body>
+</html>
