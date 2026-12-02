@@ -970,7 +970,10 @@ fn browser_hides_note_and_voice_play_targets_and_shows_play_media_note() {
     web.take_os_requests();
     click(&mut web, play_rect.x, play_rect.y);
     assert!(web.toast.is_none(), "{:?}", web.toast);
-    assert!(web.take_os_requests().contains(&OsRequest::UnlockAudio));
+    assert!(
+        web.take_os_requests()
+            .contains(&OsRequest::UnlockAudio { voice: true })
+    );
     assert!(web.audio_caps().active);
     // A video does not play there yet.
     let mut video = picture_message("vid");

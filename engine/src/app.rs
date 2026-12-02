@@ -175,9 +175,15 @@ pub enum OsRequest {
     ReleaseImages(Vec<u64>),
     /// The browser's: get its audio element ready to play, inside this gesture of the
     /// user's (the key or tap that starts a sound). An iPhone lets a page play sound only
-    /// from a gesture, and the sound's bytes come later ([`OsRequest::PlayAudio`]). The
+    /// from a gesture, and the sound's bytes come later ([`OsRequest::PlayAudio`]).
+    /// `voice`: a voice message, for the lock screen's generic words while it loads. The
     /// terminal never gets it.
-    UnlockAudio,
+    UnlockAudio { voice: bool },
+    /// The browser's: the sound the element was readied for ([`OsRequest::UnlockAudio`])
+    /// will not come (its download was given up or failed, or its bytes showed a kind the
+    /// page cannot play). Unless another sound plays there, the element lets its silent
+    /// clip go and the lock screen names nothing. The terminal never gets it.
+    ReleaseAudio,
     /// The browser's: play `bytes` (a `Blob` of type `mime`; empty: the browser looks) as
     /// sound `id`, in place of any other. What the element does comes back through
     /// [`App::on_audio`]. `voice`: a voice message, for the lock screen's generic words.
@@ -267,7 +273,10 @@ impl std::fmt::Debug for OsRequest {
                     .field("ids", ids)
                     .finish();
             }
-            Self::UnlockAudio => "UnlockAudio",
+            Self::UnlockAudio { voice } => {
+                return f.debug_struct("UnlockAudio").field("voice", voice).finish();
+            }
+            Self::ReleaseAudio => "ReleaseAudio",
             Self::PlayAudio {
                 id,
                 bytes,
@@ -1745,7 +1754,8 @@ impl App {
                 | OsRequest::DecodeImage { .. }
                 | OsRequest::SampleBitmapRgba { .. }
                 | OsRequest::ReleaseImages(_)
-                | OsRequest::UnlockAudio
+                | OsRequest::UnlockAudio { .. }
+                | OsRequest::ReleaseAudio
                 | OsRequest::PlayAudio { .. }
                 | OsRequest::AudioControl { .. } => None,
             })

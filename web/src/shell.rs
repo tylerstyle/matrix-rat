@@ -762,12 +762,12 @@ impl Shell {
     }
 
     /// Stops the sound that plays, and lets its `Blob` go (logout, `pagehide`): the app
-    /// hears that it stopped. With `release`, the element's silent clip goes too.
-    pub(crate) fn stop_audio(self: &Rc<Self>, release: bool) {
+    /// hears that it stopped. With `close`, the element's silent clip goes too.
+    pub(crate) fn stop_audio(self: &Rc<Self>, close: bool) {
         let Some(out) = self.audio() else {
             return;
         };
-        let ended = if release { out.release() } else { out.stop() };
+        let ended = if close { out.close() } else { out.stop() };
         if let Some(update) = ended {
             self.run(Work::Audio(update));
         }
@@ -2010,9 +2010,16 @@ impl Shell {
                 // A sound is to start: the element is readied now, inside the key or the
                 // tap that started it (an iPhone lets it play only so), before its
                 // bytes come.
-                OsRequest::UnlockAudio => {
-                    if let Some(update) = self.audio().and_then(audio_dom::AudioOut::unlock) {
+                OsRequest::UnlockAudio { voice } => {
+                    if let Some(update) = self.audio().and_then(|out| out.unlock(voice)) {
                         self.run(Work::Audio(update));
+                    }
+                }
+                // The sound readied for will not come: the element lets its silent clip
+                // go (not on the clip's own end, which comes before slow bytes do).
+                OsRequest::ReleaseAudio => {
+                    if let Some(out) = self.audio() {
+                        out.release();
                     }
                 }
                 OsRequest::PlayAudio {
@@ -2231,7 +2238,7 @@ impl Shell {
         }
         // The sound stops with the app, and its `Blob` goes.
         if let Some(out) = self.audio() {
-            let _ = out.release();
+            let _ = out.close();
         }
         self.field.clear_on_stop();
         if let Ok(mut app) = self.app.try_borrow_mut() {

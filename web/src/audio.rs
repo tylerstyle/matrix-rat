@@ -4,7 +4,8 @@
 //! The engine decides what plays (`App`'s `AudioState`): it asks the page to get the
 //! element ready inside the user's key or tap (`OsRequest::UnlockAudio`), hands it a
 //! sound's bytes (`OsRequest::PlayAudio`) and what was sent on the sound's control channel
-//! (`OsRequest::AudioControl`). The element answers as a player in the terminal does, with
+//! (`OsRequest::AudioControl`), or says that the sound readied for will not come
+//! (`OsRequest::ReleaseAudio`). The element answers as a player in the terminal does, with
 //! a [`PlayerUpdate`] for `App::on_audio`: what it has (`Controllable`), where it is
 //! (`State`) and how it ended (`Ended`). [`Out`] holds which sound that is and words what
 //! the element says; what it says is read off the element when its event comes, so an
@@ -110,7 +111,8 @@ pub fn refused(name: &str) -> Option<AudioEnd> {
 /// One of the element's events.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Event {
-    /// `loadedmetadata`: its length and kind are known, it can be moved in.
+    /// `loadedmetadata`: its length and kind are known, it can be moved in (if it is
+    /// about the source the element has now: see [`Out::on_event`]).
     Loaded,
     /// `playing`, `pause`, `timeupdate`, `seeked`, `durationchange`: where it is.
     Moved,
@@ -179,6 +181,13 @@ impl Out {
         self.current.is_some() && self.generation == generation
     }
 
+    /// Whether the app's word that the sound readied for will not come
+    /// (`OsRequest::ReleaseAudio`) lets the element go: only while it has none of the
+    /// app's sounds (it holds the silent clip, or nothing). One that plays stays.
+    pub fn may_let_go(&self) -> bool {
+        self.current.is_none()
+    }
+
     /// What the app hears of an event of the element's, given what the element says of
     /// itself then. Nothing while it has none of the app's sounds (it may be getting
     /// ready), and an end only when the element says so itself: an `ended` or `error`
@@ -195,8 +204,10 @@ impl Out {
             Event::Ended | Event::Error => Vec::new(),
             Event::Loaded | Event::Moved => {
                 let mut updates = Vec::new();
-                // Once its length is known it can be paused and moved in.
-                let ready = event == Event::Loaded || !element.duration.is_nan();
+                // Once its length is known it can be paused and moved in. Read off the
+                // element, not taken from the event: a `loadedmetadata` of the source
+                // before (the silent clip) comes while the new one's is not known.
+                let ready = !element.duration.is_nan();
                 if ready && !track.controllable {
                     track.controllable = true;
                     updates.push(update(PlayerEvent::Controllable));
@@ -356,6 +367,63 @@ mod tests {
             out.on_event(Event::Moved, element(2.0, f64::INFINITY, false)),
             [state(3, 2.0, None, false)]
         );
+    }
+
+    #[test]
+    fn a_loaded_event_of_the_source_before_does_not_make_it_controllable() {
+        let mut out = Out::default();
+        out.play(5, true);
+        // The silent clip's `loadedmetadata`, run once the new source was set: the
+        // element knows no length yet.
+        assert_eq!(
+            out.on_event(Event::Loaded, element(0.0, f64::NAN, true)),
+            [PlayerUpdate {
+                id: 5,
+                event: PlayerEvent::State(AudioReported {
+                    position: Some(Duration::ZERO),
+                    paused: true,
+                    length: None,
+                }),
+            }]
+        );
+        // Its own, with the length known: now.
+        assert_eq!(
+            out.on_event(Event::Loaded, element(0.0, 7.0, true))[0],
+            PlayerUpdate {
+                id: 5,
+                event: PlayerEvent::Controllable,
+            }
+        );
+        // A stream's length is known as infinite: it can be paused too.
+        let mut out = Out::default();
+        out.play(6, true);
+        assert_eq!(
+            out.on_event(Event::Loaded, element(0.0, f64::INFINITY, true))[0],
+            PlayerUpdate {
+                id: 6,
+                event: PlayerEvent::Controllable,
+            }
+        );
+    }
+
+    #[test]
+    fn the_element_is_let_go_only_while_it_has_none_of_the_apps_sounds() {
+        let mut out = Out::default();
+        // Readied (the silent clip) or empty: a sound that does not come lets it go.
+        assert!(out.may_let_go());
+        out.play(1, false);
+        assert!(!out.may_let_go(), "a sound that plays stays");
+        out.end(AudioEnd::Stopped);
+        assert!(out.may_let_go());
+        out.play(2, true);
+        out.on_event(
+            Event::Ended,
+            Element {
+                ended: true,
+                ..element(3.0, 3.0, true)
+            },
+        );
+        assert!(out.may_let_go());
     }
 
     #[test]

@@ -8,7 +8,10 @@
 //! in the document: it is one `new Audio()`, kept for the page's life, so that what a
 //! browser allows it (an iPhone lets an element play only once a tap or key of the user's
 //! started it) holds for every sound. That is why the key or tap that starts a sound has
-//! the element play a short silent clip at once (`unlock`), before the bytes are there.
+//! the element play a short silent clip at once (`unlock`), before the bytes are there;
+//! a sound that then does not come (given up, failed, or of a kind it cannot play) lets
+//! the clip go again (`release`). The clip's own end lets nothing go: the bytes may come
+//! later than its tenth of a second, and an iPhone needs the readied element then.
 //!
 //! The lock screen (Media Session) gets play, pause, seek and stop, the position, and
 //! only "Voice message" or "Audio" by "matrix-rat" as what plays. Privacy: nothing of a
@@ -114,8 +117,9 @@ impl AudioOut {
     }
 
     /// Inside the user's key or tap that starts a sound: the element plays a short
-    /// silent clip, so that it may play the sound when its bytes come (`play`).
-    pub(crate) fn unlock(&self) -> Option<PlayerUpdate> {
+    /// silent clip, so that it may play the sound when its bytes come (`play`). `voice`:
+    /// the sound is a voice message (what the lock screen says while it loads).
+    pub(crate) fn unlock(&self, voice: bool) -> Option<PlayerUpdate> {
         // What played before was stopped already; the app hears of nothing more of it.
         let ended = self.out.borrow_mut().end(AudioEnd::Stopped);
         let silent = {
@@ -130,8 +134,8 @@ impl AudioOut {
             dom::log_kind("the sound could not be readied");
             return ended;
         };
-        // The lock screen names nothing even for this moment.
-        set_metadata(Some(false));
+        // The lock screen names nothing even for this moment: only what kind it is.
+        set_metadata(Some(voice));
         self.set_source(&silent, None);
         match self.element.play() {
             // Its answer does not matter (the sound's own `play()` follows); awaited so
@@ -275,8 +279,17 @@ impl AudioOut {
         self.out.borrow_mut().end(AudioEnd::Stopped)
     }
 
+    /// The sound the element was readied for will not come (`OsRequest::ReleaseAudio`):
+    /// unless it plays one of the app's sounds already, it lets the silent clip go, and
+    /// the lock screen names nothing.
+    pub(crate) fn release(&self) {
+        if self.out.borrow().may_let_go() {
+            self.unload();
+        }
+    }
+
     /// As [`Self::stop`], and the silent clip goes too (`pagehide`, the app's stop).
-    pub(crate) fn release(&self) -> Option<PlayerUpdate> {
+    pub(crate) fn close(&self) -> Option<PlayerUpdate> {
         let ended = self.stop();
         if let Some(silent) = self.silent.borrow_mut().take() {
             let _ = Url::revoke_object_url(&silent);
@@ -297,6 +310,7 @@ impl AudioOut {
         }
         set_metadata(None);
         set_playback_state("none");
+        clear_position();
     }
 }
 
@@ -323,7 +337,10 @@ fn on_refused(weak: &Weak<Shell>, generation: u64, end: AudioEnd) {
     }
 }
 
-/// An object URL of a `Blob` of `bytes` of type `mime` (none if empty).
+/// An object URL of a `Blob` of `bytes` of type `mime` (none if empty). The bytes are
+/// copied into a JS array first, so for a moment a sound is held twice (up to twice
+/// `audio::MAX_FILE`), as a picked file is in `files_dom`; the caller drops its copy at
+/// once.
 fn object_url(bytes: &[u8], mime: &str) -> Option<String> {
     let parts = Array::of1(&Uint8Array::from(bytes));
     let bag = BlobPropertyBag::new();
@@ -411,6 +428,20 @@ fn set_position(duration: f64, position: f64) {
     let _ = Reflect::set(&state, &"position".into(), &position.into());
     // It throws where the numbers do not fit, which `position_state` prevents.
     let _ = set.call1(&session, &state);
+}
+
+/// The lock screen forgets the progress it showed: `setPositionState()` with nothing
+/// clears it (where the browser has it; an error is no matter).
+fn clear_position() {
+    let Some(session) = media_session() else {
+        return;
+    };
+    if let Some(set) = Reflect::get(&session, &"setPositionState".into())
+        .ok()
+        .and_then(|set| set.dyn_into::<Function>().ok())
+    {
+        let _ = set.call0(&session);
+    }
 }
 
 /// A number the lock screen's action gave (`seekOffset`, `seekTime`).
