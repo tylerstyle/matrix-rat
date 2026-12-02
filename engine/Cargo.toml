@@ -49,7 +49,9 @@ comrak = { version = "1.2.0", default-features = false }
 chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 toml_edit = "0.25.21"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
-imagesize = { version = "0.15", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "heif", "ico"] }
+# The first frame of a GIF, read without its pixels: browsers grow a GIF to it (the size check).
+gif = { version = "0.14", default-features = false, features = ["std"] }
+imagesize = { version = "0.15", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "heif"] }
 jpeg-decoder = { version = "0.3.2", default-features = false }
 syntect = { version = "5.3.0", default-features = false, features = ["default-syntaxes", "parsing", "regex-fancy"] }
 

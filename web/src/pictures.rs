@@ -73,6 +73,58 @@ pub const fn play_mark_visible(skip: u16, width: u16, height: u16, total_rows: u
     height >= 2 && width >= 6 && skip.saturating_add(height) >= total
 }
 
+/// A video picture's play badge on its backing canvas, in canvas pixels.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PlayBadge {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+    pub radius: f64,
+}
+
+/// The smallest play badge worth painting, in canvas pixels (width, height).
+const PLAY_BADGE_MIN: (f64, f64) = (14.0, 10.0);
+
+/// Where the play badge goes on the canvas of a picture `geom` drawn as `rects` at `scale`:
+/// three cells wide and one high, scaled to the backing canvas, at least [`PLAY_BADGE_MIN`]
+/// and at most 60 % of the canvas's width and half its height, in the bottom-left corner of
+/// the drawn picture.
+///
+/// `None` when the canvas cannot hold the smallest badge. The backing canvas is capped at
+/// the bitmap's size, so a tiny thumbnail whose event declares a large picture (anyone in a
+/// room can send one) gives a canvas of a few pixels in a box of many cells; the bounds of
+/// the badge's size would then cross, which must not panic the app.
+pub fn play_badge(
+    geom: PictureGeometry,
+    scale: BackingScale,
+    rects: PictureBandRects,
+) -> Option<PlayBadge> {
+    let canvas_w = f64::from(rects.canvas_w);
+    let canvas_h = f64::from(rects.canvas_h);
+    let (max_w, max_h) = (canvas_w * 0.6, canvas_h * 0.5);
+    if geom.w == 0 || geom.h == 0 || max_w < PLAY_BADGE_MIN.0 || max_h < PLAY_BADGE_MIN.1 {
+        return None;
+    }
+    let cw = f64::from(scale.cell_w()).max(1.0);
+    let ch = f64::from(scale.cell_h()).max(1.0);
+    let dpr = scale.dpr();
+    let sx = canvas_w / (f64::from(geom.w) * cw * dpr);
+    let sy = canvas_h / (f64::from(geom.h) * ch * dpr);
+
+    let w = (cw * 3.0 * dpr * sx).clamp(PLAY_BADGE_MIN.0, max_w);
+    let h = (ch * dpr * sy).clamp(PLAY_BADGE_MIN.1, max_h);
+    let margin_x = (cw * 0.75 * dpr * sx).min(canvas_w - w);
+    let margin_y = (ch * 0.25 * dpr * sy).min(canvas_h - h);
+    Some(PlayBadge {
+        x: (rects.dx + margin_x).clamp(0.0, canvas_w - w),
+        y: (canvas_h - h - margin_y).max(0.0),
+        w,
+        h,
+        radius: (h * 0.3).min(w * 0.25),
+    })
+}
+
 /// Computes the canvas backing dimensions and exact source/destination drawImage rectangles
 /// for a picture of `src_w × src_h` pixels placed in `w × total_rows` grid cells, showing
 /// only the visible band `[skip .. skip + h)` at `scale`.
@@ -824,6 +876,71 @@ mod tests {
         let p_aspect = (portrait.dw / f64::from(portrait.canvas_w) * 180.0)
             / (portrait.dh / f64::from(portrait.canvas_h) * 432.0);
         assert!((p_aspect - (80.0 / 240.0)).abs() < 0.02, "{p_aspect}");
+    }
+
+    fn geometry(w: u16, h: u16) -> PictureGeometry {
+        PictureGeometry { x: 0, y: 0, w, h }
+    }
+
+    #[test]
+    fn a_tiny_thumbnail_declared_large_gets_no_play_badge_and_does_not_panic() {
+        // The review's case: an 8x8 thumbnail whose event declares 1920x1080, placed in a
+        // 40x12 cell box. The backing canvas is capped at the bitmap (about 8x5), where the
+        // badge's minimum size is larger than its maximum.
+        let scale = BackingScale::new(9.0, 18.0, 2.0);
+        let rects = picture_band_rects(8, 8, 40, 12, 0, 12, scale).unwrap();
+        assert!(rects.canvas_w <= 8 && rects.canvas_h <= 8);
+        assert!(play_mark_visible(0, 40, 12, 12));
+        assert_eq!(play_badge(geometry(40, 12), scale, rects), None);
+        // Only the bottom two rows of a picture 160 pixels wide: a canvas 16 pixels high.
+        let band = picture_band_rects(160, 90, 40, 2, 10, 12, scale).unwrap();
+        assert!(band.canvas_h < 20);
+        assert!(play_mark_visible(10, 40, 2, 12));
+        assert_eq!(play_badge(geometry(40, 2), scale, band), None);
+    }
+
+    #[test]
+    fn the_play_badge_fits_the_canvas_for_every_size_or_is_left_out() {
+        let sides = [1, 2, 7, 8, 16, 23, 24, 25, 39, 40, 64, 199, 200, 320, 1920];
+        for scale in [
+            BackingScale::new(9.0, 18.0, 2.0),
+            BackingScale::new(7.5, 15.0, 1.0),
+            BackingScale::new(10.0, 20.0, 3.0),
+        ] {
+            for src_w in sides {
+                for src_h in sides {
+                    for (w, total) in [(6, 2), (6, 12), (40, 2), (40, 12), (80, 30)] {
+                        for h in 2..=total {
+                            let skip = total - h;
+                            let Some(rects) =
+                                picture_band_rects(src_w, src_h, w, h, skip, total, scale)
+                            else {
+                                continue;
+                            };
+                            let Some(b) = play_badge(geometry(w, h), scale, rects) else {
+                                continue;
+                            };
+                            let (cw, ch) = (f64::from(rects.canvas_w), f64::from(rects.canvas_h));
+                            assert!(b.w >= 14.0 && b.h >= 10.0, "{src_w}x{src_h} in {w}x{h}");
+                            let inside =
+                                |at: f64, len: f64, room: f64| at >= 0.0 && at + len <= room + 1e-9;
+                            assert!(inside(b.x, b.w, cw), "{src_w}x{src_h} in {w}x{h}");
+                            assert!(inside(b.y, b.h, ch), "{src_w}x{src_h} in {w}x{h}");
+                            assert!(b.radius >= 0.0 && b.radius <= b.h / 2.0);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_ordinary_video_thumbnail_keeps_its_play_badge() {
+        let scale = BackingScale::new(9.0, 18.0, 2.0);
+        let rects = picture_band_rects(320, 180, 40, 12, 0, 12, scale).unwrap();
+        let badge = play_badge(geometry(40, 12), scale, rects).expect("a badge");
+        assert!(badge.w >= 14.0 && badge.h >= 10.0);
+        assert!(badge.y + badge.h <= f64::from(rects.canvas_h));
     }
 
     #[test]

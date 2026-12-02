@@ -174,7 +174,6 @@ pub fn check_browser_bitmap_header(bytes: &[u8]) -> Result<BrowserImageHeader, S
         imagesize::ImageType::Gif => "image/gif",
         imagesize::ImageType::Webp => "image/webp",
         imagesize::ImageType::Bmp => "image/bmp",
-        imagesize::ImageType::Ico => "image/x-icon",
         imagesize::ImageType::Heif(imagesize::Compression::Av1) => "image/avif",
         imagesize::ImageType::Heif(imagesize::Compression::Hevc | imagesize::Compression::Jpeg) => {
             "image/heif"
@@ -201,6 +200,12 @@ pub fn check_browser_bitmap_header(bytes: &[u8]) -> Result<BrowserImageHeader, S
     if w == 0 || h == 0 {
         return Err("the file is damaged".to_owned());
     }
+    let (w, h) = if matches!(kind, imagesize::ImageType::Gif) {
+        let (frame_w, frame_h) = gif_first_frame_extent(bytes)?;
+        (w.max(frame_w), h.max(frame_h))
+    } else {
+        (w, h)
+    };
     if DecodeLimits::BROWSER_BITMAP.exceeds_dimensions(w, h) {
         return Err(DecodeLimits::BROWSER_BITMAP.too_large_reason.to_owned());
     }
@@ -210,6 +215,26 @@ pub fn check_browser_bitmap_header(bytes: &[u8]) -> Result<BrowserImageHeader, S
         mime,
         oriented_dimensions,
     })
+}
+
+/// How far a GIF's first frame reaches, its offset included, read from the frame's
+/// descriptor without decoding a pixel. The header names only the logical screen, but
+/// browsers grow a GIF whose first frame reaches past that screen to the frame: a 1×1 screen
+/// carrying a 16 000 × 16 000 frame would pass the size check and decode at full size.
+fn gif_first_frame_extent(bytes: &[u8]) -> Result<(u32, u32), String> {
+    let damaged = |_: gif::DecodingError| "the file is damaged".to_owned();
+    let mut options = gif::DecodeOptions::new();
+    // Only the frame's descriptor is wanted: no LZW decoder is set up for its pixels.
+    options.skip_frame_decoding(true);
+    let mut decoder = options.read_info(bytes).map_err(damaged)?;
+    let frame = decoder
+        .next_frame_info()
+        .map_err(damaged)?
+        .ok_or_else(|| "the file is damaged".to_owned())?;
+    Ok((
+        u32::from(frame.left) + u32::from(frame.width),
+        u32::from(frame.top) + u32::from(frame.height),
+    ))
 }
 
 /// Validates JPEG segment framing up to `SOFn`/`SOS` (preventing malformed zero-length
@@ -1547,6 +1572,71 @@ mod tests {
         let meta = iso_box(b"meta", &meta_payload);
 
         [ftyp, meta].concat()
+    }
+
+    /// A GIF of a `screen` whose one frame is `frame` (width, height) at `at` (left, top);
+    /// its image data is empty, which the header check never reads.
+    fn gif_with_frame(screen: (u16, u16), at: (u16, u16), frame: (u16, u16)) -> Vec<u8> {
+        let mut gif = b"GIF89a".to_vec();
+        gif.extend_from_slice(&screen.0.to_le_bytes());
+        gif.extend_from_slice(&screen.1.to_le_bytes());
+        // A global colour table of two entries, background 0, no aspect ratio.
+        gif.extend_from_slice(&[0x80, 0, 0, 0, 0, 0, 255, 255, 255]);
+        gif.push(0x2c);
+        for value in [at.0, at.1, frame.0, frame.1] {
+            gif.extend_from_slice(&value.to_le_bytes());
+        }
+        // No local colour table; LZW minimum code size 2; no data; the trailer.
+        gif.extend_from_slice(&[0, 2, 0, 0x3b]);
+        gif
+    }
+
+    #[test]
+    fn a_gif_whose_first_frame_outgrows_its_screen_is_measured_by_the_frame() {
+        let too_large = DecodeLimits::BROWSER_BITMAP.too_large_reason.to_owned();
+        // The review's case: a 1x1 screen carrying a 16000x16000 frame (1 GB once decoded).
+        assert_eq!(
+            check_browser_bitmap_header(&gif_with_frame((1, 1), (0, 0), (16_000, 16_000))),
+            Err(too_large.clone())
+        );
+        // A frame pushed past the side limit by its offset.
+        assert_eq!(
+            check_browser_bitmap_header(&gif_with_frame((100, 100), (16_300, 0), (100, 100))),
+            Err(too_large)
+        );
+        // A small frame larger than its screen: allowed, at the size the browser draws.
+        assert_eq!(
+            check_browser_bitmap_header(&gif_with_frame((1, 1), (0, 0), (64, 48))),
+            Ok(BrowserImageHeader {
+                dimensions: (64, 48),
+                mime: "image/gif",
+                oriented_dimensions: (64, 48),
+            })
+        );
+        // A frame inside its screen changes nothing.
+        assert_eq!(
+            check_browser_bitmap_header(&gif_with_frame((320, 200), (10, 10), (64, 48)))
+                .map(|header| header.dimensions),
+            Ok((320, 200))
+        );
+        // A GIF without any frame is damaged.
+        let mut no_frame = gif_with_frame((8, 8), (0, 0), (8, 8));
+        no_frame.truncate(19);
+        no_frame.push(0x3b);
+        assert!(check_browser_bitmap_header(&no_frame).is_err());
+    }
+
+    #[test]
+    fn an_icon_file_is_not_handed_to_the_browser() {
+        // One 16x16 entry of 32 bits, its data at byte 22 (never read).
+        let mut ico = vec![0, 0, 1, 0, 1, 0, 16, 16, 0, 0, 1, 0, 32, 0];
+        ico.extend_from_slice(&68u32.to_le_bytes());
+        ico.extend_from_slice(&22u32.to_le_bytes());
+        ico.resize(22 + 68, 0);
+        assert_eq!(
+            check_browser_bitmap_header(&ico),
+            Err("not a picture this app can read".to_owned())
+        );
     }
 
     #[test]
