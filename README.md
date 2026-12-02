@@ -20,7 +20,7 @@ anything to focus it, or never leave the keyboard: you start in the composer, `E
 sends, `↑` walks into the messages. Encrypted chats, pictures in the terminal, threads,
 notifications and themes that follow your desktop are all there.
 
-> **Status: 1.2.** Used every day by its author, and checked against a real homeserver
+> **Status: 1.3.** Used every day by its author, and checked against a real homeserver
 > before each release. Some things are still done in another client (creating a key backup
 > or recovery, see below); please report what breaks.
 
@@ -29,7 +29,7 @@ notifications and themes that follow your desktop are all there.
 | | |
 |---|---|
 | 🔐 **Private by default** | End-to-end encryption, device verification by emoji comparison, recovery key, and warnings on messages that cannot be fully trusted. See where your account is logged in and sign sessions out, check your key backup, move message keys between devices in a file, and read why a message could not be decrypted. |
-| 🖼️ **Pictures in the terminal** | Inline images and a full-window viewer: real graphics in terminals with the kitty graphics protocol, coloured blocks elsewhere. Room pictures in the list and custom emoji in the text (kitty graphics only; coloured initials and `:names:` otherwise). In the browser, pictures in half blocks and sharp picture avatars for people and rooms. |
+| 🖼️ **Pictures** | Inline images and a full-window viewer: real graphics in terminals with the kitty graphics protocol, and in the browser via `<canvas>` overlays (with `"Download original"` in the viewer and message menu); coloured half-blocks as fallback elsewhere. Room pictures in the list and sharp picture avatars in the browser; custom emoji in text (kitty graphics in the terminal; `:names:` otherwise). |
 | 💬 **Everything a chat needs** | Replies, edits, reactions, threads, polls, stickers and custom emoji, voice messages (record and play in the app, with optional local transcripts and message translations), mentions, read markers, typing notices; Markdown and `\|\|spoilers\|\|` are applied when you send. |
 | 📬 **Pick up where you left off** | A "new" line above the first unread message, with the view starting there when a lot has happened; `Alt-U` jumps back to it. Mark a room as unread (your other clients see that too) or everything as read, save messages for later with reminders (`b`, `B`), summarise what is unread or the last messages (`/catchup [N]`), or archive a room as Markdown (`/archive`). |
 | 📎 **Files both ways** | Drop a file into the terminal to attach it, or `Alt-I` for the picture in the clipboard; `Enter` sends it; `s` on a selected message saves its attachment to your download folder. |
@@ -100,7 +100,7 @@ Ubuntu 22.04, Debian 12, Fedora 36 and later): releases from 0.7.0 on carry a
 [releases page](https://github.com/tylerstyle/matrix-rat/releases).
 
 ```sh
-f=matrix-rat-1.2.0-x86_64-unknown-linux-gnu   # the archive you downloaded, without .tar.gz
+f=matrix-rat-1.3.0-x86_64-unknown-linux-gnu   # the archive you downloaded, without .tar.gz
 sha256sum -c $f.tar.gz.sha256                 # the file is the one that was built
 tar -xzf $f.tar.gz
 install -Dm755 $f/matrix-rat ~/.local/bin/matrix-rat
@@ -182,35 +182,50 @@ no analytics, and nothing loaded from another origin.
   the browser's storage (one account per browser profile). Opening a second tab or window
   offers **Use here** to hand the session over cleanly without splitting keys or refresh
   tokens.
-- **Updates and offline use.** When a new version is ready, the top bar offers to reload
-  (waiting until any outgoing sends finish). Offline, the app still opens and shows stored
-  rooms; Matrix itself needs the network.
+- **Pictures and downloads.** Inline pictures and the picture viewer render real images
+  into `<canvas>` overlays (keeping half-blocks as fallback); tap `" Download original "`
+  in the viewer or choose `"Download original"` in a message's menu to download and
+  decrypt the original file.
+- **Updates, full viewport, and offline use.** While running, the top bar is hidden so the
+  grid fills the whole viewport (the version is in Help `F1` and Doctor). When a new
+  version is ready, the status line offers to reload (waiting until any outgoing sends
+  finish). Offline, the app still opens and shows stored rooms; Matrix itself needs the
+  network.
 - **Files and encryption.** Attach files through the picker, paste or drag-and-drop (up to
-  100 MB); saving an attachment or archiving a room downloads it. Room key export and import
-  are not available in the browser: unlock history with your recovery key (key backup) or by
-  verifying from another device.
+  100 MB); `"Download original"` or archiving a room downloads it. Room key export and
+  import are not available in the browser: unlock history with your recovery key (key
+  backup) or by verifying from another device.
 - **On phones.** You type with the phone's own keyboard (autocorrect, dictation, other
-  languages) into the message box; its Enter starts a new line, and the tall `➤` block
-  beside the box sends, keeping the keyboard open. Above the box, a key bar: `Paste · Esc
-  Tab Ctrl Alt · ← ↑ ↓ → · ☰` (`☰` opens the command palette, from which every action is
-  reachable). `Ctrl` and `Alt` toggle for the next key on a short tap, lock across keys on
-  a long-press (≥ 450 ms, shown inverted and underlined), and release on a tap. **Settings
-  → Enter on phones** (`new line`, the default, or `send`) makes the keyboard's Return send
-  the message instead; then a line break is `Alt` on the key bar before Return, **Line
-  break** in the command palette (`☰`), or **Line break** in the message box's menu. It
-  changes nothing for a hardware keyboard, and the terminal app has no such setting.
-- **Notifications** while the page is open: Settings → Notifications → **Allow**. A tap on
-  one brings the tab that has the session to the front, in that room. There is no push
-  yet: a closed tab gets none, and Android may pause a tab in the background.
+  languages) into the message box with mirrored native text selection and tap-to-caret
+  placement; its Enter starts a new line, and the matching square `➤` Send block beside the
+  box sends without closing the keyboard. Above the box, taller helper keys form the key
+  bar: `☰ · Esc Tab Ctrl Alt · ← ↑ ↓ → · Paste` (`☰` opens the command palette, from which
+  every action is reachable). `Ctrl` and `Alt` toggle for the next key on a short tap, lock
+  across keys on a long-press (≥ 450 ms, shown inverted and underlined), and release on a
+  tap; browser password and recovery popups also offer `"Paste text"`. **Settings → Enter
+  on phones** (`new line`, the default, or `send`) makes the keyboard's Return send the
+  message instead; then a line break is `Alt` on the key bar before Return, **Line break**
+  in the command palette (`☰`), or **Line break** in the message box's menu. It changes
+  nothing for a hardware keyboard, and the terminal app has no such setting. Swipe inertia
+  glides timeline/list scrolls, and two-finger pinch resizes the text (`10`–`24` px, synced
+  with **Settings → Text size**; inside the picture viewer, pinching zooms and pans the
+  picture inside its canvas without scaling the page, resetting when closed).
+- **Notifications and app badge** while the page is open: Settings → Notifications →
+  **Allow**. A tap on one brings the tab that has the session to the front, in that room.
+  Installed apps also sync their unread count via the Badging API (and clear it on log
+  out). There is no push yet: a closed tab gets none, and Android may pause a tab in the
+  background.
 - **Terminal-only features** stay in the terminal app: voice recording and playback, local
   transcripts, translations and summaries, writing in `$EDITOR`, searching across all rooms
-  (`Ctrl-G`), opening a picture or file in the system's viewer (`O`; the browser saves it
-  with `s`), theme files of your own, and the agent commands (`serve`, `mcp`).
+  (`Ctrl-G`), opening a picture or file in the system's viewer (`O`; the browser offers
+  `"Download original"`), theme files of your own, and the agent commands (`serve`, `mcp`).
 
 **The address rule (origin security).** GitHub Pages serves every site of an account under
 the same origin (`https://tylerstyle.github.io`). Any script running on another page of that
 origin could read matrix-rat's session tokens, store passphrase and encrypted stores. For
-this reason, **no other GitHub Pages site may be hosted on the `tylerstyle` account.**
+this reason, **no other GitHub Pages site may be hosted on the `tylerstyle` account.** The
+Content Security Policy allows scripts only from the page's own address and forbids inline
+`<style>` attributes (`style-src-attr 'unsafe-inline'` is not used).
 
 **Builds and verification.** Releases are built from their git tags by
 [`.github/workflows/pages.yml`](.github/workflows/pages.yml) (the build job holds no write
@@ -238,10 +253,11 @@ You need an existing Matrix account; matrix-rat does not register new ones.
 | Key | Does |
 |---|---|
 | `Enter` / `Shift-Enter` | send / line break |
-| `↑` from the composer | walk into the messages (from the first line of the composer); then `Enter` reply, `e` edit, `r` react, `t` thread, `p` replied message, `P` pinned messages, `T` the room's threads, `b` save for later, `B` saved messages and reminders, `o` open, `v` view picture, `s` save, `O` open a picture or file in the system's viewer, `x` play or stop a voice or audio message (with mpv: `Space` pause, `←` `→` 5 seconds back or on), `W` transcribe a voice or audio message, `L` translate a message (both only once set up, see Good to know), `c` copy, `C` copy a code block, `d` try decrypting again, `i` details, `m` menu, `Del` delete, `End` newest |
+| `↑` from the composer | walk into the messages (from the first line of the composer); then `Enter` reply, `e` edit, `r` react, `t` thread, `p` replied message, `P` pinned messages, `T` the room's threads, `b` save for later, `B` saved messages and reminders, `o` open, `v` view picture, `V` open call in browser, `s` save, `O` open a picture or file in the system's viewer, `x` play or stop a voice or audio message (with mpv: `Space` pause, `←` `→` 5 seconds back or on), `W` transcribe a voice or audio message, `L` translate a message (both only once set up, see Good to know), `c` copy, `C` copy a code block, `d` try decrypting again, `i` details, `m` menu, `Del` delete, `End` newest |
 | `Tab`, `Alt-1`…`3`, `Alt-←→↑↓` | move between room list, messages and composer |
 | `Ctrl-↑` / `Ctrl-↓` | previous / next room |
 | `Alt-N` | open the room with the newest notifications (the first one in the rooms bar); again for the next one, round through all of them |
+| `Alt-P` | switch back to the last visited room |
 | `Esc` | one step back at a time: closes the help or a popup, clears the room list's filter, goes back to the composer, gives up a reply or an edit, leaves a thread. In the composer with nothing left to cancel it closes the chat: no room is open (nothing in it counts as read, and its messages notify you like any other room's), your draft waits there, and the room list has the focus; `Enter` or a click opens a room again. Set `esc_closes_chat = false` (or switch off "Esc closes the chat" in the settings) to have `Esc` stop at the composer |
 | `Alt-U` | jump to the first unread message (the "new" line) |
 | `Ctrl-K` · `Ctrl-F` · `Ctrl-G` · `Ctrl-P` | find a room · find in this room · search all rooms · command palette |
@@ -290,6 +306,7 @@ before anything changes:
 | `/roomname <name>` | renames the open room, where you may |
 | `/archive` | asks how far back, then writes the open room's messages to a Markdown file (text only) |
 | `/catchup [N]` | summarises what is unread in the open room with your `summary_command`, for you alone; with a number from 1 to 300, its last N messages instead, read or not |
+| `/goto YYYY-MM-DD` | jumps to the first message on or after that date |
 | `/help` | shows the keys |
 
 A `<user>` is a full ID (`@name:server`), a link to them, or the display name or the part
@@ -338,9 +355,9 @@ most 500 messages can be saved.
 
 `i` on a message (or **Message details** in its menu) shows who sent it, when to the
 second (and when it was last edited), its event ID, whether it was encrypted and any doubt
-about who sent it, how far a message of yours got, and who has read up to it. `v` there
-shows its source: the event as the server sent it, or as this device decrypted it, which
-`c` copies.
+about who sent it, how far a message of yours got, who has read up to it, and who reacted
+per emoji. `v` there shows its source: the event as the server sent it, or as this device
+decrypted it, which `c` copies.
 
 Click a sender's name, choose **User info** from the message menu (`m` or palette
 `Ctrl-P`), press `Enter` on a member in Room info (`F4`), or open a `matrix.to` user link
@@ -352,10 +369,15 @@ display name or avatar picture (`Tab` completes file paths, or drop an image fil
 window), and use **Name in room…** in Room info (`F4`) to set or clear a per-room display name.
 In `Ctrl-N`, **Browse public rooms** searches your homeserver's (or another server's) directory
 and previews rooms before joining or knocking; opening an unjoined room link uses the same
-preview. In Room info (`F4`), moderators can accept, decline, or ban incoming join requests, and
-expand **Room settings** above Members to inspect or (where allowed) change who can join, read
-future history, turn encryption on, set the room picture, manage main/alternate/local
-addresses, mark direct chats, or adjust action permissions.
+preview. In Room info (`F4`), see which spaces the room belongs to (`In spaces`), the server's
+message retention policy when advertised (`Retention`), and any room image packs (with
+**"Use this pack in all rooms"** on stable packs); moderators can accept, decline, or ban
+incoming join requests, and expand **Room settings** above Members to inspect or (where
+allowed) change who can join, read future history, turn encryption on, set the room
+picture, manage main/alternate/local addresses, mark direct chats, or adjust action
+permissions. Rooms with an active call show `● call` in the list and a `"call in progress"`
+banner with `" Open call "` (`V` opens the room's verified `matrix.to` link in the browser);
+incoming calls show a ringing banner/notice with `" Decline "`.
 
 **Sessions and keys** live in the settings (`F2`) and the command palette (`Ctrl-P`):
 
@@ -483,9 +505,9 @@ Entries placed directly under `[keys]` (outside `[keys.<context>]`) apply to eac
 
 **Action names**
 
-- **Everywhere (`global`)**: `quit`, `suspend`, `focus_next`, `focus_prev`, `focus_sidebar`, `focus_timeline`, `focus_composer`, `focus_left`, `focus_right`, `focus_up`, `focus_down`, `focus_room_filter`, `help`, `cycle_theme`, `toggle_sidebar`, `back`, `page_up`, `page_down`, `emoji`, `attach`, `record_voice`, `search`, `search_all`, `space_next`, `space_prev`, `space_info` (unbound by default), `room_prev`, `room_next`, `room_active`, `settings`, `palette`, `new_room`, `room_info`, `leave_room`, `invite_user`, `accept_invite`, `decline_invite`, `withdraw_knock`, `start_verification`, `close_thread`, `context_menu`, `jump_to_unread`, `toggle_unread`, `mark_all_read`, `close_chat` (unbound by default: close the chat and show the room list, what a click on **Rooms** in the rooms bar does), `doctor`, `archive_room`, `catch_up` (these three unbound by default), `filter_unread`, `filter_people`, `create_poll`, `stickers` (these two unbound by default).
+- **Everywhere (`global`)**: `quit`, `suspend`, `focus_next`, `focus_prev`, `focus_sidebar`, `focus_timeline`, `focus_composer`, `focus_left`, `focus_right`, `focus_up`, `focus_down`, `focus_room_filter`, `help`, `cycle_theme`, `toggle_sidebar`, `back`, `page_up`, `page_down`, `emoji`, `attach`, `record_voice`, `search`, `search_all`, `space_next`, `space_prev`, `space_info` (unbound by default), `room_prev`, `room_next`, `room_active`, `last_room`, `jump_to_date` (unbound by default), `settings`, `palette`, `new_room`, `room_info`, `leave_room`, `invite_user`, `accept_invite`, `decline_invite`, `withdraw_knock`, `start_verification`, `close_thread`, `context_menu`, `jump_to_unread`, `toggle_unread`, `mark_all_read`, `close_chat` (unbound by default: close the chat and show the room list, what a click on **Rooms** in the rooms bar does), `doctor`, `archive_room`, `catch_up` (these three unbound by default), `filter_unread`, `filter_people`, `create_poll`, `stickers` (these two unbound by default), `decline_call` (unbound by default).
 - **Room list (`sidebar`)**: `sidebar_up`, `sidebar_down`, `sidebar_top`, `sidebar_bottom`, `sidebar_open`.
-- **Messages (`timeline`)**: `select_older`, `select_newer`, `reply`, `edit`, `react`, `delete`, `delete_with_reason` (unbound by default), `copy`, `copy_code`, `save`, `open`, `open_external`, `open_thread`, `jump_to_reply`, `pin_message`, `forward_message`, `user_info` (unbound by default), `message_details`, `open_pinned`, `threads`, `save_for_later`, `remind_me` (unbound by default), `saved_messages`, `retry_decryption`, `jump_to_newest`, `jump_to_oldest`, `play_audio`, `pause_audio`, `audio_back`, `audio_forward`, `transcribe`, `translate`, `transcribe_again`, `translate_again` (these two unbound by default).
+- **Messages (`timeline`)**: `select_older`, `select_newer`, `reply`, `edit`, `react`, `delete`, `delete_with_reason` (unbound by default), `copy`, `copy_code`, `save`, `open`, `open_external`, `open_call`, `open_thread`, `jump_to_reply`, `pin_message`, `forward_message`, `user_info` (unbound by default), `message_details`, `open_pinned`, `threads`, `save_for_later`, `remind_me` (unbound by default), `saved_messages`, `retry_decryption`, `jump_to_newest`, `jump_to_oldest`, `play_audio`, `pause_audio`, `audio_back`, `audio_forward`, `transcribe`, `translate`, `transcribe_again`, `translate_again` (these two unbound by default).
 - **Composer (`composer`)**: `send`, `newline`, `cancel_compose`, `compose_in_editor`, `paste_picture`, `play_voice_note`, `edit_last` (edit your last message; no key by default, so use "Edit your last message" in the command palette (`Ctrl-P`), or give it one, e.g. `edit_last = "f8"` under `[keys.composer]`; `Esc` cancels the edit, with the `vim` preset `Ctrl-C`).
 
 Many of these have no key by default and are reached from menus or `Ctrl-P` (open `F1` or **Settings → Key bindings** to see which ones are bound); give any of them a key here.
@@ -927,7 +949,8 @@ There is no command that lists or removes profiles; a profile is its two folders
   what matrix-rat found: the terminal and its colours, keyboard and mouse, how pictures are
   shown and why, the notification service, the clipboard tool, `xdg-open` and the editor,
   what plays, records, transcribes, translates and summarises (or what is missing for any
-  of them), where the store's key is kept, and key bindings or settings in the config that
+  of them), where the store's key is kept, store and cache sizes (`Stores`, `Cached media`,
+  browser `Site storage`), and key bindings or settings in the config that
   were not understood or took a key away. Lines marked `!` need seeing to, `~` are limits worth
   knowing. `c` (or "Copy as text") copies it for a bug report. Nothing private is in
   it: no account, server, room, path or file name. The same report comes from

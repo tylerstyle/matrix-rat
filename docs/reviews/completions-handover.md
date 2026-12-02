@@ -1,6 +1,6 @@
 # Composer Completions Handover (branch `agy/completions`)
 
-- **Worktree:** `/home/tylerstyle/git/matrix-rat/.claude/worktrees/agy-palette`
+- **Worktree:** `.claude/worktrees/agy-palette`
 - **Branched from:** `f744596` (`main`)
 
 ## What Was Built

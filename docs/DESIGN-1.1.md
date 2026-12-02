@@ -337,7 +337,7 @@ release and its numbers replace the guesses above. Proposed: if 100 000 events c
 the release.
 
 **Measured** (2026-11-27, branch `search-backfill` with matrix-agy's review fixed; the test
-built for tests on hpfury, the dev server on hpserver through fury-check's tunnel; 9 101 events
+built for tests on the build host, the dev server on the dev host through fury-check's tunnel; 9 101 events
 in 9 rooms, filled in 53 s):
 
 | Step | `/messages` (busy, medium a, medium b, 5 quiet, state-only) | Other requests | Down | Time | Profile |

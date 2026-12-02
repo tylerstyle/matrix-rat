@@ -1484,6 +1484,15 @@ if (part("demo")) {
     `${sizeNote(small)}, ${wheels.length} events, mode=${wheels[0]?.mode ?? "-"}`);
   await page.screenshot("6-wheel.png");
 
+  // Alt-P (last_room) switches back to the previously visited room (#rust -> #design -> #rust).
+  await page.key("p", "KeyP", 80, 1);
+  const altPToDesign = await page.waitFor((t) => t.split("\n")[0].includes("#design"), "Alt-P switched back to #design", 5000);
+  await page.key("p", "KeyP", 80, 1);
+  const altPToRust = await page.waitFor((t) => t.split("\n")[0].includes("#rust"), "Alt-P toggled back to #rust", 5000);
+  ok("Alt-P switches back to the previously visited room",
+    altPToDesign && altPToRust,
+    `toDesign=${altPToDesign}, toRust=${altPToRust}`);
+
   // Badging API (Candidate 3 part 3): setAppBadge matches tab title count when window_title
   // is on, clears on toggle off, re-sets on toggle on, and ignores rejected promises.
   const badgePage = await Page.open("demo-badge", null, 1280, 800, "dark", page.context);
@@ -3020,6 +3029,20 @@ if (part("field")) {
     `pasteKey=${passKb.paste?.label}, matched=${passPasted === "pw-bar-paste-smoke"}`);
   await phone.key("u", "KeyU", 85, 2); // Ctrl-U clears before existing typing check
   await sleep(80);
+  const loginPasteBtn = await phone.find("Paste text");
+  let loginPasteActive = "";
+  let loginPasteVal = "";
+  if (loginPasteBtn) {
+    await phone.tap(loginPasteBtn[0], loginPasteBtn[1], 28);
+    await sleep(150);
+    loginPasteActive = await phone.eval("document.activeElement?.id ?? ''");
+    loginPasteVal = await phone.eval("document.getElementById('field-secret')?.value ?? ''");
+    await phone.key("u", "KeyU", 85, 2);
+    await sleep(80);
+  }
+  ok("Login screen (phone): tapping \"Paste text\" fills Password and keeps #field-secret focused",
+    !!loginPasteBtn && loginPasteActive === "field-secret" && loginPasteVal === "pw-bar-paste-smoke",
+    `found=${!!loginPasteBtn}, active=${loginPasteActive}, matched=${loginPasteVal === "pw-bar-paste-smoke"}`);
   secret("pw-smoke-field-test");
   await phone.cmd("Input.insertText", { text: "pw-smoke-field-test" });
   await sleep(100);
@@ -3054,32 +3077,24 @@ if (part("field")) {
   await imePage.eval("document.getElementById('field-text').focus(); true");
   await sleep(100);
 
-  // (a) Safari post-compositionend Enter guard (< 50 ms ignored, > 60 ms sends).
-  const earlyEnterPrevented = await imePage.eval(`(() => {
+  // (a) Non-Safari (Chrome / Android Gboard order): compositionstart -> compositionend ->
+  // immediate keydown("Enter", keyCode: 13, isComposing: false) within 5 ms MUST send
+  // on the first Return (the 50 ms post-compositionend guard is scoped to desktop Safari).
+  const chromeEnterPrevented = await imePage.eval(`(() => {
     const ta = document.getElementById('field-text');
     ta.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
-    ta.value = 'safari-cjk';
-    ta.dispatchEvent(new CompositionEvent('compositionend', { data: 'safari-cjk', bubbles: true }));
-    const kd = new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, isComposing: false, cancelable: true, bubbles: true });
-    ta.dispatchEvent(kd);
-    return kd.defaultPrevented;
-  })()`);
-  await sleep(100);
-  const earlyNotSent = !(await imePage.text()).split("3 Message")[0].includes("safari-cjk");
-  const earlyVal = await imePage.eval("document.getElementById('field-text').value");
-  const lateEnterPrevented = await imePage.eval(`(() => {
-    const ta = document.getElementById('field-text');
+    ta.value = 'chrome-ime-send';
+    ta.dispatchEvent(new CompositionEvent('compositionend', { data: 'chrome-ime-send', bubbles: true }));
     const kd = new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, isComposing: false, cancelable: true, bubbles: true });
     ta.dispatchEvent(kd);
     return kd.defaultPrevented;
   })()`);
   await sleep(150);
-  const lateSent = (await imePage.text()).split("3 Message")[0].includes("safari-cjk");
-  const lateCleared = (await imePage.eval("document.getElementById('field-text').value")) === "";
-  ok("IME (a): Enter within 50 ms of compositionend is ignored without sending or newline; Enter after > 60 ms sends",
-    earlyEnterPrevented && earlyNotSent && earlyVal === "safari-cjk" &&
-    lateEnterPrevented && lateSent && lateCleared,
-    `earlyPrev=${earlyEnterPrevented}, earlyNotSent=${earlyNotSent}, val=${JSON.stringify(earlyVal)}, latePrev=${lateEnterPrevented}, lateSent=${lateSent}`);
+  const chromeSent = (await imePage.text()).split("3 Message")[0].includes("chrome-ime-send");
+  const chromeCleared = (await imePage.eval("document.getElementById('field-text').value")) === "";
+  ok("IME (a): in Chromium (non-Safari), immediate Enter after compositionend sends on the first Return",
+    chromeEnterPrevented && chromeSent && chromeCleared,
+    `prevented=${chromeEnterPrevented}, sent=${chromeSent}, cleared=${chromeCleared}`);
 
   // (d) 1-tick re-read after compositionend picks up late DOM updates; Send, Esc, and room
   // change cancel the pending re-read so sent/discarded text is never resurrected.
@@ -3627,6 +3642,41 @@ if (part("kb")) {
   await kb.size(390, 844, true);
   await sleep(250);
   await tapComposer(88);
+
+  // Task 188: while the composer draft starts with "/" (a slash command, excluding "//"),
+  // phone autocorrect / spellcheck / autocapitalize turn off and flip right back on after.
+  await clearField();
+  const readCorrections = () => kb.eval(`(() => {
+    const ta = document.getElementById('field-text');
+    return {
+      autocorrect: ta?.getAttribute('autocorrect'),
+      spellcheck: ta?.getAttribute('spellcheck'),
+      autocapitalize: ta?.getAttribute('autocapitalize'),
+      val: ta?.value ?? '',
+    };
+  })()`);
+  const corrPlain = await readCorrections();
+  await kb.cmd("Input.insertText", { text: "/goto 2026-11-30" });
+  await kb.waitText("/goto 2026-11-30", 5000);
+  await sleep(80);
+  const corrCmd = await readCorrections();
+  await clearField();
+  await kb.cmd("Input.insertText", { text: "//literal" });
+  await kb.waitText("//literal", 5000);
+  await sleep(80);
+  const corrEsc = await readCorrections();
+  await clearField();
+  await kb.cmd("Input.insertText", { text: "/" });
+  await sleep(80);
+  const corrSlash = await readCorrections();
+  await clearField();
+  await sleep(80);
+  const corrCleared = await readCorrections();
+  const isOn = (c) => c.autocorrect === "on" && c.spellcheck === "true" && c.autocapitalize === "sentences";
+  const isOff = (c) => c.autocorrect === "off" && c.spellcheck === "false" && c.autocapitalize === "off";
+  ok("Task 188: composer disables autocorrect/spellcheck/autocapitalize during /commands and restores after (and for //)",
+    isOn(corrPlain) && isOff(corrCmd) && isOn(corrEsc) && isOff(corrSlash) && isOn(corrCleared),
+    `plain=${JSON.stringify(corrPlain)}, cmd=${JSON.stringify(corrCmd)}, esc=${JSON.stringify(corrEsc)}, slash=${JSON.stringify(corrSlash)}, cleared=${JSON.stringify(corrCleared)}`);
 
   const toastBack = await flipSetting(65, "Enter on phones: new line");
   await tapComposer(66);
@@ -6375,22 +6425,43 @@ if (sessionUrl && part("session")) {
     await page.key("c", "KeyC", 67, 2);
     await page.waitGone(phDraft, 5000);
 
-    // 3. Sync nudge on return from background (visibilitychange visible, online, pageshow non-persisted),
-    //    rate-limited to at most once per 2 s (each nudge restarts room list + encryption sync).
-    await sleep(2200);
+    // 3. Sync nudge on return from background (visibilitychange visible, online, pageshow non-persisted):
+    //    leaves a healthy running sync (< 10 s since last response) alone, restarts a stale sync
+    //    (>= 10 s without a response), and rate-limits bursts.
     await page.eval(`(() => {
       window.__syncFetchCount = 0;
+      window.__syncRespAt = Date.now();
       const origFetch = window.fetch.bind(window);
       window.__origSyncFetch = origFetch;
       window.fetch = function (input, init) {
         const url = typeof input === "string" ? input : (input && input.url) || "";
         if (url.includes("/_matrix/client/") && url.includes("/sync")) {
           window.__syncFetchCount += 1;
+          return origFetch(input, init).then((res) => {
+            if (res && res.ok) window.__syncRespAt = Date.now();
+            return res;
+          });
         }
         return origFetch(input, init);
       };
       return true;
     })()`);
+    await sleep(2200);
+    await page.eval(`window.__syncFetchCount = 0; true`);
+    await page.eval(`(() => {
+      Object.defineProperty(document, "hidden", { configurable: true, get: () => false });
+      document.dispatchEvent(new Event("visibilitychange"));
+      window.dispatchEvent(new Event("online"));
+      window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: false }));
+      return true;
+    })()`);
+    await sleep(400);
+    const freshCount = await page.eval("window.__syncFetchCount");
+    for (let i = 0; i < 30; i += 1) {
+      if ((await page.eval("Date.now() - window.__syncRespAt")) >= 11000) break;
+      await sleep(500);
+    }
+    await page.eval(`window.__syncFetchCount = 0; true`);
     await page.eval(`(() => {
       Object.defineProperty(document, "hidden", { configurable: true, get: () => false });
       document.dispatchEvent(new Event("visibilitychange"));
@@ -6404,15 +6475,18 @@ if (sessionUrl && part("session")) {
     await page.eval(`window.dispatchEvent(new Event("online"))`);
     await sleep(300);
     const cooldownCount = await page.eval("window.__syncFetchCount");
-    await sleep(1600);
+    for (let i = 0; i < 30; i += 1) {
+      if ((await page.eval("Date.now() - window.__syncRespAt")) >= 11000) break;
+      await sleep(500);
+    }
     const beforeSecond = await page.eval("window.__syncFetchCount");
     await page.eval(`window.dispatchEvent(new Event("online"))`);
     await sleep(400);
     const afterSecond = await page.eval("window.__syncFetchCount");
     await page.eval(`if (window.__origSyncFetch) { window.fetch = window.__origSyncFetch; } true`);
-    ok("sync nudge on visibilitychange/online/pageshow restarts sync and rate-limits bursts to <= 1 per 2 s",
-      burstCount >= 1 && burstCount <= 4 && cooldownCount === burstCount && afterSecond > beforeSecond,
-      `burst=${burstCount}, cooldown=${cooldownCount}, beforeSecond=${beforeSecond}, afterSecond=${afterSecond}`);
+    ok("sync nudge on visibilitychange/online/pageshow restarts stale sync without disturbing fresh sync",
+      freshCount === 0 && burstCount >= 1 && burstCount <= 4 && cooldownCount === burstCount && afterSecond > beforeSecond,
+      `fresh=${freshCount}, burst=${burstCount}, cooldown=${cooldownCount}, beforeSecond=${beforeSecond}, afterSecond=${afterSecond}`);
 
     // Leave & forget Step 12 Check before logging out so the token is still valid, then
     // trigger an unread message in Test Lounge (so BadgeSync goes > 0) and cleanly log
@@ -6582,16 +6656,28 @@ if (sessionUrl && part("session")) {
           pastedVal === sampleKey && gridHasKey,
           `opened=${openedRecovery}, pasteKey=${recKb.paste?.label}, gap=${recKb.pasteGap}, arrows=${JSON.stringify(recKb.arrowWidths)}/${JSON.stringify(recKb.arrowGaps)}, secretMatched=${pastedVal === sampleKey}, gridHasKey=${gridHasKey}`);
         // Task 181: "Paste text" button at the bottom of the Recovery key popup runs
-        // navigator.clipboard.readText() inside the tap's user activation and fills the field.
+        // navigator.clipboard.readText() inside the tap's user activation, fills the field,
+        // and keeps #field-secret focused (A3).
         const sampleKey2 = "EsTx 5678 WXYZ";
         secret(sampleKey2);
         let pasteBtnFound = false;
         let pasteBtnActive = false;
         let pasteBtnVal = "";
         let pasteBtnGrid = false;
+        let pasteBtnFocusBefore = "";
+        let pasteBtnFocusAfter = "";
         if (openedRecovery) {
           await recPhone.key("u", "KeyU", 85, 2); // Ctrl-U clears the field before testing the button
           await sleep(150);
+          pasteBtnFocusBefore = await recPhone.eval("document.activeElement?.id ?? ''");
+          if (pasteBtnFocusBefore !== "field-secret") {
+            const recFieldPt = await recPhone.find("Recovery key");
+            if (recFieldPt) {
+              await recPhone.tap(recFieldPt[0] + 40, recFieldPt[1], 44);
+              await sleep(100);
+              pasteBtnFocusBefore = await recPhone.eval("document.activeElement?.id ?? ''");
+            }
+          }
           await recPhone.eval(`(() => {
             window.__mrRecPasteActive = false;
             const orig = navigator.clipboard.readText.bind(navigator.clipboard);
@@ -6610,12 +6696,14 @@ if (sessionUrl && part("session")) {
             pasteBtnActive = await recPhone.eval("window.__mrRecPasteActive === true");
             pasteBtnVal = await recPhone.eval("document.getElementById('field-secret')?.value ?? ''");
             pasteBtnGrid = (await recPhone.text()).includes("5678 WXYZ");
+            pasteBtnFocusAfter = await recPhone.eval("document.activeElement?.id ?? ''");
           }
           await recPhone.eval("window.__mrRecRestoreClip && window.__mrRecRestoreClip(); true");
         }
-        ok("phone Recovery key (Task 181): Paste text button at bottom of popup reads clipboard in gesture and fills field",
-          openedRecovery && pasteBtnFound && pasteBtnActive && pasteBtnVal === sampleKey2 && pasteBtnGrid,
-          `found=${pasteBtnFound}, active=${pasteBtnActive}, matched=${pasteBtnVal === sampleKey2}, grid=${pasteBtnGrid}`);
+        ok("phone Recovery key (Task 181): Paste text button at bottom of popup reads clipboard in gesture, fills field, and keeps #field-secret focused",
+          openedRecovery && pasteBtnFound && pasteBtnActive && pasteBtnVal === sampleKey2 && pasteBtnGrid &&
+          pasteBtnFocusBefore === "field-secret" && pasteBtnFocusAfter === "field-secret",
+          `found=${pasteBtnFound}, active=${pasteBtnActive}, matched=${pasteBtnVal === sampleKey2}, grid=${pasteBtnGrid}, focus=${pasteBtnFocusBefore}->${pasteBtnFocusAfter}`);
         // Step 10 bfcache audit: pagehide immediately wipes #field-secret in the DOM.
         let secretWipedOnHide = false;
         if (openedRecovery && pasteBtnVal === sampleKey2) {

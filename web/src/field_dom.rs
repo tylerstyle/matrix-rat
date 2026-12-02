@@ -61,7 +61,7 @@ impl TextField {
             mode,
             presentation: Cell::new(FieldPresentation::Hidden),
             composing: Cell::new(false),
-            composition_guard: Cell::new(CompositionGuard::default()),
+            composition_guard: Cell::new(CompositionGuard::new(dom::is_desktop_safari())),
             pending_read: Cell::new(PendingCompositionRead::default()),
             last_target: Cell::new(None),
             active_kind: Cell::new(None),
@@ -344,7 +344,12 @@ impl TextField {
             let _ = classes.remove_1("mr-field-line");
         }
 
-        let attrs = field::attrs_for_phone(focus.kind(), focus.enter_hint(), phone_enter_sends);
+        let attrs = field::attrs_for_phone_text(
+            focus.kind(),
+            focus.enter_hint(),
+            phone_enter_sends,
+            focus.text(),
+        );
         self.send.set_text_content(Some(focus.submit_label()));
         self.send.set_disabled(!focus.submit_enabled());
 

@@ -96,7 +96,7 @@ Reviewed `main...emoji-pictures` (`d82e27d..e5ec315`, 3 commits: `c863831`, `359
 
 ## Re-check (`8b43349..HEAD`, 9 commits: `358064e..ab1cc37`)
 
-**Verdict: M29 ok — all seven findings and the two former minor notes (`RowKey` ignored-users hash, `README.md` pack trigger) are cleanly closed.** Review only; no builds or tests run (`hpfury` reported 865 unit tests green).
+**Verdict: M29 ok — all seven findings and the two former minor notes (`RowKey` ignored-users hash, `README.md` pack trigger) are cleanly closed.** Review only; no builds or tests run (the build host reported 865 unit tests green).
 
 ### Findings & Notes Closed
 

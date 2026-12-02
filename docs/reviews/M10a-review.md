@@ -71,8 +71,8 @@ There is **one `[HIGH]` performance/scalability issue** in the Matrix worker loo
 
 ## Verification
 
-- Confirmed `git status` is clean in `/home/tylerstyle/git/matrix-rat` (`HEAD` at `f61e666`).
-- Ran `cargo test --quiet` in `/home/tylerstyle/git/matrix-rat`:
+- Confirmed `git status` is clean in `<repo>` (`HEAD` at `f61e666`).
+- Ran `cargo test --quiet` in `<repo>`:
   - `344 passed; 0 failed; 15 ignored; 0 measured; 0 filtered out` (the 15 ignored tests are server-backed integration tests including `matrix::tests::rooms_come_with_their_latest_message`).
 
 ---

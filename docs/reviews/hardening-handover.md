@@ -1,6 +1,6 @@
 # Hardening (`agy/hardening`, M17 follow-ups)
 
-- **Worktree:** `/home/tylerstyle/git/matrix-rat/.claude/worktrees/agy-hardening`
+- **Worktree:** `.claude/worktrees/agy-hardening`
 - **Branch:** `agy/hardening`
 - **Base (`origin/main`):** `0236031` (after `edc9e2a`)
 
@@ -25,9 +25,9 @@
 
 ## Verification
 
-Run on `hpfury` against commit `20d7caa` (final code commit):
+Run on the build host against commit `20d7caa` (final code commit):
 
-1. `/home/tylerstyle/git/matrix-rat/.claude/fury-check.sh --server /home/tylerstyle/git/matrix-rat/.claude/worktrees/agy-hardening`
+1. `.claude/fury-check.sh --server .claude/worktrees/agy-hardening`
    - `nix-shell shell.nix --run scripts/check.sh` (`cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, `cargo build`) exited `0`:
      - Unit tests: `567 passed; 0 failed; 30 ignored; 0 measured; 0 filtered out` (`5.10s`)
    - Server Run 1 (`matrix:: -- --ignored --test-threads=1`): `29 passed; 0 failed; 0 ignored; 0 measured; 568 filtered out` (`59.63s`)

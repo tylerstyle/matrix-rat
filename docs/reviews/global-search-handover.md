@@ -1,6 +1,6 @@
 # Global Full-Text Search Handover (branch `agy/global-search`)
 
-- **Worktree:** `/home/tylerstyle/git/matrix-rat/.claude/worktrees/agy-global-search`
+- **Worktree:** `.claude/worktrees/agy-global-search`
 - **Base commit (`7024c9c`):** M13 fixes (`main` at branch creation)
 
 ## Step Zero Gate Measurements
@@ -14,7 +14,7 @@
   - Verifies **zero plaintext leakage** across all files under `paths.search_dir()` (`walk_contains`).
   - Persists searchable index across **restart** (`Worker` shutdown -> restart with encrypted store/search dir) and removes `paths.search_dir()` cleanly on **logout / forget / move-aside**.
 
-### (b) Stripped Release Binary Size & Wall Time (`hpfury`, `nix-shell shell.nix`, `[profile.release]` with `lto = "fat"`, `codegen-units = 1`, `strip = true`)
+### (b) Stripped Release Binary Size & Wall Time (the build host, `nix-shell shell.nix`, `[profile.release]` with `lto = "fat"`, `codegen-units = 1`, `strip = true`)
 - **Baseline (`5f72b84`, `main` profile):** `64,404,744` bytes (`965 s`)
 - **Step Zero spike (backend + `experimental-search`, before UI):** `69,399,144` bytes (`+4,994,400` bytes / `+4.99 MB` / `+4.76 MiB`, `970 s`)
 - **Final build (with full UI + `experimental-search`):** `69,423,720` bytes (`+5,018,976` bytes / `+5.02 MB` / `+4.79 MiB`, `694 s`)
@@ -61,7 +61,7 @@
 ## Verification (Initial Handover `5937964`)
 - `./scripts/check.sh` — **passed** (exit `0`): `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` (**456 passed; 0 failed; 19 ignored**), `cargo build`.
 - `MATRIX_RAT_TEST_USER=alice MATRIX_RAT_TEST_PASSWORD=alicepass cargo test matrix:: -- --ignored --test-threads=1` against local continuwuity (`http://127.0.0.1:6167`) — **18 passed; 0 failed**.
-- `hpfury` `nix-shell shell.nix --run "cargo build --profile release"` — **passed** (`69,423,720` bytes stripped binary, `694 s`).
+- the build host `nix-shell shell.nix --run "cargo build --profile release"` — **passed** (`69,423,720` bytes stripped binary, `694 s`).
 
 ---
 

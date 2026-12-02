@@ -1,6 +1,6 @@
 # Session Robustness Handover (branch `agy/session`)
 
-- **Worktree:** `/home/tylerstyle/git/matrix-rat/.claude/worktrees/agy-palette`
+- **Worktree:** `.claude/worktrees/agy-palette`
 - **Base commit (`5ff027e`):** Merge dark/light theme pairing (`main` at branch creation)
 
 ## Summary of Changes

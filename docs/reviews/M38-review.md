@@ -6,7 +6,7 @@ rounds on 2026-11-17. `matrix-agy` was not asked, to spare its budget.
 ## What was reviewed
 
 - `serve` ends with exit code 78 when the profile has no session that can be used, with 1 for any
-  other failure (asked for by `nixos-claude`, for the service unit on hpserver).
+  other failure (asked for by `nixos-claude`, for the service unit on the dev host).
 - `wait_for_message` finds an answer that is loaded into a gap of the sync while it waits.
 - The fix to `read_messages` that went into 0.9.0 without a second look (`5ac0755`).
 
@@ -31,4 +31,4 @@ rounds on 2026-11-17. `matrix-agy` was not asked, to spare its budget.
 
 ## Checks
 
-1113 unit tests, 45 of 45 tests against the homeserver (hpfury, 2026-11-17).
+1113 unit tests, 45 of 45 tests against the homeserver (the build host, 2026-11-17).

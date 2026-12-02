@@ -10,7 +10,7 @@ what comes next. It is kept current. Two things that used to live here have thei
 - the log of every review: [`docs/REVIEW-LOG.md`](REVIEW-LOG.md), with the reviews in
   [`docs/reviews/`](reviews/).
 
-Last brought up to date: 2026-11-30, with 1.3.0 planned (§6.1); releases up to 1.2.0. The
+Last brought up to date: 2026-12-01, with 1.3.0 prepared (§6.1); releases up to 1.3.0. The
 plans of 0.8 and 0.9 moved to [`docs/history/`](history/) on 2026-11-20, the road to 1.0 on
 2026-11-21, the plan of 1.1.0 on 2026-11-28, the plan of 1.2.0 on 2026-11-30.
 
@@ -50,6 +50,7 @@ Not goals: calls, widgets, creating or deactivating accounts, a Windows build.
 | 1.0.3 | 2026-11-23 | `/catchup N` summarises the last N messages of the open room (1 to 300), read or not, and moves no read marker. Over ssh, where themes come down to 256 colours, the room cursor shows again: each colour goes to the nearest of cube and grey ramp, shades that differed stay apart, and a `›` marks the cursor while the room list has focus. A message that matrix-sdk-ui 0.19.1 delivered twice is collected once, at its first place, so the newest of a summary are the newest. Every settings hint is whole in its two lines (nine were cut, the translate and summary commands' privacy notes among them). No half emoji box before the read marker; a custom emoji picture that failed is tried again after a pause; names stop at the 255 bytes a server takes. |
 | 1.1.0 | 2026-11-28 | matrix-sdk 0.20 (pinned exactly again; the stores are migrated, so no way back to 1.0.x; search lists the newest matches first) and every dependency up to date (Rust 1.99, notify 9, signal-hook 0.4). Search history: every room fetched back about three months in the background, so search across all rooms finds older messages (on by default; for 100,000 messages about 230 MB and half an hour, once; later starts read the store in seconds; what a quit left unsearchable is made searchable at the next start). An edit, a deletion or a reaction that could not be sent shows "✕ … not sent" (a ✕ on a reaction), `Enter` tries it again and `Del` throws it away (a failed deletion keeps the message); what waits behind it says "◌ waiting". A deleted message says why and who deleted it; "Delete with a reason…". A muted `·` parts the messages of one person in a row. A device verified without the signing keys says so and offers "Verify again" or the recovery key; the Compare screen asks for the old device first. The log keeps the libraries out. Fixed: your name for one room before the sync has the room's state, and after a rename elsewhere; the SDK's panic while loading older messages. |
 | 1.2.0 | 2026-11-30 | matrix-rat in the browser and on phones at https://tylerstyle.github.io/matrix-rat/ (built from the tag by CI, its checksums published): the same app, keys and themes, as WebAssembly drawn by ratzilla; the session and its encrypted stores stay in the browser; log in by password or by the browser (OAuth); it starts offline, offers each update in a bar, notifies while the page is open, lets one tab hold the session (**Use here** hands it over) and installs as an app; pictures in half blocks, picture avatars. On phones a key bar (Paste, Esc, Tab, Ctrl, Alt, the arrows, the palette), a Send block, typing through the phone's own keyboard, and a grid that follows the keyboard. An archive pages the server without loading the room (5,000 messages in about 4 s on a phone). A Cargo workspace of three packages (`matrix-rat`, `matrix-rat-engine`, `matrix-rat-web`). For the terminal too: `rat-light`, a popup's Esc can be clicked and a click beside a popup steps back, the re-authenticate form offers Log out, resizing keeps your place, help and settings wrap instead of cutting, large photos are decoded scaled down; curve25519-dalek 5.1.0. |
+| 1.3.0 | 2026-12-02 | Real pictures in the browser (`ImageBitmap` via `createImageBitmap` and `<canvas>` overlays with `imagesize 0.15.0` + `gif 0.14` first-frame header guards, 16 MB inline LRU released on room switch, HEIC on Safari, transparent stickers, in-viewer canvas pinch-zoom & pan, half-block fallback) and `"Download original"` in the picture viewer and message menu. Dropped the browser top bar while running (100% viewport grid, status-line updates clickable even over open modals, version in Help/Doctor); taller phone key bar (`☰ · Esc Tab Ctrl Alt · ← ↑ ↓ → · Paste`, narrow cascade down to ~27 cols), matching square `➤` Send block, `"Paste text"` in password/recovery popups, mirrored text selection & exact caret scaling across `10`–`24` px, `"Enter on phones"`, swipe inertia, pinch-to-resize `"Text size"` (with iOS pinch lockout fixed), passive popups keeping soft keyboards closed until tapped, Badging API, hide-time draft flush, sync nudge, `pagehide` secret wipe, bundled font glyph check, IME & hybrid `pointerType` fixes. Vendored patched `ratzilla` (`web/vendor/ratzilla/`) with CSSOM `style.setProperty` diffing, `DIM` sRGB mixing, and stricter CSP without `style-src-attr 'unsafe-inline'` (no git sources in `Cargo.lock`). In both apps: active room calls (`● call`, banner, mute/type/mention/lifetime-gated ringing & decline with toast when banner hidden, `V` / `"Open call"` `matrix.to` link), previous room (`Alt-P`), jump to date (`/goto YYYY-MM-DD`, with backward `/messages` fallback on servers without `timestamp_to_event`), who reacted in Message details, ancestor spaces and MSC1763 retention in Room info, SDK-backed image packs with `"Use this pack in all rooms"`, and store/cache sizes in Doctor. |
 
 Each release is a tag, a GitHub release with notes, the Nix package in the NUR with a binary
 cache, and (from 0.7.0) archives for x86-64 and ARM64 Linux built by
@@ -58,22 +59,25 @@ built from the tag by `.github/workflows/pages.yml`, its `SHA256SUMS` attached t
 
 ## 3. How it is built
 
-About 258,000 lines of Rust with its tests, in a Cargo workspace since 1.2.0: the package
+About 279,000 lines of Rust with its tests, in a Cargo workspace since 1.2.0: the package
 `matrix-rat` at the root is the terminal app (`src/main.rs`, the command line),
 `matrix-rat-engine` in `engine/` the library with everything else, which also builds for the
 browser, and `matrix-rat-web` in `web/` the browser's page around it. Before, one package: a binary crate up to 1.0.3, in 1.1 a library and the binary (945
 unit tests and 43 tests against a real homeserver at 0.7.0; 1034 and 44 at 0.8.0; 1109 and 45
 at 0.9.0; 1113 and 45 at 0.9.1; 1589 and 47 at 1.0.0; 1593 and 47 at 1.0.1 and 1.0.2; 1620 and
 49 at 1.0.3; 1747 and 56 at 1.1.0; 2059 and 69 at 1.2.0, with 37 tests of the browser
-build's tools; besides 13 measurements that are run by hand).
+build's tools; 2193 and 75 at 1.3.0, with 41 tests of the browser build's tools, plus 3 unit
+and 6 doc-tests in vendored `ratzilla` and 277 headless browser checks; besides 13
+measurements that are run by hand).
 
 **Stack.** `matrix-sdk`, `matrix-sdk-ui` and `matrix-sdk-base` 0.20.0 (0.19.1 up to 1.0.3),
 pinned exactly (every minor release breaks APIs); `ratatui` 0.30 on `crossterm` 0.29; `tokio`;
-`ratatui-image` and `image` for pictures; `comrak` for Markdown; `syntect` (pure-Rust matcher)
+`ratatui-image`, `image` and `imagesize` 0.15.0 for pictures; `comrak` for Markdown; `syntect` (pure-Rust matcher)
 for code colours; `nucleo-matcher` for fuzzy search; `toml` and `toml_edit` for the config
 (comments survive a write-back); `zbus` and `notify-rust` for the desktop; `notify` for watching
-theme files; `insta` for snapshots. In the browser: `ratzilla` (its DOM grid, by git revision),
-`wasm-bindgen` and `web-sys`, the SDK's IndexedDB stores; `jpeg-decoder` decodes large photos
+theme files; `insta` for snapshots. In the browser: vendored patched `ratzilla` in `web/vendor/ratzilla/`
+(its DOM grid with CSSOM diffing and `webgl2`/`canvas` disabled by default),
+`wasm-bindgen` and `web-sys`, `createImageBitmap` and `<canvas>` overlays for pictures, the SDK's IndexedDB stores; `jpeg-decoder` decodes large photos
 scaled down in both apps.
 Rust 1.99 or newer.
 
@@ -168,7 +172,7 @@ Rust 1.99 or newer.
 | 2026-11-23 | Several messages of one person in a row: a muted `·` in the indent on the first line of each further message, under the header's `●` (1.1.0, [`history/1.1-plan.md`](history/1.1-plan.md)). |
 | 2026-11-26 | matrix-rat in the browser and as a phone app (a PWA, iOS and Android) with ratzilla: the main goal of 1.2.0 ([`history/1.2-plan.md`](history/1.2-plan.md)). A test build (phase 0) runs beside 1.1.0 first and decides go or no-go. |
 | 2026-11-26 | The web app is served by GitHub Pages from this repository; only the app's files are there, all data stays on the device. |
-| 2026-11-26 | The test build is hosted locally first (hpserver; desktop by ssh tunnel, phones on the Wi-Fi); notifications while the web app is closed wait (phase 4). |
+| 2026-11-26 | The test build is hosted locally first (the dev host; desktop by ssh tunnel, phones on the Wi-Fi); notifications while the web app is closed wait (phase 4). |
 | 2026-11-26 | No unlock prompt for the web app ("Almost no one is doing that to any other messenger they use"), as no lock screen for the terminal app. |
 
 ## 6. What comes next
@@ -180,46 +184,46 @@ What 0.8, 0.9 and 1.0 were planned as is kept in
 it would ship: the user, 2026-11-20); the plans of 1.1.0 and 1.2.0 in
 [`history/1.1-plan.md`](history/1.1-plan.md) and [`history/1.2-plan.md`](history/1.2-plan.md).
 
-### 6.1 1.3.0 (next): the phone version (phase 3)
+### 6.1 1.3.0 (prepared): the phone version (phase 3)
 
 Decided by the user on 2026-11-27 (1.2.0 is phase 2, the web app; 1.3.0 is phase 3, the phone
 version). What 1.2.0 was planned as, with the phone tests behind it, is kept in
 [`history/1.2-plan.md`](history/1.2-plan.md); how it was built in
 [`WEB-PHASE-2.md`](WEB-PHASE-2.md), whose "Not in phase 2" lists what is left. How 1.3.0
-is to be built is in [`WEB-PHASE-3.md`](WEB-PHASE-3.md) (the decisions of
-2026-11-30 are in it: all its candidates are in 1.3.0, previews stay local).
+was built is in [`WEB-PHASE-3.md`](WEB-PHASE-3.md) (all approved candidates shipped in 1.3.0,
+with previews kept local; invite blocking was dropped on 2026-11-30).
 
-- **The phone version:** the keyboard-hiding compact layout (hiding the top bar, rooms bar,
+- **The phone version (shipped in 1.3.0):** the keyboard-hiding compact layout (hiding the top bar, rooms bar,
   and idle status line when the soft keyboard opens) was tried in step 1 and dropped on
-  2026-11-30 after phone testing: hiding and showing the top bar twitched and felt laggy
-  for only a few pixels, and landscape on iPhone in a browser tab has no room anyway; when
-  the keyboard opens, the screen simply shrinks as in 1.2.0. The setting for phones,
-  "Enter on phones: new line (default) / send" (the user, 2026-11-30), stays; the terminal
-  app is untouched.
-- **From matrix-sdk 0.20** (the user, 2026-11-27): image packs
-  through the SDK (`image_packs()`, in place of our own loader) and "this pack in all rooms"
-  (`set_image_pack_enabled_globally`); in room info the spaces a room belongs to
-  (`joined_ancestors_of`) and the server's retention policy (MSC1763); in the doctor screen
-  the disk the caches and the search index take (`get_store_sizes`, `media_metrics`).
-  Who may invite you (`m.invite_permission_config`) was dropped from 1.3.0 on 2026-11-30 (final);
-  what was found is a note in `WEB-PHASE-3.md`.
-- **Real pictures in the browser** (decided 2026-11-30; was phase
-  4): pictures in the timeline and the viewer as a canvas over the grid cells, as the picture
-  avatars are, with the half blocks as the fallback.
+  2026-11-30 after phone testing; instead the browser top bar (`#bar`) stays hidden while running
+  so the grid fills 100% of the viewport, and when the keyboard opens the screen shrinks as in 1.2.0.
+  The key bar (`☰ · Esc Tab Ctrl Alt · ← ↑ ↓ → · Paste`), taller tiles, square `➤` Send block,
+  `"Paste text"` in password/recovery popups, `"Enter on phones"`, pinch-to-resize `"Text size"`,
+  swipe inertia, Badging API, hide-time draft flush, sync nudge, `pagehide` secret wipe, IME &
+  hybrid `pointerType` fixes, and mirrored native text selection are all in 1.3.0; the terminal app is untouched.
+- **From matrix-sdk 0.20 (shipped in 1.3.0):** image packs through the SDK (`image_packs()`)
+  and `"Use this pack in all rooms"` (`set_image_pack_enabled_globally`); in room info the spaces
+  a room belongs to (`joined_ancestors_of`) and the server's retention policy (MSC1763); in the doctor screen
+  the disk the caches and the search index take (`get_store_sizes`, `media_metrics`); plus active
+  room calls, ringing/decline, `V` / `"Open call"`, `Alt-P` (`last_room`), `/goto YYYY-MM-DD`, and who reacted
+  in Message details. Who may invite you (`m.invite_permission_config`) was dropped on 2026-11-30 (final).
+- **Real pictures in the browser (shipped in 1.3.0):** inline pictures and the viewer as
+  `<canvas>` overlays over cleared grid cells (`ImageBitmap` via `createImageBitmap`, `imagesize` header guards,
+  16 MB inline LRU, HEIC on Safari, half-blocks as fallback) plus `"Download original"`.
 - **Previews stay local** (the user, 2026-11-30): the Pages site serves only releases, so
   no preview shares its origin and the `mr-next.` storage prefix is not needed
   ([`WEB-PHASE-3.md`](WEB-PHASE-3.md)). The user tries phones against a server on the local
   network: the OnePlus at `http://localhost:8170` over adb, the iPhone and iPad at
-  `https://hpfury.local:8443/matrix-rat/`.
-- **Phase 4, later:** voice (playing and recording), notifications while the
+  `https://<lan-host>:8443/matrix-rat/`.
+- **Phase 4, next:** voice (playing and recording), notifications while the
   app is closed (push: a gateway from the homeserver's push to Web Push, reachable from the
   internet; "Keep notifications for later", the user, 2026-11-26), the app stores.
 
 ### 6.2 Later, after 1.0.0 or by demand
 
-- **Calls.** Voice calls wait until the SDK can join calls itself; with them a line in the
-  room saying that a call is running, and a key that opens it in the browser. Video after
-  that, if at all.
+- **Calls.** Step 0 shipped in 1.3.0 (`● call` in the room list, `"call in progress"` banner,
+  incoming ringing/decline, and `V` / `"Open call"` to open the room's `matrix.to` link in the browser).
+  In-app voice and video media wait until the SDK can join calls itself.
 - **QR login.** matrix-sdk 0.20 has it behind `unstable-msc4388`; later (the user,
   2026-11-27).
 - **Replacing the picture or file of a sent message** by an edit (matrix-sdk 0.20,

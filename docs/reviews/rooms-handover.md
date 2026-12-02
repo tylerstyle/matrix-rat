@@ -1,6 +1,6 @@
 # Rooms Block Handover (`agy/rooms`)
 
-Branch: `agy/rooms` in `/home/tylerstyle/git/matrix-rat/.claude/worktrees/agy-rooms` (merged `main` `534a5d4` in `0f01cef`).
+Branch: `agy/rooms` in `.claude/worktrees/agy-rooms` (merged `main` `534a5d4` in `0f01cef`).
 Out of scope per brief: room upgrade is not implemented.
 
 ## Commits Since `main`
@@ -49,10 +49,10 @@ Out of scope per brief: room upgrade is not implemented.
 - `UserInfoPopup::rows` omits `UserAction::Verify` when `self.verify_status() == UserVerifyStatus::Verified` (while `UserInfoPopup::action_disabled_reason` still returns `Some("This user is already verified.")`), so verified profiles in `user_info_modal.snap` (`Security    verified`) no longer offer `Verify user`.
 
 ## Verification
-Verified on commit `7a750da` (all Rust/test code identical to HEAD; only this handover markdown document was added afterwards) via `.claude/fury-check.sh --server /home/tylerstyle/git/matrix-rat/.claude/worktrees/agy-rooms` after confirming no concurrent server test processes locally or on `hpfury`:
+Verified on commit `7a750da` (all Rust/test code identical to HEAD; only this handover markdown document was added afterwards) via `.claude/fury-check.sh --server .claude/worktrees/agy-rooms` after confirming no concurrent server test processes locally or on the build host:
 - `cargo fmt`: clean prior to check
 - `.claude/fury-check.sh --server`: exited `0`
   - `cargo clippy`: passed (`0` warnings/errors, `14.57s`)
   - Unit tests (`cargo test`): `627 passed; 0 failed; 40 ignored; 0 measured; 0 filtered out; finished in 5.14s`
   - `cargo build`: passed (`1m 02s`)
-  - Server suite (`matrix:: -- --ignored --test-threads=1` on `hpfury`): `39 passed; 0 failed; 0 ignored; 0 measured; 628 filtered out; finished in 85.09s` (including `matrix::directory::tests::public_room_directory_search_preview_and_join`, `matrix::manage::tests::knock_room_bob_knocks_alice_sees_and_accepts`, `matrix::manage::tests::room_settings_join_rule_and_history_sync_to_member`, `matrix::manage::tests::enabling_encryption_in_fresh_room`, and all 35 prior server tests)
+  - Server suite (`matrix:: -- --ignored --test-threads=1` on the build host): `39 passed; 0 failed; 0 ignored; 0 measured; 628 filtered out; finished in 85.09s` (including `matrix::directory::tests::public_room_directory_search_preview_and_join`, `matrix::manage::tests::knock_room_bob_knocks_alice_sees_and_accepts`, `matrix::manage::tests::room_settings_join_rule_and_history_sync_to_member`, `matrix::manage::tests::enabling_encryption_in_fresh_room`, and all 35 prior server tests)

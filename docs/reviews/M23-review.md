@@ -1,7 +1,7 @@
 # M23 review — `msgtypes` (`6f669cb..fe4e5f5`)
 
 - **Branch / Range:** `msgtypes` at `fe4e5f5` (`git diff 6f669cb..HEAD`: `5508497`, `b1b369e`, `4a57383`, `5e52491`, `7c18123`, `fe4e5f5`).
-- **Tests:** 719 unit tests green on `hpfury` (per handover; not re-run locally).
+- **Tests:** 719 unit tests green on the build host (per handover; not re-run locally).
 - **Verdict:** **Approved** (with four minor `[LOW]` non-blocking notes below).
 
 ---
