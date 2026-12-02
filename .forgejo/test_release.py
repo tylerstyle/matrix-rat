@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import argparse
 import contextlib
 import importlib.util
 import io
@@ -250,6 +251,160 @@ class Take(unittest.TestCase):
     def test_files_of_another_user_are_refused(self) -> None:
         with quiet(), self.assertRaises(SystemExit):
             release.take_from(self.home, self.uid + 1, self.home / "src" / "web" / "dist", self.out / "site", False)
+
+
+VERSION = "1.4.0"
+
+
+def pack_release(root: Path) -> tuple[Path, Path]:
+    """The folders the two build jobs upload: (binaries, web), each with its assets."""
+    binaries, web = root / "out-binaries", root / "out-web"
+    binaries.mkdir()
+    web.mkdir()
+    for target in release.TARGETS:
+        top = f"matrix-rat-{VERSION}-{target}"
+        entries = [(name, "dir", b"") for name in (top, f"{top}/share")]
+        for name in sorted(release.binary_inventory(top) - {top, f"{top}/share"}):
+            entries.append((name, "exe" if name.endswith("/matrix-rat") else "file", name.encode()))
+        archive = tar_of(binaries / f"{top}.tar.gz", entries)
+        (binaries / f"{top}.tar.gz.sha256").write_text(f"{release.sha256(archive)}  {archive.name}\n")
+    top = f"matrix-rat-web-{VERSION}"
+    page = b"<!doctype html>"
+    sums = f"{__import__('hashlib').sha256(page).hexdigest()}  index.html\n"
+    archive = tar_of(web / f"{top}.tar.gz", [(top, "dir", b""), (f"{top}/index.html", "file", page),
+                                             (f"{top}/SHA256SUMS", "file", sums.encode())])
+    (web / f"{top}.tar.gz.sha256").write_text(f"{release.sha256(archive)}  {archive.name}\n")
+    (web / f"{top}.sha256").write_text(sums)
+    return binaries, web
+
+
+def outputs_of(fn, args: argparse.Namespace) -> dict[str, str]:
+    with tempfile.NamedTemporaryFile("r", suffix=".out") as out:
+        old = os.environ.get("GITHUB_OUTPUT")
+        os.environ["GITHUB_OUTPUT"] = out.name
+        try:
+            with quiet():
+                fn(args)
+        finally:
+            if old is None:
+                del os.environ["GITHUB_OUTPUT"]
+            else:
+                os.environ["GITHUB_OUTPUT"] = old
+        return dict(line.split("=", 1) for line in out.read().splitlines())
+
+
+class FakeApi:
+    """Forgejo for verify and finalize: a draft whose assets are `files`; `served` replaces
+    what a download of a published asset returns."""
+
+    def __init__(self, files: dict[str, bytes], served: dict[str, bytes] | None = None) -> None:
+        self.files, self.served = files, served or {}
+        self.draft, self.calls = True, []
+
+    def assets(self) -> list[dict]:
+        return [{"id": i, "name": n, "size": len(b),
+                 "browser_download_url": f"https://forge.example/o/r/releases/download/v{VERSION}/{n}"}
+                for i, (n, b) in enumerate(sorted(self.files.items()))]
+
+    def release(self, release_id: int) -> dict:
+        return {"id": release_id, "draft": self.draft, "tag_name": f"v{VERSION}", "name": f"matrix-rat {VERSION}",
+                "assets": self.assets()}
+
+    def json(self, method: str, path: str, payload: object | None = None, retries: int = 3) -> object:
+        self.calls.append((method, payload))
+        if method == "PATCH":
+            self.draft = payload["draft"]
+            return {}
+        return {"id": 5, "draft": self.draft, "assets": self.assets(), "html_url": ""}
+
+    def tag_commit(self, tag: str) -> str:
+        return "a" * 40
+
+    def download(self, url: str, out: Path) -> None:
+        name = url.rsplit("/", 1)[1]
+        out.write_bytes(self.served.get(name, self.files[name]))
+
+
+class CheckThenPublish(unittest.TestCase):
+    def setUp(self) -> None:
+        self.dir = tempfile.TemporaryDirectory()
+        self.d = Path(self.dir.name)
+        self.binaries, self.web = pack_release(self.d)
+        self.real_api = release.Api
+
+    def tearDown(self) -> None:
+        release.Api = self.real_api
+        self.dir.cleanup()
+
+    def check(self, part: str, folder: Path, extract: str | None = None) -> dict[str, str]:
+        return outputs_of(release.check_archives,
+                          argparse.Namespace(part=part, version=VERSION, dir=str(folder), extract=extract))
+
+    def records(self) -> list[str]:
+        return [self.check("binaries", self.binaries)["built"],
+                self.check("web", self.web, str(self.d / "x" / "web"))["built"]]
+
+    def test_build_jobs_check_and_record_their_assets(self) -> None:
+        out = self.check("web", self.web, str(self.d / "x" / "web"))
+        self.assertTrue((Path(out["web_dist"]) / "index.html").is_file())
+        self.assertEqual(sorted(release.json.loads(out["built"])), sorted(release.part_assets(VERSION, "web")))
+        binaries = release.json.loads(self.check("binaries", self.binaries)["built"])
+        name = f"matrix-rat-{VERSION}-x86_64-unknown-linux-gnu.tar.gz"
+        self.assertEqual(binaries[name], [(self.binaries / name).stat().st_size, release.sha256(self.binaries / name)])
+        (self.binaries / "extra").write_text("x")
+        dies(self, self.check, "binaries", self.binaries)
+        (self.binaries / "extra").unlink()
+        (self.binaries / f"{name}.sha256").write_text("0" * 64 + f"  {name}\n")
+        dies(self, self.check, "binaries", self.binaries)
+
+    def test_records_must_be_whole_and_well_formed(self) -> None:
+        good = self.records()
+        self.assertEqual(sorted(release.read_built(good, VERSION)), sorted(release.expected_assets(VERSION)))
+        for bad in ([good[0]], [good[0], good[0]], ["[]", good[1]], ['{"a": [1, "x"]}', *good],
+                    [good[0], good[1].replace('[', '[true, ', 1)]):
+            with self.subTest(bad=bad[0][:20]):
+                dies(self, release.read_built, bad, VERSION)
+
+    def files(self) -> dict[str, bytes]:
+        return {p.name: p.read_bytes() for folder in (self.binaries, self.web) for p in folder.iterdir()}
+
+    def verify(self, api: FakeApi, records: list[str]) -> Path:
+        release.Api = lambda: api
+        out = self.d / f"verified-{len(api.calls)}-{id(api)}"
+        with quiet():
+            release.verify(argparse.Namespace(release_id=5, version=VERSION, built=records, out=str(out)))
+        return out
+
+    def finalize(self, api: FakeApi, out: Path) -> None:
+        release.Api = lambda: api
+        with quiet():
+            release.finalize(argparse.Namespace(release_id=5, mode="release", prerelease="false", sha="a" * 40,
+                                                out=str(out)))
+
+    def test_publish_when_the_public_files_are_the_checked_ones(self) -> None:
+        records = self.records()
+        api = FakeApi(self.files())
+        self.finalize(api, self.verify(api, records))
+        self.assertFalse(api.draft)
+        self.assertEqual(api.calls, [("PATCH", {"draft": False, "prerelease": False}), ("GET", None)])
+
+    def test_a_draft_that_differs_from_the_records_is_refused(self) -> None:
+        records = self.records()
+        files = self.files()
+        name = f"matrix-rat-web-{VERSION}.tar.gz"
+        dies(self, self.verify, FakeApi({**files, name: files[name] + b"x"}), records)
+        dies(self, self.verify, FakeApi({n: b for n, b in files.items() if n != name}), records)
+
+    def test_a_public_file_that_differs_makes_it_a_draft_again(self) -> None:
+        records = self.records()
+        files = self.files()
+        name = f"matrix-rat-{VERSION}-aarch64-unknown-linux-gnu.tar.gz"
+        api = FakeApi(files, served={name: bytes(len(files[name]))})
+        out = self.verify(api, records)
+        with self.assertRaises(SystemExit):
+            self.finalize(api, out)
+        self.assertTrue(api.draft)
+        self.assertEqual(api.calls[-1], ("PATCH", {"draft": True}))
 
 
 class Preflight(unittest.TestCase):

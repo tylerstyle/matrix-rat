@@ -108,6 +108,8 @@ jobs:
     needs: preflight
     runs-on: ${{ format('ubuntu-22.04-{0}', needs.preflight.outputs.machine) }}
     timeout-minutes: 150
+    outputs:
+      built: ${{ steps.check.outputs.built }}
     env:
       VERSION: ${{ needs.preflight.outputs.version }}
     steps:
@@ -199,6 +201,12 @@ jobs:
           done
           ls -l out
 
+      # Root checks the archives it packed and records each file's size and sha256: the
+      # publish job cannot read a draft's files and compares the draft with this record.
+      - name: Check the archives
+        id: check
+        run: python3 -I .forgejo/release.py check-archives --part binaries --version "$VERSION" --dir out
+
       - name: Upload into the draft
         env:
           TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -219,6 +227,8 @@ jobs:
     needs: preflight
     runs-on: ${{ format('ubuntu-24.04-{0}', needs.preflight.outputs.machine) }}
     timeout-minutes: 90
+    outputs:
+      built: ${{ steps.check.outputs.built }}
     env:
       VERSION: ${{ needs.preflight.outputs.version }}
       COMMIT: ${{ needs.preflight.outputs.commit }}
@@ -314,6 +324,22 @@ jobs:
           cp "pack/$name/SHA256SUMS" "out/$name.sha256"
           ls -l out
 
+      # Root checks the archive it packed (unpacked again, against SHA256SUMS) and records
+      # each file's size and sha256 for the publish job, which cannot read a draft's files.
+      - name: Check the archives
+        id: check
+        run: >-
+          python3 -I .forgejo/release.py check-archives --part web --version "$VERSION" --dir out
+          --extract "$(mktemp -d)/web"
+
+      - name: Check the app as served
+        env:
+          WEB_DIST: ${{ steps.check.outputs.web_dist }}
+        run: >-
+          python3 -I web/tools/check_dist.py "$WEB_DIST" --public-url "$PUBLIC_URL"
+          --expect-version "$VERSION" --expect-commit "$COMMIT" --no-preview --require-sums
+          --forbid-path "$PWD" --forbid-path /run/act --forbid-path /var/run/act
+
       - name: Upload into the draft
         env:
           TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -349,21 +375,19 @@ jobs:
           git fetch -q --depth 1 "$SERVER/$REPOSITORY.git" "$SHA"
           git checkout -q --detach FETCH_HEAD
 
-      - name: Download and check every asset
+      # Forgejo serves a draft's files only to who may write the releases, which this job's
+      # token is not on web paths: the draft is checked against the build jobs' records, and
+      # a published release's files are downloaded and compared with them (finalize).
+      - name: The draft holds exactly the checked assets
         id: verify
+        env:
+          BUILT_BINARIES: ${{ needs.binaries.outputs.built }}
+          BUILT_WEB: ${{ needs.web.outputs.built }}
         run: >-
           python3 -I .forgejo/release.py verify --release-id "$RELEASE_ID" --version "$VERSION"
-          --out "$(mktemp -d)/release"
+          --built "$BUILT_BINARIES" --built "$BUILT_WEB" --out "$(mktemp -d)/release"
 
-      - name: Check the app as served
-        env:
-          WEB_DIST: ${{ steps.verify.outputs.web_dist }}
-        run: >-
-          python3 -I web/tools/check_dist.py "$WEB_DIST" --public-url "$PUBLIC_URL"
-          --expect-version "$VERSION" --expect-commit "$COMMIT" --no-preview --require-sums
-          --forbid-path "$PWD" --forbid-path /run/act --forbid-path /var/run/act
-
-      - name: Publish (a rehearsal deletes its draft)
+      - name: Publish and compare the public files (a rehearsal deletes its draft)
         env:
           VERIFIED: ${{ steps.verify.outputs.out }}
         run: >-

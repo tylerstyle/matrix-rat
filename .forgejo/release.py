@@ -2,12 +2,17 @@
 """The release's steps on Forgejo, for .forgejo/workflows/release.yml (stdlib only).
 
 A release is a draft until everything is in it and checked: `preflight` makes the draft
-(or takes up the draft a failed run left), the build jobs `upload` their archives into it,
-`verify` downloads every asset and checks the exact set, the checksums and the archives'
-contents, and `finalize` publishes it. `take` copies a build's output out of the build
-user's home for root to pack, following no link. A rehearsal (any run that is not a tag push) does
-the same with a draft for a made-up tag, `rehearsal-<run>`, and `finalize` deletes it: a
-draft makes no tag, so nothing of a rehearsal stays behind.
+(or takes up the draft a failed run left); each build job checks its archives
+(`check-archives`: the checksums and the archives' contents; it records each file's size
+and sha256) and `upload`s them into it; `verify` checks that the draft holds exactly those
+assets at their recorded sizes, and `finalize` publishes it, downloads every asset of the
+now public release and compares it with the record (on any difference the release goes
+back to a draft). Forgejo serves a draft's files only to who may write the releases, which
+the job's token is not on web paths, so nothing reads a draft's bytes. `take` copies a
+build's output out of the build user's home for root to pack, following no link. A
+rehearsal (any run that is not a tag push) does the same with a draft for a made-up tag,
+`rehearsal-<run>`, and `finalize` deletes it: a draft makes no tag, so nothing of a
+rehearsal stays behind.
 
 Reads SERVER, REPOSITORY and TOKEN (the job's automatic token) from the environment.
 Prints no token, no response body beyond Forgejo's error message, and nothing secret.
@@ -66,12 +71,19 @@ def binary_inventory(top: str) -> set[str]:
         f"{top}/share/{n}" for n in share}
 
 
+def part_assets(version: str, part: str) -> list[str]:
+    """The assets one build job makes: `binaries` or `web`."""
+    if part == "binaries":
+        names = []
+        for target in TARGETS:
+            names += [f"matrix-rat-{version}-{target}.tar.gz", f"matrix-rat-{version}-{target}.tar.gz.sha256"]
+        return names
+    return [f"matrix-rat-web-{version}.tar.gz", f"matrix-rat-web-{version}.tar.gz.sha256",
+            f"matrix-rat-web-{version}.sha256"]
+
+
 def expected_assets(version: str) -> list[str]:
-    names = []
-    for target in TARGETS:
-        names += [f"matrix-rat-{version}-{target}.tar.gz", f"matrix-rat-{version}-{target}.tar.gz.sha256"]
-    names += [f"matrix-rat-web-{version}.tar.gz", f"matrix-rat-web-{version}.tar.gz.sha256", f"matrix-rat-web-{version}.sha256"]
-    return names
+    return part_assets(version, "binaries") + part_assets(version, "web")
 
 
 # --- Forgejo's API ---------------------------------------------------------------------
@@ -347,51 +359,36 @@ def check_members(archive: Path, top: str) -> list[tarfile.TarInfo]:
     return members
 
 
-def verify(args: argparse.Namespace) -> None:
-    api = Api()
-    version = args.version
-    if not VERSION_RE.fullmatch(version):
-        die("invalid version")
-    release = api.release(args.release_id)
-    if not release.get("draft"):
-        die("the release is no draft any more")
-    assets = release.get("assets", [])
-    names = sorted(a["name"] for a in assets)
-    expected = sorted(expected_assets(version))
-    if names != expected:
-        die("the assets are not exactly the expected ones:\n  have: " + " ".join(names) + "\n  want: " + " ".join(expected))
-    out = Path(args.out)
-    out.mkdir(parents=True, exist_ok=False)
-    for asset in assets:
-        path = out / asset["name"]
-        api.download(asset["browser_download_url"], path)
-        if path.stat().st_size != asset["size"]:
-            die(f"{asset['name']}: the download has the wrong size")
+def check_binaries(folder: Path, version: str) -> None:
     for target in TARGETS:
-        archive = out / f"matrix-rat-{version}-{target}.tar.gz"
-        check_sidecar(archive, out / f"{archive.name}.sha256")
+        archive = folder / f"matrix-rat-{version}-{target}.tar.gz"
+        check_sidecar(archive, folder / f"{archive.name}.sha256")
         top = f"matrix-rat-{version}-{target}"
         members = {m.name: m for m in check_members(archive, top)}
         if set(members) != binary_inventory(top):
             die(f"{archive.name}: not exactly the files a release packs")
         if not members[f"{top}/matrix-rat"].isfile() or not members[f"{top}/matrix-rat"].mode & 0o111:
             die(f"{archive.name}: matrix-rat is no executable file")
-    web = out / f"matrix-rat-web-{version}.tar.gz"
-    check_sidecar(web, out / f"{web.name}.sha256")
+
+
+def check_web(folder: Path, version: str, extract: Path) -> Path:
+    """Checks the web archive and its SHA256SUMS; unpacks it into `extract` (new) and returns
+    the app's folder there."""
+    web = folder / f"matrix-rat-web-{version}.tar.gz"
+    check_sidecar(web, folder / f"{web.name}.sha256")
     top = f"matrix-rat-web-{version}"
     check_members(web, top)
-    dist = out / "web"
-    dist.mkdir()
+    extract.mkdir(parents=True, exist_ok=False)
     with tarfile.open(web, "r:gz") as tar:
         if hasattr(tarfile, "data_filter"):
-            tar.extractall(dist, filter="data")
+            tar.extractall(extract, filter="data")
         else:
-            tar.extractall(dist)  # noqa: S202 - the members were checked above
-    site = dist / top
+            tar.extractall(extract)  # noqa: S202 - the members were checked above
+    site = extract / top
     sums = site / "SHA256SUMS"
     if not sums.is_file():
         die("the web archive has no SHA256SUMS")
-    if sums.read_bytes() != (out / f"matrix-rat-web-{version}.sha256").read_bytes():
+    if sums.read_bytes() != (folder / f"matrix-rat-web-{version}.sha256").read_bytes():
         die(f"matrix-rat-web-{version}.sha256 is not the archive's SHA256SUMS")
     listed = {}
     for line in sums.read_text(encoding="utf-8").splitlines():
@@ -407,9 +404,102 @@ def verify(args: argparse.Namespace) -> None:
     for rel, digest in listed.items():
         if sha256(site / rel) != digest:
             die(f"web: {rel} does not match SHA256SUMS")
+    print(f"checked the web archive's {len(listed)} files")
+    return site
+
+
+def check_archives(args: argparse.Namespace) -> None:
+    """In a build job, on root's packed files before the upload: the folder holds exactly
+    this job's assets, and each archive passes its checks. Hands on `built` (name: [size,
+    sha256]) for the publish job, which cannot read a draft's files (Forgejo serves them only
+    to who may write the releases, which the job's token is not on web paths)."""
+    version = args.version
+    if not VERSION_RE.fullmatch(version):
+        die("invalid version")
+    folder = Path(args.dir)
+    expected = sorted(part_assets(version, args.part))
+    entries = sorted(folder.iterdir())
+    if [p.name for p in entries] != expected:
+        die("the folder does not hold exactly this job's assets:\n  have: " + " ".join(p.name for p in entries)
+            + "\n  want: " + " ".join(expected))
+    for path in entries:
+        if path.is_symlink() or not path.is_file():
+            die(f"{path.name}: no regular file")
+    extra = {}
+    if args.part == "binaries":
+        check_binaries(folder, version)
+    else:
+        if not args.extract:
+            die("the web part needs --extract")
+        extra["web_dist"] = str(check_web(folder, version, Path(args.extract)))
+    built = {path.name: [path.stat().st_size, sha256(path)] for path in entries}
+    output(built=json.dumps(built, sort_keys=True, separators=(",", ":")), **extra)
+
+
+def read_built(values: list[str], version: str) -> dict[str, list]:
+    """The build jobs' records (check-archives' `built`), merged; exactly the expected assets."""
+    built: dict[str, list] = {}
+    for value in values:
+        try:
+            part = json.loads(value)
+        except ValueError:
+            die("--built is no JSON")
+        if not isinstance(part, dict):
+            die("--built is no JSON object")
+        for name, entry in part.items():
+            if name in built:
+                die("--built: an asset recorded twice")
+            ok = (isinstance(entry, list) and len(entry) == 2 and type(entry[0]) is int and entry[0] >= 0
+                  and isinstance(entry[1], str) and re.fullmatch(r"[0-9a-f]{64}", entry[1]))
+            if not ok:
+                die("--built: a malformed record")
+            built[name] = entry
+    if sorted(built) != sorted(expected_assets(version)):
+        die("the builds did not record exactly the expected assets")
+    return built
+
+
+def verify(args: argparse.Namespace) -> None:
+    """The draft holds exactly the expected assets, each of the size its build job checked
+    and recorded. (The bytes are compared once the release is public: finalize.)"""
+    api = Api()
+    version = args.version
+    if not VERSION_RE.fullmatch(version):
+        die("invalid version")
+    built = read_built(args.built, version)
+    release = api.release(args.release_id)
+    if not release.get("draft"):
+        die("the release is no draft any more")
+    assets = release.get("assets", [])
+    names = sorted(a["name"] for a in assets)
+    expected = sorted(expected_assets(version))
+    if names != expected:
+        die("the assets are not exactly the expected ones:\n  have: " + " ".join(names) + "\n  want: " + " ".join(expected))
+    for asset in assets:
+        if asset.get("size") != built[asset["name"]][0]:
+            die(f"{asset['name']}: the draft's file is not the size its build recorded")
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=False)
     (out / "assets.json").write_text(json.dumps(sorted((a["id"], a["name"], a["size"]) for a in assets)))
-    output(web_dist=str(site), out=str(out))
-    print(f"verified {len(assets)} assets and {len(listed)} files of the web app")
+    (out / "built.json").write_text(json.dumps(built, sort_keys=True))
+    output(out=str(out))
+    print(f"the draft holds exactly the {len(assets)} assets the builds checked, each of its recorded size")
+
+
+def check_published(api: Api, published: dict, built: dict[str, list], folder: Path) -> None:
+    """Downloads every asset of the now public release; each must be the file its build
+    checked (size and sha256)."""
+    assets = published.get("assets", [])
+    if sorted(a["name"] for a in assets) != sorted(built):
+        die("the published release does not hold exactly the built assets")
+    folder.mkdir(parents=True, exist_ok=False)
+    for asset in assets:
+        path = folder / asset["name"]
+        api.download(asset["browser_download_url"], path)
+        size, digest = built[asset["name"]]
+        if path.stat().st_size != size or sha256(path) != digest:
+            die(f"{asset['name']}: the published file is not the one its build checked")
+    print(f"downloaded the {len(assets)} published assets: each is the file its build checked")
 
 
 def finalize(args: argparse.Namespace) -> None:
@@ -418,6 +508,7 @@ def finalize(args: argparse.Namespace) -> None:
     if not release.get("draft"):
         die("the release is no draft any more")
     checked = json.loads((Path(args.out) / "assets.json").read_text())
+    built = json.loads((Path(args.out) / "built.json").read_text())
     now = sorted((a["id"], a["name"], a["size"]) for a in release.get("assets", []))
     if [list(x) for x in now] != checked:
         die("the assets changed after they were verified")
@@ -435,9 +526,17 @@ def finalize(args: argparse.Namespace) -> None:
     if api.tag_commit(tag) != args.sha:
         die(f"the tag {tag} does not point at the commit this run built")
     api.json("PATCH", f"/releases/{args.release_id}", {"draft": False, "prerelease": args.prerelease == "true"})
-    published = api.json("GET", f"/releases/tags/{urllib.parse.quote(tag, safe='')}")
-    if published.get("id") != args.release_id or published.get("draft"):
-        die("the release did not come out as published")
+    try:
+        published = api.json("GET", f"/releases/tags/{urllib.parse.quote(tag, safe='')}")
+        if published.get("id") != args.release_id or published.get("draft"):
+            die("the release did not come out as published")
+        check_published(api, published, built, Path(args.out) / "published")
+    except (Exception, SystemExit):
+        # Anything wrong with what is public: back to a draft, so nobody downloads it; a
+        # rerun of the publish job checks and publishes again.
+        api.json("PATCH", f"/releases/{args.release_id}", {"draft": True})
+        print("release: the release is a draft again", file=sys.stderr)
+        raise
     print(f"published {release['name']}: {published.get('html_url', '')}")
 
 
@@ -584,9 +683,15 @@ def main() -> None:
     p = sub.add_parser("upload")
     p.add_argument("--release-id", type=int, required=True)
     p.add_argument("files", nargs="+")
+    p = sub.add_parser("check-archives")
+    p.add_argument("--part", choices=("binaries", "web"), required=True)
+    p.add_argument("--version", required=True)
+    p.add_argument("--dir", required=True)
+    p.add_argument("--extract")
     p = sub.add_parser("verify")
     p.add_argument("--release-id", type=int, required=True)
     p.add_argument("--version", required=True)
+    p.add_argument("--built", action="append", required=True)
     p.add_argument("--out", required=True)
     p = sub.add_parser("finalize")
     p.add_argument("--release-id", type=int, required=True)
@@ -604,8 +709,8 @@ def main() -> None:
     p.add_argument("dst")
     args = parser.parse_args()
     try:
-        steps = {"preflight": preflight, "upload": upload, "verify": verify, "finalize": finalize, "machine": machine,
-                 "take": take}
+        steps = {"preflight": preflight, "upload": upload, "check-archives": check_archives, "verify": verify,
+                 "finalize": finalize, "machine": machine, "take": take}
         steps[args.step](args)
     except ApiError as err:
         die(str(err))
