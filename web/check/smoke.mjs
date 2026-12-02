@@ -253,7 +253,8 @@ async function evalInWorker(browserContextId, urlPrefix, expression) {
 const versionStates = new Map();
 const workerLog = [];
 // SMOKE_ONLY=<part>: only that part (plain, leftovers, demo, touch, keybar, viewport,
-// field, kb, doctor, framed, scheme, session, leftovers-live, avatars, decode, links, files, worker).
+// field, kb, doctor, framed, scheme, session, leftovers-live, avatars, decode, playback,
+// links, files, worker).
 const only = process.env.SMOKE_ONLY || null;
 const part = (name) => !only || only === name;
 function send(method, params = {}, sessionId) {
@@ -9002,6 +9003,352 @@ if (sessionUrl && part("decode")) {
   }
 } else if (part("decode")) {
   info("the browser decode check (part 5a-3) needs a session page URL: skipped");
+}
+
+// --- 5a-4. Voice and audio messages play in the page (1.4) ---------------------------
+// A small Ogg/Opus voice message (made here: Ogg pages of Opus silence) plays in the
+// page's one <audio> element from a Blob URL: readied inside the key that starts it,
+// its position advances, Space pauses and resumes, the arrows seek, at its end the app
+// resets and the Blob URL is revoked, and the lock screen names no one. A browser that
+// says it cannot play Ogg/Opus (a faked canPlayType) gets the toast and no fetch.
+
+if (sessionUrl && part("playback")) {
+  const homeserver = new URL(sessionUrl).origin;
+  const oggCrcTable = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    let r = i << 24;
+    for (let k = 0; k < 8; k++) r = (r & 0x80000000) ? ((r << 1) ^ 0x04c11db7) : (r << 1);
+    oggCrcTable[i] = r >>> 0;
+  }
+  const oggCrc = (buf) => {
+    let crc = 0;
+    for (const b of buf) crc = ((crc << 8) ^ oggCrcTable[((crc >>> 24) ^ b) & 0xff]) >>> 0;
+    return crc >>> 0;
+  };
+  // One Ogg page of `packets` (flags: 2 first page, 4 last page).
+  const oggPage = (packets, granule, seq, flags) => {
+    const lacing = [];
+    for (const p of packets) {
+      let n = p.length;
+      while (n >= 255) { lacing.push(255); n -= 255; }
+      lacing.push(n);
+    }
+    const header = Buffer.alloc(27 + lacing.length);
+    header.write("OggS", 0, "ascii");
+    header[5] = flags;
+    header.writeBigUInt64LE(BigInt(granule), 6);
+    header.writeUInt32LE(0x6d725261, 14);
+    header.writeUInt32LE(seq, 18);
+    header[26] = lacing.length;
+    lacing.forEach((l, i) => { header[27 + i] = l; });
+    const page = Buffer.concat([header, ...packets]);
+    page.writeUInt32LE(oggCrc(page), 22);
+    return page;
+  };
+  // `seconds` of Opus silence (20 ms CELT frames), mono, 48 kHz, as Element records.
+  const makeOpus = (seconds) => {
+    const head = Buffer.alloc(19);
+    head.write("OpusHead", 0, "ascii");
+    head[8] = 1; head[9] = 1;
+    head.writeUInt16LE(312, 10);
+    head.writeUInt32LE(48000, 12);
+    const vendor = Buffer.from("matrix-rat smoke", "ascii");
+    const tags = Buffer.alloc(16 + vendor.length);
+    tags.write("OpusTags", 0, "ascii");
+    tags.writeUInt32LE(vendor.length, 8);
+    vendor.copy(tags, 12);
+    const pages = [oggPage([head], 0, 0, 2), oggPage([tags], 0, 1, 0)];
+    const frames = seconds * 50;
+    const silence = Buffer.from([0xf8, 0xff, 0xfe]);
+    let done = 0;
+    let seq = 2;
+    while (done < frames) {
+      const n = Math.min(50, frames - done);
+      done += n;
+      pages.push(oggPage(Array.from({ length: n }, () => silence), done * 960, seq++, done === frames ? 4 : 0));
+    }
+    return Buffer.concat(pages);
+  };
+  const b64url = (buf) => buf.toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  const b64std = (buf) => buf.toString("base64").replace(/=+$/, "");
+  const cs = async (method, path, token, body, contentType = "application/json") => {
+    const headers = {};
+    if (token) headers.Authorization = `Bearer ${token}`;
+    if (body !== undefined) headers["Content-Type"] = contentType;
+    const res = await fetch(`${homeserver}${path}`, {
+      method,
+      headers,
+      body: body === undefined ? undefined : (Buffer.isBuffer(body) ? body : JSON.stringify(body)),
+    });
+    const json = await res.json().catch(() => null);
+    return { ok: res.ok, status: res.status, json };
+  };
+  // What the page's sound does, seen from the page: every play() (the Blob's type, and
+  // whether the user's gesture was active), the object URLs made and revoked, and the
+  // element's ends. Kept in the page; only counts and kinds are printed.
+  const AUDIO_WATCH = `(() => {
+    const log = window.__mrAudio = { plays: [], created: [], revoked: [], ended: 0, element: null };
+    const create = URL.createObjectURL;
+    URL.createObjectURL = function (object) {
+      const url = create.call(URL, object);
+      log.created.push({ url, type: (object && object.type) || "" });
+      return url;
+    };
+    const revoke = URL.revokeObjectURL;
+    URL.revokeObjectURL = function (url) {
+      log.revoked.push(url);
+      return revoke.call(URL, url);
+    };
+    const play = HTMLMediaElement.prototype.play;
+    HTMLMediaElement.prototype.play = function () {
+      if (log.element !== this) {
+        log.element = this;
+        this.addEventListener("ended", () => { log.ended += 1; });
+      }
+      const made = log.created.find((c) => c.url === this.src);
+      log.plays.push({ type: made ? made.type : (this.src ? "other" : "none"),
+        active: navigator.userActivation ? navigator.userActivation.isActive : null });
+      return play.call(this);
+    };
+  })();`;
+  const NO_OGG = `(() => {
+    const ask = HTMLMediaElement.prototype.canPlayType;
+    HTMLMediaElement.prototype.canPlayType = function (type) {
+      return /ogg/i.test(type) ? "" : ask.call(this, type);
+    };
+  })();`;
+  const audioState = (page) => page.eval(`(() => {
+    const log = window.__mrAudio;
+    const el = log && log.element;
+    const ms = navigator.mediaSession;
+    const sound = log ? log.created.filter((c) => c.type === "audio/ogg") : [];
+    return {
+      plays: log ? log.plays : [],
+      ended: log ? log.ended : 0,
+      oggMade: sound.length,
+      oggRevoked: sound.filter((c) => log.revoked.includes(c.url)).length,
+      hasEl: !!el,
+      src: !!el && el.hasAttribute("src"),
+      blobSrc: !!el && String(el.src).startsWith("blob:"),
+      inDocument: !!el && el.isConnected,
+      t: el ? el.currentTime : -1,
+      duration: el ? el.duration : -1,
+      paused: el ? el.paused : true,
+      title: ms && ms.metadata ? ms.metadata.title : null,
+      artist: ms && ms.metadata ? ms.metadata.artist : null,
+      album: ms && ms.metadata ? ms.metadata.album : null,
+      playback: ms ? ms.playbackState : null,
+    };
+  })()`);
+  const waitAudio = async (page, predicate, timeout = 10000) => {
+    const end = Date.now() + timeout;
+    let state = null;
+    while (Date.now() < end) {
+      state = await audioState(page).catch(() => null);
+      if (state && predicate(state)) return state;
+      await sleep(100);
+    }
+    return state;
+  };
+  const statusLine = async (page) => {
+    const lines = (await page.text()).split("\n");
+    return lines[lines.length - 1] || "";
+  };
+
+  let bobAuth = null;
+  let roomId = null;
+  const playPage = await Page.open("playback", null, 1280, 800, "dark");
+  try {
+    await playPage.cmd("Page.addScriptToEvaluateOnNewDocument", { source: AUDIO_WATCH });
+    secret("bobpass");
+    bobAuth = (await cs("POST", "/_matrix/client/v3/login", null, {
+      type: "m.login.password",
+      identifier: { type: "m.id.user", user: "bob" },
+      password: "bobpass",
+      initial_device_display_name: "smoke playback setup",
+    })).json;
+    const bobToken = bobAuth?.access_token;
+    if (bobToken) secret(bobToken);
+    if (bobAuth?.device_id) secrets.push(bobAuth.device_id);
+    if (bobAuth?.user_id) secrets.push(bobAuth.user_id);
+    const opus = makeOpus(12);
+    const created = await cs("POST", "/_matrix/client/v3/createRoom", bobToken, {
+      name: "Playback Room",
+      preset: "private_chat",
+    });
+    roomId = created.json?.room_id;
+    if (roomId) secrets.push(roomId);
+    // The voice message, encrypted as a file (AES-256-CTR), as Element sends one.
+    const keyBytes = randomBytes(32);
+    const ivBytes = Buffer.concat([randomBytes(8), Buffer.alloc(8)]);
+    const cipher = createCipheriv("aes-256-ctr", keyBytes, ivBytes);
+    const ciphertext = Buffer.concat([cipher.update(opus), cipher.final()]);
+    const upload = await cs("POST", "/_matrix/media/v3/upload?filename=voice.ogg", bobToken, ciphertext,
+      "application/octet-stream");
+    const mxc = upload.json?.content_uri;
+    // The media ID is in the address the page downloads it from: kept off the console only.
+    if (mxc) secrets.push(mxc.replace(/^mxc:\/\/[^/]+\//, ""));
+    secret(b64url(keyBytes));
+    const sent = roomId && mxc ? await cs("PUT",
+      `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/send/m.room.message/play-voice`, bobToken, {
+        msgtype: "m.audio",
+        body: "Voice message",
+        file: {
+          url: mxc,
+          key: { kty: "oct", key_ops: ["encrypt", "decrypt"], alg: "A256CTR", k: b64url(keyBytes), ext: true },
+          iv: b64std(ivBytes),
+          hashes: { sha256: b64std(createHash("sha256").update(ciphertext).digest()) },
+          v: "v2",
+        },
+        info: { mimetype: "audio/ogg", size: opus.length, duration: 12000 },
+        "org.matrix.msc1767.audio": { duration: 12000, waveform: [100, 400, 800, 1000, 600, 300, 900, 200] },
+        "org.matrix.msc3245.voice": {},
+      }) : { ok: false };
+    ok("playback: the test room has an encrypted Ogg/Opus voice message", !!sent.ok, `${opus.length} B`);
+
+    const logIn = async () => {
+      await playPage.waitText("Log in to Matrix", 60000);
+      await playPage.clearField();
+      await playPage.type(homeserver);
+      await playPage.key("Tab", "Tab", 9);
+      await playPage.type("bob");
+      await playPage.key("Tab", "Tab", 9);
+      await playPage.type("bobpass");
+      await playPage.key("Enter", "Enter", 13);
+      return playPage.waitFor(
+        (t) => t.includes("● synced") && !t.includes("Log in to Matrix") && !t.includes("Re-authenticate"),
+        "synced session for playback",
+        60000,
+      );
+    };
+    const openRoom = async () => {
+      await playPage.key("k", "KeyK", 75, 2);
+      await playPage.type("playback");
+      await playPage.waitFor(
+        (t) => t.split("\n").slice(3).some((l) => l.slice(0, 24).toLowerCase().includes("playback")),
+        "filtered playback room",
+        15000,
+      );
+      await playPage.key("Enter", "Enter", 13);
+      const opened = await playPage.waitFor((t) => t.split("\n")[0].includes("#Playback Room"), "opened playback room", 15000);
+      await playPage.waitText("Voice message", 15000);
+      // The timeline, its newest message: the voice message.
+      await playPage.key("2", "Digit2", 50, 1);
+      await sleep(150);
+      await playPage.key("ArrowUp", "ArrowUp", 38);
+      await sleep(150);
+      return opened;
+    };
+    await playPage.navigate(sessionUrl);
+    const synced = await logIn();
+    const sess = await playPage.eval(`(() => {
+      let r = null; try { r = JSON.parse(localStorage.getItem('mr.session')); } catch (e) {}
+      return { r, p: localStorage.getItem('mr.passphrase') };
+    })()`);
+    if (sess?.r) {
+      secret(sess.r.store, sess.r.tokens?.access, sess.r.tokens?.refresh);
+      secrets.push(sess.r.user, sess.r.device);
+    }
+    if (sess?.p) secret(sess.p);
+    const opened = synced && (await openRoom());
+    const offered = (await statusLine(playPage)).includes("play");
+    ok("playback: the voice message is offered to play in the browser (status bar 'x play')", opened && offered,
+      `opened=${opened} offered=${offered}`);
+
+    // x: readied inside the key, then the bytes play from a Blob URL.
+    await playPage.key("x", "KeyX", 88);
+    let st = await waitAudio(playPage, (s) => s.plays.some((p) => p.type === "audio/ogg") && s.t > 0.3 && !s.paused, 15000);
+    const first = st?.plays?.[0];
+    ok("playback: x readies the page's audio element inside the key (play() with user activation) and plays the Ogg/Opus from a Blob URL",
+      !!first && first.type === "audio/wav" && first.active === true && !!st?.blobSrc && st?.oggMade === 1 && !st?.inDocument,
+      `first=${first?.type}/${first?.active} plays=${st?.plays?.map((p) => p.type).join(",")} blob=${st?.blobSrc} t=${st?.t?.toFixed(2)}`);
+    const t1 = st?.t ?? 0;
+    await sleep(900);
+    st = await audioState(playPage);
+    const length = st.duration;
+    ok("playback: its position advances and its length is known (12 s)",
+      st.t > t1 + 0.5 && Math.abs(length - 12) < 0.5,
+      `t ${t1.toFixed(2)} -> ${st.t.toFixed(2)}, duration ${Number(length).toFixed(2)}`);
+    const playingLine = await statusLine(playPage);
+    ok("playback: the status bar offers stop, pause and seek while it plays",
+      playingLine.includes("stop") && playingLine.includes("pause") && playingLine.includes("seek"), playingLine.trim());
+    ok("playback: the lock screen (Media Session) says only 'Voice message' by 'matrix-rat'",
+      st.title === "Voice message" && st.artist === "matrix-rat" && !st.album && st.playback === "playing",
+      `title=${st.title} artist=${st.artist} state=${st.playback}`);
+
+    // Space pauses and resumes.
+    await playPage.key(" ", "Space", 32);
+    st = await waitAudio(playPage, (s) => s.paused, 5000);
+    const pausedAt = st?.t ?? -1;
+    await sleep(600);
+    const still = await audioState(playPage);
+    const pausedLine = await statusLine(playPage);
+    await playPage.key(" ", "Space", 32);
+    const resumed = await waitAudio(playPage, (s) => !s.paused && s.t > pausedAt + 0.2, 5000);
+    ok("playback: Space pauses (the position stays) and resumes",
+      !!st?.paused && Math.abs(still.t - pausedAt) < 0.05 && pausedLine.includes("resume") && !resumed?.paused,
+      `paused at ${pausedAt.toFixed(2)}, ${still.t.toFixed(2)} after 600 ms, resumed=${!resumed?.paused}`);
+
+    // The arrows seek by 5 s.
+    const before = (await audioState(playPage)).t;
+    await playPage.key("ArrowRight", "ArrowRight", 39);
+    const forward = await waitAudio(playPage, (s) => s.t >= before + 4.5, 5000);
+    await playPage.key("ArrowLeft", "ArrowLeft", 37);
+    const back = await waitAudio(playPage, (s) => s.t < (forward?.t ?? 0) - 4, 5000);
+    ok("playback: Right seeks forward and Left back by 5 s",
+      (forward?.t ?? 0) >= before + 4.5 && (back?.t ?? 99) < (forward?.t ?? 0) - 4,
+      `${before.toFixed(2)} -> ${forward?.t?.toFixed(2)} -> ${back?.t?.toFixed(2)}`);
+
+    // To its end: the app resets, the Blob URL is revoked, the lock screen is cleared.
+    await playPage.key("ArrowRight", "ArrowRight", 39);
+    await playPage.key("ArrowRight", "ArrowRight", 39);
+    const endState = await waitAudio(playPage, (s) => s.ended >= 1 && !s.src, 12000);
+    await sleep(300);
+    const endLine = await statusLine(playPage);
+    ok("playback: at its end the app resets (x play again), the element lets its source go and the Blob URL is revoked",
+      endState?.ended >= 1 && !endState?.src && endState?.oggRevoked === 1 && endLine.includes("play") && !endLine.includes("stop"),
+      `ended=${endState?.ended} src=${endState?.src} revoked=${endState?.oggRevoked}/${endState?.oggMade} line=${endLine.trim()}`);
+    const cleared = await audioState(playPage);
+    ok("playback: the lock screen is cleared once it ended", cleared.title === null && cleared.playback === "none",
+      `title=${cleared.title} state=${cleared.playback}`);
+
+    // x plays it again (a second fetch and Blob), x again stops it.
+    await playPage.key("x", "KeyX", 88);
+    st = await waitAudio(playPage, (s) => s.oggMade === 2 && s.t > 0.2 && !s.paused, 15000);
+    await playPage.key("x", "KeyX", 88);
+    const stopped = await waitAudio(playPage, (s) => s.paused && !s.src && s.oggRevoked === 2, 5000);
+    await sleep(300);
+    const stoppedLine = await statusLine(playPage);
+    ok("playback: x again plays it again, and x stops it (source let go, Blob URL revoked)",
+      st?.oggMade === 2 && !!stopped?.paused && !stopped?.src && stopped?.oggRevoked === 2 && !stoppedLine.includes("stop"),
+      `made=${st?.oggMade} revoked=${stopped?.oggRevoked} src=${stopped?.src}`);
+
+    // A browser that cannot play Ogg/Opus (an iPhone before iOS 18.4): told so, nothing fetched.
+    await playPage.cmd("Page.addScriptToEvaluateOnNewDocument", { source: NO_OGG });
+    await playPage.navigate(sessionUrl);
+    const resynced = await playPage.waitFor((t) => t.includes("● synced") && !t.includes("Log in to Matrix"),
+      "reloaded session for playback", 30000);
+    const reopened = resynced && (await openRoom());
+    await playPage.key("x", "KeyX", 88);
+    const toast = await playPage.waitText("This browser can't play Ogg/Opus; use Download original", 5000);
+    await sleep(800);
+    const refused = await audioState(playPage);
+    ok("playback: where canPlayType says no to Ogg/Opus, x says why and fetches nothing (no Blob, no play())",
+      reopened && toast && refused.oggMade === 0 && refused.plays.length === 0,
+      `toast=${toast} blobs=${refused.oggMade} plays=${refused.plays.length}`);
+  } finally {
+    const bobToken = bobAuth?.access_token;
+    if (bobToken) {
+      if (roomId) {
+        await cs("POST", `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/leave`, bobToken, {}).catch(() => {});
+        await cs("POST", `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/forget`, bobToken, {}).catch(() => {});
+      }
+      await cs("POST", "/_matrix/client/v3/logout", bobToken, {}).catch(() => {});
+    }
+    await playPage.close().catch(() => {});
+  }
+} else if (part("playback")) {
+  info("the browser playback check (part 5a-4) needs a session page URL: skipped");
 }
 
 // --- 5b. The browser's answer about notifications, links and copy (step 18, part 1) --
