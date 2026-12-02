@@ -686,6 +686,8 @@ class PostBuildAndCheckDistTests(unittest.TestCase):
             (b"/root/.cargo/registry/src/x.rs\x00", False),
             (b"/run/act/workflow/envs.txt\x00", False),
             (b"cd /root\x00", False),
+            # A deep path packed against the next string (wasm .rodata has no NULs) still counts.
+            (b"/workspace/someone/matrix-ratengine/src/lib.rs", False),
         ]
         for extra, clean in cases:
             with self.subTest(extra=extra[:30]), tempfile.TemporaryDirectory() as td:
@@ -709,7 +711,9 @@ class PostBuildAndCheckDistTests(unittest.TestCase):
                 )
                 check_dist.write_sums(stage)
                 with mock.patch.dict(os.environ, {"HOME": "/root"}):
-                    ok, errors, _ = check_dist.check_dist(stage, require_sums=True, forbid_paths=["/run/act"])
+                    ok, errors, _ = check_dist.check_dist(
+                        stage, require_sums=True, forbid_paths=["/run/act", "/workspace/someone/matrix-rat"]
+                    )
                 leaks = [e for e in errors if "leaked local path" in e]
                 self.assertEqual(leaks == [], clean, msg="\n".join(errors))
 

@@ -670,13 +670,16 @@ def check_dist(
         if len(cleaned) >= 4:
             dynamic_forbidden.append((cleaned.encode("utf-8"), f"--forbid-path[{idx}]"))
 
-    # A static prefix ends in "/"; a dynamic path ($HOME, --forbid-path) counts only where no
-    # further file-name character follows it: root's HOME /root must not match a crate's
-    # src/olm/session/root_key.rs, but /root/.cargo/... and a bare /root still do.
-    patterns = [
-        (re.compile(re.escape(needle) + (rb"" if needle.endswith(b"/") else rb"(?![A-Za-z0-9._~+-])")), label)
-        for needle, label in dynamic_forbidden
-    ]
+    # A static prefix ends in "/"; a short dynamic path ($HOME, --forbid-path with at most two
+    # segments) counts only where no further file-name character follows it: root's HOME
+    # /root must not match a crate's src/olm/session/root_key.rs, but /root/.cargo/... and a
+    # bare /root still do. A deeper path (the workspace) is unlikely to occur by chance and
+    # stays a plain substring, so a bare one packed against the next string still counts.
+    def pattern(needle: bytes) -> re.Pattern[bytes]:
+        short = not needle.endswith(b"/") and needle.count(b"/") <= 2
+        return re.compile(re.escape(needle) + (rb"(?![A-Za-z0-9._~+-])" if short else rb""))
+
+    patterns = [(pattern(needle), label) for needle, label in dynamic_forbidden]
     for rel in files:
         if rel == "SHA256SUMS":
             continue
