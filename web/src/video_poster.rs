@@ -31,9 +31,11 @@ pub const ENCODE_RESERVE: Duration = Duration::from_millis(400);
 /// the polling step where the browser has no `requestVideoFrameCallback`.
 pub const FRAME_WAIT: Duration = Duration::from_millis(150);
 
-/// Highest value a colour channel may have for a pixel to count as black (JPEG and
-/// scaling leave the black of an undrawn frame at 0 to a few).
-const BLANK_CHANNEL_MAX: u8 = 10;
+/// Average brightness (0-255, each pixel's brightest channel) below which a drawn frame
+/// counts as black: about 3 %. A covered lens gives frames of 1-2 with sensor noise
+/// well above that in single pixels (OnePlus round), so a per-pixel limit is not enough;
+/// a dim but real scene stays above it.
+const BLANK_MEAN: u64 = 8;
 
 /// Minimum video duration (seconds) for which seeking past `t = 0` is attempted; shorter
 /// clips capture the first decoded frame directly to avoid seeking past the sole keyframe.
@@ -95,17 +97,23 @@ pub fn seek_time(duration: f64) -> Option<f64> {
     Some((duration * 0.1).min(MAX_SEEK_OFFSET))
 }
 
-/// Whether drawn RGBA pixels hold no picture: every pixel transparent or (near) black.
-/// A browser that has no decoded frame to give draws nothing or black (iOS Safari for a
-/// video that never played, Chrome now and then right after `seeked`); such a poster
-/// would show other people a black box, so none is sent instead.
+/// Whether drawn RGBA pixels hold no picture: transparent (nothing drawn) or black to
+/// the eye on average. A browser that has no decoded frame to give draws nothing or
+/// black (iOS Safari for a video that never played, Chrome now and then right after
+/// `seeked`); such a poster would show other people a black box, so none is sent.
 pub fn is_blank_frame(rgba: &[u8]) -> bool {
-    rgba.as_chunks::<4>().0.iter().all(|px| {
-        px[3] == 0
-            || (px[0] <= BLANK_CHANNEL_MAX
-                && px[1] <= BLANK_CHANNEL_MAX
-                && px[2] <= BLANK_CHANNEL_MAX)
-    })
+    let pixels = rgba.as_chunks::<4>().0;
+    let sum: u64 = pixels
+        .iter()
+        .map(|px| {
+            if px[3] == 0 {
+                0
+            } else {
+                u64::from(px[0].max(px[1]).max(px[2]))
+            }
+        })
+        .sum();
+    sum < BLANK_MEAN * pixels.len() as u64 || pixels.is_empty()
 }
 
 /// Converts a browser `HTMLMediaElement.duration` (seconds) into a bounded [`Duration`],
@@ -224,7 +232,7 @@ mod tests {
     }
 
     #[test]
-    fn blank_frames_are_black_or_transparent_only() {
+    fn blank_frames_are_transparent_or_black_on_average() {
         let px = |r: u8, g: u8, b: u8, a: u8| [r, g, b, a];
         let frame = |pixels: &[[u8; 4]]| pixels.concat();
         // An undrawn canvas (transparent) and a black decode are blank, JPEG noise included.
@@ -235,14 +243,23 @@ mod tests {
             px(0, 0, 0, 255)
         ])));
         assert!(is_blank_frame(&[]));
-        // One pixel of picture is enough: a dark scene with a light, or any colour.
-        let mut dark = vec![px(2, 2, 2, 255); 1000];
-        dark[999] = px(40, 40, 40, 255);
-        assert!(!is_blank_frame(&frame(&dark)));
-        assert!(!is_blank_frame(&frame(&[px(0, 0, 11, 255)])));
+        // A covered lens: mean about 2 with noisy pixels far above the limit.
+        let mut covered = vec![px(2, 1, 2, 255); 1000];
+        for p in covered.iter_mut().step_by(50) {
+            *p = px(40, 30, 35, 255);
+        }
+        assert!(is_blank_frame(&frame(&covered)));
+        // A dim but real scene, and a dark one with a light in it, are pictures.
+        assert!(!is_blank_frame(&frame(&[px(12, 10, 9, 255); 100])));
+        let mut night = vec![px(3, 3, 4, 255); 1000];
+        for p in night.iter_mut().take(100) {
+            *p = px(120, 110, 90, 255);
+        }
+        assert!(!is_blank_frame(&frame(&night)));
+        // Brightness is the brightest channel: a saturated colour counts in full.
         assert!(!is_blank_frame(&frame(&[
-            px(0, 0, 0, 255),
-            px(255, 0, 0, 255)
+            px(0, 0, 255, 255),
+            px(0, 0, 0, 255)
         ])));
         // Colour under a transparent pixel does not count (nothing was drawn there).
         assert!(is_blank_frame(&frame(&[px(200, 200, 200, 0)])));
