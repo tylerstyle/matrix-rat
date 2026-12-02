@@ -23,6 +23,18 @@ pub const JPEG_QUALITY: f64 = 0.80;
 /// MIME type written for extracted video poster thumbnails.
 pub const POSTER_MIME: &str = "image/jpeg";
 
+/// Time kept at the end of [`POSTER_TIMEOUT`] for the JPEG encode: frames are drawn and
+/// checked only until then.
+pub const ENCODE_RESERVE: Duration = Duration::from_millis(400);
+
+/// Longest single wait for the next frame while looking for one that is not blank; also
+/// the polling step where the browser has no `requestVideoFrameCallback`.
+pub const FRAME_WAIT: Duration = Duration::from_millis(150);
+
+/// Highest value a colour channel may have for a pixel to count as black (JPEG and
+/// scaling leave the black of an undrawn frame at 0 to a few).
+const BLANK_CHANNEL_MAX: u8 = 10;
+
 /// Minimum video duration (seconds) for which seeking past `t = 0` is attempted; shorter
 /// clips capture the first decoded frame directly to avoid seeking past the sole keyframe.
 const MIN_SEEK_DURATION: f64 = 0.02;
@@ -81,6 +93,17 @@ pub fn seek_time(duration: f64) -> Option<f64> {
         return None;
     }
     Some((duration * 0.1).min(MAX_SEEK_OFFSET))
+}
+
+/// Whether drawn RGBA pixels hold no picture: every pixel transparent or (near) black.
+/// A browser that has no decoded frame to give draws nothing or black (iOS Safari for a
+/// video that never played, Chrome now and then right after `seeked`); such a poster
+/// would show other people a black box, so none is sent instead.
+pub fn is_blank_frame(rgba: &[u8]) -> bool {
+    rgba.as_chunks::<4>().0.iter().all(|px| {
+        px[3] == 0
+            || (px[0] <= BLANK_CHANNEL_MAX && px[1] <= BLANK_CHANNEL_MAX && px[2] <= BLANK_CHANNEL_MAX)
+    })
 }
 
 /// Converts a browser `HTMLMediaElement.duration` (seconds) into a bounded [`Duration`],
@@ -196,6 +219,27 @@ mod tests {
             video_duration(MAX_MEDIA_DURATION.as_secs_f64()),
             Some(MAX_MEDIA_DURATION)
         );
+    }
+
+    #[test]
+    fn blank_frames_are_black_or_transparent_only() {
+        let px = |r: u8, g: u8, b: u8, a: u8| [r, g, b, a];
+        let frame = |pixels: &[[u8; 4]]| pixels.concat();
+        // An undrawn canvas (transparent) and a black decode are blank, JPEG noise included.
+        assert!(is_blank_frame(&frame(&[px(0, 0, 0, 0); 64])));
+        assert!(is_blank_frame(&frame(&[px(0, 0, 0, 255); 64])));
+        assert!(is_blank_frame(&frame(&[px(10, 3, 7, 255), px(0, 0, 0, 255)])));
+        assert!(is_blank_frame(&[]));
+        // One pixel of picture is enough: a dark scene with a light, or any colour.
+        let mut dark = vec![px(2, 2, 2, 255); 1000];
+        dark[999] = px(40, 40, 40, 255);
+        assert!(!is_blank_frame(&frame(&dark)));
+        assert!(!is_blank_frame(&frame(&[px(0, 0, 11, 255)])));
+        assert!(!is_blank_frame(&frame(&[px(0, 0, 0, 255), px(255, 0, 0, 255)])));
+        // Colour under a transparent pixel does not count (nothing was drawn there).
+        assert!(is_blank_frame(&frame(&[px(200, 200, 200, 0)])));
+        // The budget leaves the encode its time and polls in short steps.
+        assert!(ENCODE_RESERVE < POSTER_TIMEOUT && FRAME_WAIT < ENCODE_RESERVE);
     }
 
     #[test]
