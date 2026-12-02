@@ -92,10 +92,10 @@ impl Stage {
                 }
                 let status = refusing.load(Ordering::SeqCst);
                 if status != 0 && refused.matches(request) {
-                    let errcode = if status == 403 {
-                        "M_FORBIDDEN"
-                    } else {
-                        "M_UNKNOWN"
+                    let errcode = match (status, refused) {
+                        (403, _) => "M_FORBIDDEN",
+                        (400, Refused::Reaction) => "M_DUPLICATE_ANNOTATION",
+                        _ => "M_UNKNOWN",
                     };
                     return Some(fake::Reply::Status(
                         status,
@@ -490,6 +490,44 @@ async fn a_reaction_that_failed_for_now_is_taken_back_and_what_waited_goes_out()
         })
         .await;
     assert!(stage.queue_on());
+}
+
+/// A reaction refused with `400 M_DUPLICATE_ANNOTATION` (e.g. Tuwunel when another device
+/// of ours already sent the same reaction before this device synced it): the SDK drops the
+/// local echo quietly without marking a failed reaction, without stopping or wedging the
+/// room's send queue, so the next message goes straight out.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_duplicate_reaction_is_dropped_quietly_without_blocking_the_queue() {
+    let mut stage = Stage::new(Refused::Reaction, 400).await;
+    stage
+        .handle(MatrixCmd::ToggleReaction {
+            room_id: ROOM.to_owned(),
+            item: ItemRef::Event(BOBS.to_owned()),
+            key: "👍".to_owned(),
+            shortcode: None,
+        })
+        .await;
+    // Wait until the duplicate reaction request reached the server and was rejected.
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while stage.sent(Refused::Reaction) < 1 {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("reaction request sent");
+    // Send a follow-up message: the room's queue must remain unblocked and deliver it.
+    stage.send("after duplicate").await;
+    let messages = stage
+        .until(|messages| {
+            message_of(messages, BOBS).is_some_and(|m| m.reactions.is_empty() && !m.failed_any())
+                && gone_out(messages, "after duplicate")
+        })
+        .await;
+    let bobs = message_of(&messages, BOBS).unwrap();
+    assert!(bobs.reactions.is_empty());
+    assert!(!bobs.failed_any());
+    assert!(stage.queue_on());
+    assert_eq!(stage.sent(Refused::Reaction), 1, "never retried");
 }
 
 /// `Retry` and `Discard` on a message with nothing waiting say so.
