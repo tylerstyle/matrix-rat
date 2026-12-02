@@ -283,6 +283,17 @@ pub(crate) fn coarse_pointer() -> bool {
     coarse_query().is_some_and(|query| query.matches())
 }
 
+/// Whether this browser is desktop Safari (`safari && !ios`), used to scope Safari's
+/// 50 ms post-`compositionend` Enter guard away from Chromium / Android Gboard.
+pub(crate) fn is_desktop_safari() -> bool {
+    let Some(win) = window() else {
+        return false;
+    };
+    let nav = win.navigator();
+    let ua = nav.user_agent().unwrap_or_default();
+    crate::field::is_desktop_safari_ua(&ua, nav.max_touch_points())
+}
+
 /// Positions the invisible phone text-field overlay (`#field.mr-field-overlay`) over the
 /// focused text's grid cells using CSSOM custom properties on `:root`.
 pub(crate) fn apply_field_rect(left: f64, top: f64, width: f64, height: f64) {

@@ -781,6 +781,29 @@ impl PinchZoom {
 
 /// Minimum zoom scale inside the picture viewer (`1.0x`).
 pub const VIEWER_ZOOM_MIN: f64 = 1.0;
+
+/// Updates `last_id` for the picture viewer and returns `true` when [`ViewerZoom`] should
+/// reset (when the viewer closed or switched to a different picture ID).
+///
+/// When `viewer_open` is `true` and `active_id` is `None` (for example, Command Palette
+/// or Help opened over the viewer and temporarily hid its placement), keeps `*last_id`
+/// unchanged and returns `false` so zoom and pan survive the popup.
+pub fn sync_viewer_zoom_id(
+    last_id: &mut Option<u64>,
+    viewer_open: bool,
+    active_id: Option<u64>,
+) -> bool {
+    if !viewer_open {
+        *last_id = None;
+        return true;
+    }
+    if let Some(id) = active_id {
+        let switched = last_id.is_some_and(|prev| prev != id);
+        *last_id = Some(id);
+        return switched;
+    }
+    false
+}
 /// Maximum zoom scale inside the picture viewer (`5.0x`).
 pub const VIEWER_ZOOM_MAX: f64 = 5.0;
 /// Zoom scale at or below which the viewer snaps cleanly back to `1.0x` centered.
@@ -1917,5 +1940,31 @@ mod tests {
             vz.pan_css().1
         );
         vz.up(25);
+    }
+
+    #[test]
+    fn sync_viewer_zoom_id_preserves_zoom_across_popups_and_resets_on_switch_or_close() {
+        let mut last_id = None;
+
+        // Opening picture 10 does not reset and records ID 10.
+        assert!(!sync_viewer_zoom_id(&mut last_id, true, Some(10)));
+        assert_eq!(last_id, Some(10));
+
+        // Opening Command Palette or Help over the viewer hides its placement (None)
+        // while viewer_open stays true: last_id is preserved and zoom does NOT reset.
+        assert!(!sync_viewer_zoom_id(&mut last_id, true, None));
+        assert_eq!(last_id, Some(10));
+
+        // Closing the popup reveals picture 10 again: still no reset.
+        assert!(!sync_viewer_zoom_id(&mut last_id, true, Some(10)));
+        assert_eq!(last_id, Some(10));
+
+        // Switching to a different picture resets zoom and updates last_id.
+        assert!(sync_viewer_zoom_id(&mut last_id, true, Some(20)));
+        assert_eq!(last_id, Some(20));
+
+        // Closing the viewer clears last_id and resets zoom.
+        assert!(sync_viewer_zoom_id(&mut last_id, false, None));
+        assert_eq!(last_id, None);
     }
 }

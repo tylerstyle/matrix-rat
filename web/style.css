@@ -357,6 +357,10 @@ body {
   color: transparent;
   background: transparent;
 }
+#field.mr-field-overlay #field-text::spelling-error,
+#field.mr-field-overlay #field-text::grammar-error {
+  text-decoration: none;
+}
 #field.mr-field-overlay #field-text,
 #field.mr-field-overlay #field-secret {
   display: block;

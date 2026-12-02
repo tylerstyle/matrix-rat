@@ -1101,10 +1101,16 @@ fn emit_touch(shell: &Rc<Shell>, effect: TouchEffect, time_ms: f64) {
                 shell.press_composer_send();
                 return;
             }
-            let tapped_text_hit = shell.is_text_hit(cell.0, cell.1);
+            let gesture = if shell.is_paste_text_hit(cell.0, cell.1) {
+                GestureFocus::Preserve
+            } else {
+                GestureFocus::GridTap {
+                    tapped_text_hit: shell.is_text_hit(cell.0, cell.1),
+                }
+            };
             shell.run_gesture(
                 touch_mouse(MouseEventKind::Down(MouseButton::Left), cell),
-                GestureFocus::GridTap { tapped_text_hit },
+                gesture,
             );
             shell.run(touch_mouse(MouseEventKind::Up(MouseButton::Left), cell));
         }
@@ -1353,8 +1359,12 @@ fn pointer_down(
         moved: false,
     }));
     let gesture = if button == MouseButton::Left {
-        GestureFocus::GridTap {
-            tapped_text_hit: shell.is_text_hit(cell.0, cell.1),
+        if shell.is_paste_text_hit(cell.0, cell.1) {
+            GestureFocus::Preserve
+        } else {
+            GestureFocus::GridTap {
+                tapped_text_hit: shell.is_text_hit(cell.0, cell.1),
+            }
         }
     } else {
         GestureFocus::None
