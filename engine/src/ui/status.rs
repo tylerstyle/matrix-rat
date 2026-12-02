@@ -1059,18 +1059,79 @@ fn pack_activity_items(
     (chosen, used)
 }
 
+const MIN_ACTIVITY_HIT_W: u16 = 5;
+
+/// Computes non-overlapping, row-clamped horizontal hit spans `(x, width)` for packed
+/// activity items laid out left-to-right with gaps between them.
+///
+/// Every item takes at least 1 cell into adjacent gaps or free space on each side and
+/// grows symmetrically to at least [`MIN_ACTIVITY_HIT_W`] cells where space allows,
+/// clamped to `row_left..row_right` and never crossing the midpoint of a neighbour's gap.
+fn packed_item_hit_rects(
+    spans: &[(u16, u16)],
+    row_left: u16,
+    row_right: u16,
+) -> Vec<Option<(u16, u16)>> {
+    let mut out = Vec::with_capacity(spans.len());
+    for (idx, &(x, w)) in spans.iter().enumerate() {
+        if w == 0 || x >= row_right || row_left >= row_right {
+            out.push(None);
+            continue;
+        }
+        let end = x.saturating_add(w).min(row_right);
+        let vis_w = end.saturating_sub(x);
+        if vis_w == 0 {
+            out.push(None);
+            continue;
+        }
+        let min_l = if idx == 0 {
+            row_left
+        } else {
+            let (prev_x, prev_w) = spans[idx - 1];
+            let prev_end = prev_x.saturating_add(prev_w).min(row_right);
+            prev_end
+                .saturating_add(x.saturating_sub(prev_end) / 2)
+                .max(row_left)
+        };
+        let max_r = if idx + 1 == spans.len() {
+            row_right
+        } else {
+            let (next_x, _) = spans[idx + 1];
+            end.saturating_add(next_x.saturating_sub(end) / 2)
+                .min(row_right)
+        };
+        let pad = MIN_ACTIVITY_HIT_W.saturating_sub(vis_w).div_ceil(2).max(1);
+        let mut l = x.saturating_sub(pad).max(min_l);
+        let mut r = end.saturating_add(pad).min(max_r);
+        let cur_w = r.saturating_sub(l);
+        if cur_w < MIN_ACTIVITY_HIT_W {
+            let need = MIN_ACTIVITY_HIT_W - cur_w;
+            let grow_r = need.min(max_r.saturating_sub(r));
+            r += grow_r;
+            let still = need - grow_r;
+            let grow_l = still.min(l.saturating_sub(min_l));
+            l -= grow_l;
+        }
+        let hit_w = r.saturating_sub(l);
+        out.push((hit_w > 0).then_some((l, hit_w)));
+    }
+    out
+}
+
 fn render_packed_items(
     frame: &mut Frame,
     app: &mut App,
     chosen: Vec<ChosenItem>,
     start_x: u16,
     y: u16,
-    max_right: u16,
+    hit_bounds: (u16, u16),
     rect: Rect,
 ) {
     let theme = &app.theme;
     let status = theme.style(Role::Status);
     let mut spans = Vec::new();
+    let mut item_spans = Vec::with_capacity(chosen.len());
+    let mut item_hits = Vec::with_capacity(chosen.len());
     let mut x = start_x;
     if start_x > rect.x {
         spans.push(Span::styled(
@@ -1087,14 +1148,18 @@ fn render_packed_items(
         for (text, role) in item.segs {
             spans.push(Span::styled(text, theme.style(role)));
         }
-        if let Some(hit_id) = item.hit
-            && item_w > 0
-            && x < max_right
-        {
-            let hit_w = item_w.min(max_right - x);
-            app.hits.add(Rect::new(x, y, hit_w, 1), hit_id);
-        }
+        item_spans.push((x, item_w));
+        item_hits.push(item.hit);
         x = x.saturating_add(item_w);
+    }
+    let (row_left, row_right) = hit_bounds;
+    for (hit_rect, hit_id) in packed_item_hit_rects(&item_spans, row_left, row_right)
+        .into_iter()
+        .zip(item_hits)
+    {
+        if let (Some((hx, hw)), Some(hit_id)) = (hit_rect, hit_id) {
+            app.hits.add(Rect::new(hx, y, hw, 1), hit_id);
+        }
     }
     frame.render_widget(Line::from(spans), rect);
 }
@@ -1249,17 +1314,12 @@ fn browser_monitor_items(app: &App) -> Vec<ActivityItem> {
             hit: None,
         });
     }
-    let (mentions, rooms) = app.mentions_elsewhere();
-    if mentions > 0 {
-        let long = if rooms == 1 {
-            format!("@{mentions} in 1 room")
-        } else {
-            format!("@{mentions} in {rooms} rooms")
-        };
+    if let Some(rec) = app.recording() {
+        let label = format!("● {}", crate::audio::clock(rec.elapsed));
         items.push(ActivityItem {
-            long: vec![(long, Role::Banner)],
-            short: vec![(format!("@{mentions}"), Role::Banner)],
-            hit: Some(HitId::StatusMentions),
+            long: vec![(label.clone(), Role::Error)],
+            short: vec![(label, Role::Error)],
+            hit: Some(HitId::StatusRecording),
         });
     }
     if let Some(bar) = app.playback_bar() {
@@ -1287,14 +1347,6 @@ fn browser_monitor_items(app: &App) -> Vec<ActivityItem> {
             hit: Some(HitId::StatusPlayback),
         });
     }
-    if let Some(rec) = app.recording() {
-        let label = format!("● {}", crate::audio::clock(rec.elapsed));
-        items.push(ActivityItem {
-            long: vec![(label.clone(), Role::Error)],
-            short: vec![(label, Role::Error)],
-            hit: Some(HitId::StatusRecording),
-        });
-    }
     if let Some((bar, _)) = app.upload_progress() {
         let label = match bar {
             UploadBar::Percent(pct) => format!("⬆ {pct}%"),
@@ -1304,6 +1356,19 @@ fn browser_monitor_items(app: &App) -> Vec<ActivityItem> {
             long: vec![(label.clone(), Role::Banner)],
             short: vec![(label, Role::Banner)],
             hit: Some(HitId::StatusUpload),
+        });
+    }
+    let (mentions, rooms) = app.mentions_elsewhere();
+    if mentions > 0 {
+        let long = if rooms == 1 {
+            format!("@{mentions} in 1 room")
+        } else {
+            format!("@{mentions} in {rooms} rooms")
+        };
+        items.push(ActivityItem {
+            long: vec![(long, Role::Banner)],
+            short: vec![(format!("@{mentions}"), Role::Banner)],
+            hit: Some(HitId::StatusMentions),
         });
     }
     let due = app.reminders_due();
@@ -1665,7 +1730,15 @@ fn draw_browser_phone(frame: &mut Frame, app: &mut App, area: Rect) {
         (used as u16).min(area.right().saturating_sub(start_x)),
         1,
     );
-    render_packed_items(frame, app, chosen, start_x, area.y, area.right(), rect);
+    render_packed_items(
+        frame,
+        app,
+        chosen,
+        start_x,
+        area.y,
+        (area.x, area.right()),
+        rect,
+    );
 }
 
 fn draw_centered_banner(frame: &mut Frame, theme: &crate::theme::Theme, area: Rect, text: &str) {
@@ -1807,5 +1880,152 @@ fn draw_browser_monitor(frame: &mut Frame, app: &mut App, area: Rect) {
             .map(|(segs, it)| (segs, it.hit)),
         avail,
     );
-    render_packed_items(frame, app, chosen, area.x + 1, area.y, right, left_area);
+    render_packed_items(
+        frame,
+        app,
+        chosen,
+        area.x + 1,
+        area.y,
+        (area.x, right),
+        left_area,
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::{AudioView, PlaybackBar};
+    use crate::engine::Platform;
+    use crate::model::{Message, Room, RoomKind, SendState};
+    use std::time::Duration;
+
+    #[test]
+    fn packed_item_hit_rects_centres_single_short_item() {
+        // "@2" alone centred at 41 wide sits at columns [19, 21).
+        let rects = packed_item_hit_rects(&[(19, 2)], 0, 41);
+        let (hx, hw) = rects[0].expect("hit rect");
+        assert!(
+            hw >= MIN_ACTIVITY_HIT_W,
+            "width {hw} < {MIN_ACTIVITY_HIT_W}"
+        );
+        assert_eq!((hx, hw), (17, 6));
+        // Centred on [19, 21): 2 cells left and 2 cells right of text.
+        assert_eq!(hx + hw / 2, 20);
+        assert!(hx <= 19 && hx + hw >= 21);
+    }
+
+    #[test]
+    fn packed_item_hit_rects_splits_gaps_without_overlap() {
+        // Two adjacent short items separated by a 2-cell gap: [16, 18) and [20, 22).
+        let rects = packed_item_hit_rects(&[(16, 2), (20, 2)], 0, 41);
+        let (x0, w0) = rects[0].unwrap();
+        let (x1, w1) = rects[1].unwrap();
+        assert_eq!((x0, w0), (14, 5));
+        assert_eq!((x1, w1), (19, 5));
+        assert!(x0 + w0 <= x1, "adjacent rects must not overlap");
+
+        // Three adjacent short items: middle item cannot exceed gap midpoints.
+        let three = packed_item_hit_rects(&[(10, 2), (14, 2), (18, 2)], 0, 41);
+        let (a0, aw0) = three[0].unwrap();
+        let (a1, aw1) = three[1].unwrap();
+        let (a2, aw2) = three[2].unwrap();
+        assert_eq!((a0, aw0), (8, 5));
+        assert_eq!((a1, aw1), (13, 4));
+        assert_eq!((a2, aw2), (17, 5));
+        assert!(a0 + aw0 <= a1 && a1 + aw1 <= a2);
+    }
+
+    #[test]
+    fn packed_item_hit_rects_clamps_to_row_edges() {
+        // Item flush with left edge.
+        let left = packed_item_hit_rects(&[(0, 2)], 0, 41);
+        assert_eq!(left[0], Some((0, 5)));
+
+        // Item flush with right edge.
+        let right = packed_item_hit_rects(&[(39, 2)], 0, 41);
+        assert_eq!(right[0], Some((36, 5)));
+
+        // Row narrower than MIN_ACTIVITY_HIT_W clamps to the row.
+        let tiny = packed_item_hit_rects(&[(2, 2)], 2, 5);
+        assert_eq!(tiny[0], Some((2, 3)));
+
+        // Monitor left area capped before right-side buttons (row_right = 20).
+        let mon = packed_item_hit_rects(&[(1, 2), (18, 2)], 0, 20);
+        let (m0x, m0w) = mon[0].unwrap();
+        let (m1x, m1w) = mon[1].unwrap();
+        assert!(m0x == 0 && m0x + m0w <= m1x && m1x + m1w == 20);
+    }
+
+    #[test]
+    fn browser_phone_and_monitor_items_share_urgency_order() {
+        let mut app = App::demo();
+        app.set_platform(Platform::Browser);
+        app.sync = Some(SyncStatus::Offline);
+        let _rec_rx = app.start_test_recording(Duration::from_secs(7));
+        app.set_playback_bar(Some(PlaybackBar {
+            voice: true,
+            view: AudioView::Playing {
+                position: Duration::from_secs(12),
+                length: Some(Duration::from_secs(45)),
+                paused: false,
+            },
+            can_pause: true,
+        }));
+        let mut ops = Room::new("ops", "ops", RoomKind::Room);
+        ops.unread = 1;
+        ops.mention = true;
+        ops.mentions = 1;
+        let up = Message {
+            id: "u1".into(),
+            sender: "you".into(),
+            body: "pic.png".into(),
+            time: "10:00".into(),
+            own: true,
+            state: SendState::Sending,
+            upload: Some((40, 100)),
+            ..Message::default()
+        };
+        ops.messages.push(up);
+        app.rooms.push(ops);
+        app.bookmarks
+            .store
+            .add(crate::saved::SavedItem {
+                room_id: "rust".into(),
+                event_id: "$e1".into(),
+                thread: None,
+                saved_at: 0,
+                remind_at: Some(0),
+                done: false,
+            })
+            .unwrap();
+        app.do_not_disturb = true;
+        app.page_note = Some("note");
+        app.verify.security = Some(crate::matrix::Security {
+            identity: crate::matrix::Identity::Present,
+            device: crate::matrix::DeviceTrust::Unverified,
+            ..Default::default()
+        });
+
+        let phone_items = browser_phone_items(&app);
+        let monitor_items = browser_monitor_items(&app);
+        assert_eq!(phone_items.len(), 9);
+        assert_eq!(monitor_items.len(), 9);
+        let phone_hits: Vec<Option<HitId>> = phone_items.iter().map(|i| i.hit).collect();
+        let monitor_hits: Vec<Option<HitId>> = monitor_items.iter().map(|i| i.hit).collect();
+        assert_eq!(phone_hits, monitor_hits);
+        assert_eq!(
+            phone_hits,
+            vec![
+                None,                         // connection
+                Some(HitId::StatusRecording), // recording
+                Some(HitId::StatusPlayback),  // playback
+                Some(HitId::StatusUpload),    // upload
+                Some(HitId::StatusMentions),  // mentions
+                Some(HitId::ReminderDue),     // due reminders
+                None,                         // DND
+                None,                         // page note
+                Some(HitId::Do(Action::StartVerification)),
+            ]
+        );
+    }
 }

@@ -1598,23 +1598,35 @@ if (part("demo")) {
     const rustPt = await phoneBars.find("rust");
     if (rustPt) await phoneBars.tap(rustPt[0], rustPt[1], 82);
     await phoneBars.waitText("‹ Rooms", 5000);
-    const atPt = await phoneBars.findInRow("@1", -1);
-    if (atPt) await phoneBars.tap(atPt[0], atPt[1], 83);
+    // Task 196: expanded tap target on phone bottom bar — tapping 2 cells right of "@1"'s
+    // text (blank padding cell) still hits StatusMentions and jumps to #design.
+    const atOffPt = await phoneBars.eval(`(() => {
+      const g = ${GRID}; if (!g || !g.children.length) return null;
+      const row = g.children[g.children.length - 1];
+      const cells = [...row.children];
+      const line = cells.map((s) => s.textContent || " ").join("");
+      const i = line.indexOf("@1");
+      if (i < 0 || i + 3 >= cells.length) return null;
+      const blank = (cells[i + 3].textContent || "").trim() === "";
+      const r = cells[i + 3].getBoundingClientRect();
+      return { x: r.left + r.width / 2, y: r.top + r.height / 2, blank };
+    })()`);
+    if (atOffPt) await phoneBars.tap(atOffPt.x, atOffPt.y, 83);
     const jumpedDesign = await phoneBars.waitFor(
       (t) => t.split("\n").slice(0, 2).join("\n").includes("#design"),
-      "jump to #design from @1",
+      "jump to #design from 2 cells right of @1",
       5000,
     );
     await sleep(150);
     const afterLines = (await phoneBars.text()).split("\n");
     const afterBot = afterLines[afterLines.length - 1] ?? "";
     const afterRows = await rowPos();
-    ok("demo phone bars: ‹ Rooms opens list, @1 is centered without sync dot, tapping @1 jumps to #design leaving 1 blank bottom row with stationary composer/keybar",
-      phoneTopOk && phoneBotOk && openedList && jumpedDesign && afterBot.trim() === ""
+    ok("demo phone bars: ‹ Rooms opens list, @1 is centered without sync dot, tapping 2 cells right of @1 jumps to #design leaving 1 blank bottom row with stationary composer/keybar",
+      phoneTopOk && phoneBotOk && openedList && !!atOffPt?.blank && jumpedDesign && afterBot.trim() === ""
       && afterRows?.total === beforeRows?.total
       && afterRows?.composer === beforeRows?.composer
       && afterRows?.keybar === beforeRows?.keybar,
-      `top=${phoneTopOk}, bot=${JSON.stringify(pBot)}, pads=${leftPad}/${rightPad}, list=${openedList}, jump=${jumpedDesign}, rows=${JSON.stringify(beforeRows)}->${JSON.stringify(afterRows)}`);
+      `top=${phoneTopOk}, bot=${JSON.stringify(pBot)}, pads=${leftPad}/${rightPad}, list=${openedList}, atOff=${JSON.stringify(atOffPt)}, jump=${jumpedDesign}, rows=${JSON.stringify(beforeRows)}->${JSON.stringify(afterRows)}`);
   } finally {
     await phoneBars.close();
   }
