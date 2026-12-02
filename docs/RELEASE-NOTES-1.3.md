@@ -159,8 +159,8 @@ toggle, and store sizes in Doctor.
 - **The page runs only as itself**: it refuses to be shown in a frame of another site,
   and its content security policy allows scripts only from its own address and drops
   inline `style` attributes (`style-src-attr 'unsafe-inline'` removed).
-- **Size**: the first visit loads about 7.05 MiB compressed (6.68 MiB for the
-  17.39 MiB WebAssembly module; 17.89 MiB uncompressed across 17 published files); later
+- **Size**: the first visit loads about 7.07 MiB compressed (6.70 MiB for the
+  17.41 MiB WebAssembly module; 17.91 MiB uncompressed across 17 published files); later
   visits start from the browser's cache.
 - **Testing**: 2,193 unit tests (`matrix-rat`, `matrix-rat-engine`, `matrix-rat-web`, plus
   3 unit and 6 doc-tests in vendored `ratzilla`), 75 tests against a real Continuwuity
