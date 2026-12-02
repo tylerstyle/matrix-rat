@@ -78,7 +78,15 @@ jobs:
           sh .forgejo/as-builder.sh /home/builder/rustup-init -y -q --no-modify-path --profile minimal \
             --default-toolchain "$RUST_VERSION" -c clippy -c rustfmt -t wasm32-unknown-unknown
           sh .forgejo/as-builder.sh cargo --version
-          cargo-deny --version
+          sh .forgejo/as-builder.sh cargo-deny --version
+
+      # Before any crate code runs (it runs as builder, and could change builder's copy).
+      - name: web build, publish and release tool tests
+        if: github.event_name != 'schedule'
+        run: |
+          set -eu
+          sh .forgejo/as-builder.sh python3 -I -B web/tools/test_tools.py
+          sh .forgejo/as-builder.sh python3 -I -B .forgejo/test_release.py
 
       - name: cargo fmt
         if: github.event_name != 'schedule'
@@ -97,6 +105,3 @@ jobs:
           sh .forgejo/as-builder.sh cargo clippy --target wasm32-unknown-unknown
           -p matrix-rat-engine -p matrix-rat-web --lib --locked -- -D warnings
 
-      - name: web build and publish tool tests
-        if: github.event_name != 'schedule'
-        run: sh .forgejo/as-builder.sh python3 -I -B web/tools/test_tools.py
