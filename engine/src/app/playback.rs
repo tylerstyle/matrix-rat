@@ -58,6 +58,8 @@ pub struct AudioState {
     start: Option<audio::Request>,
     /// What was last shown of the position, to redraw only when that changes.
     shown: Option<(u64, bool)>,
+    /// Summary pushed by the browser shell when browser-hosted audio is active.
+    browser_bar: Option<PlaybackBar>,
 }
 
 /// Before the app knows its system: no player (what the demo and tests start with).
@@ -76,6 +78,7 @@ impl Default for AudioState {
             current: None,
             start: None,
             shown: None,
+            browser_bar: None,
         }
     }
 }
@@ -95,6 +98,7 @@ impl fmt::Debug for AudioState {
             .field("dir", &self.dir.is_some())
             .field("current", &self.current)
             .field("start", &self.start)
+            .field("browser_bar", &self.browser_bar)
             .finish_non_exhaustive()
     }
 }
@@ -191,6 +195,16 @@ pub enum AudioView {
         length: Option<Duration>,
         paused: bool,
     },
+}
+
+/// Summary of active audio playback for the browser's bottom bar.
+/// Driven by `AudioState::current` when engine playback runs, or via
+/// [`App::set_playback_bar`] for browser-hosted audio (e.g. `web4-playback`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlaybackBar {
+    pub voice: bool,
+    pub view: AudioView,
+    pub can_pause: bool,
 }
 
 impl AudioState {
@@ -301,6 +315,90 @@ impl Sound {
 }
 
 impl App {
+    /// Sets or clears the browser-hosted playback summary shown in the browser bottom bar.
+    pub fn set_playback_bar(&mut self, bar: Option<PlaybackBar>) {
+        self.audio.browser_bar = bar;
+        self.dirty = true;
+    }
+
+    /// Summary of active playback for the browser bottom bar, if any.
+    pub fn playback_bar(&self) -> Option<PlaybackBar> {
+        if let Some(bar) = self.audio.browser_bar {
+            return Some(bar);
+        }
+        let sound = self.audio.current.as_ref()?;
+        let can_pause = matches!(&sound.phase, Phase::Playing(p) if p.controllable);
+        match &sound.source {
+            SoundSource::Draft { .. } => Some(PlaybackBar {
+                voice: true,
+                view: sound.view(None),
+                can_pause,
+            }),
+            SoundSource::Message { .. } => {
+                let open_matches = self
+                    .open_index()
+                    .and_then(|i| self.rooms.get(i))
+                    .is_some_and(|r| r.id == sound.room_id);
+                let msg = self
+                    .rooms
+                    .iter()
+                    .find(|r| r.id == sound.room_id)
+                    .and_then(|r| {
+                        r.messages
+                            .iter()
+                            .rposition(|m| sound.belongs_to(m))
+                            .map(|i| &r.messages[i])
+                    })
+                    .or_else(|| {
+                        open_matches
+                            .then_some(self.threads.open.as_ref())
+                            .flatten()
+                            .and_then(|t| {
+                                t.room_messages()
+                                    .iter()
+                                    .rposition(|m| sound.belongs_to(m))
+                                    .map(|i| &t.room_messages()[i])
+                            })
+                    });
+                let meta = msg
+                    .and_then(|m| m.file.as_ref())
+                    .and_then(|f| f.audio.as_deref());
+                let voice = msg
+                    .and_then(|m| m.file.as_ref())
+                    .is_none_or(|f| f.kind == crate::model::MediaKind::Voice);
+                Some(PlaybackBar {
+                    voice,
+                    view: sound.view(meta),
+                    can_pause,
+                })
+            }
+        }
+    }
+
+    /// Clicks the playback pill on the browser bottom bar: toggles pause when
+    /// controllable, otherwise stops playback.
+    pub(super) fn click_status_playback(&mut self) {
+        if self.audio.current.is_some() {
+            if let Some(playing) = self.audio.playing()
+                && playing.controllable
+            {
+                let _ = playing.control.send(Control::TogglePause);
+            } else {
+                self.stop_audio();
+            }
+        } else if let Some(bar) = &mut self.audio.browser_bar {
+            if bar.can_pause
+                && let AudioView::Playing { paused, .. } = &mut bar.view
+            {
+                *paused = !*paused;
+                self.dirty = true;
+            } else {
+                self.audio.browser_bar = None;
+                self.dirty = true;
+            }
+        }
+    }
+
     /// Where the copies of sounds go (the event loop has swept away what an earlier
     /// run left there).
     #[cfg(any(not(target_family = "wasm"), test))]
@@ -580,6 +678,9 @@ impl App {
     pub(crate) fn stop_audio(&mut self) {
         // A player not started yet: its file goes with it.
         self.audio.start = None;
+        if self.audio.browser_bar.take().is_some() {
+            self.dirty = true;
+        }
         let Some(sound) = self.audio.current.take() else {
             return;
         };

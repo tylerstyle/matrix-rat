@@ -2,7 +2,7 @@
 source: engine/src/ui/mod.rs
 expression: comp60_view
 ---
-" ☰ Rooms B ² D ⁵ O ¹²                                      " Hidden by multi-width symbols: [(2, " ")]
+" ‹ Rooms B ² D ⁵ O ¹²                                       "
 "╭ 2 #rust ─────────────────────────────────────────────────╮"
 "│  Morning! Is the sliding sync proxy still needed?       ││"
 "│                                                         ││"
@@ -24,4 +24,4 @@ expression: comp60_view
 "╭ 3 Message ────────────────────────────────────────╮       "
 "│ Hello there                                 📎 🙂 │   ➤   " Hidden by multi-width symbols: [(47, " "), (50, " ")]
 "╰───────────────────────────────────────────────────╯       "
-" ● demo data  ☰ rooms    F1 help  F2 settings  F3 rat-dark " Hidden by multi-width symbols: [(15, " ")]
+"                             @1                             "

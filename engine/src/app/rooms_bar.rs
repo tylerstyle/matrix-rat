@@ -30,15 +30,7 @@ impl App {
     /// take turns for ever. Any other change of room forgets it.
     pub(super) fn open_active_room(&mut self) {
         let active = self.active_rooms();
-        let from = self
-            .active_from
-            .as_ref()
-            .and_then(|id| self.rooms.iter().position(|room| room.id == *id))
-            .filter(|at| Some(*at) == self.open_index());
-        let next = from
-            .and_then(|at| active.iter().copied().find(|index| *index > at))
-            .or_else(|| active.first().copied());
-        match next {
+        match self.next_cycled_room(&active, self.active_from.as_deref()) {
             Some(index) => {
                 // `show_room`: the room list follows, out of a space the room is not in.
                 self.show_room(index);
@@ -46,6 +38,45 @@ impl App {
             }
             None => self.show_toast("No room has new notifications"),
         }
+    }
+
+    /// Indices of rooms other than the open one that have unread mentions that notify,
+    /// in `self.rooms` order (newest first).
+    pub(crate) fn mention_rooms(&self) -> Vec<usize> {
+        let open = self.open_index();
+        self.rooms
+            .iter()
+            .enumerate()
+            .filter(|(index, room)| Some(*index) != open && room.mention_count() > 0)
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    /// Total unread mentions outside the open room, and how many rooms hold them.
+    pub(crate) fn mentions_elsewhere(&self) -> (u32, usize) {
+        let rooms = self.mention_rooms();
+        let total = rooms.iter().fold(0u32, |sum, &index| {
+            sum.saturating_add(self.rooms[index].mention_count())
+        });
+        (total, rooms.len())
+    }
+
+    /// Cycles through rooms with unread mentions outside the open room, remembering
+    /// `mention_from` so repeated clicks advance even before the server clears counts.
+    pub(super) fn open_mention_room(&mut self) {
+        let mentions = self.mention_rooms();
+        if let Some(index) = self.next_cycled_room(&mentions, self.mention_from.as_deref()) {
+            self.show_room(index);
+            self.mention_from = self.rooms.get(index).map(|room| room.id.clone());
+        }
+    }
+
+    fn next_cycled_room(&self, candidates: &[usize], from_id: Option<&str>) -> Option<usize> {
+        let from = from_id
+            .and_then(|id| self.rooms.iter().position(|room| room.id == id))
+            .filter(|at| Some(*at) == self.open_index());
+        from.and_then(|at| candidates.iter().copied().find(|index| *index > at))
+            .or_else(|| candidates.first().copied())
     }
 
     /// The "Rooms" label and the `(n)>` of the rooms bar, and `close_chat` by name:
@@ -217,6 +248,7 @@ mod tests {
                     preview: None,
                     server_notifications: *count,
                     mention: false,
+                    mentions: 0,
                     unread: *count > 0,
                     marked_unread: false,
                     avatar: None,

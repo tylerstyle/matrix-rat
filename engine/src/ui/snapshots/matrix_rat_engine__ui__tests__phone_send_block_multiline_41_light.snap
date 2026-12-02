@@ -2,7 +2,7 @@
 source: engine/src/ui/mod.rs
 expression: view
 ---
-" ☰ Rooms B ² D ⁵ O ¹²                   " Hidden by multi-width symbols: [(2, " ")]
+" ‹ Rooms B ² D ⁵ O ¹²                    "
 "╭ 2 #rust ──────────────────────────────╮"
 "│  No, it is native in the homeserver  ││"
 "│  now.                                ││"
@@ -24,4 +24,4 @@ expression: view
 "│ Line two                       │       "
 "│ Line three                     │   ➤   "
 "╰────────────────────────────────╯       "
-" ● demo data  ☰ rooms      F3 rat-light " Hidden by multi-width symbols: [(15, " ")]
+"                   @1                    "

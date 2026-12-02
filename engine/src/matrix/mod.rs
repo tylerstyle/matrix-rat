@@ -881,6 +881,8 @@ pub struct RoomSummary {
     /// The count as the server reports it; unlike ours it needs nothing from us.
     pub server_notifications: u64,
     pub mention: bool,
+    /// Unread mention count for this room.
+    pub mentions: u64,
     /// Has unread messages, even if they do not notify.
     pub unread: bool,
     /// The user marked the room as unread by hand, here or in another client.
@@ -907,6 +909,7 @@ impl std::fmt::Debug for RoomSummary {
             .field("category", &self.category)
             .field("notifications", &self.notifications)
             .field("mention", &self.mention)
+            .field("mentions", &self.mentions)
             .field("unread", &self.unread)
             .field("marked_unread", &self.marked_unread)
             .field("direct", &self.direct)
@@ -3132,6 +3135,7 @@ async fn summarize(
         } else {
             0
         };
+        let mentions = room.num_unread_mentions();
         summaries.push(RoomSummary {
             id: room.room_id().to_string(),
             name: crate::text::sanitize_line(&name),
@@ -3139,7 +3143,8 @@ async fn summarize(
             notifications,
             preview: previews.line(room, direct, ignored).await,
             server_notifications: room.unread_notification_counts().notification_count,
-            mention: room.num_unread_mentions() > 0,
+            mention: mentions > 0,
+            mentions,
             unread: notifications > 0 || room.num_unread_messages() > 0,
             marked_unread: room.is_marked_unread(),
             avatar: avatar.as_deref().and_then(safety::safe_mxc),

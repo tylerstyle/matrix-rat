@@ -885,6 +885,7 @@ impl App {
             | Setting::Keywords
             | Setting::KeepNotes
             | Setting::Keys
+            | Setting::Connection
             | Setting::Encryption
             | Setting::Profile
             | Setting::Logout

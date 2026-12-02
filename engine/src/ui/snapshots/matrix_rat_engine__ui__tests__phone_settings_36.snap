@@ -3,9 +3,7 @@ source: engine/src/ui/mod.rs
 expression: v
 ---
 " ╭ Settings ──────────────────────╮ "
-"╭│   Read markers          ● on ▲ │╮"
-"││   Notifications                ││"
-"││     ○ browser   Allow          ││"
+"╭│     ○ browser   Allow        ▲ │╮"
 "││   Do not disturb        ○ off  ││"
 "││   Unread count in title ● on   ││"
 "││   Notification keywords        ││"
@@ -14,6 +12,8 @@ expression: v
 "││     default                    ││"
 "││   What the app found           ││"
 "││ Account                        ││"
+"││   Connection                   ││"
+"││     ● demo data                ││"
 "││   Profile               alice  ││"
 "││   Encryption                   ││"
 "││     not set up, Enter to set   ││"
@@ -37,4 +37,4 @@ expression: v
 "╭ 3 Message ───── A  alice ─╮       "
 "│ Type a message…     📎 🙂 │   ➤   " Hidden by multi-width symbols: [(23, " "), (26, " ")]
 "╰───────────────────────────╯       "
-" ● demo data  ⚠ set up encryption   "
+"      @1  ⚠ set up encryption       "

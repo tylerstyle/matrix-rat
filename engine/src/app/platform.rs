@@ -2245,4 +2245,28 @@ fn browser_only_settings_are_the_browsers_and_absent_in_the_terminal() {
     assert!(!term.dirty, "terminal ignores text_size");
     assert_eq!(term.text_size(), 20);
     assert!(!term_storage.exists(&Key::Config), "nothing written");
+
+    // Browser-only Connection: read-only, shows all 6 sync states, Terminal ignores it.
+    for (sync, expected) in [
+        (None, "demo data"),
+        (Some(crate::matrix::SyncStatus::Synced), "synced"),
+        (Some(crate::matrix::SyncStatus::Connecting), "connecting…"),
+        (Some(crate::matrix::SyncStatus::Offline), "offline"),
+        (Some(crate::matrix::SyncStatus::Stopped), "stopped"),
+        (
+            Some(crate::matrix::SyncStatus::Error("boom".into())),
+            "sync error",
+        ),
+    ] {
+        app.sync = sync;
+        assert_eq!(app.setting_value(Setting::Connection), expected);
+    }
+    app.dirty = false;
+    app.change_setting(Setting::Connection, 1);
+    app.change_setting(Setting::Connection, -1);
+    app.change_setting(Setting::Connection, 0);
+    assert!(!app.dirty, "Connection is read-only");
+    term.perform(Action::Setting(Setting::Connection));
+    term.change_setting(Setting::Connection, 0);
+    assert!(!term.dirty, "terminal ignores Connection");
 }

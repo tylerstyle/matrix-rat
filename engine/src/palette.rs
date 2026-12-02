@@ -468,6 +468,7 @@ pub struct PaletteContext {
     pub translate_command: String,
     pub translate_language: String,
     pub keep_notes: bool,
+    pub connection: &'static str,
     pub verify_status: &'static str,
     pub backup_status: &'static str,
     pub ignored_users: usize,
@@ -536,6 +537,7 @@ impl std::fmt::Debug for PaletteContext {
             .field("playing_voice_note", &self.playing_voice_note)
             .field("audio", &self.audio)
             .field("no_summary", &self.no_summary)
+            .field("connection", &self.connection)
             .field("verify_status", &self.verify_status)
             .field("backup_status", &self.backup_status)
             .field("ignored_users", &self.ignored_users)
@@ -2395,6 +2397,13 @@ fn collect_settings(ctx: &PaletteContext, out: &mut Vec<Entry>) {
             enabled: true,
         },
         SettingItem {
+            target: Target::Action(Action::Setting(Setting::Connection)),
+            title: Setting::Connection.label(),
+            hint: Some(ctx.connection.to_owned()),
+            aliases: &["sync", "status", "offline", "homeserver", "setting"],
+            enabled: true,
+        },
+        SettingItem {
             target: Target::Action(Action::Setting(Setting::Profile)),
             title: Setting::Profile.label(),
             hint: ctx.own_display_name.clone(),
@@ -2648,6 +2657,7 @@ mod tests {
             translate_command: "(not set)".to_owned(),
             translate_language: "en".to_owned(),
             keep_notes: false,
+            connection: "demo data",
             verify_status: "unknown",
             backup_status: "unknown",
             ignored_users: 0,

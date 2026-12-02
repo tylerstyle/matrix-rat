@@ -723,6 +723,16 @@ class Page {
         if (i >= 0 && i < ${to}) { const r = cells[i].getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; } }
       return null; })()`);
   }
+  findInRow(needle, rowIndex = -1, from = 0, to = 100000) {
+    return this.eval(`(() => { const g = ${GRID}; if (!g || !g.children.length) return null;
+      const idx = ${rowIndex} < 0 ? g.children.length + ${rowIndex} : ${rowIndex};
+      const row = g.children[idx]; if (!row) return null;
+      const cells = [...row.children];
+      const line = cells.map(s => s.textContent || ' ').join('');
+      const i = line.indexOf(${JSON.stringify(needle)}, ${from});
+      if (i >= 0 && i < ${to}) { const r = cells[i].getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; }
+      return null; })()`);
+  }
   async mouse(type, x, y, extra = {}) {
     await this.cmd("Input.dispatchMouseEvent", { type, x, y, button: "left", clickCount: 1, ...extra });
   }
@@ -865,6 +875,14 @@ function fits(g) {
 }
 const sizeNote = (g) => `${g.columns}x${g.rows} cells of ${g.cellW.toFixed(2)}x${g.cellH.toFixed(2)} px`;
 const demoUrl = new URL("?demo", pageUrl).href;
+function isSyncedScreen(t, requireRooms = true) {
+  const bottom = t.split("\n").slice(-2).join("\n");
+  return t.includes("Rooms")
+    && (!requireRooms || !t.includes("no rooms yet"))
+    && !t.includes("Log in to Matrix")
+    && !t.includes("Re-authenticate")
+    && !/connecting…|offline|stopped|sync error/.test(bottom);
+}
 
 // --- 1. Without ?demo: the login screen; answers of a login by the browser --------
 
@@ -1547,6 +1565,83 @@ if (part("demo")) {
       `count=${expectedCount}, calls=${JSON.stringify(afterOn)}`);
   } finally {
     await badgePage.close();
+  }
+
+  // Task 193: browser phone & monitor bottom bars + top `‹ Rooms` button.
+  const phoneBars = await Page.open("demo-bars-phone", null, 390, 844);
+  try {
+    await phoneBars.cmd("Emulation.setTouchEmulationEnabled", { enabled: true, configuration: "mobile", maxTouchPoints: 2 });
+    await phoneBars.size(390, 844, true);
+    await phoneBars.navigate(demoUrl);
+    await phoneBars.waitText("‹ Rooms");
+    await phoneBars.waitGeometry((x) => x.rows > 25 && fits(x));
+    const pText = await phoneBars.text();
+    const pLines = pText.split("\n");
+    const pTop = pLines[0] ?? "";
+    const pBot = pLines[pLines.length - 1] ?? "";
+    const atIdx = pBot.indexOf("@1");
+    const leftPad = atIdx;
+    const rightPad = pBot.length - atIdx - 2;
+    const phoneTopOk = pTop.includes("‹ Rooms") && !pTop.includes("☰ Rooms");
+    const phoneBotOk = atIdx >= 0 && Math.abs(leftPad - rightPad) <= 1
+      && !/[●◌○✕]/.test(pBot) && !/F1|F2|F3|Ctrl-P|☰ rooms|demo data/.test(pBot);
+    const rowPos = () => phoneBars.eval(`(() => {
+      const g = ${GRID}; if (!g) return null;
+      const rows = [...g.children].map((r) => r.textContent || "");
+      return { total: rows.length, composer: rows.findIndex((r) => r.includes("3 Message")),
+        keybar: rows.findIndex((r) => r.includes("Esc") && r.includes("Tab")) };
+    })()`);
+    const beforeRows = await rowPos();
+    const chevPt = await phoneBars.findInRow("‹ Rooms", 0);
+    if (chevPt) await phoneBars.tap(chevPt[0], chevPt[1], 81);
+    const openedList = await phoneBars.waitText("1 Rooms", 5000);
+    const rustPt = await phoneBars.find("rust");
+    if (rustPt) await phoneBars.tap(rustPt[0], rustPt[1], 82);
+    await phoneBars.waitText("‹ Rooms", 5000);
+    const atPt = await phoneBars.findInRow("@1", -1);
+    if (atPt) await phoneBars.tap(atPt[0], atPt[1], 83);
+    const jumpedDesign = await phoneBars.waitFor(
+      (t) => t.split("\n").slice(0, 2).join("\n").includes("#design"),
+      "jump to #design from @1",
+      5000,
+    );
+    await sleep(150);
+    const afterLines = (await phoneBars.text()).split("\n");
+    const afterBot = afterLines[afterLines.length - 1] ?? "";
+    const afterRows = await rowPos();
+    ok("demo phone bars: ‹ Rooms opens list, @1 is centered without sync dot, tapping @1 jumps to #design leaving 1 blank bottom row with stationary composer/keybar",
+      phoneTopOk && phoneBotOk && openedList && jumpedDesign && afterBot.trim() === ""
+      && afterRows?.total === beforeRows?.total
+      && afterRows?.composer === beforeRows?.composer
+      && afterRows?.keybar === beforeRows?.keybar,
+      `top=${phoneTopOk}, bot=${JSON.stringify(pBot)}, pads=${leftPad}/${rightPad}, list=${openedList}, jump=${jumpedDesign}, rows=${JSON.stringify(beforeRows)}->${JSON.stringify(afterRows)}`);
+  } finally {
+    await phoneBars.close();
+  }
+
+  const monBars = await Page.open("demo-bars-monitor", demoUrl, 1280, 800);
+  try {
+    await monBars.waitText("Rooms");
+    const mText = await monBars.text();
+    const mBot = mText.split("\n").at(-1) ?? "";
+    const monBotOk = mBot.includes("@1 in 1 room")
+      && mBot.includes("Ctrl-P commands")
+      && mBot.includes("F1 help")
+      && mBot.includes("F2 settings")
+      && mBot.includes("F3 rat-dark")
+      && !mBot.includes("● demo data")
+      && !mBot.includes("Enter send");
+    const monAtPt = await monBars.findInRow("@1 in 1 room", -1);
+    if (monAtPt) await monBars.click(monAtPt[0], monAtPt[1]);
+    const monJumped = await monBars.waitFor((t) => (t.split("\n")[0] ?? "").includes("#design"), "monitor jump to #design", 5000);
+    const palPt = await monBars.findInRow("Ctrl-P commands", -1);
+    if (palPt) await monBars.click(palPt[0], palPt[1]);
+    const monPal = await monBars.waitText("Command palette", 5000);
+    ok("demo monitor bar: shows @1 in 1 room and 4 fixed right buttons, clicking @1 opens #design, clicking Ctrl-P commands opens palette",
+      monBotOk && monJumped && monPal,
+      `bot=${JSON.stringify(mBot)}, jump=${monJumped}, pal=${monPal}`);
+  } finally {
+    await monBars.close();
   }
 }
 
@@ -3346,6 +3441,11 @@ if (part("kb")) {
   await tapComposer(70);
   await kb.size(384, 446, true);
   await sleep(250);
+  await kb.waitFor(
+    (t) => (t.split("\n").at(-1) ?? "").includes("@1"),
+    "short viewport bottom bar after toast clears",
+    5000,
+  );
   const shortBar = await kb.eval(`(() => {
     const b = document.getElementById('bar');
     const t = document.getElementById('term');
@@ -3356,8 +3456,9 @@ if (part("kb")) {
   })()`);
   const shortText = await kb.text();
   const shortLines = shortText.split("\n");
-  const hasRoomsBar = (shortLines[0] ?? "").includes("Rooms");
-  const hasStatusLine = /demo data|Enter on phones|rat-dark/.test(shortLines[shortLines.length - 1] ?? "");
+  const hasRoomsBar = (shortLines[0] ?? "").includes("‹ Rooms");
+  const shortBottom = shortLines[shortLines.length - 1] ?? "";
+  const hasStatusLine = shortBottom.includes("@1") && !/demo data|rat-dark|●|◌|○|✕/.test(shortBottom);
   ok("short phone viewport (384x446) hides #bar and keeps rooms bar and status line",
     !shortBar.kbClass && shortBar.hidden && shortBar.height === 0 && shortBar.termTop === 0 &&
       hasRoomsBar && hasStatusLine,
@@ -3822,8 +3923,7 @@ if (part("doctor")) {
         await live.key("Tab", "Tab", 9);
         await live.type("bobpass");
         await live.key("Enter", "Enter", 13);
-        const syncedLive = await live.waitFor((t) => t.includes("● synced") && !t.includes("no rooms yet") &&
-          !t.includes("Log in to Matrix") && !t.includes("Re-authenticate"), "the doctor session's sync", 60000);
+        const syncedLive = await live.waitFor((t) => isSyncedScreen(t), "the doctor session's sync", 60000);
         const doctorRec = (await live.eval(`(() => { try { return JSON.parse(localStorage.getItem('mr.session')); } catch (e) { return null; } })()`));
         if (doctorRec) {
           secret(doctorRec.store, doctorRec.tokens?.access, doctorRec.tokens?.refresh);
@@ -4097,8 +4197,7 @@ if (sessionUrl && part("session")) {
   await page.key("Enter", "Enter", 13);
   // The status line's "synced" and the account's rooms in the list (the test account has
   // some; before the first sync the app shows an empty list).
-  const synced = (t) => t.includes("● synced") && !t.includes("no rooms yet") &&
-    !t.includes("Log in to Matrix") && !t.includes("Re-authenticate");
+  const synced = (t) => isSyncedScreen(t);
   const loggedIn = await page.waitFor(synced, "the synced room list", 60000);
   ok("a password login shows the room list", loggedIn);
   // The list fills as the sync goes on: the picture a little later.
@@ -5826,6 +5925,141 @@ if (sessionUrl && part("session")) {
     await page.waitFor(synced, "clean session reload after notification checks", 60000);
   }
 
+  // Task 193 live session checks: no "● synced" on bottom bar, Settings Connection shows
+  // "● synced", and live @2 across 2 rooms jumps through both on phone.
+  {
+    const hsCall = async (method, path, token, body = undefined) => {
+      const headers = { "Content-Type": "application/json" };
+      if (token) headers.Authorization = `Bearer ${token}`;
+      const res = await fetch(`${homeserver}${path}`, {
+        method,
+        headers,
+        body: body === undefined ? undefined : JSON.stringify(body),
+      });
+      return { ok: res.ok, status: res.status, json: await res.json().catch(() => ({})) };
+    };
+    const sess = await page.eval(read);
+    const currentToken = sess.r?.tokens?.access;
+    const aliceUserId = sess.r?.user;
+    const syncedBot = (await page.text()).split("\n").at(-1) ?? "";
+    const noSyncedOnBot = !syncedBot.includes("● synced");
+    await page.key("F2", "F2", 113);
+    const settingsOpened = await page.waitText("Settings", 10000);
+    const settingsText = await page.text();
+    const connRowOk = settingsText
+      .split("\n")
+      .some((l) => l.includes("Connection") && l.includes("● synced"));
+    await page.key("Escape", "Escape", 27);
+    await page.waitGone("Settings", 10000);
+    ok("live session: bottom bar omits ● synced while Settings Connection shows ● synced",
+      noSyncedOnBot && settingsOpened && connRowOk,
+      `noSynced=${noSyncedOnBot}, settings=${settingsOpened}, conn=${connRowOk}`);
+
+    let bobToken = "";
+    const barRooms = [];
+    try {
+      // Ensure Test Lounge is open so created rooms stay unread in background.
+      await page.key("k", "KeyK", 75, 2);
+      await page.type("test lounge");
+      if (await page.waitText("Test Lounge", 15000)) {
+        await page.key("Enter", "Enter", 13);
+      }
+      await page.waitFor((t) => (t.split("\n")[0] ?? "").includes("Test Lounge"), "Test Lounge open", 15000);
+      await page.key("k", "KeyK", 75, 2);
+      await page.key("Escape", "Escape", 27);
+
+      const bobLogin = await hsCall("POST", "/_matrix/client/v3/login", null, {
+        type: "m.login.password",
+        identifier: { type: "m.id.user", user: "bob" },
+        password: "bobpass",
+        initial_device_display_name: "smoke bars sender",
+      });
+      bobToken = bobLogin.json?.access_token ?? "";
+      const bobUserId = bobLogin.json?.user_id ?? "";
+      if (bobToken) secret(bobToken);
+
+      for (const name of ["Mention Bar One", "Mention Bar Two"]) {
+        const res = await hsCall("POST", "/_matrix/client/v3/createRoom", currentToken, {
+          name,
+          preset: "public_chat",
+          invite: bobUserId ? [bobUserId] : [],
+        });
+        const rid = res.json?.room_id;
+        if (rid) {
+          barRooms.push(rid);
+          if (bobToken) {
+            await hsCall("POST", `/_matrix/client/v3/join/${encodeURIComponent(rid)}`, bobToken, {});
+            await hsCall(
+              "PUT",
+              `/_matrix/client/v3/rooms/${encodeURIComponent(rid)}/send/m.room.message/smoke-bar-${Date.now()}-${barRooms.length}`,
+              bobToken,
+              {
+                msgtype: "m.text",
+                body: `${aliceUserId || "@alice"} ping ${name}`,
+                "m.mentions": aliceUserId ? { user_ids: [aliceUserId] } : {},
+              },
+            );
+          }
+        }
+      }
+
+      const monSawTwo = await page.waitFor(
+        (t) => (t.split("\n").at(-1) ?? "").includes("@2 in 2 rooms"),
+        "live monitor @2 in 2 rooms",
+        30000,
+      );
+      await page.cmd("Emulation.setTouchEmulationEnabled", { enabled: true, configuration: "mobile", maxTouchPoints: 2 });
+      await page.size(390, 844, true);
+      const phoneSawTwo = await page.waitFor((t) => {
+        const lines = t.split("\n");
+        const top = lines[0] ?? "";
+        const bot = lines[lines.length - 1] ?? "";
+        const trimmed = bot.trim();
+        if (!trimmed.startsWith("@2")) return false;
+        const leftPad = bot.indexOf(trimmed);
+        const rightPad = bot.length - leftPad - trimmed.length;
+        return top.includes("‹ Rooms") && Math.abs(leftPad - rightPad) <= 1 && !/[●◌○✕]/.test(bot);
+      }, "live phone ‹ Rooms and centered @2", 15000);
+      const phoneBot = ((await page.text()).split("\n").at(-1) ?? "");
+      const pt2 = await page.findInRow("@2", -1);
+      if (pt2) await page.tap(pt2[0], pt2[1], 91);
+      const jumpedFirst = await page.waitFor((t) => {
+        const lines = t.split("\n");
+        const hdr = lines.slice(0, 2).join("\n");
+        const bot = lines[lines.length - 1] ?? "";
+        return (hdr.includes("Mention Bar One") || hdr.includes("Mention Bar Two")) && bot.includes("@1");
+      }, "tap @2 jumps to first mentioned room", 15000);
+      const firstHeader = (await page.text()).split("\n").slice(0, 2).join("\n");
+      const pt1 = await page.findInRow("@1", -1);
+      if (pt1) await page.tap(pt1[0], pt1[1], 92);
+      const jumpedSecond = await page.waitFor((t) => {
+        const hdr = t.split("\n").slice(0, 2).join("\n");
+        const other = firstHeader.includes("Mention Bar One") ? "Mention Bar Two" : "Mention Bar One";
+        return hdr.includes(other);
+      }, "tap @1 jumps to second mentioned room", 15000);
+      ok("live session @2 across 2 rooms: monitor shows @2 in 2 rooms, phone shows centered @2 + ‹ Rooms and taps through both",
+        monSawTwo && phoneSawTwo && jumpedFirst && jumpedSecond,
+        `mon=${monSawTwo}, phone=${phoneSawTwo}, bot=${JSON.stringify(phoneBot)}, first=${jumpedFirst}, second=${jumpedSecond}`);
+    } finally {
+      await page.cmd("Emulation.setTouchEmulationEnabled", { enabled: false }).catch(() => {});
+      await page.size(1280, 800, false).catch(() => {});
+      await page.waitGeometry((x) => x.columns >= 100).catch(() => {});
+      for (const rid of barRooms) {
+        if (currentToken) {
+          await hsCall("POST", `/_matrix/client/v3/rooms/${encodeURIComponent(rid)}/leave`, currentToken, {}).catch(() => {});
+          await hsCall("POST", `/_matrix/client/v3/rooms/${encodeURIComponent(rid)}/forget`, currentToken, {}).catch(() => {});
+        }
+        if (bobToken) {
+          await hsCall("POST", `/_matrix/client/v3/rooms/${encodeURIComponent(rid)}/leave`, bobToken, {}).catch(() => {});
+          await hsCall("POST", `/_matrix/client/v3/rooms/${encodeURIComponent(rid)}/forget`, bobToken, {}).catch(() => {});
+        }
+      }
+      if (bobToken) {
+        await hsCall("POST", "/_matrix/client/v3/logout", bobToken, {}).catch(() => {});
+      }
+    }
+  }
+
   // One page runs the session: a second page of the origin (the same browser) says so
   // and offers "Use here"; taking over stops the first page, which says so.
   const second = await Page.open("second", sessionUrl, 1280, 800, "dark", page.context);
@@ -6610,8 +6844,7 @@ if (sessionUrl && part("session")) {
       await recPhone.type("bobpass");
       await recPhone.key("Enter", "Enter", 13);
       const bobReady = await recPhone.waitFor(
-        (t) => (t.includes("Unlock encrypted history") || t.includes("● synced"))
-          && !t.includes("Log in to Matrix") && !t.includes("Re-authenticate"),
+        (t) => t.includes("Unlock encrypted history") || isSyncedScreen(t, false),
         "bob synced or recovery prompt on phone",
         60000,
       );
@@ -6838,8 +7071,7 @@ if (oauthHomeserver && part("oauth")) {
   await page.screenshot("13-oauth-consent.png");
   ok("oauth: MAS asks for consent and it is given", await press("/^(continue|allow|consent)/i"));
   ok("oauth: back at the page", await at(pageOrigin));
-  const synced = (t) => t.includes("● synced") && !t.includes("Log in to Matrix") &&
-    !t.includes("Re-authenticate");
+  const synced = (t) => isSyncedScreen(t, false);
   ok("oauth: the session syncs", await page.waitFor(synced, "the OAuth session's sync", 60000));
   await page.screenshot("13-oauth-synced.png");
   const read = `(() => { let r = null; try { r = JSON.parse(localStorage.getItem('mr.session')); } catch (e) {}
@@ -7266,7 +7498,7 @@ if (sessionUrl && part("avatars")) {
     await avPage.key("Enter", "Enter", 13);
 
     const syncedAv = await avPage.waitFor(
-      (t) => t.includes("● synced") && !t.includes("Log in to Matrix") && !t.includes("Re-authenticate"),
+      (t) => isSyncedScreen(t, false),
       "synced session for avatars",
       60000,
     );
@@ -7942,7 +8174,7 @@ if (sessionUrl && part("avatars")) {
       const field = document.getElementById('field');
       if (!box || !grid || !field) return { ok: false };
       const rows = [...grid.children].map((pre, y) => ({ y, pre, text: pre.textContent || '' }));
-      const barRow = rows.find((r) => r.text.includes('☰'));
+      const barRow = rows.find((r) => r.text.includes('‹ Rooms') || r.text.includes('☰ Rooms'));
       const barRect = barRow ? barRow.pre.getBoundingClientRect() : null;
       const items = [...box.querySelectorAll('canvas.mr-avatar')].map((el) => {
         const r = el.getBoundingClientRect();
@@ -8071,7 +8303,7 @@ if (sessionUrl && part("avatars")) {
         const grid = ${GRID};
         const rows = [...grid.children].map((pre, y) => ({ y, pre, text: pre.textContent || '' }));
         const hasPopup = rows.some((r) => r.text.includes('Rooms') && (r.text.includes('╭') || r.text.includes('┌')));
-        const barRow = rows.find((r) => r.text.includes('☰'));
+        const barRow = rows.find((r) => r.text.includes('‹ Rooms') || r.text.includes('☰ Rooms'));
         const barBottom = barRow ? barRow.pre.getBoundingClientRect().bottom : 0;
         const canvasesBelowRoomsBar = [...box.children].filter((el) => el.getBoundingClientRect().top >= barBottom - 1.5).length;
         // Locate the composer top border via the LAST row naming bob's actual display name.
@@ -8542,7 +8774,7 @@ if (sessionUrl && part("decode")) {
     await decPage.type("bobpass");
     await decPage.key("Enter", "Enter", 13);
     const syncedDec = await decPage.waitFor(
-      (t) => t.includes("● synced") && !t.includes("Log in to Matrix") && !t.includes("Re-authenticate"),
+      (t) => isSyncedScreen(t, false),
       "synced session for browser decode",
       60000,
     );
@@ -8980,7 +9212,7 @@ if (sessionUrl && part("decode")) {
     const storedCfg = await decPage.eval(`localStorage.getItem("mr.config") || ""`);
     await decPage.navigate(sessionUrl);
     await decPage.waitFor(
-      (t) => t.includes("● synced") && !t.includes("Log in to Matrix"),
+      (t) => isSyncedScreen(t, false),
       "reloaded session synced",
       15000,
     );

@@ -2,7 +2,7 @@
 source: engine/src/ui/mod.rs
 expression: wrap_view
 ---
-" ☰ Rooms B ² D ⁵ O ¹²                     " Hidden by multi-width symbols: [(2, " ")]
+" ‹ Rooms B ² D ⁵ O ¹²                      "
 "╭ 2 #rust ────────────────────────────────╮"
 "│   👍 2   🎉 1                          ││" Hidden by multi-width symbols: [(5, " "), (12, " ")]
 "│· Back-pagination also survives         ││"
@@ -36,4 +36,4 @@ expression: wrap_view
 "╭ 3 Message ───────────────────────╮       "
 "│ Type a message…            📎 🙂 │   ➤   " Hidden by multi-width symbols: [(30, " "), (33, " ")]
 "╰──────────────────────────────────╯       "
-" ● demo data  ☰ rooms         F3 rat-dark " Hidden by multi-width symbols: [(15, " ")]
+"                    @1                     "

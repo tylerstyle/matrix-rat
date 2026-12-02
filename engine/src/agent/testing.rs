@@ -68,6 +68,7 @@ pub fn room(id: &str, name: &str) -> RoomSummary {
         preview: None,
         server_notifications: 0,
         mention: false,
+        mentions: 0,
         unread: false,
         marked_unread: false,
         avatar: None,

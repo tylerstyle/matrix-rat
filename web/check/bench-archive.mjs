@@ -538,7 +538,11 @@ async function loginAndOpenBenchRoom(page, roomName) {
   await page.type("alicepass");
   await page.key("Enter", "Enter", 13);
   await page.waitFor(
-    (t) => t.includes("● synced") && !t.includes("Log in to Matrix") && !t.includes("no rooms yet"),
+    (t) => {
+      const bottom = t.split("\n").slice(-2).join("\n");
+      return t.includes("Rooms") && !t.includes("Log in to Matrix") && !t.includes("no rooms yet")
+        && !/connecting…|offline|stopped|sync error/.test(bottom);
+    },
     "synced room list",
     60000,
   );

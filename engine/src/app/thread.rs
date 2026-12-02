@@ -93,6 +93,12 @@ pub struct ThreadView {
     has_root_message: bool,
 }
 
+impl ThreadView {
+    pub(super) fn room_messages(&self) -> &[Message] {
+        &self.room_messages
+    }
+}
+
 /// Hand-written: the thread's id, the room's draft and its put-aside messages stay
 /// out of logs.
 impl std::fmt::Debug for ThreadView {
@@ -1132,6 +1138,7 @@ mod tests {
             notifications: 0,
             server_notifications: 0,
             mention: false,
+            mentions: 0,
             unread: false,
             marked_unread: false,
             preview: None,

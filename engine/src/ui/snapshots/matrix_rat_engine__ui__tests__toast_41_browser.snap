@@ -2,7 +2,7 @@
 source: engine/src/ui/mod.rs
 expression: "render(&mut make_toast_app(true, \"Notifications: blocked in browser\"), 41, 23)"
 ---
-" ☰ Rooms B ² D ⁵ O ¹²                   " Hidden by multi-width symbols: [(2, " ")]
+" ‹ Rooms B ² D ⁵ O ¹²                    "
 "╭ 2 #rust ──────────────────────────────╮"
 "│● alice  09:15                        ││"
 "│  ┃ carol: Morning! Is the sliding sy…││"
@@ -24,4 +24,4 @@ expression: "render(&mut make_toast_app(true, \"Notifications: blocked in browse
 "╭ 3 Message ─────────────────────╮       "
 "│ Type a message…          📎 🙂 │   ➤   " Hidden by multi-width symbols: [(28, " "), (31, " ")]
 "╰────────────────────────────────╯       "
-" Notifications: blocked in browser       "
+"    Notifications: blocked in browser    "

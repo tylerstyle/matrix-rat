@@ -26,6 +26,8 @@ use crate::theme::Role;
 const LABEL: &str = "Rooms";
 /// The sign the status line uses for the room list as well (two columns wide).
 const ICON: &str = "☰";
+/// The sign used in the browser's top rooms button (one column wide).
+const BROWSER_ICON: &str = "‹";
 /// A room's tile, as in the room list with one line per room.
 const TILE: u16 = 2;
 /// The gap behind a room's count. It belongs to the room, for a wider target.
@@ -83,30 +85,30 @@ struct Plan {
 }
 
 /// The sign alone in at most `budget` columns, with its margins where they fit.
-fn sign_text(budget: usize) -> String {
-    let sign = width(ICON);
+fn sign_text(icon: &str, budget: usize) -> String {
+    let sign = width(icon);
     if budget >= sign + 2 {
-        format!(" {ICON} ")
+        format!(" {icon} ")
     } else if budget >= sign {
-        ICON.to_owned()
+        icon.to_owned()
     } else {
         String::new()
     }
 }
 
 /// The label in at most `budget` columns: whole, else cut, else the sign alone.
-fn label_text(label: &str, budget: usize) -> String {
-    let full = format!(" {ICON} {label} ");
+fn label_text(icon: &str, label: &str, budget: usize) -> String {
+    let full = format!(" {icon} {label} ");
     if width(&full) <= budget {
         return full;
     }
     // The sign, the margins and the gap between sign and text.
-    let fixed = width(ICON) + 3;
+    let fixed = width(icon) + 3;
     let cut = truncate(label, budget.saturating_sub(fixed));
     if cut.is_empty() || cut == "…" {
-        sign_text(budget)
+        sign_text(icon, budget)
     } else {
-        format!(" {ICON} {cut} ")
+        format!(" {icon} {cut} ")
     }
 }
 
@@ -142,14 +144,19 @@ fn fit(rooms: &[u16], rest: u16) -> (usize, Option<String>, u16) {
 /// rooms come next: as many as fit beside the sign, with the `(n)>` for the rest.
 /// The label's text has what they leave, whole or cut. So a wider bar never shows
 /// fewer rooms, which a label that kept a share of its own did.
-fn plan(label: &str, rooms: &[u16], bar: u16) -> Plan {
-    let sign = width(&sign_text(bar as usize)) as u16;
+fn plan_with_icon(icon: &str, label: &str, rooms: &[u16], bar: u16) -> Plan {
+    let sign = width(&sign_text(icon, bar as usize)) as u16;
     let (shown, more, used) = fit(rooms, bar.saturating_sub(sign));
     Plan {
-        label: label_text(label, bar.saturating_sub(used) as usize),
+        label: label_text(icon, label, bar.saturating_sub(used) as usize),
         shown,
         more,
     }
+}
+
+#[cfg(test)]
+fn plan(label: &str, rooms: &[u16], bar: u16) -> Plan {
+    plan_with_icon(ICON, label, rooms, bar)
 }
 
 pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
@@ -178,7 +185,12 @@ fn draw_labelled(frame: &mut Frame, app: &mut App, area: Rect, label: &str) {
         .iter()
         .map(|(_, count)| TILE + width(count) as u16 + GAP)
         .collect();
-    let plan = plan(label, &widths, area.width);
+    let icon = if app.platform.is_browser() {
+        BROWSER_ICON
+    } else {
+        ICON
+    };
+    let plan = plan_with_icon(icon, label, &widths, area.width);
 
     let label_width = (width(&plan.label) as u16).min(area.width);
     frame.render_widget(
@@ -891,17 +903,17 @@ mod tests {
         // With composer=4 + 1-row fallback keybar=1 + timeline borders=2 + MESSAGE_ROWS=3 -> needed = 10.
         // So at height 11 the rooms bar must hide (keeping 3 message rows); at height 12 it shows.
         assert!(
-            !top(&mut app, 41, 11, 1).contains(ICON),
+            !top(&mut app, 41, 11, 1).contains(BROWSER_ICON),
             "rooms bar must hide when wrapped phone draft leaves only 3 message rows"
         );
         assert!(
-            top(&mut app, 41, 12, 1).contains(ICON),
+            top(&mut app, 41, 12, 1).contains("‹ Rooms"),
             "rooms bar shows once a row is spare above the 3 message rows"
         );
         // At height 23 (main_h = 22) with full 5-row keybar band (1 top + 3 keybar + 1 bot):
         // needed = 4 + 5 + 2 + 3 = 14 < 22 -> rooms bar shows!
         assert!(
-            top(&mut app, 41, 23, 1).contains(ICON),
+            top(&mut app, 41, 23, 1).contains("‹ Rooms"),
             "rooms bar must show at 41x23 with 5-row keybar band and wrapped draft"
         );
         // Directly check `height()` accounts for `keybar_band_h = 5`: needed = 4 + 5 + 5 = 14.
@@ -915,5 +927,27 @@ mod tests {
             1,
             "rooms_bar::height must show when chat.height > needed (15 > 14)"
         );
+    }
+
+    #[test]
+    fn browser_uses_chevron_rooms_and_terminal_keeps_hamburger_and_click_opens_list() {
+        let mut term = app_with(vec![]);
+        let term_bar = bar(&mut term, 40);
+        assert!(term_bar.contains(" ☰ Rooms "), "{term_bar:?}");
+        assert_eq!(width(&label_text(ICON, LABEL, 40)), 10);
+
+        let mut web = app_with(vec![]);
+        web.set_platform(crate::platform::Platform::Browser);
+        web.set_key_bar(true);
+        let web_bar = top(&mut web, 40, 23, 1);
+        assert!(web_bar.contains(" ‹ Rooms "), "{web_bar:?}");
+        assert!(!web_bar.contains(" ☰ Rooms "), "{web_bar:?}");
+        assert_eq!(width(&label_text(BROWSER_ICON, LABEL, 40)), 9);
+
+        let terminal = terminal(&mut web, 40, 23);
+        let col = column(&terminal, "‹ Rooms");
+        web.on_event(click(col));
+        assert!(web.open_index().is_none());
+        assert_eq!(web.focus, Pane::Sidebar);
     }
 }

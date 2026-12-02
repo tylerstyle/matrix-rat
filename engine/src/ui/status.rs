@@ -4,7 +4,7 @@ use ratatui::text::{Line, Span};
 
 use super::hit::{Button, HitId};
 use crate::action::{Action, Dir, Pane};
-use crate::app::{App, UpdateBanner};
+use crate::app::{App, AudioView, UpdateBanner, UploadBar};
 use crate::keymap::Context;
 use crate::matrix::SyncStatus;
 use crate::model::FailedChange;
@@ -84,8 +84,8 @@ fn right_edge_after_buttons(area_width: u16, buttons: &[(Button, String, String)
     right
 }
 
-fn sync_label(app: &App) -> (&'static str, Role, &'static str) {
-    match &app.sync {
+pub(crate) fn sync_status_label(sync: Option<&SyncStatus>) -> (&'static str, Role, &'static str) {
+    match sync {
         None => ("●", Role::StatusOk, "demo data"),
         Some(SyncStatus::Synced) => ("●", Role::StatusOk, "synced"),
         Some(SyncStatus::Connecting) => ("◌", Role::Muted, "connecting…"),
@@ -93,6 +93,10 @@ fn sync_label(app: &App) -> (&'static str, Role, &'static str) {
         Some(SyncStatus::Stopped) => ("○", Role::Muted, "stopped"),
         Some(SyncStatus::Error(_)) => ("✕", Role::Error, "sync error"),
     }
+}
+
+fn sync_label(app: &App) -> (&'static str, Role, &'static str) {
+    sync_status_label(app.sync.as_ref())
 }
 
 /// Estimates how many columns the left status prefix (connection dot/text, recording,
@@ -137,6 +141,19 @@ fn full_width_toast(app: &App, area_width: u16, max_rows: u16) -> Option<FullWid
     }
 
     let full = usize::from(area_width);
+    wrap_full_width_toast(text, has_toast_room(app), full, max_rows)
+}
+
+fn wrap_full_width_toast(
+    text: &str,
+    open_room: bool,
+    full: usize,
+    max_rows: u16,
+) -> Option<FullWidthToast> {
+    if full == 0 {
+        return None;
+    }
+    let pill_w = if open_room { width(OPEN_PILL) + 1 } else { 0 };
     let pad = usize::from(full >= 3) * 2;
     let inner_w = full.saturating_sub(pad).max(1);
     let wrapped = wrap(text, inner_w);
@@ -268,21 +285,7 @@ fn update_banner_layout(app: &App, area_width: u16, max_rows: u16) -> Option<Upd
             if prefix_width(app, area_width) + needed <= full {
                 return Some(UpdateBannerLayout::WithPrefix);
             }
-            let line = if 1 + width(UPDATE_OFFER) + 2 + pill_w <= full {
-                format!(" {UPDATE_OFFER}  ")
-            } else if 1 + width(UPDATE_OFFER_SHORT) + 2 + pill_w <= full {
-                format!(" {UPDATE_OFFER_SHORT}  ")
-            } else if 1 + width(UPDATE_OFFER_SHORT) + 1 + pill_w <= full {
-                format!(" {UPDATE_OFFER_SHORT} ")
-            } else if full > pill_w + 2 {
-                format!(" {} ", truncate(UPDATE_OFFER_SHORT, full - pill_w - 2))
-            } else {
-                String::new()
-            };
-            Some(UpdateBannerLayout::FullRow {
-                lines: vec![line],
-                pill: full >= pill_w,
-            })
+            Some(full_row_update_offer(full))
         }
         UpdateBanner::AfterSending => {
             let needed = width(UPDATE_AFTER_SEND);
@@ -292,16 +295,7 @@ fn update_banner_layout(app: &App, area_width: u16, max_rows: u16) -> Option<Upd
             if prefix_width(app, area_width) + needed <= full {
                 return Some(UpdateBannerLayout::WithPrefix);
             }
-            let pad = usize::from(full >= 3) * 2;
-            let inner_w = full.saturating_sub(pad).max(1);
-            let lines = if width(UPDATE_AFTER_SEND) <= inner_w {
-                vec![UPDATE_AFTER_SEND.to_owned()]
-            } else if max_rows <= 1 {
-                vec![truncate(UPDATE_AFTER_SEND_SHORT, inner_w)]
-            } else {
-                wrap_two_lines(UPDATE_AFTER_SEND, inner_w, max_rows)
-            };
-            Some(UpdateBannerLayout::FullRow { lines, pill: false })
+            Some(full_row_update_after_send(full, max_rows))
         }
         UpdateBanner::Updating => {
             let needed = width(UPDATE_UPDATING);
@@ -311,13 +305,49 @@ fn update_banner_layout(app: &App, area_width: u16, max_rows: u16) -> Option<Upd
             if prefix_width(app, area_width) + needed <= full {
                 return Some(UpdateBannerLayout::WithPrefix);
             }
-            let pad = usize::from(full >= 3) * 2;
-            let inner_w = full.saturating_sub(pad).max(1);
-            Some(UpdateBannerLayout::FullRow {
-                lines: wrap_two_lines(UPDATE_UPDATING, inner_w, max_rows),
-                pill: false,
-            })
+            Some(full_row_update_updating(full, max_rows))
         }
+    }
+}
+
+fn full_row_update_offer(full: usize) -> UpdateBannerLayout {
+    let pill_w = width(RELOAD_PILL);
+    let line = if 1 + width(UPDATE_OFFER) + 2 + pill_w <= full {
+        format!(" {UPDATE_OFFER}  ")
+    } else if 1 + width(UPDATE_OFFER_SHORT) + 2 + pill_w <= full {
+        format!(" {UPDATE_OFFER_SHORT}  ")
+    } else if 1 + width(UPDATE_OFFER_SHORT) + 1 + pill_w <= full {
+        format!(" {UPDATE_OFFER_SHORT} ")
+    } else if full > pill_w + 2 {
+        format!(" {} ", truncate(UPDATE_OFFER_SHORT, full - pill_w - 2))
+    } else {
+        String::new()
+    };
+    UpdateBannerLayout::FullRow {
+        lines: vec![line],
+        pill: full >= pill_w,
+    }
+}
+
+fn full_row_update_after_send(full: usize, max_rows: u16) -> UpdateBannerLayout {
+    let pad = usize::from(full >= 3) * 2;
+    let inner_w = full.saturating_sub(pad).max(1);
+    let lines = if width(UPDATE_AFTER_SEND) <= inner_w {
+        vec![UPDATE_AFTER_SEND.to_owned()]
+    } else if max_rows <= 1 {
+        vec![truncate(UPDATE_AFTER_SEND_SHORT, inner_w)]
+    } else {
+        wrap_two_lines(UPDATE_AFTER_SEND, inner_w, max_rows)
+    };
+    UpdateBannerLayout::FullRow { lines, pill: false }
+}
+
+fn full_row_update_updating(full: usize, max_rows: u16) -> UpdateBannerLayout {
+    let pad = usize::from(full >= 3) * 2;
+    let inner_w = full.saturating_sub(pad).max(1);
+    UpdateBannerLayout::FullRow {
+        lines: wrap_two_lines(UPDATE_UPDATING, inner_w, max_rows),
+        pill: false,
     }
 }
 
@@ -413,6 +443,9 @@ fn full_width_notice(app: &App, area_width: u16, max_rows: u16) -> Option<FullWi
 /// keeping the composer and Send thumb target stationary (overflowing toasts truncate with
 /// `…` and show the full text in a small popup when tapped).
 pub fn height(app: &App, area_width: u16, area_height: u16) -> u16 {
+    if app.platform.is_browser() {
+        return browser_height(app, area_width, area_height);
+    }
     if app.key_bar || area_height < 5 {
         return 1;
     }
@@ -436,51 +469,13 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
     if area.width == 0 || area.height == 0 {
         return;
     }
+    if app.platform.is_browser() {
+        draw_browser(frame, app, area);
+        return;
+    }
 
     if let Some(layout) = full_width_toast(app, area.width, area.height) {
-        app.toast_truncated = layout.truncated;
-        let toast_style = app.theme.style(Role::Toast);
-        let pad = area.width >= 3;
-        for (idx, line) in layout.lines.iter().enumerate() {
-            let y = area.y + idx as u16;
-            if y >= area.bottom() {
-                break;
-            }
-            let row_rect = Rect::new(area.x, y, area.width, 1);
-            let mut spans = Vec::new();
-            let mut used = 0u16;
-            if !line.is_empty() {
-                let text = if pad {
-                    format!(" {line} ")
-                } else {
-                    line.clone()
-                };
-                used = width(&text) as u16;
-                spans.push(Span::styled(text, toast_style));
-                if layout.truncated && used > 0 {
-                    let hit_w = used.min(area.width);
-                    app.hits
-                        .add(Rect::new(area.x, y, hit_w, 1), HitId::ToastDetails);
-                }
-            }
-            if layout.pill_row == Some(idx) {
-                let gap = u16::from(used > 0);
-                let pill_x = area.x + used + gap;
-                let pill_w = width(OPEN_PILL) as u16;
-                if pill_x + pill_w <= area.right() {
-                    if gap > 0 {
-                        spans.push(Span::raw(" "));
-                    }
-                    let pill_style = app
-                        .theme
-                        .style(Role::Pill)
-                        .add_modifier(ratatui::style::Modifier::BOLD);
-                    spans.push(Span::styled(OPEN_PILL, pill_style));
-                    app.hits.add(Rect::new(pill_x, y, pill_w, 1), HitId::Toast);
-                }
-            }
-            frame.render_widget(Line::from(spans), row_rect);
-        }
+        render_full_width_toast(frame, app, area, layout);
         return;
     }
     if app.toast.is_some() {
@@ -492,44 +487,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
 
     let banner_layout = update_banner_layout(app, area.width, area.height);
     if let Some(UpdateBannerLayout::FullRow { lines, pill }) = banner_layout {
-        let banner_style = theme.style(Role::Banner);
-        if pill {
-            let line = lines.into_iter().next().unwrap_or_default();
-            let row_rect = Rect::new(area.x, area.y, area.width, 1);
-            let mut spans = Vec::new();
-            let used = width(&line) as u16;
-            if !line.is_empty() {
-                spans.push(Span::styled(line, banner_style));
-            }
-            let pill_x = area.x + used;
-            let pill_w = width(RELOAD_PILL) as u16;
-            if pill_x + pill_w <= area.right() {
-                let pill_style = theme
-                    .style(Role::Pill)
-                    .add_modifier(ratatui::style::Modifier::BOLD);
-                spans.push(Span::styled(RELOAD_PILL, pill_style));
-                app.hits
-                    .add(Rect::new(pill_x, area.y, pill_w, 1), HitId::UpdateReload);
-            }
-            frame.render_widget(Line::from(spans), row_rect);
-            return;
-        }
-        let pad = area.width >= 3;
-        for (idx, line) in lines.iter().enumerate() {
-            let y = area.y + idx as u16;
-            if y >= area.bottom() {
-                break;
-            }
-            let row_rect = Rect::new(area.x, y, area.width, 1);
-            let mut spans = Vec::new();
-            if pad {
-                spans.push(Span::styled(" ", status));
-            }
-            if !line.is_empty() {
-                spans.push(Span::styled(line.clone(), banner_style));
-            }
-            frame.render_widget(Line::from(spans), row_rect);
-        }
+        render_full_row_update(frame, app, area, lines, pill);
         return;
     }
 
@@ -541,43 +499,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
         hit,
     }) = notice_layout
     {
-        let pad = area.width >= 3;
-        let text_style = theme.style(text_role);
-        for (idx, line) in lines.iter().enumerate() {
-            let y = area.y + idx as u16;
-            if y >= area.bottom() {
-                break;
-            }
-            let row_rect = Rect::new(area.x, y, area.width, 1);
-            let mut spans = Vec::new();
-            let start_x = if pad {
-                spans.push(Span::styled(" ", status));
-                area.x + 1
-            } else {
-                area.x
-            };
-            let line_w = width(line) as u16;
-            if idx == 0
-                && let Some((mark_str, mark_role)) = mark
-                && let Some(rest) = line.strip_prefix(mark_str)
-            {
-                spans.push(Span::styled(mark_str.to_owned(), theme.style(mark_role)));
-                if !rest.is_empty() {
-                    spans.push(Span::styled(rest.to_owned(), text_style));
-                }
-            } else if !line.is_empty() {
-                spans.push(Span::styled(line.clone(), text_style));
-            }
-            frame.render_widget(Line::from(spans), row_rect);
-            if let Some(hit_id) = hit
-                && line_w > 0
-            {
-                let hit_w = line_w.min(area.right().saturating_sub(start_x));
-                if hit_w > 0 {
-                    app.hits.add(Rect::new(start_x, y, hit_w, 1), hit_id);
-                }
-            }
-        }
+        render_wrapped_notice(frame, app, area, mark, text_role, &lines, hit);
         return;
     }
     let notice_full_row = matches!(notice_layout, Some(FullWidthNotice::WithPrefix))
@@ -943,4 +865,947 @@ fn draw_button(
     let line = Line::from(spans);
     frame.render_widget(&line, rect);
     hits.add(rect, HitId::Button(button));
+}
+
+fn render_full_width_toast(frame: &mut Frame, app: &mut App, area: Rect, layout: FullWidthToast) {
+    app.toast_truncated = layout.truncated;
+    let toast_style = app.theme.style(Role::Toast);
+    let pad = area.width >= 3;
+    for (idx, line) in layout.lines.iter().enumerate() {
+        let y = area.y + idx as u16;
+        if y >= area.bottom() {
+            break;
+        }
+        let row_rect = Rect::new(area.x, y, area.width, 1);
+        let mut spans = Vec::new();
+        let mut used = 0u16;
+        if !line.is_empty() {
+            let text = if pad {
+                format!(" {line} ")
+            } else {
+                line.clone()
+            };
+            used = width(&text) as u16;
+            spans.push(Span::styled(text, toast_style));
+            if layout.truncated && used > 0 {
+                let hit_w = used.min(area.width);
+                app.hits
+                    .add(Rect::new(area.x, y, hit_w, 1), HitId::ToastDetails);
+            }
+        }
+        if layout.pill_row == Some(idx) {
+            let gap = u16::from(used > 0);
+            let pill_x = area.x + used + gap;
+            let pill_w = width(OPEN_PILL) as u16;
+            if pill_x + pill_w <= area.right() {
+                if gap > 0 {
+                    spans.push(Span::raw(" "));
+                }
+                let pill_style = app
+                    .theme
+                    .style(Role::Pill)
+                    .add_modifier(ratatui::style::Modifier::BOLD);
+                spans.push(Span::styled(OPEN_PILL, pill_style));
+                app.hits.add(Rect::new(pill_x, y, pill_w, 1), HitId::Toast);
+            }
+        }
+        frame.render_widget(Line::from(spans), row_rect);
+    }
+}
+
+fn render_full_row_update(
+    frame: &mut Frame,
+    app: &mut App,
+    area: Rect,
+    lines: Vec<String>,
+    pill: bool,
+) {
+    let theme = &app.theme;
+    let status = theme.style(Role::Status);
+    let banner_style = theme.style(Role::Banner);
+    if pill {
+        let line = lines.into_iter().next().unwrap_or_default();
+        let row_rect = Rect::new(area.x, area.y, area.width, 1);
+        let mut spans = Vec::new();
+        let used = width(&line) as u16;
+        if !line.is_empty() {
+            spans.push(Span::styled(line, banner_style));
+        }
+        let pill_x = area.x + used;
+        let pill_w = width(RELOAD_PILL) as u16;
+        if pill_x + pill_w <= area.right() {
+            let pill_style = theme
+                .style(Role::Pill)
+                .add_modifier(ratatui::style::Modifier::BOLD);
+            spans.push(Span::styled(RELOAD_PILL, pill_style));
+            app.hits
+                .add(Rect::new(pill_x, area.y, pill_w, 1), HitId::UpdateReload);
+        }
+        frame.render_widget(Line::from(spans), row_rect);
+        return;
+    }
+    let pad = area.width >= 3;
+    for (idx, line) in lines.iter().enumerate() {
+        let y = area.y + idx as u16;
+        if y >= area.bottom() {
+            break;
+        }
+        let row_rect = Rect::new(area.x, y, area.width, 1);
+        let mut spans = Vec::new();
+        if pad {
+            spans.push(Span::styled(" ", status));
+        }
+        if !line.is_empty() {
+            spans.push(Span::styled(line.clone(), banner_style));
+        }
+        frame.render_widget(Line::from(spans), row_rect);
+    }
+}
+
+fn render_wrapped_notice(
+    frame: &mut Frame,
+    app: &mut App,
+    area: Rect,
+    mark: Option<(&'static str, Role)>,
+    text_role: Role,
+    lines: &[String],
+    hit: Option<HitId>,
+) {
+    let theme = &app.theme;
+    let status = theme.style(Role::Status);
+    let pad = area.width >= 3;
+    let text_style = theme.style(text_role);
+    for (idx, line) in lines.iter().enumerate() {
+        let y = area.y + idx as u16;
+        if y >= area.bottom() {
+            break;
+        }
+        let row_rect = Rect::new(area.x, y, area.width, 1);
+        let mut spans = Vec::new();
+        let start_x = if pad {
+            spans.push(Span::styled(" ", status));
+            area.x + 1
+        } else {
+            area.x
+        };
+        let line_w = width(line) as u16;
+        if idx == 0
+            && let Some((mark_str, mark_role)) = mark
+            && let Some(rest) = line.strip_prefix(mark_str)
+        {
+            spans.push(Span::styled(mark_str.to_owned(), theme.style(mark_role)));
+            if !rest.is_empty() {
+                spans.push(Span::styled(rest.to_owned(), text_style));
+            }
+        } else if !line.is_empty() {
+            spans.push(Span::styled(line.clone(), text_style));
+        }
+        frame.render_widget(Line::from(spans), row_rect);
+        if let Some(hit_id) = hit
+            && line_w > 0
+        {
+            let hit_w = line_w.min(area.right().saturating_sub(start_x));
+            if hit_w > 0 {
+                app.hits.add(Rect::new(start_x, y, hit_w, 1), hit_id);
+            }
+        }
+    }
+}
+
+// ----- Browser bottom bar (phone + monitor) -----------------------------------------
+
+type ActivitySegs = Vec<(String, Role)>;
+
+#[derive(Clone)]
+struct ActivityItem {
+    long: ActivitySegs,
+    short: ActivitySegs,
+    hit: Option<HitId>,
+}
+
+struct ChosenItem {
+    segs: ActivitySegs,
+    hit: Option<HitId>,
+}
+
+fn pack_activity_items(
+    items: impl IntoIterator<Item = (ActivitySegs, Option<HitId>)>,
+    avail: usize,
+) -> (Vec<ChosenItem>, usize) {
+    let mut chosen = Vec::new();
+    let mut used = 0usize;
+    for (idx, (segs, hit)) in items.into_iter().enumerate() {
+        let w = segs_width(&segs);
+        if idx == 0 {
+            if w <= avail {
+                used = w;
+                chosen.push(ChosenItem { segs, hit });
+            } else {
+                let truncated = truncate_segs(&segs, avail);
+                used = segs_width(&truncated);
+                chosen.push(ChosenItem {
+                    segs: truncated,
+                    hit,
+                });
+                break;
+            }
+        } else if used + 2 + w <= avail {
+            used += 2 + w;
+            chosen.push(ChosenItem { segs, hit });
+        } else {
+            break;
+        }
+    }
+    (chosen, used)
+}
+
+fn render_packed_items(
+    frame: &mut Frame,
+    app: &mut App,
+    chosen: Vec<ChosenItem>,
+    start_x: u16,
+    y: u16,
+    max_right: u16,
+    rect: Rect,
+) {
+    let theme = &app.theme;
+    let status = theme.style(Role::Status);
+    let mut spans = Vec::new();
+    let mut x = start_x;
+    if start_x > rect.x {
+        spans.push(Span::styled(
+            " ".repeat((start_x - rect.x) as usize),
+            status,
+        ));
+    }
+    for (idx, item) in chosen.into_iter().enumerate() {
+        if idx > 0 {
+            spans.push(Span::styled("  ", status));
+            x = x.saturating_add(2);
+        }
+        let item_w = segs_width(&item.segs) as u16;
+        for (text, role) in item.segs {
+            spans.push(Span::styled(text, theme.style(role)));
+        }
+        if let Some(hit_id) = item.hit
+            && item_w > 0
+            && x < max_right
+        {
+            let hit_w = item_w.min(max_right - x);
+            app.hits.add(Rect::new(x, y, hit_w, 1), hit_id);
+        }
+        x = x.saturating_add(item_w);
+    }
+    frame.render_widget(Line::from(spans), rect);
+}
+
+fn segs_width(segs: &[(String, Role)]) -> usize {
+    segs.iter().map(|(text, _)| width(text)).sum()
+}
+
+fn truncate_segs(segs: &[(String, Role)], max_w: usize) -> Vec<(String, Role)> {
+    let mut out = Vec::new();
+    let mut used = 0usize;
+    for (text, role) in segs {
+        if used >= max_w {
+            break;
+        }
+        let rem = max_w - used;
+        let w = width(text);
+        if w <= rem {
+            out.push((text.clone(), *role));
+            used += w;
+        } else {
+            let cut = truncate(text, rem);
+            if !cut.is_empty() {
+                out.push((cut, *role));
+            }
+            break;
+        }
+    }
+    out
+}
+
+fn browser_phone_items(app: &App) -> Vec<ActivityItem> {
+    let mut items = Vec::new();
+    match &app.sync {
+        None | Some(SyncStatus::Synced) => {}
+        Some(SyncStatus::Offline) => items.push(ActivityItem {
+            long: vec![("offline".to_owned(), Role::Error)],
+            short: vec![("offline".to_owned(), Role::Error)],
+            hit: None,
+        }),
+        Some(SyncStatus::Error(_)) => items.push(ActivityItem {
+            long: vec![("sync error".to_owned(), Role::Error)],
+            short: vec![("sync error".to_owned(), Role::Error)],
+            hit: None,
+        }),
+        Some(SyncStatus::Connecting) => items.push(ActivityItem {
+            long: vec![("connecting…".to_owned(), Role::Muted)],
+            short: vec![("connecting…".to_owned(), Role::Muted)],
+            hit: None,
+        }),
+        Some(SyncStatus::Stopped) => items.push(ActivityItem {
+            long: vec![("stopped".to_owned(), Role::Muted)],
+            short: vec![("stopped".to_owned(), Role::Muted)],
+            hit: None,
+        }),
+    }
+    if let Some(rec) = app.recording() {
+        let label = format!("● {}", crate::audio::clock(rec.elapsed));
+        items.push(ActivityItem {
+            long: vec![(label.clone(), Role::Error)],
+            short: vec![(label, Role::Error)],
+            hit: Some(HitId::StatusRecording),
+        });
+    }
+    if let Some(bar) = app.playback_bar() {
+        let label = match bar.view {
+            AudioView::Loading => "▶ …".to_owned(),
+            AudioView::Playing {
+                position, paused, ..
+            } => {
+                let icon = if paused { "‖" } else { "▶" };
+                format!("{icon} {}", crate::audio::clock(position))
+            }
+        };
+        items.push(ActivityItem {
+            long: vec![(label.clone(), Role::StatusKey)],
+            short: vec![(label, Role::StatusKey)],
+            hit: Some(HitId::StatusPlayback),
+        });
+    }
+    if let Some((bar, _)) = app.upload_progress() {
+        let label = match bar {
+            UploadBar::Percent(pct) => format!("⬆ {pct}%"),
+            UploadBar::Indeterminate => "⬆ …".to_owned(),
+        };
+        items.push(ActivityItem {
+            long: vec![(label.clone(), Role::Banner)],
+            short: vec![(label, Role::Banner)],
+            hit: Some(HitId::StatusUpload),
+        });
+    }
+    let (mentions, _) = app.mentions_elsewhere();
+    if mentions > 0 {
+        let label = format!("@{mentions}");
+        items.push(ActivityItem {
+            long: vec![(label.clone(), Role::Banner)],
+            short: vec![(label, Role::Banner)],
+            hit: Some(HitId::StatusMentions),
+        });
+    }
+    let due = app.reminders_due();
+    if due > 0 {
+        let label = format!("{due} due");
+        items.push(ActivityItem {
+            long: vec![(label.clone(), Role::Banner)],
+            short: vec![(label, Role::Banner)],
+            hit: Some(HitId::ReminderDue),
+        });
+    }
+    if app.do_not_disturb {
+        items.push(ActivityItem {
+            long: vec![("DND".to_owned(), Role::Banner)],
+            short: vec![("DND".to_owned(), Role::Banner)],
+            hit: None,
+        });
+    }
+    if let Some(note) = app.page_note {
+        items.push(ActivityItem {
+            long: vec![(note.to_owned(), Role::Banner)],
+            short: vec![(note.to_owned(), Role::Banner)],
+            hit: None,
+        });
+    }
+    if let Some(notice) = super::verify::status_notice(&app.verify, &app.modal) {
+        let segs = vec![
+            (format!("{} ", notice.mark), notice.mark_role),
+            (notice.short.to_owned(), Role::StatusKey),
+        ];
+        items.push(ActivityItem {
+            long: segs.clone(),
+            short: segs,
+            hit: Some(HitId::Do(notice.action)),
+        });
+    }
+    items
+}
+
+fn browser_monitor_items(app: &App) -> Vec<ActivityItem> {
+    let mut items = Vec::new();
+    if let Some(status) = &app.sync
+        && !matches!(status, SyncStatus::Synced)
+    {
+        let (dot, dot_role, text) = sync_status_label(Some(status));
+        let text_role = match status {
+            SyncStatus::Offline | SyncStatus::Error(_) => Role::Error,
+            SyncStatus::Connecting | SyncStatus::Stopped | SyncStatus::Synced => Role::Status,
+        };
+        let segs = vec![(format!("{dot} "), dot_role), (text.to_owned(), text_role)];
+        items.push(ActivityItem {
+            long: segs.clone(),
+            short: segs,
+            hit: None,
+        });
+    }
+    let (mentions, rooms) = app.mentions_elsewhere();
+    if mentions > 0 {
+        let long = if rooms == 1 {
+            format!("@{mentions} in 1 room")
+        } else {
+            format!("@{mentions} in {rooms} rooms")
+        };
+        items.push(ActivityItem {
+            long: vec![(long, Role::Banner)],
+            short: vec![(format!("@{mentions}"), Role::Banner)],
+            hit: Some(HitId::StatusMentions),
+        });
+    }
+    if let Some(bar) = app.playback_bar() {
+        let kind = if bar.voice { "voice" } else { "audio" };
+        let (long, short) = match bar.view {
+            AudioView::Loading => (format!("▶ {kind} loading…"), "▶ …".to_owned()),
+            AudioView::Playing {
+                position,
+                length,
+                paused,
+            } => {
+                let icon = if paused { "‖" } else { "▶" };
+                let pos = crate::audio::clock(position);
+                let long = match length {
+                    Some(len) => format!("{icon} {kind} {pos} / {}", crate::audio::clock(len)),
+                    None => format!("{icon} {kind} {pos}"),
+                };
+                let short = format!("{icon} {pos}");
+                (long, short)
+            }
+        };
+        items.push(ActivityItem {
+            long: vec![(long, Role::StatusKey)],
+            short: vec![(short, Role::StatusKey)],
+            hit: Some(HitId::StatusPlayback),
+        });
+    }
+    if let Some(rec) = app.recording() {
+        let label = format!("● {}", crate::audio::clock(rec.elapsed));
+        items.push(ActivityItem {
+            long: vec![(label.clone(), Role::Error)],
+            short: vec![(label, Role::Error)],
+            hit: Some(HitId::StatusRecording),
+        });
+    }
+    if let Some((bar, _)) = app.upload_progress() {
+        let label = match bar {
+            UploadBar::Percent(pct) => format!("⬆ {pct}%"),
+            UploadBar::Indeterminate => "⬆ …".to_owned(),
+        };
+        items.push(ActivityItem {
+            long: vec![(label.clone(), Role::Banner)],
+            short: vec![(label, Role::Banner)],
+            hit: Some(HitId::StatusUpload),
+        });
+    }
+    let due = app.reminders_due();
+    if due > 0 {
+        let long = if due == 1 {
+            "1 reminder due".to_owned()
+        } else {
+            format!("{due} reminders due")
+        };
+        items.push(ActivityItem {
+            long: vec![(long, Role::Banner)],
+            short: vec![(format!("{due} due"), Role::Banner)],
+            hit: Some(HitId::ReminderDue),
+        });
+    }
+    if app.do_not_disturb {
+        items.push(ActivityItem {
+            long: vec![("do not disturb".to_owned(), Role::Banner)],
+            short: vec![("DND".to_owned(), Role::Banner)],
+            hit: None,
+        });
+    }
+    if let Some(note) = app.page_note {
+        items.push(ActivityItem {
+            long: vec![(note.to_owned(), Role::Banner)],
+            short: vec![(note.to_owned(), Role::Banner)],
+            hit: None,
+        });
+    }
+    if let Some(notice) = super::verify::status_notice(&app.verify, &app.modal) {
+        let long = vec![
+            (format!("{} ", notice.mark), notice.mark_role),
+            (format!("{} — ", notice.text), Role::Status),
+            (notice.verb.to_owned(), Role::StatusKey),
+        ];
+        let short = vec![
+            (format!("{} ", notice.mark), notice.mark_role),
+            (notice.short.to_owned(), Role::StatusKey),
+        ];
+        items.push(ActivityItem {
+            long,
+            short,
+            hit: Some(HitId::Do(notice.action)),
+        });
+    }
+    items
+}
+
+fn monitor_buttons(app: &App) -> [(Button, String, String); 4] {
+    let key_or_empty = |action| app.keymap.label_for(action).unwrap_or("").to_owned();
+    [
+        (
+            Button::Palette,
+            key_or_empty(Action::OpenPalette),
+            "commands".to_owned(),
+        ),
+        (
+            Button::Help,
+            key_or_empty(Action::ToggleHelp),
+            "help".to_owned(),
+        ),
+        (
+            Button::Settings,
+            key_or_empty(Action::OpenSettings),
+            "settings".to_owned(),
+        ),
+        (
+            Button::Theme,
+            key_or_empty(Action::CycleTheme),
+            app.theme.name.clone(),
+        ),
+    ]
+}
+
+fn monitor_right_edge(area_width: u16, buttons: &[(Button, String, String); 4]) -> u16 {
+    let mut right = area_width;
+    for (_, label, text) in buttons.iter().rev() {
+        let w = button_width(label, text);
+        if right < w + 20 {
+            break;
+        }
+        right -= w;
+    }
+    right
+}
+
+fn monitor_full_width_toast(app: &App, area_width: u16, max_rows: u16) -> Option<FullWidthToast> {
+    let (text, _) = app.toast.as_ref()?;
+    if area_width == 0 {
+        return None;
+    }
+    let buttons = monitor_buttons(app);
+    let right = monitor_right_edge(area_width, &buttons);
+    let open_room = has_toast_room(app);
+    let pill_w = if open_room { width(OPEN_PILL) + 1 } else { 0 };
+    if width(text) + 2 + pill_w <= usize::from(right) {
+        return None;
+    }
+    wrap_full_width_toast(text, open_room, usize::from(area_width), max_rows)
+}
+
+fn monitor_update_layout(app: &App, area_width: u16, max_rows: u16) -> Option<UpdateBannerLayout> {
+    if app.toast.is_some() || app.update_banner == UpdateBanner::None || area_width == 0 {
+        return None;
+    }
+    let buttons = monitor_buttons(app);
+    let right = usize::from(monitor_right_edge(area_width, &buttons));
+    let full = usize::from(area_width);
+    match app.update_banner {
+        UpdateBanner::None => None,
+        UpdateBanner::Offer => {
+            if 1 + width(UPDATE_OFFER) + 2 + width(RELOAD_PILL) <= right {
+                Some(UpdateBannerLayout::Inline)
+            } else {
+                Some(full_row_update_offer(full))
+            }
+        }
+        UpdateBanner::AfterSending => {
+            if width(UPDATE_AFTER_SEND) < right {
+                Some(UpdateBannerLayout::Inline)
+            } else {
+                Some(full_row_update_after_send(full, max_rows))
+            }
+        }
+        UpdateBanner::Updating => {
+            if width(UPDATE_UPDATING) < right {
+                Some(UpdateBannerLayout::Inline)
+            } else {
+                Some(full_row_update_updating(full, max_rows))
+            }
+        }
+    }
+}
+
+fn monitor_notice_layout(app: &App, area_width: u16, max_rows: u16) -> Option<FullWidthNotice> {
+    if app.toast.is_some() || app.update_banner != UpdateBanner::None || area_width == 0 {
+        return None;
+    }
+    let has_notice =
+        app.page_note.is_some() || super::verify::status_notice(&app.verify, &app.modal).is_some();
+    if !has_notice {
+        return None;
+    }
+    let buttons = monitor_buttons(app);
+    let right = monitor_right_edge(area_width, &buttons);
+    let avail_right = usize::from(right).saturating_sub(1);
+    let items = browser_monitor_items(app);
+    let short_total: usize = items.iter().map(|it| segs_width(&it.short)).sum::<usize>()
+        + items.len().saturating_sub(1) * 2;
+    if short_total <= avail_right {
+        return None;
+    }
+    let full = usize::from(area_width);
+    let avail_full = full.saturating_sub(1);
+    if short_total <= avail_full {
+        return Some(FullWidthNotice::WithPrefix);
+    }
+    let inner_w = full.saturating_sub(usize::from(full >= 3) * 2).max(1);
+    if let Some(notice) = super::verify::status_notice(&app.verify, &app.modal) {
+        let full_text = format!("{} {}", notice.mark, notice.short);
+        return Some(FullWidthNotice::Wrapped {
+            mark: Some((notice.mark, notice.mark_role)),
+            text_role: Role::StatusKey,
+            lines: wrap_two_lines(&full_text, inner_w, max_rows),
+            hit: Some(HitId::Do(notice.action)),
+        });
+    }
+    let joined: String = items
+        .iter()
+        .map(|it| it.short.iter().map(|(s, _)| s.as_str()).collect::<String>())
+        .collect::<Vec<_>>()
+        .join("  ");
+    let hit = (items.len() == 1).then(|| items[0].hit).flatten();
+    Some(FullWidthNotice::Wrapped {
+        mark: None,
+        text_role: Role::Banner,
+        lines: wrap_two_lines(&joined, inner_w, max_rows),
+        hit,
+    })
+}
+
+fn browser_height(app: &App, area_width: u16, area_height: u16) -> u16 {
+    if app.key_bar || area_height < 5 {
+        return 1;
+    }
+    if let Some(layout) = monitor_full_width_toast(app, area_width, 2) {
+        return u16::try_from(layout.lines.len()).unwrap_or(1).clamp(1, 2);
+    }
+    if let Some(UpdateBannerLayout::FullRow { lines, .. }) =
+        monitor_update_layout(app, area_width, 2)
+    {
+        return u16::try_from(lines.len()).unwrap_or(1).clamp(1, 2);
+    }
+    match monitor_notice_layout(app, area_width, 2) {
+        Some(FullWidthNotice::Wrapped { lines, .. }) => {
+            u16::try_from(lines.len()).unwrap_or(1).clamp(1, 2)
+        }
+        Some(FullWidthNotice::WithPrefix) | None => 1,
+    }
+}
+
+fn draw_browser(frame: &mut Frame, app: &mut App, area: Rect) {
+    app.toast_truncated = false;
+    frame
+        .buffer_mut()
+        .set_style(area, app.theme.style(Role::Status));
+    if app.key_bar {
+        draw_browser_phone(frame, app, area);
+    } else {
+        draw_browser_monitor(frame, app, area);
+    }
+}
+
+fn draw_browser_phone(frame: &mut Frame, app: &mut App, area: Rect) {
+    let area = Rect::new(area.x, area.y, area.width, 1);
+    let theme = &app.theme;
+    let status = theme.style(Role::Status);
+    let full = usize::from(area.width);
+    let side_pad = if full >= 20 {
+        2
+    } else if full >= 3 {
+        1
+    } else {
+        0
+    };
+    let inner_w = full.saturating_sub(side_pad * 2).max(1);
+
+    if let Some((text, _)) = &app.toast {
+        let open_room = has_toast_room(app);
+        let pill_w = if open_room { width(OPEN_PILL) } else { 0 };
+        let show_pill = open_room && inner_w > pill_w + 4;
+        let pill_space = if show_pill { pill_w + 1 } else { 0 };
+        let inner_pad = usize::from(inner_w >= 4) * 2;
+        let text_budget = inner_w.saturating_sub(pill_space + inner_pad).max(1);
+        let shown = truncate(text, text_budget);
+        let truncated = width(text) > text_budget;
+        app.toast_truncated = truncated;
+        let toast_str = if inner_w >= 4 {
+            format!(" {shown} ")
+        } else {
+            shown
+        };
+        let toast_w = width(&toast_str);
+        let total_w = toast_w + pill_space;
+        let start_x = area.x + (full.saturating_sub(total_w) / 2) as u16;
+        let mut spans = vec![Span::styled(toast_str, theme.style(Role::Toast))];
+        if truncated && toast_w > 0 {
+            let hit_w = (toast_w as u16).min(area.right().saturating_sub(start_x));
+            if hit_w > 0 {
+                app.hits
+                    .add(Rect::new(start_x, area.y, hit_w, 1), HitId::ToastDetails);
+            }
+        }
+        if show_pill {
+            let pill_x = start_x + toast_w as u16 + 1;
+            if pill_x + pill_w as u16 <= area.right() {
+                spans.push(Span::styled(" ", status));
+                spans.push(Span::styled(
+                    OPEN_PILL,
+                    theme
+                        .style(Role::Pill)
+                        .add_modifier(ratatui::style::Modifier::BOLD),
+                ));
+                app.hits
+                    .add(Rect::new(pill_x, area.y, pill_w as u16, 1), HitId::Toast);
+            }
+        }
+        let rect = Rect::new(
+            start_x,
+            area.y,
+            (total_w as u16).min(area.right().saturating_sub(start_x)),
+            1,
+        );
+        frame.render_widget(Line::from(spans), rect);
+        return;
+    }
+
+    if app.update_banner != UpdateBanner::None {
+        match app.update_banner {
+            UpdateBanner::None => {}
+            UpdateBanner::Offer => {
+                let pill_w = width(RELOAD_PILL);
+                let pick = |budget: usize| -> Option<String> {
+                    if width(UPDATE_OFFER) + 2 + pill_w <= budget {
+                        Some(format!("{UPDATE_OFFER}  "))
+                    } else if width(UPDATE_OFFER_SHORT) + 2 + pill_w <= budget {
+                        Some(format!("{UPDATE_OFFER_SHORT}  "))
+                    } else if width(UPDATE_OFFER_SHORT) + 1 + pill_w <= budget {
+                        Some(format!("{UPDATE_OFFER_SHORT} "))
+                    } else if budget > pill_w + 1 {
+                        Some(format!(
+                            "{} ",
+                            truncate(UPDATE_OFFER_SHORT, budget - pill_w - 1)
+                        ))
+                    } else if budget >= pill_w {
+                        Some(String::new())
+                    } else {
+                        None
+                    }
+                };
+                if let Some(prefix) = pick(inner_w).or_else(|| pick(full)) {
+                    let prefix_w = width(&prefix);
+                    let total_w = prefix_w + pill_w;
+                    let start_x = area.x + (full.saturating_sub(total_w) / 2) as u16;
+                    let mut spans = Vec::new();
+                    if !prefix.is_empty() {
+                        spans.push(Span::styled(prefix, theme.style(Role::Banner)));
+                    }
+                    let pill_x = start_x + prefix_w as u16;
+                    if pill_x + pill_w as u16 <= area.right() {
+                        spans.push(Span::styled(
+                            RELOAD_PILL,
+                            theme
+                                .style(Role::Pill)
+                                .add_modifier(ratatui::style::Modifier::BOLD),
+                        ));
+                        app.hits.add(
+                            Rect::new(pill_x, area.y, pill_w as u16, 1),
+                            HitId::UpdateReload,
+                        );
+                    }
+                    let rect = Rect::new(
+                        start_x,
+                        area.y,
+                        (total_w as u16).min(area.right().saturating_sub(start_x)),
+                        1,
+                    );
+                    frame.render_widget(Line::from(spans), rect);
+                }
+            }
+            UpdateBanner::AfterSending => {
+                let text = if width(UPDATE_AFTER_SEND) <= inner_w {
+                    UPDATE_AFTER_SEND.to_owned()
+                } else {
+                    truncate(UPDATE_AFTER_SEND_SHORT, inner_w)
+                };
+                draw_centered_banner(frame, theme, area, &text);
+            }
+            UpdateBanner::Updating => {
+                let text = truncate(UPDATE_UPDATING, inner_w);
+                draw_centered_banner(frame, theme, area, &text);
+            }
+        }
+        return;
+    }
+
+    let items = browser_phone_items(app);
+    if items.is_empty() {
+        return;
+    }
+    let (chosen, used) = pack_activity_items(
+        items.into_iter().map(|item| (item.short, item.hit)),
+        inner_w,
+    );
+    let start_x = area.x + (full.saturating_sub(used) / 2) as u16;
+    let rect = Rect::new(
+        start_x,
+        area.y,
+        (used as u16).min(area.right().saturating_sub(start_x)),
+        1,
+    );
+    render_packed_items(frame, app, chosen, start_x, area.y, area.right(), rect);
+}
+
+fn draw_centered_banner(frame: &mut Frame, theme: &crate::theme::Theme, area: Rect, text: &str) {
+    let text_w = width(text);
+    let full = usize::from(area.width);
+    let start_x = area.x + (full.saturating_sub(text_w) / 2) as u16;
+    let rect = Rect::new(
+        start_x,
+        area.y,
+        (text_w as u16).min(area.right().saturating_sub(start_x)),
+        1,
+    );
+    frame.render_widget(
+        Line::from(Span::styled(text.to_owned(), theme.style(Role::Banner))),
+        rect,
+    );
+}
+
+fn draw_browser_monitor(frame: &mut Frame, app: &mut App, area: Rect) {
+    if let Some(layout) = monitor_full_width_toast(app, area.width, area.height) {
+        render_full_width_toast(frame, app, area, layout);
+        return;
+    }
+    let banner_layout = monitor_update_layout(app, area.width, area.height);
+    if let Some(UpdateBannerLayout::FullRow { lines, pill }) = banner_layout {
+        render_full_row_update(frame, app, area, lines, pill);
+        return;
+    }
+    let notice_layout = monitor_notice_layout(app, area.width, area.height);
+    if let Some(FullWidthNotice::Wrapped {
+        mark,
+        text_role,
+        lines,
+        hit,
+    }) = notice_layout
+    {
+        render_wrapped_notice(frame, app, area, mark, text_role, &lines, hit);
+        return;
+    }
+
+    let hide_buttons = matches!(notice_layout, Some(FullWidthNotice::WithPrefix));
+    let mut right = area.right();
+    if !hide_buttons {
+        let buttons = monitor_buttons(app);
+        for (button, label, text) in buttons.iter().rev() {
+            let w = button_width(label, text);
+            if right < area.x + w + 20 {
+                break;
+            }
+            right -= w;
+            draw_button(
+                frame,
+                &app.theme,
+                &mut app.hits,
+                Rect::new(right, area.y, w, 1),
+                (*button, label, text),
+            );
+        }
+    }
+
+    let theme = &app.theme;
+    let status = theme.style(Role::Status);
+    let left_area = Rect::new(area.x, area.y, right.saturating_sub(area.x), 1);
+
+    if let Some((text, _)) = &app.toast {
+        let mut spans = vec![Span::styled(format!(" {text} "), theme.style(Role::Toast))];
+        if has_toast_room(app) {
+            let pill_x = area.x + spans.iter().map(|s| width(&s.content) as u16).sum::<u16>() + 1;
+            let pill_w = width(OPEN_PILL) as u16;
+            if pill_x + pill_w <= right {
+                spans.push(Span::styled(" ", status));
+                spans.push(Span::styled(
+                    OPEN_PILL,
+                    theme
+                        .style(Role::Pill)
+                        .add_modifier(ratatui::style::Modifier::BOLD),
+                ));
+                app.hits
+                    .add(Rect::new(pill_x, area.y, pill_w, 1), HitId::Toast);
+            }
+        }
+        frame.render_widget(Line::from(spans), left_area);
+        return;
+    }
+
+    if app.update_banner != UpdateBanner::None {
+        let mut spans = vec![Span::styled(" ", status)];
+        match app.update_banner {
+            UpdateBanner::None => {}
+            UpdateBanner::Offer => {
+                let label = format!("{UPDATE_OFFER}  ");
+                let pill_x = area.x + 1 + width(&label) as u16;
+                let pill_w = width(RELOAD_PILL) as u16;
+                spans.push(Span::styled(label, theme.style(Role::Banner)));
+                if pill_x + pill_w <= right {
+                    spans.push(Span::styled(
+                        RELOAD_PILL,
+                        theme
+                            .style(Role::Pill)
+                            .add_modifier(ratatui::style::Modifier::BOLD),
+                    ));
+                    app.hits
+                        .add(Rect::new(pill_x, area.y, pill_w, 1), HitId::UpdateReload);
+                }
+            }
+            UpdateBanner::AfterSending => {
+                spans.push(Span::styled(UPDATE_AFTER_SEND, theme.style(Role::Banner)));
+            }
+            UpdateBanner::Updating => {
+                spans.push(Span::styled(UPDATE_UPDATING, theme.style(Role::Banner)));
+            }
+        }
+        frame.render_widget(Line::from(spans), left_area);
+        return;
+    }
+
+    let items = browser_monitor_items(app);
+    if items.is_empty() || left_area.width <= 1 {
+        return;
+    }
+    let avail = usize::from(left_area.width).saturating_sub(1);
+    let mut forms: Vec<ActivitySegs> = items.iter().map(|it| it.long.clone()).collect();
+    let total_w = |forms: &[ActivitySegs]| -> usize {
+        forms.iter().map(|s| segs_width(s)).sum::<usize>() + forms.len().saturating_sub(1) * 2
+    };
+    if total_w(&forms) > avail {
+        for idx in (0..items.len()).rev() {
+            forms[idx] = items[idx].short.clone();
+            if total_w(&forms) <= avail {
+                break;
+            }
+        }
+    }
+
+    let (chosen, _) = pack_activity_items(
+        forms
+            .into_iter()
+            .zip(items)
+            .map(|(segs, it)| (segs, it.hit)),
+        avail,
+    );
+    render_packed_items(frame, app, chosen, area.x + 1, area.y, right, left_area);
 }

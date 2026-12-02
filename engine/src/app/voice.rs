@@ -574,6 +574,27 @@ impl App {
 }
 
 #[cfg(test)]
+impl App {
+    pub(crate) fn start_test_recording(
+        &mut self,
+        elapsed: Duration,
+    ) -> tokio::sync::mpsc::UnboundedReceiver<RecordControl> {
+        let (tx, rx) = unbounded_channel();
+        self.audio.next_id += 1;
+        self.audio.take = Some(Take {
+            id: self.audio.next_id,
+            scope: self.attach_scope().expect("open room for test recording"),
+            control: tx,
+            phase: TakePhase::Running,
+            held: None,
+            elapsed,
+            level: 0,
+        });
+        rx
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use std::path::PathBuf;
 
@@ -1563,6 +1584,7 @@ mod tests {
             preview: None,
             server_notifications: 0,
             mention: false,
+            mentions: 0,
             unread: false,
             marked_unread: false,
             avatar: None,
