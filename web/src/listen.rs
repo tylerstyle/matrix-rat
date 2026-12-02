@@ -378,7 +378,7 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
             event.prevent_default();
             shell.cancel_glide();
             touch.borrow_mut().clear();
-            if shell.viewer_open() {
+            if shell.viewer_interactive() {
                 pinch.borrow_mut().clear();
                 shell.viewer_gesture_start();
             } else {
@@ -397,7 +397,7 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
                 .ok()
                 .and_then(|v| v.as_f64());
             if let Some(scale) = scale {
-                if shell.viewer_open() {
+                if shell.viewer_interactive() {
                     let cx = js_sys::Reflect::get(&event, &JsValue::from_str("clientX"))
                         .ok()
                         .and_then(|v| v.as_f64())
@@ -1235,7 +1235,7 @@ fn pointer_down(
             spawn_long_press(shell, touch, pointer, generation, start_cell);
             return;
         }
-        if shell.viewer_open() {
+        if shell.viewer_interactive() {
             pinch.borrow_mut().clear();
             let pinch_start = shell.viewer_pointer_down(pointer, x, y);
             if pinch_start == PinchStart::Started {
@@ -1390,7 +1390,7 @@ fn pointer_move(
         let y = f64::from(event.client_y());
         let time_ms = event.time_stamp();
         let page_zoomed = dom::is_page_zoomed();
-        if !page_zoomed && shell.viewer_open() {
+        if !page_zoomed && shell.viewer_interactive() {
             pinch.borrow_mut().clear();
             let (started_pan, blocked) = shell.viewer_pointer_move(pointer, x, y);
             if started_pan {
@@ -1403,7 +1403,7 @@ fn pointer_move(
             let (delta, blocked) = {
                 let mut p = pinch.borrow_mut();
                 (
-                    p.move_to(pointer, x, y, page_zoomed || shell.viewer_open()),
+                    p.move_to(pointer, x, y, page_zoomed || shell.viewer_interactive()),
                     p.blocks_single_touch(),
                 )
             };
