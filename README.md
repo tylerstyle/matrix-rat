@@ -198,10 +198,11 @@ no analytics, and nothing loaded from another origin.
   play in the browser yet.
 - **The bottom bar.** On a monitor its left shows what is going on (mentions in other
   rooms, a sound playing, uploads, reminders that are due, do not disturb, the connection
-  when it is not synced), each a click target, and its right the keys `Ctrl-P`, `F1`, `F2`
-  and `F3`. On a phone it shows only what matters right now, centred clear of the screen's
-  corners; the rooms button at the top reads `‹ Rooms`, and the connection state is in
-  Settings (`Connection`).
+  when it is not synced) and its right the keys `Ctrl-P`, `F1`, `F2` and `F3`. A click on
+  the mentions, an upload or a due reminder opens its room or the reminder; one on the
+  sound pauses it or goes on. On a phone it shows only what matters right now, centred
+  clear of the screen's corners, and the connection state is in Settings (`Connection`).
+  The rooms bar above the chat reads `‹ Rooms` in the browser.
 - **Updates, full viewport, and offline use.** While running, the top bar is hidden so the
   grid fills the whole viewport (the version is in Help `F1` and Doctor). When a new
   version is ready, the status line offers to reload (waiting until any outgoing sends
@@ -623,7 +624,7 @@ There is no command that lists or removes profiles; a profile is its two folders
 
 - **The rooms bar.** While the room list is out of sight (put away with `Ctrl-B`, or a
   chat is open in a window below 60 columns) the line above the chat reads
-  `☰ Rooms R ³ D ¹²`. A click on **Rooms** closes the chat and shows the room list in its
+  `☰ Rooms R ³ D ¹²` (`‹ Rooms` in the browser). A click on **Rooms** closes the chat and shows the room list in its
   place (while you edit a message it asks you to finish or cancel the edit first;
   the empty rest of the line does nothing). After it come the rooms with new
   notifications, the newest on the left and never the open one: each with the picture

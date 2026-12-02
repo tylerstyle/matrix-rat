@@ -37,8 +37,9 @@ checks and releases are built; GitHub is a mirror.
   are there. It goes on while the screen is locked; the lock screen (Media Session) gets
   play, pause, seek and stop, and names only "Voice message" or "Audio" by "matrix-rat",
   never the sender, the room or the file. While it plays, the bottom bar shows it
-  ("▶ voice 0:03 / 0:12", "‖ voice" when paused) in any room; a tap there pauses it or
-  goes on (and stops one that is still loading). What the browser says it cannot play is not
+  ("▶ voice 0:03 / 0:12", with "‖" when paused; "▶ 0:03" on a phone), also when the
+  message is scrolled out of sight; a tap there pauses it or goes on (and stops one that is
+  still loading). What the browser says it cannot play is not
   downloaded: a message names the kind ("This browser can't play Ogg/Opus; use Download
   original", as on Safari before iOS 18.4). Element's voice messages (Ogg/Opus) play on
   iOS 18.4 and later, also in silent mode. Recording in the browser comes later.
@@ -54,12 +55,13 @@ checks and releases are built; GitHub is a mirror.
   is let go at once). Tried with 4K `.mov` from an iPhone and camera clips from Android.
 - **The browser's bottom bars.** On a monitor, the left of the bottom bar shows what is
   going on (mentions in other rooms, a sound playing, uploads, reminders that are due, do
-  not disturb, and the connection only when it is not synced; each one a click target),
-  the right one fixed set of hints (`Ctrl-P commands`, `F1`, `F2`, `F3`). On a phone the
-  rooms button at the top reads `‹ Rooms`, and the bottom row shows only what matters right
-  now, in short forms, centred clear of rounded screen corners; it keeps its row when
-  empty, so nothing jumps. The connection state moves into Settings (`Connection`). The
-  terminal's status line stays as it is.
+  not disturb, and the connection only when it is not synced), the right one fixed set of
+  hints (`Ctrl-P commands`, `F1`, `F2`, `F3`). A click on the mentions, an upload or a due
+  reminder opens its room or the reminder; one on the sound pauses it or goes on. On a
+  phone the bottom row shows only what matters right now, in short forms, centred clear of
+  rounded screen corners; it keeps its row when empty, so nothing jumps. The connection
+  state moves into Settings (`Connection`). The rooms bar above the chat reads `‹ Rooms` in
+  the browser. The terminal's status line stays as it is.
 - **The command palette and help open over the picture viewer** (`Ctrl-P` or `☰`, `F1`) and
   close back to it; a palette action that leaves the picture closes the viewer.
 
