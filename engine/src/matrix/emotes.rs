@@ -7,7 +7,9 @@ use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use matrix_sdk::deserialized_responses::{RawAnySyncOrStrippedState, SyncOrStrippedState};
+use matrix_sdk::deserialized_responses::{
+    RawAnySyncOrStrippedState, RawSyncOrStrippedState, SyncOrStrippedState,
+};
 use matrix_sdk::ruma::api::client::state::get_state_event_for_key;
 use matrix_sdk::ruma::events::image_pack::rooms::ImagePackRoomsEventContent;
 use matrix_sdk::ruma::events::room::image_pack::RoomImagePackEventContent;
@@ -412,11 +414,10 @@ pub fn convert_sdk_pack(sdk: &ImagePack) -> Option<EmotePack> {
         .as_deref()
         .and_then(clean_name)
         .unwrap_or_else(|| "Pack".to_owned());
-    let is_emote = sdk.is_emoticon_pack();
-    let is_sticker = sdk.is_sticker_pack();
-    if !is_emote && !is_sticker {
-        return None;
-    }
+    let (is_emote, is_sticker) = match (sdk.is_emoticon_pack(), sdk.is_sticker_pack()) {
+        (false, false) => (true, true),
+        pair => pair,
+    };
 
     let mut emojis = Vec::new();
     let mut stickers = Vec::new();
@@ -480,6 +481,28 @@ pub fn convert_sdk_pack(sdk: &ImagePack) -> Option<EmotePack> {
         emojis,
         stickers,
     })
+}
+
+/// Fallback parser for a raw `m.room.image_pack` state event when strict Ruma
+/// deserialization fails (for example, float image dimensions or one malformed entry).
+pub(crate) fn parse_raw_room_image_pack(
+    raw_json: &str,
+    room_id: &RoomId,
+    fallback_name: &str,
+    is_enabled_globally: bool,
+) -> Option<EmotePack> {
+    let val: Value = serde_json::from_str(raw_json).ok()?;
+    let state_key = val.get("state_key").and_then(Value::as_str)?;
+    if state_key.len() > 255 {
+        return None;
+    }
+    let content = val.get("content")?;
+    let id = format!("{room_id}|{state_key}");
+    let mut pack = parse_pack_json(content, fallback_name, &id)?;
+    pack.room_id = Some(room_id.to_string());
+    pack.state_key = Some(state_key.to_owned());
+    pack.is_enabled_globally = is_enabled_globally;
+    Some(pack)
 }
 
 /// Merges personal, SDK stable, and legacy `im.ponies.room_emotes` packs into one catalog.
@@ -807,7 +830,8 @@ pub(super) async fn room_stable_packs(room: &Room) -> Vec<RoomImagePackInfo> {
         _ => Default::default(),
     };
     let enabled_keys = enabled_rooms.get(room.room_id());
-    let mut sdk_packs: Vec<ImagePack> = events
+    let fallback_name = room.name().unwrap_or_default();
+    let mut packs: Vec<EmotePack> = events
         .into_iter()
         .filter_map(|raw| match raw.deserialize() {
             Ok(SyncOrStrippedState::Sync(SyncStateEvent::Original(mut event)))
@@ -818,20 +842,33 @@ pub(super) async fn room_stable_packs(room: &Room) -> Vec<RoomImagePackInfo> {
                 let meta = &mut event.content.pack;
                 meta.display_name = meta.display_name.take().or_else(|| room.name());
                 meta.avatar_url = meta.avatar_url.take().or_else(|| room.avatar_url());
-                Some(ImagePack {
+                let sdk = ImagePack {
                     room_id: room.room_id().to_owned(),
                     state_key: event.state_key,
                     content: event.content,
                     is_enabled_globally,
-                })
+                };
+                convert_sdk_pack(&sdk)
             }
-            _ => None,
+            Ok(_) => None,
+            Err(_) => {
+                let raw_json = match &raw {
+                    RawSyncOrStrippedState::Sync(r) => r.json().get(),
+                    RawSyncOrStrippedState::Stripped(r) => r.json().get(),
+                };
+                let mut pack =
+                    parse_raw_room_image_pack(raw_json, room.room_id(), &fallback_name, false)?;
+                pack.is_enabled_globally = pack
+                    .state_key
+                    .as_deref()
+                    .is_some_and(|key| enabled_keys.is_some_and(|keys| keys.contains_key(key)));
+                Some(pack)
+            }
         })
         .collect();
-    sdk_packs.sort_by(|a, b| a.state_key.cmp(&b.state_key));
-    sdk_packs
-        .iter()
-        .filter_map(convert_sdk_pack)
+    packs.sort_by(|a, b| a.state_key.cmp(&b.state_key));
+    packs
+        .into_iter()
         .take(MAX_PACKS_PER_ROOM)
         .map(|pack| RoomImagePackInfo {
             state_key: pack.state_key.unwrap_or_default(),
@@ -881,7 +918,8 @@ async fn load_global_stable_packs(client: &Client, left: &LeftRooms) -> Vec<Emot
         else {
             continue;
         };
-        let mut sdk_packs: Vec<ImagePack> = events
+        let fallback_name = pack_room.name().unwrap_or_default();
+        let mut room_packs: Vec<EmotePack> = events
             .into_iter()
             .filter_map(|raw| match raw.deserialize() {
                 Ok(SyncOrStrippedState::Sync(SyncStateEvent::Original(mut event)))
@@ -890,23 +928,29 @@ async fn load_global_stable_packs(client: &Client, left: &LeftRooms) -> Vec<Emot
                     let meta = &mut event.content.pack;
                     meta.display_name = meta.display_name.take().or_else(|| pack_room.name());
                     meta.avatar_url = meta.avatar_url.take().or_else(|| pack_room.avatar_url());
-                    Some(ImagePack {
+                    let sdk = ImagePack {
                         room_id: pack_room.room_id().to_owned(),
                         state_key: event.state_key,
                         content: event.content,
                         is_enabled_globally: true,
-                    })
+                    };
+                    convert_sdk_pack(&sdk)
                 }
-                _ => None,
+                Ok(_) => None,
+                Err(_) => {
+                    let raw_json = match &raw {
+                        RawSyncOrStrippedState::Sync(r) => r.json().get(),
+                        RawSyncOrStrippedState::Stripped(r) => r.json().get(),
+                    };
+                    parse_raw_room_image_pack(raw_json, pack_room.room_id(), &fallback_name, true)
+                }
             })
             .collect();
-        sdk_packs.sort_by(|a, b| a.state_key.cmp(&b.state_key));
-        for sdk in &sdk_packs {
-            if let Some(pack) = convert_sdk_pack(sdk) {
-                out.push(pack);
-                if out.len() >= MAX_PACKS {
-                    return out;
-                }
+        room_packs.sort_by(|a, b| a.state_key.cmp(&b.state_key));
+        for pack in room_packs {
+            out.push(pack);
+            if out.len() >= MAX_PACKS {
+                return out;
             }
         }
     }
@@ -925,7 +969,12 @@ async fn load_sdk_packs(
         && room.state() == RoomState::Joined
         && !left.gone(&room)
     {
-        return match rt::timeout(SDK_PACKS_TIMEOUT, image_packs(&room, space_service)).await {
+        let mut out: Vec<EmotePack> = match rt::timeout(
+            SDK_PACKS_TIMEOUT,
+            image_packs(&room, space_service),
+        )
+        .await
+        {
             Ok(Ok(packs)) => packs
                 .into_iter()
                 .filter(|pack| {
@@ -945,6 +994,62 @@ async fn load_sdk_packs(
                 Vec::new()
             }
         };
+        if out.len() < MAX_PACKS
+            && let Ok(events) = room.get_state_events(StateEventType::RoomImagePack).await
+        {
+            let enabled_rooms = match client
+                .account()
+                .account_data::<ImagePackRoomsEventContent>()
+                .await
+            {
+                Ok(Some(raw)) => raw.deserialize().map(|c| c.rooms).unwrap_or_default(),
+                _ => Default::default(),
+            };
+            let enabled_keys = enabled_rooms.get(room.room_id());
+            let mut seen_keys: HashSet<String> = out
+                .iter()
+                .filter(|pack| pack.room_id.as_deref() == Some(room.room_id().as_str()))
+                .filter_map(|pack| pack.state_key.clone())
+                .collect();
+            let fallback_name = room.name().unwrap_or_default();
+            let mut rescued: Vec<EmotePack> = events
+                .into_iter()
+                .filter_map(|raw| {
+                    let raw_json = match &raw {
+                        RawAnySyncOrStrippedState::Sync(r) => r.json().get(),
+                        RawAnySyncOrStrippedState::Stripped(r) => r.json().get(),
+                    };
+                    let mut pack =
+                        parse_raw_room_image_pack(raw_json, room.room_id(), &fallback_name, false)?;
+                    let key = pack.state_key.clone()?;
+                    if !seen_keys.insert(key.clone()) {
+                        return None;
+                    }
+                    pack.is_enabled_globally =
+                        enabled_keys.is_some_and(|keys| keys.contains_key(&key));
+                    Some(pack)
+                })
+                .collect();
+            rescued.sort_by(|a, b| a.state_key.cmp(&b.state_key));
+            for pack in rescued {
+                out.push(pack);
+                if out.len() >= MAX_PACKS {
+                    break;
+                }
+            }
+        }
+        if out.len() < MAX_PACKS {
+            let mut seen_ids: HashSet<String> = out.iter().map(|pack| pack.id.clone()).collect();
+            for pack in load_global_stable_packs(client, left).await {
+                if seen_ids.insert(pack.id.clone()) {
+                    out.push(pack);
+                    if out.len() >= MAX_PACKS {
+                        break;
+                    }
+                }
+            }
+        }
+        return out;
     }
     load_global_stable_packs(client, left).await
 }
@@ -1421,10 +1526,12 @@ mod tests {
         };
         assert!(convert_sdk_pack(&too_long_key).is_none());
 
-        // 2. Empty pack or unknown-only usage returns None.
+        // 2. Unknown-only usage loads as both emoji and sticker; empty images returns None.
         too_long_key.state_key = "valid".into();
         too_long_key.content.pack.usage = BTreeSet::from([PackUsage::from("other_usage")]);
-        assert!(convert_sdk_pack(&too_long_key).is_none());
+        let unknown_usage = convert_sdk_pack(&too_long_key).expect("unknown usage loads as both");
+        assert_eq!(unknown_usage.emojis.len(), 1);
+        assert_eq!(unknown_usage.stickers.len(), 1);
         too_long_key.content.pack.usage.clear();
         too_long_key.content.images.clear();
         assert!(convert_sdk_pack(&too_long_key).is_none());
@@ -1520,6 +1627,74 @@ mod tests {
             .find(|s| s.shortcode == "aaa_ok2")
             .expect("ok2 sticker kept");
         assert_eq!(ok2.mime.as_deref(), Some("image/webp"));
+    }
+
+    #[test]
+    fn parse_raw_room_image_pack_rescues_valid_images_when_ruma_fails() {
+        use matrix_sdk::ruma::room_id;
+
+        let rid = room_id!("!pack:example.org");
+        let raw_event = json!({
+            "type": "m.room.image_pack",
+            "state_key": "ponies",
+            "sender": "@alice:example.org",
+            "origin_server_ts": 1_700_000_000_000u64,
+            "event_id": "$ev1:example.org",
+            "content": {
+                "pack": {
+                    "display_name": "Rescued Pack",
+                    "usage": ["custom_only"]
+                },
+                "images": {
+                    "float_dims": {
+                        "url": "mxc://example.org/float",
+                        "info": { "w": 128.5, "h": 128 }
+                    },
+                    "missing_url": {
+                        "body": "broken"
+                    },
+                    "good_cat": {
+                        "url": "mxc://example.org/good",
+                        "body": "Good Cat",
+                        "info": { "w": 64, "h": 64, "mimetype": "image/png" }
+                    }
+                }
+            }
+        });
+        let raw_str = raw_event.to_string();
+
+        // Confirm strict Ruma deserialization rejects this event (float w + missing url).
+        let raw_ruma: matrix_sdk::ruma::serde::Raw<SyncStateEvent<RoomImagePackEventContent>> =
+            matrix_sdk::ruma::serde::Raw::from_json_string(raw_str.clone()).unwrap();
+        assert!(raw_ruma.deserialize().is_err());
+
+        // Raw fallback rescues the valid entries and keeps room_id / state_key / global flag.
+        let pack = parse_raw_room_image_pack(&raw_str, rid, "Fallback Room", true)
+            .expect("raw fallback rescues valid images");
+        assert_eq!(pack.name, "Rescued Pack");
+        assert_eq!(pack.id, "!pack:example.org|ponies");
+        assert_eq!(pack.global_target(), Some(("!pack:example.org", "ponies")));
+        assert!(pack.is_enabled_globally);
+        assert_eq!(pack.emojis.len(), 2);
+        assert_eq!(pack.stickers.len(), 2);
+        let good = pack
+            .stickers
+            .iter()
+            .find(|s| s.shortcode == "good_cat")
+            .expect("good_cat sticker rescued");
+        assert_eq!(good.name, "Good Cat");
+        assert_eq!(good.dimensions, Some((64, 64)));
+        let float_img = pack
+            .stickers
+            .iter()
+            .find(|s| s.shortcode == "float_dims")
+            .expect("float_dims image rescued without dimensions");
+        assert_eq!(float_img.dimensions, None);
+
+        // State key > 255 is rejected even by raw fallback.
+        let mut bad_key = raw_event;
+        bad_key["state_key"] = Value::String("k".repeat(256));
+        assert!(parse_raw_room_image_pack(&bad_key.to_string(), rid, "Fallback", false).is_none());
     }
 
     #[test]

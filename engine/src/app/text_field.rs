@@ -528,6 +528,12 @@ impl App {
                 == Some(crate::ui::hit::HitId::ComposerSend)
     }
 
+    /// Whether `(col, row)` sits on the browser-only `"Paste text"` row of a password or
+    /// recovery popup, so a touch shell can preserve keyboard focus instead of blurring.
+    pub fn is_paste_text_hit(&self, col: u16, row: u16) -> bool {
+        self.hits.at_rect(col, row).map(|(_, id)| id) == Some(crate::ui::hit::HitId::PasteText)
+    }
+
     /// Whether `(col, row)` sits on a text input or the composer pane, so a touch shell
     /// can focus its native text field synchronously inside the tap gesture.
     pub fn is_text_hit(&self, col: u16, row: u16) -> bool {

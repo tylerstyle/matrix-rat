@@ -272,18 +272,32 @@ impl App {
         self.restore_aside_draft()
     }
 
-    /// Stashes any non-empty non-slash composer draft (and its marks) into
-    /// `self.drafts.aside`, sets the composer to `prefix`, focuses `Pane::Composer`,
-    /// and syncs completion.
+    /// Stashes any non-empty composer draft (and its marks) into `self.drafts.aside`,
+    /// sets the composer to `prefix`, focuses `Pane::Composer`, and syncs completion.
     pub(super) fn stash_draft_for_command(&mut self, prefix: &str) {
         let text = self.composer.text();
         if !text.trim().is_empty()
-            && !starts_with_slash(text)
             && let Some(scope) = self.attach_scope()
         {
-            let text = self.composer.take();
-            let marks = std::mem::take(&mut self.complete.marks);
-            self.drafts.aside.insert(scope, AsideDraft { text, marks });
+            if is_slash_command(text) && self.drafts.aside.contains_key(&scope) {
+                self.clear_completion_marks();
+            } else {
+                let text = self.composer.take();
+                let mut marks = std::mem::take(&mut self.complete.marks);
+                if let Some(existing) = self.drafts.aside.get_mut(&scope) {
+                    let offset = existing.text.len() + 2;
+                    crate::complete::anchor_marks_in_segment(&text, &mut marks, offset);
+                    crate::complete::anchor_marks_in_segment(
+                        &existing.text,
+                        &mut existing.marks,
+                        0,
+                    );
+                    existing.marks.extend(marks);
+                    existing.text = format!("{}\n\n{text}", existing.text);
+                } else {
+                    self.drafts.aside.insert(scope, AsideDraft { text, marks });
+                }
+            }
         } else {
             self.clear_completion_marks();
         }
@@ -1365,5 +1379,54 @@ mod tests {
         app.on_matrix(MatrixEvent::NeedLogin { reason: None });
         app.flush_draft();
         assert!(saves(&mut commands).is_empty());
+    }
+
+    #[test]
+    fn stash_draft_for_command_preserves_double_slash_and_slash_drafts_across_esc() {
+        // 1. `"//literal"` is stashed by `stash_draft_for_command("/goto ")` and restored on Esc.
+        let (mut app, _commands) = connected();
+        app.composer.set_text("//literal");
+        app.stash_draft_for_command("/goto ");
+        assert_eq!(app.composer.text(), "/goto ");
+        app.perform(Action::Back);
+        assert_eq!(app.composer.text(), "//literal");
+
+        // 2. `"/topic long text"` is stashed by `stash_draft_for_command("/goto ")` and restored on Esc.
+        let (mut app, _commands) = connected();
+        app.composer.set_text("/topic long text");
+        app.stash_draft_for_command("/goto ");
+        assert_eq!(app.composer.text(), "/goto ");
+        app.perform(Action::Back);
+        assert_eq!(app.composer.text(), "/topic long text");
+
+        // 3. Replacing one carried `/command` when `aside` already exists keeps `aside` intact.
+        let mut app = App::demo();
+        let (handle, _commands) = MatrixHandle::for_test();
+        app.matrix = Some(handle);
+        app.rooms.clear();
+        app.screen = ratatui::layout::Rect::new(0, 0, 100, 30);
+        app.perform(Action::Focus(Pane::Composer));
+        type_text(&mut app, "/topic x");
+        app.on_matrix(MatrixEvent::Rooms(vec![listed("!a")]));
+        app.on_matrix(stored("!a", "remember milk"));
+        app.stash_draft_for_command("/goto ");
+        assert_eq!(app.composer.text(), "/goto ");
+        app.perform(Action::Back);
+        assert_eq!(app.composer.text(), "remember milk");
+
+        // 4. Typing `"//literal"` while `aside` already holds a draft preserves both on stash.
+        let mut app = App::demo();
+        let (handle, _commands) = MatrixHandle::for_test();
+        app.matrix = Some(handle);
+        app.rooms.clear();
+        app.screen = ratatui::layout::Rect::new(0, 0, 100, 30);
+        app.perform(Action::Focus(Pane::Composer));
+        type_text(&mut app, "//literal");
+        app.on_matrix(MatrixEvent::Rooms(vec![listed("!a")]));
+        app.on_matrix(stored("!a", "remember milk"));
+        app.stash_draft_for_command("/goto ");
+        assert_eq!(app.composer.text(), "/goto ");
+        app.perform(Action::Back);
+        assert_eq!(app.composer.text(), "remember milk\n\n//literal");
     }
 }

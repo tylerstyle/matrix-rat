@@ -124,6 +124,12 @@ use crate::rt;
 const ROOM_PAGE: usize = 10_000;
 /// Rooms (from the top of the list) that get a latest-message preview.
 const LATEST_ROOMS: usize = 500;
+/// Only restart a `Running` sync on `NudgeSync` if no sync response landed for this long.
+const SYNC_NUDGE_STALE: Duration = Duration::from_secs(10);
+
+fn should_restart_running_sync(since_last_response: Duration, stale: Duration) -> bool {
+    since_last_response >= stale
+}
 
 /// A password, a passphrase or a recovery key on its way to the worker: wiped from
 /// memory when dropped. See [`crate::lineedit::LineEdit`] for what that does not
@@ -2307,7 +2313,7 @@ impl Worker {
         // not missed; they wait in the channel until `people::follow_members` reads them.
         let room_updates = client.subscribe_to_all_room_updates();
         sync.start().await;
-        let mut sync_started_at = crate::time::Instant::now();
+        let mut last_sync_response = crate::time::Instant::now();
 
         let room_list = sync
             .room_list_service()
@@ -2434,6 +2440,7 @@ impl Worker {
             ignored.clone(),
             left.clone(),
             caught_up_at_start,
+            notification_settings.clone(),
         );
         let rtc_notify_handler = calls.register_handler();
         let call_relist = relist.clone();
@@ -2612,6 +2619,9 @@ impl Worker {
                 }
                 () = own_members.finished() => own_members.ensure(&rooms, left).await,
                 Some(opened) = timelines.next_opened() => timelines.on_opened(opened).await,
+                () = client.wait_for_sync() => {
+                    last_sync_response = crate::time::Instant::now();
+                }
                 Some(state) = sync_state.next() => {
                     // Since matrix-sdk-ui 0.20 a token the server no longer takes ends
                     // the service with an error (it went offline before). The session
@@ -2690,14 +2700,17 @@ impl Worker {
                     Some(MatrixCmd::NudgeSync) => {
                         let current = sync.state().get();
                         if matches!(current, State::Running) {
-                            if sync_started_at.elapsed() >= Duration::from_secs(2) {
-                                let _ = rt::timeout(Duration::from_secs(2), sync.stop()).await;
+                            if should_restart_running_sync(
+                                last_sync_response.elapsed(),
+                                SYNC_NUDGE_STALE,
+                            ) {
+                                sync.stop().await;
                                 sync.start().await;
-                                sync_started_at = crate::time::Instant::now();
+                                last_sync_response = crate::time::Instant::now();
                             }
                         } else {
                             sync.start().await;
-                            sync_started_at = crate::time::Instant::now();
+                            last_sync_response = crate::time::Instant::now();
                         }
                         if offline {
                             offline = false;
@@ -3148,6 +3161,26 @@ async fn summarize(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn should_restart_running_sync_requires_stale_interval() {
+        assert!(!should_restart_running_sync(
+            Duration::from_secs(0),
+            SYNC_NUDGE_STALE
+        ));
+        assert!(!should_restart_running_sync(
+            Duration::from_secs(9),
+            SYNC_NUDGE_STALE
+        ));
+        assert!(should_restart_running_sync(
+            Duration::from_secs(10),
+            SYNC_NUDGE_STALE
+        ));
+        assert!(should_restart_running_sync(
+            Duration::from_secs(30),
+            SYNC_NUDGE_STALE
+        ));
+    }
 
     /// The app always has the back-pagination queue, so that search history turned on
     /// in the middle of a session fetches; `serve` has neither.
