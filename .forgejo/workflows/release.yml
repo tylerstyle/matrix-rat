@@ -23,7 +23,7 @@ on:
     tags: ["v*"]
     # ci-forgejo: rehearsals while this is tried out; removed before the merge.
     branches: [ci-forgejo]
-    paths: [".forgejo/workflows/release.yml", ".forgejo/release.py", ".forgejo/as-builder.sh"]
+    paths: [".forgejo/workflows/release.yml", ".forgejo/release.py", ".forgejo/as-builder.sh", "web/tools/**"]
   workflow_dispatch:
     inputs:
       machine:
