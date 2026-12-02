@@ -9966,6 +9966,7 @@ if (sessionUrl && part("video-poster")) {
                 c.height = bmp.height;
                 const ctx = c.getContext("2d");
                 ctx.drawImage(bmp, 0, 0);
+                bmp.close();
                 const d = ctx.getImageData(0, 0, c.width, c.height).data;
                 for (let i = 0; i < d.length; i += 4) {
                   if (d[i + 3] > 0 && (d[i] > 10 || d[i + 1] > 10 || d[i + 2] > 10)) return true;

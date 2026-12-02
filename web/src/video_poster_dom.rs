@@ -12,10 +12,10 @@
 //! Privacy: nothing about the video (name, size, dimensions, duration, URL or raw browser
 //! errors) is ever logged.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use js_sys::{Function, Promise, Reflect, Uint8Array};
+use js_sys::{Function, Object, Promise, Reflect, Uint8Array};
 use matrix_rat_engine::engine::{Instant, VideoMeta, sleep_until, timeout};
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
@@ -201,6 +201,9 @@ pub(crate) async fn extract(file: &File) -> Option<VideoMeta> {
     let _ = video.set_attribute("muted", "");
     let _ = video.set_attribute("playsinline", "");
     let _ = video.set_attribute("webkit-playsinline", "");
+    // It may play (muted) to get a frame: never offer it to Cast or AirPlay meanwhile.
+    let _ = video.set_attribute("disableremoteplayback", "");
+    let _ = video.set_attribute("x-webkit-airplay", "deny");
     video.set_preload("auto");
 
     let deadline = Instant::now() + POSTER_TIMEOUT;
@@ -235,24 +238,51 @@ pub(crate) async fn extract(file: &File) -> Option<VideoMeta> {
     video_poster::build_video_meta(raw_w, raw_h, raw_duration, jpeg_bytes)
 }
 
+/// A method of `video` by name, where the browser has it.
+fn video_method(video: &HtmlVideoElement, name: &str) -> Option<Function> {
+    Reflect::get(video, &JsValue::from_str(name))
+        .ok()
+        .and_then(|f| f.dyn_into::<Function>().ok())
+}
+
+/// A registered `requestVideoFrameCallback`. On drop, one that has not fired is
+/// cancelled before its closure is freed; if it cannot be cancelled the closure is kept
+/// (a few bytes) rather than freed while the browser may still call it.
+struct FrameRequest<'a> {
+    video: &'a HtmlVideoElement,
+    handle: Option<JsValue>,
+    callback: Option<Closure<dyn FnMut(JsValue, JsValue)>>,
+}
+
+impl Drop for FrameRequest<'_> {
+    fn drop(&mut self) {
+        let Some(callback) = self.callback.take() else {
+            return;
+        };
+        if let Some(handle) = self.handle.take() {
+            let cancelled = video_method(self.video, "cancelVideoFrameCallback")
+                .is_some_and(|cancel| cancel.call1(self.video, &handle).is_ok());
+            if !cancelled {
+                callback.forget();
+                return;
+            }
+        }
+        drop(callback);
+    }
+}
+
 /// Waits for `video` to present its next frame (`requestVideoFrameCallback`: Chrome,
 /// Safari 15.4+), at most until `until`. Without it, or when no frame comes (a paused
-/// video), this just waits until `until`. A callback that did not fire is cancelled
-/// before its closure is freed.
+/// video), this just waits until `until`.
 async fn wait_frame(video: &HtmlVideoElement, until: Instant) {
-    let method = |name: &str| {
-        Reflect::get(video, &JsValue::from_str(name))
-            .ok()
-            .and_then(|f| f.dyn_into::<Function>().ok())
-    };
-    let Some(request) = method("requestVideoFrameCallback") else {
-        sleep_until(until).await;
-        return;
-    };
     let now = Instant::now();
     if now >= until {
         return;
     }
+    let Some(request) = video_method(video, "requestVideoFrameCallback") else {
+        sleep_until(until).await;
+        return;
+    };
     let mut resolve_fn: Option<Function> = None;
     let promise = Promise::new(&mut |resolve, _reject| {
         resolve_fn = Some(resolve);
@@ -263,23 +293,24 @@ async fn wait_frame(video: &HtmlVideoElement, until: Instant) {
     let callback = Closure::<dyn FnMut(JsValue, JsValue)>::new(move |_now, _meta| {
         let _ = resolve.call0(&JsValue::NULL);
     });
-    let handle = request.call1(video, callback.as_ref().unchecked_ref());
-    let fired = handle.is_ok()
-        && timeout(
-            until.saturating_duration_since(now),
-            JsFuture::from(promise),
-        )
+    let Ok(handle) = request.call1(video, callback.as_ref().unchecked_ref()) else {
+        // Not registered, so nothing can call it: wait out the step so callers poll slowly.
+        drop(callback);
+        sleep_until(until).await;
+        return;
+    };
+    let mut pending = FrameRequest {
+        video,
+        handle: Some(handle),
+        callback: Some(callback),
+    };
+    if timeout(until.saturating_duration_since(now), JsFuture::from(promise))
         .await
-        .is_ok();
-    if !fired {
-        if let (Ok(handle), Some(cancel)) = (handle, method("cancelVideoFrameCallback")) {
-            let _ = cancel.call1(video, &handle);
-        } else {
-            // The request itself failed: wait out the step so callers still poll slowly.
-            sleep_until(until).await;
-        }
+        .is_ok()
+    {
+        // It fired: nothing left to cancel.
+        pending.handle = None;
     }
-    drop(callback);
 }
 
 /// Draws the current frame of `video` on `ctx` at `w`×`h` and tells whether it shows a
@@ -323,16 +354,20 @@ async fn poster_frame(
     // waits are short: a browser that loads no data for a paused video (iOS) gets it
     // from the muted playback below, which needs the rest of the budget.
     let short = |ms: u64| (Instant::now() + std::time::Duration::from_millis(ms)).min(frames_until);
-    if let Some(target) = video_poster::seek_time(raw_duration) {
-        let _ = wait_video_event(video, &["seeked"], short(1000), || {
-            video.set_current_time(target);
-        })
-        .await;
-    }
+    let seeked = match video_poster::seek_time(raw_duration) {
+        Some(target) => {
+            wait_video_event(video, &["seeked"], short(1000), || {
+                video.set_current_time(target);
+            })
+            .await
+        }
+        None => true,
+    };
     if video.error().is_some() {
         return None;
     }
-    if video.ready_state() < HAVE_CURRENT_DATA {
+    // A seek that did not end in time will not bring data either: play at once.
+    if seeked && video.ready_state() < HAVE_CURRENT_DATA {
         let _ = wait_video_event(video, &["loadeddata", "canplay"], short(500), || {}).await;
     }
 
@@ -340,26 +375,47 @@ async fn poster_frame(
     cleanup.canvas = Some(canvas.clone());
     canvas.set_width(thumb_w);
     canvas.set_height(thumb_h);
-    let ctx: CanvasRenderingContext2d = canvas.get_context("2d").ok()??.dyn_into().ok()?;
+    // Each check reads the pixels back: a canvas kept in memory does that fastest.
+    let options = Object::new();
+    let _ = Reflect::set(&options, &JsValue::from_str("willReadFrequently"), &JsValue::TRUE);
+    let ctx: CanvasRenderingContext2d = canvas
+        .get_context_with_context_options("2d", &options)
+        .ok()??
+        .dyn_into()
+        .ok()?;
     let (w, h) = (f64::from(thumb_w), f64::from(thumb_h));
 
-    // First the seeked frame, once the browser says it is presented (or a short wait).
-    wait_frame(video, (Instant::now() + FRAME_WAIT).min(frames_until)).await;
-    let mut found = draw_picture(&ctx, video, w, h);
+    // First the seeked frame, once the browser says it is presented (or a short wait);
+    // without data there is nothing to draw, so straight on to playing.
+    let mut found = false;
+    if video.ready_state() >= HAVE_CURRENT_DATA {
+        wait_frame(video, (Instant::now() + FRAME_WAIT).min(frames_until)).await;
+        found = draw_picture(&ctx, video, w, h);
+    }
 
     if !found && video.error().is_none() && Instant::now() < frames_until {
         // Muted playback makes the browser decode and present frames. A refused play()
-        // (iOS Low Power Mode, for one) only means no frame comes: no poster.
+        // (iOS Low Power Mode, for one) or a clip that ends black means no frame will
+        // come: stop at once, no poster.
         if let Ok(play) = video.play() {
+            let refused = Rc::new(Cell::new(false));
+            let flag = refused.clone();
             wasm_bindgen_futures::spawn_local(async move {
-                let _ = JsFuture::from(play).await;
+                if JsFuture::from(play).await.is_err() {
+                    flag.set(true);
+                }
             });
+            while !found
+                && !refused.get()
+                && !video.ended()
+                && video.error().is_none()
+                && Instant::now() < frames_until
+            {
+                wait_frame(video, (Instant::now() + FRAME_WAIT).min(frames_until)).await;
+                found = draw_picture(&ctx, video, w, h);
+            }
+            let _ = video.pause();
         }
-        while !found && video.error().is_none() && Instant::now() < frames_until {
-            wait_frame(video, (Instant::now() + FRAME_WAIT).min(frames_until)).await;
-            found = draw_picture(&ctx, video, w, h);
-        }
-        let _ = video.pause();
     }
 
     if !found {
