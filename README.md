@@ -20,7 +20,7 @@ anything to focus it, or never leave the keyboard: you start in the composer, `E
 sends, `↑` walks into the messages. Encrypted chats, pictures in the terminal, threads,
 notifications and themes that follow your desktop are all there.
 
-> **Status: 1.3.** Used every day by its author, and checked against a real homeserver
+> **Status: 1.4.** Used every day by its author, and checked against a real homeserver
 > before each release. Some things are still done in another client (creating a key backup
 > or recovery, see below); please report what breaks.
 
@@ -196,13 +196,21 @@ no analytics, and nothing loaded from another origin.
   not downloaded: a message says so (Safari before iOS 18.4 plays no Ogg/Opus, which is
   what most Matrix voice messages are; there use `"Download original"`). Videos do not
   play in the browser yet.
+- **The bottom bar.** On a monitor its left shows what is going on (mentions in other
+  rooms, a sound playing, uploads, reminders that are due, do not disturb, the connection
+  when it is not synced), each a click target, and its right the keys `Ctrl-P`, `F1`, `F2`
+  and `F3`. On a phone it shows only what matters right now, centred clear of the screen's
+  corners; the rooms button at the top reads `‹ Rooms`, and the connection state is in
+  Settings (`Connection`).
 - **Updates, full viewport, and offline use.** While running, the top bar is hidden so the
   grid fills the whole viewport (the version is in Help `F1` and Doctor). When a new
   version is ready, the status line offers to reload (waiting until any outgoing sends
   finish). Offline, the app still opens and shows stored rooms; Matrix itself needs the
   network.
 - **Files and encryption.** Attach files through the picker, paste or drag-and-drop (up to
-  100 MB); `"Download original"` or archiving a room downloads it. Room key export and
+  100 MB); `"Download original"` or archiving a room downloads it. A video you send gets
+  its size, its length and a poster frame, read in the page within 3 seconds (one the
+  browser cannot read goes out as before, without them). Room key export and
   import are not available in the browser: unlock history with your recovery key (key
   backup) or by verifying from another device.
 - **On phones.** You type with the phone's own keyboard (autocorrect, dictation, other
@@ -225,7 +233,7 @@ no analytics, and nothing loaded from another origin.
   Installed apps also sync their unread count via the Badging API (and clear it on log
   out). There is no push yet: a closed tab gets none, and Android may pause a tab in the
   background.
-- **Terminal-only features** stay in the terminal app: voice recording, local
+- **Terminal-only features** stay in the terminal app: voice recording, playing videos, local
   transcripts, translations and summaries, writing in `$EDITOR`, searching across all rooms
   (`Ctrl-G`), opening a picture or file in the system's viewer (`O`; the browser offers
   `"Download original"`), theme files of your own, and the agent commands (`serve`, `mcp`).

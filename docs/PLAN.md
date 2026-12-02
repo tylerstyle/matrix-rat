@@ -51,11 +51,14 @@ Not goals: calls, widgets, creating or deactivating accounts, a Windows build.
 | 1.1.0 | 2026-11-28 | matrix-sdk 0.20 (pinned exactly again; the stores are migrated, so no way back to 1.0.x; search lists the newest matches first) and every dependency up to date (Rust 1.99, notify 9, signal-hook 0.4). Search history: every room fetched back about three months in the background, so search across all rooms finds older messages (on by default; for 100,000 messages about 230 MB and half an hour, once; later starts read the store in seconds; what a quit left unsearchable is made searchable at the next start). An edit, a deletion or a reaction that could not be sent shows "✕ … not sent" (a ✕ on a reaction), `Enter` tries it again and `Del` throws it away (a failed deletion keeps the message); what waits behind it says "◌ waiting". A deleted message says why and who deleted it; "Delete with a reason…". A muted `·` parts the messages of one person in a row. A device verified without the signing keys says so and offers "Verify again" or the recovery key; the Compare screen asks for the old device first. The log keeps the libraries out. Fixed: your name for one room before the sync has the room's state, and after a rename elsewhere; the SDK's panic while loading older messages. |
 | 1.2.0 | 2026-11-30 | matrix-rat in the browser and on phones at https://tylerstyle.github.io/matrix-rat/ (built from the tag by CI, its checksums published): the same app, keys and themes, as WebAssembly drawn by ratzilla; the session and its encrypted stores stay in the browser; log in by password or by the browser (OAuth); it starts offline, offers each update in a bar, notifies while the page is open, lets one tab hold the session (**Use here** hands it over) and installs as an app; pictures in half blocks, picture avatars. On phones a key bar (Paste, Esc, Tab, Ctrl, Alt, the arrows, the palette), a Send block, typing through the phone's own keyboard, and a grid that follows the keyboard. An archive pages the server without loading the room (5,000 messages in about 4 s on a phone). A Cargo workspace of three packages (`matrix-rat`, `matrix-rat-engine`, `matrix-rat-web`). For the terminal too: `rat-light`, a popup's Esc can be clicked and a click beside a popup steps back, the re-authenticate form offers Log out, resizing keeps your place, help and settings wrap instead of cutting, large photos are decoded scaled down; curve25519-dalek 5.1.0. |
 | 1.3.0 | 2026-12-02 | Real pictures in the browser (`ImageBitmap` via `createImageBitmap` and `<canvas>` overlays with `imagesize 0.15.0` + `gif 0.14` first-frame header guards, 16 MB inline LRU released on room switch, HEIC on Safari, transparent stickers, in-viewer canvas pinch-zoom & pan, half-block fallback) and `"Download original"` in the picture viewer and message menu. Dropped the browser top bar while running (100% viewport grid, status-line updates clickable even over open modals, version in Help/Doctor); taller phone key bar (`☰ · Esc Tab Ctrl Alt · ← ↑ ↓ → · Paste`, narrow cascade down to ~27 cols), matching square `➤` Send block, `"Paste text"` in password/recovery popups, mirrored text selection & exact caret scaling across `10`–`24` px, `"Enter on phones"`, swipe inertia, pinch-to-resize `"Text size"` (with iOS pinch lockout fixed), passive popups keeping soft keyboards closed until tapped, Badging API, hide-time draft flush, sync nudge, `pagehide` secret wipe, bundled font glyph check, IME & hybrid `pointerType` fixes. Vendored patched `ratzilla` (`web/vendor/ratzilla/`) with CSSOM `style.setProperty` diffing, `DIM` sRGB mixing, and stricter CSP without `style-src-attr 'unsafe-inline'` (no git sources in `Cargo.lock`). In both apps: active room calls (`● call`, banner, mute/type/mention/lifetime-gated ringing & decline with toast when banner hidden, `V` / `"Open call"` `matrix.to` link), previous room (`Alt-P`), jump to date (`/goto YYYY-MM-DD`, with backward `/messages` fallback on servers without `timestamp_to_event`), who reacted in Message details, ancestor spaces and MSC1763 retention in Room info, SDK-backed image packs with `"Use this pack in all rooms"`, and store/cache sizes in Doctor. |
+| 1.4.0 | 2026-12-03 | The browser app at its own address (https://tergelius.de/matrix-rat/app/, served with its security policy as HTTP headers, from a Nix package of the release pinned by hash; github.io shows a notice and retires its worker), voice and audio messages played in the browser (lock screen and silent mode on iPhones included), a poster frame for a video sent from the browser (a real frame or none), the browser's bottom bars (activity left, keys right; a centred row on phones, `‹ Rooms`, the connection in Settings), the palette and help over the picture viewer. The project's home moved to Forgejo, where checks and releases are built (GitHub is a mirror); the server tests run against Tuwunel too (a jump to an ignored sender's message on Tuwunel fixed). |
 
-Each release is a tag, a GitHub release with notes, the Nix package in the NUR with a binary
-cache, and (from 0.7.0) archives for x86-64 and ARM64 Linux built by
-`.github/workflows/release-binaries.yml`; from 1.2.0 also the browser app on GitHub Pages,
-built from the tag by `.github/workflows/pages.yml`, its `SHA256SUMS` attached to the release.
+Each release is a tag, a release with notes, the Nix package in the NUR with a binary cache,
+and (from 0.7.0) archives for x86-64 and ARM64 Linux; from 1.2.0 also the browser app, on
+GitHub Pages up to 1.3.0. From 1.4.0 the project lives on the user's Forgejo, where
+`.forgejo/workflows/release.yml` builds each release from its tag (the archives and the
+browser app's archive with its `SHA256SUMS`); the site serves that archive through the NUR
+package `matrix-rat-web`, pinned by hash. GitHub mirrors branches and tags only.
 
 ## 3. How it is built
 
@@ -194,7 +197,7 @@ it would ship: the user, 2026-11-20); the plans of 1.1.0, 1.2.0 and 1.3.0 in
 [`history/1.1-plan.md`](history/1.1-plan.md), [`history/1.2-plan.md`](history/1.2-plan.md) and
 [`history/1.3-plan.md`](history/1.3-plan.md).
 
-### 6.1 1.4.0 (in work): phase 4
+### 6.1 1.4.0 (prepared): phase 4
 
 Decided by the user on 2026-12-02, after the roadmap with mock-ups and the research on push,
 voice and homeservers. The plan of 1.3.0 is kept in [`history/1.3-plan.md`](history/1.3-plan.md).
@@ -206,7 +209,7 @@ voice and homeservers. The plan of 1.3.0 is kept in [`history/1.3-plan.md`](hist
   `‹ Rooms`; the bottom row shows only what is relevant right now, in short forms, centred clear
   of rounded corners, and keeps its row when empty; the connection state moves into Settings
   (`Connection`). The terminal's status line stays as it is.
-- **Voice and audio playback in the browser (built; in review):** one audio element fed a
+- **Voice and audio playback in the browser (merged):** one audio element fed a
   `Blob` of the decrypted file, unlocked inside the tap that starts it (iOS), the terminal's
   player state, waveform and keys; the lock screen shows only "Voice message" / "Audio"; formats
   the browser cannot play get a toast and are not fetched. Checked on an iPhone (iOS 18.4+:
@@ -221,9 +224,15 @@ voice and homeservers. The plan of 1.3.0 is kept in [`history/1.3-plan.md`](hist
   browser app is served there by the site's web server with real security headers, as a Nix
   package pinned in the NUR next to `matrix-rat` (no deploy key in CI); github.io gets a notice
   pointing to the new address (a new origin: everyone logs in once).
-- **CI and releases on Forgejo (to design):** the checks on every push and the release workflow
-  (x86-64 and cross-compiled ARM64 archives, the web app's archive with `SHA256SUMS`) on the
-  Forgejo runner; GitHub's Pages and release workflows and Dependabot go away.
+- **CI and releases on Forgejo (merged):** the checks on every push to main and weekly, and the
+  release workflow (x86-64 and cross-compiled ARM64 archives, the web app's archive with
+  `SHA256SUMS`) on the Forgejo runners: the fast machine when Forgejo saw its runner in the
+  last 3 minutes, else the always-on one. GitHub's Pages and release workflows, Dependabot and
+  the preview script are gone.
+- **A poster for a video sent from the browser (merged):** one frame (at most 800×600, JPEG)
+  with the size and length, within 3 seconds; a real frame or none (iPhones paint no frame
+  of a video that never played, so it plays muted until one comes). Checked on an iPhone
+  and a OnePlus on 2026-12-02.
 - **The matrix-sdk upgrade: not in 1.4.0.** 0.20.0 is the newest release (2026-11-25). No SDK
   speaks the stable sliding sync (MSC4186, merged June 2026) yet and no server serves it; the
   SDK plans a long overlap with the unstable form. A trial against the SDK's main branch needed
