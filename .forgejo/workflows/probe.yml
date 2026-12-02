@@ -1,0 +1,47 @@
+# TEMPORARY (removed before the merge): what the automatic token of a job is and may do on
+# this Forgejo, for the release workflow's design (.claude/agy/design-forgejo-ci.md, H1).
+# Prints only variable NAMES and HTTP status codes, never a value.
+name: Probe
+
+on:
+  push:
+    branches: [ci-forgejo]
+    paths: [".forgejo/workflows/probe.yml"]
+
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Names of the variables a step sees
+        run: |
+          env | cut -d= -f1 | sort | grep -E 'TOKEN|SECRET|ACTIONS_|FORGEJO|GITHUB|GITEA|RUNNER' || true
+          echo "uid: $(id -u)"
+
+      - name: What the automatic token may do
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SERVER: ${{ github.server_url }}
+          REPOSITORY: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -u
+          api="$SERVER/api/v1/repos/$REPOSITORY"
+          auth="Authorization: token $TOKEN"
+          code() { curl -s -o /tmp/body -w '%{http_code}' "$@"; }
+          echo "token present: $([ -n "$TOKEN" ] && echo yes || echo no)"
+          echo "GET repo: $(code -H "$auth" "$api")"
+          echo "GET releases: $(code -H "$auth" "$api/releases?limit=1")"
+          # Write over git, without pushing anything: the refs advertisement of receive-pack
+          # needs write access.
+          if git -c http.extraHeader="$auth" ls-remote "$SERVER/$REPOSITORY.git" HEAD >/dev/null 2>&1; then echo "git read: ok"; else echo "git read: refused"; fi
+          rp=$(curl -s -o /dev/null -w '%{http_code}' -H "$auth" "$SERVER/$REPOSITORY.git/info/refs?service=git-receive-pack")
+          echo "git receive-pack advertisement: $rp"
+          # A draft release for a tag that does not exist (a draft makes no tag), deleted at once.
+          body=$(printf '{"tag_name":"ci-probe-draft-%s","target_commitish":"%s","name":"ci probe (deleted at once)","draft":true}' "$GITHUB_RUN_NUMBER" "$SHA")
+          created=$(code -X POST -H "$auth" -H "Content-Type: application/json" -d "$body" "$api/releases")
+          echo "POST draft release: $created"
+          if [ "$created" = 201 ]; then
+            id=$(python3 -c 'import json; print(json.load(open("/tmp/body"))["id"])')
+            echo "DELETE draft release: $(code -X DELETE -H "$auth" "$api/releases/$id")"
+            echo "tag left behind: $(code "$api/tags/ci-probe-draft-$GITHUB_RUN_NUMBER")"
+          fi
