@@ -7,9 +7,10 @@
          this way, so the page refuses to run in a frame itself. Scripts: trunk's loader
          is moved into a file of its own by tools/post_build.py; 'wasm-unsafe-eval' lets
          the page compile its wasm. Cell styles use CSSOM style.setProperty (no
-         style-src-attr inline allowance). worker-src: the service worker, sw.js. -->
+         style-src-attr inline allowance). worker-src: the service worker, sw.js.
+         media-src blob:: voice and audio messages play from a Blob of their bytes. -->
     <meta http-equiv="Content-Security-Policy"
-          content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self' https:; img-src 'self' data: blob:; style-src 'self'; font-src 'self'; manifest-src 'self'; base-uri 'self'; form-action 'none'; object-src 'none'" />
+          content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self' https:; img-src 'self' data: blob:; media-src blob:; style-src 'self'; font-src 'self'; manifest-src 'self'; base-uri 'self'; form-action 'none'; object-src 'none'" />
     <!-- Right after it: an account service's answer is in the address until the start
          cleans it (its code and state); nothing the page loads is told the address. -->
     <meta name="referrer" content="no-referrer" />

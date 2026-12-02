@@ -38,6 +38,7 @@ EXPECTED_CSP = (
     "worker-src 'self'; "
     "connect-src 'self' https:; "
     "img-src 'self' data: blob:; "
+    "media-src blob:; "
     "style-src 'self'; "
     "font-src 'self'; "
     "manifest-src 'self'; "
