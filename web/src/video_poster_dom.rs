@@ -265,9 +265,12 @@ async fn wait_frame(video: &HtmlVideoElement, until: Instant) {
     });
     let handle = request.call1(video, callback.as_ref().unchecked_ref());
     let fired = handle.is_ok()
-        && timeout(until.saturating_duration_since(now), JsFuture::from(promise))
-            .await
-            .is_ok();
+        && timeout(
+            until.saturating_duration_since(now),
+            JsFuture::from(promise),
+        )
+        .await
+        .is_ok();
     if !fired {
         if let (Ok(handle), Some(cancel)) = (handle, method("cancelVideoFrameCallback")) {
             let _ = cancel.call1(video, &handle);

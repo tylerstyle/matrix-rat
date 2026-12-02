@@ -102,7 +102,9 @@ pub fn seek_time(duration: f64) -> Option<f64> {
 pub fn is_blank_frame(rgba: &[u8]) -> bool {
     rgba.as_chunks::<4>().0.iter().all(|px| {
         px[3] == 0
-            || (px[0] <= BLANK_CHANNEL_MAX && px[1] <= BLANK_CHANNEL_MAX && px[2] <= BLANK_CHANNEL_MAX)
+            || (px[0] <= BLANK_CHANNEL_MAX
+                && px[1] <= BLANK_CHANNEL_MAX
+                && px[2] <= BLANK_CHANNEL_MAX)
     })
 }
 
@@ -228,14 +230,20 @@ mod tests {
         // An undrawn canvas (transparent) and a black decode are blank, JPEG noise included.
         assert!(is_blank_frame(&frame(&[px(0, 0, 0, 0); 64])));
         assert!(is_blank_frame(&frame(&[px(0, 0, 0, 255); 64])));
-        assert!(is_blank_frame(&frame(&[px(10, 3, 7, 255), px(0, 0, 0, 255)])));
+        assert!(is_blank_frame(&frame(&[
+            px(10, 3, 7, 255),
+            px(0, 0, 0, 255)
+        ])));
         assert!(is_blank_frame(&[]));
         // One pixel of picture is enough: a dark scene with a light, or any colour.
         let mut dark = vec![px(2, 2, 2, 255); 1000];
         dark[999] = px(40, 40, 40, 255);
         assert!(!is_blank_frame(&frame(&dark)));
         assert!(!is_blank_frame(&frame(&[px(0, 0, 11, 255)])));
-        assert!(!is_blank_frame(&frame(&[px(0, 0, 0, 255), px(255, 0, 0, 255)])));
+        assert!(!is_blank_frame(&frame(&[
+            px(0, 0, 0, 255),
+            px(255, 0, 0, 255)
+        ])));
         // Colour under a transparent pixel does not count (nothing was drawn there).
         assert!(is_blank_frame(&frame(&[px(200, 200, 200, 0)])));
         // The budget leaves the encode its time and polls in short steps.
