@@ -141,7 +141,11 @@ Rust 1.99 or newer.
 - **Every fix gets a test that fails without it**, where that is possible.
 - **A release** is: version bump, check and server tests on the release commit, the Nix build,
   the reviewer's release check (README against the code, and blockers), tag and GitHub release
-  with notes, then the NUR package. A published tag is never moved.
+  with notes, then the NUR package. A published tag is never moved. When a release adds or
+  changes something fundamental (a new platform, a new place for the app, a feature the page
+  names), the wording of the landing page on the project's own site is looked over too (its copy
+  is kept outside this repository; not every release needs a change, but every release gets the
+  look; the user, 2026-12-02).
 - **Tests keep away from the person running them**: no test may reach the session's keyring,
   message bus or display (a test bus is started with `engine/src/testbus.rs`).
 
