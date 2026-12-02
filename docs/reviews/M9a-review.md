@@ -67,7 +67,7 @@ However, keying selection solely by space `room_id` breaks navigation whenever a
 
 ## Verification
 
-- `cargo test --manifest-path /home/tylerstyle/git/matrix-rat/Cargo.toml spaces_narrow_the_room_list` on `main`: passed (`1 passed; 0 failed; 299 filtered out`).
+- `cargo test --manifest-path Cargo.toml spaces_narrow_the_room_list` on `main`: passed (`1 passed; 0 failed; 299 filtered out`).
 
 ---
 

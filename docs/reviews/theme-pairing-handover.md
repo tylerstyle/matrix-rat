@@ -1,6 +1,6 @@
 # Dark/Light Theme Pairing Handover (branch `agy/theme-pairing`)
 
-- **Worktree:** `/home/tylerstyle/git/matrix-rat/.claude/worktrees/agy-palette`
+- **Worktree:** `.claude/worktrees/agy-palette`
 - **Merged `main`:** `4d7c58b` (via `2e484c2`)
 - **Initial commits:** `46f8337`, `37444e3`
 - **Review rework commit:** `017e18c`

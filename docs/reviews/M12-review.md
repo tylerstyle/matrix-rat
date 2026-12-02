@@ -49,4 +49,4 @@
 ## Minor notes
 
 - **`docs/reviews/M12-review.md` in `c2da376`:** Commit `c2da376` on `origin/release-profile` also included the earlier `release-small` draft of `docs/reviews/M12-review.md`; drop or update it on the branch before merging to avoid carrying stale text or a merge collision with the copy written in `main`.
-- **Comment wording (`Cargo.toml:61`):** `(92 MB -> 64 MB)` is specific to the stripped non-Nix `hpserver` binary; fine as-is, or `(e.g. ~92 MB -> ~64 MB)` if preferred.
+- **Comment wording (`Cargo.toml:61`):** `(92 MB -> 64 MB)` is specific to the stripped non-Nix dev host binary; fine as-is, or `(e.g. ~92 MB -> ~64 MB)` if preferred.

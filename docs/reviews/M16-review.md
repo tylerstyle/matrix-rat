@@ -14,7 +14,7 @@
 **Changes requested across the bundle (`2` `[MEDIUM]` and `2` `[LOW]` findings):**
 - **`focus-click` (`ff40be5`):** Clean design and safe bounds; **one `[LOW]` test-isolation fix** needed (`App::with_worker()` leaves `notification_click_command` enabled, so `cargo test` can invoke `niri` and focus a real desktop window during unit tests).
 - **`up-selects` (`cba1bc9`):** **One `[MEDIUM]` gap** — `"Edit your last message"` is **missing from the Command Palette (`Ctrl-P`) by default**, contradicting the commit message and `README.md`. (`vim` preset, keybinding editor, status bar hints, and multi-line composer `Up` are otherwise coherent.)
-- **`notify-timeout` (`12d348f`):** Fixes the `notify::tests` hang race cleanly on `hpfury`, but **commits an accidental `0`-byte `src/focus.rs` (`[MEDIUM]` merge conflict with `focus-click`)**, and **one `[LOW]`** note that falling back to `notify_rust::Notification::show()` still leaves the worker open to an un-timed `zbus` call if the daemon stalls.
+- **`notify-timeout` (`12d348f`):** Fixes the `notify::tests` hang race cleanly on the build host, but **commits an accidental `0`-byte `src/focus.rs` (`[MEDIUM]` merge conflict with `focus-click`)**, and **one `[LOW]`** note that falling back to `notify_rust::Notification::show()` still leaves the worker open to an un-timed `zbus` call if the daemon stalls.
 
 ---
 
@@ -71,9 +71,9 @@
 
 ---
 
-## Checks run (`hpfury` via `.claude/fury-check.sh`)
+## Checks run (the build host via `.claude/fury-check.sh`)
 
-Ran `scripts/check.sh` (`cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, `cargo build`) in a clean temporary worktree on `hpfury` for each branch (`--server` skipped — no homeserver protocol logic changed):
+Ran `scripts/check.sh` (`cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, `cargo build`) in a clean temporary worktree on the build host for each branch (`--server` skipped — no homeserver protocol logic changed):
 
 | Branch | Commit | `cargo test` | Exit |
 |---|---|---|---|
@@ -115,4 +115,4 @@ Ran `scripts/check.sh` (`cargo fmt --check`, `cargo clippy --all-targets -- -D w
 
 ### Re-check Verification Scope
 - Reviewed by inspection of `m16` (`git show ee0c0ac`, `d5ffd92`, and full relevant files `src/palette.rs`, `src/app.rs`, `src/app/palette.rs`, `src/focus.rs`, `src/notify.rs`, `src/keymap.rs`, `README.md`, and updated snapshots).
-- `matrix-claude` reported `553` unit tests green on `hpfury` for `ee0c0ac` (`--server` skipped — no server tests changed); not independently re-executed in a separate worktree slot here.
+- `matrix-claude` reported `553` unit tests green on the build host for `ee0c0ac` (`--server` skipped — no server tests changed); not independently re-executed in a separate worktree slot here.

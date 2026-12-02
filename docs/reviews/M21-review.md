@@ -1,7 +1,7 @@
 # M21 review — `comforts` (`de387fd`)
 
 - **Branch / Commits:** `comforts` at `de387fd` (`63fa72a` copy code block, `a3b4b1e` `$EDITOR`, `df3254e` link previews, `de387fd` event-stream wake fix; `git diff main...comforts`).
-- **Tests:** 692 unit tests green on `hpfury` (per handover; not re-run locally).
+- **Tests:** 692 unit tests green on the build host (per handover; not re-run locally).
 - **Verdict:** **Approved.** Clean implementation across all three features, thorough unit and UI test coverage, no new crates in `Cargo.lock` (`shlex` 1.3.0 was already present), and strict adherence to URL/draft/message redaction in `Debug` and logs. Three minor `[LOW]` notes below for optional polish.
 
 ---

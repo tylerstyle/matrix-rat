@@ -1,6 +1,6 @@
 # Desktop Notification Icons Handover (branch `agy/notify-icon`)
 
-- **Worktree:** `/home/tylerstyle/git/matrix-rat/.claude/worktrees/agy-palette`
+- **Worktree:** `.claude/worktrees/agy-palette`
 - **Branched from:** `f61e666` (`main`)
 - **Implementation commit:** `4d283f0`
 

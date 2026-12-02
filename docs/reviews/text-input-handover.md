@@ -1,6 +1,6 @@
 # One-Line Text Inputs Handover (branch `agy/text-input`)
 
-- **Worktree:** `/home/tylerstyle/git/matrix-rat/.claude/worktrees/agy-palette`
+- **Worktree:** `.claude/worktrees/agy-palette`
 - **Branched from:** `ab934cc` (`main`, `v0.1.0`)
 - **Implementation commit:** `dce0ef0`
 
@@ -71,7 +71,7 @@ Confirmed `src/keymap.rs` / `src/app/keybinds.rs` keybindings editor has no text
 ## Verification
 
 ### Automated Gate (`./scripts/check.sh`)
-Ran `./scripts/check.sh` in `/home/tylerstyle/git/matrix-rat/.claude/worktrees/agy-palette` after the final code edit (exit code `0`):
+Ran `./scripts/check.sh` in `.claude/worktrees/agy-palette` after the final code edit (exit code `0`):
 - `cargo fmt --check` — passed
 - `cargo clippy --all-targets -- -D warnings` — passed
 - `cargo test` — `440 passed; 0 failed; 18 ignored; 0 measured; 0 filtered out`

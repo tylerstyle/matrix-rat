@@ -160,12 +160,12 @@ themes/ contrib/ assets/ docs/ scripts/ clippy.toml deny.toml: stay where they a
   `cargo metadata --no-deps --format-version 1` and `jq` for the package `matrix-rat`.
   `cargo build --release --locked` and `target/release/matrix-rat` stay.
 - **`.claude/fury-check.sh`** (not in git; the lead session's script, changed in step 2 by
-  it or with its OK). The build folders on hpfury are shared between checkouts, so it makes
+  it or with its OK). The build folders on the build host are shared between checkouts, so it makes
   the sources newer before building: `find src Cargo.toml build.rs -type f -exec touch {} +`
   (`fury-check.sh:78`); and it brings changed snapshots back from `src/` only (`:87-88`).
   After the move both would miss the engine: a checkout with older engine files could run
   another checkout's build of the engine without a word, and new `.snap.new` files would
-  stay on hpfury. Step 2 makes it touch `src`, `engine` and `web` (those present) and
+  stay on the build host. Step 2 makes it touch `src`, `engine` and `web` (those present) and
   `Cargo.toml`, bring snapshots back from `src/`, `engine/src/` and `web/src/`, and leave
   `/web/dist` out of the copy, so step 10 needs nothing more there.
 - **`scripts/check.sh`**, as it stands after step 10:
@@ -757,7 +757,7 @@ stall a phone).
   site on this account.** matrix-rat is the only one today (checked 2026-11-28). A domain
   of its own can come later (still GitHub Pages from this repository).
 - **Previews before 1.2.0** (decided by the user, 2026-11-28), for the phone tests: built
-  on hpfury with `web/publish-preview.sh` (the test build's `publish-pages.sh`), pushed to
+  on the build host with `web/publish-preview.sh` (the test build's `publish-pages.sh`), pushed to
   `gh-pages` by hand to the same address, each with the user's OK, after steps 11, 15 and
   20. The script builds, runs the workflow's checks and commits, and prints the push (with
   the same fetch and lease as the workflow), as the test build's does. The first preview
@@ -814,7 +814,7 @@ stall a phone).
   12 checks what exists after step 11: password login, the room list, opening a room,
   sending and receiving with a desktop's keys, scrolling, a resize, logout and the stores
   deleted. Steps 14, 15 and 16 each add their own cases (the key bar; the text field and
-  Send; a file picked and one saved). Run by hand on hpfury before the review of each web
+  Send; a file picked and one saved). Run by hand on the build host before the review of each web
   step and before the release. Not in CI for 1.2: it needs a homeserver and a browser on the
   runner, CI runs only at a release (nothing is pushed before), and browser timing makes
   such tests flaky. To be looked at again after 1.2.

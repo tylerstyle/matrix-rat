@@ -89,7 +89,7 @@ There are however **four `[HIGH]` issues** (plus several `[MEDIUM]` and `[LOW]` 
 
 ## Verification
 
-- Ran `./scripts/check.sh` on `/home/tylerstyle/git/matrix-rat` (clean `HEAD` `ae95afe`):
+- Ran `./scripts/check.sh` on `<repo>` (clean `HEAD` `ae95afe`):
   - `cargo fmt --check`: passed
   - `cargo clippy --all-targets -- -D warnings`: passed
   - `cargo test`: `292 passed; 0 failed; 14 ignored; 0 measured; 0 filtered out; finished in 4.85s` (all 3 tests in `app::search::tests` and `ui::tests::find_bar` passed; 14 server-backed integration tests are `#[ignore]` offline)

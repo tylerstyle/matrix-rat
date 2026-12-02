@@ -5,7 +5,7 @@ Reviewed `HEAD` (`ff2f292ba1b4d18bbf633a26a929e2c48984e857`) on branch `sync-sta
 - [`src/matrix/manage.rs`](../../src/matrix/manage.rs) (+100 / -12)
 - [`src/matrix/mod.rs`](../../src/matrix/mod.rs) (+32 / -6)
 
-Review only — no builds or tests were run (`hpfury` reported 842 unit tests green).
+Review only — no builds or tests were run (the build host reported 842 unit tests green).
 
 ---
 
@@ -87,7 +87,7 @@ Today [`LeftRooms::hides`](../../src/matrix/mod.rs#L2151-L2154) only filters `su
 
 ## Re-check (`7a35244..f8c0279`)
 
-Reviewed `34cc0d0..HEAD` (`f8c0279`) on branch `sync-stall` (`7a35244`, `405848d`, `c1706ea`, `5e5e181`, `2d31f71`, and `f8c0279` merging `main` `41d097e`). No builds or tests were run (`hpfury` reported 926 unit tests green; server loops running).
+Reviewed `34cc0d0..HEAD` (`f8c0279`) on branch `sync-stall` (`7a35244`, `405848d`, `c1706ea`, `5e5e181`, `2d31f71`, and `f8c0279` merging `main` `41d097e`). No builds or tests were run (the build host reported 926 unit tests green; server loops running).
 
 ### Verdict
 
@@ -134,7 +134,7 @@ Reviewed `34cc0d0..HEAD` (`f8c0279`) on branch `sync-stall` (`7a35244`, `405848d
 
 ## Re-check 2 (`3dc39d3..b880862`)
 
-Reviewed `cd6155e..HEAD` (`b880862`) on branch `sync-stall` (`.claude/worktrees/sync-stall`): six commits (`3dc39d3`, `ac875b4`, `77f316b`, `2bf24f8`, `3d12e4f`, `9d109a2`) plus `b880862` merging `main` (`9501b88`, adding only the `test-keyring` changes with zero diff to `left.rs`, `manage.rs`, `mod.rs`, `rooms.rs`, or `spaces.rs`). No builds were run (`hpfury` reported 938 unit tests green and server suite 43/43).
+Reviewed `cd6155e..HEAD` (`b880862`) on branch `sync-stall` (`.claude/worktrees/sync-stall`): six commits (`3dc39d3`, `ac875b4`, `77f316b`, `2bf24f8`, `3d12e4f`, `9d109a2`) plus `b880862` merging `main` (`9501b88`, adding only the `test-keyring` changes with zero diff to `left.rs`, `manage.rs`, `mod.rs`, `rooms.rs`, or `spaces.rs`). No builds were run (the build host reported 938 unit tests green and server suite 43/43).
 
 ### Verdict
 

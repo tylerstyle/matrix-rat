@@ -79,7 +79,7 @@ The diagnosis in the commit message and `send_queued` doc comment is exact:
 
 ## Checks Run
 
-All verification commands ran remotely on `hpfury` against commit `e797e65` (`agent-a70b28a9f609e6723` worktree) and the local `matrix-continuwuity` dev homeserver via `.claude/fury-check.sh`:
+All verification commands ran remotely on the build host against commit `e797e65` (`agent-a70b28a9f609e6723` worktree) and the local `matrix-continuwuity` dev homeserver via `.claude/fury-check.sh`:
 
 1. **Full check + unit + server suite (`fury-check.sh --server`, Run 1):**
    - `cargo fmt --check`: **ok**

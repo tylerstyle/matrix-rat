@@ -2,7 +2,7 @@
 
 **Reviewer:** Antigravity (`matrix-agy`)  
 **Commit under review:** `49595e7` (`Theme hot reload and templates for theme generators`)  
-**Scope:** [src/watch.rs](file:///home/tylerstyle/git/matrix-rat/src/watch.rs), [src/main.rs](file:///home/tylerstyle/git/matrix-rat/src/main.rs), [src/theme.rs](file:///home/tylerstyle/git/matrix-rat/src/theme.rs), [src/app.rs](file:///home/tylerstyle/git/matrix-rat/src/app.rs), [src/lock.rs](file:///home/tylerstyle/git/matrix-rat/src/lock.rs), [contrib/themes/README.md](file:///home/tylerstyle/git/matrix-rat/contrib/themes/README.md), [contrib/themes/noctalia.toml](file:///home/tylerstyle/git/matrix-rat/contrib/themes/noctalia.toml), [contrib/themes/wallust.toml](file:///home/tylerstyle/git/matrix-rat/contrib/themes/wallust.toml), [contrib/themes/pywal.toml](file:///home/tylerstyle/git/matrix-rat/contrib/themes/pywal.toml), [README.md](file:///home/tylerstyle/git/matrix-rat/README.md)
+**Scope:** [src/watch.rs](../../src/watch.rs), [src/main.rs](../../src/main.rs), [src/theme.rs](../../src/theme.rs), [src/app.rs](../../src/app.rs), [src/lock.rs](../../src/lock.rs), [contrib/themes/README.md](../../contrib/themes/README.md), [contrib/themes/noctalia.toml](../../contrib/themes/noctalia.toml), [contrib/themes/wallust.toml](../../contrib/themes/wallust.toml), [contrib/themes/pywal.toml](../../contrib/themes/pywal.toml), [README.md](../../README.md)
 
 ---
 
@@ -16,7 +16,7 @@
 ## Findings (Ordered by Severity)
 
 ### 1. [HIGH] `ThemeWatch::changed()` is not cancel-safe inside `tokio::select!`, dropping theme reloads and `SIGUSR1` signals
-**Location:** [src/watch.rs](file:///home/tylerstyle/git/matrix-rat/src/watch.rs#L69-L85), [src/app.rs](file:///home/tylerstyle/git/matrix-rat/src/app.rs#L1728-L1745)
+**Location:** [src/watch.rs](../../src/watch.rs#L69-L85), [src/app.rs](../../src/app.rs#L1728-L1745)
 
 **Problem:**
 `ThemeWatch::changed(&mut self)` is polled directly as a branch in the main `tokio::select!` loop in `app::run`:
@@ -31,7 +31,7 @@ pub async fn changed(&mut self) {
 ```
 When a notification arrives on `self.changes` (for instance, a single `()` from `SIGUSR1` via `matrix-rat --reload-theme`, or an atomic file rename), `self.changes.recv().await` **consumes** the item and then awaits `tokio::time::sleep(SETTLE)` (`120ms`).
 
-However, in `app::run` ([src/app.rs](file:///home/tylerstyle/git/matrix-rat/src/app.rs#L1728-L1745)), `tokio::select!` simultaneously polls:
+However, in `app::run` ([src/app.rs](../../src/app.rs#L1728-L1745)), `tokio::select!` simultaneously polls:
 - `tick.tick()` (every `250ms`),
 - `events.next()` (every mouse move or key press), and
 - `matrix_events.recv()` (every sync event).
@@ -68,16 +68,16 @@ impl ThemeWatch {
 ---
 
 ### 2. [HIGH] `signal_running_instances` can terminate an unrelated process on PID reuse or delete a live instance's PID file
-**Location:** [src/watch.rs](file:///home/tylerstyle/git/matrix-rat/src/watch.rs#L96-L125), [src/lock.rs](file:///home/tylerstyle/git/matrix-rat/src/lock.rs#L18-L55)
+**Location:** [src/watch.rs](../../src/watch.rs#L96-L125), [src/lock.rs](../../src/lock.rs#L18-L55)
 
 **Problem:**
 1. **PID reuse kills unrelated processes:** On Linux/Unix, the default disposition of `SIGUSR1` is **process termination (`Term`)**. If `matrix-rat` crashes (`SIGKILL`, OOM, power loss) and leaves behind `$XDG_RUNTIME_DIR/matrix-rat/default.pid`, and the OS later recycles that PID for another process owned by the same user (shell, editor, browser, compositor), running `matrix-rat --reload-theme` executes `kill -USR1 <pid>`, **terminating that unrelated process**. Furthermore, because `kill` exits with `0`, `default.pid` is not removed and every subsequent theme hook will signal that PID again.
-2. **Deleting a live PID file on non-`ESRCH` failure:** In [src/watch.rs](file:///home/tylerstyle/git/matrix-rat/src/watch.rs#L119-L122), if `Command::new("kill")` fails for any reason other than a dead process (e.g., minimal `PATH` in a service/hook environment), it unconditionally deletes `&path`.
+2. **Deleting a live PID file on non-`ESRCH` failure:** In [src/watch.rs](../../src/watch.rs#L119-L122), if `Command::new("kill")` fails for any reason other than a dead process (e.g., minimal `PATH` in a service/hook environment), it unconditionally deletes `&path`.
 
 **Suggested Change:**
-Use the same OS-managed `flock` (`File::try_lock()`) on the `.pid` file itself in [src/lock.rs](file:///home/tylerstyle/git/matrix-rat/src/lock.rs):
-1. In `ProfileLock::acquire` ([src/lock.rs](file:///home/tylerstyle/git/matrix-rat/src/lock.rs#L39-L48)): open `pid_file` with `OpenOptions::new().create(true).truncate(false).write(true)`, call `pid.try_lock()` (which the kernel automatically releases even on `SIGKILL`), truncate & write `std::process::id()`, and keep `_pid: File` inside `ProfileLock`.
-2. In `signal_running_instances` ([src/watch.rs](file:///home/tylerstyle/git/matrix-rat/src/watch.rs#L101-L123)):
+Use the same OS-managed `flock` (`File::try_lock()`) on the `.pid` file itself in [src/lock.rs](../../src/lock.rs):
+1. In `ProfileLock::acquire` ([src/lock.rs](../../src/lock.rs#L39-L48)): open `pid_file` with `OpenOptions::new().create(true).truncate(false).write(true)`, call `pid.try_lock()` (which the kernel automatically releases even on `SIGKILL`), truncate & write `std::process::id()`, and keep `_pid: File` inside `ProfileLock`.
+2. In `signal_running_instances` ([src/watch.rs](../../src/watch.rs#L101-L123)):
    - Open `path` for writing and call `file.try_lock()`.
    - If `file.try_lock()` succeeds (`Ok(())`), no `matrix-rat` instance holds the lock—the `.pid` file is guaranteed stale. Remove `&path` and `continue` **without** signalling `pid`.
    - Only when `file.try_lock()` returns `Err(TryLockError::WouldBlock)` is a live `matrix-rat` instance holding that file open. On Linux, you can additionally check `std::fs::read_to_string(format!("/proc/{pid}/comm")).is_ok_and(|c| c.trim() == "matrix-rat")` when `/proc` exists, then send `kill -USR1`, and **never** delete `&path` in that branch.
@@ -85,22 +85,22 @@ Use the same OS-managed `flock` (`File::try_lock()`) on the `.pid` file itself i
 ---
 
 ### 3. [MEDIUM] `contrib/themes/noctalia.toml` hard-codes `name = "noctalia"`, breaking `F3` (`CycleTheme`) for `matugen` and custom filename stems
-**Location:** [contrib/themes/noctalia.toml](file:///home/tylerstyle/git/matrix-rat/contrib/themes/noctalia.toml#L3), [src/theme.rs](file:///home/tylerstyle/git/matrix-rat/src/theme.rs#L31-L36), [src/theme.rs](file:///home/tylerstyle/git/matrix-rat/src/theme.rs#L355-L357), [src/app.rs](file:///home/tylerstyle/git/matrix-rat/src/app.rs#L821-L829)
+**Location:** [contrib/themes/noctalia.toml](../../contrib/themes/noctalia.toml#L3), [src/theme.rs](../../src/theme.rs#L31-L36), [src/theme.rs](../../src/theme.rs#L355-L357), [src/app.rs](../../src/app.rs#L821-L829)
 
 **Problem:**
 `theme::TEMPLATES` shares `contrib/themes/noctalia.toml` for both `"noctalia"` and `"matugen"`. Because `contrib/themes/noctalia.toml` has `name = "noctalia"` on line 3:
-1. When a `matugen` user follows [contrib/themes/README.md](file:///home/tylerstyle/git/matrix-rat/contrib/themes/README.md#L50-L65) and writes `~/.config/matrix-rat/themes/matugen.toml` with `theme = "matugen"`, `Theme::available()` lists the filename stem `"matugen"`, while `Theme::load("matugen")` parses the file and sets `app.theme.name = "noctalia"`.
-2. When the user presses `F3` (`Action::CycleTheme` at [src/app.rs](file:///home/tylerstyle/git/matrix-rat/src/app.rs#L821-L829)), it searches `self.theme_names` for `self.theme.name` (`"noctalia"`), fails to find it because the file is named `matugen.toml`, and resets to index `0` (`"rat-dark"`) every time.
+1. When a `matugen` user follows [contrib/themes/README.md](../../contrib/themes/README.md#L50-L65) and writes `~/.config/matrix-rat/themes/matugen.toml` with `theme = "matugen"`, `Theme::available()` lists the filename stem `"matugen"`, while `Theme::load("matugen")` parses the file and sets `app.theme.name = "noctalia"`.
+2. When the user presses `F3` (`Action::CycleTheme` at [src/app.rs](../../src/app.rs#L821-L829)), it searches `self.theme_names` for `self.theme.name` (`"noctalia"`), fails to find it because the file is named `matugen.toml`, and resets to index `0` (`"rat-dark"`) every time.
 3. Also, `Action::CycleTheme` does not refresh `self.theme_names = Theme::available(&self.themes_dir)` before cycling, and matches `self.theme.name` rather than `self.wanted_theme`.
 
 **Suggested Change:**
-1. Remove `name = "..."` from [contrib/themes/noctalia.toml](file:///home/tylerstyle/git/matrix-rat/contrib/themes/noctalia.toml#L3), [contrib/themes/wallust.toml](file:///home/tylerstyle/git/matrix-rat/contrib/themes/wallust.toml#L2), and [contrib/themes/pywal.toml](file:///home/tylerstyle/git/matrix-rat/contrib/themes/pywal.toml#L2) so `Theme::from_file` automatically uses `fallback_name` (the `.toml` filename stem: `"noctalia"`, `"matugen"`, `"wallust"`, `"pywal"`).
-2. In `Action::CycleTheme` ([src/app.rs](file:///home/tylerstyle/git/matrix-rat/src/app.rs#L821-L829)), refresh `self.theme_names = Theme::available(&self.themes_dir)` and look up `self.wanted_theme` (falling back to `self.theme.name`).
+1. Remove `name = "..."` from [contrib/themes/noctalia.toml](../../contrib/themes/noctalia.toml#L3), [contrib/themes/wallust.toml](../../contrib/themes/wallust.toml#L2), and [contrib/themes/pywal.toml](../../contrib/themes/pywal.toml#L2) so `Theme::from_file` automatically uses `fallback_name` (the `.toml` filename stem: `"noctalia"`, `"matugen"`, `"wallust"`, `"pywal"`).
+2. In `Action::CycleTheme` ([src/app.rs](../../src/app.rs#L821-L829)), refresh `self.theme_names = Theme::available(&self.themes_dir)` and look up `self.wanted_theme` (falling back to `self.theme.name`).
 
 ---
 
 ### 4. [MEDIUM] Editing `config.toml` triggers `ThemeWatch` without re-reading `config.toml`, and `reload_theme()` toasts errors when `wanted_theme` is not yet generated
-**Location:** [src/watch.rs](file:///home/tylerstyle/git/matrix-rat/src/watch.rs#L46), [src/app.rs](file:///home/tylerstyle/git/matrix-rat/src/app.rs#L289-L320)
+**Location:** [src/watch.rs](../../src/watch.rs#L46), [src/app.rs](../../src/app.rs#L289-L320)
 
 **Problem:**
 1. `ThemeWatch` watches `paths.config_dir` (`~/.config/matrix-rat`) in addition to `paths.themes_dir()`. However, when the user edits `~/.config/matrix-rat/config.toml` to set `theme = "noctalia"` while `matrix-rat` is running, `App::reload_theme()` only reloads `self.wanted_theme` and never checks whether `config.toml`'s `theme` changed.
@@ -113,10 +113,10 @@ Use the same OS-managed `flock` (`File::try_lock()`) on the `.pid` file itself i
 ---
 
 ### 5. [LOW] `pywal` symlink setup in `contrib/themes/README.md` is not seen by `inotify` on `themes/` without a reload hook or target watch
-**Location:** [contrib/themes/README.md](file:///home/tylerstyle/git/matrix-rat/contrib/themes/README.md#L82-L90), [src/watch.rs](file:///home/tylerstyle/git/matrix-rat/src/watch.rs#L45-L51)
+**Location:** [contrib/themes/README.md](../../contrib/themes/README.md#L82-L90), [src/watch.rs](../../src/watch.rs#L45-L51)
 
 **Problem:**
-[contrib/themes/README.md](file:///home/tylerstyle/git/matrix-rat/contrib/themes/README.md#L84-L87) instructs `pywal` users to symlink `~/.cache/wal/matrix-rat.toml` into `~/.config/matrix-rat/themes/pywal.toml`:
+[contrib/themes/README.md](../../contrib/themes/README.md#L84-L87) instructs `pywal` users to symlink `~/.cache/wal/matrix-rat.toml` into `~/.config/matrix-rat/themes/pywal.toml`:
 ```sh
 matrix-rat --print-template pywal > ~/.config/wal/templates/matrix-rat.toml
 ln -sf ~/.cache/wal/matrix-rat.toml ~/.config/matrix-rat/themes/pywal.toml
@@ -124,13 +124,13 @@ ln -sf ~/.cache/wal/matrix-rat.toml ~/.config/matrix-rat/themes/pywal.toml
 Because `ThemeWatch` watches `~/.config/matrix-rat/themes` non-recursively via `inotify`, writes by `wal` to the symlink target inside `~/.cache/wal/` do not generate `inotify` events on `~/.config/matrix-rat/themes`.
 
 **Suggested Change:**
-1. In [contrib/themes/README.md](file:///home/tylerstyle/git/matrix-rat/contrib/themes/README.md#L82-L90), mention passing `-o "matrix-rat --reload-theme"` to `wal` (just like `post_hook` for Noctalia and matugen).
+1. In [contrib/themes/README.md](../../contrib/themes/README.md#L82-L90), mention passing `-o "matrix-rat --reload-theme"` to `wal` (just like `post_hook` for Noctalia and matugen).
 2. Optionally, in `ThemeWatch::start`, also watch the canonical parent directory of any symlinked `.toml` file found in `paths.themes_dir()`.
 
 ---
 
 ### 6. [LOW] `contrib/themes/noctalia.toml` includes `on_surface_variant` (`muted`) in `[users].colors`
-**Location:** [contrib/themes/noctalia.toml](file:///home/tylerstyle/git/matrix-rat/contrib/themes/noctalia.toml#L18-L26)
+**Location:** [contrib/themes/noctalia.toml](../../contrib/themes/noctalia.toml#L18-L26)
 
 **Problem:**
 `[users].colors` in `contrib/themes/noctalia.toml` includes `"{{colors.on_surface_variant.default.hex}}"`, which is the exact same token as `palette.muted` (line 10). Senders who hash to that slot have their display names rendered in the dimmed/muted colour used for timestamps and metadata.

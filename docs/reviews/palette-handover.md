@@ -1,6 +1,6 @@
 # Command Palette Handover (branch `agy/command-palette`)
 
-- **Worktree:** `/home/tylerstyle/git/matrix-rat/.claude/worktrees/agy-palette`
+- **Worktree:** `.claude/worktrees/agy-palette`
 - **Branched from:** `3a84490` (`main`); **merged `main` at:** `6a626b8`
 
 ## What Was Built

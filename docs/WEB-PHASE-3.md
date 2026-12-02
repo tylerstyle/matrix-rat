@@ -572,7 +572,7 @@ server and does the release. All steps are approved once this document is merged
 
 **Testing places.** The local server on the test machine serves the build of the step being
 tried, never `github.io`. The OnePlus opens `http://localhost:8170` over adb. The iPhone and
-iPad open `https://hpfury.local:8443/matrix-rat/` on the local network, with the homeserver
+iPad open `https://<lan-host>:8443/matrix-rat/` on the local network, with the homeserver
 on the same origin; its certificate is from our own authority, restricted to that name and
 the machine's address, whose key was destroyed after issuing, and the port opens with the
 user's next system update on that machine. What only real Safari can prove happens there:

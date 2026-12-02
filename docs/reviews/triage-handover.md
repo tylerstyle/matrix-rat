@@ -1,6 +1,6 @@
 # Triage (branch `agy/triage`)
 
-- **Worktree:** `/home/tylerstyle/git/matrix-rat/.claude/worktrees/agy-triage`
+- **Worktree:** `.claude/worktrees/agy-triage`
 - **Branch:** `agy/triage`
 - **Base (`main`):** `0d5d437`
 
