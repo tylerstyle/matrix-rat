@@ -61,7 +61,7 @@ rustPlatform.buildRustPackage {
 
   meta = {
     description = "A mouse-friendly, themeable Matrix client for the terminal";
-    homepage = "https://github.com/tylerstyle/matrix-rat";
+    homepage = "https://tergelius.de/matrix-rat/";
     license = lib.licenses.asl20;
     mainProgram = "matrix-rat";
     platforms = lib.platforms.linux;

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Publish checks for the built browser app (shared by pages.yml and publish-preview.sh).
+"""Publish checks for the built browser app (used by .forgejo/workflows/release.yml).
 
 Verifies:
 - Exact file inventory: all required files (including `sw.js`) and hashed build outputs
@@ -71,7 +71,8 @@ ICON_FILES = (
     "icons/badge-96.png",
 )
 
-# Deployment metadata files added alongside the built app on GitHub Pages.
+# Metadata files that may sit beside the built app (SHA256SUMS in the release archive;
+# .nojekyll from the GitHub Pages builds up to 1.3).
 OPTIONAL_EXACT = frozenset({".nojekyll", "SHA256SUMS"})
 
 # Git control files that could alter how `git add` stores files (eol/encoding/submodules/LFS).
@@ -191,10 +192,7 @@ def collect_files(dist_dir: Path) -> tuple[list[str], list[str]]:
 
 
 def write_sums(dist_dir: Path) -> None:
-    """Creates `.nojekyll` (if absent) and writes `SHA256SUMS` covering every served file."""
-    nojekyll = dist_dir / ".nojekyll"
-    if not nojekyll.exists():
-        nojekyll.write_bytes(b"")
+    """Writes `SHA256SUMS` covering every served file."""
     files, errors = collect_files(dist_dir)
     if errors:
         raise ValueError("; ".join(errors))
@@ -412,9 +410,8 @@ def check_dist(
             errors.append(f"missing required file: {req}")
 
     if require_sums:
-        for req in (".nojekyll", "SHA256SUMS"):
-            if req not in file_set:
-                errors.append(f"missing required publish file: {req}")
+        if "SHA256SUMS" not in file_set:
+            errors.append("missing required publish file: SHA256SUMS")
 
     matched_hashed: dict[str, list[str]] = {k: [] for k in HASHED_PATTERNS}
     for rel in files:
@@ -671,12 +668,22 @@ def check_dist(
         if len(cleaned) >= 4:
             dynamic_forbidden.append((cleaned.encode("utf-8"), f"--forbid-path[{idx}]"))
 
+    # A static prefix ends in "/"; a short dynamic path ($HOME, --forbid-path with at most two
+    # segments) counts only where no further file-name character follows it: root's HOME
+    # /root must not match a crate's src/olm/session/root_key.rs, but /root/.cargo/... and a
+    # bare /root still do. A deeper path (the workspace) is unlikely to occur by chance and
+    # stays a plain substring, so a bare one packed against the next string still counts.
+    def pattern(needle: bytes) -> re.Pattern[bytes]:
+        short = not needle.endswith(b"/") and needle.count(b"/") <= 2
+        return re.compile(re.escape(needle) + (rb"(?![A-Za-z0-9._~+-])" if short else rb""))
+
+    patterns = [(pattern(needle), label) for needle, label in dynamic_forbidden]
     for rel in files:
         if rel == "SHA256SUMS":
             continue
         data = (dist_dir / rel).read_bytes()
-        for needle, label in dynamic_forbidden:
-            if needle in data:
+        for pattern, label in patterns:
+            if pattern.search(data):
                 errors.append(f"leaked local path ({label}) in {rel}")
 
     # 7. SHA256SUMS verification.
@@ -756,12 +763,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--write-sums",
         action="store_true",
-        help="create .nojekyll and SHA256SUMS before verifying",
+        help="write SHA256SUMS before verifying",
     )
     parser.add_argument(
         "--require-sums",
         action="store_true",
-        help="fail if .nojekyll or SHA256SUMS is missing",
+        help="fail if SHA256SUMS is missing",
     )
     args = parser.parse_args(argv)
 
