@@ -11,16 +11,18 @@
 //! its service worker (`sw.js`), which keeps the build's files for a start without the
 //! network, and the bar offers a new build when one waits (`service_worker`).
 //!
-//! What is pure is built and tested natively too (`cargo test --workspace`): the native
-//! text field rules ([`field`]), the file rules ([`files`]), the key bar and its Ctrl/Alt
-//! latch ([`keybar`]), the keys ([`keys`]), browser notifications ([`notify`]), the page's
-//! words ([`page`]), the cell under the pointer ([`pointer`]), the storage over a map
-//! ([`storage`]), the update prompt's state ([`update`]) and the visual viewport geometry
-//! ([`viewport`]). What touches the page is wasm32's only.
+//! What is pure is built and tested natively too (`cargo test --workspace`): the sound's
+//! rules ([`audio`]), the native text field rules ([`field`]), the file rules
+//! ([`files`]), the key bar and its Ctrl/Alt latch ([`keybar`]), the keys ([`keys`]),
+//! browser notifications ([`notify`]), the page's words ([`page`]), the cell under the
+//! pointer ([`pointer`]), the storage over a map ([`storage`]), the update prompt's state
+//! ([`update`]) and the visual viewport geometry ([`viewport`]). What touches the page is
+//! wasm32's only.
 //!
 //! The page runs live sessions (or `?demo`) with keyboard, mouse, touch, paste, files,
-//! half-block pictures, the service worker, visual viewport sizing, the HTML key bar, and
-//! the native text field + Send button.
+//! half-block pictures, voice and audio messages played in its own `<audio>` element
+//! (`audio_dom`), the service worker, visual viewport sizing, the HTML key bar, and the
+//! native text field + Send button.
 
 // A `RefCell` borrow held across an `.await` would be a panic at the next event (§2).
 #![deny(clippy::await_holding_refcell_ref)]
@@ -28,6 +30,7 @@
 #![warn(clippy::wildcard_enum_match_arm)]
 #![cfg_attr(test, allow(clippy::wildcard_enum_match_arm))]
 
+pub mod audio;
 pub mod avatars;
 pub mod bitmaps;
 pub mod field;
@@ -42,6 +45,8 @@ pub mod storage;
 pub mod update;
 pub mod viewport;
 
+#[cfg(target_family = "wasm")]
+mod audio_dom;
 #[cfg(target_family = "wasm")]
 mod avatars_dom;
 #[cfg(all(target_family = "wasm", feature = "bench-pictures"))]

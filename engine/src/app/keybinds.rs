@@ -167,7 +167,9 @@ impl App {
         editor.rebuild_rows(&self.keymap);
         editor.stage = EditorStage::Browse;
         let label = format_label(code, mods);
-        let desc = keymap::action_spec(target).map_or("action", |s| s.description);
+        let desc = keymap::action_spec(target).map_or("action", |s| {
+            crate::platform::action_description(self.platform, target, s.description)
+        });
         editor.feedback = Some((format!("Bound {label} to {desc}"), false));
 
         let mut touched = Vec::new();

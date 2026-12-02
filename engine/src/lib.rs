@@ -111,8 +111,13 @@ mod watch;
 /// escape codes) stays the crate's.
 pub mod engine {
     pub use crate::app::{
-        App, AudioView, EnterHint, OsRequest, PlaybackBar, ReadyNotices, TextFocus, TextKind,
-        UpdateBanner,
+        App, EnterHint, OsRequest, ReadyNotices, TextFocus, TextKind, UpdateBanner,
+    };
+    // The browser's page plays sounds itself: what it is asked (`OsRequest::PlayAudio`,
+    // `OsRequest::AudioControl`), what it can play, and what it answers (`App::on_audio`).
+    pub use crate::audio::{
+        Control as AudioControl, End as AudioEnd, Format as AudioFormat, Formats as AudioFormats,
+        PlayerEvent, PlayerUpdate, Reported as AudioReported, SEEK_SECONDS,
     };
     pub use crate::composer::floor_grapheme;
     pub use crate::config::Config;

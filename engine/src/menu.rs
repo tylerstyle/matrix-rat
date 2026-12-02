@@ -414,6 +414,9 @@ pub struct MessageFacts {
     pub notes: crate::palette::NoteCaps,
     /// The message can be saved for later (it has an address of its own).
     pub can_keep: bool,
+    /// The app runs in a browser: it has no system player to hand a sound to (opening
+    /// a file downloads it, as "Download original" does).
+    pub browser: bool,
 }
 
 /// The entries for a message. Empty for lines that are not messages.
@@ -544,14 +547,24 @@ pub fn message_items(message: &Message, facts: MessageFacts, keys: &Keymap) -> V
     if !deleted {
         let open = if let Some(file) = &message.file {
             let label = match file.kind {
-                crate::model::MediaKind::Audio | crate::model::MediaKind::Voice if in_app => {
-                    "Play in system player"
+                // The browser's only other way to a sound is "Download original".
+                crate::model::MediaKind::Audio | crate::model::MediaKind::Voice
+                    if in_app && facts.browser =>
+                {
+                    None
                 }
-                crate::model::MediaKind::Audio | crate::model::MediaKind::Voice => "Play audio",
-                crate::model::MediaKind::Video => "Play video",
-                crate::model::MediaKind::File | crate::model::MediaKind::Picture => "Open file",
+                crate::model::MediaKind::Audio | crate::model::MediaKind::Voice if in_app => {
+                    Some("Play in system player")
+                }
+                crate::model::MediaKind::Audio | crate::model::MediaKind::Voice => {
+                    Some("Play audio")
+                }
+                crate::model::MediaKind::Video => Some("Play video"),
+                crate::model::MediaKind::File | crate::model::MediaKind::Picture => {
+                    Some("Open file")
+                }
             };
-            Some((label, false))
+            label.map(|label| (label, false))
         } else if message.image.is_some() {
             Some(("View picture", true))
         } else if has_link() {
@@ -979,6 +992,7 @@ mod tests {
             translate_again: false,
         },
         can_keep: false,
+        browser: false,
     };
 
     #[test]
@@ -1293,6 +1307,29 @@ mod tests {
         let voice_labels = labels(&voice_items);
         assert!(voice_labels.contains(&"Play audio"));
         assert!(voice_labels.contains(&"Download original"));
+        // Played in here: the system's player is the other way, but not in the browser,
+        // where opening it would only download it again.
+        let plays = MessageFacts {
+            audio: crate::palette::AudioCaps {
+                can_play: true,
+                ..crate::palette::AudioCaps::NONE
+            },
+            ..CONNECTED
+        };
+        let in_app = message_items(&voice, plays, &keys());
+        assert!(labels(&in_app).contains(&"Play in system player"));
+        let in_browser = message_items(
+            &voice,
+            MessageFacts {
+                browser: true,
+                ..plays
+            },
+            &keys(),
+        );
+        let browser_labels = labels(&in_browser);
+        assert!(browser_labels.contains(&"Play audio"), "{browser_labels:?}");
+        assert!(!browser_labels.contains(&"Play in system player"));
+        assert!(browser_labels.contains(&"Download original"));
 
         let mut video = text(false);
         video.file = Some(Attachment {

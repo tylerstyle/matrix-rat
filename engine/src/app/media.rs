@@ -99,10 +99,14 @@ impl App {
         if self.selectable(index) {
             self.timeline.selected = Some(index);
         }
+        // Voice and audio play in the browser too; a video not yet.
         if self.platform.is_browser()
-            && self.messages().get(index).is_some_and(Message::is_playable)
+            && self
+                .messages()
+                .get(index)
+                .is_some_and(|m| m.is_playable() && !m.is_sound())
         {
-            self.show_toast("Playing comes in a later version; use Download original");
+            self.show_toast("Playing videos comes in a later version; use Download original");
             return;
         }
         let sound = self.messages().get(index).is_some_and(|m| m.is_sound());

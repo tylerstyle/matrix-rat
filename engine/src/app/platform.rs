@@ -181,6 +181,10 @@ fn rich_app(platform: Platform) -> App {
     );
 
     app.set_platform(platform);
+    if platform.is_browser() {
+        // As the web shell does at its start: its page plays every kind.
+        app.set_audio_formats(audio::Formats::ALL);
+    }
     app
 }
 
@@ -953,7 +957,7 @@ fn keys_popup_greys_export_and_import_with_reason_in_browser() {
 
 #[test]
 fn browser_hides_note_and_voice_play_targets_and_shows_play_media_note() {
-    // --- PlayMedia stays drawn; tapping it shows the browser note ---
+    // --- PlayMedia stays drawn; tapping a voice message's plays it in the page ---
     let mut web = rich_app(Platform::Browser);
     web.set_focus(Pane::Timeline);
     web.timeline.selected = Some(0);
@@ -963,10 +967,30 @@ fn browser_hides_note_and_voice_play_targets_and_shows_play_media_note() {
         .hits
         .rect_of(HitId::PlayMedia(0))
         .expect("PlayMedia badge stays in Browser");
+    web.take_os_requests();
     click(&mut web, play_rect.x, play_rect.y);
+    assert!(web.toast.is_none(), "{:?}", web.toast);
+    assert!(
+        web.take_os_requests()
+            .contains(&OsRequest::UnlockAudio { voice: true })
+    );
+    assert!(web.audio_caps().active);
+    // A video does not play there yet.
+    let mut video = picture_message("vid");
+    let key = "mxc://example.org/vid-clip".to_owned();
+    video.file = Some(Attachment {
+        source: Box::new(MediaSource::Plain(key.clone().into())),
+        key,
+        name: "clip.mp4".into(),
+        kind: MediaKind::Video,
+        size: Some(1024),
+        audio: None,
+    });
+    web.rooms[0].messages.push(video);
+    web.click_image(3);
     assert_eq!(
         web.toast.as_ref().map(|(t, _)| t.as_str()),
-        Some("Playing comes in a later version; use Download original")
+        Some("Playing videos comes in a later version; use Download original")
     );
 
     // --- NoteButton (transcribe / translate) drawn on Terminal, absent on Browser ---
@@ -2269,4 +2293,84 @@ fn browser_only_settings_are_the_browsers_and_absent_in_the_terminal() {
     term.perform(Action::Setting(Setting::Connection));
     term.change_setting(Setting::Connection, 0);
     assert!(!term.dirty, "terminal ignores Connection");
+}
+
+#[test]
+fn the_browsers_key_bindings_editor_names_no_mpv() {
+    // The terminal's words name the player that pauses and seeks.
+    let mut term = rich_app(Platform::Terminal);
+    term.perform(Action::Setting(Setting::Keys));
+    let Some(Modal::Keybinds(term_editor)) = &term.modal else {
+        panic!("Terminal keybinds editor did not open");
+    };
+    assert!(
+        term_editor
+            .rows()
+            .iter()
+            .any(|row| row.description == "Pause or resume audio (mpv)"),
+        "{:?}",
+        term_editor.rows()
+    );
+
+    // The page plays itself: no row of the browser's list names mpv.
+    let mut web = rich_app(Platform::Browser);
+    web.perform(Action::Setting(Setting::Keys));
+    let Some(Modal::Keybinds(editor)) = web.modal.as_mut() else {
+        panic!("Browser keybinds editor did not open");
+    };
+    for row in editor.rows() {
+        assert!(!row.description.contains("mpv"), "{row:?}");
+    }
+    let pause = editor
+        .rows()
+        .iter()
+        .position(|row| row.action == Action::PauseAudio)
+        .expect("pause is offered in the browser");
+    assert_eq!(editor.rows()[pause].description, "Pause or resume audio");
+    let back = editor
+        .rows()
+        .iter()
+        .position(|row| row.action == Action::SeekAudio(Dir::Left))
+        .expect("seeking is offered in the browser");
+    editor.selected = pause;
+    let (_, shown) = render(&mut web, 100, 40);
+    assert!(!shown.contains("mpv"), "{shown}");
+
+    // Asking for a key, and the word once it is bound.
+    key(&mut web, KeyCode::Enter);
+    let (_, shown) = render(&mut web, 100, 40);
+    assert!(shown.contains("Press a key for"), "{shown}");
+    assert!(!shown.contains("mpv"), "{shown}");
+    key(&mut web, KeyCode::F(12));
+    let Some(Modal::Keybinds(editor)) = web.modal.as_mut() else {
+        panic!("the editor closed");
+    };
+    let (said, error) = editor.feedback.clone().expect("a word on the binding");
+    assert!(!error, "{said}");
+    assert!(said.ends_with(" to Pause or resume audio"), "{said}");
+
+    // The key taken by another action: that one is named in the browser's words too.
+    editor.selected = back;
+    key(&mut web, KeyCode::Enter);
+    key(&mut web, KeyCode::F(12));
+    let Some(Modal::Keybinds(editor)) = &web.modal else {
+        panic!("the editor closed");
+    };
+    assert!(
+        matches!(
+            editor.stage,
+            crate::keymap::EditorStage::Conflict {
+                displaced: Action::PauseAudio,
+                ..
+            }
+        ),
+        "{:?}",
+        editor.stage
+    );
+    let (_, shown) = render(&mut web, 100, 40);
+    assert!(
+        shown.contains("is used by Pause or resume audio"),
+        "{shown}"
+    );
+    assert!(!shown.contains("mpv"), "{shown}");
 }

@@ -5731,8 +5731,9 @@ mod tests {
     fn browser_bars_phone_monitor_interactions_and_snapshots() {
         use std::time::Duration;
 
-        use crate::app::{AudioView, PlaybackBar, UpdateBanner};
+        use crate::app::{AudioView, OsRequest, UpdateBanner};
         use crate::audio::record::RecordControl;
+        use crate::audio::{Control, PlayerEvent, PlayerUpdate, Reported};
         use crate::input::{MouseButton, MouseEvent, MouseEventKind};
         use crate::matrix::SyncStatus;
         use crate::modal::{Modal, Setting, SettingsMenu};
@@ -5776,15 +5777,12 @@ mod tests {
             ..Message::default()
         });
         phone.rooms.push(ops);
-        phone.set_playback_bar(Some(PlaybackBar {
-            voice: true,
-            view: AudioView::Playing {
-                position: Duration::from_secs(12),
-                length: Some(Duration::from_secs(45)),
-                paused: false,
-            },
-            can_pause: true,
-        }));
+        // A voice message plays in the page, 12 s into its 45 (as its element said).
+        let sound = phone.play_test_sound_in_browser(
+            true,
+            Duration::from_secs(12),
+            Duration::from_secs(45),
+        );
         let _rec_rx = phone.start_test_recording(Duration::from_secs(7));
 
         for width in [36u16, 41, 60] {
@@ -6006,7 +6004,25 @@ mod tests {
         // 3. Click/tap interactions: StatusPlayback, StatusRecording, StatusUpload,
         //    StatusMentions cycling, ‹ Rooms, and Button::Palette.
         let _ = render(&mut mon_active, 140, 30);
+        let _ = mon_active.take_os_requests();
         click_hit(&mut mon_active, HitId::StatusPlayback);
+        // The tap goes to the page's element (through the sound's control channel), which
+        // then says it paused.
+        assert_eq!(
+            mon_active.take_os_requests(),
+            [OsRequest::AudioControl {
+                id: sound,
+                control: Control::TogglePause,
+            }]
+        );
+        mon_active.on_audio(PlayerUpdate {
+            id: sound,
+            event: PlayerEvent::State(Reported {
+                position: Some(Duration::from_secs(12)),
+                paused: true,
+                length: Some(Duration::from_secs(45)),
+            }),
+        });
         assert_eq!(
             mon_active.playback_bar().unwrap().view,
             AudioView::Playing {

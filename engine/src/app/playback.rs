@@ -4,30 +4,41 @@
 //!
 //! A sound belongs to the room it was started in. It stops on `x` on its message again
 //! (or a click on its `■`), when another one starts, when another room is opened or the
-//! chat is closed, when the room is left, on logging out, on `Ctrl-Z` and on quitting.
-//! It goes on while scrolling, selecting other messages, in popups, and in a thread of
-//! its room, also one where its message is not shown: there `x` with no voice or audio
-//! message selected (or "Stop audio" in the palette) stops it. `Esc` gives up a
-//! download that is on its way.
+//! chat is closed, when the room is left, when its message is deleted, on logging out, on
+//! `Ctrl-Z` and on quitting. It goes on while scrolling, selecting other messages, in
+//! popups, and in a thread of its room, also one where its message is not shown: there
+//! `x` with no voice or audio message selected (or "Stop audio" in the palette) stops it.
+//! `Esc` gives up a download that is on its way.
+//!
+//! In the browser the page plays it (`set_audio_formats`): the key or tap that starts a
+//! sound asks the page to get its audio element ready inside that gesture
+//! (`OsRequest::UnlockAudio`), the bytes go to it (`OsRequest::PlayAudio`), what is sent
+//! on the sound's control channel follows them (`OsRequest::AudioControl`), and the
+//! element answers as a player here does (`on_audio`). A kind of file the browser said it
+//! cannot play is not fetched. A sound readied for that does not come (given up while it
+//! loads, its download failed, its bytes showed a kind the page cannot play) lets the
+//! element go again (`OsRequest::ReleaseAudio`).
 
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
+use tokio::sync::mpsc::error::TryRecvError;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
-use super::App;
 use super::attach::Scope;
+use super::{App, OsRequest};
 use crate::action::Action;
 use crate::audio::recorder::{NoRecorder, Recorder};
-use crate::audio::{self, Control, NoPlayer, Player, Reported, TempAudio};
-#[cfg(any(not(target_family = "wasm"), test))]
-use crate::audio::{End, PlayerEvent, PlayerUpdate};
+use crate::audio::{
+    self, Control, End, Fetched, Format, Formats, NoPlayer, Player, PlayerEvent, PlayerUpdate,
+    Reported, TempAudio,
+};
 use crate::images::human_size;
 use crate::keymap::Context;
 use crate::matrix::MatrixCmd;
-use crate::model::{AudioMeta, Message, Room};
+use crate::model::{AudioMeta, MediaKind, Message, MsgKind, Room};
 use crate::palette::AudioCaps;
 use crate::time::Instant;
 
@@ -51,6 +62,12 @@ pub struct AudioState {
     pub(super) ssh: bool,
     /// The private folder for the copies and mpv's sockets; set by the event loop.
     pub(super) dir: Option<PathBuf>,
+    /// The browser plays sounds itself, in its page's audio element: the kinds it said it
+    /// can play. `None` in the terminal, which has its players.
+    browser: Option<Formats>,
+    /// The browser's sound's control channel: what is sent on it goes to the page as
+    /// [`OsRequest::AudioControl`] (see [`App::drain_audio_controls`]).
+    browser_control: Option<(u64, UnboundedReceiver<Control>)>,
     /// Sounds and recordings are numbered from the same count.
     pub(super) next_id: u64,
     current: Option<Sound>,
@@ -58,8 +75,6 @@ pub struct AudioState {
     start: Option<audio::Request>,
     /// What was last shown of the position, to redraw only when that changes.
     shown: Option<(u64, bool)>,
-    /// Summary pushed by the browser shell when browser-hosted audio is active.
-    browser_bar: Option<PlaybackBar>,
 }
 
 /// Before the app knows its system: no player (what the demo and tests start with).
@@ -74,11 +89,12 @@ impl Default for AudioState {
             record_start: None,
             ssh: false,
             dir: None,
+            browser: None,
+            browser_control: None,
             next_id: 0,
             current: None,
             start: None,
             shown: None,
-            browser_bar: None,
         }
     }
 }
@@ -96,9 +112,13 @@ impl fmt::Debug for AudioState {
             .field("record_start", &self.record_start.is_some())
             .field("ssh", &self.ssh)
             .field("dir", &self.dir.is_some())
+            .field("browser", &self.browser)
+            .field(
+                "browser_control",
+                &self.browser_control.as_ref().map(|(id, _)| id),
+            )
             .field("current", &self.current)
             .field("start", &self.start)
-            .field("browser_bar", &self.browser_bar)
             .finish_non_exhaustive()
     }
 }
@@ -128,6 +148,10 @@ struct Sound {
     room_id: String,
     source: SoundSource,
     phase: Phase,
+    /// The kind of file the message says it is (for the browser, which may not play it).
+    stated: Option<Format>,
+    /// A voice message, not other audio (the browser's lock screen says which).
+    voice: bool,
 }
 
 impl Sound {
@@ -197,9 +221,9 @@ pub enum AudioView {
     },
 }
 
-/// Summary of active audio playback for the browser's bottom bar.
-/// Driven by `AudioState::current` when engine playback runs, or via
-/// [`App::set_playback_bar`] for browser-hosted audio (e.g. `web4-playback`).
+/// What the browser's bottom bar shows of the sound ([`App::playback_bar`]), read off
+/// the one sound there is (`AudioState::current`), whichever plays it: the page's audio
+/// element or a player here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PlaybackBar {
     pub voice: bool,
@@ -237,9 +261,10 @@ impl AudioState {
         }
     }
 
-    /// Playing is possible here (an account aside).
+    /// Playing is possible here (an account aside): the browser's page plays, or a
+    /// player on this machine.
     pub(crate) fn offered(&self) -> bool {
-        !self.ssh && self.player.is_ok()
+        self.browser.is_some() || (!self.ssh && self.player.is_ok())
     }
 
     /// What the composer chip shows for a waiting voice note that is playing.
@@ -314,33 +339,29 @@ impl Sound {
     }
 }
 
-impl App {
-    /// Sets or clears the browser-hosted playback summary shown in the browser bottom bar.
-    pub fn set_playback_bar(&mut self, bar: Option<PlaybackBar>) {
-        self.audio.browser_bar = bar;
-        self.dirty = true;
-    }
+/// What the toast says of a kind of file the browser cannot play.
+fn cannot_play(format: Format) -> String {
+    format!(
+        "This browser can't play {}; use Download original",
+        format.name()
+    )
+}
 
-    /// Summary of active playback for the browser bottom bar, if any.
-    pub fn playback_bar(&self) -> Option<PlaybackBar> {
-        if let Some(bar) = self.audio.browser_bar {
-            return Some(bar);
-        }
+impl App {
+    /// What the browser's bottom bar shows of the sound while there is one: a voice
+    /// message or other audio, where it is, and whether a tap pauses it (else it stops).
+    pub(crate) fn playback_bar(&self) -> Option<PlaybackBar> {
         let sound = self.audio.current.as_ref()?;
         let can_pause = matches!(&sound.phase, Phase::Playing(p) if p.controllable);
-        match &sound.source {
-            SoundSource::Draft { .. } => Some(PlaybackBar {
-                voice: true,
-                view: sound.view(None),
-                can_pause,
-            }),
+        // What the message says of its length, until the player knows it.
+        let meta = match &sound.source {
+            SoundSource::Draft { .. } => None,
             SoundSource::Message { .. } => {
                 let open_matches = self
                     .open_index()
                     .and_then(|i| self.rooms.get(i))
                     .is_some_and(|r| r.id == sound.room_id);
-                let msg = self
-                    .rooms
+                self.rooms
                     .iter()
                     .find(|r| r.id == sound.room_id)
                     .and_then(|r| {
@@ -359,43 +380,59 @@ impl App {
                                     .rposition(|m| sound.belongs_to(m))
                                     .map(|i| &t.room_messages()[i])
                             })
-                    });
-                let meta = msg
+                    })
                     .and_then(|m| m.file.as_ref())
-                    .and_then(|f| f.audio.as_deref());
-                let voice = msg
-                    .and_then(|m| m.file.as_ref())
-                    .is_none_or(|f| f.kind == crate::model::MediaKind::Voice);
-                Some(PlaybackBar {
-                    voice,
-                    view: sound.view(meta),
-                    can_pause,
-                })
+                    .and_then(|f| f.audio.as_deref())
             }
+        };
+        Some(PlaybackBar {
+            voice: sound.voice,
+            view: sound.view(meta),
+            can_pause,
+        })
+    }
+
+    /// A click or tap on the bottom bar's playback item: pauses or goes on where the
+    /// sound can be paused (in the browser through its control channel, as
+    /// `OsRequest::AudioControl`), else stops it (also while it loads).
+    pub(super) fn click_status_playback(&mut self) {
+        if self.audio.current.is_none() {
+            return;
+        }
+        if let Some(playing) = self.audio.playing()
+            && playing.controllable
+        {
+            let _ = playing.control.send(Control::TogglePause);
+        } else {
+            self.stop_audio();
         }
     }
 
-    /// Clicks the playback pill on the browser bottom bar: toggles pause when
-    /// controllable, otherwise stops playback.
-    pub(super) fn click_status_playback(&mut self) {
-        if self.audio.current.is_some() {
-            if let Some(playing) = self.audio.playing()
-                && playing.controllable
-            {
-                let _ = playing.control.send(Control::TogglePause);
-            } else {
-                self.stop_audio();
+    /// The browser's page plays sounds itself (its audio element), the kinds in
+    /// `formats` (what its `canPlayType` said). Once, at the page's start.
+    pub fn set_audio_formats(&mut self, formats: Formats) {
+        self.audio.browser = Some(formats);
+    }
+
+    /// What was sent on the browser's sound's control channel goes to the page, in
+    /// order; the channel of a sound that is gone is let go. Before each request about a
+    /// sound, so that one sound's last word comes before the next one's first.
+    pub(super) fn drain_audio_controls(&mut self) {
+        let Some((id, receiver)) = &mut self.audio.browser_control else {
+            return;
+        };
+        let id = *id;
+        let gone = loop {
+            match receiver.try_recv() {
+                Ok(control) => self
+                    .os_requests
+                    .push(OsRequest::AudioControl { id, control }),
+                Err(TryRecvError::Empty) => break false,
+                Err(TryRecvError::Disconnected) => break true,
             }
-        } else if let Some(bar) = &mut self.audio.browser_bar {
-            if bar.can_pause
-                && let AudioView::Playing { paused, .. } = &mut bar.view
-            {
-                *paused = !*paused;
-                self.dirty = true;
-            } else {
-                self.audio.browser_bar = None;
-                self.dirty = true;
-            }
+        };
+        if gone {
+            self.audio.browser_control = None;
         }
     }
 
@@ -483,6 +520,12 @@ impl App {
         let Some(file) = message.file else {
             return;
         };
+        let voice = file.kind == MediaKind::Voice;
+        let stated = file
+            .audio
+            .as_ref()
+            .and_then(|meta| meta.mime.as_deref())
+            .and_then(Format::of);
         if self.matrix.is_none() {
             self.show_toast("The demo has no account to play audio with");
             return;
@@ -497,15 +540,33 @@ impl App {
             .or_else(|| self.keymap.label_for(Action::Save))
             .unwrap_or("Saving")
             .to_owned();
-        if self.audio.ssh {
-            self.show_toast(format!(
-                "Audio plays on the machine matrix-rat runs on: {save} saves the file instead"
-            ));
-            return;
-        }
-        if let Some(why) = self.audio.player.as_ref().err().copied() {
-            self.show_toast(why.message());
-            return;
+        let browser = self.audio.browser;
+        match browser {
+            // The browser says beforehand what it cannot play: such a file is not
+            // fetched.
+            Some(formats) => {
+                if let Some(format) = stated.filter(|format| !formats.can(*format)) {
+                    self.show_toast(cannot_play(format));
+                    return;
+                }
+            }
+            // A browser without an audio element (the page found none at its start).
+            None if self.platform.is_browser() => {
+                self.show_toast("This browser cannot play audio here; use Download original");
+                return;
+            }
+            None => {
+                if self.audio.ssh {
+                    self.show_toast(format!(
+                        "Audio plays on the machine matrix-rat runs on: {save} saves the file instead"
+                    ));
+                    return;
+                }
+                if let Some(why) = self.audio.player.as_ref().err().copied() {
+                    self.show_toast(why.message());
+                    return;
+                }
+            }
         }
         if let Some(size) = file.size.filter(|size| *size > audio::MAX_FILE) {
             self.show_toast(format!(
@@ -515,9 +576,14 @@ impl App {
             ));
             return;
         }
-        let Some(dir) = self.audio.dir.clone() else {
-            self.show_toast("Audio cannot be played here");
-            return;
+        // The browser has no folder: the bytes come to it.
+        let dir = match (browser, self.audio.dir.clone()) {
+            (Some(_), _) => None,
+            (None, Some(dir)) => Some(dir),
+            (None, None) => {
+                self.show_toast("Audio cannot be played here");
+                return;
+            }
         };
         // One sound at a time.
         self.stop_audio();
@@ -532,7 +598,15 @@ impl App {
                 key: file.key.clone(),
             },
             phase: Phase::Loading,
+            stated,
+            voice,
         });
+        if browser.is_some() {
+            // Now, inside the key or tap that started it: the page may play it once
+            // its bytes are there. What stopped the last one goes first.
+            self.drain_audio_controls();
+            self.os_requests.push(OsRequest::UnlockAudio { voice });
+        }
         self.send_matrix(MatrixCmd::FetchAudio { id, file, dir });
         self.dirty = true;
     }
@@ -643,6 +717,8 @@ impl App {
                 controllable: false,
                 reported: Reported::default(),
             }),
+            stated: None,
+            voice: true,
         });
         self.audio.start = Some(audio::Request {
             id,
@@ -678,14 +754,14 @@ impl App {
     pub(crate) fn stop_audio(&mut self) {
         // A player not started yet: its file goes with it.
         self.audio.start = None;
-        if self.audio.browser_bar.take().is_some() {
-            self.dirty = true;
-        }
         let Some(sound) = self.audio.current.take() else {
             return;
         };
         match sound.phase {
-            Phase::Loading => self.send_matrix(MatrixCmd::CancelAudio),
+            Phase::Loading => {
+                self.send_matrix(MatrixCmd::CancelAudio);
+                self.release_browser_audio();
+            }
             // The player's task kills it (also if it has gone already).
             Phase::Playing(playing) => {
                 let _ = playing.control.send(Control::Stop);
@@ -693,6 +769,18 @@ impl App {
         }
         self.audio.shown = None;
         self.dirty = true;
+    }
+
+    /// In the browser: the sound its element was readied for (`OsRequest::UnlockAudio`)
+    /// will not come, so it lets its silent clip and the lock screen's words go. Each way
+    /// a loading sound ends without `OsRequest::PlayAudio` comes here; the terminal has
+    /// nothing to let go.
+    fn release_browser_audio(&mut self) {
+        if self.audio.browser.is_some() {
+            // An earlier sound's last word first.
+            self.drain_audio_controls();
+            self.os_requests.push(OsRequest::ReleaseAudio);
+        }
     }
 
     /// Whether a sound's file is on its way (`Esc` gives it up).
@@ -716,6 +804,11 @@ impl App {
             let _ = playing.control.send(control);
             return;
         }
+        // The browser's element answers in a moment (and a browser without one plays
+        // nothing, so has nothing to pause).
+        if self.audio.browser.is_some() || self.platform.is_browser() {
+            return;
+        }
         // mpv may not have opened its socket yet; any other player cannot do it.
         let mpv = self.audio.player.as_ref().is_ok_and(Player::controllable);
         if !mpv {
@@ -723,7 +816,7 @@ impl App {
         }
     }
 
-    pub(super) fn on_audio_fetched(&mut self, id: u64, result: Result<TempAudio, String>) {
+    pub(super) fn on_audio_fetched(&mut self, id: u64, result: Result<Fetched, String>) {
         let wanted = self
             .audio
             .current
@@ -735,15 +828,21 @@ impl App {
         }
         self.dirty = true;
         let file = match result {
-            Ok(file) => file,
+            Ok(Fetched::File(file)) => file,
+            Ok(Fetched::Bytes(bytes)) => {
+                self.play_in_browser(id, bytes);
+                return;
+            }
             Err(why) => {
                 self.audio.current = None;
+                self.release_browser_audio();
                 self.show_toast(format!("Could not play it: {why}"));
                 return;
             }
         };
         let Ok(player) = self.audio.player.clone() else {
             self.audio.current = None;
+            self.release_browser_audio();
             return;
         };
         let (control, receiver) = unbounded_channel();
@@ -765,8 +864,42 @@ impl App {
         });
     }
 
-    #[cfg(any(not(target_family = "wasm"), test))]
-    pub(crate) fn on_audio(&mut self, update: PlayerUpdate) {
+    /// The bytes of sound `id` arrived: the page plays them, unless they show a kind it
+    /// cannot play (the bytes are believed over the sender's word).
+    fn play_in_browser(&mut self, id: u64, bytes: Vec<u8>) {
+        let (Some(formats), Some(sound)) = (self.audio.browser, self.audio.current.as_mut()) else {
+            self.audio.current = None;
+            self.release_browser_audio();
+            return;
+        };
+        let format = Format::sniff(&bytes).or(sound.stated);
+        if let Some(format) = format.filter(|format| !formats.can(*format)) {
+            self.audio.current = None;
+            self.release_browser_audio();
+            self.show_toast(cannot_play(format));
+            return;
+        }
+        let voice = sound.voice;
+        let (control, receiver) = unbounded_channel();
+        sound.phase = Phase::Playing(Playing {
+            control,
+            started: Instant::now(),
+            controllable: false,
+            reported: Reported::default(),
+        });
+        // An earlier sound's last word first; then this one's channel is listened to.
+        self.drain_audio_controls();
+        self.audio.browser_control = Some((id, receiver));
+        self.os_requests.push(OsRequest::PlayAudio {
+            id,
+            bytes,
+            mime: format.map_or("", Format::blob_type),
+            voice,
+        });
+    }
+
+    /// What a player (or the browser's audio element) says about the sound it plays.
+    pub fn on_audio(&mut self, update: PlayerUpdate) {
         let Some(Sound {
             phase: Phase::Playing(playing),
             ..
@@ -791,8 +924,17 @@ impl App {
                 self.audio.current = None;
                 self.audio.shown = None;
                 self.dirty = true;
-                if end == End::Failed {
-                    self.show_toast("The player could not play this file");
+                match end {
+                    End::Failed if self.audio.browser.is_some() => {
+                        self.show_toast(
+                            "This browser could not play this file; use Download original",
+                        );
+                    }
+                    End::Failed => self.show_toast("The player could not play this file"),
+                    End::Refused => {
+                        self.show_toast("The browser did not let the sound start: try again");
+                    }
+                    End::Finished | End::Stopped => {}
                 }
             }
         }
@@ -826,11 +968,39 @@ impl App {
                         .any(|file| file.path() == Some(path.as_path()))
             }
         };
-        if !still_here {
+        if !still_here || self.sound_deleted() {
             self.stop_audio();
             return;
         }
         self.note_audio_shown();
+    }
+
+    /// Whether the message the sound belongs to was deleted while it plays (its file is
+    /// gone with it, so it is found by its id or its event).
+    fn sound_deleted(&self) -> bool {
+        let Some(Sound {
+            room_id,
+            source: SoundSource::Message {
+                message_id, event, ..
+            },
+            ..
+        }) = &self.audio.current
+        else {
+            return false;
+        };
+        let same = |message: &&Message| {
+            message.id == *message_id
+                || event
+                    .as_deref()
+                    .is_some_and(|event| message.event_id() == Some(event))
+        };
+        self.rooms
+            .iter()
+            .filter(|room| room.id == *room_id)
+            .flat_map(|room| room.messages.iter())
+            .chain(self.messages().iter())
+            .filter(same)
+            .any(|message| message.kind == MsgKind::Redacted)
     }
 
     /// Enter on the audio player row: the setting is kept, and looked up at once.
@@ -849,6 +1019,51 @@ impl App {
             Err(why) => why.message().to_owned(),
         };
         self.show_toast(said);
+    }
+
+    /// For tests: a voice message (or other audio, `voice` false) of the open room plays
+    /// in the browser's page, its element `at` into it of `length`: the way `x` gets
+    /// there once the bytes came (`play_in_browser`, then the element's answers through
+    /// `on_audio`), without a worker to fetch them. No message of the room is it, so the
+    /// timeline is drawn as it was. Its id; what was asked of the page is left for the
+    /// test to take.
+    #[cfg(test)]
+    pub(crate) fn play_test_sound_in_browser(
+        &mut self,
+        voice: bool,
+        at: Duration,
+        length: Duration,
+    ) -> u64 {
+        self.audio.browser.get_or_insert(Formats::ALL);
+        self.stop_audio();
+        self.audio.next_id += 1;
+        let id = self.audio.next_id;
+        self.audio.current = Some(Sound {
+            id,
+            room_id: self.room_id().expect("an open room for a test sound"),
+            source: SoundSource::Message {
+                message_id: "test-sound".to_owned(),
+                event: None,
+                key: "mxc://example.org/test-sound".to_owned(),
+            },
+            phase: Phase::Loading,
+            stated: None,
+            voice,
+        });
+        // The start of an Ogg/Opus file, as Element's voice messages are.
+        let mut bytes = b"OggS\0\x02".to_vec();
+        bytes.resize(28, 0);
+        bytes.extend_from_slice(b"OpusHead\x01\x01");
+        self.play_in_browser(id, bytes);
+        let reported = Reported {
+            position: Some(at),
+            paused: false,
+            length: Some(length),
+        };
+        for event in [PlayerEvent::Controllable, PlayerEvent::State(reported)] {
+            self.on_audio(PlayerUpdate { id, event });
+        }
+        id
     }
 
     /// For tests: a player that is never started (the test takes its request).
@@ -998,7 +1213,7 @@ mod tests {
         let file = TempAudio::create(&dir.0, Some("audio/ogg"), b"OggS").unwrap();
         app.on_matrix(MatrixEvent::AudioFetched {
             id,
-            result: Ok(file),
+            result: Ok(Fetched::File(file)),
         });
         app.take_audio_start().expect("a player to start")
     }
@@ -1102,7 +1317,7 @@ mod tests {
         let late_path = late.path().to_owned();
         app.on_matrix(MatrixEvent::AudioFetched {
             id: 1,
-            result: Ok(late),
+            result: Ok(Fetched::File(late)),
         });
         assert!(app.take_audio_start().is_none());
         assert!(!late_path.exists());
@@ -1126,7 +1341,7 @@ mod tests {
         let path = late.path().to_owned();
         app.on_matrix(MatrixEvent::AudioFetched {
             id: 1,
-            result: Ok(late),
+            result: Ok(Fetched::File(late)),
         });
         assert!(app.take_audio_start().is_none());
         assert!(!path.exists(), "the file of a sound not wanted is removed");
@@ -1646,6 +1861,575 @@ mod tests {
         );
         app.set_audio_player("  ");
         assert_eq!(app.audio.setting, "auto");
+    }
+
+    /// As [`app_with`], in the browser: nothing to run there and no folder, the page
+    /// plays what `formats` names (as the web shell sets it up).
+    fn browser_with(
+        messages: Vec<Message>,
+        formats: Formats,
+    ) -> (App, UnboundedReceiver<MatrixCmd>) {
+        let mut app = App::demo();
+        let (handle, commands) = MatrixHandle::for_test();
+        app.matrix = Some(handle);
+        app.sync = Some(SyncStatus::Synced);
+        let mut alpha = Room::new("!alpha", "Alpha", RoomKind::Room);
+        alpha.messages = messages;
+        app.rooms = vec![alpha, Room::new("!beta", "Beta", RoomKind::Room)];
+        app.active = 0;
+        app.focus = Pane::Timeline;
+        app.timeline.reached_start = true;
+        app.set_platform(crate::platform::Platform::Browser);
+        app.set_audio_formats(formats);
+        (app, commands)
+    }
+
+    /// What was asked of the page about sounds.
+    fn page_asked(app: &mut App) -> Vec<OsRequest> {
+        app.take_os_requests()
+            .into_iter()
+            .filter(|request| {
+                matches!(
+                    request,
+                    OsRequest::UnlockAudio { .. }
+                        | OsRequest::ReleaseAudio
+                        | OsRequest::PlayAudio { .. }
+                        | OsRequest::AudioControl { .. }
+                )
+            })
+            .collect()
+    }
+
+    /// The sounds asked of the worker, and where each was to go.
+    fn fetches(commands: &mut UnboundedReceiver<MatrixCmd>) -> Vec<(u64, Option<PathBuf>)> {
+        let mut seen = Vec::new();
+        while let Ok(command) = commands.try_recv() {
+            if let MatrixCmd::FetchAudio { id, dir, .. } = command {
+                seen.push((id, dir));
+            }
+        }
+        seen
+    }
+
+    /// The start of an Ogg/Opus file, as Element's voice messages are.
+    fn opus() -> Vec<u8> {
+        let mut bytes = b"OggS\0\x02".to_vec();
+        bytes.resize(28, 0);
+        bytes.extend_from_slice(b"OpusHead\x01\x01");
+        bytes
+    }
+
+    /// An audio message (not a voice message) `id` of the stated type.
+    fn audio_of(id: &str, mime: Option<&str>) -> Message {
+        let mut message = voice(id, false);
+        let file = message.file.as_mut().unwrap();
+        file.kind = MediaKind::Audio;
+        file.audio = Some(Arc::new(AudioMeta {
+            mime: mime.map(str::to_owned),
+            ..AudioMeta::clone(file.audio.as_deref().unwrap())
+        }));
+        message
+    }
+
+    fn bytes_arrive(app: &mut App, id: u64, bytes: Vec<u8>) {
+        app.on_matrix(MatrixEvent::AudioFetched {
+            id,
+            result: Ok(Fetched::Bytes(bytes)),
+        });
+    }
+
+    fn stop(id: u64) -> OsRequest {
+        OsRequest::AudioControl {
+            id,
+            control: Control::Stop,
+        }
+    }
+
+    fn unlock(voice: bool) -> OsRequest {
+        OsRequest::UnlockAudio { voice }
+    }
+
+    #[test]
+    fn in_the_browser_the_tap_readies_the_page_and_the_bytes_play_there() {
+        let (mut app, mut commands) =
+            browser_with(vec![text("t", "hi"), voice("v1", true)], Formats::ALL);
+        select(&mut app, 1);
+        let caps = app.audio_caps();
+        assert!(caps.can_play, "{caps:?}");
+        app.on_event(key(KeyCode::Char('x')));
+        // Inside the key's gesture the page readies its element; the bytes are fetched
+        // without a folder.
+        assert_eq!(page_asked(&mut app), [unlock(true)]);
+        assert_eq!(fetches(&mut commands), [(1, None)]);
+        assert!(app.audio_loading());
+
+        bytes_arrive(&mut app, 1, opus());
+        assert_eq!(
+            page_asked(&mut app),
+            [OsRequest::PlayAudio {
+                id: 1,
+                bytes: opus(),
+                mime: "audio/ogg",
+                voice: true,
+            }]
+        );
+        assert!(app.take_audio_start().is_none(), "no player is started");
+        let room = app.rooms[0].clone();
+        assert!(matches!(
+            app.audio_in(&room),
+            Some((1, AudioView::Playing { .. }))
+        ));
+        // Before the element answers, Space does nothing and says nothing.
+        app.on_event(key(KeyCode::Char(' ')));
+        assert!(page_asked(&mut app).is_empty());
+        assert!(app.toast.is_none());
+
+        // The element has it: pause and the seek keys go to the page.
+        update(&mut app, 1, PlayerEvent::Controllable);
+        assert!(app.audio_caps().can_pause);
+        app.on_event(key(KeyCode::Char(' ')));
+        app.on_event(key(KeyCode::Left));
+        app.on_event(key(KeyCode::Right));
+        let control = |control| OsRequest::AudioControl { id: 1, control };
+        assert_eq!(
+            page_asked(&mut app),
+            [
+                control(Control::TogglePause),
+                control(Control::Seek(-5)),
+                control(Control::Seek(5)),
+            ]
+        );
+        // What the element says is what is shown.
+        let secs = Duration::from_secs;
+        update(
+            &mut app,
+            1,
+            PlayerEvent::State(Reported {
+                position: Some(secs(3)),
+                paused: true,
+                length: Some(secs(4)),
+            }),
+        );
+        assert_eq!(
+            app.audio_in(&room),
+            Some((
+                1,
+                AudioView::Playing {
+                    position: secs(3),
+                    length: Some(secs(4)),
+                    paused: true,
+                }
+            ))
+        );
+        assert!(app.audio_caps().paused);
+
+        // `x` again stops it in the page; the element's last word changes nothing.
+        app.on_event(key(KeyCode::Char('x')));
+        assert_eq!(page_asked(&mut app), [stop(1)]);
+        assert!(!app.audio_caps().active);
+        update(&mut app, 1, PlayerEvent::Ended(End::Stopped));
+        assert!(app.toast.is_none());
+        assert!(page_asked(&mut app).is_empty());
+        assert!(fetches(&mut commands).is_empty());
+    }
+
+    #[test]
+    fn in_the_browser_a_kind_it_cannot_play_is_not_fetched_and_says_why() {
+        let no_opus = Formats::ALL.with(Format::OggOpus, false);
+        let (mut app, mut commands) = browser_with(
+            vec![
+                voice("v1", true),
+                audio_of("unstated", None),
+                audio_of("song", Some("audio/mpeg")),
+                audio_of("odd", Some("audio/x-odd")),
+            ],
+            no_opus,
+        );
+        let said = "This browser can't play Ogg/Opus; use Download original";
+        // Said to be Ogg/Opus: not even fetched.
+        select(&mut app, 0);
+        assert!(app.audio_caps().can_play, "a tap says why");
+        app.on_event(key(KeyCode::Char('x')));
+        assert_eq!(toast(&app), said);
+        assert!(page_asked(&mut app).is_empty());
+        assert!(fetches(&mut commands).is_empty());
+        assert!(!app.audio_caps().active);
+
+        // Of no stated type: fetched, and its bytes show what it is.
+        app.toast = None;
+        select(&mut app, 1);
+        app.on_event(key(KeyCode::Char('x')));
+        assert_eq!(page_asked(&mut app), [unlock(false)]);
+        assert_eq!(fetches(&mut commands), [(1, None)]);
+        bytes_arrive(&mut app, 1, opus());
+        assert_eq!(toast(&app), said);
+        // The element readied for it lets go again.
+        assert_eq!(page_asked(&mut app), [OsRequest::ReleaseAudio]);
+        assert!(!app.audio_caps().active);
+
+        // What it plays plays, as the type its bytes show.
+        app.toast = None;
+        select(&mut app, 2);
+        app.perform(Action::PlayAudio);
+        page_asked(&mut app);
+        bytes_arrive(&mut app, 2, b"ID3\x04 an mp3".to_vec());
+        assert_eq!(
+            page_asked(&mut app),
+            [OsRequest::PlayAudio {
+                id: 2,
+                bytes: b"ID3\x04 an mp3".to_vec(),
+                mime: "audio/mpeg",
+                voice: false,
+            }]
+        );
+        assert!(app.toast.is_none());
+
+        // A type of no known kind, and bytes that show none: the page is left to look.
+        select(&mut app, 3);
+        app.perform(Action::PlayAudio);
+        assert_eq!(page_asked(&mut app), [stop(2), unlock(false)]);
+        bytes_arrive(&mut app, 3, b"something".to_vec());
+        assert_eq!(
+            page_asked(&mut app),
+            [OsRequest::PlayAudio {
+                id: 3,
+                bytes: b"something".to_vec(),
+                mime: "",
+                voice: false,
+            }]
+        );
+    }
+
+    #[test]
+    fn in_the_browser_the_first_sounds_stop_comes_before_the_next_ones_start() {
+        let (mut app, _commands) =
+            browser_with(vec![voice("v1", true), voice("v2", false)], Formats::ALL);
+        select(&mut app, 0);
+        app.perform(Action::PlayAudio);
+        bytes_arrive(&mut app, 1, opus());
+        assert_eq!(page_asked(&mut app).len(), 2);
+        select(&mut app, 1);
+        app.perform(Action::PlayAudio);
+        assert_eq!(page_asked(&mut app), [stop(1), unlock(true)]);
+        // A late answer for the first is dropped.
+        bytes_arrive(&mut app, 1, opus());
+        assert!(page_asked(&mut app).is_empty());
+        bytes_arrive(&mut app, 2, opus());
+        assert!(matches!(
+            page_asked(&mut app).as_slice(),
+            [OsRequest::PlayAudio { id: 2, .. }]
+        ));
+        // News of the first is not about the second.
+        update(&mut app, 1, PlayerEvent::Ended(End::Failed));
+        assert!(app.toast.is_none());
+        assert!(app.audio_caps().active);
+
+        // What is sent on the sound's channel (as the browser's status bar does)
+        // reaches the page too.
+        let Some(Sound {
+            phase: Phase::Playing(playing),
+            ..
+        }) = &app.audio.current
+        else {
+            panic!("not playing");
+        };
+        playing.control.send(Control::TogglePause).unwrap();
+        assert_eq!(
+            page_asked(&mut app),
+            [OsRequest::AudioControl {
+                id: 2,
+                control: Control::TogglePause,
+            }]
+        );
+    }
+
+    #[test]
+    fn in_the_browser_endings_say_why_and_logging_out_stops_it() {
+        let (mut app, _commands) = browser_with(vec![voice("v1", true)], Formats::ALL);
+        fn play(app: &mut App) -> u64 {
+            select(app, 0);
+            app.perform(Action::PlayAudio);
+            let id = app.audio.next_id;
+            bytes_arrive(app, id, opus());
+            page_asked(app);
+            id
+        }
+        let id = play(&mut app);
+        update(&mut app, id, PlayerEvent::Ended(End::Finished));
+        assert!(!app.audio_caps().active);
+        assert!(app.toast.is_none());
+
+        let id = play(&mut app);
+        update(&mut app, id, PlayerEvent::Ended(End::Failed));
+        assert!(!app.audio_caps().active);
+        assert_eq!(
+            toast(&app),
+            "This browser could not play this file; use Download original"
+        );
+
+        let id = play(&mut app);
+        update(&mut app, id, PlayerEvent::Ended(End::Refused));
+        assert_eq!(
+            toast(&app),
+            "The browser did not let the sound start: try again"
+        );
+
+        // Logging out: the page stops it.
+        let id = play(&mut app);
+        app.reset_session();
+        assert_eq!(page_asked(&mut app), [stop(id)]);
+        assert!(!app.audio_caps().active);
+    }
+
+    #[test]
+    fn in_the_browser_a_sound_that_does_not_come_lets_the_element_go() {
+        let no_opus = Formats::ALL.with(Format::OggOpus, false);
+        let (mut app, mut commands) = browser_with(
+            vec![
+                voice("v1", true),
+                voice("v2", false),
+                audio_of("unstated", None),
+            ],
+            Formats::ALL,
+        );
+        let canceled = |commands: &mut UnboundedReceiver<MatrixCmd>| {
+            asked(commands).iter().any(|asked| asked == "CancelAudio")
+        };
+        // Given up while it loads: `x` again, and `Esc`.
+        select(&mut app, 0);
+        app.perform(Action::PlayAudio);
+        assert_eq!(page_asked(&mut app), [unlock(true)]);
+        app.perform(Action::PlayAudio);
+        assert_eq!(page_asked(&mut app), [OsRequest::ReleaseAudio]);
+        assert!(canceled(&mut commands));
+        app.perform(Action::PlayAudio);
+        assert_eq!(page_asked(&mut app), [unlock(true)]);
+        app.on_event(key(KeyCode::Esc));
+        assert_eq!(page_asked(&mut app), [OsRequest::ReleaseAudio]);
+        assert!(canceled(&mut commands));
+        assert!(!app.audio_caps().active);
+
+        // Replaced while it loads: the element lets go before it is readied again.
+        app.perform(Action::PlayAudio);
+        page_asked(&mut app);
+        select(&mut app, 1);
+        app.perform(Action::PlayAudio);
+        assert_eq!(
+            page_asked(&mut app),
+            [OsRequest::ReleaseAudio, unlock(true)]
+        );
+
+        // Its download failed.
+        let id = app.audio.next_id;
+        app.on_matrix(MatrixEvent::AudioFetched {
+            id,
+            result: Err("the download failed".to_owned()),
+        });
+        assert_eq!(page_asked(&mut app), [OsRequest::ReleaseAudio]);
+        assert_eq!(toast(&app), "Could not play it: the download failed");
+        assert!(!app.audio_caps().active);
+
+        // Its bytes show a kind the page cannot play.
+        app.audio.browser = Some(no_opus);
+        select(&mut app, 2);
+        app.perform(Action::PlayAudio);
+        assert_eq!(page_asked(&mut app), [unlock(false)]);
+        let id = app.audio.next_id;
+        bytes_arrive(&mut app, id, opus());
+        assert_eq!(page_asked(&mut app), [OsRequest::ReleaseAudio]);
+        assert!(!app.audio_caps().active);
+
+        // A sound that came is stopped as before, not let go of this way.
+        app.audio.browser = Some(Formats::ALL);
+        select(&mut app, 0);
+        app.perform(Action::PlayAudio);
+        let id = app.audio.next_id;
+        bytes_arrive(&mut app, id, opus());
+        page_asked(&mut app);
+        app.perform(Action::PlayAudio);
+        assert_eq!(page_asked(&mut app), [stop(id)]);
+    }
+
+    #[test]
+    fn in_the_terminal_a_sound_that_does_not_come_asks_nothing_of_a_page() {
+        let dir = Dir::new("no-page");
+        let (mut app, mut commands) = app_with(vec![voice("v1", true)], &dir);
+        select(&mut app, 0);
+        // Given up while it loads.
+        app.perform(Action::PlayAudio);
+        app.perform(Action::PlayAudio);
+        assert_eq!(asked(&mut commands), ["FetchAudio(sound 1)", "CancelAudio"]);
+        assert!(page_asked(&mut app).is_empty());
+        // Its download failed.
+        app.perform(Action::PlayAudio);
+        app.on_matrix(MatrixEvent::AudioFetched {
+            id: 2,
+            result: Err("the download failed".to_owned()),
+        });
+        assert!(!app.audio_caps().active);
+        assert!(page_asked(&mut app).is_empty());
+        // Bytes (as for a page) where there is none: the sound ends, nothing is asked.
+        app.perform(Action::PlayAudio);
+        bytes_arrive(&mut app, 3, opus());
+        assert!(!app.audio_caps().active);
+        assert!(app.take_audio_start().is_none());
+        assert!(page_asked(&mut app).is_empty());
+    }
+
+    #[test]
+    fn a_browser_without_an_audio_element_names_no_player() {
+        let (mut app, mut commands) = browser_with(vec![voice("v1", true)], Formats::ALL);
+        // The page found no audio element at its start: it told the app of no formats.
+        app.audio.browser = None;
+        select(&mut app, 0);
+        assert!(!app.audio_caps().can_play);
+        app.perform(Action::PlayAudio);
+        assert_eq!(
+            toast(&app),
+            "This browser cannot play audio here; use Download original"
+        );
+        assert!(fetches(&mut commands).is_empty());
+        assert!(page_asked(&mut app).is_empty());
+        assert!(!app.audio_caps().active);
+        // Space on it says nothing of mpv either.
+        app.toast = None;
+        app.on_event(key(KeyCode::Char(' ')));
+        assert!(app.toast.is_none());
+    }
+
+    #[test]
+    fn in_the_browser_the_bottom_bars_playback_item_pauses_or_stops() {
+        let (mut app, mut commands) = browser_with(vec![voice("v1", true)], Formats::ALL);
+        assert_eq!(app.playback_bar(), None);
+        // While it loads: the bar says so, and a tap gives it up (the page lets go).
+        select(&mut app, 0);
+        app.perform(Action::PlayAudio);
+        page_asked(&mut app);
+        assert_eq!(
+            app.playback_bar(),
+            Some(PlaybackBar {
+                voice: true,
+                view: AudioView::Loading,
+                can_pause: false,
+            })
+        );
+        app.click_status_playback();
+        assert_eq!(page_asked(&mut app), [OsRequest::ReleaseAudio]);
+        assert!(asked(&mut commands).contains(&"CancelAudio".to_owned()));
+        assert_eq!(app.playback_bar(), None);
+
+        // Before the element answers it cannot be paused: a tap stops it.
+        app.perform(Action::PlayAudio);
+        let id = app.audio.next_id;
+        bytes_arrive(&mut app, id, opus());
+        page_asked(&mut app);
+        assert!(app.playback_bar().is_some_and(|bar| !bar.can_pause));
+        app.click_status_playback();
+        assert_eq!(page_asked(&mut app), [stop(id)]);
+        assert_eq!(app.playback_bar(), None);
+
+        // Once it answers: a tap pauses it in the page, and the bar shows what the page
+        // says. Other audio says so.
+        let mut app = {
+            let (app, _commands) =
+                browser_with(vec![audio_of("song", Some("audio/mpeg"))], Formats::ALL);
+            app
+        };
+        select(&mut app, 0);
+        app.perform(Action::PlayAudio);
+        bytes_arrive(&mut app, 1, b"ID3\x04 an mp3".to_vec());
+        update(&mut app, 1, PlayerEvent::Controllable);
+        page_asked(&mut app);
+        app.click_status_playback();
+        assert_eq!(
+            page_asked(&mut app),
+            [OsRequest::AudioControl {
+                id: 1,
+                control: Control::TogglePause,
+            }]
+        );
+        let secs = Duration::from_secs;
+        update(
+            &mut app,
+            1,
+            PlayerEvent::State(Reported {
+                position: Some(secs(2)),
+                paused: true,
+                length: Some(secs(9)),
+            }),
+        );
+        assert_eq!(
+            app.playback_bar(),
+            Some(PlaybackBar {
+                voice: false,
+                view: AudioView::Playing {
+                    position: secs(2),
+                    length: Some(secs(9)),
+                    paused: true,
+                },
+                can_pause: true,
+            })
+        );
+    }
+
+    #[test]
+    fn deleting_the_message_stops_its_sound() {
+        let dir = Dir::new("deleted");
+        let (mut app, _commands) = app_with(vec![voice("v1", true), text("t", "hi")], &dir);
+        select(&mut app, 0);
+        app.perform(Action::PlayAudio);
+        let mut request = fetched(&mut app, 1, &dir);
+        app.on_tick();
+        assert!(request.control.try_recv().is_err());
+        // Deleted, here or elsewhere: its file is gone with it.
+        let delete = |app: &mut App| {
+            let message = &mut app.rooms[0].messages[0];
+            message.kind = MsgKind::Redacted;
+            message.file = None;
+        };
+        delete(&mut app);
+        app.on_tick();
+        assert_eq!(request.control.try_recv(), Ok(Control::Stop));
+        assert!(!app.audio_caps().active);
+
+        // In the browser the page is told.
+        let (mut app, _commands) = browser_with(vec![voice("v1", true)], Formats::ALL);
+        select(&mut app, 0);
+        app.perform(Action::PlayAudio);
+        bytes_arrive(&mut app, 1, opus());
+        page_asked(&mut app);
+        app.on_tick();
+        assert!(page_asked(&mut app).is_empty());
+        delete(&mut app);
+        app.on_tick();
+        assert_eq!(page_asked(&mut app), [stop(1)]);
+    }
+
+    #[test]
+    fn what_is_asked_of_the_page_prints_no_bytes() {
+        let shown = format!(
+            "{:?}",
+            OsRequest::PlayAudio {
+                id: 4,
+                bytes: b"secret sound".to_vec(),
+                mime: "audio/ogg",
+                voice: true,
+            }
+        );
+        assert_eq!(
+            shown,
+            "PlayAudio { id: 4, bytes_len: 12, mime: \"audio/ogg\", voice: true }"
+        );
+        assert_eq!(format!("{:?}", unlock(true)), "UnlockAudio { voice: true }");
+        assert_eq!(format!("{:?}", OsRequest::ReleaseAudio), "ReleaseAudio");
+        assert_eq!(
+            format!("{:?}", stop(4)),
+            "AudioControl { id: 4, control: Stop }"
+        );
+        assert_eq!(
+            format!("{:?}", Fetched::Bytes(b"secret".to_vec())),
+            "Fetched::Bytes(6 bytes)"
+        );
     }
 
     #[test]

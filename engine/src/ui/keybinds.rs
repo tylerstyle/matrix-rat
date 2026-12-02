@@ -211,8 +211,9 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, editor: &mut Editor) {
                 displaced,
             } => {
                 let key_name = format_label(*code, *mods);
-                let other_desc =
-                    action_spec(*displaced).map_or("another action", |s| s.description);
+                let other_desc = action_spec(*displaced).map_or("another action", |s| {
+                    crate::platform::action_description(app.platform, *displaced, s.description)
+                });
                 let ctx_title = editor
                     .current_row()
                     .map_or("this context", |r| r.context.title());

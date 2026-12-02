@@ -703,7 +703,8 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
             }
             Pane::Timeline => {
                 // Voice and audio played in here: `x`, and with mpv `Space` and the
-                // arrows on the message that plays.
+                // arrows on the message that plays (the terminal's hints: the browser's
+                // bar has none, `draw_browser`).
                 let audio = app.audio_caps();
                 if audio.selected {
                     push_action(&mut hints, Context::Timeline, A::PlayAudio, "stop");
@@ -743,8 +744,8 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
                             Some("vote")
                         } else if message.is_playable() && !(in_app && message.is_sound()) {
                             // Voice and audio: `x` above, where it plays them. In the
-                            // browser playing is not available yet, and a video with a
-                            // thumbnail must not fall through to "view".
+                            // browser opening downloads (videos do not play there yet),
+                            // and a video with a thumbnail must not fall through to "view".
                             (!app.platform.is_browser()).then_some("play")
                         } else if message.image.is_some() {
                             Some("view")
@@ -1894,7 +1895,6 @@ fn draw_browser_monitor(frame: &mut Frame, app: &mut App, area: Rect) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::{AudioView, PlaybackBar};
     use crate::engine::Platform;
     use crate::model::{Message, Room, RoomKind, SendState};
     use std::time::Duration;
@@ -1962,15 +1962,7 @@ mod tests {
         app.set_platform(Platform::Browser);
         app.sync = Some(SyncStatus::Offline);
         let _rec_rx = app.start_test_recording(Duration::from_secs(7));
-        app.set_playback_bar(Some(PlaybackBar {
-            voice: true,
-            view: AudioView::Playing {
-                position: Duration::from_secs(12),
-                length: Some(Duration::from_secs(45)),
-                paused: false,
-            },
-            can_pause: true,
-        }));
+        app.play_test_sound_in_browser(true, Duration::from_secs(12), Duration::from_secs(45));
         let mut ops = Room::new("ops", "ops", RoomKind::Room);
         ops.unread = 1;
         ops.mention = true;

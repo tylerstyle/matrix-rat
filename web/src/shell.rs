@@ -23,11 +23,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use matrix_rat_engine::engine::{
-    App, ColorScheme, Config, InputEvent, Instant, KeyCode, KeyEvent, KeyModifiers, MatrixEvent,
-    MatrixHandle, MissedTickBehavior, MouseEvent, NothingHere, NotificationFailure,
+    App, AudioEnd, ColorScheme, Config, InputEvent, Instant, KeyCode, KeyEvent, KeyModifiers,
+    MatrixEvent, MatrixHandle, MissedTickBehavior, MouseEvent, NothingHere, NotificationFailure,
     NotificationPermission, OsRequest, PageColors, Paths, Picked, PictureKind, Platform,
-    ReadyNotices, SecretStoreMode, ShellCommand, Storage, StorageEstimate, TextKind, UpdateBanner,
-    WorkerOptions, browser_login_offered, draw, interval, sleep_until, spawn_with,
+    PlayerEvent, PlayerUpdate, ReadyNotices, SecretStoreMode, ShellCommand, Storage,
+    StorageEstimate, TextKind, UpdateBanner, WorkerOptions, browser_login_offered, draw, interval,
+    sleep_until, spawn_with,
 };
 use ratzilla::CellSized;
 use ratzilla::DomBackend;
@@ -278,8 +279,8 @@ use crate::keys::KeyDown;
 use crate::notify::{DeliveryState, FallbackNote, NoticeClick};
 use crate::storage::{BrowserStorage, LocalStore, MemoryStore};
 use crate::{
-    avatars_dom, bitmaps, dom, field_dom, files_dom, listen, notify_dom, page, pictures_dom,
-    pointer, service_worker, viewport,
+    audio_dom, avatars_dom, bitmaps, dom, field_dom, files_dom, listen, notify_dom, page,
+    pictures_dom, pointer, service_worker, viewport,
 };
 
 /// The module stopped: a panic ran its hook (the module runs no more after it, but a
@@ -342,6 +343,8 @@ pub(crate) enum Work {
     },
     /// Flush the active room or thread draft immediately (`visibilitychange(hidden)`, `pagehide`).
     FlushDraft,
+    /// The page's audio element said something of the sound it plays: `App::on_audio`.
+    Audio(PlayerUpdate),
     /// Wake or restart the Matrix worker's sync after returning from background / offline.
     NudgeSync,
 }
@@ -462,6 +465,9 @@ pub(crate) struct Shell {
     badge: Cell<page::BadgeSync>,
     /// Rate-limiter for sync nudges on return from background (`<= once per 2 s`).
     sync_nudge: Cell<page::SyncNudgeGate>,
+    /// The `<audio>` element voice and audio messages play in; `None` where the browser
+    /// has none (then the app offers none).
+    audio: Option<audio_dom::AudioOut>,
 }
 
 /// A start that failed: its kind (for the console), and the handle of the worker it had
@@ -591,6 +597,12 @@ impl Shell {
             initial_hw.observe_viewport(m.width, m.height, m.scale);
         }
         let initial_room_id = app.open_room_id().map(str::to_owned);
+        // The page plays voice and audio messages itself, the kinds its element says.
+        let audio = audio_dom::AudioOut::new();
+        match &audio {
+            Some(out) => app.set_audio_formats(out.formats()),
+            None => dom::log_kind("no audio element in this browser: sounds are not played"),
+        }
         let shell = Rc::new(Self {
             app: RefCell::new(app),
             terminal: RefCell::new(terminal),
@@ -634,6 +646,7 @@ impl Shell {
             dpr_watch: listen::DprWatch::default(),
             badge: Cell::new(page::BadgeSync::default()),
             sync_nudge: Cell::new(page::SyncNudgeGate::default()),
+            audio,
         });
         shell.sync_theme();
         shell.sync_field(GestureFocus::None, true);
@@ -654,6 +667,7 @@ impl Shell {
             shell.closed.set(true);
             return Err(failed(kind, shell.worker.as_ref()));
         }
+        audio_dom::AudioOut::install(&shell);
         if let Some(mut events) = events {
             // What the worker says, each handled as it comes.
             let weak = Rc::downgrade(&shell);
@@ -741,6 +755,22 @@ impl Shell {
 
     pub(crate) fn files(&self) -> &files_dom::Files {
         &self.files
+    }
+
+    pub(crate) fn audio(&self) -> Option<&audio_dom::AudioOut> {
+        self.audio.as_ref()
+    }
+
+    /// Stops the sound that plays, and lets its `Blob` go (logout, `pagehide`): the app
+    /// hears that it stopped. With `close`, the element's silent clip goes too.
+    pub(crate) fn stop_audio(self: &Rc<Self>, close: bool) {
+        let Some(out) = self.audio() else {
+            return;
+        };
+        let ended = if close { out.close() } else { out.stop() };
+        if let Some(update) = ended {
+            self.run(Work::Audio(update));
+        }
     }
 
     pub(crate) fn notify_fallback_failed(
@@ -1506,6 +1536,8 @@ impl Shell {
                 )
             );
             if session_ended {
+                // The sound belonged to the session.
+                self.stop_audio(false);
                 self.cancel_composition_state();
                 self.clear_badge();
                 notify_dom::clear_notice_key_cache();
@@ -1555,6 +1587,7 @@ impl Shell {
                     | Work::BrowserImageRgba { .. }
                     | Work::FlushDraft
                     | Work::NudgeSync
+                    | Work::Audio(_)
             );
             let (effects, room_changed) = {
                 let mut app = self.app.borrow_mut();
@@ -1616,6 +1649,7 @@ impl Shell {
                     },
                     Work::FlushDraft => app.flush_draft(),
                     Work::NudgeSync => app.nudge_sync(),
+                    Work::Audio(update) => app.on_audio(update),
                 }
                 let room_changed = self.last_room_id.try_borrow_mut().is_ok_and(|mut prev| {
                     let next_room = app.open_room_id();
@@ -1978,6 +2012,44 @@ impl Shell {
                         store.release(&ids);
                     }
                 }
+                // A sound is to start: the element is readied now, inside the key or the
+                // tap that started it (an iPhone lets it play only so), before its
+                // bytes come.
+                OsRequest::UnlockAudio { voice } => {
+                    if let Some(update) = self.audio().and_then(|out| out.unlock(voice)) {
+                        self.run(Work::Audio(update));
+                    }
+                }
+                // The sound readied for will not come: the element lets its silent clip
+                // go (not on the clip's own end, which comes before slow bytes do).
+                OsRequest::ReleaseAudio => {
+                    if let Some(out) = self.audio() {
+                        out.release();
+                    }
+                }
+                OsRequest::PlayAudio {
+                    id,
+                    bytes,
+                    mime,
+                    voice,
+                } => {
+                    let update = match self.audio() {
+                        Some(out) => out.play(self, id, bytes, mime, voice),
+                        None => Some(PlayerUpdate {
+                            id,
+                            event: PlayerEvent::Ended(AudioEnd::Failed),
+                        }),
+                    };
+                    if let Some(update) = update {
+                        self.run(Work::Audio(update));
+                    }
+                }
+                OsRequest::AudioControl { id, control } => {
+                    let update = self.audio().and_then(|out| out.control(self, id, control));
+                    if let Some(update) = update {
+                        self.run(Work::Audio(update));
+                    }
+                }
             }
         }
         if let Some(ready) = effects.notices {
@@ -2168,6 +2240,10 @@ impl Shell {
         }
         if let Ok(mut bitmaps) = self.bitmaps.try_borrow_mut() {
             bitmaps.clear();
+        }
+        // The sound stops with the app, and its `Blob` goes.
+        if let Some(out) = self.audio() {
+            let _ = out.close();
         }
         self.field.clear_on_stop();
         if let Ok(mut app) = self.app.try_borrow_mut() {

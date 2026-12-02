@@ -47,7 +47,7 @@ mod verify;
 mod voice;
 
 pub use attach::AttachState;
-pub use playback::{AudioState, AudioView, PlaybackBar};
+pub use playback::{AudioState, AudioView};
 pub use text_field::{EnterHint, TextFocus, TextKind};
 pub use voice::{RecordingView, TakePhase};
 
@@ -173,6 +173,33 @@ pub enum OsRequest {
     /// The browser's: `.close()` and drop decoded `ImageBitmap`s that were evicted,
     /// replaced, closed, or cleared. The terminal never gets it.
     ReleaseImages(Vec<u64>),
+    /// The browser's: get its audio element ready to play, inside this gesture of the
+    /// user's (the key or tap that starts a sound). An iPhone lets a page play sound only
+    /// from a gesture, and the sound's bytes come later ([`OsRequest::PlayAudio`]).
+    /// `voice`: a voice message, for the lock screen's generic words while it loads. The
+    /// terminal never gets it.
+    UnlockAudio { voice: bool },
+    /// The browser's: the sound the element was readied for ([`OsRequest::UnlockAudio`])
+    /// will not come (its download was given up or failed, or its bytes showed a kind the
+    /// page cannot play). Unless another sound plays there, the element lets its silent
+    /// clip go and the lock screen names nothing. The terminal never gets it.
+    ReleaseAudio,
+    /// The browser's: play `bytes` (a `Blob` of type `mime`; empty: the browser looks) as
+    /// sound `id`, in place of any other. What the element does comes back through
+    /// [`App::on_audio`]. `voice`: a voice message, for the lock screen's generic words.
+    /// The terminal never gets it.
+    PlayAudio {
+        id: u64,
+        bytes: Vec<u8>,
+        mime: &'static str,
+        voice: bool,
+    },
+    /// The browser's: pause or go on, move, or stop sound `id`. The terminal never gets
+    /// it.
+    AudioControl {
+        id: u64,
+        control: crate::audio::Control,
+    },
 }
 
 /// What the browser's status line says about a new build from the service worker.
@@ -244,6 +271,31 @@ impl std::fmt::Debug for OsRequest {
                     .debug_struct("ReleaseImages")
                     .field("count", &ids.len())
                     .field("ids", ids)
+                    .finish();
+            }
+            Self::UnlockAudio { voice } => {
+                return f.debug_struct("UnlockAudio").field("voice", voice).finish();
+            }
+            Self::ReleaseAudio => "ReleaseAudio",
+            Self::PlayAudio {
+                id,
+                bytes,
+                mime,
+                voice,
+            } => {
+                return f
+                    .debug_struct("PlayAudio")
+                    .field("id", id)
+                    .field("bytes_len", &bytes.len())
+                    .field("mime", mime)
+                    .field("voice", voice)
+                    .finish();
+            }
+            Self::AudioControl { id, control } => {
+                return f
+                    .debug_struct("AudioControl")
+                    .field("id", id)
+                    .field("control", control)
                     .finish();
             }
         })
@@ -1240,6 +1292,8 @@ impl App {
 
     /// What the desktop is to do, for the event loop.
     pub fn take_os_requests(&mut self) -> Vec<OsRequest> {
+        // What was asked of the browser's sound through its channel, in order.
+        self.drain_audio_controls();
         let mut requests = std::mem::take(&mut self.os_requests);
         requests.extend(self.images.take_os_requests());
         requests
@@ -1767,7 +1821,11 @@ impl App {
                 | OsRequest::ApplyUpdate
                 | OsRequest::DecodeImage { .. }
                 | OsRequest::SampleBitmapRgba { .. }
-                | OsRequest::ReleaseImages(_) => None,
+                | OsRequest::ReleaseImages(_)
+                | OsRequest::UnlockAudio { .. }
+                | OsRequest::ReleaseAudio
+                | OsRequest::PlayAudio { .. }
+                | OsRequest::AudioControl { .. } => None,
             })
             .collect()
     }
@@ -2593,7 +2651,6 @@ impl App {
     pub(crate) fn reset_session(&mut self) {
         // The sound belongs to a room of the session, and so does a recording.
         self.stop_audio();
-        self.set_playback_bar(None);
         // So do the transcripts and translations: they are the account's messages.
         self.forget_notes();
         // So do a summary that is being made and an archive that is being written.

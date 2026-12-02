@@ -45,8 +45,10 @@ fn section_rows(
         .filter(|b| b.context == context && b.action.available_on(platform))
     {
         let label = format!(" {:<11} ", binding.label);
+        let description =
+            crate::platform::action_description(platform, binding.action, binding.description);
         if let Some(max_w) = max_width {
-            for (idx, (prefix, part)) in super::wrap_choice(&label, binding.description, max_w)
+            for (idx, (prefix, part)) in super::wrap_choice(&label, description, max_w)
                 .into_iter()
                 .enumerate()
             {
@@ -70,7 +72,7 @@ fn section_rows(
                 RowKind::BindingStart,
                 Line::from(vec![
                     Span::styled(label, theme.style(Role::StatusKey)),
-                    Span::raw(binding.description),
+                    Span::raw(description),
                 ]),
             ));
         }
