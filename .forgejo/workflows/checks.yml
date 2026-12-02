@@ -1,0 +1,102 @@
+# The checks for every change on Forgejo (git.tergelius.de), and once a week for advisories
+# published since: the formatting, the dependencies held to deny.toml (no known
+# vulnerability, only the licences allowed there, nothing from outside crates.io but
+# ratzilla's revision), the core and its browser shell built for the browser with warnings
+# as errors, and the tests of the web build and publish tools. As scripts/check.sh does,
+# minus the native build and the test suite: those run on the build machine before each
+# merge (a small runner would need half an hour and several GB for them).
+#
+# No third-party action: the source is fetched with git (the repository is public, so
+# no credential is needed or kept), and Rust comes from the official rustup-init and
+# cargo-deny from its release archive, each pinned to a version and verified by sha256.
+# One job, because the runner takes one job at a time: a second would set everything up
+# again. A failed run mails the repository's owner (enable-email-notifications).
+name: Checks
+
+on:
+  push:
+    # ci-forgejo: only while these workflows are tried out; removed before the merge.
+    branches: [main, ci-forgejo]
+  pull_request:
+  schedule:
+    - cron: "17 5 * * 1"
+  workflow_dispatch:
+
+enable-email-notifications: true
+
+concurrency:
+  group: checks-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # rust-version in Cargo.toml, and the toolchain of scripts/check.sh's nix-shell.
+  RUST_VERSION: "1.99.0"
+  RUSTUP_VERSION: "1.29.3"
+  RUSTUP_SHA256: "b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55"
+  CARGO_DENY_VERSION: "0.22.2"
+  CARGO_DENY_SHA256: "9f831cfb5d03a5093c0810091a7bd3b5e4724a1288cbe5718d8ce8cef2590adf"
+  CARGO_TERM_COLOR: never
+
+jobs:
+  checks:
+    name: fmt, deny, browser build, tools
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Source
+        env:
+          SERVER: ${{ github.server_url }}
+          REPOSITORY: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          git init -q .
+          git fetch -q --depth 1 "$SERVER/$REPOSITORY.git" "$SHA"
+          git checkout -q --detach FETCH_HEAD
+          git log -1 --format='%h %s'
+
+      - name: Rust and cargo-deny
+        run: |
+          set -euo pipefail
+          tools="${RUNNER_TEMP:-/tmp}/tools"
+          mkdir -p "$tools/bin"
+          fetch() {
+            curl -fsSL --proto '=https' --tlsv1.2 -o "$3" "$1"
+            printf '%s  %s\n' "$2" "$3" | sha256sum -c --quiet -
+          }
+          fetch "https://static.rust-lang.org/rustup/archive/${RUSTUP_VERSION}/x86_64-unknown-linux-gnu/rustup-init" \
+            "$RUSTUP_SHA256" "$tools/rustup-init"
+          chmod +x "$tools/rustup-init"
+          export RUSTUP_HOME="$tools/rustup" CARGO_HOME="$tools/cargo"
+          "$tools/rustup-init" -y -q --no-modify-path --profile minimal \
+            --default-toolchain "$RUST_VERSION" -c clippy -c rustfmt -t wasm32-unknown-unknown
+          fetch "https://github.com/EmbarkStudios/cargo-deny/releases/download/${CARGO_DENY_VERSION}/cargo-deny-${CARGO_DENY_VERSION}-x86_64-unknown-linux-musl.tar.gz" \
+            "$CARGO_DENY_SHA256" "$tools/cargo-deny.tar.gz"
+          tar -xzf "$tools/cargo-deny.tar.gz" -C "$tools" --strip-components=1 \
+            "cargo-deny-${CARGO_DENY_VERSION}-x86_64-unknown-linux-musl/cargo-deny"
+          mv "$tools/cargo-deny" "$tools/cargo/bin/"
+          {
+            echo "RUSTUP_HOME=$RUSTUP_HOME"
+            echo "CARGO_HOME=$CARGO_HOME"
+          } >> "$GITHUB_ENV"
+          echo "$CARGO_HOME/bin" >> "$GITHUB_PATH"
+          "$CARGO_HOME/bin/cargo" --version
+          "$CARGO_HOME/bin/cargo-deny" --version
+
+      - name: cargo fmt
+        if: github.event_name != 'schedule'
+        run: cargo fmt --all --check
+
+      # Every crate of the workspace as a root: with a root package, cargo deny starts from
+      # that alone, and the browser's crate (web/) and its dependencies would go unchecked.
+      - name: cargo deny
+        run: cargo deny --all-features --workspace check
+
+      # The engine's library and the browser's shell (web/): the command line (src/main.rs)
+      # is the terminal's. Clippy needs no linker.
+      - name: cargo clippy for wasm32-unknown-unknown
+        if: github.event_name != 'schedule'
+        run: cargo clippy --target wasm32-unknown-unknown -p matrix-rat-engine -p matrix-rat-web --lib --locked -- -D warnings
+
+      - name: web build and publish tool tests
+        if: github.event_name != 'schedule'
+        run: python3 -I -B web/tools/test_tools.py
