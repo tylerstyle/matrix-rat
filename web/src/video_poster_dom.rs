@@ -304,9 +304,12 @@ async fn wait_frame(video: &HtmlVideoElement, until: Instant) {
         handle: Some(handle),
         callback: Some(callback),
     };
-    if timeout(until.saturating_duration_since(now), JsFuture::from(promise))
-        .await
-        .is_ok()
+    if timeout(
+        until.saturating_duration_since(now),
+        JsFuture::from(promise),
+    )
+    .await
+    .is_ok()
     {
         // It fired: nothing left to cancel.
         pending.handle = None;
@@ -377,7 +380,11 @@ async fn poster_frame(
     canvas.set_height(thumb_h);
     // Each check reads the pixels back: a canvas kept in memory does that fastest.
     let options = Object::new();
-    let _ = Reflect::set(&options, &JsValue::from_str("willReadFrequently"), &JsValue::TRUE);
+    let _ = Reflect::set(
+        &options,
+        &JsValue::from_str("willReadFrequently"),
+        &JsValue::TRUE,
+    );
     let ctx: CanvasRenderingContext2d = canvas
         .get_context_with_context_options("2d", &options)
         .ok()??
