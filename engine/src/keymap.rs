@@ -2027,6 +2027,12 @@ impl Editor {
                                 .find(|b| b.context == ctx && b.action == spec.action)
                         })
                         .map_or(spec.description, |b| b.description);
+                    // In the browser's words where they differ (no mpv there).
+                    let description = crate::platform::action_description(
+                        self.platform,
+                        spec.action,
+                        description,
+                    );
                     rows.push(EditorRow {
                         context: ctx,
                         action: spec.action,

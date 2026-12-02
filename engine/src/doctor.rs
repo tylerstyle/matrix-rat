@@ -350,8 +350,10 @@ pub fn unbound_on(keymap: &Keymap, platform: Platform) -> Vec<&'static str> {
             .bindings()
             .iter()
             .any(|binding| binding.action == spec.action);
-        if meant && !bound && !out.contains(&spec.description) {
-            out.push(spec.description);
+        let description =
+            crate::platform::action_description(platform, spec.action, spec.description);
+        if meant && !bound && !out.contains(&description) {
+            out.push(description);
         }
     }
     out

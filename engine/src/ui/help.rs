@@ -45,11 +45,8 @@ fn section_rows(
         .filter(|b| b.context == context && b.action.available_on(platform))
     {
         let label = format!(" {:<11} ", binding.label);
-        let description = platform
-            .is_browser()
-            .then(|| crate::platform::browser_description(binding.action))
-            .flatten()
-            .unwrap_or(binding.description);
+        let description =
+            crate::platform::action_description(platform, binding.action, binding.description);
         if let Some(max_w) = max_width {
             for (idx, (prefix, part)) in super::wrap_choice(&label, description, max_w)
                 .into_iter()

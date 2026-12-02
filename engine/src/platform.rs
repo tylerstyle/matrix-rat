@@ -85,9 +85,24 @@ pub(crate) const BROWSER_ONLY_SETTINGS: [Setting; 2] = [Setting::PhoneEnter, Set
 /// The 1 action offered only on [`Platform::Browser`] (service worker update reload).
 pub(crate) const BROWSER_ONLY_ACTIONS: [Action; 1] = [Action::ApplyUpdate];
 
-/// What the help says of `action` in the browser, where its words differ: the page's
-/// own player pauses and seeks, no mpv is needed.
-pub(crate) fn browser_description(action: Action) -> Option<&'static str> {
+/// What `action` is called on `platform`: in the browser its own words where they
+/// differ ([`browser_description`]), else `description` (the key map's). The help, the
+/// key-bindings editor and the doctor all say it so.
+pub(crate) fn action_description(
+    platform: Platform,
+    action: Action,
+    description: &'static str,
+) -> &'static str {
+    platform
+        .is_browser()
+        .then(|| browser_description(action))
+        .flatten()
+        .unwrap_or(description)
+}
+
+/// What `action` is called in the browser, where its words differ: the page's own
+/// player pauses and seeks, no mpv is needed.
+fn browser_description(action: Action) -> Option<&'static str> {
     use crate::action::Dir;
     [
         (Action::PauseAudio, "Pause or resume audio"),
@@ -149,6 +164,18 @@ mod tests {
             assert!(!words.contains("mpv"), "{words}");
         }
         assert_eq!(browser_description(Action::PlayAudio), None);
+        assert_eq!(
+            action_description(Platform::Browser, Action::PauseAudio, "Pause (mpv)"),
+            "Pause or resume audio"
+        );
+        assert_eq!(
+            action_description(Platform::Terminal, Action::PauseAudio, "Pause (mpv)"),
+            "Pause (mpv)"
+        );
+        assert_eq!(
+            action_description(Platform::Browser, Action::PlayAudio, "Play"),
+            "Play"
+        );
         for (i, action) in BROWSER_HIDDEN_ACTIONS.iter().enumerate() {
             assert!(
                 !BROWSER_HIDDEN_ACTIONS[..i].contains(action),

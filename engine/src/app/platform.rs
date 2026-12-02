@@ -2267,3 +2267,83 @@ fn browser_only_settings_are_the_browsers_and_absent_in_the_terminal() {
     assert_eq!(term.text_size(), 20);
     assert!(!term_storage.exists(&Key::Config), "nothing written");
 }
+
+#[test]
+fn the_browsers_key_bindings_editor_names_no_mpv() {
+    // The terminal's words name the player that pauses and seeks.
+    let mut term = rich_app(Platform::Terminal);
+    term.perform(Action::Setting(Setting::Keys));
+    let Some(Modal::Keybinds(term_editor)) = &term.modal else {
+        panic!("Terminal keybinds editor did not open");
+    };
+    assert!(
+        term_editor
+            .rows()
+            .iter()
+            .any(|row| row.description == "Pause or resume audio (mpv)"),
+        "{:?}",
+        term_editor.rows()
+    );
+
+    // The page plays itself: no row of the browser's list names mpv.
+    let mut web = rich_app(Platform::Browser);
+    web.perform(Action::Setting(Setting::Keys));
+    let Some(Modal::Keybinds(editor)) = web.modal.as_mut() else {
+        panic!("Browser keybinds editor did not open");
+    };
+    for row in editor.rows() {
+        assert!(!row.description.contains("mpv"), "{row:?}");
+    }
+    let pause = editor
+        .rows()
+        .iter()
+        .position(|row| row.action == Action::PauseAudio)
+        .expect("pause is offered in the browser");
+    assert_eq!(editor.rows()[pause].description, "Pause or resume audio");
+    let back = editor
+        .rows()
+        .iter()
+        .position(|row| row.action == Action::SeekAudio(Dir::Left))
+        .expect("seeking is offered in the browser");
+    editor.selected = pause;
+    let (_, shown) = render(&mut web, 100, 40);
+    assert!(!shown.contains("mpv"), "{shown}");
+
+    // Asking for a key, and the word once it is bound.
+    key(&mut web, KeyCode::Enter);
+    let (_, shown) = render(&mut web, 100, 40);
+    assert!(shown.contains("Press a key for"), "{shown}");
+    assert!(!shown.contains("mpv"), "{shown}");
+    key(&mut web, KeyCode::F(12));
+    let Some(Modal::Keybinds(editor)) = web.modal.as_mut() else {
+        panic!("the editor closed");
+    };
+    let (said, error) = editor.feedback.clone().expect("a word on the binding");
+    assert!(!error, "{said}");
+    assert!(said.ends_with(" to Pause or resume audio"), "{said}");
+
+    // The key taken by another action: that one is named in the browser's words too.
+    editor.selected = back;
+    key(&mut web, KeyCode::Enter);
+    key(&mut web, KeyCode::F(12));
+    let Some(Modal::Keybinds(editor)) = &web.modal else {
+        panic!("the editor closed");
+    };
+    assert!(
+        matches!(
+            editor.stage,
+            crate::keymap::EditorStage::Conflict {
+                displaced: Action::PauseAudio,
+                ..
+            }
+        ),
+        "{:?}",
+        editor.stage
+    );
+    let (_, shown) = render(&mut web, 100, 40);
+    assert!(
+        shown.contains("is used by Pause or resume audio"),
+        "{shown}"
+    );
+    assert!(!shown.contains("mpv"), "{shown}");
+}
