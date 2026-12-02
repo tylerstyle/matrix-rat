@@ -80,22 +80,36 @@ impl Format {
     }
 
     /// The kind a stated type (a message's `mimetype`) names, if it is one of these.
-    /// Ogg without a codec is taken for Opus: Matrix's voice messages are.
+    /// Ogg and WebM without a codec are taken for Opus: Matrix's voice messages are. With
+    /// a codec none of these has (WebM/Vorbis, Ogg/FLAC), it is none of them.
     pub fn of(mime: &str) -> Option<Format> {
         let mut parts = mime.split(';');
         let essence = parts.next()?.trim().to_ascii_lowercase();
-        let vorbis = parts.any(|part| {
-            let part = part.trim().to_ascii_lowercase();
-            part.strip_prefix("codecs=")
-                .is_some_and(|codecs| codecs.contains("vorbis"))
+        // `codecs=opus`, also written `codecs = "opus"`.
+        let codecs = parts.find_map(|part| {
+            let (name, value) = part.split_once('=')?;
+            name.trim()
+                .eq_ignore_ascii_case("codecs")
+                .then(|| value.trim().trim_matches('"').trim().to_ascii_lowercase())
         });
+        let codec = |name: &str| codecs.as_deref().is_none_or(|codecs| codecs.contains(name));
         Some(match essence.as_str() {
-            "audio/ogg" | "audio/x-ogg" | "application/ogg" | "audio/vorbis" if vorbis => {
-                Format::OggVorbis
-            }
             "audio/vorbis" => Format::OggVorbis,
-            "audio/ogg" | "audio/x-ogg" | "application/ogg" | "audio/opus" => Format::OggOpus,
-            "audio/webm" => Format::WebmOpus,
+            "audio/opus" => Format::OggOpus,
+            "audio/ogg" | "audio/x-ogg" | "application/ogg" => {
+                if codecs
+                    .as_deref()
+                    .is_some_and(|codecs| codecs.contains("vorbis"))
+                {
+                    Format::OggVorbis
+                } else if codec("opus") {
+                    Format::OggOpus
+                } else {
+                    return None;
+                }
+            }
+            "audio/webm" if codec("opus") => Format::WebmOpus,
+            "audio/webm" => return None,
             "audio/mp4" | "audio/x-m4a" | "audio/m4a" => Format::Mp4Aac,
             "audio/aac" | "audio/x-aac" | "audio/aacp" => Format::Aac,
             "audio/mpeg" | "audio/mp3" | "audio/x-mp3" | "audio/mpeg3" => Format::Mp3,
@@ -110,14 +124,18 @@ impl Format {
         let at =
             |offset: usize, magic: &[u8]| bytes.get(offset..offset + magic.len()) == Some(magic);
         if at(0, b"OggS") {
-            // The first page holds the stream's head: Opus says so in its first packet.
+            // The first page holds the stream's head, which names its codec in its first
+            // packet. Another codec in Ogg (FLAC, Speex) is none of these: the browser
+            // looks itself.
             let head = &bytes[..bytes.len().min(128)];
-            let opus = head.windows(8).any(|window| window == b"OpusHead");
-            return Some(if opus {
-                Format::OggOpus
+            let has = |magic: &[u8]| head.windows(magic.len()).any(|window| window == magic);
+            return if has(b"OpusHead") {
+                Some(Format::OggOpus)
+            } else if has(b"\x01vorbis") {
+                Some(Format::OggVorbis)
             } else {
-                Format::OggVorbis
-            });
+                None
+            };
         }
         if at(0, b"fLaC") {
             return Some(Format::Flac);
@@ -135,9 +153,14 @@ impl Format {
             return Some(Format::Mp3);
         }
         match bytes {
-            // A frame's sync word: layer bits 00 are AAC's (ADTS), others MPEG audio's.
+            // A frame's sync word: layer bits 00 are AAC's (ADTS), others MPEG audio's,
+            // where version bits 01 and layer bits 00 are reserved (no MPEG audio frame).
             [0xff, second, ..] if second & 0xf0 == 0xf0 && second & 0x06 == 0 => Some(Format::Aac),
-            [0xff, second, ..] if second & 0xe0 == 0xe0 => Some(Format::Mp3),
+            [0xff, second, ..]
+                if second & 0xe0 == 0xe0 && second & 0x18 != 0x08 && second & 0x06 != 0 =>
+            {
+                Some(Format::Mp3)
+            }
             _ => None,
         }
     }
@@ -185,8 +208,16 @@ mod tests {
             ("AUDIO/OGG; codecs=opus", Some(Format::OggOpus)),
             ("audio/ogg; codecs=vorbis", Some(Format::OggVorbis)),
             ("audio/ogg; codecs=\"vorbis\"", Some(Format::OggVorbis)),
+            ("audio/ogg; codecs = vorbis", Some(Format::OggVorbis)),
+            ("audio/ogg ; Codecs = \" vorbis \"", Some(Format::OggVorbis)),
+            ("audio/ogg; codecs = \"opus\"", Some(Format::OggOpus)),
+            ("audio/ogg; codecs=flac", None),
+            ("audio/ogg; rate=48000", Some(Format::OggOpus)),
             ("audio/opus", Some(Format::OggOpus)),
             ("audio/webm", Some(Format::WebmOpus)),
+            ("audio/webm; codecs=opus", Some(Format::WebmOpus)),
+            ("audio/webm; codecs = \"opus\"", Some(Format::WebmOpus)),
+            ("audio/webm; codecs=vorbis", None),
             ("audio/mp4", Some(Format::Mp4Aac)),
             ("audio/x-m4a", Some(Format::Mp4Aac)),
             ("audio/aac", Some(Format::Aac)),
@@ -211,6 +242,10 @@ mod tests {
             Format::sniff(b"OggS\0\x02\x01vorbis"),
             Some(Format::OggVorbis)
         );
+        // Ogg with another codec: FLAC, Speex, or a head not seen.
+        assert_eq!(Format::sniff(b"OggS\0\x02\x7fFLAC\x01\0"), None);
+        assert_eq!(Format::sniff(b"OggS\0\x02Speex   1.2"), None);
+        assert_eq!(Format::sniff(b"OggS\0\x02vorbis"), None);
         assert_eq!(Format::sniff(b"fLaC\0\0"), Some(Format::Flac));
         assert_eq!(Format::sniff(b"RIFF\0\0\0\0WAVEfmt "), Some(Format::Wav));
         assert_eq!(
@@ -220,6 +255,13 @@ mod tests {
         assert_eq!(Format::sniff(b"\0\0\0\x20ftypM4A "), Some(Format::Mp4Aac));
         assert_eq!(Format::sniff(b"ID3\x04"), Some(Format::Mp3));
         assert_eq!(Format::sniff(&[0xff, 0xfb, 0x90]), Some(Format::Mp3));
+        // MPEG-2 and 2.5, layer III.
+        assert_eq!(Format::sniff(&[0xff, 0xf3, 0x90]), Some(Format::Mp3));
+        assert_eq!(Format::sniff(&[0xff, 0xe3, 0x90]), Some(Format::Mp3));
+        // The reserved version (01) and the reserved layer (00, not AAC's sync): none.
+        assert_eq!(Format::sniff(&[0xff, 0xeb, 0x90]), None);
+        assert_eq!(Format::sniff(&[0xff, 0xe9, 0x90]), None);
+        assert_eq!(Format::sniff(&[0xff, 0xe1, 0x90]), None);
         assert_eq!(Format::sniff(&[0xff, 0xf1, 0x50]), Some(Format::Aac));
         assert_eq!(Format::sniff(b"<html>"), None);
         assert_eq!(Format::sniff(b""), None);
