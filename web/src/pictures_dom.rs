@@ -259,21 +259,16 @@ fn paint_play_mark(
     scale: BackingScale,
     rects: PictureBandRects,
 ) {
-    let cw = f64::from(scale.cell_w()).max(1.0);
-    let ch = f64::from(scale.cell_h()).max(1.0);
-    let dpr = scale.dpr();
-    let vis_w = f64::from(geom.w) * cw * dpr;
-    let vis_h = f64::from(geom.h) * ch * dpr;
-    let sx = f64::from(rects.canvas_w) / vis_w;
-    let sy = f64::from(rects.canvas_h) / vis_h;
-
-    let badge_w = (cw * 3.0 * dpr * sx).clamp(14.0, f64::from(rects.canvas_w) * 0.6);
-    let badge_h = (ch * 1.0 * dpr * sy).clamp(10.0, f64::from(rects.canvas_h) * 0.5);
-    let margin_x = (cw * 0.75 * dpr * sx).min(f64::from(rects.canvas_w) - badge_w);
-    let margin_y = (ch * 0.25 * dpr * sy).min(f64::from(rects.canvas_h) - badge_h);
-    let bx = (rects.dx + margin_x).clamp(0.0, (f64::from(rects.canvas_w) - badge_w).max(0.0));
-    let by = (f64::from(rects.canvas_h) - badge_h - margin_y).max(0.0);
-    let radius = (badge_h * 0.3).min(badge_w * 0.25);
+    let Some(pictures::PlayBadge {
+        x: bx,
+        y: by,
+        w: badge_w,
+        h: badge_h,
+        radius,
+    }) = pictures::play_badge(geom, scale, rects)
+    else {
+        return;
+    };
 
     let bg = theme_prop("--mr-primary", "#7e9cd8");
     let fg = theme_prop("--mr-on-primary", "#16161d");

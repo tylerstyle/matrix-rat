@@ -3044,6 +3044,7 @@ dependencies = [
  "emojis",
  "etcetera",
  "futures",
+ "gif",
  "gloo-timers 0.4.1",
  "image",
  "imagesize",
