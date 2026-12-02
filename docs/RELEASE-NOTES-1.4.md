@@ -98,7 +98,9 @@ checks and releases are built; GitHub is a mirror.
   writing in `$EDITOR`, opening a picture or file in the system's viewer (`O`; the browser
   downloads the original), theme files of your own, exporting and importing room keys to a
   file, and `serve` and `mcp`.
-- **Size**: SIZE_LINE
+- **Size**: the first visit loads about 7.06 MiB compressed (6.75 MiB for the
+  17.47 MiB WebAssembly module; 17.98 MiB uncompressed across 16 published files); later
+  visits start from the browser's cache.
 - **Testing**: TEST_LINE
 
 ## Dependencies
