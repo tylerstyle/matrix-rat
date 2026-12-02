@@ -2214,6 +2214,34 @@ fn info_row(
         return None;
     }
 
+    if row == InfoRow::Notify {
+        let level = info.details.as_ref().and_then(|d| d.notify);
+        let text = level.map_or("", notify_label);
+        let (shown_label, shown_text) =
+            notify_row_parts(rect.width as usize, "Notifications", text);
+        let arrow = theme.style(Role::StatusKey);
+        let left_x = rect.x + 2 + width(&shown_label) as u16;
+        let right_x = left_x + 2 + width(&shown_text) as u16;
+        app.hits.add(rect, hit(Click::Row(index)));
+        if right_x + 2 <= rect.right() {
+            app.hits
+                .add(Rect::new(left_x, rect.y, 2, 1), hit(Click::Step(index, -1)));
+            app.hits
+                .add(Rect::new(right_x, rect.y, 2, 1), hit(Click::Step(index, 1)));
+        }
+        finish(
+            frame,
+            vec![
+                marker,
+                Span::styled(shown_label, label_style),
+                Span::styled("◂ ", arrow),
+                Span::styled(shown_text, theme.style(Role::Text)),
+                Span::styled(" ▸", arrow),
+            ],
+        );
+        return None;
+    }
+
     let (label, label_style) = match row {
         InfoRow::Favourite => ("Favourite", label_style),
         InfoRow::LowPriority => ("Low priority", label_style),
@@ -2250,7 +2278,6 @@ fn info_row(
         Span::styled(format!("{label:<ACTION_LABEL$}"), label_style),
     ];
     app.hits.add(rect, hit(Click::Row(index)));
-    let value_x = rect.x + 2 + ACTION_LABEL as u16;
     let space = (rect.width as usize).saturating_sub(2 + ACTION_LABEL);
     match row {
         InfoRow::RemoveFromSpace => {
@@ -2395,25 +2422,8 @@ fn info_row(
             };
             spans.push(Span::styled(text, theme.style(role)));
         }
-        InfoRow::Notify => {
-            let level = info.details.as_ref().and_then(|d| d.notify);
-            let text = level.map_or("", notify_label);
-            let arrow = theme.style(Role::StatusKey);
-            spans.push(Span::styled("◂ ", arrow));
-            spans.push(Span::styled(text, theme.style(Role::Text)));
-            spans.push(Span::styled(" ▸", arrow));
-            if value_x + 4 + (width(text) as u16) <= rect.right() {
-                app.hits.add(
-                    Rect::new(value_x, rect.y, 2, 1),
-                    hit(Click::Step(index, -1)),
-                );
-                app.hits.add(
-                    Rect::new(value_x + 2 + width(text) as u16, rect.y, 2, 1),
-                    hit(Click::Step(index, 1)),
-                );
-            }
-        }
-        InfoRow::Pinned
+        InfoRow::Notify
+        | InfoRow::Pinned
         | InfoRow::Name
         | InfoRow::Topic
         | InfoRow::Invite
@@ -2428,6 +2438,42 @@ fn info_row(
     }
     finish(frame, spans);
     None
+}
+
+/// Computes the padded label and displayed value text for `InfoRow::Notify` so both
+/// `◂` and `▸` stay visible (and clickable) at narrow phone widths while preserving the
+/// standard `ACTION_LABEL` column alignment on wide screens.
+fn notify_row_parts(rect_width: usize, label: &str, text: &str) -> (String, String) {
+    let row_avail = rect_width.saturating_sub(2);
+    let label_w = width(label);
+    let min_label_col = label_w + 1;
+    let longest_val_w =
+        4 + width(notify_label(crate::matrix::NotifyLevel::Mentions)).max(width(text));
+    if min_label_col + longest_val_w <= row_avail {
+        // Align across all three levels (`All messages`, `Mentions only`, `Muted`) so `◂`
+        // does not jump horizontally when stepping through options.
+        let label_col = row_avail
+            .saturating_sub(longest_val_w)
+            .clamp(min_label_col, ACTION_LABEL);
+        return (format!("{label:<label_col$}"), text.to_owned());
+    }
+    let val_w = 4 + width(text);
+    if min_label_col + val_w <= row_avail {
+        return (format!("{label:<min_label_col$}"), text.to_owned());
+    }
+    if row_avail >= min_label_col + 5 {
+        let budget = row_avail - min_label_col - 4;
+        return (format!("{label:<min_label_col$}"), truncate(text, budget));
+    }
+    let value_budget = row_avail.saturating_sub(4).min(width(text));
+    let label_budget = row_avail.saturating_sub(4 + value_budget);
+    let trimmed = if label_budget >= 2 {
+        format!("{} ", truncate(label, label_budget - 1))
+    } else {
+        truncate(label, label_budget)
+    };
+    let final_val_budget = row_avail.saturating_sub(width(&trimmed) + 4);
+    (trimmed, truncate(text, final_val_budget))
 }
 
 /// A room of a space: its name (or id, where nobody could name it), what it is,
@@ -4009,5 +4055,81 @@ mod tests {
             text2.contains("Used in all rooms — Enter to use only here."),
             "{text2}"
         );
+    }
+
+    #[test]
+    fn draw_info_notifications_row_keeps_both_arrows_and_hits_at_phone_widths() {
+        use crate::matrix::NotifyLevel;
+        for (screen_w, expect_full_mentions) in
+            [(80u16, true), (41, true), (36, false), (27, false)]
+        {
+            let mut left_cols = Vec::new();
+            for level in [NotifyLevel::All, NotifyLevel::Mentions, NotifyLevel::Mute] {
+                let mut app = App::demo();
+                app.set_platform(crate::engine::Platform::Browser);
+                app.set_key_bar(screen_w <= 41);
+                let room = app.rooms[app.active].clone();
+                let mut info = InfoPopup::new(&room.id, &room.name, room.kind);
+                info.details = Some(RoomDetails {
+                    name: room.name.clone(),
+                    joined: 3,
+                    notify: Some(level),
+                    ..RoomDetails::default()
+                });
+                let notify_idx = info
+                    .rows()
+                    .iter()
+                    .position(|r| *r == InfoRow::Notify)
+                    .expect("Notify row");
+                info.select(InfoRow::Notify);
+                app.modal = Some(Modal::RoomInfo(Box::new(info)));
+                let mut terminal = Terminal::new(TestBackend::new(screen_w, 30)).unwrap();
+                terminal
+                    .draw(|frame| crate::ui::draw(frame, &mut app))
+                    .unwrap();
+                let overlay = app.hits.rect_of(HitId::Overlay).expect("room info overlay");
+                let buf = terminal.backend().buffer();
+                let notify_line = (overlay.y + 1..overlay.bottom().saturating_sub(1))
+                    .map(|y| {
+                        (overlay.x + 1..overlay.right().saturating_sub(1))
+                            .map(|x| buf[(x, y)].symbol())
+                            .collect::<String>()
+                    })
+                    .find(|l| l.contains('◂'))
+                    .unwrap_or_else(|| panic!("no ◂ row at width {screen_w} ({level:?})"));
+                assert!(
+                    notify_line.contains('◂') && notify_line.contains('▸'),
+                    "width {screen_w} ({level:?}) lost an arrow: {notify_line:?}"
+                );
+                if expect_full_mentions && level == NotifyLevel::Mentions {
+                    assert!(
+                        notify_line.contains("◂ Mentions only ▸"),
+                        "width {screen_w} should keep full '◂ Mentions only ▸': {notify_line:?}"
+                    );
+                }
+                let step_prev =
+                    app.hits
+                        .rect_of(HitId::Do(Action::Manage(crate::manage::Click::Step(
+                            notify_idx, -1,
+                        ))));
+                let step_next =
+                    app.hits
+                        .rect_of(HitId::Do(Action::Manage(crate::manage::Click::Step(
+                            notify_idx, 1,
+                        ))));
+                assert!(
+                    step_prev.is_some() && step_next.is_some(),
+                    "width {screen_w} ({level:?}) missing step hits: prev={step_prev:?} next={step_next:?}"
+                );
+                left_cols.push(step_prev.unwrap().x);
+            }
+            if expect_full_mentions {
+                // `◂` stays at the same column across All / Mentions only / Muted.
+                assert!(
+                    left_cols.windows(2).all(|w| w[0] == w[1]),
+                    "width {screen_w} ◂ shifted across notify levels: {left_cols:?}"
+                );
+            }
+        }
     }
 }

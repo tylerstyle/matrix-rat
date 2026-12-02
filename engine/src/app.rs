@@ -1460,9 +1460,16 @@ impl App {
         self.images.on_browser_picture_succeeded(id);
     }
 
-    /// Whether the full-window picture viewer is currently open.
+    /// Whether the full-window picture viewer is currently open (even if temporarily covered
+    /// by Help or a popup such as the Command Palette).
     pub fn viewer_open(&self) -> bool {
         self.images.viewer_open()
+    }
+
+    /// Whether the full-window picture viewer is open and topmost (not covered by Help or a
+    /// modal popup), so touch pinch/pan gestures belong to the viewer.
+    pub fn viewer_interactive(&self) -> bool {
+        self.images.viewer_open() && self.modal.is_none() && !self.help_open
     }
 
     /// The shell could not open a link (the browser opens only web and mail links).
@@ -5759,20 +5766,28 @@ impl App {
             }
             return Self::is_plain_app_key(code, mods);
         }
-        if self.images.viewer_open() {
-            if self.keymap.lookup(Context::Timeline, key).is_some_and(|a| {
-                matches!(a, Action::Save | Action::OpenExternal) && a.available_on(self.platform)
-            }) {
-                return true;
-            }
-            return Self::is_plain_app_key(code, mods);
-        }
         if self.help_open {
             if code == KeyCode::F(1)
                 || self
                     .keymap
                     .lookup(context, key)
                     .is_some_and(|a| a == Action::ToggleHelp && a.available_on(self.platform))
+            {
+                return true;
+            }
+            return Self::is_plain_app_key(code, mods);
+        }
+        if self.images.viewer_open() {
+            if code == KeyCode::F(1)
+                || self.keymap.lookup(Context::Timeline, key).is_some_and(|a| {
+                    matches!(
+                        a,
+                        Action::Save
+                            | Action::OpenExternal
+                            | Action::ToggleHelp
+                            | Action::OpenPalette
+                    ) && a.available_on(self.platform)
+                })
             {
                 return true;
             }
@@ -5822,10 +5837,6 @@ impl App {
             self.on_modal_key(key, code, mods);
             return;
         }
-        if self.images.viewer_open() {
-            self.on_viewer_key(code, mods);
-            return;
-        }
 
         let context = match self.focus {
             Pane::Sidebar => Context::Sidebar,
@@ -5847,6 +5858,10 @@ impl App {
                 (KeyCode::PageDown | KeyCode::End, _) => self.help_scroll += 10,
                 _ => {}
             }
+            return;
+        }
+        if self.images.viewer_open() {
+            self.on_viewer_key(code, mods);
             return;
         }
 
@@ -6217,25 +6232,32 @@ impl App {
                         }
                     }
                     Some(HitId::Backdrop) => {
-                        self.images.close_viewer();
-                        self.help_open = false;
-                        // A stray tap beside Login, Recovery or Verify must not cancel
-                        // a login, dismiss the recovery key or decline a running
-                        // verification; UserInfo and OwnProfile ignore a stray tap while
-                        // waiting for the server. Every other popup steps back or closes
-                        // through the same `close_modal()` path as Esc.
-                        let stray_ignored = matches!(
-                            &self.modal,
-                            Some(Modal::Login(_) | Modal::Recovery(_) | Modal::Verify(_))
-                        ) || matches!(
-                            &self.modal,
-                            Some(Modal::UserInfo(p)) if p.busy.is_some()
-                        ) || matches!(
-                            &self.modal,
-                            Some(Modal::OwnProfile(p)) if p.busy.is_some()
-                        );
-                        if !stray_ignored {
-                            self.close_modal();
+                        // Dismiss only the topmost overlay (modal -> help -> viewer), so
+                        // closing a palette or help opened over the picture viewer leaves
+                        // the viewer intact underneath.
+                        if self.modal.is_some() {
+                            // A stray tap beside Login, Recovery or Verify must not cancel
+                            // a login, dismiss the recovery key or decline a running
+                            // verification; UserInfo and OwnProfile ignore a stray tap while
+                            // waiting for the server. Every other popup steps back or closes
+                            // through the same `close_modal()` path as Esc.
+                            let stray_ignored = matches!(
+                                &self.modal,
+                                Some(Modal::Login(_) | Modal::Recovery(_) | Modal::Verify(_))
+                            ) || matches!(
+                                &self.modal,
+                                Some(Modal::UserInfo(p)) if p.busy.is_some()
+                            ) || matches!(
+                                &self.modal,
+                                Some(Modal::OwnProfile(p)) if p.busy.is_some()
+                            );
+                            if !stray_ignored {
+                                self.close_modal();
+                            }
+                        } else if self.help_open {
+                            self.help_open = false;
+                        } else {
+                            self.images.close_viewer();
                         }
                     }
                     Some(HitId::Field(slot)) => match &mut self.modal {

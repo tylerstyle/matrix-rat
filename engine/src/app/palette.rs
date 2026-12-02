@@ -183,7 +183,7 @@ impl App {
     }
 
     pub(super) fn open_palette(&mut self) {
-        if self.modal.is_some() || self.images.viewer_open() {
+        if self.modal.is_some() || self.help_open {
             return;
         }
         self.theme_names = Theme::available(self.storage.as_ref());
@@ -260,6 +260,32 @@ impl App {
         // Close before dispatching so actions that open another modal (Settings, Emoji,
         // Verify, Logout confirmation) are not blocked by `self.modal.is_none()`.
         self.modal = None;
+        // When opened over the picture viewer, keep the viewer underneath for overlays,
+        // theme/setting tweaks, and viewer-compatible actions; close it before navigating
+        // rooms/spaces or running room/timeline/composer commands so their effect is visible.
+        let keeps_viewer = matches!(
+            &entry.target,
+            Target::Theme(_)
+                | Target::Action(
+                    Action::ToggleHelp
+                        | Action::Save
+                        | Action::OpenExternal
+                        | Action::CycleTheme
+                        | Action::SelectTheme(_)
+                        | Action::OpenSettings
+                        | Action::StartVerification
+                        | Action::Doctor
+                        | Action::Setting(_)
+                        | Action::PauseAudio
+                        | Action::SeekAudio(_)
+                        | Action::ApplyUpdate
+                        | Action::DeclineCall
+                        | Action::OpenCall
+                )
+        );
+        if self.images.viewer_open() && !keeps_viewer {
+            self.images.close_viewer();
+        }
         match entry.target {
             Target::Action(action) => self.perform(action),
             Target::Room(room_id) => {
@@ -738,21 +764,93 @@ mod tests {
     }
 
     #[test]
-    fn palette_blocked_in_viewer_and_auth_or_verify_popups() {
+    fn palette_allowed_over_viewer_and_blocked_in_auth_or_verify_popups() {
         let (mut app, mut terminal) = drawn();
         // Open design room (which has an image at message index 1) and open the picture viewer.
         let design = app.rooms.iter().position(|r| r.name == "design").unwrap();
         app.open_room(design);
         assert!(app.open_image(1));
         assert!(app.images.viewer_open());
+        assert!(app.viewer_interactive());
         redraw(&mut app, &mut terminal);
 
+        // Ctrl-P opens the palette over the viewer; Esc closes only the palette.
+        assert!(app.binds(crate::input::KeyEvent::new(
+            KeyCode::Char('p'),
+            KeyModifiers::CONTROL,
+        )));
+        assert!(app.binds(crate::input::KeyEvent::new(
+            KeyCode::F(1),
+            KeyModifiers::NONE,
+        )));
         app.on_event(ctrl_p());
+        assert!(matches!(app.modal, Some(Modal::Palette(_))));
+        assert!(app.images.viewer_open());
+        assert!(!app.viewer_interactive());
+        app.on_event(key(KeyCode::Esc));
         assert!(app.modal.is_none());
         assert!(app.images.viewer_open());
-        app.perform(Action::OpenPalette);
+        assert!(app.viewer_interactive());
+
+        // Phone key bar `☰` opens the palette over the viewer identically to desktop Ctrl-P.
+        app.set_key_bar(true);
+        redraw(&mut app, &mut terminal);
+        let pal_bar = app
+            .hits
+            .rect_of(crate::ui::hit::HitId::KeyBar(
+                crate::keybar::BarKey::Palette,
+            ))
+            .expect("phone keybar palette button");
+        app.on_event(InputEvent::Mouse(crate::input::MouseEvent {
+            kind: crate::input::MouseEventKind::Down(crate::input::MouseButton::Left),
+            column: pal_bar.x,
+            row: pal_bar.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(matches!(app.modal, Some(Modal::Palette(_))));
+        assert!(app.images.viewer_open());
+        assert!(!app.viewer_interactive());
+        // Backdrop tap dismisses only the palette, keeping the viewer open underneath.
+        redraw(&mut app, &mut terminal);
+        let backdrop = app
+            .hits
+            .rect_of(crate::ui::hit::HitId::Backdrop)
+            .expect("palette backdrop");
+        app.on_event(InputEvent::Mouse(crate::input::MouseEvent {
+            kind: crate::input::MouseEventKind::Down(crate::input::MouseButton::Left),
+            column: backdrop.x,
+            row: backdrop.y,
+            modifiers: KeyModifiers::NONE,
+        }));
         assert!(app.modal.is_none());
-        app.images.close_viewer();
+        assert!(app.images.viewer_open());
+        app.set_key_bar(false);
+
+        // F1 opens Help over the viewer; Esc closes only Help, keeping the viewer open.
+        app.on_event(key(KeyCode::F(1)));
+        assert!(app.help_open);
+        assert!(app.images.viewer_open());
+        assert!(!app.viewer_interactive());
+        app.on_event(key(KeyCode::Esc));
+        assert!(!app.help_open);
+        assert!(app.images.viewer_open());
+        assert!(app.viewer_interactive());
+
+        // Applying a theme from the palette keeps the viewer open underneath.
+        app.on_event(ctrl_p());
+        type_text(&mut app, "gruvbox-dark");
+        app.on_event(key(KeyCode::Enter));
+        assert!(app.modal.is_none());
+        assert!(app.images.viewer_open());
+        assert_eq!(app.theme.name, "gruvbox-dark");
+
+        // Switching rooms via the palette closes the viewer so the new room is visible.
+        app.on_event(ctrl_p());
+        type_text(&mut app, "rust");
+        app.on_event(key(KeyCode::Enter));
+        assert!(app.modal.is_none());
+        assert!(!app.images.viewer_open());
+        assert_eq!(app.room().unwrap().name, "rust");
 
         // Login form blocks Ctrl-P and Action::OpenPalette without typing 'p'.
         app.open_modal(Modal::Login(crate::modal::LoginForm::new(None)));

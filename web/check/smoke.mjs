@@ -1332,8 +1332,79 @@ if (part("demo")) {
     viewerTitle && viewerPic.count > inlinePic.count && viewerPic.coloured === viewerPic.count && viewerPic.badHtml === 0,
     `${viewerPic.count} half-block cells in viewer`);
   await page.screenshot("4c-viewer.png");
+  // Task 195 item 2: desktop Ctrl-P & F1 open palette/help over viewer, Esc returns to viewer.
+  await page.key("p", "KeyP", 80, 2);
+  const deskPalOverViewer = await page.waitText("Command palette", 5000);
+  await page.key("Escape", "Escape", 27);
+  const deskPalClosed = await page.waitGone("Command palette", 5000);
+  const deskViewerAfterPal = (await page.text()).includes("palette.png · 1280×720");
+  await page.key("F1", "F1", 112);
+  const deskHelpOverViewer = await page.waitText("This help", 5000);
+  await page.key("Escape", "Escape", 27);
+  const deskHelpClosed = await page.waitGone("This help", 5000);
+  const deskViewerAfterHelp = (await page.text()).includes("palette.png · 1280×720");
+  ok("Task 195: desktop Ctrl-P and F1 open palette/help over the viewer and Esc returns to viewer",
+    deskPalOverViewer && deskPalClosed && deskViewerAfterPal && deskHelpOverViewer && deskHelpClosed && deskViewerAfterHelp,
+    `pal=${deskPalOverViewer}/${deskPalClosed}/${deskViewerAfterPal} help=${deskHelpOverViewer}/${deskHelpClosed}/${deskViewerAfterHelp}`);
   await page.key("Escape", "Escape", 27);
   await page.waitGone("palette.png · 1280×720");
+
+  // Task 195 item 2 (phone): ☰ in the key bar + F1/Ctrl-P open palette/help over the viewer.
+  const phoneViewer = await Page.open("demo-phone-viewer", null, 390, 844);
+  try {
+    await phoneViewer.cmd("Emulation.setTouchEmulationEnabled", { enabled: true, configuration: "mobile", maxTouchPoints: 2 });
+    await phoneViewer.size(390, 844, true);
+    await phoneViewer.navigate(demoUrl);
+    await phoneViewer.waitText("Rooms");
+    await phoneViewer.waitGeometry((x) => x.rows > 25 && fits(x));
+    const backBtn = await phoneViewer.find("Rooms");
+    if (backBtn) await phoneViewer.tap(backBtn[0], backBtn[1], 70);
+    await phoneViewer.waitText("1 Rooms", 5000);
+    const desPt = await phoneViewer.find("design");
+    if (desPt) await phoneViewer.tap(desPt[0], desPt[1], 71);
+    await phoneViewer.waitFor((t) => t.split("\n").slice(0, 2).join("\n").includes("#design"), "phone #design opened", 5000);
+    // Tap the inline half-block picture in #design to open the viewer.
+    const picPt = await phoneViewer.eval(`(() => {
+      const g = ${GRID}; if (!g) return null;
+      for (const row of g.children) {
+        for (const s of row.children) {
+          if (s.textContent === '▀' || s.textContent === '▄') {
+            const r = s.getBoundingClientRect();
+            return [r.left + r.width / 2, r.top + r.height / 2];
+          }
+        }
+      }
+      return null;
+    })()`);
+    if (picPt) await phoneViewer.tap(picPt[0], picPt[1], 72);
+    const pViewerOpen = await phoneViewer.waitText("palette.png", 5000);
+    const menuKeyPt = await phoneViewer.eval(`(() => {
+      const g = ${GRID}; if (!g) return null;
+      for (const row of g.children) {
+        const line = [...row.children].map((s) => s.textContent || " ").join("");
+        if (!line.includes("Esc") || !line.includes("☰")) continue;
+        const i = line.indexOf("☰");
+        const r = row.children[i].getBoundingClientRect();
+        return [r.left + r.width / 2, r.top + r.height / 2];
+      }
+      return null;
+    })()`);
+    if (menuKeyPt) await phoneViewer.tap(menuKeyPt[0], menuKeyPt[1], 73);
+    const pPalOpen = await phoneViewer.waitText("Command palette", 5000);
+    await phoneViewer.key("Escape", "Escape", 27);
+    const pPalClosed = await phoneViewer.waitGone("Command palette", 5000);
+    const pStillViewer1 = (await phoneViewer.text()).includes("palette.png");
+    await phoneViewer.key("F1", "F1", 112);
+    const pHelpOpen = await phoneViewer.waitText("This help", 5000);
+    await phoneViewer.key("Escape", "Escape", 27);
+    const pHelpClosed = await phoneViewer.waitGone("This help", 5000);
+    const pStillViewer2 = (await phoneViewer.text()).includes("palette.png");
+    ok("Task 195: phone key bar ☰ and F1 open palette/help over the picture viewer and Esc returns to viewer",
+      pViewerOpen && !!menuKeyPt && pPalOpen && pPalClosed && pStillViewer1 && pHelpOpen && pHelpClosed && pStillViewer2,
+      `open=${pViewerOpen} menu=${!!menuKeyPt} pal=${pPalOpen}/${pPalClosed}/${pStillViewer1} help=${pHelpOpen}/${pHelpClosed}/${pStillViewer2}`);
+  } finally {
+    await phoneViewer.close();
+  }
 
   // Grid cell geometry (Task 128 item 4): emoji, CJK, braille spinner, and the failed-
   // image placeholder (`🖼  ...`) must keep every span at column * cellW (±0.5 px), keep
@@ -8764,6 +8835,27 @@ if (sessionUrl && part("decode")) {
       !zoomedState.cls.includes("mr-page-zoomed") &&
       viewerFontBefore === "15px" && viewerFontAfter === viewerFontBefore,
       `viewerClass=${viewerCanvasSnap?.viewerClass} touchAction=${viewerTouchAction} dataZoom=${zoomedState.zoom} vvScale=${zoomedState.vvScale} font=${viewerFontBefore}->${viewerFontAfter}`);
+
+    // Task 195 item 2: Ctrl-P (palette) and F1 (help) open over the zoomed viewer, hide the
+    // canvas while covered, and preserve exact data-zoom when closed with Esc.
+    await decPage.key("p", "KeyP", 80, 2);
+    const palOverViewer = await decPage.waitText("Command palette", 5000);
+    const hiddenUnderPal = (await scanPictures()).viewerCount === 0;
+    await decPage.key("Escape", "Escape", 27);
+    const palClosed = await decPage.waitGone("Command palette", 5000);
+    await sleep(100);
+    const zoomAfterPal = await decPage.eval(`parseFloat(document.querySelector("#avatars canvas.mr-picture-viewer")?.getAttribute("data-zoom") ?? "0")`);
+    await decPage.key("F1", "F1", 112);
+    const helpOverViewer = await decPage.waitText("This help", 5000);
+    const hiddenUnderHelp = (await scanPictures()).viewerCount === 0;
+    await decPage.key("Escape", "Escape", 27);
+    const helpClosed = await decPage.waitGone("This help", 5000);
+    await sleep(100);
+    const zoomAfterHelp = await decPage.eval(`parseFloat(document.querySelector("#avatars canvas.mr-picture-viewer")?.getAttribute("data-zoom") ?? "0")`);
+    ok("decode (Task 195): Ctrl-P palette and F1 help open over zoomed viewer, hide canvas while covered, and restore exact zoom on Esc",
+      palOverViewer && hiddenUnderPal && palClosed && Math.abs(zoomAfterPal - zoomedState.zoom) < 0.01 &&
+      helpOverViewer && hiddenUnderHelp && helpClosed && Math.abs(zoomAfterHelp - zoomedState.zoom) < 0.01,
+      `pal=${palOverViewer}/${hiddenUnderPal}/${palClosed} z=${zoomedState.zoom}->${zoomAfterPal}, help=${helpOverViewer}/${hiddenUnderHelp}/${helpClosed} z->${zoomAfterHelp}`);
 
     // Touch tap on " Download original " triggers browser download with exact original bytes while keeping viewer open.
     const dlBtnPt = await decPage.find("Download original");

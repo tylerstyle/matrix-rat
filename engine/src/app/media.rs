@@ -141,21 +141,26 @@ impl App {
             }
             return;
         }
-        if self.keymap.lookup(
-            crate::keymap::Context::Timeline,
-            crate::input::KeyEvent::new(code, mods),
-        ) == Some(crate::action::Action::Save)
-        {
+        let key_event = crate::input::KeyEvent::new(code, mods);
+        let timeline_action = self
+            .keymap
+            .lookup(crate::keymap::Context::Timeline, key_event);
+        if code == KeyCode::F(1) || timeline_action == Some(crate::action::Action::ToggleHelp) {
+            self.perform(crate::action::Action::ToggleHelp);
+            return;
+        }
+        if timeline_action == Some(crate::action::Action::OpenPalette) {
+            self.perform(crate::action::Action::OpenPalette);
+            return;
+        }
+        if timeline_action == Some(crate::action::Action::Save) {
             if !self.save_attachment(false) {
                 self.show_toast("This picture cannot be saved");
             }
             return;
         }
         if crate::action::Action::OpenExternal.available_on(self.platform)
-            && self.keymap.lookup(
-                crate::keymap::Context::Timeline,
-                crate::input::KeyEvent::new(code, mods),
-            ) == Some(crate::action::Action::OpenExternal)
+            && timeline_action == Some(crate::action::Action::OpenExternal)
         {
             if !self.save_attachment_for(true, crate::action::Action::OpenExternal) {
                 self.show_toast("This picture cannot be opened in another program");

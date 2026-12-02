@@ -855,11 +855,12 @@ impl Shell {
             .is_ok_and(|app| app.is_composer_send_hit(col, row))
     }
 
-    /// Whether the full-screen picture viewer is currently open.
-    pub(crate) fn viewer_open(&self) -> bool {
+    /// Whether the full-screen picture viewer is open and topmost (not covered by Help or a
+    /// modal popup), so touch pinch/pan gestures belong to the viewer rather than a popup.
+    pub(crate) fn viewer_interactive(&self) -> bool {
         self.app
             .try_borrow()
-            .map_or(self.viewer_open.get(), |app| app.viewer_open())
+            .map_or(self.viewer_open.get(), |app| app.viewer_interactive())
     }
 
     /// CSS pixel geometry and aspect-fitted `1.0x` picture size of the active viewer box,
@@ -1789,6 +1790,7 @@ impl Shell {
         );
         self.avatars.borrow_mut().sync(&mut app, cell_size, dpr);
         let viewer_open = app.viewer_open();
+        let viewer_interactive = app.viewer_interactive();
         let active_viewer_id = if viewer_open {
             app.picture_placements()
                 .iter()
@@ -1797,9 +1799,12 @@ impl Shell {
         } else {
             None
         };
-        if self.viewer_open.get() != viewer_open {
-            self.viewer_open.set(viewer_open);
-            dom::set_viewer_open(viewer_open);
+        if self.viewer_open.get() != viewer_interactive {
+            self.viewer_open.set(viewer_interactive);
+            dom::set_viewer_open(viewer_interactive);
+            if !viewer_interactive && let Ok(mut vz) = self.viewer_zoom.try_borrow_mut() {
+                vz.clear_gesture();
+            }
         }
         let mut last_viewer_id = self.last_viewer_id.get();
         let reset_zoom =
