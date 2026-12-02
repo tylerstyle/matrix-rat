@@ -17,3 +17,17 @@
   original", as on Safari before iOS 18.4). The page's Content Security Policy gains
   `media-src blob:`. Videos and recording stay terminal-only for now; in the browser the
   message menu has no "Play in system player" (opening a sound there only downloads it).
+- **A video sent from the browser carries a poster.** Before it goes out, the page reads the
+  video's size and length and draws one frame of it (at most 800×600, as a JPEG) in a
+  hidden `<video>` and `<canvas>`, so other apps show a preview of the right shape before
+  anyone plays it. It gets 3 seconds: a video the browser cannot read goes out as before,
+  and one whose frame does not come in time keeps its size and length. The video is read
+  from the file the user picked (a `blob:` address that is let go at once); nothing new
+  in the Content Security Policy.
+
+## Fixed
+
+- A picture or video still being sent no longer makes the app ask the homeserver for a
+  small version of it: the send queue's own copy is shown, as the SDK does.
+- Room info on phones: the `◂` and `▸` of Notifications are easier to hit (they reach
+  across the gap and to the row's end).
