@@ -49,6 +49,9 @@ const AVATAR_DOWNLOAD: u64 = 2 * 1024 * 1024;
 const EMOTE_DOWNLOAD: u64 = 1024 * 1024;
 /// Why a picture is not shown when the details are of no use to the user.
 const FAILED: &str = "could not be loaded";
+/// Server name `matrix-sdk`'s send queue uses for locally cached media before upload
+/// (`matrix_sdk::media::LOCAL_MXC_SERVER_NAME`, private in `matrix-sdk` 0.20.0).
+const LOCAL_SEND_QUEUE_SERVER: &str = "send-queue.localhost";
 
 pub struct Media {
     client: Client,
@@ -773,6 +776,13 @@ impl Thumb {
     }
 }
 
+/// Whether `uri` is a send-queue local echo URI (`mxc://send-queue.localhost/...`) that
+/// exists only in the local media store under [`MediaFormat::File`].
+fn is_local_send_queue_uri(uri: &MxcUri) -> bool {
+    uri.server_name()
+        .is_ok_and(|server| server == LOCAL_SEND_QUEUE_SERVER)
+}
+
 /// Fetches a file (or, for an unencrypted one, a thumbnail of `thumbnail` pixels) of
 /// at most `limit` bytes. The SDK's own download reads a body of any size into memory
 /// and into its cache before we get to see it, so the transfer is done here; only
@@ -783,10 +793,17 @@ async fn get(
     thumbnail: Option<Thumb>,
     limit: u64,
 ) -> Result<Vec<u8>, Refused> {
+    let uri = match source {
+        MediaSource::Plain(uri) => uri,
+        MediaSource::Encrypted(file) => &file.url,
+    };
+    let local = is_local_send_queue_uri(uri);
     let request = MediaRequestParameters {
         source: source.clone(),
         format: match thumbnail {
-            Some(thumb) => MediaFormat::Thumbnail(MediaThumbnailSettings::with_method(
+            // Send-queue local echoes are cached only as `MediaFormat::File`, even for
+            // thumbnails (`matrix_sdk::Media::get_media_content` applies the same rule).
+            Some(thumb) if !local => MediaFormat::Thumbnail(MediaThumbnailSettings::with_method(
                 if thumb.crop {
                     Method::Crop
                 } else {
@@ -795,7 +812,7 @@ async fn get(
                 UInt::from(thumb.width),
                 UInt::from(thumb.height),
             )),
-            None => MediaFormat::File,
+            _ => MediaFormat::File,
         },
     };
     if let Ok(store) = client.media_store().lock().await
@@ -807,11 +824,12 @@ async fn get(
             Ok(bytes)
         };
     }
+    if local {
+        // Local send-queue media cannot exist on the homeserver; never send HTTP
+        // requests for `send-queue.localhost`.
+        return Err(Refused::Failed);
+    }
 
-    let uri = match source {
-        MediaSource::Plain(uri) => uri,
-        MediaSource::Encrypted(file) => &file.url,
-    };
     let url = media_url(client, uri, thumbnail, true)?;
     let bytes = match bounded_get(client, url, true, limit).await? {
         Some(bytes) => bytes,
@@ -1480,6 +1498,81 @@ mod tests {
         // Not an mxc address at all.
         let bad = <&MxcUri>::from("https://evil.example/x");
         assert_eq!(media_url(&client, bad, None, true), Err(Refused::Failed));
+    }
+
+    #[tokio::test]
+    async fn local_send_queue_uri_reads_file_cache_and_never_fetches_over_http() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use matrix_sdk::ruma::mxc_uri;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = hits.clone();
+        tokio::spawn(async move {
+            while let Ok((_stream, _)) = listener.accept().await {
+                hits_bg.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        let client = Client::builder()
+            .homeserver_url(format!("http://{address}"))
+            .build()
+            .await
+            .unwrap();
+        let cached_source =
+            MediaSource::Plain(mxc_uri!("mxc://send-queue.localhost/local-txn-1").to_owned());
+        let expected = b"\xff\xd8\xff\xe0poster-bytes".to_vec();
+        client
+            .media_store()
+            .lock()
+            .await
+            .unwrap()
+            .add_media_content(
+                &MediaRequestParameters {
+                    source: cached_source.clone(),
+                    format: MediaFormat::File,
+                },
+                expected.clone(),
+                IgnoreMediaRetentionPolicy::Yes,
+            )
+            .await
+            .unwrap();
+
+        // Browser thumbnail fetches ask for `Some(Thumb::scale(..))`; local send-queue
+        // media must still read the `MediaFormat::File` cache entry without hitting HTTP.
+        let got = get(
+            &client,
+            &cached_source,
+            Some(Thumb::scale((160, 120))),
+            1024,
+        )
+        .await
+        .unwrap();
+        assert_eq!(got, expected);
+
+        // Size cap still applies to cached local media.
+        let too_big = get(&client, &cached_source, Some(Thumb::scale((160, 120))), 4).await;
+        assert_eq!(too_big, Err(Refused::TooLarge(Some(expected.len() as u64))));
+
+        // Uncached send-queue URIs fail cleanly without ever contacting the homeserver.
+        let missing_source =
+            MediaSource::Plain(mxc_uri!("mxc://send-queue.localhost/missing-txn").to_owned());
+        let missing = get(
+            &client,
+            &missing_source,
+            Some(Thumb::scale((160, 120))),
+            1024,
+        )
+        .await;
+        assert_eq!(missing, Err(Refused::Failed));
+
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            0,
+            "local send-queue URIs must never trigger HTTP requests"
+        );
     }
 
     #[test]
@@ -2551,6 +2644,7 @@ mod tests {
                         name: file_name.clone(),
                         mime: "image/png".to_owned(),
                         data: png.clone().into(),
+                        video: None,
                     }
                     .into(),
                 ],

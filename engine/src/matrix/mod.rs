@@ -3356,6 +3356,7 @@ mod tests {
             name: "secret-plan.pdf".into(),
             mime: "application/pdf".into(),
             data: b"the secret plan".to_vec().into(),
+            video: None,
         };
         let command = MatrixCmd::SendFiles {
             send: 8,

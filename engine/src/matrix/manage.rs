@@ -4654,6 +4654,7 @@ pub(super) mod tests {
                     name: "secret-room-avatar.png".into(),
                     mime: "image/png".into(),
                     data: b"secret bytes".to_vec().into(),
+                    video: None,
                 },
             },
             ManageCmd::RemoveRoomAvatar {
@@ -5025,6 +5026,7 @@ pub(super) mod tests {
             name: name.to_owned(),
             mime: "image/png".to_owned(),
             data: data.into(),
+            video: None,
         };
 
         let outcome = AssertUnwindSafe(async {

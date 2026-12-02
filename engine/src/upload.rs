@@ -50,11 +50,12 @@ mod disk {
 
 use std::io::Cursor;
 use std::path::Path;
+use std::time::Duration;
 
 use image::{DynamicImage, ImageDecoder, ImageReader, Limits};
 
-use crate::files::LARGE_FILE;
 pub use crate::files::Source;
+use crate::files::{LARGE_FILE, VideoMeta};
 use crate::images::{MAX_DECODE_ALLOC, MAX_DECODE_SIDE, human_size};
 use crate::text::sanitize_line;
 
@@ -63,8 +64,11 @@ pub use disk::{check, command_files, complete, dropped_files, prepare, prepare_a
 /// What is accepted when the server's own limit could not be asked for: the whole file
 /// passes through memory.
 pub const FALLBACK_LIMIT: u64 = LARGE_FILE;
-/// The box a picture's small version fits into, as other Matrix apps make them.
-const THUMBNAIL: (u32, u32) = (800, 600);
+/// The box a picture's or video poster's small version fits into, as other Matrix apps
+/// make them.
+pub const THUMBNAIL: (u32, u32) = (800, 600);
+/// Hard upper bound on a browser-extracted video poster thumbnail's encoded bytes (1 MiB).
+pub const MAX_VIDEO_THUMBNAIL_BYTES: usize = 1024 * 1024;
 
 /// A file the user picked, as shown in the composer before it is sent.
 #[derive(Clone, PartialEq, Eq)]
@@ -274,12 +278,20 @@ pub struct Prepared {
     pub bytes: Vec<u8>,
     pub mime: String,
     pub picture: Option<Picture>,
+    pub video: Option<Video>,
 }
 
 pub struct Picture {
     /// Pixel size as it is meant to be seen (after turning a camera's picture upright).
     pub width: u32,
     pub height: u32,
+    pub thumbnail: Option<Thumbnail>,
+}
+
+pub struct Video {
+    pub width: u32,
+    pub height: u32,
+    pub duration: Option<Duration>,
     pub thumbnail: Option<Thumbnail>,
 }
 
@@ -298,12 +310,13 @@ pub fn prepare_bytes(
     name: String,
     hint: &str,
     data: &[u8],
+    video: Option<&VideoMeta>,
     limit: Option<u64>,
 ) -> Result<Prepared, String> {
     if let Some(reason) = too_large(&name, data.len() as u64, limit) {
         return Err(reason);
     }
-    Ok(prepared(name, data.to_vec(), Some(hint)))
+    Ok(prepared(name, data.to_vec(), Some(hint), video))
 }
 
 /// [`prepare`] or [`prepare_bytes`], whichever `source` needs: under the name the file
@@ -311,7 +324,12 @@ pub fn prepare_bytes(
 pub fn prepare_source(source: &Source, limit: Option<u64>) -> Result<Prepared, String> {
     match source {
         Source::Path(path) => prepare(path, limit),
-        Source::Bytes { name, mime, data } => prepare_bytes(bytes_name(name), mime, data, limit),
+        Source::Bytes {
+            name,
+            mime,
+            data,
+            video,
+        } => prepare_bytes(bytes_name(name), mime, data, video.as_ref(), limit),
     }
 }
 
@@ -323,25 +341,81 @@ pub fn prepare_source_as(
 ) -> Result<Prepared, String> {
     match source {
         Source::Path(path) => prepare_as(path, name, limit),
-        Source::Bytes { mime, data, .. } => prepare_bytes(name, mime, data, limit),
+        Source::Bytes {
+            mime, data, video, ..
+        } => prepare_bytes(name, mime, data, video.as_ref(), limit),
     }
+}
+
+/// Validates browser-extracted video metadata against engine bounds (fail-open).
+fn validated_video(meta: &VideoMeta) -> Option<Video> {
+    if meta.width == 0
+        || meta.height == 0
+        || meta.width > MAX_DECODE_SIDE
+        || meta.height > MAX_DECODE_SIDE
+    {
+        return None;
+    }
+    let duration = meta
+        .duration
+        .filter(|d| !d.is_zero())
+        .and_then(crate::audio::bounded_duration);
+    let thumbnail = meta.thumbnail.as_ref().and_then(|small| {
+        if small.width == 0
+            || small.height == 0
+            || small.width > THUMBNAIL.0
+            || small.height > THUMBNAIL.1
+            || small.bytes.is_empty()
+            || small.bytes.len() > MAX_VIDEO_THUMBNAIL_BYTES
+        {
+            return None;
+        }
+        let valid_magic = match small.mime {
+            "image/jpeg" => small.bytes.starts_with(&[0xff, 0xd8, 0xff]),
+            "image/png" => small.bytes.starts_with(&[0x89, b'P', b'N', b'G']),
+            _ => false,
+        };
+        valid_magic.then(|| Thumbnail {
+            bytes: small.bytes.to_vec(),
+            mime: small.mime,
+            width: small.width,
+            height: small.height,
+        })
+    });
+    Some(Video {
+        width: meta.width,
+        height: meta.height,
+        duration,
+        thumbnail,
+    })
 }
 
 /// A file's bytes, read, with what the message about it will say: its type (for a
 /// picture this app can read, by its content; else by its name, then by `hint`, then
 /// by whether it looks like text), and for a picture its size and a small version.
-fn prepared(name: String, bytes: Vec<u8>, hint: Option<&str>) -> Prepared {
+fn prepared(
+    name: String,
+    bytes: Vec<u8>,
+    hint: Option<&str>,
+    video: Option<&VideoMeta>,
+) -> Prepared {
     let format = image::guess_format(&bytes).ok();
     let picture = format.and_then(|format| picture(&bytes, format, true));
     let mime = match (&picture, format) {
         (Some(_), Some(format)) => format.to_mime_type().to_owned(),
         _ => mime_type(&name, &bytes, hint),
     };
+    let video = if picture.is_none() && mime.starts_with("video/") {
+        video.and_then(validated_video)
+    } else {
+        None
+    };
     Prepared {
         name,
         bytes,
         mime,
         picture,
+        video,
     }
 }
 
@@ -670,6 +744,7 @@ pub(crate) mod tests {
             name: name.to_owned(),
             mime: mime.to_owned(),
             data: data.into(),
+            video: None,
         }
     }
 
@@ -731,7 +806,7 @@ pub(crate) mod tests {
         let scratch = Scratch::new("bytes");
         // A picture: its type and size by its content, and a small version.
         let picture = png(1600, 900);
-        let prepared = prepare_bytes("large.dat".into(), "", &picture, None).unwrap();
+        let prepared = prepare_bytes("large.dat".into(), "", &picture, None, None).unwrap();
         assert_eq!(prepared.mime, "image/png");
         assert_eq!(prepared.bytes, picture);
         let size = prepared.picture.as_ref().unwrap();
@@ -747,7 +822,7 @@ pub(crate) mod tests {
         );
 
         let mime = |name: &str, hint: &str, content: &[u8]| {
-            let prepared = prepare_bytes(name.into(), hint, content, None).unwrap();
+            let prepared = prepare_bytes(name.into(), hint, content, None, None).unwrap();
             assert!(prepared.picture.is_none());
             prepared.mime
         };
@@ -800,12 +875,12 @@ pub(crate) mod tests {
 
         // The server's limit, as for a file on disk.
         assert_eq!(
-            prepare_bytes("big.bin".into(), "", &[0; 2000], Some(1999))
+            prepare_bytes("big.bin".into(), "", &[0; 2000], None, Some(1999))
                 .err()
                 .unwrap(),
             "big.bin is too large: 2.0 kB, the server takes up to 2.0 kB"
         );
-        assert!(prepare_bytes("big.bin".into(), "", &[0; 2000], Some(2000)).is_ok());
+        assert!(prepare_bytes("big.bin".into(), "", &[0; 2000], None, Some(2000)).is_ok());
 
         // Either source, under the name it is shown with; or another.
         let source = bytes("dir/song.ogg", "audio/ogg", b"OggS....");
@@ -914,5 +989,118 @@ pub(crate) mod tests {
         assert!(inert(&download_mime("notes", b"plain words", None)));
         assert!(inert(&download_mime("blob", &[0, 159, 146, 150], None)));
         assert!(!inert("application/X-JAVASCRIPT"));
+    }
+
+    #[test]
+    fn video_meta_validation_enforces_bounds_and_fails_open() {
+        use std::sync::Arc;
+
+        use crate::files::{VideoMeta, VideoThumbnail};
+
+        let jpeg: Arc<[u8]> = vec![0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10].into();
+        let valid = VideoMeta {
+            width: 1920,
+            height: 1080,
+            duration: Some(Duration::from_millis(5_400)),
+            thumbnail: Some(VideoThumbnail {
+                width: 800,
+                height: 450,
+                mime: "image/jpeg",
+                bytes: jpeg.clone(),
+            }),
+        };
+        let src = Source::Bytes {
+            name: "holiday.mp4".to_owned(),
+            mime: "video/mp4".to_owned(),
+            data: b"\x00\x00\x00\x18ftypmp42".as_slice().into(),
+            video: Some(valid.clone()),
+        };
+        // Privacy: Debug prints no raw bytes or filenames.
+        assert_eq!(format!("{src:?}"), "Bytes(12 bytes)");
+        let meta_dbg = format!("{valid:?}");
+        assert!(meta_dbg.contains("bytes_len: 6"), "{meta_dbg}");
+        assert!(!meta_dbg.contains("255"), "{meta_dbg}");
+
+        let prep = prepare_source(&src, None).unwrap();
+        assert_eq!(prep.mime, "video/mp4");
+        let vid = prep.video.expect("validated video metadata");
+        assert_eq!((vid.width, vid.height), (1920, 1080));
+        assert_eq!(vid.duration, Some(Duration::from_millis(5_400)));
+        let thumb = vid.thumbnail.expect("poster thumbnail");
+        assert_eq!((thumb.width, thumb.height), (800, 450));
+        assert_eq!(thumb.mime, "image/jpeg");
+        assert_eq!(thumb.bytes, &*jpeg);
+
+        // Zero or oversized video dimensions drop metadata cleanly (fail-open).
+        for (w, h) in [(0, 480), (640, 0), (MAX_DECODE_SIDE + 1, 720)] {
+            let bad = Source::Bytes {
+                name: "bad.mp4".to_owned(),
+                mime: "video/mp4".to_owned(),
+                data: b"fake".as_slice().into(),
+                video: Some(VideoMeta {
+                    width: w,
+                    height: h,
+                    duration: Some(Duration::from_secs(2)),
+                    thumbnail: valid.thumbnail.clone(),
+                }),
+            };
+            assert!(prepare_source(&bad, None).unwrap().video.is_none());
+        }
+
+        // Oversized thumbnail dims/bytes or non-JPEG magic drops only the thumbnail;
+        // out-of-range duration drops only duration.
+        let bad_thumb = Source::Bytes {
+            name: "clip.webm".to_owned(),
+            mime: "video/webm".to_owned(),
+            data: b"webm".as_slice().into(),
+            video: Some(VideoMeta {
+                width: 1280,
+                height: 720,
+                duration: Some(Duration::from_secs(400_000)),
+                thumbnail: Some(VideoThumbnail {
+                    width: THUMBNAIL.0 + 1,
+                    height: 450,
+                    mime: "image/jpeg",
+                    bytes: jpeg.clone(),
+                }),
+            }),
+        };
+        let prep = prepare_source(&bad_thumb, None).unwrap();
+        let vid = prep.video.expect("video dims still kept");
+        assert_eq!(vid.duration, None);
+        assert!(vid.thumbnail.is_none());
+
+        let bad_magic = Source::Bytes {
+            name: "clip.webm".to_owned(),
+            mime: "video/webm".to_owned(),
+            data: b"webm".as_slice().into(),
+            video: Some(VideoMeta {
+                width: 640,
+                height: 360,
+                duration: Some(Duration::ZERO),
+                thumbnail: Some(VideoThumbnail {
+                    width: 640,
+                    height: 360,
+                    mime: "image/jpeg",
+                    bytes: b"<html>not jpeg</html>".as_slice().into(),
+                }),
+            }),
+        };
+        let prep = prepare_source(&bad_magic, None).unwrap();
+        let vid = prep.video.expect("video dims still kept");
+        assert_eq!(vid.duration, None);
+        assert!(vid.thumbnail.is_none());
+
+        // A real still image mislabelled as video/mp4 ignores video metadata.
+        let spoofed = Source::Bytes {
+            name: "photo.mp4".to_owned(),
+            mime: "video/mp4".to_owned(),
+            data: png(16, 16).into(),
+            video: Some(valid),
+        };
+        let prep = prepare_source(&spoofed, None).unwrap();
+        assert_eq!(prep.mime, "image/png");
+        assert!(prep.picture.is_some());
+        assert!(prep.video.is_none());
     }
 }

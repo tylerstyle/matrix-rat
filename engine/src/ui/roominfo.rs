@@ -2224,10 +2224,28 @@ fn info_row(
         let right_x = left_x + 2 + width(&shown_text) as u16;
         app.hits.add(rect, hit(Click::Row(index)));
         if right_x + 2 <= rect.right() {
-            app.hits
-                .add(Rect::new(left_x, rect.y, 2, 1), hit(Click::Step(index, -1)));
-            app.hits
-                .add(Rect::new(right_x, rect.y, 2, 1), hit(Click::Step(index, 1)));
+            let (left_hit, right_hit) = if app.key_bar {
+                // On phones, widen `◂` across the blank gap left of it (keeping
+                // `Click::Row` for the label) and `▸` to the row's right edge.
+                let label_end = rect.x + 2 + width(shown_label.trim_end()) as u16;
+                let left_hit_x = label_end.min(left_x);
+                (
+                    Rect::new(
+                        left_hit_x,
+                        rect.y,
+                        (left_x + 2).saturating_sub(left_hit_x),
+                        1,
+                    ),
+                    Rect::new(right_x, rect.y, rect.right().saturating_sub(right_x), 1),
+                )
+            } else {
+                (
+                    Rect::new(left_x, rect.y, 2, 1),
+                    Rect::new(right_x, rect.y, 2, 1),
+                )
+            };
+            app.hits.add(left_hit, hit(Click::Step(index, -1)));
+            app.hits.add(right_hit, hit(Click::Step(index, 1)));
         }
         finish(
             frame,
@@ -4060,14 +4078,22 @@ mod tests {
     #[test]
     fn draw_info_notifications_row_keeps_both_arrows_and_hits_at_phone_widths() {
         use crate::matrix::NotifyLevel;
-        for (screen_w, expect_full_mentions) in
-            [(80u16, true), (41, true), (36, false), (27, false)]
-        {
-            let mut left_cols = Vec::new();
+        // Desktop (80, key_bar=false) keeps exact 2-cell arrow hits; phone widths
+        // (48 landscape, 41 portrait 15 px, 36 narrow, 27 at 23 px) widen `◂` across
+        // the gap left of it and `▸` to the row's right edge while keeping `Click::Row`
+        // for the label part.
+        for (screen_w, phone, expect_full_mentions) in [
+            (80u16, false, true),
+            (48u16, true, true),
+            (41u16, true, true),
+            (36u16, true, false),
+            (27u16, true, false),
+        ] {
+            let mut visual_left_cols = Vec::new();
             for level in [NotifyLevel::All, NotifyLevel::Mentions, NotifyLevel::Mute] {
                 let mut app = App::demo();
                 app.set_platform(crate::engine::Platform::Browser);
-                app.set_key_bar(screen_w <= 41);
+                app.set_key_bar(phone);
                 let room = app.rooms[app.active].clone();
                 let mut info = InfoPopup::new(&room.id, &room.name, room.kind);
                 info.details = Some(RoomDetails {
@@ -4089,13 +4115,14 @@ mod tests {
                     .unwrap();
                 let overlay = app.hits.rect_of(HitId::Overlay).expect("room info overlay");
                 let buf = terminal.backend().buffer();
-                let notify_line = (overlay.y + 1..overlay.bottom().saturating_sub(1))
+                let (row_y, notify_line) = (overlay.y + 1..overlay.bottom().saturating_sub(1))
                     .map(|y| {
-                        (overlay.x + 1..overlay.right().saturating_sub(1))
+                        let line = (overlay.x + 1..overlay.right().saturating_sub(1))
                             .map(|x| buf[(x, y)].symbol())
-                            .collect::<String>()
+                            .collect::<String>();
+                        (y, line)
                     })
-                    .find(|l| l.contains('◂'))
+                    .find(|(_, l)| l.contains('◂'))
                     .unwrap_or_else(|| panic!("no ◂ row at width {screen_w} ({level:?})"));
                 assert!(
                     notify_line.contains('◂') && notify_line.contains('▸'),
@@ -4107,27 +4134,72 @@ mod tests {
                         "width {screen_w} should keep full '◂ Mentions only ▸': {notify_line:?}"
                     );
                 }
-                let step_prev =
-                    app.hits
-                        .rect_of(HitId::Do(Action::Manage(crate::manage::Click::Step(
-                            notify_idx, -1,
-                        ))));
-                let step_next =
-                    app.hits
-                        .rect_of(HitId::Do(Action::Manage(crate::manage::Click::Step(
-                            notify_idx, 1,
-                        ))));
-                assert!(
-                    step_prev.is_some() && step_next.is_some(),
-                    "width {screen_w} ({level:?}) missing step hits: prev={step_prev:?} next={step_next:?}"
+                let row_hit = HitId::Do(Action::Manage(crate::manage::Click::Row(notify_idx)));
+                let prev_hit =
+                    HitId::Do(Action::Manage(crate::manage::Click::Step(notify_idx, -1)));
+                let next_hit = HitId::Do(Action::Manage(crate::manage::Click::Step(notify_idx, 1)));
+                let row_rect = app.hits.rect_of(row_hit).expect("Notify row hit");
+                let step_prev = app
+                    .hits
+                    .rect_of(prev_hit)
+                    .unwrap_or_else(|| panic!("width {screen_w} ({level:?}) missing prev hit"));
+                let step_next = app
+                    .hits
+                    .rect_of(next_hit)
+                    .unwrap_or_else(|| panic!("width {screen_w} ({level:?}) missing next hit"));
+                assert_eq!(row_rect.y, row_y);
+                assert_eq!(step_prev.y, row_y);
+                assert_eq!(step_next.y, row_y);
+
+                let arrow_left_x = (row_rect.x..row_rect.right())
+                    .find(|&x| buf[(x, row_y)].symbol() == "◂")
+                    .expect("◂ cell on row");
+                let arrow_right_x = (row_rect.x..row_rect.right())
+                    .find(|&x| buf[(x, row_y)].symbol() == "▸")
+                    .expect("▸ cell on row");
+                visual_left_cols.push(arrow_left_x);
+
+                // Label stays `Click::Row` on every width.
+                assert_eq!(
+                    app.hits.at(row_rect.x + 2, row_y),
+                    Some(row_hit),
+                    "width {screen_w} ({level:?}) label must stay Click::Row"
                 );
-                left_cols.push(step_prev.unwrap().x);
+                if phone {
+                    // `◂` extends left across the blank gap (without covering the label).
+                    assert_eq!(step_prev.right(), arrow_left_x + 2);
+                    assert!(
+                        step_prev.x > row_rect.x + 2 && step_prev.x <= arrow_left_x,
+                        "width {screen_w} ({level:?}): prev={step_prev:?}, row={row_rect:?}, arrow_left={arrow_left_x}"
+                    );
+                    assert_eq!(
+                        app.hits.at(step_prev.x.saturating_sub(1), row_y),
+                        Some(row_hit),
+                        "width {screen_w} ({level:?}): last label cell must stay Click::Row"
+                    );
+                    assert_eq!(app.hits.at(step_prev.x, row_y), Some(prev_hit));
+                    assert_eq!(app.hits.at(arrow_left_x, row_y), Some(prev_hit));
+                    // `▸` extends right to the row's end.
+                    assert_eq!(step_next.x, arrow_right_x - 1);
+                    assert_eq!(step_next.right(), row_rect.right());
+                    assert_eq!(app.hits.at(row_rect.right() - 1, row_y), Some(next_hit));
+                    // On widths with a visible gap / trailing space, both targets widen > 2 cells.
+                    if screen_w >= 41 && level == NotifyLevel::Mute {
+                        assert!(
+                            step_prev.width > 2 && step_next.width > 2,
+                            "width {screen_w} ({level:?}) should widen both arrows: prev={step_prev:?} next={step_next:?}"
+                        );
+                    }
+                } else {
+                    assert_eq!(step_prev, Rect::new(arrow_left_x, row_y, 2, 1));
+                    assert_eq!(step_next, Rect::new(arrow_right_x - 1, row_y, 2, 1));
+                }
             }
             if expect_full_mentions {
                 // `◂` stays at the same column across All / Mentions only / Muted.
                 assert!(
-                    left_cols.windows(2).all(|w| w[0] == w[1]),
-                    "width {screen_w} ◂ shifted across notify levels: {left_cols:?}"
+                    visual_left_cols.windows(2).all(|w| w[0] == w[1]),
+                    "width {screen_w} ◂ shifted across notify levels: {visual_left_cols:?}"
                 );
             }
         }

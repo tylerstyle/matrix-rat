@@ -117,19 +117,20 @@ pub mod engine {
     // `OsRequest::AudioControl`), what it can play, and what it answers (`App::on_audio`).
     pub use crate::audio::{
         Control as AudioControl, End as AudioEnd, Format as AudioFormat, Formats as AudioFormats,
-        PlayerEvent, PlayerUpdate, Reported as AudioReported, SEEK_SECONDS,
+        MAX_DURATION as MAX_MEDIA_DURATION, PlayerEvent, PlayerUpdate, Reported as AudioReported,
+        SEEK_SECONDS,
     };
     pub use crate::composer::floor_grapheme;
     pub use crate::config::Config;
     pub use crate::doctor::StorageEstimate;
     // Files the shell was given (the browser's picker, a paste, a drop), for
     // `App::on_files`; the browser reads none larger than `LARGE_FILE`.
-    pub use crate::files::{LARGE_FILE, Picked, Source};
+    pub use crate::files::{LARGE_FILE, Picked, Source, VideoMeta, VideoThumbnail};
     #[cfg(feature = "bench-pictures")]
     pub use crate::images::bench as bench_pictures;
     pub use crate::images::{
-        AvatarKind, AvatarPlacement, BrowserImageHeader, PictureKind, PicturePlacement,
-        check_browser_bitmap_header, fit_within,
+        AvatarKind, AvatarPlacement, BrowserImageHeader, MAX_DECODE_SIDE, PictureKind,
+        PicturePlacement, check_browser_bitmap_header, fit_within,
     };
     pub use crate::input::{
         InputEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MediaKeyCode, ModifierKeyCode,
@@ -139,6 +140,7 @@ pub mod engine {
     pub use crate::matrix::{
         MatrixEvent, MatrixHandle, Notice, SecretStoreMode, WorkerOptions, spawn_with,
     };
+    pub use crate::upload::{MAX_VIDEO_THUMBNAIL_BYTES, THUMBNAIL as UPLOAD_THUMBNAIL};
     // The browser's session: the account service's answer, at the page's start.
     #[cfg(target_family = "wasm")]
     pub use crate::matrix::{browser_login_offered, hand_over_oauth_answer, is_oauth_answer};

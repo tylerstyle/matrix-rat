@@ -246,6 +246,7 @@ mod tests {
             name: name.to_owned(),
             mime: String::new(),
             data: data.into(),
+            video: None,
         })
     }
 

@@ -22,6 +22,7 @@ use web_sys::{
 use crate::dom;
 use crate::files::{self, SizeDecision};
 use crate::shell::{Shell, Work};
+use crate::{video_poster, video_poster_dom};
 
 /// Owns the hidden `<input id="file-picker">` and serializes async file-reading batches so
 /// overlapping drops/pastes read one `File` at a time and never hold `RefCell` borrows
@@ -158,7 +159,23 @@ async fn read_batch(weak: &Weak<Shell>, batch: Vec<File>) -> Vec<Picked> {
                         });
                     } else {
                         let data: Arc<[u8]> = array.to_vec().into();
-                        picked.push(Picked::Read(Source::Bytes { name, mime, data }));
+                        // The JS copy is not kept while a video's poster is read.
+                        drop(array);
+                        drop(buffer);
+                        let video = if video_poster::is_video_candidate(&mime, &name) {
+                            video_poster_dom::extract(&file).await
+                        } else {
+                            None
+                        };
+                        if weak.upgrade().is_none_or(|shell| shell.stopped()) {
+                            return Vec::new();
+                        }
+                        picked.push(Picked::Read(Source::Bytes {
+                            name,
+                            mime,
+                            data,
+                            video,
+                        }));
                     }
                 }
                 Err(_) => {
