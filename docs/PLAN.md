@@ -220,8 +220,12 @@ voice and homeservers. The plan of 1.3.0 is kept in [`history/1.3-plan.md`](hist
 - **CI and releases on Forgejo (to design):** the checks on every push and the release workflow
   (x86-64 and cross-compiled ARM64 archives, the web app's archive with `SHA256SUMS`) on the
   Forgejo runner; GitHub's Pages and release workflows and Dependabot go away.
-- **The matrix-sdk upgrade (being researched):** 0.20 speaks the unstable sliding sync;
-  MSC4186 was accepted in June 2026 with breaking changes. Likely a point release of its own.
+- **The matrix-sdk upgrade: not in 1.4.0.** 0.20.0 is the newest release (2026-11-25). No SDK
+  speaks the stable sliding sync (MSC4186, merged June 2026) yet and no server serves it; the
+  SDK plans a long overlap with the unstable form. A trial against the SDK's main branch needed
+  one renamed function. 0.21.0 comes as a point release of its own once it is out (one-way store
+  migrations are the only real user risk); to watch: the server's notification counts, which
+  stable responses no longer carry.
 - **Not in 1.4.0:** notifications while the app is closed (push) moved to 1.5 for more research
   and thought (the user, 2026-12-02); the app stores.
 
