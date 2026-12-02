@@ -453,10 +453,14 @@ class Preflight(unittest.TestCase):
                     with quiet():
                         release.main()
 
-                run("--event", "push", "--ref-type", "branch", "--ref-name", "ci-forgejo")
+                run("--event", "workflow_dispatch", "--ref-type", "branch", "--ref-name", "main")
                 text = outputs.read_text()
                 self.assertIn("mode=rehearsal\n", text)
                 self.assertIn("tag=rehearsal-8\n", text)
+                # Started by hand on a tag it is still a rehearsal (only a tag's push releases).
+                outputs.write_text("")
+                run("--event", "workflow_dispatch", "--ref-type", "tag", "--ref-name", "v1.4.0")
+                self.assertIn("mode=rehearsal\n", outputs.read_text())
                 run("--event", "push", "--ref-type", "tag", "--ref-name", "v1.4.0")
                 self.assertIn("mode=release\n", outputs.read_text())
                 with self.assertRaises(SystemExit):

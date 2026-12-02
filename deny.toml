@@ -1,6 +1,6 @@
 # What `cargo deny check` holds the dependencies to: no known vulnerability, only
 # licences that go with ours (Apache-2.0), nothing from outside crates.io ([sources]).
-# Run in CI (.github/workflows/checks.yml) and by hand: `cargo deny check`.
+# Run in CI (.forgejo/workflows/checks.yml) and by hand: `cargo deny --workspace check`.
 
 [graph]
 # What is released: Linux on the two architectures the archives are built for, and the

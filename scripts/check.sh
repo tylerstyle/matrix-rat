@@ -14,4 +14,5 @@ cargo clippy --workspace --all-targets -- -D warnings  # clippy.toml: no blockin
 cargo clippy --target wasm32-unknown-unknown -p matrix-rat-engine -p matrix-rat-web --lib -- -D warnings
 cargo test --workspace  # the server-backed tests are extra: cargo test -- --ignored --test-threads=1
 python3 -I -B web/tools/test_tools.py
+python3 -I -B .forgejo/test_release.py
 cargo build  # keep target/debug/matrix-rat current for manual runs

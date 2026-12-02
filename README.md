@@ -225,10 +225,10 @@ no analytics, and nothing loaded from another origin.
 **The address rule (origin security).** A browser keeps a site's storage per origin, and
 the app shares its origin (`https://tergelius.de`) with the rest of that site. A script
 running on any page of that origin could read matrix-rat's session tokens, store passphrase
-and encrypted stores, so **no page of `tergelius.de` runs a script of anyone else**, and the
-app's own pages are served with a strict Content Security Policy as an HTTP header (scripts
-only from the app's own address, no inline code or `style` attributes, no framing by other
-sites).
+and encrypted stores, so **no other page of `tergelius.de` runs any script**: the site serves
+them with a Content Security Policy that allows none. The app's own pages get a strict one as
+an HTTP header (scripts only from that origin, no inline code or `style` attributes, no
+framing by other sites).
 
 **Builds and verification.** Each release is built from its git tag by
 [`.forgejo/workflows/release.yml`](.forgejo/workflows/release.yml) (the build steps hold no

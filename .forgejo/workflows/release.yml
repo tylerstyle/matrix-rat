@@ -32,8 +32,9 @@ on:
 enable-email-notifications: true
 
 # A release per tag; all rehearsals in one queue (each deletes the drafts earlier ones left).
+# As release.py decides: only a tag's push releases, a run started by hand rehearses.
 concurrency:
-  group: release-${{ github.ref_type == 'tag' && github.ref_name || 'rehearsal' }}
+  group: release-${{ github.event_name == 'push' && github.ref_type == 'tag' && github.ref_name || 'rehearsal' }}
   cancel-in-progress: false
 
 env:

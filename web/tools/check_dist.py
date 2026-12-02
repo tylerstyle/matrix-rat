@@ -191,10 +191,7 @@ def collect_files(dist_dir: Path) -> tuple[list[str], list[str]]:
 
 
 def write_sums(dist_dir: Path) -> None:
-    """Creates `.nojekyll` (if absent) and writes `SHA256SUMS` covering every served file."""
-    nojekyll = dist_dir / ".nojekyll"
-    if not nojekyll.exists():
-        nojekyll.write_bytes(b"")
+    """Writes `SHA256SUMS` covering every served file."""
     files, errors = collect_files(dist_dir)
     if errors:
         raise ValueError("; ".join(errors))
@@ -412,9 +409,8 @@ def check_dist(
             errors.append(f"missing required file: {req}")
 
     if require_sums:
-        for req in (".nojekyll", "SHA256SUMS"):
-            if req not in file_set:
-                errors.append(f"missing required publish file: {req}")
+        if "SHA256SUMS" not in file_set:
+            errors.append("missing required publish file: SHA256SUMS")
 
     matched_hashed: dict[str, list[str]] = {k: [] for k in HASHED_PATTERNS}
     for rel in files:
@@ -766,12 +762,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--write-sums",
         action="store_true",
-        help="create .nojekyll and SHA256SUMS before verifying",
+        help="write SHA256SUMS before verifying",
     )
     parser.add_argument(
         "--require-sums",
         action="store_true",
-        help="fail if .nojekyll or SHA256SUMS is missing",
+        help="fail if SHA256SUMS is missing",
     )
     args = parser.parse_args(argv)
 

@@ -315,6 +315,23 @@ class PostBuildAndCheckDistTests(unittest.TestCase):
         )
         self.assertTrue(ok, msg="\n".join(errors))
 
+    def test_release_archive_has_no_nojekyll_but_an_old_one_is_accepted(self) -> None:
+        # From 1.4 nothing is served by GitHub Pages: write_sums adds no .nojekyll, and
+        # require_sums needs only SHA256SUMS; a dist that still has one (up to 1.3) passes.
+        with tempfile.TemporaryDirectory() as td:
+            stage = self._make_built_stage(Path(td), public_url="/matrix-rat/app/")
+            self.assertFalse((stage / ".nojekyll").exists())
+            ok, errors, _ = check_dist.check_dist(stage, public_url="/matrix-rat/app/", require_sums=True)
+            self.assertTrue(ok, msg="\n".join(errors))
+            (stage / ".nojekyll").write_bytes(b"")
+            check_dist.write_sums(stage)
+            ok, errors, _ = check_dist.check_dist(stage, public_url="/matrix-rat/app/", require_sums=True)
+            self.assertTrue(ok, msg="\n".join(errors))
+            (stage / "SHA256SUMS").unlink()
+            ok, errors, _ = check_dist.check_dist(stage, public_url="/matrix-rat/app/", require_sums=True)
+            self.assertFalse(ok)
+            self.assertIn("missing required publish file: SHA256SUMS", "\n".join(errors))
+
     def test_build_for_the_old_path_fails_at_the_app_path(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             stage = self._make_built_stage(Path(td), public_url="/matrix-rat/")
