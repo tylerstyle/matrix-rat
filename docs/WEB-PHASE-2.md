@@ -773,11 +773,13 @@ stall a phone).
 - **No analytics**, and nothing from another origin: the page loads only its own files.
 - **The content security policy**, in a meta tag as in the test build, plus the worker:
   `default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src
-  'self' https:; img-src 'self' data: blob:; style-src 'self'; style-src-attr
-  'unsafe-inline'; font-src 'self'; manifest-src 'self'; base-uri 'self'; form-action
-  'none'; object-src 'none'`. `connect-src` stays `https:`, since any homeserver can be
-  chosen. A meta tag cannot set `frame-ancestors`, so the page refuses to run in a frame.
-  `style-src-attr`: ratzilla colours each cell with a style attribute.
+  'self' https:; img-src 'self' data: blob:; media-src blob:; style-src 'self'; font-src
+  'self'; manifest-src 'self'; base-uri 'self'; form-action 'none'; object-src 'none'` (as
+  `web/index.html` has it since 1.4). `connect-src` stays `https:`, since any homeserver
+  can be chosen. A meta tag cannot set `frame-ancestors`, so the page refuses to run in a
+  frame. No `style-src-attr`: the vendored ratzilla colours the cells through the CSSOM
+  (`style.setProperty`), which needs no inline allowance. `media-src blob:` (1.4): voice
+  and audio messages play from a Blob URL of their decrypted bytes, and from nothing else.
 - **The service worker** (`web/sw.js`, written by hand, about 100 lines; the post-build step
   writes the version and the list of hashed files into it): it caches the app's files under
   a cache named for the build and answers only those same-origin requests, from the cache;
