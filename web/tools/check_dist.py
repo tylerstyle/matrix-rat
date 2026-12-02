@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Publish checks for the built browser app (shared by pages.yml and publish-preview.sh).
+"""Publish checks for the built browser app (used by .forgejo/workflows/release.yml).
 
 Verifies:
 - Exact file inventory: all required files (including `sw.js`) and hashed build outputs
@@ -70,7 +70,8 @@ ICON_FILES = (
     "icons/badge-96.png",
 )
 
-# Deployment metadata files added alongside the built app on GitHub Pages.
+# Metadata files that may sit beside the built app (SHA256SUMS in the release archive;
+# .nojekyll from the GitHub Pages builds up to 1.3).
 OPTIONAL_EXACT = frozenset({".nojekyll", "SHA256SUMS"})
 
 # Git control files that could alter how `git add` stores files (eol/encoding/submodules/LFS).

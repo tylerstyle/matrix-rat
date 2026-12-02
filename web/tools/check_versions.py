@@ -6,7 +6,7 @@ Compares:
   2. web/Cargo.toml (exact `=` pin under `[target.'cfg(target_family = "wasm")'.dependencies]`)
   3. web/Trunk.toml (`[tools] wasm_bindgen`)
   4. web/shell.nix (`wasm-bindgen-cli_<major>_<minor>_<patch>`)
-  5. Optional `--expect <version>` (e.g. `.github/workflows/pages.yml`'s WASM_BINDGEN_VERSION)
+  5. Optional `--expect <version>` (e.g. `.forgejo/workflows/release.yml`'s WASM_BINDGEN_VERSION)
 
 Optionally also checks `--expect-wasm-opt <version>` against `web/Trunk.toml`'s
 `[tools] wasm_opt`, and with `--check-installed-wasm-opt` verifies that the `wasm-opt`

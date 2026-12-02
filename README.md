@@ -86,7 +86,7 @@ active before the package is installed, so on a first setup rebuild once with on
 **With Nix, from the source** (the repository is the package; no flake needed):
 
 ```sh
-git clone https://github.com/tylerstyle/matrix-rat && cd matrix-rat
+git clone https://git.tergelius.de/tylerstyle/matrix-rat && cd matrix-rat
 nix-build                     # ./result/bin/matrix-rat
 nix-env -if .                 # or install into your profile
 # or on NixOS, in your configuration:
@@ -97,23 +97,23 @@ Hype it, like it, use it and when traction hits critical, we'll go to nixpkgs.
 **A ready-made binary** (Linux on x86-64 or ARM64, glibc 2.35 or newer, which means
 Ubuntu 22.04, Debian 12, Fedora 36 and later): releases from 0.7.0 on carry a
 `matrix-rat-<version>-<target>.tar.gz` and its `.sha256` on the
-[releases page](https://github.com/tylerstyle/matrix-rat/releases).
+[releases page](https://git.tergelius.de/tylerstyle/matrix-rat/releases).
 
 ```sh
-f=matrix-rat-1.3.0-x86_64-unknown-linux-gnu   # the archive you downloaded, without .tar.gz
+f=matrix-rat-1.4.0-x86_64-unknown-linux-gnu   # the archive you downloaded, without .tar.gz
 sha256sum -c $f.tar.gz.sha256                 # the file is the one that was built
 tar -xzf $f.tar.gz
 install -Dm755 $f/matrix-rat ~/.local/bin/matrix-rat
 ```
 
 The archive also holds the launcher entry and the icon (`share/`), to copy if you want
-them: see [`assets/`](assets/README.md). The binaries are built by the workflow in
-`.github/workflows/release-binaries.yml` from the tagged source.
+them: see [`assets/`](assets/README.md). The binaries are built from the tagged source by
+the workflow in [`.forgejo/workflows/release.yml`](.forgejo/workflows/release.yml).
 
 **With Cargo** (Rust 1.99 or newer, plus a C compiler, `make`, `cmake`, `perl` and `pkg-config`):
 
 ```sh
-git clone https://github.com/tylerstyle/matrix-rat && cd matrix-rat
+git clone https://git.tergelius.de/tylerstyle/matrix-rat && cd matrix-rat
 cargo install --path .        # installs to ~/.cargo/bin
 ```
 
@@ -160,9 +160,11 @@ drawn with coloured blocks instead.
 ## In the browser
 
 matrix-rat also runs in a browser and on phones at
-**[https://tylerstyle.github.io/matrix-rat/](https://tylerstyle.github.io/matrix-rat/)**
+**[https://tergelius.de/matrix-rat/app/](https://tergelius.de/matrix-rat/app/)**
 (try it with no account at
-[`?demo`](https://tylerstyle.github.io/matrix-rat/?demo)). Everything runs locally in your
+[`?demo`](https://tergelius.de/matrix-rat/app/?demo)). Up to 1.3 it lived at
+`tylerstyle.github.io/matrix-rat/`, which now points here: a new address is a new origin to
+the browser, so log in once at the new one (and add it to the home screen again). Everything runs locally in your
 browser as WebAssembly and talks directly to your homeserver — there is no backend of ours,
 no analytics, and nothing loaded from another origin.
 
@@ -220,18 +222,21 @@ no analytics, and nothing loaded from another origin.
   (`Ctrl-G`), opening a picture or file in the system's viewer (`O`; the browser offers
   `"Download original"`), theme files of your own, and the agent commands (`serve`, `mcp`).
 
-**The address rule (origin security).** GitHub Pages serves every site of an account under
-the same origin (`https://tylerstyle.github.io`). Any script running on another page of that
-origin could read matrix-rat's session tokens, store passphrase and encrypted stores. For
-this reason, **no other GitHub Pages site may be hosted on the `tylerstyle` account.** The
-Content Security Policy allows scripts only from the page's own address and forbids inline
-`<style>` attributes (`style-src-attr 'unsafe-inline'` is not used).
+**The address rule (origin security).** A browser keeps a site's storage per origin, and
+the app shares its origin (`https://tergelius.de`) with the rest of that site. A script
+running on any page of that origin could read matrix-rat's session tokens, store passphrase
+and encrypted stores, so **no page of `tergelius.de` runs a script of anyone else**, and the
+app's own pages are served with a strict Content Security Policy as an HTTP header (scripts
+only from the app's own address, no inline code or `style` attributes, no framing by other
+sites).
 
-**Builds and verification.** Releases are built from their git tags by
-[`.github/workflows/pages.yml`](.github/workflows/pages.yml) (the build job holds no write
-token and fetches pinned build tools verified by SHA-256) and deployed to the `gh-pages`
-branch. `SHA256SUMS` covers every served file and is also attached to each GitHub release as
-`matrix-rat-web-<version>.sha256`.
+**Builds and verification.** Each release is built from its git tag by
+[`.forgejo/workflows/release.yml`](.forgejo/workflows/release.yml) (the build steps hold no
+token and fetch pinned build tools verified by SHA-256) and attached to the release as
+`matrix-rat-web-<version>.tar.gz`; its `SHA256SUMS` covers every served file and is also
+attached as `matrix-rat-web-<version>.sha256`. The site serves exactly that archive: it is
+pinned by its hash as the Nix package `matrix-rat-web` in the
+[NUR](https://github.com/tylerstyle/nur-packages), so nothing deploys from CI.
 
 ## First steps
 

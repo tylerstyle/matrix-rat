@@ -16,8 +16,7 @@ name: Checks
 
 on:
   push:
-    # ci-forgejo: only while these workflows are tried out; removed before the merge.
-    branches: [main, ci-forgejo]
+    branches: [main]
   pull_request:
   schedule:
     - cron: "17 5 * * 1"
