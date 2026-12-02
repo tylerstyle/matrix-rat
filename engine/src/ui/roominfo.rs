@@ -2226,7 +2226,8 @@ fn info_row(
         if right_x + 2 <= rect.right() {
             let (left_hit, right_hit) = if app.key_bar {
                 // On phones, widen `◂` across the blank gap left of it (keeping
-                // `Click::Row` for the label) and `▸` to the row's right edge.
+                // `Click::Row` for the label) and `▸` to the border: over the popup's
+                // one column of padding too, which was a dead cell (OnePlus round).
                 let label_end = rect.x + 2 + width(shown_label.trim_end()) as u16;
                 let left_hit_x = label_end.min(left_x);
                 (
@@ -2236,7 +2237,12 @@ fn info_row(
                         (left_x + 2).saturating_sub(left_hit_x),
                         1,
                     ),
-                    Rect::new(right_x, rect.y, rect.right().saturating_sub(right_x), 1),
+                    Rect::new(
+                        right_x,
+                        rect.y,
+                        (rect.right() + 1).saturating_sub(right_x),
+                        1,
+                    ),
                 )
             } else {
                 (
@@ -4179,10 +4185,16 @@ mod tests {
                     );
                     assert_eq!(app.hits.at(step_prev.x, row_y), Some(prev_hit));
                     assert_eq!(app.hits.at(arrow_left_x, row_y), Some(prev_hit));
-                    // `▸` extends right to the row's end.
+                    // `▸` extends right over the padding column to the border.
                     assert_eq!(step_next.x, arrow_right_x - 1);
-                    assert_eq!(step_next.right(), row_rect.right());
+                    assert_eq!(step_next.right(), row_rect.right() + 1);
+                    assert_eq!(
+                        buf[(step_next.right(), row_y)].symbol(),
+                        "│",
+                        "width {screen_w} ({level:?}): ▸ reaches the border, no dead cell"
+                    );
                     assert_eq!(app.hits.at(row_rect.right() - 1, row_y), Some(next_hit));
+                    assert_eq!(app.hits.at(row_rect.right(), row_y), Some(next_hit));
                     // On widths with a visible gap / trailing space, both targets widen > 2 cells.
                     if screen_w >= 41 && level == NotifyLevel::Mute {
                         assert!(

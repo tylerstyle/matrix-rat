@@ -12,11 +12,11 @@
 //! Privacy: nothing about the video (name, size, dimensions, duration, URL or raw browser
 //! errors) is ever logged.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use js_sys::{Function, Promise, Uint8Array};
-use matrix_rat_engine::engine::{Instant, VideoMeta, timeout};
+use js_sys::{Function, Object, Promise, Reflect, Uint8Array};
+use matrix_rat_engine::engine::{Instant, VideoMeta, sleep_until, timeout};
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
@@ -26,7 +26,9 @@ use web_sys::{
 };
 
 use crate::dom;
-use crate::video_poster::{self, JPEG_QUALITY, POSTER_MIME, POSTER_TIMEOUT};
+use crate::video_poster::{
+    self, ENCODE_RESERVE, FRAME_WAIT, JPEG_QUALITY, POSTER_MIME, POSTER_TIMEOUT,
+};
 
 /// `HTMLMediaElement.HAVE_METADATA` (`readyState >= 1`).
 const HAVE_METADATA: u16 = 1;
@@ -199,6 +201,9 @@ pub(crate) async fn extract(file: &File) -> Option<VideoMeta> {
     let _ = video.set_attribute("muted", "");
     let _ = video.set_attribute("playsinline", "");
     let _ = video.set_attribute("webkit-playsinline", "");
+    // It may play (muted) to get a frame: never offer it to Cast or AirPlay meanwhile.
+    let _ = video.set_attribute("disableremoteplayback", "");
+    let _ = video.set_attribute("x-webkit-airplay", "deny");
     video.set_preload("auto");
 
     let deadline = Instant::now() + POSTER_TIMEOUT;
@@ -233,9 +238,110 @@ pub(crate) async fn extract(file: &File) -> Option<VideoMeta> {
     video_poster::build_video_meta(raw_w, raw_h, raw_duration, jpeg_bytes)
 }
 
+/// A method of `video` by name, where the browser has it.
+fn video_method(video: &HtmlVideoElement, name: &str) -> Option<Function> {
+    Reflect::get(video, &JsValue::from_str(name))
+        .ok()
+        .and_then(|f| f.dyn_into::<Function>().ok())
+}
+
+/// A registered `requestVideoFrameCallback`. On drop, one that has not fired is
+/// cancelled before its closure is freed; if it cannot be cancelled the closure is kept
+/// (a few bytes) rather than freed while the browser may still call it.
+struct FrameRequest<'a> {
+    video: &'a HtmlVideoElement,
+    handle: Option<JsValue>,
+    callback: Option<Closure<dyn FnMut(JsValue, JsValue)>>,
+}
+
+impl Drop for FrameRequest<'_> {
+    fn drop(&mut self) {
+        let Some(callback) = self.callback.take() else {
+            return;
+        };
+        if let Some(handle) = self.handle.take() {
+            let cancelled = video_method(self.video, "cancelVideoFrameCallback")
+                .is_some_and(|cancel| cancel.call1(self.video, &handle).is_ok());
+            if !cancelled {
+                callback.forget();
+                return;
+            }
+        }
+        drop(callback);
+    }
+}
+
+/// Waits for `video` to present its next frame (`requestVideoFrameCallback`: Chrome,
+/// Safari 15.4+), at most until `until`. Without it, or when no frame comes (a paused
+/// video), this just waits until `until`.
+async fn wait_frame(video: &HtmlVideoElement, until: Instant) {
+    let now = Instant::now();
+    if now >= until {
+        return;
+    }
+    let Some(request) = video_method(video, "requestVideoFrameCallback") else {
+        sleep_until(until).await;
+        return;
+    };
+    let mut resolve_fn: Option<Function> = None;
+    let promise = Promise::new(&mut |resolve, _reject| {
+        resolve_fn = Some(resolve);
+    });
+    let Some(resolve) = resolve_fn else {
+        return;
+    };
+    let callback = Closure::<dyn FnMut(JsValue, JsValue)>::new(move |_now, _meta| {
+        let _ = resolve.call0(&JsValue::NULL);
+    });
+    let Ok(handle) = request.call1(video, callback.as_ref().unchecked_ref()) else {
+        // Not registered, so nothing can call it: wait out the step so callers poll slowly.
+        drop(callback);
+        sleep_until(until).await;
+        return;
+    };
+    let mut pending = FrameRequest {
+        video,
+        handle: Some(handle),
+        callback: Some(callback),
+    };
+    if timeout(
+        until.saturating_duration_since(now),
+        JsFuture::from(promise),
+    )
+    .await
+    .is_ok()
+    {
+        // It fired: nothing left to cancel.
+        pending.handle = None;
+    }
+}
+
+/// Draws the current frame of `video` on `ctx` at `w`×`h` and tells whether it shows a
+/// picture (not blank; see [`video_poster::is_blank_frame`]).
+fn draw_picture(ctx: &CanvasRenderingContext2d, video: &HtmlVideoElement, w: f64, h: f64) -> bool {
+    if video.ready_state() < HAVE_CURRENT_DATA || video.error().is_some() {
+        return false;
+    }
+    ctx.clear_rect(0.0, 0.0, w, h);
+    if ctx
+        .draw_image_with_html_video_element_and_dw_and_dh(video, 0.0, 0.0, w, h)
+        .is_err()
+    {
+        return false;
+    }
+    ctx.get_image_data(0.0, 0.0, w, h)
+        .is_ok_and(|img| !video_poster::is_blank_frame(&img.data()))
+}
+
 /// Seeks a frame of the loaded `video`, draws it at `size` on an off-screen `<canvas>`
 /// (handed to `cleanup`) and encodes it as JPEG, all before `deadline`; `None` on any
-/// failure.
+/// failure, and when no frame with a picture came in time (a black poster is worse than
+/// none).
+///
+/// A browser may have no paintable frame yet after `seeked`: iOS Safari for a video
+/// that never played (always), Chrome on Android now and then. So the frame is checked,
+/// and while it is blank the video plays muted (allowed without a gesture for a muted
+/// inline video) until one with a picture is presented.
 async fn poster_frame(
     document: &Document,
     video: &HtmlVideoElement,
@@ -244,41 +350,83 @@ async fn poster_frame(
     raw_duration: f64,
     deadline: Instant,
 ) -> Option<Vec<u8>> {
-    // Seek slightly past t = 0 when duration allows to skip black fade-in frames,
-    // leaving headroom inside the 3 s budget to encode the JPEG.
-    if let Some(target) = video_poster::seek_time(raw_duration) {
-        let seek_deadline = (Instant::now() + std::time::Duration::from_secs(2)).min(deadline);
-        let seeked = wait_video_event(video, &["seeked"], seek_deadline, || {
-            video.set_current_time(target);
-        })
-        .await;
-        if video.error().is_some() {
-            return None;
-        }
-        if seeked && video.ready_state() < HAVE_CURRENT_DATA {
-            let _ = wait_video_event(video, &["loadeddata", "canplay"], deadline, || {}).await;
-        }
-    } else if video.ready_state() < HAVE_CURRENT_DATA {
-        let _ = wait_video_event(video, &["loadeddata", "canplay"], deadline, || {}).await;
-    }
+    // Frames are tried until the encode's reserve begins.
+    let frames_until = deadline.checked_sub(ENCODE_RESERVE).unwrap_or(deadline);
 
-    if video.ready_state() < HAVE_CURRENT_DATA || video.error().is_some() {
+    // Seek slightly past t = 0 when duration allows to skip black fade-in frames. Both
+    // waits are short: a browser that loads no data for a paused video (iOS) gets it
+    // from the muted playback below, which needs the rest of the budget.
+    let short = |ms: u64| (Instant::now() + std::time::Duration::from_millis(ms)).min(frames_until);
+    let seeked = match video_poster::seek_time(raw_duration) {
+        Some(target) => {
+            wait_video_event(video, &["seeked"], short(1000), || {
+                video.set_current_time(target);
+            })
+            .await
+        }
+        None => true,
+    };
+    if video.error().is_some() {
         return None;
+    }
+    // A seek that did not end in time will not bring data either: play at once.
+    if seeked && video.ready_state() < HAVE_CURRENT_DATA {
+        let _ = wait_video_event(video, &["loadeddata", "canplay"], short(500), || {}).await;
     }
 
     let canvas: HtmlCanvasElement = document.create_element("canvas").ok()?.dyn_into().ok()?;
     cleanup.canvas = Some(canvas.clone());
     canvas.set_width(thumb_w);
     canvas.set_height(thumb_h);
-    let ctx: CanvasRenderingContext2d = canvas.get_context("2d").ok()??.dyn_into().ok()?;
-    ctx.draw_image_with_html_video_element_and_dw_and_dh(
-        video,
-        0.0,
-        0.0,
-        f64::from(thumb_w),
-        f64::from(thumb_h),
-    )
-    .ok()?;
+    // Each check reads the pixels back: a canvas kept in memory does that fastest.
+    let options = Object::new();
+    let _ = Reflect::set(
+        &options,
+        &JsValue::from_str("willReadFrequently"),
+        &JsValue::TRUE,
+    );
+    let ctx: CanvasRenderingContext2d = canvas
+        .get_context_with_context_options("2d", &options)
+        .ok()??
+        .dyn_into()
+        .ok()?;
+    let (w, h) = (f64::from(thumb_w), f64::from(thumb_h));
 
+    // First the seeked frame, once the browser says it is presented (or a short wait);
+    // without data there is nothing to draw, so straight on to playing.
+    let mut found = false;
+    if video.ready_state() >= HAVE_CURRENT_DATA {
+        wait_frame(video, (Instant::now() + FRAME_WAIT).min(frames_until)).await;
+        found = draw_picture(&ctx, video, w, h);
+    }
+
+    if !found && video.error().is_none() && Instant::now() < frames_until {
+        // Muted playback makes the browser decode and present frames. A refused play()
+        // (iOS Low Power Mode, for one) or a clip that ends black means no frame will
+        // come: stop at once, no poster.
+        if let Ok(play) = video.play() {
+            let refused = Rc::new(Cell::new(false));
+            let flag = refused.clone();
+            wasm_bindgen_futures::spawn_local(async move {
+                if JsFuture::from(play).await.is_err() {
+                    flag.set(true);
+                }
+            });
+            while !found
+                && !refused.get()
+                && !video.ended()
+                && video.error().is_none()
+                && Instant::now() < frames_until
+            {
+                wait_frame(video, (Instant::now() + FRAME_WAIT).min(frames_until)).await;
+                found = draw_picture(&ctx, video, w, h);
+            }
+            let _ = video.pause();
+        }
+    }
+
+    if !found {
+        return None;
+    }
     canvas_to_jpeg(&canvas, deadline).await
 }

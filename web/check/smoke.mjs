@@ -9939,6 +9939,7 @@ if (sessionUrl && part("video-poster")) {
     const tInfo = wInfo.thumbnail_info || {};
     const thumbUrl = wInfo.thumbnail_url || "";
     let thumbIsJpeg = false;
+    let thumbHasPicture = false;
     if (thumbUrl.startsWith("mxc://") && bobToken) {
       const mxcParts = thumbUrl.slice("mxc://".length).split("/");
       if (mxcParts.length === 2) {
@@ -9950,15 +9951,44 @@ if (sessionUrl && part("video-poster")) {
         if (dl.ok) {
           const bytes = Buffer.from(await dl.arrayBuffer());
           thumbIsJpeg = bytes.length > 32 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff;
+          if (thumbIsJpeg) {
+            // Real phones sent black posters (a frame drawn before it was paintable): decode
+            // the JPEG in a blank page and require it not to be black to the eye, by the
+            // rule the app sends by (is_blank_frame: mean of each pixel's brightest channel
+            // at least 8 of 255, transparent pixels counting 0).
+            const checkPage = await Page.open("video-poster-check", "about:blank", 320, 240, "dark");
+            try {
+              thumbHasPicture = (await checkPage.eval(`(async () => {
+                const bin = atob(${JSON.stringify(bytes.toString("base64"))});
+                const buf = new Uint8Array(bin.length);
+                for (let i = 0; i < bin.length; i++) buf[i] = bin.charCodeAt(i);
+                const bmp = await createImageBitmap(new Blob([buf], { type: "image/jpeg" }));
+                const c = document.createElement("canvas");
+                c.width = bmp.width;
+                c.height = bmp.height;
+                const ctx = c.getContext("2d");
+                ctx.drawImage(bmp, 0, 0);
+                bmp.close();
+                const d = ctx.getImageData(0, 0, c.width, c.height).data;
+                let sum = 0;
+                for (let i = 0; i < d.length; i += 4) {
+                  if (d[i + 3] > 0) sum += Math.max(d[i], d[i + 1], d[i + 2]);
+                }
+                return d.length > 0 && sum >= 8 * (d.length / 4);
+              })()`)) === true;
+            } finally {
+              await checkPage.close().catch(() => {});
+            }
+          }
         }
       }
     }
-    ok("video-poster: uploaded WebM m.video carries 960x540 dims and 800x450 JPEG poster thumbnail",
+    ok("video-poster: uploaded WebM m.video carries 960x540 dims and an 800x450 JPEG poster with a picture",
       webmEv?.content?.msgtype === "m.video" &&
         wInfo.w === 960 && wInfo.h === 540 && wInfo.size === webmBytes.length &&
         tInfo.mimetype === "image/jpeg" && tInfo.w === 800 && tInfo.h === 450 &&
-        Number(tInfo.size) > 0 && thumbIsJpeg,
-      `msgtype=${webmEv?.content?.msgtype} dims=${wInfo.w}x${wInfo.h} thumb=${tInfo.w}x${tInfo.h} ${tInfo.mimetype} (${tInfo.size} B, jpeg=${thumbIsJpeg})`);
+        Number(tInfo.size) > 0 && thumbIsJpeg && thumbHasPicture,
+      `msgtype=${webmEv?.content?.msgtype} dims=${wInfo.w}x${wInfo.h} thumb=${tInfo.w}x${tInfo.h} ${tInfo.mimetype} (${tInfo.size} B, jpeg=${thumbIsJpeg}, picture=${thumbHasPicture})`);
 
     // 2. Corrupt MP4 -> fails open cleanly, revokes blob URL, uploads m.video without poster.
     const chooser2P = waitEvent("Page.fileChooserOpened", (d) => d.sessionId === videoPage.sessionId);
