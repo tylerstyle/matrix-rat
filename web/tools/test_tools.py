@@ -322,6 +322,23 @@ class PostBuildAndCheckDistTests(unittest.TestCase):
         self.assertTrue(ok, msg="\n".join(errors))
         self.assertTrue(any("wasm size:" in line for line in report))
 
+    def test_release_build_at_the_app_path_passes_all_checks(self) -> None:
+        # From 1.4 the app is served at /matrix-rat/app/ (.forgejo/workflows/release.yml).
+        ok, errors, _ = self._build_and_check(
+            {"TRUNK_PUBLIC_URL": "/matrix-rat/app/"},
+            expect_version="1.2.0",
+            expect_commit="1a2b3c4",
+            no_preview=True,
+        )
+        self.assertTrue(ok, msg="\n".join(errors))
+
+    def test_build_for_the_old_path_fails_at_the_app_path(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            stage = self._make_built_stage(Path(td), public_url="/matrix-rat/")
+            ok, errors, _ = check_dist.check_dist(stage, public_url="/matrix-rat/app/", require_sums=True)
+            self.assertFalse(ok)
+            self.assertIn('expected single <base href="/matrix-rat/app/">', "\n".join(errors))
+
     def test_preview_build_sets_preview_meta_and_changes_sw_build(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td) / "repo"
@@ -399,7 +416,7 @@ class PostBuildAndCheckDistTests(unittest.TestCase):
             self.assertIn("badge-96.png", str(ctx.exception))
 
     def test_post_build_manifest_uses_root_and_subpath_public_url(self) -> None:
-        for public_url in ("/", "/matrix-rat/"):
+        for public_url in ("/", "/matrix-rat/", "/matrix-rat/app/"):
             with tempfile.TemporaryDirectory() as td:
                 root = Path(td) / "repo"
                 stage = Path(td) / "dist"

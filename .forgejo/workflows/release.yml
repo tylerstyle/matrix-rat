@@ -1,0 +1,328 @@
+# A release on Forgejo: a tag v<version> builds the binaries (x86_64 and aarch64 Linux)
+# and the browser app (served at /matrix-rat/app/), puts them into a draft release with
+# the notes from docs/, checks the draft's exact contents, and publishes it. The server's
+# Nix configuration takes the browser app from the release by hash; nothing here deploys.
+#
+# Any other run is a rehearsal: the same jobs with a draft for a made-up tag
+# (rehearsal-<run>), deleted at its end. A failed release is run again: the draft it left
+# is taken up and its assets replaced; a published release is never touched.
+#
+# The job's automatic token may push and make releases (measured), and every step sees it.
+# So code from crates (build scripts, proc-macros) only runs as the unprivileged user of
+# .forgejo/as-builder.sh, with no token; root steps only install packages, pack and upload.
+# The builds run on the heavy runner (one release build of aarch64 needs about 15 GB).
+# No third-party action: tools are pinned by version and sha256. .forgejo/release.py has
+# the steps that talk to Forgejo.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+    # ci-forgejo: rehearsals while this is tried out; removed before the merge.
+    branches: [ci-forgejo]
+    paths: [".forgejo/workflows/release.yml", ".forgejo/release.py", ".forgejo/as-builder.sh"]
+  workflow_dispatch:
+
+enable-email-notifications: true
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  SERVER: ${{ github.server_url }}
+  REPOSITORY: ${{ github.repository }}
+  SHA: ${{ github.sha }}
+  PUBLIC_URL: /matrix-rat/app/
+  RUST_VERSION: "1.99.0"
+  RUSTUP_VERSION: "1.29.3"
+  RUSTUP_SHA256: "b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55"
+  TRUNK_VERSION: "0.21.14"
+  TRUNK_SHA256: "f2b4680cd239693a646a2795e4633c625328d7b2a044fbe749fa3a2fe9e7036b"
+  WASM_BINDGEN_VERSION: "0.2.130"
+  WASM_BINDGEN_SHA256: "9687f3bb551b9f66f37ed32a40d7913a00f7962db653054e56857bc306c3227f"
+  BINARYEN_VERSION: "version_133"
+  BINARYEN_SHA256: "2dc9c7813f5375db93d96ead4b78222fcc3e2677bbb832297af4797782a37489"
+  # Parallel rustc processes: the heavy runner's memory cap holds the largest at the end
+  # (fat LTO), not many at once.
+  BUILD_JOBS: "4"
+  # Paths of the build user, out of the binaries and the browser app.
+  REMAP: "--remap-path-prefix=/home/builder=/build --remap-path-prefix=/home/builder/.cargo=/cargo --remap-path-prefix=/home/builder/src=/src"
+  CARGO_TERM_COLOR: never
+
+jobs:
+  preflight:
+    name: Version, notes and the draft
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      mode: ${{ steps.draft.outputs.mode }}
+      version: ${{ steps.draft.outputs.version }}
+      commit: ${{ steps.draft.outputs.commit }}
+      prerelease: ${{ steps.draft.outputs.prerelease }}
+      release_id: ${{ steps.draft.outputs.release_id }}
+    steps:
+      - name: Source
+        run: |
+          set -euo pipefail
+          git init -q .
+          git fetch -q --depth 1 "$SERVER/$REPOSITORY.git" "$SHA"
+          git checkout -q --detach FETCH_HEAD
+          git log -1 --format='%h %s'
+
+      - name: Tool version pins
+        run: python3 -I web/tools/check_versions.py --expect "$WASM_BINDGEN_VERSION" --expect-wasm-opt "$BINARYEN_VERSION"
+
+      - name: The draft release
+        id: draft
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          RUN_ID: ${{ github.run_id }}
+        run: >-
+          python3 -I .forgejo/release.py preflight --event "$EVENT" --ref-type "$REF_TYPE"
+          --ref-name "$REF_NAME" --sha "$SHA" --run-id "$RUN_ID"
+
+  binaries:
+    name: Linux binaries
+    needs: preflight
+    runs-on: ubuntu-22.04-heavy
+    timeout-minutes: 150
+    env:
+      VERSION: ${{ needs.preflight.outputs.version }}
+    steps:
+      - name: Source
+        run: |
+          set -euo pipefail
+          git init -q .
+          git fetch -q --depth 1 "$SERVER/$REPOSITORY.git" "$SHA"
+          git checkout -q --detach FETCH_HEAD
+
+      - name: Packages
+        run: |
+          set -euo pipefail
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends gcc g++ libc6-dev cmake perl pkg-config file \
+            gcc-aarch64-linux-gnu g++-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user >/dev/null
+
+      - name: Build user and Rust
+        run: |
+          set -euo pipefail
+          sh .forgejo/as-builder.sh setup
+          init=$(mktemp)
+          curl -fsSL --proto '=https' --tlsv1.2 -o "$init" \
+            "https://static.rust-lang.org/rustup/archive/${RUSTUP_VERSION}/x86_64-unknown-linux-gnu/rustup-init"
+          printf '%s  %s\n' "$RUSTUP_SHA256" "$init" | sha256sum -c --quiet -
+          install -o builder -g builder -m 0755 "$init" /home/builder/rustup-init
+          sh .forgejo/as-builder.sh /home/builder/rustup-init -y -q --no-modify-path --profile minimal \
+            --default-toolchain "$RUST_VERSION" -t aarch64-unknown-linux-gnu
+          sh .forgejo/as-builder.sh cargo --version
+          sh .forgejo/as-builder.sh cargo fetch --locked
+
+      - name: Build x86_64
+        run: >-
+          sh .forgejo/as-builder.sh CARGO_BUILD_JOBS="$BUILD_JOBS" RUSTFLAGS="$REMAP"
+          cargo build --release --locked --offline --target x86_64-unknown-linux-gnu
+
+      # Only target-scoped variables: the build scripts and proc-macros are built for the
+      # host with the host's compiler. pkg-config refuses to answer for another target
+      # (no PKG_CONFIG_ALLOW_CROSS), so the C libraries are built from their crates.
+      - name: Build aarch64
+        run: >-
+          sh .forgejo/as-builder.sh CARGO_BUILD_JOBS="$BUILD_JOBS" RUSTFLAGS="$REMAP"
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
+          CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc
+          CXX_aarch64_unknown_linux_gnu=aarch64-linux-gnu-g++
+          AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar
+          cargo build --release --locked --offline --target aarch64-unknown-linux-gnu
+
+      - name: Pack
+        run: |
+          set -euo pipefail
+          # Nothing the build started keeps running while root packs.
+          pkill -KILL -u builder || true
+          epoch=$(git log -1 --format=%ct)
+          mkdir -p out pack
+          for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu; do
+            name="matrix-rat-$VERSION-$target"
+            mkdir -p "pack/$name/share"
+            install -m 0755 "/home/builder/src/target/$target/release/matrix-rat" "pack/$name/matrix-rat"
+            cp README.md LICENSE NOTICE "pack/$name/"
+            cp contrib/matrix-rat.desktop assets/icon.svg assets/icon-outline.svg assets/icon-256.png "pack/$name/share/"
+            case "$target" in
+              x86_64-*) run="" objdump=objdump ;;
+              aarch64-*) run="qemu-aarch64 -L /usr/aarch64-linux-gnu" objdump=aarch64-linux-gnu-objdump ;;
+            esac
+            said=$(sh .forgejo/as-builder.sh $run "$PWD/pack/$name/matrix-rat" --version)
+            [ "$said" = "matrix-rat $VERSION" ] || { echo "$target says: $said" >&2; exit 1; }
+            echo "$target: $said, needs $($objdump -T "pack/$name/matrix-rat" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1)"
+            tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$epoch" --format=gnu \
+              -C pack -cf - "$name" | gzip -n -9 > "out/$name.tar.gz"
+            (cd out && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
+          done
+          ls -l out
+
+      - name: Upload into the draft
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_ID: ${{ needs.preflight.outputs.release_id }}
+        run: python3 -I .forgejo/release.py upload --release-id "$RELEASE_ID" out/*
+
+      # How close the build came to the heavy runner's memory cap.
+      - name: Memory used
+        if: always()
+        run: |
+          for f in memory.peak memory.max; do
+            [ -r "/sys/fs/cgroup/$f" ] && echo "$f: $(awk '{ if ($1 ~ /^[0-9]+$/) printf "%.1f GB", $1 / 1e9; else print $1 }' "/sys/fs/cgroup/$f")"
+          done
+          df -h / | tail -1
+
+  web:
+    name: Browser app
+    needs: preflight
+    runs-on: ubuntu-24.04-heavy
+    timeout-minutes: 90
+    env:
+      VERSION: ${{ needs.preflight.outputs.version }}
+      COMMIT: ${{ needs.preflight.outputs.commit }}
+    steps:
+      - name: Source
+        run: |
+          set -euo pipefail
+          git init -q .
+          git fetch -q --depth 1 "$SERVER/$REPOSITORY.git" "$SHA"
+          git checkout -q --detach FETCH_HEAD
+
+      - name: Web build tools
+        run: |
+          set -euo pipefail
+          tools=$(mktemp -d)
+          fetch() {
+            curl -fsSL --proto '=https' --tlsv1.2 -o "$3" "$1"
+            printf '%s  %s\n' "$2" "$3" | sha256sum -c --quiet -
+          }
+          fetch "https://github.com/trunk-rs/trunk/releases/download/v${TRUNK_VERSION}/trunk-x86_64-unknown-linux-gnu.tar.gz" \
+            "$TRUNK_SHA256" "$tools/trunk.tar.gz"
+          tar -xzf "$tools/trunk.tar.gz" -C "$tools" trunk
+          fetch "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/${WASM_BINDGEN_VERSION}/wasm-bindgen-${WASM_BINDGEN_VERSION}-x86_64-unknown-linux-musl.tar.gz" \
+            "$WASM_BINDGEN_SHA256" "$tools/wasm-bindgen.tar.gz"
+          tar -xzf "$tools/wasm-bindgen.tar.gz" -C "$tools"
+          fetch "https://github.com/WebAssembly/binaryen/releases/download/${BINARYEN_VERSION}/binaryen-${BINARYEN_VERSION}-x86_64-linux.tar.gz" \
+            "$BINARYEN_SHA256" "$tools/binaryen.tar.gz"
+          tar -xzf "$tools/binaryen.tar.gz" -C "$tools"
+          install -m 0755 "$tools/trunk" /usr/local/bin/trunk
+          install -m 0755 "$tools/wasm-bindgen-${WASM_BINDGEN_VERSION}-x86_64-unknown-linux-musl/wasm-bindgen" /usr/local/bin/wasm-bindgen
+          install -m 0755 "$tools/binaryen-${BINARYEN_VERSION}/bin/wasm-opt" /usr/local/bin/wasm-opt
+          rm -rf "$tools"
+
+      - name: Build user and Rust
+        run: |
+          set -euo pipefail
+          sh .forgejo/as-builder.sh setup
+          init=$(mktemp)
+          curl -fsSL --proto '=https' --tlsv1.2 -o "$init" \
+            "https://static.rust-lang.org/rustup/archive/${RUSTUP_VERSION}/x86_64-unknown-linux-gnu/rustup-init"
+          printf '%s  %s\n' "$RUSTUP_SHA256" "$init" | sha256sum -c --quiet -
+          install -o builder -g builder -m 0755 "$init" /home/builder/rustup-init
+          sh .forgejo/as-builder.sh /home/builder/rustup-init -y -q --no-modify-path --profile minimal \
+            --default-toolchain "$RUST_VERSION" -t wasm32-unknown-unknown
+          sh .forgejo/as-builder.sh python3 -I web/tools/check_versions.py --expect "$WASM_BINDGEN_VERSION" \
+            --expect-wasm-opt "$BINARYEN_VERSION" --check-installed-wasm-opt
+          sh .forgejo/as-builder.sh cargo fetch --locked
+
+      # Offline, and with an empty cache that must stay empty: trunk downloads no tool.
+      - name: Build with trunk
+        run: |
+          set -euo pipefail
+          sh .forgejo/as-builder.sh mkdir -p /home/builder/trunk-cache
+          sh .forgejo/as-builder.sh XDG_CACHE_HOME=/home/builder/trunk-cache TRUNK_OFFLINE=true \
+            TRUNK_SKIP_VERSION_CHECK=true RUSTFLAGS="$REMAP" MATRIX_RAT_BUILD_COMMIT="$COMMIT" \
+            sh -c 'cd web && trunk build --offline=true --skip-version-check --release --cargo-profile web --locked --public-url "$1" --dist dist' \
+            sh "$PUBLIC_URL"
+          if [ -n "$(find /home/builder/trunk-cache -type f -print -quit)" ]; then
+            echo "trunk downloaded files into its cache" >&2
+            exit 1
+          fi
+
+      - name: Check the app and write SHA256SUMS
+        run: >-
+          sh .forgejo/as-builder.sh python3 -I web/tools/check_dist.py web/dist --public-url "$PUBLIC_URL"
+          --expect-version "$VERSION" --expect-commit "$COMMIT" --no-preview
+          --forbid-path "$PWD" --forbid-path /run/act --forbid-path /var/run/act --write-sums
+
+      - name: Pack
+        run: |
+          set -euo pipefail
+          pkill -KILL -u builder || true
+          epoch=$(git log -1 --format=%ct)
+          name="matrix-rat-web-$VERSION"
+          mkdir -p out pack
+          cp -R /home/builder/src/web/dist "pack/$name"
+          if [ -n "$(find "pack/$name" ! -type f ! -type d -print -quit)" ]; then
+            echo "the app has something that is no plain file" >&2
+            exit 1
+          fi
+          (cd "pack/$name" && sha256sum -c --strict --quiet SHA256SUMS)
+          tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$epoch" --format=gnu \
+            -C pack -cf - "$name" | gzip -n -9 > "out/$name.tar.gz"
+          (cd out && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
+          cp "pack/$name/SHA256SUMS" "out/$name.sha256"
+          ls -l out
+
+      - name: Upload into the draft
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_ID: ${{ needs.preflight.outputs.release_id }}
+        run: python3 -I .forgejo/release.py upload --release-id "$RELEASE_ID" out/*
+
+      # How close the build came to the heavy runner's memory cap.
+      - name: Memory used
+        if: always()
+        run: |
+          for f in memory.peak memory.max; do
+            [ -r "/sys/fs/cgroup/$f" ] && echo "$f: $(awk '{ if ($1 ~ /^[0-9]+$/) printf "%.1f GB", $1 / 1e9; else print $1 }' "/sys/fs/cgroup/$f")"
+          done
+          df -h / | tail -1
+
+  publish:
+    name: Check the draft and publish it
+    needs: [preflight, binaries, web]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      MODE: ${{ needs.preflight.outputs.mode }}
+      VERSION: ${{ needs.preflight.outputs.version }}
+      COMMIT: ${{ needs.preflight.outputs.commit }}
+      PRERELEASE: ${{ needs.preflight.outputs.prerelease }}
+      RELEASE_ID: ${{ needs.preflight.outputs.release_id }}
+    steps:
+      - name: Source
+        run: |
+          set -euo pipefail
+          git init -q .
+          git fetch -q --depth 1 "$SERVER/$REPOSITORY.git" "$SHA"
+          git checkout -q --detach FETCH_HEAD
+
+      - name: Download and check every asset
+        id: verify
+        run: >-
+          python3 -I .forgejo/release.py verify --release-id "$RELEASE_ID" --version "$VERSION"
+          --out "$(mktemp -d)/release"
+
+      - name: Check the app as served
+        env:
+          WEB_DIST: ${{ steps.verify.outputs.web_dist }}
+        run: >-
+          python3 -I web/tools/check_dist.py "$WEB_DIST" --public-url "$PUBLIC_URL"
+          --expect-version "$VERSION" --expect-commit "$COMMIT" --no-preview --require-sums
+
+      - name: Publish (a rehearsal deletes its draft)
+        env:
+          WEB_DIST: ${{ steps.verify.outputs.web_dist }}
+        run: >-
+          python3 -I .forgejo/release.py finalize --release-id "$RELEASE_ID" --mode "$MODE"
+          --prerelease "$PRERELEASE" --out "$(dirname "$(dirname "$WEB_DIST")")"

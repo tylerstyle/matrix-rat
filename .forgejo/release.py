@@ -1,0 +1,439 @@
+#!/usr/bin/env python3
+"""The release's steps on Forgejo, for .forgejo/workflows/release.yml (stdlib only).
+
+A release is a draft until everything is in it and checked: `preflight` makes the draft
+(or takes up the draft a failed run left), the build jobs `upload` their archives into it,
+`verify` downloads every asset and checks the exact set, the checksums and the archives'
+contents, and `finalize` publishes it. A rehearsal (any run that is not a tag push) does
+the same with a draft for a made-up tag, `rehearsal-<run>`, and `finalize` deletes it: a
+draft makes no tag, so nothing of a rehearsal stays behind.
+
+Reads SERVER, REPOSITORY and TOKEN (the job's automatic token) from the environment.
+Prints no token, no response body beyond Forgejo's error message, and nothing secret.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import hashlib
+import json
+import os
+import re
+import secrets
+import sys
+import tarfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+TARGETS = ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu")
+VERSION_RE = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(-[0-9A-Za-z.]+)?$")
+WORKSPACE_VERSION_RE = re.compile(r'^\[workspace\.package\]\s*$(?:(?!^\[).)*?^version\s*=\s*"([^"]+)"', re.M | re.S)
+REHEARSAL_PREFIX = "rehearsal-"
+GIT_CONTROL = {".git", ".gitattributes", ".gitignore", ".gitmodules", ".lfsconfig"}
+
+
+def die(message: str) -> None:
+    print(f"release: {message}", file=sys.stderr)
+    sys.exit(1)
+
+
+def output(**values: str) -> None:
+    """Hands values to later steps and jobs ($GITHUB_OUTPUT) and shows them."""
+    lines = []
+    for key, value in values.items():
+        if "\n" in value:
+            die(f"output {key} has a line break")
+        lines.append(f"{key}={value}\n")
+        print(f"{key}: {value}")
+    path = os.environ.get("GITHUB_OUTPUT")
+    if path:
+        with open(path, "a", encoding="utf-8") as f:
+            f.writelines(lines)
+
+
+def expected_assets(version: str) -> list[str]:
+    names = []
+    for target in TARGETS:
+        names += [f"matrix-rat-{version}-{target}.tar.gz", f"matrix-rat-{version}-{target}.tar.gz.sha256"]
+    names += [f"matrix-rat-web-{version}.tar.gz", f"matrix-rat-web-{version}.tar.gz.sha256", f"matrix-rat-web-{version}.sha256"]
+    return names
+
+
+# --- Forgejo's API ---------------------------------------------------------------------
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A redirect would carry the token to wherever it points: refuse it."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ANN001
+        raise urllib.error.HTTPError(req.full_url, code, "redirect refused", headers, fp)
+
+
+OPENER = urllib.request.build_opener(NoRedirect)
+
+
+class ApiError(Exception):
+    """A request that failed for good; its text names the method, path and status only."""
+
+
+class Api:
+    def __init__(self) -> None:
+        server = os.environ.get("SERVER", "").rstrip("/")
+        repository = os.environ.get("REPOSITORY", "")
+        self.token = os.environ.get("TOKEN", "")
+        if not server.startswith("https://") or not re.fullmatch(r"[\w.-]+/[\w.-]+", repository):
+            die("SERVER (https://…) and REPOSITORY (owner/name) are needed")
+        if not self.token:
+            die("TOKEN is empty")
+        self.server = server
+        self.repo = f"{server}/api/v1/repos/{repository}"
+
+    def request(self, method: str, url: str, body: bytes | None = None, content_type: str | None = None,
+                retries: int = 3, basic: bool = False) -> tuple[int, bytes]:
+        """Sends a request; retries a refused connection or a 5xx answer `retries` times
+        in all (a POST that may not run twice passes 1). Returns (status, body) for 2xx and
+        raises ApiError else. `basic`: the token as Basic auth, which Forgejo takes on
+        `releases/download/` (a web path, not the API)."""
+        if not url.startswith(self.server + "/"):
+            raise ApiError("refusing to send the token to another server")
+        path = urllib.parse.urlsplit(url).path
+        for attempt in range(1, retries + 1):
+            req = urllib.request.Request(url, data=body, method=method)
+            if basic:
+                pair = base64.b64encode(f"x-access-token:{self.token}".encode()).decode()
+                req.add_header("Authorization", f"Basic {pair}")
+            else:
+                req.add_header("Authorization", f"token {self.token}")
+            req.add_header("Accept", "application/json")
+            if content_type:
+                req.add_header("Content-Type", content_type)
+            try:
+                with OPENER.open(req, timeout=300) as resp:
+                    return resp.status, resp.read()
+            except urllib.error.HTTPError as err:
+                detail = ""
+                try:
+                    detail = json.loads(err.read() or b"{}").get("message", "")[:200]
+                except (ValueError, AttributeError):
+                    pass
+                if err.code >= 500 and attempt < retries:
+                    print(f"release: {method} {path}: {err.code}, again in {10 * attempt} s", file=sys.stderr)
+                    time.sleep(10 * attempt)
+                    continue
+                raise ApiError(f"{method} {path}: {err.code} {detail}".rstrip()) from None
+            except (urllib.error.URLError, TimeoutError, ConnectionError) as err:
+                if attempt < retries:
+                    print(f"release: {method}: no connection ({type(err).__name__}), again in {10 * attempt} s", file=sys.stderr)
+                    time.sleep(10 * attempt)
+                    continue
+                raise ApiError(f"{method} {path}: no connection ({type(err).__name__})") from None
+        raise AssertionError("unreachable")
+
+    def json(self, method: str, path: str, payload: object | None = None, retries: int = 3) -> object:
+        body = None if payload is None else json.dumps(payload).encode()
+        _, data = self.request(method, self.repo + path, body, "application/json" if body else None, retries)
+        return json.loads(data) if data else None
+
+    def releases_for(self, tag: str) -> list[dict]:
+        """Every release (drafts too) whose tag is `tag`."""
+        found = []
+        for page in range(1, 50):
+            batch = self.json("GET", f"/releases?limit=50&page={page}")
+            if not batch:
+                return found
+            found += [r for r in batch if r.get("tag_name") == tag]
+        die("more than 2500 releases?")
+        return found
+
+    def release(self, release_id: int) -> dict:
+        return self.json("GET", f"/releases/{release_id}")
+
+    def tag_exists(self, tag: str) -> bool:
+        url = f"{self.repo}/tags/{urllib.parse.quote(tag, safe='')}"
+        req = urllib.request.Request(url, method="GET")
+        req.add_header("Authorization", f"token {self.token}")
+        try:
+            with OPENER.open(req, timeout=60):
+                return True
+        except urllib.error.HTTPError as err:
+            if err.code == 404:
+                return False
+            raise ApiError(f"GET tag: {err.code}") from None
+        return False
+
+    def upload(self, release_id: int, path: Path) -> None:
+        """Uploads a file as an asset, replacing one of the same name (left by a failed
+        attempt or run); three attempts."""
+        name = path.name
+        data = path.read_bytes()
+        url = f"{self.repo}/releases/{release_id}/assets?name={urllib.parse.quote(name)}"
+        for attempt in range(1, 4):
+            try:
+                for asset in self.release(release_id).get("assets", []):
+                    if asset["name"] == name:
+                        self.json("DELETE", f"/releases/{release_id}/assets/{asset['id']}")
+                boundary = "matrix-rat-" + secrets.token_hex(16)
+                body = (
+                    f"--{boundary}\r\nContent-Disposition: form-data; name=\"attachment\"; filename=\"{name}\"\r\n"
+                    f"Content-Type: application/octet-stream\r\n\r\n"
+                ).encode() + data + f"\r\n--{boundary}--\r\n".encode()
+                _, answer = self.request("POST", url, body, f"multipart/form-data; boundary={boundary}", retries=1)
+            except ApiError as err:
+                if attempt == 3:
+                    raise
+                print(f"release: upload of {name}: {err}; again in {20 * attempt} s", file=sys.stderr)
+                time.sleep(20 * attempt)
+                continue
+            asset = json.loads(answer)
+            if asset.get("name") != name or asset.get("size") != len(data):
+                raise ApiError(f"{name}: the upload does not match the file")
+            print(f"uploaded {name} ({len(data)} bytes)")
+            return
+
+    def download(self, url: str, out: Path) -> None:
+        _, data = self.request("GET", url, basic=True)
+        out.write_bytes(data)
+
+
+# --- the steps -------------------------------------------------------------------------
+
+
+def read_version(root: Path) -> str:
+    match = WORKSPACE_VERSION_RE.search((root / "Cargo.toml").read_text(encoding="utf-8"))
+    if not match or not VERSION_RE.fullmatch(match.group(1)):
+        die("Cargo.toml has no valid [workspace.package] version")
+    return match.group(1)
+
+
+def notes_file(root: Path, version: str) -> Path:
+    """docs/RELEASE-NOTES-<version>.md; for x.y.0 (and its pre-releases) also -x.y.md."""
+    candidates = [root / "docs" / f"RELEASE-NOTES-{version}.md"]
+    match = re.fullmatch(r"(\d+)\.(\d+)\.0(-.+)?", version)
+    if match:
+        candidates.append(root / "docs" / f"RELEASE-NOTES-{match.group(1)}.{match.group(2)}.md")
+    for path in candidates:
+        if path.is_file():
+            return path
+    die("no release notes: " + " or ".join(str(p.relative_to(root)) for p in candidates))
+    raise AssertionError("unreachable")
+
+
+def preflight(args: argparse.Namespace) -> None:
+    root = Path.cwd()
+    version = read_version(root)
+    notes = notes_file(root, version)
+    body = notes.read_text(encoding="utf-8")
+    prerelease = "-" in version
+    commit = args.sha[:7]
+    if not re.fullmatch(r"[0-9a-f]{40}", args.sha):
+        die("the commit is no full sha")
+    if args.event == "push" and args.ref_type == "tag":
+        mode, tag = "release", args.ref_name
+        if tag != f"v{version}":
+            die(f"tag {tag}, but Cargo.toml says {version}")
+    else:
+        mode, tag = "rehearsal", f"{REHEARSAL_PREFIX}{args.run_id}"
+        if not re.fullmatch(r"\d+", args.run_id):
+            die("the run id is no number")
+    api = Api() if not args.offline else None
+    release_id = "0"
+    if api:
+        if mode == "rehearsal":
+            # The drafts of rehearsals that failed before their end.
+            for page in range(1, 20):
+                batch = api.json("GET", f"/releases?limit=50&page={page}")
+                if not batch:
+                    break
+                for r in batch:
+                    if r.get("draft") and r.get("tag_name", "").startswith(REHEARSAL_PREFIX) and r["tag_name"] != tag:
+                        api.json("DELETE", f"/releases/{r['id']}")
+                        print(f"deleted the draft of an earlier rehearsal ({r['tag_name']})")
+        existing = api.releases_for(tag)
+        if any(not r.get("draft") for r in existing):
+            die(f"{tag} is published already: a published release is never changed (ship a new point release)")
+        if len(existing) > 1:
+            die(f"{len(existing)} drafts for {tag}: delete all but one by hand")
+        name = f"matrix-rat {version}" if mode == "release" else f"Rehearsal of matrix-rat {version} (deleted at its end)"
+        fields = {"name": name, "body": body, "draft": True, "prerelease": prerelease}
+        if existing:
+            release_id = str(existing[0]["id"])
+            api.json("PATCH", f"/releases/{release_id}", fields)
+            print(f"taking up the draft a failed run left ({len(existing[0].get('assets', []))} assets)")
+        else:
+            # Once only: a repeated POST could make a second draft.
+            created = api.json("POST", "/releases", {"tag_name": tag, "target_commitish": args.sha, **fields}, retries=1)
+            release_id = str(created["id"])
+    output(mode=mode, version=version, tag=tag, commit=commit, prerelease=str(prerelease).lower(),
+           release_id=release_id, notes=str(notes.relative_to(root)))
+
+
+def upload(args: argparse.Namespace) -> None:
+    api = Api()
+    release = api.release(args.release_id)
+    if not release.get("draft"):
+        die("the release is no draft any more")
+    for name in args.files:
+        path = Path(name)
+        if not path.is_file() or path.is_symlink():
+            die(f"{name}: no regular file")
+        api.upload(args.release_id, path)
+
+
+def sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while chunk := f.read(1 << 20):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def check_sidecar(archive: Path, sidecar: Path) -> None:
+    text = sidecar.read_text(encoding="utf-8")
+    match = re.fullmatch(r"([0-9a-f]{64})  (\S+)\n", text)
+    if not match or match.group(2) != archive.name:
+        die(f"{sidecar.name}: not one line `<sha256>  {archive.name}`")
+    if match.group(1) != sha256(archive):
+        die(f"{archive.name}: the checksum does not match")
+
+
+def check_members(archive: Path, top: str) -> list[tarfile.TarInfo]:
+    """Only plain files and folders, all under `top/`, no absolute path, no `..`, no git."""
+    with tarfile.open(archive, "r:gz") as tar:
+        members = tar.getmembers()
+    if not members:
+        die(f"{archive.name} is empty")
+    for m in members:
+        parts = Path(m.name).parts
+        if m.name.startswith("/") or ".." in parts or not parts or parts[0] != top:
+            die(f"{archive.name}: a path outside {top}/")
+        if not (m.isfile() or m.isdir()):
+            die(f"{archive.name}: something that is no plain file or folder")
+        if GIT_CONTROL & set(parts):
+            die(f"{archive.name}: a git control path")
+    return members
+
+
+def verify(args: argparse.Namespace) -> None:
+    api = Api()
+    version = args.version
+    if not VERSION_RE.fullmatch(version):
+        die("invalid version")
+    release = api.release(args.release_id)
+    if not release.get("draft"):
+        die("the release is no draft any more")
+    assets = release.get("assets", [])
+    names = sorted(a["name"] for a in assets)
+    expected = sorted(expected_assets(version))
+    if names != expected:
+        die("the assets are not exactly the expected ones:\n  have: " + " ".join(names) + "\n  want: " + " ".join(expected))
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=False)
+    for asset in assets:
+        path = out / asset["name"]
+        api.download(asset["browser_download_url"], path)
+        if path.stat().st_size != asset["size"]:
+            die(f"{asset['name']}: the download has the wrong size")
+    for target in TARGETS:
+        archive = out / f"matrix-rat-{version}-{target}.tar.gz"
+        check_sidecar(archive, out / f"{archive.name}.sha256")
+        top = f"matrix-rat-{version}-{target}"
+        files = {m.name for m in check_members(archive, top) if m.isfile()}
+        for need in ("matrix-rat", "README.md", "LICENSE", "NOTICE"):
+            if f"{top}/{need}" not in files:
+                die(f"{archive.name}: {need} is missing")
+    web = out / f"matrix-rat-web-{version}.tar.gz"
+    check_sidecar(web, out / f"{web.name}.sha256")
+    top = f"matrix-rat-web-{version}"
+    check_members(web, top)
+    dist = out / "web"
+    dist.mkdir()
+    with tarfile.open(web, "r:gz") as tar:
+        if hasattr(tarfile, "data_filter"):
+            tar.extractall(dist, filter="data")
+        else:
+            tar.extractall(dist)  # noqa: S202 - the members were checked above
+    site = dist / top
+    sums = site / "SHA256SUMS"
+    if not sums.is_file():
+        die("the web archive has no SHA256SUMS")
+    if sums.read_bytes() != (out / f"matrix-rat-web-{version}.sha256").read_bytes():
+        die(f"matrix-rat-web-{version}.sha256 is not the archive's SHA256SUMS")
+    listed = {}
+    for line in sums.read_text(encoding="utf-8").splitlines():
+        match = re.fullmatch(r"([0-9a-f]{64})  ([^\x00]+)", line)
+        if not match:
+            die("SHA256SUMS: a malformed line")
+        listed[match.group(2)] = match.group(1)
+    present = {str(p.relative_to(site)) for p in site.rglob("*") if p.is_file()} - {"SHA256SUMS"}
+    if present != set(listed):
+        die("the web archive's files are not exactly those of SHA256SUMS")
+    for rel, digest in listed.items():
+        if sha256(site / rel) != digest:
+            die(f"web: {rel} does not match SHA256SUMS")
+    (out / "assets.json").write_text(json.dumps(sorted((a["id"], a["name"], a["size"]) for a in assets)))
+    output(web_dist=str(site))
+    print(f"verified {len(assets)} assets and {len(listed)} files of the web app")
+
+
+def finalize(args: argparse.Namespace) -> None:
+    api = Api()
+    release = api.release(args.release_id)
+    if not release.get("draft"):
+        die("the release is no draft any more")
+    checked = json.loads((Path(args.out) / "assets.json").read_text())
+    now = sorted((a["id"], a["name"], a["size"]) for a in release.get("assets", []))
+    if [list(x) for x in now] != checked:
+        die("the assets changed after they were verified")
+    tag = release["tag_name"]
+    if args.mode == "rehearsal":
+        if not tag.startswith(REHEARSAL_PREFIX):
+            die("a rehearsal only deletes its own draft")
+        api.json("DELETE", f"/releases/{args.release_id}")
+        if api.tag_exists(tag):
+            die(f"the rehearsal left a tag {tag} behind")
+        print(f"rehearsal complete; its draft is deleted and no tag {tag} exists")
+        return
+    if not api.tag_exists(tag):
+        die(f"the tag {tag} does not exist")
+    api.json("PATCH", f"/releases/{args.release_id}", {"draft": False, "prerelease": args.prerelease == "true"})
+    published = api.json("GET", f"/releases/tags/{urllib.parse.quote(tag, safe='')}")
+    if published.get("id") != args.release_id or published.get("draft"):
+        die("the release did not come out as published")
+    print(f"published {release['name']}: {published.get('html_url', '')}")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = parser.add_subparsers(dest="step", required=True)
+    p = sub.add_parser("preflight")
+    p.add_argument("--event", required=True)
+    p.add_argument("--ref-type", default="")
+    p.add_argument("--ref-name", default="")
+    p.add_argument("--sha", required=True)
+    p.add_argument("--run-id", required=True)
+    p.add_argument("--offline", action="store_true", help="check the version and notes only (no API)")
+    p = sub.add_parser("upload")
+    p.add_argument("--release-id", type=int, required=True)
+    p.add_argument("files", nargs="+")
+    p = sub.add_parser("verify")
+    p.add_argument("--release-id", type=int, required=True)
+    p.add_argument("--version", required=True)
+    p.add_argument("--out", required=True)
+    p = sub.add_parser("finalize")
+    p.add_argument("--release-id", type=int, required=True)
+    p.add_argument("--mode", choices=("release", "rehearsal"), required=True)
+    p.add_argument("--prerelease", choices=("true", "false"), required=True)
+    p.add_argument("--out", required=True)
+    args = parser.parse_args()
+    try:
+        {"preflight": preflight, "upload": upload, "verify": verify, "finalize": finalize}[args.step](args)
+    except ApiError as err:
+        die(str(err))
+
+
+if __name__ == "__main__":
+    main()
