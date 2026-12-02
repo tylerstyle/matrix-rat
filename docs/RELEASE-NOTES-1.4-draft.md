@@ -20,8 +20,11 @@
 - **A video sent from the browser carries a poster.** Before it goes out, the page reads the
   video's size and length and draws one frame of it (at most 800×600, as a JPEG) in a
   hidden `<video>` and `<canvas>`, so other apps show a preview of the right shape before
-  anyone plays it. It gets 3 seconds: a video the browser cannot read goes out as before,
-  and one whose frame does not come in time keeps its size and length. The video is read
+  anyone plays it. Where the browser has no frame ready (always on an iPhone, now and then
+  in Chrome on Android), the hidden video plays without sound until one comes; a frame that
+  is still black is never sent. It gets 3 seconds: a video the browser cannot read goes out
+  as before, and one whose frame does not come in time (or whose playback the browser
+  refuses, as iOS does in Low Power Mode) keeps its size and length. The video is read
   from the file the user picked (a `blob:` address that is let go at once); nothing new
   in the Content Security Policy.
 
