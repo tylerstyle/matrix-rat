@@ -343,12 +343,13 @@ pub enum MatrixCmd {
     },
     /// Download a voice or audio message into a private file in `dir`, to be played,
     /// in place of one that is still on its way; answered with
-    /// [`MatrixEvent::AudioFetched`].
+    /// [`MatrixEvent::AudioFetched`]. Without `dir` (the browser, which has no folders)
+    /// its bytes are the answer.
     FetchAudio {
         /// The app's number for the sound.
         id: u64,
         file: crate::model::Attachment,
-        dir: std::path::PathBuf,
+        dir: Option<std::path::PathBuf>,
     },
     /// Give up the download of [`MatrixCmd::FetchAudio`]; it is not answered.
     CancelAudio,
@@ -1092,10 +1093,10 @@ pub enum MatrixEvent {
         result: Result<crate::files::Saved, String>,
     },
     /// Outcome of [`MatrixCmd::FetchAudio`]: the private copy to play (removed when
-    /// dropped), or a short reason for the user.
+    /// dropped) or, for the browser, its bytes; or a short reason for the user.
     AudioFetched {
         id: u64,
-        result: Result<crate::audio::TempAudio, String>,
+        result: Result<crate::audio::Fetched, String>,
     },
     /// Outcome of [`MatrixCmd::FetchSpeech`]: the private copy to transcribe (removed
     /// when dropped), or a short reason for the user.

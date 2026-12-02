@@ -173,6 +173,27 @@ pub enum OsRequest {
     /// The browser's: `.close()` and drop decoded `ImageBitmap`s that were evicted,
     /// replaced, closed, or cleared. The terminal never gets it.
     ReleaseImages(Vec<u64>),
+    /// The browser's: get its audio element ready to play, inside this gesture of the
+    /// user's (the key or tap that starts a sound). An iPhone lets a page play sound only
+    /// from a gesture, and the sound's bytes come later ([`OsRequest::PlayAudio`]). The
+    /// terminal never gets it.
+    UnlockAudio,
+    /// The browser's: play `bytes` (a `Blob` of type `mime`; empty: the browser looks) as
+    /// sound `id`, in place of any other. What the element does comes back through
+    /// [`App::on_audio`]. `voice`: a voice message, for the lock screen's generic words.
+    /// The terminal never gets it.
+    PlayAudio {
+        id: u64,
+        bytes: Vec<u8>,
+        mime: &'static str,
+        voice: bool,
+    },
+    /// The browser's: pause or go on, move, or stop sound `id`. The terminal never gets
+    /// it.
+    AudioControl {
+        id: u64,
+        control: crate::audio::Control,
+    },
 }
 
 /// What the browser's status line says about a new build from the service worker.
@@ -244,6 +265,28 @@ impl std::fmt::Debug for OsRequest {
                     .debug_struct("ReleaseImages")
                     .field("count", &ids.len())
                     .field("ids", ids)
+                    .finish();
+            }
+            Self::UnlockAudio => "UnlockAudio",
+            Self::PlayAudio {
+                id,
+                bytes,
+                mime,
+                voice,
+            } => {
+                return f
+                    .debug_struct("PlayAudio")
+                    .field("id", id)
+                    .field("bytes_len", &bytes.len())
+                    .field("mime", mime)
+                    .field("voice", voice)
+                    .finish();
+            }
+            Self::AudioControl { id, control } => {
+                return f
+                    .debug_struct("AudioControl")
+                    .field("id", id)
+                    .field("control", control)
                     .finish();
             }
         })
@@ -1179,6 +1222,8 @@ impl App {
 
     /// What the desktop is to do, for the event loop.
     pub fn take_os_requests(&mut self) -> Vec<OsRequest> {
+        // What was asked of the browser's sound through its channel, in order.
+        self.drain_audio_controls();
         let mut requests = std::mem::take(&mut self.os_requests);
         requests.extend(self.images.take_os_requests());
         requests
@@ -1699,7 +1744,10 @@ impl App {
                 | OsRequest::ApplyUpdate
                 | OsRequest::DecodeImage { .. }
                 | OsRequest::SampleBitmapRgba { .. }
-                | OsRequest::ReleaseImages(_) => None,
+                | OsRequest::ReleaseImages(_)
+                | OsRequest::UnlockAudio
+                | OsRequest::PlayAudio { .. }
+                | OsRequest::AudioControl { .. } => None,
             })
             .collect()
     }

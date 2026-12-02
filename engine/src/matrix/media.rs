@@ -21,7 +21,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use url::Url;
 
 use super::MatrixEvent;
-use crate::audio::{self, TempAudio};
+use crate::audio::{self, Fetched, TempAudio};
 use crate::files::{self, SaveTo, Saved};
 use crate::images::{
     self, AVATAR_PIXELS, BROWSER_FULL_PIXELS, BROWSER_THUMBNAIL_PIXELS, Decoded, EMOTE_PIXELS,
@@ -331,17 +331,24 @@ fn downloaded_bytes(name: &str, hint: Option<&str>, bytes: Vec<u8>) -> Result<Sa
 
 impl Media {
     /// Downloads a voice or audio message (decrypting it if needed, at most
-    /// [`audio::MAX_FILE`] bytes) into a private file in `dir`, in place of one that is
-    /// still on its way. The outcome arrives as [`MatrixEvent::AudioFetched`]; a
-    /// download given up is not answered (its file, if it got that far, is removed).
-    pub fn fetch_audio(&self, id: u64, file: Attachment, dir: PathBuf) {
+    /// [`audio::MAX_FILE`] bytes) into a private file in `dir` (or, without `dir`, into
+    /// memory: the browser's), in place of one that is still on its way. The outcome
+    /// arrives as [`MatrixEvent::AudioFetched`]; a download given up is not answered (its
+    /// file, if it got that far, is removed).
+    pub fn fetch_audio(&self, id: u64, file: Attachment, dir: Option<PathBuf>) {
         let client = self.client.clone();
         let events = self.events.clone();
         let mut audio = self.audio.lock().expect("not poisoned");
         audio.abort_all();
         while audio.try_join_next().is_some() {}
         audio.spawn(async move {
-            let result = match rt::timeout(AUDIO_TIMEOUT, load_audio(&client, &file, dir)).await {
+            let load = async {
+                match dir {
+                    Some(dir) => load_audio(&client, &file, dir).await.map(Fetched::File),
+                    None => load_audio_bytes(&client, &file).await.map(Fetched::Bytes),
+                }
+            };
+            let result = match rt::timeout(AUDIO_TIMEOUT, load).await {
                 Ok(result) => result,
                 Err(_) => Err("the download took too long".to_owned()),
             };
@@ -386,13 +393,13 @@ impl Media {
     }
 }
 
-/// The file of a voice or audio message, in a private file of its own in `dir`.
-async fn load_audio(client: &Client, file: &Attachment, dir: PathBuf) -> Result<TempAudio, String> {
+/// The bytes of a voice or audio message (decrypted), at most [`audio::MAX_FILE`].
+async fn load_audio_bytes(client: &Client, file: &Attachment) -> Result<Vec<u8>, String> {
     // Saves a request when the sender is honest about a large file.
     if let Some(size) = file.size.filter(|size| *size > audio::MAX_FILE) {
         return Err(format!("too large to play here ({})", human_size(size)));
     }
-    let bytes = get(client, &file.source, None, audio::MAX_FILE)
+    get(client, &file.source, None, audio::MAX_FILE)
         .await
         .map_err(|refused| match refused {
             Refused::TooLarge(_) => format!(
@@ -400,7 +407,12 @@ async fn load_audio(client: &Client, file: &Attachment, dir: PathBuf) -> Result<
                 human_size(audio::MAX_FILE)
             ),
             Refused::Failed => "the download failed".to_owned(),
-        })?;
+        })
+}
+
+/// The file of a voice or audio message, in a private file of its own in `dir`.
+async fn load_audio(client: &Client, file: &Attachment, dir: PathBuf) -> Result<TempAudio, String> {
+    let bytes = load_audio_bytes(client, file).await?;
     let mime = file.audio.as_ref().and_then(|meta| meta.mime.clone());
     #[cfg(not(target_family = "wasm"))]
     let created =
@@ -1203,9 +1215,13 @@ mod tests {
         media.fetch_audio(
             1,
             attachment("mxc://example.org/endless", None),
-            dir.clone(),
+            Some(dir.clone()),
         );
-        media.fetch_audio(2, attachment("mxc://example.org/secret", None), dir.clone());
+        media.fetch_audio(
+            2,
+            attachment("mxc://example.org/secret", None),
+            Some(dir.clone()),
+        );
         let answer = tokio::time::timeout(Duration::from_secs(10), answers.recv())
             .await
             .unwrap()
@@ -1213,14 +1229,48 @@ mod tests {
         match answer {
             MatrixEvent::AudioFetched {
                 id: 2,
-                result: Ok(sound),
+                result: Ok(sound @ Fetched::File(_)),
             } => drop(sound),
+            other => panic!("{}", other.describe()),
+        }
+        // Without a folder (the browser's), the decrypted bytes are the answer, and
+        // nothing is written.
+        media.fetch_audio(7, attachment("mxc://example.org/secret", None), None);
+        let answer = tokio::time::timeout(Duration::from_secs(10), answers.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        match answer {
+            MatrixEvent::AudioFetched {
+                id: 7,
+                result: Ok(Fetched::Bytes(bytes)),
+            } => assert_eq!(bytes, plain),
+            other => panic!("{}", other.describe()),
+        }
+        assert!(
+            std::fs::read_dir(&dir).unwrap().next().is_none(),
+            "nothing is written for the browser"
+        );
+        media.fetch_audio(
+            8,
+            attachment("mxc://example.org/declared", Some(audio::MAX_FILE + 1)),
+            None,
+        );
+        let answer = tokio::time::timeout(Duration::from_secs(10), answers.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        match answer {
+            MatrixEvent::AudioFetched {
+                id: 8,
+                result: Err(refused),
+            } => assert!(refused.starts_with("too large to play here"), "{refused}"),
             other => panic!("{}", other.describe()),
         }
         media.fetch_audio(
             3,
             attachment("mxc://example.org/endless", None),
-            dir.clone(),
+            Some(dir.clone()),
         );
         media.cancel_audio();
         let late = tokio::time::timeout(Duration::from_millis(500), answers.recv()).await;
@@ -1235,7 +1285,7 @@ mod tests {
         media.fetch_audio(
             4,
             attachment("mxc://example.org/endless", None),
-            dir.clone(),
+            Some(dir.clone()),
         );
         media.fetch_speech(
             5,
@@ -1942,7 +1992,8 @@ mod tests {
 
     /// Sends an audio file into an unencrypted room of the test user, then checks that
     /// the worker presents it as audio with its type kept, and fetches it into a private
-    /// file of its own to be played. Setup as for the other end-to-end tests.
+    /// file of its own to be played, and (for the browser) as its bytes. Setup as for the
+    /// other end-to-end tests.
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "needs a local homeserver"]
     async fn uploaded_audio_is_fetched_into_a_private_file() {
@@ -2003,6 +2054,8 @@ mod tests {
         let wait = async {
             let mut opened = false;
             let mut requested = false;
+            let mut browser_ask = None;
+            let mut fetched_file = None;
             loop {
                 match events.recv().await.expect("worker stopped") {
                     MatrixEvent::LoginFailed(err)
@@ -2035,21 +2088,44 @@ mod tests {
                                 handle.send(MatrixCmd::FetchAudio {
                                     id,
                                     file: file.clone(),
-                                    dir: dir.clone(),
+                                    dir: Some(dir.clone()),
                                 });
                             }
+                            // The browser's way: the bytes, after the file.
+                            browser_ask = Some(file.clone());
                         }
                     }
-                    MatrixEvent::AudioFetched { id: 2, result } => {
-                        return result.expect("the sound could not be fetched");
+                    MatrixEvent::AudioFetched {
+                        id: 2,
+                        result: Ok(Fetched::File(file)),
+                    } => {
+                        fetched_file = Some(file);
+                        if let Some(file) = browser_ask.take() {
+                            handle.send(MatrixCmd::FetchAudio {
+                                id: 3,
+                                file,
+                                dir: None,
+                            });
+                        }
+                    }
+                    MatrixEvent::AudioFetched {
+                        id: 3,
+                        result: Ok(Fetched::Bytes(bytes)),
+                    } => {
+                        let file = fetched_file.take().expect("the file came first");
+                        return (file, bytes);
+                    }
+                    MatrixEvent::AudioFetched { id: 2 | 3, result } => {
+                        panic!("the sound could not be fetched: {result:?}");
                     }
                     _ => {}
                 }
             }
         };
-        let fetched = tokio::time::timeout(Duration::from_secs(60), wait)
+        let (fetched, bytes) = tokio::time::timeout(Duration::from_secs(60), wait)
             .await
             .expect("timed out waiting for the sound");
+        assert_eq!(bytes, sound);
         assert_eq!(std::fs::read(fetched.path()).unwrap(), sound);
         let mode = std::fs::metadata(fetched.path())
             .unwrap()

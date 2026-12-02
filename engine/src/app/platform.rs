@@ -181,6 +181,10 @@ fn rich_app(platform: Platform) -> App {
     );
 
     app.set_platform(platform);
+    if platform.is_browser() {
+        // As the web shell does at its start: its page plays every kind.
+        app.set_audio_formats(audio::Formats::ALL);
+    }
     app
 }
 
@@ -953,7 +957,7 @@ fn keys_popup_greys_export_and_import_with_reason_in_browser() {
 
 #[test]
 fn browser_hides_note_and_voice_play_targets_and_shows_play_media_note() {
-    // --- PlayMedia stays drawn; tapping it shows the browser note ---
+    // --- PlayMedia stays drawn; tapping a voice message's plays it in the page ---
     let mut web = rich_app(Platform::Browser);
     web.set_focus(Pane::Timeline);
     web.timeline.selected = Some(0);
@@ -963,10 +967,27 @@ fn browser_hides_note_and_voice_play_targets_and_shows_play_media_note() {
         .hits
         .rect_of(HitId::PlayMedia(0))
         .expect("PlayMedia badge stays in Browser");
+    web.take_os_requests();
     click(&mut web, play_rect.x, play_rect.y);
+    assert!(web.toast.is_none(), "{:?}", web.toast);
+    assert!(web.take_os_requests().contains(&OsRequest::UnlockAudio));
+    assert!(web.audio_caps().active);
+    // A video does not play there yet.
+    let mut video = picture_message("vid");
+    let key = "mxc://example.org/vid-clip".to_owned();
+    video.file = Some(Attachment {
+        source: Box::new(MediaSource::Plain(key.clone().into())),
+        key,
+        name: "clip.mp4".into(),
+        kind: MediaKind::Video,
+        size: Some(1024),
+        audio: None,
+    });
+    web.rooms[0].messages.push(video);
+    web.click_image(3);
     assert_eq!(
         web.toast.as_ref().map(|(t, _)| t.as_str()),
-        Some("Playing comes in a later version; use Download original")
+        Some("Playing videos comes in a later version; use Download original")
     );
 
     // --- NoteButton (transcribe / translate) drawn on Terminal, absent on Browser ---

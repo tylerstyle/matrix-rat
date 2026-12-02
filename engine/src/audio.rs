@@ -12,11 +12,16 @@
 //! shown. [`find`] looks for the player on this machine, [`temp`] keeps the files and
 //! sockets, [`ipc`] holds what is said to mpv and read from it, [`play`] runs the
 //! player. [`recorder`] chooses the programs a voice message is recorded with.
+//!
+//! In the browser the page's own audio element plays (the web shell's `audio_dom`): it is
+//! handed the sound's bytes ([`Fetched::Bytes`]) and answers with the same
+//! [`PlayerEvent`]s as a player here, and [`formats`] says what it can play.
 
 #[cfg(not(target_family = "wasm"))]
 mod child;
 #[cfg(not(target_family = "wasm"))]
 mod find;
+mod formats;
 #[cfg(not(target_family = "wasm"))]
 mod ipc;
 #[cfg(not(target_family = "wasm"))]
@@ -39,6 +44,7 @@ pub use find::choose;
 pub use find::choose_here;
 #[cfg(not(target_family = "wasm"))]
 pub(crate) use find::{find_on_path, is_executable};
+pub use formats::{Format, Formats};
 #[cfg(not(target_family = "wasm"))]
 pub use play::run;
 #[cfg(not(target_family = "wasm"))]
@@ -58,7 +64,8 @@ pub const WAVE_BARS: usize = 24;
 /// How far the seek keys jump, in seconds.
 pub const SEEK_SECONDS: i32 = 5;
 
-/// The browser has no folder a sound could be played from: phase 2 plays it there.
+/// The browser has no folder a sound could be played from: it is handed the bytes
+/// ([`Fetched::Bytes`]) instead.
 #[cfg(target_family = "wasm")]
 impl TempAudio {
     pub fn create(_dir: &Path, _mime: Option<&str>, _bytes: &[u8]) -> std::io::Result<Self> {
@@ -332,29 +339,49 @@ fn extension(mime: Option<&str>) -> &'static str {
     }
 }
 
+/// A downloaded sound, ready to play.
+pub enum Fetched {
+    /// A private copy, for the terminal's player.
+    File(TempAudio),
+    /// The bytes, for the browser's audio element: the page has no folder.
+    Bytes(Vec<u8>),
+}
+
+/// Hand-written: the path names the user's runtime folder, the bytes are the message's.
+impl fmt::Debug for Fetched {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Fetched::File(_) => f.write_str("Fetched::File"),
+            Fetched::Bytes(bytes) => write!(f, "Fetched::Bytes({} bytes)", bytes.len()),
+        }
+    }
+}
+
 /// What the app asks of a running player.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Control {
-    /// Pause, or go on (mpv).
+    /// Pause, or go on (mpv, the browser).
     TogglePause,
-    /// Jump by this many seconds, back where negative (mpv).
+    /// Jump by this many seconds, back where negative (mpv, the browser).
     Seek(i32),
     Stop,
 }
 
 /// How a player ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg(any(not(target_family = "wasm"), test))]
 pub enum End {
     /// By itself, after playing.
     Finished,
     /// With an error, or it could not be started at all.
     Failed,
+    /// The browser would not let it start: a page plays sound only after a tap or key
+    /// of the user's (the browser's alone).
+    Refused,
     /// It was told to stop.
     Stopped,
 }
 
-/// What mpv said last.
+/// What mpv (or the browser's audio element) said last.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Reported {
     pub position: Option<Duration>,
@@ -365,9 +392,9 @@ pub struct Reported {
 
 /// What the app hears of a player.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg(any(not(target_family = "wasm"), test))]
 pub enum PlayerEvent {
-    /// mpv answers on its control socket: the position is its own, pause and seek work.
+    /// mpv answers on its control socket (or the browser's element has the sound): the
+    /// position is its own, pause and seek work.
     Controllable,
     State(Reported),
     /// The last word: the player is gone and waited for, its file removed.
@@ -377,7 +404,6 @@ pub enum PlayerEvent {
 /// A [`PlayerEvent`] for the sound with this number. Nothing in it names a room, a
 /// message or a file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg(any(not(target_family = "wasm"), test))]
 pub struct PlayerUpdate {
     pub id: u64,
     pub event: PlayerEvent,
@@ -388,7 +414,7 @@ pub struct PlayerUpdate {
     target_family = "wasm",
     expect(
         dead_code,
-        reason = "read by the terminal's player only: the browser plays nothing before phase 2"
+        reason = "read by the terminal's player only: the browser plays bytes (`Fetched::Bytes`)"
     )
 )]
 pub struct Request {

@@ -437,7 +437,10 @@ fn carry_out(requests: Vec<OsRequest>, notice_icons: &icon_cache::IconCache) {
             | OsRequest::ApplyUpdate
             | OsRequest::DecodeImage { .. }
             | OsRequest::SampleBitmapRgba { .. }
-            | OsRequest::ReleaseImages(_) => {}
+            | OsRequest::ReleaseImages(_)
+            | OsRequest::UnlockAudio
+            | OsRequest::PlayAudio { .. }
+            | OsRequest::AudioControl { .. } => {}
         }
     }
 }

@@ -780,8 +780,8 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
                 push_action(&mut hints, Context::Timeline, A::Back, "back");
             }
             Pane::Timeline => {
-                // Voice and audio played in here: `x`, and with mpv `Space` and the
-                // arrows on the message that plays.
+                // Voice and audio played in here: `x`, and with mpv (or in the browser)
+                // `Space` and the arrows on the message that plays.
                 let audio = app.audio_caps();
                 if audio.selected {
                     push_action(&mut hints, Context::Timeline, A::PlayAudio, "stop");
@@ -821,8 +821,8 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
                             Some("vote")
                         } else if message.is_playable() && !(in_app && message.is_sound()) {
                             // Voice and audio: `x` above, where it plays them. In the
-                            // browser playing is not available yet, and a video with a
-                            // thumbnail must not fall through to "view".
+                            // browser opening downloads (videos do not play there yet),
+                            // and a video with a thumbnail must not fall through to "view".
                             (!app.platform.is_browser()).then_some("play")
                         } else if message.image.is_some() {
                             Some("view")

@@ -760,6 +760,9 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
         let shell = shell.clone();
         move |_| {
             if !shell.stopped() {
+                // The page goes (or into the back-forward cache): its sound stops and
+                // its `Blob`s go. A locked screen is no `pagehide`: there it plays on.
+                shell.stop_audio(true);
                 shell.run(Work::FlushDraft);
                 shell.field().wipe_secret();
             }
