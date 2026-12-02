@@ -81,8 +81,9 @@ checks and releases are built; GitHub is a mirror.
 ## Fixed
 
 - Jumping to a message of someone you ignore said "Message could not be found." on Tuwunel
-  (it answers with `M_SENDER_IGNORED` in a 404); it now says "That message is from an
-  ignored user.", as on Continuwuity.
+  (it answers with `M_SENDER_IGNORED` in a 404) and on Continuwuity 26.11 (a plain 404 with
+  "You have ignored the sender of this event."); it says "That message is from an ignored
+  user." again.
 - Room info on phones: `◂` and `▸` of Notifications stay on screen down to 27 columns, and
   they are easier to hit (they reach across the gap and to the border).
 - A picture or video still being sent no longer makes the app ask the homeserver for a
