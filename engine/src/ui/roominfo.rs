@@ -4188,7 +4188,11 @@ mod tests {
                     // `▸` extends right over the padding column to the border.
                     assert_eq!(step_next.x, arrow_right_x - 1);
                     assert_eq!(step_next.right(), row_rect.right() + 1);
-                    assert_eq!(step_next.right(), overlay.right() - 1, "up to the border");
+                    assert_eq!(
+                        buf[(step_next.right(), row_y)].symbol(),
+                        "│",
+                        "width {screen_w} ({level:?}): ▸ reaches the border, no dead cell"
+                    );
                     assert_eq!(app.hits.at(row_rect.right() - 1, row_y), Some(next_hit));
                     assert_eq!(app.hits.at(row_rect.right(), row_y), Some(next_hit));
                     // On widths with a visible gap / trailing space, both targets widen > 2 cells.
