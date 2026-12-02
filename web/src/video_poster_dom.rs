@@ -6,7 +6,9 @@
 //! the `<video>`, `<canvas>`, event listeners and object URL via an RAII `Drop` guard on
 //! every exit path (success, decode error, unsupported codec, timeout, or cancellation).
 //!
-//! Strictly fail-open: any failure returns `None` so the video uploads unchanged.
+//! Strictly fail-open: a video whose metadata does not load gives `None` and uploads as
+//! before; one whose frame cannot be drawn in time keeps its size and length, without a
+//! poster.
 //! Privacy: nothing about the video (name, size, dimensions, duration, URL or raw browser
 //! errors) is ever logged.
 
@@ -19,7 +21,8 @@ use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{
-    Blob, CanvasRenderingContext2d, EventTarget, File, HtmlCanvasElement, HtmlVideoElement, Url,
+    Blob, CanvasRenderingContext2d, Document, EventTarget, File, HtmlCanvasElement,
+    HtmlVideoElement, Url,
 };
 
 use crate::dom;
@@ -177,8 +180,9 @@ async fn canvas_to_jpeg(canvas: &HtmlCanvasElement, deadline: Instant) -> Option
 }
 
 /// Attempts to extract video dimensions, duration, and a JPEG poster frame (capped at
-/// `UPLOAD_THUMBNAIL`) from `file` within [`POSTER_TIMEOUT`] (3 s). Fail-open: returns
-/// `None` on any error, unsupported codec, or timeout.
+/// `UPLOAD_THUMBNAIL`) from `file` within [`POSTER_TIMEOUT`] (3 s). Fail-open: `None` when
+/// the metadata does not load; without a frame (decode error, unsupported codec, timeout)
+/// the size and length are still returned.
 pub(crate) async fn extract(file: &File) -> Option<VideoMeta> {
     let document = dom::document()?;
     let video: HtmlVideoElement = document.create_element("video").ok()?.dyn_into().ok()?;
@@ -210,15 +214,41 @@ pub(crate) async fn extract(file: &File) -> Option<VideoMeta> {
 
     let raw_w = video.video_width();
     let raw_h = video.video_height();
-    let (thumb_w, thumb_h) = video_poster::poster_size(raw_w, raw_h)?;
+    let size = video_poster::poster_size(raw_w, raw_h)?;
     let raw_duration = video.duration();
 
+    let jpeg_bytes = poster_frame(
+        &document,
+        &video,
+        &mut cleanup,
+        size,
+        raw_duration,
+        deadline,
+    )
+    .await;
+    // `cleanup` drops here: pauses `<video>`, removes `src`, calls `load()`, zeroes
+    // `<canvas>` dimensions, and revokes the `blob:` URL.
+    drop(cleanup);
+
+    video_poster::build_video_meta(raw_w, raw_h, raw_duration, jpeg_bytes)
+}
+
+/// Seeks a frame of the loaded `video`, draws it at `size` on an off-screen `<canvas>`
+/// (handed to `cleanup`) and encodes it as JPEG, all before `deadline`; `None` on any
+/// failure.
+async fn poster_frame(
+    document: &Document,
+    video: &HtmlVideoElement,
+    cleanup: &mut VideoCleanup,
+    (thumb_w, thumb_h): (u32, u32),
+    raw_duration: f64,
+    deadline: Instant,
+) -> Option<Vec<u8>> {
     // Seek slightly past t = 0 when duration allows to skip black fade-in frames,
-    // leaving headroom inside the 3 s budget to fall back to frame 0 and encode JPEG if a
-    // clip is unseekable.
+    // leaving headroom inside the 3 s budget to encode the JPEG.
     if let Some(target) = video_poster::seek_time(raw_duration) {
         let seek_deadline = (Instant::now() + std::time::Duration::from_secs(2)).min(deadline);
-        let seeked = wait_video_event(&video, &["seeked"], seek_deadline, || {
+        let seeked = wait_video_event(video, &["seeked"], seek_deadline, || {
             video.set_current_time(target);
         })
         .await;
@@ -226,10 +256,10 @@ pub(crate) async fn extract(file: &File) -> Option<VideoMeta> {
             return None;
         }
         if seeked && video.ready_state() < HAVE_CURRENT_DATA {
-            let _ = wait_video_event(&video, &["loadeddata", "canplay"], deadline, || {}).await;
+            let _ = wait_video_event(video, &["loadeddata", "canplay"], deadline, || {}).await;
         }
     } else if video.ready_state() < HAVE_CURRENT_DATA {
-        let _ = wait_video_event(&video, &["loadeddata", "canplay"], deadline, || {}).await;
+        let _ = wait_video_event(video, &["loadeddata", "canplay"], deadline, || {}).await;
     }
 
     if video.ready_state() < HAVE_CURRENT_DATA || video.error().is_some() {
@@ -242,7 +272,7 @@ pub(crate) async fn extract(file: &File) -> Option<VideoMeta> {
     canvas.set_height(thumb_h);
     let ctx: CanvasRenderingContext2d = canvas.get_context("2d").ok()??.dyn_into().ok()?;
     ctx.draw_image_with_html_video_element_and_dw_and_dh(
-        &video,
+        video,
         0.0,
         0.0,
         f64::from(thumb_w),
@@ -250,10 +280,5 @@ pub(crate) async fn extract(file: &File) -> Option<VideoMeta> {
     )
     .ok()?;
 
-    let jpeg_bytes = canvas_to_jpeg(&canvas, deadline).await;
-    // `cleanup` drops here: pauses `<video>`, removes `src`, calls `load()`, zeroes
-    // `<canvas>` dimensions, and revokes the `blob:` URL.
-    drop(cleanup);
-
-    video_poster::build_video_meta(raw_w, raw_h, raw_duration, jpeg_bytes)
+    canvas_to_jpeg(&canvas, deadline).await
 }

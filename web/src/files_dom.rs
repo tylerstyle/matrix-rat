@@ -159,6 +159,9 @@ async fn read_batch(weak: &Weak<Shell>, batch: Vec<File>) -> Vec<Picked> {
                         });
                     } else {
                         let data: Arc<[u8]> = array.to_vec().into();
+                        // The JS copy is not kept while a video's poster is read.
+                        drop(array);
+                        drop(buffer);
                         let video = if video_poster::is_video_candidate(&mime, &name) {
                             video_poster_dom::extract(&file).await
                         } else {
