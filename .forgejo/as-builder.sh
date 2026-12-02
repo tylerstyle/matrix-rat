@@ -6,6 +6,7 @@
 # token and has no privileges.
 #
 #   .forgejo/as-builder.sh setup                 root: makes the user, copies the source to ~/src
+#   .forgejo/as-builder.sh none-left             fails if a process of builder still runs
 #   .forgejo/as-builder.sh [NAME=value…] cmd…    runs cmd in ~builder/src as builder
 #
 # The runner keeps its step files in /run/act world-writable (envs.txt and pathcmd.txt are
@@ -21,10 +22,17 @@ as_builder() {
     --inh-caps=-all --bounding-set=-all --reset-env -- "$@"
 }
 
+# Whether a process of builder still runs. A zombie does not count (nothing runs in it): the
+# job container's first process (tail -f /dev/null) reaps no child, so a killed process whose
+# parent is gone stays a zombie of builder's until the job ends.
+alive() {
+  ps -u builder -o stat= 2>/dev/null | grep -q -v '^Z'
+}
+
 # Ends every process of builder (again for any that forked meanwhile) until none is left.
 stop() {
   i=0
-  while pgrep -u builder >/dev/null 2>&1; do
+  while alive; do
     pkill -KILL -u builder 2>/dev/null || true
     i=$((i + 1))
     if [ "$i" -gt 100 ]; then
@@ -71,6 +79,14 @@ lock() {
     exit 1
   fi
 }
+
+if [ "${1:-}" = none-left ]; then
+  if alive; then
+    echo "as-builder: a process of builder still runs" >&2
+    exit 1
+  fi
+  exit 0
+fi
 
 if [ "${1:-}" = setup ]; then
   id builder >/dev/null 2>&1 || useradd --create-home --home-dir "$home" --shell /bin/sh builder

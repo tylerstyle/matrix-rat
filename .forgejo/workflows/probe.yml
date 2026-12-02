@@ -81,7 +81,7 @@ jobs:
           echo "at this step's start:"
           stat -c '%n: %U %a' "$(dirname "$(dirname "$GITHUB_ENV")")" "$(dirname "$GITHUB_ENV")" "$GITHUB_ENV"
           sh .forgejo/as-builder.sh sh -c 'setsid sleep 600 >/dev/null 2>&1 < /dev/null &'
-          echo "builder processes after a call: $(pgrep -u builder | wc -l)"
+          echo "builder processes after a call: $(ps -u builder -o stat= | grep -c -v '^Z') running, $(ps -u builder -o stat= | grep -c '^Z') zombies"
           sh .forgejo/as-builder.sh grep -E 'CapBnd|NoNewPrivs' /proc/self/status | tr -s '\t' ' '
 
       # Whether a release can ask, before its builds start, which runners are online (to

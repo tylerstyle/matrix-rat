@@ -167,7 +167,7 @@ jobs:
         run: |
           set -euo pipefail
           umask 022
-          if pgrep -u builder >/dev/null; then echo "a process of builder still runs" >&2; exit 1; fi
+          sh .forgejo/as-builder.sh none-left
           epoch=$(git log -1 --format=%ct)
           mkdir -m 0700 pack out
           for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu; do
@@ -310,7 +310,7 @@ jobs:
         run: |
           set -euo pipefail
           umask 022
-          if pgrep -u builder >/dev/null; then echo "a process of builder still runs" >&2; exit 1; fi
+          sh .forgejo/as-builder.sh none-left
           epoch=$(git log -1 --format=%ct)
           name="matrix-rat-web-$VERSION"
           mkdir -m 0700 pack out
