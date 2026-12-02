@@ -9953,7 +9953,9 @@ if (sessionUrl && part("video-poster")) {
           thumbIsJpeg = bytes.length > 32 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff;
           if (thumbIsJpeg) {
             // Real phones sent black posters (a frame drawn before it was paintable): decode
-            // the JPEG in a blank page and require a pixel that is not (near) black.
+            // the JPEG in a blank page and require it not to be black to the eye, by the
+            // rule the app sends by (is_blank_frame: mean of each pixel's brightest channel
+            // at least 8 of 255, transparent pixels counting 0).
             const checkPage = await Page.open("video-poster-check", "about:blank", 320, 240, "dark");
             try {
               thumbHasPicture = (await checkPage.eval(`(async () => {
@@ -9968,10 +9970,11 @@ if (sessionUrl && part("video-poster")) {
                 ctx.drawImage(bmp, 0, 0);
                 bmp.close();
                 const d = ctx.getImageData(0, 0, c.width, c.height).data;
+                let sum = 0;
                 for (let i = 0; i < d.length; i += 4) {
-                  if (d[i + 3] > 0 && (d[i] > 10 || d[i + 1] > 10 || d[i + 2] > 10)) return true;
+                  if (d[i + 3] > 0) sum += Math.max(d[i], d[i + 1], d[i + 2]);
                 }
-                return false;
+                return d.length > 0 && sum >= 8 * (d.length / 4);
               })()`)) === true;
             } finally {
               await checkPage.close().catch(() => {});
