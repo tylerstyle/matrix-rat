@@ -1235,6 +1235,8 @@ pub struct Room {
     /// marked as read or written in. Looks like a room with unread messages.
     pub marked_unread: bool,
     pub mention: bool,
+    /// Unread mention count for this room.
+    pub mentions: u32,
     pub online: bool,
     pub typing: Option<String>,
     pub messages: Vec<Message>,
@@ -1272,6 +1274,7 @@ impl fmt::Debug for Room {
             .field("bold", &self.bold)
             .field("marked_unread", &self.marked_unread)
             .field("mention", &self.mention)
+            .field("mentions", &self.mentions)
             .field("messages", &self.messages.len())
             .field("draft_bytes", &self.draft.len())
             .field("direct", &self.direct)
@@ -1459,6 +1462,21 @@ impl Room {
         self.bold || self.unread > 0 || self.mention || self.marked_unread
     }
 
+    /// How many unread mentions this room has that notify (0 if muted, pending, or none).
+    /// Falls back to `1` when `mention` is set without an explicit count (e.g. unit tests).
+    pub fn mention_count(&self) -> u32 {
+        if self.muted || self.is_pending() {
+            return 0;
+        }
+        if self.mentions > 0 {
+            self.mentions
+        } else if self.mention {
+            1
+        } else {
+            0
+        }
+    }
+
     pub fn new(id: &str, name: &str, kind: RoomKind) -> Room {
         Room {
             id: id.into(),
@@ -1477,6 +1495,7 @@ fn room(name: &str, kind: RoomKind, unread: u32, messages: Vec<Message>) -> Room
         bold: unread > 0,
         marked_unread: false,
         mention: false,
+        mentions: 0,
         online: false,
         typing: None,
         messages,
@@ -1598,6 +1617,7 @@ pub fn demo_rooms() -> Vec<Room> {
         ],
     );
     design.mention = true;
+    design.mentions = 1;
     design.messages[1].image = Some(ImageInfo {
         key: DEMO_IMAGE.into(),
         source: ImageSource::Demo,
@@ -1925,6 +1945,7 @@ mod tests {
             bold: false,
             marked_unread: false,
             mention: false,
+            mentions: 0,
             online: false,
             typing: Some("Bob".into()),
             messages: vec![message.clone()],

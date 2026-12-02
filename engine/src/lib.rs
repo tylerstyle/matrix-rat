@@ -111,7 +111,8 @@ mod watch;
 /// escape codes) stays the crate's.
 pub mod engine {
     pub use crate::app::{
-        App, EnterHint, OsRequest, ReadyNotices, TextFocus, TextKind, UpdateBanner,
+        App, AudioView, EnterHint, OsRequest, PlaybackBar, ReadyNotices, TextFocus, TextKind,
+        UpdateBanner,
     };
     pub use crate::composer::floor_grapheme;
     pub use crate::config::Config;

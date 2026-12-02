@@ -696,6 +696,8 @@ pub enum Setting {
     /// player); empty for none.
     SummaryCommand,
     Keys,
+    /// Current homeserver sync state (browser-only, read-only).
+    Connection,
     Encryption,
     Profile,
     Logout,
@@ -722,7 +724,7 @@ pub enum Setting {
 }
 
 impl Setting {
-    pub const ALL: [Setting; 37] = [
+    pub const ALL: [Setting; 38] = [
         Setting::Theme,
         Setting::ThemePairing,
         Setting::ThemeDark,
@@ -754,6 +756,7 @@ impl Setting {
         Setting::SummaryCommand,
         Setting::Keys,
         Setting::Doctor,
+        Setting::Connection,
         Setting::Profile,
         Setting::Encryption,
         Setting::Sessions,
@@ -795,7 +798,8 @@ impl Setting {
             | Setting::KeepNotes
             | Setting::SummaryCommand => "Behaviour",
             Setting::Keys | Setting::Doctor => "Help",
-            Setting::Profile
+            Setting::Connection
+            | Setting::Profile
             | Setting::Encryption
             | Setting::Sessions
             | Setting::KeyBackup
@@ -835,6 +839,7 @@ impl Setting {
             Setting::KeepNotes => "Keep transcripts",
             Setting::SummaryCommand => "Summary command",
             Setting::Keys => "Key bindings",
+            Setting::Connection => "Connection",
             Setting::Profile => "Profile",
             Setting::Encryption => "Encryption",
             Setting::Sessions => "Sessions",
@@ -865,6 +870,9 @@ impl Setting {
                 }
                 Setting::Doctor => {
                     return "Grid size, notifications, storage, keys and config as the app found them, to copy into a bug report.";
+                }
+                Setting::Connection => {
+                    return "Sync state with your homeserver. Offline or errors also show at the bottom.";
                 }
                 Setting::Theme
                 | Setting::ThemePairing
@@ -973,6 +981,9 @@ impl Setting {
             }
             Setting::Keys => {
                 "Edit key bindings or switch presets (F1 still opens the key overview)."
+            }
+            Setting::Connection => {
+                "Sync state with your homeserver. Offline or errors also show at the bottom."
             }
             Setting::Profile => "Change your display name and profile picture.",
             Setting::Encryption => {

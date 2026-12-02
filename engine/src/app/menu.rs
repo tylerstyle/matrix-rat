@@ -787,6 +787,7 @@ mod tests {
             unread: false,
             marked_unread: false,
             mention: false,
+            mentions: 0,
             avatar: None,
             alias: None,
             direct: category == RoomCategory::Person,

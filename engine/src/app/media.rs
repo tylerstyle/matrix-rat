@@ -1192,6 +1192,7 @@ mod tests {
                 notifications: 0,
                 server_notifications: 0,
                 mention: false,
+                mentions: 0,
                 unread: false,
                 marked_unread: false,
                 preview: None,

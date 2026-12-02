@@ -2,7 +2,7 @@
 source: engine/src/ui/mod.rs
 expression: v_thr
 ---
-" ☰ Rooms B ² D ⁵ O ¹²                   " Hidden by multi-width symbols: [(2, " ")]
+" ‹ Rooms B ² D ⁵ O ¹²                    "
 "╭ 2 Thread · #rust ──────────── ← back ─╮"
 "│                                       │"
 "│                                       │"
@@ -24,4 +24,4 @@ expression: v_thr
 "╭ 3 Thread reply ────────────────╮       "
 "│ Reply in thread…         📎 🙂 │   ➤   " Hidden by multi-width symbols: [(28, " "), (31, " ")]
 "╰────────────────────────────────╯       "
-" ● demo data                 F3 rat-dark "
+"                   @1                    "

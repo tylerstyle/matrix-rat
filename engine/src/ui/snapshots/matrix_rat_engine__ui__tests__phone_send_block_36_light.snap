@@ -2,7 +2,7 @@
 source: engine/src/ui/mod.rs
 expression: view36
 ---
-" ☰ Rooms B ² D ⁵ O ¹²              " Hidden by multi-width symbols: [(2, " ")]
+" ‹ Rooms B ² D ⁵ O ¹²               "
 "╭ 2 #rust ─────────────────────────╮"
 "│● alice  09:15                   ││"
 "│  ┃ carol: Morning! Is the slidi…││"
@@ -24,4 +24,4 @@ expression: view36
 "╭ 3 Message ────────────────╮       "
 "│ Hello               📎 🙂 │   ➤   " Hidden by multi-width symbols: [(23, " "), (26, " ")]
 "╰───────────────────────────╯       "
-" ● demo data  ☰ rooms F3 rat-light " Hidden by multi-width symbols: [(15, " ")]
+"                 @1                 "

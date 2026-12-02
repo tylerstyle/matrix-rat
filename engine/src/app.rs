@@ -47,7 +47,7 @@ mod verify;
 mod voice;
 
 pub use attach::AttachState;
-pub use playback::{AudioState, AudioView};
+pub use playback::{AudioState, AudioView, PlaybackBar};
 pub use text_field::{EnterHint, TextFocus, TextKind};
 pub use voice::{RecordingView, TakePhase};
 
@@ -381,6 +381,12 @@ pub struct ReadyNotices {
     pub reminders: Vec<(crate::notify::DueReminder, crate::notify::NotifyIcon)>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UploadBar {
+    Percent(u8),
+    Indeterminate,
+}
+
 pub struct App {
     pub(crate) platform: crate::platform::Platform,
     /// A login by the browser can be offered (not on a page on plain http elsewhere than
@@ -445,6 +451,9 @@ pub struct App {
     /// The room the "newest room with notifications" key opened last, while it is
     /// still the open one: the key goes on from there (see `open_active_room`).
     active_from: Option<String>,
+    /// The room a click on `@N` opened last, while it is still open: cycling goes on
+    /// from there even before the server clears its mention count.
+    mention_from: Option<String>,
     /// Most recently visited room IDs, bounded at 32 entries, most recent at the back.
     room_history: Vec<String>,
     /// False while the terminal window is in the background.
@@ -672,6 +681,7 @@ impl std::fmt::Debug for App {
             .field("window_title", &self.window_title)
             .field("rooms_bar", &self.rooms_bar)
             .field("active_from", &self.active_from.is_some())
+            .field("mention_from", &self.mention_from.is_some())
             .field("room_history", &self.room_history.len())
             .field("title_written", &self.title_written)
             .field("found", &self.found)
@@ -909,6 +919,7 @@ impl App {
             esc_closes_chat: true,
             rooms_bar: true,
             active_from: None,
+            mention_from: None,
             room_history: Vec::new(),
             window_focused: true,
             edit_stash: None,
@@ -1101,6 +1112,56 @@ impl App {
     /// while no chat is open.
     pub(crate) fn room(&self) -> Option<&Room> {
         self.open_index().and_then(|index| self.rooms.get(index))
+    }
+
+    /// Aggregate progress across active outgoing file/image/audio uploads, and the
+    /// index of the first room with an active upload.
+    pub(crate) fn upload_progress(&self) -> Option<(UploadBar, Option<usize>)> {
+        let mut first_room = None;
+        let mut any = false;
+        let mut sent_sum = 0u128;
+        let mut total_sum = 0u128;
+        let mut consider = |room_idx: Option<usize>, m: &Message| {
+            if m.state == SendState::Sending
+                && (m.upload.is_some() || m.file.is_some() || m.image.is_some())
+            {
+                first_room = first_room.or(room_idx);
+                any = true;
+                if let Some((sent, total)) = m.upload
+                    && total > 0
+                {
+                    sent_sum += u128::from(sent.min(total));
+                    total_sum += u128::from(total);
+                }
+            }
+        };
+        for (idx, room) in self.rooms.iter().enumerate() {
+            for m in &room.messages {
+                consider(Some(idx), m);
+            }
+        }
+        if let Some(thread) = &self.threads.open {
+            let room_idx = self.open_index();
+            for m in thread.room_messages() {
+                consider(room_idx, m);
+            }
+        }
+        if !any {
+            return None;
+        }
+        let bar = match (sent_sum * 100).checked_div(total_sum) {
+            Some(pct) => UploadBar::Percent(pct.min(100) as u8),
+            None => UploadBar::Indeterminate,
+        };
+        Some((bar, first_room))
+    }
+
+    pub(super) fn click_status_upload(&mut self) {
+        if let Some((_, Some(idx))) = self.upload_progress()
+            && Some(idx) != self.open_index()
+        {
+            self.show_room(idx);
+        }
     }
 
     /// The user closed the chat and has not opened one since: the chat area shows no
@@ -2022,6 +2083,9 @@ impl App {
             Setting::KeepNotes => switch(self.notes.keep),
             Setting::SummaryCommand => self.summary_setting_text(),
             Setting::Keys => self.keymap.preset_summary(),
+            Setting::Connection => crate::ui::sync_status_label(self.sync.as_ref())
+                .2
+                .to_owned(),
             Setting::Profile => self.own_profile_summary(),
             Setting::Encryption => crate::verify::setting_text(self.verify.security).to_owned(),
             Setting::Sessions | Setting::Keywords | Setting::Doctor => "Enter to view".to_owned(),
@@ -2219,6 +2283,7 @@ impl App {
                     self.open_keybinds_editor();
                 }
             }
+            Setting::Connection => {}
             Setting::Doctor => {
                 if delta == 0 {
                     // In the settings' place; any other popup stays.
@@ -2521,6 +2586,7 @@ impl App {
     pub(crate) fn reset_session(&mut self) {
         // The sound belongs to a room of the session, and so does a recording.
         self.stop_audio();
+        self.set_playback_bar(None);
         // So do the transcripts and translations: they are the account's messages.
         self.forget_notes();
         // So do a summary that is being made and an archive that is being written.
@@ -2531,6 +2597,7 @@ impl App {
         // The next session starts as every one does: its first room opens by itself.
         self.chat_closed = false;
         self.active_from = None;
+        self.mention_from = None;
         self.room_history.clear();
         self.timeline = TimelineState::default();
         self.composer.take();
@@ -2679,6 +2746,7 @@ impl App {
         // Whatever opens a room: the key for the newest active room starts afresh
         // (it notes its own room after this).
         self.active_from = None;
+        self.mention_from = None;
         // With no chat open every room is another one, the one that was left too.
         let other = Some(index) != self.open_index();
         let fresh = opened || other;
@@ -2706,6 +2774,7 @@ impl App {
         self.rooms[index].unread = 0;
         self.rooms[index].bold = false;
         self.rooms[index].mention = false;
+        self.rooms[index].mentions = 0;
         // Opening a room that was marked as unread by hand is reading it.
         self.clear_marked_unread(index);
         self.sidebar.filter.clear();
@@ -2772,6 +2841,7 @@ impl App {
         self.chat_closed = true;
         self.auto_opened = false;
         self.active_from = None;
+        self.mention_from = None;
         self.timeline = TimelineState::default();
         self.row_cache = None;
         self.timeline_rev += 1;
@@ -4778,6 +4848,7 @@ impl App {
                             | Setting::Keywords
                             | Setting::KeepNotes
                             | Setting::Keys
+                            | Setting::Connection
                             | Setting::Encryption
                             | Setting::Profile
                             | Setting::Logout
@@ -5397,6 +5468,7 @@ impl App {
                 room.marked_unread = self.unread.settle(&summary.id, summary.marked_unread);
                 room.bold = summary.unread;
                 room.mention = summary.mention;
+                room.mentions = summary.mentions.min(u32::MAX as u64) as u32;
                 room.avatar = summary.avatar;
                 room.preview = summary.preview;
                 room.alias = summary.alias;
@@ -6472,6 +6544,10 @@ impl App {
                     Some(HitId::SavedRemove(index)) => self.remove_saved(Some(index)),
                     Some(HitId::ReminderChoice(row)) => self.click_reminder_choice(row),
                     Some(HitId::ReminderDue) => self.click_due_reminder(),
+                    Some(HitId::StatusMentions) => self.open_mention_room(),
+                    Some(HitId::StatusPlayback) => self.click_status_playback(),
+                    Some(HitId::StatusRecording) => self.stop_recording(),
+                    Some(HitId::StatusUpload) => self.click_status_upload(),
                     Some(HitId::UpdateReload) => self.apply_update(),
                     // Between two marks: neither of them, and not the row.
                     Some(HitId::SavedGap | HitId::KeyBar(_)) => {}
@@ -8583,6 +8659,7 @@ mod tests {
             preview: None,
             server_notifications: notifications,
             mention: false,
+            mentions: 0,
             unread: notifications > 0,
             marked_unread: false,
             avatar: None,
@@ -13360,6 +13437,7 @@ mod tests {
                 notifications: 0,
                 server_notifications: 0,
                 mention: false,
+                mentions: 0,
                 unread: false,
                 marked_unread: false,
                 preview: None,
@@ -13377,6 +13455,7 @@ mod tests {
                 notifications: 0,
                 server_notifications: 0,
                 mention: false,
+                mentions: 0,
                 unread: false,
                 marked_unread: false,
                 preview: None,

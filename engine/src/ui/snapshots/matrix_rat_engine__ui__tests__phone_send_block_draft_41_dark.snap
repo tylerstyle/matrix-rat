@@ -2,7 +2,7 @@
 source: engine/src/ui/mod.rs
 expression: "render(&mut app, 41, 23)"
 ---
-" ☰ Rooms B ² D ⁵ O ¹²                   " Hidden by multi-width symbols: [(2, " ")]
+" ‹ Rooms B ² D ⁵ O ¹²                    "
 "╭ 2 #rust ──────────────────────────────╮"
 "│● alice  09:15                        ││"
 "│  ┃ carol: Morning! Is the sliding sy…││"
@@ -24,4 +24,4 @@ expression: "render(&mut app, 41, 23)"
 "╭ 3 Message ─────────────────────╮       "
 "│ Hello there              📎 🙂 │   ➤   " Hidden by multi-width symbols: [(28, " "), (31, " ")]
 "╰────────────────────────────────╯       "
-" ● demo data  ☰ rooms       F3 rat-dark " Hidden by multi-width symbols: [(15, " ")]
+"                   @1                    "

@@ -319,6 +319,46 @@ enum SettingVisual {
         text: String,
         role: Role,
     },
+    WrappedConnection {
+        index: usize,
+        dot: &'static str,
+        dot_role: Role,
+        text: &'static str,
+        text_role: Role,
+    },
+}
+
+fn connection_visual_parts(app: &App) -> (&'static str, Role, &'static str, Role) {
+    let (dot, dot_role, text) = super::status::sync_status_label(app.sync.as_ref());
+    let text_role = match app.sync.as_ref() {
+        Some(crate::matrix::SyncStatus::Offline | crate::matrix::SyncStatus::Error(_)) => {
+            Role::Error
+        }
+        Some(crate::matrix::SyncStatus::Connecting | crate::matrix::SyncStatus::Stopped) => {
+            Role::Muted
+        }
+        None | Some(crate::matrix::SyncStatus::Synced) => Role::Text,
+    };
+    (dot, dot_role, text, text_role)
+}
+
+fn connection_spans(
+    theme: &Theme,
+    dot: &'static str,
+    dot_role: Role,
+    text: &'static str,
+    text_role: Role,
+    max_w: usize,
+) -> Vec<Span<'static>> {
+    let dot_prefix = format!("{dot} ");
+    let dot_w = width(&dot_prefix);
+    if max_w <= dot_w {
+        return vec![Span::styled(truncate(dot, max_w), theme.style(dot_role))];
+    }
+    vec![
+        Span::styled(dot_prefix, theme.style(dot_role)),
+        Span::styled(truncate(text, max_w - dot_w), theme.style(text_role)),
+    ]
 }
 
 fn toggle_dot_role(app: &App, setting: Setting, value: &str) -> (&'static str, Role, bool) {
@@ -362,6 +402,7 @@ fn setting_status_text_role(
 ) -> (String, Role) {
     match setting {
         Setting::Keys => (value, Role::StatusKey),
+        Setting::Connection => (value, connection_visual_parts(app).3),
         Setting::Profile => {
             let role = if value.starts_with("not") || value.starts_with("signed out") {
                 Role::Muted
@@ -538,6 +579,21 @@ fn push_setting_visuals(
             // edit mode never changes the popup height or re-centres it.
             out.push(SettingVisual::Inline { index, setting });
         }
+        Setting::Connection => {
+            let (dot, dot_role, text, text_role) = connection_visual_parts(app);
+            if width(dot) + 1 + width(text) <= widths.inline_room {
+                out.push(SettingVisual::Inline { index, setting });
+            } else {
+                out.push(SettingVisual::WrappedLabel { index, setting });
+                out.push(SettingVisual::WrappedConnection {
+                    index,
+                    dot,
+                    dot_role,
+                    text,
+                    text_role,
+                });
+            }
+        }
         Setting::Keys
         | Setting::Profile
         | Setting::Encryption
@@ -688,7 +744,8 @@ fn settings(frame: &mut Frame, app: &mut App, area: Rect, menu: &mut SettingsMen
             | SettingVisual::WrappedLabel { index, .. }
             | SettingVisual::WrappedCycle { index, .. }
             | SettingVisual::WrappedNotify { index, .. }
-            | SettingVisual::WrappedText { index, .. } => Some(*index),
+            | SettingVisual::WrappedText { index, .. }
+            | SettingVisual::WrappedConnection { index, .. } => Some(*index),
             SettingVisual::Heading(_) | SettingVisual::Blank => None,
         };
         if row_index == Some(menu.selected) {
@@ -812,6 +869,26 @@ fn settings(frame: &mut Frame, app: &mut App, area: Rect, menu: &mut SettingsMen
                 );
                 continue;
             }
+            SettingVisual::WrappedConnection {
+                index,
+                dot,
+                dot_role,
+                text,
+                text_role,
+            } => {
+                app.hits.add(rect, HitId::Setting(*index, 0));
+                let mut spans = vec![Span::raw(" ".repeat(CONT_INDENT as usize))];
+                spans.extend(connection_spans(
+                    &theme,
+                    dot,
+                    *dot_role,
+                    text,
+                    *text_role,
+                    widths.wrap_w,
+                ));
+                frame.render_widget(Line::from(spans), rect);
+                continue;
+            }
             SettingVisual::Inline { index, setting } => {
                 let index = *index;
                 let setting = *setting;
@@ -919,6 +996,12 @@ fn settings(frame: &mut Frame, app: &mut App, area: Rect, menu: &mut SettingsMen
                         if width(&value) <= room {
                             spans.push(Span::styled(value, theme.style(Role::Muted)));
                         }
+                    }
+                    Setting::Connection => {
+                        let (dot, dot_role, text, text_role) = connection_visual_parts(app);
+                        spans.extend(connection_spans(
+                            &theme, dot, dot_role, text, text_role, room,
+                        ));
                     }
                     Setting::Keys
                     | Setting::Profile

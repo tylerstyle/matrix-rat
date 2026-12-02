@@ -123,6 +123,7 @@ impl App {
             translate_command: self.notes.translate_text(),
             translate_language: crate::notes::language(&self.notes.translate_language),
             keep_notes: self.notes.keep,
+            connection: crate::ui::sync_status_label(self.sync.as_ref()).2,
             verify_status: crate::verify::setting_text(self.verify.security),
             backup_status: crate::devices::backup_setting_text(self.verify.security),
             ignored_users: self.ignored_users.len(),
@@ -334,6 +335,13 @@ impl App {
                 self.open_modal(Modal::Settings(menu));
             }
             Setting::Keys => self.change_setting(Setting::Keys, 0),
+            Setting::Connection => {
+                self.open_modal(Modal::Settings(SettingsMenu::select_on(
+                    Setting::Connection,
+                    self.has_theme_pair(),
+                    self.platform,
+                )));
+            }
             Setting::Doctor => self.change_setting(Setting::Doctor, 0),
             Setting::Profile => self.open_own_profile(),
             Setting::Encryption => self.start_verification(),

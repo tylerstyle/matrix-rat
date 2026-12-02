@@ -218,6 +218,14 @@ pub enum HitId {
     ReminderChoice(usize),
     /// "n reminders due" in the status line.
     ReminderDue,
+    /// Unread mentions indicator (`@N` / `@N in M rooms`) on the browser bottom bar.
+    StatusMentions,
+    /// Active audio/voice playback indicator on the browser bottom bar.
+    StatusPlayback,
+    /// Active voice recording indicator on the browser bottom bar.
+    StatusRecording,
+    /// Active file/media upload progress indicator on the browser bottom bar.
+    StatusUpload,
     /// " Reload " pill on the browser's status-line update offer (`UpdateBanner::Offer`).
     UpdateReload,
     /// A key on the phone grid key bar (`Esc`, `Tab`, `Ctrl`, `Alt`, arrows, `☰`, `Paste`, submit).
