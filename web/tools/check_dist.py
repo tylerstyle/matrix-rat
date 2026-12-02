@@ -389,7 +389,7 @@ def check_dist(
     expect_preview: str | None = None,
     no_preview: bool = False,
     forbid_paths: list[str] | None = None,
-    max_wasm_mib: float = 40.0,
+    max_wasm_mib: float = 20.0,
     min_wasm_kib: float = 100.0,
     require_sums: bool = False,
 ) -> tuple[bool, list[str], list[str]]:
@@ -749,8 +749,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--max-wasm-mib",
         type=float,
-        default=40.0,
-        help="maximum allowed wasm size in MiB (default: 40)",
+        default=20.0,
+        help="maximum allowed wasm size in MiB (default: 20)",
     )
     parser.add_argument(
         "--write-sums",

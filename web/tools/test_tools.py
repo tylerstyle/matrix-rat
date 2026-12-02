@@ -735,6 +735,50 @@ class PostBuildAndCheckDistTests(unittest.TestCase):
                     self.assertFalse(ok)
                     self.assertIn(f"git control path is not allowed in dist: {name}", "\n".join(errors))
 
+    def test_check_dist_enforces_default_20_mib_wasm_limit(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            root = base / "repo"
+            stage = base / "dist"
+            make_fake_repo(root)
+            make_staged_site(stage)
+            # Grow wasm just past the 20.0 MiB default limit and re-sync HTML/SW/sums.
+            oversize_wasm = check_dist.WASM_MAGIC + b"\x01\x00\x00\x00" + b"\x00" * (20 * 1024 * 1024)
+            wasm_file = stage / "matrix-rat-web-12345678_bg.wasm"
+            wasm_file.write_bytes(oversize_wasm)
+            html_file = stage / "index.html"
+            html_file.write_text(
+                html_file.read_text(encoding="utf-8").replace(
+                    post_build.sri(VALID_WASM),
+                    post_build.sri(oversize_wasm),
+                ),
+                encoding="utf-8",
+            )
+            post_build.run_post_build(
+                stage,
+                root,
+                {"TRUNK_PUBLIC_URL": "/matrix-rat/", "MATRIX_RAT_BUILD_COMMIT": "1a2b3c4"},
+            )
+            check_dist.write_sums(stage)
+
+            ok, errors, _ = check_dist.check_dist(stage, require_sums=True)
+            self.assertFalse(ok)
+            self.assertIn("wasm exceeds size limit", "\n".join(errors))
+            self.assertIn("> 20.0 MiB", "\n".join(errors))
+
+            # Raising the limit explicitly allows the 20+ MiB build.
+            ok_higher, errors_higher, _ = check_dist.check_dist(
+                stage, max_wasm_mib=21.0, require_sums=True
+            )
+            self.assertTrue(ok_higher, msg="\n".join(errors_higher))
+
+            # CLI default also enforces 20.0 MiB.
+            import contextlib
+            import io
+
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(check_dist.main([str(stage), "--require-sums"]), 1)
+
 
 class CheckLiveVersionTests(unittest.TestCase):
     @staticmethod
