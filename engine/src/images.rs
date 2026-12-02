@@ -223,9 +223,10 @@ pub fn check_browser_bitmap_header(bytes: &[u8]) -> Result<BrowserImageHeader, S
 /// carrying a 16 000 × 16 000 frame would pass the size check and decode at full size.
 fn gif_first_frame_extent(bytes: &[u8]) -> Result<(u32, u32), String> {
     let damaged = |_: gif::DecodingError| "the file is damaged".to_owned();
-    let mut decoder = gif::DecodeOptions::new()
-        .read_info(bytes)
-        .map_err(damaged)?;
+    let mut options = gif::DecodeOptions::new();
+    // Only the frame's descriptor is wanted: no LZW decoder is set up for its pixels.
+    options.skip_frame_decoding(true);
+    let mut decoder = options.read_info(bytes).map_err(damaged)?;
     let frame = decoder
         .next_frame_info()
         .map_err(damaged)?
