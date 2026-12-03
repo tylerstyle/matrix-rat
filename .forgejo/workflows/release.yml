@@ -7,6 +7,9 @@
 # (rehearsal-<run>), deleted at its end. A failed release can be run again via
 # "Re-run all jobs" or a workflow_dispatch on the tag with `retry: true`: the draft
 # it left is taken up and its assets replaced; a published release is never touched.
+# Forgejo loads the workflow from the dispatched ref's own commit and silently drops
+# undeclared inputs, so `retry: true` works only on tags that contain this workflow
+# (older tags run as a rehearsal without error).
 #
 # The job's automatic token may push and make releases (measured), and every step sees it.
 # So code from crates (build scripts, proc-macros) only runs as the unprivileged user of
@@ -30,7 +33,7 @@ on:
         options: [auto, fast, heavy]
         default: auto
       retry:
-        description: "Retry a failed release on an existing vX.Y.Z tag (reuses its draft; never changes a published release)"
+        description: "Retry a failed release on an existing vX.Y.Z tag with this workflow (reuses its draft; never changes a published release; older tags rehearse)"
         type: boolean
         default: false
 
