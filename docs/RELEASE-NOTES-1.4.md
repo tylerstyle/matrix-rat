@@ -82,6 +82,11 @@ checks and releases are built; GitHub is a mirror.
 
 ## Fixed
 
+- A mention that came with a room the app had not seen yet (a room made a moment before,
+  or one waiting at login) was not counted on a homeserver that does not send your own
+  membership along with a room, as Continuwuity 26.11 does not: no badge, and `@1` where
+  it should say `@2`. matrix-rat fetches that membership for such rooms; what came before
+  it is now counted once it is there, in the browser and in the terminal.
 - Jumping to a message of someone you ignore said "Message could not be found." on Tuwunel
   (it answers with `M_SENDER_IGNORED` in a 404) and on Continuwuity 26.11 (a plain 404 with
   "You have ignored the sender of this event."); it says "That message is from an ignored
