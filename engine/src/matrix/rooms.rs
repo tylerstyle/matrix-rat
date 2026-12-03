@@ -196,7 +196,7 @@ impl Timelines {
             ignored,
             own_refresh,
             own_room_names,
-            unread_flags: UnreadFlags::start(events.clone()),
+            unread_flags: UnreadFlags::start(events.clone(), left.clone()),
             pinned_cache: Arc::default(),
             saved_limit: Arc::new(tokio::sync::Semaphore::new(super::saved::CONCURRENCY)),
             thread_lister: None,
@@ -470,7 +470,7 @@ impl Timelines {
     }
 
     fn spawn_members_if_needed(&mut self, room: &Room, timeline: &Arc<Timeline>) {
-        if !room.are_members_synced() {
+        if is_joined(room, &self.left) && !room.are_members_synced() {
             let members = timeline.clone();
             while self.member_fetches.try_join_next().is_some() {}
             self.member_fetches
@@ -487,8 +487,9 @@ impl Timelines {
         generation: u64,
     ) {
         let live = detached_start.is_none() && !timeline.is_threaded();
+        let left = self.left.clone();
         let paging = Paging::spawn(self.events.clone(), async move {
-            let reached_start = match page_back(&timeline, live).await {
+            let reached_start = match page_back(&timeline, live, &left).await {
                 Ok(reached_start) => reached_start,
                 // All caches were cleared after a panic: the timeline starts afresh, and
                 // its reset reaches the UI on its own, perhaps before this answer, which
@@ -702,6 +703,7 @@ impl Timelines {
                     self.ignored.clone(),
                     self.own_refresh.clone(),
                     self.own_room_names.clone(),
+                    self.left.clone(),
                 )));
                 return;
             }
@@ -901,6 +903,7 @@ impl Timelines {
                     self.ignored.clone(),
                     self.own_refresh.clone(),
                     self.own_room_names.clone(),
+                    self.left.clone(),
                 )));
             }
         }
@@ -969,6 +972,7 @@ impl Timelines {
                     self.ignored.clone(),
                     self.own_refresh.clone(),
                     self.own_room_names.clone(),
+                    self.left.clone(),
                 )));
                 if need_page {
                     self.spawn_paginate(timeline, None, generation);
@@ -1020,6 +1024,7 @@ impl Timelines {
                     self.ignored.clone(),
                     self.own_refresh.clone(),
                     self.own_room_names.clone(),
+                    self.left.clone(),
                 )));
             }
         }
@@ -1092,6 +1097,7 @@ impl Timelines {
                             self.ignored.clone(),
                             self.own_refresh.clone(),
                             self.own_room_names.clone(),
+                            self.left.clone(),
                         )));
                         if need_page {
                             self.spawn_paginate(timeline, None, generation);
@@ -1151,7 +1157,11 @@ impl Timelines {
                         && active.thread == self.thread
                         && active.generation == generation
                 });
-                if !shown {
+                if !shown
+                    || !self
+                        .room(&room_id)
+                        .is_ok_and(|room| is_joined(&room, &self.left))
+                {
                     let _ = self.events.send(MatrixEvent::Paginated {
                         generation,
                         reached_start: true,
@@ -1211,7 +1221,11 @@ impl Timelines {
                     });
                     return;
                 };
-                if *active_room != room_id || *thread != self.thread || *active_gen != generation {
+                if *active_room != room_id
+                    || *thread != self.thread
+                    || *active_gen != generation
+                    || !is_joined(timeline.room(), &self.left)
+                {
                     let _ = self.events.send(MatrixEvent::PaginatedForwards {
                         generation,
                         reached_end: true,
@@ -1226,12 +1240,17 @@ impl Timelines {
                 }
                 let timeline = timeline.clone();
                 let reached_end_flag = reached_end.clone();
+                let left = self.left.clone();
                 self.forward_paginator = Some(Paging::spawn(self.events.clone(), async move {
-                    let reached_end = match timeline.paginate_forwards(PAGE).await {
-                        Ok(reached_end) => reached_end,
-                        Err(err) => {
-                            tracing::warn!(why = %logsafe::kind(&err), "could not load newer messages");
-                            true
+                    let reached_end = if !is_joined(timeline.room(), &left) {
+                        true
+                    } else {
+                        match timeline.paginate_forwards(PAGE).await {
+                            Ok(reached_end) => reached_end,
+                            Err(err) => {
+                                tracing::warn!(why = %logsafe::kind(&err), "could not load newer messages");
+                                true
+                            }
                         }
                     };
                     reached_end_flag.store(reached_end, Ordering::Release);
@@ -1392,14 +1411,7 @@ impl Timelines {
                 let client = self.client.clone();
                 let events = self.events.clone();
                 self.spawn_action(async move {
-                    let raw_name = match to_room.cached_display_name() {
-                        Some(name) => name.to_string(),
-                        None => to_room
-                            .display_name()
-                            .await
-                            .map(|name| name.to_string())
-                            .unwrap_or_else(|_| to_room_id.clone()),
-                    };
+                    let raw_name = super::room_display_name(&to_room);
                     let to_room_name = crate::text::sanitize_line(&raw_name);
                     let result = super::moderation::forward_message(
                         &client, &from_room, &to_room, &event_id,
@@ -1537,7 +1549,11 @@ impl Timelines {
                     .thread
                     .as_deref()
                     .map(|root| threads::key(&room_id, Some(root)));
-                if let Ok(timeline) = self.timeline(&room_id).await {
+                if self
+                    .room(&room_id)
+                    .is_ok_and(|room| is_joined(&room, &self.left))
+                    && let Ok(timeline) = self.timeline(&room_id).await
+                {
                     // A thread that was read is remembered here as well (see
                     // `ReadMarks`): what its newest reply is now, in the order of the
                     // requests, and only once the receipt went through.
@@ -1551,10 +1567,15 @@ impl Timelines {
                     };
                     let marks = self.read_marks.clone();
                     let flags = self.unread_flags.clone();
+                    let left = self.left.clone();
                     self.spawn_action(async move {
+                        if !is_joined(timeline.room(), &left) {
+                            return;
+                        }
                         let Some((key, ticket, newest)) = mark else {
                             // The room itself: the read marker follows the receipt.
-                            if let Err(err) = mark_room_read(&timeline, receipt, &flags).await {
+                            if let Err(err) = mark_room_read(&timeline, receipt, &flags, &left).await
+                            {
                                 tracing::debug!(why = %logsafe::kind_any(&err), "could not mark the room as read");
                             }
                             return;
@@ -1574,7 +1595,11 @@ impl Timelines {
                 }
             }
             MatrixCmd::SetUnread { room_id, unread } => match self.room(&room_id) {
-                Ok(room) => self.unread_flags.set(room, unread),
+                Ok(room) => {
+                    if is_joined(&room, &self.left) {
+                        self.unread_flags.set(room, unread);
+                    }
+                }
                 Err(err) => self.fail("Could not mark the room", err),
             },
             MatrixCmd::MarkRoomsRead { room_ids, public } => {
@@ -1594,10 +1619,11 @@ impl Timelines {
                     })
                     .collect();
                 let flags = self.unread_flags.clone();
+                let left = self.left.clone();
                 self.spawn("Could not mark everything as read", async move {
                     let mut failed = 0;
                     for (room, open) in rooms {
-                        if room.state() != matrix_sdk::RoomState::Joined {
+                        if !is_joined(&room, &left) {
                             continue;
                         }
                         let done = async {
@@ -1612,7 +1638,7 @@ impl Timelines {
                                 Some(timeline) => timeline,
                                 None => Arc::new(room_timeline(&room).await?),
                             };
-                            mark_room_read(&timeline, receipt.clone(), &flags).await
+                            mark_room_read(&timeline, receipt.clone(), &flags, &left).await
                         };
                         if let Err(err) = done.await {
                             tracing::debug!(why = %logsafe::kind_any(&err), "could not mark a room as read");
@@ -2407,16 +2433,27 @@ fn receipt_type(public: bool) -> ReceiptType {
     }
 }
 
+/// Whether the account is still joined to `room` (neither left/invited in the SDK nor
+/// already marked left here while a stale sync catches up).
+fn is_joined(room: &Room, left: &super::left::LeftRooms) -> bool {
+    room.state() == matrix_sdk::RoomState::Joined && !left.gone(room)
+}
+
 /// Marks a room as read up to its newest message: the receipt (public or private),
 /// the read marker (`m.fully_read`, which only the user's own clients see: it is
 /// where the "new" line of the next visit comes from) and the "marked as unread"
 /// flag, which is taken back. Each is only sent if it changes something, and each
-/// is tried whatever became of the others.
+/// is tried whatever became of the others. Nothing is sent once the account is no
+/// longer joined to the room (a left room answers receipts with 403).
 async fn mark_room_read(
     timeline: &Timeline,
     receipt: ReceiptType,
     flags: &UnreadFlags,
+    left: &super::left::LeftRooms,
 ) -> Result<()> {
+    if !is_joined(timeline.room(), left) {
+        return Ok(());
+    }
     // In line behind a mark that is still on its way to the server.
     flags.set(timeline.room().clone(), false);
     // A timeline opened just for this (see `MarkRoomsRead`) may hold nothing yet:
@@ -2428,6 +2465,9 @@ async fn mark_room_read(
         if let Err(err) = paging::backwards(timeline, PAGE).await {
             tracing::debug!(why = %logsafe::kind(&err), "could not load messages to mark as read");
         }
+        if !is_joined(timeline.room(), left) {
+            return Ok(());
+        }
         if timeline.latest_event_id().await.is_none() {
             // If no visible timeline item exists (e.g. a server that omits ignored events
             // from timeline pagination), fall back to the room's latest event or raw history
@@ -2435,9 +2475,15 @@ async fn mark_room_read(
             let room = timeline.room();
             if let Some(event_id) = fallback_latest_event_id(room).await {
                 use matrix_sdk::ruma::events::receipt::ReceiptThread;
+                if !is_joined(room, left) {
+                    return Ok(());
+                }
                 let r = room
                     .send_single_receipt(receipt, ReceiptThread::Unthreaded, event_id.clone())
                     .await;
+                if !is_joined(room, left) {
+                    return Ok(());
+                }
                 let m = room
                     .send_single_receipt(
                         ReceiptType::FullyRead,
@@ -2452,7 +2498,13 @@ async fn mark_room_read(
             bail!("no message to mark as read");
         }
     }
+    if !is_joined(timeline.room(), left) {
+        return Ok(());
+    }
     let receipt = timeline.mark_as_read(receipt).await;
+    if !is_joined(timeline.room(), left) {
+        return Ok(());
+    }
     let marker = timeline.mark_as_read(ReceiptType::FullyRead).await;
     receipt.sdk()?;
     marker.sdk()?;
@@ -2555,6 +2607,9 @@ async fn event_by_timestamp_messages_fallback(
     let mut scan = DateFallbackScan::new(ts_ms);
 
     for _page in 0..MAX_DATE_FALLBACK_PAGES {
+        if room.state() != matrix_sdk::RoomState::Joined {
+            return Err(super::DateJumpError::Failed);
+        }
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             tracing::warn!(
@@ -2597,6 +2652,9 @@ async fn event_by_timestamp_messages_fallback(
 
 /// Finds the newest event id in `room` when its timeline holds no visible message items.
 async fn fallback_latest_event_id(room: &Room) -> Option<matrix_sdk::ruma::OwnedEventId> {
+    if room.state() != matrix_sdk::RoomState::Joined {
+        return None;
+    }
     if let Some(id) = std::ops::Deref::deref(room).latest_event().event_id() {
         return Some(id);
     }
@@ -2633,7 +2691,7 @@ impl UnreadFlags {
     const TRUST_SENT: std::time::Duration = std::time::Duration::from_secs(30);
 
     /// Ends when the last copy of the handle is dropped, or at [`Self::stop`].
-    fn start(events: UnboundedSender<MatrixEvent>) -> Self {
+    fn start(events: UnboundedSender<MatrixEvent>, left: super::left::LeftRooms) -> Self {
         use matrix_sdk::ruma::events::marked_unread::MarkedUnreadEventContent;
         let (queue, mut wanted) = tokio::sync::mpsc::unbounded_channel::<(Room, bool)>();
         let task = rt::spawn(async move {
@@ -2642,6 +2700,9 @@ impl UnreadFlags {
                 (bool, crate::time::Instant),
             > = Default::default();
             while let Some((room, unread)) = wanted.recv().await {
+                if !is_joined(&room, &left) {
+                    continue;
+                }
                 sent.retain(|_, (_, at)| at.elapsed() < Self::TRUST_SENT);
                 let synced = room.is_marked_unread();
                 // Skipping is only to spare the server a request that changes
@@ -2939,10 +3000,23 @@ fn start_loaded(items: &Vector<Arc<TimelineItem>>, thread: Option<&str>) -> bool
 /// again, from what the event cache knows, without asking the server. A page of one that
 /// was empty is asked once more after an error too: what came in meanwhile may be hidden
 /// the same way, and the UI, told the start for the error, would not ask for it.
-async fn page_back(timeline: &Timeline, live: bool) -> Result<bool, PageError> {
+///
+/// Stops at once (reporting the start) if the account is no longer joined to the room:
+/// paginating a left or forgotten room gets 403 Forbidden from servers such as Tuwunel.
+async fn page_back(
+    timeline: &Timeline,
+    live: bool,
+    left: &super::left::LeftRooms,
+) -> Result<bool, PageError> {
+    if !is_joined(timeline.room(), left) {
+        return Ok(true);
+    }
     let was_empty = live && timeline.items().await.is_empty();
     let answer = match paging::backwards(timeline, PAGE).await {
         Err(err) if was_empty => {
+            if !is_joined(timeline.room(), left) {
+                return Ok(true);
+            }
             tracing::debug!(why = %logsafe::kind(&err), "the first page failed, asked once more");
             paging::backwards(timeline, PAGE).await
         }
@@ -2951,7 +3025,12 @@ async fn page_back(timeline: &Timeline, live: bool) -> Result<bool, PageError> {
     // The start, said of a live timeline, is asked once more, also after a retry: what
     // came in meanwhile can still be hidden.
     match answer {
-        Ok(true) if live => paging::backwards(timeline, PAGE).await,
+        Ok(true) if live => {
+            if !is_joined(timeline.room(), left) {
+                return Ok(true);
+            }
+            paging::backwards(timeline, PAGE).await
+        }
         answer => answer,
     }
 }
@@ -2971,7 +3050,11 @@ async fn forward(
     mut ignored: watch::Receiver<IgnoredSet>,
     mut own_refresh: watch::Receiver<u64>,
     own_room_names: super::people::OwnRoomNames,
+    left: super::left::LeftRooms,
 ) {
+    if !is_joined(&room, &left) {
+        return;
+    }
     let in_thread = thread.is_some();
     let own = room.own_user_id().to_owned();
     let (mut items, changes) = timeline.subscribe().await;
@@ -3030,6 +3113,9 @@ async fn forward(
     let mut reply_fetches = rt::JoinSet::new();
     let mut fetch_replies = |items: &Vector<Arc<TimelineItem>>| {
         while reply_fetches.try_join_next().is_some() {}
+        if !is_joined(&room, &left) {
+            return;
+        }
         for event in items.iter().filter_map(|item| item.as_event()) {
             let unavailable = event
                 .content()
@@ -3066,6 +3152,9 @@ async fn forward(
         return;
     }
     super::manage::emit_room_power(&events, &room).await;
+    if !is_joined(&room, &left) {
+        return;
+    }
     let mut last_pinned: Vec<String> = match room.pinned_event_ids() {
         Some(ids) => ids.into_iter().map(|id| id.to_string()).collect(),
         None => room
@@ -3094,6 +3183,13 @@ async fn forward(
         tokio::select! {
             diffs = changes.next() => {
                 let Some(diffs) = diffs else { return };
+                // Stop forwarding once the room is left/banned: a server such as Tuwunel
+                // can deliver the leave event in a `limited` sync update with a new
+                // `prev_batch`, which would otherwise emit a `TimelineReset` and make the
+                // UI ask for `/messages` on a left/forgotten room (403 Forbidden).
+                if !is_joined(&room, &left) {
+                    return;
+                }
                 // A subscriber that fell behind gets the whole list again as a `Reset` in
                 // place of the diffs it missed, a clear among them perhaps: taken as one.
                 let saw_clear = diffs
@@ -3133,14 +3229,15 @@ async fn forward(
                 if saw_clear
                     && items.is_empty()
                     && detached.is_none()
-                    && room.state() == matrix_sdk::RoomState::Joined
+                    && is_joined(&room, &left)
                 {
                     // Ignoring or unignoring someone makes the SDK clear the room's event cache;
                     // load a page immediately so the open chat recovers instead of waiting blank.
                     let timeline = timeline.clone();
                     let events = events.clone();
+                    let left_clear = left.clone();
                     clear_paginators.spawn(async move {
-                        if let Ok(true) = page_back(&timeline, !in_thread).await {
+                        if let Ok(true) = page_back(&timeline, !in_thread, &left_clear).await {
                             let _ = events.send(MatrixEvent::Paginated {
                                 generation,
                                 reached_start: true,
@@ -5154,6 +5251,233 @@ mod tests {
         drop(server);
     }
 
+    /// Leaving a room (via sync or locally in `LeftRooms`, or while `m.read` is in flight)
+    /// and invited rooms must never trigger read receipts (`m.read` / `m.fully_read`) or
+    /// `m.marked_unread` account-data requests (which servers answer with 403 Forbidden).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn marking_a_room_not_joined_sends_no_receipts() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use crate::matrix::left::LeftRooms;
+        use crate::matrix::spaces::fake;
+        use crate::matrix::{MatrixCmd, MatrixEvent};
+        use matrix_sdk::config::SyncSettings;
+        use matrix_sdk::ruma::room_id;
+
+        let (left_sync, invited, left_local, mid_flight, still_joined) = (
+            "!left:localhost",
+            "!invited:localhost",
+            "!gone:localhost",
+            "!mid:localhost",
+            "!joined:localhost",
+        );
+        let mk_joined = |rid: &str, ev: &str| {
+            let mut r = fake::joined(false, vec![]);
+            r["timeline"]["events"] =
+                serde_json::json!([said(rid, ev, "@bob:localhost", "hi", None)]);
+            r
+        };
+        let initial_rooms = serde_json::json!({
+            "join": {
+                left_sync: mk_joined(left_sync, "$ev_left:localhost"),
+                left_local: mk_joined(left_local, "$ev_gone:localhost"),
+                mid_flight: mk_joined(mid_flight, "$ev_mid:localhost"),
+                still_joined: mk_joined(still_joined, "$ev_joined:localhost"),
+            },
+            "invite": {
+                invited: {
+                    "invite_state": {
+                        "events": [
+                            {
+                                "type": "m.room.member",
+                                "state_key": fake::ME,
+                                "sender": "@bob:localhost",
+                                "content": { "membership": "invite" }
+                            }
+                        ]
+                    }
+                }
+            }
+        });
+        let leave_now = Arc::new(AtomicBool::new(false));
+        let leave_flag = leave_now.clone();
+        let left = LeftRooms::default();
+        let left_mid = left.clone();
+        let server = fake::Server::answering(
+            initial_rooms,
+            Box::new(move |req| {
+                if req.path.starts_with("/_matrix/client/v3/sync")
+                    && leave_flag.load(Ordering::SeqCst)
+                {
+                    return Some(fake::Reply::Json(
+                        serde_json::json!({
+                            "next_batch": "s2",
+                            "rooms": {
+                                "leave": {
+                                    left_sync: {
+                                        "state": { "events": [] },
+                                        "timeline": { "events": [] }
+                                    }
+                                }
+                            }
+                        })
+                        .to_string(),
+                    ));
+                }
+                // Simulate leaving `!mid:localhost` while its `m.read` receipt is in flight:
+                // `m.fully_read` must not go out after `m.read` returns.
+                if req.method == "POST"
+                    && (req.path.contains(mid_flight) || req.path.contains("%21mid%3Alocalhost"))
+                    && req.path.contains("/receipt/m.read/")
+                {
+                    left_mid.mark(room_id!("!mid:localhost"));
+                }
+                None
+            }),
+        )
+        .await;
+
+        let client = fake_client_with_cache(&server.url).await;
+        let (mut timelines, mut events, _watches) = live_timelines_of(client.clone(), &left);
+
+        // Open and cache timelines for every joined room before leaving any of them.
+        for (gen_id, room) in [
+            (1, left_sync),
+            (2, left_local),
+            (3, mid_flight),
+            (4, still_joined),
+        ] {
+            timelines
+                .handle(MatrixCmd::OpenRoom {
+                    room_id: room.to_owned(),
+                    generation: gen_id,
+                })
+                .await;
+            wait_for_timeline(&mut events, room, gen_id, "hi").await;
+        }
+
+        // 1. Move `!left:localhost` to `RoomState::Left` via sync.
+        leave_now.store(true, Ordering::SeqCst);
+        client
+            .sync_once(SyncSettings::default().token("s1"))
+            .await
+            .expect("leave sync");
+        assert_eq!(
+            client
+                .get_room(room_id!("!left:localhost"))
+                .expect("left room known")
+                .state(),
+            matrix_sdk::RoomState::Left
+        );
+
+        // 2. Mark `!gone:localhost` left locally while its SDK state is still Joined.
+        left.mark(room_id!("!gone:localhost"));
+
+        // Send MarkRead + SetUnread for all non-joined / left / mid-flight / joined rooms.
+        for room in [left_sync, invited, left_local, mid_flight, still_joined] {
+            timelines
+                .handle(MatrixCmd::MarkRead {
+                    room_id: room.to_owned(),
+                    public: true,
+                })
+                .await;
+        }
+        timelines
+            .handle(MatrixCmd::SetUnread {
+                room_id: left_sync.to_owned(),
+                unread: true,
+            })
+            .await;
+
+        // Wait for all spawned receipt actions to finish.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while timelines.actions.join_next().await.is_some() {}
+        })
+        .await
+        .expect("actions drained");
+        // Give the UnreadFlags queue task a turn if anything had been queued.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        // Drain any accidental ActionFailed from SetUnread on left room.
+        while let Ok(ev) = events.try_recv() {
+            assert!(
+                !matches!(ev, MatrixEvent::ActionFailed(_)),
+                "unexpected failure: {ev:?}"
+            );
+        }
+
+        let requests = server.requests();
+        let receipt_paths = |rid: &str, enc: &str| -> Vec<String> {
+            requests
+                .iter()
+                .filter(|r| {
+                    r.path.contains("/receipt/") && (r.path.contains(rid) || r.path.contains(enc))
+                })
+                .map(|r| r.path.clone())
+                .collect()
+        };
+        let unread_paths = |rid: &str, enc: &str| -> Vec<String> {
+            requests
+                .iter()
+                .filter(|r| {
+                    r.path.contains("m.marked_unread")
+                        && (r.path.contains(rid) || r.path.contains(enc))
+                })
+                .map(|r| r.path.clone())
+                .collect()
+        };
+
+        // Sync-left, invited, and locally-left rooms must send zero receipts or unread marks.
+        assert!(
+            receipt_paths(left_sync, "%21left%3Alocalhost").is_empty(),
+            "left room sent receipts: {:?}",
+            receipt_paths(left_sync, "%21left%3Alocalhost")
+        );
+        assert!(
+            unread_paths(left_sync, "%21left%3Alocalhost").is_empty(),
+            "left room sent m.marked_unread: {:?}",
+            unread_paths(left_sync, "%21left%3Alocalhost")
+        );
+        assert!(
+            receipt_paths(invited, "%21invited%3Alocalhost").is_empty(),
+            "invited room sent receipts: {:?}",
+            receipt_paths(invited, "%21invited%3Alocalhost")
+        );
+        assert!(
+            receipt_paths(left_local, "%21gone%3Alocalhost").is_empty(),
+            "locally left room sent receipts: {:?}",
+            receipt_paths(left_local, "%21gone%3Alocalhost")
+        );
+
+        // Room left while `m.read` was in flight sent `m.read` only, never `m.fully_read`.
+        let mid_receipts = receipt_paths(mid_flight, "%21mid%3Alocalhost");
+        assert!(
+            mid_receipts.iter().any(|p| p.contains("/receipt/m.read/")),
+            "expected initial m.read on mid-flight room: {mid_receipts:?}"
+        );
+        assert!(
+            !mid_receipts
+                .iter()
+                .any(|p| p.contains("/receipt/m.fully_read/")),
+            "must not send m.fully_read once room is left: {mid_receipts:?}"
+        );
+
+        // Control: joined room sends both `m.read` and `m.fully_read`.
+        let joined_receipts = receipt_paths(still_joined, "%21joined%3Alocalhost");
+        assert!(
+            joined_receipts
+                .iter()
+                .any(|p| p.contains("/receipt/m.read/"))
+                && joined_receipts
+                    .iter()
+                    .any(|p| p.contains("/receipt/m.fully_read/")),
+            "joined room must send both m.read and m.fully_read: {joined_receipts:?}"
+        );
+
+        timelines.stop();
+        drop(server);
+    }
+
     /// A page asked for under a generation that is not shown any more (the UI asked
     /// before it heard of the switch) loads nothing and is answered at once. Paged, it
     /// would hold the paginator, and the shown view's own request, coming next, would
@@ -5222,6 +5546,321 @@ mod tests {
         })
         .await
         .expect("the earlier page was given up, and this one answered");
+        drop(server);
+    }
+
+    /// Once a room is no longer joined (left via sync — including a `limited` leave update
+    /// carrying a new `prev_batch`, as Tuwunel sends — or marked left locally in
+    /// `LeftRooms`), forwarding stops without emitting a `TimelineReset`, `Paginate` and
+    /// `paging::backwards` send no `/messages` requests, and a room left mid-flight during
+    /// an empty-timeline first page does not retry `/messages`. A joined control room still
+    /// paginates normally.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn paginating_or_syncing_a_left_room_sends_no_messages_request() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use crate::matrix::left::LeftRooms;
+        use crate::matrix::spaces::fake;
+        use crate::matrix::{MatrixCmd, MatrixEvent};
+        use matrix_sdk::config::SyncSettings;
+        use matrix_sdk::ruma::room_id;
+
+        let (left_sync, left_local, mid_flight, still_joined) = (
+            "!pleft:localhost",
+            "!pgone:localhost",
+            "!pmid:localhost",
+            "!pjoin:localhost",
+        );
+        let mk_joined = |rid: &str, ev: &str, prev_batch: &str| {
+            let mut r = fake::joined(false, vec![]);
+            r["timeline"]["limited"] = serde_json::json!(true);
+            r["timeline"]["prev_batch"] = serde_json::json!(prev_batch);
+            r["timeline"]["events"] =
+                serde_json::json!([said(rid, ev, "@bob:localhost", "hi", None)]);
+            r
+        };
+        let mut mid_room = fake::joined(false, vec![]);
+        mid_room["timeline"]["limited"] = serde_json::json!(true);
+        mid_room["timeline"]["prev_batch"] = serde_json::json!("pb_mid");
+        mid_room["timeline"]["events"] = serde_json::json!([]);
+
+        let initial_rooms = serde_json::json!({
+            "join": {
+                left_sync: mk_joined(left_sync, "$ev_pleft:localhost", "pb_left"),
+                left_local: mk_joined(left_local, "$ev_pgone:localhost", "pb_gone"),
+                mid_flight: mid_room,
+                still_joined: mk_joined(still_joined, "$ev_pjoin:localhost", "pb_join"),
+            }
+        });
+        let leave_now = Arc::new(AtomicBool::new(false));
+        let leave_flag = leave_now.clone();
+        let left = LeftRooms::default();
+        let left_mid = left.clone();
+        let server = fake::Server::answering(
+            initial_rooms,
+            Box::new(move |req| {
+                if req.path.starts_with("/_matrix/client/v3/sync")
+                    && leave_flag.load(Ordering::SeqCst)
+                {
+                    return Some(fake::Reply::Json(
+                        serde_json::json!({
+                            "next_batch": "s2",
+                            "rooms": {
+                                "leave": {
+                                    left_sync: {
+                                        "state": { "events": [] },
+                                        "timeline": {
+                                            "limited": true,
+                                            "prev_batch": "pb_after_leave",
+                                            "events": [
+                                                {
+                                                    "type": "m.room.member",
+                                                    "state_key": fake::ME,
+                                                    "sender": fake::ME,
+                                                    "event_id": "$ev_leave:localhost",
+                                                    "origin_server_ts": 2000,
+                                                    "content": { "membership": "leave" }
+                                                }
+                                            ]
+                                        }
+                                    }
+                                }
+                            }
+                        })
+                        .to_string(),
+                    ));
+                }
+                if req.path.ends_with("/messages") {
+                    if req.path.contains(mid_flight) || req.path.contains("%21pmid%3Alocalhost") {
+                        // Room becomes locally left while the first empty-timeline page fails:
+                        // `page_back` must not send the `was_empty` retry.
+                        left_mid.mark(room_id!("!pmid:localhost"));
+                        return Some(fake::Reply::Status(
+                            403,
+                            serde_json::json!({
+                                "errcode": "M_FORBIDDEN",
+                                "error": "You don't have permission to view this room."
+                            })
+                            .to_string(),
+                        ));
+                    }
+                    return Some(fake::Reply::Json(
+                        serde_json::json!({ "chunk": [] }).to_string(),
+                    ));
+                }
+                None
+            }),
+        )
+        .await;
+
+        let client = fake_client_with_cache(&server.url).await;
+        let (mut timelines, mut events, _watches) = live_timelines_of(client.clone(), &left);
+
+        // 1. Open `!pleft:localhost` (forwarder active + timeline cached), then leave via a
+        //    `limited` sync update carrying a fresh `prev_batch`.
+        timelines
+            .handle(MatrixCmd::OpenRoom {
+                room_id: left_sync.to_owned(),
+                generation: 1,
+            })
+            .await;
+        wait_for_timeline(&mut events, left_sync, 1, "hi").await;
+        let left_timeline = timelines
+            .timeline(left_sync)
+            .await
+            .expect("cached timeline");
+        let left_forwarder = timelines
+            .forwarder
+            .as_ref()
+            .expect("forwarder running")
+            .abort_handle();
+        while events.try_recv().is_ok() {}
+
+        leave_now.store(true, Ordering::SeqCst);
+        client
+            .sync_once(SyncSettings::default().token("s1"))
+            .await
+            .expect("leave sync");
+        assert_eq!(
+            client
+                .get_room(room_id!("!pleft:localhost"))
+                .expect("left room known")
+                .state(),
+            matrix_sdk::RoomState::Left
+        );
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !left_forwarder.is_finished() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("forwarder stopped on leave");
+
+        // The forwarder must not have emitted `TimelineReset` for the left room.
+        while let Ok(ev) = events.try_recv() {
+            assert!(
+                !matches!(ev, MatrixEvent::TimelineReset { ref room_id, .. } if room_id == left_sync),
+                "left room must not emit TimelineReset: {ev:?}"
+            );
+        }
+
+        // `MatrixCmd::Paginate` and `paging::backwards` both return `reached_start = true`
+        // without hitting `/messages`.
+        timelines
+            .handle(MatrixCmd::Paginate {
+                room_id: left_sync.to_owned(),
+                generation: 1,
+            })
+            .await;
+        assert!(timelines.paginator.is_none());
+        let left_answered = std::iter::from_fn(|| events.try_recv().ok()).any(|ev| {
+            matches!(
+                ev,
+                MatrixEvent::Paginated {
+                    generation: 1,
+                    reached_start: true
+                }
+            )
+        });
+        assert!(left_answered, "left room Paginate must answer immediately");
+        assert!(
+            super::paging::backwards(&left_timeline, super::PAGE)
+                .await
+                .unwrap(),
+            "paging::backwards must report reached_start on a left room"
+        );
+
+        // 2. Locally-left (`LeftRooms`) open room while SDK state is still Joined.
+        timelines
+            .handle(MatrixCmd::OpenRoom {
+                room_id: left_local.to_owned(),
+                generation: 2,
+            })
+            .await;
+        wait_for_timeline(&mut events, left_local, 2, "hi").await;
+        while events.try_recv().is_ok() {}
+        left.mark(room_id!("!pgone:localhost"));
+        timelines
+            .handle(MatrixCmd::Paginate {
+                room_id: left_local.to_owned(),
+                generation: 2,
+            })
+            .await;
+        assert!(timelines.paginator.is_none());
+        let gone_answered = std::iter::from_fn(|| events.try_recv().ok()).any(|ev| {
+            matches!(
+                ev,
+                MatrixEvent::Paginated {
+                    generation: 2,
+                    reached_start: true
+                }
+            )
+        });
+        assert!(gone_answered, "locally left room Paginate must answer");
+
+        // 3. Mid-flight leave during an empty-timeline first page: exactly one `/messages`
+        //    attempt, no `was_empty` retry.
+        timelines
+            .handle(MatrixCmd::OpenRoom {
+                room_id: mid_flight.to_owned(),
+                generation: 3,
+            })
+            .await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if matches!(
+                    events.recv().await,
+                    Some(MatrixEvent::Timeline {
+                        ref room_id,
+                        generation: 3,
+                        ..
+                    }) if room_id == mid_flight
+                ) {
+                    return;
+                }
+            }
+        })
+        .await
+        .expect("mid room opened");
+        timelines
+            .handle(MatrixCmd::Paginate {
+                room_id: mid_flight.to_owned(),
+                generation: 3,
+            })
+            .await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if matches!(
+                    events.recv().await,
+                    Some(MatrixEvent::Paginated { generation: 3, .. })
+                ) {
+                    return;
+                }
+            }
+        })
+        .await
+        .expect("mid room paginated");
+
+        // 4. Control: still-joined room sends `/messages`.
+        timelines
+            .handle(MatrixCmd::OpenRoom {
+                room_id: still_joined.to_owned(),
+                generation: 4,
+            })
+            .await;
+        wait_for_timeline(&mut events, still_joined, 4, "hi").await;
+        timelines
+            .handle(MatrixCmd::Paginate {
+                room_id: still_joined.to_owned(),
+                generation: 4,
+            })
+            .await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if matches!(
+                    events.recv().await,
+                    Some(MatrixEvent::Paginated { generation: 4, .. })
+                ) {
+                    return;
+                }
+            }
+        })
+        .await
+        .expect("joined control room paginated");
+
+        let requests = server.requests();
+        let message_reqs = |rid: &str, enc: &str| -> Vec<String> {
+            requests
+                .iter()
+                .filter(|r| {
+                    r.path.ends_with("/messages") && (r.path.contains(rid) || r.path.contains(enc))
+                })
+                .map(|r| format!("{}?{}", r.path, r.query))
+                .collect()
+        };
+        assert!(
+            message_reqs(left_sync, "%21pleft%3Alocalhost").is_empty(),
+            "sync-left room must send no /messages: {:?}",
+            message_reqs(left_sync, "%21pleft%3Alocalhost")
+        );
+        assert!(
+            message_reqs(left_local, "%21pgone%3Alocalhost").is_empty(),
+            "locally-left room must send no /messages: {:?}",
+            message_reqs(left_local, "%21pgone%3Alocalhost")
+        );
+        assert_eq!(
+            message_reqs(mid_flight, "%21pmid%3Alocalhost").len(),
+            1,
+            "mid-flight left room must not retry /messages: {:?}",
+            message_reqs(mid_flight, "%21pmid%3Alocalhost")
+        );
+        assert!(
+            !message_reqs(still_joined, "%21pjoin%3Alocalhost").is_empty(),
+            "joined control room must paginate via /messages"
+        );
+
+        timelines.stop();
         drop(server);
     }
 

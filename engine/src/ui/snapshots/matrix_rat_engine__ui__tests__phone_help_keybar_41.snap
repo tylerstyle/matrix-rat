@@ -2,7 +2,7 @@
 source: engine/src/ui/mod.rs
 expression: v
 ---
-" ╭ Keys ───────────── matrix-rat 1.4.1 ╮ "
+" ╭ Keys ───────────── matrix-rat 1.4.2 ╮ "
 "╭│ Everywhere                          │╮"
 "││  Tab         Next pane              ││"
 "││  Shift-Tab   Previous pane          ││"
@@ -19,7 +19,7 @@ expression: v
 "╰╰─────────── ↑↓ scroll · Esc to close ╯╯"
 "                                         "
 "                                         "
-" ☰  Esc Tab Ctrl Alt  ←   ↑   ↓   →  Pst" Hidden by multi-width symbols: [(2, " ")]
+"≡ Esc Tab Ctl Alt  ↵   ←   ↑   ↓   →  Pst"
 "                                         "
 "                                         "
 "╭ 3 Message ─────────────────────╮       "

@@ -865,7 +865,7 @@ async fn resolve_context_member(
 }
 
 async fn build_shared_room(room: &Room, state: RoomState) -> UserSharedRoom {
-    let name = room_display_name(room).await;
+    let name = room_display_name(room);
     let direct = room.is_direct().await.unwrap_or(false);
     UserSharedRoom {
         room_id: room.room_id().to_string(),
@@ -934,7 +934,7 @@ async fn context_room_info(
     let Ok(room) = resolve_room(client, room_id) else {
         return ContextRoomInfo::default();
     };
-    let rname = room_display_name(&room).await;
+    let rname = room_display_name(&room);
     // A room left here can look joined while it is not (see `super::left`).
     let state = if left.gone(&room) {
         RoomState::Left
@@ -1371,16 +1371,8 @@ pub(super) async fn room_own_display_name(
     Some(clean_name(member.display_name()).unwrap_or_else(|| own.localpart().to_owned()))
 }
 
-async fn room_display_name(room: &Room) -> String {
-    let raw = match room.cached_display_name() {
-        Some(name) => name.to_string(),
-        None => room
-            .display_name()
-            .await
-            .map(|name| name.to_string())
-            .unwrap_or_else(|_| room.room_id().to_string()),
-    };
-    let clean = sanitize_line(&raw);
+fn room_display_name(room: &Room) -> String {
+    let clean = sanitize_line(&super::room_display_name(room));
     if clean.is_empty() {
         room.room_id().to_string()
     } else {

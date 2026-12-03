@@ -82,8 +82,9 @@ pub struct Config {
     /// "unencrypted" (rooms without encryption only) or "all". The server fetches the
     /// link, so it learns what is linked.
     pub link_previews: LinkPreviews,
-    /// What Enter does on a phone's own keyboard in the browser's message box: "newline"
-    /// (the default) or "send". The terminal app reads and ignores it.
+    /// What Enter on a phone's own keyboard, and the key bar's `↵`, do in the browser's
+    /// message box: "newline" (the default) or "send". The terminal app reads and ignores
+    /// it.
     pub phone_enter: PhoneEnter,
     /// Font size in pixels in the browser (10 to 24, default 15). The terminal app reads
     /// and ignores it.
@@ -283,9 +284,9 @@ impl LinkPreviews {
     }
 }
 
-/// What Enter does on a phone's own keyboard in the browser's message box (the setting
-/// "Enter on phones"). A hardware keyboard's Enter always sends, Shift-Enter always
-/// breaks the line.
+/// What Enter on a phone's own keyboard, and the key bar's `↵`, do in the browser's
+/// message box (the setting "Enter on phones"). A hardware keyboard's Enter always sends,
+/// Shift-Enter always breaks the line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PhoneEnter {

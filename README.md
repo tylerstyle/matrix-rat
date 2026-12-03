@@ -100,7 +100,7 @@ Ubuntu 22.04, Debian 12, Fedora 36 and later): releases from 0.7.0 on carry a
 [releases page](https://git.tergelius.de/tylerstyle/matrix-rat/releases).
 
 ```sh
-f=matrix-rat-1.4.1-x86_64-unknown-linux-gnu   # the archive you downloaded, without .tar.gz
+f=matrix-rat-1.4.2-x86_64-unknown-linux-gnu   # the archive you downloaded, without .tar.gz
 sha256sum -c $f.tar.gz.sha256                 # the file is the one that was built
 tar -xzf $f.tar.gz
 install -Dm755 $f/matrix-rat ~/.local/bin/matrix-rat
@@ -218,12 +218,14 @@ no analytics, and nothing loaded from another origin.
   languages) into the message box with mirrored native text selection and tap-to-caret
   placement; its Enter starts a new line, and the matching square `➤` Send block beside the
   box sends without closing the keyboard. Above the box, taller helper keys form the key
-  bar: `☰ · Esc Tab Ctrl Alt · ← ↑ ↓ → · Paste` (`☰` opens the command palette, from which
-  every action is reachable). `Ctrl` and `Alt` toggle for the next key on a short tap, lock
-  across keys on a long-press (≥ 450 ms, shown inverted and underlined), and release on a
-  tap; browser password and recovery popups also offer `"Paste text"`. **Settings → Enter
-  on phones** (`new line`, the default, or `send`) makes the keyboard's Return send the
-  message instead; then a line break is `Alt` on the key bar before Return, **Line break**
+  bar: `☰ · Esc Tab Ctrl Alt · ↵ ← ↑ ↓ → · Paste` (`☰` opens the command palette, from which
+  every action is reachable; `↵` is Enter, so what the arrows reach opens or toggles with
+  the keyboard closed, and in the message box it starts a new line, as the keyboard's Enter
+  does). `Ctrl` and `Alt` toggle for the next key on a short tap, lock across keys on a
+  long-press (≥ 450 ms, shown inverted and underlined), and release on a tap; browser
+  password and recovery popups also offer `"Paste text"`. **Settings → Enter on phones**
+  (`new line`, the default, or `send`) makes the keyboard's Return and `↵` send the message
+  instead; then a line break is `Alt` on the key bar before Return or `↵`, **Line break**
   in the command palette (`☰`), or **Line break** in the message box's menu. It changes
   nothing for a hardware keyboard, and the terminal app has no such setting. Swipe inertia
   glides timeline/list scrolls, and two-finger pinch resizes the text (`10`–`24` px, synced

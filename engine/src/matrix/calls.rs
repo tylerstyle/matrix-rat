@@ -268,14 +268,7 @@ impl Calls {
                     }
 
                     let room_id = room.room_id().to_string();
-                    let room_name = match room.cached_display_name() {
-                        Some(name) => name.to_string(),
-                        None => room
-                            .display_name()
-                            .await
-                            .map(|name| name.to_string())
-                            .unwrap_or_else(|_| room_id.clone()),
-                    };
+                    let room_name = super::room_display_name(&room);
                     let caller = super::search::member_name(&room, &orig.sender).await;
 
                     match action {

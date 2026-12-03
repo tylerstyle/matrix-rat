@@ -30,7 +30,7 @@ expression: wrap_view
 "╰ carol is typing… ───────────────────────╯"
 "                                           "
 "                                           "
-" ☰  Esc Tab Ctrl Alt  ←   ↑   ↓   →    Pst" Hidden by multi-width symbols: [(2, " ")]
+"☰ Esc Tab Ctrl Alt  ↵   ←   ↑   ↓   →  Pst" Hidden by multi-width symbols: [(1, " ")]
 "                                           "
 "                                           "
 "╭ 3 Message ───────────────────────╮       "

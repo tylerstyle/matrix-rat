@@ -522,7 +522,7 @@ class Page {
     return this.eval(`(() => {
       const g = ${GRID};
       const hasHtml = document.getElementById('keybar') !== null;
-      const empty = (rowsLen = 0) => ({ hasHtml, visible: false, row: -1, topRow: -1, botRow: -1, heightRows: 0, heightPx: 0, rows: rowsLen, composerRow: -1, aboveComposer: false, aboveStatus: false, topMarginRow: -1, botMarginRow: -1, topMarginBlank: false, botMarginBlank: false, topMarginPt: null, botMarginPt: null, keys: {}, cols: {}, esc: null, ctrl: null, alt: null, paste: null, submit: null, palEscGap: -1, pasteGap: -1, arrowWidths: [], arrowGaps: [], paletteWidth: 0, paletteLabel: '', line: '' });
+      const empty = (rowsLen = 0) => ({ hasHtml, visible: false, row: -1, topRow: -1, botRow: -1, heightRows: 0, heightPx: 0, rows: rowsLen, composerRow: -1, aboveComposer: false, aboveStatus: false, topMarginRow: -1, botMarginRow: -1, topMarginBlank: false, botMarginBlank: false, topMarginPt: null, botMarginPt: null, keys: {}, cols: {}, esc: null, ctrl: null, alt: null, paste: null, submit: null, palEscGap: -1, pasteGap: -1, arrowWidths: [], arrowGaps: [], enterWidth: 0, ctrlLabel: '', paletteWidth: 0, paletteLabel: '', line: '' });
       if (!g) return empty(0);
       const rows = [...g.children];
       const rowText = (r) => [...rows[r].children].map(s => s.textContent || ' ').join('');
@@ -560,17 +560,23 @@ class Page {
       const head = escIdx >= 0 ? line.slice(0, escIdx) : line;
       const palTok = head.includes('☰') ? ['☰', 2] : ['≡', 1];
       const palGlyphIdx = head.indexOf(palTok[0]);
+      // Ctrl is "Ctl" on narrow bars; ↵ (Enter) sits between Alt and ←.
       const tokens = [
-        ['esc', 'Esc', 3], ['tab', 'Tab', 3], ['ctrl', 'Ctrl', 4], ['alt', 'Alt', 3],
-        ['left', '←', 1], ['up', '↑', 1], ['down', '↓', 1], ['right', '→', 1],
+        ['esc', ['Esc']], ['tab', ['Tab']], ['ctrl', ['Ctrl', 'Ctl']], ['alt', ['Alt']],
+        ['enter', ['↵']], ['left', ['←']], ['up', ['↑']], ['down', ['↓']], ['right', ['→']],
       ];
       let pos = Math.max(0, escIdx);
-      for (const [id, tok, len] of tokens) {
-        const idx = line.indexOf(tok, pos);
-        if (idx >= 0) {
-          cols[id] = idx;
-          keys[id] = centerOf(idx, len);
-          pos = idx + len;
+      let ctrlLabel = '';
+      for (const [id, alts] of tokens) {
+        for (const tok of alts) {
+          const idx = line.indexOf(tok, pos);
+          if (idx >= 0) {
+            cols[id] = idx;
+            keys[id] = centerOf(idx, tok.length);
+            pos = idx + tok.length;
+            if (id === 'ctrl') ctrlLabel = tok;
+            break;
+          }
         }
       }
       const escStyle = cols.esc !== undefined ? styleAt(cols.esc) : null;
@@ -675,6 +681,8 @@ class Page {
         pasteGap,
         arrowWidths: arrowChips.map((c) => c?.width ?? 0),
         arrowGaps,
+        enterWidth: tileSpan(cols.enter)?.width ?? 0,
+        ctrlLabel,
         paletteWidth: palChip?.width ?? 0,
         paletteLabel: palTok[0],
         submit: null,
@@ -1941,8 +1949,8 @@ if (part("touch")) {
 
 if (part("keybar")) {
   // Forced grid key bar on a desktop-sized page (mr.keybar = "always"): test all bar
-  // actions, pointerdown preventDefault on #term, Ctrl/Alt latch & lock cycles, and
-  // greyed-out Submit when empty.
+  // actions, pointerdown preventDefault on #term, Ctrl/Alt latch & lock cycles, no Submit
+  // key, and the Send block muted when empty.
   const page = await Page.open("keybar", null, 900, 600);
   await page.navigate(pageUrl);
   await page.eval("localStorage.setItem('mr.keybar', 'always')");
@@ -1951,7 +1959,7 @@ if (part("keybar")) {
   const g = await page.waitGeometry((x) => x.rows > 0 && fits(x));
   const kb = await page.keybarState();
   const sb = await page.sendBlockState();
-  const hasAll = ["esc", "tab", "ctrl", "alt", "left", "up", "down", "right", "palette", "paste"]
+  const hasAll = ["esc", "tab", "ctrl", "alt", "enter", "left", "up", "down", "right", "palette", "paste"]
     .every((k) => Array.isArray(kb.keys[k]));
   ok("grid key bar (mr.keybar=always): no HTML #keybar, 3-row keys (☰ far left .. Paste far right) + inert margins, 6x3 Send block muted when empty",
     !kb.hasHtml && kb.visible && kb.aboveComposer && hasAll && kb.submit === null &&
@@ -2208,21 +2216,21 @@ if (part("viewport")) {
     Math.abs(cdpShrunk.term.bottom - 460) < 1.5 && cdpErr < 1.5,
     `${sizeNote(full)} -> ${sizeNote(cdpShrunk)}, overlayErr=${cdpErr.toFixed(2)}px`);
 
-  // Narrow phone (360x640, ~39 cols): ☰ on left, arrows 3x3, Pst flush right, 6x3 Send block.
+  // Narrow phone (360x640, ~39 cols): ☰ on left, ↵ and the arrows 2x3, Pst flush right, 6x3 Send block.
   await page.size(360, 640, true);
   const narrowG = await page.waitGeometry((x) => x.columns <= 40 && x.columns >= 36 && fits(x));
   await sleep(80);
   const narrowKb = await page.keybarState();
   const narrowSb = await page.sendBlockState();
-  const narrowAll = ["palette", "esc", "tab", "ctrl", "alt", "left", "up", "down", "right", "paste"]
+  const narrowAll = ["palette", "esc", "tab", "ctrl", "alt", "enter", "left", "up", "down", "right", "paste"]
     .every((k) => Array.isArray(narrowKb.keys[k]));
-  ok("narrow phone (36-40 cols) keeps all 10 3-row keys (☰ left .. Pst right) with spaced arrows and 6x3 Send block beside 3 Message",
+  ok("narrow phone (36-40 cols) keeps all 11 3-row keys (☰ left .. ↵ ← ↑ ↓ → .. Pst right) with spaced tiles and 6x3 Send block beside 3 Message",
     narrowG.columns >= 36 && narrowG.columns <= 40 && narrowKb.visible && narrowKb.aboveComposer &&
     narrowKb.heightRows === 3 && narrowKb.topMarginBlank && narrowKb.botMarginBlank &&
     narrowAll && (narrowKb.paste?.label === "Pst" || narrowKb.paste?.label === "Paste") &&
     narrowKb.cols.palette < narrowKb.cols.esc && narrowKb.cols.right < narrowKb.cols.paste &&
     narrowKb.arrowWidths.every((w) => w >= 2) && narrowKb.arrowGaps.every((g) => g >= 1) &&
-    narrowKb.submit === null &&
+    narrowKb.enterWidth === narrowKb.arrowWidths[0] && narrowKb.submit === null &&
     narrowSb.visible && narrowSb.widthCells === 6 && narrowSb.heightRows === 3,
     `${sizeNote(narrowG)}, line=${JSON.stringify(narrowKb.line)}, arrows=${JSON.stringify(narrowKb.arrowWidths)}/${JSON.stringify(narrowKb.arrowGaps)}, sendBlock=${narrowSb.widthCells}x${narrowSb.heightRows}`);
 }
@@ -3709,7 +3717,7 @@ if (part("kb")) {
   await clearField();
 
   // Step text size to 23px via F2 Settings ("Text size") -> check Fix 4 (27-col keybar keeps
-  // ☰ Esc Ctrl Alt ← ↑ ↓ → Pst) AND Fix 1 at 23px (wrapped multi-line tap accuracy).
+  // ≡ Esc Ctl Alt ↵ ← ↑ ↓ → Pst) AND Fix 1 at 23px (wrapped multi-line tap accuracy).
   const stepTextSize = async (steps) => {
     await kb.key("F2", "F2", 113);
     await kb.waitText("Text size", 5000);
@@ -3731,13 +3739,13 @@ if (part("kb")) {
   const g23 = await kb.waitGeometry((x) => x.columns >= 25 && x.columns <= 29 && fits(x));
   await sleep(100);
   const kb23 = await kb.keybarState();
-  const kb23Keys = ["palette", "esc", "ctrl", "alt", "left", "up", "down", "right", "paste"];
+  const kb23Keys = ["palette", "esc", "ctrl", "alt", "enter", "left", "up", "down", "right", "paste"];
   const kb23All = kb23Keys.every((k) => Array.isArray(kb23.keys[k]));
   const kb23RightHittable = kb23.keys.right ? await kb.eval(`(() => {
     const el = document.elementFromPoint(${kb23.keys.right[0]}, ${kb23.keys.right[1]});
     return !!el && document.getElementById('term')?.contains(el) === true;
   })()`) : false;
-  ok("OnePlus Fix 4 (384px at 23px, ~27 cols): key bar drops Tab first and keeps ☰ Esc Ctrl Alt ← ↑ ↓ → Pst visible & hittable",
+  ok("OnePlus Fix 4 (384px at 23px, ~27 cols): key bar drops Tab first and keeps ≡ Esc Ctl Alt ↵ ← ↑ ↓ → Pst visible & hittable",
     g23.columns >= 25 && g23.columns <= 29 && kb23.visible && kb23All &&
     kb23.cols.tab === undefined && kb23.paste?.label === "Pst" && kb23RightHittable,
     `${sizeNote(g23)}, cols=${JSON.stringify(kb23.cols)}, line=${JSON.stringify(kb23.line)}`);
@@ -3872,6 +3880,146 @@ if (part("kb")) {
     toastBack && backField.ta?.enterHint === "enter" && backPrevented === false,
     `hint=${backField.ta?.enterHint}, beforeinput=${backPrevented}`);
   await kb.close();
+
+  // 1.4.2 (the user's idea): ↵ (Enter) on the key bar, between Alt and ←. With the keyboard
+  // closed, the bar's ↓ reaches a Settings entry and ↵ changes it as Enter does, and the
+  // keyboard stays closed; in the message box ↵ does what the phone keyboard's Enter does
+  // (Settings → Enter on phones: a line break by default, or send), and Alt then ↵ is a
+  // line break either way.
+  const ek = await Page.open("enter-key-phone", null, 390, 844);
+  await ek.cmd("Emulation.setTouchEmulationEnabled", { enabled: true, configuration: "mobile", maxTouchPoints: 2 });
+  await ek.size(390, 844, true);
+  await ek.navigate(demoUrl);
+  await ek.waitFor((t) => t.includes("📎") || t.includes("Rooms"), "demo drawn on the Enter key phone");
+  const ekG = await ek.waitGeometry((x) => x.rows > 25 && fits(x));
+  await sleep(100);
+  const ekKb = await ek.keybarState();
+  const ekAll = ["palette", "esc", "tab", "ctrl", "alt", "enter", "left", "up", "down", "right", "paste"]
+    .every((k) => Array.isArray(ekKb.keys[k]));
+  ok("Enter key (1.4.2): ↵ sits between Alt and ← as a tile as wide as the arrows, every key kept",
+    ekKb.visible && ekAll && ekKb.cols.alt < ekKb.cols.enter && ekKb.cols.enter < ekKb.cols.left &&
+    ekKb.enterWidth >= 3 && ekKb.enterWidth === ekKb.arrowWidths[0],
+    `${sizeNote(ekG)}, line=${JSON.stringify(ekKb.line)}, enter=${ekKb.enterWidth}, arrows=${JSON.stringify(ekKb.arrowWidths)}`);
+
+  const rowOf = async (label) => (await ek.text()).split("\n").find((l) => l.includes(label)) ?? "";
+  const noKeyboard = (f) => f.activeId !== "field-text" && f.activeId !== "field-secret";
+  await ek.key("F2", "F2", 113);
+  await ek.waitText("Text size", 5000);
+  let reached = false;
+  for (let i = 0; i < 40 && !reached; i++) {
+    await ek.pressBar("down", 90);
+    await sleep(60);
+    reached = (await ek.text()).includes("› Enter on phones");
+  }
+  const ekBefore = await rowOf("Enter on phones");
+  const ekFieldBefore = await ek.fieldState();
+  await ek.pressBar("enter", 91);
+  await sleep(150);
+  const ekAfter = await rowOf("Enter on phones");
+  const ekFieldAfter = await ek.fieldState();
+  await ek.pressBar("enter", 92);
+  await sleep(150);
+  const ekBack = await rowOf("Enter on phones");
+  const ekStillOpen = (await ek.text()).includes("Text size");
+  ok("Enter key (1.4.2): with the keyboard closed, the bar's ↓ reaches Settings → Enter on phones and ↵ changes it (and back), the keyboard stays closed",
+    reached && ekBefore.includes("new line") && ekAfter.includes("send") && !ekAfter.includes("new line") &&
+    ekBack.includes("new line") && ekStillOpen && noKeyboard(ekFieldBefore) && noKeyboard(ekFieldAfter) &&
+    noKeyboard(await ek.fieldState()),
+    `reached=${reached}, before=${JSON.stringify(ekBefore.trim())}, after=${JSON.stringify(ekAfter.trim())}, back=${JSON.stringify(ekBack.trim())}, active=${ekFieldAfter.activeId || "-"}`);
+  await ek.pressBar("esc", 93);
+  await ek.waitGone("Text size", 5000);
+
+  // In the message box ↵ does what the phone keyboard's Enter does. By default (new line):
+  // a line break at the caret, nothing sent, the keyboard stays open; Alt then ↵ too.
+  const ekValue = async (want, ms = 3000) => {
+    const end = Date.now() + ms;
+    let f = await ek.fieldState();
+    while (f.ta?.value !== want && Date.now() < end) {
+      await sleep(50);
+      f = await ek.fieldState();
+    }
+    return f;
+  };
+  const ekCaret = () => ek.eval("document.getElementById('field-text')?.selectionStart ?? -1");
+  // The grid (and with it the key bar's Alt) is drawn a frame after the box shows the text.
+  const ekAltOff = async (ms = 3000) => {
+    const end = Date.now() + ms;
+    let kb = await ek.keybarState();
+    while (kb.alt?.state !== "off" && Date.now() < end) {
+      await sleep(50);
+      kb = await ek.keybarState();
+    }
+    return kb;
+  };
+  const ekInTimeline = async (needle) => (await ek.text()).split("3 Message")[0].includes(needle);
+  const ekTitle = await ek.find("3 Message");
+  if (!ekTitle) throw new Error("no message box to tap");
+  await ek.tap(ekG.term.left + ekG.columns * 0.5 * ekG.cellW, ekTitle[1] + ekG.cellH, 94);
+  await sleep(120);
+  await ek.cmd("Input.insertText", { text: "ek-nl-1" });
+  await ek.waitText("ek-nl-1", 5000);
+  await ek.pressBar("enter", 95);
+  const ekBreak = await ekValue("ek-nl-1\n");
+  const ekBreakCaret = await ekCaret();
+  await ek.cmd("Input.insertText", { text: "ek-nl-2" });
+  await ek.waitText("ek-nl-2", 5000);
+  const ekTyped = await ekValue("ek-nl-1\nek-nl-2");
+  await ek.pressBar("alt", 96);
+  await sleep(80);
+  await ek.pressBar("enter", 97);
+  const ekAltBreak = await ekValue("ek-nl-1\nek-nl-2\n");
+  const ekAltSpent = await ekAltOff();
+  await ek.cmd("Input.insertText", { text: "ek-nl-3" });
+  await ek.waitText("ek-nl-3", 5000);
+  const ekThree = await ekValue("ek-nl-1\nek-nl-2\nek-nl-3");
+  const ekNotSent = !(await ekInTimeline("ek-nl-1"));
+  ok("Enter key (1.4.2): in the message box the bar's ↵ is a line break at the caret, as the phone keyboard's Enter (Enter on phones: new line), nothing sent, the keyboard stays open; Alt then ↵ too",
+    ekBreak.ta?.value === "ek-nl-1\n" && ekBreakCaret === 8 && ekBreak.activeId === "field-text" &&
+    ekTyped.ta?.value === "ek-nl-1\nek-nl-2" && ekAltBreak.ta?.value === "ek-nl-1\nek-nl-2\n" &&
+    ekAltSpent.alt?.state === "off" && ekThree.ta?.value === "ek-nl-1\nek-nl-2\nek-nl-3" &&
+    ekThree.activeId === "field-text" && ekNotSent,
+    `break=${JSON.stringify(ekBreak.ta?.value)}@${ekBreakCaret}/${ekBreak.activeId}, typed=${JSON.stringify(ekTyped.ta?.value)}, alt=${JSON.stringify(ekAltBreak.ta?.value)}/${ekAltSpent.alt?.state}, three=${JSON.stringify(ekThree.ta?.value)}/${ekThree.activeId}, notSent=${ekNotSent}`);
+
+  // Settings → Enter on phones: send, with the bar's ↓ and ↵ as above. Then ↵ sends from the
+  // message box and keeps the keyboard, and Alt then ↵ is still a line break, nothing sent.
+  await ek.key("F2", "F2", 113);
+  await ek.waitText("Text size", 5000);
+  let ekToSend = (await ek.text()).includes("› Enter on phones");
+  for (let i = 0; i < 40 && !ekToSend; i++) {
+    await ek.pressBar("down", 98);
+    await sleep(60);
+    ekToSend = (await ek.text()).includes("› Enter on phones");
+  }
+  await ek.pressBar("enter", 99);
+  await sleep(150);
+  const ekSendRow = await rowOf("Enter on phones");
+  await ek.pressBar("esc", 100);
+  await ek.waitGone("Text size", 5000);
+  // A tap past the end of the draft's last line opens the keyboard with the caret at its end.
+  const ekLast = await ek.find("ek-nl-3");
+  if (!ekLast) throw new Error("the draft is not in the message box");
+  await ek.tap(ekG.term.left + ekG.columns * 0.5 * ekG.cellW, ekLast[1], 101);
+  await sleep(120);
+  const ekReopened = await ek.fieldState();
+  await ek.pressBar("alt", 102);
+  await sleep(80);
+  await ek.pressBar("enter", 103);
+  const ekSendAlt = await ekValue("ek-nl-1\nek-nl-2\nek-nl-3\n");
+  await ek.cmd("Input.insertText", { text: "ek-s-4" });
+  await ek.waitText("ek-s-4", 5000);
+  const ekFour = await ekValue("ek-nl-1\nek-nl-2\nek-nl-3\nek-s-4");
+  const ekFourNotSent = !(await ekInTimeline("ek-nl-1"));
+  await ek.pressBar("enter", 104);
+  const ekSent = await ek.waitFor((t) => t.split("3 Message")[0].includes("ek-s-4"), "message sent by the bar's ↵ (Enter on phones: send)", 5000);
+  const ekAfterSend = await ekValue("");
+  ok("Enter key (1.4.2): with Enter on phones: send, the bar's ↵ sends from the message box and keeps the keyboard; Alt then ↵ is still a line break, nothing sent",
+    ekToSend && ekSendRow.includes("send") && !ekSendRow.includes("new line") &&
+    ekReopened.activeId === "field-text" && ekSendAlt.ta?.value === "ek-nl-1\nek-nl-2\nek-nl-3\n" &&
+    ekFour.ta?.value === "ek-nl-1\nek-nl-2\nek-nl-3\nek-s-4" && ekFourNotSent &&
+    ekSent && ekAfterSend.ta?.value === "" && ekAfterSend.activeId === "field-text",
+    `reached=${ekToSend}, row=${JSON.stringify(ekSendRow.trim())}, reopened=${ekReopened.activeId || "-"}, alt=${JSON.stringify(ekSendAlt.ta?.value)}, four=${JSON.stringify(ekFour.ta?.value)}, notSent=${ekFourNotSent}, sent=${ekSent}, after=${JSON.stringify(ekAfterSend.ta?.value)}/${ekAfterSend.activeId}`);
+  // The page had a browser context of its own and closes now: no later check reads "send".
+  await ek.close();
 }
 
 // --- 2f. The doctor's caches (docs/WEB-PHASE-3.md, B4) ---------------------------------
@@ -5991,7 +6139,20 @@ if (sessionUrl && part("session")) {
         await page.cmd("Page.removeScriptToEvaluateOnNewDocument", { identifier: fallbackScript2.identifier });
       }
     } finally {
-      for (const roomId of [awayId, secondId]) {
+      // Switch away from Notice Away and leave the unopened secondId before awayId: leaving
+      // the open room first makes the app auto-open secondId just as the harness leaves and
+      // forgets it out-of-band, which can race secondId's initial `/messages` (403 on Tuwunel).
+      try {
+        await page.key("k", "KeyK", 75, 2);
+        await page.type("test lounge");
+        if (await page.waitText("Test Lounge", 5000)) {
+          await page.key("Enter", "Enter", 13);
+        }
+        await page.waitFor((t) => (t.split("\n")[0] ?? "").includes("Test Lounge"), "Test Lounge before leaving notice rooms", 5000);
+        await page.key("k", "KeyK", 75, 2);
+        await page.key("Escape", "Escape", 27);
+      } catch {}
+      for (const roomId of [secondId, awayId]) {
         if (roomId && currentToken) {
           await hsCall("POST", `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/leave`, currentToken, {}).catch(() => {});
           await hsCall("POST", `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/forget`, currentToken, {}).catch(() => {});
@@ -6042,6 +6203,8 @@ if (sessionUrl && part("session")) {
 
     let bobToken = "";
     const barRooms = [];
+    let jumpedFirst = false;
+    let jumpedSecond = false;
     try {
       // Ensure Test Lounge is open so created rooms stay unread in background.
       await page.key("k", "KeyK", 75, 2);
@@ -6108,7 +6271,7 @@ if (sessionUrl && part("session")) {
       const phoneBot = ((await page.text()).split("\n").at(-1) ?? "");
       const pt2 = await page.findInRow("@2", -1);
       if (pt2) await page.tap(pt2[0], pt2[1], 91);
-      const jumpedFirst = await page.waitFor((t) => {
+      jumpedFirst = await page.waitFor((t) => {
         const lines = t.split("\n");
         const hdr = lines.slice(0, 2).join("\n");
         const bot = lines[lines.length - 1] ?? "";
@@ -6117,7 +6280,7 @@ if (sessionUrl && part("session")) {
       const firstHeader = (await page.text()).split("\n").slice(0, 2).join("\n");
       const pt1 = await page.findInRow("@1", -1);
       if (pt1) await page.tap(pt1[0], pt1[1], 92);
-      const jumpedSecond = await page.waitFor((t) => {
+      jumpedSecond = await page.waitFor((t) => {
         const hdr = t.split("\n").slice(0, 2).join("\n");
         const other = firstHeader.includes("Mention Bar One") ? "Mention Bar Two" : "Mention Bar One";
         return hdr.includes(other);
@@ -6126,9 +6289,44 @@ if (sessionUrl && part("session")) {
         monSawTwo && phoneSawTwo && jumpedFirst && jumpedSecond,
         `mon=${monSawTwo}, phone=${phoneSawTwo}, bot=${JSON.stringify(phoneBot)}, first=${jumpedFirst}, second=${jumpedSecond}`);
     } finally {
+      // Wait for the browser's mark-read sequence (m.read -> m.fully_read) on the rooms we
+      // just jumped into to finish before leaving them out-of-band via currentToken;
+      // otherwise `/leave` lands on the homeserver while `m.fully_read` is still in flight
+      // and the server answers `403 Forbidden` before `/sync` tells the app we left.
+      const expectedFullyRead = (jumpedFirst ? 1 : 0) + (jumpedSecond ? 1 : 0);
+      if (barRooms.length > 0 && expectedFullyRead > 0) {
+        const hasReceiptResp = (rid, kind) =>
+          responses.some((r) => {
+            if (r.session !== page.sessionId || !r.path.includes(`/receipt/${kind}/`)) return false;
+            let decoded = r.path;
+            try {
+              decoded = decodeURIComponent(r.path);
+            } catch {}
+            return decoded.includes(`/rooms/${rid}/receipt/${kind}/`);
+          });
+        const receiptDeadline = Date.now() + 10000;
+        while (Date.now() < receiptDeadline) {
+          const done = barRooms.filter((rid) => hasReceiptResp(rid, "m.fully_read")).length;
+          if (done >= expectedFullyRead) break;
+          await sleep(50);
+        }
+      }
       await page.cmd("Emulation.setTouchEmulationEnabled", { enabled: false }).catch(() => {});
       await page.size(1280, 800, false).catch(() => {});
       await page.waitGeometry((x) => x.columns >= 100).catch(() => {});
+      // Switch back to Test Lounge before leaving barRooms out-of-band: leaving the currently
+      // open room in barRooms makes the app auto-open the other barRooms room right as the loop
+      // leaves and forgets it, racing its initial `/messages` (403 on Tuwunel).
+      try {
+        await page.key("k", "KeyK", 75, 2);
+        await page.type("test lounge");
+        if (await page.waitText("Test Lounge", 5000)) {
+          await page.key("Enter", "Enter", 13);
+        }
+        await page.waitFor((t) => (t.split("\n")[0] ?? "").includes("Test Lounge"), "Test Lounge before leaving barRooms", 5000);
+        await page.key("k", "KeyK", 75, 2);
+        await page.key("Escape", "Escape", 27);
+      } catch {}
       for (const rid of barRooms) {
         if (currentToken) {
           await hsCall("POST", `/_matrix/client/v3/rooms/${encodeURIComponent(rid)}/leave`, currentToken, {}).catch(() => {});
@@ -6747,65 +6945,211 @@ if (sessionUrl && part("session")) {
     // 3. Sync nudge on return from background (visibilitychange visible, online, pageshow non-persisted):
     //    leaves a healthy running sync (< 10 s since last response) alone, restarts a stale sync
     //    (>= 10 s without a response), and rate-limits bursts.
+    //    One SyncService stop+start keeps `pos` on both sliding-sync connections and puts
+    //    RoomListService (`conn_id: "room-list"`) through Terminated -> Recovering (timeout=0,
+    //    Selective 0..=19) -> Running (timeout=0 Growing(100) batch(es), then steady timeout=30000),
+    //    while EncryptionSyncService (`conn_id: "encryption"`, no lists) always uses timeout=30000.
+    //    Steady-state server replies only trigger timeout=30000 follow-ups, so counting room-list
+    //    recovery starts and in-flight AbortErrors distinguishes 0 / 1 / 2+ restarts regardless of
+    //    how quickly the homeserver answers long-polls.
+    const summarizeSyncPhase = (log, phase) => {
+      const started = log.filter((e) => e.phase === phase);
+      const abortedInPhase = log.filter((e) => e.abortedInPhase === phase).length;
+      const selfAborted = started.filter((e) => e.aborted && e.abortedInPhase === phase).length;
+      const timeout0 = started.filter((e) => e.timeout0).length;
+      const longPoll = started.filter((e) => !e.timeout0).length;
+      const roomList = started.filter((e) => e.connId === "room-list" || e.timeout0);
+      let recoveryStarts = 0;
+      let inRecovery = false;
+      let recoverySteps = 0;
+      let prevEnd = null;
+      for (const e of roomList) {
+        if (e.timeout0) {
+          const curEnd = Array.isArray(e.ranges) && Array.isArray(e.ranges[0])
+            ? Number(e.ranges[0][1])
+            : null;
+          // Within one recovery: step 1 is Selective [0,19], step 2 is Growing(100) batch 1,
+          // and any step 3+ only occurs if N > 100 rooms (previous end >= 99, strictly growing).
+          const isGrowingContinuation = inRecovery && (
+            recoverySteps < 2
+            || (prevEnd !== null && prevEnd >= 99 && curEnd !== null && curEnd > prevEnd)
+          );
+          if (!isGrowingContinuation) {
+            recoveryStarts += 1;
+            inRecovery = true;
+            recoverySteps = 1;
+          } else {
+            recoverySteps += 1;
+          }
+          prevEnd = curEnd;
+          if (e.aborted && e.abortedInPhase === phase) {
+            inRecovery = false;
+            recoverySteps = 0;
+            prevEnd = null;
+          }
+        } else {
+          inRecovery = false;
+          recoverySteps = 0;
+          prevEnd = null;
+        }
+      }
+      const steadyRoomList = roomList.some((e) => !e.timeout0);
+      const encLongPolls = started.filter((e) => e.connId === "encryption" && !e.timeout0).length;
+      const allHavePos = started.every((e) => e.hasPos);
+      return {
+        total: started.length,
+        timeout0,
+        longPoll,
+        recoveryStarts,
+        abortedInPhase,
+        selfAborted,
+        steadyRoomList,
+        encLongPolls,
+        allHavePos,
+      };
+    };
+    const readSyncPhase = async (phase) => {
+      const log = await page.eval(`(async () => {
+        const s = window.__syncNudge;
+        if (s && s.pendingParses.length) await Promise.all(s.pendingParses.splice(0));
+        return s ? s.log : [];
+      })()`);
+      return summarizeSyncPhase(log, phase);
+    };
     await page.eval(`(() => {
-      window.__syncFetchCount = 0;
-      window.__syncRespAt = Date.now();
+      const state = window.__syncNudge = {
+        phase: "init",
+        respAt: Date.now(),
+        log: [],
+        pendingParses: [],
+      };
       const origFetch = window.fetch.bind(window);
       window.__origSyncFetch = origFetch;
       window.fetch = function (input, init) {
         const url = typeof input === "string" ? input : (input && input.url) || "";
         if (url.includes("/_matrix/client/") && url.includes("/sync")) {
-          window.__syncFetchCount += 1;
+          const params = new URL(url, location.href).searchParams;
+          const timeout = params.get("timeout");
+          const entry = {
+            phase: state.phase,
+            timeout,
+            timeout0: timeout === "0",
+            hasPos: params.has("pos"),
+            connId: timeout === "0" ? "room-list" : null,
+            ranges: null,
+            aborted: false,
+            abortedInPhase: null,
+            ok: false,
+          };
+          state.log.push(entry);
+          const recordBody = (body) => {
+            if (!body || typeof body !== "object") return;
+            if (typeof body.conn_id === "string") entry.connId = body.conn_id;
+            const r = body.lists && body.lists.all_rooms && body.lists.all_rooms.ranges;
+            if (Array.isArray(r)) entry.ranges = r;
+          };
+          try {
+            if (typeof Request !== "undefined" && input instanceof Request) {
+              const p = input.clone().json().then(recordBody, () => {});
+              state.pendingParses.push(p);
+            } else if (init && typeof init.body === "string") {
+              recordBody(JSON.parse(init.body));
+            } else if (init && ArrayBuffer.isView(init.body)) {
+              recordBody(JSON.parse(new TextDecoder().decode(init.body)));
+            }
+          } catch {}
+          const sig = (input && input.signal) || (init && init.signal) || null;
           return origFetch(input, init).then((res) => {
-            if (res && res.ok) window.__syncRespAt = Date.now();
+            if (res && res.ok) {
+              entry.ok = true;
+              state.respAt = Date.now();
+            }
             return res;
+          }, (err) => {
+            if (err && err.name === "AbortError" && !(sig && sig.reason === "reqwest::errors::TimedOut")) {
+              entry.aborted = true;
+              entry.abortedInPhase = state.phase;
+            }
+            throw err;
           });
         }
         return origFetch(input, init);
       };
       return true;
     })()`);
-    await sleep(2200);
-    await page.eval(`window.__syncFetchCount = 0; true`);
-    await page.eval(`(() => {
-      Object.defineProperty(document, "hidden", { configurable: true, get: () => false });
-      document.dispatchEvent(new Event("visibilitychange"));
-      window.dispatchEvent(new Event("online"));
-      window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: false }));
-      return true;
-    })()`);
-    await sleep(400);
-    const freshCount = await page.eval("window.__syncFetchCount");
-    for (let i = 0; i < 30; i += 1) {
-      if ((await page.eval("Date.now() - window.__syncRespAt")) >= 11000) break;
-      await sleep(500);
+    let fresh, burst, cooldown, second;
+    try {
+      await sleep(2200);
+      await page.eval(`window.__syncNudge.phase = "fresh"; true`);
+      await page.eval(`(() => {
+        Object.defineProperty(document, "hidden", { configurable: true, get: () => false });
+        document.dispatchEvent(new Event("visibilitychange"));
+        window.dispatchEvent(new Event("online"));
+        window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: false }));
+        return true;
+      })()`);
+      await sleep(400);
+      fresh = await readSyncPhase("fresh");
+
+      await page.eval(`window.__syncNudge.phase = "wait1"; true`);
+      for (let i = 0; i < 50; i += 1) {
+        if ((await page.eval("Date.now() - window.__syncNudge.respAt")) >= 11000) break;
+        await sleep(500);
+      }
+
+      await page.eval(`window.__syncNudge.phase = "burst"; true`);
+      const burstAt = Date.now();
+      await page.eval(`(() => {
+        Object.defineProperty(document, "hidden", { configurable: true, get: () => false });
+        document.dispatchEvent(new Event("visibilitychange"));
+        window.dispatchEvent(new Event("online"));
+        return true;
+      })()`);
+      // Fire pageshow 80 ms later inside the same burst so a broken rate limit cannot hide a
+      // second restart behind same-tick IndexedDB cancellation before window.fetch runs.
+      await sleep(80);
+      await page.eval(`window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: false })); true`);
+      while (Date.now() - burstAt < 1100) {
+        const snap = await readSyncPhase("burst");
+        if (snap.steadyRoomList && snap.encLongPolls >= 1 && Date.now() - burstAt >= 400) break;
+        await sleep(50);
+      }
+      await sleep(300);
+      burst = await readSyncPhase("burst");
+
+      await page.eval(`window.__syncNudge.phase = "cooldown"; true`);
+      await page.eval(`window.dispatchEvent(new Event("online")); true`);
+      await sleep(300);
+      cooldown = await readSyncPhase("cooldown");
+
+      await page.eval(`window.__syncNudge.phase = "wait2"; true`);
+      for (let i = 0; i < 50; i += 1) {
+        if ((await page.eval("Date.now() - window.__syncNudge.respAt")) >= 11000) break;
+        await sleep(500);
+      }
+
+      await page.eval(`window.__syncNudge.phase = "second"; true`);
+      const secondAt = Date.now();
+      await page.eval(`window.dispatchEvent(new Event("online")); true`);
+      while (Date.now() - secondAt < 3000) {
+        const snap = await readSyncPhase("second");
+        if (snap.steadyRoomList && snap.encLongPolls >= 1 && Date.now() - secondAt >= 400) break;
+        await sleep(50);
+      }
+      second = await readSyncPhase("second");
+    } finally {
+      await page.eval(`if (window.__origSyncFetch) { window.fetch = window.__origSyncFetch; } true`).catch(() => {});
     }
-    await page.eval(`window.__syncFetchCount = 0; true`);
-    await page.eval(`(() => {
-      Object.defineProperty(document, "hidden", { configurable: true, get: () => false });
-      document.dispatchEvent(new Event("visibilitychange"));
-      window.dispatchEvent(new Event("online"));
-      window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: false }));
-      return true;
-    })()`);
-    await sleep(400);
-    const burstCount = await page.eval("window.__syncFetchCount");
-    await sleep(300);
-    await page.eval(`window.dispatchEvent(new Event("online"))`);
-    await sleep(300);
-    const cooldownCount = await page.eval("window.__syncFetchCount");
-    for (let i = 0; i < 30; i += 1) {
-      if ((await page.eval("Date.now() - window.__syncRespAt")) >= 11000) break;
-      await sleep(500);
-    }
-    const beforeSecond = await page.eval("window.__syncFetchCount");
-    await page.eval(`window.dispatchEvent(new Event("online"))`);
-    await sleep(400);
-    const afterSecond = await page.eval("window.__syncFetchCount");
-    await page.eval(`if (window.__origSyncFetch) { window.fetch = window.__origSyncFetch; } true`);
+    const fmtPhase = (s) => `rec=${s.recoveryStarts}/t0=${s.timeout0}/ab=${s.abortedInPhase}/selfAb=${s.selfAborted}/tot=${s.total}`;
     ok("sync nudge on visibilitychange/online/pageshow restarts stale sync without disturbing fresh sync",
-      freshCount === 0 && burstCount >= 1 && burstCount <= 4 && cooldownCount === burstCount && afterSecond > beforeSecond,
-      `fresh=${freshCount}, burst=${burstCount}, cooldown=${cooldownCount}, beforeSecond=${beforeSecond}, afterSecond=${afterSecond}`);
+      fresh.recoveryStarts === 0 && fresh.timeout0 === 0 && fresh.abortedInPhase === 0 &&
+      burst.recoveryStarts === 1 && burst.selfAborted === 0 && burst.abortedInPhase <= 2 &&
+      burst.steadyRoomList && burst.encLongPolls >= 1 && burst.allHavePos &&
+      cooldown.recoveryStarts === 0 && cooldown.timeout0 === 0 && cooldown.abortedInPhase === 0 &&
+      second.recoveryStarts === 1 && second.selfAborted === 0 &&
+      second.abortedInPhase >= 1 && second.abortedInPhase <= 2 &&
+      second.steadyRoomList && second.encLongPolls >= 1 && second.allHavePos,
+      `fresh(${fmtPhase(fresh)}), burst(${fmtPhase(burst)}, steady=${burst.steadyRoomList}, enc=${burst.encLongPolls}, pos=${burst.allHavePos}), cooldown(${fmtPhase(cooldown)}), second(${fmtPhase(second)}, steady=${second.steadyRoomList}, enc=${second.encLongPolls}, pos=${second.allHavePos})`);
 
     // Leave & forget Step 12 Check before logging out so the token is still valid, then
     // trigger an unread message in Test Lounge (so BadgeSync goes > 0) and cleanly log
@@ -8359,38 +8703,71 @@ if (sessionUrl && part("avatars")) {
     if (phoneChat?.ownPillCol >= 0 && phoneChat.ownPillCol < 25) {
       l4Width = Math.min(500, 390 + (26 - phoneChat.ownPillCol) * 10);
     }
-    await avPage.cmd("Emulation.setTouchEmulationEnabled", { enabled: false });
-    await avPage.cmd("Emulation.setDeviceMetricsOverride", { width: l4Width, height: 700, deviceScaleFactor: 2, mobile: false });
-    await sleep(250);
-    const l4PhoneChat = await readPhoneChat();
-    const l4CompPt = await avPage.find("3 Message");
-    if (l4CompPt) {
-      await avPage.click(l4CompPt[0], l4CompPt[1] + 18);
-      await sleep(100);
-    }
+    const setupL4Viewport = async (widthPx) => {
+      await avPage.cmd("Emulation.setTouchEmulationEnabled", { enabled: false });
+      await avPage.cmd("Emulation.setDeviceMetricsOverride", { width: widthPx, height: 700, deviceScaleFactor: 2, mobile: false });
+      await sleep(250);
+      const chat = await readPhoneChat();
+      const compPt = await avPage.find("3 Message");
+      if (compPt) {
+        await avPage.click(compPt[0], compPt[1] + 18);
+        await sleep(100);
+      }
+      return chat;
+    };
+    let l4PhoneChat = await setupL4Viewport(l4Width);
     let l4Check = null;
-    const basePad = l4PhoneChat?.ownPillCol >= 0 ? Math.max(0, l4PhoneChat.ownPillCol - 24) : 0;
-    const padCandidates = [...new Set([basePad, Math.max(0, basePad - 1), basePad + 1, Math.max(0, basePad - 2), basePad + 2])];
+    const makePadCandidates = (pillCol, popupW) => {
+      const base = pillCol >= 0 ? Math.max(0, pillCol - popupW) : 0;
+      return [...new Set([base, Math.max(0, base - 1), base + 1, Math.max(0, base - 2), base + 2])];
+    };
     const makeL4Prefix = (pad) => (pad <= 0 ? "" : "a".repeat(pad - 1) + " ");
-    for (let pi = 0; pi < padCandidates.length; pi++) {
-      if (pi > 0) {
+    const triedPads = new Set();
+    const padQueue = makePadCandidates(l4PhoneChat?.ownPillCol ?? -1, 24);
+    let resizedForWidePopup = false;
+    let l4Attempts = 0;
+    while (padQueue.length > 0 && l4Attempts < 12) {
+      const pad = padQueue.shift();
+      if (triedPads.has(pad)) continue;
+      triedPads.add(pad);
+      if (l4Attempts > 0) {
         await avPage.key("Escape", "Escape", 27);
         await sleep(80);
         await avPage.key("c", "KeyC", 67, 2);
         await sleep(80);
       }
+      l4Attempts++;
       await avPage.type("line one");
       await avPage.key("Enter", "Enter", 13, 8);
-      await avPage.type(`${makeL4Prefix(padCandidates[pi])}#g`);
+      await avPage.type(`${makeL4Prefix(pad)}#g`);
       await sleep(250);
       l4Check = await avPage.eval(`(() => {
         const box = document.getElementById('avatars');
         const grid = ${GRID};
         const rows = [...grid.children].map((pre, y) => ({ y, pre, text: pre.textContent || '' }));
-        const hasPopup = rows.some((r) => r.text.includes('Rooms') && (r.text.includes('╭') || r.text.includes('┌')));
+        const popupHdr = rows.find((r) => r.text.includes('Rooms') && (r.text.includes('╭') || r.text.includes('┌')));
+        const hasPopup = !!popupHdr;
+        let popupWidth = 0;
+        let popupLeft = -1;
+        if (popupHdr) {
+          const openCh = popupHdr.text.includes('╭') ? '╭' : '┌';
+          const closeCh = openCh === '╭' ? '╮' : '┐';
+          const l = popupHdr.text.indexOf(openCh);
+          const r = popupHdr.text.indexOf(closeCh, l + 1);
+          if (l >= 0 && r > l) {
+            popupLeft = l;
+            popupWidth = r - l + 1;
+          }
+        }
         const barRow = rows.find((r) => r.text.includes('‹ Rooms') || r.text.includes('☰ Rooms'));
         const barBottom = barRow ? barRow.pre.getBoundingClientRect().bottom : 0;
-        const canvasesBelowRoomsBar = [...box.children].filter((el) => el.getBoundingClientRect().top >= barBottom - 1.5).length;
+        // Count avatar canvases only (canvas.mr-avatar), not inline timeline pictures
+        // (canvas.mr-picture-inline also lives inside #avatars): on Tuwunel with a single
+        // #g room the 3-row completion popup occludes ownPill without reaching Avatar Room's
+        // photo.png above the composer.
+        const avatarEls = [...box.querySelectorAll('canvas.mr-avatar')];
+        const pictureCanvases = box.querySelectorAll('canvas.mr-picture').length;
+        const canvasesBelowRoomsBar = avatarEls.filter((el) => el.getBoundingClientRect().top >= barBottom - 1.5).length;
         // Locate the composer top border via the LAST row naming bob's actual display name.
         const bobLabel = ${JSON.stringify(bobDisplayName)};
         const pillRow = rows.findLast((r) => r.text.includes(bobLabel) && r.text.includes('╮'));
@@ -8424,9 +8801,45 @@ if (sessionUrl && part("avatars")) {
             }
           }
         }
-        return { hasPopup, canvasesBelowRoomsBar, totalCanvases: box.children.length, coveredByPopup, uncoveredCell, pillRowText: pillRow?.text ?? '' };
+        return {
+          hasPopup,
+          popupLeft,
+          popupWidth,
+          canvasesBelowRoomsBar,
+          totalAvatarCanvases: avatarEls.length,
+          pictureCanvases,
+          totalCanvases: box.children.length,
+          coveredByPopup,
+          uncoveredCell,
+          pillRowText: pillRow?.text ?? '',
+        };
       })()`);
       if (l4Check?.hasPopup && l4Check.coveredByPopup && l4Check.uncoveredCell) break;
+      // complete.rs sizes the #g completion popup dynamically up to 44 cols from matching room
+      // names/aliases. If the real rendered popup is wider than our initial 24-col guess, re-aim
+      // using its measured width (and widen the one-pane viewport up to 520 px / ~57 cols if
+      // needed so ownPill still has room to sit at the popup's right border).
+      if (l4Check?.hasPopup && l4Check.popupWidth > 0) {
+        if (!resizedForWidePopup && l4PhoneChat?.ownPillCol >= 0 && l4Check.popupWidth > l4PhoneChat.ownPillCol) {
+          resizedForWidePopup = true;
+          await avPage.key("Escape", "Escape", 27);
+          await sleep(80);
+          await avPage.key("c", "KeyC", 67, 2);
+          await sleep(80);
+          l4Width = 520;
+          l4PhoneChat = await setupL4Viewport(l4Width);
+          triedPads.clear();
+          padQueue.length = 0;
+          padQueue.push(...makePadCandidates(l4PhoneChat?.ownPillCol ?? -1, l4Check.popupWidth));
+          l4Attempts = 0;
+        } else if (l4Check.popupWidth !== 24) {
+          for (const nextPad of makePadCandidates(l4PhoneChat?.ownPillCol ?? -1, l4Check.popupWidth)) {
+            if (!triedPads.has(nextPad) && !padQueue.includes(nextPad)) {
+              padQueue.unshift(nextPad);
+            }
+          }
+        }
+      }
     }
     await avPage.screenshot("14-avatars-phone-l4.png");
     await avPage.key("Escape", "Escape", 27);

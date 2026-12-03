@@ -23,12 +23,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use matrix_rat_engine::engine::{
-    App, AudioEnd, ColorScheme, Config, InputEvent, Instant, KeyCode, KeyEvent, KeyModifiers,
-    MatrixEvent, MatrixHandle, MissedTickBehavior, MouseEvent, NothingHere, NotificationFailure,
+    App, AudioEnd, ColorScheme, Config, InputEvent, Instant, KeyEvent, KeyModifiers, MatrixEvent,
+    MatrixHandle, MissedTickBehavior, MouseEvent, NothingHere, NotificationFailure,
     NotificationPermission, OsRequest, PageColors, Paths, Picked, PictureKind, Platform,
-    PlayerEvent, PlayerUpdate, ReadyNotices, SecretStoreMode, ShellCommand, Storage,
-    StorageEstimate, TextKind, UpdateBanner, WorkerOptions, browser_login_offered, draw, interval,
-    sleep_until, spawn_with,
+    PlayerEvent, PlayerUpdate, ReadyNotices, SecretStoreMode, Storage, StorageEstimate, TextKind,
+    UpdateBanner, WorkerOptions, browser_login_offered, draw, interval, sleep_until, spawn_with,
 };
 use ratzilla::CellSized;
 use ratzilla::DomBackend;
@@ -1558,18 +1557,7 @@ impl Shell {
                     bitmaps.clear();
                 }
             }
-            if matches!(
-                work,
-                Work::Input(
-                    InputEvent::Shell(ShellCommand::Submit | ShellCommand::SendComposer)
-                        | InputEvent::Key(KeyEvent {
-                            code: KeyCode::Esc | KeyCode::Enter,
-                            ..
-                        })
-                        | InputEvent::Paste(_)
-                        | InputEvent::FocusLost
-                )
-            ) {
+            if matches!(&work, Work::Input(event) if field::cancels_composition(event)) {
                 self.cancel_composition_state();
             }
             let force_sync = !matches!(

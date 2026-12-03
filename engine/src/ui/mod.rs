@@ -2318,13 +2318,13 @@ mod tests {
         insta::assert_snapshot!("phone_keybar_rooms", render(&mut app, 40, 20));
 
         // Settings overlay (no text focus): key bar sits directly above the status line
-        // with the 9 fixed keys and no Submit button.
+        // with its 10 fixed keys and an inert Pst.
         app.perform(Action::OpenSettings);
         insta::assert_snapshot!("phone_keybar_settings", render(&mut app, 40, 20));
         app.modal = None;
 
-        // Narrow 36-col phone with long Submit labels ("Start chat", "Open profile",
-        // "Create local"): Submit shortens to its first word so no key is ever dropped (L2).
+        // Narrow 36-col phone with popups whose buttons have long labels ("Start chat",
+        // "Open profile", "Create local"): the key bar keeps every key (L2).
         let start_chat = NewPopup::new(NewStage::Direct);
         app.modal = Some(Modal::New(Box::new(start_chat)));
         insta::assert_snapshot!("phone_keybar_long_start_chat_36", render(&mut app, 36, 20));
@@ -3015,16 +3015,16 @@ mod tests {
         assert_eq!(help_app.hits.at(39, esc_r41.y + 1), Some(HitId::Overlay));
         click(&mut help_app, 39, esc_r41.y + 1);
         assert!(help_app.help_open);
-        // At 60 cols (one-pane, wider than the 54-col full bar), tapping empty space between →
+        // At 66 cols (one-pane, wider than the 60-col full bar), tapping empty space between →
         // and flush-right Paste must also be Overlay and never close Help.
         help_app.sidebar.hidden = true;
-        let _ = render(&mut help_app, 60, 23);
+        let _ = render(&mut help_app, 66, 23);
         let right_rect = help_app
             .hits
             .rect_of(HitId::KeyBar(BarKey::Right))
             .expect("right arrow key rect");
         let empty_x = right_rect.right() + 2;
-        assert!(empty_x < 54);
+        assert!(empty_x < 66 - 5, "left of Paste");
         assert_eq!(
             help_app.hits.at(empty_x, right_rect.y + 1),
             Some(HitId::Overlay),
@@ -3068,7 +3068,7 @@ mod tests {
         )));
         assert!(toast_app.modal.is_none());
 
-        // Item 8: Paste key on phone key bar at 41 cols ("Paste") and 36 cols ("⎘") for
+        // Item 8: Paste key on phone key bar at 41 and 36 cols ("Pst" at both) for
         // Recovery key (secret), plus clipboard read -> paste routing into all secret and
         // text targets and error toast on failed read.
         let make_recovery_app = || {
@@ -3080,18 +3080,18 @@ mod tests {
         };
         let mut rec_41 = make_recovery_app();
         let rec_41_view = render(&mut rec_41, 41, 23);
-        assert!(rec_41_view.contains("☰  Esc") && rec_41_view.contains("→  Pst"));
+        assert!(rec_41_view.contains("≡ Esc Tab Ctl Alt  ↵   ←") && rec_41_view.contains("→  Pst"));
         assert!(rec_41.hits.rect_of(HitId::KeyBar(BarKey::Paste)).is_some());
         insta::assert_snapshot!("phone_keybar_paste_recovery_41", rec_41_view);
 
         let mut rec_36 = make_recovery_app();
         let rec_36_view = render(&mut rec_36, 36, 23);
-        assert!(rec_36_view.contains("☰ Esc") && rec_36_view.contains("→  Pst"));
+        assert!(rec_36_view.contains("≡ Esc Tab Ctl Alt  ↵  ←") && rec_36_view.contains("→ Pst"));
         assert!(!rec_36_view.contains('⎘'));
         assert!(rec_36.hits.rect_of(HitId::KeyBar(BarKey::Paste)).is_some());
         insta::assert_snapshot!("phone_keybar_paste_recovery_36", rec_36_view);
 
-        // At 54 cols (one-pane), full "Paste" fits with 2-col gaps and 5-col arrows.
+        // At 54 cols (one-pane), full "Paste" fits with 4-col tiles.
         let mut rec_54 = make_recovery_app();
         rec_54.sidebar.hidden = true;
         let rec_54_view = render(&mut rec_54, 54, 23);
@@ -3272,7 +3272,7 @@ mod tests {
             insta::assert_snapshot!(format!("phone_send_block_multiline_41_{suffix}"), view);
 
             // 4. 41x23 with Command palette open: Send block dimmed with composer under
-            //    backdrop; key bar keeps Paste on the left and ☰ on the right (no Submit).
+            //    backdrop; key bar keeps the palette key (≡) on the left and Pst on the right.
             let mut pal = make_phone(theme_name);
             pal.composer.set_text("Hello there");
             pal.perform(Action::OpenPalette);
@@ -3295,14 +3295,14 @@ mod tests {
                 render(&mut pal, 41, 23)
             );
 
-            // 5. 36x23: 6-col Send block, narrow "☰" on left and "Pst" on right of key bar.
+            // 5. 36x23: 6-col Send block, every key with "≡", "Ctl" and 2-cell tiles.
             let mut w36 = make_phone(theme_name);
             w36.composer.set_text("Hello");
             let view36 = render(&mut w36, 36, 23);
             let send36 = w36.hits.rect_of(HitId::ComposerSend).unwrap();
             assert_eq!(send36.width, 6);
             assert_eq!(send36.height, 3);
-            assert!(view36.contains("☰ Esc") && view36.contains("→  Pst"));
+            assert!(view36.contains("≡ Esc Tab Ctl Alt  ↵  ←  ↑  ↓  → Pst"));
             assert!(w36.hits.rect_of(HitId::KeyBar(BarKey::Paste)).is_some());
             insta::assert_snapshot!(format!("phone_send_block_36_{suffix}"), view36);
         }
@@ -3604,9 +3604,9 @@ mod tests {
         let comp60_view = render(&mut comp60, 60, 23);
         insta::assert_snapshot!("phone_keybar_v2_composer_60", comp60_view);
 
-        // Hit tests at 54, 48, 41, and 36 cols: order ☰ < Esc < Tab < Ctrl < Alt < ← < ↑ < ↓ < → < Paste,
-        // every arrow's area and gap splits (no dead zone, no overlap), 3-row hit height, and
-        // Right vs Paste / Esc tap isolation.
+        // Hit tests at 54, 48, 41, and 36 cols: order ☰ < Esc < Tab < Ctrl < Alt < ↵ < ← < ↑ < ↓ <
+        // → < Paste, every tile's area and gap splits (no dead zone, no overlap), 3-row hit
+        // height, and Right vs Paste / Esc tap isolation.
         for width in [54u16, 48, 41, 36] {
             let mut app = make_phone();
             app.sidebar.hidden = true;
@@ -3618,6 +3618,7 @@ mod tests {
                 BarKey::Tab,
                 BarKey::Ctrl,
                 BarKey::Alt,
+                BarKey::Enter,
                 BarKey::Left,
                 BarKey::Up,
                 BarKey::Down,
@@ -3639,12 +3640,12 @@ mod tests {
                     pair[1]
                 );
             }
-            // No dead zone across the arrows (Left -> Up -> Down -> Right).
-            for pair in rects[5..=8].windows(2) {
+            // No dead zone across the tiles (Enter -> Left -> Up -> Down -> Right).
+            for pair in rects[5..=9].windows(2) {
                 assert_eq!(
                     pair[0].1.right(),
                     pair[1].1.x,
-                    "arrow gap must split with no dead zone at {width}: {:?} vs {:?}",
+                    "tile gap must split with no dead zone at {width}: {:?} vs {:?}",
                     pair[0],
                     pair[1]
                 );
@@ -3652,9 +3653,10 @@ mod tests {
             // Clicking the Paste hit area (including its bottom row & left edge) requests
             // clipboard read and NEVER closes the Recovery dialog!
             let esc_r = rects[1].1;
-            let right_r = rects[8].1;
-            let paste_r = rects[9].1;
-            if width <= 48 {
+            let right_r = rects[9].1;
+            let paste_r = rects[10].1;
+            // 48 columns leave 4 free cells between → and Pst (wider gaps are not split).
+            if width != 48 {
                 assert_eq!(right_r.right(), paste_r.x);
             }
             click(&mut app, paste_r.x, paste_r.bottom() - 1);
@@ -3722,8 +3724,8 @@ mod tests {
         };
 
         // Item 3: dimmed Paste on Timeline focus is drawn at the exact same x as enabled
-        // Paste, leaves Esc..☰ unshifted, and tapping it is completely inert (HitId::Overlay,
-        // no clipboard read, no toast).
+        // Paste, leaves the keys from ☰ to → unshifted, and tapping it is completely inert
+        // (HitId::Overlay, no clipboard read, no toast).
         let mut comp = make_phone();
         let _ = render(&mut comp, 41, 23);
         let paste_rect_enabled = comp.hits.rect_of(HitId::KeyBar(BarKey::Paste)).unwrap();

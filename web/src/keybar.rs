@@ -1,5 +1,5 @@
 //! Visibility setting (`mr.keybar`) and browser keyboard / `beforeinput` integration for
-//! the engine-drawn phone key bar (`Esc Tab Ctrl Alt ← ↑ ↓ → ☰ [Send]`).
+//! the engine-drawn phone key bar (`☰ Esc Tab Ctrl Alt ↵ ← ↑ ↓ → Paste`).
 //!
 //! The key bar itself and its [`ModifierLatch`] state machine live in `matrix-rat-engine`
 //! (`ui::keybar` / `HitId::KeyBar`); this module translates browser `keydown` and
@@ -220,6 +220,19 @@ mod tests {
         assert_eq!(latch.alt, LatchState::Off);
         assert_eq!(latch.press_bar(BarKey::Ctrl), None);
         assert_eq!(latch.ctrl, LatchState::Off);
+
+        // ↵ alone is the engine's own command (in the message box it follows "Enter on
+        // phones"); with a modifier on it is that Enter chord.
+        assert_eq!(
+            latch.press_bar(BarKey::Enter),
+            Some(InputEvent::Shell(ShellCommand::Enter))
+        );
+        assert_eq!(latch.press_bar(BarKey::Alt), None);
+        assert_eq!(
+            latch.press_bar(BarKey::Enter),
+            Some(InputEvent::Key(KeyEvent::new(KeyCode::Enter, ALT)))
+        );
+        assert_eq!(latch.alt, LatchState::Off);
     }
 
     #[test]

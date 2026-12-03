@@ -229,7 +229,7 @@ pub enum HitId {
     /// " Reload " pill on the browser's status-line offer: an update's
     /// (`UpdateBanner::Offer`) or the sync's (`UpdateBanner::SyncReload`).
     UpdateReload,
-    /// A key on the phone grid key bar (`Esc`, `Tab`, `Ctrl`, `Alt`, arrows, `☰`, `Paste`, submit).
+    /// A key on the phone grid key bar (`☰`, `Esc`, `Tab`, `Ctrl`, `Alt`, `↵`, arrows, `Paste`).
     KeyBar(crate::keybar::BarKey),
     /// The phone Send block beside the message box (`➤`).
     ComposerSend,

@@ -99,6 +99,16 @@ const NOTICE_MOST: usize = 6;
 const SESSION_SETTLE: Duration = Duration::from_secs(20);
 const WHEEL_LINES: usize = 3;
 
+/// Where a key came from, for the one step that tells them apart (`App::on_key_from`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeyFrom {
+    /// A keyboard, or a key the shell passes on as one.
+    Keys,
+    /// The key bar's `↵` with no `Ctrl` or `Alt` on
+    /// ([`crate::input::ShellCommand::Enter`]).
+    BarEnter,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ComposeMode {
     Normal,
@@ -558,8 +568,8 @@ pub struct App {
     pub(crate) room_previews: bool,
     /// For which rooms the homeserver is asked to preview links (off by default).
     pub(crate) link_previews: crate::config::LinkPreviews,
-    /// What Enter does on a phone's own keyboard in the browser's message box (the
-    /// setting "Enter on phones"; the terminal never reads it).
+    /// What Enter on a phone's own keyboard, and the key bar's `↵`, do in the browser's
+    /// message box (the setting "Enter on phones"; the terminal never reads it).
     pub(crate) phone_enter: crate::config::PhoneEnter,
     /// Font size in pixels in the browser (10 to 24; the terminal never reads it).
     pub(crate) text_size: u8,
@@ -1491,8 +1501,9 @@ impl App {
         self.images.set_platform(platform);
     }
 
-    /// Whether Enter on a phone's own keyboard sends the message (the browser's setting
-    /// "Enter on phones"); the default is a new line. The browser shell reads it.
+    /// Whether Enter on a phone's own keyboard, and the key bar's `↵`, send the message
+    /// (the browser's setting "Enter on phones"); the default is a new line. The browser
+    /// shell reads it for the keyboard's Enter, the app itself for `↵`.
     pub fn phone_enter_sends(&self) -> bool {
         self.phone_enter == crate::config::PhoneEnter::Send
     }
@@ -5994,6 +6005,12 @@ impl App {
     }
 
     fn on_key(&mut self, key: KeyEvent) {
+        self.on_key_from(key, KeyFrom::Keys);
+    }
+
+    /// `key` as from a keyboard. `from` counts at one step only, the keymap's: there the
+    /// key bar's `↵` in the message box follows "Enter on phones".
+    fn on_key_from(&mut self, key: KeyEvent, from: KeyFrom) {
         self.dirty = true;
         self.verify.last_key = Some(Instant::now());
         let (code, mods) = keymap::normalize(key);
@@ -6088,7 +6105,18 @@ impl App {
             self.cancel_pending_jump();
             return;
         }
-        if let Some(action) = self.keymap.lookup(context, key) {
+        if let Some(mut action) = self.keymap.lookup(context, key) {
+            // The key bar's `↵` is Enter, but where Enter would send from the message box
+            // it does what the phone keyboard's Enter does there: a line break, unless
+            // "Enter on phones" says send. Everything before this step (a popup, a
+            // completion, ...) took it as Enter.
+            if from == KeyFrom::BarEnter
+                && context == Context::Composer
+                && action == Action::Send
+                && !self.phone_enter_sends()
+            {
+                action = Action::Newline;
+            }
             self.perform(action);
             return;
         }

@@ -8,5 +8,5 @@ expression: view_100x8
 "│ Favourites    │   Action   Attach a file                                   Alt-A │────────╮       "
 "│▌R  rust       ╰───────────────────────────────── ↑↓ move · Enter run · Esc close ╯  📎 🙂 │   ➤   " Hidden by multi-width symbols: [(87, " "), (90, " ")]
 "╰──────────────────────╯╰───────────────────────────────────────────────────────────────────╯       "
-" ☰   Esc Tab Ctrl Alt    ←     ↑     ↓     →                                                  Paste" Hidden by multi-width symbols: [(2, " ")]
+" ☰   Esc Tab Ctrl Alt    ↵     ←     ↑     ↓     →                                            Paste" Hidden by multi-width symbols: [(2, " ")]
 "                                                 @1                                                 "

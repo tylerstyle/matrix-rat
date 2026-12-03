@@ -3217,6 +3217,27 @@ impl Previews {
     }
 }
 
+/// The room's name as the SDK knows it, without mutating its cache.
+///
+/// Returns `room.cached_display_name()` when present. Otherwise computes a provisional
+/// name purely from a single `RoomInfo` snapshot via
+/// [`matrix_sdk_base::Room::compute_display_name_with_fields`], never calling
+/// `Room::display_name()` (whose read-await-write races sync's `update_for_rooms` and
+/// can overwrite a freshly-synced `Named(..)` with `Empty`).
+fn room_display_name(room: &matrix_sdk_base::Room) -> String {
+    if let Some(name) = room.cached_display_name() {
+        return name.to_string();
+    }
+    let info = room.clone_info();
+    matrix_sdk_base::Room::compute_display_name_with_fields(
+        info.name().map(str::to_owned),
+        info.canonical_alias(),
+        info.heroes().to_vec(),
+        info.active_members_count(),
+    )
+    .to_string()
+}
+
 async fn summarize(
     rooms: &Vector<RoomListItem>,
     previews: &mut Previews,
@@ -3260,14 +3281,7 @@ async fn summarize(
         } else {
             RoomCategory::Room
         };
-        let name = match room.cached_display_name() {
-            Some(name) => name.to_string(),
-            None => room
-                .display_name()
-                .await
-                .map(|name| name.to_string())
-                .unwrap_or_else(|_| room.room_id().to_string()),
-        };
+        let name = room_display_name(room);
         // No picture for invitations or unaccepted knocks: fetching one would tell
         // a stranger's server that it was seen, before joining.
         let avatar = if invited || knocked {
@@ -3968,6 +3982,191 @@ mod tests {
                 ("!guild:localhost".to_owned(), RoomCategory::Knock),
                 ("!rats:localhost".to_owned(), RoomCategory::Room),
             ]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn room_display_name_on_unnamed_room_keeps_cache_empty() {
+        use matrix_sdk::ruma::room_id;
+
+        use super::spaces::fake;
+
+        let server = fake::Server::answering(
+            serde_json::json!({}),
+            Box::new(|request| {
+                if request.method == "POST"
+                    && request.path == "/_matrix/client/v3/rooms/!fresh:localhost/join"
+                {
+                    Some(fake::Reply::Json(
+                        r#"{"room_id":"!fresh:localhost"}"#.to_owned(),
+                    ))
+                } else {
+                    None
+                }
+            }),
+        )
+        .await;
+        let client = fake::client(&server).await;
+        let room = client
+            .join_room_by_id(room_id!("!fresh:localhost"))
+            .await
+            .unwrap();
+        assert!(room.cached_display_name().is_none());
+
+        assert_eq!(room_display_name(&room), "Empty Room");
+        assert!(
+            room.cached_display_name().is_none(),
+            "reading a provisional name must not write cached_display_name"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn room_display_name_returns_synced_name_and_hero_name() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use matrix_sdk::config::SyncSettings;
+        use matrix_sdk::ruma::room_id;
+        use matrix_sdk_base::RoomDisplayName;
+
+        use super::spaces::fake;
+
+        let syncs = AtomicUsize::new(0);
+        let server = fake::Server::answering(
+            serde_json::json!({}),
+            Box::new(move |request| {
+                if request.method == "POST"
+                    && request.path == "/_matrix/client/v3/rooms/!named:localhost/join"
+                {
+                    return Some(fake::Reply::Json(
+                        r#"{"room_id":"!named:localhost"}"#.to_owned(),
+                    ));
+                }
+                if !request.path.ends_with("/sync") {
+                    return None;
+                }
+                if syncs.fetch_add(1, Ordering::SeqCst) == 0 {
+                    // First sync: an unnamed DM room with Bob as hero, no !named room yet.
+                    let dm = serde_json::json!({
+                        "state": { "events": [
+                            fake::state("m.room.create", "", serde_json::json!({
+                                "creator": fake::ME,
+                                "room_version": "10",
+                            })),
+                            fake::state("m.room.member", fake::ME, serde_json::json!({
+                                "membership": "join",
+                            })),
+                            {
+                                "type": "m.room.member",
+                                "state_key": "@bob:localhost",
+                                "sender": "@bob:localhost",
+                                "event_id": "$member-bob-dm",
+                                "origin_server_ts": 100,
+                                "content": { "membership": "join", "displayname": "Bob" },
+                            },
+                        ] },
+                        "timeline": { "events": [], "limited": false },
+                        "summary": { "m.joined_member_count": 2, "m.heroes": ["@bob:localhost"] },
+                    });
+                    Some(fake::Reply::Json(
+                        serde_json::json!({
+                            "next_batch": "s1",
+                            "rooms": { "join": { "!dm:localhost": dm } },
+                        })
+                        .to_string(),
+                    ))
+                } else {
+                    // Second sync: delivers m.room.name for the previously joined !named room.
+                    let named = fake::joined(
+                        false,
+                        vec![fake::state(
+                            "m.room.name",
+                            "",
+                            serde_json::json!({ "name": "Doctor Cache Room" }),
+                        )],
+                    );
+                    Some(fake::Reply::Json(
+                        serde_json::json!({
+                            "next_batch": "s2",
+                            "rooms": { "join": { "!named:localhost": named } },
+                        })
+                        .to_string(),
+                    ))
+                }
+            }),
+        )
+        .await;
+        let client = fake::client(&server).await;
+
+        let dm = client.get_room(room_id!("!dm:localhost")).unwrap();
+        assert_eq!(
+            dm.cached_display_name(),
+            Some(RoomDisplayName::Calculated("Bob".to_owned()))
+        );
+        assert_eq!(room_display_name(&dm), "Bob");
+
+        let named = client
+            .join_room_by_id(room_id!("!named:localhost"))
+            .await
+            .unwrap();
+        assert!(named.cached_display_name().is_none());
+        assert_eq!(room_display_name(&named), "Empty Room");
+        assert!(named.cached_display_name().is_none());
+
+        client.sync_once(SyncSettings::default()).await.unwrap();
+        assert_eq!(
+            named.cached_display_name(),
+            Some(RoomDisplayName::Named("Doctor Cache Room".to_owned()))
+        );
+        assert_eq!(room_display_name(&named), "Doctor Cache Room");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn summarize_leaves_unnamed_room_cached_display_name_unset() {
+        use matrix_sdk::ruma::room_id;
+
+        use super::spaces::fake;
+
+        let server = fake::Server::answering(
+            serde_json::json!({}),
+            Box::new(|request| {
+                if request.method == "POST"
+                    && request.path == "/_matrix/client/v3/rooms/!fresh:localhost/join"
+                {
+                    Some(fake::Reply::Json(
+                        r#"{"room_id":"!fresh:localhost"}"#.to_owned(),
+                    ))
+                } else {
+                    None
+                }
+            }),
+        )
+        .await;
+        let client = fake::client(&server).await;
+        let fresh = client
+            .join_room_by_id(room_id!("!fresh:localhost"))
+            .await
+            .unwrap();
+        assert!(fresh.cached_display_name().is_none());
+
+        let rooms: Vector<RoomListItem> =
+            client.rooms().into_iter().map(RoomListItem::from).collect();
+        let (_ignore, ignored) = tokio::sync::watch::channel(safety::IgnoredSet::default());
+        let settings = client.notification_settings().await;
+        let summaries = summarize(
+            &rooms,
+            &mut Previews::default(),
+            &ignored,
+            &left::LeftRooms::default(),
+            &settings,
+            &mut notify::OwnMembers::default(),
+        )
+        .await;
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].id, "!fresh:localhost");
+        assert_eq!(summaries[0].name, "Empty Room");
+        assert!(
+            fresh.cached_display_name().is_none(),
+            "summarize must not populate cached_display_name with Empty"
         );
     }
 
