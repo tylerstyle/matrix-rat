@@ -160,10 +160,7 @@ async fn notice(
         .actions
         .iter()
         .any(|action| action.is_highlight());
-    let room_name = match room.cached_display_name() {
-        Some(name) => name.to_string(),
-        None => room.room_id().to_string(),
-    };
+    let room_name = super::room_display_name(room);
     let mut thread = None;
     let (sender, body) = match &notification.event {
         RawAnySyncOrStrippedTimelineEvent::Sync(raw) => {
