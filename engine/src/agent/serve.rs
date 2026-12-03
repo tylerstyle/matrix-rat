@@ -527,6 +527,7 @@ impl Hub {
             | MatrixEvent::BrowserLoginUrl(_)
             | MatrixEvent::BrowserLoginBack { .. }
             | MatrixEvent::Sync(_)
+            | MatrixEvent::SyncTrouble(_)
             | MatrixEvent::Recovery(_)
             | MatrixEvent::RecoverResult(_)
             | MatrixEvent::Timeline { .. }

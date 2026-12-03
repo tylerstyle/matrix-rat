@@ -226,7 +226,8 @@ pub enum HitId {
     StatusRecording,
     /// Active file/media upload progress indicator on the browser bottom bar.
     StatusUpload,
-    /// " Reload " pill on the browser's status-line update offer (`UpdateBanner::Offer`).
+    /// " Reload " pill on the browser's status-line offer: an update's
+    /// (`UpdateBanner::Offer`) or the sync's (`UpdateBanner::SyncReload`).
     UpdateReload,
     /// A key on the phone grid key bar (`Esc`, `Tab`, `Ctrl`, `Alt`, arrows, `☰`, `Paste`, submit).
     KeyBar(crate::keybar::BarKey),

@@ -323,13 +323,14 @@ enum SettingVisual {
         index: usize,
         dot: &'static str,
         dot_role: Role,
-        text: &'static str,
+        text: String,
         text_role: Role,
     },
 }
 
-fn connection_visual_parts(app: &App) -> (&'static str, Role, &'static str, Role) {
-    let (dot, dot_role, text) = super::status::sync_status_label(app.sync.as_ref());
+fn connection_visual_parts(app: &App) -> (&'static str, Role, String, Role) {
+    let (dot, dot_role, _) = super::status::sync_status_label(app.sync.as_ref());
+    let text = app.connection_text();
     let text_role = match app.sync.as_ref() {
         Some(crate::matrix::SyncStatus::Offline | crate::matrix::SyncStatus::Error(_)) => {
             Role::Error
@@ -346,7 +347,7 @@ fn connection_spans(
     theme: &Theme,
     dot: &'static str,
     dot_role: Role,
-    text: &'static str,
+    text: &str,
     text_role: Role,
     max_w: usize,
 ) -> Vec<Span<'static>> {
@@ -581,7 +582,7 @@ fn push_setting_visuals(
         }
         Setting::Connection => {
             let (dot, dot_role, text, text_role) = connection_visual_parts(app);
-            if width(dot) + 1 + width(text) <= widths.inline_room {
+            if width(dot) + 1 + width(&text) <= widths.inline_room {
                 out.push(SettingVisual::Inline { index, setting });
             } else {
                 out.push(SettingVisual::WrappedLabel { index, setting });
@@ -1000,7 +1001,7 @@ fn settings(frame: &mut Frame, app: &mut App, area: Rect, menu: &mut SettingsMen
                     Setting::Connection => {
                         let (dot, dot_role, text, text_role) = connection_visual_parts(app);
                         spans.extend(connection_spans(
-                            &theme, dot, dot_role, text, text_role, room,
+                            &theme, dot, dot_role, &text, text_role, room,
                         ));
                     }
                     Setting::Keys

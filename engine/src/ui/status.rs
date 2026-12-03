@@ -16,6 +16,9 @@ const OPEN_PILL: &str = " Open → ";
 const RELOAD_PILL: &str = " Reload ";
 const UPDATE_OFFER: &str = "Update available";
 const UPDATE_OFFER_SHORT: &str = "New build";
+/// The browser's offer to load the page anew when the sync keeps failing there.
+const SYNC_RELOAD: &str = "Sync keeps failing";
+const SYNC_RELOAD_SHORT: &str = "Sync stuck";
 const UPDATE_AFTER_SEND: &str = "Updating when sending is done…";
 const UPDATE_AFTER_SEND_SHORT: &str = "Updating after send…";
 const UPDATE_UPDATING: &str = "Updating…";
@@ -259,7 +262,7 @@ fn prefix_before_verify(app: &App, limit: u16) -> usize {
             cols += width(&label) + 2;
         }
     }
-    if app.update_banner == UpdateBanner::None
+    if app.banner() == UpdateBanner::None
         && let Some(note) = app.page_note
     {
         cols += width(note) + 2;
@@ -267,25 +270,35 @@ fn prefix_before_verify(app: &App, limit: u16) -> usize {
     cols
 }
 
+/// What an offer with the Reload pill says: an update's, or the sync's (long, short).
+fn offer_words(banner: UpdateBanner) -> (&'static str, &'static str) {
+    if banner == UpdateBanner::SyncReload {
+        (SYNC_RELOAD, SYNC_RELOAD_SHORT)
+    } else {
+        (UPDATE_OFFER, UPDATE_OFFER_SHORT)
+    }
+}
+
 fn update_banner_layout(app: &App, area_width: u16, max_rows: u16) -> Option<UpdateBannerLayout> {
-    if app.toast.is_some() || app.update_banner == UpdateBanner::None || area_width == 0 {
+    if app.toast.is_some() || app.banner() == UpdateBanner::None || area_width == 0 {
         return None;
     }
     let buttons = right_buttons(app);
     let right = right_edge_after_buttons(area_width, &buttons);
     let full = usize::from(area_width);
-    match app.update_banner {
+    match app.banner() {
         UpdateBanner::None => None,
-        UpdateBanner::Offer => {
+        UpdateBanner::Offer | UpdateBanner::SyncReload => {
+            let (offer, offer_short) = offer_words(app.banner());
             let pill_w = width(RELOAD_PILL);
-            let needed = width(UPDATE_OFFER) + 2 + pill_w;
+            let needed = width(offer) + 2 + pill_w;
             if prefix_width(app, right) + needed <= usize::from(right) {
                 return Some(UpdateBannerLayout::Inline);
             }
             if prefix_width(app, area_width) + needed <= full {
                 return Some(UpdateBannerLayout::WithPrefix);
             }
-            Some(full_row_update_offer(full))
+            Some(full_row_update_offer(full, (offer, offer_short)))
         }
         UpdateBanner::AfterSending => {
             let needed = width(UPDATE_AFTER_SEND);
@@ -310,16 +323,16 @@ fn update_banner_layout(app: &App, area_width: u16, max_rows: u16) -> Option<Upd
     }
 }
 
-fn full_row_update_offer(full: usize) -> UpdateBannerLayout {
+fn full_row_update_offer(full: usize, (offer, offer_short): (&str, &str)) -> UpdateBannerLayout {
     let pill_w = width(RELOAD_PILL);
-    let line = if 1 + width(UPDATE_OFFER) + 2 + pill_w <= full {
-        format!(" {UPDATE_OFFER}  ")
-    } else if 1 + width(UPDATE_OFFER_SHORT) + 2 + pill_w <= full {
-        format!(" {UPDATE_OFFER_SHORT}  ")
-    } else if 1 + width(UPDATE_OFFER_SHORT) + 1 + pill_w <= full {
-        format!(" {UPDATE_OFFER_SHORT} ")
+    let line = if 1 + width(offer) + 2 + pill_w <= full {
+        format!(" {offer}  ")
+    } else if 1 + width(offer_short) + 2 + pill_w <= full {
+        format!(" {offer_short}  ")
+    } else if 1 + width(offer_short) + 1 + pill_w <= full {
+        format!(" {offer_short} ")
     } else if full > pill_w + 2 {
-        format!(" {} ", truncate(UPDATE_OFFER_SHORT, full - pill_w - 2))
+        format!(" {} ", truncate(offer_short, full - pill_w - 2))
     } else {
         String::new()
     };
@@ -357,7 +370,7 @@ fn full_row_update_updating(full: usize, max_rows: u16) -> UpdateBannerLayout {
 /// first, then the sync prefix too with wrapping up to two rows if it still does not fit
 /// on one.
 fn full_width_notice(app: &App, area_width: u16, max_rows: u16) -> Option<FullWidthNotice> {
-    if app.toast.is_some() || app.update_banner != UpdateBanner::None || area_width == 0 {
+    if app.toast.is_some() || app.banner() != UpdateBanner::None || area_width == 0 {
         return None;
     }
     let buttons = right_buttons(app);
@@ -561,7 +574,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
             app.hits.add(Rect::new(x, area.y, w, 1), HitId::ReminderDue);
         }
     }
-    if app.update_banner == UpdateBanner::None
+    if app.banner() == UpdateBanner::None
         && let Some(note) = app.page_note
     {
         spans.push(Span::styled(format!("{note}  "), theme.style(Role::Banner)));
@@ -592,11 +605,12 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
                     .add(Rect::new(pill_x, area.y, pill_w, 1), HitId::Toast);
             }
         }
-    } else if app.update_banner != UpdateBanner::None {
-        match app.update_banner {
+    } else if app.banner() != UpdateBanner::None {
+        match app.banner() {
             UpdateBanner::None => {}
-            UpdateBanner::Offer => {
-                let label = format!("{UPDATE_OFFER}  ");
+            UpdateBanner::Offer | UpdateBanner::SyncReload => {
+                let (offer, _) = offer_words(app.banner());
+                let label = format!("{offer}  ");
                 let pill_x = area.x
                     + spans.iter().map(|s| width(&s.content) as u16).sum::<u16>()
                     + width(&label) as u16;
@@ -1472,19 +1486,20 @@ fn monitor_full_width_toast(app: &App, area_width: u16, max_rows: u16) -> Option
 }
 
 fn monitor_update_layout(app: &App, area_width: u16, max_rows: u16) -> Option<UpdateBannerLayout> {
-    if app.toast.is_some() || app.update_banner == UpdateBanner::None || area_width == 0 {
+    if app.toast.is_some() || app.banner() == UpdateBanner::None || area_width == 0 {
         return None;
     }
     let buttons = monitor_buttons(app);
     let right = usize::from(monitor_right_edge(area_width, &buttons));
     let full = usize::from(area_width);
-    match app.update_banner {
+    match app.banner() {
         UpdateBanner::None => None,
-        UpdateBanner::Offer => {
-            if 1 + width(UPDATE_OFFER) + 2 + width(RELOAD_PILL) <= right {
+        UpdateBanner::Offer | UpdateBanner::SyncReload => {
+            let (offer, offer_short) = offer_words(app.banner());
+            if 1 + width(offer) + 2 + width(RELOAD_PILL) <= right {
                 Some(UpdateBannerLayout::Inline)
             } else {
-                Some(full_row_update_offer(full))
+                Some(full_row_update_offer(full, (offer, offer_short)))
             }
         }
         UpdateBanner::AfterSending => {
@@ -1505,7 +1520,7 @@ fn monitor_update_layout(app: &App, area_width: u16, max_rows: u16) -> Option<Up
 }
 
 fn monitor_notice_layout(app: &App, area_width: u16, max_rows: u16) -> Option<FullWidthNotice> {
-    if app.toast.is_some() || app.update_banner != UpdateBanner::None || area_width == 0 {
+    if app.toast.is_some() || app.banner() != UpdateBanner::None || area_width == 0 {
         return None;
     }
     let has_notice =
@@ -1647,23 +1662,21 @@ fn draw_browser_phone(frame: &mut Frame, app: &mut App, area: Rect) {
         return;
     }
 
-    if app.update_banner != UpdateBanner::None {
-        match app.update_banner {
+    if app.banner() != UpdateBanner::None {
+        match app.banner() {
             UpdateBanner::None => {}
-            UpdateBanner::Offer => {
+            UpdateBanner::Offer | UpdateBanner::SyncReload => {
+                let (offer, offer_short) = offer_words(app.banner());
                 let pill_w = width(RELOAD_PILL);
                 let pick = |budget: usize| -> Option<String> {
-                    if width(UPDATE_OFFER) + 2 + pill_w <= budget {
-                        Some(format!("{UPDATE_OFFER}  "))
-                    } else if width(UPDATE_OFFER_SHORT) + 2 + pill_w <= budget {
-                        Some(format!("{UPDATE_OFFER_SHORT}  "))
-                    } else if width(UPDATE_OFFER_SHORT) + 1 + pill_w <= budget {
-                        Some(format!("{UPDATE_OFFER_SHORT} "))
+                    if width(offer) + 2 + pill_w <= budget {
+                        Some(format!("{offer}  "))
+                    } else if width(offer_short) + 2 + pill_w <= budget {
+                        Some(format!("{offer_short}  "))
+                    } else if width(offer_short) + 1 + pill_w <= budget {
+                        Some(format!("{offer_short} "))
                     } else if budget > pill_w + 1 {
-                        Some(format!(
-                            "{} ",
-                            truncate(UPDATE_OFFER_SHORT, budget - pill_w - 1)
-                        ))
+                        Some(format!("{} ", truncate(offer_short, budget - pill_w - 1)))
                     } else if budget >= pill_w {
                         Some(String::new())
                     } else {
@@ -1825,12 +1838,13 @@ fn draw_browser_monitor(frame: &mut Frame, app: &mut App, area: Rect) {
         return;
     }
 
-    if app.update_banner != UpdateBanner::None {
+    if app.banner() != UpdateBanner::None {
         let mut spans = vec![Span::styled(" ", status)];
-        match app.update_banner {
+        match app.banner() {
             UpdateBanner::None => {}
-            UpdateBanner::Offer => {
-                let label = format!("{UPDATE_OFFER}  ");
+            UpdateBanner::Offer | UpdateBanner::SyncReload => {
+                let (offer, _) = offer_words(app.banner());
+                let label = format!("{offer}  ");
                 let pill_x = area.x + 1 + width(&label) as u16;
                 let pill_w = width(RELOAD_PILL) as u16;
                 spans.push(Span::styled(label, theme.style(Role::Banner)));

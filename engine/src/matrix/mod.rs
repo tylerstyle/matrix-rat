@@ -41,6 +41,7 @@ pub(crate) use session::sqlite_store_config;
 mod source;
 mod spaces;
 mod stores;
+mod sync_retry;
 mod threads;
 mod upload;
 mod verify;
@@ -841,6 +842,23 @@ impl std::fmt::Debug for SyncStatus {
     }
 }
 
+/// The sync's last failure, for Settings > Connection and the browser's offer to load
+/// the page anew. Nothing in it is private (see [`crate::logsafe::Why`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncTrouble {
+    /// What failed, in a few words: "store: TransactionInactiveError", "HTTP 502",
+    /// "network: request failed".
+    pub why: String,
+    /// When, on the clock ("07:20").
+    pub at: String,
+    /// Failures in a row, this one included.
+    pub in_a_row: u32,
+    /// The app failed with what the server sent, several times in a row, and the sync
+    /// has not held since: in the browser, loading the page anew is worth offering (it
+    /// ended such a loop on an iPhone).
+    pub reload: bool,
+}
+
 /// Whether this device can read encrypted history.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecoveryStatus {
@@ -993,6 +1011,9 @@ pub enum MatrixEvent {
     /// that merely ended (expired, or logged out from elsewhere) sends none.
     LoggedOut,
     Sync(SyncStatus),
+    /// The sync's last failure in this session (sent with each one, and when the sync
+    /// holds again: then without the reload offer).
+    SyncTrouble(SyncTrouble),
     /// The first sync of the session is through: what was missed while the app was
     /// not running has arrived (or is arriving in the open room right now). Sent
     /// once per session.
@@ -1351,6 +1372,7 @@ impl MatrixEvent {
             Self::LoggedIn { user_id } => ("LoggedIn", vec![id(user_id)]),
             Self::LoggedOut => ("LoggedOut", vec![]),
             Self::Sync(status) => ("Sync", vec![Some(format!("{status:?}"))]),
+            Self::SyncTrouble(trouble) => ("SyncTrouble", vec![Some(format!("{trouble:?}"))]),
             Self::CaughtUp => ("CaughtUp", vec![]),
             Self::Rooms(rooms) => ("Rooms", vec![Some(rooms.len().to_string())]),
             Self::Recovery(status) => ("Recovery", vec![Some(format!("{status:?}"))]),
@@ -2278,10 +2300,10 @@ impl Worker {
             });
         }
 
-        // Offline mode: the service notices a lost connection, reports `Offline` and
-        // resumes by itself when the server is reachable again.
+        // Without the SDK's offline mode: that starts the sync again the moment the server
+        // answers `/versions`, as often as it fails (`sync_retry`). The sync ends with an
+        // error instead, and the loop below starts it again when `sync_retry` says.
         let sync = SyncService::builder(client.clone())
-            .with_offline_mode()
             .with_room_list_timeline_limit(20)
             .build()
             .await
@@ -2303,8 +2325,10 @@ impl Worker {
             self.options.search_history,
             Some(self.paths.search_dir()),
         );
-        // The sync said it is offline and has not been through since (see `back_online`).
-        let mut offline = false;
+        // When the sync is started again after it failed, and what the bar says meanwhile.
+        let mut retry = sync_retry::Retry::default();
+        // Its last failure, as the app was told.
+        let mut trouble: Option<SyncTrouble> = None;
         // The rooms the store has as joined before the sync brings any, to be checked
         // against the server's list once the first sync is in (a room left in an earlier
         // session can look joined, see `left`).
@@ -2330,8 +2354,12 @@ impl Worker {
         pin_mut!(entries);
 
         // The service may already be running. `get` leaves the state unseen, so the loop
-        // still checks it.
-        self.emit(MatrixEvent::Sync(sync_status(&sync_state.get())));
+        // still checks it. One that failed at once is the loop's to tell (as offline, if it
+        // goes on failing); the bar says connecting until then.
+        let state = sync_state.get();
+        if !matches!(state, State::Error(_)) {
+            self.emit(MatrixEvent::Sync(sync_status(&state)));
+        }
         // The room list leaves its first state when the first answer of the server
         // has been worked in.
         let mut list_state = sync.room_list_service().state();
@@ -2544,9 +2572,15 @@ impl Worker {
         let mut session_tasks = rt::JoinSet::new();
         // The doctor's measuring of the stores, which a newer request replaces.
         let mut measuring: Option<rt::AbortHandle> = None;
+        // An answer of the server taken in. One listener for the whole loop, made anew
+        // only once it has heard one: a new one each time round would miss an answer that
+        // comes while another branch is at work (and the first answer after a start comes
+        // with the room list's changes it brought), which `sync_retry` waits for.
+        let mut beat = std::pin::pin!(client.wait_for_sync());
         let end = loop {
             // A room's timeline left unused for long goes (see `rooms::IDLE_TIMELINE`).
             let timelines_idle = timelines.idle_due();
+            let retry_due = until(retry.next_due());
             tokio::select! {
                 () = timelines_idle => timelines.drop_idle(crate::time::Instant::now()),
                 Some(diffs) = space_changes.next() => {
@@ -2632,8 +2666,31 @@ impl Worker {
                     }
                 }
                 Some(opened) = timelines.next_opened() => timelines.on_opened(opened).await,
-                () = client.wait_for_sync() => {
-                    last_sync_response = crate::time::Instant::now();
+                () = &mut beat => {
+                    beat.set(client.wait_for_sync());
+                    let now = crate::time::Instant::now();
+                    last_sync_response = now;
+                    retry.answered(now);
+                }
+                () = retry_due => {
+                    let due = retry.due(crate::time::Instant::now());
+                    if due.start {
+                        retry.started();
+                        sync.start().await;
+                        last_sync_response = crate::time::Instant::now();
+                    }
+                    if due.went_offline {
+                        self.emit(MatrixEvent::Sync(SyncStatus::Offline));
+                    }
+                    if due.came_back {
+                        tracing::info!("the sync is through again");
+                        back_online(client, &mut history).await;
+                        self.emit(MatrixEvent::Sync(sync_status(&sync.state().get())));
+                        if let Some(trouble) = trouble.as_mut().filter(|trouble| trouble.reload) {
+                            trouble.reload = false;
+                            self.emit(MatrixEvent::SyncTrouble(trouble.clone()));
+                        }
+                    }
                 }
                 Some(state) = sync_state.next() => {
                     // Since matrix-sdk-ui 0.20 a token the server no longer takes ends
@@ -2653,18 +2710,43 @@ impl Worker {
                         }
                         break SessionEnd::Expired;
                     }
-                    match &state {
-                        State::Offline => {
-                            offline = true;
+                    if let State::Error(err) = &state {
+                        let why = sync_why(err);
+                        let failed = retry.failed(why, crate::time::Instant::now());
+                        tracing::warn!(
+                            %why,
+                            in_a_row = failed.in_a_row,
+                            pause_s = failed.pause.as_secs(),
+                            "the sync failed"
+                        );
+                        if failed.went_down {
                             history.offline();
                         }
-                        State::Running if offline => {
-                            offline = false;
-                            back_online(client, &mut history).await;
+                        if failed.went_offline {
+                            self.emit(MatrixEvent::Sync(SyncStatus::Offline));
                         }
-                        State::Idle | State::Running | State::Terminated | State::Error(_) => {}
+                        let now = SyncTrouble {
+                            why: why.to_string(),
+                            at: chrono::Local::now().format("%H:%M").to_string(),
+                            in_a_row: failed.in_a_row,
+                            reload: failed.reload,
+                        };
+                        self.emit(MatrixEvent::SyncTrouble(now.clone()));
+                        trouble = Some(now);
+                        if failed.expire {
+                            tracing::info!("starting the sync sessions anew");
+                            sync.expire_sessions().await;
+                        }
+                        if failed.pause.is_zero() {
+                            retry.started();
+                            sync.start().await;
+                            last_sync_response = crate::time::Instant::now();
+                        }
+                    } else if !retry.down() {
+                        // While it fails, the bar says what `retry` says: the state says
+                        // running on each start.
+                        self.emit(MatrixEvent::Sync(sync_status(&state)));
                     }
-                    self.emit(MatrixEvent::Sync(sync_status(&state)));
                 }
                 Some(state) = list_state.next(), if !caught_up => {
                     if caught_up_in(&state) {
@@ -2712,25 +2794,22 @@ impl Worker {
                     Some(MatrixCmd::Logout) => break SessionEnd::LoggedOut,
                     Some(MatrixCmd::NudgeSync) => {
                         let current = sync.state().get();
-                        if matches!(current, State::Running) {
-                            if should_restart_running_sync(
-                                last_sync_response.elapsed(),
-                                SYNC_NUDGE_STALE,
-                            ) {
-                                sync.stop().await;
-                                sync.start().await;
-                                last_sync_response = crate::time::Instant::now();
-                            }
-                        } else {
+                        // A start that waits for its pause comes now; what failed
+                        // before still counts (see `Retry::nudged`).
+                        if retry.nudged() || !matches!(current, State::Running) {
+                            retry.started();
+                            sync.start().await;
+                            last_sync_response = crate::time::Instant::now();
+                        } else if should_restart_running_sync(
+                            last_sync_response.elapsed(),
+                            SYNC_NUDGE_STALE,
+                        ) {
+                            retry.started();
+                            sync.stop().await;
                             sync.start().await;
                             last_sync_response = crate::time::Instant::now();
                         }
-                        if offline {
-                            offline = false;
-                            back_online(client, &mut history).await;
-                        } else {
-                            client.send_queue().set_enabled(true).await;
-                        }
+                        client.send_queue().set_enabled(true).await;
                     }
                     Some(MatrixCmd::Previews(wanted)) => {
                         if previews.enabled != wanted {
@@ -2879,7 +2958,35 @@ impl Worker {
     }
 }
 
-/// The sync is through again after it was offline: what waited for the connection goes
+/// Ends at `at`, or never.
+async fn until(at: Option<crate::time::Instant>) {
+    match at {
+        Some(at) => rt::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// What made the sync fail, reduced to what may be shown and logged.
+fn sync_why(err: &matrix_sdk_ui::sync_service::Error) -> crate::logsafe::Why {
+    use crate::logsafe::Why;
+    use matrix_sdk_ui::sync_service::Error;
+    use matrix_sdk_ui::{encryption_sync_service, room_list_service};
+    match err {
+        Error::RoomList(room_list_service::Error::SlidingSync(err))
+        | Error::EncryptionSync(
+            encryption_sync_service::Error::SlidingSync(err)
+            | encryption_sync_service::Error::LockError(err)
+            | encryption_sync_service::Error::ClientError(err),
+        ) => crate::logsafe::kind(err),
+        Error::RoomList(room_list_service::Error::EventCache(_)) => Why::Word("event cache"),
+        Error::RoomList(
+            room_list_service::Error::UnknownList(_) | room_list_service::Error::RoomNotFound(_),
+        ) => Why::Word("room list"),
+        Error::Supervisor => Why::Word("sync supervisor"),
+    }
+}
+
+/// The sync is through again after it failed: what waited for the connection goes
 /// on. The search history catches up on what an outage left short. Every room's send
 /// queue is turned on again: a failure the SDK takes as passing (a network error) stops
 /// a room's queue, and what waits in it then goes out by itself; a failure the server
@@ -3254,6 +3361,52 @@ mod tests {
             None
         );
         assert_eq!(token_rejected(&Error::Supervisor), None);
+    }
+
+    /// What the bar's retry and Settings get to know of a sync's failure: a few safe words,
+    /// whichever of the two syncs failed, and nothing of the error's text.
+    #[test]
+    fn a_failed_sync_is_told_in_a_few_safe_words() {
+        use matrix_sdk::reqwest::StatusCode;
+        use matrix_sdk::ruma::api::error::{
+            ErrorBody, ErrorKind, FromHttpResponseError, StandardErrorBody,
+        };
+        use matrix_sdk_ui::sync_service::Error;
+        use matrix_sdk_ui::{encryption_sync_service, room_list_service};
+
+        let rooms = |err| Error::RoomList(room_list_service::Error::SlidingSync(err));
+        let keys = |err| Error::EncryptionSync(encryption_sync_service::Error::SlidingSync(err));
+        let stored = || {
+            matrix_sdk::Error::StateStore(Box::new(matrix_sdk::StoreError::backend(
+                std::io::Error::other(
+                    "DomException TransactionInactiveError (0): !secret:example.org",
+                ),
+            )))
+        };
+        let answer = ErrorBody::Standard(StandardErrorBody::new(
+            ErrorKind::Unknown,
+            "@alice:example.org broke it".to_owned(),
+        ))
+        .into_error(StatusCode::BAD_GATEWAY);
+        let refused = matrix_sdk::Error::from(matrix_sdk::HttpError::from(
+            FromHttpResponseError::Server(matrix_sdk::RumaApiError::MatrixError(answer)),
+        ));
+        for (err, expected) in [
+            (rooms(stored()), "store: TransactionInactiveError"),
+            (keys(stored()), "store: TransactionInactiveError"),
+            (rooms(refused), "HTTP 502 M_UNKNOWN"),
+            (
+                Error::RoomList(room_list_service::Error::UnknownList(
+                    "!secret:example.org".to_owned(),
+                )),
+                "room list",
+            ),
+            (Error::Supervisor, "sync supervisor"),
+        ] {
+            let why = sync_why(&err).to_string();
+            assert_eq!(why, expected);
+            assert!(!why.contains("secret") && !why.contains("alice"), "{why}");
+        }
     }
 
     #[tokio::test]
@@ -4125,6 +4278,10 @@ mod tests {
         base_url: String,
         expire_soft: std::sync::Arc<std::sync::atomic::AtomicBool>,
         expire_hard: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        /// Every sync is answered with what the client cannot read.
+        bad_sync: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        /// Sync requests so far.
+        syncs: std::sync::Arc<std::sync::atomic::AtomicUsize>,
         task: tokio::task::JoinHandle<()>,
     }
 
@@ -4145,10 +4302,14 @@ mod tests {
             let base_url = format!("http://{addr}");
             let expire_soft = Arc::new(AtomicBool::new(false));
             let expire_hard = Arc::new(AtomicBool::new(false));
+            let bad_sync = Arc::new(AtomicBool::new(false));
+            let syncs = Arc::new(AtomicUsize::new(0));
             let logins = Arc::new(AtomicUsize::new(0));
 
             let es = expire_soft.clone();
             let eh = expire_hard.clone();
+            let bad = bad_sync.clone();
+            let counted = syncs.clone();
             let task = tokio::spawn(async move {
                 loop {
                     let Ok((mut stream, _)) = listener.accept().await else {
@@ -4156,6 +4317,8 @@ mod tests {
                     };
                     let es = es.clone();
                     let eh = eh.clone();
+                    let bad = bad.clone();
+                    let counted = counted.clone();
                     let logins = logins.clone();
                     tokio::spawn(async move {
                         let mut buf = vec![0u8; 8192];
@@ -4204,8 +4367,12 @@ mod tests {
                                 ),
                             )
                         } else if path.contains("sync") {
+                            counted.fetch_add(1, Ordering::SeqCst);
                             let is_tok1 = auth_tok.as_deref() == Some("tok_1");
-                            if is_tok1 && eh.load(Ordering::SeqCst) {
+                            if bad.load(Ordering::SeqCst) {
+                                // A `pos` that is not a string: the client cannot take it in.
+                                ("200 OK", r#"{"pos":5,"lists":{},"rooms":{}}"#.to_owned())
+                            } else if is_tok1 && eh.load(Ordering::SeqCst) {
                                 (
                                     "401 Unauthorized",
                                     r#"{"errcode":"M_UNKNOWN_TOKEN","error":"hard expired","soft_logout":false}"#.to_owned(),
@@ -4237,6 +4404,8 @@ mod tests {
                 base_url,
                 expire_soft,
                 expire_hard,
+                bad_sync,
+                syncs,
                 task,
             }
         }
@@ -4263,6 +4432,149 @@ mod tests {
             });
         client.restore_session(session).await.unwrap();
         client.encryption().ed25519_key().await.unwrap_or_default()
+    }
+
+    /// The server keeps sending a sync answer the app cannot take in (on an iPhone it was a
+    /// batch the browser could not store, 2026-12-03). The SDK's offline mode started the
+    /// sync again at once each time, about once a second, and the bar blinked. Now: a few
+    /// starts with pauses that grow, offline said once after the grace and nothing else
+    /// meanwhile, what failed told (and a reload offered from the third failure), and once
+    /// the server answers well again, synced after the sync has held.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_sync_that_keeps_failing_slows_down_and_says_offline_once() {
+        use std::sync::atomic::Ordering;
+
+        let server = MockMatrixServer::start(false).await;
+        let root = std::env::temp_dir().join(format!("matrix-rat-flap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = Paths {
+            config_dir: root.join("config"),
+            data_dir: root.join("data"),
+            log_dir: root.join("log"),
+            runtime_dir: root.join("run"),
+            profile: "flaptest".into(),
+        };
+        paths.create_dirs().unwrap();
+
+        let (handle, mut events) =
+            spawn_with(paths.clone(), WorkerOptions::agent(SecretStoreMode::File));
+        assert!(matches!(
+            events.recv().await.unwrap(),
+            MatrixEvent::NeedLogin { .. }
+        ));
+        handle.send(MatrixCmd::LoginPassword {
+            homeserver: server.base_url.clone(),
+            username: "alice".into(),
+            password: String::from("pw").into(),
+        });
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                match events.recv().await.expect("worker stopped") {
+                    MatrixEvent::LoginFailed(e) | MatrixEvent::Error(e) => panic!("{e}"),
+                    MatrixEvent::Sync(SyncStatus::Synced) => return,
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for initial sync");
+        // What the start still had on its way (a second `Synced`: the first state is told
+        // once by itself and once by its subscriber).
+        let _ = tokio::time::timeout(Duration::from_millis(500), async {
+            loop {
+                events.recv().await.expect("worker stopped");
+            }
+        })
+        .await;
+
+        // Failing for 9 s: failures at about 0, 0, 1, 3 and 7 s.
+        server.bad_sync.store(true, Ordering::SeqCst);
+        let before = server.syncs.load(Ordering::SeqCst);
+        let began = crate::time::Instant::now();
+        let mut statuses = Vec::new();
+        let mut troubles = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(9), async {
+            loop {
+                match events.recv().await.expect("worker stopped") {
+                    MatrixEvent::Sync(status) => statuses.push((began.elapsed(), status)),
+                    MatrixEvent::SyncTrouble(trouble) => troubles.push(trouble),
+                    MatrixEvent::LoginFailed(e) | MatrixEvent::Error(e) => panic!("{e}"),
+                    _ => {}
+                }
+            }
+        })
+        .await;
+        let requests = server.syncs.load(Ordering::SeqCst) - before;
+        // Two syncs per start (the room list's and the encryption's), five starts or so;
+        // the SDK's own mode: one start per answer, hundreds in 9 s against this server.
+        assert!(
+            (3..=24).contains(&requests),
+            "{requests} sync requests in 9 s"
+        );
+        assert_eq!(
+            statuses
+                .iter()
+                .map(|(_, status)| status)
+                .collect::<Vec<_>>(),
+            [&SyncStatus::Offline],
+            "{statuses:?}"
+        );
+        let offline_after = statuses[0].0;
+        assert!(
+            offline_after >= sync_retry::GRACE && offline_after < Duration::from_secs(5),
+            "offline after {offline_after:?}"
+        );
+        assert!((4..=7).contains(&troubles.len()), "{troubles:?}");
+        for (n, trouble) in troubles.iter().enumerate() {
+            assert_eq!(trouble.why, "unreadable answer");
+            assert_eq!(trouble.in_a_row, u32::try_from(n + 1).unwrap());
+            assert_eq!(
+                trouble.reload,
+                trouble.in_a_row >= sync_retry::RELOAD_AFTER,
+                "{trouble:?}"
+            );
+        }
+
+        // The server is well again, and the app comes back to the page: the start comes
+        // at once, and the bar says synced once the sync has held.
+        server.bad_sync.store(false, Ordering::SeqCst);
+        handle.send(MatrixCmd::NudgeSync);
+        let back = crate::time::Instant::now();
+        let mut reload_withdrawn = false;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match events.recv().await.expect("worker stopped") {
+                    MatrixEvent::Sync(SyncStatus::Synced) => return,
+                    MatrixEvent::Sync(other) => panic!("{other:?} before synced"),
+                    MatrixEvent::SyncTrouble(trouble) => {
+                        assert!(!trouble.reload, "{trouble:?}");
+                        reload_withdrawn = true;
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for the sync to hold again");
+        assert!(back.elapsed() >= sync_retry::SETTLE, "{:?}", back.elapsed());
+        // The withdrawal comes right after `Synced`.
+        if !reload_withdrawn {
+            let trouble = tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    if let MatrixEvent::SyncTrouble(trouble) =
+                        events.recv().await.expect("worker stopped")
+                    {
+                        return trouble;
+                    }
+                }
+            })
+            .await
+            .expect("the reload offer is withdrawn");
+            assert!(!trouble.reload);
+        }
+
+        handle.send(MatrixCmd::Shutdown);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[tokio::test(flavor = "multi_thread")]
