@@ -522,7 +522,7 @@ class Page {
     return this.eval(`(() => {
       const g = ${GRID};
       const hasHtml = document.getElementById('keybar') !== null;
-      const empty = (rowsLen = 0) => ({ hasHtml, visible: false, row: -1, topRow: -1, botRow: -1, heightRows: 0, heightPx: 0, rows: rowsLen, composerRow: -1, aboveComposer: false, aboveStatus: false, topMarginRow: -1, botMarginRow: -1, topMarginBlank: false, botMarginBlank: false, topMarginPt: null, botMarginPt: null, keys: {}, cols: {}, esc: null, ctrl: null, alt: null, paste: null, submit: null, palEscGap: -1, pasteGap: -1, arrowWidths: [], arrowGaps: [], paletteWidth: 0, paletteLabel: '', line: '' });
+      const empty = (rowsLen = 0) => ({ hasHtml, visible: false, row: -1, topRow: -1, botRow: -1, heightRows: 0, heightPx: 0, rows: rowsLen, composerRow: -1, aboveComposer: false, aboveStatus: false, topMarginRow: -1, botMarginRow: -1, topMarginBlank: false, botMarginBlank: false, topMarginPt: null, botMarginPt: null, keys: {}, cols: {}, esc: null, ctrl: null, alt: null, paste: null, submit: null, palEscGap: -1, pasteGap: -1, arrowWidths: [], arrowGaps: [], enterWidth: 0, ctrlLabel: '', paletteWidth: 0, paletteLabel: '', line: '' });
       if (!g) return empty(0);
       const rows = [...g.children];
       const rowText = (r) => [...rows[r].children].map(s => s.textContent || ' ').join('');
@@ -560,17 +560,23 @@ class Page {
       const head = escIdx >= 0 ? line.slice(0, escIdx) : line;
       const palTok = head.includes('☰') ? ['☰', 2] : ['≡', 1];
       const palGlyphIdx = head.indexOf(palTok[0]);
+      // Ctrl is "Ctl" on narrow bars; ↵ (Enter) sits between Alt and ←.
       const tokens = [
-        ['esc', 'Esc', 3], ['tab', 'Tab', 3], ['ctrl', 'Ctrl', 4], ['alt', 'Alt', 3],
-        ['left', '←', 1], ['up', '↑', 1], ['down', '↓', 1], ['right', '→', 1],
+        ['esc', ['Esc']], ['tab', ['Tab']], ['ctrl', ['Ctrl', 'Ctl']], ['alt', ['Alt']],
+        ['enter', ['↵']], ['left', ['←']], ['up', ['↑']], ['down', ['↓']], ['right', ['→']],
       ];
       let pos = Math.max(0, escIdx);
-      for (const [id, tok, len] of tokens) {
-        const idx = line.indexOf(tok, pos);
-        if (idx >= 0) {
-          cols[id] = idx;
-          keys[id] = centerOf(idx, len);
-          pos = idx + len;
+      let ctrlLabel = '';
+      for (const [id, alts] of tokens) {
+        for (const tok of alts) {
+          const idx = line.indexOf(tok, pos);
+          if (idx >= 0) {
+            cols[id] = idx;
+            keys[id] = centerOf(idx, tok.length);
+            pos = idx + tok.length;
+            if (id === 'ctrl') ctrlLabel = tok;
+            break;
+          }
         }
       }
       const escStyle = cols.esc !== undefined ? styleAt(cols.esc) : null;
@@ -675,6 +681,8 @@ class Page {
         pasteGap,
         arrowWidths: arrowChips.map((c) => c?.width ?? 0),
         arrowGaps,
+        enterWidth: tileSpan(cols.enter)?.width ?? 0,
+        ctrlLabel,
         paletteWidth: palChip?.width ?? 0,
         paletteLabel: palTok[0],
         submit: null,
@@ -2208,21 +2216,21 @@ if (part("viewport")) {
     Math.abs(cdpShrunk.term.bottom - 460) < 1.5 && cdpErr < 1.5,
     `${sizeNote(full)} -> ${sizeNote(cdpShrunk)}, overlayErr=${cdpErr.toFixed(2)}px`);
 
-  // Narrow phone (360x640, ~39 cols): ☰ on left, arrows 3x3, Pst flush right, 6x3 Send block.
+  // Narrow phone (360x640, ~39 cols): ☰ on left, ↵ and the arrows 2x3, Pst flush right, 6x3 Send block.
   await page.size(360, 640, true);
   const narrowG = await page.waitGeometry((x) => x.columns <= 40 && x.columns >= 36 && fits(x));
   await sleep(80);
   const narrowKb = await page.keybarState();
   const narrowSb = await page.sendBlockState();
-  const narrowAll = ["palette", "esc", "tab", "ctrl", "alt", "left", "up", "down", "right", "paste"]
+  const narrowAll = ["palette", "esc", "tab", "ctrl", "alt", "enter", "left", "up", "down", "right", "paste"]
     .every((k) => Array.isArray(narrowKb.keys[k]));
-  ok("narrow phone (36-40 cols) keeps all 10 3-row keys (☰ left .. Pst right) with spaced arrows and 6x3 Send block beside 3 Message",
+  ok("narrow phone (36-40 cols) keeps all 11 3-row keys (☰ left .. ↵ ← ↑ ↓ → .. Pst right) with spaced tiles and 6x3 Send block beside 3 Message",
     narrowG.columns >= 36 && narrowG.columns <= 40 && narrowKb.visible && narrowKb.aboveComposer &&
     narrowKb.heightRows === 3 && narrowKb.topMarginBlank && narrowKb.botMarginBlank &&
     narrowAll && (narrowKb.paste?.label === "Pst" || narrowKb.paste?.label === "Paste") &&
     narrowKb.cols.palette < narrowKb.cols.esc && narrowKb.cols.right < narrowKb.cols.paste &&
     narrowKb.arrowWidths.every((w) => w >= 2) && narrowKb.arrowGaps.every((g) => g >= 1) &&
-    narrowKb.submit === null &&
+    narrowKb.enterWidth === narrowKb.arrowWidths[0] && narrowKb.submit === null &&
     narrowSb.visible && narrowSb.widthCells === 6 && narrowSb.heightRows === 3,
     `${sizeNote(narrowG)}, line=${JSON.stringify(narrowKb.line)}, arrows=${JSON.stringify(narrowKb.arrowWidths)}/${JSON.stringify(narrowKb.arrowGaps)}, sendBlock=${narrowSb.widthCells}x${narrowSb.heightRows}`);
 }
@@ -3709,7 +3717,7 @@ if (part("kb")) {
   await clearField();
 
   // Step text size to 23px via F2 Settings ("Text size") -> check Fix 4 (27-col keybar keeps
-  // ☰ Esc Ctrl Alt ← ↑ ↓ → Pst) AND Fix 1 at 23px (wrapped multi-line tap accuracy).
+  // ≡ Esc Ctl Alt ↵ ← ↑ ↓ → Pst) AND Fix 1 at 23px (wrapped multi-line tap accuracy).
   const stepTextSize = async (steps) => {
     await kb.key("F2", "F2", 113);
     await kb.waitText("Text size", 5000);
@@ -3731,13 +3739,13 @@ if (part("kb")) {
   const g23 = await kb.waitGeometry((x) => x.columns >= 25 && x.columns <= 29 && fits(x));
   await sleep(100);
   const kb23 = await kb.keybarState();
-  const kb23Keys = ["palette", "esc", "ctrl", "alt", "left", "up", "down", "right", "paste"];
+  const kb23Keys = ["palette", "esc", "ctrl", "alt", "enter", "left", "up", "down", "right", "paste"];
   const kb23All = kb23Keys.every((k) => Array.isArray(kb23.keys[k]));
   const kb23RightHittable = kb23.keys.right ? await kb.eval(`(() => {
     const el = document.elementFromPoint(${kb23.keys.right[0]}, ${kb23.keys.right[1]});
     return !!el && document.getElementById('term')?.contains(el) === true;
   })()`) : false;
-  ok("OnePlus Fix 4 (384px at 23px, ~27 cols): key bar drops Tab first and keeps ☰ Esc Ctrl Alt ← ↑ ↓ → Pst visible & hittable",
+  ok("OnePlus Fix 4 (384px at 23px, ~27 cols): key bar drops Tab first and keeps ≡ Esc Ctl Alt ↵ ← ↑ ↓ → Pst visible & hittable",
     g23.columns >= 25 && g23.columns <= 29 && kb23.visible && kb23All &&
     kb23.cols.tab === undefined && kb23.paste?.label === "Pst" && kb23RightHittable,
     `${sizeNote(g23)}, cols=${JSON.stringify(kb23.cols)}, line=${JSON.stringify(kb23.line)}`);
@@ -3872,6 +3880,80 @@ if (part("kb")) {
     toastBack && backField.ta?.enterHint === "enter" && backPrevented === false,
     `hint=${backField.ta?.enterHint}, beforeinput=${backPrevented}`);
   await kb.close();
+
+  // 1.4.2 (the user's idea): ↵ (Enter) on the key bar, between Alt and ←. With the keyboard
+  // closed, the bar's ↓ reaches a Settings entry and ↵ changes it as Enter does, and the
+  // keyboard stays closed; in the message box ↵ sends, and Alt then ↵ is a line break.
+  const ek = await Page.open("enter-key-phone", null, 390, 844);
+  await ek.cmd("Emulation.setTouchEmulationEnabled", { enabled: true, configuration: "mobile", maxTouchPoints: 2 });
+  await ek.size(390, 844, true);
+  await ek.navigate(demoUrl);
+  await ek.waitFor((t) => t.includes("📎") || t.includes("Rooms"), "demo drawn on the Enter key phone");
+  const ekG = await ek.waitGeometry((x) => x.rows > 25 && fits(x));
+  await sleep(100);
+  const ekKb = await ek.keybarState();
+  const ekAll = ["palette", "esc", "tab", "ctrl", "alt", "enter", "left", "up", "down", "right", "paste"]
+    .every((k) => Array.isArray(ekKb.keys[k]));
+  ok("Enter key (1.4.2): ↵ sits between Alt and ← as a tile as wide as the arrows, every key kept",
+    ekKb.visible && ekAll && ekKb.cols.alt < ekKb.cols.enter && ekKb.cols.enter < ekKb.cols.left &&
+    ekKb.enterWidth >= 3 && ekKb.enterWidth === ekKb.arrowWidths[0],
+    `${sizeNote(ekG)}, line=${JSON.stringify(ekKb.line)}, enter=${ekKb.enterWidth}, arrows=${JSON.stringify(ekKb.arrowWidths)}`);
+
+  const rowOf = async (label) => (await ek.text()).split("\n").find((l) => l.includes(label)) ?? "";
+  const noKeyboard = (f) => f.activeId !== "field-text" && f.activeId !== "field-secret";
+  await ek.key("F2", "F2", 113);
+  await ek.waitText("Text size", 5000);
+  let reached = false;
+  for (let i = 0; i < 40 && !reached; i++) {
+    await ek.pressBar("down", 90);
+    await sleep(60);
+    reached = (await ek.text()).includes("› Enter on phones");
+  }
+  const ekBefore = await rowOf("Enter on phones");
+  const ekFieldBefore = await ek.fieldState();
+  await ek.pressBar("enter", 91);
+  await sleep(150);
+  const ekAfter = await rowOf("Enter on phones");
+  const ekFieldAfter = await ek.fieldState();
+  await ek.pressBar("enter", 92);
+  await sleep(150);
+  const ekBack = await rowOf("Enter on phones");
+  const ekStillOpen = (await ek.text()).includes("Text size");
+  ok("Enter key (1.4.2): with the keyboard closed, the bar's ↓ reaches Settings → Enter on phones and ↵ changes it (and back), the keyboard stays closed",
+    reached && ekBefore.includes("new line") && ekAfter.includes("send") && !ekAfter.includes("new line") &&
+    ekBack.includes("new line") && ekStillOpen && noKeyboard(ekFieldBefore) && noKeyboard(ekFieldAfter) &&
+    noKeyboard(await ek.fieldState()),
+    `reached=${reached}, before=${JSON.stringify(ekBefore.trim())}, after=${JSON.stringify(ekAfter.trim())}, back=${JSON.stringify(ekBack.trim())}, active=${ekFieldAfter.activeId || "-"}`);
+  await ek.pressBar("esc", 93);
+  await ek.waitGone("Text size", 5000);
+
+  // In the message box: ↵ sends; Alt then ↵ is a line break, nothing sent.
+  const ekTitle = await ek.find("3 Message");
+  if (!ekTitle) throw new Error("no message box to tap");
+  await ek.tap(ekG.term.left + ekG.columns * 0.5 * ekG.cellW, ekTitle[1] + ekG.cellH, 94);
+  await sleep(120);
+  await ek.cmd("Input.insertText", { text: "enter-key-send" });
+  await ek.waitText("enter-key-send", 5000);
+  await ek.pressBar("enter", 95);
+  const ekSent = await ek.waitFor((t) => t.split("3 Message")[0].includes("enter-key-send"), "message sent by the bar's ↵", 5000);
+  const ekAfterSend = await ek.fieldState();
+  await ek.cmd("Input.insertText", { text: "ek-line1" });
+  await ek.waitText("ek-line1", 5000);
+  await ek.pressBar("alt", 96);
+  await sleep(80);
+  await ek.pressBar("enter", 97);
+  await sleep(120);
+  const ekAltSpent = await ek.keybarState();
+  await ek.cmd("Input.insertText", { text: "ek-line2" });
+  await ek.waitText("ek-line2", 5000);
+  const ekTwo = await ek.fieldState();
+  const ekNotSent = !(await ek.text()).split("3 Message")[0].includes("ek-line1");
+  ok("Enter key (1.4.2): in the message box the bar's ↵ sends and keeps the keyboard; Alt then ↵ is a line break, nothing sent",
+    ekSent && ekAfterSend.ta?.value === "" && ekAfterSend.activeId === "field-text" &&
+    ekAltSpent.alt?.state === "off" && ekTwo.ta?.value === "ek-line1\nek-line2" && ekNotSent &&
+    ekTwo.activeId === "field-text",
+    `sent=${ekSent}, after=${JSON.stringify(ekAfterSend.ta?.value)}/${ekAfterSend.activeId}, alt=${ekAltSpent.alt?.state}, value=${JSON.stringify(ekTwo.ta?.value)}, notSent=${ekNotSent}`);
+  await ek.close();
 }
 
 // --- 2f. The doctor's caches (docs/WEB-PHASE-3.md, B4) ---------------------------------

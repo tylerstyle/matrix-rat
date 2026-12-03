@@ -1,5 +1,5 @@
 //! Visibility setting (`mr.keybar`) and browser keyboard / `beforeinput` integration for
-//! the engine-drawn phone key bar (`Esc Tab Ctrl Alt ← ↑ ↓ → ☰ [Send]`).
+//! the engine-drawn phone key bar (`☰ Esc Tab Ctrl Alt ↵ ← ↑ ↓ → Paste`).
 //!
 //! The key bar itself and its [`ModifierLatch`] state machine live in `matrix-rat-engine`
 //! (`ui::keybar` / `HitId::KeyBar`); this module translates browser `keydown` and

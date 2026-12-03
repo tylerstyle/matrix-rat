@@ -457,7 +457,7 @@ impl App {
         self.coarse_pointer = coarse;
     }
 
-    /// Enables or disables the engine-drawn phone key bar row (`Esc Tab Ctrl Alt ← ↑ ↓ → ☰ [Send]`).
+    /// Enables or disables the engine-drawn phone key bar row (`☰ Esc Tab Ctrl Alt ↵ ← ↑ ↓ → Paste`).
     pub fn set_key_bar(&mut self, visible: bool) {
         if self.key_bar != visible {
             self.key_bar = visible;
@@ -498,6 +498,7 @@ impl App {
                 BarKey::Paste
                 | BarKey::Esc
                 | BarKey::Tab
+                | BarKey::Enter
                 | BarKey::Left
                 | BarKey::Up
                 | BarKey::Down

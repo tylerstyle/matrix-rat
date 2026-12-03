@@ -218,8 +218,9 @@ no analytics, and nothing loaded from another origin.
   languages) into the message box with mirrored native text selection and tap-to-caret
   placement; its Enter starts a new line, and the matching square `➤` Send block beside the
   box sends without closing the keyboard. Above the box, taller helper keys form the key
-  bar: `☰ · Esc Tab Ctrl Alt · ← ↑ ↓ → · Paste` (`☰` opens the command palette, from which
-  every action is reachable). `Ctrl` and `Alt` toggle for the next key on a short tap, lock
+  bar: `☰ · Esc Tab Ctrl Alt · ↵ ← ↑ ↓ → · Paste` (`☰` opens the command palette, from which
+  every action is reachable; `↵` is Enter, so what the arrows reach opens or toggles with
+  the keyboard closed, and in the message box it sends). `Ctrl` and `Alt` toggle for the next key on a short tap, lock
   across keys on a long-press (≥ 450 ms, shown inverted and underlined), and release on a
   tap; browser password and recovery popups also offer `"Paste text"`. **Settings → Enter
   on phones** (`new line`, the default, or `send`) makes the keyboard's Return send the
