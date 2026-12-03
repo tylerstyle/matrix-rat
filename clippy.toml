@@ -26,4 +26,7 @@ disallowed-methods = [
     # named as fixed in 0.20.0), which ended the task that asked;
     # `matrix::paging::backwards` makes that a failed load.
     { path = "matrix_sdk_ui::timeline::Timeline::paginate_backwards", reason = "can panic in matrix-sdk 0.19.1 and 0.20.0 (#5416); use `paging::backwards`" },
+    # Nor this: `Room::display_name` reads info, awaits the store, and writes back to
+    # `cached_display_name`, racing sync's `update_for_rooms` and overwriting `Named` with `Empty`.
+    { path = "matrix_sdk_base::Room::display_name", reason = "races sync display-name updates and can overwrite Named with Empty; use `matrix::room_display_name`" },
 ]
