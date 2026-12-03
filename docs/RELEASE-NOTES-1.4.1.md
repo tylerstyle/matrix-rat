@@ -42,7 +42,12 @@ it stuck.
 
 ## Tests
 
-Unit tests for the retry policy (pauses, when the status line changes, the repair, the
+2,253 unit tests (18 more than 1.4.0; `matrix-rat`, `matrix-rat-engine`, `matrix-rat-web`,
+plus 3 unit and 6 doc-tests in vendored `ratzilla`), 84 tests against a real homeserver
+(the whole server suite passing in one run on Continuwuity 26.11 and in one on Tuwunel 2.0),
+and 290 headless Chromium checks (0 CSP violations, 0 console errors).
+
+New: unit tests for the retry policy (pauses, when the status line changes, the repair, the
 reload offer), for the failure kinds, for the status line's offer and the Connection
 text, and an end-to-end test against a mock server that keeps sending what the app cannot
 read: a few attempts in nine seconds instead of hundreds, "offline" once, the reload
