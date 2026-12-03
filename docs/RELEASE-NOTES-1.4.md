@@ -103,10 +103,15 @@ checks and releases are built; GitHub is a mirror.
   writing in `$EDITOR`, opening a picture or file in the system's viewer (`O`; the browser
   downloads the original), theme files of your own, exporting and importing room keys to a
   file, and `serve` and `mcp`.
-- **Size**: the first visit loads about 7.06 MiB compressed (6.75 MiB for the
-  17.47 MiB WebAssembly module; 17.98 MiB uncompressed across 16 published files); later
+- **Size**: the first visit loads about 7.07 MiB compressed (6.76 MiB for the
+  17.48 MiB WebAssembly module; 17.98 MiB uncompressed across 16 published files); later
   visits start from the browser's cache.
-- **Testing**: TEST_LINE
+- **Testing**: 2,235 unit tests (`matrix-rat`, `matrix-rat-engine`, `matrix-rat-web`, plus
+  3 unit and 6 doc-tests in vendored `ratzilla`), 84 tests against a real homeserver (the
+  whole server suite passing in one run on Continuwuity 26.11 and in one on Tuwunel 2.0),
+  36 browser-tool tests and 23 tests of the release workflow, and 290 headless Chromium
+  checks (0 CSP violations, 0 console errors), plus live phone testing on iPhone and
+  OnePlus 8 Pro.
 
 ## Dependencies
 

@@ -71,7 +71,7 @@ unit tests and 43 tests against a real homeserver at 0.7.0; 1034 and 44 at 0.8.0
 at 0.9.0; 1113 and 45 at 0.9.1; 1589 and 47 at 1.0.0; 1593 and 47 at 1.0.1 and 1.0.2; 1620 and
 49 at 1.0.3; 1747 and 56 at 1.1.0; 2059 and 69 at 1.2.0, with 37 tests of the browser
 build's tools; 2193 and 75 at 1.3.0, with 41 tests of the browser build's tools, plus 3 unit
-and 6 doc-tests in vendored `ratzilla` and 277 headless browser checks; 2233 and 83 at 1.4.0,
+and 6 doc-tests in vendored `ratzilla` and 277 headless browser checks; 2235 and 84 at 1.4.0,
 with 36 tests of the browser build's tools and 23 of the release workflow, and 290 headless
 browser checks; besides 13 measurements that are run by hand).
 
