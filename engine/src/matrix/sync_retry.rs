@@ -12,9 +12,13 @@
 //! - what the bar says: offline only once the failing has lasted [`GRACE`], and synced
 //!   again only once the sync has held [`SETTLE`] after an answer, not each time it starts;
 //! - when the pauses start small again: once the sync has held [`STEADY`];
-//! - whether to start the sessions anew ([`EXPIRE_AFTER`]) and, in the browser, to offer a
+//! - whether to repair what failed ([`REPAIR_AFTER`]) and, in the browser, to offer a
 //!   reload ([`RELOAD_AFTER`]): when the app itself failed with what the server sent, several
 //!   times in a row ([`local`]).
+//!
+//! What it was on the iPhone, as agy found it (Task 211): one write of the event cache to
+//! IndexedDB failed, and matrix-sdk 0.20 kept in memory what it could not store; every later
+//! sync failed against the store ("item not found"), and only a reload ended it.
 //!
 //! An answer is a response the SDK has taken in (`Client::wait_for_sync`). One alone proves
 //! little: on the iPhone a small answer came through on every start, just before the batch
@@ -38,10 +42,11 @@ pub(super) const GRACE: Duration = Duration::from_secs(3);
 pub(super) const SETTLE: Duration = Duration::from_secs(3);
 /// How long the sync must hold after an answer before the pauses start small again.
 pub(super) const STEADY: Duration = Duration::from_secs(10);
-/// Failures in a row that were the app's own ([`local`]) after which both sync sessions
-/// start anew, as after a reload of the page: the server then sends a fresh start, not the
-/// same batch again.
-pub(super) const EXPIRE_AFTER: u32 = 2;
+/// Failures in a row that were the app's own ([`local`]) after which the session loop
+/// repairs what it can, as a reload of the page would: the event cache starts anew when it
+/// was the event cache that failed, else both sync sessions do (the server then sends a
+/// fresh start, not the same batch again).
+pub(super) const REPAIR_AFTER: u32 = 2;
 /// Failures in a row that were the app's own after which the browser offers a reload.
 pub(super) const RELOAD_AFTER: u32 = 3;
 
@@ -50,8 +55,8 @@ pub(super) const RELOAD_AFTER: u32 = 3;
 pub(super) struct Failed {
     /// Wait this long before starting the sync again (zero: at once).
     pub pause: Duration,
-    /// Start both sync sessions anew before that.
-    pub expire: bool,
+    /// Repair what failed before that ([`REPAIR_AFTER`]).
+    pub repair: bool,
     /// The sync was through until now: what waits for it should know (the search
     /// history's catching up).
     pub went_down: bool,
@@ -113,7 +118,7 @@ impl Retry {
         self.start_at = (!pause.is_zero()).then(|| now + pause);
         Failed {
             pause,
-            expire: self.local == EXPIRE_AFTER,
+            repair: self.local == REPAIR_AFTER,
             went_down,
             went_offline,
             in_a_row: self.streak,
@@ -298,7 +303,7 @@ mod tests {
         assert_eq!(failed.pause, Duration::ZERO);
         assert!(failed.went_down);
         assert!(!failed.went_offline);
-        assert!(!failed.expire && !failed.reload);
+        assert!(!failed.repair && !failed.reload);
         retry.started();
         retry.answered(t0 + ms(300));
         // The grace is over before the sync has held, but an answer came: no offline.
@@ -319,7 +324,7 @@ mod tests {
         let mut now = t0;
         let mut pauses = Vec::new();
         let mut offline_at = None;
-        let mut expired = 0;
+        let mut repaired = 0;
         let mut reload_from = None;
         for n in 1..=8_u32 {
             // A start: a small answer comes at once, the failure 0.75 s later.
@@ -333,7 +338,7 @@ mod tests {
             if failed.went_offline {
                 offline_at.get_or_insert(now);
             }
-            expired += u32::from(failed.expire);
+            repaired += u32::from(failed.repair);
             if failed.reload {
                 reload_from.get_or_insert(n);
             }
@@ -351,7 +356,7 @@ mod tests {
         assert_eq!(pauses, [0, 1, 2, 4, 8, 16, 30, 30]);
         // The failing began with the first failure.
         assert_eq!(offline_at, Some(t0 + ms(750) + GRACE));
-        assert_eq!(expired, 1);
+        assert_eq!(repaired, 1);
         assert_eq!(reload_from, Some(RELOAD_AFTER));
         assert!(retry.offline() && retry.reload());
         // About a minute and a half for eight failures (the SDK's own mode: about 0.8 s).
@@ -403,7 +408,7 @@ mod tests {
         for _ in 0..6 {
             now += ms(50);
             let (failed, _, start) = fail_and_restart(&mut retry, NO_ANSWER, now);
-            assert!(!failed.expire && !failed.reload);
+            assert!(!failed.repair && !failed.reload);
             now = start;
         }
         assert!(retry.offline() && !retry.reload());
@@ -418,7 +423,7 @@ mod tests {
             retry.started();
             retry.answered(t0 + ms(n * 100));
             let failed = retry.failed(SERVER, t0 + ms(n * 100 + 50));
-            assert!(!failed.expire && !failed.reload);
+            assert!(!failed.repair && !failed.reload);
         }
     }
 
@@ -440,7 +445,7 @@ mod tests {
         retry.failed(STORE, t0 + ms(1));
         retry.failed(SERVER, t0 + ms(2));
         assert_eq!(retry.local, 0);
-        assert!(!retry.failed(STORE, t0 + ms(3)).expire);
+        assert!(!retry.failed(STORE, t0 + ms(3)).repair);
     }
 
     /// Back from the background during a long pause: the start comes at once, and the

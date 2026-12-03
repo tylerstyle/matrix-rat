@@ -247,7 +247,7 @@ fn sdk(err: &matrix_sdk::Error) -> Why {
         E::BackupNotEnabled => Why::Word("no key backup"),
         E::Identifier(_) | E::Url(_) | E::UserTagName(_) => Why::Word("invalid input"),
         E::WrongRoomState(_) => Why::Word("wrong room state"),
-        E::EventCache(_) => Why::Word("event cache"),
+        E::EventCache(err) => event_cache(err),
         E::SendQueueWedgeError(_) => Why::Word("send queue"),
         E::Media(_) => Why::Word("media"),
         E::OAuth(_) => Why::Word("OAuth"),
@@ -308,6 +308,49 @@ fn dom_exception(text: &str) -> Option<Why> {
                 Why::Word(word)
             }),
     )
+}
+
+/// The event cache's failures. Its store's in the browser say what failed in their
+/// `details`: a `DOMException`'s text, or what matrix-sdk-indexeddb missed.
+pub(crate) fn event_cache(err: &matrix_sdk::event_cache::EventCacheError) -> Why {
+    use matrix_sdk::event_cache::EventCacheError as E;
+    match err {
+        E::Storage(err) => event_cache_store(err),
+        E::LockingStorage(_) => STORE,
+        E::PaginationError(err) => sdk(err),
+        E::LinkedChunkLoader(_) | E::InvalidLinkedChunkMetadata { .. } => {
+            Why::Word("event cache: broken chain")
+        }
+        E::RoomNotFound { .. }
+        | E::ThreadNotFound { .. }
+        | E::PinnedEventsNotFound { .. }
+        | E::EventFocusedNotFound { .. }
+        | E::CacheStateAlreadyExists
+        | E::InitialPaginationError(_)
+        | E::ClientDropped
+        | E::UnableToLoadPinnedEvents => Why::Word("event cache"),
+    }
+}
+
+/// What matrix-sdk-indexeddb says when a chunk of a room's events is not in the store:
+/// the event cache holds more in memory than its store does (see `event_cache_failed` in
+/// `matrix::mod`).
+const ITEM_NOT_FOUND: &str = "item not found";
+
+fn event_cache_store(err: &matrix_sdk_base::event_cache::store::EventCacheStoreError) -> Why {
+    use matrix_sdk_base::event_cache::store::EventCacheStoreError as E;
+    match err {
+        E::Backend(_) => store(err),
+        E::InvalidData { details } => {
+            dom_exception(details).unwrap_or(if details == ITEM_NOT_FOUND {
+                Why::Word("event cache: item not found")
+            } else {
+                Why::Word("event cache: invalid data")
+            })
+        }
+        E::Codec(_) | E::Serialization(_) => Why::Word("event cache: unreadable data"),
+        E::Locked | E::Unencrypted | E::Encryption(_) | E::UnsupportedDatabaseVersion(..) => STORE,
+    }
 }
 
 /// The sliding sync's own failures; the store and the server's are found as elsewhere.
@@ -488,6 +531,49 @@ mod tests {
         );
         let err = matrix_sdk::Error::from(matrix_sdk::sliding_sync::Error::VersionIsMissing);
         assert_eq!(kind(&err), Why::Word("sliding sync"));
+    }
+
+    /// The browser's errors as agy caught them on 2026-12-03 (Task 211, one IndexedDB
+    /// transaction aborted under the event cache): first the abort, then on every later
+    /// sync the chunk the store never got, or the closed database.
+    #[test]
+    fn an_event_cache_failure_says_what_its_store_missed() {
+        use matrix_sdk::event_cache::EventCacheError;
+        use matrix_sdk_base::event_cache::store::EventCacheStoreError;
+        let invalid = |details: &str| {
+            matrix_sdk::Error::EventCache(Box::new(EventCacheError::Storage(
+                EventCacheStoreError::InvalidData {
+                    details: details.to_owned(),
+                },
+            )))
+        };
+        for (details, expected) in [
+            (
+                "DomException TransactionInactiveError (0): Failed to store record in an IDBObjectStore: The transaction is inactive or finished.",
+                "store: TransactionInactiveError",
+            ),
+            ("item not found", "event cache: item not found"),
+            (
+                "DomException InvalidStateError (11): Failed to execute 'transaction' on 'IDBDatabase': The database connection is closing.",
+                "store: InvalidStateError",
+            ),
+            (
+                "chunk of !secret:example.org has no id",
+                "event cache: invalid data",
+            ),
+        ] {
+            let why = kind(&invalid(details));
+            assert_eq!(why.to_string(), expected, "{details}");
+            assert!(!shown(why).contains("secret"), "{details}");
+        }
+        let chain = EventCacheError::InvalidLinkedChunkMetadata {
+            details: "!secret:example.org".to_owned(),
+        };
+        assert_eq!(event_cache(&chain).to_string(), "event cache: broken chain");
+        let lost = EventCacheError::RoomNotFound {
+            room_id: "!secret:example.org".try_into().unwrap(),
+        };
+        assert_eq!(event_cache(&lost).to_string(), "event cache");
     }
 
     #[test]

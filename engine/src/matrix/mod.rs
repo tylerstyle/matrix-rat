@@ -2301,7 +2301,8 @@ impl Worker {
         }
 
         // Without the SDK's offline mode: that starts the sync again the moment the server
-        // answers `/versions`, as often as it fails (`sync_retry`). The sync ends with an
+        // answers `/versions`, as often as it fails (`sync_retry`; on the iPhone it failed in
+        // the event cache each time, see `event_cache_failed`). The sync ends with an
         // error instead, and the loop below starts it again when `sync_retry` says.
         let sync = SyncService::builder(client.clone())
             .with_room_list_timeline_limit(20)
@@ -2733,9 +2734,14 @@ impl Worker {
                         };
                         self.emit(MatrixEvent::SyncTrouble(now.clone()));
                         trouble = Some(now);
-                        if failed.expire {
-                            tracing::info!("starting the sync sessions anew");
-                            sync.expire_sessions().await;
+                        if failed.repair {
+                            if event_cache_failed(err) {
+                                let cleared = paging::clear_caches(client.clone()).await;
+                                tracing::info!(cleared, "starting the event cache anew");
+                            } else {
+                                tracing::info!("starting the sync sessions anew");
+                                sync.expire_sessions().await;
+                            }
                         }
                         if failed.pause.is_zero() {
                             retry.started();
@@ -2978,11 +2984,43 @@ fn sync_why(err: &matrix_sdk_ui::sync_service::Error) -> crate::logsafe::Why {
             | encryption_sync_service::Error::LockError(err)
             | encryption_sync_service::Error::ClientError(err),
         ) => crate::logsafe::kind(err),
-        Error::RoomList(room_list_service::Error::EventCache(_)) => Why::Word("event cache"),
+        Error::RoomList(room_list_service::Error::EventCache(err)) => {
+            crate::logsafe::event_cache(err)
+        }
         Error::RoomList(
             room_list_service::Error::UnknownList(_) | room_list_service::Error::RoomNotFound(_),
         ) => Why::Word("room list"),
         Error::Supervisor => Why::Word("sync supervisor"),
+    }
+}
+
+/// Whether the sync failed in the event cache. matrix-sdk 0.20 puts a room's new events
+/// into its chain in memory before it stores them (`RoomEventCacheStateLock::handle_sync`)
+/// and keeps them there when the store fails; every later sync of that room then fails
+/// against the store ("item not found"), until the event cache starts anew. On an iPhone a
+/// reload of the page did that (2026-12-03, agy's Task 211: one aborted IndexedDB
+/// transaction was enough).
+fn event_cache_failed(err: &matrix_sdk_ui::sync_service::Error) -> bool {
+    use matrix_sdk_ui::sync_service::Error;
+    use matrix_sdk_ui::{encryption_sync_service, room_list_service};
+    let in_cache = |err: &matrix_sdk::Error| {
+        matches!(
+            err,
+            matrix_sdk::Error::EventCache(_) | matrix_sdk::Error::EventCacheStore(_)
+        )
+    };
+    match err {
+        Error::RoomList(room_list_service::Error::EventCache(_)) => true,
+        Error::RoomList(room_list_service::Error::SlidingSync(err))
+        | Error::EncryptionSync(
+            encryption_sync_service::Error::SlidingSync(err)
+            | encryption_sync_service::Error::LockError(err)
+            | encryption_sync_service::Error::ClientError(err),
+        ) => in_cache(err),
+        Error::RoomList(
+            room_list_service::Error::UnknownList(_) | room_list_service::Error::RoomNotFound(_),
+        )
+        | Error::Supervisor => false,
     }
 }
 
@@ -3391,9 +3429,23 @@ mod tests {
         let refused = matrix_sdk::Error::from(matrix_sdk::HttpError::from(
             FromHttpResponseError::Server(matrix_sdk::RumaApiError::MatrixError(answer)),
         ));
+        // agy's (Task 211): the browser's event cache holds a chunk its store never got.
+        let missed = || {
+            matrix_sdk::Error::EventCache(Box::new(
+                matrix_sdk::event_cache::EventCacheError::Storage(
+                    matrix_sdk_base::event_cache::store::EventCacheStoreError::InvalidData {
+                        details: "item not found".to_owned(),
+                    },
+                ),
+            ))
+        };
+        assert!(event_cache_failed(&rooms(missed())));
+        assert!(!event_cache_failed(&rooms(stored())));
+        assert!(!event_cache_failed(&Error::Supervisor));
         for (err, expected) in [
             (rooms(stored()), "store: TransactionInactiveError"),
             (keys(stored()), "store: TransactionInactiveError"),
+            (rooms(missed()), "event cache: item not found"),
             (rooms(refused), "HTTP 502 M_UNKNOWN"),
             (
                 Error::RoomList(room_list_service::Error::UnknownList(
@@ -4434,9 +4486,10 @@ mod tests {
         client.encryption().ed25519_key().await.unwrap_or_default()
     }
 
-    /// The server keeps sending a sync answer the app cannot take in (on an iPhone it was a
-    /// batch the browser could not store, 2026-12-03). The SDK's offline mode started the
-    /// sync again at once each time, about once a second, and the bar blinked. Now: a few
+    /// The sync keeps failing in the app (on an iPhone, 2026-12-03, the event cache held what
+    /// its store never got; here the server sends what the app cannot read). The SDK's
+    /// offline mode started the sync again at once each time, about once a second, and the
+    /// bar blinked. Now: a few
     /// starts with pauses that grow, offline said once after the grace and nothing else
     /// meanwhile, what failed told (and a reload offered from the third failure), and once
     /// the server answers well again, synced after the sync has held.
