@@ -264,6 +264,11 @@ voice and homeservers. The plan of 1.3.0 is kept in [`history/1.3-plan.md`](hist
 - **Reading the shortcode a received custom-emoji reaction carries** (the SDK does not
   expose it).
 - **A numbered decisions file**, should §5 outgrow a table.
+- **CI the agents can run again** (the user, 2026-12-03): a way for `matrix-claude` to rerun a
+  failed Forgejo run without the user's click, and without handing a token to an agent
+  carelessly (1.4.0's release run died at 03:10 in the home line's nightly reconnect; the
+  rerun took the user's click). With it: Forgejo's mailer, so a failed run reaches the owner
+  by mail (no mailer is set up today).
 - **Left from the browser's phase 2** ([`WEB-PHASE-2.md`](WEB-PHASE-2.md), "Not in phase 2"):
   moving the terminal-only code out of the engine; a Nix derivation that builds the web app
   from source (the NUR's `matrix-rat-web` packages the release's archive); the headless
