@@ -14,6 +14,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unicodedata
 import unittest
 import zlib
@@ -1111,6 +1112,42 @@ class BundledFontGlyphTests(unittest.TestCase):
                     [],
                     f"{filename} now contains fallback-listed glyphs: {', '.join(unexpectedly_present)}",
                 )
+
+
+class TrunkWatchTests(unittest.TestCase):
+    def test_trunk_watch_ignore_paths_exist_for_fresh_checkout(self) -> None:
+        web_dir = REPO_ROOT / "web"
+        cfg = tomllib.loads((web_dir / "Trunk.toml").read_text(encoding="utf-8"))
+        ignore = cfg.get("watch", {}).get("ignore", [])
+        self.assertIsInstance(ignore, list)
+        self.assertTrue(ignore, "expected [watch] ignore entries in web/Trunk.toml")
+        for expected in ("check", "shots", "tools"):
+            self.assertIn(expected, ignore)
+        for entry in ignore:
+            self.assertNotIn(
+                "__pycache__",
+                entry,
+                f"untracked bytecode directory in [watch].ignore breaks fresh trunk serve: {entry}",
+            )
+            path = web_dir / entry
+            self.assertTrue(
+                path.exists(),
+                f"[watch].ignore path does not exist (trunk 0.21 canonicalizes at startup): {entry}",
+            )
+            path.resolve(strict=True)
+
+        shots_ignore = (web_dir / "shots" / ".gitignore").read_text(encoding="utf-8").splitlines()
+        self.assertIn("*", shots_ignore)
+        self.assertIn("!.gitignore", shots_ignore)
+
+        hooks = cfg.get("hooks", [])
+        post_hooks = [h for h in hooks if h.get("stage") == "post_build"]
+        self.assertEqual(len(post_hooks), 1)
+        self.assertEqual(post_hooks[0].get("command"), "python3")
+        self.assertEqual(
+            post_hooks[0].get("command_arguments"),
+            ["-I", "-B", "tools/post_build.py"],
+        )
 
 
 if __name__ == "__main__":

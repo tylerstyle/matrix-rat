@@ -1,0 +1,4 @@
+# Keep web/shots/ present in a fresh checkout so `trunk serve` can canonicalize
+# `[watch] ignore` in web/Trunk.toml, while keeping screenshots out of git status.
+*
+!.gitignore
