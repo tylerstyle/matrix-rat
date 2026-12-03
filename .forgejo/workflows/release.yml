@@ -4,8 +4,9 @@
 # Nix configuration takes the browser app from the release by hash; nothing here deploys.
 #
 # Any other run is a rehearsal: the same jobs with a draft for a made-up tag
-# (rehearsal-<run>), deleted at its end. A failed release is run again: the draft it left
-# is taken up and its assets replaced; a published release is never touched.
+# (rehearsal-<run>), deleted at its end. A failed release can be run again via
+# "Re-run all jobs" or a workflow_dispatch on the tag with `retry: true`: the draft
+# it left is taken up and its assets replaced; a published release is never touched.
 #
 # The job's automatic token may push and make releases (measured), and every step sees it.
 # So code from crates (build scripts, proc-macros) only runs as the unprivileged user of
@@ -28,13 +29,18 @@ on:
         type: choice
         options: [auto, fast, heavy]
         default: auto
+      retry:
+        description: "Retry a failed release on an existing vX.Y.Z tag (reuses its draft; never changes a published release)"
+        type: boolean
+        default: false
 
 enable-email-notifications: true
 
 # A release per tag; all rehearsals in one queue (each deletes the drafts earlier ones left).
-# As release.py decides: only a tag's push releases, a run started by hand rehearses.
+# A tag's push or a workflow_dispatch on that tag with retry=true releases on that tag's queue;
+# every other dispatch rehearses.
 concurrency:
-  group: release-${{ github.event_name == 'push' && github.ref_type == 'tag' && github.ref_name || 'rehearsal' }}
+  group: release-${{ ((github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && (inputs.retry == true || inputs.retry == 'true' || github.event.inputs.retry == 'true'))) && github.ref_type == 'tag' && github.ref_name) || 'rehearsal' }}
   cancel-in-progress: false
 
 env:
@@ -90,9 +96,10 @@ jobs:
           REF_TYPE: ${{ github.ref_type }}
           REF_NAME: ${{ github.ref_name }}
           RUN_ID: ${{ github.run_id }}
+          RETRY: ${{ inputs.retry || github.event.inputs.retry || 'false' }}
         run: >-
           python3 -I .forgejo/release.py preflight --event "$EVENT" --ref-type "$REF_TYPE"
-          --ref-name "$REF_NAME" --sha "$SHA" --run-id "$RUN_ID"
+          --ref-name "$REF_NAME" --sha "$SHA" --run-id "$RUN_ID" --retry "$RETRY"
 
       # The job's token may not list runners (Forgejo: the owner only); a timer on the Forgejo
       # server writes the fast runner's last contact (unix seconds) into FAST_RUNNER_SEEN.

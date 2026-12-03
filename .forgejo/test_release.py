@@ -11,6 +11,7 @@ import contextlib
 import importlib.util
 import io
 import os
+import re
 import sys
 import tarfile
 import tempfile
@@ -434,44 +435,371 @@ class CheckThenPublish(unittest.TestCase):
         self.assertIn("CRITICAL", err.getvalue())
 
 
+class FakePreflightApi:
+    """Fake Forgejo API for preflight and published-release guard tests."""
+
+    def __init__(self, tags: dict[str, str] | None = None, releases: list[dict] | None = None) -> None:
+        self.tags = dict(tags or {})
+        self.releases = [dict(r, assets=list(r.get("assets", []))) for r in (releases or [])]
+        self.calls: list[tuple[str, str, object | None, int]] = []
+        self.next_id = 100
+
+    def mutating_calls(self) -> list[tuple[str, str, object | None, int]]:
+        return [c for c in self.calls if c[0] in ("POST", "PATCH", "DELETE", "UPLOAD")]
+
+    def tag_commit(self, tag: str) -> str | None:
+        self.calls.append(("GET", f"/tags/{tag}", None, 3))
+        return self.tags.get(tag)
+
+    def all_releases(self) -> list[dict]:
+        self.calls.append(("GET", "/releases", None, 3))
+        return list(self.releases)
+
+    def releases_for(self, tag: str) -> list[dict]:
+        return [r for r in self.all_releases() if r.get("tag_name") == tag]
+
+    def release(self, release_id: int) -> dict:
+        self.calls.append(("GET", f"/releases/{release_id}", None, 3))
+        for r in self.releases:
+            if r["id"] == release_id:
+                return r
+        raise release.ApiError(f"GET /releases/{release_id}: 404")
+
+    def json(self, method: str, path: str, payload: object | None = None, retries: int = 3) -> object:
+        self.calls.append((method, path, payload, retries))
+        if method == "DELETE" and re.fullmatch(r"/releases/\d+", path):
+            rid = int(path.rsplit("/", 1)[1])
+            self.releases = [r for r in self.releases if r["id"] != rid]
+            return None
+        if method == "DELETE" and (m := re.fullmatch(r"/releases/(\d+)/assets/(\d+)", path)):
+            rid, aid = int(m.group(1)), int(m.group(2))
+            for r in self.releases:
+                if r["id"] == rid:
+                    r["assets"] = [a for a in r.get("assets", []) if a["id"] != aid]
+            return None
+        if method == "PATCH" and (m := re.fullmatch(r"/releases/(\d+)", path)):
+            rid = int(m.group(1))
+            for r in self.releases:
+                if r["id"] == rid and isinstance(payload, dict):
+                    r.update(payload)
+                    return r
+            raise release.ApiError(f"PATCH {path}: 404")
+        if method == "POST" and path == "/releases":
+            assert isinstance(payload, dict)
+            self.next_id += 1
+            created = {"id": self.next_id, "assets": [], **payload}
+            self.releases.append(created)
+            return created
+        raise AssertionError(f"unexpected call: {method} {path}")
+
+    def upload(self, release_id: int, path: Path) -> None:
+        self.calls.append(("UPLOAD", f"/releases/{release_id}/assets", str(path), 1))
+
+
 class Preflight(unittest.TestCase):
+    SHA = "a" * 40
+
+    def setUp(self) -> None:
+        self.dir = tempfile.TemporaryDirectory()
+        self.root = Path(self.dir.name)
+        (self.root / "docs").mkdir()
+        (self.root / "Cargo.toml").write_text('[workspace.package]\nversion = "1.4.0"\n')
+        (self.root / "docs" / "RELEASE-NOTES-1.4.md").write_text("notes\n")
+        self.outputs = self.root / "outputs"
+        self.env = dict(os.environ)
+        self.cwd = os.getcwd()
+        self.real_api = release.Api
+        self.real_argv = list(sys.argv)
+        os.environ["GITHUB_OUTPUT"] = str(self.outputs)
+        os.chdir(self.root)
+
+    def tearDown(self) -> None:
+        release.Api = self.real_api
+        sys.argv = self.real_argv
+        os.chdir(self.cwd)
+        os.environ.clear()
+        os.environ.update(self.env)
+        self.dir.cleanup()
+
+    def run_cli(self, *argv: str, offline: bool = True, sha: str | None = None) -> dict[str, str]:
+        self.outputs.write_text("")
+        args = ["release.py", "preflight", "--sha", sha or self.SHA, "--run-id", "8"]
+        if offline:
+            args.append("--offline")
+        args.extend(argv)
+        sys.argv = args
+        with quiet():
+            release.main()
+        return dict(line.split("=", 1) for line in self.outputs.read_text().splitlines())
+
+    def assert_dies(self, *argv: str, offline: bool = True, expect_err: str | None = None) -> None:
+        args = ["release.py", "preflight", "--sha", self.SHA, "--run-id", "8"]
+        if offline:
+            args.append("--offline")
+        args.extend(argv)
+        sys.argv = args
+        err = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+            with self.assertRaises(SystemExit) as caught:
+                release.main()
+        self.assertNotEqual(caught.exception.code, 0)
+        if expect_err is not None:
+            self.assertIn(expect_err, err.getvalue())
+
     def test_offline(self) -> None:
-        with tempfile.TemporaryDirectory() as d:
-            root = Path(d)
-            (root / "docs").mkdir()
-            (root / "Cargo.toml").write_text('[workspace.package]\nversion = "1.4.0"\n')
-            (root / "docs" / "RELEASE-NOTES-1.4.md").write_text("notes\n")
-            outputs = root / "outputs"
-            env = dict(os.environ)
-            cwd = os.getcwd()
-            try:
-                os.environ["GITHUB_OUTPUT"] = str(outputs)
-                os.chdir(root)
+        # workflow_dispatch on branch without --retry, with --retry false, and with --retry "" -> rehearsal
+        for extra in ((), ("--retry", "false"), ("--retry", "")):
+            with self.subTest(extra=extra):
+                out = self.run_cli("--event", "workflow_dispatch", "--ref-type", "branch", "--ref-name", "main", *extra)
+                self.assertEqual(out["mode"], "rehearsal")
+                self.assertEqual(out["tag"], "rehearsal-8")
 
-                def run(*argv: str) -> None:
-                    sys.argv = ["release.py", "preflight", "--sha", "a" * 40, "--run-id", "8", "--offline", *argv]
-                    with quiet():
-                        release.main()
+        # Started by hand on a tag without --retry or with --retry false is still a rehearsal.
+        for extra in ((), ("--retry", "false")):
+            with self.subTest(tag_no_retry=extra):
+                out = self.run_cli("--event", "workflow_dispatch", "--ref-type", "tag", "--ref-name", "v1.4.0", *extra)
+                self.assertEqual(out["mode"], "rehearsal")
+                self.assertEqual(out["tag"], "rehearsal-8")
 
-                run("--event", "workflow_dispatch", "--ref-type", "branch", "--ref-name", "main")
-                text = outputs.read_text()
-                self.assertIn("mode=rehearsal\n", text)
-                self.assertIn("tag=rehearsal-8\n", text)
-                # Started by hand on a tag it is still a rehearsal (only a tag's push releases).
-                outputs.write_text("")
-                run("--event", "workflow_dispatch", "--ref-type", "tag", "--ref-name", "v1.4.0")
-                self.assertIn("mode=rehearsal\n", outputs.read_text())
-                run("--event", "push", "--ref-type", "tag", "--ref-name", "v1.4.0")
-                self.assertIn("mode=release\n", outputs.read_text())
-                with self.assertRaises(SystemExit):
-                    run("--event", "push", "--ref-type", "tag", "--ref-name", "v1.4.1")
-                (root / "docs" / "RELEASE-NOTES-1.4.md").write_text("  \n")
-                with self.assertRaises(SystemExit):
-                    run("--event", "push", "--ref-type", "tag", "--ref-name", "v1.4.0")
-            finally:
-                os.chdir(cwd)
-                os.environ.clear()
-                os.environ.update(env)
+        # Tag push releases.
+        out = self.run_cli("--event", "push", "--ref-type", "tag", "--ref-name", "v1.4.0")
+        self.assertEqual(out["mode"], "release")
+        self.assertEqual(out["tag"], "v1.4.0")
+
+        # Tag push mismatch dies; empty notes die.
+        self.assert_dies("--event", "push", "--ref-type", "tag", "--ref-name", "v1.4.1")
+        (self.root / "docs" / "RELEASE-NOTES-1.4.md").write_text("  \n")
+        self.assert_dies("--event", "push", "--ref-type", "tag", "--ref-name", "v1.4.0")
+
+    def test_offline_retry(self) -> None:
+        # Valid release retry on matching tag.
+        out = self.run_cli("--event", "workflow_dispatch", "--ref-type", "tag", "--ref-name", "v1.4.0",
+                           "--retry", "true")
+        self.assertEqual(out["mode"], "release")
+        self.assertEqual(out["tag"], "v1.4.0")
+        self.assertEqual(out["version"], "1.4.0")
+        self.assertEqual(out["commit"], self.SHA[:7])
+        self.assertEqual(out["prerelease"], "false")
+
+        # Prerelease retry when Cargo.toml matches.
+        (self.root / "Cargo.toml").write_text('[workspace.package]\nversion = "1.4.0-rc.1"\n')
+        out = self.run_cli("--event", "workflow_dispatch", "--ref-type", "tag", "--ref-name", "v1.4.0-rc.1",
+                           "--retry", "true")
+        self.assertEqual(out["mode"], "release")
+        self.assertEqual(out["tag"], "v1.4.0-rc.1")
+        self.assertEqual(out["version"], "1.4.0-rc.1")
+        self.assertEqual(out["prerelease"], "true")
+
+        # Restore 1.4.0 for failure cases.
+        (self.root / "Cargo.toml").write_text('[workspace.package]\nversion = "1.4.0"\n')
+
+        # Retry on branch or missing ref_type dies with clear message (never falls back to rehearsal).
+        self.assert_dies("--event", "workflow_dispatch", "--ref-type", "branch", "--ref-name", "main",
+                         "--retry", "true", expect_err="retry needs an existing vX.Y.Z tag")
+        self.assert_dies("--event", "workflow_dispatch", "--ref-type", "", "--ref-name", "v1.4.0",
+                         "--retry", "true", expect_err="retry needs an existing vX.Y.Z tag")
+        self.assert_dies("--event", "workflow_dispatch", "--ref-name", "v1.4.0",
+                         "--retry", "true", expect_err="retry needs an existing vX.Y.Z tag")
+
+        # Retry on non-vX.Y.Z tag dies.
+        for bad_tag in ("foo", "1.4.0", "v01.4.0"):
+            with self.subTest(bad_tag=bad_tag):
+                self.assert_dies("--event", "workflow_dispatch", "--ref-type", "tag", "--ref-name", bad_tag,
+                                 "--retry", "true", expect_err="retry needs a vX.Y.Z tag")
+
+        # Retry on mismatched tag dies.
+        self.assert_dies("--event", "workflow_dispatch", "--ref-type", "tag", "--ref-name", "v1.4.1",
+                         "--retry", "true", expect_err="Cargo.toml says 1.4.0")
+
+        # Push with --retry true dies.
+        self.assert_dies("--event", "push", "--ref-type", "tag", "--ref-name", "v1.4.0",
+                         "--retry", "true", expect_err="--retry is only for workflow_dispatch")
+
+        # Invalid --retry value dies.
+        self.assert_dies("--event", "workflow_dispatch", "--ref-type", "tag", "--ref-name", "v1.4.0",
+                         "--retry", "yes")
+
+        # Missing or empty release notes die.
+        (self.root / "docs" / "RELEASE-NOTES-1.4.md").write_text("  \n")
+        self.assert_dies("--event", "workflow_dispatch", "--ref-type", "tag", "--ref-name", "v1.4.0",
+                         "--retry", "true", expect_err="is empty")
+        (self.root / "docs" / "RELEASE-NOTES-1.4.md").unlink()
+        self.assert_dies("--event", "workflow_dispatch", "--ref-type", "tag", "--ref-name", "v1.4.0",
+                         "--retry", "true", expect_err="no release notes")
+
+    def test_api_retry_and_guards(self) -> None:
+        # 1. Existing draft with stale assets -> PATCHes draft, DELETEs stale assets.
+        api = FakePreflightApi(
+            tags={"v1.4.0": self.SHA},
+            releases=[{
+                "id": 7,
+                "tag_name": "v1.4.0",
+                "draft": True,
+                "assets": [{"id": 11, "name": "old.tar.gz"}, {"id": 12, "name": "old.sha256"}],
+            }],
+        )
+        release.Api = lambda: api
+        out = self.run_cli("--event", "workflow_dispatch", "--ref-type", "tag", "--ref-name", "v1.4.0",
+                           "--retry", "true", offline=False)
+        self.assertEqual(out["mode"], "release")
+        self.assertEqual(out["tag"], "v1.4.0")
+        self.assertEqual(out["release_id"], "7")
+        self.assertEqual(
+            [(m, p) for m, p, _, _ in api.mutating_calls()],
+            [("PATCH", "/releases/7"), ("DELETE", "/releases/7/assets/11"), ("DELETE", "/releases/7/assets/12")],
+        )
+
+        # 2. Existing tag with no draft yet -> POSTs new draft with retries=1.
+        api = FakePreflightApi(tags={"v1.4.0": self.SHA}, releases=[])
+        release.Api = lambda: api
+        out = self.run_cli("--event", "workflow_dispatch", "--ref-type", "tag", "--ref-name", "v1.4.0",
+                           "--retry", "true", offline=False)
+        self.assertEqual(out["mode"], "release")
+        self.assertEqual(out["tag"], "v1.4.0")
+        self.assertEqual(out["release_id"], "101")
+        self.assertEqual(len(api.mutating_calls()), 1)
+        method, path, payload, retries = api.mutating_calls()[0]
+        self.assertEqual((method, path, retries), ("POST", "/releases", 1))
+        self.assertEqual(payload["tag_name"], "v1.4.0")
+        self.assertTrue(payload["draft"])
+
+        # 3. Already published release -> dies with "published already", zero mutating calls.
+        api = FakePreflightApi(
+            tags={"v1.4.0": self.SHA},
+            releases=[{"id": 9, "tag_name": "v1.4.0", "draft": False, "assets": []}],
+        )
+        release.Api = lambda: api
+        self.assert_dies("--event", "workflow_dispatch", "--ref-type", "tag", "--ref-name", "v1.4.0",
+                         "--retry", "true", offline=False, expect_err="published already")
+        self.assertEqual(api.mutating_calls(), [])
+
+        # 4. Both published release and draft -> dies with "published already", zero mutating calls.
+        api = FakePreflightApi(
+            tags={"v1.4.0": self.SHA},
+            releases=[
+                {"id": 9, "tag_name": "v1.4.0", "draft": False, "assets": []},
+                {"id": 10, "tag_name": "v1.4.0", "draft": True, "assets": []},
+            ],
+        )
+        release.Api = lambda: api
+        self.assert_dies("--event", "workflow_dispatch", "--ref-type", "tag", "--ref-name", "v1.4.0",
+                         "--retry", "true", offline=False, expect_err="published already")
+        self.assertEqual(api.mutating_calls(), [])
+
+        # 5. Multiple drafts -> dies, zero mutating calls.
+        api = FakePreflightApi(
+            tags={"v1.4.0": self.SHA},
+            releases=[
+                {"id": 10, "tag_name": "v1.4.0", "draft": True, "assets": []},
+                {"id": 11, "tag_name": "v1.4.0", "draft": True, "assets": []},
+            ],
+        )
+        release.Api = lambda: api
+        self.assert_dies("--event", "workflow_dispatch", "--ref-type", "tag", "--ref-name", "v1.4.0",
+                         "--retry", "true", offline=False, expect_err="2 drafts for v1.4.0")
+        self.assertEqual(api.mutating_calls(), [])
+
+        # 6. Nonexistent tag -> dies with "does not exist", zero mutating calls.
+        api = FakePreflightApi(tags={}, releases=[])
+        release.Api = lambda: api
+        self.assert_dies("--event", "workflow_dispatch", "--ref-type", "tag", "--ref-name", "v1.4.0",
+                         "--retry", "true", offline=False, expect_err="does not exist")
+        self.assertEqual(api.mutating_calls(), [])
+
+        # 7. Tag pointing at a different commit -> dies with "does not point at the commit", zero mutating calls.
+        api = FakePreflightApi(tags={"v1.4.0": "b" * 40}, releases=[])
+        release.Api = lambda: api
+        self.assert_dies("--event", "workflow_dispatch", "--ref-type", "tag", "--ref-name", "v1.4.0",
+                         "--retry", "true", offline=False, expect_err="does not point at the commit")
+        self.assertEqual(api.mutating_calls(), [])
+
+        # 8. Dispatch on v1.4.0 WITHOUT retry when v1.4.0 is published and rehearsal-1 draft exists:
+        #    deletes only rehearsal-1, creates rehearsal-8, never touches v1.4.0.
+        api = FakePreflightApi(
+            tags={"v1.4.0": self.SHA},
+            releases=[
+                {"id": 1, "tag_name": "v1.4.0", "draft": False, "assets": []},
+                {"id": 2, "tag_name": "rehearsal-1", "draft": True, "assets": []},
+            ],
+        )
+        release.Api = lambda: api
+        out = self.run_cli("--event", "workflow_dispatch", "--ref-type", "tag", "--ref-name", "v1.4.0",
+                           "--retry", "false", offline=False)
+        self.assertEqual(out["mode"], "rehearsal")
+        self.assertEqual(out["tag"], "rehearsal-8")
+        self.assertEqual(
+            [(m, p) for m, p, _, _ in api.mutating_calls()],
+            [("DELETE", "/releases/2"), ("POST", "/releases")],
+        )
+        published_v140 = [r for r in api.releases if r.get("tag_name") == "v1.4.0"]
+        self.assertEqual(len(published_v140), 1)
+        self.assertFalse(published_v140[0]["draft"])
+
+    def test_published_release_guard_in_upload_verify_finalize(self) -> None:
+        api = FakePreflightApi(
+            tags={"v1.4.0": self.SHA},
+            releases=[{"id": 5, "tag_name": "v1.4.0", "draft": False, "name": "matrix-rat 1.4.0", "assets": []}],
+        )
+        release.Api = lambda: api
+
+        dummy = self.root / "asset.tar.gz"
+        dummy.write_bytes(b"data")
+        err = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err), \
+                self.assertRaises(SystemExit):
+            release.upload(argparse.Namespace(release_id=5, files=[str(dummy)]))
+        self.assertIn("no draft any more", err.getvalue())
+        self.assertEqual(api.mutating_calls(), [])
+
+        built_json = release.json.dumps({
+            name: [1, "0" * 64] for name in release.expected_assets("1.4.0")
+        })
+        err = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err), \
+                self.assertRaises(SystemExit):
+            release.verify(argparse.Namespace(release_id=5, version="1.4.0", built=[built_json],
+                                              out=str(self.root / "verified")))
+        self.assertIn("no draft any more", err.getvalue())
+        self.assertEqual(api.mutating_calls(), [])
+
+        fin_dir = self.root / "fin"
+        fin_dir.mkdir()
+        (fin_dir / "assets.json").write_text("[]")
+        (fin_dir / "built.json").write_text("{}")
+        err = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err), \
+                self.assertRaises(SystemExit):
+            release.finalize(argparse.Namespace(release_id=5, mode="release", prerelease="false",
+                                                sha=self.SHA, out=str(fin_dir)))
+        self.assertIn("no draft any more", err.getvalue())
+        self.assertEqual(api.mutating_calls(), [])
+
+    def test_workflow_wiring(self) -> None:
+        workflow = (HERE / "workflows" / "release.yml").read_text(encoding="utf-8")
+        self.assertRegex(
+            workflow,
+            r"(?ms)workflow_dispatch:\s+inputs:.*?^\s+retry:\s*\n\s+description:.*?\n\s+type:\s*boolean\s*\n\s+default:\s*false",
+        )
+        conc_match = re.search(r"(?m)^concurrency:\s*\n\s+group:\s*(.+)$", workflow)
+        self.assertIsNotNone(conc_match)
+        group_expr = conc_match.group(1)
+        for token in (
+            "github.event_name == 'push'",
+            "github.event_name == 'workflow_dispatch'",
+            "inputs.retry",
+            "github.event.inputs.retry",
+            "github.ref_type == 'tag'",
+            "github.ref_name",
+            "'rehearsal'",
+        ):
+            self.assertIn(token, group_expr)
+        draft_match = re.search(r"(?s)-\s+name:\s+The draft release\b.*?(?=\n\s+- name:|\n\s+binaries:)", workflow)
+        self.assertIsNotNone(draft_match)
+        draft_step = draft_match.group(0)
+        self.assertIn("RETRY:", draft_step)
+        self.assertIn("inputs.retry", draft_step)
+        self.assertIn("github.event.inputs.retry", draft_step)
+        self.assertRegex(draft_step, r'(?s)release\.py preflight\b.*--retry "\$RETRY"')
 
 
 if __name__ == "__main__":
