@@ -73,7 +73,7 @@ at 0.9.0; 1113 and 45 at 0.9.1; 1589 and 47 at 1.0.0; 1593 and 47 at 1.0.1 and 1
 build's tools; 2193 and 75 at 1.3.0, with 41 tests of the browser build's tools, plus 3 unit
 and 6 doc-tests in vendored `ratzilla` and 277 headless browser checks; 2235 and 84 at 1.4.0,
 with 36 tests of the browser build's tools and 23 of the release workflow, and 290 headless
-browser checks; besides 13 measurements that are run by hand).
+browser checks; 2253 and 84 at 1.4.1; besides 13 measurements that are run by hand).
 
 **Stack.** `matrix-sdk`, `matrix-sdk-ui` and `matrix-sdk-base` 0.20.0 (0.19.1 up to 1.0.3),
 pinned exactly (every minor release breaks APIs); `ratatui` 0.30 on `crossterm` 0.29; `tokio`;
