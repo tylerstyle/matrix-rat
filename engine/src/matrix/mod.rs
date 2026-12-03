@@ -2568,7 +2568,7 @@ impl Worker {
                     match change {
                         Ok(()) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                             self.emit(MatrixEvent::Rooms(
-                                summarize(&rooms, &mut previews, &ignored, left, &notification_settings).await,
+                                summarize(&rooms, &mut previews, &ignored, left, &notification_settings, &mut own_members).await,
                             ));
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => {
@@ -2584,7 +2584,7 @@ impl Worker {
                     // One that is back has its latest message followed from now on.
                     previews.listen(client, &rooms, left);
                     self.emit(MatrixEvent::Rooms(
-                        summarize(&rooms, &mut previews, &ignored, left, &notification_settings).await,
+                        summarize(&rooms, &mut previews, &ignored, left, &notification_settings, &mut own_members).await,
                     ));
                     self.emit(MatrixEvent::Spaces(
                         spaces::summarize(client, &space_filters, left).await,
@@ -2592,7 +2592,7 @@ impl Worker {
                 }
                 () = relist.notified() => {
                     self.emit(MatrixEvent::Rooms(
-                        summarize(&rooms, &mut previews, &ignored, left, &notification_settings).await,
+                        summarize(&rooms, &mut previews, &ignored, left, &notification_settings, &mut own_members).await,
                     ));
                 }
                 incoming = verifier.next_incoming() => verifier.on_incoming(incoming).await,
@@ -2608,7 +2608,7 @@ impl Worker {
                     previews.listen(client, &rooms, left);
                     _notices.arm();
                     self.emit(MatrixEvent::Rooms(
-                        summarize(&rooms, &mut previews, &ignored, left, &notification_settings).await,
+                        summarize(&rooms, &mut previews, &ignored, left, &notification_settings, &mut own_members).await,
                     ));
                 }
                 // The timelines stay: the SDK clears every room's event cache in place
@@ -2618,10 +2618,19 @@ impl Worker {
                 Ok(()) = ignored.changed() => {
                     previews.lines.clear();
                     self.emit(MatrixEvent::Rooms(
-                        summarize(&rooms, &mut previews, &ignored, left, &notification_settings).await,
+                        summarize(&rooms, &mut previews, &ignored, left, &notification_settings, &mut own_members).await,
                     ));
                 }
-                () = own_members.finished() => own_members.ensure(&rooms, left).await,
+                recount = own_members.finished() => {
+                    own_members.ensure(&rooms, left).await;
+                    // Our membership in a room with unread messages came: what came
+                    // before it is counted now (see `OwnMembers::late_counts`).
+                    if recount {
+                        self.emit(MatrixEvent::Rooms(
+                            summarize(&rooms, &mut previews, &ignored, left, &notification_settings, &mut own_members).await,
+                        ));
+                    }
+                }
                 Some(opened) = timelines.next_opened() => timelines.on_opened(opened).await,
                 () = client.wait_for_sync() => {
                     last_sync_response = crate::time::Instant::now();
@@ -2728,7 +2737,7 @@ impl Worker {
                             previews.enabled = wanted;
                             previews.listen(client, &rooms, left);
                             self.emit(MatrixEvent::Rooms(
-                                summarize(&rooms, &mut previews, &ignored, left, &notification_settings).await,
+                                summarize(&rooms, &mut previews, &ignored, left, &notification_settings, &mut own_members).await,
                             ));
                         }
                     }
@@ -3064,6 +3073,7 @@ async fn summarize(
     ignored: &tokio::sync::watch::Receiver<safety::IgnoredSet>,
     left: &left::LeftRooms,
     notify_settings: &matrix_sdk::notification_settings::NotificationSettings,
+    own_members: &mut notify::OwnMembers,
 ) -> Vec<RoomSummary> {
     let mut summaries = Vec::with_capacity(rooms.len());
     for room in rooms {
@@ -3128,7 +3138,9 @@ async fn summarize(
         // senders still count until marked read): subtracting them reliably would require
         // fetching unread history for every room and would otherwise mask real unread
         // messages sitting before an ignored latest message.
-        let notifications = room.num_unread_notifications();
+        // What the SDK took in before our membership was known, it counts as neither.
+        let (late_notifications, late_mentions) = own_members.late_counts(room).await;
+        let notifications = room.num_unread_notifications() + late_notifications;
         let call_participants = if !invited && !knocked && room.has_active_room_call() {
             let unique: std::collections::HashSet<_> =
                 room.active_room_call_participants().into_iter().collect();
@@ -3136,7 +3148,7 @@ async fn summarize(
         } else {
             0
         };
-        let mentions = room.num_unread_mentions();
+        let mentions = room.num_unread_mentions() + late_mentions;
         summaries.push(RoomSummary {
             id: room.room_id().to_string(),
             name: crate::text::sanitize_line(&name),
@@ -3732,6 +3744,7 @@ mod tests {
             &ignored,
             &left::LeftRooms::default(),
             &settings,
+            &mut notify::OwnMembers::default(),
         )
         .await
         .into_iter()

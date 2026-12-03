@@ -3,9 +3,11 @@
 
 use std::time::Duration;
 
-use matrix_sdk::deserialized_responses::RawAnySyncOrStrippedTimelineEvent;
+use matrix_sdk::deserialized_responses::{RawAnySyncOrStrippedTimelineEvent, TimelineEvent};
 use matrix_sdk::ruma::events::room::message::MessageType;
 use matrix_sdk::ruma::events::{AnySyncMessageLikeEvent, AnySyncTimelineEvent};
+use matrix_sdk::ruma::push::Action;
+use matrix_sdk::ruma::{EventId, OwnedUserId, UserId};
 use matrix_sdk::sync::Notification;
 use matrix_sdk::{Client, Room};
 use tokio::sync::mpsc::UnboundedSender;
@@ -222,15 +224,32 @@ fn thread_of(event_json: &str) -> Option<String> {
 }
 
 /// Notification rules can only be applied in a room where our own membership is
-/// known locally. Servers normally send it along with the room; some do not, and then
-/// neither notifications nor notification counts work there. This fetches the member
-/// list of such rooms, once per room, a few at a time. Dropping it stops the fetches.
+/// known locally. Servers normally send it along with the room; some do not (Continuwuity
+/// 26.11 ignores sliding sync's `$ME`), and then neither notifications nor notification
+/// counts work there. This fetches the member list of such rooms, once per room, a few
+/// at a time. Dropping it stops the fetches.
+///
+/// What came with such a room before the fetch ended (a new room's first answer, a room's
+/// newest message right after logging in) the SDK took in without rules, and it counts
+/// that as messages that neither notify nor mention us, for good: [`Self::late_counts`]
+/// applies the rules to what of it is still unread.
 #[derive(Default)]
 pub struct OwnMembers {
     tried: std::collections::HashSet<matrix_sdk::ruma::OwnedRoomId>,
     /// Rooms where our membership is known; nothing to do there.
     fine: std::collections::HashSet<matrix_sdk::ruma::OwnedRoomId>,
-    tasks: rt::JoinSet<()>,
+    /// Each fetch says whether its room has unread messages, which may count now.
+    tasks: rt::JoinSet<bool>,
+    /// What the rules make of a message the SDK took in without them (whether it
+    /// notifies, whether it mentions us), worked out once.
+    late: std::collections::HashMap<matrix_sdk::ruma::OwnedEventId, Late>,
+}
+
+/// What the notification rules make of one message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Late {
+    notifies: bool,
+    mentions: bool,
 }
 
 impl OwnMembers {
@@ -239,12 +258,58 @@ impl OwnMembers {
     const MOST: usize = 500;
 
     /// Resolves when one of the running fetches ends, so the next rooms can start
-    /// without waiting for the room list to change. Never resolves while idle.
-    pub async fn finished(&mut self) {
+    /// without waiting for the room list to change: `true` if the fetch went through in
+    /// a room with unread messages, whose counts ([`Self::late_counts`]) may be more now.
+    /// Never resolves while idle.
+    pub async fn finished(&mut self) -> bool {
         if self.tasks.is_empty() {
             std::future::pending::<()>().await;
         }
-        let _ = self.tasks.join_next().await;
+        matches!(self.tasks.join_next().await, Some(Ok(true)))
+    }
+
+    /// The notifications and mentions among `room`'s unread messages that the SDK
+    /// counted as neither, because they came before our membership there was known
+    /// (see the type). Nothing in rooms whose membership came along with them; nothing
+    /// either while it is still unknown (the rules cannot be applied yet).
+    pub async fn late_counts(&mut self, room: &Room) -> (u64, u64) {
+        if !self.tried.contains(room.room_id()) || room.num_unread_messages() == 0 {
+            return (0, 0);
+        }
+        let Some((cache, _handles)) = super::cache::room(room).await else {
+            return (0, 0);
+        };
+        let Ok(events) = cache.events().await else {
+            return (0, 0);
+        };
+        let receipt = room
+            .read_receipts()
+            .latest_active
+            .map(|receipt| receipt.event_id);
+        let (mut notifications, mut mentions) = (0, 0);
+        for event in unread_without_rules(&events, receipt.as_deref(), room.own_user_id()) {
+            let Some(id) = event.event_id() else {
+                continue;
+            };
+            let late = match self.late.get(id) {
+                Some(late) => *late,
+                None => {
+                    // `None`: the membership is still unknown; tried again next time.
+                    let Ok(Some(actions)) = room.event_push_actions(event.raw()).await else {
+                        continue;
+                    };
+                    let late = Late {
+                        notifies: actions.iter().any(Action::should_notify),
+                        mentions: actions.iter().any(Action::is_highlight),
+                    };
+                    self.late.insert(id.to_owned(), late);
+                    late
+                }
+            };
+            notifications += u64::from(late.notifies);
+            mentions += u64::from(late.mentions);
+        }
+        (notifications, mentions)
     }
 
     pub async fn ensure(
@@ -276,15 +341,62 @@ impl OwnMembers {
             self.tried.insert(room.room_id().to_owned());
             let room = room.clone();
             self.tasks.spawn(async move {
-                if let Err(err) = room.sync_members().await {
-                    tracing::debug!(
-                        why = %crate::logsafe::kind(&err),
-                        "could not fetch members for notifications"
-                    );
+                match room.sync_members().await {
+                    Ok(()) => room.num_unread_messages() > 0,
+                    Err(err) => {
+                        tracing::debug!(
+                            why = %crate::logsafe::kind(&err),
+                            "could not fetch members for notifications"
+                        );
+                        false
+                    }
                 }
             });
         }
     }
+}
+
+/// The messages of a room's event cache (`events`, oldest first) that the SDK counts as
+/// unread but took in without notification rules, newest first; the same the SDK counts:
+/// those after the newest of the read receipt and our own messages (which count as one),
+/// not in a thread (each thread is counted apart), not redacted.
+fn unread_without_rules<'a>(
+    events: &'a [TimelineEvent],
+    receipt: Option<&EventId>,
+    own: &UserId,
+) -> Vec<&'a TimelineEvent> {
+    let mut found = Vec::new();
+    for event in events.iter().rev() {
+        let raw = event.raw();
+        let content = raw.get_field::<serde_json::Value>("content").ok().flatten();
+        let relation = content
+            .as_ref()
+            .and_then(|content| content.pointer("/m.relates_to/rel_type"));
+        if relation.and_then(serde_json::Value::as_str) == Some("m.thread") {
+            continue;
+        }
+        if receipt.is_some() && event.event_id() == receipt {
+            break;
+        }
+        if raw
+            .get_field::<OwnedUserId>("sender")
+            .ok()
+            .flatten()
+            .as_deref()
+            == Some(own)
+        {
+            break;
+        }
+        let redacted = raw
+            .get_field::<serde_json::Value>("unsigned")
+            .ok()
+            .flatten()
+            .is_some_and(|unsigned| unsigned.get("redacted_because").is_some());
+        if event.push_actions().is_none() && !redacted {
+            found.push(event);
+        }
+    }
+    found
 }
 
 /// One line saying what happened.
@@ -344,6 +456,91 @@ mod tests {
     use crate::matrix::left::testing::Server;
     use crate::matrix::{MatrixCmd, spawn};
     use crate::paths::Paths;
+
+    /// An event of the cache as the SDK keeps it: `rules` says whether notification
+    /// rules were applied to it on arrival.
+    fn cached(id: &str, sender: &str, content: serde_json::Value, rules: bool) -> TimelineEvent {
+        cached_with(id, sender, content, serde_json::json!({}), rules)
+    }
+
+    fn cached_with(
+        id: &str,
+        sender: &str,
+        content: serde_json::Value,
+        unsigned: serde_json::Value,
+        rules: bool,
+    ) -> TimelineEvent {
+        let json = serde_json::json!({
+            "type": "m.room.message",
+            "event_id": id,
+            "sender": sender,
+            "origin_server_ts": 1_000,
+            "content": content,
+            "unsigned": unsigned,
+        });
+        let mut event = TimelineEvent::from_plaintext(
+            matrix_sdk::ruma::serde::Raw::from_json_string(json.to_string()).unwrap(),
+        );
+        if rules {
+            event.set_push_actions(vec![Action::Notify]);
+        }
+        event
+    }
+
+    fn ids(events: Vec<&TimelineEvent>) -> Vec<String> {
+        events
+            .into_iter()
+            .map(|event| event.event_id().unwrap().to_string())
+            .collect()
+    }
+
+    /// Of what the SDK counts as unread (after the receipt, or after our newest
+    /// message), the messages without notification rules are picked, newest first;
+    /// those with rules, in threads, or redacted are not, as the SDK counts them.
+    #[test]
+    fn unread_without_rules_picks_what_the_sdk_counted_without_rules() {
+        let me = matrix_sdk::ruma::user_id!("@alice:localhost");
+        let bob = "@bob:localhost";
+        let text = |body: &str| serde_json::json!({ "msgtype": "m.text", "body": body });
+        let in_thread = serde_json::json!({
+            "msgtype": "m.text",
+            "body": "in a thread",
+            "m.relates_to": { "rel_type": "m.thread", "event_id": "$2" }
+        });
+        let events = [
+            cached("$1", me.as_str(), text("mine"), true),
+            cached("$2", bob, text("no rules"), false),
+            cached("$3", bob, text("rules"), true),
+            cached("$4", bob, text("no rules either"), false),
+            cached("$5", bob, in_thread.clone(), false),
+            cached_with(
+                "$6",
+                bob,
+                serde_json::json!({}),
+                serde_json::json!({ "redacted_because": { "type": "m.room.redaction" } }),
+                false,
+            ),
+        ];
+        // No receipt: our own message counts as one.
+        assert_eq!(ids(unread_without_rules(&events, None, me)), ["$4", "$2"]);
+        // A receipt further on.
+        let three = matrix_sdk::ruma::event_id!("$3");
+        assert_eq!(ids(unread_without_rules(&events, Some(three), me)), ["$4"]);
+        // A receipt on a message in a thread says nothing about the room (the SDK
+        // leaves those out).
+        let five = matrix_sdk::ruma::event_id!("$5");
+        assert_eq!(
+            ids(unread_without_rules(&events, Some(five), me)),
+            ["$4", "$2"]
+        );
+        // Nor does our own message in a thread.
+        let events = [
+            cached("$7", bob, text("no rules"), false),
+            cached("$8", me.as_str(), in_thread, true),
+        ];
+        assert_eq!(ids(unread_without_rules(&events, None, me)), ["$7"]);
+        assert!(unread_without_rules(&[], None, me).is_empty());
+    }
 
     #[tokio::test]
     async fn a_message_in_a_room_left_here_is_not_announced() {

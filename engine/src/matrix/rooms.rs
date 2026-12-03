@@ -5699,6 +5699,131 @@ mod tests {
     use crate::matrix::{MatrixCmd, MatrixEvent, spawn};
     use crate::paths::Paths;
 
+    /// Mentions waiting in rooms the app has never seen count, also on a server that
+    /// sends no membership of our own with a room (Continuwuity 26.11 ignores sliding
+    /// sync's `$ME`). There the SDK finds no notification rules for what comes with the
+    /// room in the first answer, and the membership `OwnMembers` fetches comes too late
+    /// for it: the mention stayed uncounted (in the browser the second of two new rooms
+    /// showed no badge). Here the rooms are made, and Bob mentions Alice in each, before
+    /// Alice's app logs in, so its first answer brings both with the mention as the
+    /// newest message.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs a local homeserver (scripts/dev-homeserver.sh)"]
+    async fn mentions_in_rooms_new_to_the_app_count() {
+        use matrix_sdk::ruma::api::client::room::{Visibility, create_room::v3 as create_room};
+        use matrix_sdk::ruma::events::Mentions;
+        use matrix_sdk::ruma::events::room::message::RoomMessageEventContent;
+
+        let homeserver = std::env::var("MATRIX_RAT_TEST_HOMESERVER")
+            .unwrap_or_else(|_| "http://127.0.0.1:6167".to_owned());
+        let login = |user: &'static str, password: &'static str| {
+            let homeserver = homeserver.clone();
+            async move {
+                let client = matrix_sdk::Client::builder()
+                    .homeserver_url(&homeserver)
+                    .build()
+                    .await
+                    .unwrap();
+                client
+                    .matrix_auth()
+                    .login_username(user, password)
+                    .initial_device_display_name("matrix-rat new rooms mention test")
+                    .send()
+                    .await
+                    .unwrap();
+                client
+            }
+        };
+        // Alice on another device makes the rooms; Bob joins and mentions her.
+        let maker = login("alice", "alicepass").await;
+        let bob = login("bob", "bobpass").await;
+        let alice_id = maker.user_id().unwrap().to_owned();
+        let bob_id = bob.user_id().unwrap().to_owned();
+        let mut room_ids = Vec::new();
+        for name in ["New Rooms Mention One", "New Rooms Mention Two"] {
+            let mut request = create_room::Request::new();
+            request.name = Some(name.to_owned());
+            request.preset = Some(create_room::RoomPreset::PublicChat);
+            request.visibility = Visibility::Private;
+            request.invite = vec![bob_id.clone()];
+            let room_id = maker
+                .create_room(request)
+                .await
+                .unwrap()
+                .room_id()
+                .to_owned();
+            let bob_room = bob.join_room_by_id(&room_id).await.unwrap();
+            bob_room
+                .send(
+                    RoomMessageEventContent::text_plain(format!("{alice_id} ping {name}"))
+                        .add_mentions(Mentions::with_user_ids([alice_id.clone()])),
+                )
+                .await
+                .unwrap();
+            room_ids.push(room_id);
+        }
+
+        let root =
+            std::env::temp_dir().join(format!("matrix-rat-new-mentions-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let paths = Paths {
+            config_dir: root.join("config"),
+            data_dir: root.join("data"),
+            log_dir: root.join("log"),
+            runtime_dir: root.join("run"),
+            profile: "it".into(),
+        };
+        paths.create_dirs().unwrap();
+        let (handle, mut events) = spawn(paths);
+        handle.send(MatrixCmd::LoginPassword {
+            homeserver: homeserver.clone(),
+            username: "alice".to_owned(),
+            password: "alicepass".to_owned().into(),
+        });
+        let mut seen: Vec<Option<(u64, bool)>> = Vec::new();
+        let both = tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                match events.recv().await.expect("worker stopped") {
+                    MatrixEvent::LoginFailed(err) | MatrixEvent::Error(err) => panic!("{err}"),
+                    MatrixEvent::Rooms(rooms) => {
+                        seen = room_ids
+                            .iter()
+                            .map(|id| {
+                                rooms
+                                    .iter()
+                                    .find(|room| room.id == id.as_str())
+                                    .map(|room| (room.mentions, room.unread))
+                            })
+                            .collect();
+                        if seen.iter().all(|room| room.is_some_and(|(n, _)| n > 0)) {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await;
+
+        handle.send(MatrixCmd::Shutdown);
+        while events.recv().await.is_some() {}
+        for room_id in &room_ids {
+            for client in [&maker, &bob] {
+                if let Some(room) = client.get_room(room_id) {
+                    let _ = room.leave().await;
+                    let _ = room.forget().await;
+                }
+            }
+        }
+        let _ = maker.matrix_auth().logout().await;
+        let _ = bob.matrix_auth().logout().await;
+        let _ = std::fs::remove_dir_all(root);
+        assert!(
+            both.is_ok(),
+            "both mentions should count; (mentions, unread) per room, None = not listed: {seen:?}"
+        );
+    }
+
     /// Alice logs in, fetches room members, mentions Bob, and Bob receives the event with
     /// `m.mentions` containing Bob's user id.
     #[tokio::test(flavor = "multi_thread")]
