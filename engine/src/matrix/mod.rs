@@ -2622,10 +2622,10 @@ impl Worker {
                     ));
                 }
                 recount = own_members.finished() => {
-                    own_members.ensure(&rooms, left).await;
+                    let more = own_members.ensure(&rooms, left).await;
                     // Our membership in a room with unread messages came: what came
                     // before it is counted now (see `OwnMembers::late_counts`).
-                    if recount {
+                    if recount || more {
                         self.emit(MatrixEvent::Rooms(
                             summarize(&rooms, &mut previews, &ignored, left, &notification_settings, &mut own_members).await,
                         ));

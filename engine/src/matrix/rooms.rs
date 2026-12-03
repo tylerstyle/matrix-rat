@@ -5780,7 +5780,7 @@ mod tests {
             username: "alice".to_owned(),
             password: "alicepass".to_owned().into(),
         });
-        let mut seen: Vec<Option<(u64, bool)>> = Vec::new();
+        let mut seen: Vec<Option<(u64, u64, bool)>> = Vec::new();
         let both = tokio::time::timeout(Duration::from_secs(60), async {
             loop {
                 match events.recv().await.expect("worker stopped") {
@@ -5792,10 +5792,10 @@ mod tests {
                                 rooms
                                     .iter()
                                     .find(|room| room.id == id.as_str())
-                                    .map(|room| (room.mentions, room.unread))
+                                    .map(|room| (room.mentions, room.notifications, room.unread))
                             })
                             .collect();
-                        if seen.iter().all(|room| room.is_some_and(|(n, _)| n > 0)) {
+                        if seen.iter().all(|room| room.is_some_and(|(n, _, _)| n > 0)) {
                             break;
                         }
                     }
@@ -5818,9 +5818,12 @@ mod tests {
         let _ = maker.matrix_auth().logout().await;
         let _ = bob.matrix_auth().logout().await;
         let _ = std::fs::remove_dir_all(root);
+        // Each once: one mention, one notification (counted by the SDK on a server that
+        // sends our membership along, here on one that does not).
         assert!(
-            both.is_ok(),
-            "both mentions should count; (mentions, unread) per room, None = not listed: {seen:?}"
+            both.is_ok() && seen.iter().all(|room| *room == Some((1, 1, true))),
+            "each mention should count once; (mentions, notifications, unread) per room, \
+             None = not listed: {seen:?}"
         );
     }
 
