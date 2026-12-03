@@ -6945,65 +6945,211 @@ if (sessionUrl && part("session")) {
     // 3. Sync nudge on return from background (visibilitychange visible, online, pageshow non-persisted):
     //    leaves a healthy running sync (< 10 s since last response) alone, restarts a stale sync
     //    (>= 10 s without a response), and rate-limits bursts.
+    //    One SyncService stop+start keeps `pos` on both sliding-sync connections and puts
+    //    RoomListService (`conn_id: "room-list"`) through Terminated -> Recovering (timeout=0,
+    //    Selective 0..=19) -> Running (timeout=0 Growing(100) batch(es), then steady timeout=30000),
+    //    while EncryptionSyncService (`conn_id: "encryption"`, no lists) always uses timeout=30000.
+    //    Steady-state server replies only trigger timeout=30000 follow-ups, so counting room-list
+    //    recovery starts and in-flight AbortErrors distinguishes 0 / 1 / 2+ restarts regardless of
+    //    how quickly the homeserver answers long-polls.
+    const summarizeSyncPhase = (log, phase) => {
+      const started = log.filter((e) => e.phase === phase);
+      const abortedInPhase = log.filter((e) => e.abortedInPhase === phase).length;
+      const selfAborted = started.filter((e) => e.aborted && e.abortedInPhase === phase).length;
+      const timeout0 = started.filter((e) => e.timeout0).length;
+      const longPoll = started.filter((e) => !e.timeout0).length;
+      const roomList = started.filter((e) => e.connId === "room-list" || e.timeout0);
+      let recoveryStarts = 0;
+      let inRecovery = false;
+      let recoverySteps = 0;
+      let prevEnd = null;
+      for (const e of roomList) {
+        if (e.timeout0) {
+          const curEnd = Array.isArray(e.ranges) && Array.isArray(e.ranges[0])
+            ? Number(e.ranges[0][1])
+            : null;
+          // Within one recovery: step 1 is Selective [0,19], step 2 is Growing(100) batch 1,
+          // and any step 3+ only occurs if N > 100 rooms (previous end >= 99, strictly growing).
+          const isGrowingContinuation = inRecovery && (
+            recoverySteps < 2
+            || (prevEnd !== null && prevEnd >= 99 && curEnd !== null && curEnd > prevEnd)
+          );
+          if (!isGrowingContinuation) {
+            recoveryStarts += 1;
+            inRecovery = true;
+            recoverySteps = 1;
+          } else {
+            recoverySteps += 1;
+          }
+          prevEnd = curEnd;
+          if (e.aborted && e.abortedInPhase === phase) {
+            inRecovery = false;
+            recoverySteps = 0;
+            prevEnd = null;
+          }
+        } else {
+          inRecovery = false;
+          recoverySteps = 0;
+          prevEnd = null;
+        }
+      }
+      const steadyRoomList = roomList.some((e) => !e.timeout0);
+      const encLongPolls = started.filter((e) => e.connId === "encryption" && !e.timeout0).length;
+      const allHavePos = started.every((e) => e.hasPos);
+      return {
+        total: started.length,
+        timeout0,
+        longPoll,
+        recoveryStarts,
+        abortedInPhase,
+        selfAborted,
+        steadyRoomList,
+        encLongPolls,
+        allHavePos,
+      };
+    };
+    const readSyncPhase = async (phase) => {
+      const log = await page.eval(`(async () => {
+        const s = window.__syncNudge;
+        if (s && s.pendingParses.length) await Promise.all(s.pendingParses.splice(0));
+        return s ? s.log : [];
+      })()`);
+      return summarizeSyncPhase(log, phase);
+    };
     await page.eval(`(() => {
-      window.__syncFetchCount = 0;
-      window.__syncRespAt = Date.now();
+      const state = window.__syncNudge = {
+        phase: "init",
+        respAt: Date.now(),
+        log: [],
+        pendingParses: [],
+      };
       const origFetch = window.fetch.bind(window);
       window.__origSyncFetch = origFetch;
       window.fetch = function (input, init) {
         const url = typeof input === "string" ? input : (input && input.url) || "";
         if (url.includes("/_matrix/client/") && url.includes("/sync")) {
-          window.__syncFetchCount += 1;
+          const params = new URL(url, location.href).searchParams;
+          const timeout = params.get("timeout");
+          const entry = {
+            phase: state.phase,
+            timeout,
+            timeout0: timeout === "0",
+            hasPos: params.has("pos"),
+            connId: timeout === "0" ? "room-list" : null,
+            ranges: null,
+            aborted: false,
+            abortedInPhase: null,
+            ok: false,
+          };
+          state.log.push(entry);
+          const recordBody = (body) => {
+            if (!body || typeof body !== "object") return;
+            if (typeof body.conn_id === "string") entry.connId = body.conn_id;
+            const r = body.lists && body.lists.all_rooms && body.lists.all_rooms.ranges;
+            if (Array.isArray(r)) entry.ranges = r;
+          };
+          try {
+            if (typeof Request !== "undefined" && input instanceof Request) {
+              const p = input.clone().json().then(recordBody, () => {});
+              state.pendingParses.push(p);
+            } else if (init && typeof init.body === "string") {
+              recordBody(JSON.parse(init.body));
+            } else if (init && ArrayBuffer.isView(init.body)) {
+              recordBody(JSON.parse(new TextDecoder().decode(init.body)));
+            }
+          } catch {}
+          const sig = (input && input.signal) || (init && init.signal) || null;
           return origFetch(input, init).then((res) => {
-            if (res && res.ok) window.__syncRespAt = Date.now();
+            if (res && res.ok) {
+              entry.ok = true;
+              state.respAt = Date.now();
+            }
             return res;
+          }, (err) => {
+            if (err && err.name === "AbortError" && !(sig && sig.reason === "reqwest::errors::TimedOut")) {
+              entry.aborted = true;
+              entry.abortedInPhase = state.phase;
+            }
+            throw err;
           });
         }
         return origFetch(input, init);
       };
       return true;
     })()`);
-    await sleep(2200);
-    await page.eval(`window.__syncFetchCount = 0; true`);
-    await page.eval(`(() => {
-      Object.defineProperty(document, "hidden", { configurable: true, get: () => false });
-      document.dispatchEvent(new Event("visibilitychange"));
-      window.dispatchEvent(new Event("online"));
-      window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: false }));
-      return true;
-    })()`);
-    await sleep(400);
-    const freshCount = await page.eval("window.__syncFetchCount");
-    for (let i = 0; i < 30; i += 1) {
-      if ((await page.eval("Date.now() - window.__syncRespAt")) >= 11000) break;
-      await sleep(500);
+    let fresh, burst, cooldown, second;
+    try {
+      await sleep(2200);
+      await page.eval(`window.__syncNudge.phase = "fresh"; true`);
+      await page.eval(`(() => {
+        Object.defineProperty(document, "hidden", { configurable: true, get: () => false });
+        document.dispatchEvent(new Event("visibilitychange"));
+        window.dispatchEvent(new Event("online"));
+        window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: false }));
+        return true;
+      })()`);
+      await sleep(400);
+      fresh = await readSyncPhase("fresh");
+
+      await page.eval(`window.__syncNudge.phase = "wait1"; true`);
+      for (let i = 0; i < 50; i += 1) {
+        if ((await page.eval("Date.now() - window.__syncNudge.respAt")) >= 11000) break;
+        await sleep(500);
+      }
+
+      await page.eval(`window.__syncNudge.phase = "burst"; true`);
+      const burstAt = Date.now();
+      await page.eval(`(() => {
+        Object.defineProperty(document, "hidden", { configurable: true, get: () => false });
+        document.dispatchEvent(new Event("visibilitychange"));
+        window.dispatchEvent(new Event("online"));
+        return true;
+      })()`);
+      // Fire pageshow 80 ms later inside the same burst so a broken rate limit cannot hide a
+      // second restart behind same-tick IndexedDB cancellation before window.fetch runs.
+      await sleep(80);
+      await page.eval(`window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: false })); true`);
+      while (Date.now() - burstAt < 1100) {
+        const snap = await readSyncPhase("burst");
+        if (snap.steadyRoomList && snap.encLongPolls >= 1 && Date.now() - burstAt >= 400) break;
+        await sleep(50);
+      }
+      await sleep(300);
+      burst = await readSyncPhase("burst");
+
+      await page.eval(`window.__syncNudge.phase = "cooldown"; true`);
+      await page.eval(`window.dispatchEvent(new Event("online")); true`);
+      await sleep(300);
+      cooldown = await readSyncPhase("cooldown");
+
+      await page.eval(`window.__syncNudge.phase = "wait2"; true`);
+      for (let i = 0; i < 50; i += 1) {
+        if ((await page.eval("Date.now() - window.__syncNudge.respAt")) >= 11000) break;
+        await sleep(500);
+      }
+
+      await page.eval(`window.__syncNudge.phase = "second"; true`);
+      const secondAt = Date.now();
+      await page.eval(`window.dispatchEvent(new Event("online")); true`);
+      while (Date.now() - secondAt < 3000) {
+        const snap = await readSyncPhase("second");
+        if (snap.steadyRoomList && snap.encLongPolls >= 1 && Date.now() - secondAt >= 400) break;
+        await sleep(50);
+      }
+      second = await readSyncPhase("second");
+    } finally {
+      await page.eval(`if (window.__origSyncFetch) { window.fetch = window.__origSyncFetch; } true`).catch(() => {});
     }
-    await page.eval(`window.__syncFetchCount = 0; true`);
-    await page.eval(`(() => {
-      Object.defineProperty(document, "hidden", { configurable: true, get: () => false });
-      document.dispatchEvent(new Event("visibilitychange"));
-      window.dispatchEvent(new Event("online"));
-      window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: false }));
-      return true;
-    })()`);
-    await sleep(400);
-    const burstCount = await page.eval("window.__syncFetchCount");
-    await sleep(300);
-    await page.eval(`window.dispatchEvent(new Event("online"))`);
-    await sleep(300);
-    const cooldownCount = await page.eval("window.__syncFetchCount");
-    for (let i = 0; i < 30; i += 1) {
-      if ((await page.eval("Date.now() - window.__syncRespAt")) >= 11000) break;
-      await sleep(500);
-    }
-    const beforeSecond = await page.eval("window.__syncFetchCount");
-    await page.eval(`window.dispatchEvent(new Event("online"))`);
-    await sleep(400);
-    const afterSecond = await page.eval("window.__syncFetchCount");
-    await page.eval(`if (window.__origSyncFetch) { window.fetch = window.__origSyncFetch; } true`);
+    const fmtPhase = (s) => `rec=${s.recoveryStarts}/t0=${s.timeout0}/ab=${s.abortedInPhase}/selfAb=${s.selfAborted}/tot=${s.total}`;
     ok("sync nudge on visibilitychange/online/pageshow restarts stale sync without disturbing fresh sync",
-      freshCount === 0 && burstCount >= 1 && burstCount <= 4 && cooldownCount === burstCount && afterSecond > beforeSecond,
-      `fresh=${freshCount}, burst=${burstCount}, cooldown=${cooldownCount}, beforeSecond=${beforeSecond}, afterSecond=${afterSecond}`);
+      fresh.recoveryStarts === 0 && fresh.timeout0 === 0 && fresh.abortedInPhase === 0 &&
+      burst.recoveryStarts === 1 && burst.selfAborted === 0 && burst.abortedInPhase <= 2 &&
+      burst.steadyRoomList && burst.encLongPolls >= 1 && burst.allHavePos &&
+      cooldown.recoveryStarts === 0 && cooldown.timeout0 === 0 && cooldown.abortedInPhase === 0 &&
+      second.recoveryStarts === 1 && second.selfAborted === 0 &&
+      second.abortedInPhase >= 1 && second.abortedInPhase <= 2 &&
+      second.steadyRoomList && second.encLongPolls >= 1 && second.allHavePos,
+      `fresh(${fmtPhase(fresh)}), burst(${fmtPhase(burst)}, steady=${burst.steadyRoomList}, enc=${burst.encLongPolls}, pos=${burst.allHavePos}), cooldown(${fmtPhase(cooldown)}), second(${fmtPhase(second)}, steady=${second.steadyRoomList}, enc=${second.encLongPolls}, pos=${second.allHavePos})`);
 
     // Leave & forget Step 12 Check before logging out so the token is still valid, then
     // trigger an unread message in Test Lounge (so BadgeSync goes > 0) and cleanly log
