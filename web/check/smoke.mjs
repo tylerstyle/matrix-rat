@@ -6042,6 +6042,8 @@ if (sessionUrl && part("session")) {
 
     let bobToken = "";
     const barRooms = [];
+    let jumpedFirst = false;
+    let jumpedSecond = false;
     try {
       // Ensure Test Lounge is open so created rooms stay unread in background.
       await page.key("k", "KeyK", 75, 2);
@@ -6108,7 +6110,7 @@ if (sessionUrl && part("session")) {
       const phoneBot = ((await page.text()).split("\n").at(-1) ?? "");
       const pt2 = await page.findInRow("@2", -1);
       if (pt2) await page.tap(pt2[0], pt2[1], 91);
-      const jumpedFirst = await page.waitFor((t) => {
+      jumpedFirst = await page.waitFor((t) => {
         const lines = t.split("\n");
         const hdr = lines.slice(0, 2).join("\n");
         const bot = lines[lines.length - 1] ?? "";
@@ -6117,7 +6119,7 @@ if (sessionUrl && part("session")) {
       const firstHeader = (await page.text()).split("\n").slice(0, 2).join("\n");
       const pt1 = await page.findInRow("@1", -1);
       if (pt1) await page.tap(pt1[0], pt1[1], 92);
-      const jumpedSecond = await page.waitFor((t) => {
+      jumpedSecond = await page.waitFor((t) => {
         const hdr = t.split("\n").slice(0, 2).join("\n");
         const other = firstHeader.includes("Mention Bar One") ? "Mention Bar Two" : "Mention Bar One";
         return hdr.includes(other);
@@ -6126,6 +6128,28 @@ if (sessionUrl && part("session")) {
         monSawTwo && phoneSawTwo && jumpedFirst && jumpedSecond,
         `mon=${monSawTwo}, phone=${phoneSawTwo}, bot=${JSON.stringify(phoneBot)}, first=${jumpedFirst}, second=${jumpedSecond}`);
     } finally {
+      // Wait for the browser's mark-read sequence (m.read -> m.fully_read) on the rooms we
+      // just jumped into to finish before leaving them out-of-band via currentToken;
+      // otherwise `/leave` lands on the homeserver while `m.fully_read` is still in flight
+      // and the server answers `403 Forbidden` before `/sync` tells the app we left.
+      const expectedFullyRead = (jumpedFirst ? 1 : 0) + (jumpedSecond ? 1 : 0);
+      if (barRooms.length > 0 && expectedFullyRead > 0) {
+        const hasReceiptResp = (rid, kind) =>
+          responses.some((r) => {
+            if (r.session !== page.sessionId || !r.path.includes(`/receipt/${kind}/`)) return false;
+            let decoded = r.path;
+            try {
+              decoded = decodeURIComponent(r.path);
+            } catch {}
+            return decoded.includes(`/rooms/${rid}/receipt/${kind}/`);
+          });
+        const receiptDeadline = Date.now() + 10000;
+        while (Date.now() < receiptDeadline) {
+          const done = barRooms.filter((rid) => hasReceiptResp(rid, "m.fully_read")).length;
+          if (done >= expectedFullyRead) break;
+          await sleep(50);
+        }
+      }
       await page.cmd("Emulation.setTouchEmulationEnabled", { enabled: false }).catch(() => {});
       await page.size(1280, 800, false).catch(() => {});
       await page.waitGeometry((x) => x.columns >= 100).catch(() => {});

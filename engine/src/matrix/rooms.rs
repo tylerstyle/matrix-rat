@@ -196,7 +196,7 @@ impl Timelines {
             ignored,
             own_refresh,
             own_room_names,
-            unread_flags: UnreadFlags::start(events.clone()),
+            unread_flags: UnreadFlags::start(events.clone(), left.clone()),
             pinned_cache: Arc::default(),
             saved_limit: Arc::new(tokio::sync::Semaphore::new(super::saved::CONCURRENCY)),
             thread_lister: None,
@@ -1537,7 +1537,11 @@ impl Timelines {
                     .thread
                     .as_deref()
                     .map(|root| threads::key(&room_id, Some(root)));
-                if let Ok(timeline) = self.timeline(&room_id).await {
+                if self
+                    .room(&room_id)
+                    .is_ok_and(|room| is_joined(&room, &self.left))
+                    && let Ok(timeline) = self.timeline(&room_id).await
+                {
                     // A thread that was read is remembered here as well (see
                     // `ReadMarks`): what its newest reply is now, in the order of the
                     // requests, and only once the receipt went through.
@@ -1551,10 +1555,15 @@ impl Timelines {
                     };
                     let marks = self.read_marks.clone();
                     let flags = self.unread_flags.clone();
+                    let left = self.left.clone();
                     self.spawn_action(async move {
+                        if !is_joined(timeline.room(), &left) {
+                            return;
+                        }
                         let Some((key, ticket, newest)) = mark else {
                             // The room itself: the read marker follows the receipt.
-                            if let Err(err) = mark_room_read(&timeline, receipt, &flags).await {
+                            if let Err(err) = mark_room_read(&timeline, receipt, &flags, &left).await
+                            {
                                 tracing::debug!(why = %logsafe::kind_any(&err), "could not mark the room as read");
                             }
                             return;
@@ -1574,7 +1583,11 @@ impl Timelines {
                 }
             }
             MatrixCmd::SetUnread { room_id, unread } => match self.room(&room_id) {
-                Ok(room) => self.unread_flags.set(room, unread),
+                Ok(room) => {
+                    if is_joined(&room, &self.left) {
+                        self.unread_flags.set(room, unread);
+                    }
+                }
                 Err(err) => self.fail("Could not mark the room", err),
             },
             MatrixCmd::MarkRoomsRead { room_ids, public } => {
@@ -1594,10 +1607,11 @@ impl Timelines {
                     })
                     .collect();
                 let flags = self.unread_flags.clone();
+                let left = self.left.clone();
                 self.spawn("Could not mark everything as read", async move {
                     let mut failed = 0;
                     for (room, open) in rooms {
-                        if room.state() != matrix_sdk::RoomState::Joined {
+                        if !is_joined(&room, &left) {
                             continue;
                         }
                         let done = async {
@@ -1612,7 +1626,7 @@ impl Timelines {
                                 Some(timeline) => timeline,
                                 None => Arc::new(room_timeline(&room).await?),
                             };
-                            mark_room_read(&timeline, receipt.clone(), &flags).await
+                            mark_room_read(&timeline, receipt.clone(), &flags, &left).await
                         };
                         if let Err(err) = done.await {
                             tracing::debug!(why = %logsafe::kind_any(&err), "could not mark a room as read");
@@ -2407,16 +2421,27 @@ fn receipt_type(public: bool) -> ReceiptType {
     }
 }
 
+/// Whether the account is still joined to `room` (neither left/invited in the SDK nor
+/// already marked left here while a stale sync catches up).
+fn is_joined(room: &Room, left: &super::left::LeftRooms) -> bool {
+    room.state() == matrix_sdk::RoomState::Joined && !left.gone(room)
+}
+
 /// Marks a room as read up to its newest message: the receipt (public or private),
 /// the read marker (`m.fully_read`, which only the user's own clients see: it is
 /// where the "new" line of the next visit comes from) and the "marked as unread"
 /// flag, which is taken back. Each is only sent if it changes something, and each
-/// is tried whatever became of the others.
+/// is tried whatever became of the others. Nothing is sent once the account is no
+/// longer joined to the room (a left room answers receipts with 403).
 async fn mark_room_read(
     timeline: &Timeline,
     receipt: ReceiptType,
     flags: &UnreadFlags,
+    left: &super::left::LeftRooms,
 ) -> Result<()> {
+    if !is_joined(timeline.room(), left) {
+        return Ok(());
+    }
     // In line behind a mark that is still on its way to the server.
     flags.set(timeline.room().clone(), false);
     // A timeline opened just for this (see `MarkRoomsRead`) may hold nothing yet:
@@ -2428,6 +2453,9 @@ async fn mark_room_read(
         if let Err(err) = paging::backwards(timeline, PAGE).await {
             tracing::debug!(why = %logsafe::kind(&err), "could not load messages to mark as read");
         }
+        if !is_joined(timeline.room(), left) {
+            return Ok(());
+        }
         if timeline.latest_event_id().await.is_none() {
             // If no visible timeline item exists (e.g. a server that omits ignored events
             // from timeline pagination), fall back to the room's latest event or raw history
@@ -2435,9 +2463,15 @@ async fn mark_room_read(
             let room = timeline.room();
             if let Some(event_id) = fallback_latest_event_id(room).await {
                 use matrix_sdk::ruma::events::receipt::ReceiptThread;
+                if !is_joined(room, left) {
+                    return Ok(());
+                }
                 let r = room
                     .send_single_receipt(receipt, ReceiptThread::Unthreaded, event_id.clone())
                     .await;
+                if !is_joined(room, left) {
+                    return Ok(());
+                }
                 let m = room
                     .send_single_receipt(
                         ReceiptType::FullyRead,
@@ -2452,7 +2486,13 @@ async fn mark_room_read(
             bail!("no message to mark as read");
         }
     }
+    if !is_joined(timeline.room(), left) {
+        return Ok(());
+    }
     let receipt = timeline.mark_as_read(receipt).await;
+    if !is_joined(timeline.room(), left) {
+        return Ok(());
+    }
     let marker = timeline.mark_as_read(ReceiptType::FullyRead).await;
     receipt.sdk()?;
     marker.sdk()?;
@@ -2633,7 +2673,7 @@ impl UnreadFlags {
     const TRUST_SENT: std::time::Duration = std::time::Duration::from_secs(30);
 
     /// Ends when the last copy of the handle is dropped, or at [`Self::stop`].
-    fn start(events: UnboundedSender<MatrixEvent>) -> Self {
+    fn start(events: UnboundedSender<MatrixEvent>, left: super::left::LeftRooms) -> Self {
         use matrix_sdk::ruma::events::marked_unread::MarkedUnreadEventContent;
         let (queue, mut wanted) = tokio::sync::mpsc::unbounded_channel::<(Room, bool)>();
         let task = rt::spawn(async move {
@@ -2642,6 +2682,9 @@ impl UnreadFlags {
                 (bool, crate::time::Instant),
             > = Default::default();
             while let Some((room, unread)) = wanted.recv().await {
+                if !is_joined(&room, &left) {
+                    continue;
+                }
                 sent.retain(|_, (_, at)| at.elapsed() < Self::TRUST_SENT);
                 let synced = room.is_marked_unread();
                 // Skipping is only to spare the server a request that changes
@@ -5151,6 +5194,233 @@ mod tests {
             .await
             .expect("the timeline started over");
         }
+        drop(server);
+    }
+
+    /// Leaving a room (via sync or locally in `LeftRooms`, or while `m.read` is in flight)
+    /// and invited rooms must never trigger read receipts (`m.read` / `m.fully_read`) or
+    /// `m.marked_unread` account-data requests (which servers answer with 403 Forbidden).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn marking_a_room_not_joined_sends_no_receipts() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use crate::matrix::left::LeftRooms;
+        use crate::matrix::spaces::fake;
+        use crate::matrix::{MatrixCmd, MatrixEvent};
+        use matrix_sdk::config::SyncSettings;
+        use matrix_sdk::ruma::room_id;
+
+        let (left_sync, invited, left_local, mid_flight, still_joined) = (
+            "!left:localhost",
+            "!invited:localhost",
+            "!gone:localhost",
+            "!mid:localhost",
+            "!joined:localhost",
+        );
+        let mk_joined = |rid: &str, ev: &str| {
+            let mut r = fake::joined(false, vec![]);
+            r["timeline"]["events"] =
+                serde_json::json!([said(rid, ev, "@bob:localhost", "hi", None)]);
+            r
+        };
+        let initial_rooms = serde_json::json!({
+            "join": {
+                left_sync: mk_joined(left_sync, "$ev_left:localhost"),
+                left_local: mk_joined(left_local, "$ev_gone:localhost"),
+                mid_flight: mk_joined(mid_flight, "$ev_mid:localhost"),
+                still_joined: mk_joined(still_joined, "$ev_joined:localhost"),
+            },
+            "invite": {
+                invited: {
+                    "invite_state": {
+                        "events": [
+                            {
+                                "type": "m.room.member",
+                                "state_key": fake::ME,
+                                "sender": "@bob:localhost",
+                                "content": { "membership": "invite" }
+                            }
+                        ]
+                    }
+                }
+            }
+        });
+        let leave_now = Arc::new(AtomicBool::new(false));
+        let leave_flag = leave_now.clone();
+        let left = LeftRooms::default();
+        let left_mid = left.clone();
+        let server = fake::Server::answering(
+            initial_rooms,
+            Box::new(move |req| {
+                if req.path.starts_with("/_matrix/client/v3/sync")
+                    && leave_flag.load(Ordering::SeqCst)
+                {
+                    return Some(fake::Reply::Json(
+                        serde_json::json!({
+                            "next_batch": "s2",
+                            "rooms": {
+                                "leave": {
+                                    left_sync: {
+                                        "state": { "events": [] },
+                                        "timeline": { "events": [] }
+                                    }
+                                }
+                            }
+                        })
+                        .to_string(),
+                    ));
+                }
+                // Simulate leaving `!mid:localhost` while its `m.read` receipt is in flight:
+                // `m.fully_read` must not go out after `m.read` returns.
+                if req.method == "POST"
+                    && (req.path.contains(mid_flight) || req.path.contains("%21mid%3Alocalhost"))
+                    && req.path.contains("/receipt/m.read/")
+                {
+                    left_mid.mark(room_id!("!mid:localhost"));
+                }
+                None
+            }),
+        )
+        .await;
+
+        let client = fake_client_with_cache(&server.url).await;
+        let (mut timelines, mut events, _watches) = live_timelines_of(client.clone(), &left);
+
+        // Open and cache timelines for every joined room before leaving any of them.
+        for (gen_id, room) in [
+            (1, left_sync),
+            (2, left_local),
+            (3, mid_flight),
+            (4, still_joined),
+        ] {
+            timelines
+                .handle(MatrixCmd::OpenRoom {
+                    room_id: room.to_owned(),
+                    generation: gen_id,
+                })
+                .await;
+            wait_for_timeline(&mut events, room, gen_id, "hi").await;
+        }
+
+        // 1. Move `!left:localhost` to `RoomState::Left` via sync.
+        leave_now.store(true, Ordering::SeqCst);
+        client
+            .sync_once(SyncSettings::default().token("s1"))
+            .await
+            .expect("leave sync");
+        assert_eq!(
+            client
+                .get_room(room_id!("!left:localhost"))
+                .expect("left room known")
+                .state(),
+            matrix_sdk::RoomState::Left
+        );
+
+        // 2. Mark `!gone:localhost` left locally while its SDK state is still Joined.
+        left.mark(room_id!("!gone:localhost"));
+
+        // Send MarkRead + SetUnread for all non-joined / left / mid-flight / joined rooms.
+        for room in [left_sync, invited, left_local, mid_flight, still_joined] {
+            timelines
+                .handle(MatrixCmd::MarkRead {
+                    room_id: room.to_owned(),
+                    public: true,
+                })
+                .await;
+        }
+        timelines
+            .handle(MatrixCmd::SetUnread {
+                room_id: left_sync.to_owned(),
+                unread: true,
+            })
+            .await;
+
+        // Wait for all spawned receipt actions to finish.
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while timelines.actions.join_next().await.is_some() {}
+        })
+        .await
+        .expect("actions drained");
+        // Give the UnreadFlags queue task a turn if anything had been queued.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        // Drain any accidental ActionFailed from SetUnread on left room.
+        while let Ok(ev) = events.try_recv() {
+            assert!(
+                !matches!(ev, MatrixEvent::ActionFailed(_)),
+                "unexpected failure: {ev:?}"
+            );
+        }
+
+        let requests = server.requests();
+        let receipt_paths = |rid: &str, enc: &str| -> Vec<String> {
+            requests
+                .iter()
+                .filter(|r| {
+                    r.path.contains("/receipt/") && (r.path.contains(rid) || r.path.contains(enc))
+                })
+                .map(|r| r.path.clone())
+                .collect()
+        };
+        let unread_paths = |rid: &str, enc: &str| -> Vec<String> {
+            requests
+                .iter()
+                .filter(|r| {
+                    r.path.contains("m.marked_unread")
+                        && (r.path.contains(rid) || r.path.contains(enc))
+                })
+                .map(|r| r.path.clone())
+                .collect()
+        };
+
+        // Sync-left, invited, and locally-left rooms must send zero receipts or unread marks.
+        assert!(
+            receipt_paths(left_sync, "%21left%3Alocalhost").is_empty(),
+            "left room sent receipts: {:?}",
+            receipt_paths(left_sync, "%21left%3Alocalhost")
+        );
+        assert!(
+            unread_paths(left_sync, "%21left%3Alocalhost").is_empty(),
+            "left room sent m.marked_unread: {:?}",
+            unread_paths(left_sync, "%21left%3Alocalhost")
+        );
+        assert!(
+            receipt_paths(invited, "%21invited%3Alocalhost").is_empty(),
+            "invited room sent receipts: {:?}",
+            receipt_paths(invited, "%21invited%3Alocalhost")
+        );
+        assert!(
+            receipt_paths(left_local, "%21gone%3Alocalhost").is_empty(),
+            "locally left room sent receipts: {:?}",
+            receipt_paths(left_local, "%21gone%3Alocalhost")
+        );
+
+        // Room left while `m.read` was in flight sent `m.read` only, never `m.fully_read`.
+        let mid_receipts = receipt_paths(mid_flight, "%21mid%3Alocalhost");
+        assert!(
+            mid_receipts.iter().any(|p| p.contains("/receipt/m.read/")),
+            "expected initial m.read on mid-flight room: {mid_receipts:?}"
+        );
+        assert!(
+            !mid_receipts
+                .iter()
+                .any(|p| p.contains("/receipt/m.fully_read/")),
+            "must not send m.fully_read once room is left: {mid_receipts:?}"
+        );
+
+        // Control: joined room sends both `m.read` and `m.fully_read`.
+        let joined_receipts = receipt_paths(still_joined, "%21joined%3Alocalhost");
+        assert!(
+            joined_receipts
+                .iter()
+                .any(|p| p.contains("/receipt/m.read/"))
+                && joined_receipts
+                    .iter()
+                    .any(|p| p.contains("/receipt/m.fully_read/")),
+            "joined room must send both m.read and m.fully_read: {joined_receipts:?}"
+        );
+
+        timelines.stop();
         drop(server);
     }
 

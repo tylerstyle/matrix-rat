@@ -28,9 +28,10 @@ no_autoreload = true
 [[proxy]]
 backend = "http://127.0.0.1:6167/_matrix"
 
-# Only the page and its sources start a rebuild, not the headless check or publish scripts.
+# Only the page and its sources start a rebuild, not the headless check, its screenshots,
+# or publish scripts.
 [watch]
-ignore = ["check", "tools/test_tools.py", "tools/__pycache__"]
+ignore = ["check", "shots", "tools/test_tools.py", "tools/__pycache__"]
 
 # trunk 0.21 can only inline its module loader: the hook moves it into a file of its own,
 # so the content security policy needs no 'unsafe-inline' for scripts; fills in the build
