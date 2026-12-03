@@ -210,6 +210,9 @@ pub enum UpdateBanner {
     Offer,
     AfterSending,
     Updating,
+    /// Not the service worker's: the sync keeps failing with what the server sends, and
+    /// a reload is offered in the same place (see [`App::banner`]).
+    SyncReload,
 }
 
 /// Maximum number of concurrent in-flight `OsRequest::ReadClipboard` requests remembered
@@ -480,6 +483,8 @@ pub struct App {
     /// `None` in demo mode.
     matrix: Option<MatrixHandle>,
     pub(crate) sync: Option<SyncStatus>,
+    /// The sync's last failure in this session.
+    pub(crate) sync_trouble: Option<crate::matrix::SyncTrouble>,
     pub(crate) user_id: Option<String>,
     pub(crate) own_profile: Option<crate::matrix::OwnProfile>,
     user_info_requests: u64,
@@ -960,6 +965,7 @@ impl App {
             modal: None,
             matrix: None,
             sync: None,
+            sync_trouble: None,
             user_id: None,
             own_profile: None,
             user_info_requests: 0,
@@ -1385,10 +1391,56 @@ impl App {
         self.page_note.is_some()
     }
 
-    /// Emits `OsRequest::ApplyUpdate` when running in the browser with an offered update.
+    /// The Reload pill: in the browser, takes the offered update, or loads the page anew
+    /// when the sync keeps failing.
     fn apply_update(&mut self) {
-        if self.platform.is_browser() && self.update_banner == UpdateBanner::Offer {
-            self.os_requests.push(OsRequest::ApplyUpdate);
+        if !self.platform.is_browser() {
+            return;
+        }
+        match self.banner() {
+            UpdateBanner::Offer => self.os_requests.push(OsRequest::ApplyUpdate),
+            UpdateBanner::SyncReload => {
+                tracing::info!("reloading the page: the sync kept failing");
+                self.os_requests.push(OsRequest::Reload);
+            }
+            UpdateBanner::None | UpdateBanner::AfterSending | UpdateBanner::Updating => {}
+        }
+    }
+
+    /// Settings > Connection: the sync's state, and its last failure in this session
+    /// ("synced · last problem 07:20: store: TransactionInactiveError (4 in a row)").
+    pub(crate) fn connection_text(&self) -> String {
+        let state = crate::ui::sync_status_label(self.sync.as_ref()).2;
+        let Some(trouble) = &self.sync_trouble else {
+            return state.to_owned();
+        };
+        let row = if trouble.in_a_row > 1 {
+            format!(" ({} in a row)", trouble.in_a_row)
+        } else {
+            String::new()
+        };
+        format!(
+            "{state} · last problem {}: {}{row}",
+            trouble.at, trouble.why
+        )
+    }
+
+    /// What the status line offers with its Reload pill, or says about an update: the
+    /// service worker's news first; else, in the browser, a reload when the sync keeps
+    /// failing with what the server sends (it ended such a loop on an iPhone). Not while
+    /// something is being sent: a reload would cut it off.
+    pub(crate) fn banner(&self) -> UpdateBanner {
+        if self.update_banner != UpdateBanner::None {
+            return self.update_banner;
+        }
+        let stuck = self
+            .sync_trouble
+            .as_ref()
+            .is_some_and(|trouble| trouble.reload);
+        if self.platform.is_browser() && stuck && !self.sends_out() {
+            UpdateBanner::SyncReload
+        } else {
+            UpdateBanner::None
         }
     }
 
@@ -2148,9 +2200,7 @@ impl App {
             Setting::KeepNotes => switch(self.notes.keep),
             Setting::SummaryCommand => self.summary_setting_text(),
             Setting::Keys => self.keymap.preset_summary(),
-            Setting::Connection => crate::ui::sync_status_label(self.sync.as_ref())
-                .2
-                .to_owned(),
+            Setting::Connection => self.connection_text(),
             Setting::Profile => self.own_profile_summary(),
             Setting::Encryption => crate::verify::setting_text(self.verify.security).to_owned(),
             Setting::Sessions | Setting::Keywords | Setting::Doctor => "Enter to view".to_owned(),
@@ -2755,6 +2805,7 @@ impl App {
         self.toast_truncated = false;
         self.toast_room = None;
         self.sync = Some(SyncStatus::Stopped);
+        self.sync_trouble = None;
     }
 
     fn set_focus(&mut self, pane: Pane) {
@@ -5072,6 +5123,7 @@ impl App {
                 self.maybe_open_startup_target();
             }
             MatrixEvent::CaughtUp => self.unread.caught_up(),
+            MatrixEvent::SyncTrouble(trouble) => self.sync_trouble = Some(trouble),
             MatrixEvent::Sync(status) => {
                 self.sync = Some(status);
                 if self.sync == Some(SyncStatus::Synced) {

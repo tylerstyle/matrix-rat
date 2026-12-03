@@ -67,6 +67,7 @@ fn snapshot_of(event: &MatrixEvent) -> Option<Snapshot<'_>> {
         | MatrixEvent::LoggedIn { .. }
         | MatrixEvent::LoggedOut
         | MatrixEvent::Sync(_)
+        | MatrixEvent::SyncTrouble(_)
         | MatrixEvent::CaughtUp
         | MatrixEvent::Recovery(_)
         | MatrixEvent::RecoverResult(_)

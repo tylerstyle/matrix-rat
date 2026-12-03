@@ -115,7 +115,7 @@ pub(super) async fn backwards(timeline: &Timeline, count: u16) -> Result<bool, P
 /// then reloads what it holds in memory, and a caller's timeout or abort between the two
 /// would leave them apart for all rooms. A task that is no longer waited for runs to its
 /// end.
-async fn clear_caches(client: matrix_sdk::Client) -> bool {
+pub(super) async fn clear_caches(client: matrix_sdk::Client) -> bool {
     let clear = rt::spawn(async move {
         let Some(cache) = super::cache::of(&client) else {
             return false;
@@ -123,7 +123,7 @@ async fn clear_caches(client: matrix_sdk::Client) -> bool {
         match cache.clear_all_rooms().await {
             Ok(()) => true,
             Err(err) => {
-                tracing::warn!(why = %logsafe::kind(&err), "could not clear the event cache after a panic");
+                tracing::warn!(why = %logsafe::event_cache(&err), "could not clear the event cache");
                 false
             }
         }

@@ -10,7 +10,7 @@ what comes next. It is kept current. Two things that used to live here have thei
 - the log of every review: [`docs/REVIEW-LOG.md`](REVIEW-LOG.md), with the reviews in
   [`docs/reviews/`](reviews/).
 
-Last brought up to date: 2026-12-03, with 1.4.0 prepared (§6.1); releases up to 1.4.0. The
+Last brought up to date: 2026-12-03, with 1.4.1 prepared (a fix of 1.4.0); releases up to 1.4.0. The
 plans of 0.8 and 0.9 moved to [`docs/history/`](history/) on 2026-11-20, the road to 1.0 on
 2026-11-21, the plan of 1.1.0 on 2026-11-28, the plan of 1.2.0 on 2026-11-30, the plan of
 1.3.0 on 2026-12-02.
@@ -53,6 +53,7 @@ Not goals: calls, widgets, creating or deactivating accounts, a Windows build.
 | 1.2.0 | 2026-11-30 | matrix-rat in the browser and on phones at https://tylerstyle.github.io/matrix-rat/ (built from the tag by CI, its checksums published): the same app, keys and themes, as WebAssembly drawn by ratzilla; the session and its encrypted stores stay in the browser; log in by password or by the browser (OAuth); it starts offline, offers each update in a bar, notifies while the page is open, lets one tab hold the session (**Use here** hands it over) and installs as an app; pictures in half blocks, picture avatars. On phones a key bar (Paste, Esc, Tab, Ctrl, Alt, the arrows, the palette), a Send block, typing through the phone's own keyboard, and a grid that follows the keyboard. An archive pages the server without loading the room (5,000 messages in about 4 s on a phone). A Cargo workspace of three packages (`matrix-rat`, `matrix-rat-engine`, `matrix-rat-web`). For the terminal too: `rat-light`, a popup's Esc can be clicked and a click beside a popup steps back, the re-authenticate form offers Log out, resizing keeps your place, help and settings wrap instead of cutting, large photos are decoded scaled down; curve25519-dalek 5.1.0. |
 | 1.3.0 | 2026-12-02 | Real pictures in the browser (`ImageBitmap` via `createImageBitmap` and `<canvas>` overlays with `imagesize 0.15.0` + `gif 0.14` first-frame header guards, 16 MB inline LRU released on room switch, HEIC on Safari, transparent stickers, in-viewer canvas pinch-zoom & pan, half-block fallback) and `"Download original"` in the picture viewer and message menu. Dropped the browser top bar while running (100% viewport grid, status-line updates clickable even over open modals, version in Help/Doctor); taller phone key bar (`☰ · Esc Tab Ctrl Alt · ← ↑ ↓ → · Paste`, narrow cascade down to ~27 cols), matching square `➤` Send block, `"Paste text"` in password/recovery popups, mirrored text selection & exact caret scaling across `10`–`24` px, `"Enter on phones"`, swipe inertia, pinch-to-resize `"Text size"` (with iOS pinch lockout fixed), passive popups keeping soft keyboards closed until tapped, Badging API, hide-time draft flush, sync nudge, `pagehide` secret wipe, bundled font glyph check, IME & hybrid `pointerType` fixes. Vendored patched `ratzilla` (`web/vendor/ratzilla/`) with CSSOM `style.setProperty` diffing, `DIM` sRGB mixing, and stricter CSP without `style-src-attr 'unsafe-inline'` (no git sources in `Cargo.lock`). In both apps: active room calls (`● call`, banner, mute/type/mention/lifetime-gated ringing & decline with toast when banner hidden, `V` / `"Open call"` `matrix.to` link), previous room (`Alt-P`), jump to date (`/goto YYYY-MM-DD`, with backward `/messages` fallback on servers without `timestamp_to_event`), who reacted in Message details, ancestor spaces and MSC1763 retention in Room info, SDK-backed image packs with `"Use this pack in all rooms"`, and store/cache sizes in Doctor. |
 | 1.4.0 | 2026-12-03 | The browser app at its own address (https://tergelius.de/matrix-rat/app/, served with its security policy as HTTP headers, from a Nix package of the release pinned by hash; github.io shows a notice and retires its worker), voice and audio messages played in the browser (lock screen and silent mode on iPhones included), a poster frame for a video sent from the browser (a real frame or none), the browser's bottom bars (activity left, keys right; a centred row on phones, `‹ Rooms`, the connection in Settings), the palette and help over the picture viewer. The project's home moved to Forgejo, where checks and releases are built (GitHub is a mirror); the server tests run against Tuwunel too (a jump to an ignored sender's message on Tuwunel and on Continuwuity 26.11 fixed). |
+| 1.4.1 | 2026-12-03 | The browser's sync no longer starts over in a hot loop when it keeps failing (an iPhone after a fresh login: one aborted IndexedDB write left matrix-sdk 0.20's event cache ahead of its store, every later sync failed against it, and the SDK's offline mode started the sync again about once a second while the status blinked "offline"): matrix-rat starts it again itself after pauses that grow (1 s to 30 s), says offline only after 3 s and synced only once the sync has held 3 s, starts the event cache anew at the second failure of its own in a row, offers Reload in the browser from the third, and Settings > Connection names the last problem's kind. |
 
 Each release is a tag, a release with notes, the Nix package in the NUR with a binary cache,
 and (from 0.7.0) archives for x86-64 and ARM64 Linux; from 1.2.0 also the browser app, on
@@ -73,7 +74,7 @@ at 0.9.0; 1113 and 45 at 0.9.1; 1589 and 47 at 1.0.0; 1593 and 47 at 1.0.1 and 1
 build's tools; 2193 and 75 at 1.3.0, with 41 tests of the browser build's tools, plus 3 unit
 and 6 doc-tests in vendored `ratzilla` and 277 headless browser checks; 2235 and 84 at 1.4.0,
 with 36 tests of the browser build's tools and 23 of the release workflow, and 290 headless
-browser checks; besides 13 measurements that are run by hand).
+browser checks; 2253 and 84 at 1.4.1; besides 13 measurements that are run by hand).
 
 **Stack.** `matrix-sdk`, `matrix-sdk-ui` and `matrix-sdk-base` 0.20.0 (0.19.1 up to 1.0.3),
 pinned exactly (every minor release breaks APIs); `ratatui` 0.30 on `crossterm` 0.29; `tokio`;
@@ -199,7 +200,7 @@ it would ship: the user, 2026-11-20); the plans of 1.1.0, 1.2.0 and 1.3.0 in
 [`history/1.1-plan.md`](history/1.1-plan.md), [`history/1.2-plan.md`](history/1.2-plan.md) and
 [`history/1.3-plan.md`](history/1.3-plan.md).
 
-### 6.1 1.4.0 (prepared): phase 4
+### 6.1 1.4.0 (released 2026-12-03): phase 4
 
 Decided by the user on 2026-12-02, after the roadmap with mock-ups and the research on push,
 voice and homeservers. The plan of 1.3.0 is kept in [`history/1.3-plan.md`](history/1.3-plan.md).

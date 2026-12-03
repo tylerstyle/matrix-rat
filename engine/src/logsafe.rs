@@ -232,11 +232,12 @@ fn sdk(err: &matrix_sdk::Error) -> Why {
         E::SerdeJson(_) => Why::Word("unreadable data"),
         E::AuthenticationRequired => Why::Word("not logged in"),
         E::InsufficientData => Why::Word("not enough local data"),
-        E::StateStore(_)
-        | E::EventCacheStore(_)
-        | E::MediaStore(_)
-        | E::CryptoStoreError(_)
-        | E::CrossProcessLockError(_) => Why::Word("store"),
+        E::StateStore(err) => store(err),
+        E::EventCacheStore(err) => store(err),
+        E::MediaStore(err) => store(err),
+        E::CryptoStoreError(err) => store(err),
+        E::CrossProcessLockError(_) => STORE,
+        E::SlidingSync(err) => sliding_sync(err),
         E::OlmError(_)
         | E::MegolmError(_)
         | E::DecryptorError(_)
@@ -246,11 +247,126 @@ fn sdk(err: &matrix_sdk::Error) -> Why {
         E::BackupNotEnabled => Why::Word("no key backup"),
         E::Identifier(_) | E::Url(_) | E::UserTagName(_) => Why::Word("invalid input"),
         E::WrongRoomState(_) => Why::Word("wrong room state"),
-        E::EventCache(_) => Why::Word("event cache"),
+        E::EventCache(err) => event_cache(err),
         E::SendQueueWedgeError(_) => Why::Word("send queue"),
         E::Media(_) => Why::Word("media"),
         E::OAuth(_) => Why::Word("OAuth"),
         _ => Why::Word("sdk"),
+    }
+}
+
+/// A store failed. Which part of it the SDK does not tell, and its error holds keys and
+/// ids; in the browser the cause is a `DOMException` of IndexedDB, whose name says what
+/// kind of failure it was (`QuotaExceededError`, `TransactionInactiveError`), and that
+/// is worth knowing.
+fn store(err: &dyn fmt::Display) -> Why {
+    dom_exception(&err.to_string()).unwrap_or(STORE)
+}
+
+/// Any store's failure, when nothing more is known.
+const STORE: Why = Why::Word("store");
+
+/// IndexedDB's `DOMException`s, as they are named by the standard (WebIDL, IndexedDB 3.0),
+/// and what is shown of each.
+const DOM_EXCEPTIONS: [(&str, &str); 19] = [
+    ("AbortError", "store: AbortError"),
+    ("ConstraintError", "store: ConstraintError"),
+    ("DataCloneError", "store: DataCloneError"),
+    ("DataError", "store: DataError"),
+    ("EncodingError", "store: EncodingError"),
+    ("InvalidAccessError", "store: InvalidAccessError"),
+    ("InvalidStateError", "store: InvalidStateError"),
+    ("NotAllowedError", "store: NotAllowedError"),
+    ("NotFoundError", "store: NotFoundError"),
+    ("NotReadableError", "store: NotReadableError"),
+    ("OperationError", "store: OperationError"),
+    ("QuotaExceededError", "store: QuotaExceededError"),
+    ("ReadOnlyError", "store: ReadOnlyError"),
+    ("SecurityError", "store: SecurityError"),
+    ("SyntaxError", "store: SyntaxError"),
+    ("TimeoutError", "store: TimeoutError"),
+    (
+        "TransactionInactiveError",
+        "store: TransactionInactiveError",
+    ),
+    ("UnknownError", "store: UnknownError"),
+    ("VersionError", "store: VersionError"),
+];
+
+/// The name of the `DOMException` in the text of a store's error. matrix-sdk-indexeddb
+/// keeps the exception only as text, the same in all its stores: `DomException <name>
+/// (<code>): <message>`, where the message is the browser's own words and may quote
+/// what was stored. Only a name the standard has is taken from it, nothing else.
+fn dom_exception(text: &str) -> Option<Why> {
+    let (_, rest) = text.split_once("DomException ")?;
+    let name = rest.split([' ', '(', ':']).next().unwrap_or_default();
+    Some(
+        DOM_EXCEPTIONS
+            .iter()
+            .find(|(known, _)| *known == name)
+            .map_or(Why::Word("store: DOMException"), |(_, word)| {
+                Why::Word(word)
+            }),
+    )
+}
+
+/// The event cache's failures. Its store's in the browser say what failed in their
+/// `details`: a `DOMException`'s text, or what matrix-sdk-indexeddb missed.
+pub(crate) fn event_cache(err: &matrix_sdk::event_cache::EventCacheError) -> Why {
+    use matrix_sdk::event_cache::EventCacheError as E;
+    match err {
+        E::Storage(err) => event_cache_store(err),
+        E::LockingStorage(_) => STORE,
+        E::PaginationError(err) => sdk(err),
+        E::LinkedChunkLoader(_) | E::InvalidLinkedChunkMetadata { .. } => {
+            Why::Word("event cache: broken chain")
+        }
+        E::RoomNotFound { .. }
+        | E::ThreadNotFound { .. }
+        | E::PinnedEventsNotFound { .. }
+        | E::EventFocusedNotFound { .. }
+        | E::CacheStateAlreadyExists
+        | E::InitialPaginationError(_)
+        | E::ClientDropped
+        | E::UnableToLoadPinnedEvents => Why::Word("event cache"),
+    }
+}
+
+/// What matrix-sdk-indexeddb says when a chunk of a room's events is not in the store:
+/// the event cache holds more in memory than its store does (see `event_cache_failed` in
+/// `matrix::mod`).
+const ITEM_NOT_FOUND: &str = "item not found";
+
+fn event_cache_store(err: &matrix_sdk_base::event_cache::store::EventCacheStoreError) -> Why {
+    use matrix_sdk_base::event_cache::store::EventCacheStoreError as E;
+    match err {
+        E::Backend(_) => store(err),
+        E::InvalidData { details } => {
+            dom_exception(details).unwrap_or(if details == ITEM_NOT_FOUND {
+                Why::Word("event cache: item not found")
+            } else {
+                Why::Word("event cache: invalid data")
+            })
+        }
+        E::Codec(_) | E::Serialization(_) => Why::Word("event cache: unreadable data"),
+        E::Locked | E::Unencrypted | E::Encryption(_) | E::UnsupportedDatabaseVersion(..) => STORE,
+    }
+}
+
+/// The sliding sync's own failures; the store and the server's are found as elsewhere.
+fn sliding_sync(err: &matrix_sdk::sliding_sync::Error) -> Why {
+    use matrix_sdk::sliding_sync::Error as S;
+    #[expect(
+        clippy::wildcard_enum_match_arm,
+        reason = "foreign matrix_sdk::sliding_sync::Error"
+    )]
+    match err {
+        S::BadResponse(_) => Why::Word("unusable sync answer"),
+        S::JoinError { .. } => Why::Word("sync task ended"),
+        S::CryptoStoreError(err) => store(err),
+        S::InternalChannelIsBroken => Why::Word("sync channel broken"),
+        S::UnauthenticatedUser => Why::Word("not logged in"),
+        _ => Why::Word("sliding sync"),
     }
 }
 
@@ -365,6 +481,99 @@ mod tests {
             UiaaResponse::MatrixError(answer),
         ));
         matrix_sdk::Error::from(http)
+    }
+
+    /// The browser's store failures keep the name of their `DOMException`, and only a name
+    /// the standard has; the browser's words and whatever they quote stay out. Natively (no
+    /// exception in the text), a store failure is the store's.
+    #[test]
+    fn a_store_failure_keeps_only_its_dom_exceptions_name() {
+        for (text, expected) in [
+            (
+                "DomException TransactionInactiveError (0): The transaction for !secret:example.org is inactive",
+                "store: TransactionInactiveError",
+            ),
+            (
+                "transaction: DomException QuotaExceededError (22): @alice:example.org",
+                "store: QuotaExceededError",
+            ),
+            ("DomException UnknownError(0): ", "store: UnknownError"),
+            (
+                "DomException @alice:example.org (0): made up",
+                "store: DOMException",
+            ),
+            ("DomException ", "store: DOMException"),
+            ("database is locked: /home/alice/store.sqlite3", "store"),
+        ] {
+            let why = store(&text);
+            assert_eq!(why.to_string(), expected, "{text}");
+            let shown = shown(why);
+            for private in ["alice", "secret", "example.org", "sqlite3", "inactive"] {
+                assert!(!shown.contains(private), "{private} in {shown}");
+            }
+        }
+        // Through the SDK's own error, as the sync hands it over.
+        let backend = matrix_sdk::StoreError::backend(std::io::Error::other(
+            "DomException DataCloneError (25): !secret:example.org",
+        ));
+        let err = matrix_sdk::Error::StateStore(Box::new(backend));
+        assert_eq!(kind(&err).to_string(), "store: DataCloneError");
+    }
+
+    #[test]
+    fn a_sliding_sync_failure_says_which() {
+        let err = matrix_sdk::Error::from(matrix_sdk::sliding_sync::Error::BadResponse(
+            "no room !secret:example.org".to_owned(),
+        ));
+        assert_eq!(
+            shown(kind(&err)),
+            "unusable sync answer Word(\"unusable sync answer\")"
+        );
+        let err = matrix_sdk::Error::from(matrix_sdk::sliding_sync::Error::VersionIsMissing);
+        assert_eq!(kind(&err), Why::Word("sliding sync"));
+    }
+
+    /// The browser's errors as agy caught them on 2026-12-03 (Task 211, one IndexedDB
+    /// transaction aborted under the event cache): first the abort, then on every later
+    /// sync the chunk the store never got, or the closed database.
+    #[test]
+    fn an_event_cache_failure_says_what_its_store_missed() {
+        use matrix_sdk::event_cache::EventCacheError;
+        use matrix_sdk_base::event_cache::store::EventCacheStoreError;
+        let invalid = |details: &str| {
+            matrix_sdk::Error::EventCache(Box::new(EventCacheError::Storage(
+                EventCacheStoreError::InvalidData {
+                    details: details.to_owned(),
+                },
+            )))
+        };
+        for (details, expected) in [
+            (
+                "DomException TransactionInactiveError (0): Failed to store record in an IDBObjectStore: The transaction is inactive or finished.",
+                "store: TransactionInactiveError",
+            ),
+            ("item not found", "event cache: item not found"),
+            (
+                "DomException InvalidStateError (11): Failed to execute 'transaction' on 'IDBDatabase': The database connection is closing.",
+                "store: InvalidStateError",
+            ),
+            (
+                "chunk of !secret:example.org has no id",
+                "event cache: invalid data",
+            ),
+        ] {
+            let why = kind(&invalid(details));
+            assert_eq!(why.to_string(), expected, "{details}");
+            assert!(!shown(why).contains("secret"), "{details}");
+        }
+        let chain = EventCacheError::InvalidLinkedChunkMetadata {
+            details: "!secret:example.org".to_owned(),
+        };
+        assert_eq!(event_cache(&chain).to_string(), "event cache: broken chain");
+        let lost = EventCacheError::RoomNotFound {
+            room_id: "!secret:example.org".try_into().unwrap(),
+        };
+        assert_eq!(event_cache(&lost).to_string(), "event cache");
     }
 
     #[test]

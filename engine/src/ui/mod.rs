@@ -5044,6 +5044,116 @@ mod tests {
         );
     }
 
+    /// The sync keeps failing with what the server sends: the browser's status line offers
+    /// to load the page anew where it offers an update, its pill does so, and Settings >
+    /// Connection says what failed. An update's news comes first; the terminal is never
+    /// offered it; it goes once the sync holds again, and the last problem stays.
+    #[test]
+    fn status_line_offers_a_reload_when_the_sync_keeps_failing() {
+        use crate::app::{OsRequest, UpdateBanner};
+        use crate::input::{MouseButton, MouseEvent, MouseEventKind};
+        use crate::matrix::{MatrixEvent, SyncStatus, SyncTrouble};
+        use crate::platform::Platform;
+        use crate::ui::hit::HitId;
+
+        let stuck = SyncTrouble {
+            why: "store: TransactionInactiveError".to_owned(),
+            at: "07:20".to_owned(),
+            in_a_row: 4,
+            reload: true,
+        };
+        for (width, height, key_bar) in [(100u16, 30u16, false), (41, 23, true), (36, 23, true)] {
+            let mut app = App::demo();
+            app.set_platform(Platform::Browser);
+            app.set_key_bar(key_bar);
+            app.on_matrix(MatrixEvent::Sync(SyncStatus::Offline));
+            app.on_matrix(MatrixEvent::SyncTrouble(stuck.clone()));
+            assert_eq!(app.banner(), UpdateBanner::SyncReload);
+            let screen = render(&mut app, width, height);
+            let last_line = screen.lines().last().unwrap();
+            assert!(
+                (last_line.contains("Sync keeps failing") || last_line.contains("Sync stuck"))
+                    && last_line.contains("Reload"),
+                "the offer must fit on the status row at {width}x{height}:\n{screen}"
+            );
+            let reload_rect = app
+                .hits
+                .rect_of(HitId::UpdateReload)
+                .expect("the Reload pill is clickable");
+            assert_eq!(reload_rect.y, height - 1);
+            let _ = app.take_os_requests();
+            app.on_event(InputEvent::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: reload_rect.x + 1,
+                row: reload_rect.y,
+                modifiers: KeyModifiers::NONE,
+            }));
+            assert_eq!(app.take_os_requests(), vec![OsRequest::Reload]);
+        }
+
+        let mut app = App::demo();
+        app.set_platform(Platform::Browser);
+        app.on_matrix(MatrixEvent::Sync(SyncStatus::Offline));
+        app.on_matrix(MatrixEvent::SyncTrouble(stuck.clone()));
+        assert_eq!(
+            app.connection_text(),
+            "offline · last problem 07:20: store: TransactionInactiveError (4 in a row)"
+        );
+        // Settings > Connection shows all of it, wrapped, on phones and on a desktop
+        // (agy, Task 212, M1: it was cut after the time).
+        for (width, height) in [(36u16, 40u16), (41, 40), (64, 40), (100, 40)] {
+            use crate::modal::{Modal, Setting, SettingsMenu};
+            app.modal = Some(Modal::Settings(SettingsMenu::select_on(
+                Setting::Connection,
+                false,
+                Platform::Browser,
+            )));
+            let screen = render(&mut app, width, height);
+            let shown: Vec<&str> = screen
+                .lines()
+                .skip_while(|line| !line.contains("○ offline"))
+                .take(6)
+                .collect();
+            let end = shown
+                .iter()
+                .position(|line| line.contains("row)"))
+                .unwrap_or_else(|| panic!("no end at {width}x{height}:\n{screen}"));
+            let words = shown[..=end].join(" ");
+            for word in ["07:20:", "store:", "TransactionInactiveError", "(4", "row)"] {
+                assert!(
+                    words.split_whitespace().any(|shown| shown == word),
+                    "{word} at {width}x{height}:\n{screen}"
+                );
+            }
+            assert!(!words.contains('…'), "cut at {width}x{height}:\n{screen}");
+        }
+        app.modal = None;
+        // An update waits: its offer, and its pill takes the update.
+        app.set_update_banner(UpdateBanner::Offer);
+        assert_eq!(app.banner(), UpdateBanner::Offer);
+        app.set_update_banner(UpdateBanner::None);
+        // The sync holds again: no offer, and the last problem stays in Settings.
+        app.on_matrix(MatrixEvent::SyncTrouble(SyncTrouble {
+            reload: false,
+            ..stuck.clone()
+        }));
+        app.on_matrix(MatrixEvent::Sync(SyncStatus::Synced));
+        assert_eq!(app.banner(), UpdateBanner::None);
+        let screen = render(&mut app, 100, 30);
+        assert!(!screen.contains("Sync keeps failing"), "{screen}");
+        assert_eq!(
+            app.connection_text(),
+            "synced · last problem 07:20: store: TransactionInactiveError (4 in a row)"
+        );
+
+        // The terminal: never offered (it has no page to load).
+        let mut term = App::demo();
+        term.on_matrix(MatrixEvent::SyncTrouble(stuck));
+        assert_eq!(term.banner(), UpdateBanner::None);
+        let screen = render(&mut term, 100, 30);
+        assert!(!screen.contains("Sync keeps failing"), "{screen}");
+    }
+
     #[test]
     fn status_line_update_banner_page_note_and_palette_reload() {
         use crate::app::{OsRequest, UpdateBanner};
