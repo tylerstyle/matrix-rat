@@ -932,7 +932,7 @@ impl Setting {
                 "Esc in the composer, with nothing left to cancel, goes to the room list. Off: Esc stops at the composer."
             }
             Setting::PhoneEnter => {
-                "Enter on a phone's keyboard: a new line, or sends. Line break: Alt then Return, or Line break in the palette (☰)."
+                "For the phone keyboard's Enter and the key bar's ↵. Line break: Alt then Enter, or Line break in the palette (☰)."
             }
             Setting::RoomsBar => {
                 "Room list hidden: a line above the chat. Rooms opens the list; a click opens a room with new notifications."
