@@ -582,17 +582,40 @@ fn push_setting_visuals(
         }
         Setting::Connection => {
             let (dot, dot_role, text, text_role) = connection_visual_parts(app);
-            if width(dot) + 1 + width(&text) <= widths.inline_room {
+            let dot_w = width(dot) + 1;
+            if dot_w + width(&text) <= widths.inline_room {
                 out.push(SettingVisual::Inline { index, setting });
             } else {
+                // The state beside the dot, the last problem under it, wrapped and never
+                // cut: what failed is what one opens this for.
                 out.push(SettingVisual::WrappedLabel { index, setting });
+                let (state, problem) = text
+                    .split_once(" · ")
+                    .map_or((text.as_str(), None), |(state, problem)| {
+                        (state, Some(problem))
+                    });
+                let mut states =
+                    crate::text::wrap_at_spaces(state, widths.wrap_w.saturating_sub(dot_w))
+                        .into_iter();
                 out.push(SettingVisual::WrappedConnection {
                     index,
                     dot,
                     dot_role,
-                    text,
+                    text: states.next().unwrap_or_default(),
                     text_role,
                 });
+                // Under the dot, as the other wrapped rows: a phone's narrow column keeps
+                // a DOMException's long name whole.
+                let problems = problem
+                    .map(|problem| crate::text::wrap_at_spaces(problem, widths.wrap_w))
+                    .unwrap_or_default();
+                for part in states.chain(problems) {
+                    out.push(SettingVisual::WrappedText {
+                        index,
+                        text: part,
+                        role: text_role,
+                    });
+                }
             }
         }
         Setting::Keys

@@ -95,6 +95,9 @@ pub(super) struct Retry {
     start_at: Option<Instant>,
     /// The first answer since the sync was last started.
     answered_at: Option<Instant>,
+    /// A reload was offered ([`RELOAD_AFTER`]); it stays offered until the sync holds,
+    /// whatever fails meanwhile (a phone that also loses its network still needs it).
+    offered: bool,
 }
 
 impl Retry {
@@ -114,6 +117,7 @@ impl Retry {
         };
         let went_offline = !self.offline && now >= since + GRACE;
         self.offline |= went_offline;
+        self.offered |= self.local >= RELOAD_AFTER;
         let pause = pause(self.streak);
         self.start_at = (!pause.is_zero()).then(|| now + pause);
         Failed {
@@ -194,7 +198,7 @@ impl Retry {
     /// Worth offering a reload: the app failed with what the server sent, several times in
     /// a row, and the sync has not held since.
     pub(super) fn reload(&self) -> bool {
-        self.local >= RELOAD_AFTER
+        self.offered
     }
 
     /// What holding brings at `now`: after [`SETTLE`], the sync is through again; after
@@ -208,6 +212,7 @@ impl Retry {
             self.down_since = None;
             self.offline = false;
             self.local = 0;
+            self.offered = false;
         }
         self.steady(now);
     }
@@ -425,6 +430,34 @@ mod tests {
             let failed = retry.failed(SERVER, t0 + ms(n * 100 + 50));
             assert!(!failed.repair && !failed.reload);
         }
+    }
+
+    /// Once offered, the reload stays offered through a failure that is not the app's own
+    /// (the network goes too), until the sync holds again (agy, Task 212, L2).
+    #[test]
+    fn the_reload_offer_stays_until_the_sync_holds() {
+        let mut retry = Retry::default();
+        let t0 = Instant::now();
+        for n in 0..3 {
+            retry.started();
+            retry.failed(STORE, t0 + ms(n * 10));
+        }
+        assert!(retry.reload());
+        retry.started();
+        let failed = retry.failed(NO_ANSWER, t0 + ms(40));
+        assert!(failed.reload && retry.reload() && !failed.repair);
+        assert_eq!(retry.local, 0);
+        // Two more of the app's own: repaired again, still offered.
+        retry.started();
+        retry.failed(STORE, t0 + ms(50));
+        retry.started();
+        assert!(retry.failed(STORE, t0 + ms(60)).repair);
+        // It holds: the offer goes with the trouble.
+        retry.started();
+        retry.answered(t0 + ms(100));
+        let due = retry.due(t0 + ms(100) + SETTLE);
+        assert!(due.came_back);
+        assert!(!retry.reload());
     }
 
     /// A store failure without any answer (the very first batch could not be taken in)

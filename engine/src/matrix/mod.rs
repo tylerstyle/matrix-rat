@@ -2686,7 +2686,12 @@ impl Worker {
                     if due.came_back {
                         tracing::info!("the sync is through again");
                         back_online(client, &mut history).await;
-                        self.emit(MatrixEvent::Sync(sync_status(&sync.state().get())));
+                        // A failure that came with this timer is the next branch's to
+                        // tell (through `retry`), never as "sync error".
+                        let state = sync.state().get();
+                        if !matches!(state, State::Error(_)) {
+                            self.emit(MatrixEvent::Sync(sync_status(&state)));
+                        }
                         if let Some(trouble) = trouble.as_mut().filter(|trouble| trouble.reload) {
                             trouble.reload = false;
                             self.emit(MatrixEvent::SyncTrouble(trouble.clone()));

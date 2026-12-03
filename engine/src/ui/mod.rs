@@ -5099,6 +5099,35 @@ mod tests {
             app.connection_text(),
             "offline · last problem 07:20: store: TransactionInactiveError (4 in a row)"
         );
+        // Settings > Connection shows all of it, wrapped, on phones and on a desktop
+        // (agy, Task 212, M1: it was cut after the time).
+        for (width, height) in [(36u16, 40u16), (41, 40), (64, 40), (100, 40)] {
+            use crate::modal::{Modal, Setting, SettingsMenu};
+            app.modal = Some(Modal::Settings(SettingsMenu::select_on(
+                Setting::Connection,
+                false,
+                Platform::Browser,
+            )));
+            let screen = render(&mut app, width, height);
+            let shown: Vec<&str> = screen
+                .lines()
+                .skip_while(|line| !line.contains("○ offline"))
+                .take(6)
+                .collect();
+            let end = shown
+                .iter()
+                .position(|line| line.contains("row)"))
+                .unwrap_or_else(|| panic!("no end at {width}x{height}:\n{screen}"));
+            let words = shown[..=end].join(" ");
+            for word in ["07:20:", "store:", "TransactionInactiveError", "(4", "row)"] {
+                assert!(
+                    words.split_whitespace().any(|shown| shown == word),
+                    "{word} at {width}x{height}:\n{screen}"
+                );
+            }
+            assert!(!words.contains('…'), "cut at {width}x{height}:\n{screen}");
+        }
+        app.modal = None;
         // An update waits: its offer, and its pill takes the update.
         app.set_update_banner(UpdateBanner::Offer);
         assert_eq!(app.banner(), UpdateBanner::Offer);
