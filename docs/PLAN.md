@@ -10,9 +10,10 @@ what comes next. It is kept current. Two things that used to live here have thei
 - the log of every review: [`docs/REVIEW-LOG.md`](REVIEW-LOG.md), with the reviews in
   [`docs/reviews/`](reviews/).
 
-Last brought up to date: 2026-12-01, with 1.3.0 prepared (§6.1); releases up to 1.3.0. The
+Last brought up to date: 2026-12-03, with 1.4.0 prepared (§6.1); releases up to 1.4.0. The
 plans of 0.8 and 0.9 moved to [`docs/history/`](history/) on 2026-11-20, the road to 1.0 on
-2026-11-21, the plan of 1.1.0 on 2026-11-28, the plan of 1.2.0 on 2026-11-30.
+2026-11-21, the plan of 1.1.0 on 2026-11-28, the plan of 1.2.0 on 2026-11-30, the plan of
+1.3.0 on 2026-12-02.
 
 ## 1. What it is for
 
@@ -51,11 +52,14 @@ Not goals: calls, widgets, creating or deactivating accounts, a Windows build.
 | 1.1.0 | 2026-11-28 | matrix-sdk 0.20 (pinned exactly again; the stores are migrated, so no way back to 1.0.x; search lists the newest matches first) and every dependency up to date (Rust 1.99, notify 9, signal-hook 0.4). Search history: every room fetched back about three months in the background, so search across all rooms finds older messages (on by default; for 100,000 messages about 230 MB and half an hour, once; later starts read the store in seconds; what a quit left unsearchable is made searchable at the next start). An edit, a deletion or a reaction that could not be sent shows "✕ … not sent" (a ✕ on a reaction), `Enter` tries it again and `Del` throws it away (a failed deletion keeps the message); what waits behind it says "◌ waiting". A deleted message says why and who deleted it; "Delete with a reason…". A muted `·` parts the messages of one person in a row. A device verified without the signing keys says so and offers "Verify again" or the recovery key; the Compare screen asks for the old device first. The log keeps the libraries out. Fixed: your name for one room before the sync has the room's state, and after a rename elsewhere; the SDK's panic while loading older messages. |
 | 1.2.0 | 2026-11-30 | matrix-rat in the browser and on phones at https://tylerstyle.github.io/matrix-rat/ (built from the tag by CI, its checksums published): the same app, keys and themes, as WebAssembly drawn by ratzilla; the session and its encrypted stores stay in the browser; log in by password or by the browser (OAuth); it starts offline, offers each update in a bar, notifies while the page is open, lets one tab hold the session (**Use here** hands it over) and installs as an app; pictures in half blocks, picture avatars. On phones a key bar (Paste, Esc, Tab, Ctrl, Alt, the arrows, the palette), a Send block, typing through the phone's own keyboard, and a grid that follows the keyboard. An archive pages the server without loading the room (5,000 messages in about 4 s on a phone). A Cargo workspace of three packages (`matrix-rat`, `matrix-rat-engine`, `matrix-rat-web`). For the terminal too: `rat-light`, a popup's Esc can be clicked and a click beside a popup steps back, the re-authenticate form offers Log out, resizing keeps your place, help and settings wrap instead of cutting, large photos are decoded scaled down; curve25519-dalek 5.1.0. |
 | 1.3.0 | 2026-12-02 | Real pictures in the browser (`ImageBitmap` via `createImageBitmap` and `<canvas>` overlays with `imagesize 0.15.0` + `gif 0.14` first-frame header guards, 16 MB inline LRU released on room switch, HEIC on Safari, transparent stickers, in-viewer canvas pinch-zoom & pan, half-block fallback) and `"Download original"` in the picture viewer and message menu. Dropped the browser top bar while running (100% viewport grid, status-line updates clickable even over open modals, version in Help/Doctor); taller phone key bar (`☰ · Esc Tab Ctrl Alt · ← ↑ ↓ → · Paste`, narrow cascade down to ~27 cols), matching square `➤` Send block, `"Paste text"` in password/recovery popups, mirrored text selection & exact caret scaling across `10`–`24` px, `"Enter on phones"`, swipe inertia, pinch-to-resize `"Text size"` (with iOS pinch lockout fixed), passive popups keeping soft keyboards closed until tapped, Badging API, hide-time draft flush, sync nudge, `pagehide` secret wipe, bundled font glyph check, IME & hybrid `pointerType` fixes. Vendored patched `ratzilla` (`web/vendor/ratzilla/`) with CSSOM `style.setProperty` diffing, `DIM` sRGB mixing, and stricter CSP without `style-src-attr 'unsafe-inline'` (no git sources in `Cargo.lock`). In both apps: active room calls (`● call`, banner, mute/type/mention/lifetime-gated ringing & decline with toast when banner hidden, `V` / `"Open call"` `matrix.to` link), previous room (`Alt-P`), jump to date (`/goto YYYY-MM-DD`, with backward `/messages` fallback on servers without `timestamp_to_event`), who reacted in Message details, ancestor spaces and MSC1763 retention in Room info, SDK-backed image packs with `"Use this pack in all rooms"`, and store/cache sizes in Doctor. |
+| 1.4.0 | 2026-12-03 | The browser app at its own address (https://tergelius.de/matrix-rat/app/, served with its security policy as HTTP headers, from a Nix package of the release pinned by hash; github.io shows a notice and retires its worker), voice and audio messages played in the browser (lock screen and silent mode on iPhones included), a poster frame for a video sent from the browser (a real frame or none), the browser's bottom bars (activity left, keys right; a centred row on phones, `‹ Rooms`, the connection in Settings), the palette and help over the picture viewer. The project's home moved to Forgejo, where checks and releases are built (GitHub is a mirror); the server tests run against Tuwunel too (a jump to an ignored sender's message on Tuwunel and on Continuwuity 26.11 fixed). |
 
-Each release is a tag, a GitHub release with notes, the Nix package in the NUR with a binary
-cache, and (from 0.7.0) archives for x86-64 and ARM64 Linux built by
-`.github/workflows/release-binaries.yml`; from 1.2.0 also the browser app on GitHub Pages,
-built from the tag by `.github/workflows/pages.yml`, its `SHA256SUMS` attached to the release.
+Each release is a tag, a release with notes, the Nix package in the NUR with a binary cache,
+and (from 0.7.0) archives for x86-64 and ARM64 Linux; from 1.2.0 also the browser app, on
+GitHub Pages up to 1.3.0. From 1.4.0 the project lives on the user's Forgejo, where
+`.forgejo/workflows/release.yml` builds each release from its tag (the archives and the
+browser app's archive with its `SHA256SUMS`); the site serves that archive through the NUR
+package `matrix-rat-web`, pinned by hash. GitHub mirrors branches and tags only.
 
 ## 3. How it is built
 
@@ -67,8 +71,9 @@ unit tests and 43 tests against a real homeserver at 0.7.0; 1034 and 44 at 0.8.0
 at 0.9.0; 1113 and 45 at 0.9.1; 1589 and 47 at 1.0.0; 1593 and 47 at 1.0.1 and 1.0.2; 1620 and
 49 at 1.0.3; 1747 and 56 at 1.1.0; 2059 and 69 at 1.2.0, with 37 tests of the browser
 build's tools; 2193 and 75 at 1.3.0, with 41 tests of the browser build's tools, plus 3 unit
-and 6 doc-tests in vendored `ratzilla` and 277 headless browser checks; besides 13
-measurements that are run by hand).
+and 6 doc-tests in vendored `ratzilla` and 277 headless browser checks; 2235 and 84 at 1.4.0,
+with 36 tests of the browser build's tools and 23 of the release workflow, and 290 headless
+browser checks; besides 13 measurements that are run by hand).
 
 **Stack.** `matrix-sdk`, `matrix-sdk-ui` and `matrix-sdk-base` 0.20.0 (0.19.1 up to 1.0.3),
 pinned exactly (every minor release breaks APIs); `ratatui` 0.30 on `crossterm` 0.29; `tokio`;
@@ -140,7 +145,7 @@ Rust 1.99 or newer.
   called done. Most real bugs of 0.5 to 0.7 were found this way, not by unit tests.
 - **Every fix gets a test that fails without it**, where that is possible.
 - **A release** is: version bump, check and server tests on the release commit, the Nix build,
-  the reviewer's release check (README against the code, and blockers), tag and GitHub release
+  the reviewer's release check (README against the code, and blockers), tag and Forgejo release
   with notes, then the NUR package. A published tag is never moved. When a release adds or
   changes something fundamental (a new platform, a new place for the app, a feature the page
   names), the wording of the landing page on the project's own site is looked over too (its copy
@@ -194,19 +199,20 @@ it would ship: the user, 2026-11-20); the plans of 1.1.0, 1.2.0 and 1.3.0 in
 [`history/1.1-plan.md`](history/1.1-plan.md), [`history/1.2-plan.md`](history/1.2-plan.md) and
 [`history/1.3-plan.md`](history/1.3-plan.md).
 
-### 6.1 1.4.0 (in work): phase 4
+### 6.1 1.4.0 (prepared): phase 4
 
 Decided by the user on 2026-12-02, after the roadmap with mock-ups and the research on push,
 voice and homeservers. The plan of 1.3.0 is kept in [`history/1.3-plan.md`](history/1.3-plan.md).
 
 - **The browser's bottom bars (built, merged):** on a monitor, what is going on at the left
   (mentions elsewhere, playing and recording, uploads, due reminders, do not disturb, the
-  connection only when it is not synced; each a click target) and one fixed set of hints at the
-  right (`Ctrl-P commands`, `F1`, `F2`, `F3`). On a phone, the rooms button at the top reads
-  `‹ Rooms`; the bottom row shows only what is relevant right now, in short forms, centred clear
-  of rounded corners, and keeps its row when empty; the connection state moves into Settings
-  (`Connection`). The terminal's status line stays as it is.
-- **Voice and audio playback in the browser (built; in review):** one audio element fed a
+  connection only when it is not synced; mentions, playing, uploads and due reminders answer a
+  click) and one fixed set of hints at the right (`Ctrl-P commands`, `F1`, `F2`, `F3`). In the
+  browser the rooms bar reads `‹ Rooms` (on a phone the only rooms button); the bottom row there
+  shows only what is relevant right now, in short forms, centred clear of rounded corners, and
+  keeps its row when empty; the connection state moves into Settings (`Connection`). The
+  terminal's status line stays as it is.
+- **Voice and audio playback in the browser (merged):** one audio element fed a
   `Blob` of the decrypted file, unlocked inside the tap that starts it (iOS), the terminal's
   player state, waveform and keys; the lock screen shows only "Voice message" / "Audio"; formats
   the browser cannot play get a toast and are not fetched. Checked on an iPhone (iOS 18.4+:
@@ -221,9 +227,15 @@ voice and homeservers. The plan of 1.3.0 is kept in [`history/1.3-plan.md`](hist
   browser app is served there by the site's web server with real security headers, as a Nix
   package pinned in the NUR next to `matrix-rat` (no deploy key in CI); github.io gets a notice
   pointing to the new address (a new origin: everyone logs in once).
-- **CI and releases on Forgejo (to design):** the checks on every push and the release workflow
-  (x86-64 and cross-compiled ARM64 archives, the web app's archive with `SHA256SUMS`) on the
-  Forgejo runner; GitHub's Pages and release workflows and Dependabot go away.
+- **CI and releases on Forgejo (merged):** the checks on every push to main and weekly, and the
+  release workflow (x86-64 and cross-compiled ARM64 archives, the web app's archive with
+  `SHA256SUMS`) on the Forgejo runners: the fast machine when Forgejo saw its runner in the
+  last 3 minutes, else the always-on one. GitHub's Pages and release workflows, Dependabot and
+  the preview script are gone.
+- **A poster for a video sent from the browser (merged):** one frame (at most 800×600, JPEG)
+  with the size and length, within 3 seconds; a real frame or none (iPhones paint no frame
+  of a video that never played, so it plays muted until one comes). Checked on an iPhone
+  and a OnePlus on 2026-12-02.
 - **The matrix-sdk upgrade: not in 1.4.0.** 0.20.0 is the newest release (2026-11-25). No SDK
   speaks the stable sliding sync (MSC4186, merged June 2026) yet and no server serves it; the
   SDK plans a long overlap with the unstable form. A trial against the SDK's main branch needed
@@ -253,10 +265,10 @@ voice and homeservers. The plan of 1.3.0 is kept in [`history/1.3-plan.md`](hist
   expose it).
 - **A numbered decisions file**, should §5 outgrow a table.
 - **Left from the browser's phase 2** ([`WEB-PHASE-2.md`](WEB-PHASE-2.md), "Not in phase 2"):
-  moving the terminal-only code out of the engine; a Nix derivation of the web app; the
-  headless check, and a full browser build with the publish checks, in CI on every push
-  (today they run before each merge and in the Pages workflow); ratzilla's
-  `WebGl2Backend`; deploying Pages from Actions instead of the `gh-pages` branch.
+  moving the terminal-only code out of the engine; a Nix derivation that builds the web app
+  from source (the NUR's `matrix-rat-web` packages the release's archive); the headless
+  check in CI on every push (today it runs before each merge; the full browser build with
+  the publish checks runs in the release workflow); ratzilla's `WebGl2Backend`.
 - **Shared rooms in a person's info on a fresh login** (`matrix-agy`, 2026-11-27): the bounded
   look-up (`collect_shared_rooms`, 12 rooms a time) sorts rooms whose member count is not known
   yet (0) before small known ones, and loads the whole member list of such a room, which may be
