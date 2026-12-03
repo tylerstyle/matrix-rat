@@ -8,5 +8,5 @@ expression: "render(&mut app, 40, 8)"
 "│ line 3                        │       "
 "│ line 4                        │   ➤   "
 "╰───────────────────────────────╯       "
-"☰ Esc Tab Ctrl Alt  ←   ↑   ↓   →   Pst" Hidden by multi-width symbols: [(1, " ")]
+"☰ Esc Tab Ctrl Alt  ↵  ←  ↑  ↓  →   Pst" Hidden by multi-width symbols: [(1, " ")]
 "                   @1                   "

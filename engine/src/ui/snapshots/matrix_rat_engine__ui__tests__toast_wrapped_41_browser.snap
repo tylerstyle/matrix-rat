@@ -18,7 +18,7 @@ expression: "render(&mut\nmake_toast_app(true,\n\"Notifications: blocked by brow
 "╰ carol is typing… ─────────────────────╯"
 "                                         "
 "                                         "
-" ☰  Esc Tab Ctrl Alt  ←   ↑   ↓   →  Pst" Hidden by multi-width symbols: [(2, " ")]
+"≡ Esc Tab Ctl Alt  ↵   ←   ↑   ↓   →  Pst"
 "                                         "
 "                                         "
 "╭ 3 Message ─────────────────────╮       "

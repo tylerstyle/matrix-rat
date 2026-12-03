@@ -15,7 +15,7 @@ expression: "render(&mut app, 40, 20)"
 "╰ carol is typing… ────────────────────╯"
 "                                        "
 "                                        "
-"☰ Esc Tab Ctrl Alt  ←   ↑   ↓   →   Pst" Hidden by multi-width symbols: [(1, " ")]
+"☰ Esc Tab Ctrl Alt  ↵  ←  ↑  ↓  →   Pst" Hidden by multi-width symbols: [(1, " ")]
 "                                        "
 "                                        "
 "╭ 3 Message ────────────────────╮       "
