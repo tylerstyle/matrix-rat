@@ -6073,7 +6073,20 @@ if (sessionUrl && part("session")) {
         await page.cmd("Page.removeScriptToEvaluateOnNewDocument", { identifier: fallbackScript2.identifier });
       }
     } finally {
-      for (const roomId of [awayId, secondId]) {
+      // Switch away from Notice Away and leave the unopened secondId before awayId: leaving
+      // the open room first makes the app auto-open secondId just as the harness leaves and
+      // forgets it out-of-band, which can race secondId's initial `/messages` (403 on Tuwunel).
+      try {
+        await page.key("k", "KeyK", 75, 2);
+        await page.type("test lounge");
+        if (await page.waitText("Test Lounge", 5000)) {
+          await page.key("Enter", "Enter", 13);
+        }
+        await page.waitFor((t) => (t.split("\n")[0] ?? "").includes("Test Lounge"), "Test Lounge before leaving notice rooms", 5000);
+        await page.key("k", "KeyK", 75, 2);
+        await page.key("Escape", "Escape", 27);
+      } catch {}
+      for (const roomId of [secondId, awayId]) {
         if (roomId && currentToken) {
           await hsCall("POST", `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/leave`, currentToken, {}).catch(() => {});
           await hsCall("POST", `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/forget`, currentToken, {}).catch(() => {});
@@ -6235,6 +6248,19 @@ if (sessionUrl && part("session")) {
       await page.cmd("Emulation.setTouchEmulationEnabled", { enabled: false }).catch(() => {});
       await page.size(1280, 800, false).catch(() => {});
       await page.waitGeometry((x) => x.columns >= 100).catch(() => {});
+      // Switch back to Test Lounge before leaving barRooms out-of-band: leaving the currently
+      // open room in barRooms makes the app auto-open the other barRooms room right as the loop
+      // leaves and forgets it, racing its initial `/messages` (403 on Tuwunel).
+      try {
+        await page.key("k", "KeyK", 75, 2);
+        await page.type("test lounge");
+        if (await page.waitText("Test Lounge", 5000)) {
+          await page.key("Enter", "Enter", 13);
+        }
+        await page.waitFor((t) => (t.split("\n")[0] ?? "").includes("Test Lounge"), "Test Lounge before leaving barRooms", 5000);
+        await page.key("k", "KeyK", 75, 2);
+        await page.key("Escape", "Escape", 27);
+      } catch {}
       for (const rid of barRooms) {
         if (currentToken) {
           await hsCall("POST", `/_matrix/client/v3/rooms/${encodeURIComponent(rid)}/leave`, currentToken, {}).catch(() => {});
@@ -8465,38 +8491,71 @@ if (sessionUrl && part("avatars")) {
     if (phoneChat?.ownPillCol >= 0 && phoneChat.ownPillCol < 25) {
       l4Width = Math.min(500, 390 + (26 - phoneChat.ownPillCol) * 10);
     }
-    await avPage.cmd("Emulation.setTouchEmulationEnabled", { enabled: false });
-    await avPage.cmd("Emulation.setDeviceMetricsOverride", { width: l4Width, height: 700, deviceScaleFactor: 2, mobile: false });
-    await sleep(250);
-    const l4PhoneChat = await readPhoneChat();
-    const l4CompPt = await avPage.find("3 Message");
-    if (l4CompPt) {
-      await avPage.click(l4CompPt[0], l4CompPt[1] + 18);
-      await sleep(100);
-    }
+    const setupL4Viewport = async (widthPx) => {
+      await avPage.cmd("Emulation.setTouchEmulationEnabled", { enabled: false });
+      await avPage.cmd("Emulation.setDeviceMetricsOverride", { width: widthPx, height: 700, deviceScaleFactor: 2, mobile: false });
+      await sleep(250);
+      const chat = await readPhoneChat();
+      const compPt = await avPage.find("3 Message");
+      if (compPt) {
+        await avPage.click(compPt[0], compPt[1] + 18);
+        await sleep(100);
+      }
+      return chat;
+    };
+    let l4PhoneChat = await setupL4Viewport(l4Width);
     let l4Check = null;
-    const basePad = l4PhoneChat?.ownPillCol >= 0 ? Math.max(0, l4PhoneChat.ownPillCol - 24) : 0;
-    const padCandidates = [...new Set([basePad, Math.max(0, basePad - 1), basePad + 1, Math.max(0, basePad - 2), basePad + 2])];
+    const makePadCandidates = (pillCol, popupW) => {
+      const base = pillCol >= 0 ? Math.max(0, pillCol - popupW) : 0;
+      return [...new Set([base, Math.max(0, base - 1), base + 1, Math.max(0, base - 2), base + 2])];
+    };
     const makeL4Prefix = (pad) => (pad <= 0 ? "" : "a".repeat(pad - 1) + " ");
-    for (let pi = 0; pi < padCandidates.length; pi++) {
-      if (pi > 0) {
+    const triedPads = new Set();
+    const padQueue = makePadCandidates(l4PhoneChat?.ownPillCol ?? -1, 24);
+    let resizedForWidePopup = false;
+    let l4Attempts = 0;
+    while (padQueue.length > 0 && l4Attempts < 12) {
+      const pad = padQueue.shift();
+      if (triedPads.has(pad)) continue;
+      triedPads.add(pad);
+      if (l4Attempts > 0) {
         await avPage.key("Escape", "Escape", 27);
         await sleep(80);
         await avPage.key("c", "KeyC", 67, 2);
         await sleep(80);
       }
+      l4Attempts++;
       await avPage.type("line one");
       await avPage.key("Enter", "Enter", 13, 8);
-      await avPage.type(`${makeL4Prefix(padCandidates[pi])}#g`);
+      await avPage.type(`${makeL4Prefix(pad)}#g`);
       await sleep(250);
       l4Check = await avPage.eval(`(() => {
         const box = document.getElementById('avatars');
         const grid = ${GRID};
         const rows = [...grid.children].map((pre, y) => ({ y, pre, text: pre.textContent || '' }));
-        const hasPopup = rows.some((r) => r.text.includes('Rooms') && (r.text.includes('╭') || r.text.includes('┌')));
+        const popupHdr = rows.find((r) => r.text.includes('Rooms') && (r.text.includes('╭') || r.text.includes('┌')));
+        const hasPopup = !!popupHdr;
+        let popupWidth = 0;
+        let popupLeft = -1;
+        if (popupHdr) {
+          const openCh = popupHdr.text.includes('╭') ? '╭' : '┌';
+          const closeCh = openCh === '╭' ? '╮' : '┐';
+          const l = popupHdr.text.indexOf(openCh);
+          const r = popupHdr.text.indexOf(closeCh, l + 1);
+          if (l >= 0 && r > l) {
+            popupLeft = l;
+            popupWidth = r - l + 1;
+          }
+        }
         const barRow = rows.find((r) => r.text.includes('‹ Rooms') || r.text.includes('☰ Rooms'));
         const barBottom = barRow ? barRow.pre.getBoundingClientRect().bottom : 0;
-        const canvasesBelowRoomsBar = [...box.children].filter((el) => el.getBoundingClientRect().top >= barBottom - 1.5).length;
+        // Count avatar canvases only (canvas.mr-avatar), not inline timeline pictures
+        // (canvas.mr-picture-inline also lives inside #avatars): on Tuwunel with a single
+        // #g room the 3-row completion popup occludes ownPill without reaching Avatar Room's
+        // photo.png above the composer.
+        const avatarEls = [...box.querySelectorAll('canvas.mr-avatar')];
+        const pictureCanvases = box.querySelectorAll('canvas.mr-picture').length;
+        const canvasesBelowRoomsBar = avatarEls.filter((el) => el.getBoundingClientRect().top >= barBottom - 1.5).length;
         // Locate the composer top border via the LAST row naming bob's actual display name.
         const bobLabel = ${JSON.stringify(bobDisplayName)};
         const pillRow = rows.findLast((r) => r.text.includes(bobLabel) && r.text.includes('╮'));
@@ -8530,9 +8589,45 @@ if (sessionUrl && part("avatars")) {
             }
           }
         }
-        return { hasPopup, canvasesBelowRoomsBar, totalCanvases: box.children.length, coveredByPopup, uncoveredCell, pillRowText: pillRow?.text ?? '' };
+        return {
+          hasPopup,
+          popupLeft,
+          popupWidth,
+          canvasesBelowRoomsBar,
+          totalAvatarCanvases: avatarEls.length,
+          pictureCanvases,
+          totalCanvases: box.children.length,
+          coveredByPopup,
+          uncoveredCell,
+          pillRowText: pillRow?.text ?? '',
+        };
       })()`);
       if (l4Check?.hasPopup && l4Check.coveredByPopup && l4Check.uncoveredCell) break;
+      // complete.rs sizes the #g completion popup dynamically up to 44 cols from matching room
+      // names/aliases. If the real rendered popup is wider than our initial 24-col guess, re-aim
+      // using its measured width (and widen the one-pane viewport up to 520 px / ~57 cols if
+      // needed so ownPill still has room to sit at the popup's right border).
+      if (l4Check?.hasPopup && l4Check.popupWidth > 0) {
+        if (!resizedForWidePopup && l4PhoneChat?.ownPillCol >= 0 && l4Check.popupWidth > l4PhoneChat.ownPillCol) {
+          resizedForWidePopup = true;
+          await avPage.key("Escape", "Escape", 27);
+          await sleep(80);
+          await avPage.key("c", "KeyC", 67, 2);
+          await sleep(80);
+          l4Width = 520;
+          l4PhoneChat = await setupL4Viewport(l4Width);
+          triedPads.clear();
+          padQueue.length = 0;
+          padQueue.push(...makePadCandidates(l4PhoneChat?.ownPillCol ?? -1, l4Check.popupWidth));
+          l4Attempts = 0;
+        } else if (l4Check.popupWidth !== 24) {
+          for (const nextPad of makePadCandidates(l4PhoneChat?.ownPillCol ?? -1, l4Check.popupWidth)) {
+            if (!triedPads.has(nextPad) && !padQueue.includes(nextPad)) {
+              padQueue.unshift(nextPad);
+            }
+          }
+        }
+      }
     }
     await avPage.screenshot("14-avatars-phone-l4.png");
     await avPage.key("Escape", "Escape", 27);

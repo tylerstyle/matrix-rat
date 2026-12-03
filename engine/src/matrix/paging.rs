@@ -86,6 +86,9 @@ const LOOK_AGAIN: Duration = Duration::from_secs(1);
 /// panicked too, and the room's new events were refused by the store, until the caches
 /// were cleared again.
 pub(super) async fn backwards(timeline: &Timeline, count: u16) -> Result<bool, PageError> {
+    if timeline.room().state() != matrix_sdk::RoomState::Joined {
+        return Ok(true);
+    }
     #[expect(
         clippy::disallowed_methods,
         reason = "the one place it is called, with its panic caught"
