@@ -13,7 +13,7 @@
 //!   popping up unasked when browsing rooms or reading messages.
 
 use matrix_rat_engine::engine::{
-    EnterHint, KeyCode, KeyEvent, KeyModifiers, TextKind, floor_grapheme,
+    EnterHint, InputEvent, KeyCode, KeyEvent, KeyModifiers, ShellCommand, TextKind, floor_grapheme,
 };
 
 use crate::keybar::{self, ModifierLatch};
@@ -1034,6 +1034,24 @@ pub fn should_blur_after_gesture(
             tapped_text_hit: true,
         } => false,
     }
+}
+
+/// Whether the shell gives up a composition's state ([`CompositionGuard`],
+/// [`PendingCompositionRead`]) before the app gets `event`: what sends or submits, Enter
+/// (also the key bar's `↵` alone, [`ShellCommand::Enter`], a line break or a send), Esc,
+/// a paste and the window losing the focus. A late re-read then never brings back text
+/// that was sent, or puts the field's old text over the app's.
+pub fn cancels_composition(event: &InputEvent) -> bool {
+    matches!(
+        event,
+        InputEvent::Shell(ShellCommand::Submit | ShellCommand::SendComposer | ShellCommand::Enter)
+            | InputEvent::Key(KeyEvent {
+                code: KeyCode::Esc | KeyCode::Enter,
+                ..
+            })
+            | InputEvent::Paste(_)
+            | InputEvent::FocusLost
+    )
 }
 
 #[cfg(test)]
@@ -2664,6 +2682,68 @@ mod tests {
             ),
             FieldKeyAction::Submit
         );
+    }
+
+    /// The key bar's `↵` alone in the message box: a composition is given up first, as
+    /// for Enter, and the keyboard stays as it was whether `↵` broke the line or sent
+    /// (open stays open, closed stays closed).
+    #[test]
+    fn the_bar_enter_cancels_a_composition_and_leaves_the_keyboard_as_it_is() {
+        for event in [
+            InputEvent::Shell(ShellCommand::Enter),
+            InputEvent::Shell(ShellCommand::Submit),
+            InputEvent::Shell(ShellCommand::SendComposer),
+            InputEvent::Key(KeyEvent::new(KeyCode::Enter, NONE)),
+            InputEvent::Key(KeyEvent::new(KeyCode::Enter, ALT)),
+            InputEvent::Key(KeyEvent::new(KeyCode::Esc, NONE)),
+            InputEvent::Paste("x".to_owned()),
+            InputEvent::FocusLost,
+        ] {
+            assert!(cancels_composition(&event), "{event:?}");
+        }
+        for event in [
+            InputEvent::Shell(ShellCommand::Palette),
+            InputEvent::Shell(ShellCommand::Paste),
+            InputEvent::Shell(ShellCommand::FocusText),
+            InputEvent::Key(KeyEvent::new(KeyCode::Left, NONE)),
+            InputEvent::Key(KeyEvent::new(KeyCode::Char('a'), NONE)),
+            InputEvent::Edit {
+                text: "a".to_owned(),
+                cursor: 1,
+            },
+            InputEvent::FocusGained,
+        ] {
+            assert!(!cancels_composition(&event), "{event:?}");
+        }
+
+        // The bar's keys are `KeyOrBar` gestures; the composer stays the target.
+        let composer = FieldTarget {
+            kind: TextKind::Composer,
+            label: "Message",
+            focused: true,
+            auto_focus: false,
+        };
+        let bar = GestureFocus::KeyOrBar;
+        // Open: it stays focused (nothing to focus again) and is never blurred.
+        assert!(!should_focus_after_gesture(
+            Some(composer),
+            Some(composer),
+            bar,
+            true
+        ));
+        assert!(!should_blur_after_gesture(
+            Some(composer),
+            Some(composer),
+            bar,
+            true
+        ));
+        // Closed: it is not opened.
+        assert!(!should_focus_after_gesture(
+            Some(composer),
+            Some(composer),
+            bar,
+            false
+        ));
     }
 
     #[test]

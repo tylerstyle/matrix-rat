@@ -9,8 +9,8 @@ use std::fmt;
 
 use zeroize::Zeroizing;
 
-use super::App;
 use super::thread_list;
+use super::{App, KeyFrom};
 use crate::action::{Action, Pane};
 use crate::devices::{KeysStage, SessionStage};
 use crate::input::{KeyCode, KeyEvent, KeyModifiers, ShellCommand};
@@ -68,8 +68,7 @@ impl TextFocus {
     }
 
     /// Whether [`ShellCommand::Submit`] currently does something for this target. When
-    /// `false`, the key bar's submit key and `mr.text_field=always`'s button are shown
-    /// greyed out and ignore taps.
+    /// `false`, `mr.text_field=always`'s button is shown greyed out and ignores taps.
     pub fn submit_enabled(&self) -> bool {
         self.submit_enabled
     }
@@ -1336,6 +1335,10 @@ impl App {
                     self.perform(Action::Send);
                 }
             }
+            ShellCommand::Enter => self.on_key_from(
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                KeyFrom::BarEnter,
+            ),
         }
     }
 }
@@ -2901,6 +2904,277 @@ mod tests {
         app.modal = Some(Modal::Login(login(0)));
         shell(&mut app, ShellCommand::Submit);
         assert_eq!(app.text_focus().unwrap().label(), "Username");
+    }
+
+    /// How a key of the key bar comes in: as the browser's shell sends a tap on it (the
+    /// bar's `Ctrl` and `Alt` are the app's, the shell keeps them in step), or as a click
+    /// on the bar the engine drew. Both go through `ModifierLatch::press_bar`.
+    #[derive(Debug, Clone, Copy)]
+    enum Via {
+        Shell,
+        Click,
+    }
+
+    /// The demo on a phone in the browser, with the key bar.
+    fn phone() -> (App, UnboundedReceiver<MatrixCmd>) {
+        let (mut app, commands) = demo();
+        app.set_platform(crate::platform::Platform::Browser);
+        app.set_key_bar(true);
+        (app, commands)
+    }
+
+    /// A press of `key` on the key bar, the way `via` says.
+    fn bar(app: &mut App, key: crate::keybar::BarKey, via: Via) {
+        match via {
+            Via::Shell => {
+                // What `Shell::press_bar_key` does with a tap on the bar.
+                let mut latch = app.key_bar_latch();
+                let event = latch.press_bar(key);
+                app.set_key_bar_latch(latch);
+                if let Some(event) = event {
+                    app.on_event(event);
+                }
+            }
+            Via::Click => {
+                draw_at(app, 41, 23);
+                let rect = app
+                    .hits
+                    .rect_of(crate::ui::hit::HitId::KeyBar(key))
+                    .unwrap_or_else(|| panic!("{key:?} on the bar"));
+                press(app, crate::input::MouseButton::Left, (rect.x, rect.y));
+            }
+        }
+    }
+
+    /// The edits of a message sent since the last look; anything else sent is forgotten.
+    fn edits(commands: &mut UnboundedReceiver<MatrixCmd>) -> usize {
+        std::iter::from_fn(|| commands.try_recv().ok())
+            .filter(|command| matches!(command, MatrixCmd::Edit { .. }))
+            .count()
+    }
+
+    /// In the message box the key bar's `↵` does what the phone keyboard's Enter does there
+    /// (Settings → Enter on phones): a line break at the caret by default, a send when the
+    /// setting says so. `Alt` then `↵` is a line break either way, and a keyboard's own
+    /// Enter still sends.
+    #[test]
+    fn the_bars_enter_in_the_message_box_follows_enter_on_phones() {
+        use crate::config::PhoneEnter;
+        use crate::keybar::{BarKey, LatchState};
+
+        for via in [Via::Shell, Via::Click] {
+            // New line (the default): a line break where the caret is, nothing sent.
+            let (mut app, mut commands) = phone();
+            assert!(!app.phone_enter_sends());
+            edit(&mut app, "hello world", 5);
+            bar(&mut app, BarKey::Enter, via);
+            assert_eq!(
+                (app.composer.text(), app.composer.cursor()),
+                ("hello\n world", 6),
+                "{via:?}"
+            );
+            assert_eq!(app.focus, Pane::Composer, "{via:?}");
+            assert_eq!(sent(&mut commands), 0, "{via:?}");
+            // Alt then ↵: a line break as well, and Alt is spent.
+            bar(&mut app, BarKey::Alt, via);
+            bar(&mut app, BarKey::Enter, via);
+            assert_eq!(
+                (app.composer.text(), app.composer.cursor()),
+                ("hello\n\n world", 7),
+                "{via:?}"
+            );
+            assert_eq!(app.key_bar_latch().alt, LatchState::Off, "{via:?}");
+            assert_eq!(sent(&mut commands), 0, "{via:?}");
+            // A keyboard's Enter is not the bar's: it sends, as ever.
+            app.on_event(InputEvent::Key(KeyEvent::new(
+                KeyCode::Enter,
+                KeyModifiers::NONE,
+            )));
+            assert_eq!(sent(&mut commands), 1, "{via:?}");
+            assert!(app.composer.is_empty(), "{via:?}");
+
+            // Send: ↵ sends, and Alt then ↵ is still a line break.
+            app.phone_enter = PhoneEnter::Send;
+            edit(&mut app, "ab", 1);
+            bar(&mut app, BarKey::Alt, via);
+            bar(&mut app, BarKey::Enter, via);
+            assert_eq!(app.composer.text(), "a\nb", "{via:?}");
+            assert_eq!(sent(&mut commands), 0, "{via:?}");
+            bar(&mut app, BarKey::Enter, via);
+            assert_eq!(sent(&mut commands), 1, "{via:?}");
+            assert!(app.composer.is_empty(), "{via:?}");
+            assert_eq!(app.focus, Pane::Composer, "{via:?}");
+        }
+    }
+
+    /// `Ctrl` then `↵` is Ctrl-Enter, whatever "Enter on phones" says. Bound to Send here
+    /// as well as Enter, it sends where `↵` alone breaks the line; with the default keys it
+    /// is bound to nothing in the message box, and does nothing.
+    #[test]
+    fn ctrl_then_the_bars_enter_is_ctrl_enter() {
+        use crate::keybar::{BarKey, LatchState};
+
+        let config = crate::config::Config::parse(
+            r#"
+            [keys.composer]
+            send = ["enter", "ctrl-enter"]
+            "#,
+        )
+        .unwrap();
+        for via in [Via::Shell, Via::Click] {
+            let (mut app, mut commands) = phone();
+            app.keymap = crate::keymap::Keymap::from_config(&config).0;
+            edit(&mut app, "ab", 2);
+            bar(&mut app, BarKey::Enter, via);
+            assert_eq!(app.composer.text(), "ab\n", "{via:?}");
+            assert_eq!(sent(&mut commands), 0, "{via:?}");
+            bar(&mut app, BarKey::Ctrl, via);
+            bar(&mut app, BarKey::Enter, via);
+            assert_eq!(sent(&mut commands), 1, "{via:?}");
+            assert!(app.composer.is_empty(), "{via:?}");
+            assert_eq!(app.key_bar_latch().ctrl, LatchState::Off, "{via:?}");
+
+            let (mut app, mut commands) = phone();
+            edit(&mut app, "ab", 2);
+            bar(&mut app, BarKey::Ctrl, via);
+            bar(&mut app, BarKey::Enter, via);
+            assert_eq!(app.composer.text(), "ab", "{via:?}");
+            assert_eq!(sent(&mut commands), 0, "{via:?}");
+            assert_eq!(app.key_bar_latch().ctrl, LatchState::Off, "{via:?}");
+        }
+    }
+
+    /// With the completion open in the message box the key bar's `↵` takes the one chosen,
+    /// as Enter does, under either setting: nothing is sent and the line does not break.
+    #[test]
+    fn the_bars_enter_takes_the_completion_under_either_setting() {
+        use crate::config::PhoneEnter;
+        use crate::keybar::BarKey;
+
+        for phone_enter in PhoneEnter::ALL {
+            for via in [Via::Shell, Via::Click] {
+                let (mut app, mut commands) = phone();
+                app.phone_enter = phone_enter;
+                let room_id = app.rooms[0].id.clone();
+                app.on_room_members(
+                    room_id,
+                    vec![Member {
+                        user_id: "@alice:example.org".into(),
+                        display_name: "Alice".into(),
+                    }],
+                    true,
+                );
+                edit(&mut app, "hi @Ali", 7);
+                assert!(app.complete.active.is_some());
+                bar(&mut app, BarKey::Enter, via);
+                let case = format!("{phone_enter:?} {via:?}");
+                assert!(app.complete.active.is_none(), "{case}");
+                assert_eq!(app.composer.text(), "hi Alice ", "{case}");
+                assert_eq!(sent(&mut commands), 0, "{case}");
+            }
+        }
+    }
+
+    /// Saving an edit is what Enter does while editing: the key bar's `↵` breaks the line
+    /// by default, and saves the edit when "Enter on phones" says send.
+    #[test]
+    fn the_bars_enter_saves_an_edit_only_when_enter_on_phones_sends() {
+        use crate::app::ComposeMode;
+        use crate::config::PhoneEnter;
+        use crate::keybar::BarKey;
+        use crate::model::ItemRef;
+
+        for via in [Via::Shell, Via::Click] {
+            let (mut app, mut commands) = phone();
+            let room = app.open_index().expect("a room is open");
+            let own = app.rooms[room]
+                .messages
+                .iter()
+                .rposition(Message::editable)
+                .expect("a message of our own");
+            app.rooms[room].messages[own].item = Some(ItemRef::Event("$own".into()));
+            app.perform(Action::EditLast);
+            assert_eq!(app.compose_mode, ComposeMode::Edit(own));
+            edit(&mut app, "fixed", 5);
+            bar(&mut app, BarKey::Enter, via);
+            assert_eq!(app.composer.text(), "fixed\n", "{via:?}");
+            assert_eq!(app.compose_mode, ComposeMode::Edit(own), "{via:?}");
+            assert_eq!(edits(&mut commands), 0, "{via:?}");
+            app.phone_enter = PhoneEnter::Send;
+            bar(&mut app, BarKey::Enter, via);
+            assert_eq!(edits(&mut commands), 1, "{via:?}");
+            assert_eq!(app.compose_mode, ComposeMode::Normal, "{via:?}");
+        }
+    }
+
+    /// Everywhere else the key bar's `↵` is Enter, under either setting: a Settings row
+    /// changes (Enter on phones itself), the room list opens a room, a message gets a
+    /// reply, and a popup's one-line fields step on and log in.
+    #[test]
+    fn elsewhere_the_bars_enter_is_enter() {
+        use crate::app::ComposeMode;
+        use crate::config::PhoneEnter;
+        use crate::keybar::BarKey;
+        use crate::modal::Setting;
+        use crate::platform::Platform;
+
+        for via in [Via::Shell, Via::Click] {
+            let (mut app, _commands) = phone();
+            app.modal = Some(Modal::Settings(SettingsMenu::select_on(
+                Setting::PhoneEnter,
+                false,
+                Platform::Browser,
+            )));
+            bar(&mut app, BarKey::Enter, via);
+            assert!(app.phone_enter_sends(), "{via:?}");
+            bar(&mut app, BarKey::Enter, via);
+            assert!(!app.phone_enter_sends(), "{via:?}");
+            assert!(matches!(app.modal, Some(Modal::Settings(_))), "{via:?}");
+
+            for phone_enter in PhoneEnter::ALL {
+                let case = format!("{phone_enter:?} {via:?}");
+                // The room list: the room under its cursor opens.
+                let (mut app, mut commands) = phone();
+                app.phone_enter = phone_enter;
+                app.focus = Pane::Sidebar;
+                edit(&mut app, "design", 6);
+                let want = app.cursor_room().unwrap();
+                assert_ne!(Some(want), app.open_index());
+                bar(&mut app, BarKey::Enter, via);
+                assert_eq!(app.open_index(), Some(want), "{case}");
+                assert_eq!(app.focus, Pane::Composer, "{case}");
+                assert_eq!(sent(&mut commands), 0, "{case}");
+
+                // A message: a reply to it, the draft kept.
+                let (mut app, mut commands) = phone();
+                app.phone_enter = phone_enter;
+                app.composer.set_text("draft");
+                app.perform(Action::SelectOlder);
+                assert_eq!(app.focus, Pane::Timeline);
+                let selected = app.timeline.selected.expect("a message selected");
+                bar(&mut app, BarKey::Enter, via);
+                assert_eq!(app.compose_mode, ComposeMode::Reply(selected), "{case}");
+                assert_eq!(app.composer.text(), "draft", "{case}");
+                assert_eq!(sent(&mut commands), 0, "{case}");
+
+                // A popup's one-line fields: on to the next one, and the last one logs in.
+                let (mut app, mut commands) = phone();
+                app.phone_enter = phone_enter;
+                app.modal = Some(Modal::Login(login(0)));
+                bar(&mut app, BarKey::Enter, via);
+                assert_eq!(app.text_focus().unwrap().label(), "Username", "{case}");
+                app.modal = Some(Modal::Login(login(2)));
+                bar(&mut app, BarKey::Enter, via);
+                assert!(
+                    matches!(&app.modal, Some(Modal::Login(form)) if form.busy.is_some()),
+                    "{case}"
+                );
+                let logins = std::iter::from_fn(|| commands.try_recv().ok())
+                    .filter(|command| matches!(command, MatrixCmd::LoginPassword { .. }))
+                    .count();
+                assert_eq!(logins, 1, "{case}");
+            }
+        }
     }
 
     /// What the matrix side was asked for, typing notices aside.

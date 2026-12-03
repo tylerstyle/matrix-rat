@@ -12,9 +12,10 @@
 //! tiles, and `Paste`/`Pst` anchored flush right above Send (dimmed and inert when no
 //! text target is focused while keeping its reserved width so keys never shift
 //! horizontally on focus changes). `↵` is Enter, for what the arrows reach with the
-//! on-screen keyboard closed (the user, 1.4.2): it acts as Enter on a keyboard does, so
-//! in the composer it sends (`Alt` then `↵` is a line break), next to the `6×3` Send
-//! block that stays.
+//! on-screen keyboard closed (the user, 1.4.2): it acts as Enter on a keyboard does,
+//! except in the composer, where it does what the phone keyboard's Enter does (Settings →
+//! Enter on phones: a line break by default, or send). `Alt` then `↵` is always a line
+//! break there, and the `6×3` Send block beside the composer sends.
 
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -30,7 +31,7 @@ use crate::theme::{Role, Theme};
 /// Compact 1-cell menu glyph used when the 2-cell `☰` must shrink (step 8 of the narrow
 /// cascade); natively 1 cell wide in the bundled DejaVu Sans Mono font (`U+2261`).
 pub const COMPACT_PALETTE_GLYPH: &str = "≡";
-/// Padded 4-cell palette tile used at `>= 41` columns (`" ☰ "` = 4×3 = 36×54 px).
+/// Padded 4-cell palette tile used at `>= 45` columns (`" ☰ "` = 4×3 = 36×54 px).
 const WIDE_PALETTE_LABEL: &str = " ☰ ";
 
 /// One placed key on the key-bar row.

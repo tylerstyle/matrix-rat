@@ -66,6 +66,10 @@ pub enum ShellCommand {
     /// The phone Send block beside the message box (`➤`): runs the composer's Send
     /// action directly when the composer can submit (even with the timeline focused).
     SendComposer,
+    /// The key bar's `↵` with no `Ctrl` or `Alt` on: Enter, except where Enter would send
+    /// from the message box. There it does what the phone keyboard's Enter does (the
+    /// setting "Enter on phones"): a line break, or sends.
+    Enter,
 }
 
 /// Never prints what was pasted or typed: it may be a password or a recovery key.

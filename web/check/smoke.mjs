@@ -1949,8 +1949,8 @@ if (part("touch")) {
 
 if (part("keybar")) {
   // Forced grid key bar on a desktop-sized page (mr.keybar = "always"): test all bar
-  // actions, pointerdown preventDefault on #term, Ctrl/Alt latch & lock cycles, and
-  // greyed-out Submit when empty.
+  // actions, pointerdown preventDefault on #term, Ctrl/Alt latch & lock cycles, no Submit
+  // key, and the Send block muted when empty.
   const page = await Page.open("keybar", null, 900, 600);
   await page.navigate(pageUrl);
   await page.eval("localStorage.setItem('mr.keybar', 'always')");
@@ -1959,7 +1959,7 @@ if (part("keybar")) {
   const g = await page.waitGeometry((x) => x.rows > 0 && fits(x));
   const kb = await page.keybarState();
   const sb = await page.sendBlockState();
-  const hasAll = ["esc", "tab", "ctrl", "alt", "left", "up", "down", "right", "palette", "paste"]
+  const hasAll = ["esc", "tab", "ctrl", "alt", "enter", "left", "up", "down", "right", "palette", "paste"]
     .every((k) => Array.isArray(kb.keys[k]));
   ok("grid key bar (mr.keybar=always): no HTML #keybar, 3-row keys (☰ far left .. Paste far right) + inert margins, 6x3 Send block muted when empty",
     !kb.hasHtml && kb.visible && kb.aboveComposer && hasAll && kb.submit === null &&
@@ -3883,7 +3883,9 @@ if (part("kb")) {
 
   // 1.4.2 (the user's idea): ↵ (Enter) on the key bar, between Alt and ←. With the keyboard
   // closed, the bar's ↓ reaches a Settings entry and ↵ changes it as Enter does, and the
-  // keyboard stays closed; in the message box ↵ sends, and Alt then ↵ is a line break.
+  // keyboard stays closed; in the message box ↵ does what the phone keyboard's Enter does
+  // (Settings → Enter on phones: a line break by default, or send), and Alt then ↵ is a
+  // line break either way.
   const ek = await Page.open("enter-key-phone", null, 390, 844);
   await ek.cmd("Emulation.setTouchEmulationEnabled", { enabled: true, configuration: "mobile", maxTouchPoints: 2 });
   await ek.size(390, 844, true);
@@ -3927,32 +3929,96 @@ if (part("kb")) {
   await ek.pressBar("esc", 93);
   await ek.waitGone("Text size", 5000);
 
-  // In the message box: ↵ sends; Alt then ↵ is a line break, nothing sent.
+  // In the message box ↵ does what the phone keyboard's Enter does. By default (new line):
+  // a line break at the caret, nothing sent, the keyboard stays open; Alt then ↵ too.
+  const ekValue = async (want, ms = 3000) => {
+    const end = Date.now() + ms;
+    let f = await ek.fieldState();
+    while (f.ta?.value !== want && Date.now() < end) {
+      await sleep(50);
+      f = await ek.fieldState();
+    }
+    return f;
+  };
+  const ekCaret = () => ek.eval("document.getElementById('field-text')?.selectionStart ?? -1");
+  // The grid (and with it the key bar's Alt) is drawn a frame after the box shows the text.
+  const ekAltOff = async (ms = 3000) => {
+    const end = Date.now() + ms;
+    let kb = await ek.keybarState();
+    while (kb.alt?.state !== "off" && Date.now() < end) {
+      await sleep(50);
+      kb = await ek.keybarState();
+    }
+    return kb;
+  };
+  const ekInTimeline = async (needle) => (await ek.text()).split("3 Message")[0].includes(needle);
   const ekTitle = await ek.find("3 Message");
   if (!ekTitle) throw new Error("no message box to tap");
   await ek.tap(ekG.term.left + ekG.columns * 0.5 * ekG.cellW, ekTitle[1] + ekG.cellH, 94);
   await sleep(120);
-  await ek.cmd("Input.insertText", { text: "enter-key-send" });
-  await ek.waitText("enter-key-send", 5000);
+  await ek.cmd("Input.insertText", { text: "ek-nl-1" });
+  await ek.waitText("ek-nl-1", 5000);
   await ek.pressBar("enter", 95);
-  const ekSent = await ek.waitFor((t) => t.split("3 Message")[0].includes("enter-key-send"), "message sent by the bar's ↵", 5000);
-  const ekAfterSend = await ek.fieldState();
-  await ek.cmd("Input.insertText", { text: "ek-line1" });
-  await ek.waitText("ek-line1", 5000);
+  const ekBreak = await ekValue("ek-nl-1\n");
+  const ekBreakCaret = await ekCaret();
+  await ek.cmd("Input.insertText", { text: "ek-nl-2" });
+  await ek.waitText("ek-nl-2", 5000);
+  const ekTyped = await ekValue("ek-nl-1\nek-nl-2");
   await ek.pressBar("alt", 96);
   await sleep(80);
   await ek.pressBar("enter", 97);
+  const ekAltBreak = await ekValue("ek-nl-1\nek-nl-2\n");
+  const ekAltSpent = await ekAltOff();
+  await ek.cmd("Input.insertText", { text: "ek-nl-3" });
+  await ek.waitText("ek-nl-3", 5000);
+  const ekThree = await ekValue("ek-nl-1\nek-nl-2\nek-nl-3");
+  const ekNotSent = !(await ekInTimeline("ek-nl-1"));
+  ok("Enter key (1.4.2): in the message box the bar's ↵ is a line break at the caret, as the phone keyboard's Enter (Enter on phones: new line), nothing sent, the keyboard stays open; Alt then ↵ too",
+    ekBreak.ta?.value === "ek-nl-1\n" && ekBreakCaret === 8 && ekBreak.activeId === "field-text" &&
+    ekTyped.ta?.value === "ek-nl-1\nek-nl-2" && ekAltBreak.ta?.value === "ek-nl-1\nek-nl-2\n" &&
+    ekAltSpent.alt?.state === "off" && ekThree.ta?.value === "ek-nl-1\nek-nl-2\nek-nl-3" &&
+    ekThree.activeId === "field-text" && ekNotSent,
+    `break=${JSON.stringify(ekBreak.ta?.value)}@${ekBreakCaret}/${ekBreak.activeId}, typed=${JSON.stringify(ekTyped.ta?.value)}, alt=${JSON.stringify(ekAltBreak.ta?.value)}/${ekAltSpent.alt?.state}, three=${JSON.stringify(ekThree.ta?.value)}/${ekThree.activeId}, notSent=${ekNotSent}`);
+
+  // Settings → Enter on phones: send, with the bar's ↓ and ↵ as above. Then ↵ sends from the
+  // message box and keeps the keyboard, and Alt then ↵ is still a line break, nothing sent.
+  await ek.key("F2", "F2", 113);
+  await ek.waitText("Text size", 5000);
+  let ekToSend = (await ek.text()).includes("› Enter on phones");
+  for (let i = 0; i < 40 && !ekToSend; i++) {
+    await ek.pressBar("down", 98);
+    await sleep(60);
+    ekToSend = (await ek.text()).includes("› Enter on phones");
+  }
+  await ek.pressBar("enter", 99);
+  await sleep(150);
+  const ekSendRow = await rowOf("Enter on phones");
+  await ek.pressBar("esc", 100);
+  await ek.waitGone("Text size", 5000);
+  // A tap past the end of the draft's last line opens the keyboard with the caret at its end.
+  const ekLast = await ek.find("ek-nl-3");
+  if (!ekLast) throw new Error("the draft is not in the message box");
+  await ek.tap(ekG.term.left + ekG.columns * 0.5 * ekG.cellW, ekLast[1], 101);
   await sleep(120);
-  const ekAltSpent = await ek.keybarState();
-  await ek.cmd("Input.insertText", { text: "ek-line2" });
-  await ek.waitText("ek-line2", 5000);
-  const ekTwo = await ek.fieldState();
-  const ekNotSent = !(await ek.text()).split("3 Message")[0].includes("ek-line1");
-  ok("Enter key (1.4.2): in the message box the bar's ↵ sends and keeps the keyboard; Alt then ↵ is a line break, nothing sent",
-    ekSent && ekAfterSend.ta?.value === "" && ekAfterSend.activeId === "field-text" &&
-    ekAltSpent.alt?.state === "off" && ekTwo.ta?.value === "ek-line1\nek-line2" && ekNotSent &&
-    ekTwo.activeId === "field-text",
-    `sent=${ekSent}, after=${JSON.stringify(ekAfterSend.ta?.value)}/${ekAfterSend.activeId}, alt=${ekAltSpent.alt?.state}, value=${JSON.stringify(ekTwo.ta?.value)}, notSent=${ekNotSent}`);
+  const ekReopened = await ek.fieldState();
+  await ek.pressBar("alt", 102);
+  await sleep(80);
+  await ek.pressBar("enter", 103);
+  const ekSendAlt = await ekValue("ek-nl-1\nek-nl-2\nek-nl-3\n");
+  await ek.cmd("Input.insertText", { text: "ek-s-4" });
+  await ek.waitText("ek-s-4", 5000);
+  const ekFour = await ekValue("ek-nl-1\nek-nl-2\nek-nl-3\nek-s-4");
+  const ekFourNotSent = !(await ekInTimeline("ek-nl-1"));
+  await ek.pressBar("enter", 104);
+  const ekSent = await ek.waitFor((t) => t.split("3 Message")[0].includes("ek-s-4"), "message sent by the bar's ↵ (Enter on phones: send)", 5000);
+  const ekAfterSend = await ekValue("");
+  ok("Enter key (1.4.2): with Enter on phones: send, the bar's ↵ sends from the message box and keeps the keyboard; Alt then ↵ is still a line break, nothing sent",
+    ekToSend && ekSendRow.includes("send") && !ekSendRow.includes("new line") &&
+    ekReopened.activeId === "field-text" && ekSendAlt.ta?.value === "ek-nl-1\nek-nl-2\nek-nl-3\n" &&
+    ekFour.ta?.value === "ek-nl-1\nek-nl-2\nek-nl-3\nek-s-4" && ekFourNotSent &&
+    ekSent && ekAfterSend.ta?.value === "" && ekAfterSend.activeId === "field-text",
+    `reached=${ekToSend}, row=${JSON.stringify(ekSendRow.trim())}, reopened=${ekReopened.activeId || "-"}, alt=${JSON.stringify(ekSendAlt.ta?.value)}, four=${JSON.stringify(ekFour.ta?.value)}, notSent=${ekFourNotSent}, sent=${ekSent}, after=${JSON.stringify(ekAfterSend.ta?.value)}/${ekAfterSend.activeId}`);
+  // The page had a browser context of its own and closes now: no later check reads "send".
   await ek.close();
 }
 

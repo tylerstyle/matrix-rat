@@ -2318,13 +2318,13 @@ mod tests {
         insta::assert_snapshot!("phone_keybar_rooms", render(&mut app, 40, 20));
 
         // Settings overlay (no text focus): key bar sits directly above the status line
-        // with the 9 fixed keys and no Submit button.
+        // with its 10 fixed keys and an inert Pst.
         app.perform(Action::OpenSettings);
         insta::assert_snapshot!("phone_keybar_settings", render(&mut app, 40, 20));
         app.modal = None;
 
-        // Narrow 36-col phone with long Submit labels ("Start chat", "Open profile",
-        // "Create local"): Submit shortens to its first word so no key is ever dropped (L2).
+        // Narrow 36-col phone with popups whose buttons have long labels ("Start chat",
+        // "Open profile", "Create local"): the key bar keeps every key (L2).
         let start_chat = NewPopup::new(NewStage::Direct);
         app.modal = Some(Modal::New(Box::new(start_chat)));
         insta::assert_snapshot!("phone_keybar_long_start_chat_36", render(&mut app, 36, 20));
@@ -3068,7 +3068,7 @@ mod tests {
         )));
         assert!(toast_app.modal.is_none());
 
-        // Item 8: Paste key on phone key bar at 41 cols ("Paste") and 36 cols ("⎘") for
+        // Item 8: Paste key on phone key bar at 41 and 36 cols ("Pst" at both) for
         // Recovery key (secret), plus clipboard read -> paste routing into all secret and
         // text targets and error toast on failed read.
         let make_recovery_app = || {
@@ -3272,7 +3272,7 @@ mod tests {
             insta::assert_snapshot!(format!("phone_send_block_multiline_41_{suffix}"), view);
 
             // 4. 41x23 with Command palette open: Send block dimmed with composer under
-            //    backdrop; key bar keeps Paste on the left and ☰ on the right (no Submit).
+            //    backdrop; key bar keeps the palette key (≡) on the left and Pst on the right.
             let mut pal = make_phone(theme_name);
             pal.composer.set_text("Hello there");
             pal.perform(Action::OpenPalette);
@@ -3724,8 +3724,8 @@ mod tests {
         };
 
         // Item 3: dimmed Paste on Timeline focus is drawn at the exact same x as enabled
-        // Paste, leaves Esc..☰ unshifted, and tapping it is completely inert (HitId::Overlay,
-        // no clipboard read, no toast).
+        // Paste, leaves the keys from ☰ to → unshifted, and tapping it is completely inert
+        // (HitId::Overlay, no clipboard read, no toast).
         let mut comp = make_phone();
         let _ = render(&mut comp, 41, 23);
         let paste_rect_enabled = comp.hits.rect_of(HitId::KeyBar(BarKey::Paste)).unwrap();

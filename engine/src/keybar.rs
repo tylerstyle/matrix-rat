@@ -20,7 +20,9 @@ pub enum BarKey {
     Tab,
     Ctrl,
     Alt,
-    /// Enter (`↵`): what the arrows reach, this acts on, as on a keyboard.
+    /// Enter (`↵`): what the arrows reach, this acts on, as on a keyboard. Without `Ctrl`
+    /// or `Alt` it is [`ShellCommand::Enter`], so that in the message box it can do what
+    /// the phone keyboard's Enter does there.
     Enter,
     Left,
     Up,
@@ -191,9 +193,11 @@ impl ModifierLatch {
     /// - `Ctrl` and `Alt` advance their latch/lock state and emit no input event.
     /// - `Palette` (`☰`) clears one-shot latches and emits `ShellCommand::Palette`.
     /// - `Paste` clears one-shot latches and emits `ShellCommand::Paste`.
-    /// - Every other key (`Esc`, `Tab`, `↵`, arrows) applies active bar modifiers, clears
-    ///   one-shot latches, and emits `InputEvent::Key` (so `Alt` then `↵` is `Alt-Enter`,
-    ///   a line break in the composer).
+    /// - `↵` with no modifier on emits `ShellCommand::Enter`: Enter, except in the message
+    ///   box, where the app gives it what the phone keyboard's Enter does.
+    /// - Every other key (`Esc`, `Tab`, `↵` with a modifier, arrows) applies active bar
+    ///   modifiers, clears one-shot latches, and emits `InputEvent::Key` (so `Alt` then `↵`
+    ///   is `Alt-Enter`, a line break in the composer).
     pub fn press_bar(&mut self, key: BarKey) -> Option<InputEvent> {
         let code = match key {
             BarKey::Ctrl => {
@@ -214,6 +218,9 @@ impl ModifierLatch {
             }
             BarKey::Esc => KeyCode::Esc,
             BarKey::Tab => KeyCode::Tab,
+            BarKey::Enter if !self.is_active() => {
+                return Some(InputEvent::Shell(ShellCommand::Enter));
+            }
             BarKey::Enter => KeyCode::Enter,
             BarKey::Left => KeyCode::Left,
             BarKey::Up => KeyCode::Up,
@@ -287,15 +294,15 @@ mod tests {
     }
 
     #[test]
-    fn enter_is_a_key_and_takes_the_latched_modifier() {
+    fn enter_alone_is_its_own_command_and_takes_the_latched_modifier() {
         let mut latch = ModifierLatch::default();
+        // ↵ alone is not a plain Enter key: the app tells it from a keyboard's Enter (in
+        // the message box it follows "Enter on phones").
         assert_eq!(
             latch.press_bar(BarKey::Enter),
-            Some(InputEvent::Key(KeyEvent::new(
-                KeyCode::Enter,
-                KeyModifiers::NONE
-            )))
+            Some(InputEvent::Shell(ShellCommand::Enter))
         );
+        assert_eq!(latch, ModifierLatch::default());
         // Alt then ↵ is Alt-Enter (a line break in the composer), and the latch is spent.
         assert_eq!(latch.press_bar(BarKey::Alt), None);
         assert_eq!(
@@ -306,6 +313,33 @@ mod tests {
             )))
         );
         assert_eq!(latch.alt, LatchState::Off);
+        // Ctrl then ↵ is Ctrl-Enter, as from a keyboard.
+        assert_eq!(latch.press_bar(BarKey::Ctrl), None);
+        assert_eq!(
+            latch.press_bar(BarKey::Enter),
+            Some(InputEvent::Key(KeyEvent::new(
+                KeyCode::Enter,
+                KeyModifiers::CONTROL
+            )))
+        );
+        assert_eq!(latch.ctrl, LatchState::Off);
+        // A locked Alt goes with every ↵ and stays.
+        assert!(latch.long_press_bar(BarKey::Alt));
+        for _ in 0..2 {
+            assert_eq!(
+                latch.press_bar(BarKey::Enter),
+                Some(InputEvent::Key(KeyEvent::new(
+                    KeyCode::Enter,
+                    KeyModifiers::ALT
+                )))
+            );
+            assert_eq!(latch.alt, LatchState::Locked);
+        }
+        latch.press_bar(BarKey::Alt);
+        assert_eq!(
+            latch.press_bar(BarKey::Enter),
+            Some(InputEvent::Shell(ShellCommand::Enter))
+        );
         assert!(!latch.long_press_bar(BarKey::Enter));
         assert_eq!(BarKey::Enter.fixed_label(), "↵");
         // Between Alt and ← in the fixed order.
