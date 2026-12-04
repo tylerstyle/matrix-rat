@@ -10,11 +10,10 @@ what comes next. It is kept current. Two things that used to live here have thei
 - the log of every review: [`docs/REVIEW-LOG.md`](REVIEW-LOG.md), with the reviews in
   [`docs/reviews/`](reviews/).
 
-Last brought up to date: 2026-12-04, with 1.4.2 prepared (the phone key bar's Enter key and three
-fixes); releases up to 1.4.1. The
+Last brought up to date: 2026-12-04, with 1.5 planned; releases up to 1.4.2. The
 plans of 0.8 and 0.9 moved to [`docs/history/`](history/) on 2026-11-20, the road to 1.0 on
 2026-11-21, the plan of 1.1.0 on 2026-11-28, the plan of 1.2.0 on 2026-11-30, the plan of
-1.3.0 on 2026-12-02.
+1.3.0 on 2026-12-02, the plan of 1.4.0 on 2026-12-04.
 
 ## 1. What it is for
 
@@ -192,6 +191,8 @@ Rust 1.99 or newer.
 | 2026-12-02 | Voice: playback in the browser now; recording waits for a way that works on all platforms. Push (notifications while closed) moves to 1.5. |
 | 2026-12-02 | Stay on Tuwunel (the user's server); the server tests run against it too. |
 | 2026-12-02 | The project's home is the user's own Forgejo, GitHub a push mirror; a landing page on the project's own site; from 1.4.0 the browser app is served there, deployed as a pinned Nix package with the server's update (no deploy key in CI); the ARM64 build is cross-compiled on the own runner. |
+| 2026-12-04 | 1.5: first a few days of the user's own use of 1.4.2, then the polish from their reports; a gallery of a room's files; the shared-rooms fix; our times from `chrono` to `jiff`. |
+| 2026-12-04 | Push (notifications while the web app is closed) moves from 1.5 to 1.6. |
 
 ## 6. What comes next
 
@@ -199,55 +200,31 @@ What 0.8, 0.9 and 1.0 were planned as is kept in
 [`history/0.8-ideas-from-faro.md`](history/0.8-ideas-from-faro.md),
 [`history/0.9-agent-channel.md`](history/0.9-agent-channel.md) and
 [`history/1.0-road.md`](history/1.0-road.md) (features first, then the passes over the code as
-it would ship: the user, 2026-11-20); the plans of 1.1.0, 1.2.0 and 1.3.0 in
-[`history/1.1-plan.md`](history/1.1-plan.md), [`history/1.2-plan.md`](history/1.2-plan.md) and
-[`history/1.3-plan.md`](history/1.3-plan.md).
+it would ship: the user, 2026-11-20); the plans of 1.1.0, 1.2.0, 1.3.0 and 1.4.0 in
+[`history/1.1-plan.md`](history/1.1-plan.md), [`history/1.2-plan.md`](history/1.2-plan.md),
+[`history/1.3-plan.md`](history/1.3-plan.md) and [`history/1.4-plan.md`](history/1.4-plan.md).
 
-### 6.1 1.4.0 (released 2026-12-03): phase 4
+### 6.1 1.5 (planned)
 
-Decided by the user on 2026-12-02, after the roadmap with mock-ups and the research on push,
-voice and homeservers. The plan of 1.3.0 is kept in [`history/1.3-plan.md`](history/1.3-plan.md).
+Decided by the user on 2026-12-04 in the matrix-rat room, after 1.4.2. The plan of 1.4.0 is kept
+in [`history/1.4-plan.md`](history/1.4-plan.md).
 
-- **The browser's bottom bars (built, merged):** on a monitor, what is going on at the left
-  (mentions elsewhere, playing and recording, uploads, due reminders, do not disturb, the
-  connection only when it is not synced; mentions, playing, uploads and due reminders answer a
-  click) and one fixed set of hints at the right (`Ctrl-P commands`, `F1`, `F2`, `F3`). In the
-  browser the rooms bar reads `‹ Rooms` (on a phone the only rooms button); the bottom row there
-  shows only what is relevant right now, in short forms, centred clear of rounded corners, and
-  keeps its row when empty; the connection state moves into Settings (`Connection`). The
-  terminal's status line stays as it is.
-- **Voice and audio playback in the browser (merged):** one audio element fed a
-  `Blob` of the decrypted file, unlocked inside the tap that starts it (iOS), the terminal's
-  player state, waveform and keys; the lock screen shows only "Voice message" / "Audio"; formats
-  the browser cannot play get a toast and are not fetched. Checked on an iPhone (iOS 18.4+:
-  Element's Ogg/Opus plays, also in silent mode and from the lock screen) on 2026-12-02.
-  **Recording in the browser waits** for a way that works on all platforms (each browser records
-  its own format; Ogg/Opus everywhere needs an encoder in wasm).
-- **Server tests against Tuwunel too (merged):** `scripts/dev-homeserver.sh tuwunel`; the server
-  suite runs against Continuwuity and Tuwunel before each release (the user's server runs Tuwunel).
-- **Hosting:** the project's home moved to the user's own Forgejo on 2026-12-02 (imported with
-  history, tags, releases and issues); GitHub is a push mirror of branches and tags, so nothing
-  is pushed to GitHub directly. A landing page is live on the project's own site. From 1.4.0 the
-  browser app is served there by the site's web server with real security headers, as a Nix
-  package pinned in the NUR next to `matrix-rat` (no deploy key in CI); github.io gets a notice
-  pointing to the new address (a new origin: everyone logs in once).
-- **CI and releases on Forgejo (merged):** the checks on every push to main and weekly, and the
-  release workflow (x86-64 and cross-compiled ARM64 archives, the web app's archive with
-  `SHA256SUMS`) on the Forgejo runners: the fast machine when Forgejo saw its runner in the
-  last 3 minutes, else the always-on one. GitHub's Pages and release workflows, Dependabot and
-  the preview script are gone.
-- **A poster for a video sent from the browser (merged):** one frame (at most 800×600, JPEG)
-  with the size and length, within 3 seconds; a real frame or none (iPhones paint no frame
-  of a video that never played, so it plays muted until one comes). Checked on an iPhone
-  and a OnePlus on 2026-12-02.
-- **The matrix-sdk upgrade: not in 1.4.0.** 0.20.0 is the newest release (2026-11-25). No SDK
-  speaks the stable sliding sync (MSC4186, merged June 2026) yet and no server serves it; the
-  SDK plans a long overlap with the unstable form. A trial against the SDK's main branch needed
-  one renamed function. 0.21.0 comes as a point release of its own once it is out (one-way store
-  migrations are the only real user risk); to watch: the server's notification counts, which
-  stable responses no longer carry.
-- **Not in 1.4.0:** notifications while the app is closed (push) moved to 1.5 for more research
-  and thought (the user, 2026-12-02); the app stores.
+- **First, a few days of use.** The user uses 1.4.2 on the phones and the desktop and reports
+  what feels off; those reports set the polish items, as the phone key bar's Enter key came
+  from such a report.
+- **A gallery of a room's files and pictures** (from §6.2).
+- **Shared rooms in a person's info on a fresh login** (from §6.2, `matrix-agy`, 2026-11-27):
+  ask for only the one member of each room and remember which rooms were checked, instead of
+  loading whole member lists 12 rooms at a time; and the person's name that can be empty there
+  on a fresh login.
+- **Our own times from `chrono` to `jiff`** (§7: fourteen places; `chrono` stays in the tree
+  through `oauth2` until that moves).
+- **Server tests against Tuwunel 2.1** (in nixpkgs master since early December; the user's
+  server follows with nixpkgs).
+- **Asked, being researched (2026-12-04):** playing videos in the browser, recording voice
+  messages in the browser, and calls now that Tuwunel 2.1 brings LiveKit support.
+- **Not in 1.5:** notifications while the web app is closed (push) move to 1.6 (the user,
+  2026-12-04). The matrix-sdk upgrade comes as a point release of its own once 0.21 is out.
 
 ### 6.2 Later, after 1.0.0 or by demand
 
@@ -261,7 +238,6 @@ voice and homeservers. The plan of 1.3.0 is kept in [`history/1.3-plan.md`](hist
 - **macOS**: notifications and their click, the secret store and following dark/light are
   Linux-only today (D-Bus); a medium piece of work, with nobody to test it.
 - **More Linux packaging** (AUR, a `.deb` wrapping the release archives).
-- **A gallery of a room's files.**
 - **Popups over pictures**: cut the covered part out of a picture instead of hiding the
   whole picture while a popup is open. To check how ours behaves in kitty first.
 - **Other languages.**
@@ -278,12 +254,6 @@ voice and homeservers. The plan of 1.3.0 is kept in [`history/1.3-plan.md`](hist
   from source (the NUR's `matrix-rat-web` packages the release's archive); the headless
   check in CI on every push (today it runs before each merge; the full browser build with
   the publish checks runs in the release workflow); ratzilla's `WebGl2Backend`.
-- **Shared rooms in a person's info on a fresh login** (`matrix-agy`, 2026-11-27): the bounded
-  look-up (`collect_shared_rooms`, 12 rooms a time) sorts rooms whose member count is not known
-  yet (0) before small known ones, and loads the whole member list of such a room, which may be
-  large. Asking for only the one member instead fills no store, so asking again would not get
-  past the first 12: it needs remembering which rooms were checked. Also: room info's own name
-  can be empty on a fresh login although the member list has it.
 
 ### 6.3 Not wanted or not pursued
 
@@ -325,7 +295,7 @@ voice and homeservers. The plan of 1.3.0 is kept in [`history/1.3-plan.md`](hist
 - `chrono` was declared unmaintained on 2026-11-17 (RUSTSEC-2026-0543; no known flaw).
   matrix-sdk-ui moved to `jiff` with 0.20, but `oauth2` (through matrix-sdk) still uses it, so
   it stays in the tree; `cargo deny` is told so. Our own use (a message's local time,
-  fourteen places) can move to `jiff`, which the SDK brings now.
+  fourteen places) can move to `jiff`, which the SDK brings now (planned for 1.5, §6.1).
 - **The SQLite built into the release archives** up to 1.0.3 (through matrix-sdk 0.19.1) is
   older than 3.54.0 and has a known flaw (RUSTSEC-2026-0459): opening a database whose `-wal`
   file has another page size can hand out stale memory. It takes someone who can write into
