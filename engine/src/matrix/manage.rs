@@ -1988,6 +1988,7 @@ type EntryStatus = MemberStatus;
 struct Entry {
     user: OwnedUserId,
     name: String,
+    display_name: Option<String>,
     status: EntryStatus,
 }
 
@@ -2085,12 +2086,19 @@ impl MemberList {
         own_name: Option<Option<String>>,
     ) {
         if let Some(cached) = own_name {
-            let synced_name = cached.unwrap_or_else(|| own.localpart().to_owned());
+            let synced_name = cached.clone().unwrap_or_else(|| own.localpart().to_owned());
             for entry in &mut self.entries {
                 if entry.user == own {
                     entry.name.clone_from(&synced_name);
+                    entry.display_name.clone_from(&cached);
                 }
             }
+        } else if current.own_display_name.is_none() {
+            current.own_display_name = self
+                .entries
+                .iter()
+                .find(|entry| entry.user == own && entry.status == EntryStatus::Joined)
+                .and_then(|entry| entry.display_name.clone());
         }
         current.admin_count = self
             .present(levels, own)
@@ -2282,9 +2290,14 @@ async fn stored_members(room: &Room) -> Result<Vec<Entry>, String> {
                 MembershipState::Ban => EntryStatus::Banned,
                 _ => return None,
             };
+            let display_name = member
+                .display_name()
+                .map(sanitize_line)
+                .filter(|s| !crate::text::is_blank(s));
             Some(Entry {
                 user: member.user_id().to_owned(),
                 name: member.name().to_owned(),
+                display_name,
                 status,
             })
         })
@@ -2330,12 +2343,22 @@ fn parse_member_events(chunk: &[Raw<RoomMemberEvent>]) -> ServerMembers {
             }
             _ => continue,
         };
+        let display_name = event
+            .as_original()
+            .and_then(|e| e.content.displayname.as_deref())
+            .map(sanitize_line)
+            .filter(|s| !crate::text::is_blank(s));
         let name = event
             .as_original()
             .and_then(|event| event.content.displayname.clone())
             .filter(|name| !name.trim().is_empty())
             .unwrap_or_else(|| user.localpart().to_owned());
-        entries.push(Entry { user, name, status });
+        entries.push(Entry {
+            user,
+            name,
+            display_name,
+            status,
+        });
     }
     sort_raw_knocks(&mut knocks);
     ServerMembers { entries, knocks }
@@ -3991,6 +4014,7 @@ pub(super) mod tests {
         Entry {
             user: UserId::parse(format!("@{}:example.org", name.to_lowercase())).unwrap(),
             name: name.to_owned(),
+            display_name: Some(name.to_owned()),
             status: if invited {
                 EntryStatus::Invited
             } else {
@@ -4112,6 +4136,55 @@ pub(super) mod tests {
         };
         list.apply(&mut incomplete, None, &own, None);
         assert_eq!((incomplete.joined, incomplete.invited), (1, 1));
+    }
+
+    #[test]
+    fn member_list_apply_fills_own_display_name_from_fetched_members_when_uncached() {
+        let own = UserId::parse("@me:example.org").unwrap();
+
+        // Fetched joined entry with a display name fills uncached own_display_name.
+        let mut list = MemberList {
+            entries: vec![Entry {
+                user: own.clone(),
+                name: "Alice In Room".to_owned(),
+                display_name: Some("Alice In Room".to_owned()),
+                status: EntryStatus::Joined,
+            }],
+            ..MemberList::default()
+        };
+        let mut details = RoomDetails::default();
+        list.apply(&mut details, None, &own, None);
+        assert_eq!(details.own_display_name.as_deref(), Some("Alice In Room"));
+
+        // Localpart-only entry (display_name: None) leaves own_display_name as None.
+        let mut localpart_only = MemberList {
+            entries: vec![Entry {
+                user: own.clone(),
+                name: "me".to_owned(),
+                display_name: None,
+                status: EntryStatus::Joined,
+            }],
+            ..MemberList::default()
+        };
+        let mut details_none = RoomDetails::default();
+        localpart_only.apply(&mut details_none, None, &own, None);
+        assert_eq!(details_none.own_display_name, None);
+
+        // Explicitly cleared own_name (Some(None)) keeps own_display_name as None even if Entry had Old.
+        let mut cleared_list = MemberList {
+            entries: vec![Entry {
+                user: own.clone(),
+                name: "Old".to_owned(),
+                display_name: Some("Old".to_owned()),
+                status: EntryStatus::Joined,
+            }],
+            ..MemberList::default()
+        };
+        let mut details_cleared = RoomDetails::default();
+        cleared_list.apply(&mut details_cleared, None, &own, Some(None));
+        assert_eq!(details_cleared.own_display_name, None);
+        assert_eq!(cleared_list.entries[0].display_name, None);
+        assert_eq!(cleared_list.entries[0].name, "me");
     }
 
     #[test]
