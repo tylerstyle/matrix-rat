@@ -830,12 +830,15 @@ impl Shell {
         if self.stopped() {
             return;
         }
-        let open = self.app.try_borrow_mut().ok().and_then(|mut app| {
-            let room_id = app.open_room_at_main_bottom()?.to_owned();
-            app.clear_room_notice_cooldown(&room_id);
-            Some(room_id)
-        });
+        let open = self
+            .app
+            .try_borrow()
+            .ok()
+            .and_then(|app| app.open_room_at_main_bottom().map(str::to_owned));
         if let Some(room_id) = open {
+            if let Ok(mut app) = self.app.try_borrow_mut() {
+                app.clear_room_notice_cooldown(&room_id);
+            }
             notify_dom::close_room_notifications(self, &room_id);
         }
     }
