@@ -42,19 +42,27 @@ const UPLOAD_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Policy bounds for falling back to server queries in [`collect_shared_rooms`] when a room's
 /// local member store is unsynced or stale:
-/// - Rooms with at most `SHARED_ROOM_MAX_MEMBERS` members trigger `room.get_member` (`/members`)
-///   at most once per unsynced room so future popups hit the SDK cache with zero network calls.
-/// - Larger unsynced rooms and stale-synced rooms query only `m.room.member/{target}` via
-///   `GET /state/...` to avoid multi-megabyte payloads and Megolm key rotation.
-/// - At most `SHARED_ROOM_MAX_SYNCS` rooms are queried per popup, prioritized DMs-first then
-///   smallest member count first, up to `SHARED_ROOM_CONCURRENCY` in flight and a shared
-///   `SHARED_ROOM_SYNC_TIMEOUT` deadline; errored/timed-out rooms enter `SHARED_ROOM_COOLDOWN`.
+/// - Rooms with a known member count `1..=SHARED_ROOM_MAX_MEMBERS` use `room.get_member`
+///   (`/members`) once so future popups hit the SDK cache with zero network calls.
+/// - Rooms with an unknown member count (`0` joined), larger unsynced rooms
+///   (`> SHARED_ROOM_MAX_MEMBERS`), and stale-synced rooms query only `m.room.member/{target}`
+///   via `GET /state/...` to avoid multi-megabyte payloads and Megolm key rotation.
+/// - Per-`(room, user)` answers (`Member` / `NotMember`) are remembered in [`SharedRoomChecks`]
+///   for `SHARED_ROOM_CHECK_TTL` (capped at `SHARED_ROOM_CHECK_CAP`) so successive popups
+///   advance past already-checked rooms, and invalidated by sync member events, limited syncs,
+///   room leaves, or lagged sync broadcasts.
+/// - At most `SHARED_ROOM_MAX_SYNCS` rooms are queried per popup, prioritized DMs-first, then
+///   known smallest member count first, then unknown-count (`0`) rooms last within their tier,
+///   up to `SHARED_ROOM_CONCURRENCY` in flight and a shared `SHARED_ROOM_SYNC_TIMEOUT` deadline;
+///   errored/timed-out rooms enter `SHARED_ROOM_COOLDOWN`.
 const SHARED_ROOM_MAX_MEMBERS: u64 = 250;
 const SHARED_ROOM_MAX_SYNCS: usize = 12;
 const SHARED_ROOM_CONCURRENCY: usize = 4;
 const SHARED_ROOM_SYNC_TIMEOUT: Duration = Duration::from_secs(5);
 const SHARED_ROOM_COOLDOWN: Duration = Duration::from_secs(300);
 const SHARED_ROOM_COOLDOWN_CAP: usize = 512;
+const SHARED_ROOM_CHECK_TTL: Duration = Duration::from_secs(300);
+const SHARED_ROOM_CHECK_CAP: usize = 2048;
 
 /// Verification state of a Matrix user's cross-signing identity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -276,6 +284,13 @@ fn is_member_event<T>(raw: &Raw<T>) -> bool {
     raw.get_field::<String>("type").ok().flatten().as_deref() == Some("m.room.member")
 }
 
+/// Target user ID (`state_key`) of a raw member event, if it is one.
+fn member_state_key<T>(raw: &Raw<T>) -> Option<String> {
+    is_member_event(raw)
+        .then(|| raw.get_field::<String>("state_key").ok().flatten())
+        .flatten()
+}
+
 /// What a member event says of the signed-in user, if it is theirs and says they are in
 /// the room or gone from it.
 fn own_member<T>(own: &str, raw: &Raw<T>) -> Option<OwnMember> {
@@ -353,6 +368,7 @@ fn note_members(
     rooms: &RoomUpdates,
     own: Option<&UserId>,
     own_room_names: &OwnRoomNames,
+    shared_checks: &SharedRoomChecks,
     mut look_again: impl FnMut(&str),
 ) -> bool {
     let mut own_changed = false;
@@ -365,6 +381,20 @@ fn note_members(
         if has_member_event(&update.state, &update.timeline.events) {
             look_again(room_id);
         }
+        if update.timeline.limited {
+            shared_checks.remove_room(room_id);
+        } else {
+            let (SyncState::Before(state_events) | SyncState::After(state_events)) = &update.state;
+            for uid in state_events.iter().filter_map(member_state_key).chain(
+                update
+                    .timeline
+                    .events
+                    .iter()
+                    .filter_map(|event| member_state_key(event.raw())),
+            ) {
+                shared_checks.remove(room_id, &uid);
+            }
+        }
     }
     for (room_id, update) in &rooms.left {
         let room_id = room_id.as_str();
@@ -372,6 +402,7 @@ fn note_members(
         if has_member_event(&update.state, &update.timeline.events) {
             look_again(room_id);
         }
+        shared_checks.remove_room(room_id);
     }
     own_changed
 }
@@ -390,20 +421,28 @@ pub(super) async fn follow_members(
     mut updates: broadcast::Receiver<RoomUpdates>,
     own: Option<OwnedUserId>,
     own_room_names: OwnRoomNames,
+    shared_checks: SharedRoomChecks,
     refresh: Arc<super::manage::Refresh>,
     own_refresh: Arc<watch::Sender<u64>>,
     people_poke: Arc<Notify>,
 ) {
     loop {
         let own_changed = match updates.recv().await {
-            Ok(rooms) => note_members(&rooms, own.as_deref(), &own_room_names, |room_id| {
-                super::manage::bump_refresh(&refresh, room_id);
-            }),
+            Ok(rooms) => note_members(
+                &rooms,
+                own.as_deref(),
+                &own_room_names,
+                &shared_checks,
+                |room_id| {
+                    super::manage::bump_refresh(&refresh, room_id);
+                },
+            ),
             // Responses were missed, and with them perhaps a member event of the user's:
             // what was noted may be out of date. The readers fall back on the SDK's store,
             // and everything that shows the user looks again.
             Err(RecvError::Lagged(_)) => {
                 own_room_names.clear();
+                shared_checks.clear();
                 super::manage::bump_watched(&refresh);
                 true
             }
@@ -413,6 +452,103 @@ pub(super) async fn follow_members(
             own_refresh.send_modify(|n| *n = n.wrapping_add(1));
             people_poke.notify_one();
         }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum MembershipCheck {
+    Member {
+        display_name: Option<String>,
+        avatar: Option<String>,
+    },
+    NotMember,
+}
+
+impl fmt::Debug for MembershipCheck {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Member {
+                display_name,
+                avatar,
+            } => f
+                .debug_struct("Member")
+                .field("has_name", &display_name.is_some())
+                .field("has_avatar", &avatar.is_some())
+                .finish(),
+            Self::NotMember => f.write_str("NotMember"),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct CheckedEntry {
+    status: MembershipCheck,
+    at: Instant,
+}
+
+/// Bounded TTL memory of per-`(room, user)` fallback membership answers.
+#[derive(Clone, Default)]
+pub(super) struct SharedRoomChecks(Arc<Mutex<HashMap<String, HashMap<String, CheckedEntry>>>>);
+
+impl SharedRoomChecks {
+    fn get(&self, room_id: &str, user_id: &str, now: Instant) -> Option<MembershipCheck> {
+        let guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .get(room_id)
+            .and_then(|users| users.get(user_id))
+            .filter(|entry| now.saturating_duration_since(entry.at) < SHARED_ROOM_CHECK_TTL)
+            .map(|entry| entry.status.clone())
+    }
+
+    fn record(&self, room_id: String, user_id: String, status: MembershipCheck, now: Instant) {
+        let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|_, users| {
+            users
+                .retain(|_, entry| now.saturating_duration_since(entry.at) < SHARED_ROOM_CHECK_TTL);
+            !users.is_empty()
+        });
+        let total = guard.values().map(HashMap::len).sum::<usize>();
+        if total >= SHARED_ROOM_CHECK_CAP
+            && !guard
+                .get(&room_id)
+                .is_some_and(|users| users.contains_key(&user_id))
+            && let Some((oldest_rid, oldest_uid)) = guard
+                .iter()
+                .flat_map(|(rid, users)| users.iter().map(move |(uid, entry)| (entry.at, rid, uid)))
+                .min_by_key(|(at, _, _)| *at)
+                .map(|(_, rid, uid)| (rid.clone(), uid.clone()))
+            && let Some(users) = guard.get_mut(&oldest_rid)
+        {
+            users.remove(&oldest_uid);
+            if users.is_empty() {
+                guard.remove(&oldest_rid);
+            }
+        }
+        guard
+            .entry(room_id)
+            .or_default()
+            .insert(user_id, CheckedEntry { status, at: now });
+    }
+
+    fn remove(&self, room_id: &str, user_id: &str) {
+        let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(users) = guard.get_mut(room_id) {
+            users.remove(user_id);
+            if users.is_empty() {
+                guard.remove(room_id);
+            }
+        }
+    }
+
+    fn remove_room(&self, room_id: &str) {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(room_id);
+    }
+
+    fn clear(&self) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 }
 
@@ -461,6 +597,7 @@ pub struct People {
     sync_poke: Arc<Notify>,
     own_room_names: OwnRoomNames,
     shared_cooldown: MemberSyncCooldown,
+    shared_checks: SharedRoomChecks,
     sync_task: rt::JoinHandle<()>,
     tasks: JoinSet<()>,
     /// Rooms left in this session (see [`super::left`]).
@@ -496,6 +633,7 @@ impl People {
             sync_poke,
             own_room_names,
             shared_cooldown: MemberSyncCooldown::default(),
+            shared_checks: SharedRoomChecks::default(),
             sync_task,
             tasks: JoinSet::new(),
             left,
@@ -506,12 +644,17 @@ impl People {
         self.sync_poke.clone()
     }
 
+    pub(super) fn shared_checks(&self) -> SharedRoomChecks {
+        self.shared_checks.clone()
+    }
+
     pub fn fetch_user_profile(&mut self, request: u64, user_id: String, room_id: Option<String>) {
         self.reap();
         let client = self.client.clone();
         let events = self.events.clone();
         let own_room_names = self.own_room_names.clone();
         let shared_cooldown = self.shared_cooldown.clone();
+        let shared_checks = self.shared_checks.clone();
         let left = self.left.clone();
         self.tasks.spawn(async move {
             let result = fetch_user_profile(
@@ -521,6 +664,7 @@ impl People {
                 room_id.as_deref(),
                 &own_room_names,
                 &shared_cooldown,
+                &shared_checks,
             )
             .await
             .map(Box::new);
@@ -646,6 +790,7 @@ async fn fetch_user_profile(
     room_id: Option<&str>,
     own_room_names: &OwnRoomNames,
     cooldown: &MemberSyncCooldown,
+    shared_checks: &SharedRoomChecks,
 ) -> Result<UserProfile, String> {
     let parsed =
         UserId::parse(user_id).map_err(|_| "That is not a valid Matrix user ID.".to_owned())?;
@@ -681,9 +826,20 @@ async fn fetch_user_profile(
         _ => ContextRoomInfo::default(),
     };
 
-    let (mut shared_rooms, mut shared_rooms_incomplete) =
-        collect_shared_rooms(client, left, &parsed, room_id, cooldown).await;
-    shared_rooms_incomplete |= ctx.shared_check_failed;
+    if let (Some(rid), Some(status)) = (room_id, ctx.checked_membership) {
+        cooldown.clear(rid);
+        shared_checks.record(
+            rid.to_owned(),
+            parsed.as_str().to_owned(),
+            status,
+            Instant::now(),
+        );
+    }
+
+    let shared =
+        collect_shared_rooms(client, left, &parsed, room_id, cooldown, shared_checks).await;
+    let mut shared_rooms = shared.rooms;
+    let shared_rooms_incomplete = shared.incomplete | ctx.shared_check_failed;
     if let Some(ctx_shared) = ctx.shared_room
         && !shared_rooms.iter().any(|r| r.room_id == ctx_shared.room_id)
     {
@@ -692,17 +848,27 @@ async fn fetch_user_profile(
     }
 
     // If remote profile lacked name/avatar, fall back to member profile in context room or shared room.
+    if display_name.is_none() {
+        display_name = ctx.name_fallback.or(shared.member_name);
+    }
+    if avatar.is_none() {
+        avatar = ctx.avatar_fallback.or(shared.member_avatar);
+    }
+    if display_name.is_none() || avatar.is_none() {
+        let (fallback_name, fallback_avatar) =
+            find_member_profile(client, left, &parsed, room_id).await;
+        if display_name.is_none() {
+            display_name = fallback_name;
+        }
+        if avatar.is_none() {
+            avatar = fallback_avatar;
+        }
+    }
     if display_name.is_none()
         && let Some(member) = &ctx.member
         && !is_blank(&member.name)
     {
         display_name = Some(member.name.clone());
-    }
-    if avatar.is_none() {
-        avatar = match ctx.avatar_fallback {
-            some @ Some(_) => some,
-            None => find_member_avatar(client, left, &parsed, room_id).await,
-        };
     }
 
     if let Some(err) = &remote_err
@@ -741,12 +907,15 @@ struct ContextRoomInfo {
     admin_count: usize,
     shared_room: Option<UserSharedRoom>,
     shared_check_failed: bool,
+    checked_membership: Option<MembershipCheck>,
+    name_fallback: Option<String>,
     avatar_fallback: Option<String>,
 }
 
 struct ResolvedMember {
     membership: MembershipState,
     display_name: String,
+    raw_display_name: Option<String>,
     avatar_url: Option<String>,
     from_fallback: bool,
 }
@@ -783,15 +952,27 @@ impl fmt::Debug for FallbackCandidate {
 }
 
 enum FallbackCheck {
-    Matched(UserSharedRoom),
+    Matched {
+        room: UserSharedRoom,
+        display_name: Option<String>,
+        avatar: Option<String>,
+    },
     NotMember,
     Failed,
+}
+
+struct SharedRoomsResult {
+    rooms: Vec<UserSharedRoom>,
+    incomplete: bool,
+    member_name: Option<String>,
+    member_avatar: Option<String>,
 }
 
 fn member_from_local(member: &matrix_sdk::room::RoomMember, from_fallback: bool) -> ResolvedMember {
     ResolvedMember {
         membership: member.membership().clone(),
         display_name: member.name().to_owned(),
+        raw_display_name: clean_name(member.display_name()),
         avatar_url: member.avatar_url().and_then(safety::safe_mxc),
         from_fallback,
     }
@@ -820,12 +1001,15 @@ async fn fetch_single_member_state(
     else {
         return SingleMemberFetch::Failed;
     };
-    let display_name =
-        clean_name(content.displayname.as_deref()).unwrap_or_else(|| target.localpart().to_owned());
+    let raw_display_name = clean_name(content.displayname.as_deref());
+    let display_name = raw_display_name
+        .clone()
+        .unwrap_or_else(|| target.localpart().to_owned());
     let avatar_url = content.avatar_url.as_deref().and_then(safety::safe_mxc);
     SingleMemberFetch::Found(ResolvedMember {
         membership: content.membership,
         display_name,
+        raw_display_name,
         avatar_url,
         from_fallback: true,
     })
@@ -843,10 +1027,9 @@ async fn resolve_context_member(
         return (None, false);
     }
     if !room.are_members_synced() {
-        let count = room
-            .joined_members_count()
-            .saturating_add(room.invited_members_count());
-        if count <= SHARED_ROOM_MAX_MEMBERS {
+        let joined = room.joined_members_count();
+        let count = joined.saturating_add(room.invited_members_count());
+        if joined > 0 && count <= SHARED_ROOM_MAX_MEMBERS {
             return match rt::timeout(KEYS_TIMEOUT, room.get_member(target)).await {
                 Ok(Ok(Some(member))) => (Some(member_from_local(&member, false)), false),
                 Ok(Ok(None)) => (None, false),
@@ -855,8 +1038,9 @@ async fn resolve_context_member(
         }
     }
     // Either `are_members_synced()` was already set before `target` joined (for example via an
-    // early `OwnMembers::ensure` sync) or the room exceeds `SHARED_ROOM_MAX_MEMBERS`: fetch only
-    // `m.room.member/{target}` rather than trusting stale cache state or downloading all members.
+    // early `OwnMembers::ensure` sync), the room has an unknown member count (`0` joined), or
+    // the room exceeds `SHARED_ROOM_MAX_MEMBERS`: fetch only `m.room.member/{target}` rather than
+    // trusting stale cache state or downloading all members.
     match fetch_single_member_state(client, room, target).await {
         SingleMemberFetch::Found(member) => (Some(member), false),
         SingleMemberFetch::NotFound => (None, false),
@@ -892,7 +1076,7 @@ fn classify_fallback(
 ) -> Option<FallbackMode> {
     if !members_synced {
         let total = joined_count.saturating_add(invited_count);
-        if total <= SHARED_ROOM_MAX_MEMBERS {
+        if joined_count > 0 && total <= SHARED_ROOM_MAX_MEMBERS {
             Some(FallbackMode::SyncMembers)
         } else {
             Some(FallbackMode::SingleStateEvent)
@@ -912,10 +1096,11 @@ fn select_fallback_candidates(
 ) -> (Vec<FallbackCandidate>, bool) {
     let total = candidates.len();
     candidates.retain(|c| !cooldown.is_cooling_down(&c.room_id, now));
+    let rank = |count: u64| (count == 0, count);
     candidates.sort_by(|a, b| {
         b.direct
             .cmp(&a.direct)
-            .then_with(|| a.members_count.cmp(&b.members_count))
+            .then_with(|| rank(a.members_count).cmp(&rank(b.members_count)))
             .then_with(|| a.room_id.cmp(&b.room_id))
     });
     candidates.truncate(SHARED_ROOM_MAX_SYNCS);
@@ -947,17 +1132,20 @@ async fn context_room_info(
             ..ContextRoomInfo::default()
         };
     }
+    let can_remember = state == RoomState::Joined && !room.is_space();
     let (resolved, failed) = resolve_context_member(client, &room, target).await;
     let Some(resolved) = resolved else {
         return ContextRoomInfo {
             room_name: Some(rname),
-            shared_check_failed: failed && state == RoomState::Joined && !room.is_space(),
+            shared_check_failed: failed && can_remember,
+            checked_membership: (can_remember && !failed).then_some(MembershipCheck::NotMember),
             ..ContextRoomInfo::default()
         };
     };
     let Some(status) = member_status(resolved.membership.clone()) else {
         return ContextRoomInfo {
             room_name: Some(rname),
+            checked_membership: can_remember.then_some(MembershipCheck::NotMember),
             ..ContextRoomInfo::default()
         };
     };
@@ -989,19 +1177,32 @@ async fn context_room_info(
     {
         admin_count = admin_count.saturating_add(1);
     }
+    let mut name_fallback = resolved.raw_display_name;
     if target == own
         && let Some(cached) = own_room_names.get(room_id)
     {
-        info.name = cached.unwrap_or_else(|| own.localpart().to_owned());
+        info.name = cached.clone().unwrap_or_else(|| own.localpart().to_owned());
+        name_fallback = cached;
     }
-    let shared_room = if matches!(
+    let is_member = matches!(
         resolved.membership,
         MembershipState::Join | MembershipState::Invite
-    ) {
+    );
+    let shared_room = if is_member {
         Some(build_shared_room(&room, state).await)
     } else {
         None
     };
+    let checked_membership = can_remember.then(|| {
+        if is_member {
+            MembershipCheck::Member {
+                display_name: name_fallback.clone(),
+                avatar: resolved.avatar_url.clone(),
+            }
+        } else {
+            MembershipCheck::NotMember
+        }
+    });
     ContextRoomInfo {
         member: Some(info),
         room_name: Some(rname),
@@ -1010,6 +1211,8 @@ async fn context_room_info(
         admin_count,
         shared_room,
         shared_check_failed: false,
+        checked_membership,
+        name_fallback,
         avatar_fallback: resolved.avatar_url,
     }
 }
@@ -1023,31 +1226,43 @@ async fn fallback_check_room(
     let matched = match mode {
         FallbackMode::SyncMembers => {
             match rt::timeout(KEYS_TIMEOUT, room.get_member(target)).await {
-                Ok(Ok(Some(member))) => matches!(
-                    *member.membership(),
-                    MembershipState::Join | MembershipState::Invite
-                ),
-                Ok(Ok(None)) => false,
+                Ok(Ok(Some(member)))
+                    if matches!(
+                        *member.membership(),
+                        MembershipState::Join | MembershipState::Invite
+                    ) =>
+                {
+                    Some((
+                        clean_name(member.display_name()),
+                        member.avatar_url().and_then(safety::safe_mxc),
+                    ))
+                }
+                Ok(Ok(_)) => None,
                 Ok(Err(_)) | Err(_) => return FallbackCheck::Failed,
             }
         }
         FallbackMode::SingleStateEvent => {
             match fetch_single_member_state(client, room, target).await {
-                SingleMemberFetch::Found(m) => {
-                    matches!(
+                SingleMemberFetch::Found(m)
+                    if matches!(
                         m.membership,
                         MembershipState::Join | MembershipState::Invite
-                    )
+                    ) =>
+                {
+                    Some((m.raw_display_name, m.avatar_url))
                 }
-                SingleMemberFetch::NotFound => false,
+                SingleMemberFetch::Found(_) | SingleMemberFetch::NotFound => None,
                 SingleMemberFetch::Failed => return FallbackCheck::Failed,
             }
         }
     };
-    if matched {
-        FallbackCheck::Matched(build_shared_room(room, RoomState::Joined).await)
-    } else {
-        FallbackCheck::NotMember
+    match matched {
+        Some((display_name, avatar)) => FallbackCheck::Matched {
+            room: build_shared_room(room, RoomState::Joined).await,
+            display_name,
+            avatar,
+        },
+        None => FallbackCheck::NotMember,
     }
 }
 
@@ -1058,29 +1273,38 @@ async fn fallback_check_room(
 /// session may still have `are_members_synced() == false`, or `are_members_synced() == true`
 /// with a stale cached count if an early `OwnMembers` sync ran before `target` joined:
 /// 1. Pass 1 reads only the local SDK member store (zero HTTP requests).
-/// 2. Pass 2 considers joined non-space rooms not resolved in Pass 1 (skipping any room already
-///    checked via `context_room_info` or inside [`SHARED_ROOM_COOLDOWN`]). Candidates are ordered
-///    DMs-first then smallest member count first, truncated to [`SHARED_ROOM_MAX_SYNCS`], and
-///    queried with at most [`SHARED_ROOM_CONCURRENCY`] in flight under a shared
-///    [`SHARED_ROOM_SYNC_TIMEOUT`] deadline:
-///    - Unsynced rooms with at most [`SHARED_ROOM_MAX_MEMBERS`] members call `room.get_member`,
-///      filling the SDK store once so subsequent popups hit Pass 1 with no network calls.
-///    - Larger unsynced rooms and stale-synced rooms (`stored_joined < joined_members_count()`)
-///      query only `m.room.member/{target}` so huge `/members` responses and full-member Megolm
-///      key rotations are avoided.
+/// 2. Pass 2 checks [`SharedRoomChecks`] for remembered per-`(room, user)` answers from
+///    recent popups, then considers remaining joined non-space rooms not resolved in Pass 1
+///    (skipping any room already checked via `context_room_info` or inside
+///    [`SHARED_ROOM_COOLDOWN`]). Candidates are ordered DMs-first, then known smallest member
+///    count first, then unknown-count (`0`) rooms last within their tier, truncated to
+///    [`SHARED_ROOM_MAX_SYNCS`], and queried with at most [`SHARED_ROOM_CONCURRENCY`] in flight
+///    under a shared [`SHARED_ROOM_SYNC_TIMEOUT`] deadline:
+///    - Unsynced rooms with `1..=SHARED_ROOM_MAX_MEMBERS` joined/invited members call
+///      `room.get_member`, filling the SDK store once so subsequent popups hit Pass 1 with no
+///      network calls.
+///    - Rooms with an unknown member count (`0` joined), larger unsynced rooms, and
+///      stale-synced rooms (`stored_joined < joined_members_count()`) query only
+///      `m.room.member/{target}` so huge `/members` responses and full-member Megolm key
+///      rotations are avoided.
 ///
-/// Rooms whose fallback errors or misses the deadline enter [`SHARED_ROOM_COOLDOWN`].
-/// Also returns `true` when fallback checks left candidates unqueried or failed/timed out.
+/// Completed outcomes are recorded in [`SharedRoomChecks`] for [`SHARED_ROOM_CHECK_TTL`];
+/// rooms whose fallback errors or misses the deadline enter [`SHARED_ROOM_COOLDOWN`].
+/// Sets `incomplete = true` when fallback checks left candidates unqueried or failed/timed out.
 async fn collect_shared_rooms(
     client: &Client,
     left: &LeftRooms,
     target: &UserId,
     skip_room_id: Option<&str>,
     cooldown: &MemberSyncCooldown,
-) -> (Vec<UserSharedRoom>, bool) {
+    checks: &SharedRoomChecks,
+) -> SharedRoomsResult {
     let mut rooms_out = Vec::new();
     let mut raw_candidates = Vec::new();
     let mut candidate_rooms: HashMap<String, Room> = HashMap::new();
+    let mut member_name: Option<String> = None;
+    let mut member_avatar: Option<String> = None;
+    let now = Instant::now();
 
     for room in client.rooms() {
         let state = room.state();
@@ -1094,6 +1318,12 @@ async fn collect_shared_rooms(
                 *member.membership(),
                 MembershipState::Join | MembershipState::Invite
             ) {
+                if member_name.is_none() {
+                    member_name = clean_name(member.display_name());
+                }
+                if member_avatar.is_none() {
+                    member_avatar = member.avatar_url().and_then(safety::safe_mxc);
+                }
                 rooms_out.push(build_shared_room(&room, state).await);
             }
             continue;
@@ -1104,6 +1334,25 @@ async fn collect_shared_rooms(
             || room.is_space()
             || skip_room_id.is_some_and(|skip| skip == rid)
         {
+            continue;
+        }
+
+        if let Some(cached) = checks.get(&rid, target.as_str(), now) {
+            match cached {
+                MembershipCheck::Member {
+                    display_name,
+                    avatar,
+                } => {
+                    if member_name.is_none() {
+                        member_name = display_name;
+                    }
+                    if member_avatar.is_none() {
+                        member_avatar = avatar;
+                    }
+                    rooms_out.push(build_shared_room(&room, state).await);
+                }
+                MembershipCheck::NotMember => {}
+            }
             continue;
         }
 
@@ -1125,20 +1374,24 @@ async fn collect_shared_rooms(
         };
 
         let direct = room.is_direct().await.unwrap_or(false);
+        let members_count = if joined_count == 0 {
+            0
+        } else {
+            joined_count.saturating_add(invited_count)
+        };
         raw_candidates.push(FallbackCandidate {
             room_id: rid.clone(),
             direct,
-            members_count: joined_count.saturating_add(invited_count),
+            members_count,
             mode,
         });
         candidate_rooms.insert(rid, room);
     }
 
-    let (chosen, mut incomplete) =
-        select_fallback_candidates(raw_candidates, cooldown, Instant::now());
+    let (chosen, mut incomplete) = select_fallback_candidates(raw_candidates, cooldown, now);
     if !chosen.is_empty() {
         let chosen_ids: Vec<String> = chosen.iter().map(|c| c.room_id.clone()).collect();
-        let mut completed: HashMap<String, bool> = HashMap::new();
+        let mut outcomes: HashMap<String, MembershipCheck> = HashMap::new();
         let mut stream = futures::stream::iter(chosen.into_iter().filter_map(|cand| {
             let room = candidate_rooms.get(&cand.room_id)?.clone();
             let client = client.clone();
@@ -1152,25 +1405,42 @@ async fn collect_shared_rooms(
         let deadline = Instant::now() + SHARED_ROOM_SYNC_TIMEOUT;
         while let Ok(Some((rid, outcome))) = rt::timeout_at(deadline, stream.next()).await {
             match outcome {
-                FallbackCheck::Matched(shared) => {
-                    completed.insert(rid, true);
+                FallbackCheck::Matched {
+                    room: shared,
+                    display_name,
+                    avatar,
+                } => {
+                    outcomes.insert(
+                        rid,
+                        MembershipCheck::Member {
+                            display_name: display_name.clone(),
+                            avatar: avatar.clone(),
+                        },
+                    );
+                    if member_name.is_none() {
+                        member_name = display_name;
+                    }
+                    if member_avatar.is_none() {
+                        member_avatar = avatar;
+                    }
                     rooms_out.push(shared);
                 }
                 FallbackCheck::NotMember => {
-                    completed.insert(rid, true);
+                    outcomes.insert(rid, MembershipCheck::NotMember);
                 }
-                FallbackCheck::Failed => {
-                    completed.insert(rid, false);
-                }
+                FallbackCheck::Failed => {}
             }
         }
         drop(stream);
 
         let done_at = Instant::now();
         for rid in chosen_ids {
-            match completed.get(&rid).copied() {
-                Some(true) => cooldown.clear(&rid),
-                Some(false) | None => {
+            match outcomes.remove(&rid) {
+                Some(status) => {
+                    cooldown.clear(&rid);
+                    checks.record(rid, target.as_str().to_owned(), status, done_at);
+                }
+                None => {
                     incomplete = true;
                     cooldown.record_failure(rid, done_at);
                 }
@@ -1179,38 +1449,69 @@ async fn collect_shared_rooms(
     }
 
     sort_shared_rooms(&mut rooms_out);
-    (rooms_out, incomplete)
+    SharedRoomsResult {
+        rooms: rooms_out,
+        incomplete,
+        member_name,
+        member_avatar,
+    }
 }
 
-async fn find_member_avatar(
+async fn find_member_profile(
     client: &Client,
     left: &LeftRooms,
     target: &UserId,
     preferred_room: Option<&str>,
-) -> Option<String> {
+) -> (Option<String>, Option<String>) {
+    fn consider(
+        name: &mut Option<String>,
+        avatar: &mut Option<String>,
+        member: &matrix_sdk::room::RoomMember,
+    ) -> bool {
+        if name.is_none() {
+            *name = clean_name(member.display_name());
+        }
+        if avatar.is_none() {
+            *avatar = member.avatar_url().and_then(safety::safe_mxc);
+        }
+        name.is_some() && avatar.is_some()
+    }
+
+    let mut name: Option<String> = None;
+    let mut avatar: Option<String> = None;
     // Rooms left here can look joined while they are not (see `super::left`); what
     // is known of them is stale.
     if let Some(rid) = preferred_room
         && let Ok(room) = resolve_room(client, rid)
         && !left.gone(&room)
         && let Ok(Some(member)) = room.get_member_no_sync(target).await
-        && let Some(uri) = member.avatar_url()
-        && let Some(safe) = safety::safe_mxc(uri)
+        && consider(&mut name, &mut avatar, &member)
     {
-        return Some(safe);
+        return (name, avatar);
     }
     for room in client.rooms() {
         if !matches!(room.state(), RoomState::Joined | RoomState::Invited) || left.gone(&room) {
             continue;
         }
         if let Ok(Some(member)) = room.get_member_no_sync(target).await
-            && let Some(uri) = member.avatar_url()
-            && let Some(safe) = safety::safe_mxc(uri)
+            && consider(&mut name, &mut avatar, &member)
         {
-            return Some(safe);
+            return (name, avatar);
         }
     }
-    None
+    (name, avatar)
+}
+
+#[cfg(test)]
+async fn find_member_avatar(
+    client: &Client,
+    left: &LeftRooms,
+    target: &UserId,
+    preferred_room: Option<&str>,
+) -> Option<String> {
+    find_member_profile(client, left, target, preferred_room)
+        .await
+        .1
 }
 
 async fn lookup_verify_status(client: &Client, target: &UserId) -> UserVerifyStatus {
@@ -1435,12 +1736,20 @@ mod tests {
         let bob = <&UserId>::try_from(BOB).unwrap();
         let me = <&UserId>::try_from(ME).unwrap();
         let cooldown = MemberSyncCooldown::default();
+        let checks = SharedRoomChecks::default();
         let names = OwnRoomNames::default();
         let left = LeftRooms::default();
-        let (shared, _) = collect_shared_rooms(&client, &left, bob, None, &cooldown).await;
-        assert_eq!(shared.len(), 1);
-        let avatar = find_member_avatar(&client, &left, bob, None).await;
+        let shared = collect_shared_rooms(&client, &left, bob, None, &cooldown, &checks).await;
+        assert_eq!(shared.rooms.len(), 1);
+        let (name, avatar) = find_member_profile(&client, &left, bob, None).await;
+        assert_eq!(name.as_deref(), Some("bob"));
         assert_eq!(avatar.as_deref(), Some(BOB_PICTURE));
+        assert_eq!(
+            find_member_avatar(&client, &left, bob, None)
+                .await
+                .as_deref(),
+            Some(BOB_PICTURE)
+        );
         let in_room = find_member_avatar(&client, &left, bob, Some(room.as_str())).await;
         assert_eq!(in_room.as_deref(), Some(BOB_PICTURE));
         let own = load_own_profile(&client, &left, &names).await;
@@ -1449,9 +1758,13 @@ mod tests {
         assert!(context.shared_room.is_some());
 
         left.mark(room);
-        let (shared, incomplete) = collect_shared_rooms(&client, &left, bob, None, &cooldown).await;
-        assert!(shared.is_empty());
-        assert!(!incomplete, "nothing left to ask about either");
+        let shared = collect_shared_rooms(&client, &left, bob, None, &cooldown, &checks).await;
+        assert!(shared.rooms.is_empty());
+        assert!(!shared.incomplete, "nothing left to ask about either");
+        assert_eq!(
+            find_member_profile(&client, &left, bob, None).await,
+            (None, None)
+        );
         assert_eq!(find_member_avatar(&client, &left, bob, None).await, None);
         let in_room = find_member_avatar(&client, &left, bob, Some(room.as_str())).await;
         assert_eq!(in_room, None);
@@ -1512,6 +1825,14 @@ mod tests {
         assert!(!user_dbg.contains(secret_avatar));
         assert!(!user_dbg.contains(secret_room));
         assert!(!user_dbg.contains("secret note"));
+
+        let check = MembershipCheck::Member {
+            display_name: Some(secret_name.to_owned()),
+            avatar: Some(secret_avatar.to_owned()),
+        };
+        let check_dbg = format!("{check:?}");
+        assert!(!check_dbg.contains(secret_name));
+        assert!(!check_dbg.contains(secret_avatar));
     }
 
     #[test]
@@ -1778,9 +2099,10 @@ mod tests {
             },
         );
         let alice = <&UserId>::try_from(ALICE).unwrap();
+        let checks = SharedRoomChecks::default();
 
         let mut looks = Vec::new();
-        let changed = note_members(&rooms, Some(alice), &names, |room| {
+        let changed = note_members(&rooms, Some(alice), &names, &checks, |room| {
             looks.push((room.to_owned(), names.get(room)));
         });
         assert!(changed);
@@ -1794,12 +2116,22 @@ mod tests {
 
         // The same response again: still a look for each, but no news of us.
         let mut looks = 0;
-        assert!(!note_members(&rooms, Some(alice), &names, |_| looks += 1));
+        assert!(!note_members(&rooms, Some(alice), &names, &checks, |_| {
+            looks += 1
+        }));
         assert_eq!(looks, 2);
     }
 
     #[test]
     fn classify_fallback_picks_sync_or_state_or_none() {
+        assert_eq!(
+            classify_fallback(false, 0, 0, 0),
+            Some(FallbackMode::SingleStateEvent)
+        );
+        assert_eq!(
+            classify_fallback(false, 0, 0, 5),
+            Some(FallbackMode::SingleStateEvent)
+        );
         assert_eq!(
             classify_fallback(false, 0, 10, 0),
             Some(FallbackMode::SyncMembers)
@@ -1914,6 +2246,52 @@ mod tests {
         let (picked_cooled, incomplete_cooled) = select_fallback_candidates(cooled, &cooldown, now);
         assert_eq!(picked_cooled.len(), 1);
         assert!(incomplete_cooled);
+
+        // Unknown-count (0) rooms sort after known counts within their DM / non-DM tier.
+        let unknown_order = vec![
+            FallbackCandidate {
+                room_id: "!unknown-group:hs".to_owned(),
+                direct: false,
+                members_count: 0,
+                mode: FallbackMode::SingleStateEvent,
+            },
+            FallbackCandidate {
+                room_id: "!large-group:hs".to_owned(),
+                direct: false,
+                members_count: 400,
+                mode: FallbackMode::SingleStateEvent,
+            },
+            FallbackCandidate {
+                room_id: "!small-group:hs".to_owned(),
+                direct: false,
+                members_count: 5,
+                mode: FallbackMode::SyncMembers,
+            },
+            FallbackCandidate {
+                room_id: "!unknown-dm:hs".to_owned(),
+                direct: true,
+                members_count: 0,
+                mode: FallbackMode::SingleStateEvent,
+            },
+            FallbackCandidate {
+                room_id: "!known-dm:hs".to_owned(),
+                direct: true,
+                members_count: 2,
+                mode: FallbackMode::SyncMembers,
+            },
+        ];
+        let (ordered, _) = select_fallback_candidates(unknown_order, &cooldown, now);
+        let ordered_ids: Vec<&str> = ordered.iter().map(|c| c.room_id.as_str()).collect();
+        assert_eq!(
+            ordered_ids,
+            [
+                "!known-dm:hs",
+                "!unknown-dm:hs",
+                "!small-group:hs",
+                "!large-group:hs",
+                "!unknown-group:hs",
+            ]
+        );
     }
 
     #[test]
@@ -1931,6 +2309,439 @@ mod tests {
         let guard = cooldown.0.lock().unwrap();
         assert!(!guard.contains_key("!old:hs"));
         assert_eq!(guard.len(), SHARED_ROOM_COOLDOWN_CAP);
+    }
+
+    #[test]
+    fn shared_room_checks_remembers_expires_caps_and_invalidates() {
+        let base = Instant::now();
+        let checks = SharedRoomChecks::default();
+        let bob_member = MembershipCheck::Member {
+            display_name: Some("Bob".to_owned()),
+            avatar: None,
+        };
+        checks.record(
+            "!r1:hs".to_owned(),
+            "@bob:hs".to_owned(),
+            bob_member.clone(),
+            base,
+        );
+        checks.record(
+            "!r1:hs".to_owned(),
+            "@carol:hs".to_owned(),
+            MembershipCheck::NotMember,
+            base,
+        );
+        checks.record(
+            "!r2:hs".to_owned(),
+            "@bob:hs".to_owned(),
+            MembershipCheck::NotMember,
+            base,
+        );
+
+        assert_eq!(
+            checks.get("!r1:hs", "@bob:hs", base + Duration::from_secs(60)),
+            Some(bob_member.clone())
+        );
+        assert_eq!(
+            checks.get("!r1:hs", "@carol:hs", base + Duration::from_secs(60)),
+            Some(MembershipCheck::NotMember)
+        );
+        assert_eq!(
+            checks.get("!r2:hs", "@bob:hs", base + Duration::from_secs(60)),
+            Some(MembershipCheck::NotMember)
+        );
+        assert_eq!(checks.get("!r2:hs", "@carol:hs", base), None);
+
+        // Expires once SHARED_ROOM_CHECK_TTL has elapsed.
+        assert_eq!(
+            checks.get(
+                "!r1:hs",
+                "@bob:hs",
+                base + SHARED_ROOM_CHECK_TTL - Duration::from_secs(1)
+            ),
+            Some(bob_member)
+        );
+        assert_eq!(
+            checks.get("!r1:hs", "@bob:hs", base + SHARED_ROOM_CHECK_TTL),
+            None
+        );
+
+        // Targeted invalidation removes only the given (room, user).
+        checks.remove("!r1:hs", "@bob:hs");
+        assert_eq!(checks.get("!r1:hs", "@bob:hs", base), None);
+        assert_eq!(
+            checks.get("!r1:hs", "@carol:hs", base),
+            Some(MembershipCheck::NotMember)
+        );
+        assert_eq!(
+            checks.get("!r2:hs", "@bob:hs", base),
+            Some(MembershipCheck::NotMember)
+        );
+
+        checks.remove_room("!r1:hs");
+        assert_eq!(checks.get("!r1:hs", "@carol:hs", base), None);
+        assert_eq!(
+            checks.get("!r2:hs", "@bob:hs", base),
+            Some(MembershipCheck::NotMember)
+        );
+
+        checks.clear();
+        assert_eq!(checks.get("!r2:hs", "@bob:hs", base), None);
+
+        // Cap enforcement: expired entries are pruned first, then oldest entry is evicted.
+        checks.record(
+            "!expired:hs".to_owned(),
+            "@old:hs".to_owned(),
+            MembershipCheck::NotMember,
+            base,
+        );
+        let later = base + SHARED_ROOM_CHECK_TTL + Duration::from_secs(1);
+        for i in 0..(SHARED_ROOM_CHECK_CAP + 5) {
+            checks.record(
+                format!("!r{i}:hs"),
+                "@u:hs".to_owned(),
+                MembershipCheck::NotMember,
+                later + Duration::from_millis(i as u64),
+            );
+        }
+        let newest = later + Duration::from_millis((SHARED_ROOM_CHECK_CAP + 4) as u64);
+        assert_eq!(checks.get("!expired:hs", "@old:hs", newest), None);
+        assert_eq!(checks.get("!r0:hs", "@u:hs", newest), None);
+        assert_eq!(checks.get("!r4:hs", "@u:hs", newest), None);
+        assert_eq!(
+            checks.get("!r5:hs", "@u:hs", newest),
+            Some(MembershipCheck::NotMember)
+        );
+        let guard = checks.0.lock().unwrap();
+        assert!(!guard.contains_key("!expired:hs"));
+        let total: usize = guard.values().map(HashMap::len).sum();
+        assert_eq!(total, SHARED_ROOM_CHECK_CAP);
+    }
+
+    #[test]
+    fn note_members_invalidates_shared_room_checks_on_member_event_limited_sync_and_leave() {
+        let now = Instant::now();
+        let names = OwnRoomNames::default();
+        let checks = SharedRoomChecks::default();
+        let member_status = || MembershipCheck::Member {
+            display_name: None,
+            avatar: None,
+        };
+        checks.record(
+            "!r1:hs".to_owned(),
+            "@bob:hs".to_owned(),
+            member_status(),
+            now,
+        );
+        checks.record(
+            "!r1:hs".to_owned(),
+            "@carol:hs".to_owned(),
+            MembershipCheck::NotMember,
+            now,
+        );
+        checks.record(
+            "!r2:hs".to_owned(),
+            "@bob:hs".to_owned(),
+            member_status(),
+            now,
+        );
+        checks.record(
+            "!r2:hs".to_owned(),
+            "@carol:hs".to_owned(),
+            MembershipCheck::NotMember,
+            now,
+        );
+        checks.record(
+            "!left:hs".to_owned(),
+            "@bob:hs".to_owned(),
+            member_status(),
+            now,
+        );
+        checks.record(
+            "!left:hs".to_owned(),
+            "@carol:hs".to_owned(),
+            MembershipCheck::NotMember,
+            now,
+        );
+
+        let message = serde_json::json!({
+            "type": "m.room.message",
+            "event_id": "$msg",
+            "sender": "@carol:hs",
+            "origin_server_ts": 1000,
+            "content": { "msgtype": "m.text", "body": "hello" },
+        });
+        let mut rooms = RoomUpdates::default();
+        rooms.joined.insert(
+            "!r1:hs".try_into().unwrap(),
+            matrix_sdk::sync::JoinedRoomUpdate {
+                state: SyncState::After(vec![]),
+                timeline: matrix_sdk::sync::Timeline {
+                    events: vec![
+                        in_timeline(&member("@bob:hs", "$m1", Some("Bob"))),
+                        in_timeline(&message),
+                    ],
+                    limited: false,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        rooms.joined.insert(
+            "!r2:hs".try_into().unwrap(),
+            matrix_sdk::sync::JoinedRoomUpdate {
+                state: SyncState::After(vec![]),
+                timeline: matrix_sdk::sync::Timeline {
+                    events: vec![in_timeline(&message)],
+                    limited: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        rooms
+            .left
+            .insert("!left:hs".try_into().unwrap(), Default::default());
+
+        let alice = <&UserId>::try_from(ALICE).unwrap();
+        note_members(&rooms, Some(alice), &names, &checks, |_| {});
+
+        assert_eq!(checks.get("!r1:hs", "@bob:hs", now), None);
+        assert_eq!(
+            checks.get("!r1:hs", "@carol:hs", now),
+            Some(MembershipCheck::NotMember)
+        );
+        assert_eq!(checks.get("!r2:hs", "@bob:hs", now), None);
+        assert_eq!(checks.get("!r2:hs", "@carol:hs", now), None);
+        assert_eq!(checks.get("!left:hs", "@bob:hs", now), None);
+        assert_eq!(checks.get("!left:hs", "@carol:hs", now), None);
+
+        // Unrelated message alone preserves cached entries.
+        let mut quiet = RoomUpdates::default();
+        quiet.joined.insert(
+            "!r1:hs".try_into().unwrap(),
+            matrix_sdk::sync::JoinedRoomUpdate {
+                state: SyncState::After(vec![]),
+                timeline: matrix_sdk::sync::Timeline {
+                    events: vec![in_timeline(&message)],
+                    limited: false,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        note_members(&quiet, Some(alice), &names, &checks, |_| {});
+        assert_eq!(
+            checks.get("!r1:hs", "@carol:hs", now),
+            Some(MembershipCheck::NotMember)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn collect_shared_rooms_advances_across_popups_and_uses_single_state_for_unknown_counts()
+    {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use crate::matrix::spaces::fake;
+
+        let bob_joined_r00 = Arc::new(AtomicBool::new(false));
+        let mut joined_rooms = serde_json::Map::new();
+        for i in 0..15 {
+            joined_rooms.insert(format!("!r{i:02}:localhost"), fake::joined(false, vec![]));
+        }
+        let flag = bob_joined_r00.clone();
+        let server = fake::Server::answering(
+            serde_json::json!({ "join": joined_rooms }),
+            Box::new(move |req| {
+                if req.method != "GET" || !req.path.contains("/state/m.room.member/") {
+                    return None;
+                }
+                if req.path
+                    == "/_matrix/client/v3/rooms/!r14:localhost/state/m.room.member/@bob:localhost"
+                {
+                    Some(fake::Reply::Json(
+                        r#"{"membership":"join","displayname":"Bob From State"}"#.to_owned(),
+                    ))
+                } else if req.path
+                    == "/_matrix/client/v3/rooms/!r00:localhost/state/m.room.member/@bob:localhost"
+                    && flag.load(Ordering::SeqCst)
+                {
+                    Some(fake::Reply::Json(
+                        r#"{"membership":"join","displayname":"Bob Joined R00"}"#.to_owned(),
+                    ))
+                } else {
+                    Some(fake::Reply::Status(
+                        404,
+                        r#"{"errcode":"M_NOT_FOUND","error":"not found"}"#.to_owned(),
+                    ))
+                }
+            }),
+        )
+        .await;
+        let client = fake::client(&server).await;
+        let left = LeftRooms::default();
+        let cooldown = MemberSyncCooldown::default();
+        let checks = SharedRoomChecks::default();
+        let names = OwnRoomNames::default();
+        let bob = <&UserId>::try_from("@bob:localhost").unwrap();
+        let alice = <&UserId>::try_from(fake::ME).unwrap();
+
+        let state_requests = || {
+            server
+                .requests()
+                .into_iter()
+                .filter(|r| r.method == "GET" && r.path.contains("/state/m.room.member/"))
+                .count()
+        };
+        let members_requests = || {
+            server
+                .requests()
+                .into_iter()
+                .filter(|r| r.method == "GET" && r.path.ends_with("/members"))
+                .count()
+        };
+
+        // Popup 1: first 12 rooms queried via single-state event, zero /members requests.
+        let p1 = collect_shared_rooms(&client, &left, bob, None, &cooldown, &checks).await;
+        assert!(p1.rooms.is_empty());
+        assert!(p1.incomplete);
+        assert_eq!(state_requests(), SHARED_ROOM_MAX_SYNCS);
+        assert_eq!(members_requests(), 0);
+
+        // Popup 2: advances past cached rooms to query the remaining 3, finding !r14:localhost.
+        let p2 = collect_shared_rooms(&client, &left, bob, None, &cooldown, &checks).await;
+        assert_eq!(
+            p2.rooms
+                .iter()
+                .map(|r| r.room_id.as_str())
+                .collect::<Vec<_>>(),
+            ["!r14:localhost"]
+        );
+        assert!(!p2.incomplete);
+        assert_eq!(p2.member_name.as_deref(), Some("Bob From State"));
+        assert_eq!(state_requests(), 15);
+        assert_eq!(members_requests(), 0);
+
+        // Popup 3: all 15 rooms hit SharedRoomChecks with zero additional HTTP requests.
+        let p3 = collect_shared_rooms(&client, &left, bob, None, &cooldown, &checks).await;
+        assert_eq!(
+            p3.rooms
+                .iter()
+                .map(|r| r.room_id.as_str())
+                .collect::<Vec<_>>(),
+            ["!r14:localhost"]
+        );
+        assert!(!p3.incomplete);
+        assert_eq!(state_requests(), 15);
+        assert_eq!(members_requests(), 0);
+
+        // Bob joins !r00:localhost -> sync member event invalidates only (!r00:localhost, @bob:localhost).
+        bob_joined_r00.store(true, Ordering::SeqCst);
+        let mut updates = RoomUpdates::default();
+        updates.joined.insert(
+            "!r00:localhost".try_into().unwrap(),
+            matrix_sdk::sync::JoinedRoomUpdate {
+                state: SyncState::After(vec![]),
+                timeline: matrix_sdk::sync::Timeline {
+                    events: vec![in_timeline(&member(
+                        bob.as_str(),
+                        "$join-r00",
+                        Some("Bob Joined R00"),
+                    ))],
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        note_members(&updates, Some(alice), &names, &checks, |_| {});
+
+        // Popup 4: re-queries only !r00:localhost (1 request) and returns both shared rooms.
+        let p4 = collect_shared_rooms(&client, &left, bob, None, &cooldown, &checks).await;
+        let mut ids: Vec<&str> = p4.rooms.iter().map(|r| r.room_id.as_str()).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, ["!r00:localhost", "!r14:localhost"]);
+        assert!(!p4.incomplete);
+        assert_eq!(state_requests(), 16);
+        assert_eq!(members_requests(), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn fetch_user_profile_uses_shared_room_member_name_when_remote_profile_is_empty() {
+        use crate::matrix::spaces::fake;
+
+        let server = fake::Server::answering(
+            serde_json::json!({ "join": {
+                "!shared:localhost": fake::joined(false, vec![]),
+            } }),
+            Box::new(|req| {
+                if req.method == "GET" && req.path == "/_matrix/client/v3/profile/@bob:localhost" {
+                    Some(fake::Reply::Json("{}".to_owned()))
+                } else if req.method == "GET"
+                    && req.path
+                        == "/_matrix/client/v3/rooms/!shared:localhost/state/m.room.member/@bob:localhost"
+                {
+                    Some(fake::Reply::Json(
+                        r#"{"membership":"join","displayname":"Bob Shared"}"#.to_owned(),
+                    ))
+                } else {
+                    None
+                }
+            }),
+        )
+        .await;
+        let client = fake::client(&server).await;
+        let left = LeftRooms::default();
+        let names = OwnRoomNames::default();
+        let cooldown = MemberSyncCooldown::default();
+        let checks = SharedRoomChecks::default();
+
+        let profile = fetch_user_profile(
+            &client,
+            &left,
+            "@bob:localhost",
+            None,
+            &names,
+            &cooldown,
+            &checks,
+        )
+        .await
+        .unwrap();
+        assert_eq!(profile.display_name.as_deref(), Some("Bob Shared"));
+        assert!(
+            profile
+                .shared_rooms
+                .iter()
+                .any(|r| r.room_id == "!shared:localhost")
+        );
+        let state_requests = || {
+            server
+                .requests()
+                .into_iter()
+                .filter(|r| r.method == "GET" && r.path.contains("/state/m.room.member/"))
+                .count()
+        };
+        assert_eq!(state_requests(), 1);
+
+        // Popup 2 hits SharedRoomChecks and still preserves the remembered display name.
+        let profile2 = fetch_user_profile(
+            &client,
+            &left,
+            "@bob:localhost",
+            None,
+            &names,
+            &cooldown,
+            &checks,
+        )
+        .await
+        .unwrap();
+        assert_eq!(profile2.display_name.as_deref(), Some("Bob Shared"));
+        assert!(
+            profile2
+                .shared_rooms
+                .iter()
+                .any(|r| r.room_id == "!shared:localhost")
+        );
+        assert_eq!(state_requests(), 1);
     }
 
     /// Your avatar from bytes in memory (the browser's, web phase 2 step 8): bytes
@@ -2590,8 +3401,9 @@ mod tests {
             })
             .await;
             // Each look-up checks at most SHARED_ROOM_MAX_SYNCS rooms whose members are not
-            // loaded and says when it stopped short; the rooms it checked keep their member
-            // lists, so asking again goes further. The test accounts collect joined rooms over
+            // loaded and says when it stopped short; small rooms keep their member lists, and
+            // fallback membership answers are remembered in SharedRoomChecks, so asking again
+            // advances past already-checked rooms. The test accounts collect joined rooms over
             // runs, so a second or third ask can be needed.
             let mut seen = Vec::new();
             let mut found = false;

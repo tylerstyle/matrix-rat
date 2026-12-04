@@ -2532,6 +2532,7 @@ impl Worker {
             room_updates,
             client.user_id().map(ToOwned::to_owned),
             own_room_names,
+            people_mgr.shared_checks(),
             manager.refresh_signal(),
             own_refresh.clone(),
             people_mgr.sync_poke(),
