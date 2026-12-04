@@ -50,7 +50,9 @@ const UPLOAD_TIMEOUT: Duration = Duration::from_secs(60);
 /// - Per-`(room, user)` answers (`Member` / `NotMember`) are remembered in [`SharedRoomChecks`]
 ///   for `SHARED_ROOM_CHECK_TTL` (capped at `SHARED_ROOM_CHECK_CAP`) so successive popups
 ///   advance past already-checked rooms, and invalidated by sync member events, limited syncs,
-///   room leaves, or lagged sync broadcasts.
+///   room leaves, or lagged sync broadcasts. Invalidation timestamps are kept for
+///   `SHARED_ROOM_INVALIDATION_TTL` (capped at `SHARED_ROOM_INVALIDATION_CAP`) so an in-flight
+///   answer asked before an invalidation is refused instead of overwriting it.
 /// - At most `SHARED_ROOM_MAX_SYNCS` rooms are queried per popup, prioritized DMs-first, then
 ///   known smallest member count first, then unknown-count (`0`) rooms last within their tier,
 ///   up to `SHARED_ROOM_CONCURRENCY` in flight and a shared `SHARED_ROOM_SYNC_TIMEOUT` deadline;
@@ -63,6 +65,10 @@ const SHARED_ROOM_COOLDOWN: Duration = Duration::from_secs(300);
 const SHARED_ROOM_COOLDOWN_CAP: usize = 512;
 const SHARED_ROOM_CHECK_TTL: Duration = Duration::from_secs(300);
 const SHARED_ROOM_CHECK_CAP: usize = 2048;
+/// Longer than any single check (`KEYS_TIMEOUT` / `SHARED_ROOM_SYNC_TIMEOUT` = 5 s) can stay in
+/// flight so invalidations arriving during a query are still present when `record` runs.
+const SHARED_ROOM_INVALIDATION_TTL: Duration = Duration::from_secs(60);
+const SHARED_ROOM_INVALIDATION_CAP: usize = 2048;
 
 /// Verification state of a Matrix user's cross-signing identity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -486,69 +492,259 @@ struct CheckedEntry {
     at: Instant,
 }
 
+#[derive(Default)]
+struct SharedRoomChecksState {
+    entries: HashMap<String, HashMap<String, CheckedEntry>>,
+    room_invalidated: HashMap<String, Instant>,
+    user_invalidated: HashMap<String, HashMap<String, Instant>>,
+    /// Latest `clear` timestamp, or the timestamp of the oldest evicted invalidation mark when
+    /// `SHARED_ROOM_INVALIDATION_CAP` is reached (fail-closed for older in-flight answers).
+    cleared_at: Option<Instant>,
+}
+
+impl SharedRoomChecksState {
+    fn is_invalidated_since(&self, room_id: &str, user_id: &str, asked_at: Instant) -> bool {
+        self.cleared_at.is_some_and(|at| at >= asked_at)
+            || self
+                .room_invalidated
+                .get(room_id)
+                .is_some_and(|&at| at >= asked_at)
+            || self
+                .user_invalidated
+                .get(room_id)
+                .and_then(|users| users.get(user_id))
+                .is_some_and(|&at| at >= asked_at)
+    }
+
+    fn prune_invalidations(&mut self, now: Instant) {
+        self.room_invalidated
+            .retain(|_, at| now.saturating_duration_since(*at) < SHARED_ROOM_INVALIDATION_TTL);
+        self.user_invalidated.retain(|_, users| {
+            users.retain(|_, at| now.saturating_duration_since(*at) < SHARED_ROOM_INVALIDATION_TTL);
+            !users.is_empty()
+        });
+    }
+
+    fn invalidation_count(&self) -> usize {
+        self.room_invalidated.len()
+            + self
+                .user_invalidated
+                .values()
+                .map(HashMap::len)
+                .sum::<usize>()
+    }
+
+    fn evict_oldest_invalidation(&mut self) {
+        enum Oldest<'a> {
+            Room(Instant, &'a str),
+            User(Instant, &'a str, &'a str),
+        }
+        impl Oldest<'_> {
+            fn at(&self) -> Instant {
+                match self {
+                    Self::Room(at, _) | Self::User(at, _, _) => *at,
+                }
+            }
+        }
+        let mut oldest: Option<Oldest<'_>> = None;
+        for (rid, &at) in &self.room_invalidated {
+            if oldest.as_ref().is_none_or(|o| at < o.at()) {
+                oldest = Some(Oldest::Room(at, rid.as_str()));
+            }
+        }
+        for (rid, users) in &self.user_invalidated {
+            for (uid, &at) in users {
+                if oldest.as_ref().is_none_or(|o| at < o.at()) {
+                    oldest = Some(Oldest::User(at, rid.as_str(), uid.as_str()));
+                }
+            }
+        }
+        let evicted = match oldest {
+            Some(Oldest::Room(at, rid)) => Some((at, rid.to_owned(), None)),
+            Some(Oldest::User(at, rid, uid)) => Some((at, rid.to_owned(), Some(uid.to_owned()))),
+            None => None,
+        };
+        let Some((evicted_at, rid, uid)) = evicted else {
+            return;
+        };
+        match uid {
+            None => {
+                self.room_invalidated.remove(&rid);
+            }
+            Some(uid) => {
+                if let Some(users) = self.user_invalidated.get_mut(&rid) {
+                    users.remove(&uid);
+                    if users.is_empty() {
+                        self.user_invalidated.remove(&rid);
+                    }
+                }
+            }
+        }
+        self.cleared_at = Some(self.cleared_at.map_or(evicted_at, |c| c.max(evicted_at)));
+    }
+}
+
 /// Bounded TTL memory of per-`(room, user)` fallback membership answers.
+///
+/// [`Self::record`] takes `asked_at` (captured before the server query began) and refuses to
+/// remember an answer if `(room_id, user_id)`, `room_id`, or the whole cache was invalidated at
+/// or after `asked_at`, or if the answer already aged past [`SHARED_ROOM_INVALIDATION_TTL`].
+/// Invalidation marks are pruned after [`SHARED_ROOM_INVALIDATION_TTL`] and capped at
+/// [`SHARED_ROOM_INVALIDATION_CAP`] (evicting the oldest mark raises `cleared_at` to that mark's
+/// timestamp so older in-flight answers fail closed).
 #[derive(Clone, Default)]
-pub(super) struct SharedRoomChecks(Arc<Mutex<HashMap<String, HashMap<String, CheckedEntry>>>>);
+pub(super) struct SharedRoomChecks(Arc<Mutex<SharedRoomChecksState>>);
 
 impl SharedRoomChecks {
     fn get(&self, room_id: &str, user_id: &str, now: Instant) -> Option<MembershipCheck> {
-        let guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        guard
+        let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        state
+            .entries
             .get(room_id)
             .and_then(|users| users.get(user_id))
             .filter(|entry| now.saturating_duration_since(entry.at) < SHARED_ROOM_CHECK_TTL)
             .map(|entry| entry.status.clone())
     }
 
-    fn record(&self, room_id: String, user_id: String, status: MembershipCheck, now: Instant) {
-        let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        guard.retain(|_, users| {
+    /// Records a completed fallback answer only if it was asked after the latest matching
+    /// invalidation (targeted user, whole room, or global clear) and within
+    /// [`SHARED_ROOM_INVALIDATION_TTL`] of `now`.
+    fn record(
+        &self,
+        room_id: String,
+        user_id: String,
+        status: MembershipCheck,
+        asked_at: Instant,
+        now: Instant,
+    ) {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if now.saturating_duration_since(asked_at) >= SHARED_ROOM_INVALIDATION_TTL
+            || state.is_invalidated_since(&room_id, &user_id, asked_at)
+        {
+            return;
+        }
+        if state
+            .entries
+            .get(&room_id)
+            .and_then(|users| users.get(&user_id))
+            .is_some_and(|existing| existing.at > asked_at)
+        {
+            return;
+        }
+        state.prune_invalidations(now);
+        state.entries.retain(|_, users| {
             users
                 .retain(|_, entry| now.saturating_duration_since(entry.at) < SHARED_ROOM_CHECK_TTL);
             !users.is_empty()
         });
-        let total = guard.values().map(HashMap::len).sum::<usize>();
+        let total = state.entries.values().map(HashMap::len).sum::<usize>();
         if total >= SHARED_ROOM_CHECK_CAP
-            && !guard
+            && !state
+                .entries
                 .get(&room_id)
                 .is_some_and(|users| users.contains_key(&user_id))
-            && let Some((oldest_rid, oldest_uid)) = guard
+            && let Some((oldest_rid, oldest_uid)) = state
+                .entries
                 .iter()
                 .flat_map(|(rid, users)| users.iter().map(move |(uid, entry)| (entry.at, rid, uid)))
                 .min_by_key(|(at, _, _)| *at)
                 .map(|(_, rid, uid)| (rid.clone(), uid.clone()))
-            && let Some(users) = guard.get_mut(&oldest_rid)
+            && let Some(users) = state.entries.get_mut(&oldest_rid)
         {
             users.remove(&oldest_uid);
             if users.is_empty() {
-                guard.remove(&oldest_rid);
+                state.entries.remove(&oldest_rid);
             }
         }
-        guard
-            .entry(room_id)
-            .or_default()
-            .insert(user_id, CheckedEntry { status, at: now });
+        state.entries.entry(room_id).or_default().insert(
+            user_id,
+            CheckedEntry {
+                status,
+                at: asked_at,
+            },
+        );
     }
 
     fn remove(&self, room_id: &str, user_id: &str) {
-        let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(users) = guard.get_mut(room_id) {
+        self.remove_at(room_id, user_id, Instant::now());
+    }
+
+    fn remove_at(&self, room_id: &str, user_id: &str, now: Instant) {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(users) = state.entries.get_mut(room_id) {
             users.remove(user_id);
             if users.is_empty() {
-                guard.remove(room_id);
+                state.entries.remove(room_id);
             }
         }
+        state.prune_invalidations(now);
+        if state.cleared_at.is_some_and(|at| at >= now)
+            || state
+                .room_invalidated
+                .get(room_id)
+                .is_some_and(|&at| at >= now)
+        {
+            return;
+        }
+        if let Some(existing) = state
+            .user_invalidated
+            .get_mut(room_id)
+            .and_then(|users| users.get_mut(user_id))
+        {
+            *existing = (*existing).max(now);
+            return;
+        }
+        if state.invalidation_count() >= SHARED_ROOM_INVALIDATION_CAP {
+            state.evict_oldest_invalidation();
+        }
+        state
+            .user_invalidated
+            .entry(room_id.to_owned())
+            .or_default()
+            .insert(user_id.to_owned(), now);
     }
 
     fn remove_room(&self, room_id: &str) {
-        self.0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(room_id);
+        self.remove_room_at(room_id, Instant::now());
+    }
+
+    fn remove_room_at(&self, room_id: &str, now: Instant) {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        state.entries.remove(room_id);
+        state.prune_invalidations(now);
+        if let Some(users) = state.user_invalidated.get_mut(room_id) {
+            users.retain(|_, at| *at > now);
+            if users.is_empty() {
+                state.user_invalidated.remove(room_id);
+            }
+        }
+        if state.cleared_at.is_some_and(|at| at >= now) {
+            return;
+        }
+        if let Some(existing) = state.room_invalidated.get_mut(room_id) {
+            *existing = (*existing).max(now);
+            return;
+        }
+        if state.invalidation_count() >= SHARED_ROOM_INVALIDATION_CAP {
+            state.evict_oldest_invalidation();
+        }
+        state.room_invalidated.insert(room_id.to_owned(), now);
     }
 
     fn clear(&self) {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.clear_at(Instant::now());
+    }
+
+    fn clear_at(&self, now: Instant) {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        state.entries.clear();
+        let floor = state.cleared_at.map_or(now, |c| c.max(now));
+        state.cleared_at = Some(floor);
+        state.room_invalidated.retain(|_, at| *at > floor);
+        state.user_invalidated.retain(|_, users| {
+            users.retain(|_, at| *at > floor);
+            !users.is_empty()
+        });
     }
 }
 
@@ -819,6 +1015,7 @@ async fn fetch_user_profile(
         }
     }
 
+    let ctx_asked_at = Instant::now();
     let ctx = match (room_id, own_user.as_deref()) {
         (Some(rid), Some(own_id)) => {
             context_room_info(client, left, rid, &parsed, own_id, own_room_names).await
@@ -832,6 +1029,7 @@ async fn fetch_user_profile(
             rid.to_owned(),
             parsed.as_str().to_owned(),
             status,
+            ctx_asked_at,
             Instant::now(),
         );
     }
@@ -1438,7 +1636,7 @@ async fn collect_shared_rooms(
             match outcomes.remove(&rid) {
                 Some(status) => {
                     cooldown.clear(&rid);
-                    checks.record(rid, target.as_str().to_owned(), status, done_at);
+                    checks.record(rid, target.as_str().to_owned(), status, now, done_at);
                 }
                 None => {
                     incomplete = true;
@@ -2324,17 +2522,20 @@ mod tests {
             "@bob:hs".to_owned(),
             bob_member.clone(),
             base,
+            base,
         );
         checks.record(
             "!r1:hs".to_owned(),
             "@carol:hs".to_owned(),
             MembershipCheck::NotMember,
             base,
+            base,
         );
         checks.record(
             "!r2:hs".to_owned(),
             "@bob:hs".to_owned(),
             MembershipCheck::NotMember,
+            base,
             base,
         );
 
@@ -2367,7 +2568,7 @@ mod tests {
         );
 
         // Targeted invalidation removes only the given (room, user).
-        checks.remove("!r1:hs", "@bob:hs");
+        checks.remove_at("!r1:hs", "@bob:hs", base);
         assert_eq!(checks.get("!r1:hs", "@bob:hs", base), None);
         assert_eq!(
             checks.get("!r1:hs", "@carol:hs", base),
@@ -2378,44 +2579,246 @@ mod tests {
             Some(MembershipCheck::NotMember)
         );
 
-        checks.remove_room("!r1:hs");
+        checks.remove_room_at("!r1:hs", base);
         assert_eq!(checks.get("!r1:hs", "@carol:hs", base), None);
         assert_eq!(
             checks.get("!r2:hs", "@bob:hs", base),
             Some(MembershipCheck::NotMember)
         );
 
-        checks.clear();
+        checks.clear_at(base);
         assert_eq!(checks.get("!r2:hs", "@bob:hs", base), None);
 
         // Cap enforcement: expired entries are pruned first, then oldest entry is evicted.
-        checks.record(
+        let cap_checks = SharedRoomChecks::default();
+        cap_checks.record(
             "!expired:hs".to_owned(),
             "@old:hs".to_owned(),
             MembershipCheck::NotMember,
             base,
+            base,
         );
         let later = base + SHARED_ROOM_CHECK_TTL + Duration::from_secs(1);
         for i in 0..(SHARED_ROOM_CHECK_CAP + 5) {
-            checks.record(
+            let t = later + Duration::from_millis(i as u64);
+            cap_checks.record(
                 format!("!r{i}:hs"),
                 "@u:hs".to_owned(),
                 MembershipCheck::NotMember,
-                later + Duration::from_millis(i as u64),
+                t,
+                t,
             );
         }
         let newest = later + Duration::from_millis((SHARED_ROOM_CHECK_CAP + 4) as u64);
-        assert_eq!(checks.get("!expired:hs", "@old:hs", newest), None);
-        assert_eq!(checks.get("!r0:hs", "@u:hs", newest), None);
-        assert_eq!(checks.get("!r4:hs", "@u:hs", newest), None);
+        assert_eq!(cap_checks.get("!expired:hs", "@old:hs", newest), None);
+        assert_eq!(cap_checks.get("!r0:hs", "@u:hs", newest), None);
+        assert_eq!(cap_checks.get("!r4:hs", "@u:hs", newest), None);
         assert_eq!(
-            checks.get("!r5:hs", "@u:hs", newest),
+            cap_checks.get("!r5:hs", "@u:hs", newest),
             Some(MembershipCheck::NotMember)
         );
-        let guard = checks.0.lock().unwrap();
-        assert!(!guard.contains_key("!expired:hs"));
-        let total: usize = guard.values().map(HashMap::len).sum();
+        let state = cap_checks.0.lock().unwrap();
+        assert!(!state.entries.contains_key("!expired:hs"));
+        let total: usize = state.entries.values().map(HashMap::len).sum();
         assert_eq!(total, SHARED_ROOM_CHECK_CAP);
+    }
+
+    #[test]
+    fn shared_room_checks_refuses_answers_asked_before_invalidation_and_bounds_marks() {
+        let base = Instant::now();
+        let t1 = base + Duration::from_secs(1);
+        let t2 = base + Duration::from_secs(2);
+        let t3 = base + Duration::from_secs(3);
+
+        // 1. Targeted remove_at: refuses (room, user) asked at or before invalidation;
+        //    other user in same room, other room, and asks strictly after invalidation stand.
+        let checks = SharedRoomChecks::default();
+        checks.remove_at("!r1:hs", "@bob:hs", t2);
+        checks.record(
+            "!r1:hs".to_owned(),
+            "@bob:hs".to_owned(),
+            MembershipCheck::NotMember,
+            t1,
+            t3,
+        );
+        assert_eq!(checks.get("!r1:hs", "@bob:hs", t3), None);
+        checks.record(
+            "!r1:hs".to_owned(),
+            "@bob:hs".to_owned(),
+            MembershipCheck::NotMember,
+            t2,
+            t3,
+        );
+        assert_eq!(checks.get("!r1:hs", "@bob:hs", t3), None);
+        checks.record(
+            "!r1:hs".to_owned(),
+            "@carol:hs".to_owned(),
+            MembershipCheck::NotMember,
+            t1,
+            t3,
+        );
+        assert_eq!(
+            checks.get("!r1:hs", "@carol:hs", t3),
+            Some(MembershipCheck::NotMember)
+        );
+        checks.record(
+            "!r2:hs".to_owned(),
+            "@bob:hs".to_owned(),
+            MembershipCheck::NotMember,
+            t1,
+            t3,
+        );
+        assert_eq!(
+            checks.get("!r2:hs", "@bob:hs", t3),
+            Some(MembershipCheck::NotMember)
+        );
+        checks.record(
+            "!r1:hs".to_owned(),
+            "@bob:hs".to_owned(),
+            MembershipCheck::Member {
+                display_name: Some("Bob".to_owned()),
+                avatar: None,
+            },
+            t3,
+            t3,
+        );
+        assert_eq!(
+            checks.get("!r1:hs", "@bob:hs", t3),
+            Some(MembershipCheck::Member {
+                display_name: Some("Bob".to_owned()),
+                avatar: None,
+            })
+        );
+
+        // 2. remove_room_at: refuses every user in that room asked at or before invalidation;
+        //    other rooms and queries strictly after invalidation stand.
+        let checks = SharedRoomChecks::default();
+        checks.remove_room_at("!r1:hs", t2);
+        checks.record(
+            "!r1:hs".to_owned(),
+            "@bob:hs".to_owned(),
+            MembershipCheck::NotMember,
+            t1,
+            t3,
+        );
+        checks.record(
+            "!r1:hs".to_owned(),
+            "@carol:hs".to_owned(),
+            MembershipCheck::NotMember,
+            t2,
+            t3,
+        );
+        assert_eq!(checks.get("!r1:hs", "@bob:hs", t3), None);
+        assert_eq!(checks.get("!r1:hs", "@carol:hs", t3), None);
+        checks.record(
+            "!r2:hs".to_owned(),
+            "@bob:hs".to_owned(),
+            MembershipCheck::NotMember,
+            t1,
+            t3,
+        );
+        assert_eq!(
+            checks.get("!r2:hs", "@bob:hs", t3),
+            Some(MembershipCheck::NotMember)
+        );
+        checks.record(
+            "!r1:hs".to_owned(),
+            "@bob:hs".to_owned(),
+            MembershipCheck::NotMember,
+            t3,
+            t3,
+        );
+        assert_eq!(
+            checks.get("!r1:hs", "@bob:hs", t3),
+            Some(MembershipCheck::NotMember)
+        );
+
+        // 3. clear_at counts for every room and user; queries strictly after clear_at stand.
+        let checks = SharedRoomChecks::default();
+        checks.clear_at(t2);
+        checks.record(
+            "!any1:hs".to_owned(),
+            "@bob:hs".to_owned(),
+            MembershipCheck::NotMember,
+            t1,
+            t3,
+        );
+        checks.record(
+            "!any2:hs".to_owned(),
+            "@carol:hs".to_owned(),
+            MembershipCheck::NotMember,
+            t2,
+            t3,
+        );
+        assert_eq!(checks.get("!any1:hs", "@bob:hs", t3), None);
+        assert_eq!(checks.get("!any2:hs", "@carol:hs", t3), None);
+        checks.record(
+            "!any1:hs".to_owned(),
+            "@bob:hs".to_owned(),
+            MembershipCheck::NotMember,
+            t3,
+            t3,
+        );
+        assert_eq!(
+            checks.get("!any1:hs", "@bob:hs", t3),
+            Some(MembershipCheck::NotMember)
+        );
+
+        // 4. Answers already older than SHARED_ROOM_INVALIDATION_TTL are refused even without
+        //    a live invalidation mark (guards against pruned marks).
+        let checks = SharedRoomChecks::default();
+        let too_late = base + SHARED_ROOM_INVALIDATION_TTL;
+        checks.record(
+            "!slow:hs".to_owned(),
+            "@bob:hs".to_owned(),
+            MembershipCheck::NotMember,
+            base,
+            too_late,
+        );
+        assert_eq!(checks.get("!slow:hs", "@bob:hs", too_late), None);
+
+        // 5. Invalidation marks prune after SHARED_ROOM_INVALIDATION_TTL and stay bounded by
+        //    SHARED_ROOM_INVALIDATION_CAP; evicted oldest marks raise cleared_at fail-closed.
+        let checks = SharedRoomChecks::default();
+        checks.remove_at("!expired:hs", "@old:hs", base);
+        let later = base + SHARED_ROOM_INVALIDATION_TTL + Duration::from_secs(1);
+        for i in 0..(SHARED_ROOM_INVALIDATION_CAP + 5) {
+            let t = later + Duration::from_millis(i as u64);
+            if i % 2 == 0 {
+                checks.remove_room_at(&format!("!r{i}:hs"), t);
+            } else {
+                checks.remove_at(&format!("!r{i}:hs"), "@u:hs", t);
+            }
+        }
+        let newest = later + Duration::from_millis((SHARED_ROOM_INVALIDATION_CAP + 4) as u64);
+        {
+            let state = checks.0.lock().unwrap();
+            assert!(!state.user_invalidated.contains_key("!expired:hs"));
+            assert_eq!(state.invalidation_count(), SHARED_ROOM_INVALIDATION_CAP);
+            assert_eq!(state.cleared_at, Some(later + Duration::from_millis(4)));
+        }
+        // Evicted mark at later+4ms still blocks older asks fail-closed...
+        checks.record(
+            "!r4:hs".to_owned(),
+            "@u:hs".to_owned(),
+            MembershipCheck::NotMember,
+            later + Duration::from_millis(4),
+            newest,
+        );
+        assert_eq!(checks.get("!r4:hs", "@u:hs", newest), None);
+        // ...while an un-invalidated room asked after later+4ms still stands.
+        let after_evicted = later + Duration::from_millis(5);
+        checks.record(
+            "!fresh:hs".to_owned(),
+            "@u:hs".to_owned(),
+            MembershipCheck::NotMember,
+            after_evicted,
+            newest,
+        );
+        assert_eq!(
+            checks.get("!fresh:hs", "@u:hs", newest),
+            Some(MembershipCheck::NotMember)
+        );
     }
 
     #[test]
@@ -2432,17 +2835,20 @@ mod tests {
             "@bob:hs".to_owned(),
             member_status(),
             now,
+            now,
         );
         checks.record(
             "!r1:hs".to_owned(),
             "@carol:hs".to_owned(),
             MembershipCheck::NotMember,
             now,
+            now,
         );
         checks.record(
             "!r2:hs".to_owned(),
             "@bob:hs".to_owned(),
             member_status(),
+            now,
             now,
         );
         checks.record(
@@ -2450,17 +2856,20 @@ mod tests {
             "@carol:hs".to_owned(),
             MembershipCheck::NotMember,
             now,
+            now,
         );
         checks.record(
             "!left:hs".to_owned(),
             "@bob:hs".to_owned(),
             member_status(),
             now,
+            now,
         );
         checks.record(
             "!left:hs".to_owned(),
             "@carol:hs".to_owned(),
             MembershipCheck::NotMember,
+            now,
             now,
         );
 
