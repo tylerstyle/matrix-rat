@@ -16,10 +16,9 @@ unmaintained = "all"
 ignore = [
     # Unmaintained, not vulnerable, and not ours to replace.
     { id = "RUSTSEC-2025-0141", reason = "bincode 1, used by syntect; declared complete by its authors" },
-    # Declared unmaintained on 2026-11-17. oauth2 (through matrix-sdk) uses it too, so it
-    # stays in the tree whatever we do (matrix-sdk-ui moved to `jiff` with 0.20); our own
-    # use (local time of a message) can move to `jiff`, which the SDK brings now.
-    { id = "RUSTSEC-2026-0543", reason = "chrono, used by oauth2 (through matrix-sdk) and us; no known flaw" },
+    # Declared unmaintained on 2026-11-17. Our own code moved to `jiff` (which matrix-sdk-ui
+    # uses since 0.20); oauth2 (through matrix-sdk) still uses chrono, so it stays in the tree.
+    { id = "RUSTSEC-2026-0543", reason = "chrono, used by oauth2 (through matrix-sdk); no known flaw" },
     # Unmaintained, with no known flaw; a proc-macro, so none of it runs in the browser,
     # only at build time. Reached only through matrix-sdk-indexeddb ->
     # matrix_indexed_db_futures -> wasm_evt_listener, which is not ours to replace.
