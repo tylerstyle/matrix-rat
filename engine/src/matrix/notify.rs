@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use matrix_sdk::deserialized_responses::{RawAnySyncOrStrippedTimelineEvent, TimelineEvent};
+use matrix_sdk::ruma::events::receipt::{ReceiptThread, ReceiptType};
 use matrix_sdk::ruma::events::room::message::MessageType;
 use matrix_sdk::ruma::events::{AnySyncMessageLikeEvent, AnySyncTimelineEvent};
 use matrix_sdk::ruma::push::Action;
@@ -183,6 +184,9 @@ async fn notice(
             if is_ignored_in(ignored, event.sender()) {
                 return NoticeOutcome::Suppressed(room.room_id().to_string());
             }
+            if already_read(room, event.event_id(), thread.as_deref()).await {
+                return NoticeOutcome::Ignore;
+            }
             let sender = super::search::member_name(room, event.sender()).await;
             (sender, describe(&event))
         }
@@ -211,6 +215,102 @@ async fn notice(
         highlight,
         thread,
     })
+}
+
+/// Whether `event_id` appears in `events` (oldest first) at or before any event
+/// carrying one of our stored read receipts (`receipts`).
+///
+/// Walks from newest to oldest so a duplicate re-delivered later in the stream is
+/// judged by its latest position (matching the SDK's `find_and_process_events`).
+/// Never uses clocks (`receipt.ts` vs `origin_server_ts`), because late-arriving
+/// bridged or federated messages can carry an `origin_server_ts` older than a receipt
+/// that was sent before they arrived in the room's stream. Returns `false` whenever
+/// ordering is not known locally.
+fn at_or_before_receipt_in_stream(
+    events: &[TimelineEvent],
+    event_id: &EventId,
+    receipts: &[OwnedEventId],
+) -> bool {
+    let mut seen_receipt = false;
+    for event in events.iter().rev() {
+        let Some(id) = event.event_id() else {
+            continue;
+        };
+        if receipts
+            .iter()
+            .any(|receipt| receipt.as_str() == id.as_str())
+        {
+            seen_receipt = true;
+        }
+        if id == event_id {
+            return seen_receipt;
+        }
+    }
+    false
+}
+
+/// Whether our own stored read receipt in `room` already covers `event_id` (in
+/// `thread`, if it belongs to one).
+///
+/// Store and event-cache reads only (no network). Checks both public (`m.read`) and
+/// private (`m.read.private`) receipts for `Unthreaded` and either `Thread(root)`
+/// (for an event in a thread — the room's `"main"` receipt says nothing about
+/// threads) or `Main` (for a main-timeline event).
+///
+/// An event is treated as already read only when:
+/// - one of those receipts points directly at `event_id`, or
+/// - `event_id` sits at or before one of those receipt events in the room's cached
+///   stream (`RoomEventCache::events`, which the SDK updates from the sync response
+///   before running notification handlers).
+///
+/// When no matching receipt is known locally, or stream ordering between `event_id`
+/// and the receipt cannot be established from the cache, returns `false` so the
+/// message is still announced rather than risking a missed notice.
+async fn already_read(room: &Room, event_id: &EventId, thread: Option<&str>) -> bool {
+    let own = room.own_user_id();
+    let scoped = match thread {
+        Some(root) => OwnedEventId::try_from(root).ok().map(ReceiptThread::Thread),
+        None => Some(ReceiptThread::Main),
+    };
+    let mut receipts = Vec::new();
+    for receipt_thread in [Some(ReceiptThread::Unthreaded), scoped]
+        .into_iter()
+        .flatten()
+    {
+        for kind in [ReceiptType::Read, ReceiptType::ReadPrivate] {
+            match room.load_user_receipt(kind, &receipt_thread, own).await {
+                Ok(Some((seen_at, _receipt))) => {
+                    if seen_at == event_id {
+                        return true;
+                    }
+                    receipts.push(seen_at);
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    tracing::debug!(
+                        why = %crate::logsafe::kind(&err),
+                        "could not load own read receipt for notice"
+                    );
+                }
+            }
+        }
+    }
+    if receipts.is_empty() {
+        return false;
+    }
+    let Some((cache, _handles)) = super::cache::room(room).await else {
+        return false;
+    };
+    match cache.events().await {
+        Ok(events) => at_or_before_receipt_in_stream(&events, event_id, &receipts),
+        Err(err) => {
+            tracing::debug!(
+                why = %crate::logsafe::event_cache(&err),
+                "could not read event cache for notice receipt order"
+            );
+            false
+        }
+    }
 }
 
 /// The thread an event belongs to, read from its `m.thread` relation.
@@ -707,6 +807,480 @@ mod tests {
         left.mark(room_id);
         let outcome = notice(notification(), &room, &client, &ignored, &left).await;
         assert!(matches!(outcome, NoticeOutcome::Ignore));
+    }
+
+    #[test]
+    fn at_or_before_receipt_in_stream_orders_by_stream_not_clock() {
+        use matrix_sdk::ruma::event_id;
+
+        let bob = crate::matrix::left::testing::BOB;
+        let text = |body: &str| serde_json::json!({ "msgtype": "m.text", "body": body });
+        let events = [
+            cached("$e1:localhost", bob, text("one"), true),
+            cached("$e2:localhost", bob, text("two"), true),
+            cached("$e3:localhost", bob, text("three"), true),
+            cached("$e4:localhost", bob, text("four"), true),
+        ];
+        let e1 = event_id!("$e1:localhost");
+        let e2 = event_id!("$e2:localhost");
+        let e3 = event_id!("$e3:localhost");
+        let e4 = event_id!("$e4:localhost");
+        let missing = event_id!("$missing:localhost");
+
+        // At or before `$e2` in stream order: `$e1` and `$e2` are read, `$e3` and `$e4` are not.
+        assert!(at_or_before_receipt_in_stream(
+            &events,
+            e1,
+            &[e2.to_owned()]
+        ));
+        assert!(at_or_before_receipt_in_stream(
+            &events,
+            e2,
+            &[e2.to_owned()]
+        ));
+        assert!(!at_or_before_receipt_in_stream(
+            &events,
+            e3,
+            &[e2.to_owned()]
+        ));
+        assert!(!at_or_before_receipt_in_stream(
+            &events,
+            e4,
+            &[e2.to_owned()]
+        ));
+        // Multiple receipts: the newest in stream order governs (`$e3` covers `$e2`).
+        assert!(at_or_before_receipt_in_stream(
+            &events,
+            e2,
+            &[e1.to_owned(), e3.to_owned()]
+        ));
+        assert!(!at_or_before_receipt_in_stream(
+            &events,
+            e4,
+            &[e1.to_owned(), e3.to_owned()]
+        ));
+        // Unknown receipt or unknown event in cache: never suppresses.
+        assert!(!at_or_before_receipt_in_stream(
+            &events,
+            e1,
+            &[missing.to_owned()]
+        ));
+        assert!(!at_or_before_receipt_in_stream(
+            &events,
+            missing,
+            &[e4.to_owned()]
+        ));
+    }
+
+    fn timeline_message_json(
+        event_id: &str,
+        sent_ms: u64,
+        body: &str,
+        thread_root: Option<&str>,
+    ) -> serde_json::Value {
+        let mut content = serde_json::json!({ "msgtype": "m.text", "body": body });
+        if let Some(root) = thread_root {
+            content["m.relates_to"] = serde_json::json!({
+                "rel_type": "m.thread",
+                "event_id": root,
+            });
+        }
+        serde_json::json!({
+            "type": "m.room.message",
+            "event_id": event_id,
+            "sender": crate::matrix::left::testing::BOB,
+            "origin_server_ts": sent_ms,
+            "content": content,
+        })
+    }
+
+    fn notification_for(message: &serde_json::Value) -> Notification {
+        Notification {
+            actions: vec![Action::Notify],
+            event: RawAnySyncOrStrippedTimelineEvent::Sync(
+                Raw::from_json_string(message.to_string()).unwrap(),
+            ),
+        }
+    }
+
+    async fn fake_room_with_stream(
+        room_id: &str,
+        timeline_events: Vec<serde_json::Value>,
+        receipt_content: Option<serde_json::Value>,
+    ) -> (super::super::spaces::fake::Server, Client, Room) {
+        use super::super::spaces::fake;
+
+        let bob_member = fake::state(
+            "m.room.member",
+            crate::matrix::left::testing::BOB,
+            serde_json::json!({ "membership": "join", "displayname": "Bob" }),
+        );
+        let mut joined = fake::joined(false, vec![bob_member]);
+        joined["timeline"]["events"] = serde_json::Value::Array(timeline_events);
+        if let Some(content) = receipt_content {
+            joined["ephemeral"] = serde_json::json!({
+                "events": [{ "type": "m.receipt", "content": content }]
+            });
+        }
+        let server = fake::Server::start(serde_json::json!({
+            "join": { room_id: joined }
+        }))
+        .await;
+        let client = fake::client(&server).await;
+        let room = client
+            .get_room(<&matrix_sdk::ruma::RoomId>::try_from(room_id).unwrap())
+            .unwrap();
+        (server, client, room)
+    }
+
+    #[tokio::test]
+    async fn notice_ignores_read_events_but_announces_late_arriving_messages() {
+        use super::super::spaces::fake::ME;
+
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        // Simulate a room read at `read_ts`, followed in the stream by a late-arriving
+        // bridged/federated message whose `origin_server_ts` is 20 s *earlier* than `read_ts`.
+        let read_ts = now_ms.saturating_sub(10_000);
+        let older_ts = read_ts.saturating_sub(5_000);
+        let bridged_ts = read_ts.saturating_sub(20_000);
+        let newer_ts = now_ms.saturating_sub(2_000);
+        let (_, ignored) = watch::channel(IgnoredSet::default());
+        let left = LeftRooms::default();
+
+        // 1. No receipt stored: behaves as today (fresh message is announced).
+        let no_receipt_ev = timeline_message_json("$m1:localhost", read_ts, "no receipt", None);
+        let (server, client, room) =
+            fake_room_with_stream("!none:localhost", vec![no_receipt_ev.clone()], None).await;
+        let reqs_before = server.requests().len();
+        let outcome = notice(
+            notification_for(&no_receipt_ev),
+            &room,
+            &client,
+            &ignored,
+            &left,
+        )
+        .await;
+        assert!(matches!(outcome, NoticeOutcome::Show(n) if n.body == "no receipt"));
+        assert_eq!(
+            server.requests().len(),
+            reqs_before,
+            "store/cache reads only"
+        );
+
+        // 2. Exact match on our own receipt suppresses even with an empty timeline cache
+        // and no `ts`, while someone else's receipt never suppresses our notice.
+        let exact_ev = timeline_message_json("$exact:localhost", newer_ts, "exact match", None);
+        let bobs_ev = timeline_message_json("$bobs_only:localhost", newer_ts, "bob read it", None);
+        let (server, client, room) = fake_room_with_stream(
+            "!exact:localhost",
+            vec![],
+            Some(serde_json::json!({
+                "$exact:localhost": {
+                    "m.read": { ME: {} }
+                },
+                "$bobs_only:localhost": {
+                    "m.read": { crate::matrix::left::testing::BOB: { "ts": now_ms } }
+                }
+            })),
+        )
+        .await;
+        let reqs_before = server.requests().len();
+        assert!(matches!(
+            notice(notification_for(&exact_ev), &room, &client, &ignored, &left).await,
+            NoticeOutcome::Ignore
+        ));
+        assert!(matches!(
+            notice(notification_for(&bobs_ev), &room, &client, &ignored, &left).await,
+            NoticeOutcome::Show(n) if n.body == "bob read it"
+        ));
+        assert_eq!(
+            server.requests().len(),
+            reqs_before,
+            "store/cache reads only"
+        );
+
+        // 3. Public `main` receipt in stream order:
+        //    [$older, $seen (receipt ts = read_ts), $late_bridged (ts < read_ts!), $newer]
+        //    Replayed read events before/at `$seen` are ignored; the late-arriving
+        //    bridged message after `$seen` in the stream is still announced despite its
+        //    earlier `origin_server_ts`.
+        let older_ev = timeline_message_json("$older:localhost", older_ts, "replayed old", None);
+        let seen_ev = timeline_message_json("$seen:localhost", read_ts, "replayed read", None);
+        let late_ev = timeline_message_json(
+            "$late_bridged:localhost",
+            bridged_ts,
+            "late bridged signal msg",
+            None,
+        );
+        let newer_ev = timeline_message_json("$newer:localhost", newer_ts, "fresh", None);
+        let (server, client, room) = fake_room_with_stream(
+            "!main-public:localhost",
+            vec![
+                older_ev.clone(),
+                seen_ev.clone(),
+                late_ev.clone(),
+                newer_ev.clone(),
+            ],
+            Some(serde_json::json!({
+                "$seen:localhost": {
+                    "m.read": { ME: { "ts": read_ts, "thread_id": "main" } }
+                }
+            })),
+        )
+        .await;
+        let reqs_before = server.requests().len();
+        assert!(matches!(
+            notice(notification_for(&older_ev), &room, &client, &ignored, &left).await,
+            NoticeOutcome::Ignore
+        ));
+        assert!(matches!(
+            notice(notification_for(&seen_ev), &room, &client, &ignored, &left).await,
+            NoticeOutcome::Ignore
+        ));
+        assert!(matches!(
+            notice(notification_for(&late_ev), &room, &client, &ignored, &left).await,
+            NoticeOutcome::Show(n) if n.body == "late bridged signal msg"
+        ));
+        assert!(matches!(
+            notice(notification_for(&newer_ev), &room, &client, &ignored, &left).await,
+            NoticeOutcome::Show(n) if n.body == "fresh"
+        ));
+        assert_eq!(
+            server.requests().len(),
+            reqs_before,
+            "store/cache reads only"
+        );
+
+        // 4. Private (`m.read.private`) receipt follows the same stream-order rule.
+        let (server, client, room) = fake_room_with_stream(
+            "!main-private:localhost",
+            vec![older_ev.clone(), seen_ev.clone(), late_ev.clone()],
+            Some(serde_json::json!({
+                "$seen:localhost": {
+                    "m.read.private": { ME: { "ts": read_ts, "thread_id": "main" } }
+                }
+            })),
+        )
+        .await;
+        let reqs_before = server.requests().len();
+        assert!(matches!(
+            notice(notification_for(&older_ev), &room, &client, &ignored, &left).await,
+            NoticeOutcome::Ignore
+        ));
+        assert!(matches!(
+            notice(notification_for(&seen_ev), &room, &client, &ignored, &left).await,
+            NoticeOutcome::Ignore
+        ));
+        assert!(matches!(
+            notice(notification_for(&late_ev), &room, &client, &ignored, &left).await,
+            NoticeOutcome::Show(n) if n.body == "late bridged signal msg"
+        ));
+        assert_eq!(
+            server.requests().len(),
+            reqs_before,
+            "store/cache reads only"
+        );
+    }
+
+    #[tokio::test]
+    async fn notice_respects_thread_receipts_without_letting_main_hide_threads() {
+        use super::super::spaces::fake::ME;
+
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let read_ts = now_ms.saturating_sub(10_000);
+        let earlier = read_ts.saturating_sub(5_000);
+        let bridged_ts = read_ts.saturating_sub(20_000);
+        let (_, ignored) = watch::channel(IgnoredSet::default());
+        let left = LeftRooms::default();
+
+        // 1. A `main` receipt suppresses an earlier main-timeline event in the stream,
+        //    but does NOT suppress an unread thread reply even if that reply sits earlier
+        //    in the room's stream.
+        let main_old = timeline_message_json("$main_old:localhost", earlier, "old main", None);
+        let reply_unread = timeline_message_json(
+            "$reply:localhost",
+            earlier,
+            "unread thread",
+            Some("$root:localhost"),
+        );
+        let main_seen = timeline_message_json("$main_seen:localhost", read_ts, "read main", None);
+        let (server, client, room) = fake_room_with_stream(
+            "!main-vs-thread:localhost",
+            vec![main_old.clone(), reply_unread.clone(), main_seen],
+            Some(serde_json::json!({
+                "$main_seen:localhost": {
+                    "m.read": { ME: { "ts": read_ts, "thread_id": "main" } }
+                }
+            })),
+        )
+        .await;
+        let reqs_before = server.requests().len();
+        assert!(matches!(
+            notice(notification_for(&main_old), &room, &client, &ignored, &left).await,
+            NoticeOutcome::Ignore
+        ));
+        assert!(matches!(
+            notice(notification_for(&reply_unread), &room, &client, &ignored, &left).await,
+            NoticeOutcome::Show(n)
+                if n.body == "unread thread" && n.thread.as_deref() == Some("$root:localhost")
+        ));
+        assert_eq!(
+            server.requests().len(),
+            reqs_before,
+            "store/cache reads only"
+        );
+
+        // 2. Public & private thread receipts suppress earlier/exact replies in their
+        //    thread, announce late-arriving replies after the receipt (even with earlier
+        //    `origin_server_ts`), and never hide another thread or the main timeline.
+        let main_msg =
+            timeline_message_json("$main_msg:localhost", earlier, "main still unread", None);
+        let t1_old = timeline_message_json(
+            "$t1_old:localhost",
+            earlier,
+            "old t1",
+            Some("$root1:localhost"),
+        );
+        let t3_old = timeline_message_json(
+            "$t3_old:localhost",
+            earlier,
+            "other thread",
+            Some("$root3:localhost"),
+        );
+        let t1_seen = timeline_message_json(
+            "$t1_seen:localhost",
+            read_ts,
+            "seen t1",
+            Some("$root1:localhost"),
+        );
+        let t2_seen = timeline_message_json(
+            "$t2_seen:localhost",
+            read_ts,
+            "exact t2",
+            Some("$root2:localhost"),
+        );
+        let t1_late = timeline_message_json(
+            "$t1_late:localhost",
+            bridged_ts,
+            "late t1",
+            Some("$root1:localhost"),
+        );
+        let (server, client, room) = fake_room_with_stream(
+            "!threaded:localhost",
+            vec![
+                main_msg.clone(),
+                t1_old.clone(),
+                t3_old.clone(),
+                t1_seen,
+                t2_seen.clone(),
+                t1_late.clone(),
+            ],
+            Some(serde_json::json!({
+                "$t1_seen:localhost": {
+                    "m.read": { ME: { "ts": read_ts, "thread_id": "$root1:localhost" } }
+                },
+                "$t2_seen:localhost": {
+                    "m.read.private": { ME: { "ts": read_ts, "thread_id": "$root2:localhost" } }
+                }
+            })),
+        )
+        .await;
+        let reqs_before = server.requests().len();
+        assert!(matches!(
+            notice(notification_for(&t1_old), &room, &client, &ignored, &left).await,
+            NoticeOutcome::Ignore
+        ));
+        assert!(matches!(
+            notice(notification_for(&t2_seen), &room, &client, &ignored, &left).await,
+            NoticeOutcome::Ignore
+        ));
+        assert!(matches!(
+            notice(notification_for(&t1_late), &room, &client, &ignored, &left).await,
+            NoticeOutcome::Show(n) if n.body == "late t1"
+        ));
+        assert!(matches!(
+            notice(notification_for(&t3_old), &room, &client, &ignored, &left).await,
+            NoticeOutcome::Show(n) if n.body == "other thread"
+        ));
+        assert!(matches!(
+            notice(notification_for(&main_msg), &room, &client, &ignored, &left).await,
+            NoticeOutcome::Show(n) if n.body == "main still unread"
+        ));
+        assert_eq!(
+            server.requests().len(),
+            reqs_before,
+            "store/cache reads only"
+        );
+
+        // 3. An unthreaded receipt covers earlier main and thread events in the stream,
+        //    while still announcing a late-arriving event after it with an earlier clock.
+        let main_before = timeline_message_json("$main_b:localhost", earlier, "main", None);
+        let reply_before = timeline_message_json(
+            "$reply_b:localhost",
+            earlier,
+            "thread",
+            Some("$root:localhost"),
+        );
+        let wide_seen = timeline_message_json("$wide:localhost", read_ts, "wide", None);
+        let reply_late = timeline_message_json(
+            "$reply_late:localhost",
+            bridged_ts,
+            "late thread",
+            Some("$root:localhost"),
+        );
+        let (server, client, room) = fake_room_with_stream(
+            "!room-wide:localhost",
+            vec![
+                main_before.clone(),
+                reply_before.clone(),
+                wide_seen,
+                reply_late.clone(),
+            ],
+            Some(serde_json::json!({
+                "$wide:localhost": {
+                    "m.read.private": { ME: { "ts": read_ts } }
+                }
+            })),
+        )
+        .await;
+        let reqs_before = server.requests().len();
+        assert!(matches!(
+            notice(
+                notification_for(&main_before),
+                &room,
+                &client,
+                &ignored,
+                &left
+            )
+            .await,
+            NoticeOutcome::Ignore
+        ));
+        assert!(matches!(
+            notice(
+                notification_for(&reply_before),
+                &room,
+                &client,
+                &ignored,
+                &left
+            )
+            .await,
+            NoticeOutcome::Ignore
+        ));
+        assert!(matches!(
+            notice(notification_for(&reply_late), &room, &client, &ignored, &left).await,
+            NoticeOutcome::Show(n) if n.body == "late thread"
+        ));
+        assert_eq!(
+            server.requests().len(),
+            reqs_before,
+            "store/cache reads only"
+        );
     }
 
     #[tokio::test]

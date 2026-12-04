@@ -824,7 +824,8 @@ impl Shell {
 
     /// Clears browser notifications for whichever room is currently open at the bottom
     /// of its main timeline (not scrolled up, not in a thread view, not covered by an
-    /// overlay), called when the tab returns to visibility.
+    /// overlay), and ends its per-room notice cooldown, called when the tab returns to
+    /// visibility.
     pub(crate) fn close_open_room_notifications(self: &Rc<Self>) {
         if self.stopped() {
             return;
@@ -835,6 +836,9 @@ impl Shell {
             .ok()
             .and_then(|app| app.open_room_at_main_bottom().map(str::to_owned));
         if let Some(room_id) = open {
+            if let Ok(mut app) = self.app.try_borrow_mut() {
+                app.clear_room_notice_cooldown(&room_id);
+            }
             notify_dom::close_room_notifications(self, &room_id);
         }
     }
