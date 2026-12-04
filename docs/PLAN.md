@@ -193,6 +193,7 @@ Rust 1.99 or newer.
 | 2026-12-02 | The project's home is the user's own Forgejo, GitHub a push mirror; a landing page on the project's own site; from 1.4.0 the browser app is served there, deployed as a pinned Nix package with the server's update (no deploy key in CI); the ARM64 build is cross-compiled on the own runner. |
 | 2026-12-04 | 1.5: first a few days of the user's own use of 1.4.2, then the polish from their reports; a gallery of a room's files; the shared-rooms fix; our times from `chrono` to `jiff`. |
 | 2026-12-04 | Push (notifications while the web app is closed) moves from 1.5 to 1.6. |
+| 2026-12-04 | Recording voice messages in the browser comes in 1.5 behind a setting, off by default, so the microphone is never asked for unless wanted. Calls move to 1.6. |
 
 ## 6. What comes next
 
@@ -229,13 +230,28 @@ in [`history/1.4-plan.md`](history/1.4-plan.md).
   (mautrix/whatsapp #726, closed as not planned). Element X converts before sending; we send a
   `.mov` as it is. So ours: a QuickTime video goes out as MP4, its container rewritten without
   re-encoding (terminal and browser alike), which suffices for H.264. An HEVC video (the
-  iPhone's "High Efficiency" setting) needs re-encoding to H.264 for Signal Desktop: with
-  `ffmpeg` where the terminal finds it, in the browser through WebCodecs (larger; 1.6 if the
-  iPhone hands the browser HEVC at all, which is to be checked first).
-- **Asked, being researched (2026-12-04):** playing videos in the browser, recording voice
-  messages in the browser, and calls now that Tuwunel 2.1 brings LiveKit support.
-- **Not in 1.5:** notifications while the web app is closed (push) move to 1.6 (the user,
-  2026-12-04). The matrix-sdk upgrade comes as a point release of its own once 0.21 is out.
+  iPhone's "High Efficiency" setting, the user's) needs re-encoding to H.264 for Signal Desktop:
+  with `ffmpeg` where the terminal finds it, in the browser through WebCodecs (larger; 1.6 if
+  Safari hands the page HEVC at all, which is checked first).
+- **Recording voice messages in the browser, behind a setting** (off by default; the user,
+  2026-12-04): every current browser records WebM/Opus (iPhones since iOS 18.4), which the app
+  rewrites to Ogg/Opus without re-encoding, the voice format every Matrix client plays (Element
+  X on iOS refuses others). With the setting off there is no record key and the page never asks
+  for the microphone; with it on, an iPhone's home-screen app asks again after each launch, at
+  the first recording (WebKit bug 215884).
+- **Playing videos in the browser:** one `<video>` over the chat, unlocked in the tap as voice
+  is; a size cap on phones first (an encrypted video is decrypted whole in memory); a clear
+  message and "Download original" for a codec the browser cannot play.
+- **Not in 1.5:** notifications while the web app is closed (push) and calls move to 1.6 (the
+  user, 2026-12-04). The matrix-sdk upgrade comes as a point release of its own once 0.21 is out.
+
+Calls, for 1.6 (researched 2026-12-04): Tuwunel 2.1 issues LiveKit tokens itself (MSC4195) but
+still needs a LiveKit server and TURN, which the user's server leaves out on purpose today
+("use native Signal/WhatsApp for calls"). matrix-sdk 0.20 can fetch those tokens and drive
+Element Call as an embedded widget (`experimental-widgets`): the browser app would show Element
+Call from its own address in a frame, and the terminal's `V` would open that. A first check:
+that the widget feature builds for the browser. Voice inside the terminal through LiveKit's
+Rust SDK is not pursued (a 150+ MB prebuilt WebRTC and a hard build).
 
 ### 6.2 Later, after 1.0.0 or by demand
 
