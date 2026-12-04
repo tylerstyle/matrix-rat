@@ -221,6 +221,17 @@ in [`history/1.4-plan.md`](history/1.4-plan.md).
   through `oauth2` until that moves).
 - **Server tests against Tuwunel 2.1** (in nixpkgs master since early December; the user's
   server follows with nixpkgs).
+- **iPhone videos through the bridges** (the user, 2026-12-04: a video from the iPhone's camera
+  failed into a Signal-bridged room as "video/quicktime" unsupported). The mautrix bridges
+  (bridgev2) refuse an `m.video` whose type is not on the bridge's list; the Signal bridge
+  lists only MP4, Ogg and WebM because Signal Desktop plays nothing else (mautrix/signal PR
+  #678, 2026-10), and the WhatsApp bridge's maintainer asks the sending client to convert
+  (mautrix/whatsapp #726, closed as not planned). Element X converts before sending; we send a
+  `.mov` as it is. So ours: a QuickTime video goes out as MP4, its container rewritten without
+  re-encoding (terminal and browser alike), which suffices for H.264. An HEVC video (the
+  iPhone's "High Efficiency" setting) needs re-encoding to H.264 for Signal Desktop: with
+  `ffmpeg` where the terminal finds it, in the browser through WebCodecs (larger; 1.6 if the
+  iPhone hands the browser HEVC at all, which is to be checked first).
 - **Asked, being researched (2026-12-04):** playing videos in the browser, recording voice
   messages in the browser, and calls now that Tuwunel 2.1 brings LiveKit support.
 - **Not in 1.5:** notifications while the web app is closed (push) move to 1.6 (the user,
