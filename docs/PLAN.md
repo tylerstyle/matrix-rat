@@ -231,8 +231,11 @@ in [`history/1.4-plan.md`](history/1.4-plan.md).
   `.mov` as it is. So ours: a QuickTime video goes out as MP4, its container rewritten without
   re-encoding (terminal and browser alike), which suffices for H.264. An HEVC video (the
   iPhone's "High Efficiency" setting, the user's) needs re-encoding to H.264 for Signal Desktop:
-  with `ffmpeg` where the terminal finds it, in the browser through WebCodecs (larger; 1.6 if
-  Safari hands the page HEVC at all, which is checked first).
+  in the terminal with `ffmpeg` where it is found. In the browser it is not needed: Safari on the
+  iPhone hands a page an H.264 QuickTime file for a video picked from Photos, as the picker's
+  "compatible" form or re-encoded by Safari itself (WebKit `WKFileUploadPanel.mm`,
+  `AVAssetExportPresetHighestQuality`, checked 2026-12-04). Only a file picked from the Files app
+  comes as it is; an HEVC one goes out as MP4 unchanged (Signal on phones plays it).
 - **Recording voice messages in the browser, behind a setting** (off by default; the user,
   2026-12-04): every current browser records WebM/Opus (iPhones since iOS 18.4), which the app
   rewrites to Ogg/Opus without re-encoding, the voice format every Matrix client plays (Element
@@ -314,7 +317,10 @@ Rust SDK is not pursued (a 150+ MB prebuilt WebRTC and a hard build).
 - **Key backup and recovery are not created here**, only used; setting them up needs another
   client.
 - **Verification by another person in a direct chat** has not been tried on real hardware.
-- **The ARM64 binary** was built and reported its version on the build runner; nobody has run it.
+- **The ARM64 binary** was built and reported its version on the build runner. No ARM machine is at
+  hand (the user, 2026-12-04); the 1.4.2 release binary ran under user-mode emulation (qemu-aarch64 with
+  the ARM64 glibc of nixpkgs) on 2026-12-04: `--version`, `--help`, `doctor` and the demo's screen and
+  keys worked. On real ARM hardware it has still not run.
 - **Running under WSL** is described in the README and untried.
 - **The test homeserver** (continuwuity) sends only the text of a thread's newest reply, so the
   threads list shows no "who and when" there; and one test with two accounts waiting for a
