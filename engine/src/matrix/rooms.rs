@@ -8304,15 +8304,11 @@ mod tests {
             // EventByTimestamp for today's local midnight returns an event ID in the room
             // (or Err(Failed) on servers like Continuwuity 26.9.4 that omit Matrix 1.6 v1.6
             // `timestamp_to_event` and answer 404 M_UNRECOGNIZED).
-            let today = chrono::Local::now().date_naive();
-            let today_ms = {
-                use chrono::TimeZone;
-                chrono::Local
-                    .from_local_datetime(&today.and_hms_opt(0, 0, 0).unwrap())
-                    .earliest()
-                    .unwrap()
-                    .timestamp_millis() as u64
-            };
+            let today = crate::time::Zone::Local.now().date();
+            let today_ms = crate::time::Zone::Local
+                .earliest(today.to_datetime(jiff::civil::Time::midnight()))
+                .unwrap()
+                .as_millisecond() as u64;
             alice.handle.send(MatrixCmd::EventByTimestamp {
                 request: 88,
                 room_id: room_id.clone(),

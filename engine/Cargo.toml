@@ -46,7 +46,9 @@ mime = "0.3"
 # Wipes passwords and passphrases from memory when they are dropped; the version the SDK uses.
 zeroize = "1"
 comrak = { version = "1.2.0", default-features = false }
-chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
+# Dates and times on the user's clock (`crate::time::Zone`); the version matrix-sdk-ui
+# brings. The terminal's and the browser's time zone features are given per target below.
+jiff = { version = "1.0.3", default-features = false, features = ["std"] }
 toml_edit = "0.25.21"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
 # The first frame of a GIF, read without its pixels: browsers grow a GIF to it (the size check).
@@ -79,6 +81,9 @@ shlex = "2"
 libc = "0.2"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tracing-appender = "0.2"
+# The system's time zone (`TZ`, `/etc/localtime`) and the time zone database to read it
+# from (`/usr/share/zoneinfo` and the like, Android's concatenated one), as chrono's `Local` did.
+jiff = { version = "1.0.3", default-features = false, features = ["tz-system", "tzdb-zoneinfo", "tzdb-concatenated"] }
 notify = "9"
 ratatui-image = { version = "11.1.0", default-features = false, features = ["crossterm"] }
 notify-rust = { version = "4.19.0", default-features = false, features = ["z"] }
@@ -95,8 +100,9 @@ matrix-sdk-ui = { workspace = true, features = ["js"] }
 tokio = { workspace = true, features = ["sync", "macros"] }
 # The browser has no `std::time` clock: `crate::time` takes its types from here.
 web-time = "1"
-# The browser's clock for chrono's `Local`/`Utc::now`.
-chrono = { version = "0.4.45", default-features = false, features = ["clock", "wasmbind"] }
+# The browser's clock for `Timestamp::now` (`Date.now`). Its time zone comes from its
+# `Date` (`crate::time`), not from jiff, which would need a bundled time zone database.
+jiff = { version = "1.0.3", default-features = false, features = ["std", "js"] }
 # The browser's tasks and timers for `crate::rt`: the versions matrix-sdk-common uses there.
 gloo-timers = { version = "0.4.1", features = ["futures"] }
 wasm-bindgen-futures = "0.4.80"

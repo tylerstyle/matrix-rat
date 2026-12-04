@@ -4,7 +4,6 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use chrono::{Local, TimeZone};
 use futures::StreamExt;
 use matrix_sdk::attachment::{
     AttachmentConfig, AttachmentInfo, BaseAudioInfo, BaseFileInfo, BaseImageInfo, BaseVideoInfo,
@@ -31,6 +30,7 @@ use super::search;
 use crate::model::PinnedMessage;
 use crate::rt;
 use crate::text::{sanitize_line, truncate};
+use crate::time::Zone;
 
 /// Upper bound on cached remote-fetched pinned events so repeated opens avoid `/event` requests.
 const PINNED_CACHE_MAX: usize = 128;
@@ -403,14 +403,11 @@ fn build_cached_pinned(event: &TimelineEvent, relations: &[TimelineEvent]) -> Ca
 }
 
 pub(super) fn format_day_time(ts: MilliSecondsSinceUnixEpoch) -> (String, String) {
-    let Ok(millis) = i64::try_from(u64::from(ts.get())) else {
+    let Some(when) = Zone::Local.at_millis(u64::from(ts.get())) else {
         return (String::new(), String::new());
     };
-    let Some(when) = Local.timestamp_millis_opt(millis).single() else {
-        return (String::new(), String::new());
-    };
-    let now = Local::now();
-    (day_label(&when, &now), when.format("%H:%M").to_string())
+    let now = Zone::Local.now();
+    (day_label(&when, &now), when.strftime("%H:%M").to_string())
 }
 
 /// The name of the user `uid` as the member list has it now (see

@@ -1,4 +1,5 @@
-//! The clock types of the whole crate: one `Instant`, one `SystemTime`.
+//! The clock types of the whole crate: one `Instant`, one `SystemTime`, and the time zone
+//! dates and times are shown in ([`Zone`]).
 //!
 //! On the terminal these are `std::time`'s own, so nothing changes. The browser has no
 //! such clock (`std::time::Instant::now` panics there), so `web_time`, which reads
@@ -10,3 +11,226 @@ pub use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 #[cfg(target_family = "wasm")]
 pub use web_time::{Instant, SystemTime, UNIX_EPOCH};
+
+use jiff::tz::{AmbiguousOffset, TimeZone};
+use jiff::{Timestamp, ZonedDateTime, civil};
+
+/// The time zone dates and times are shown in.
+#[derive(Clone, PartialEq, Eq)]
+pub enum Zone {
+    /// The user's: on the terminal the system's time zone (`TZ`, `/etc/localtime`; looked
+    /// up again now and then, so a change shows), in the browser the browser's.
+    Local,
+    /// This one, whatever the user's (tests).
+    #[cfg_attr(not(test), allow(dead_code))]
+    Given(TimeZone),
+}
+
+impl Zone {
+    /// Coordinated Universal Time.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub const UTC: Zone = Zone::Given(TimeZone::UTC);
+
+    /// `at` on this zone's clock: its date, its time of day and its offset there.
+    pub fn at(&self, at: Timestamp) -> ZonedDateTime {
+        match self {
+            Self::Local => local::at(at),
+            Self::Given(zone) => at.to_zoned_datetime(zone.clone()),
+        }
+    }
+
+    /// `millis` since 1970 on this zone's clock; `None` from 9999-12-30 22:00 UTC on, where
+    /// jiff's range ends (so that every offset still gives a date in the year 9999).
+    pub fn at_millis(&self, millis: u64) -> Option<ZonedDateTime> {
+        let millis = i64::try_from(millis).ok()?;
+        Some(self.at(Timestamp::from_millisecond(millis).ok()?))
+    }
+
+    /// Now, on this zone's clock.
+    pub fn now(&self) -> ZonedDateTime {
+        self.at(Timestamp::now())
+    }
+
+    /// The moment this zone's clock shows `wall`: of a time it shows twice (the clocks go
+    /// back) the first, and `None` for a time it skips (they go forward). The browser
+    /// settles such a time itself, so there it is always one moment.
+    pub fn earliest(&self, wall: civil::DateTime) -> Option<Timestamp> {
+        match self {
+            Self::Local => local::earliest(wall),
+            Self::Given(zone) => earliest_in(zone, wall),
+        }
+    }
+}
+
+/// Hand-written: a zone's name says where the user is.
+impl std::fmt::Debug for Zone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Local => "Local",
+            Self::Given(_) => "Given",
+        })
+    }
+}
+
+/// [`Zone::earliest`] in a zone jiff knows.
+fn earliest_in(zone: &TimeZone, wall: civil::DateTime) -> Option<Timestamp> {
+    let moments = zone.to_ambiguous_timestamp(wall);
+    match moments.offset() {
+        AmbiguousOffset::Gap { .. } => None,
+        AmbiguousOffset::Unambiguous { .. } | AmbiguousOffset::Fold { .. } => {
+            moments.earlier().ok()
+        }
+    }
+}
+
+/// The system's time zone, as jiff finds it.
+#[cfg(not(target_family = "wasm"))]
+mod local {
+    use jiff::tz::TimeZone;
+    use jiff::{Timestamp, ZonedDateTime, civil};
+
+    pub(super) fn at(at: Timestamp) -> ZonedDateTime {
+        at.to_zoned_datetime(TimeZone::system())
+    }
+
+    pub(super) fn earliest(wall: civil::DateTime) -> Option<Timestamp> {
+        super::earliest_in(&TimeZone::system(), wall)
+    }
+}
+
+/// The browser's time zone, from its `Date`, for each moment (as chrono's `wasmbind` did).
+/// jiff learns the zone's name from the browser (`Intl`), but needs a time zone database to
+/// look the name up, and the browser has none for it: bundling jiff's
+/// (`tzdb-bundle-platform`) costs about 230 KB of the module, and its rules could fall behind
+/// the browser's.
+#[cfg(target_family = "wasm")]
+mod local {
+    use jiff::tz::{Offset, TimeZone};
+    use jiff::{Timestamp, ZonedDateTime, civil};
+    use wasm_bindgen::JsValue;
+
+    pub(super) fn at(at: Timestamp) -> ZonedDateTime {
+        // Milliseconds as a JS number: exact for every date jiff knows (below 2^53).
+        let date = js_sys::Date::new(&JsValue::from_f64(at.as_millisecond() as f64));
+        at.to_zoned_datetime(TimeZone::fixed(west(date.get_timezone_offset())))
+    }
+
+    pub(super) fn earliest(wall: civil::DateTime) -> Option<Timestamp> {
+        // `Date` takes years 0 to 99 for 1900 to 1999 and none below 0: such a year moves
+        // by whole 400-year cycles (the same calendar) to 100 or later.
+        let mut year = i32::from(wall.year());
+        if year < 100 {
+            year -= (year - 100).div_euclid(400) * 400;
+        }
+        let date = js_sys::Date::new_with_year_month_day_hr_min_sec(
+            year.unsigned_abs(),
+            i32::from(wall.month()) - 1,
+            i32::from(wall.day()),
+            i32::from(wall.hour()),
+            i32::from(wall.minute()),
+            i32::from(wall.second()),
+        );
+        let zone = TimeZone::fixed(west(date.get_timezone_offset()));
+        Some(wall.to_zoned_datetime(zone).ok()?.timestamp())
+    }
+
+    /// The offset `Date.getTimezoneOffset` gives in minutes west of Greenwich (whole
+    /// minutes, as chrono took them).
+    fn west(minutes: f64) -> Offset {
+        Offset::from_seconds((minutes as i32).saturating_mul(-60)).unwrap_or(Offset::UTC)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use jiff::civil::date;
+    use jiff::tz::Offset;
+
+    use super::*;
+
+    /// One hour east of Greenwich, two in summer: on 2026-03-29 the clocks go from 02:00
+    /// to 03:00 (01:00 UTC), on 2026-10-25 from 03:00 back to 02:00 (01:00 UTC).
+    fn berlin() -> Zone {
+        Zone::Given(TimeZone::posix("CET-1CEST,M3.5.0,M10.5.0/3").unwrap())
+    }
+
+    fn utc(y: i16, mo: i8, d: i8, h: i8, mi: i8) -> Timestamp {
+        date(y, mo, d)
+            .at(h, mi, 0, 0)
+            .to_zoned_datetime(TimeZone::UTC)
+            .unwrap()
+            .timestamp()
+    }
+
+    #[test]
+    fn a_moment_shows_the_offset_of_its_season() {
+        let zone = berlin();
+        let winter = zone.at(utc(2026, 1, 15, 12, 0));
+        assert_eq!(winter.datetime(), date(2026, 1, 15).at(13, 0, 0, 0));
+        assert_eq!(winter.offset(), Offset::constant(1));
+        let summer = zone.at(utc(2026, 7, 15, 12, 0));
+        assert_eq!(summer.datetime(), date(2026, 7, 15).at(14, 0, 0, 0));
+        assert_eq!(summer.offset(), Offset::constant(2));
+        // A minute either side of the change.
+        assert_eq!(
+            zone.at(utc(2026, 3, 29, 0, 59)).datetime(),
+            date(2026, 3, 29).at(1, 59, 0, 0)
+        );
+        assert_eq!(
+            zone.at(utc(2026, 3, 29, 1, 0)).datetime(),
+            date(2026, 3, 29).at(3, 0, 0, 0)
+        );
+    }
+
+    #[test]
+    fn a_skipped_wall_time_is_none_and_a_repeated_one_is_the_first() {
+        let zone = berlin();
+        assert_eq!(zone.earliest(date(2026, 3, 29).at(2, 30, 0, 0)), None);
+        assert_eq!(
+            zone.earliest(date(2026, 3, 29).at(3, 0, 0, 0)),
+            Some(utc(2026, 3, 29, 1, 0))
+        );
+        // 02:30 comes at 00:30 UTC (summer) and at 01:30 UTC (winter again).
+        assert_eq!(
+            zone.earliest(date(2026, 10, 25).at(2, 30, 0, 0)),
+            Some(utc(2026, 10, 25, 0, 30))
+        );
+        assert_eq!(
+            zone.earliest(date(2026, 11, 1).at(0, 0, 0, 0)),
+            Some(utc(2026, 10, 31, 23, 0))
+        );
+    }
+
+    #[test]
+    fn milliseconds_past_the_end_of_jiffs_range_have_no_date() {
+        let zone = Zone::UTC;
+        let at = zone.at_millis(1_700_000_000_123).unwrap();
+        assert_eq!(
+            at.datetime(),
+            date(2023, 11, 14).at(22, 13, 20, 123_000_000)
+        );
+        // 9999-12-30 22:00:00.999 UTC is the last millisecond jiff knows.
+        let last = zone.at_millis(253_402_207_200_999).unwrap();
+        assert_eq!(
+            last.datetime(),
+            date(9999, 12, 30).at(22, 0, 0, 999_000_000)
+        );
+        assert_eq!(zone.at_millis(253_402_207_201_000), None);
+        assert_eq!(zone.at_millis(253_402_300_799_999), None);
+        assert_eq!(zone.at_millis(u64::MAX), None);
+    }
+
+    #[test]
+    fn the_local_zone_is_the_systems() {
+        let at = utc(2026, 7, 15, 12, 0);
+        let system = at.to_zoned_datetime(TimeZone::system());
+        assert_eq!(Zone::Local.at(at), system);
+        assert_eq!(Zone::Local.earliest(system.datetime()), Some(at));
+    }
+
+    #[test]
+    fn debug_names_no_zone() {
+        assert_eq!(format!("{:?}", berlin()), "Given");
+        assert_eq!(format!("{:?}", Zone::Local), "Local");
+    }
+}

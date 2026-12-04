@@ -359,11 +359,11 @@ impl App {
                 .count()
         });
         let room = &self.rooms[index];
-        let now = chrono::Local::now();
+        let now = crate::time::Zone::Local.now();
         let file_name = if self.platform.is_browser() {
-            crate::archive::file_name_with_time(&room.name, now.naive_local())
+            crate::archive::file_name_with_time(&room.name, now.datetime())
         } else {
-            crate::archive::file_name(&room.name, now.date_naive())
+            crate::archive::file_name(&room.name, now.date())
         };
         let popup = ArchivePopup {
             room_id: room.id.clone(),

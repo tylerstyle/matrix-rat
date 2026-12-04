@@ -3038,7 +3038,6 @@ version = "1.4.2"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
- "chrono",
  "comrak",
  "crossterm",
  "emojis",
@@ -3049,6 +3048,7 @@ dependencies = [
  "image",
  "imagesize",
  "insta",
+ "jiff",
  "jpeg-decoder",
  "js-sys",
  "libc",

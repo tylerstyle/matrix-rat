@@ -155,8 +155,8 @@ fn last_count(arg: &str) -> Result<Option<usize>, String> {
     }
 }
 
-/// Strictly parses `YYYY-MM-DD` (exact 10 ASCII bytes) into a [`chrono::NaiveDate`].
-pub(super) fn parse_goto_date(arg: &str) -> Result<chrono::NaiveDate, String> {
+/// Strictly parses `YYYY-MM-DD` (exact 10 ASCII bytes) into a [`jiff::civil::Date`].
+pub(super) fn parse_goto_date(arg: &str) -> Result<jiff::civil::Date, String> {
     let trimmed = arg.trim();
     let bytes = trimmed.as_bytes();
     if bytes.len() != 10
@@ -168,12 +168,12 @@ pub(super) fn parse_goto_date(arg: &str) -> Result<chrono::NaiveDate, String> {
     {
         return Err("/goto needs a date: /goto YYYY-MM-DD".to_owned());
     }
-    let year = trimmed[0..4].parse::<i32>().ok();
-    let month = trimmed[5..7].parse::<u32>().ok();
-    let day = trimmed[8..10].parse::<u32>().ok();
+    let year = trimmed[0..4].parse::<i16>().ok();
+    let month = trimmed[5..7].parse::<i8>().ok();
+    let day = trimmed[8..10].parse::<i8>().ok();
     match (year, month, day) {
-        (Some(y), Some(m), Some(d)) => chrono::NaiveDate::from_ymd_opt(y, m, d)
-            .ok_or_else(|| "/goto needs a date: /goto YYYY-MM-DD".to_owned()),
+        (Some(y), Some(m), Some(d)) => jiff::civil::Date::new(y, m, d)
+            .map_err(|_| "/goto needs a date: /goto YYYY-MM-DD".to_owned()),
         _ => Err("/goto needs a date: /goto YYYY-MM-DD".to_owned()),
     }
 }
@@ -181,21 +181,17 @@ pub(super) fn parse_goto_date(arg: &str) -> Result<chrono::NaiveDate, String> {
 /// Parses `YYYY-MM-DD` relative to `today`, returning local midnight in Unix milliseconds.
 pub(super) fn date_to_local_midnight_ms(
     arg: &str,
-    today: chrono::NaiveDate,
+    today: jiff::civil::Date,
 ) -> Result<u64, String> {
-    use chrono::TimeZone;
     let date = parse_goto_date(arg)?;
     if date > today {
         return Err("That date is in the future".to_owned());
     }
-    let local_dt = [0u32, 1, 2]
+    let local_dt = [0i8, 1, 2]
         .into_iter()
-        .find_map(|hour| {
-            date.and_hms_opt(hour, 0, 0)
-                .and_then(|naive| chrono::Local.from_local_datetime(&naive).earliest())
-        })
+        .find_map(|hour| crate::time::Zone::Local.earliest(date.at(hour, 0, 0, 0)))
         .ok_or_else(|| "/goto needs a date: /goto YYYY-MM-DD".to_owned())?;
-    let millis = local_dt.timestamp_millis();
+    let millis = local_dt.as_millisecond();
     u64::try_from(millis).map_err(|_| "Dates before 1970 are not supported".to_owned())
 }
 
@@ -448,7 +444,7 @@ impl App {
             RoomCommand::Goto => {
                 let room_id = self.open_room_or_say()?;
                 let ts_ms =
-                    date_to_local_midnight_ms(typed.arg, chrono::Local::now().date_naive())?;
+                    date_to_local_midnight_ms(typed.arg, crate::time::Zone::Local.now().date())?;
                 if self.matrix.is_none() {
                     return Err(NO_ACCOUNT.into());
                 }
@@ -1362,8 +1358,8 @@ mod tests {
 
     #[test]
     fn goto_date_parsing_validation_and_local_midnight() {
-        use chrono::{NaiveDate, TimeZone};
-        let today = NaiveDate::from_ymd_opt(2026, 6, 15).unwrap();
+        use jiff::civil::date;
+        let today = date(2026, 6, 15);
 
         for bad in [
             "",
@@ -1398,12 +1394,10 @@ mod tests {
 
         // Today and valid past date convert to local midnight ms.
         let ms = date_to_local_midnight_ms("2024-02-29", today).unwrap();
-        let expected_date = NaiveDate::from_ymd_opt(2024, 2, 29).unwrap();
-        let expected_ms = chrono::Local
-            .from_local_datetime(&expected_date.and_hms_opt(0, 0, 0).unwrap())
-            .earliest()
+        let expected_ms = crate::time::Zone::Local
+            .earliest(date(2024, 2, 29).at(0, 0, 0, 0))
             .unwrap()
-            .timestamp_millis() as u64;
+            .as_millisecond() as u64;
         assert_eq!(ms, expected_ms);
         assert!(date_to_local_midnight_ms("2026-06-15", today).is_ok());
     }

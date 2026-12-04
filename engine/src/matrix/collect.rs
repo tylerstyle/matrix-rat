@@ -43,11 +43,12 @@ use tokio::sync::watch;
 use super::paging::{self, PageError};
 use super::safety::IgnoredSet;
 use super::{MatrixEvent, SdkResult};
+use crate::archive::Stamp;
 use crate::collect::{self, Cut, Span};
 use crate::logsafe;
 use crate::model::{Message, Namesakes};
 use crate::rt::{self, JoinSet};
-use crate::time::Instant;
+use crate::time::{Instant, Zone};
 
 /// The most events one archive takes; of a room with more, the newest.
 pub const ARCHIVE_EVENTS: usize = 5_000;
@@ -905,7 +906,7 @@ fn slots(
     own: &UserId,
     ignored: &std::collections::HashSet<OwnedUserId>,
 ) -> Vec<Slot> {
-    let now = chrono::Local::now();
+    let now = Zone::Local.now();
     items
         .iter()
         .map(|item| match item.as_event() {
@@ -979,7 +980,7 @@ async fn unread(
             from.as_deref(),
             &read,
             newest,
-            &chrono::Local,
+            &Zone::Local,
         )
     })
 }
@@ -1002,7 +1003,7 @@ async fn last(
     let items = without_repeats(items, event_key, undecryptable, read_marker_item);
     let slots = slots(&items, &own, &ignored);
     let members = member_names(room).await;
-    Ok(last_text(&slots, &members, count, stopped, &chrono::Local))
+    Ok(last_text(&slots, &members, count, stopped, &Zone::Local))
 }
 
 /// How many lines the text for a summary of `items` would have: each event once
@@ -1076,17 +1077,14 @@ pub(super) mod probe {
 /// With no such place among what is loaded nothing is known: the answer then holds
 /// the `newest` messages, read or not, and says so. People of one name among the
 /// slots and the room's `members` (names and IDs) are told apart.
-fn unread_text<Tz: chrono::TimeZone>(
+fn unread_text(
     slots: &[Slot],
     members: &[(String, String)],
     from: Option<&str>,
     read: &[&str],
     newest: usize,
-    zone: &Tz,
-) -> UnreadText
-where
-    Tz::Offset: std::fmt::Display,
-{
+    zone: &Zone,
+) -> UnreadText {
     let place = |id: &str| slots.iter().position(|slot| slot.id.as_deref() == Some(id));
     let start = from.and_then(place).or_else(|| {
         let line = slots.iter().rposition(|slot| slot.line);
@@ -1111,16 +1109,13 @@ where
 /// first), read or not; `stopped` is why loading ended early, if it did. Where the
 /// text of them all is more than a summary holds, the newest that fit, and it says
 /// so. People of one name are told apart as in [`unread_text`].
-fn last_text<Tz: chrono::TimeZone>(
+fn last_text(
     slots: &[Slot],
     members: &[(String, String)],
     count: usize,
     stopped: Option<Cut>,
-    zone: &Tz,
-) -> UnreadText
-where
-    Tz::Offset: std::fmt::Display,
-{
+    zone: &Zone,
+) -> UnreadText {
     let mut lines = summary_lines(slots, members, 0, zone);
     lines.drain(..lines.len().saturating_sub(count));
     let (text, kept) = collect::summary_text(&lines);
@@ -1136,15 +1131,12 @@ where
 /// A line for a summary of each message in `slots` from the slot `from` on. Two
 /// people of one name among all the slots and the room's `members` (names and IDs)
 /// are told apart, as in the timeline.
-fn summary_lines<Tz: chrono::TimeZone>(
+fn summary_lines(
     slots: &[Slot],
     members: &[(String, String)],
     from: usize,
-    zone: &Tz,
-) -> Vec<String>
-where
-    Tz::Offset: std::fmt::Display,
-{
+    zone: &Zone,
+) -> Vec<String> {
     let mut namesakes = Namesakes::default();
     for message in slots.iter().filter_map(|slot| slot.message.as_ref()) {
         namesakes.learn(message);
@@ -1186,7 +1178,7 @@ fn messages_of<'a>(
     own: &'a UserId,
     ignored: &'a std::collections::HashSet<OwnedUserId>,
 ) -> impl Iterator<Item = Message> + 'a {
-    let now = chrono::Local::now();
+    let now = Zone::Local.now();
     items.iter().filter_map(move |item| {
         let event = item.as_event()?;
         super::convert::event_message(item.unique_id().0.clone(), event, own, ignored, &now)
@@ -1318,23 +1310,20 @@ fn entry_marked(message: &Message, namesakes: &Namesakes) -> Option<collect::Ent
 /// each written entry with its index in `slice`. Ends early when `stop` is set.
 #[cfg(any(not(target_family = "wasm"), test))]
 #[allow(clippy::too_many_arguments)]
-fn write_slice_marked<W: std::io::Write, Tz: chrono::TimeZone>(
+fn write_slice_marked<W: std::io::Write>(
     out: W,
     slice: &[Message],
     members: &[(String, String)],
     cut: Option<Cut>,
     room_name: &str,
-    now: &chrono::DateTime<Tz>,
+    now: &Stamp,
     stop: &AtomicBool,
     mut before: impl FnMut(usize),
-) -> std::io::Result<(W, usize)>
-where
-    Tz::Offset: std::fmt::Display,
-{
+) -> std::io::Result<(W, usize)> {
     let (namesakes, first, last) = scan_slice(slice, members);
     let given_up = || std::io::Error::other("given up");
-    let mut writer = crate::archive::Writer::new(out, now.timezone());
-    writer.header(room_name, now, first, last, cut)?;
+    let mut writer = crate::archive::Writer::new(out, now.zone.clone());
+    writer.header(room_name, &now.at, first, last, cut)?;
     for (at, message) in slice.iter().enumerate() {
         if stop.load(Ordering::Relaxed) {
             return Err(given_up());
@@ -1355,24 +1344,21 @@ where
 
 #[cfg(target_family = "wasm")]
 #[allow(clippy::too_many_arguments)]
-async fn write_slice_marked_async<W: std::io::Write, Tz: chrono::TimeZone>(
+async fn write_slice_marked_async<W: std::io::Write>(
     out: W,
     slice: &[Message],
     members: &[(String, String)],
     cut: Option<Cut>,
     room_name: &str,
-    now: &chrono::DateTime<Tz>,
+    now: &Stamp,
     stop: &AtomicBool,
     yielder: &mut archive::Yielder,
     mut before: impl FnMut(usize),
-) -> std::io::Result<(W, usize)>
-where
-    Tz::Offset: std::fmt::Display,
-{
+) -> std::io::Result<(W, usize)> {
     let (namesakes, first, last) = scan_slice_async(slice, members, yielder).await;
     let given_up = || std::io::Error::other("given up");
-    let mut writer = crate::archive::Writer::new(out, now.timezone());
-    writer.header(room_name, now, first, last, cut)?;
+    let mut writer = crate::archive::Writer::new(out, now.zone.clone());
+    writer.header(room_name, &now.at, first, last, cut)?;
     for (at, message) in slice.iter().enumerate() {
         if at > 0 && at.is_multiple_of(archive::YIELD_CHECK_STRIDE) {
             yielder.maybe_yield().await;
@@ -1396,19 +1382,16 @@ where
 /// Writes `messages` (filtering by `since` in one pass) into `out`.
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
-fn write_to_slice<W: std::io::Write, Tz: chrono::TimeZone>(
+fn write_to_slice<W: std::io::Write>(
     out: W,
     messages: Vec<Message>,
     members: &[(String, String)],
     since: Option<u64>,
     cut: Option<Cut>,
     room_name: &str,
-    now: &chrono::DateTime<Tz>,
+    now: &Stamp,
     stop: &AtomicBool,
-) -> std::io::Result<(W, usize)>
-where
-    Tz::Offset: std::fmt::Display,
-{
+) -> std::io::Result<(W, usize)> {
     let kept = keep_after_since(messages, since);
     write_slice_marked(out, &kept, members, cut, room_name, now, stop, |_| {})
 }
@@ -1416,19 +1399,16 @@ where
 /// Writes `messages` into a [`crate::files::NewFile`], publishing it under its final name.
 #[cfg(not(target_family = "wasm"))]
 #[allow(clippy::too_many_arguments)]
-fn write_slice<Tz: chrono::TimeZone>(
+fn write_slice(
     file: crate::files::NewFile,
     messages: Vec<Message>,
     members: &[(String, String)],
     since: Option<u64>,
     cut: Option<Cut>,
     room_name: &str,
-    now: &chrono::DateTime<Tz>,
+    now: &Stamp,
     stop: &AtomicBool,
-) -> std::io::Result<(std::path::PathBuf, usize)>
-where
-    Tz::Offset: std::fmt::Display,
-{
+) -> std::io::Result<(std::path::PathBuf, usize)> {
     let kept = keep_after_since(messages, since);
     let (file, count) =
         write_slice_marked(file, &kept, members, cut, room_name, now, stop, |_| {})?;
@@ -1437,20 +1417,17 @@ where
 
 #[cfg(target_family = "wasm")]
 #[allow(clippy::too_many_arguments)]
-async fn write_slice_async<Tz: chrono::TimeZone>(
+async fn write_slice_async(
     file: crate::files::NewFile,
     messages: Vec<Message>,
     members: &[(String, String)],
     since: Option<u64>,
     cut: Option<Cut>,
     room_name: &str,
-    now: &chrono::DateTime<Tz>,
+    now: &Stamp,
     stop: &AtomicBool,
     yielder: &mut archive::Yielder,
-) -> std::io::Result<(std::path::PathBuf, usize)>
-where
-    Tz::Offset: std::fmt::Display,
-{
+) -> std::io::Result<(std::path::PathBuf, usize)> {
     let kept = keep_after_since(messages, since);
     yielder.maybe_yield().await;
     let (file, count) = write_slice_marked_async(
@@ -1471,19 +1448,16 @@ where
 /// Writes the archive of `messages` (iterated **once**, oldest first) into `out`.
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
-fn write_to<W: std::io::Write, Tz: chrono::TimeZone, I: Iterator<Item = Message>>(
+fn write_to<W: std::io::Write, I: Iterator<Item = Message>>(
     out: W,
     messages: impl Fn() -> I,
     members: &[(String, String)],
     since: Option<u64>,
     cut: Option<Cut>,
     room_name: &str,
-    now: &chrono::DateTime<Tz>,
+    now: &Stamp,
     stop: &AtomicBool,
-) -> std::io::Result<(W, usize)>
-where
-    Tz::Offset: std::fmt::Display,
-{
+) -> std::io::Result<(W, usize)> {
     write_to_slice(
         out,
         messages().collect(),
@@ -1500,19 +1474,16 @@ where
 /// [`crate::files::NewFile`], publishing it under its final name.
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
-fn write<Tz: chrono::TimeZone, I: Iterator<Item = Message>>(
+fn write<I: Iterator<Item = Message>>(
     file: crate::files::NewFile,
     messages: impl Fn() -> I,
     members: &[(String, String)],
     since: Option<u64>,
     cut: Option<Cut>,
     room_name: &str,
-    now: &chrono::DateTime<Tz>,
+    now: &Stamp,
     stop: &AtomicBool,
-) -> std::io::Result<(std::path::PathBuf, usize)>
-where
-    Tz::Offset: std::fmt::Display,
-{
+) -> std::io::Result<(std::path::PathBuf, usize)> {
     let kept = keep_after_since(messages(), since);
     let (file, count) =
         write_slice_marked(file, &kept, members, cut, room_name, now, stop, |_| {})?;
@@ -1574,19 +1545,16 @@ impl std::io::Write for CountWriter<'_> {
 /// longer than `cap` or allocated larger.
 #[cfg(any(not(target_family = "wasm"), test))]
 #[allow(clippy::too_many_arguments)]
-fn write_bytes_slice<Tz: chrono::TimeZone>(
+fn write_bytes_slice(
     cap: usize,
     messages: Vec<Message>,
     members: &[(String, String)],
     since: Option<u64>,
     cut: Option<Cut>,
     room_name: &str,
-    now: &chrono::DateTime<Tz>,
+    now: &Stamp,
     stop: &AtomicBool,
-) -> std::io::Result<(Vec<u8>, usize, Option<Cut>)>
-where
-    Tz::Offset: std::fmt::Display,
-{
+) -> std::io::Result<(Vec<u8>, usize, Option<Cut>)> {
     use std::cell::Cell;
 
     let kept = keep_after_since(messages, since);
@@ -1680,20 +1648,17 @@ where
 /// counting, and rendering so the browser stays responsive.
 #[cfg(target_family = "wasm")]
 #[allow(clippy::too_many_arguments)]
-async fn write_bytes_slice_async<Tz: chrono::TimeZone>(
+async fn write_bytes_slice_async(
     cap: usize,
     messages: Vec<Message>,
     members: &[(String, String)],
     since: Option<u64>,
     cut: Option<Cut>,
     room_name: &str,
-    now: &chrono::DateTime<Tz>,
+    now: &Stamp,
     stop: &AtomicBool,
     yielder: &mut archive::Yielder,
-) -> std::io::Result<(Vec<u8>, usize, Option<Cut>)>
-where
-    Tz::Offset: std::fmt::Display,
-{
+) -> std::io::Result<(Vec<u8>, usize, Option<Cut>)> {
     use std::cell::Cell;
 
     let kept = keep_after_since(messages, since);
@@ -1797,19 +1762,16 @@ where
 /// Iterator wrapper over [`write_bytes_slice`]; iterates `messages` **once**.
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
-fn write_bytes<Tz: chrono::TimeZone, I: Iterator<Item = Message>>(
+fn write_bytes<I: Iterator<Item = Message>>(
     cap: usize,
     messages: impl Fn() -> I,
     members: &[(String, String)],
     since: Option<u64>,
     cut: Option<Cut>,
     room_name: &str,
-    now: &chrono::DateTime<Tz>,
+    now: &Stamp,
     stop: &AtomicBool,
-) -> std::io::Result<(Vec<u8>, usize, Option<Cut>)>
-where
-    Tz::Offset: std::fmt::Display,
-{
+) -> std::io::Result<(Vec<u8>, usize, Option<Cut>)> {
     write_bytes_slice(
         cap,
         messages().collect(),
@@ -2017,9 +1979,8 @@ mod tests {
             .collect();
         assert_eq!(kept, ["a readable", "b", "c"]);
     }
-    use crate::collect::tests::{AT, said};
+    use crate::collect::tests::{AT, said, written_at};
     use crate::files::NewFile;
-    use chrono::Utc;
 
     fn with_id(id: &str, sender: &str, body: &str) -> Slot {
         Slot {
@@ -2061,7 +2022,7 @@ mod tests {
             with_id("$3", "Ann", "new two"),
         ];
         // The app's own line wins over the SDK's and over the read marker.
-        let unread = unread_text(&slots, &[], Some("$2"), &["$3"], 50, &Utc);
+        let unread = unread_text(&slots, &[], Some("$2"), &["$3"], 50, &Zone::UTC);
         assert_eq!(
             unread.text,
             "[2026-11-20 14:03] Bob: new one\n[2026-11-20 14:03] Ann: new two\n"
@@ -2080,12 +2041,15 @@ mod tests {
             with_id("$2", "Bob", "new one"),
             with_id("$3", "Ann", "new two"),
         ];
-        let unread = unread_text(&slots, &[], None, &["$1"], 50, &Utc);
+        let unread = unread_text(&slots, &[], None, &["$1"], 50, &Zone::UTC);
         assert_eq!(unread.messages, 2);
         assert!(unread.known);
         assert!(unread.text.starts_with("[2026-11-20 14:03] Bob: new one\n"));
         // An event the app named but that is not there: the same.
-        assert_eq!(unread_text(&slots, &[], Some("$9"), &[], 50, &Utc), unread);
+        assert_eq!(
+            unread_text(&slots, &[], Some("$9"), &[], 50, &Zone::UTC),
+            unread
+        );
 
         // No line (the SDK shows none): after the message the marker is at.
         let slots = [
@@ -2093,20 +2057,20 @@ mod tests {
             with_id("$2", "Bob", "read"),
             with_id("$3", "Ann", "new"),
         ];
-        let unread = unread_text(&slots, &[], None, &["$2"], 50, &Utc);
+        let unread = unread_text(&slots, &[], None, &["$2"], 50, &Zone::UTC);
         assert_eq!(unread.text, "[2026-11-20 14:03] Ann: new\n");
         assert!(unread.known && !unread.cut);
         // A read receipt further on than the read marker: what was read is read.
         assert_eq!(
-            unread_text(&slots, &[], None, &["$1", "$2"], 50, &Utc),
+            unread_text(&slots, &[], None, &["$1", "$2"], 50, &Zone::UTC),
             unread
         );
         assert_eq!(
-            unread_text(&slots, &[], None, &["$2", "$1"], 50, &Utc),
+            unread_text(&slots, &[], None, &["$2", "$1"], 50, &Zone::UTC),
             unread
         );
         // The marker at the newest message: nothing is unread, and that is known.
-        let unread = unread_text(&slots, &[], None, &["$3"], 50, &Utc);
+        let unread = unread_text(&slots, &[], None, &["$3"], 50, &Zone::UTC);
         assert_eq!(
             (unread.text.as_str(), unread.messages, unread.known),
             ("", 0, true)
@@ -2121,8 +2085,8 @@ mod tests {
             with_id("$3", "Bob", "new"),
         ];
         for unread in [
-            unread_text(&slots, &[], None, &["$2"], 50, &Utc),
-            unread_text(&slots, &[], Some("$2"), &[], 50, &Utc),
+            unread_text(&slots, &[], None, &["$2"], 50, &Zone::UTC),
+            unread_text(&slots, &[], Some("$2"), &[], 50, &Zone::UTC),
         ] {
             assert_eq!(unread.text, "[2026-11-20 14:03] Bob: new\n");
             assert!(unread.known);
@@ -2137,13 +2101,16 @@ mod tests {
             with_id("$3", "Ann", "three"),
         ];
         // The marker is at an event that is not among what is loaded.
-        let unread = unread_text(&slots, &[], None, &["$0"], 2, &Utc);
+        let unread = unread_text(&slots, &[], None, &["$0"], 2, &Zone::UTC);
         assert!(!unread.known);
         assert_eq!(unread.messages, 2);
         assert!(unread.text.starts_with("[2026-11-20 14:03] Bob: two\n"));
         // Nothing says how far the account has read: the same.
-        assert!(!unread_text(&slots, &[], None, &[], 50, &Utc).known);
-        assert_eq!(unread_text(&slots, &[], None, &[], 50, &Utc).messages, 3);
+        assert!(!unread_text(&slots, &[], None, &[], 50, &Zone::UTC).known);
+        assert_eq!(
+            unread_text(&slots, &[], None, &[], 50, &Zone::UTC).messages,
+            3
+        );
     }
 
     #[test]
@@ -2153,7 +2120,7 @@ mod tests {
             (0..collect::SUMMARY_MESSAGES + 5)
                 .map(|n| with_id(&format!("${n}"), "Bob", &format!("m{n}"))),
         );
-        let unread = unread_text(&slots, &[], None, &["$read"], 50, &Utc);
+        let unread = unread_text(&slots, &[], None, &["$read"], 50, &Zone::UTC);
         assert_eq!(unread.messages, collect::SUMMARY_MESSAGES);
         assert!(unread.cut && unread.known);
         assert!(unread.text.starts_with("[2026-11-20 14:03] Bob: m5\n"));
@@ -2171,7 +2138,7 @@ mod tests {
             hidden("$4"),
             with_id("$5", "Bob", "four"),
         ];
-        let last = last_text(&slots, &[], 3, None, &Utc);
+        let last = last_text(&slots, &[], 3, None, &Zone::UTC);
         assert_eq!(
             last.text,
             "[2026-11-20 14:03] Bob: two\n[2026-11-20 14:03] Ann: three\n\
@@ -2181,9 +2148,9 @@ mod tests {
             (last.messages, last.cut, last.known, last.stopped),
             (3, false, false, None)
         );
-        assert_eq!(last_text(&slots, &[], 1, None, &Utc).messages, 1);
+        assert_eq!(last_text(&slots, &[], 1, None, &Zone::UTC).messages, 1);
         assert!(
-            last_text(&slots, &[], 1, None, &Utc)
+            last_text(&slots, &[], 1, None, &Zone::UTC)
                 .text
                 .ends_with("Bob: four\n")
         );
@@ -2193,14 +2160,14 @@ mod tests {
     #[test]
     fn of_fewer_messages_than_asked_for_all_are_taken() {
         let slots = [with_id("$1", "Ann", "one"), with_id("$2", "Bob", "two")];
-        let last = last_text(&slots, &[], 50, None, &Utc);
+        let last = last_text(&slots, &[], 50, None, &Zone::UTC);
         assert_eq!(last.messages, 2);
         assert!(!last.cut && last.stopped.is_none());
         assert!(last.text.starts_with("[2026-11-20 14:03] Ann: one\n"));
-        let last = last_text(&slots, &[], 50, Some(Cut::LoadFailed), &Utc);
+        let last = last_text(&slots, &[], 50, Some(Cut::LoadFailed), &Zone::UTC);
         assert_eq!((last.messages, last.stopped), (2, Some(Cut::LoadFailed)));
         // A room without any message.
-        let last = last_text(&[line(), hidden("$1")], &[], 50, None, &Utc);
+        let last = last_text(&[line(), hidden("$1")], &[], 50, None, &Zone::UTC);
         assert_eq!(
             (last.text.as_str(), last.messages, last.cut),
             ("", 0, false)
@@ -2214,7 +2181,7 @@ mod tests {
         let slots: Vec<Slot> = (0..12)
             .map(|n| with_id(&format!("${n}"), "Ann", &format!("{n}{}", "x".repeat(4999))))
             .collect();
-        let last = last_text(&slots, &[], 10, None, &Utc);
+        let last = last_text(&slots, &[], 10, None, &Zone::UTC);
         // 10 asked for (2 to 11), of which the newest 4 fit.
         assert_eq!(last.messages, 4);
         assert!(last.cut);
@@ -2229,7 +2196,7 @@ mod tests {
         let slots: Vec<Slot> = (0..collect::SUMMARY_MESSAGES + 5)
             .map(|n| with_id(&format!("${n}"), "Bob", &format!("m{n}")))
             .collect();
-        let last = last_text(&slots, &[], collect::SUMMARY_MESSAGES, None, &Utc);
+        let last = last_text(&slots, &[], collect::SUMMARY_MESSAGES, None, &Zone::UTC);
         assert_eq!(last.messages, collect::SUMMARY_MESSAGES);
         assert!(!last.cut);
         assert!(last.text.starts_with("[2026-11-20 14:03] Bob: m5\n"));
@@ -2249,9 +2216,9 @@ mod tests {
             ..Message::default()
         };
         let messages = vec![old, first, marker, said("Bob", "bye")];
-        let now = collect::local(&Utc, AT).unwrap();
+        let now = written_at();
         let stop = AtomicBool::new(false);
-        let name = crate::archive::file_name("Plans / 2026", now.date_naive());
+        let name = crate::archive::file_name("Plans / 2026", now.at.date());
         let (path, count) = write(
             NewFile::create(&dir, &name).unwrap(),
             || messages.clone().into_iter(),
@@ -2331,13 +2298,16 @@ mod tests {
             message: Some(message),
         };
         let slots = [slot("$1", here), slot("$2", there)];
-        let unread = unread_text(&slots, &[], None, &["$1"], 50, &Utc);
+        let unread = unread_text(&slots, &[], None, &["$1"], 50, &Zone::UTC);
         assert_eq!(
             unread.text,
             "[2026-11-20 14:03] bob (@bob:elsewhere.org): there\n"
         );
         // The same of the last messages: the namesake beyond the last one counts.
-        assert_eq!(last_text(&slots, &[], 1, None, &Utc).text, unread.text);
+        assert_eq!(
+            last_text(&slots, &[], 1, None, &Zone::UTC).text,
+            unread.text
+        );
     }
 
     /// A line about someone who wrote nothing loaded (banned, say) and goes by the name
@@ -2364,7 +2334,7 @@ mod tests {
             line: false,
             message: Some(ban),
         }];
-        let unread = unread_text(&slots, &members, None, &[], 50, &Utc);
+        let unread = unread_text(&slots, &members, None, &[], 50, &Zone::UTC);
         assert!(
             unread
                 .text
@@ -2372,7 +2342,10 @@ mod tests {
             "{}",
             unread.text
         );
-        assert_eq!(last_text(&slots, &members, 5, None, &Utc).text, unread.text);
+        assert_eq!(
+            last_text(&slots, &members, 5, None, &Zone::UTC).text,
+            unread.text
+        );
     }
 
     /// An archive counts the room's members too.
@@ -2380,7 +2353,7 @@ mod tests {
     fn an_archive_tells_apart_whom_a_line_is_about_from_a_member_of_the_same_name() {
         let dir = temp("archive-member-namesake");
         let (ban, members) = ban_and_member();
-        let now = collect::local(&Utc, AT).unwrap();
+        let now = written_at();
         let (path, _) = write(
             NewFile::create(&dir, "members.md").unwrap(),
             || std::iter::once(ban.clone()),
@@ -2405,7 +2378,7 @@ mod tests {
     fn an_archive_tells_apart_two_people_of_one_name() {
         let dir = temp("archive-namesakes");
         let messages = namesakes();
-        let now = collect::local(&Utc, AT).unwrap();
+        let now = written_at();
         let (path, _) = write(
             NewFile::create(&dir, "namesakes.md").unwrap(),
             || messages.clone().into_iter(),
@@ -2446,7 +2419,7 @@ mod tests {
             at("claims to be from 1970", 1),
             at("newest", AT),
         ];
-        let now = collect::local(&Utc, AT).unwrap();
+        let now = written_at();
         let stop = AtomicBool::new(false);
         let (path, count) = write(
             NewFile::create(&dir, "forged.md").unwrap(),
@@ -2475,7 +2448,7 @@ mod tests {
     #[test]
     fn an_archive_that_is_given_up_leaves_no_file() {
         let dir = temp("archive-stop");
-        let now = collect::local(&Utc, AT).unwrap();
+        let now = written_at();
         let stop = AtomicBool::new(true);
         let messages = vec![said("Ann", "one")];
         assert!(
@@ -2512,7 +2485,7 @@ mod tests {
 
     #[test]
     fn archive_writes_markdown_into_memory_and_stops_when_given_up() {
-        let now = collect::local(&Utc, AT).unwrap();
+        let now = written_at();
         let stop = AtomicBool::new(false);
         let messages = vec![said("Ann", "first line"), said("Bob", "second line")];
         let (bytes, count, cut) = write_bytes(
@@ -2693,7 +2666,7 @@ mod tests {
     #[test]
     fn an_empty_room_gives_an_archive_that_says_so() {
         let dir = temp("archive-empty");
-        let now = collect::local(&Utc, AT).unwrap();
+        let now = written_at();
         let stop = AtomicBool::new(false);
         let (path, count) = write(
             NewFile::create(&dir, "Plans.md").unwrap(),
@@ -3476,7 +3449,7 @@ mod tests {
             span: Span::Loaded,
             to: crate::files::SaveTo::Dir(out.clone()),
             room_name: room_name.clone(),
-            file_name: crate::archive::file_name(&room_name, chrono::Local::now().date_naive()),
+            file_name: crate::archive::file_name(&room_name, Zone::Local.now().date()),
         }));
         let CollectEvent::Archived { result, .. } = answer(&mut events, 1).await else {
             panic!("not the answer to an archive");
@@ -4004,7 +3977,7 @@ mod tests {
             room_name: room_name.clone(),
             file_name: crate::archive::file_name_with_time(
                 &room_name,
-                chrono::Local::now().naive_local(),
+                Zone::Local.now().datetime(),
             ),
         }));
         let CollectEvent::Archived { result, .. } = answer(&mut events, 1).await else {
@@ -4035,7 +4008,7 @@ mod tests {
         use std::sync::atomic::AtomicUsize;
 
         let dir = temp("archive-single-pass");
-        let now = collect::local(&Utc, AT).unwrap();
+        let now = written_at();
         let stop = AtomicBool::new(false);
         let messages: Vec<Message> = (0..10)
             .map(|i| said("Ann", &format!("message {i}: {}", "x".repeat(40))))
@@ -4131,19 +4104,16 @@ mod tests {
     // ----- Pre-change writers (verbatim from c176815) for differential verification -----
 
     #[allow(clippy::too_many_arguments)]
-    fn legacy_write_to<W: std::io::Write, Tz: chrono::TimeZone, I: Iterator<Item = Message>>(
+    fn legacy_write_to<W: std::io::Write, I: Iterator<Item = Message>>(
         out: W,
         messages: impl Fn() -> I,
         members: &[(String, String)],
         since: Option<u64>,
         cut: Option<Cut>,
         room_name: &str,
-        now: &chrono::DateTime<Tz>,
+        now: &Stamp,
         stop: &AtomicBool,
-    ) -> std::io::Result<(W, usize)>
-    where
-        Tz::Offset: std::fmt::Display,
-    {
+    ) -> std::io::Result<(W, usize)> {
         legacy_write_marked(
             out,
             messages,
@@ -4158,20 +4128,17 @@ mod tests {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn legacy_write_marked<W: std::io::Write, Tz: chrono::TimeZone, I: Iterator<Item = Message>>(
+    fn legacy_write_marked<W: std::io::Write, I: Iterator<Item = Message>>(
         out: W,
         messages: impl Fn() -> I,
         members: &[(String, String)],
         since: Option<u64>,
         cut: Option<Cut>,
         room_name: &str,
-        now: &chrono::DateTime<Tz>,
+        now: &Stamp,
         stop: &AtomicBool,
         mut before: impl FnMut(usize),
-    ) -> std::io::Result<(W, usize)>
-    where
-        Tz::Offset: std::fmt::Display,
-    {
+    ) -> std::io::Result<(W, usize)> {
         let too_old = |message: &Message| {
             since.is_some_and(|since| message.sent_at.is_none_or(|at| at < since))
         };
@@ -4193,8 +4160,8 @@ mod tests {
             })
         };
         let given_up = || std::io::Error::other("given up");
-        let mut writer = crate::archive::Writer::new(out, now.timezone());
-        writer.header(room_name, now, first, last, cut)?;
+        let mut writer = crate::archive::Writer::new(out, now.zone.clone());
+        writer.header(room_name, &now.at, first, last, cut)?;
         for (at, entry) in entries() {
             if stop.load(Ordering::Relaxed) {
                 return Err(given_up());
@@ -4210,38 +4177,32 @@ mod tests {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn legacy_write<Tz: chrono::TimeZone, I: Iterator<Item = Message>>(
+    fn legacy_write<I: Iterator<Item = Message>>(
         file: crate::files::NewFile,
         messages: impl Fn() -> I,
         members: &[(String, String)],
         since: Option<u64>,
         cut: Option<Cut>,
         room_name: &str,
-        now: &chrono::DateTime<Tz>,
+        now: &Stamp,
         stop: &AtomicBool,
-    ) -> std::io::Result<(std::path::PathBuf, usize)>
-    where
-        Tz::Offset: std::fmt::Display,
-    {
+    ) -> std::io::Result<(std::path::PathBuf, usize)> {
         let (file, count) =
             legacy_write_to(file, messages, members, since, cut, room_name, now, stop)?;
         Ok((file.finish()?, count))
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn legacy_write_bytes<Tz: chrono::TimeZone, I: Iterator<Item = Message>>(
+    fn legacy_write_bytes<I: Iterator<Item = Message>>(
         cap: usize,
         messages: impl Fn() -> I,
         members: &[(String, String)],
         since: Option<u64>,
         cut: Option<Cut>,
         room_name: &str,
-        now: &chrono::DateTime<Tz>,
+        now: &Stamp,
         stop: &AtomicBool,
-    ) -> std::io::Result<(Vec<u8>, usize, Option<Cut>)>
-    where
-        Tz::Offset: std::fmt::Display,
-    {
+    ) -> std::io::Result<(Vec<u8>, usize, Option<Cut>)> {
         use std::cell::Cell;
 
         let mut overflowed = false;
@@ -4339,12 +4300,14 @@ mod tests {
 
     #[test]
     fn slice_writers_match_pre_change_writers_byte_for_byte() {
-        use chrono::TimeZone;
-
-        let now = chrono::FixedOffset::east_opt(0)
-            .unwrap()
-            .with_ymd_and_hms(2026, 4, 15, 12, 0, 0)
-            .unwrap();
+        let now = crate::archive::Stamp::new(
+            Zone::UTC,
+            jiff::civil::date(2026, 4, 15)
+                .at(12, 0, 0, 0)
+                .to_zoned_datetime(jiff::tz::TimeZone::UTC)
+                .unwrap()
+                .timestamp(),
+        );
         let day_ms = 86_400_000u64;
         let base_ts = 1_776_000_000_000u64;
         let members = vec![
@@ -4588,7 +4551,7 @@ mod tests {
             "Empty".to_owned(),
             &ignored_rx,
             &progress,
-            chrono::Local::now(),
+            crate::archive::Stamp::now(),
         )
         .await
         .expect_err("empty cache after first-page failure must error through archive_at");
@@ -4618,10 +4581,10 @@ mod tests {
         room_name: String,
         ignored: &watch::Receiver<IgnoredSet>,
         progress: &Progress<'_>,
-        now: chrono::DateTime<chrono::Local>,
+        now: crate::archive::Stamp,
     ) -> Result<Archived> {
         let timeline = open(room).await?;
-        let since = span.since(u64::try_from(now.timestamp_millis()).unwrap_or(0));
+        let since = span.since(u64::try_from(now.at.timestamp().as_millisecond()).unwrap_or(0));
         let (items, cut) = load(&timeline, ARCHIVE_EVENTS, progress, |items| match span {
             Span::Loaded => event_count(items) >= held,
             Span::Days(_) => since.is_some_and(|since| reaches_before(items, since)),
@@ -4636,7 +4599,7 @@ mod tests {
         let stop = Arc::new(AtomicBool::new(false));
         let (saved, count, cut) = match to {
             crate::files::SaveTo::Dir(dir) => {
-                let name = crate::archive::file_name(&room_name, now.date_naive());
+                let name = crate::archive::file_name(&room_name, now.at.date());
                 let file = crate::files::NewFile::create(&dir, &name)?;
                 let (path, count) = legacy_write(
                     file,
@@ -4651,7 +4614,7 @@ mod tests {
                 (crate::files::Saved::Path(path), count, cut)
             }
             crate::files::SaveTo::Download => {
-                let name = crate::archive::file_name_with_time(&room_name, now.naive_local());
+                let name = crate::archive::file_name_with_time(&room_name, now.at.datetime());
                 let cap = usize::try_from(crate::files::LARGE_FILE).unwrap_or(usize::MAX);
                 let (data, count, cut) = legacy_write_bytes(
                     cap,
@@ -5302,7 +5265,7 @@ mod tests {
         let (_ignored_tx, ignored_rx) = watch::channel(ignored_set);
         let (ev_tx, _ev_rx) = tokio::sync::mpsc::unbounded_channel();
         let progress = Progress::new(&ev_tx, 1);
-        let now = chrono::Local::now();
+        let now = crate::archive::Stamp::now();
 
         // Run ALL NEW Option A spans FIRST (none of them touch or grow RoomEventCache),
         // then run OLD legacy Timeline spans for Span::Loaded, Span::Days(7), Span::Everything.
@@ -5313,7 +5276,7 @@ mod tests {
             plain_name.clone(),
             &ignored_rx,
             &progress,
-            now,
+            now.clone(),
         )
         .await
         .expect("new option A archive (Span::Loaded)");
@@ -5324,7 +5287,7 @@ mod tests {
             plain_name.clone(),
             &ignored_rx,
             &progress,
-            now,
+            now.clone(),
         )
         .await
         .expect("new option A archive (Span::Days)");
@@ -5335,7 +5298,7 @@ mod tests {
             plain_name.clone(),
             &ignored_rx,
             &progress,
-            now,
+            now.clone(),
         )
         .await
         .expect("new option A archive (plain)");
@@ -5353,7 +5316,7 @@ mod tests {
             plain_name.clone(),
             &ignored_rx,
             &progress,
-            now,
+            now.clone(),
         )
         .await
         .expect("old legacy timeline archive (Span::Loaded initial)");
@@ -5382,7 +5345,7 @@ mod tests {
             plain_name.clone(),
             &ignored_rx,
             &progress,
-            now,
+            now.clone(),
         )
         .await
         .expect("old legacy timeline archive (Span::Loaded grown)");
@@ -5393,7 +5356,7 @@ mod tests {
             plain_name.clone(),
             &ignored_rx,
             &progress,
-            now,
+            now.clone(),
         )
         .await
         .expect("new option A archive (Span::Loaded grown)");
@@ -5420,7 +5383,7 @@ mod tests {
             plain_name.clone(),
             &ignored_rx,
             &progress,
-            now,
+            now.clone(),
         )
         .await
         .expect("old legacy timeline archive (Span::Days)");
@@ -5432,7 +5395,7 @@ mod tests {
             plain_name,
             &ignored_rx,
             &progress,
-            now,
+            now.clone(),
         )
         .await
         .expect("old legacy timeline archive (plain)");
@@ -5597,7 +5560,7 @@ mod tests {
             alice.sync_once(SyncSettings::default()).await.unwrap();
         }
         let alice_enc = alice.get_room(&enc_id).expect("alice enc room");
-        let now_enc = chrono::Local::now();
+        let now_enc = crate::archive::Stamp::now();
 
         let new_enc = archive::archive_at(
             &alice_enc,
@@ -5606,7 +5569,7 @@ mod tests {
             enc_name.clone(),
             &ignored_rx,
             &progress,
-            now_enc,
+            now_enc.clone(),
         )
         .await
         .expect("new option A archive (encrypted)");
@@ -5618,7 +5581,7 @@ mod tests {
             enc_name,
             &ignored_rx,
             &progress,
-            now_enc,
+            now_enc.clone(),
         )
         .await
         .expect("old legacy timeline archive (encrypted)");
@@ -5716,7 +5679,7 @@ mod tests {
             room_name: room_name.clone(),
             file_name: crate::archive::file_name_with_time(
                 &room_name,
-                chrono::Local::now().naive_local(),
+                Zone::Local.now().datetime(),
             ),
         }));
         let CollectEvent::Archived { result, .. } = answer(&mut events, 1).await else {
@@ -5733,7 +5696,7 @@ mod tests {
             room_name: room_name.clone(),
             file_name: crate::archive::file_name_with_time(
                 &room_name,
-                chrono::Local::now().naive_local(),
+                Zone::Local.now().datetime(),
             ),
         }));
         let mut timeline_updates_during_archive = 0usize;
@@ -5771,7 +5734,7 @@ mod tests {
             room_name: room_name.clone(),
             file_name: crate::archive::file_name_with_time(
                 &room_name,
-                chrono::Local::now().naive_local(),
+                Zone::Local.now().datetime(),
             ),
         }));
         let CollectEvent::Archived { result, .. } = answer(&mut events, 3).await else {
@@ -5910,7 +5873,7 @@ mod tests {
                 let (_tx, ignored_rx) = watch::channel(IgnoredSet::default());
                 let (ev_tx, _ev_rx) = tokio::sync::mpsc::unbounded_channel();
                 let progress = Progress::new(&ev_tx, 1);
-                let now = chrono::Local::now();
+                let now = crate::archive::Stamp::now();
                 let dir = temp(label);
 
                 let t0 = Instant::now();
@@ -5922,7 +5885,7 @@ mod tests {
                         "Native 5K Bench".to_owned(),
                         &ignored_rx,
                         &progress,
-                        now,
+                        now.clone(),
                     )
                     .await
                     .unwrap()
@@ -5935,7 +5898,7 @@ mod tests {
                         "Native 5K Bench".to_owned(),
                         &ignored_rx,
                         &progress,
-                        now,
+                        now.clone(),
                     )
                     .await
                     .unwrap()
@@ -6118,7 +6081,7 @@ mod tests {
             "Backup Retry Room".to_owned(),
             &ignored_rx,
             &progress,
-            chrono::Local::now(),
+            crate::archive::Stamp::now(),
         )
         .await
         .expect("archive with backup retry");
@@ -6290,7 +6253,7 @@ mod tests {
             "Missing Backup Keys Room".to_owned(),
             &ignored_rx,
             &progress,
-            chrono::Local::now(),
+            crate::archive::Stamp::now(),
         )
         .await
         .expect("first archive");
@@ -6322,7 +6285,7 @@ mod tests {
             "Missing Backup Keys Room".to_owned(),
             &ignored_rx,
             &progress,
-            chrono::Local::now(),
+            crate::archive::Stamp::now(),
         )
         .await
         .expect("second archive");
@@ -6356,7 +6319,7 @@ mod tests {
             "Missing Backup Keys Room".to_owned(),
             &ignored_rx,
             &progress,
-            chrono::Local::now(),
+            crate::archive::Stamp::now(),
         )
         .await
         .expect("loaded archive");
@@ -6520,7 +6483,7 @@ mod tests {
             "ToDevice Key Wait Room".to_owned(),
             &ignored_rx,
             &progress,
-            chrono::Local::now(),
+            crate::archive::Stamp::now(),
         )
         .await
         .expect("archive with to-device key arrival");
@@ -6691,7 +6654,7 @@ mod tests {
             "Multi-Session Backup Room".to_owned(),
             &ignored_rx,
             &progress,
-            chrono::Local::now(),
+            crate::archive::Stamp::now(),
         )
         .await
         .expect("archive 15-session room");
@@ -6858,7 +6821,7 @@ mod tests {
             "Loaded Cached UTD Room".to_owned(),
             &ignored_rx,
             &progress,
-            chrono::Local::now(),
+            crate::archive::Stamp::now(),
         )
         .await
         .expect("Span::Loaded archive");

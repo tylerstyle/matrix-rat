@@ -15,10 +15,9 @@
 
 use std::fmt;
 
-use chrono::{DateTime, TimeZone};
-
 use crate::model::{MediaKind, Message, MsgKind};
 use crate::text::{sanitize, sanitize_line, truncate};
+use crate::time::Zone;
 
 /// How much of the message a reply answers is quoted, in columns.
 const REPLY_QUOTE: usize = 80;
@@ -203,22 +202,13 @@ fn caption_of(body: &str) -> String {
     lines.collect::<Vec<_>>().join("\n")
 }
 
-/// The local date and time of `at_ms` in `zone`.
-pub fn local<Tz: TimeZone>(zone: &Tz, at_ms: u64) -> Option<DateTime<Tz>> {
-    zone.timestamp_millis_opt(i64::try_from(at_ms).ok()?)
-        .single()
-}
-
 /// One message on one line for a summary command: `[date time] sender: text`. A line
 /// break inside a message becomes ` / `.
-pub fn summary_line<Tz: TimeZone>(zone: &Tz, entry: &Entry) -> String
-where
-    Tz::Offset: fmt::Display,
-{
+pub fn summary_line(zone: &Zone, entry: &Entry) -> String {
     let when = entry
         .at
-        .and_then(|at| local(zone, at))
-        .map(|at| at.format("%Y-%m-%d %H:%M").to_string())
+        .and_then(|at| zone.at_millis(at))
+        .map(|at| at.strftime("%Y-%m-%d %H:%M").to_string())
         .unwrap_or_else(|| "unknown time".to_owned());
     let text = entry
         .text
@@ -277,12 +267,17 @@ pub fn summary_text(lines: &[String]) -> (String, usize) {
 pub(crate) mod tests {
     use super::*;
     use crate::model::{Attachment, ImageInfo, ImageSource, Reaction, SendState};
-    use chrono::Utc;
     use matrix_sdk::ruma::OwnedMxcUri;
     use matrix_sdk::ruma::events::room::MediaSource;
 
     /// 2026-11-20 14:03 UTC.
     pub const AT: u64 = 1_795_183_380_000;
+
+    /// An archive written at [`AT`], its times in UTC.
+    pub fn written_at() -> crate::archive::Stamp {
+        let at = jiff::Timestamp::from_millisecond(i64::try_from(AT).unwrap()).unwrap();
+        crate::archive::Stamp::new(Zone::UTC, at)
+    }
 
     pub fn said(sender: &str, body: &str) -> Message {
         Message {
@@ -337,7 +332,7 @@ pub(crate) mod tests {
         assert!(entry.edited);
         assert_eq!(entry.reactions, [("👍".to_owned(), 2)]);
         assert_eq!(
-            summary_line(&Utc, &entry),
+            summary_line(&Zone::UTC, &entry),
             "[2026-11-20 14:03] Ann[31m: the plan / for today"
         );
     }
@@ -351,7 +346,7 @@ pub(crate) mod tests {
         assert!(reply.starts_with("Bob: word word"), "{reply}");
         assert!(reply.ends_with('…'));
         assert!(crate::text::width(&reply) <= REPLY_QUOTE + 5);
-        assert!(summary_line(&Utc, &entry).contains("Ann (replying to Bob: word"));
+        assert!(summary_line(&Zone::UTC, &entry).contains("Ann (replying to Bob: word"));
         // Whom it answers is not always known.
         message.reply_to = Some((String::new(), "an earlier message".to_owned()));
         assert_eq!(
@@ -370,14 +365,14 @@ pub(crate) mod tests {
             (Kind::Deleted, "")
         );
         assert_eq!(
-            summary_line(&Utc, &deleted),
+            summary_line(&Zone::UTC, &deleted),
             "[2026-11-20 14:03] Ann: [message deleted]"
         );
         message.kind = MsgKind::Undecryptable;
         let unreadable = entry(&message).unwrap();
         assert_eq!(unreadable.kind, Kind::Undecryptable);
         assert_eq!(
-            summary_line(&Utc, &unreadable),
+            summary_line(&Zone::UTC, &unreadable),
             "[2026-11-20 14:03] Ann: [message could not be decrypted]"
         );
     }
@@ -394,13 +389,13 @@ pub(crate) mod tests {
         assert_eq!(voice.name.as_deref(), Some("voice.ogg"));
         assert_eq!(voice.text, "listen to this");
         assert_eq!(
-            summary_line(&Utc, &voice),
+            summary_line(&Zone::UTC, &voice),
             "[2026-11-20 14:03] Ann: [Voice message: voice.ogg] listen to this"
         );
         let plain = entry(&file(MediaKind::File, "report.pdf", "📎 report.pdf · 5 B")).unwrap();
         assert_eq!(plain.text, "");
         assert_eq!(
-            summary_line(&Utc, &plain),
+            summary_line(&Zone::UTC, &plain),
             "[2026-11-20 14:03] Ann: [File: report.pdf]"
         );
 
@@ -426,13 +421,13 @@ pub(crate) mod tests {
         let mut message = said("Ann", "waves");
         message.kind = MsgKind::Emote;
         assert_eq!(
-            summary_line(&Utc, &entry(&message).unwrap()),
+            summary_line(&Zone::UTC, &entry(&message).unwrap()),
             "[2026-11-20 14:03] * Ann waves"
         );
         message.kind = MsgKind::System;
         message.body = "Ann joined".to_owned();
         assert_eq!(
-            summary_line(&Utc, &entry(&message).unwrap()),
+            summary_line(&Zone::UTC, &entry(&message).unwrap()),
             "[2026-11-20 14:03] (Ann joined)"
         );
     }

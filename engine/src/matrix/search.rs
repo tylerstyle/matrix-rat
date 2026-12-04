@@ -4,10 +4,10 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::Path;
 
-#[cfg(any(not(target_family = "wasm"), test))]
-use chrono::{DateTime, Local};
 #[cfg(not(target_family = "wasm"))]
 use futures::StreamExt;
+#[cfg(any(not(target_family = "wasm"), test))]
+use jiff::ZonedDateTime;
 #[cfg(any(not(target_family = "wasm"), test))]
 use matrix_sdk::RoomState;
 use matrix_sdk::deserialized_responses::TimelineEvent;
@@ -239,7 +239,7 @@ async fn run_search(
         return;
     }
 
-    let now = Local::now();
+    let now = crate::time::Zone::Local.now();
     let mut room_names = HashMap::new();
     let mut sender_names = HashMap::new();
     let mut seen: HashSet<(OwnedRoomId, String)> = HashSet::new();
@@ -351,7 +351,7 @@ async fn resolve_hit(
     room_id: &OwnedRoomId,
     event_id: &EventId,
     query: &str,
-    now: &DateTime<Local>,
+    now: &ZonedDateTime,
     room_names: &mut HashMap<OwnedRoomId, String>,
     sender_names: &mut HashMap<(OwnedRoomId, OwnedUserId), String>,
 ) -> Option<SearchHit> {
@@ -797,7 +797,7 @@ mod tests {
                 &gone.to_owned(),
                 <&EventId>::try_from("$hello:localhost").unwrap(),
                 "hello",
-                &Local::now(),
+                &crate::time::Zone::Local.now(),
                 &mut HashMap::new(),
                 &mut HashMap::new(),
             )

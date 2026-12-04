@@ -456,7 +456,7 @@ impl App {
                 sender: crate::model::OWN_NAME.to_owned(),
                 own: true,
                 day: "Today".to_owned(),
-                time: chrono::Local::now().format("%H:%M").to_string(),
+                time: crate::time::Zone::Local.now().strftime("%H:%M").to_string(),
                 body: format!("📊 {question} ({})", answers.join(" / ")),
                 poll: Some(PollInfo {
                     question,

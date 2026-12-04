@@ -2733,7 +2733,7 @@ impl Worker {
                         }
                         let now = SyncTrouble {
                             why: why.to_string(),
-                            at: chrono::Local::now().format("%H:%M").to_string(),
+                            at: crate::time::Zone::Local.now().strftime("%H:%M").to_string(),
                             in_a_row: failed.in_a_row,
                             reload: failed.reload,
                         };

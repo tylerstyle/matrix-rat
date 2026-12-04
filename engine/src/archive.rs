@@ -10,13 +10,13 @@
 //! The document is written message by message to whatever takes it (a file, see
 //! `crate::files::NewFile`); nothing of it is kept here.
 
-use std::fmt;
 use std::io::{self, Write};
 
-use chrono::{DateTime, NaiveDate, NaiveDateTime, TimeZone};
+use jiff::{Timestamp, ZonedDateTime, civil};
 
-use crate::collect::{Cut, Entry, Kind, local};
+use crate::collect::{Cut, Entry, Kind};
 use crate::text::sanitize_line;
+use crate::time::Zone;
 
 /// The longest language word kept after a code fence.
 const INFO_MAX: usize = 20;
@@ -47,15 +47,15 @@ fn room_slug(room: &str) -> String {
 
 /// The file name for the archive of a room called `room`, written on `day` (terminal
 /// downloads, where existing files get a ` (1)` suffix).
-pub fn file_name(room: &str, day: NaiveDate) -> String {
-    format!("{}-{}.md", room_slug(room), day.format("%Y-%m-%d"))
+pub fn file_name(room: &str, day: civil::Date) -> String {
+    format!("{}-{}.md", room_slug(room), day.strftime("%Y-%m-%d"))
 }
 
 /// The file name for a browser archive download of a room called `room`, written at local
 /// time `at` (`<room>-<YYYY-MM-DD>-<HHMM>.md`), so repeated archives on the same day do
 /// not collide in the browser's download prompt.
-pub fn file_name_with_time(room: &str, at: NaiveDateTime) -> String {
-    format!("{}-{}.md", room_slug(room), at.format("%Y-%m-%d-%H%M"))
+pub fn file_name_with_time(room: &str, at: civil::DateTime) -> String {
+    format!("{}-{}.md", room_slug(room), at.strftime("%Y-%m-%d-%H%M"))
 }
 
 /// One line of someone's text, made unable to be anything but text in Markdown.
@@ -153,22 +153,43 @@ fn pieces(text: &str) -> Vec<Piece<'_>> {
     out
 }
 
+/// When an archive is written, and the zone its times are shown in.
+#[derive(Clone)]
+pub struct Stamp {
+    /// The zone of every time in the archive.
+    pub zone: Zone,
+    /// The moment it is written, on that zone's clock.
+    pub at: ZonedDateTime,
+}
+
+impl Stamp {
+    /// Now, on the user's clock.
+    pub fn now() -> Self {
+        Self::new(Zone::Local, Timestamp::now())
+    }
+
+    /// `at` on the clock of `zone`.
+    pub fn new(zone: Zone, at: Timestamp) -> Self {
+        Self {
+            at: zone.at(at),
+            zone,
+        }
+    }
+}
+
 /// Writes one archive.
-pub struct Writer<W: Write, Tz: TimeZone> {
+pub struct Writer<W: Write> {
     out: W,
-    zone: Tz,
+    zone: Zone,
     /// The day of the heading written last.
-    day: Option<NaiveDate>,
+    day: Option<civil::Date>,
     /// Whether any heading for a day was written (one for "no date" among them).
     headed: bool,
     written: usize,
 }
 
-impl<W: Write, Tz: TimeZone> Writer<W, Tz>
-where
-    Tz::Offset: fmt::Display,
-{
-    pub fn new(out: W, zone: Tz) -> Self {
+impl<W: Write> Writer<W> {
+    pub fn new(out: W, zone: Zone) -> Self {
         Self {
             out,
             zone,
@@ -184,7 +205,7 @@ where
     pub fn header(
         &mut self,
         room: &str,
-        now: &DateTime<Tz>,
+        now: &ZonedDateTime,
         first: Option<u64>,
         last: Option<u64>,
         cut: Option<Cut>,
@@ -199,12 +220,16 @@ where
         writeln!(
             self.out,
             "Archive of a Matrix room, written by matrix-rat on {}.",
-            now.format("%Y-%m-%d at %H:%M")
+            now.strftime("%Y-%m-%d at %H:%M")
         )?;
-        writeln!(self.out, "Times are local time (UTC{}).", now.format("%:z"))?;
+        writeln!(
+            self.out,
+            "Times are local time (UTC{}).",
+            now.strftime("%:z")
+        )?;
         let day = |at: Option<u64>| {
-            at.and_then(|at| local(&self.zone, at))
-                .map(|at| at.format("%Y-%m-%d").to_string())
+            at.and_then(|at| self.zone.at_millis(at))
+                .map(|at| at.strftime("%Y-%m-%d").to_string())
         };
         match (day(first), day(last)) {
             (Some(first), Some(last)) if first == last => {
@@ -241,19 +266,19 @@ where
 
     /// The next message, under a heading for its day where a new day begins.
     pub fn entry(&mut self, entry: &Entry) -> io::Result<()> {
-        let when = entry.at.and_then(|at| local(&self.zone, at));
-        let day = when.as_ref().map(DateTime::date_naive);
+        let when = entry.at.and_then(|at| self.zone.at_millis(at));
+        let day = when.as_ref().map(ZonedDateTime::date);
         // A message without a time stays under the day before it.
         if !self.headed || (day.is_some() && day != self.day) {
             match &when {
-                Some(when) => writeln!(self.out, "## {}\n", when.format("%Y-%m-%d, %A"))?,
+                Some(when) => writeln!(self.out, "## {}\n", when.strftime("%Y-%m-%d, %A"))?,
                 None => writeln!(self.out, "## Without a date\n")?,
             }
             self.headed = true;
             self.day = day;
         }
         let time = when
-            .map(|when| when.format("%H:%M").to_string())
+            .map(|when| when.strftime("%H:%M").to_string())
             .unwrap_or_else(|| "--:--".to_owned());
         for (at, block) in blocks(&time, entry).iter().enumerate() {
             if at > 0 {
@@ -358,12 +383,11 @@ mod tests {
     use super::*;
     use crate::collect::entry;
     use crate::collect::tests::{AT, said};
-    use chrono::Utc;
 
     const DAY: u64 = 86_400_000;
 
     fn written(entries: &[Entry]) -> String {
-        let mut writer = Writer::new(Vec::new(), Utc);
+        let mut writer = Writer::new(Vec::new(), Zone::UTC);
         for entry in entries {
             writer.entry(entry).unwrap();
         }
@@ -556,8 +580,8 @@ mod tests {
 
     #[test]
     fn the_header_names_the_room_the_days_and_that_it_is_text_only() {
-        let now = local(&Utc, AT).unwrap();
-        let mut writer = Writer::new(Vec::new(), Utc);
+        let now = Zone::UTC.at_millis(AT).unwrap();
+        let mut writer = Writer::new(Vec::new(), Zone::UTC);
         writer
             .header("# Plans <b>", &now, Some(AT - 3 * DAY), Some(AT), None)
             .unwrap();
@@ -572,7 +596,7 @@ mod tests {
              not included.\n\n"
         );
 
-        let mut writer = Writer::new(Vec::new(), Utc);
+        let mut writer = Writer::new(Vec::new(), Zone::UTC);
         writer
             .header("", &now, Some(AT), Some(AT), Some(Cut::Limit))
             .unwrap();
@@ -584,7 +608,7 @@ mod tests {
             "{text}"
         );
 
-        let mut writer = Writer::new(Vec::new(), Utc);
+        let mut writer = Writer::new(Vec::new(), Zone::UTC);
         writer
             .header("Plans", &now, None, None, Some(Cut::LoadFailed))
             .unwrap();
@@ -595,7 +619,7 @@ mod tests {
             "{text}"
         );
 
-        let mut writer = Writer::new(Vec::new(), Utc);
+        let mut writer = Writer::new(Vec::new(), Zone::UTC);
         writer
             .header("Plans", &now, Some(AT), Some(AT), Some(Cut::Size))
             .unwrap();
@@ -611,7 +635,7 @@ mod tests {
 
     #[test]
     fn the_count_is_of_the_messages_written() {
-        let mut writer = Writer::new(Vec::new(), Utc);
+        let mut writer = Writer::new(Vec::new(), Zone::UTC);
         for n in 0..3 {
             writer
                 .entry(&entry(&said("Ann", &format!("{n}"))).unwrap())
@@ -622,7 +646,7 @@ mod tests {
 
     #[test]
     fn the_file_is_named_after_the_room_and_the_day() {
-        let day = NaiveDate::from_ymd_opt(2026, 11, 20).unwrap();
+        let day = civil::date(2026, 11, 20);
         assert_eq!(file_name("Plans & Ideas", day), "Plans-Ideas-2026-11-20.md");
         assert_eq!(
             file_name("../../etc/.passwd", day),
@@ -633,13 +657,13 @@ mod tests {
         assert_eq!(file_name("Küche", day), "Küche-2026-11-20.md");
         assert!(file_name(&"x".repeat(500), day).len() < 80);
 
-        let at = day.and_hms_opt(9, 5, 42).unwrap();
+        let at = day.at(9, 5, 42, 0);
         assert_eq!(
             file_name_with_time("Plans & Ideas", at),
             "Plans-Ideas-2026-11-20-0905.md"
         );
         assert_eq!(
-            file_name_with_time("", day.and_hms_opt(23, 59, 0).unwrap()),
+            file_name_with_time("", day.at(23, 59, 0, 0)),
             "room-2026-11-20-2359.md"
         );
         assert!(file_name_with_time(&"x".repeat(500), at).len() < 85);

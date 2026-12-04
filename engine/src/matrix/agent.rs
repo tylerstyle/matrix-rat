@@ -584,7 +584,7 @@ pub(super) fn messages(
     ignored: &IgnoredSet,
     most: usize,
 ) -> Vec<Msg> {
-    let now = chrono::Local::now();
+    let now = crate::time::Zone::Local.now();
     let mut left_out = 0usize;
     let mut messages: Vec<Msg> = events_once(items)
         .into_iter()

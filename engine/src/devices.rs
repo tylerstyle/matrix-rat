@@ -190,12 +190,10 @@ pub fn session_lines(list: &SessionList) -> Vec<(Tone, String)> {
 
 /// When a session was last seen, as a date in local time.
 pub fn last_seen(session: &Session) -> String {
-    use chrono::TimeZone;
     session
         .last_seen
-        .and_then(|ms| i64::try_from(ms).ok())
-        .and_then(|ms| chrono::Local.timestamp_millis_opt(ms).single())
-        .map(|at| at.format("%Y-%m-%d").to_string())
+        .and_then(|ms| crate::time::Zone::Local.at_millis(ms))
+        .map(|at| at.strftime("%Y-%m-%d").to_string())
         .unwrap_or_else(|| "never seen".to_owned())
 }
 
