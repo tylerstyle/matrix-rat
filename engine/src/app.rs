@@ -586,7 +586,9 @@ pub struct App {
     /// Rooms of the selected space, sub-spaces included.
     space_rooms: std::collections::HashSet<String>,
     /// When and for which room notifications were shown lately, to limit bursts.
-    shown_notices: Vec<(Instant, String)>,
+    /// Opening a room clears its room id here (`None`) so its per-room cooldown ends
+    /// while the timestamp remains for the global `NOTICE_WINDOW`/`NOTICE_MOST` cap.
+    shown_notices: Vec<(Instant, Option<String>)>,
     /// Ask the event loop to draw the whole screen afresh instead of only what
     /// changed, after the content of a pane was swapped wholesale.
     pub(crate) repaint: bool,
@@ -1711,6 +1713,17 @@ impl App {
         self.room().map(|room| room.id.as_str())
     }
 
+    /// Ends any active per-room notification cooldown (`NOTICE_PER_ROOM`) for `room_id`
+    /// while preserving the entry timestamps for the global `NOTICE_WINDOW`/`NOTICE_MOST`
+    /// burst limit.
+    pub fn clear_room_notice_cooldown(&mut self, room_id: &str) {
+        for (_, room) in &mut self.shown_notices {
+            if room.as_deref() == Some(room_id) {
+                *room = None;
+            }
+        }
+    }
+
     /// Whether this session is ready to act on a clicked notification (either the room
     /// list has arrived from store/sync, or the session is on the login screen / logged
     /// out).
@@ -2522,14 +2535,14 @@ impl App {
         let now = Instant::now();
         self.shown_notices
             .retain(|(at, _)| now.duration_since(*at) < NOTICE_WINDOW);
-        let same_room = self
-            .shown_notices
-            .iter()
-            .any(|(at, room)| *room == notice.room_id && now.duration_since(*at) < NOTICE_PER_ROOM);
+        let same_room = self.shown_notices.iter().any(|(at, room)| {
+            room.as_deref() == Some(notice.room_id.as_str())
+                && now.duration_since(*at) < NOTICE_PER_ROOM
+        });
         if same_room || self.shown_notices.len() >= NOTICE_MOST {
             return;
         }
-        self.shown_notices.push((now, notice.room_id.clone()));
+        self.shown_notices.push((now, Some(notice.room_id.clone())));
         self.pending_notices.push(notice);
     }
 
@@ -2903,6 +2916,8 @@ impl App {
         self.rooms[index].mentions = 0;
         // Opening a room that was marked as unread by hand is reading it.
         self.clear_marked_unread(index);
+        let opened_id = self.rooms[index].id.clone();
+        self.clear_room_notice_cooldown(&opened_id);
         self.sidebar.filter.clear();
         self.request_members_for_open_room();
     }
@@ -5520,6 +5535,7 @@ impl App {
     /// loaded messages) and keeping the same room open even if its position changed.
     fn apply_rooms(&mut self, summaries: Vec<RoomSummary>) {
         let mut open_id = self.room().map(|room| room.id.clone());
+        let prev_open_id = open_id.clone();
         // With no chat open, `active` is the room that was left: followed to its new
         // place like the open one, but never opened.
         let left_id = self
@@ -5650,6 +5666,8 @@ impl App {
                 }
                 // An accepted invitation or approved knock becomes a room with messages to load.
                 if was_pending && !self.rooms[index].is_pending() {
+                    let id = self.rooms[index].id.clone();
+                    self.clear_room_notice_cooldown(&id);
                     self.timeline = TimelineState::default();
                     self.begin_unread_line();
                     self.request_timeline();
@@ -5727,6 +5745,11 @@ impl App {
                 self.begin_unread_line();
                 self.request_timeline();
                 self.request_members_for_open_room();
+                if let Some(id) = self.open_room_id().map(str::to_owned)
+                    && prev_open_id.as_deref() != Some(id.as_str())
+                {
+                    self.clear_room_notice_cooldown(&id);
+                }
             }
         }
         if let Some(index) = position(&self.rooms, &cursor_id)
@@ -5831,6 +5854,9 @@ impl App {
             InputEvent::FocusGained => {
                 self.window_focused = true;
                 self.found.focus_reports = true;
+                if let Some(room_id) = self.open_room_at_main_bottom().map(str::to_owned) {
+                    self.clear_room_notice_cooldown(&room_id);
+                }
                 self.dirty = true;
             }
             InputEvent::FocusLost => {
@@ -10783,6 +10809,103 @@ mod tests {
         app.notify_mode = NotifyMode::Off;
         app.on_matrix(notice("!b"));
         assert!(app.pending_notices.is_empty());
+    }
+
+    #[test]
+    fn opening_a_room_ends_its_notice_cooldown_without_lifting_burst_limit() {
+        use crate::matrix::Notice;
+        use crate::notify::NotifyMode;
+
+        let make_notice = |room: &str, body: &str| {
+            MatrixEvent::Notice(Notice {
+                room_id: room.into(),
+                room: room.into(),
+                sender: "bob".into(),
+                body: body.into(),
+                highlight: false,
+                thread: None,
+            })
+        };
+
+        // 1. Explicit `open_room` clears that room's `NOTICE_PER_ROOM` cooldown while
+        // keeping other rooms' cooldowns intact.
+        let (mut app, _terminal, _commands) = connected();
+        app.notify_mode = NotifyMode::Terminal;
+        app.on_matrix(make_notice("!b", "first"));
+        app.on_matrix(make_notice("!c", "other first"));
+        assert_eq!(app.take_notices().0.len(), 2);
+        // Immediate repeat for `!b` is suppressed by `NOTICE_PER_ROOM`.
+        app.on_matrix(make_notice("!b", "blocked"));
+        assert!(app.take_notices().0.is_empty());
+        // Opening `!b` and moving back to `!a` ends `!b`'s per-room cooldown, not `!c`'s.
+        app.open_room(1);
+        app.open_room(0);
+        app.on_matrix(make_notice("!b", "after open"));
+        app.on_matrix(make_notice("!c", "still cooled"));
+        let shown = app.take_notices().0;
+        assert_eq!(shown.len(), 1);
+        assert_eq!(shown[0].room_id, "!b");
+        assert_eq!(shown[0].body, "after open");
+        // Without opening `!b` again, the next immediate message is back on cooldown.
+        app.on_matrix(make_notice("!b", "blocked again"));
+        assert!(app.take_notices().0.is_empty());
+
+        // 2. Initial auto-open in `apply_rooms` (e.g. a notice arriving before the first
+        // room list on a fresh/takeover session) ends that room's cooldown; a later
+        // `Rooms` update keeping the same room open does NOT clear cooldown.
+        let (mut fresh, _fresh_terminal) = drawn();
+        let (handle, _fresh_commands) = MatrixHandle::for_test();
+        fresh.rooms.clear();
+        fresh.matrix = Some(handle);
+        fresh.sync = Some(SyncStatus::Synced);
+        fresh.notify_mode = NotifyMode::Terminal;
+        fresh.window_focused = false;
+        fresh.on_matrix(make_notice("!a", "before room list"));
+        assert_eq!(fresh.take_notices().0.len(), 1);
+        let room_list = || {
+            MatrixEvent::Rooms(vec![
+                summary("!a", "Alpha", RoomCategory::Room, 0),
+                summary("!b", "Beta", RoomCategory::Room, 0),
+            ])
+        };
+        fresh.on_matrix(room_list());
+        assert_eq!(fresh.open_room_id(), Some("!a"));
+        fresh.on_matrix(make_notice("!a", "new after auto-open"));
+        let shown = fresh.take_notices().0;
+        assert_eq!(shown.len(), 1);
+        assert_eq!(shown[0].body, "new after auto-open");
+        // Subsequent room-list updates with `!a` still open must keep `!a` on cooldown.
+        fresh.on_matrix(room_list());
+        fresh.on_matrix(make_notice("!a", "rate limited"));
+        assert!(fresh.take_notices().0.is_empty());
+
+        // 3. Regaining focus while viewing `open_room_at_main_bottom` clears cooldown;
+        // regaining focus while covered (help open) does not.
+        fresh.help_open = true;
+        fresh.on_event(InputEvent::FocusGained);
+        fresh.on_event(InputEvent::FocusLost);
+        fresh.help_open = false;
+        fresh.on_matrix(make_notice("!a", "still blocked after covered focus"));
+        assert!(fresh.take_notices().0.is_empty());
+        fresh.on_event(InputEvent::FocusGained);
+        fresh.on_event(InputEvent::FocusLost);
+        fresh.on_matrix(make_notice("!a", "after seeing room"));
+        assert_eq!(fresh.take_notices().0.len(), 1);
+
+        // 4. Opening a room NEVER weakens the global `NOTICE_MOST`/`NOTICE_WINDOW` cap.
+        app.shown_notices.clear();
+        for n in 0..NOTICE_MOST {
+            app.on_matrix(make_notice("!b", &format!("burst {n}")));
+            assert_eq!(app.take_notices().0.len(), 1, "notice {n} within burst cap");
+            app.open_room(1);
+            app.open_room(0);
+        }
+        assert_eq!(app.shown_notices.len(), NOTICE_MOST);
+        // Even after opening `!b` (and even in a brand-new room `!d`), the global burst
+        // cap still holds.
+        app.on_matrix(make_notice("!b", "over cap same room"));
+        app.on_matrix(make_notice("!d", "over cap other room"));
+        assert!(app.take_notices().0.is_empty());
     }
 
     #[test]
