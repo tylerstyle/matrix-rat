@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
-use chrono::{DateTime, Local, TimeZone};
+use jiff::ZonedDateTime;
 use matrix_sdk::Room;
 use matrix_sdk::ruma::{MilliSecondsSinceUnixEpoch, OwnedUserId, UserId};
 use matrix_sdk_ui::eyeball_im::Vector;
@@ -18,6 +18,7 @@ use matrix_sdk_ui::timeline::{EventTimelineItem, TimelineItem, TimelineItemConte
 use super::convert::{Deleter, ambiguous, day_label, deleter, display_name};
 use crate::model::{DeletedBy, Deletion, Message, ReadBy, Reader, disambiguated};
 use crate::text::{is_blank, sanitize_line, truncate};
+use crate::time::Zone;
 
 /// Names looked up in the member list are remembered up to this many; beyond that
 /// the ones looked up longest ago go first.
@@ -137,7 +138,7 @@ impl Names {
                 };
                 self.learn(user, name.as_deref(), ambiguous);
             }
-            self.make(&picked, &speakers, &Local::now());
+            self.make(&picked, &speakers, &Zone::Local.now());
         }
         for message in messages {
             message.read_by = self
@@ -252,7 +253,7 @@ impl Names {
         &mut self,
         picked: &[Picked],
         speakers: &HashMap<&UserId, (String, bool)>,
-        now: &DateTime<Local>,
+        now: &ZonedDateTime,
     ) {
         // Named as a reader is, but by the user ID where no name is known: who deleted
         // a message is not left to a stand-in.
@@ -345,14 +346,13 @@ fn clean_name(name: Option<&str>, user: &UserId) -> String {
     truncate(&name, NAME_WIDTH)
 }
 
-fn local_time(timestamp: MilliSecondsSinceUnixEpoch) -> Option<DateTime<Local>> {
-    let millis = i64::try_from(u64::from(timestamp.get())).ok()?;
-    Local.timestamp_millis_opt(millis).single()
+fn local_time(timestamp: MilliSecondsSinceUnixEpoch) -> Option<ZonedDateTime> {
+    Zone::Local.at_millis(u64::from(timestamp.get()))
 }
 
 /// "14:05" today, otherwise with the day.
-fn time_label(when: &DateTime<Local>, now: &DateTime<Local>) -> String {
-    let time = when.format("%H:%M");
+fn time_label(when: &ZonedDateTime, now: &ZonedDateTime) -> String {
+    let time = when.strftime("%H:%M");
     match day_label(when, now).as_str() {
         "Today" => time.to_string(),
         day => format!("{day} {time}"),
@@ -361,7 +361,7 @@ fn time_label(when: &DateTime<Local>, now: &DateTime<Local>) -> String {
 
 #[cfg(test)]
 mod tests {
-    use chrono::Duration;
+    use jiff::SignedDuration;
     use matrix_sdk::ruma::{UInt, user_id};
 
     use super::*;
@@ -485,7 +485,7 @@ mod tests {
         for user in &wanted {
             names.learn(user, members.get(user).copied(), false);
         }
-        names.make(items, speakers, &Local::now());
+        names.make(items, speakers, &Zone::Local.now());
         Some(wanted.len())
     }
 
@@ -534,7 +534,7 @@ mod tests {
         for user in names.wanted(&needed, &speakers) {
             names.learn(user, None, user != bob);
         }
-        names.make(&items, &speakers, &Local::now());
+        names.make(&items, &speakers, &Zone::Local.now());
         let readers = &names.made["m1"].readers;
         let shown: Vec<String> = readers.iter().map(|r| r.shown_name().into()).collect();
         assert_eq!(
@@ -706,12 +706,13 @@ mod tests {
 
     #[test]
     fn times_name_the_day_unless_it_is_today() {
-        let now = Local.with_ymd_and_hms(2026, 11, 12, 15, 0, 0).unwrap();
-        assert_eq!(time_label(&(now - Duration::hours(1)), &now), "14:00");
-        assert_eq!(
-            time_label(&(now - Duration::hours(20)), &now),
-            "Yesterday 19:00"
-        );
+        let now = Zone::Local
+            .earliest(jiff::civil::date(2026, 11, 12).at(15, 0, 0, 0))
+            .unwrap();
+        let before = |hours| Zone::Local.at(now - SignedDuration::from_hours(hours));
+        let now = Zone::Local.at(now);
+        assert_eq!(time_label(&before(1), &now), "14:00");
+        assert_eq!(time_label(&before(20), &now), "Yesterday 19:00");
     }
 
     /// Bob reads a message of the test user with a plain SDK client; the worker then

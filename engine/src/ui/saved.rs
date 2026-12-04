@@ -94,7 +94,7 @@ fn draw_entry(
     state: &SavedPopup,
     (index, item): (usize, &SavedItem),
 ) {
-    let clock = app.bookmarks.clock;
+    let clock = app.bookmarks.clock.clone();
     let (now, now_local) = (clock.now_secs(), clock.now_local());
     let selected = index == state.selected;
     let base = if selected {
@@ -211,7 +211,7 @@ fn draw_form(frame: &mut Frame, app: &mut App, area: Rect, state: &mut SavedPopu
     let Stage::Remind(form) = &mut state.stage else {
         return;
     };
-    let clock = app.bookmarks.clock;
+    let clock = app.bookmarks.clock.clone();
     let now = clock.now_local();
     let est_room = FORM_WIDTH
         .min(area.width.saturating_sub(2))

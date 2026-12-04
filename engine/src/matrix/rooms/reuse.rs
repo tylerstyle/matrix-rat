@@ -13,8 +13,8 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use chrono::{DateTime, Local};
 use futures::{Stream, StreamExt};
+use jiff::{SignedDuration, ZonedDateTime};
 use matrix_sdk::config::SyncSettings;
 use matrix_sdk::ruma::events::AnyMessageLikeEventContent;
 use matrix_sdk::ruma::events::room::message::RoomMessageEventContent;
@@ -35,6 +35,7 @@ use crate::model::{
     Attachment, AudioMeta, DeletedBy, Deletion, ImageInfo, ImageSource, ItemRef, MediaRef, Message,
     PollAnswer, PollInfo, Reaction, ReadBy, Reader, ThreadSummary,
 };
+use crate::time::Zone;
 
 /// Messages in the sample room.
 const MESSAGES: usize = 40;
@@ -66,7 +67,7 @@ struct Stage {
     keys: String,
     reuse: Reuse,
     ignored: HashSet<OwnedUserId>,
-    now: DateTime<Local>,
+    now: ZonedDateTime,
     /// The items at the last check, kept so that their addresses stay theirs, and
     /// whether everything is to be made again (what messages are made with changed).
     checked: Vector<Arc<TimelineItem>>,
@@ -186,7 +187,7 @@ impl Stage {
             keys,
             reuse: Reuse::default(),
             ignored: HashSet::new(),
-            now: Local::now(),
+            now: Zone::Local.now(),
             checked: Vector::new(),
             all_again: true,
             messages: Vec::new(),
@@ -790,7 +791,7 @@ impl Stage {
 
     /// The next day: everything is made again ("Today" is "Yesterday").
     fn next_day(&mut self) {
-        self.now += chrono::Duration::days(1);
+        self.now = Zone::Local.at(self.now.timestamp() + SignedDuration::from_hours(24));
         self.all_again = true;
         self.check("next day");
         assert_eq!(self.reuse.counts.1, 0, "nothing is used again");

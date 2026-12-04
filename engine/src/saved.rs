@@ -9,11 +9,12 @@
 
 use std::collections::HashSet;
 
-use chrono::{DateTime, Duration, FixedOffset, Local, NaiveDate, NaiveDateTime, TimeZone};
+use jiff::{SignedDuration, Timestamp, ZonedDateTime, civil};
 use serde::{Deserialize, Serialize};
 
 use crate::lineedit::LineEdit;
 use crate::storage::{Aside, Key, Storage};
+use crate::time::Zone;
 
 /// The most messages that can be saved. The list is the user's own, but its file is
 /// read at every start and its rows are asked from the worker.
@@ -27,7 +28,7 @@ const VERSION: u64 = 1;
 /// The farthest a reminder may lie ahead.
 const MAX_AHEAD_DAYS: i64 = 5 * 366;
 /// The hour "tomorrow" and a date without a time mean.
-const MORNING: (u32, u32) = (9, 0);
+const MORNING: (i8, i8) = (9, 0);
 
 // ----- one saved message ---------------------------------------------------------------
 
@@ -499,68 +500,61 @@ fn parse(text: &str, owner: &str) -> Parsed {
 // ----- time ------------------------------------------------------------------------------
 
 /// Where "now" comes from, and how a time on the wall clock becomes a moment.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub enum Clock {
     /// The system's clock and time zone.
     #[default]
     System,
     /// A moment that stands still, for tests.
     #[cfg(test)]
-    Fixed(DateTime<FixedOffset>),
+    Fixed(ZonedDateTime),
 }
 
 impl Clock {
-    fn now(self) -> DateTime<FixedOffset> {
+    fn now(&self) -> ZonedDateTime {
         match self {
-            Self::System => Local::now().fixed_offset(),
+            Self::System => Zone::Local.now(),
             #[cfg(test)]
-            Self::Fixed(now) => now,
+            Self::Fixed(now) => now.clone(),
+        }
+    }
+
+    /// The time zone of the wall clock.
+    fn zone(&self) -> Zone {
+        match self {
+            Self::System => Zone::Local,
+            #[cfg(test)]
+            Self::Fixed(now) => Zone::Given(now.time_zone().clone()),
         }
     }
 
     /// Seconds since 1970.
-    pub fn now_secs(self) -> i64 {
-        self.now().timestamp()
+    pub fn now_secs(&self) -> i64 {
+        self.now().timestamp().as_second()
     }
 
     /// The date and time the wall clock shows.
-    pub fn now_local(self) -> NaiveDateTime {
-        self.now().naive_local()
+    pub fn now_local(&self) -> civil::DateTime {
+        self.now().datetime()
     }
 
     /// The moment `when` means, seen from now (see [`resolve`]).
-    pub fn resolve(self, when: When) -> Result<i64, WhenError> {
-        match self {
-            Self::System => resolve(when, self.now_secs(), &Local),
-            #[cfg(test)]
-            Self::Fixed(now) => resolve(when, now.timestamp(), &now.timezone()),
-        }
+    pub fn resolve(&self, when: When) -> Result<i64, WhenError> {
+        resolve(when, self.now_secs(), &self.zone())
     }
 
     /// What the wall clock shows at that moment.
-    pub fn local_of(self, secs: i64) -> Option<NaiveDateTime> {
-        match self {
-            Self::System => Local
-                .timestamp_opt(secs, 0)
-                .single()
-                .map(|at| at.naive_local()),
-            #[cfg(test)]
-            Self::Fixed(now) => now
-                .timezone()
-                .timestamp_opt(secs, 0)
-                .single()
-                .map(|at| at.naive_local()),
-        }
+    pub fn local_of(&self, secs: i64) -> Option<civil::DateTime> {
+        let at = Timestamp::from_second(secs).ok()?;
+        Some(self.zone().at(at).datetime())
     }
 }
 
 /// The moment the wall clock of `zone` shows `local`. `None` for a time that does not
 /// exist (the hour skipped when the clocks go forward); of a time that comes twice,
 /// the first.
-fn moment<Tz: TimeZone>(zone: &Tz, local: NaiveDateTime) -> Option<i64> {
-    zone.from_local_datetime(&local)
-        .earliest()
-        .map(|at| at.timestamp())
+fn moment(zone: &Zone, local: civil::DateTime) -> Option<i64> {
+    zone.earliest(local).map(Timestamp::as_second)
 }
 
 /// A time for a reminder, as chosen or typed.
@@ -571,12 +565,12 @@ pub enum When {
     After(i64),
     /// When the wall clock shows this: "tomorrow at 9:00", "in a week" (the same
     /// time of day), a date.
-    Wall(NaiveDateTime),
+    Wall(civil::DateTime),
 }
 
 /// The moment `when` means, in seconds since 1970, seen from `now_secs` in `zone`.
 /// Refused: a wall time the zone skips, and what does not lie after now.
-pub fn resolve<Tz: TimeZone>(when: When, now_secs: i64, zone: &Tz) -> Result<i64, WhenError> {
+pub fn resolve(when: When, now_secs: i64, zone: &Zone) -> Result<i64, WhenError> {
     let secs = match when {
         When::After(span) => now_secs.checked_add(span).ok_or(WhenError::TooFar)?,
         When::Wall(local) => moment(zone, local).ok_or(WhenError::Skipped)?,
@@ -623,19 +617,26 @@ impl Preset {
     }
 
     /// The time it means, where the wall clock shows `now`.
-    pub fn when(self, now: NaiveDateTime) -> Option<When> {
+    pub fn when(self, now: civil::DateTime) -> Option<When> {
         Some(match self {
             Preset::Minutes20 => When::After(20 * 60),
             Preset::Hour1 => When::After(3600),
             Preset::Hours3 => When::After(3 * 3600),
-            Preset::Tomorrow => When::Wall(morning(now.date().succ_opt()?)?),
-            Preset::Week1 => When::Wall(now.checked_add_signed(Duration::days(7))?),
+            Preset::Tomorrow => When::Wall(morning(now.date().tomorrow().ok()?)?),
+            Preset::Week1 => When::Wall(now.checked_add(days(7)).ok()?),
         })
     }
 }
 
-fn morning(day: NaiveDate) -> Option<NaiveDateTime> {
-    day.and_hms_opt(MORNING.0, MORNING.1, 0)
+fn morning(day: civil::Date) -> Option<civil::DateTime> {
+    let time = civil::Time::new(MORNING.0, MORNING.1, 0, 0).ok()?;
+    Some(day.to_datetime(time))
+}
+
+/// `count` days of 24 hours: on the wall clock (a `civil::DateTime`), that many days on
+/// the calendar at the same time of day.
+fn days(count: i64) -> SignedDuration {
+    SignedDuration::from_hours(count * 24)
 }
 
 /// Why a typed time was not taken.
@@ -676,7 +677,7 @@ impl WhenError {
 /// (without: at 9:00). Minutes and hours are a wait of that length; days and weeks
 /// keep the time of day. The result lies after `now` and at most five years ahead
 /// (for a wall time [`resolve`] has the last word on both).
-pub fn parse_when(text: &str, now: NaiveDateTime) -> Result<When, WhenError> {
+pub fn parse_when(text: &str, now: civil::DateTime) -> Result<When, WhenError> {
     let text = text.trim().to_lowercase();
     let text = text.strip_prefix("in ").unwrap_or(&text).trim();
     let text = text.strip_prefix("at ").unwrap_or(text).trim();
@@ -686,21 +687,19 @@ pub fn parse_when(text: &str, now: NaiveDateTime) -> Result<When, WhenError> {
     let at = if let Some(span) = parse_span(text) {
         match span? {
             Span::Seconds(seconds) => return Ok(When::After(seconds)),
-            Span::Days(days) => now
-                .checked_add_signed(Duration::days(days))
-                .ok_or(WhenError::TooFar)?,
+            Span::Days(count) => now
+                .checked_add(days(count))
+                .map_err(|_| WhenError::TooFar)?,
         }
     } else if let Some(rest) = text.strip_prefix("tomorrow") {
-        let day = now.date().succ_opt().ok_or(WhenError::TooFar)?;
+        let day = now.date().tomorrow().map_err(|_| WhenError::TooFar)?;
         on_day(day, rest)?
     } else if let Some(time) = parse_time(text) {
-        let today = now.date().and_time(time?);
+        let today = now.date().to_datetime(time?);
         if today > now {
             today
         } else {
-            today
-                .checked_add_signed(Duration::days(1))
-                .ok_or(WhenError::TooFar)?
+            today.checked_add(days(1)).map_err(|_| WhenError::TooFar)?
         }
     } else {
         let (date, rest) = match text.split_once(char::is_whitespace) {
@@ -712,7 +711,7 @@ pub fn parse_when(text: &str, now: NaiveDateTime) -> Result<When, WhenError> {
     if at <= now {
         return Err(WhenError::Past);
     }
-    if at - now > Duration::days(MAX_AHEAD_DAYS) {
+    if at.duration_since(now) > days(MAX_AHEAD_DAYS) {
         return Err(WhenError::TooFar);
     }
     Ok(When::Wall(at))
@@ -725,13 +724,13 @@ enum Span {
 }
 
 /// `day` at the time of day `rest` names, or in the morning if it names none.
-fn on_day(day: NaiveDate, rest: &str) -> Result<NaiveDateTime, WhenError> {
+fn on_day(day: civil::Date, rest: &str) -> Result<civil::DateTime, WhenError> {
     let rest = rest.trim();
     let rest = rest.strip_prefix("at ").unwrap_or(rest).trim();
     if rest.is_empty() {
         return morning(day).ok_or(WhenError::NoSuchTime);
     }
-    Ok(day.and_time(parse_time(rest).ok_or(WhenError::Unknown)??))
+    Ok(day.to_datetime(parse_time(rest).ok_or(WhenError::Unknown)??))
 }
 
 /// `None` if `text` is not a number and a unit.
@@ -767,41 +766,41 @@ fn parse_span(text: &str) -> Option<Result<Span, WhenError>> {
 }
 
 /// `None` if `text` is not `H:MM` or `HH:MM`.
-fn parse_time(text: &str) -> Option<Result<chrono::NaiveTime, WhenError>> {
+fn parse_time(text: &str) -> Option<Result<civil::Time, WhenError>> {
     let (hour, minute) = text.split_once(':')?;
     let digits = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
     if !digits(hour) || hour.len() > 2 || !digits(minute) || minute.len() != 2 {
         return None;
     }
     let (hour, minute) = (hour.parse().ok()?, minute.parse().ok()?);
-    Some(chrono::NaiveTime::from_hms_opt(hour, minute, 0).ok_or(WhenError::NoSuchTime))
+    Some(civil::Time::new(hour, minute, 0, 0).map_err(|_| WhenError::NoSuchTime))
 }
 
 /// `None` if `text` is not `YYYY-MM-DD`.
-fn parse_date(text: &str) -> Option<Result<NaiveDate, WhenError>> {
+fn parse_date(text: &str) -> Option<Result<civil::Date, WhenError>> {
     let mut parts = text.split('-');
     let (year, month, day) = (parts.next()?, parts.next()?, parts.next()?);
     if parts.next().is_some() || year.len() != 4 || month.len() > 2 || day.len() > 2 {
         return None;
     }
-    let number = |part: &str| {
-        (!part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
-            .then(|| part.parse::<u32>().ok())
-            .flatten()
-    };
-    let (year, month, day) = (number(year)?, number(month)?, number(day)?);
-    Some(NaiveDate::from_ymd_opt(year as i32, month, day).ok_or(WhenError::NoSuchTime))
+    let digits = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+    if !(digits(year) && digits(month) && digits(day)) {
+        return None;
+    }
+    // At most four digits, and two: they fit.
+    let (year, month, day) = (year.parse().ok()?, month.parse().ok()?, day.parse().ok()?);
+    Some(civil::Date::new(year, month, day).map_err(|_| WhenError::NoSuchTime))
 }
 
 /// A time as the list shows it, seen from `now`: "today 14:05", "tomorrow 09:00",
 /// "yesterday 08:30", else the date.
-pub fn when_label(at: NaiveDateTime, now: NaiveDateTime) -> String {
-    let time = at.format("%H:%M");
-    match (at.date() - now.date()).num_days() {
+pub fn when_label(at: civil::DateTime, now: civil::DateTime) -> String {
+    let time = at.strftime("%H:%M");
+    match (at.date() - now.date()).get_days() {
         0 => format!("today {time}"),
         1 => format!("tomorrow {time}"),
         -1 => format!("yesterday {time}"),
-        _ => format!("{} {time}", at.format("%Y-%m-%d")),
+        _ => format!("{} {time}", at.strftime("%Y-%m-%d")),
     }
 }
 
@@ -1072,22 +1071,19 @@ pub mod tests {
     use crate::storage::{FsStorage, Removal};
 
     /// 2026-11-20 (a Friday) at 14:30, two hours east of Greenwich.
-    pub fn friday() -> DateTime<FixedOffset> {
-        FixedOffset::east_opt(2 * 3600)
-            .unwrap()
-            .with_ymd_and_hms(2026, 11, 20, 14, 30, 0)
+    pub fn friday() -> ZonedDateTime {
+        civil::date(2026, 11, 20)
+            .at(14, 30, 0, 0)
+            .to_zoned_datetime(jiff::tz::TimeZone::fixed(jiff::tz::Offset::constant(2)))
             .unwrap()
     }
 
-    fn now() -> NaiveDateTime {
-        friday().naive_local()
+    fn now() -> civil::DateTime {
+        friday().datetime()
     }
 
-    fn at(y: i32, mo: u32, d: u32, h: u32, mi: u32) -> NaiveDateTime {
-        NaiveDate::from_ymd_opt(y, mo, d)
-            .unwrap()
-            .and_hms_opt(h, mi, 0)
-            .unwrap()
+    fn at(y: i16, mo: i8, d: i8, h: i8, mi: i8) -> civil::DateTime {
+        civil::date(y, mo, d).at(h, mi, 0, 0)
     }
 
     fn item(event: &str, saved_at: i64) -> SavedItem {
@@ -1104,70 +1100,31 @@ pub mod tests {
     const ME: &str = "@me:example.org";
 
     /// What the wall clock shows at `when`, where it shows `now` and never jumps.
-    fn on_wall(when: When, now: NaiveDateTime) -> NaiveDateTime {
+    fn on_wall(when: When, now: civil::DateTime) -> civil::DateTime {
         match when {
-            When::After(seconds) => now + Duration::seconds(seconds),
+            When::After(seconds) => now + SignedDuration::from_secs(seconds),
             When::Wall(local) => local,
         }
     }
 
     /// A zone whose clocks jump: one hour east of Greenwich, two in summer. On
     /// 2026-03-29 the wall clock goes from 02:00 to 03:00 (01:00 UTC), on 2026-10-25
-    /// from 03:00 back to 02:00 (01:00 UTC).
-    #[derive(Debug, Clone, Copy)]
-    struct Jumpy;
-
-    impl Jumpy {
-        fn summer(utc: &NaiveDateTime) -> bool {
-            *utc >= at(2026, 3, 29, 1, 0) && *utc < at(2026, 10, 25, 1, 0)
-        }
-
-        fn offset(summer: bool) -> FixedOffset {
-            FixedOffset::east_opt(if summer { 7200 } else { 3600 }).unwrap()
-        }
-    }
-
-    impl TimeZone for Jumpy {
-        type Offset = FixedOffset;
-
-        fn from_offset(_: &FixedOffset) -> Self {
-            Jumpy
-        }
-
-        fn offset_from_local_date(&self, local: &NaiveDate) -> chrono::LocalResult<FixedOffset> {
-            self.offset_from_local_datetime(&local.and_hms_opt(12, 0, 0).unwrap())
-        }
-
-        fn offset_from_local_datetime(
-            &self,
-            local: &NaiveDateTime,
-        ) -> chrono::LocalResult<FixedOffset> {
-            // An offset fits where the moment it gives has that offset.
-            let fits = |summer: bool| {
-                let offset = Self::offset(summer);
-                let utc = *local - Duration::seconds(i64::from(offset.local_minus_utc()));
-                (Self::summer(&utc) == summer).then_some(offset)
-            };
-            match (fits(true), fits(false)) {
-                // The larger offset is the earlier moment.
-                (Some(first), Some(second)) => chrono::LocalResult::Ambiguous(first, second),
-                (Some(only), None) | (None, Some(only)) => chrono::LocalResult::Single(only),
-                (None, None) => chrono::LocalResult::None,
-            }
-        }
-
-        fn offset_from_utc_date(&self, utc: &NaiveDate) -> FixedOffset {
-            self.offset_from_utc_datetime(&utc.and_hms_opt(12, 0, 0).unwrap())
-        }
-
-        fn offset_from_utc_datetime(&self, utc: &NaiveDateTime) -> FixedOffset {
-            Self::offset(Self::summer(utc))
-        }
+    /// from 03:00 back to 02:00 (01:00 UTC); in other years on the last Sundays of
+    /// March and October too (the rule of central Europe).
+    fn jumpy_zone() -> Zone {
+        Zone::Given(jiff::tz::TimeZone::posix("CET-1CEST,M3.5.0,M10.5.0/3").unwrap())
     }
 
     /// The moment the jumpy zone's wall clock shows that time (the first, if twice).
-    fn jumpy(y: i32, mo: u32, d: u32, h: u32, mi: u32) -> i64 {
-        moment(&Jumpy, at(y, mo, d, h, mi)).unwrap()
+    fn jumpy(y: i16, mo: i8, d: i8, h: i8, mi: i8) -> i64 {
+        moment(&jumpy_zone(), at(y, mo, d, h, mi)).unwrap()
+    }
+
+    /// What the jumpy zone's wall clock shows at that moment.
+    fn jumpy_wall(secs: i64) -> civil::DateTime {
+        jumpy_zone()
+            .at(Timestamp::from_second(secs).unwrap())
+            .datetime()
     }
 
     #[test]
@@ -1203,41 +1160,41 @@ pub mod tests {
     fn a_wait_is_that_long_across_a_change_of_the_clocks() {
         // 01:30 on the night the clocks go forward: in an hour the wall shows 03:30.
         let start = jumpy(2026, 3, 29, 1, 30);
-        let hour = resolve(When::After(3600), start, &Jumpy).unwrap();
+        let hour = resolve(When::After(3600), start, &jumpy_zone()).unwrap();
         assert_eq!(hour, start + 3600);
-        assert_eq!(
-            Jumpy.timestamp_opt(hour, 0).unwrap().naive_local(),
-            at(2026, 3, 29, 3, 30)
-        );
+        assert_eq!(jumpy_wall(hour), at(2026, 3, 29, 3, 30));
         // 02:30 for the first time on the night they go back: in an hour it is
         // 02:30 again, and twenty minutes are twenty minutes.
         let start = jumpy(2026, 10, 25, 2, 30);
-        let hour = resolve(When::After(3600), start, &Jumpy).unwrap();
+        let hour = resolve(When::After(3600), start, &jumpy_zone()).unwrap();
         assert_eq!(hour, start + 3600);
+        assert_eq!(jumpy_wall(hour), at(2026, 10, 25, 2, 30));
         assert_eq!(
-            Jumpy.timestamp_opt(hour, 0).unwrap().naive_local(),
-            at(2026, 10, 25, 2, 30)
+            resolve(When::After(1200), start, &jumpy_zone()),
+            Ok(start + 1200)
         );
-        assert_eq!(resolve(When::After(1200), start, &Jumpy), Ok(start + 1200));
     }
 
     #[test]
     fn a_wall_time_the_clocks_skip_is_refused_and_one_that_comes_twice_is_the_first() {
         let evening = jumpy(2026, 3, 28, 20, 0);
         let skipped = When::Wall(at(2026, 3, 29, 2, 30));
-        assert_eq!(resolve(skipped, evening, &Jumpy), Err(WhenError::Skipped));
+        assert_eq!(
+            resolve(skipped, evening, &jumpy_zone()),
+            Err(WhenError::Skipped)
+        );
         assert!(!WhenError::Skipped.message().is_empty());
         // Either side of the gap is there, an hour of the wall clock apart and one
         // second of time.
-        let before = resolve(When::Wall(at(2026, 3, 29, 1, 59)), evening, &Jumpy).unwrap();
-        let after = resolve(When::Wall(at(2026, 3, 29, 3, 0)), evening, &Jumpy).unwrap();
+        let before = resolve(When::Wall(at(2026, 3, 29, 1, 59)), evening, &jumpy_zone()).unwrap();
+        let after = resolve(When::Wall(at(2026, 3, 29, 3, 0)), evening, &jumpy_zone()).unwrap();
         assert_eq!(after - before, 60);
         // "Tomorrow at 9:00" over the change is 9:00 on the wall, an hour sooner.
-        let morning = resolve(When::Wall(at(2026, 3, 29, 9, 0)), evening, &Jumpy).unwrap();
+        let morning = resolve(When::Wall(at(2026, 3, 29, 9, 0)), evening, &jumpy_zone()).unwrap();
         assert_eq!(morning - evening, 12 * 3600);
 
         let evening = jumpy(2026, 10, 24, 20, 0);
-        let twice = resolve(When::Wall(at(2026, 10, 25, 2, 30)), evening, &Jumpy).unwrap();
+        let twice = resolve(When::Wall(at(2026, 10, 25, 2, 30)), evening, &jumpy_zone()).unwrap();
         // The first 02:30, in summer time: six and a half hours on.
         assert_eq!(twice - evening, 6 * 3600 + 1800);
     }
@@ -1248,27 +1205,27 @@ pub mod tests {
         // ahead on the wall, but its first coming (the one that is meant) has passed.
         let second = jumpy(2026, 10, 25, 2, 50) + 3600;
         assert_eq!(
-            resolve(When::Wall(at(2026, 10, 25, 2, 55)), second, &Jumpy),
+            resolve(When::Wall(at(2026, 10, 25, 2, 55)), second, &jumpy_zone()),
             Err(WhenError::Past)
         );
         assert_eq!(
-            resolve(When::After(0), second, &Jumpy),
+            resolve(When::After(0), second, &jumpy_zone()),
             Err(WhenError::Past)
         );
         assert_eq!(
-            resolve(When::After(-5), second, &Jumpy),
+            resolve(When::After(-5), second, &jumpy_zone()),
             Err(WhenError::Past)
         );
         assert_eq!(
-            resolve(When::After(i64::MAX), second, &Jumpy),
+            resolve(When::After(i64::MAX), second, &jumpy_zone()),
             Err(WhenError::TooFar)
         );
         assert_eq!(
-            resolve(When::After(6 * 366 * 86_400), second, &Jumpy),
+            resolve(When::After(6 * 366 * 86_400), second, &jumpy_zone()),
             Err(WhenError::TooFar)
         );
         assert_eq!(
-            resolve(When::Wall(at(2040, 1, 1, 9, 0)), second, &Jumpy),
+            resolve(When::Wall(at(2040, 1, 1, 9, 0)), second, &jumpy_zone()),
             Err(WhenError::TooFar)
         );
     }
@@ -1491,6 +1448,57 @@ pub mod tests {
         );
         assert_eq!(clock.resolve(When::After(60)), Ok(secs + 60));
         assert_eq!(clock.local_of(secs + 60), Some(at(2026, 11, 20, 14, 31)));
+    }
+
+    #[test]
+    fn times_stored_by_an_earlier_version_show_the_same_wall_times() {
+        // Seconds since 1970, as 1.4 wrote them (with chrono), around both changes of the
+        // jumpy zone's clocks: 2026-03-29 00:59 and 01:00 UTC, 2026-10-25 00:30 and
+        // 01:30 UTC.
+        let text = serde_json::json!({
+            "version": 1,
+            "owner": ME,
+            "items": [
+                {"room": "!r:example.org", "event": "$spring", "saved_at": 1_774_745_940_i64,
+                 "remind_at": 1_774_746_000_i64},
+                {"room": "!r:example.org", "event": "$autumn", "saved_at": 1_792_888_200_i64,
+                 "remind_at": 1_792_891_800_i64},
+            ],
+        })
+        .to_string();
+        let Parsed::Items(items, 0) = parse(&text, ME) else {
+            panic!("the list is read whole");
+        };
+        // Saturday 2026-10-24, 20:00 on the jumpy zone's clock (18:00 UTC).
+        let clock = Clock::Fixed(jumpy_zone().at(Timestamp::from_second(1_792_864_800).unwrap()));
+        assert_eq!(clock.now_local(), at(2026, 10, 24, 20, 0));
+        let walls: Vec<_> = items
+            .iter()
+            .map(|item| {
+                let saved = clock.local_of(item.saved_at).unwrap();
+                let remind = clock.local_of(item.remind_at.unwrap()).unwrap();
+                (saved, remind)
+            })
+            .collect();
+        assert_eq!(
+            walls,
+            [
+                // The clocks go forward: 01:59, and a minute later 03:00.
+                (at(2026, 3, 29, 1, 59), at(2026, 3, 29, 3, 0)),
+                // The clocks go back: 02:30 twice, an hour apart.
+                (at(2026, 10, 25, 2, 30), at(2026, 10, 25, 2, 30)),
+            ]
+        );
+        assert_eq!(when_label(walls[1].1, clock.now_local()), "tomorrow 02:30");
+        assert_eq!(
+            when_label(walls[0].0, clock.now_local()),
+            "2026-03-29 01:59"
+        );
+        // Typed back in, 02:30 that day is the first of the two.
+        assert_eq!(
+            clock.resolve(When::Wall(at(2026, 10, 25, 2, 30))),
+            Ok(1_792_888_200)
+        );
     }
 
     #[test]

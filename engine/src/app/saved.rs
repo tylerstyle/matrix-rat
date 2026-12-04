@@ -615,7 +615,7 @@ impl App {
     /// Enter in the form: sets the reminder to the chosen or typed time, or takes it
     /// away. A time that is not understood stays in the field, with the reason.
     fn accept_reminder(&mut self) {
-        let clock = self.bookmarks.clock;
+        let clock = self.bookmarks.clock.clone();
         let now = clock.now_local();
         let Some(Modal::Saved(popup)) = &mut self.modal else {
             return;
@@ -989,7 +989,7 @@ mod tests {
 
     /// Moves the clock on by `secs`.
     fn later(app: &mut App, secs: i64) {
-        app.bookmarks.clock = Clock::Fixed(friday() + chrono::Duration::seconds(secs));
+        app.bookmarks.clock = Clock::Fixed(friday() + jiff::SignedDuration::from_secs(secs));
     }
 
     fn saved_ids(app: &App) -> Vec<&str> {
@@ -1009,7 +1009,7 @@ mod tests {
         assert_eq!(app.bookmarks.store.items()[0].room_id, ROOM);
         assert_eq!(
             app.bookmarks.store.items()[0].saved_at,
-            friday().timestamp()
+            friday().timestamp().as_second()
         );
         assert!(
             toast(&app).contains("Saved for later (B"),
@@ -1136,9 +1136,11 @@ mod tests {
         later(&mut app, 60);
         app.timeline.selected = Some(2);
         app.perform(Action::SaveForLater);
-        app.bookmarks
-            .store
-            .set_reminder(ROOM, "$e1", Some(friday().timestamp() + 7200));
+        app.bookmarks.store.set_reminder(
+            ROOM,
+            "$e1",
+            Some(friday().timestamp().as_second() + 7200),
+        );
         assert_eq!(saved_ids(&app), ["$e2", "$e1"]);
 
         app.on_event(key(KeyCode::Char('B')));
@@ -1367,7 +1369,7 @@ mod tests {
         assert_eq!(saved_ids(&app), ["$e1"]);
         assert_eq!(
             app.bookmarks.store.items()[0].remind_at,
-            Some(friday().timestamp() + 3600)
+            Some(friday().timestamp().as_second() + 3600)
         );
         assert_eq!(toast(&app), "Reminder set for today 15:30");
         assert!(app.rooms[0].messages[1].saved);
@@ -1400,7 +1402,7 @@ mod tests {
         type_text(&mut app, "tomorrow 8:15");
         app.on_event(key(KeyCode::Enter));
         assert!(app.modal.is_none());
-        let at = friday().timestamp() + (17 * 60 + 45) * 60;
+        let at = friday().timestamp().as_second() + (17 * 60 + 45) * 60;
         assert_eq!(app.bookmarks.store.items()[0].remind_at, Some(at));
         assert_eq!(toast(&app), "Reminder set for tomorrow 08:15");
     }
@@ -1414,7 +1416,7 @@ mod tests {
         app.on_event(key(KeyCode::Enter));
         assert_eq!(
             app.bookmarks.store.items()[0].remind_at,
-            Some(friday().timestamp() + 7200)
+            Some(friday().timestamp().as_second() + 7200)
         );
         // From the list: the form has a row that takes the reminder away.
         app.perform(Action::OpenSaved);
@@ -1425,7 +1427,7 @@ mod tests {
         assert!(matches!(popup(&app).stage, Stage::List));
         assert_eq!(
             app.bookmarks.store.items()[0].remind_at,
-            Some(friday().timestamp() + 3 * 3600)
+            Some(friday().timestamp().as_second() + 3 * 3600)
         );
         let text = screen(&mut app, &mut terminal);
         let (col, row) = find(&text, " remind ");
@@ -1448,9 +1450,11 @@ mod tests {
     fn with_reminder() -> (App, Terminal<TestBackend>, UnboundedReceiver<MatrixCmd>) {
         let (mut app, terminal, mut commands) = connected();
         app.perform(Action::SaveForLater);
-        app.bookmarks
-            .store
-            .set_reminder(ROOM, "$e1", Some(friday().timestamp() + 3600));
+        app.bookmarks.store.set_reminder(
+            ROOM,
+            "$e1",
+            Some(friday().timestamp().as_second() + 3600),
+        );
         app.toast = None;
         while commands.try_recv().is_ok() {}
         (app, terminal, commands)
@@ -1615,9 +1619,11 @@ mod tests {
             app.timeline.selected = Some(index);
             app.perform(Action::SaveForLater);
             let event = format!("$e{index}");
-            app.bookmarks
-                .store
-                .set_reminder(ROOM, &event, Some(friday().timestamp() + at));
+            app.bookmarks.store.set_reminder(
+                ROOM,
+                &event,
+                Some(friday().timestamp().as_second() + at),
+            );
         }
         // Newest saved first: $e2 (waits), $e0 (due), $e1 (due).
         later(&mut app, 3600);
@@ -1704,9 +1710,11 @@ mod tests {
             app.notification_preview = preview;
             app.timeline.selected = Some(0);
             app.perform(Action::SaveForLater);
-            app.bookmarks
-                .store
-                .set_reminder(ROOM, "$e0", Some(friday().timestamp() + 100));
+            app.bookmarks.store.set_reminder(
+                ROOM,
+                "$e0",
+                Some(friday().timestamp().as_second() + 100),
+            );
             app.timeline.selected = Some(2);
             later(&mut app, 3600);
             app.saved_tick(TEXT_WAIT);
@@ -1824,7 +1832,7 @@ mod tests {
         // the file holds: nothing is shown, nothing is due.
         let (handle, _commands) = MatrixHandle::for_test();
         let mut app = App::new(&Config::default(), std::path::PathBuf::new(), Some(handle));
-        app.bookmarks.clock = Clock::Fixed(friday() + chrono::Duration::days(1));
+        app.bookmarks.clock = Clock::Fixed(friday() + jiff::SignedDuration::from_hours(24));
         app.notify_mode = NotifyMode::Desktop;
         app.set_saved_file(&file);
         app.saved_tick(TEXT_WAIT);
@@ -1838,12 +1846,12 @@ mod tests {
         app.bookmarks.store.set_reminder(
             "!garden:example.org",
             "$e1",
-            Some(friday().timestamp() + 90_000),
+            Some(friday().timestamp().as_second() + 90_000),
         );
         app.bookmarks.store.write(app.storage.as_ref()).unwrap();
         app.reset_session();
         assert!(saved_ids(&app).is_empty());
-        app.bookmarks.clock = Clock::Fixed(friday() + chrono::Duration::days(2));
+        app.bookmarks.clock = Clock::Fixed(friday() + jiff::SignedDuration::from_hours(2 * 24));
         app.saved_tick(TEXT_WAIT);
         assert_eq!(app.reminders_due(), 0);
         assert!(app.bookmarks.notices.is_empty());
@@ -1873,7 +1881,7 @@ mod tests {
         }
         let (handle, _commands) = MatrixHandle::for_test();
         let mut app = App::new(&Config::default(), std::path::PathBuf::new(), Some(handle));
-        app.bookmarks.clock = Clock::Fixed(friday() + chrono::Duration::days(1));
+        app.bookmarks.clock = Clock::Fixed(friday() + jiff::SignedDuration::from_hours(24));
         app.set_saved_file(&file);
         app.on_matrix(MatrixEvent::LoggedIn {
             user_id: "@other:example.org".into(),
@@ -1935,7 +1943,7 @@ mod tests {
                 event_id: event.into(),
                 thread: None,
                 saved_at: 1,
-                remind_at: Some(friday().timestamp() + after),
+                remind_at: Some(friday().timestamp().as_second() + after),
                 done: false,
             })
             .unwrap();
@@ -2117,7 +2125,7 @@ mod tests {
         assert!(app.modal.is_none());
         assert_eq!(
             app.bookmarks.store.get(ROOM, "$e1").unwrap().remind_at,
-            Some(friday().timestamp() + 1200)
+            Some(friday().timestamp().as_second() + 1200)
         );
     }
 

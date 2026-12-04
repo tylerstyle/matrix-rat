@@ -386,7 +386,10 @@ impl App {
             }
             (KeysStage::Status, Click::Export) => {
                 let download_dir = download_dir.unwrap_or_default();
-                let date = chrono::Local::now().format("%Y-%m-%d").to_string();
+                let date = crate::time::Zone::Local
+                    .now()
+                    .strftime("%Y-%m-%d")
+                    .to_string();
                 // The browser has no files to look at: the worker answers there that
                 // key files are the terminal's.
                 #[cfg(not(target_family = "wasm"))]

@@ -36,7 +36,7 @@ impl TempPicture {
             fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
         }
         // In UTC: a local time would tell the room the sender's time zone.
-        let stamp = chrono::Utc::now().format("%Y%m%d-%H%M%S");
+        let stamp = jiff::Timestamp::now().strftime("%Y%m%d-%H%M%S");
         let mut last = io::Error::from(io::ErrorKind::AlreadyExists);
         for n in 1..=8 {
             let name = match n {

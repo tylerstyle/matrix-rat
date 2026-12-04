@@ -24,8 +24,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use chrono::{Datelike, Days, NaiveDate};
 use futures::FutureExt;
+use jiff::{Span, civil};
 use matrix_sdk::event_cache::{
     BackPaginationOutcome, EventCache, EventsOrigin, RoomEventCacheUpdate, RoomPagination,
     SearchBackfillStrategy, Subscriber,
@@ -50,8 +50,7 @@ const START_DELAY: Duration = Duration::ZERO;
 const TIME_LIMIT: Duration = Duration::from_secs(6 * 60 * 60);
 
 /// How far the SDK's sweep and our walk go back: 13 weeks.
-const BACK_DAYS: u64 = 13 * 7;
-const BACK: Days = Days::new(BACK_DAYS);
+const BACK_DAYS: u32 = 13 * 7;
 
 /// Our walk of one room: batches of 30 events, at most 130 of them (those read back
 /// from the store included), what the SDK's sweep would take in 13 weeks.
@@ -99,17 +98,18 @@ impl HistoryRun {
 
 /// `when` for the search box, short: "28 Aug" within the year of `now`, "11 Nov 2026"
 /// when it lies in another.
-pub(crate) fn short_date(when: NaiveDate, now: NaiveDate) -> String {
+pub(crate) fn short_date(when: civil::Date, now: civil::Date) -> String {
     if when.year() == now.year() {
-        when.format("%-d %b").to_string()
+        when.strftime("%-d %b").to_string()
     } else {
-        when.format("%-d %b %Y").to_string()
+        when.strftime("%-d %b %Y").to_string()
     }
 }
 
 /// The date a run that starts `today` reaches back to, as the box shows it.
-fn back_to(today: NaiveDate) -> String {
-    short_date(today.checked_sub_days(BACK).unwrap_or(today), today)
+fn back_to(today: civil::Date) -> String {
+    let back = Span::new().days(BACK_DAYS);
+    short_date(today.checked_sub(back).unwrap_or(today), today)
 }
 
 /// What changes the plan.
@@ -429,7 +429,7 @@ impl SearchHistory {
                 back_to: self
                     .back_to
                     .clone()
-                    .unwrap_or_else(|| back_to(chrono::Local::now().date_naive())),
+                    .unwrap_or_else(|| back_to(crate::time::Zone::Local.now().date())),
             }
         } else if rules.halted {
             HistoryRun::Stopped
@@ -587,7 +587,7 @@ async fn run(client: Client, how: How, mut marks: Marks, mut ended: EndReport) {
     // After the look for leftovers: the session counts it as done from here.
     let _ = ended.reports.send(Report::Begun {
         run: ended.run,
-        back_to: back_to(chrono::Local::now().date_naive()),
+        back_to: back_to(crate::time::Zone::Local.now().date()),
     });
     let started = crate::time::Instant::now();
     let work = async {
@@ -634,7 +634,7 @@ async fn run(client: Client, how: How, mut marks: Marks, mut ended: EndReport) {
 /// to 13 weeks, the room's start, or [`MAX_BATCHES`]. One room at a time, so at most one
 /// room's older events are in memory; the room shrinks back when it is let go.
 async fn deepen(client: &Client, cache: &EventCache, marks: &mut Marks) -> Deepened {
-    let back_ms = BACK_DAYS * 24 * 60 * 60 * 1000;
+    let back_ms = u64::from(BACK_DAYS) * 24 * 60 * 60 * 1000;
     let oldest = u64::from(MilliSecondsSinceUnixEpoch::now().get()).saturating_sub(back_ms);
     let mut rooms = client.joined_rooms();
     rooms.retain(|room| !room.is_space());
@@ -789,8 +789,8 @@ async fn page(pagination: &RoomPagination) -> Result<Option<BackPaginationOutcom
 mod tests {
     use super::*;
 
-    fn date(y: i32, m: u32, d: u32) -> NaiveDate {
-        NaiveDate::from_ymd_opt(y, m, d).unwrap()
+    fn date(y: i16, m: i8, d: i8) -> civil::Date {
+        civil::date(y, m, d)
     }
 
     #[test]
@@ -961,7 +961,7 @@ mod tests {
         const SOMEONE: &str = "@bob:localhost";
 
         fn now_ms() -> u64 {
-            chrono::Utc::now().timestamp_millis() as u64
+            jiff::Timestamp::now().as_millisecond() as u64
         }
 
         fn message(id: &str, sender: &str) -> Value {
@@ -1113,7 +1113,7 @@ mod tests {
                 matches!(run, HistoryRun::Done { .. })
             })
             .await;
-            let back_to = super::back_to(chrono::Local::now().date_naive());
+            let back_to = super::back_to(crate::time::Zone::Local.now().date());
             assert_eq!(
                 seen,
                 [

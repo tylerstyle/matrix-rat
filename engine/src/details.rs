@@ -2,13 +2,12 @@
 //! ID, whether it was encrypted and how far it can be trusted, how far ours got, who
 //! has read up to it, and its source.
 
-use std::fmt::Display;
-
-use chrono::{DateTime, Local, TimeZone};
+use jiff::ZonedDateTime;
 
 use crate::matrix::{EventSource, ReactionSenders, SOURCE_MAX, SourceKind};
 use crate::model::{DeletedBy, ItemRef, Message, MsgKind, SendState, Shield};
 use crate::text::sanitize_line;
+use crate::time::Zone;
 
 /// Which page of the popup is shown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -382,18 +381,13 @@ impl DetailsPopup {
     }
 }
 
-fn local(millis: u64) -> Option<DateTime<Local>> {
-    Local
-        .timestamp_millis_opt(i64::try_from(millis).ok()?)
-        .single()
+fn local(millis: u64) -> Option<ZonedDateTime> {
+    Zone::Local.at_millis(millis)
 }
 
 /// A moment to the second, with the date and the offset from UTC.
-pub fn exact<Tz: TimeZone>(at: &DateTime<Tz>) -> String
-where
-    Tz::Offset: Display,
-{
-    at.format("%a %-d %b %Y, %H:%M:%S (UTC%:z)").to_string()
+pub fn exact(at: &ZonedDateTime) -> String {
+    at.strftime("%a %-d %b %Y, %H:%M:%S (UTC%:z)").to_string()
 }
 
 /// Whether the message was encrypted, in words that say how far it can be trusted
@@ -422,7 +416,8 @@ fn encryption(message: &Message, room_encrypted: bool) -> (String, bool) {
 mod tests {
     use super::*;
     use crate::model::{ReadBy, Reader, UtdWhy};
-    use chrono::FixedOffset;
+    use jiff::civil::date;
+    use jiff::tz::{Offset, TimeZone};
 
     fn message() -> Message {
         Message {
@@ -459,9 +454,9 @@ mod tests {
 
     #[test]
     fn times_are_given_to_the_second_with_the_offset() {
-        let at = FixedOffset::east_opt(3600)
-            .unwrap()
-            .with_ymd_and_hms(2026, 11, 14, 14, 5, 33)
+        let at = date(2026, 11, 14)
+            .at(14, 5, 33, 0)
+            .to_zoned_datetime(TimeZone::fixed(Offset::constant(1)))
             .unwrap();
         assert_eq!(exact(&at), "Sat 14 Nov 2026, 14:05:33 (UTC+01:00)");
     }

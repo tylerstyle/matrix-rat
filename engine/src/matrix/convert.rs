@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasher, BuildHasherDefault, Hasher, RandomState};
 use std::sync::Arc;
 
-use chrono::{DateTime, Local, TimeZone};
+use jiff::ZonedDateTime;
 use matrix_sdk::ruma::events::room::message::{
     AudioMessageEventContent, LocationMessageEventContent, MessageType,
 };
@@ -23,6 +23,7 @@ use crate::model::{
     MediaRef, Message, MsgKind, Reaction, SendState, Shield, UtdWhy, disambiguated,
 };
 use crate::text::{sanitize, sanitize_line};
+use crate::time::Zone;
 
 /// The messages of `items`, every one made afresh: what [`Reuse::convert`] gives too,
 /// which the worker uses. For tests and measurements.
@@ -32,7 +33,7 @@ pub fn convert(
     own: &UserId,
     ignored: &HashSet<OwnedUserId>,
 ) -> Vec<Message> {
-    convert_at(items, own, ignored, &Local::now())
+    convert_at(items, own, ignored, &Zone::Local.now())
 }
 
 /// [`convert`] as it is at `now`.
@@ -41,7 +42,7 @@ pub(super) fn convert_at(
     items: &Vector<Arc<TimelineItem>>,
     own: &UserId,
     ignored: &HashSet<OwnedUserId>,
-    now: &DateTime<Local>,
+    now: &ZonedDateTime,
 ) -> Vec<Message> {
     let last = items.len().saturating_sub(1);
     // Room for every item, made once: collected from a `filter_map`, the list grew by
@@ -124,7 +125,7 @@ struct Made {
 struct With {
     own: OwnedUserId,
     ignored: HashSet<OwnedUserId>,
-    day: chrono::NaiveDate,
+    day: jiff::civil::Date,
     /// Seconds east of UTC.
     offset: i32,
 }
@@ -143,7 +144,7 @@ impl Reuse {
         own: &UserId,
         ignored: &HashSet<OwnedUserId>,
     ) -> Vec<Message> {
-        self.convert_at(items, own, ignored, &Local::now())
+        self.convert_at(items, own, ignored, &Zone::Local.now())
     }
 
     /// [`Reuse::convert`] as it is at `now`.
@@ -152,21 +153,21 @@ impl Reuse {
         items: &Vector<Arc<TimelineItem>>,
         own: &UserId,
         ignored: &HashSet<OwnedUserId>,
-        now: &DateTime<Local>,
+        now: &ZonedDateTime,
     ) -> Vec<Message> {
         let same = self.with.as_ref().is_some_and(|with| {
             *with.own == *own
                 && with.ignored == *ignored
-                && with.day == now.date_naive()
-                && with.offset == now.offset().local_minus_utc()
+                && with.day == now.date()
+                && with.offset == now.offset().seconds()
         });
         if !same {
             self.made.clear();
             self.with = Some(With {
                 own: own.to_owned(),
                 ignored: ignored.clone(),
-                day: now.date_naive(),
-                offset: now.offset().local_minus_utc(),
+                day: now.date(),
+                offset: now.offset().seconds(),
             });
         }
         self.pass = self.pass.wrapping_add(1);
@@ -541,18 +542,17 @@ pub(super) fn shown_name(profile: &TimelineDetails<Profile>, user: &UserId) -> S
     }
 }
 
-pub(super) fn local_time(timestamp: MilliSecondsSinceUnixEpoch) -> Option<DateTime<Local>> {
-    let millis = i64::try_from(u64::from(timestamp.get())).ok()?;
-    Local.timestamp_millis_opt(millis).single()
+pub(super) fn local_time(timestamp: MilliSecondsSinceUnixEpoch) -> Option<ZonedDateTime> {
+    Zone::Local.at_millis(u64::from(timestamp.get()))
 }
 
 /// "Today", "Yesterday", or a date.
-pub fn day_label(when: &DateTime<Local>, now: &DateTime<Local>) -> String {
-    let days = (now.date_naive() - when.date_naive()).num_days();
+pub fn day_label(when: &ZonedDateTime, now: &ZonedDateTime) -> String {
+    let days = (now.date() - when.date()).get_days();
     match days {
         0 => "Today".to_owned(),
         1 => "Yesterday".to_owned(),
-        _ => when.format("%a %-d %b %Y").to_string(),
+        _ => when.strftime("%a %-d %b %Y").to_string(),
     }
 }
 
@@ -562,7 +562,7 @@ pub(super) fn event_message(
     event: &EventTimelineItem,
     own: &UserId,
     ignored: &HashSet<OwnedUserId>,
-    now: &DateTime<Local>,
+    now: &ZonedDateTime,
 ) -> Option<Message> {
     if !event.is_own() && ignored.contains(event.sender()) {
         return None;
@@ -585,7 +585,8 @@ pub(super) fn event_message(
             _ => SendState::Sent,
         },
         time: when
-            .map(|t| t.format("%H:%M").to_string())
+            .as_ref()
+            .map(|t| t.strftime("%H:%M").to_string())
             .unwrap_or_default(),
         day: when.map(|t| day_label(&t, now)).unwrap_or_default(),
         sent_at: Some(u64::from(event.timestamp().get())),
@@ -1322,7 +1323,7 @@ pub(super) fn convert_poll_parts(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Duration;
+    use jiff::SignedDuration;
 
     #[test]
     fn every_cause_the_sdk_knows_gets_its_own_words() {
@@ -1492,13 +1493,14 @@ mod tests {
 
     #[test]
     fn day_labels() {
-        let now = Local.with_ymd_and_hms(2026, 11, 12, 15, 0, 0).unwrap();
+        let now = Zone::Local
+            .earliest(jiff::civil::date(2026, 11, 12).at(15, 0, 0, 0))
+            .unwrap();
+        let before = |hours| Zone::Local.at(now - SignedDuration::from_hours(hours));
+        let now = Zone::Local.at(now);
         assert_eq!(day_label(&now, &now), "Today");
-        assert_eq!(day_label(&(now - Duration::hours(20)), &now), "Yesterday");
-        assert_eq!(
-            day_label(&(now - Duration::days(9)), &now),
-            "Tue 3 Nov 2026"
-        );
+        assert_eq!(day_label(&before(20), &now), "Yesterday");
+        assert_eq!(day_label(&before(9 * 24), &now), "Tue 3 Nov 2026");
     }
 
     #[test]

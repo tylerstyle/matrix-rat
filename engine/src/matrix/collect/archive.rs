@@ -31,8 +31,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use anyhow::{Result, anyhow};
-use chrono::{DateTime, Local};
 use futures::{FutureExt, Stream, StreamExt};
+use jiff::ZonedDateTime;
 use matrix_sdk::deserialized_responses::{
     EncryptionInfo, TimelineEvent, TimelineEventKind, UnsignedDecryptionResult,
     UnsignedEventLocation,
@@ -72,6 +72,7 @@ use super::{
     ARCHIVE_EVENTS, ArchiveTarget, Archived, OLDEST, PAGE_TIMEOUT, Progress, StopOnDrop,
     member_names_yielding,
 };
+use crate::archive::Stamp;
 use crate::collect::{Cut, Span};
 use crate::logsafe;
 use crate::model::{
@@ -173,15 +174,15 @@ fn resolve_archive_name(
     explicit: Option<&str>,
     room_name: &str,
     to: &crate::files::SaveTo,
-    now: DateTime<Local>,
+    now: &ZonedDateTime,
 ) -> String {
     if let Some(name) = explicit.filter(|name| !name.is_empty()) {
         return crate::files::safe_name(name);
     }
     match to {
-        crate::files::SaveTo::Dir(_) => crate::archive::file_name(room_name, now.date_naive()),
+        crate::files::SaveTo::Dir(_) => crate::archive::file_name(room_name, now.date()),
         crate::files::SaveTo::Download => crate::files::safe_name(
-            &crate::archive::file_name_with_time(room_name, now.naive_local()),
+            &crate::archive::file_name_with_time(room_name, now.datetime()),
         ),
     }
 }
@@ -197,7 +198,7 @@ pub(super) async fn archive(
     ignored: &watch::Receiver<IgnoredSet>,
     progress: &Progress<'_>,
 ) -> Result<Archived> {
-    let now = Local::now();
+    let now = Stamp::now();
     archive_with_name_at(room, span, to, room_name, file_name, ignored, progress, now).await
 }
 
@@ -211,7 +212,7 @@ pub(super) async fn archive_at(
     room_name: String,
     ignored: &watch::Receiver<IgnoredSet>,
     progress: &Progress<'_>,
-    now: DateTime<Local>,
+    now: Stamp,
 ) -> Result<Archived> {
     archive_with_name_at(room, span, to, room_name, None, ignored, progress, now).await
 }
@@ -225,9 +226,9 @@ async fn archive_with_name_at(
     file_name: Option<String>,
     ignored: &watch::Receiver<IgnoredSet>,
     progress: &Progress<'_>,
-    now: DateTime<Local>,
+    now: Stamp,
 ) -> Result<Archived> {
-    let name = resolve_archive_name(file_name.as_deref(), &room_name, &to, now);
+    let name = resolve_archive_name(file_name.as_deref(), &room_name, &to, &now.at);
     let target = match to {
         crate::files::SaveTo::Dir(dir) => {
             // The file first: a folder that cannot be written to is reported at once, not
@@ -247,7 +248,7 @@ async fn archive_with_name_at(
     };
 
     let rules = room.clone_info().room_version_rules_or_default();
-    let since = span.since(u64::try_from(now.timestamp_millis()).unwrap_or(0));
+    let since = span.since(u64::try_from(now.at.timestamp().as_millisecond()).unwrap_or(0));
     let mut yielder = Yielder::new();
     #[cfg(test)]
     LAST_PAGES_FETCHED.store(0, Ordering::Relaxed);
@@ -331,7 +332,15 @@ async fn archive_with_name_at(
 
     // One pass from aggregated items into kept `Message`s (plus dropping `aggregated` and
     // `profiles` right after so their memory is freed before writing).
-    let messages = build_messages(&aggregated, &profiles, &own, &ignored, &now, &mut yielder).await;
+    let messages = build_messages(
+        &aggregated,
+        &profiles,
+        &own,
+        &ignored,
+        &now.at,
+        &mut yielder,
+    )
+    .await;
     drop(aggregated);
     drop(profiles);
 
@@ -2758,7 +2767,7 @@ async fn build_messages(
     profiles: &HashMap<OwnedUserId, Profile>,
     own: &UserId,
     ignored: &HashSet<OwnedUserId>,
-    now: &DateTime<Local>,
+    now: &ZonedDateTime,
     yielder: &mut Yielder,
 ) -> Vec<Message> {
     let mut messages = Vec::with_capacity(aggregated.items.len());
@@ -2789,7 +2798,7 @@ fn convert_agg_item(
     profiles: &HashMap<OwnedUserId, Profile>,
     own: &UserId,
     ignored: &HashSet<OwnedUserId>,
-    now: &DateTime<Local>,
+    now: &ZonedDateTime,
 ) -> Option<Message> {
     let is_own = item.sender == own;
     if !is_own && ignored.contains(&item.sender) {
@@ -2807,7 +2816,8 @@ fn convert_agg_item(
         item: Some(ItemRef::Event(item.event_id.to_string())),
         state: SendState::Sent,
         time: when
-            .map(|t| t.format("%H:%M").to_string())
+            .as_ref()
+            .map(|t| t.strftime("%H:%M").to_string())
             .unwrap_or_default(),
         day: when
             .map(|t| convert::day_label(&t, now))
@@ -3215,6 +3225,7 @@ mod tests {
 
     use super::*;
     use crate::collect::tests::AT;
+    use crate::time::Zone;
 
     fn rules() -> RoomVersionRules {
         RoomVersionId::V11.rules().unwrap()
@@ -3271,7 +3282,7 @@ mod tests {
         since: Option<u64>,
         cut: Option<Cut>,
     ) -> (String, usize) {
-        let now = crate::collect::local(&chrono::Utc, AT).unwrap();
+        let now = crate::collect::tests::written_at();
         let stop = AtomicBool::new(false);
         let (buf, count) = super::super::write_to_slice(
             Vec::new(),
@@ -3292,7 +3303,7 @@ mod tests {
         let own = user_id!("@alice:example.org");
         let ignored = HashSet::new();
         let profiles = HashMap::new();
-        let now = Local::now();
+        let now = Zone::Local.now();
         let mut yielder = Yielder::new();
 
         // Empty room.
@@ -3353,7 +3364,7 @@ mod tests {
         let own = user_id!("@alice:example.org");
         let ignored = HashSet::new();
         let profiles = HashMap::new();
-        let now = Local::now();
+        let now = Zone::Local.now();
         let mut yielder = Yielder::new();
 
         let events = vec![
@@ -3468,7 +3479,7 @@ mod tests {
         let own = user_id!("@alice:example.org");
         let ignored = HashSet::new();
         let profiles = HashMap::new();
-        let now = Local::now();
+        let now = Zone::Local.now();
         let mut yielder = Yielder::new();
 
         const FORGED: usize = 3_000;
@@ -3528,7 +3539,7 @@ mod tests {
         let own = user_id!("@alice:example.org");
         let ignored = HashSet::new();
         let profiles = HashMap::new();
-        let now = Local::now();
+        let now = Zone::Local.now();
         let mut yielder = Yielder::new();
 
         let events = vec![
@@ -3671,7 +3682,7 @@ mod tests {
             .into_iter()
             .collect();
         let profiles = HashMap::new();
-        let now = Local::now();
+        let now = Zone::Local.now();
         let mut yielder = Yielder::new();
 
         // UTD event carrying a cleartext `m.relates_to` reply: must NOT gain a `↪` line.
@@ -4000,7 +4011,7 @@ mod tests {
         let own = user_id!("@alice:example.org");
         let ignored = HashSet::new();
         let profiles = HashMap::new();
-        let now = Local::now();
+        let now = Zone::Local.now();
         let mut yielder = Yielder::new();
 
         let build_rxn_flood = |n: usize| {
@@ -4149,7 +4160,7 @@ mod tests {
         let own = user_id!("@alice:example.org");
         let ignored = HashSet::new();
         let profiles = HashMap::new();
-        let now = Local::now();
+        let now = Zone::Local.now();
         let mut yielder = Yielder::new();
 
         // Add 👍, ❤️, 😂 then redact 👍 -> `IndexMap::swap_remove` moves 😂 into slot 0: [😂, ❤️].
@@ -4197,7 +4208,7 @@ mod tests {
         let own = user_id!("@alice:example.org");
         let ignored = HashSet::new();
         let profiles = HashMap::new();
-        let now = Local::now();
+        let now = Zone::Local.now();
         let mut yielder = Yielder::new();
 
         // Run with many distinct event-ID pairs so HashMap iteration order varies across
@@ -4591,16 +4602,16 @@ mod tests {
 
     #[test]
     fn explicit_dialog_file_name_overrides_worker_clock() {
-        use chrono::TimeZone;
-
-        let later = Local.with_ymd_and_hms(2026, 11, 29, 14, 6, 30).unwrap();
+        let later = Zone::Local.at(Zone::Local
+            .earliest(jiff::civil::date(2026, 11, 29).at(14, 6, 30, 0))
+            .unwrap());
         let dialog_name = "Test-Lounge-2026-11-29-1405.md";
         assert_eq!(
             resolve_archive_name(
                 Some(dialog_name),
                 "Test Lounge",
                 &crate::files::SaveTo::Download,
-                later,
+                &later,
             ),
             dialog_name
         );
@@ -4609,7 +4620,7 @@ mod tests {
                 Some("Test-Lounge-2026-11-28.md"),
                 "Test Lounge",
                 &crate::files::SaveTo::Dir("/tmp".into()),
-                later,
+                &later,
             ),
             "Test-Lounge-2026-11-28.md"
         );
@@ -4618,13 +4629,13 @@ mod tests {
                 Some("../Test-Lounge-2026-11-29-1405.md"),
                 "Test Lounge",
                 &crate::files::SaveTo::Download,
-                later,
+                &later,
             ),
             dialog_name
         );
         // Without an explicit name (legacy test path), falls back to `now`.
         assert_eq!(
-            resolve_archive_name(None, "Test Lounge", &crate::files::SaveTo::Download, later),
+            resolve_archive_name(None, "Test Lounge", &crate::files::SaveTo::Download, &later),
             "Test-Lounge-2026-11-29-1406.md"
         );
     }
