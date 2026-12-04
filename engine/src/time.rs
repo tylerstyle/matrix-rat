@@ -52,8 +52,8 @@ impl Zone {
     }
 
     /// The moment this zone's clock shows `wall`: of a time it shows twice (the clocks go
-    /// back) the first, and `None` for a time it skips (they go forward). The browser
-    /// settles such a time itself, so there it is always one moment.
+    /// back) the first, and `None` for a time it skips (they go forward), on the terminal
+    /// and in the browser alike.
     pub fn earliest(&self, wall: civil::DateTime) -> Option<Timestamp> {
         match self {
             Self::Local => local::earliest(wall),
@@ -81,6 +81,30 @@ fn earliest_in(zone: &TimeZone, wall: civil::DateTime) -> Option<Timestamp> {
             moments.earlier().ok()
         }
     }
+}
+
+/// Whether a browser `Date` shows `wall` on its clock: its year (`year`, `wall`'s moved by
+/// whole 400-year cycles where `Date` needs it), month (from 0), day, hour, minute and
+/// second, as `getFullYear` and the others give them. Not so for a time the clocks skip.
+#[cfg_attr(not(any(test, target_family = "wasm")), allow(dead_code))]
+fn shows_wall(shown: (u32, u32, u32, u32, u32, u32), year: i32, wall: civil::DateTime) -> bool {
+    let wanted = (
+        u32::try_from(year).ok(),
+        u32::try_from(i32::from(wall.month()) - 1).ok(),
+        u32::try_from(wall.day()).ok(),
+        u32::try_from(wall.hour()).ok(),
+        u32::try_from(wall.minute()).ok(),
+        u32::try_from(wall.second()).ok(),
+    );
+    wanted
+        == (
+            Some(shown.0),
+            Some(shown.1),
+            Some(shown.2),
+            Some(shown.3),
+            Some(shown.4),
+            Some(shown.5),
+        )
 }
 
 /// The system's time zone, as jiff finds it.
@@ -130,6 +154,19 @@ mod local {
             i32::from(wall.minute()),
             i32::from(wall.second()),
         );
+        // A time the clocks skip is moved on by `Date` (02:30 to 03:30): its offset would
+        // put `wall` an hour early. Only a `Date` that shows `wall` itself is taken.
+        let shown = (
+            date.get_full_year(),
+            date.get_month(),
+            date.get_date(),
+            date.get_hours(),
+            date.get_minutes(),
+            date.get_seconds(),
+        );
+        if date.get_time().is_nan() || !super::shows_wall(shown, year, wall) {
+            return None;
+        }
         let zone = TimeZone::fixed(west(date.get_timezone_offset()));
         Some(wall.to_zoned_datetime(zone).ok()?.timestamp())
     }
@@ -226,6 +263,21 @@ mod tests {
         let system = at.to_zoned_datetime(TimeZone::system());
         assert_eq!(Zone::Local.at(at), system);
         assert_eq!(Zone::Local.earliest(system.datetime()), Some(at));
+    }
+
+    #[test]
+    fn a_browser_date_counts_only_when_it_shows_the_wall_time() {
+        let wall = date(2026, 3, 29).at(2, 30, 0, 0);
+        // What `Date` gives for 02:30 on a night the clocks go from 02:00 to 03:00.
+        assert!(!shows_wall((2026, 2, 29, 3, 30, 0), 2026, wall));
+        assert!(shows_wall((2026, 2, 29, 2, 30, 0), 2026, wall));
+        // Midnight skipped (00:00 to 01:00): the day stays, the hour does not.
+        let midnight = date(2026, 3, 8).at(0, 0, 0, 0);
+        assert!(!shows_wall((2026, 2, 8, 1, 0, 0), 2026, midnight));
+        // A year moved by 400-year cycles is compared as moved.
+        let early = date(50, 6, 1).at(12, 0, 0, 0);
+        assert!(shows_wall((450, 5, 1, 12, 0, 0), 450, early));
+        assert!(!shows_wall((450, 5, 1, 12, 0, 0), 50, early));
     }
 
     #[test]
