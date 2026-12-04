@@ -4648,14 +4648,20 @@ if (sessionUrl && part("session")) {
         }
         return res;
       };
-      const installShowSpy = () =>
-        page.eval(`(() => {
+      const installShowSpy = (targetPage = page) =>
+        targetPage.eval(`(() => {
           window.__shown = [];
           window.__shownDone = 0;
-          const origShow = ServiceWorkerRegistration.prototype.showNotification;
+          window.__shownRejected = 0;
+          if (!window.__origShowNotification) {
+            window.__origShowNotification = ServiceWorkerRegistration.prototype.showNotification;
+          }
+          const origShow = window.__origShowNotification;
           ServiceWorkerRegistration.prototype.showNotification = function (title, options) {
-            window.__shown.push({ title, options });
-            return Promise.resolve(origShow.apply(this, arguments)).finally(() => { window.__shownDone++; });
+            window.__shown.push({ title, options, at: Date.now() });
+            return Promise.resolve(origShow.apply(this, arguments))
+              .catch((err) => { window.__shownRejected++; throw err; })
+              .finally(() => { window.__shownDone++; });
           };
           return true;
         })()`);
@@ -4906,10 +4912,13 @@ if (sessionUrl && part("session")) {
         // Now let elsewhereTab take over so `page` becomes stopped, focus `?demo`, then click
         // a notice while both stopped `page` and focused `?demo` remain open.
         await activateOnly(elsewhereTab, [page, demoTab, elsewhereTab]);
+        await installShowSpy(elsewhereTab);
+        const takeoverAt = Date.now();
         await elsewhereTab.clickOverlayButton();
         const tookOverNotify = await elsewhereTab.waitFor(synced, "elsewhereTab synced for notify", 60000);
+        const takeoverSyncedAt = Date.now();
         const pageStoppedNow = !!(await page.waitOverlay((o) => o.shown, "page stopped after notify takeover"))?.shown;
-        await openRoomOn(elsewhereTab, "Notice Away");
+        const openedAway2 = await openRoomOn(elsewhereTab, "Notice Away");
         await sleep(1500);
         await page.eval("window.__swNoticeClicks = 0");
         await demoTab.eval("window.__swNoticeClicks = 0");
@@ -4929,9 +4938,38 @@ if (sessionUrl && part("session")) {
           swDemo2?.focused === true &&
           swOwner2?.focused === false &&
           swStopped2?.focused === false;
-        await bobSend(loungeId, "multi-window click after takeover");
+        const swNotifCounts = () =>
+          evalInWorker(
+            page.browserContextId,
+            homeserver,
+            `(async () => {
+              const all = await self.registration.getNotifications();
+              return { total: all.length, tagMatch: all.filter((n) => n.tag === ${JSON.stringify(tag1)}).length };
+            })()`,
+          ).catch(() => ({ total: -1, tagMatch: -1 }));
+        const readOwner2Shown = () =>
+          elsewhereTab
+            .eval(`(() => {
+              const s = window.__shown ?? [];
+              return {
+                n: s.length,
+                done: window.__shownDone ?? 0,
+                rej: window.__shownRejected ?? 0,
+                tagMatch: s.filter((x) => x.options?.tag === ${JSON.stringify(tag1)}).length,
+                lastAt: s.length ? s[s.length - 1].at : null,
+                swCtrl: navigator.serviceWorker?.controller !== null,
+                perm: typeof Notification !== "undefined" ? Notification.permission : "missing",
+              };
+            })()`)
+            .catch(() => ({ n: -1, done: -1, rej: -1, tagMatch: -1, lastAt: null, swCtrl: null, perm: "err" }));
+        const swNotesBeforeSend = await swNotifCounts();
+        const owner2ShownBefore = await readOwner2Shown();
+        const takeoverMsg = "multi-window click after takeover";
+        const sendAt = Date.now();
+        await bobSend(loungeId, takeoverMsg);
         // Wait for the real SW notification to appear for Test Lounge's tag.
-        const endWaitNote = Date.now() + 25000;
+        const waitStart = Date.now();
+        const endWaitNote = waitStart + 25000;
         let noteReady = false;
         while (Date.now() < endWaitNote && !noteReady) {
           const n = await evalInWorker(
@@ -4942,8 +4980,85 @@ if (sessionUrl && part("session")) {
           if (n >= 1) noteReady = true;
           else await sleep(100);
         }
+        const waitedMs = Date.now() - waitStart;
         const click2 = noteReady ? await fireSwNoticeClick() : null;
         await activateOnly(elsewhereTab, [page, demoTab, elsewhereTab]);
+        let takeoverDiag = "";
+        if (!noteReady) {
+          await sleep(200);
+          const swNotesAfterWait = await swNotifCounts();
+          const owner2ShownAfter = await readOwner2Shown();
+          const owner2Text = await elsewhereTab.text().catch(() => "");
+          const overlay2 = await elsewhereTab.overlay().catch(() => null);
+          const syncStateOf = (t) => {
+            if (!t) return "empty";
+            if (t.includes("Log in to Matrix") || t.includes("Re-authenticate")) return "login";
+            const bottom = t.split("\n").slice(-2).join("\n");
+            for (const marker of ["sync error", "connecting…", "offline", "stopped"]) {
+              if (bottom.includes(marker)) return marker;
+            }
+            return isSyncedScreen(t) ? "synced" : "unsynced";
+          };
+          // Keep row 0 (header) and sidebar-only slices of rows 1..3 so no message text or IDs are logged.
+          const topLines = owner2Text
+            .split("\n")
+            .slice(0, 4)
+            .map((line, i) => {
+              if (i === 0) return line.trim().slice(0, 100);
+              const sep = line.indexOf("│");
+              return (sep >= 0 ? line.slice(0, sep) : line).trim().slice(0, 60);
+            })
+            .filter((line) => line.length > 0);
+          const loungeRow = await elsewhereTab
+            .eval(`(() => {
+              const g = ${GRID};
+              if (!g) return { found: false, bold: false, unread: null };
+              const rows = [...g.children];
+              for (let r = 1; r < rows.length; r++) {
+                const cells = [...rows[r].children];
+                const text = cells.map((s) => s.textContent || " ").join("");
+                const sep = text.indexOf("│");
+                const left = sep >= 0 ? text.slice(0, sep) : text;
+                let idx = left.indexOf("Test Lounge");
+                let matchLen = 11;
+                if (idx < 0) {
+                  idx = left.indexOf("Test Lou");
+                  matchLen = 8;
+                }
+                if (idx < 0) continue;
+                let bold = false;
+                let pos = 0;
+                for (let c = 0; c < cells.length; c++) {
+                  const len = (cells[c].textContent || " ").length;
+                  if (pos >= idx && pos < idx + matchLen) {
+                    const fw = getComputedStyle(cells[c]).fontWeight;
+                    if (fw === "bold" || parseInt(fw, 10) >= 600) {
+                      bold = true;
+                      break;
+                    }
+                  }
+                  pos += len;
+                }
+                const after = left.slice(idx + matchLen).trim();
+                const badge = after.match(/(@?\\d+\\+?)$/);
+                return { found: true, bold, unread: badge ? badge[1] : null };
+              }
+              return { found: false, bold: false, unread: null };
+            })()`)
+            .catch(() => ({ found: false, bold: false, unread: null }));
+          const diagOpenedLounge = await openRoomOn(elsewhereTab, "Test Lounge").catch(() => false);
+          const msgInTimeline =
+            diagOpenedLounge &&
+            (await elsewhereTab.waitFor((t) => t.includes(takeoverMsg), "takeover message in timeline", 3000));
+          const syncSec = ((takeoverSyncedAt - takeoverAt) / 1000).toFixed(1);
+          const sendSec = ((sendAt - takeoverAt) / 1000).toFixed(1);
+          const endSec = ((Date.now() - takeoverAt) / 1000).toFixed(1);
+          const priorAgo =
+            owner2ShownBefore.lastAt !== null
+              ? `${((sendAt - owner2ShownBefore.lastAt) / 1000).toFixed(1)}s`
+              : "none";
+          takeoverDiag = `, diag[waited=${waitedMs}ms, sinceTakeover(sync=${syncSec}s,send=${sendSec}s,end=${endSec}s), sync=${syncStateOf(owner2Text)}, openedAway=${openedAway2}, overlay=${overlay2?.shown === true}, swNotes(before=${swNotesBeforeSend.total}/${swNotesBeforeSend.tagMatch},after=${swNotesAfterWait.total}/${swNotesAfterWait.tagMatch}), shown(before=${owner2ShownBefore.n}/${owner2ShownBefore.tagMatch},after=${owner2ShownAfter.n}/${owner2ShownAfter.tagMatch},grew=${owner2ShownAfter.n > owner2ShownBefore.n},done=${owner2ShownAfter.done},rej=${owner2ShownAfter.rej},priorAgo=${priorAgo},swCtrl=${owner2ShownAfter.swCtrl},perm=${owner2ShownAfter.perm}), loungeRow(found=${loungeRow.found},bold=${loungeRow.bold},unread=${loungeRow.unread ?? "none"}), diagOpenLounge=${diagOpenedLounge}, msgInTimeline=${msgInTimeline}, top=${JSON.stringify(topLines)}]`;
+        }
         const owner2Opened =
           !!click2 &&
           (await elsewhereTab.waitFor(
@@ -4967,7 +5082,7 @@ if (sessionUrl && part("session")) {
             owner2Clicks === 1 &&
             pageClicks2 === 0 &&
             demoClicks2 === 0,
-          `tookOver=${tookOverNotify}, noteReady=${noteReady}, focus(demo=${demoHasFocus2},owner2=${owner2HasFocus2},stopped=${stoppedHasFocus2}), swFocus(demo=${swDemo2?.focused},owner2=${swOwner2?.focused},stopped=${swStopped2?.focused}), actions(focus=${click2?.focusCalls},open=${click2?.openWindowCalls}), owner2Opened=${owner2Opened}, clicks(owner2=${owner2Clicks},stopped=${pageClicks2},demo=${demoClicks2})`,
+          `tookOver=${tookOverNotify}, noteReady=${noteReady}, focus(demo=${demoHasFocus2},owner2=${owner2HasFocus2},stopped=${stoppedHasFocus2}), swFocus(demo=${swDemo2?.focused},owner2=${swOwner2?.focused},stopped=${swStopped2?.focused}), actions(focus=${click2?.focusCalls},open=${click2?.openWindowCalls}), owner2Opened=${owner2Opened}, clicks(owner2=${owner2Clicks},stopped=${pageClicks2},demo=${demoClicks2})${takeoverDiag}`,
         );
 
         // Late-owner case (Task 140/155 item 1): open a "Use here" tab (`staleUseHereTab`) and
