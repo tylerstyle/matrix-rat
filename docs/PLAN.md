@@ -213,6 +213,21 @@ in [`history/1.4-plan.md`](history/1.4-plan.md).
 - **First, a few days of use.** The user uses 1.4.2 on the phones and the desktop and reports
   what feels off; those reports set the polish items, as the phone key bar's Enter key came
   from such a report.
+  Found so far (the user, 2026-12-06):
+  - *Room pictures mixed up on the iPad:* scrolling the room list in the browser on an iPad
+    sometimes puts pictures on the wrong rooms, also with the page zoomed in so that only the
+    list shows; on the iPhone it did not happen. Read on 2026-12-06 without a device: each frame
+    places every room's own picture (by its address) at its own row, and the text grid and the
+    picture layer (one `<canvas>` per picture, moved by CSS custom properties) change in the same
+    task, so no frame of ours pairs a row with another room's picture. Suspects left: Safari's
+    compositing of the moved or newly created canvases (an iPad shows more of them, and the
+    two-line list creates and drops them at its edges while scrolling), or a path not found yet.
+    Needs the iPad, the user's description of the wrong picture, and a look in Safari's inspector.
+  - *Public rooms not found by their address:* "Browse public rooms" sends the typed text to a
+    server's directory as a search term, so a room's address finds nothing unless that server
+    lists the room; "Join a room" takes an address or matrix.to link. Browse should recognise an
+    address (and a matrix.to link) and offer that room's preview at the top. Which account,
+    field and server the user used is still to be asked.
 - **A gallery of a room's files and pictures** (from §6.2).
 - **Shared rooms in a person's info on a fresh login** (from §6.2, `matrix-agy`, 2026-11-27):
   ask for only the one member of each room and remember which rooms were checked, instead of
