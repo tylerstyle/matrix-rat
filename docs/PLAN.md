@@ -225,10 +225,11 @@ in [`history/1.4-plan.md`](history/1.4-plan.md).
     The wrong picture is the adjacent room's (the user). Leading suspect: a new canvas is painted
     by `drawImage` from one scratch canvas shared by every paint (`web/src/avatars_dom.rs`
     `paint_canvas`, whenever the tile is smaller than the 96 px source, i.e. nearly always). With
-    two lines per room, one scroll step creates two or three canvases, the bottom two for adjacent
-    rooms, painted one after the other through the same scratch canvas; if Safari's GPU process
-    reads the source when it draws rather than when it is told to, a canvas gets the next one's
-    pixels. With one line per room a step creates one canvas, which fits the iPhone. Fix to try:
+    a fast swipe several rooms enter in one frame, top to bottom, each painted right after the
+    previous one through the same scratch canvas; if Safari's GPU process reads the source when it
+    draws rather than when it is told to, a canvas gets the next one's pixels (then the wrong
+    picture would be the room below's when scrolling down). Both devices show two lines per room
+    (the user), so why the iPhone stays clean is open; the user tries one line on the iPad. Fix to try:
     no canvas-to-canvas copy; scale the slice in Rust (`image`, high-quality filter) to the
     backing size and `putImageData` it straight into the canvas. Then check on the iPad.
   - *Public rooms not found by their address:* "Browse public rooms" sends the typed text to a
