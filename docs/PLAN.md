@@ -222,12 +222,22 @@ in [`history/1.4-plan.md`](history/1.4-plan.md).
     task, so no frame of ours pairs a row with another room's picture. Suspects left: Safari's
     compositing of the moved or newly created canvases (an iPad shows more of them, and the
     two-line list creates and drops them at its edges while scrolling), or a path not found yet.
-    Needs the iPad, the user's description of the wrong picture, and a look in Safari's inspector.
+    The wrong picture is the adjacent room's (the user). Leading suspect: a new canvas is painted
+    by `drawImage` from one scratch canvas shared by every paint (`web/src/avatars_dom.rs`
+    `paint_canvas`, whenever the tile is smaller than the 96 px source, i.e. nearly always). With
+    two lines per room, one scroll step creates two or three canvases, the bottom two for adjacent
+    rooms, painted one after the other through the same scratch canvas; if Safari's GPU process
+    reads the source when it draws rather than when it is told to, a canvas gets the next one's
+    pixels. With one line per room a step creates one canvas, which fits the iPhone. Fix to try:
+    no canvas-to-canvas copy; scale the slice in Rust (`image`, high-quality filter) to the
+    backing size and `putImageData` it straight into the canvas. Then check on the iPad.
   - *Public rooms not found by their address:* "Browse public rooms" sends the typed text to a
     server's directory as a search term, so a room's address finds nothing unless that server
     lists the room; "Join a room" takes an address or matrix.to link. Browse should recognise an
-    address (and a matrix.to link) and offer that room's preview at the top. Which account,
-    field and server the user used is still to be asked.
+    address (and a matrix.to link) and offer that room's preview at the top. The user was on
+    tergelius.de, in "Browse public rooms": that server's own directory, which lists few or no
+    rooms. Also: when the own directory comes back empty, say so and point at the server field
+    (matrix.org and the like) and at pasting an address.
 - **A gallery of a room's files and pictures** (from §6.2).
 - **Shared rooms in a person's info on a fresh login** (from §6.2, `matrix-agy`, 2026-11-27):
   ask for only the one member of each room and remember which rooms were checked, instead of
