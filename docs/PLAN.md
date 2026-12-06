@@ -213,32 +213,29 @@ in [`history/1.4-plan.md`](history/1.4-plan.md).
 - **First, a few days of use.** The user uses 1.4.2 on the phones and the desktop and reports
   what feels off; those reports set the polish items, as the phone key bar's Enter key came
   from such a report.
-  Found so far (the user, 2026-12-06):
-  - *Room pictures mixed up on the iPad:* scrolling the room list in the browser on an iPad
-    sometimes puts pictures on the wrong rooms, also with the page zoomed in so that only the
-    list shows; on the iPhone it did not happen. Read on 2026-12-06 without a device: each frame
-    places every room's own picture (by its address) at its own row, and the text grid and the
-    picture layer (one `<canvas>` per picture, moved by CSS custom properties) change in the same
-    task, so no frame of ours pairs a row with another room's picture. Suspects left: Safari's
-    compositing of the moved or newly created canvases (an iPad shows more of them, and the
-    two-line list creates and drops them at its edges while scrolling), or a path not found yet.
-    The wrong picture is the adjacent room's (the user). Leading suspect: a new canvas is painted
-    by `drawImage` from one scratch canvas shared by every paint (`web/src/avatars_dom.rs`
-    `paint_canvas`, whenever the tile is smaller than the 96 px source, i.e. nearly always). With
-    a fast swipe several rooms enter in one frame, top to bottom, each painted right after the
-    previous one through the same scratch canvas; if Safari's GPU process reads the source when it
-    draws rather than when it is told to, a canvas gets the next one's pixels (then the wrong
-    picture would be the room below's when scrolling down). Both devices show two lines per room
-    (the user), so why the iPhone stays clean is open; the user tries one line on the iPad. Fix to try:
-    no canvas-to-canvas copy; scale the slice in Rust (`image`, high-quality filter) to the
-    backing size and `putImageData` it straight into the canvas. Then check on the iPad.
-  - *Public rooms not found by their address:* "Browse public rooms" sends the typed text to a
-    server's directory as a search term, so a room's address finds nothing unless that server
-    lists the room; "Join a room" takes an address or matrix.to link. Browse should recognise an
-    address (and a matrix.to link) and offer that room's preview at the top. The user was on
-    tergelius.de, in "Browse public rooms": that server's own directory, which lists few or no
-    rooms. Also: when the own directory comes back empty, say so and point at the server field
-    (matrix.org and the like) and at pasting an address.
+- **Fixes for the next release** (found in use; the user put them on this list on 2026-12-06):
+  1. *Room pictures mixed up in the browser on the iPad:* scrolling the room list puts the
+     adjacent room's picture on a room, with one line per room as with two, also with the page
+     zoomed in so that only the list shows; it happens as soon as rooms leave the screen and come
+     back (the user). Not seen on the iPhone, with the same two-line list (why is open). Read on
+     2026-12-06: every frame places each room's own picture at its own row, and the text grid and
+     the picture layer change in the same task, so no frame of ours pairs a row with another
+     room's picture. Suspect: a new canvas is painted by `drawImage` from one scratch canvas shared
+     by every paint (`web/src/avatars_dom.rs` `paint_canvas`, whenever the tile is smaller than
+     the 96 px source, i.e. nearly always). Rooms coming back have their pixels at hand, so their
+     canvases are painted in quick succession through the same scratch canvas; if Safari's GPU
+     process reads the source when it draws rather than when it is told to, a canvas gets the next
+     one's pixels, the adjacent room's. On first sight each picture is painted when its download
+     ends, far apart. Fix: no canvas-to-canvas copy; the engine scales the slice (`image`,
+     premultiplied alpha, a high-quality filter) to the backing size and the page puts it into the
+     canvas with `putImageData`. Then check on the iPad: scroll rooms off and back, slow and fast.
+  2. *Public rooms not found by their address:* "Browse public rooms" sends the typed text to a
+     server's directory as a search term, so a room's address finds nothing unless that server
+     lists the room; "Join a room" takes an address or matrix.to link. The user was on
+     tergelius.de, whose own directory lists few or no rooms. Browse should recognise an address
+     (and a matrix.to link) and offer that room's preview at the top; and when the own directory
+     comes back empty, say so and point at the server field (matrix.org and the like) and at
+     pasting an address.
 - **A gallery of a room's files and pictures** (from §6.2).
 - **Shared rooms in a person's info on a fresh login** (from §6.2, `matrix-agy`, 2026-11-27):
   ask for only the one member of each room and remember which rooms were checked, instead of
