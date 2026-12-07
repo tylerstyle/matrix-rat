@@ -253,7 +253,9 @@ in [`history/1.4-plan.md`](history/1.4-plan.md).
      words in the help and the message's details; (c) one line at the top of a bridged room, once.
      Decided (the user, 2026-12-07): (a), with "via Signal" (the bridge's network) in the room
      header. A message whose key is not one of the room's bridge bot's devices, or a room with no
-     bridge state, keeps a mark, kept short (a glyph by the sender's name, the words in the help).
+     bridge state, keeps a mark, kept short (a glyph by the sender's name, the words in the help)
+     but obvious (the user): a warning sign in the warning colour, as for an unverified device,
+     no longer the quiet grey of today, since it is then a real warning.
 - **A gallery of a room's files and pictures** (from §6.2).
 - **Shared rooms in a person's info on a fresh login** (from §6.2, `matrix-agy`, 2026-11-27):
   ask for only the one member of each room and remember which rooms were checked, instead of
