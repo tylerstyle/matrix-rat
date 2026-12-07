@@ -236,6 +236,21 @@ in [`history/1.4-plan.md`](history/1.4-plan.md).
      (and a matrix.to link) and offer that room's preview at the top; and when the own directory
      comes back empty, say so and point at the server field (matrix.org and the like) and at
      pasting an address.
+  3. *"sent on the sender's behalf (bridge or relay)" must go* (the user, 2026-12-07: distracting,
+     takes too much room; a better way to be found together). It is the label of the SDK's
+     `MismatchedSender` shield (`engine/src/model.rs` `Shield::label`), put after a message's text
+     and left out only when the message before it has the same sender and shield, so in a
+     back-and-forth bridged chat nearly every message carries it, often on a line of its own on
+     a phone. Every bridged message looks so: the bridge's bot encrypts for the people on the other
+     side. What the SDK gives (`EncryptionInfo`): the claimed sender and device and the Megolm
+     session's Curve25519 key, not the real owner of that key. Ideas: (a) know the room's bridge
+     from its `m.bridge` / `uk.half-shot.bridge` state (`bridgebot`, `protocol.displayname`),
+     compare the message's key with the bot's devices in our crypto store (no request), and say
+     nothing per message when it is the room's bridge, saying "via Signal" once for the room (its
+     header, its info) instead; anything else that does not match keeps a mark, as the real
+     warning it then is; (b) one short mark (a glyph) by the sender's name instead of the text, the
+     words in the help and the message's details; (c) one line at the top of a bridged room, once.
+     To decide with the user.
 - **A gallery of a room's files and pictures** (from §6.2).
 - **Shared rooms in a person's info on a fresh login** (from §6.2, `matrix-agy`, 2026-11-27):
   ask for only the one member of each room and remember which rooms were checked, instead of
