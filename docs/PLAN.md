@@ -194,6 +194,7 @@ Rust 1.99 or newer.
 | 2026-12-04 | 1.5: first a few days of the user's own use of 1.4.2, then the polish from their reports; a gallery of a room's files; the shared-rooms fix; our times from `chrono` to `jiff`. |
 | 2026-12-04 | Push (notifications while the web app is closed) moves from 1.5 to 1.6. |
 | 2026-12-04 | Recording voice messages in the browser comes in 1.5 behind a setting, off by default, so the microphone is never asked for unless wanted. Calls move to 1.6. |
+| 2026-12-07 | Bridged rooms: no "sent on the sender's behalf" on messages the room's own bridge encrypted; the room header says "via Signal" (the bridge's network) instead. A message encrypted by anyone else keeps a mark. |
 
 ## 6. What comes next
 
@@ -250,7 +251,9 @@ in [`history/1.4-plan.md`](history/1.4-plan.md).
      header, its info) instead; anything else that does not match keeps a mark, as the real
      warning it then is; (b) one short mark (a glyph) by the sender's name instead of the text, the
      words in the help and the message's details; (c) one line at the top of a bridged room, once.
-     To decide with the user.
+     Decided (the user, 2026-12-07): (a), with "via Signal" (the bridge's network) in the room
+     header. A message whose key is not one of the room's bridge bot's devices, or a room with no
+     bridge state, keeps a mark, kept short (a glyph by the sender's name, the words in the help).
 - **A gallery of a room's files and pictures** (from §6.2).
 - **Shared rooms in a person's info on a fresh login** (from §6.2, `matrix-agy`, 2026-11-27):
   ask for only the one member of each room and remember which rooms were checked, instead of
