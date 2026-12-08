@@ -9,8 +9,8 @@ its header instead of a label on every message its bridge sends.
 
 - **Nothing changes in your profile or your browser's data.** 1.4.3 reads and writes them
   as 1.4.2 did; going back to 1.4.2 works.
-- **For packagers:** no new crate; `matrix-sdk`, `matrix-sdk-ui` and `matrix-sdk-base`
-  stay pinned at `=0.20.0`.
+- **For packagers:** no new crate; `serde_json` goes from 1.0.154 to 1.0.157 (see
+  **Fixed**); `matrix-sdk`, `matrix-sdk-ui` and `matrix-sdk-base` stay pinned at `=0.20.0`.
 
 ## Changed
 
@@ -40,6 +40,14 @@ its header instead of a label on every message its bridge sends.
 
 ## Fixed
 
+- **`serde_json` 1.0.157**, for three advisories published after 1.4.2
+  ([RUSTSEC-2026-0649](https://rustsec.org/advisories/RUSTSEC-2026-0649),
+  [RUSTSEC-2026-0650](https://rustsec.org/advisories/RUSTSEC-2026-0650),
+  [RUSTSEC-2026-0659](https://rustsec.org/advisories/RUSTSEC-2026-0659)): crafted JSON
+  could give a raw value that is not one valid JSON value, get past the nesting limit and
+  overflow the stack, or, in a map with `bool` keys, produce an error message that is not
+  valid UTF-8, which is undefined behaviour in Rust. matrix-rat reads JSON written by servers and by other people, so it
+  takes the fixed version.
 - **Room pictures in the browser no longer swap places.** After scrolling the room list,
   a room could show its neighbour's picture (seen in Safari on the iPad). Every picture
   was drawn through one shared canvas, which Safari could read after the next picture had
