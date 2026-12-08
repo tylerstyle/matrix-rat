@@ -28,6 +28,13 @@ use crate::shell::{Shell, Work};
 use crate::video::{self, Element, Event, Out};
 use crate::{audio, dom, viewport};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FocusStage {
+    Loading,
+    Player,
+    Failed { can_download: bool },
+}
+
 /// Handle to the static `#video-overlay` subtree and its one `<video>` element.
 pub(crate) struct VideoOut {
     overlay: HtmlElement,
@@ -47,6 +54,25 @@ pub(crate) struct VideoOut {
     shown_id: Cell<Option<u64>>,
     /// Last applied `--mr-video-bottom` CSS pixel value (rounded to 0.1 px).
     last_bottom_tenths: Cell<i32>,
+    /// True while a pointer press started directly on the `#video-overlay` backdrop, so a
+    /// drag that began inside `#video-card` and ended on the backdrop cannot close the video.
+    backdrop_down: Cell<bool>,
+    /// True while `#video-overlay` or a descendant holds DOM fullscreen.
+    in_fullscreen: Cell<bool>,
+    /// Last observed visual-viewport pin (outer `None` before a `visualViewport` was seen).
+    last_pin: Cell<Option<Option<viewport::ViewportPin>>>,
+    /// Last focus stage applied while the overlay was interactive.
+    focus_stage: Cell<Option<FocusStage>>,
+    /// Whether the overlay was topmost/interactive on the previous `sync`.
+    was_interactive: Cell<bool>,
+    /// Element focused before the overlay opened, restored on close (without popping the
+    /// soft keyboard on coarse-pointer devices).
+    prev_focus: RefCell<Option<HtmlElement>>,
+    /// Cached DOM text for title and `role="status"` live regions so unchanged frames do
+    /// not rewrite `textContent` or re-trigger screen-reader announcements.
+    last_title: RefCell<Option<String>>,
+    last_message: RefCell<Option<Option<String>>>,
+    last_notice: RefCell<Option<Option<String>>>,
 }
 
 impl VideoOut {
@@ -78,6 +104,15 @@ impl VideoOut {
             silent: RefCell::new(None),
             shown_id: Cell::new(None),
             last_bottom_tenths: Cell::new(-1),
+            backdrop_down: Cell::new(false),
+            in_fullscreen: Cell::new(false),
+            last_pin: Cell::new(current_viewport_pin()),
+            focus_stage: Cell::new(None),
+            was_interactive: Cell::new(false),
+            prev_focus: RefCell::new(None),
+            last_title: RefCell::new(None),
+            last_message: RefCell::new(None),
+            last_notice: RefCell::new(None),
         })
     }
 
@@ -145,16 +180,57 @@ impl VideoOut {
             closure.forget();
         }
 
-        // Tap/click on the dimmed backdrop outside `#video-card` closes the overlay.
+        // Tap/click on the dimmed backdrop outside `#video-card` closes the overlay only
+        // when both `pointerdown` and `click` targeted `#video-overlay` directly (so a drag
+        // starting inside `#video-card` and released on the backdrop never closes the clip).
         {
             let weak = Rc::downgrade(shell);
             let overlay_node: JsValue = out.overlay.clone().into();
             let closure = Closure::<dyn FnMut(web_sys::Event)>::new(move |ev: web_sys::Event| {
-                if let Some(target) = ev.target()
-                    && JsValue::from(target) == overlay_node
-                    && let Some(shell) = weak.upgrade()
+                let on_backdrop = ev
+                    .target()
+                    .is_some_and(|target| JsValue::from(target) == overlay_node);
+                if let Some(shell) = weak.upgrade()
+                    && let Some(video) = shell.video()
                 {
-                    shell.on_video_close_click();
+                    video.backdrop_down.set(on_backdrop);
+                }
+            });
+            let _ = out
+                .overlay
+                .add_event_listener_with_callback("pointerdown", closure.as_ref().unchecked_ref());
+            closure.forget();
+        }
+        {
+            let weak = Rc::downgrade(shell);
+            let closure = Closure::<dyn FnMut(web_sys::Event)>::new(move |_| {
+                if let Some(shell) = weak.upgrade()
+                    && let Some(video) = shell.video()
+                {
+                    video.backdrop_down.set(false);
+                }
+            });
+            let _ = out.overlay.add_event_listener_with_callback(
+                "pointercancel",
+                closure.as_ref().unchecked_ref(),
+            );
+            closure.forget();
+        }
+        {
+            let weak = Rc::downgrade(shell);
+            let overlay_node: JsValue = out.overlay.clone().into();
+            let closure = Closure::<dyn FnMut(web_sys::Event)>::new(move |ev: web_sys::Event| {
+                if let Some(shell) = weak.upgrade()
+                    && let Some(video) = shell.video()
+                {
+                    let pressed_on_backdrop = video.backdrop_down.replace(false);
+                    if pressed_on_backdrop
+                        && ev
+                            .target()
+                            .is_some_and(|target| JsValue::from(target) == overlay_node)
+                    {
+                        shell.on_video_close_click();
+                    }
                 }
             });
             let _ = out
@@ -163,12 +239,34 @@ impl VideoOut {
             closure.forget();
         }
 
-        // iOS Safari native fullscreen video exit and standard Fullscreen API exit:
-        // restore window scroll (0, 0) and visual-viewport pin so the page is never left
-        // scrolled or offset.
-        {
+        // Keep `last_pin` aligned with ordinary window resizes so closing a video never
+        // mistakes an already-handled resize for a viewport change.
+        if let Some(window) = dom::window() {
+            let weak = Rc::downgrade(shell);
             let closure = Closure::<dyn FnMut(web_sys::Event)>::new(move |_| {
-                reset_scroll_and_viewport();
+                if let Some(shell) = weak.upgrade()
+                    && let Some(video) = shell.video()
+                {
+                    video.last_pin.set(current_viewport_pin());
+                }
+            });
+            let _ =
+                window.add_event_listener_with_callback("resize", closure.as_ref().unchecked_ref());
+            closure.forget();
+        }
+
+        // iOS Safari native fullscreen video exit and standard Fullscreen API exit:
+        // restore window scroll (0, 0) and visual-viewport pin (outside `draw`), firing
+        // `resize` only when the visual viewport's size actually changed.
+        {
+            let weak = Rc::downgrade(shell);
+            let closure = Closure::<dyn FnMut(web_sys::Event)>::new(move |_| {
+                reset_scroll_only();
+                if let Some(shell) = weak.upgrade()
+                    && let Some(video) = shell.video()
+                {
+                    video.sync_viewport_if_changed(true);
+                }
             });
             let _ = out.player.add_event_listener_with_callback(
                 "webkitendfullscreen",
@@ -177,9 +275,21 @@ impl VideoOut {
             closure.forget();
         }
         if let Some(document) = dom::document() {
+            let weak = Rc::downgrade(shell);
             let closure = Closure::<dyn FnMut(web_sys::Event)>::new(move |_| {
-                if document_fullscreen_element().is_none() {
-                    reset_scroll_and_viewport();
+                let Some(shell) = weak.upgrade() else {
+                    return;
+                };
+                let Some(video) = shell.video() else {
+                    return;
+                };
+                if let Some(fs) = document_fullscreen_element() {
+                    if video.overlay.contains(Some(&fs)) {
+                        video.in_fullscreen.set(true);
+                    }
+                } else if video.in_fullscreen.replace(false) {
+                    reset_scroll_only();
+                    video.sync_viewport_if_changed(true);
                 }
             });
             let _ = document.add_event_listener_with_callback(
@@ -198,10 +308,151 @@ impl VideoOut {
         self.shown_id.get()
     }
 
-    pub(crate) fn contains_target(&self, target: &EventTarget) -> bool {
-        target
-            .dyn_ref::<Node>()
-            .is_some_and(|node| self.overlay.contains(Some(node)))
+    /// True when `target` is one of the overlay's interactive controls (`#video-player`,
+    /// `#video-close`, or `#video-download`), as opposed to the bare `#video-overlay`
+    /// container or a label.
+    pub(crate) fn is_control_target(&self, target: &EventTarget) -> bool {
+        target.dyn_ref::<Node>().is_some_and(|node| {
+            self.player.contains(Some(node))
+                || self.close_btn.contains(Some(node))
+                || self.download_btn.contains(Some(node))
+        })
+    }
+
+    /// Moves focus forward or backward within `#video-overlay`'s visible controls so
+    /// `Tab` / `Shift+Tab` stays trapped inside the modal dialog.
+    pub(crate) fn cycle_tab(&self, shift: bool) {
+        let mut nodes: Vec<&HtmlElement> = Vec::with_capacity(3);
+        if !self.close_btn.hidden() {
+            nodes.push(self.close_btn.unchecked_ref());
+        }
+        if !self.player.class_list().contains("mr-video-hidden") {
+            nodes.push(self.player.unchecked_ref());
+        }
+        if !self.download_btn.hidden() {
+            nodes.push(self.download_btn.unchecked_ref());
+        }
+        let active = dom::document().and_then(|doc| doc.active_element());
+        let current = active
+            .as_ref()
+            .and_then(|el| nodes.iter().position(|n| n.contains(Some(el.as_ref()))));
+        if let Some(next) = video::trap_tab_index(current, nodes.len(), shift) {
+            let _ = nodes[next].focus();
+        }
+    }
+
+    fn set_title(&self, text: &str) {
+        let mut last = self.last_title.borrow_mut();
+        if last.as_deref() != Some(text) {
+            self.title.set_text_content(Some(text));
+            *last = Some(text.to_owned());
+        }
+    }
+
+    fn set_message(&self, text: Option<&str>) {
+        let mut last = self.last_message.borrow_mut();
+        if last.as_ref().map(|v| v.as_deref()) != Some(text) {
+            match text {
+                Some(value) => {
+                    self.message.set_text_content(Some(value));
+                    self.message.set_hidden(false);
+                }
+                None => {
+                    self.message.set_text_content(Some(""));
+                    self.message.set_hidden(true);
+                }
+            }
+            *last = Some(text.map(str::to_owned));
+        }
+    }
+
+    fn set_notice(&self, text: Option<&str>) {
+        let mut last = self.last_notice.borrow_mut();
+        if last.as_ref().map(|v| v.as_deref()) != Some(text) {
+            match text {
+                Some(value) => {
+                    self.notice.set_text_content(Some(value));
+                    self.notice.set_hidden(false);
+                }
+                None => {
+                    self.notice.set_text_content(Some(""));
+                    self.notice.set_hidden(true);
+                }
+            }
+            *last = Some(text.map(str::to_owned));
+        }
+    }
+
+    fn capture_prev_focus(&self) {
+        let mut slot = self.prev_focus.borrow_mut();
+        if slot.is_some() {
+            return;
+        }
+        let Some(active) = dom::document().and_then(|doc| doc.active_element()) else {
+            return;
+        };
+        if self.overlay.contains(Some(active.as_ref())) {
+            return;
+        }
+        if let Ok(html) = active.dyn_into::<HtmlElement>() {
+            *slot = Some(html);
+        }
+    }
+
+    fn blur_if_focused_inside(&self) {
+        if let Some(active) = dom::document().and_then(|doc| doc.active_element())
+            && self.overlay.contains(Some(active.as_ref()))
+            && let Ok(html) = active.dyn_into::<HtmlElement>()
+        {
+            let _ = html.blur();
+        }
+    }
+
+    fn restore_prev_focus(&self) {
+        let prev = self.prev_focus.borrow_mut().take();
+        self.blur_if_focused_inside();
+        let Some(el) = prev else {
+            return;
+        };
+        if !el.is_connected() || el.hidden() {
+            return;
+        }
+        // Never pop the soft keyboard on phones/tablets just because a video closed.
+        if dom::coarse_pointer() && matches!(el.id().as_str(), "field-text" | "field-secret") {
+            return;
+        }
+        let _ = el.focus();
+    }
+
+    fn focus_for_stage(&self, stage: FocusStage) {
+        match stage {
+            FocusStage::Loading
+            | FocusStage::Failed {
+                can_download: false,
+            } => {
+                let _ = self.close_btn.focus();
+            }
+            FocusStage::Player => {
+                let _ = self.player.focus();
+            }
+            FocusStage::Failed { can_download: true } => {
+                let _ = self.download_btn.focus();
+            }
+        }
+    }
+
+    fn sync_viewport_if_changed(&self, force_repin: bool) {
+        let Some(next) = current_viewport_pin() else {
+            return;
+        };
+        let before = self.last_pin.replace(Some(next));
+        let changed = before.is_some_and(|prev| viewport::size_changed(prev, next));
+        if force_repin || before != Some(next) {
+            dom::apply_viewport_pin(next);
+        }
+        if changed {
+            dom::dispatch_resize();
+        }
     }
 
     fn state(&self) -> Element {
@@ -223,6 +474,8 @@ impl VideoOut {
     /// opacity 0 via `.mr-video-hidden`) so WebKit does not reject `play()` on a
     /// `display: none` element before the next animation frame draws.
     pub(crate) fn unlock(&self) {
+        self.capture_prev_focus();
+        self.backdrop_down.set(false);
         self.out.borrow_mut().unlock();
         let _ = self.player.class_list().add_1("mr-video-hidden");
         let _ = self.overlay.class_list().remove_3(
@@ -230,11 +483,12 @@ impl VideoOut {
             "mr-video-failed",
             "mr-video-tap",
         );
-        self.title.set_text_content(Some(""));
-        self.message.set_text_content(Some("Loading video…"));
-        self.message.set_hidden(false);
-        self.notice.set_text_content(Some(""));
-        self.notice.set_hidden(true);
+        let _ = self.overlay.set_attribute("aria-modal", "true");
+        let _ = self.overlay.remove_attribute("aria-hidden");
+        let _ = self.overlay.remove_attribute("inert");
+        self.set_title("");
+        self.set_message(Some("Loading video…"));
+        self.set_notice(None);
         self.overlay.set_hidden(false);
         let _ = self.overlay.set_attribute("aria-busy", "true");
         let silent = {
@@ -389,24 +643,36 @@ impl VideoOut {
     }
 
     /// Stops playback, exits fullscreen if active, clears `src`, revokes the video `blob:`
-    /// URL (and the silent WAV URL when `drop_silent` is true), and resets scroll/viewport.
+    /// URL (and the silent WAV URL when `drop_silent` is true), and resets scroll (re-pinning
+    /// and dispatching `resize` only outside `draw`, after fullscreen exit or a genuine size
+    /// change).
     pub(crate) fn close(&self, drop_silent: bool, audio_active: bool) {
         let was_active = self.out.borrow().is_active() || self.player.has_attribute("src");
         self.out.borrow_mut().clear();
-        exit_fullscreen_if_inside(&self.overlay, &self.player);
+        let exited_fullscreen = exit_fullscreen_if_inside(&self.overlay, &self.player);
+        if exited_fullscreen {
+            self.in_fullscreen.set(false);
+        }
         self.unload(audio_active);
         if drop_silent && let Some(silent) = self.silent.borrow_mut().take() {
             let _ = Url::revoke_object_url(&silent);
         }
         if was_active {
-            reset_scroll_and_viewport();
+            reset_scroll_only();
+            self.sync_viewport_if_changed(exited_fullscreen);
         }
     }
 
     /// Mirrors the engine's [`VideoOverlay`] snapshot into the static DOM nodes.
+    ///
+    /// Runs inside `Shell::draw` after `terminal.draw`, so it must never dispatch `window`
+    /// `resize` (which synchronously clears ratzilla's `#term` grid).
     pub(crate) fn sync(&self, overlay: Option<&VideoOverlay>, interactive: bool, bottom_px: f64) {
         let Some(state) = overlay else {
             let was_open = self.shown_id.replace(None).is_some() || !self.overlay.hidden();
+            self.backdrop_down.set(false);
+            self.focus_stage.set(None);
+            self.was_interactive.set(false);
             self.overlay.set_hidden(true);
             let _ = self.overlay.class_list().remove_3(
                 "mr-video-covered",
@@ -415,34 +681,23 @@ impl VideoOut {
             );
             let _ = self.player.class_list().add_1("mr-video-hidden");
             let _ = self.overlay.remove_attribute("aria-busy");
+            let _ = self.overlay.set_attribute("aria-modal", "true");
+            let _ = self.overlay.remove_attribute("aria-hidden");
+            let _ = self.overlay.remove_attribute("inert");
             if was_open {
-                reset_scroll_and_viewport();
+                self.restore_prev_focus();
+                reset_scroll_only();
             }
             return;
         };
 
         let newly_opened = self.shown_id.replace(Some(state.id)).is_none();
-        self.title.set_text_content(Some(&state.title));
-        match &state.message {
-            Some(text) => {
-                self.message.set_text_content(Some(text));
-                self.message.set_hidden(false);
-            }
-            None => {
-                self.message.set_text_content(Some(""));
-                self.message.set_hidden(true);
-            }
+        if newly_opened {
+            self.capture_prev_focus();
         }
-        match &state.notice {
-            Some(text) => {
-                self.notice.set_text_content(Some(text));
-                self.notice.set_hidden(false);
-            }
-            None => {
-                self.notice.set_text_content(Some(""));
-                self.notice.set_hidden(true);
-            }
-        }
+        self.set_title(&state.title);
+        self.set_message(state.message.as_deref());
+        self.set_notice(state.notice.as_deref());
         self.download_btn.set_hidden(!state.can_download);
 
         let classes = self.overlay.class_list();
@@ -461,6 +716,17 @@ impl VideoOut {
             let _ = self.overlay.remove_attribute("aria-busy");
         }
 
+        if interactive {
+            let _ = self.overlay.set_attribute("aria-modal", "true");
+            let _ = self.overlay.remove_attribute("aria-hidden");
+            let _ = self.overlay.remove_attribute("inert");
+        } else {
+            let _ = self.overlay.set_attribute("aria-modal", "false");
+            let _ = self.overlay.set_attribute("aria-hidden", "true");
+            let _ = self.overlay.set_attribute("inert", "");
+            self.blur_if_focused_inside();
+        }
+
         let bottom = if bottom_px.is_finite() && bottom_px > 0.0 {
             bottom_px
         } else {
@@ -475,8 +741,18 @@ impl VideoOut {
         }
 
         self.overlay.set_hidden(false);
-        if newly_opened && interactive {
-            let _ = self.overlay.focus();
+
+        let stage = match state.phase {
+            VideoPhase::Loading => FocusStage::Loading,
+            VideoPhase::Playing | VideoPhase::TapToPlay => FocusStage::Player,
+            VideoPhase::Failed => FocusStage::Failed {
+                can_download: state.can_download,
+            },
+        };
+        let prev_stage = self.focus_stage.replace(Some(stage));
+        let prev_interactive = self.was_interactive.replace(interactive);
+        if interactive && (newly_opened || !prev_interactive || prev_stage != Some(stage)) {
+            self.focus_for_stage(stage);
         }
     }
 
@@ -536,12 +812,14 @@ pub(crate) fn document_fullscreen_element() -> Option<web_sys::Element> {
         .and_then(|v| v.dyn_into::<web_sys::Element>().ok())
 }
 
-fn exit_fullscreen_if_inside(overlay: &HtmlElement, player: &HtmlVideoElement) {
+fn exit_fullscreen_if_inside(overlay: &HtmlElement, player: &HtmlVideoElement) -> bool {
+    let mut exited = false;
     if let Some(fs) = document_fullscreen_element()
         && overlay.contains(Some(&fs))
         && let Some(document) = dom::document()
     {
         document.exit_fullscreen();
+        exited = true;
     }
     if let Ok(exit) = Reflect::get(player, &JsValue::from_str("webkitExitFullscreen"))
         && let Ok(func) = exit.dyn_into::<js_sys::Function>()
@@ -551,20 +829,25 @@ fn exit_fullscreen_if_inside(overlay: &HtmlElement, player: &HtmlVideoElement) {
             .unwrap_or(false)
     {
         let _ = func.call0(player);
+        exited = true;
     }
+    exited
 }
 
-/// Resets window scroll to `(0, 0)` and re-applies the visual-viewport pin so closing a
-/// video or exiting iOS native fullscreen video never leaves the page scrolled or shifted.
-pub(crate) fn reset_scroll_and_viewport() {
+fn current_viewport_pin() -> Option<Option<viewport::ViewportPin>> {
+    let vv = dom::window()?.visual_viewport()?;
+    Some(viewport::viewport_pin(dom::visual_viewport_metrics(&vv)))
+}
+
+/// Resets window scroll to `(0, 0)` only when actually scrolled, without firing `resize`.
+fn reset_scroll_only() {
     let Some(window) = dom::window() else {
         return;
     };
-    window.scroll_to_with_x_and_y(0.0, 0.0);
-    if let Some(vv) = window.visual_viewport() {
-        let pin = viewport::viewport_pin(dom::visual_viewport_metrics(&vv));
-        dom::apply_viewport_pin(pin);
-        dom::dispatch_resize();
+    let sx = window.scroll_x().unwrap_or(0.0);
+    let sy = window.scroll_y().unwrap_or(0.0);
+    if sx != 0.0 || sy != 0.0 {
+        window.scroll_to_with_x_and_y(0.0, 0.0);
     }
 }
 

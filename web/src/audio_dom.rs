@@ -340,17 +340,28 @@ fn on_refused(weak: &Weak<Shell>, generation: u64, end: AudioEnd) {
     }
 }
 
-/// An object URL of a `Blob` of `bytes` of type `mime` (none if empty). The bytes are
-/// copied into a JS array first, so for a moment a sound is held twice (up to twice
-/// `audio::MAX_FILE`), as a picked file is in `files_dom`; the caller drops its copy at
-/// once.
-pub(crate) fn object_url(bytes: &[u8], mime: &str) -> Option<String> {
-    let parts = Array::of1(&Uint8Array::from(bytes));
+/// Builds a `Blob` directly over `bytes` in wasm linear memory using a short-lived
+/// `Uint8Array` view so only the `Blob`'s own copy is allocated (no intermediate JS
+/// `ArrayBuffer` copy). Returns `None` if the browser refuses the allocation.
+pub(crate) fn blob_from_bytes(bytes: &[u8], mime: &str) -> Option<Blob> {
     let bag = BlobPropertyBag::new();
     if !mime.is_empty() {
         bag.set_type(mime);
     }
-    let blob = Blob::new_with_u8_array_sequence_and_options(&parts, &bag).ok()?;
+    // SAFETY: `bytes` is a live shared slice in wasm linear memory. No Rust allocation
+    // (which could run `memory.grow` and detach the view's underlying `ArrayBuffer`) runs
+    // between creating `view` and the synchronous `Blob` constructor copying its bytes.
+    // `parts` and `view` are dropped before returning.
+    let view = unsafe { Uint8Array::view(bytes) };
+    let parts = Array::of1(&view);
+    Blob::new_with_u8_array_sequence_and_options(&parts, &bag).ok()
+}
+
+/// An object URL of a `Blob` of `bytes` of type `mime` (none if empty). Copies directly
+/// from wasm linear memory into the `Blob` via [`blob_from_bytes`]; the caller drops its
+/// slice/buffer immediately after.
+pub(crate) fn object_url(bytes: &[u8], mime: &str) -> Option<String> {
+    let blob = blob_from_bytes(bytes, mime)?;
     Url::create_object_url_with_blob(&blob).ok()
 }
 

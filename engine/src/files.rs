@@ -72,8 +72,23 @@ pub use write::{NewFile, write_new};
 use crate::text::sanitize_line;
 
 /// Asked about once before a download this large starts natively. Also the most the
-/// browser takes in memory for a file to send or save (docs/WEB-PHASE-2.md §4).
+/// browser takes in memory for uploads, archives, and phone downloads
+/// (docs/WEB-PHASE-2.md §4).
 pub const LARGE_FILE: u64 = 100 * 1000 * 1000;
+
+/// Maximum in-memory download (and video playback) size on desktop browsers: 250 MB
+/// (decimal). Phones stay at [`LARGE_FILE`] (100 MB).
+pub const DESKTOP_DOWNLOAD_LIMIT: u64 = 250 * 1000 * 1000;
+
+/// Browser download limit in bytes for the current pointer class (100 MB on phones,
+/// 250 MB on desktop).
+pub const fn browser_download_limit(phone: bool) -> u64 {
+    if phone {
+        LARGE_FILE
+    } else {
+        DESKTOP_DOWNLOAD_LIMIT
+    }
+}
 
 /// Poster thumbnail extracted from a video frame in the browser before upload.
 #[derive(Clone, PartialEq, Eq)]

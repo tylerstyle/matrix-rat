@@ -981,22 +981,36 @@ fn keydown(shell: &Rc<Shell>, event: &KeyboardEvent) {
         }
     }
     // While the video overlay is topmost, let the browser exit element fullscreen on Esc
-    // first, and let native `<video controls>` / overlay buttons keep Space, Enter, Arrow,
-    // Tab, etc., while routing Esc, q, s, F1, ?, and chords to the engine.
+    // first, trap Tab inside the overlay's visible controls, let native `<video controls>`
+    // / overlay buttons keep Space, Enter, Arrow, etc., swallow scrolling keys on the bare
+    // overlay container, and route Esc, q, s, F1, ?, and chords to the engine.
     if shell.video_interactive() {
-        let in_overlay = target
-            .as_ref()
-            .is_some_and(|t| shell.video().is_some_and(|video| video.contains_target(t)));
+        let on_control = target.as_ref().is_some_and(|t| {
+            shell
+                .video()
+                .is_some_and(|video| video.is_control_target(t))
+        });
         let fullscreen = crate::video_dom::document_fullscreen_element().is_some();
         match crate::video::route_key(
             &key,
             event.ctrl_key() || shell.latch().ctrl.is_active(),
             event.alt_key() || shell.latch().alt.is_active(),
             event.meta_key(),
-            in_overlay,
+            on_control,
             fullscreen,
         ) {
             crate::video::KeyRoute::Native | crate::video::KeyRoute::ExitFullscreen => return,
+            crate::video::KeyRoute::TrapTab => {
+                event.prevent_default();
+                if let Some(video) = shell.video() {
+                    video.cycle_tab(event.shift_key());
+                }
+                return;
+            }
+            crate::video::KeyRoute::Swallow => {
+                event.prevent_default();
+                return;
+            }
             crate::video::KeyRoute::Engine => {}
         }
     }

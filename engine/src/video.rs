@@ -11,23 +11,23 @@ use std::fmt;
 
 /// Maximum in-memory video size on phones (`coarse_pointer == true`): 100 MB (decimal),
 /// matching [`crate::files::LARGE_FILE`]. Encrypted videos are decrypted whole in memory
-/// before being handed to a `Blob`.
+/// before being copied once into a JS `Blob`.
 pub const PHONE_MAX_FILE: u64 = crate::files::LARGE_FILE;
 
-/// Maximum in-memory video size on desktop browsers: 250 MB (decimal).
+/// Maximum in-memory video size on desktop browsers: 250 MB (decimal), matching
+/// [`crate::files::DESKTOP_DOWNLOAD_LIMIT`].
 ///
-/// Covers typical 100–250 MB clips that exceed the phone ceiling while keeping the peak
-/// decryption footprint (~2× plaintext inside 32-bit wasm linear memory plus one JS `Blob`)
-/// comfortably below typical browser per-tab OOM thresholds.
-pub const DESKTOP_MAX_FILE: u64 = 250 * 1000 * 1000;
+/// While decrypting an encrypted video in 32-bit wasm linear memory, both ciphertext and
+/// plaintext sit in wasm memory at once (~2× file size, up to ~500 MB — retained by wasm
+/// linear memory for the tab's lifetime because wasm memory does not shrink), followed by
+/// one copy from a `Uint8Array::view` directly into the browser's `Blob` before dropping
+/// the plaintext `Vec`. Streaming fetch reads small chunks so no full-file JS buffer sits
+/// alongside wasm memory.
+pub const DESKTOP_MAX_FILE: u64 = crate::files::DESKTOP_DOWNLOAD_LIMIT;
 
 /// Active video size ceiling in bytes for the current pointer class.
 pub const fn max_file(phone: bool) -> u64 {
-    if phone {
-        PHONE_MAX_FILE
-    } else {
-        DESKTOP_MAX_FILE
-    }
+    crate::files::browser_download_limit(phone)
 }
 
 /// A kind of video file the browser's `<video>` element is asked about at start.
@@ -164,6 +164,32 @@ impl Format {
             return Some(Format::Avi);
         }
         None
+    }
+
+    /// Returns the fixed static `Blob` MIME type to try when `supported` can play `self`,
+    /// or `None` if `self` should be refused up front.
+    ///
+    /// Chrome and Firefox answer `""` to `canPlayType("video/quicktime")` (and often
+    /// `"video/x-matroska"`) even though they play H.264/AAC `.mov` clips (labelled
+    /// `video/mp4`) and many `.mkv` clips (labelled `video/webm`). Falling back to the
+    /// compatible container MIME lets real iPhone/bridge `.mov` and `.mkv` clips play while
+    /// runtime `<video>` error and `0×0` checks catch unsupported tracks.
+    pub fn playback_mime(self, supported: Formats) -> Option<&'static str> {
+        if supported.can(self) {
+            return Some(self.blob_type());
+        }
+        match self {
+            Format::QuickTime if supported.can(Format::Mp4) => Some("video/mp4"),
+            Format::Matroska if supported.can(Format::Webm) => Some("video/webm"),
+            Format::Mp4
+            | Format::Mp4Hevc
+            | Format::Webm
+            | Format::Ogg
+            | Format::QuickTime
+            | Format::Matroska
+            | Format::Avi
+            | Format::Mpeg => None,
+        }
     }
 
     /// Combines sniffed container bytes with the sender's stated format.
@@ -400,5 +426,34 @@ mod tests {
         assert!(!dbg.contains("secret-birthday"), "{dbg}");
         assert!(dbg.contains("id: 7"), "{dbg}");
         assert!(dbg.contains("phase: Failed"), "{dbg}");
+    }
+
+    #[test]
+    fn quicktime_and_matroska_fall_back_to_mp4_and_webm_when_unprobed() {
+        let chrome_like = Formats::default()
+            .with(Format::Mp4, true)
+            .with(Format::Webm, true);
+        assert_eq!(
+            Format::QuickTime.playback_mime(chrome_like),
+            Some("video/mp4")
+        );
+        assert_eq!(
+            Format::Matroska.playback_mime(chrome_like),
+            Some("video/webm")
+        );
+        assert_eq!(Format::Avi.playback_mime(chrome_like), None);
+        assert_eq!(Format::Mp4Hevc.playback_mime(chrome_like), None);
+
+        // Safari-like: direct QuickTime support keeps `video/quicktime`.
+        let safari_like = chrome_like.with(Format::QuickTime, true);
+        assert_eq!(
+            Format::QuickTime.playback_mime(safari_like),
+            Some("video/quicktime")
+        );
+
+        // No MP4 or WebM support: QuickTime and Matroska are refused up front.
+        let none = Formats::default();
+        assert_eq!(Format::QuickTime.playback_mime(none), None);
+        assert_eq!(Format::Matroska.playback_mime(none), None);
     }
 }

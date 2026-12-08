@@ -11,6 +11,7 @@
 // to the dev homeserver at its own origin (`trunk serve`, web/Trunk.toml), on whose
 // test account it logs in.
 
+import { execFileSync } from "node:child_process";
 import { createCipheriv, createHash, randomBytes } from "node:crypto";
 import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -10604,7 +10605,55 @@ if (sessionUrl && part("video")) {
     return buf;
   };
   const VIDEO_PLAY_WATCH = `(() => {
-    const log = window.__mrVidPlay = { plays: [], created: [], revoked: [] };
+    const log = window.__mrVidPlay = {
+      plays: [],
+      created: [],
+      revoked: [],
+      resizes: 0,
+      mediaFetches: 0,
+      holdNext: false,
+      held: [],
+      msgMutations: 0,
+    };
+    window.addEventListener("resize", () => { log.resizes += 1; });
+    const watchMsg = () => {
+      const msg = document.getElementById("video-message");
+      if (!msg || msg.__mrObserved) return;
+      msg.__mrObserved = true;
+      new MutationObserver(() => { log.msgMutations += 1; })
+        .observe(msg, { childList: true, characterData: true, subtree: true });
+    };
+    if (document.readyState === "loading") {
+      document.addEventListener("DOMContentLoaded", watchMsg, { once: true });
+    } else {
+      watchMsg();
+    }
+    const origFetch = window.fetch.bind(window);
+    window.fetch = function (input, init) {
+      const url = typeof input === "string" ? input : (input && input.url) || "";
+      const signal = (init && init.signal) || (input && typeof input === "object" && input.signal) || null;
+      if (/\\/media\\/(?:v3\\/)?download\\//.test(url)) {
+        log.mediaFetches += 1;
+        if (log.holdNext) {
+          log.holdNext = false;
+          let release;
+          const gate = new Promise((resolve) => { release = resolve; });
+          const rec = { aborted: !!(signal && signal.aborted), release };
+          log.held.push(rec);
+          if (signal) {
+            signal.addEventListener("abort", () => { rec.aborted = true; }, { once: true });
+          }
+          return gate.then(() => {
+            if (signal && signal.aborted) {
+              rec.aborted = true;
+              return Promise.reject(new DOMException("Aborted", "AbortError"));
+            }
+            return origFetch(input, init);
+          });
+        }
+      }
+      return origFetch(input, init);
+    };
     const create = URL.createObjectURL;
     URL.createObjectURL = function (object) {
       const url = create.call(URL, object);
@@ -10629,23 +10678,34 @@ if (sessionUrl && part("video")) {
     };
   })();`;
   const vidState = (page) => page.eval(`(() => {
-    const log = window.__mrVidPlay || { plays: [], created: [], revoked: [] };
+    const log = window.__mrVidPlay || {
+      plays: [], created: [], revoked: [], resizes: 0, mediaFetches: 0, held: [], msgMutations: 0,
+    };
     const overlay = document.getElementById("video-overlay");
     const card = document.getElementById("video-card");
+    const titleEl = document.getElementById("video-title");
     const player = document.getElementById("video-player");
     const msg = document.getElementById("video-message");
     const dl = document.getElementById("video-download");
     const ms = navigator.mediaSession;
+    const active = document.activeElement;
     const revokedSet = new Set(log.revoked);
     const nonSilent = log.created.filter((c) => c.type !== "audio/wav");
     const vidUrls = log.created.filter((c) => /^video\\//i.test(c.type));
     const oRect = overlay && !overlay.hidden ? overlay.getBoundingClientRect() : null;
     const cRect = card && overlay && !overlay.hidden ? card.getBoundingClientRect() : null;
+    const tRect = titleEl && overlay && !overlay.hidden ? titleEl.getBoundingClientRect() : null;
     return {
       overlayVisible: !!overlay && !overlay.hidden,
       failed: !!overlay && overlay.classList.contains("mr-video-failed"),
       tap: !!overlay && overlay.classList.contains("mr-video-tap"),
       covered: !!overlay && overlay.classList.contains("mr-video-covered"),
+      ariaBusy: overlay ? overlay.getAttribute("aria-busy") : null,
+      ariaModal: overlay ? overlay.getAttribute("aria-modal") : null,
+      ariaHidden: overlay ? overlay.getAttribute("aria-hidden") : null,
+      inert: !!overlay && overlay.hasAttribute("inert"),
+      activeId: active ? active.id : null,
+      focusInOverlay: !!(overlay && active && overlay.contains(active)),
       playerHidden: !!player && player.classList.contains("mr-video-hidden"),
       hasSrc: !!player && player.hasAttribute("src"),
       controls: !!player && player.controls,
@@ -10662,14 +10722,21 @@ if (sessionUrl && part("video")) {
       artist: ms && ms.metadata ? ms.metadata.artist : null,
       playback: ms ? ms.playbackState : null,
       plays: log.plays,
+      videoTypes: vidUrls.map((c) => c.type),
       videoUrlsCreated: vidUrls.length,
       videoUrlsRevoked: vidUrls.filter((c) => revokedSet.has(c.url)).length,
       nonSilentCreated: nonSilent.length,
       nonSilentRevoked: nonSilent.filter((c) => revokedSet.has(c.url)).length,
+      resizes: log.resizes,
+      mediaFetches: log.mediaFetches,
+      heldCount: log.held.length,
+      heldAborted: log.held.map((h) => h.aborted),
+      msgMutations: log.msgMutations,
       scrollX: window.scrollX,
       scrollY: window.scrollY,
       overlayRect: oRect ? { top: oRect.top, left: oRect.left, right: oRect.right, bottom: oRect.bottom } : null,
       cardRect: cRect ? { top: cRect.top, left: cRect.left, right: cRect.right, bottom: cRect.bottom } : null,
+      titleRect: tRect ? { top: tRect.top, left: tRect.left, right: tRect.right, bottom: tRect.bottom } : null,
     };
   })()`);
   const waitVid = async (page, pred, timeout = 15000) => {
@@ -10720,8 +10787,8 @@ if (sessionUrl && part("video")) {
       rec.ondataavailable = (e) => { if (e.data && e.data.size > 0) chunks.push(e.data); };
       const stopped = new Promise((resolve) => { rec.onstop = resolve; });
       rec.start();
-      for (let i = 1; i <= 16; i++) {
-        await new Promise((r) => setTimeout(r, 90));
+      for (let i = 1; i <= 28; i++) {
+        await new Promise((r) => setTimeout(r, 100));
         paint(i);
       }
       rec.stop();
@@ -10734,6 +10801,45 @@ if (sessionUrl && part("video")) {
     })()`);
     await genPage.close().catch(() => {});
     const webmBytes = Buffer.from(webmB64 || "", "base64");
+
+    // Generate a real H.264/AAC QuickTime .mov (ftypqt  ) when ffmpeg + libx264 are present,
+    // so we prove Chromium (where canPlayType("video/quicktime") === "") plays it via the
+    // video/mp4 Blob fallback.
+    let movBytes = null;
+    const movDir = mkdtempSync(join(tmpdir(), "mr-smoke-mov-"));
+    try {
+      const movPath = join(movDir, "clip.mov");
+      execFileSync("ffmpeg", [
+        "-y", "-hide_banner", "-loglevel", "error",
+        "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=15:duration=2.0",
+        "-f", "lavfi", "-i", "anullsrc=r=44100:cl=mono",
+        "-t", "2.0",
+        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-profile:v", "baseline", "-movflags", "+faststart",
+        "-c:a", "aac", "-shortest",
+        "-f", "mov", movPath,
+      ], { stdio: "ignore", timeout: 20000 });
+      const buf = readFileSync(movPath);
+      if (buf.length > 256 && buf.subarray(4, 12).toString("ascii") === "ftypqt  ") {
+        movBytes = buf;
+      }
+    } catch (_) {
+      movBytes = null;
+    } finally {
+      rmSync(movDir, { recursive: true, force: true });
+    }
+
+    // 10e: watch room name and every video fixture file name in the console privacy sweep.
+    secrets.push(
+      "Video Play Room",
+      "demo-clip.webm",
+      "clip.mov",
+      "broken.webm",
+      "no-track.bin",
+      "legacy.avi",
+      "slow-cancel.webm",
+      "phone-big.webm",
+      "giant.webm",
+    );
 
     secret("bobpass");
     bobAuth = (await cs("POST", "/_matrix/client/v3/login", null, {
@@ -10788,15 +10894,26 @@ if (sessionUrl && part("video")) {
       ? await uploadEncryptedVideo("vid-good", "demo-clip.webm", webmBytes, {
         mimetype: "video/webm", size: webmBytes.length, w: 320, h: 240,
       }) : { ok: false };
+    const sentMov = !movBytes ? { ok: true }
+      : (roomId ? await uploadEncryptedVideo("vid-mov", "clip.mov", movBytes, {
+        mimetype: "video/quicktime", size: movBytes.length, w: 320, h: 240,
+      }) : { ok: false });
     const sentBad = roomId ? await uploadEncryptedVideo("vid-bad", "broken.webm", corruptWebm, {
       mimetype: "video/webm", size: corruptWebm.length,
     }) : { ok: false };
     const sentAudioOnly = roomId ? await uploadEncryptedVideo("vid-zero", "no-track.bin", audioOnlyWav, {
       size: audioOnlyWav.length,
     }) : { ok: false };
-    const sentAvi = roomId ? await uploadEncryptedVideo("vid-avi", "legacy.avi", Buffer.from("RIFF0000AVI "), {
-      mimetype: "video/x-msvideo", size: 12,
-    }) : { ok: false };
+    // 10c: upload VALID WebM bytes labelled video/x-msvideo so removing the pre-fetch refusal
+    // would actually fetch and decode the clip instead of failing on sniff.
+    const sentAvi = roomId && webmBytes.length > 256
+      ? await uploadEncryptedVideo("vid-avi", "legacy.avi", webmBytes, {
+        mimetype: "video/x-msvideo", size: webmBytes.length,
+      }) : { ok: false };
+    const sentSlow = roomId && webmBytes.length > 256
+      ? await uploadEncryptedVideo("vid-slow", "slow-cancel.webm", webmBytes, {
+        mimetype: "video/webm", size: webmBytes.length, w: 320, h: 240,
+      }) : { ok: false };
     const sentPhoneBig = roomId ? await uploadEncryptedVideo("vid-pbig", "phone-big.webm", Buffer.from("x"), {
       mimetype: "video/webm", size: 150_000_000,
     }) : { ok: false };
@@ -10804,8 +10921,8 @@ if (sessionUrl && part("video")) {
       mimetype: "video/webm", size: 300_000_000,
     }) : { ok: false };
     ok("video: encrypted video fixtures posted to test room",
-      !!(sentGood.ok && sentBad.ok && sentAudioOnly.ok && sentAvi.ok && sentPhoneBig.ok && sentGiant.ok),
-      `webm=${webmBytes.length} B`);
+      !!(sentGood.ok && sentMov.ok && sentBad.ok && sentAudioOnly.ok && sentAvi.ok && sentSlow.ok && sentPhoneBig.ok && sentGiant.ok),
+      `webm=${webmBytes.length} B mov=${movBytes ? movBytes.length : "none"}`);
 
     const loginAndOpen = async (page) => {
       await page.navigate(sessionUrl);
@@ -10847,19 +10964,27 @@ if (sessionUrl && part("video")) {
     await deskPage.cmd("Page.addScriptToEvaluateOnNewDocument", { source: VIDEO_PLAY_WATCH });
     await loginAndOpen(deskPage);
 
-    // Select demo-clip.webm (navigate up from bottom message so we check status bar before opening).
+    // 10a: select demo-clip.webm and open its message menu -> offers "Play video" and
+    // "Download original" (never "View picture").
     await deskPage.key("2", "Digit2", 50, 1);
     await sleep(150);
-    for (let i = 0; i < 6; i++) {
+    for (let i = 0; i < 12; i++) {
       await deskPage.key("ArrowUp", "ArrowUp", 38);
-      await sleep(60);
+      await sleep(40);
     }
-    const statusText = await deskPage.eval(`(() => {
-      const rows = Array.from(document.querySelectorAll('#term_ratzilla_grid pre'));
-      return rows.length ? rows[rows.length - 1].textContent : '';
-    })()`);
-    ok("video: browser status bar stays minimal and does not fall through to view",
-      !statusText.includes("view"), statusText.trim());
+    await deskPage.key("m", "KeyM", 77, 0, "m");
+    const menuUp = await deskPage.waitFor(
+      (t) => t.includes("Play video") && t.includes("Download original"),
+      "video message menu",
+      5000,
+    );
+    const menuText = await deskPage.text();
+    ok("video: message context menu offers Play video and Download original (not View picture)",
+      !!menuUp && menuText.includes("Play video") && menuText.includes("Download original") &&
+        !menuText.includes("View picture"),
+      `menuUp=${!!menuUp}`);
+    await deskPage.key("Escape", "Escape", 27);
+    await sleep(150);
 
     // Open demo-clip.webm with `o` -> unlocks synchronously in gesture, decrypts, decodes 320x240, plays.
     await deskPage.key("o", "KeyO", 79, 0, "o");
@@ -10882,70 +11007,172 @@ if (sessionUrl && part("video")) {
       playing?.title === "Video" && playing?.artist === "matrix-rat",
       `title=${playing?.title} artist=${playing?.artist}`);
 
-    // visibilitychange(hidden) pauses playback while leaving overlay open.
+    // Finding #7: #video-player gets focus when visible, Tab/Shift+Tab stay trapped inside overlay,
+    // and F1 Help sets aria-modal=false, aria-hidden=true, inert, restoring focus on Esc.
+    const focusRing = [playing?.activeId];
+    for (let i = 0; i < 3; i++) {
+      await deskPage.key("Tab", "Tab", 9);
+      await sleep(60);
+      focusRing.push((await vidState(deskPage)).activeId);
+    }
+    await deskPage.key("Tab", "Tab", 9, 8); // Shift+Tab
+    await sleep(60);
+    const afterShiftTab = (await vidState(deskPage)).activeId;
+    await deskPage.key("Tab", "Tab", 9); // back to video-player
+    await sleep(60);
+    ok("video: focuses #video-player once visible and traps Tab / Shift+Tab inside overlay",
+      focusRing[0] === "video-player" &&
+        focusRing[1] === "video-download" &&
+        focusRing[2] === "video-close" &&
+        focusRing[3] === "video-player" &&
+        afterShiftTab === "video-close",
+      JSON.stringify({ focusRing, afterShiftTab }));
+
+    // Live-region textContent must not be rewritten across steady frames.
+    const mutBefore = (await vidState(deskPage)).msgMutations;
+    await sleep(350);
+    const mutAfter = (await vidState(deskPage)).msgMutations;
+    ok("video: live region #video-message is not rewritten across unchanged frames",
+      mutAfter === mutBefore, `mutations=${mutBefore}->${mutAfter}`);
+
+    // Help popup over video marks overlay aria-modal=false, aria-hidden=true, inert and blurs it.
+    await deskPage.key("F1", "F1", 112);
+    const covered = await waitVid(deskPage, (s) => s.covered && s.inert, 5000);
+    await deskPage.key("Escape", "Escape", 27);
+    const uncovered = await waitVid(deskPage, (s) => !s.covered && !s.inert, 5000);
+    ok("video: covering modal sets aria-modal=false, aria-hidden=true, inert and restores focus on close",
+      !!covered && covered.covered && covered.ariaModal === "false" && covered.ariaHidden === "true" &&
+        covered.inert && !covered.focusInOverlay &&
+        !!uncovered && !uncovered.covered && uncovered.ariaModal === "true" &&
+        uncovered.ariaHidden === null && !uncovered.inert && uncovered.activeId === "video-player",
+      JSON.stringify({
+        cov: covered && { modal: covered.ariaModal, hidden: covered.ariaHidden, inert: covered.inert, inOv: covered.focusInOverlay },
+        unc: uncovered && { modal: uncovered.ariaModal, hidden: uncovered.ariaHidden, inert: uncovered.inert, active: uncovered.activeId },
+      }));
+
+    // 10b: visibilitychange(hidden) pauses an actively playing clip (require before === false).
     const pausedOnHide = await deskPage.eval(`(async () => {
       const p = document.getElementById("video-player");
-      if (p.ended || p.paused) { p.currentTime = 0; try { await p.play(); } catch (_) {} }
+      if (p.ended || p.paused || p.currentTime > 1.8) {
+        p.currentTime = 0;
+        await p.play();
+      }
       const before = p.paused;
       Object.defineProperty(document, "hidden", { configurable: true, get: () => true });
       document.dispatchEvent(new Event("visibilitychange"));
       const after = p.paused;
       delete document.hidden;
       document.dispatchEvent(new Event("visibilitychange"));
-      return { before, after, overlayOpen: !document.getElementById("video-overlay").hidden };
+      return { before, after, ended: p.ended, overlayOpen: !document.getElementById("video-overlay").hidden };
     })()`);
-    ok("video: pauses on visibilitychange(hidden) and keeps overlay open",
-      pausedOnHide.after === true && pausedOnHide.overlayOpen === true,
+    ok("video: pauses actively playing clip on visibilitychange(hidden) and keeps overlay open",
+      pausedOnHide.before === false && pausedOnHide.after === true && pausedOnHide.overlayOpen === true,
       JSON.stringify(pausedOnHide));
 
-    // Esc closes overlay, stops playback, revokes blob URL, clears Media Session, no page scroll.
+    // Esc closes overlay, stops playback, revokes blob URL, clears Media Session, 0 resize events (#5).
+    const beforeEsc = await vidState(deskPage);
     await deskPage.key("Escape", "Escape", 27);
     const afterEsc = await waitVid(deskPage,
       (s) => !s.overlayVisible && !s.hasSrc && s.videoUrlsCreated === s.videoUrlsRevoked, 8000);
-    ok("video: Esc closes overlay, clears src, revokes blob URL, clears Media Session, keeps scroll (0,0)",
+    await sleep(150);
+    const afterEscSettled = await vidState(deskPage);
+    ok("video: Esc closes overlay, clears src, revokes blob URL, clears Media Session, 0 resizes, scroll (0,0)",
       !!afterEsc && !afterEsc.overlayVisible && !afterEsc.hasSrc &&
         afterEsc.videoUrlsCreated === 1 && afterEsc.videoUrlsRevoked === 1 &&
-        afterEsc.title === null && afterEsc.scrollX === 0 && afterEsc.scrollY === 0,
+        afterEsc.title === null && afterEsc.scrollX === 0 && afterEsc.scrollY === 0 &&
+        afterEscSettled.resizes === beforeEsc.resizes,
       JSON.stringify({
         vis: afterEsc?.overlayVisible, src: afterEsc?.hasSrc,
         made: afterEsc?.videoUrlsCreated, rev: afterEsc?.videoUrlsRevoked,
-        title: afterEsc?.title, scroll: [afterEsc?.scrollX, afterEsc?.scrollY],
+        title: afterEsc?.title, resizes: [beforeEsc.resizes, afterEscSettled.resizes],
+        scroll: [afterEsc?.scrollX, afterEsc?.scrollY],
       }));
 
-    // Reopen and close via Close button.
+    // Reopen and close via Close button (0 resizes).
+    const beforeBtn = await vidState(deskPage);
     await deskPage.key("o", "KeyO", 79, 0, "o");
     await waitVid(deskPage, (s) => s.overlayVisible && !s.playerHidden, 12000);
     await deskPage.eval(`document.getElementById("video-close").click()`);
     const afterBtn = await waitVid(deskPage,
       (s) => !s.overlayVisible && !s.hasSrc && s.videoUrlsRevoked === s.videoUrlsCreated, 8000);
-    ok("video: Close button stops playback and revokes blob URL",
+    ok("video: Close button stops playback and revokes blob URL without resize",
       !!afterBtn && !afterBtn.overlayVisible && !afterBtn.hasSrc &&
-        afterBtn.videoUrlsCreated === 2 && afterBtn.videoUrlsRevoked === 2,
-      JSON.stringify({ made: afterBtn?.videoUrlsCreated, rev: afterBtn?.videoUrlsRevoked }));
+        afterBtn.videoUrlsCreated === beforeBtn.videoUrlsCreated + 1 &&
+        afterBtn.videoUrlsRevoked === afterBtn.videoUrlsCreated &&
+        afterBtn.resizes === beforeBtn.resizes,
+      JSON.stringify({ made: afterBtn?.videoUrlsCreated, rev: afterBtn?.videoUrlsRevoked, resizes: [beforeBtn.resizes, afterBtn?.resizes] }));
 
-    // Reopen and close via backdrop tap outside #video-card.
+    // Reopen: drag starting on #video-title and released on backdrop MUST NOT close (#8);
+    // genuine click directly on backdrop closes and revokes blob URL.
+    const beforeBackdrop = await vidState(deskPage);
     await deskPage.key("o", "KeyO", 79, 0, "o");
-    const openForBackdrop = await waitVid(deskPage, (s) => s.overlayVisible && !s.playerHidden && !!s.overlayRect, 12000);
-    if (openForBackdrop?.overlayRect) {
-      await deskPage.click(openForBackdrop.overlayRect.left + 2, openForBackdrop.overlayRect.top + 2);
+    const openForBackdrop = await waitVid(deskPage,
+      (s) => s.overlayVisible && !s.playerHidden && !!s.overlayRect && !!s.titleRect, 12000);
+    let stayedOpenAfterDrag = false;
+    if (openForBackdrop?.overlayRect && openForBackdrop?.titleRect) {
+      const tx = (openForBackdrop.titleRect.left + openForBackdrop.titleRect.right) / 2;
+      const ty = (openForBackdrop.titleRect.top + openForBackdrop.titleRect.bottom) / 2;
+      const bx = openForBackdrop.overlayRect.left + 2;
+      const by = openForBackdrop.overlayRect.top + 2;
+      await deskPage.cmd("Input.dispatchMouseEvent", { type: "mouseMoved", x: tx, y: ty });
+      await deskPage.mouse("mousePressed", tx, ty, { buttons: 1 });
+      await deskPage.cmd("Input.dispatchMouseEvent", { type: "mouseMoved", x: bx, y: by, buttons: 1 });
+      await deskPage.mouse("mouseReleased", bx, by);
+      await sleep(200);
+      const mid = await vidState(deskPage);
+      stayedOpenAfterDrag = !!(mid.overlayVisible && mid.hasSrc);
+      await deskPage.click(bx, by);
     }
     const afterBackdrop = await waitVid(deskPage,
       (s) => !s.overlayVisible && !s.hasSrc && s.videoUrlsRevoked === s.videoUrlsCreated, 8000);
-    ok("video: clicking backdrop outside card closes overlay and revokes blob URL",
-      !!afterBackdrop && !afterBackdrop.overlayVisible && !afterBackdrop.hasSrc &&
-        afterBackdrop.videoUrlsCreated === 3 && afterBackdrop.videoUrlsRevoked === 3,
-      JSON.stringify({ made: afterBackdrop?.videoUrlsCreated, rev: afterBackdrop?.videoUrlsRevoked }));
+    ok("video: drag from card title to backdrop stays open; direct backdrop click closes and revokes URL",
+      stayedOpenAfterDrag && !!afterBackdrop && !afterBackdrop.overlayVisible && !afterBackdrop.hasSrc &&
+        afterBackdrop.videoUrlsCreated === beforeBackdrop.videoUrlsCreated + 1 &&
+        afterBackdrop.videoUrlsRevoked === afterBackdrop.videoUrlsCreated,
+      JSON.stringify({ stayedOpenAfterDrag, made: afterBackdrop?.videoUrlsCreated, rev: afterBackdrop?.videoUrlsRevoked }));
 
-    // Corrupt WebM -> runtime decode error -> clear message + Download original, no black box, URL revoked.
+    // Finding #2: real H.264/AAC QuickTime .mov (ftypqt  ) plays in Chromium via video/mp4 fallback
+    // even though canPlayType("video/quicktime") returns "".
+    if (movBytes) {
+      const qtSupport = await deskPage.eval(`document.getElementById("video-player").canPlayType("video/quicktime")`);
+      const beforeMov = await vidState(deskPage);
+      await selectMsg(deskPage, "clip.mov");
+      const movPlaying = await waitVid(deskPage,
+        (s) => s.overlayVisible && !s.playerHidden && s.videoWidth === 320 && s.videoHeight === 240 && (s.t > 0 || s.ended),
+        15000);
+      const lastType = movPlaying?.videoTypes?.[movPlaying.videoTypes.length - 1];
+      await deskPage.key("Escape", "Escape", 27);
+      const afterMov = await waitVid(deskPage,
+        (s) => !s.overlayVisible && !s.hasSrc && s.videoUrlsRevoked === s.videoUrlsCreated, 8000);
+      ok("video: H.264 QuickTime .mov (ftypqt) plays via video/mp4 fallback when canPlayType(quicktime) is empty",
+        qtSupport === "" && !!movPlaying && !movPlaying.failed &&
+          movPlaying.videoWidth === 320 && movPlaying.videoHeight === 240 &&
+          lastType === "video/mp4" &&
+          !!afterMov && afterMov.videoUrlsCreated === beforeMov.videoUrlsCreated + 1 &&
+          afterMov.videoUrlsRevoked === afterMov.videoUrlsCreated &&
+          afterMov.resizes === beforeMov.resizes,
+        JSON.stringify({
+          qtSupport, lastType, dims: `${movPlaying?.videoWidth}x${movPlaying?.videoHeight}`,
+          t: movPlaying?.t, failed: movPlaying?.failed, msg: movPlaying?.message,
+        }));
+    } else {
+      info("video: ffmpeg/libx264 absent — skipped QuickTime .mov fallback check");
+    }
+
+    // Corrupt WebM -> runtime decode error -> clear message + focused Download original, no black box, URL revoked.
+    const beforeBad = await vidState(deskPage);
     await selectMsg(deskPage, "broken.webm");
     const badState = await waitVid(deskPage, (s) => s.overlayVisible && s.failed, 12000);
-    ok("video: corrupt video shows clear message and Download original (never black box) and revokes URL",
+    ok("video: corrupt video shows clear message and focused Download original (never black box) and revokes URL",
       !!badState && badState.failed && badState.playerHidden && !badState.hasSrc &&
-        badState.downloadVisible && badState.message.includes("Download original") &&
-        badState.videoUrlsCreated === 4 && badState.videoUrlsRevoked === 4,
+        badState.downloadVisible && badState.activeId === "video-download" &&
+        badState.message.includes("Download original") &&
+        badState.videoUrlsCreated === beforeBad.videoUrlsCreated + 1 &&
+        badState.videoUrlsRevoked === badState.videoUrlsCreated,
       JSON.stringify({
         failed: badState?.failed, hidden: badState?.playerHidden, src: badState?.hasSrc,
-        msg: badState?.message, made: badState?.videoUrlsCreated, rev: badState?.videoUrlsRevoked,
+        active: badState?.activeId, msg: badState?.message,
+        made: badState?.videoUrlsCreated, rev: badState?.videoUrlsRevoked,
       }));
     await deskPage.key("Escape", "Escape", 27);
     await waitVid(deskPage, (s) => !s.overlayVisible, 5000);
@@ -10966,28 +11193,63 @@ if (sessionUrl && part("video")) {
     await deskPage.key("Escape", "Escape", 27);
     await waitVid(deskPage, (s) => !s.overlayVisible, 5000);
 
-    // Unsupported MIME (AVI) -> refused before fetch (0 new video blobs).
-    const beforeAvi = (await vidState(deskPage)).videoUrlsCreated;
+    // 10c: valid WebM bytes labelled video/x-msvideo -> refused BEFORE fetch (0 media fetches, 0 new blobs).
+    const beforeAvi = await vidState(deskPage);
     await selectMsg(deskPage, "legacy.avi");
     const aviState = await waitVid(deskPage, (s) => s.overlayVisible && s.failed, 8000);
-    ok("video: unsupported AVI refused before fetch with message and Download original",
+    ok("video: valid WebM labelled AVI is refused before fetch (0 media fetches, 0 video blobs)",
       !!aviState && aviState.failed && aviState.playerHidden && aviState.downloadVisible &&
-        aviState.message.includes("AVI") && aviState.videoUrlsCreated === beforeAvi,
-      `msg=${aviState?.message} blobs=${aviState?.videoUrlsCreated}/${beforeAvi}`);
+        aviState.message.includes("AVI") &&
+        aviState.mediaFetches === beforeAvi.mediaFetches &&
+        aviState.videoUrlsCreated === beforeAvi.videoUrlsCreated,
+      `msg=${aviState?.message} fetches=${aviState?.mediaFetches}/${beforeAvi.mediaFetches} blobs=${aviState?.videoUrlsCreated}/${beforeAvi.videoUrlsCreated}`);
     await deskPage.key("Escape", "Escape", 27);
     await waitVid(deskPage, (s) => !s.overlayVisible, 5000);
 
-    // Over desktop cap (300 MB > 250 MB) -> refused before fetch (0 new video blobs).
+    // 10d: closing during an in-flight delayed fetch aborts AbortSignal, releases element, and late release does not reopen.
+    const beforeCancel = await vidState(deskPage);
+    await deskPage.eval(`window.__mrVidPlay.holdNext = true;`);
+    await selectMsg(deskPage, "slow-cancel.webm");
+    const loadingState = await waitVid(deskPage,
+      (s) => s.overlayVisible && !s.failed && s.playerHidden && s.ariaBusy === "true" && s.heldCount === beforeCancel.heldCount + 1,
+      10000);
+    await deskPage.key("Escape", "Escape", 27);
+    const afterCancel = await waitVid(deskPage,
+      (s) => !s.overlayVisible && !s.hasSrc && s.heldAborted[s.heldAborted.length - 1] === true,
+      8000);
+    await deskPage.eval(`const h = window.__mrVidPlay.held; if (h.length) h[h.length - 1].release();`);
+    await sleep(350);
+    const afterLate = await vidState(deskPage);
+    ok("video: Esc while loading aborts in-flight fetch, releases src, and ignores late completion",
+      !!loadingState && loadingState.activeId === "video-close" &&
+        !!afterCancel && !afterCancel.overlayVisible && !afterCancel.hasSrc &&
+        afterCancel.heldAborted[afterCancel.heldAborted.length - 1] === true &&
+        !afterLate.overlayVisible && !afterLate.hasSrc &&
+        afterLate.videoUrlsCreated === beforeCancel.videoUrlsCreated &&
+        afterLate.nonSilentCreated === beforeCancel.nonSilentCreated &&
+        afterLate.resizes === beforeCancel.resizes,
+      JSON.stringify({
+        loadActive: loadingState?.activeId, loadBusy: loadingState?.ariaBusy,
+        aborted: afterCancel?.heldAborted, lateVis: afterLate.overlayVisible,
+        lateSrc: afterLate.hasSrc, blobs: [beforeCancel.videoUrlsCreated, afterLate.videoUrlsCreated],
+      }));
+
+    // Finding #1: over desktop cap (300 MB > 250 MB) -> refused before fetch, Download original hidden, advises terminal app.
+    const beforeGiant = await vidState(deskPage);
     await selectMsg(deskPage, "giant.webm");
     const giantState = await waitVid(deskPage, (s) => s.overlayVisible && s.failed, 8000);
-    ok("video: over desktop cap (300 MB) refused before fetch with message and Download original",
-      !!giantState && giantState.failed && giantState.playerHidden && giantState.downloadVisible &&
-        giantState.message.includes("too large") && giantState.videoUrlsCreated === beforeAvi,
-      `msg=${giantState?.message} blobs=${giantState?.videoUrlsCreated}/${beforeAvi}`);
+    ok("video: over desktop cap (300 MB) refused before fetch, hides Download original, advises terminal app",
+      !!giantState && giantState.failed && giantState.playerHidden && !giantState.downloadVisible &&
+        giantState.activeId === "video-close" &&
+        giantState.message.includes("too large") && giantState.message.includes("terminal app") &&
+        !giantState.message.includes("Download original") &&
+        giantState.mediaFetches === beforeGiant.mediaFetches &&
+        giantState.videoUrlsCreated === beforeGiant.videoUrlsCreated,
+      `msg=${giantState?.message} dl=${giantState?.downloadVisible} active=${giantState?.activeId} fetches=${giantState?.mediaFetches}/${beforeGiant.mediaFetches}`);
     await deskPage.key("Escape", "Escape", 27);
     await waitVid(deskPage, (s) => !s.overlayVisible, 5000);
 
-    // Phone viewport (390x844, coarse pointer): 150 MB hits phone 100 MB cap, key bar stays uncovered & Esc closes.
+    // Phone viewport (390x844, coarse pointer): 150 MB hits phone 100 MB cap, Download original hidden, key bar uncovered & Esc closes.
     await phonePage.cmd("Emulation.setTouchEmulationEnabled", { enabled: true, configuration: "mobile", maxTouchPoints: 2 });
     await phonePage.size(390, 844, true);
     await phonePage.cmd("Page.addScriptToEvaluateOnNewDocument", { source: VIDEO_PLAY_WATCH });
@@ -10996,10 +11258,12 @@ if (sessionUrl && part("video")) {
     const phoneCap = await waitVid(phonePage, (s) => s.overlayVisible && s.failed && !!s.overlayRect, 8000);
     const escChip = await phonePage.find("Esc");
     const aboveKeybar = !!(phoneCap?.overlayRect && escChip && phoneCap.overlayRect.bottom <= escChip[1] + 2);
-    ok("video: phone 100 MB cap refuses 150 MB clip before fetch and keeps key bar uncovered",
-      !!phoneCap && phoneCap.failed && phoneCap.videoUrlsCreated === 0 &&
-        phoneCap.message.includes("on phones") && phoneCap.downloadVisible && aboveKeybar,
-      `msg=${phoneCap?.message} bottom=${phoneCap?.overlayRect?.bottom} escY=${escChip?.[1]}`);
+    ok("video: phone 100 MB cap refuses 150 MB clip before fetch, hides Download original, keeps key bar uncovered",
+      !!phoneCap && phoneCap.failed && phoneCap.mediaFetches === 0 && phoneCap.videoUrlsCreated === 0 &&
+        !phoneCap.downloadVisible && phoneCap.message.includes("on phones") &&
+        phoneCap.message.includes("terminal app") && !phoneCap.message.includes("Download original") &&
+        aboveKeybar,
+      `msg=${phoneCap?.message} dl=${phoneCap?.downloadVisible} bottom=${phoneCap?.overlayRect?.bottom} escY=${escChip?.[1]}`);
     if (escChip) await phonePage.click(escChip[0], escChip[1]);
     const phoneClosed = await waitVid(phonePage, (s) => !s.overlayVisible, 5000);
     ok("video: tapping phone key bar Esc closes video overlay with zero scroll",

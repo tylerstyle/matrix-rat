@@ -1564,8 +1564,17 @@ impl Shell {
         if self.busy.replace(true) {
             return;
         }
-        self.drain();
-        self.busy.set(false);
+        // Reset `busy` even if a DOM call unwinds so the shell cannot lock permanently.
+        struct BusyGuard<'a>(&'a Cell<bool>);
+        impl Drop for BusyGuard<'_> {
+            fn drop(&mut self) {
+                self.0.set(false);
+            }
+        }
+        {
+            let _busy = BusyGuard(&self.busy);
+            self.drain();
+        }
         self.settle();
     }
 

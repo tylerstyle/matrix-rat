@@ -342,6 +342,10 @@ pub enum MatrixCmd {
         /// Open it with the desktop's program for it afterwards (terminal only; in the
         /// browser it downloads either way).
         open: bool,
+        /// Browser byte cap (`Some(100 MB)` on phones, `Some(250 MB)` on desktop);
+        /// `None` for terminal disk saves (or default `LARGE_FILE` in direct download
+        /// tests).
+        max_bytes: Option<u64>,
     },
     /// Download a voice or audio message into a private file in `dir`, to be played,
     /// in place of one that is still on its way; answered with
@@ -3791,12 +3795,14 @@ mod tests {
             file: attachment.clone(),
             to: crate::files::SaveTo::Dir("/home/alice/secret-folder".into()),
             open: false,
+            max_bytes: None,
         };
         assert_eq!(format!("{save_dir:?}"), "SaveFile(Dir, open: false)");
         let save_download = MatrixCmd::SaveFile {
             file: attachment.clone(),
             to: crate::files::SaveTo::Download,
             open: true,
+            max_bytes: Some(crate::files::DESKTOP_DOWNLOAD_LIMIT),
         };
         assert_eq!(
             format!("{save_download:?}"),

@@ -7,7 +7,9 @@
 //!
 //! Any over-cap size, unsupported stated or sniffed container/codec, download error,
 //! timeout, or runtime decode/`0x0` failure keeps the overlay open in [`Phase::Failed`]
-//! with a clear message and `"Download original"` — never a silent black box.
+//! with a clear message — offering `"Download original"` when saving fits the browser
+//! download cap, or advising the terminal app / another Matrix client when over cap —
+//! never a silent black box.
 
 use std::fmt;
 
@@ -77,8 +79,9 @@ enum Stage {
     /// Autoplay was blocked (`NotAllowedError`); native controls stay visible with a short
     /// prompt to tap Play without re-downloading.
     TapToPlay,
-    /// Refused or failed with a plain-language message for the user.
-    Failed(String),
+    /// Refused or failed with a plain-language message for the user. `can_download` is
+    /// `false` for over-cap files because the browser download cap equals the playback cap.
+    Failed { reason: String, can_download: bool },
 }
 
 impl fmt::Debug for Stage {
@@ -88,10 +91,12 @@ impl fmt::Debug for Stage {
             Self::Decoding => "Decoding",
             Self::Playing => "Playing",
             Self::TapToPlay => "TapToPlay",
-            Self::Failed(_) => "Failed",
+            Self::Failed { .. } => "Failed",
         })
     }
 }
+
+const NO_BROWSER_VIDEO_TOAST: &str = "This browser cannot play videos here; use Download original";
 
 fn cannot_play_format(format: Format) -> String {
     format!(
@@ -104,12 +109,12 @@ fn too_large_message(name: &str, size: Option<u64>, max_bytes: u64, phone: bool)
     let scope = if phone { " on phones" } else { "" };
     match size {
         Some(size) => format!(
-            "{name} is {}, too large to play here (limit {}{scope}). Use Download original to save it.",
+            "{name} is {}, too large for the browser (limit {}{scope}). Open it in the terminal app or another Matrix client instead.",
             human_size(size),
             human_size(max_bytes),
         ),
         None => format!(
-            "{name} is too large to play here (over {}{scope}). Use Download original to save it.",
+            "{name} is too large for the browser (over {}{scope}). Open it in the terminal app or another Matrix client instead.",
             human_size(max_bytes),
         ),
     }
@@ -143,16 +148,20 @@ impl App {
     /// Snapshot of the open browser video overlay for the web shell to mirror into DOM.
     pub fn video_overlay(&self) -> Option<Overlay> {
         let video = self.video.current.as_ref()?;
-        let (phase, message) = match &video.stage {
+        let (phase, message, can_download) = match &video.stage {
             Stage::Fetching | Stage::Decoding => {
-                (Phase::Loading, Some("Loading video…".to_owned()))
+                (Phase::Loading, Some("Loading video…".to_owned()), true)
             }
-            Stage::Playing => (Phase::Playing, None),
+            Stage::Playing => (Phase::Playing, None, true),
             Stage::TapToPlay => (
                 Phase::TapToPlay,
                 Some("Tap Play to start the video.".to_owned()),
+                true,
             ),
-            Stage::Failed(reason) => (Phase::Failed, Some(reason.clone())),
+            Stage::Failed {
+                reason,
+                can_download,
+            } => (Phase::Failed, Some(reason.clone()), *can_download),
         };
         let title = if video.file.name.trim().is_empty() {
             "video".to_owned()
@@ -164,7 +173,7 @@ impl App {
             phase,
             title,
             message,
-            can_download: true,
+            can_download,
             notice: self.toast.as_ref().map(|(text, _)| text.clone()),
         })
     }
@@ -175,15 +184,40 @@ impl App {
         self.video_bottom_rows
     }
 
+    /// Whether the open video overlay allows `"Download original"` (false on over-cap
+    /// failure cards where browser download would also be refused).
+    fn video_can_download(&self) -> bool {
+        self.video.current.as_ref().is_some_and(|video| {
+            !matches!(
+                video.stage,
+                Stage::Failed {
+                    can_download: false,
+                    ..
+                }
+            )
+        })
+    }
+
     /// The open video's attachment, so `Action::Save` / `"Download original"` always saves
-    /// the video currently shown in the overlay even if timeline selection moved.
+    /// the video currently shown in the overlay even if timeline selection moved. Returns
+    /// `None` when the overlay is showing an over-cap failure card.
     pub(super) fn video_attachment(&self) -> Option<Attachment> {
-        self.video.current.as_ref().map(|video| video.file.clone())
+        let video = self.video.current.as_ref()?;
+        if matches!(
+            video.stage,
+            Stage::Failed {
+                can_download: false,
+                ..
+            }
+        ) {
+            return None;
+        }
+        Some(video.file.clone())
     }
 
     /// Triggers `"Download original"` for the currently open browser video overlay.
     pub fn save_video_original(&mut self) {
-        if self.video.current.is_some() {
+        if self.video_can_download() {
             self.save_attachment(false);
             self.dirty = true;
         }
@@ -208,6 +242,13 @@ impl App {
             self.show_toast("The demo has no account to play videos with");
             return true;
         }
+        let Some(formats) = self.video.browser else {
+            // No `#video-overlay` DOM registered in the page: keep the toast behaviour
+            // instead of opening an invisible dimmed overlay that captures keys.
+            self.close_video();
+            self.show_toast(NO_BROWSER_VIDEO_TOAST);
+            return true;
+        };
 
         self.cancel_pending_jump();
         self.composer.set_selection(None);
@@ -225,23 +266,18 @@ impl App {
         let max_bytes = video::max_file(phone);
         let stated = file.mime.as_deref().and_then(Format::of);
 
-        let refusal = match self.video.browser {
-            None => Some(
-                "This browser cannot play videos here. Use Download original to save it."
-                    .to_owned(),
-            ),
-            Some(formats) => {
-                if let Some(size) = file.size.filter(|size| *size > max_bytes) {
-                    Some(too_large_message(&file.name, Some(size), max_bytes, phone))
-                } else {
-                    stated
-                        .filter(|format| !formats.can(*format))
-                        .map(cannot_play_format)
-                }
-            }
+        let refusal = if let Some(size) = file.size.filter(|size| *size > max_bytes) {
+            Some((
+                too_large_message(&file.name, Some(size), max_bytes, phone),
+                false,
+            ))
+        } else {
+            stated
+                .filter(|format| format.playback_mime(formats).is_none())
+                .map(|format| (cannot_play_format(format), true))
         };
 
-        if let Some(reason) = refusal {
+        if let Some((reason, can_download)) = refusal {
             if let Some(old) = prev {
                 self.finish_replaced_video(old, false);
             }
@@ -254,7 +290,10 @@ impl App {
                 stated,
                 max_bytes,
                 phone,
-                stage: Stage::Failed(reason),
+                stage: Stage::Failed {
+                    reason,
+                    can_download,
+                },
             });
             self.dirty = true;
             return true;
@@ -296,77 +335,95 @@ impl App {
             Stage::Decoding | Stage::Playing | Stage::TapToPlay => {
                 self.os_requests.push(OsRequest::CloseVideo);
             }
-            Stage::Failed(_) => {}
+            Stage::Failed { .. } => {}
         }
     }
 
     /// Worker response for [`MatrixCmd::FetchVideo`]. Late responses for closed or replaced
     /// attempts are ignored.
     pub(super) fn on_video_fetched(&mut self, id: u64, result: Result<Vec<u8>, FetchError>) {
-        let Some(current) = self.video.current.as_mut() else {
-            return;
-        };
-        if current.id != id || !matches!(current.stage, Stage::Fetching) {
+        if !self
+            .video
+            .current
+            .as_ref()
+            .is_some_and(|c| c.id == id && matches!(c.stage, Stage::Fetching))
+        {
             return;
         }
         self.dirty = true;
         match result {
             Err(FetchError::TooLarge) => {
-                current.stage = Stage::Failed(too_large_message(
-                    &current.file.name,
-                    None,
-                    current.max_bytes,
-                    current.phone,
-                ));
+                let current = self.video.current.as_mut().expect("checked above");
+                current.stage = Stage::Failed {
+                    reason: too_large_message(
+                        &current.file.name,
+                        None,
+                        current.max_bytes,
+                        current.phone,
+                    ),
+                    can_download: false,
+                };
                 self.os_requests.push(OsRequest::ReleaseVideo);
             }
             Err(FetchError::TimedOut) => {
-                current.stage = Stage::Failed(
-                    "The video download took too long. Use Download original to try saving it."
-                        .to_owned(),
-                );
+                let current = self.video.current.as_mut().expect("checked above");
+                current.stage = Stage::Failed {
+                    reason:
+                        "The video download took too long. Use Download original to try saving it."
+                            .to_owned(),
+                    can_download: true,
+                };
                 self.os_requests.push(OsRequest::ReleaseVideo);
             }
             Err(FetchError::Failed) => {
-                current.stage = Stage::Failed(
-                    "Could not download or decrypt this video. Use Download original to try saving it."
-                        .to_owned(),
-                );
+                let current = self.video.current.as_mut().expect("checked above");
+                current.stage = Stage::Failed {
+                    reason:
+                        "Could not download or decrypt this video. Use Download original to try saving it."
+                            .to_owned(),
+                    can_download: true,
+                };
                 self.os_requests.push(OsRequest::ReleaseVideo);
             }
             Ok(bytes) => {
+                let Some(formats) = self.video.browser else {
+                    self.video.current = None;
+                    self.os_requests.push(OsRequest::ReleaseVideo);
+                    self.show_toast(NO_BROWSER_VIDEO_TOAST);
+                    return;
+                };
+                let current = self.video.current.as_mut().expect("checked above");
                 if bytes.len() as u64 > current.max_bytes {
-                    current.stage = Stage::Failed(too_large_message(
-                        &current.file.name,
-                        Some(bytes.len() as u64),
-                        current.max_bytes,
-                        current.phone,
-                    ));
+                    current.stage = Stage::Failed {
+                        reason: too_large_message(
+                            &current.file.name,
+                            Some(bytes.len() as u64),
+                            current.max_bytes,
+                            current.phone,
+                        ),
+                        can_download: false,
+                    };
                     self.os_requests.push(OsRequest::ReleaseVideo);
                     return;
                 }
                 let format = Format::resolve(current.stated, &bytes);
-                let unsupported = match (self.video.browser, format) {
-                    (None, _) => Some(
-                        "This browser cannot play videos here. Use Download original to save it."
-                            .to_owned(),
-                    ),
-                    (Some(formats), Some(format)) if !formats.can(format) => {
-                        Some(cannot_play_format(format))
-                    }
-                    (Some(_), _) => None,
+                let mime = match format {
+                    Some(format) => match format.playback_mime(formats) {
+                        Some(mime) => mime,
+                        None => {
+                            current.stage = Stage::Failed {
+                                reason: cannot_play_format(format),
+                                can_download: true,
+                            };
+                            self.os_requests.push(OsRequest::ReleaseVideo);
+                            return;
+                        }
+                    },
+                    None => "",
                 };
-                if let Some(reason) = unsupported {
-                    current.stage = Stage::Failed(reason);
-                    self.os_requests.push(OsRequest::ReleaseVideo);
-                    return;
-                }
                 current.stage = Stage::Decoding;
-                self.os_requests.push(OsRequest::PlayVideo {
-                    id,
-                    bytes,
-                    mime: format.map_or("", Format::blob_type),
-                });
+                self.os_requests
+                    .push(OsRequest::PlayVideo { id, bytes, mime });
             }
         }
     }
@@ -399,10 +456,12 @@ impl App {
                     current.stage,
                     Stage::Decoding | Stage::Playing | Stage::TapToPlay
                 ) {
-                    current.stage = Stage::Failed(
-                        "This browser cannot play this video. Use Download original to save it."
-                            .to_owned(),
-                    );
+                    current.stage = Stage::Failed {
+                        reason:
+                            "This browser cannot play this video. Use Download original to save it."
+                                .to_owned(),
+                        can_download: true,
+                    };
                     self.os_requests.push(OsRequest::CloseVideo);
                     self.dirty = true;
                 }
@@ -424,7 +483,7 @@ impl App {
             Stage::Decoding | Stage::Playing | Stage::TapToPlay => {
                 self.os_requests.push(OsRequest::CloseVideo);
             }
-            Stage::Failed(_) => {}
+            Stage::Failed { .. } => {}
         }
         self.dirty = true;
     }
@@ -627,7 +686,7 @@ mod tests {
         let mid = 150_000_000;
         let huge = 300_000_000;
 
-        // Phone: 150 MB refused before fetch, no unlock.
+        // Phone: 150 MB refused before fetch, no unlock, Download original hidden.
         let (mut phone_app, mut phone_cmds) = browser_app(
             vec![video_msg("v1", "big.mp4", Some(mid), Some("video/mp4"))],
             true,
@@ -636,13 +695,24 @@ mod tests {
         phone_app.click_image(0);
         let ov = phone_app.video_overlay().unwrap();
         assert_eq!(ov.phase, Phase::Failed);
-        assert!(ov.can_download);
+        assert!(!ov.can_download);
         let msg = ov.message.unwrap();
         assert!(
-            msg.contains("on phones") && msg.contains("Download original"),
+            msg.contains("on phones")
+                && msg.contains("terminal app")
+                && !msg.contains("Download original"),
             "{msg}"
         );
         assert!(phone_app.take_os_requests().is_empty());
+        assert!(video_cmds(&mut phone_cmds).is_empty());
+        // Pressing `s` or calling save_video_original on an over-cap card is a no-op and
+        // does not fall through to saving the underlying message.
+        assert!(!phone_app.can_save());
+        phone_app.save_video_original();
+        phone_app.on_event(InputEvent::Key(KeyEvent::new(
+            KeyCode::Char('s'),
+            KeyModifiers::NONE,
+        )));
         assert!(video_cmds(&mut phone_cmds).is_empty());
 
         // Desktop: 150 MB allowed (limit 250 MB).
@@ -657,6 +727,7 @@ mod tests {
         desk_app.take_os_requests();
         desk_app.click_image(0);
         assert_eq!(desk_app.video_overlay().unwrap().phase, Phase::Loading);
+        assert!(desk_app.video_overlay().unwrap().can_download);
         assert_eq!(desk_app.take_os_requests(), vec![OsRequest::UnlockVideo]);
         assert_eq!(
             video_cmds(&mut desk_cmds),
@@ -665,9 +736,18 @@ mod tests {
 
         // Desktop: 300 MB refused before fetch; replaces loading video 1 cleanly.
         desk_app.click_image(1);
-        assert_eq!(desk_app.video_overlay().unwrap().phase, Phase::Failed);
+        let ov = desk_app.video_overlay().unwrap();
+        assert_eq!(ov.phase, Phase::Failed);
+        assert!(!ov.can_download);
+        let msg = ov.message.unwrap();
+        assert!(
+            msg.contains("terminal app") && !msg.contains("Download original"),
+            "{msg}"
+        );
         assert_eq!(desk_app.take_os_requests(), vec![OsRequest::ReleaseVideo]);
         assert_eq!(video_cmds(&mut desk_cmds), vec!["CancelVideo"]);
+        desk_app.save_video_original();
+        assert!(video_cmds(&mut desk_cmds).is_empty());
 
         // Unstated size hitting FetchError::TooLarge after download starts releases element.
         desk_app.click_image(2);
@@ -679,8 +759,102 @@ mod tests {
         });
         let ov = desk_app.video_overlay().unwrap();
         assert_eq!(ov.phase, Phase::Failed);
-        assert!(ov.message.unwrap().contains("too large"));
+        assert!(!ov.can_download);
+        let msg = ov.message.unwrap();
+        assert!(
+            msg.contains("too large")
+                && msg.contains("terminal app")
+                && !msg.contains("Download original"),
+            "{msg}"
+        );
         assert_eq!(desk_app.take_os_requests(), vec![OsRequest::ReleaseVideo]);
+    }
+
+    #[test]
+    fn quicktime_and_matroska_fall_back_to_mp4_and_webm_blobs() {
+        let mp4_webm_only = Formats::default()
+            .with(Format::Mp4, true)
+            .with(Format::Webm, true);
+        let (mut app, mut cmds) = browser_app(
+            vec![
+                video_msg("qt", "iphone.mov", Some(2048), Some("video/quicktime")),
+                video_msg("mkv", "clip.mkv", Some(2048), Some("video/x-matroska")),
+                video_msg("qt_as_mp4", "relabelled.mov", Some(2048), Some("video/mp4")),
+            ],
+            false,
+        );
+        app.set_video_formats(mp4_webm_only);
+        app.take_os_requests();
+
+        // Stated QuickTime + sniffed ftypqt  -> allowed and labelled video/mp4.
+        app.click_image(0);
+        assert_eq!(app.video_overlay().unwrap().phase, Phase::Loading);
+        assert_eq!(app.take_os_requests(), vec![OsRequest::UnlockVideo]);
+        let mov = b"\0\0\0\x14ftypqt  \x20\x05\x03\x00qt  ".to_vec();
+        app.on_matrix(MatrixEvent::VideoFetched {
+            id: 1,
+            result: Ok(mov.clone()),
+        });
+        assert_eq!(
+            app.take_os_requests(),
+            vec![OsRequest::PlayVideo {
+                id: 1,
+                bytes: mov.clone(),
+                mime: "video/mp4",
+            }]
+        );
+
+        // Stated Matroska + sniffed EBML matroska -> allowed and labelled video/webm.
+        app.click_image(1);
+        app.take_os_requests();
+        let mkv = b"\x1a\x45\xdf\xa3\x42\x82\x88matroska".to_vec();
+        app.on_matrix(MatrixEvent::VideoFetched {
+            id: 2,
+            result: Ok(mkv.clone()),
+        });
+        assert_eq!(
+            app.take_os_requests(),
+            vec![OsRequest::PlayVideo {
+                id: 2,
+                bytes: mkv,
+                mime: "video/webm",
+            }]
+        );
+
+        // Stated MP4, sniffed ftypqt  -> still labelled video/mp4 on Chrome/Firefox.
+        app.click_image(2);
+        app.take_os_requests();
+        app.on_matrix(MatrixEvent::VideoFetched {
+            id: 3,
+            result: Ok(mov.clone()),
+        });
+        assert_eq!(
+            app.take_os_requests(),
+            vec![OsRequest::PlayVideo {
+                id: 3,
+                bytes: mov,
+                mime: "video/mp4",
+            }]
+        );
+
+        // Without MP4 or WebM support, both are refused before fetch with can_download: true.
+        video_cmds(&mut cmds);
+        app.set_video_formats(Formats::default());
+        app.close_video();
+        app.take_os_requests();
+        app.click_image(0);
+        let ov = app.video_overlay().unwrap();
+        assert_eq!(ov.phase, Phase::Failed);
+        assert!(ov.can_download);
+        assert!(ov.message.unwrap().contains("QuickTime"));
+        assert!(video_cmds(&mut cmds).is_empty());
+
+        app.click_image(1);
+        let ov = app.video_overlay().unwrap();
+        assert_eq!(ov.phase, Phase::Failed);
+        assert!(ov.can_download);
+        assert!(ov.message.unwrap().contains("Matroska"));
+        assert!(video_cmds(&mut cmds).is_empty());
     }
 
     #[test]
@@ -911,10 +1085,15 @@ mod tests {
             false,
         );
         no_el.video.browser = None;
+        no_el.take_os_requests();
         no_el.click_image(0);
-        let ov = no_el.video_overlay().unwrap();
-        assert_eq!(ov.phase, Phase::Failed);
-        assert!(ov.message.unwrap().contains("cannot play videos here"));
+        assert!(!no_el.video_open());
+        assert!(no_el.video_overlay().is_none());
+        assert_eq!(
+            no_el.toast.as_ref().map(|(t, _)| t.as_str()),
+            Some(NO_BROWSER_VIDEO_TOAST)
+        );
+        assert!(no_el.take_os_requests().is_empty());
         assert!(video_cmds(&mut cmds).is_empty());
     }
 

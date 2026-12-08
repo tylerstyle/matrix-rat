@@ -10,6 +10,7 @@ use std::time::Duration;
 use matrix_sdk::Client;
 use matrix_sdk::encryption::MediaEncryptionInfo;
 use matrix_sdk::media::{MediaFormat, MediaRequestParameters, MediaThumbnailSettings};
+#[cfg(not(target_family = "wasm"))]
 use matrix_sdk::reqwest::{self, StatusCode};
 use matrix_sdk::ruma::api::client::media::get_content_thumbnail::v3::Method;
 use matrix_sdk::ruma::events::room::MediaSource;
@@ -40,6 +41,10 @@ const SAVE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const AUDIO_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// A video played in the browser may be up to 250 MB on desktop.
 const VIDEO_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+/// Plaintext chunk size processed between browser event-loop yields when decrypting
+/// encrypted media on the single-threaded wasm runtime (~10–15 ms per slice so Close,
+/// Esc, and `CancelVideo` stay responsive on 100–250 MB videos).
+const DECRYPT_CHUNK: usize = 512 * 1024;
 /// Below this size the file itself is fetched instead of a thumbnail: it is needed for
 /// the viewer anyway and saves the server the scaling.
 const SMALL_FILE: u64 = 256 * 1024;
@@ -259,7 +264,7 @@ impl Media {
     /// under a name that is free there ([`SaveTo::Dir`]) or returns its bytes for a
     /// browser download ([`SaveTo::Download`]). The outcome arrives as
     /// [`MatrixEvent::FileSaved`].
-    pub fn save(&self, file: Attachment, to: SaveTo, open: bool) {
+    pub fn save(&self, file: Attachment, to: SaveTo, open: bool, max_bytes: Option<u64>) {
         let id = (format!("save {}", file.key), true);
         if !self.busy.lock().expect("not poisoned").insert(id.clone()) {
             return;
@@ -272,24 +277,23 @@ impl Media {
         while fetches.try_join_next().is_some() {}
         fetches.spawn(async move {
             let _slot = save_slot.acquire().await;
-            let request = MediaRequestParameters {
-                source: *file.source,
-                format: MediaFormat::File,
-            };
             let work = async {
-                // Not kept in the SDK's cache: the copy on disk or the browser's
-                // download is the point.
-                let bytes = client
-                    .media()
-                    .get_media_content(&request, false)
-                    .await
-                    .map_err(|err| {
-                        tracing::debug!(why = %crate::logsafe::kind(&err), "could not download file");
-                        "the download failed".to_owned()
-                    })?;
                 let name = file.name;
                 match to {
                     SaveTo::Dir(dir) => {
+                        let request = MediaRequestParameters {
+                            source: *file.source,
+                            format: MediaFormat::File,
+                        };
+                        // Not kept in the SDK's cache: the copy on disk is the point.
+                        let bytes = client
+                            .media()
+                            .get_media_content(&request, false)
+                            .await
+                            .map_err(|err| {
+                                tracing::debug!(why = %crate::logsafe::kind(&err), "could not download file");
+                                "the download failed".to_owned()
+                            })?;
                         #[cfg(not(target_family = "wasm"))]
                         let written = tokio::task::spawn_blocking(move || {
                             files::write_new(&dir, &name, &bytes)
@@ -304,8 +308,38 @@ impl Media {
                             .map_err(|err| format!("{err}"))
                     }
                     SaveTo::Download => {
-                        let hint = file.audio.as_ref().and_then(|audio| audio.mime.as_deref());
-                        downloaded_bytes(&name, hint, bytes)
+                        let limit = max_bytes.unwrap_or(files::LARGE_FILE);
+                        let clean = files::safe_name(&name);
+                        if let Some(size) = file.size
+                            && let Some(reason) =
+                                crate::upload::too_large_for_limit(&clean, size, limit)
+                        {
+                            return Err(reason);
+                        }
+                        let bytes = get_with_cache(&client, &file.source, None, limit, false)
+                            .await
+                            .map_err(|refused| match refused {
+                                Refused::TooLarge(Some(size)) => {
+                                    crate::upload::too_large_for_limit(&clean, size, limit)
+                                        .unwrap_or_else(|| {
+                                            format!(
+                                                "{clean} is too large: the browser takes up to {}",
+                                                human_size(limit)
+                                            )
+                                        })
+                                }
+                                Refused::TooLarge(None) => format!(
+                                    "{clean} is too large: the browser takes up to {}",
+                                    human_size(limit)
+                                ),
+                                Refused::Failed => "the download failed".to_owned(),
+                            })?;
+                        let hint = file
+                            .audio
+                            .as_ref()
+                            .and_then(|audio| audio.mime.as_deref())
+                            .or(file.mime.as_deref());
+                        downloaded_bytes(&name, hint, bytes, limit)
                     }
                 }
             };
@@ -323,11 +357,16 @@ impl Media {
     }
 }
 
-/// Checks downloaded bytes against the browser's in-memory limit, cleans the sender's
-/// file name, and chooses a safe content type for [`Saved::Bytes`].
-fn downloaded_bytes(name: &str, hint: Option<&str>, bytes: Vec<u8>) -> Result<Saved, String> {
+/// Checks downloaded bytes against `limit`, cleans the sender's file name, and chooses a
+/// safe content type for [`Saved::Bytes`].
+fn downloaded_bytes(
+    name: &str,
+    hint: Option<&str>,
+    bytes: Vec<u8>,
+    limit: u64,
+) -> Result<Saved, String> {
     let clean = files::safe_name(name);
-    if let Some(reason) = crate::upload::too_large_in_memory(&clean, bytes.len() as u64) {
+    if let Some(reason) = crate::upload::too_large_for_limit(&clean, bytes.len() as u64, limit) {
         return Err(reason);
     }
     let mime = crate::upload::download_mime(&clean, &bytes, hint);
@@ -688,6 +727,7 @@ impl Refused {
 /// `Content-Length` is refused before the body is read, and a body that turns out
 /// longer is dropped as soon as it passes the limit. `Ok(None)`: the server does not
 /// know this address (an older server without authenticated media).
+#[cfg(not(target_family = "wasm"))]
 async fn bounded_get(
     client: &Client,
     url: Url,
@@ -731,8 +771,7 @@ async fn bounded_get(
     read_body(response, limit, failed).await.map(Some)
 }
 
-/// The body of `response`, read piece by piece and dropped as soon as it passes
-/// `limit`.
+/// The body of `response`, read piece by piece and dropped as soon as it passes `limit`.
 #[cfg(not(target_family = "wasm"))]
 async fn read_body(
     mut response: reqwest::Response,
@@ -741,27 +780,198 @@ async fn read_body(
 ) -> Result<Vec<u8>, Refused> {
     let mut bytes = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(&failed)? {
-        if (bytes.len() + chunk.len()) as u64 > limit {
+        if (bytes.len() as u64).saturating_add(chunk.len() as u64) > limit {
             return Err(Refused::TooLarge(None));
+        }
+        if bytes.try_reserve(chunk.len()).is_err() {
+            tracing::debug!("could not allocate media buffer");
+            return Err(Refused::Failed);
         }
         bytes.extend_from_slice(&chunk);
     }
     Ok(bytes)
 }
 
-/// The browser's fetch hands the body over whole (reqwest has no `chunk` there): a
-/// stated length was checked before it was read, the real one is checked after.
+/// Streams `url` via `window.fetch` with an `AbortController` and `ReadableStream` reader
+/// so responses without `Content-Length` stop immediately at `limit`, no full-file JS
+/// buffer or `bytes.to_vec()` duplicate is allocated, and dropping/aborting the task
+/// (`CancelVideo`, timeout) aborts the underlying HTTP transfer right away.
 #[cfg(target_family = "wasm")]
-async fn read_body(
-    response: reqwest::Response,
+async fn bounded_get(
+    client: &Client,
+    url: Url,
+    authenticated: bool,
     limit: u64,
-    failed: impl Fn(reqwest::Error) -> Refused,
-) -> Result<Vec<u8>, Refused> {
-    let bytes = response.bytes().await.map_err(failed)?;
-    if bytes.len() as u64 > limit {
+) -> Result<Option<Vec<u8>>, Refused> {
+    use js_sys::{Function, Promise, Reflect, Uint8Array};
+    use wasm_bindgen::{JsCast, JsValue};
+    use wasm_bindgen_futures::JsFuture;
+
+    struct AbortOnDrop {
+        controller: web_sys::AbortController,
+        done: bool,
+    }
+    impl Drop for AbortOnDrop {
+        fn drop(&mut self) {
+            if !self.done {
+                self.controller.abort();
+            }
+        }
+    }
+
+    let cancel_reader = |reader: &JsValue| {
+        if let Ok(cancel) = Reflect::get(reader, &JsValue::from_str("cancel"))
+            && let Ok(func) = cancel.dyn_into::<Function>()
+            && let Ok(promise) = func.call0(reader)
+            && let Ok(promise) = promise.dyn_into::<Promise>()
+        {
+            wasm_bindgen_futures::spawn_local(async move {
+                let _ = JsFuture::from(promise).await;
+            });
+        }
+    };
+
+    let window = web_sys::window().ok_or(Refused::Failed)?;
+    let mut refreshed = false;
+    let (response, mut guard) = loop {
+        let controller = web_sys::AbortController::new().map_err(|_| Refused::Failed)?;
+        let signal = controller.signal();
+        let guard = AbortOnDrop {
+            controller,
+            done: false,
+        };
+        let init = web_sys::RequestInit::new();
+        init.set_method("GET");
+        init.set_redirect(web_sys::RequestRedirect::Follow);
+        init.set_credentials(web_sys::RequestCredentials::Omit);
+        init.set_referrer_policy(web_sys::ReferrerPolicy::NoReferrer);
+        init.set_signal(Some(&signal));
+        if authenticated && let Some(token) = client.access_token() {
+            let headers = web_sys::Headers::new().map_err(|_| Refused::Failed)?;
+            headers
+                .set("Authorization", &format!("Bearer {token}"))
+                .map_err(|_| Refused::Failed)?;
+            init.set_headers(&headers);
+        }
+        let request = web_sys::Request::new_with_str_and_init(url.as_str(), &init)
+            .map_err(|_| Refused::Failed)?;
+        let raw = JsFuture::from(window.fetch_with_request(&request))
+            .await
+            .map_err(|_| {
+                tracing::debug!("could not download media");
+                Refused::Failed
+            })?;
+        let response: web_sys::Response = raw.dyn_into().map_err(|_| Refused::Failed)?;
+        if response.status() == 401
+            && authenticated
+            && !refreshed
+            && client.refresh_access_token().await.is_ok()
+        {
+            refreshed = true;
+            continue;
+        }
+        break (response, guard);
+    };
+
+    let status = response.status();
+    if authenticated && matches!(status, 404 | 400) {
+        return Ok(None);
+    }
+    if !(200..300).contains(&status) {
+        tracing::debug!(status, "media download refused");
+        return Err(Refused::Failed);
+    }
+    let content_length = response
+        .headers()
+        .get("content-length")
+        .ok()
+        .flatten()
+        .and_then(|value| value.trim().parse::<u64>().ok());
+    if let Some(length) = content_length.filter(|length| *length > limit) {
+        return Err(Refused::TooLarge(Some(length)));
+    }
+
+    let mut out = Vec::new();
+    if let Some(length) = content_length.and_then(|n| usize::try_from(n).ok())
+        && out.try_reserve_exact(length).is_err()
+    {
+        tracing::debug!("could not allocate media buffer");
+        return Err(Refused::Failed);
+    }
+
+    let body = Reflect::get(&response, &JsValue::from_str("body")).unwrap_or(JsValue::NULL);
+    if body.is_null() || body.is_undefined() {
+        guard.done = true;
+        return Ok(Some(out));
+    }
+
+    let reader = Reflect::get(&body, &JsValue::from_str("getReader"))
+        .ok()
+        .and_then(|v| v.dyn_into::<Function>().ok())
+        .and_then(|get_reader| get_reader.call0(&body).ok());
+    if let Some(reader) = reader
+        && let Some(read_fn) = Reflect::get(&reader, &JsValue::from_str("read"))
+            .ok()
+            .and_then(|v| v.dyn_into::<Function>().ok())
+    {
+        loop {
+            let promise: Promise = read_fn
+                .call0(&reader)
+                .map_err(|_| Refused::Failed)?
+                .dyn_into()
+                .map_err(|_| Refused::Failed)?;
+            let step = JsFuture::from(promise).await.map_err(|_| {
+                tracing::debug!("could not read media stream");
+                Refused::Failed
+            })?;
+            let done = Reflect::get(&step, &JsValue::from_str("done"))
+                .ok()
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if done {
+                break;
+            }
+            let value = Reflect::get(&step, &JsValue::from_str("value")).unwrap_or(JsValue::NULL);
+            if value.is_null() || value.is_undefined() {
+                continue;
+            }
+            let chunk: Uint8Array = value.dyn_into().map_err(|_| Refused::Failed)?;
+            let len = chunk.byte_length() as usize;
+            if (out.len() as u64).saturating_add(len as u64) > limit {
+                cancel_reader(&reader);
+                return Err(Refused::TooLarge(None));
+            }
+            if len > 0 {
+                if out.try_reserve(len).is_err() {
+                    cancel_reader(&reader);
+                    tracing::debug!("could not allocate media buffer");
+                    return Err(Refused::Failed);
+                }
+                let start = out.len();
+                out.resize(start + len, 0);
+                chunk.copy_to(&mut out[start..]);
+            }
+        }
+        guard.done = true;
+        return Ok(Some(out));
+    }
+
+    // Fallback when a Response implementation exposes no ReadableStream reader.
+    let promise = response.array_buffer().map_err(|_| Refused::Failed)?;
+    let ab = JsFuture::from(promise).await.map_err(|_| Refused::Failed)?;
+    let view = Uint8Array::new(&ab);
+    let len = view.byte_length() as usize;
+    if len as u64 > limit {
         return Err(Refused::TooLarge(None));
     }
-    Ok(bytes.to_vec())
+    if out.try_reserve_exact(len).is_err() {
+        tracing::debug!("could not allocate media buffer");
+        return Err(Refused::Failed);
+    }
+    out.resize(len, 0);
+    view.copy_to(&mut out);
+    guard.done = true;
+    Ok(Some(out))
 }
 
 /// The address of a file or its thumbnail on the homeserver.
@@ -907,24 +1117,7 @@ async fn get_with_cache(
         // As large as the encrypted file; the hash is checked at the end.
         MediaSource::Encrypted(file) => {
             let info = MediaEncryptionInfo::from((**file).clone());
-            let cipher_len = bytes.len();
-            let mut input = std::io::Cursor::new(bytes);
-            // Pre-size once (AES-CTR plaintext matches ciphertext length) so large videos
-            // do not trigger doubling reallocations inside 32-bit wasm linear memory.
-            let mut plain = Vec::with_capacity(cipher_len);
-            let read = match AttachmentDecryptor::new(&mut input, info) {
-                Ok(mut reader) => reader.read_to_end(&mut plain).is_ok(),
-                Err(_) => false,
-            };
-            drop(input);
-            if !read {
-                tracing::debug!("could not decrypt media");
-                return Err(Refused::Failed);
-            }
-            if plain.len() as u64 > limit {
-                return Err(Refused::TooLarge(Some(plain.len() as u64)));
-            }
-            plain
+            decrypt_media(bytes, info).await?
         }
     };
     if cache && let Ok(store) = client.media_store().lock().await {
@@ -933,6 +1126,71 @@ async fn get_with_cache(
             .await;
     }
     Ok(bytes)
+}
+
+/// Decrypts an AES-256-CTR Matrix attachment in [`DECRYPT_CHUNK`] slices, verifying its
+/// SHA-256 digest at EOF. On `wasm32` this yields to the browser event loop between
+/// slices so Close/Esc and `CancelVideo` stay responsive and can abort mid-file.
+async fn decrypt_media(ciphertext: Vec<u8>, info: MediaEncryptionInfo) -> Result<Vec<u8>, Refused> {
+    let cipher_len = ciphertext.len();
+    let mut input = std::io::Cursor::new(ciphertext);
+    let mut reader = match AttachmentDecryptor::new(&mut input, info) {
+        Ok(reader) => reader,
+        Err(_) => {
+            tracing::debug!("could not decrypt media");
+            return Err(Refused::Failed);
+        }
+    };
+    let mut plain = Vec::new();
+    if plain.try_reserve_exact(cipher_len).is_err() {
+        tracing::debug!("could not allocate buffer to decrypt media");
+        return Err(Refused::Failed);
+    }
+    let mut written = 0usize;
+    while written < cipher_len {
+        let end = written.saturating_add(DECRYPT_CHUNK).min(cipher_len);
+        plain.resize(end, 0);
+        let mut chunk_done = written;
+        while chunk_done < end {
+            match reader.read(&mut plain[chunk_done..end]) {
+                Ok(0) => {
+                    plain.truncate(chunk_done);
+                    return Ok(plain);
+                }
+                Ok(n) => chunk_done += n,
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => {
+                    tracing::debug!("could not decrypt media");
+                    return Err(Refused::Failed);
+                }
+            }
+        }
+        written = chunk_done;
+        #[cfg(target_family = "wasm")]
+        if written < cipher_len {
+            rt::yield_turn().await;
+        }
+    }
+    // Probe EOF without growing `plain` so `AttachmentDecryptor` runs its final SHA-256
+    // verification (plaintext length equals ciphertext length under AES-256-CTR).
+    let mut probe = [0u8; 64];
+    loop {
+        match reader.read(&mut probe) {
+            Ok(0) => break,
+            Ok(_) => {
+                tracing::debug!("decrypted media exceeded ciphertext length");
+                return Err(Refused::Failed);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => {
+                tracing::debug!("could not decrypt media");
+                return Err(Refused::Failed);
+            }
+        }
+    }
+    drop(reader);
+    drop(input);
+    Ok(plain)
 }
 
 /// A small version if there is one (unless the whole file is wanted), else the file.
@@ -1217,6 +1475,95 @@ mod tests {
             Err(Refused::TooLarge(None))
         );
         assert_eq!(kept(&endless).await, None);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn get_with_cache_false_skips_store_and_reads_existing_entry() {
+        use matrix_sdk::ruma::mxc_uri;
+
+        let client = serve(Arc::default()).await;
+        let small = MediaSource::Plain(mxc_uri!("mxc://example.org/small").to_owned());
+        let request = MediaRequestParameters {
+            source: small.clone(),
+            format: MediaFormat::File,
+        };
+
+        // Fetching with `cache = false` returns the payload without populating media_store.
+        assert_eq!(
+            get_with_cache(&client, &small, None, 100, false).await,
+            Ok(b"hello".to_vec())
+        );
+        {
+            let store = client.media_store().lock().await.unwrap();
+            assert_eq!(store.get_media_content(&request).await.unwrap(), None);
+        }
+
+        // Pre-populated store entries (e.g. send-queue local echoes) are still read first.
+        let cached = MediaSource::Plain(mxc_uri!("mxc://send-queue.localhost/echo").to_owned());
+        let cached_req = MediaRequestParameters {
+            source: cached.clone(),
+            format: MediaFormat::File,
+        };
+        {
+            let store = client.media_store().lock().await.unwrap();
+            store
+                .add_media_content(
+                    &cached_req,
+                    b"local-video".to_vec(),
+                    IgnoreMediaRetentionPolicy::No,
+                )
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            get_with_cache(&client, &cached, None, 100, false).await,
+            Ok(b"local-video".to_vec())
+        );
+        assert_eq!(
+            get_with_cache(&client, &cached, None, 4, false).await,
+            Err(Refused::TooLarge(Some(11)))
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn decrypt_media_handles_empty_multichunk_and_tampered() {
+        use matrix_sdk::ruma::events::room::EncryptedFile;
+        use matrix_sdk::ruma::mxc_uri;
+        use matrix_sdk_base::crypto::AttachmentEncryptor;
+
+        let encrypt = |plain: &[u8]| {
+            let mut input = std::io::Cursor::new(plain);
+            let mut encryptor = AttachmentEncryptor::new(&mut input);
+            let mut ciphertext = Vec::new();
+            encryptor.read_to_end(&mut ciphertext).unwrap();
+            let keys = encryptor.finish();
+            let file = EncryptedFile::new(
+                mxc_uri!("mxc://example.org/blob").to_owned(),
+                keys.encryption_info,
+                keys.hashes,
+            );
+            (ciphertext, file)
+        };
+
+        for len in [0usize, 17, DECRYPT_CHUNK, DECRYPT_CHUNK + 123] {
+            let plain: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+            let (ciphertext, file) = encrypt(&plain);
+            assert_eq!(
+                decrypt_media(ciphertext.clone(), MediaEncryptionInfo::from(file.clone())).await,
+                Ok(plain),
+                "round-trip failed for len={len}"
+            );
+            if !ciphertext.is_empty() {
+                let mut tampered = ciphertext;
+                let last = tampered.len() - 1;
+                tampered[last] ^= 0x01;
+                assert_eq!(
+                    decrypt_media(tampered, MediaEncryptionInfo::from(file)).await,
+                    Err(Refused::Failed),
+                    "tampered ciphertext accepted for len={len}"
+                );
+            }
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1956,6 +2303,7 @@ mod tests {
                                 file: image.attachment().expect("can be saved"),
                                 to: SaveTo::Dir(downloads.clone()),
                                 open: false,
+                                max_bytes: None,
                             });
                         }
                     }
@@ -2413,8 +2761,9 @@ mod tests {
         images::demo_picture(8, 8)
             .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
             .unwrap();
+        let limit = files::LARGE_FILE;
         let Saved::Bytes { name, mime, data } =
-            downloaded_bytes("../../.hidden/photo", None, png.clone()).expect("under limit")
+            downloaded_bytes("../../.hidden/photo", None, png.clone(), limit).expect("under limit")
         else {
             panic!("expected Saved::Bytes");
         };
@@ -2422,10 +2771,13 @@ mod tests {
         assert_eq!(mime, "image/png");
         assert_eq!(data, png);
 
-        let Saved::Bytes { name, mime, data } =
-            downloaded_bytes("../dir/voice\x1b[31m", Some("audio/ogg"), vec![0, 1, 2, 3])
-                .expect("under limit")
-        else {
+        let Saved::Bytes { name, mime, data } = downloaded_bytes(
+            "../dir/voice\x1b[31m",
+            Some("audio/ogg"),
+            vec![0, 1, 2, 3],
+            limit,
+        )
+        .expect("under limit") else {
             panic!("expected Saved::Bytes");
         };
         assert_eq!(name, "voice[31m");
@@ -2443,7 +2795,7 @@ mod tests {
             ("x.xml", b"<?xml version=\"1.0\"?><root/>".as_slice()),
         ] {
             let Saved::Bytes { mime, .. } =
-                downloaded_bytes(raw, None, body.to_vec()).expect("under limit")
+                downloaded_bytes(raw, None, body.to_vec(), limit).expect("under limit")
             else {
                 panic!("expected Saved::Bytes");
             };
@@ -2451,30 +2803,35 @@ mod tests {
         }
         // A non-audio or wildcard hint from the sender is ignored (M1).
         let Saved::Bytes { mime, .. } =
-            downloaded_bytes("voice", Some("text/html"), vec![0, 1, 2, 3]).expect("under limit")
+            downloaded_bytes("voice", Some("text/html"), vec![0, 1, 2, 3], limit)
+                .expect("under limit")
         else {
             panic!("expected Saved::Bytes");
         };
         assert_eq!(mime, "application/octet-stream");
         let Saved::Bytes { mime, .. } =
-            downloaded_bytes("voice", Some("audio/*"), vec![0, 1, 2, 3]).expect("under limit")
+            downloaded_bytes("voice", Some("audio/*"), vec![0, 1, 2, 3], limit)
+                .expect("under limit")
         else {
             panic!("expected Saved::Bytes");
         };
         assert_eq!(mime, "application/octet-stream");
         // A type that is neither audio nor active: only the audio check keeps it out.
         let Saved::Bytes { mime, .. } =
-            downloaded_bytes("voice", Some("application/pdf"), vec![0, 1, 2, 3])
+            downloaded_bytes("voice", Some("application/pdf"), vec![0, 1, 2, 3], limit)
                 .expect("under limit")
         else {
             panic!("expected Saved::Bytes");
         };
         assert_eq!(mime, "application/octet-stream");
         // An audio type is taken whatever its case, spaces and parameters.
-        let Saved::Bytes { mime, .. } =
-            downloaded_bytes("voice", Some(" AUDIO/OGG; codecs=opus "), vec![0, 1, 2, 3])
-                .expect("under limit")
-        else {
+        let Saved::Bytes { mime, .. } = downloaded_bytes(
+            "voice",
+            Some(" AUDIO/OGG; codecs=opus "),
+            vec![0, 1, 2, 3],
+            limit,
+        )
+        .expect("under limit") else {
             panic!("expected Saved::Bytes");
         };
         assert_eq!(mime, "audio/ogg");
@@ -2485,7 +2842,7 @@ mod tests {
             ("bmw.txt", b"BMW service log\n".as_slice()),
         ] {
             let Saved::Bytes { mime, .. } =
-                downloaded_bytes(raw, None, body.to_vec()).expect("under limit")
+                downloaded_bytes(raw, None, body.to_vec(), limit).expect("under limit")
             else {
                 panic!("expected Saved::Bytes");
             };
@@ -2496,10 +2853,26 @@ mod tests {
             "../secret/huge.bin",
             None,
             vec![0u8; files::LARGE_FILE as usize + 1],
+            limit,
         )
-        .expect_err("over browser limit");
+        .expect_err("over phone browser limit");
         assert!(err.starts_with("huge.bin is too large"), "{err}");
         assert!(err.contains("100 MB"), "{err}");
+
+        // Higher desktop limit accepts a payload larger than the phone cap.
+        assert!(
+            downloaded_bytes(
+                "clip.bin",
+                None,
+                vec![0u8; files::LARGE_FILE as usize + 1],
+                files::DESKTOP_DOWNLOAD_LIMIT,
+            )
+            .is_ok()
+        );
+        // Custom smaller limit enforces the caller's cap and names it in the error.
+        let custom_err = downloaded_bytes("clip.bin", None, vec![0u8; 2_000_001], 2_000_000)
+            .expect_err("over caller limit");
+        assert!(custom_err.contains("2.0 MB"), "{custom_err}");
     }
 
     /// Uploads a file with a path-bearing name and saves it with [`SaveTo::Download`],
@@ -2598,6 +2971,7 @@ mod tests {
                                 file: file.clone(),
                                 to: SaveTo::Download,
                                 open: true,
+                                max_bytes: Some(files::LARGE_FILE),
                             });
                         }
                     }
@@ -2763,6 +3137,7 @@ mod tests {
                 file: attachment.clone(),
                 to: SaveTo::Download,
                 open: false,
+                max_bytes: Some(files::LARGE_FILE),
             });
             let downloaded = tokio::time::timeout(Duration::from_secs(60), async {
                 loop {
@@ -2792,6 +3167,7 @@ mod tests {
                 file: attachment,
                 to: SaveTo::Dir(dl_dir.clone()),
                 open: false,
+                max_bytes: None,
             });
             let written = tokio::time::timeout(Duration::from_secs(60), async {
                 loop {

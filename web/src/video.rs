@@ -70,6 +70,11 @@ pub fn refused(error_name: &str) -> Option<VideoEvent> {
 pub enum KeyRoute {
     /// Leave the event to the browser's `<video controls>` or focused overlay button.
     Native,
+    /// Move focus cyclically among the overlay's visible controls (`Tab` / `Shift+Tab`).
+    TrapTab,
+    /// Consume with `preventDefault()` so keys like `Space`/arrows do not scroll an
+    /// ancestor when focus rests on the bare `#video-overlay` container instead of a control.
+    Swallow,
     /// Do not `preventDefault`: let the browser leave element fullscreen first.
     ExitFullscreen,
     /// Hand to the engine (which binds `Esc`, `q`, `s`, `F1`, `?`, `Ctrl-P`, …).
@@ -77,12 +82,16 @@ pub enum KeyRoute {
 }
 
 /// Pure routing rule for `keydown` while `video_interactive()` is true.
+///
+/// `on_control` is true when the event's target is an interactive control inside the
+/// overlay (`#video-player`, `#video-close`, or `#video-download`), as opposed to the
+/// bare `#video-overlay` container or a non-control label.
 pub fn route_key(
     key: &str,
     ctrl: bool,
     alt: bool,
     meta: bool,
-    in_overlay: bool,
+    on_control: bool,
     fullscreen: bool,
 ) -> KeyRoute {
     let plain = !ctrl && !alt && !meta;
@@ -93,10 +102,45 @@ pub fn route_key(
             KeyRoute::Engine
         };
     }
-    if in_overlay && plain && !matches!(key, "q" | "s" | "F1" | "?") {
+    if plain && key == "Tab" {
+        return KeyRoute::TrapTab;
+    }
+    if plain && matches!(key, "q" | "s" | "F1" | "?") {
+        return KeyRoute::Engine;
+    }
+    if on_control && plain {
         return KeyRoute::Native;
     }
+    if plain
+        && matches!(
+            key,
+            " " | "ArrowUp"
+                | "ArrowDown"
+                | "ArrowLeft"
+                | "ArrowRight"
+                | "PageUp"
+                | "PageDown"
+                | "Home"
+                | "End"
+        )
+    {
+        return KeyRoute::Swallow;
+    }
     KeyRoute::Engine
+}
+
+/// Picks the next focused index inside a modal `Tab` / `Shift+Tab` focus ring of length `len`.
+pub fn trap_tab_index(current: Option<usize>, len: usize, shift: bool) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    Some(match (current, shift) {
+        (Some(i), false) => (i + 1) % len,
+        (Some(i), true) if i == 0 || i >= len => len - 1,
+        (Some(i), true) => i - 1,
+        (None, false) => 0,
+        (None, true) => len - 1,
+    })
 }
 
 /// Media Session `playbackState` string (`"playing"` or `"paused"`).
@@ -448,7 +492,7 @@ mod tests {
     }
 
     #[test]
-    fn key_routing_preserves_native_controls_and_fullscreen_escape() {
+    fn key_routing_preserves_native_controls_traps_tab_and_swallows_bare_scroll() {
         assert_eq!(
             route_key("Escape", false, false, false, true, true),
             KeyRoute::ExitFullscreen
@@ -457,20 +501,35 @@ mod tests {
             route_key("Escape", false, false, false, true, false),
             KeyRoute::Engine
         );
-        for native_key in [
-            " ",
-            "Enter",
-            "ArrowLeft",
-            "ArrowRight",
-            "f",
-            "m",
-            "Tab",
-            "0",
-        ] {
+        assert_eq!(
+            route_key("Tab", false, false, false, true, false),
+            KeyRoute::TrapTab
+        );
+        assert_eq!(
+            route_key("Tab", false, false, false, false, false),
+            KeyRoute::TrapTab
+        );
+        for native_key in [" ", "Enter", "ArrowLeft", "ArrowRight", "f", "m", "0"] {
             assert_eq!(
                 route_key(native_key, false, false, false, true, false),
                 KeyRoute::Native,
                 "{native_key}"
+            );
+        }
+        // On the bare container (`on_control == false`), scrolling keys are swallowed so
+        // they cannot scroll an ancestor behind the modal dialog.
+        for scroll_key in [
+            " ",
+            "ArrowUp",
+            "ArrowDown",
+            "ArrowLeft",
+            "ArrowRight",
+            "PageDown",
+        ] {
+            assert_eq!(
+                route_key(scroll_key, false, false, false, false, false),
+                KeyRoute::Swallow,
+                "{scroll_key}"
             );
         }
         for app_key in ["q", "s", "F1", "?"] {
@@ -484,6 +543,22 @@ mod tests {
             route_key("p", true, false, false, true, false),
             KeyRoute::Engine
         );
+    }
+
+    #[test]
+    fn trap_tab_index_cycles_forward_and_backward() {
+        assert_eq!(trap_tab_index(None, 0, false), None);
+        assert_eq!(trap_tab_index(Some(0), 0, true), None);
+        assert_eq!(trap_tab_index(None, 3, false), Some(0));
+        assert_eq!(trap_tab_index(None, 3, true), Some(2));
+        assert_eq!(trap_tab_index(Some(0), 3, false), Some(1));
+        assert_eq!(trap_tab_index(Some(1), 3, false), Some(2));
+        assert_eq!(trap_tab_index(Some(2), 3, false), Some(0));
+        assert_eq!(trap_tab_index(Some(0), 3, true), Some(2));
+        assert_eq!(trap_tab_index(Some(2), 3, true), Some(1));
+        assert_eq!(trap_tab_index(Some(5), 3, true), Some(2));
+        assert_eq!(trap_tab_index(Some(0), 1, false), Some(0));
+        assert_eq!(trap_tab_index(Some(0), 1, true), Some(0));
     }
 
     #[test]
