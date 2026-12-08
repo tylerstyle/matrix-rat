@@ -451,6 +451,7 @@ impl Forward {
             &self.ignored,
             &self.own_room_names,
             &super::super::bridge::RoomBridge::default(),
+            &super::super::bridge::BridgeStates::default(),
             &mut self.readers,
             &mut self.dedup,
             &mut self.reuse,

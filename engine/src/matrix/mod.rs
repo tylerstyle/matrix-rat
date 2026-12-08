@@ -2392,6 +2392,27 @@ impl Worker {
         let own_refresh = std::sync::Arc::new(tokio::sync::watch::Sender::new(0u64));
         let own_room_names = people::OwnRoomNames::default();
         let bridges = bridge::BridgeStates::default();
+        let mut bridge_tasks = rt::JoinSet::new();
+        let bridge_fetcher = bridges.start_fetcher(
+            client.clone(),
+            left.clone(),
+            self.events.clone(),
+            own_refresh.clone(),
+            &mut bridge_tasks,
+        );
+        bridge_tasks.spawn(bridge::follow_bridges(
+            bridge_updates,
+            client.clone(),
+            left.clone(),
+            bridges.clone(),
+            self.events.clone(),
+            own_refresh.clone(),
+        ));
+        bridge_tasks.spawn(bridge::follow_bot_devices(
+            client.clone(),
+            bridges.clone(),
+            own_refresh.clone(),
+        ));
         let mut timelines = rooms::Timelines::new(
             client.clone(),
             self.events.clone(),
@@ -2400,7 +2421,7 @@ impl Worker {
             own_room_names.clone(),
             left.clone(),
         )
-        .with_bridges(bridges.clone());
+        .with_bridges(bridges.clone(), bridge_fetcher.clone());
         let mut people_mgr = people::People::start(
             client.clone(),
             self.events.clone(),
@@ -2549,22 +2570,6 @@ impl Worker {
             own_refresh.clone(),
             people_mgr.sync_poke(),
         ));
-        let mut bridge_tasks = rt::JoinSet::new();
-        bridge_tasks.spawn(bridge::follow_bridges(
-            bridge_updates,
-            client.clone(),
-            left.clone(),
-            bridges.clone(),
-            self.events.clone(),
-            manager.refresh_signal(),
-            own_refresh.clone(),
-        ));
-        bridge_tasks.spawn(bridge::follow_bot_devices(
-            client.clone(),
-            bridges.clone(),
-            own_refresh.clone(),
-        ));
-        let mut bridge_fetches = rt::JoinSet::new();
         let room_state_handlers = [
             watch_room_state::<matrix_sdk::ruma::events::room::join_rules::SyncRoomJoinRulesEvent>(
                 client,
@@ -2863,15 +2868,7 @@ impl Worker {
                     Some(MatrixCmd::Verification(command)) => verifier.handle(command).await,
                     Some(MatrixCmd::Manage(command)) => {
                         if let manage::ManageCmd::Info { room_id } = &command {
-                            bridges.ensure_fetched(
-                                room_id,
-                                client,
-                                left,
-                                &self.events,
-                                &own_refresh,
-                                &manager.refresh_signal(),
-                                &mut bridge_fetches,
-                            );
+                            bridge_fetcher.request(room_id);
                         }
                         manager.handle(command);
                     }
@@ -2956,32 +2953,7 @@ impl Worker {
                     Some(MatrixCmd::OpenCallLink { room_id }) => {
                         calls.open_call_link(room_id);
                     }
-                    Some(command) => {
-                        let open_room = if let MatrixCmd::OpenRoom { room_id, .. }
-                        | MatrixCmd::OpenEvent { room_id, .. } = &command
-                        {
-                            Some(room_id.as_str())
-                        } else if let MatrixCmd::InThread { command, .. } = &command
-                            && let MatrixCmd::OpenRoom { room_id, .. }
-                            | MatrixCmd::OpenEvent { room_id, .. } = command.as_ref()
-                        {
-                            Some(room_id.as_str())
-                        } else {
-                            None
-                        };
-                        if let Some(room_id) = open_room {
-                            bridges.ensure_fetched(
-                                room_id,
-                                client,
-                                left,
-                                &self.events,
-                                &own_refresh,
-                                &manager.refresh_signal(),
-                                &mut bridge_fetches,
-                            );
-                        }
-                        timelines.handle(command).await;
-                    }
+                    Some(command) => timelines.handle(command).await,
                 },
             }
         };
@@ -2991,7 +2963,6 @@ impl Worker {
         client.remove_event_handler(call_member_handler);
         member_follower.abort_all();
         bridge_tasks.abort_all();
-        bridge_fetches.abort_all();
         for handler in emote_handlers {
             client.remove_event_handler(handler);
         }
