@@ -2412,7 +2412,7 @@ fn info_row(
         InfoRow::LowPriority => ("Low priority", label_style),
         InfoRow::Notify => ("Notifications", label_style),
         InfoRow::Pinned => ("Pinned messages", label_style),
-        InfoRow::Gallery => ("Files and pictures", label_style),
+        InfoRow::Gallery => ("Media and files", label_style),
         InfoRow::Name => ("Rename…", label_style),
         InfoRow::Topic => ("Change topic…", label_style),
         InfoRow::Invite => ("Invite someone…", label_style),

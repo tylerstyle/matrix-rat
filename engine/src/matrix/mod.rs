@@ -61,6 +61,7 @@ pub use auth::browser::{browser_login_offered, hand_over_oauth_answer, is_oauth_
 pub use calls::{RingingCall, checked_matrix_to_url};
 pub use collect::{
     ARCHIVE_EVENTS, Archived, CollectCmd, CollectEvent, GalleryEnd, LAST_EVENTS, UnreadText,
+    WalkMemory,
 };
 pub use devices::{
     BackupUpload, DevicesCmd, DevicesEvent, ServerBackup, Session, SessionList, SessionTrust,
@@ -3810,14 +3811,15 @@ mod tests {
             room_id: "!room:example.org".into(),
             from: Some("s72_secret_place".into()),
             most: 5_000,
+            memory: Some(WalkMemory::default()),
         });
         assert_eq!(
             format!("{command:?}"),
-            "Collect(Gallery(request 9, from: true, 5000 events))"
+            "Collect(Gallery(request 9, from: true, 5000 events, memory: true))"
         );
         assert_eq!(
             command.describe(),
-            "Collect(Gallery(request 9, !room:example.org, from: true, 5000 events))"
+            "Collect(Gallery(request 9, !room:example.org, from: true, 5000 events, memory: true))"
         );
         for (event, shown) in [
             (
@@ -3846,8 +3848,9 @@ mod tests {
                         cut: Some(crate::collect::Cut::Limit),
                         from: Some("s72_secret_place".into()),
                     },
+                    memory: Some(WalkMemory::default()),
                 },
-                "Collect(GalleryDone(request 9, GalleryEnd { cut: Some(Limit), from: true }))",
+                "Collect(GalleryDone(request 9, GalleryEnd { cut: Some(Limit), from: true }, memory: true))",
             ),
             (
                 CollectEvent::Progress {

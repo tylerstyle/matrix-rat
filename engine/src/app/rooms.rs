@@ -4577,7 +4577,7 @@ mod tests {
                 result: Ok(()),
             },
         );
-        // Notifications (after Pinned messages and Files and pictures): arrows step
+        // Notifications (after Pinned messages and Media and files): arrows step
         // through the three modes.
         app.on_event(key(KeyCode::Down));
         app.on_event(key(KeyCode::Down));
@@ -5384,7 +5384,7 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
         app.perform(Action::RoomInfo);
         let before = info(&app).details.clone().unwrap();
-        // Favourite, Low priority, skip Pinned messages and Files and pictures,
+        // Favourite, Low priority, skip Pinned messages and Media and files,
         // Notifications in both directions, then leaving.
         app.on_event(key(KeyCode::Enter));
         for _ in 0..4 {
@@ -5548,7 +5548,7 @@ mod tests {
         app.on_event(key(KeyCode::Down));
         find(&screen(&mut app, &mut small), "› Pinned messages");
         app.on_event(key(KeyCode::Down));
-        find(&screen(&mut app, &mut small), "› Files and pictures");
+        find(&screen(&mut app, &mut small), "› Media and files");
         app.on_event(key(KeyCode::Down));
         find(&screen(&mut app, &mut small), "› Notifications");
     }

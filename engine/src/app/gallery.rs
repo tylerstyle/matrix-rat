@@ -11,7 +11,7 @@
 use super::App;
 use crate::gallery::{GalleryPopup, GalleryView, Item, Kind, Pause, Walk};
 use crate::input::{KeyCode, KeyModifiers};
-use crate::matrix::{CollectCmd, GalleryEnd, MatrixCmd};
+use crate::matrix::{CollectCmd, GalleryEnd, MatrixCmd, WalkMemory};
 use crate::modal::Modal;
 use crate::time::Zone;
 
@@ -87,6 +87,8 @@ impl App {
             return;
         }
         let room_id = list.room_id.clone();
+        // Shared, not copied: the walk learns on a copy of its own, in the worker.
+        let memory = list.memory.clone();
         let request = self.next_collect_request();
         if let Some(list) = self.gallery_mut() {
             list.walk = Walk::Running {
@@ -100,6 +102,7 @@ impl App {
             room_id,
             from,
             most: GalleryPopup::WALK,
+            memory,
         }));
     }
 
@@ -125,8 +128,14 @@ impl App {
         }
     }
 
-    /// The walk ended: at the room's first message, or where it stopped.
-    pub(super) fn on_gallery_done(&mut self, request: u64, end: GalleryEnd) {
+    /// The walk ended: at the room's first message, or where it stopped, with what
+    /// the walk that goes on from there needs to know.
+    pub(super) fn on_gallery_done(
+        &mut self,
+        request: u64,
+        end: GalleryEnd,
+        memory: Option<WalkMemory>,
+    ) {
         if self.collect.gallery == Some(request) {
             self.collect.gallery = None;
         }
@@ -140,6 +149,7 @@ impl App {
                 from: end.from,
             },
         };
+        list.memory = memory;
     }
 
     /// Another collection took the worker: the walk stopped where it was, and the
@@ -437,6 +447,7 @@ mod tests {
                     room_id,
                     from,
                     most,
+                    memory: _,
                 }) => {
                     assert_eq!((room_id.as_str(), most), (ROOM, 5_000));
                     walks.push((request, from));
@@ -467,13 +478,34 @@ mod tests {
         }));
     }
 
+    /// What the walks asked of the worker were to go on with.
+    fn memories(commands: &mut UnboundedReceiver<MatrixCmd>) -> Vec<Option<WalkMemory>> {
+        std::iter::from_fn(|| commands.try_recv().ok())
+            .filter_map(|command| match command {
+                MatrixCmd::Collect(CollectCmd::Gallery { memory, .. }) => Some(memory),
+                _ => None,
+            })
+            .collect()
+    }
+
     fn done(app: &mut App, request: u64, cut: Option<Cut>, from: Option<&str>) {
+        done_with(app, request, cut, from, None);
+    }
+
+    fn done_with(
+        app: &mut App,
+        request: u64,
+        cut: Option<Cut>,
+        from: Option<&str>,
+        memory: Option<WalkMemory>,
+    ) {
         app.on_matrix(MatrixEvent::Collect(CollectEvent::GalleryDone {
             request,
             end: GalleryEnd {
                 cut,
                 from: from.map(str::to_owned),
             },
+            memory,
         }));
     }
 
@@ -516,7 +548,7 @@ mod tests {
         assert_eq!(asked(&mut commands), (vec![], 1));
 
         app.perform(Action::OpenPalette);
-        for c in "files and pictures".chars() {
+        for c in "media and files".chars() {
             app.on_event(key(KeyCode::Char(c)));
         }
         app.on_event(key(KeyCode::Enter));
@@ -673,6 +705,43 @@ mod tests {
         );
         app.on_event(key(KeyCode::Enter));
         assert_eq!(asked(&mut commands), (vec![(4, Some("t9".to_owned()))], 0));
+    }
+
+    /// The walk that goes on takes what the one before learned, also when another
+    /// collection stopped it half-way; the gallery holds it, not the worker.
+    #[test]
+    fn the_walk_that_goes_on_takes_what_the_walk_before_learned() {
+        let (mut app, mut commands) = app_with(held());
+        app.perform(Action::OpenGallery);
+        assert!(matches!(memories(&mut commands).as_slice(), [None]));
+        let learned = WalkMemory::default();
+        done_with(
+            &mut app,
+            1,
+            Some(Cut::Limit),
+            Some("t9"),
+            Some(learned.clone()),
+        );
+        app.on_event(key(KeyCode::End));
+        app.on_event(key(KeyCode::Enter));
+        let sent = memories(&mut commands);
+        assert!(
+            matches!(sent.as_slice(), [Some(memory)] if memory.same(&learned)),
+            "{sent:?}"
+        );
+        // An archive, say, takes the worker; going on again from the same place takes
+        // the same.
+        app.next_collect_request();
+        app.on_event(key(KeyCode::Enter));
+        let sent = memories(&mut commands);
+        assert!(
+            matches!(sent.as_slice(), [Some(memory)] if memory.same(&learned)),
+            "{sent:?}"
+        );
+        // At the room's first message there is nothing left to know.
+        done_with(&mut app, 4, None, None, None);
+        assert_eq!(list(&app).walk, Walk::Start);
+        assert!(list(&app).memory.is_none());
     }
 
     #[test]

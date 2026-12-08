@@ -12,12 +12,14 @@
 //! wins); a deleted one is left out.
 //!
 //! One walk looks at about [`super::ARCHIVE_EVENTS`] events as an archive counts them
-//! and ends with the server's place, where the next walk can go on. Messages that
-//! could not be decrypted while paging are tried once more at the end, when keys
-//! asked for by then may have come.
+//! and ends with the server's place, where the next walk can go on, and with what it
+//! learned on the way ([`WalkMemory`]): the next walk needs the edits and deletions of
+//! messages it has yet to reach. Messages that could not be decrypted while paging are
+//! tried once more at the end, when keys asked for by then may have come.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::sync::Arc;
 
 use jiff::ZonedDateTime;
 use matrix_sdk::Room;
@@ -61,17 +63,59 @@ impl fmt::Debug for GalleryEnd {
     }
 }
 
+/// What a walk learned that the next one, going on where it stopped, needs: the
+/// events it saw, the edits of messages it has not reached yet (an edit is newer than
+/// its message, so it comes first), and what was deleted.
+///
+/// The app keeps it with the gallery, so it goes when the gallery goes, and hands it
+/// to the walk that goes on. That walk learns on a copy of its own: one stopped
+/// half-way (another collection took the worker) leaves it as it was, right for
+/// going on from the same place again.
+#[derive(Clone, Default)]
+pub struct WalkMemory(Arc<Learned>);
+
+/// Hand-written: only how many.
+impl fmt::Debug for WalkMemory {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WalkMemory")
+            .field("seen", &self.0.seen.len())
+            .field("edited", &self.0.edits.len())
+            .field("deleted", &self.0.deleted.len())
+            .finish()
+    }
+}
+
+#[cfg(test)]
+impl WalkMemory {
+    /// Whether both are the same memory, not two copies.
+    pub(crate) fn same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+/// What [`WalkMemory`] holds.
+#[derive(Clone, Default)]
+struct Learned {
+    /// Every event looked at, for one that two pages bring.
+    seen: HashSet<OwnedEventId>,
+    /// Edits by the message they change, newest first as they came.
+    edits: HashMap<OwnedEventId, Vec<TimelineEvent>>,
+    deleted: HashSet<OwnedEventId>,
+}
+
 /// Walks back through `room` from `from` (`None`: the newest message) over about
-/// `most` events, and tells `tell` what each page brings: the entries found, the
-/// events of entries that are none any more (deleted, or edited into a text), and
-/// how many events were looked at by then.
+/// `most` events, knowing what `memory` says the walk before learned, and tells
+/// `tell` what each page brings: the entries found, the events of entries that are
+/// none any more (deleted, or edited into a text), and how many events were looked
+/// at by then. Returns where it ended and what the next walk needs to know.
 pub(super) async fn walk_room(
     room: &Room,
     from: Option<String>,
     most: usize,
+    memory: Option<WalkMemory>,
     ignored: &watch::Receiver<IgnoredSet>,
     tell: impl FnMut(Vec<Item>, Vec<String>, usize),
-) -> GalleryEnd {
+) -> (GalleryEnd, WalkMemory) {
     let rules = room.clone_info().room_version_rules_or_default();
     let zone = Zone::Local;
     let mut source = RoomSource {
@@ -81,7 +125,7 @@ pub(super) async fn walk_room(
         ignored: ignored.borrow().clone(),
         now: zone.now(),
     };
-    walk(&mut source, rules, from, most, &zone, tell).await
+    walk(&mut source, rules, from, most, memory, &zone, tell).await
 }
 
 /// One page of the history, newest event first, and where the next older one starts
@@ -160,10 +204,11 @@ pub(super) async fn walk(
     rules: RoomVersionRules,
     from: Option<String>,
     most: usize,
+    memory: Option<WalkMemory>,
     zone: &Zone,
     mut tell: impl FnMut(Vec<Item>, Vec<String>, usize),
-) -> GalleryEnd {
-    let mut walker = Walker::new(rules);
+) -> (GalleryEnd, WalkMemory) {
+    let mut walker = Walker::new(rules, memory);
     let mut yielder = Yielder::new();
     let mut from = from;
     let mut empty_pages = 0usize;
@@ -224,7 +269,7 @@ pub(super) async fn walk(
         let (found, gone) = walker.entries(source, sorted, zone, &mut yielder).await;
         tell(found, gone, walker.counted);
     }
-    end
+    (end, walker.memory())
 }
 
 /// What an event is to the walk.
@@ -310,38 +355,53 @@ impl Sorted {
 /// What a walk knows so far.
 struct Walker {
     rules: RoomVersionRules,
-    /// Events looked at that count towards the bound, as an archive counts them.
+    /// Events of this walk that count towards its bound, as an archive counts them.
     counted: usize,
-    /// Every event looked at.
+    /// Every event this walk looked at.
     raw: usize,
-    seen: HashSet<OwnedEventId>,
-    /// Edits by the message they change, newest first as they came.
-    edits: HashMap<OwnedEventId, Vec<TimelineEvent>>,
-    deleted: HashSet<OwnedEventId>,
-    /// The messages listed, kept for an edit that is decrypted late.
+    /// What this walk and the walks before it learned.
+    learned: Learned,
+    /// The messages this walk listed, kept for an edit that is decrypted late.
     messages: HashMap<OwnedEventId, TimelineEvent>,
     /// Not decrypted while paging: tried once more at the end.
     locked: Vec<TimelineEvent>,
 }
 
 impl Walker {
-    fn new(rules: RoomVersionRules) -> Self {
+    /// A walk that goes on with what `memory` says, on a copy of its own.
+    fn new(rules: RoomVersionRules, memory: Option<WalkMemory>) -> Self {
         Self {
             rules,
             counted: 0,
             raw: 0,
-            seen: HashSet::new(),
-            edits: HashMap::new(),
-            deleted: HashSet::new(),
+            learned: memory
+                .map(|memory| Arc::unwrap_or_clone(memory.0))
+                .unwrap_or_default(),
             messages: HashMap::new(),
             locked: Vec::new(),
         }
     }
 
+    /// What the next walk needs: the edits of messages passed by now are of no use
+    /// to it (it looks at older events only), the rest is kept.
+    fn memory(self) -> WalkMemory {
+        let Learned {
+            seen,
+            mut edits,
+            deleted,
+        } = self.learned;
+        edits.retain(|of, _| !seen.contains(of));
+        WalkMemory(Arc::new(Learned {
+            seen,
+            edits,
+            deleted,
+        }))
+    }
+
     /// Takes an event of a page, once however often pages bring it.
     fn take(&mut self, event: TimelineEvent, sorted: &mut Sorted) {
         if let Some(id) = event.event_id()
-            && !self.seen.insert(id.to_owned())
+            && !self.learned.seen.insert(id.to_owned())
         {
             return;
         }
@@ -357,22 +417,26 @@ impl Walker {
         match role(&event, &self.rules) {
             Role::Locked => self.locked.push(event),
             Role::Deletion { of } => {
-                self.deleted.insert(of);
+                self.learned.deleted.insert(of);
             }
             Role::Edit { id, of } => {
-                if self.deleted.contains(&id) {
+                if self.learned.deleted.contains(&id) {
                     return;
                 }
-                self.edits.entry(of.clone()).or_default().push(event);
+                self.learned
+                    .edits
+                    .entry(of.clone())
+                    .or_default()
+                    .push(event);
                 // Only a late decryption brings an edit after its message.
                 if self.messages.contains_key(&of) {
                     sorted.list(of);
                 }
             }
             Role::Message { id, media } => {
-                if self.deleted.contains(&id) {
+                if self.learned.deleted.contains(&id) {
                     sorted.gone.push(id.to_string());
-                } else if media || self.edits.contains_key(&id) {
+                } else if media || self.learned.edits.contains_key(&id) {
                     self.messages.insert(id.clone(), event);
                     sorted.list(id);
                 }
@@ -401,7 +465,7 @@ impl Walker {
                 continue;
             };
             raw.push(message.clone());
-            if let Some(edits) = self.edits.get(id) {
+            if let Some(edits) = self.learned.edits.get(id) {
                 raw.extend(edits.iter().rev().cloned());
             }
         }
@@ -568,23 +632,35 @@ mod tests {
         }
     }
 
-    /// What every page told, and where the walk ended.
+    /// What every page told, where the walk ended, and what it learned.
     struct Told {
         found: Vec<Vec<(String, Kind, String)>>,
         gone: Vec<String>,
         looked: Vec<usize>,
         end: GalleryEnd,
+        memory: WalkMemory,
     }
 
     async fn walked(source: &mut Pages, most: usize) -> Told {
+        walked_on(source, most, None, None).await
+    }
+
+    /// A walk that goes on from `from` with what `memory` says.
+    async fn walked_on(
+        source: &mut Pages,
+        most: usize,
+        from: Option<&str>,
+        memory: Option<WalkMemory>,
+    ) -> Told {
         let mut found = Vec::new();
         let mut gone = Vec::new();
         let mut looked = Vec::new();
-        let end = walk(
+        let (end, memory) = walk(
             source,
             rules(),
-            None,
+            from.map(str::to_owned),
             most,
+            memory,
             &Zone::UTC,
             |items, lost, count| {
                 found.push(
@@ -603,6 +679,7 @@ mod tests {
             gone,
             looked,
             end,
+            memory,
         }
     }
 
@@ -700,6 +777,84 @@ mod tests {
             [("$f".to_owned(), Kind::File, "kept.pdf".to_owned())]
         );
         assert_eq!(told.gone, ["$p"], "a held copy of it drops out too");
+    }
+
+    /// The first walk stops between an edit and its message; the one that goes on
+    /// lists the message as edited, and the edit is not kept beyond that.
+    #[tokio::test]
+    async fn a_walk_that_goes_on_knows_the_edits_the_walk_before_saw() {
+        let mut first = Pages::new(vec![(
+            vec![edit("$e", AT - 1, "$f", "renamed.pdf"), text("$t", AT - 2)],
+            Some("t1"),
+        )]);
+        let told = walked(&mut first, 1).await;
+        assert_eq!(
+            told.end,
+            GalleryEnd {
+                cut: Some(Cut::Limit),
+                from: Some("t1".to_owned())
+            }
+        );
+        assert_eq!(
+            format!("{:?}", told.memory),
+            "WalkMemory { seen: 2, edited: 1, deleted: 0 }"
+        );
+        let second = || {
+            Pages::new(vec![(
+                vec![media("$f", AT - 3, "m.file", "first.pdf")],
+                None,
+            )])
+        };
+        let mut source = second();
+        let on = walked_on(&mut source, 1, Some("t1"), Some(told.memory.clone())).await;
+        assert_eq!(source.asked, [Some("t1".to_owned())]);
+        assert_eq!(
+            on.found,
+            [vec![(
+                "$f".to_owned(),
+                Kind::File,
+                "renamed.pdf".to_owned()
+            )]]
+        );
+        assert_eq!(
+            format!("{:?}", on.memory),
+            "WalkMemory { seen: 3, edited: 0, deleted: 0 }",
+            "the edit of a message passed is of no use any more"
+        );
+        // What it went on with is as it was: a walk stopped half-way and asked again
+        // from the same place learns it all again.
+        assert_eq!(
+            format!("{:?}", told.memory),
+            "WalkMemory { seen: 2, edited: 1, deleted: 0 }"
+        );
+        // Without it, the message would be listed as it was first sent.
+        let fresh = walked_on(&mut second(), 1, Some("t1"), None).await;
+        assert_eq!(
+            fresh.found,
+            [vec![("$f".to_owned(), Kind::File, "first.pdf".to_owned())]]
+        );
+    }
+
+    /// A deletion seen before the pause hides its message after it, for a server
+    /// that still hands out the message as it was.
+    #[tokio::test]
+    async fn a_walk_that_goes_on_knows_what_the_walk_before_saw_deleted() {
+        let mut first = Pages::new(vec![(
+            vec![deletion("$d", AT - 1, "$p"), text("$t", AT - 2)],
+            Some("t1"),
+        )]);
+        let told = walked(&mut first, 1).await;
+        assert_eq!(told.end.cut, Some(Cut::Limit));
+        let mut second = Pages::new(vec![(
+            vec![
+                media("$p", AT - 3, "m.image", "gone.png"),
+                media("$q", AT - 4, "m.image", "kept.png"),
+            ],
+            None,
+        )]);
+        let on = walked_on(&mut second, 1, Some("t1"), Some(told.memory)).await;
+        assert_eq!(ids(&on), [vec!["$q"]]);
+        assert_eq!(on.gone, ["$p"]);
     }
 
     #[tokio::test]

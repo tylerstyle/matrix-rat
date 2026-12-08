@@ -30,7 +30,7 @@ pub(super) fn draw(frame: &mut Frame, app: &mut App, area: Rect, list: &mut Gall
         app,
         area,
         rect,
-        &format!("Files and pictures — {room}"),
+        &format!("Media and files — {room}"),
         "Enter open · s save · Esc close",
     );
     let theme = app.theme.clone();

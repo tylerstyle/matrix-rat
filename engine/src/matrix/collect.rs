@@ -28,7 +28,7 @@
 mod archive;
 mod gallery;
 
-pub use gallery::GalleryEnd;
+pub use gallery::{GalleryEnd, WalkMemory};
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -122,13 +122,15 @@ pub enum CollectCmd {
     },
     /// The pictures, videos and files of a joined room, for the gallery: walks back
     /// from `from` (where a walk before stopped, as [`GalleryEnd::from`] says; `None`:
-    /// the newest message) over about `most` events. Answered with
+    /// the newest message) over about `most` events, with what that walk learned
+    /// (`memory`, from its [`CollectEvent::GalleryDone`]). Answered with
     /// [`CollectEvent::Gallery`] for every page and [`CollectEvent::GalleryDone`].
     Gallery {
         request: u64,
         room_id: String,
         from: Option<String>,
         most: usize,
+        memory: Option<WalkMemory>,
     },
     /// Give up the collection that runs; it is not answered.
     Cancel,
@@ -182,6 +184,7 @@ impl CollectCmd {
                 room_id,
                 from,
                 most,
+                memory,
             } => (
                 "Gallery",
                 vec![
@@ -189,6 +192,7 @@ impl CollectCmd {
                     id(room_id),
                     Some(format!("from: {}", from.is_some())),
                     Some(format!("{most} events")),
+                    Some(format!("memory: {}", memory.is_some())),
                 ],
             ),
             Self::Cancel => ("Cancel", vec![]),
@@ -271,8 +275,13 @@ pub enum CollectEvent {
         gone: Vec<String>,
         looked: usize,
     },
-    /// The gallery's walk has ended, where [`GalleryEnd`] says.
-    GalleryDone { request: u64, end: GalleryEnd },
+    /// The gallery's walk has ended, where [`GalleryEnd`] says, and what it learned
+    /// for the walk that goes on from there (`None` at the room's first message).
+    GalleryDone {
+        request: u64,
+        end: GalleryEnd,
+        memory: Option<WalkMemory>,
+    },
 }
 
 /// Never prints a text, a path or the reason of a failure.
@@ -328,9 +337,18 @@ impl CollectEvent {
                     Some(format!("{looked} looked at")),
                 ],
             ),
-            Self::GalleryDone { request: r, end } => {
-                ("GalleryDone", vec![request(r), Some(format!("{end:?}"))])
-            }
+            Self::GalleryDone {
+                request: r,
+                end,
+                memory,
+            } => (
+                "GalleryDone",
+                vec![
+                    request(r),
+                    Some(format!("{end:?}")),
+                    Some(format!("memory: {}", memory.is_some())),
+                ],
+            ),
         };
         logsafe::shape(name, parts)
     }
@@ -385,7 +403,8 @@ impl Collector {
                 room_id,
                 from,
                 most,
-            } => self.gallery(request, &room_id, from, most),
+                memory,
+            } => self.gallery(request, &room_id, from, most, memory),
             CollectCmd::Archive {
                 request,
                 room_id,
@@ -456,34 +475,48 @@ impl Collector {
     }
 
     /// Walks back through the room for the gallery, telling the app each page.
-    fn gallery(&mut self, request: u64, room_id: &str, from: Option<String>, most: usize) {
+    fn gallery(
+        &mut self,
+        request: u64,
+        room_id: &str,
+        from: Option<String>,
+        most: usize,
+        memory: Option<WalkMemory>,
+    ) {
         let room = super::left::joined_room(&self.client, &self.left, room_id);
         let events = self.events.clone();
         let ignored = self.ignored.clone();
         self.running.spawn(async move {
-            let end = match room {
+            let (end, memory) = match room {
                 Ok(room) => {
-                    gallery::walk_room(&room, from, most, &ignored, |found, gone, looked| {
+                    let tell = |found, gone, looked| {
                         let _ = events.send(MatrixEvent::Collect(CollectEvent::Gallery {
                             request,
                             found,
                             gone,
                             looked,
                         }));
-                    })
-                    .await
+                    };
+                    let (end, learned) =
+                        gallery::walk_room(&room, from, most, memory, &ignored, tell).await;
+                    (end, Some(learned))
                 }
                 Err(err) => {
                     tracing::warn!(why = %logsafe::kind_any(&err), "could not list a room's files");
-                    GalleryEnd {
+                    let end = GalleryEnd {
                         cut: Some(Cut::LoadFailed),
                         from,
-                    }
+                    };
+                    // Nothing was looked at: the next walk goes on with what this one had.
+                    (end, memory)
                 }
             };
+            // At the room's first message there is nothing left to walk.
+            let memory = memory.filter(|_| end.cut.is_some());
             let _ = events.send(MatrixEvent::Collect(CollectEvent::GalleryDone {
                 request,
                 end,
+                memory,
             }));
         });
     }
@@ -5960,6 +5993,7 @@ mod tests {
             room_id: room_id.clone(),
             from: None,
             most: ARCHIVE_EVENTS,
+            memory: None,
         }));
         let mut found = Found::default();
         let mut pages = 0usize;
@@ -5977,7 +6011,9 @@ mod tests {
                         pages += 1;
                         found.merge(page, &gone);
                     }
-                    MatrixEvent::Collect(CollectEvent::GalleryDone { request: 1, end }) => {
+                    MatrixEvent::Collect(CollectEvent::GalleryDone {
+                        request: 1, end, ..
+                    }) => {
                         return end;
                     }
                     _ => {}

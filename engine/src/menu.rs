@@ -778,6 +778,13 @@ pub fn room_items(room: &Room, spaces: &RoomSpaces, keys: &Keymap) -> Vec<Item> 
         ));
         return items;
     }
+    // Right after the room info, as in it: not for invitations or requests to join.
+    items.push(Item::action(
+        keys,
+        "Media and files",
+        Sidebar,
+        Action::OpenGallery,
+    ));
     items.push(Item::action(keys, "Threads", Sidebar, Action::OpenThreads));
     items.push(Item::action(
         keys,
@@ -1511,6 +1518,7 @@ mod tests {
             [
                 "Open",
                 "Room info",
+                "Media and files",
                 "Threads",
                 "Archive as Markdown…",
                 "Mark as unread",
@@ -1528,6 +1536,7 @@ mod tests {
             [
                 "Open",
                 "Room info",
+                "Media and files",
                 "Threads",
                 "Archive as Markdown…",
                 "Mark as read",
@@ -1538,23 +1547,24 @@ mod tests {
             ]
         );
         // Leaving goes through the question in the room info.
-        assert_eq!(items[8].run, Some(Run::Do(Action::LeaveRoom)));
-        assert_eq!(items[3].run, Some(Run::Do(Action::ArchiveRoom)));
+        assert_eq!(items[9].run, Some(Run::Do(Action::LeaveRoom)));
+        assert_eq!(items[2].run, Some(Run::Do(Action::OpenGallery)));
+        assert_eq!(items[4].run, Some(Run::Do(Action::ArchiveRoom)));
         // Catching up: only with a summary command, and only where something is unread.
         let with_command = RoomSpaces {
             catch_up: true,
             ..RoomSpaces::default()
         };
         let items = room_items(&room, &with_command, &keys());
-        assert_eq!(items[4].label, "Catch up (summary)");
-        assert_eq!(items[4].run, Some(Run::Do(Action::CatchUp)));
+        assert_eq!(items[5].label, "Catch up (summary)");
+        assert_eq!(items[5].run, Some(Run::Do(Action::CatchUp)));
         room.bold = false;
         assert!(
             !labels(&room_items(&room, &with_command, &keys())).contains(&"Catch up (summary)")
         );
         room.bold = true;
         let items = room_items(&room, &RoomSpaces::default(), &keys());
-        assert_eq!(items[2].run, Some(Run::Do(Action::OpenThreads)));
+        assert_eq!(items[3].run, Some(Run::Do(Action::OpenThreads)));
         assert_eq!(items[1].hint, "F4");
         room.kind = RoomKind::Invite;
         assert_eq!(

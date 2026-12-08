@@ -3,7 +3,7 @@ source: engine/src/app/gallery.rs
 expression: "screen(&mut app, 41)"
 ---
 " ‹ Rooms B ² D ⁵ O ¹²                    "
-"╭╭ Files and pictures — Alpha Plans ───╮╮"
+"╭╭ Media and files — Alpha Plans ──────╮╮"
 "││ › 🖼  sunset-over-the…  erin · 11:00 ││"
 "││   📎 quarterly-repor…  erin · 10:00 ││" Hidden by multi-width symbols: [(6, " ")]
 "││   🎞  boat-trip.mp4     erin · 7 Dec ││"

@@ -602,6 +602,7 @@ impl App {
             action,
             Action::RoomInfo
                 | Action::LeaveRoom
+                | Action::OpenGallery
                 | Action::OpenThreads
                 | Action::ArchiveRoom
                 | Action::CatchUp
@@ -1225,6 +1226,7 @@ mod tests {
             [
                 "Open",
                 "Room info",
+                "Media and files",
                 "Threads",
                 "Archive as Markdown…",
                 "Mark as unread",
@@ -1254,6 +1256,20 @@ mod tests {
         );
         assert_eq!(app.focus, Pane::Composer);
         app.on_event(key(KeyCode::Esc));
+        app.on_event(key(KeyCode::Esc));
+        assert!(app.modal.is_none());
+        sent(&mut commands);
+
+        // Its media and files: that room's, not the open one's; the focus stays.
+        let focus = app.focus;
+        right_click(&mut app, &mut terminal, "Beta");
+        choose(&mut app, &mut terminal, "Media and files");
+        let Some(Modal::Gallery(gallery)) = &app.modal else {
+            panic!("no gallery: {:?}", app.modal);
+        };
+        assert_eq!(gallery.room_id, "!b:example.org");
+        assert_eq!(app.focus, focus);
+        assert_eq!(app.active, 0);
         app.on_event(key(KeyCode::Esc));
         assert!(app.modal.is_none());
         sent(&mut commands);

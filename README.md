@@ -309,12 +309,12 @@ all of the room's threads, newest activity first, also those whose first message
 up: type to filter by text or sender, `Tab` shows only the ones you started or answered
 in, `Enter` opens one.
 
-**Files and pictures** in room info (or in `Ctrl-P`) lists the room's pictures, videos and
-files, newest first, as far back as the room goes: the list grows while it looks further
-back and stops after a stretch, for `Enter` on its last row to go on. `Enter` opens an
-entry: a picture or a video's still picture in the viewer, where `←` `→` (or a click on
-its sides) step through the pictures and videos; a file opens, `s` saves it. Voice
-messages and stickers are left out.
+**Media and files** in room info (or in a room's menu, or in `Ctrl-P`) lists the room's
+pictures, videos and files, newest first, as far back as the room goes: the list grows
+while it looks further back and stops after a stretch, for `Enter` on its last row to go
+on. `Enter` opens an entry: a picture or a video's still picture in the viewer, where
+`←` `→` (or a click on its sides) step through the pictures and videos; a file opens,
+`s` saves it. Voice messages and stickers are left out.
 
 Commands for rooms and people do what the menus and popups do, and ask the same questions
 before anything changes:

@@ -805,7 +805,11 @@ impl App {
                 gone,
                 looked: _,
             } => self.on_gallery_found(request, found, &gone),
-            CollectEvent::GalleryDone { request, end } => self.on_gallery_done(request, end),
+            CollectEvent::GalleryDone {
+                request,
+                end,
+                memory,
+            } => self.on_gallery_done(request, end, memory),
         }
     }
 

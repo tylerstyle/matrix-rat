@@ -379,6 +379,10 @@ pub struct GalleryPopup {
     pub reveal: bool,
     /// The entry the viewer shows, while the list waits behind it.
     pub viewing: Option<String>,
+    /// What the walks so far learned, up to where the walk is (`from` of
+    /// [`Walk::Running`] or [`Walk::Paused`]): the walk that goes on from there needs
+    /// it. It goes with the gallery.
+    pub memory: Option<crate::matrix::WalkMemory>,
 }
 
 /// Hand-written: the room and what was found stay out of logs.
@@ -410,6 +414,7 @@ impl GalleryPopup {
             page: 1,
             reveal: true,
             viewing: None,
+            memory: None,
         }
     }
 
