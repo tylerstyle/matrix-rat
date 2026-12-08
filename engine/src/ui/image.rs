@@ -52,23 +52,21 @@ pub fn draw_inline(frame: &mut Frame, images: &mut ImageStore, theme: &Theme, in
         ..area
     };
     if images.place_inline_picture(&info.key, area, skip, size.1, play_mark, covered) {
-        // Render fallback placeholder first so occlusion/verify restoration brings back the
-        // framed label instead of blank cells, then clear to the row background sentinel.
+        // Render fallback placeholder first (a video's with its play mark) so occlusion/verify
+        // restoration brings back the framed label instead of blank cells, then clear to the
+        // row background sentinel.
         placeholder(frame, theme, area, skip, size, None, &info.name);
+        if play_mark {
+            draw_play_mark(frame, theme, area);
+        }
         let guard = clear_browser_cells(frame, theme, area, true, None);
         images.set_last_picture_guard(guard);
         return;
     }
     if covered && images.is_inline_picture_bitmap_ready(&info.key) {
         placeholder(frame, theme, area, skip, size, None, &info.name);
-        if play_mark && area.height >= 2 && area.width >= 6 {
-            frame.buffer_mut().set_stringn(
-                area.x + 1,
-                area.bottom() - 1,
-                " ▶ ",
-                3,
-                theme.style(Role::UnreadBadge),
-            );
+        if play_mark {
+            draw_play_mark(frame, theme, area);
         }
         return;
     }
@@ -92,9 +90,16 @@ pub fn draw_inline(frame: &mut Frame, images: &mut ImageStore, theme: &Theme, in
             placeholder(frame, theme, area, skip, size, spinner, &info.name);
         }
     }
-    // Keep the top-left cell `(area.x, area.y)` untouched because Kitty anchors
-    // image placement data there; place the badge on the bottom-left row instead.
-    if play_mark && area.height >= 2 && area.width >= 6 {
+    if play_mark {
+        draw_play_mark(frame, theme, area);
+    }
+}
+
+/// The " ▶ " badge of a video's thumbnail in `area`, where it is at least 6 by 2 cells.
+/// The top-left cell `(area.x, area.y)` stays untouched because Kitty anchors image
+/// placement data there; the badge goes on the bottom-left row instead.
+fn draw_play_mark(frame: &mut Frame, theme: &Theme, area: Rect) {
+    if area.height >= 2 && area.width >= 6 {
         frame.buffer_mut().set_stringn(
             area.x + 1,
             area.bottom() - 1,
@@ -1002,6 +1007,125 @@ mod tests {
         assert!(background_covered(&app));
         draw(&mut app);
         assert!(app.avatar_placements().is_empty());
+    }
+
+    #[test]
+    fn browser_message_menu_hides_only_the_timeline_pictures_under_it_play_mark_and_all() {
+        use matrix_sdk::ruma::events::room::MediaSource;
+        use matrix_sdk::ruma::mxc_uri;
+
+        use crate::app::OsRequest;
+        use crate::images::{PictureKind, PicturePlacement};
+        use crate::input::{InputEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+        use crate::matrix::MatrixEvent;
+        use crate::modal::Modal;
+        use crate::model::{Attachment, MediaKind, Message, Room, RoomKind, SendState};
+        use crate::platform::Platform;
+
+        // A picture, a video with its thumbnail and another picture, then some talk.
+        let mut app = App::demo();
+        app.set_platform(Platform::Browser);
+        app.set_browser_metrics(9.0, 18.0, 1.0, (900.0, 720.0));
+        let pictures = [
+            remote_image("mxc://example.org/menu-above", Some((216, 54))),
+            remote_image("mxc://example.org/menu-thumb", Some((216, 72))),
+            remote_image("mxc://example.org/menu-below", Some((216, 54))),
+        ];
+        let mut room = Room::new("!menu:example.org", "menu", RoomKind::Room);
+        for i in 0..10 {
+            room.messages.push(Message {
+                id: format!("m-{i}"),
+                state: SendState::Sent,
+                sender: "alice".into(),
+                time: "10:00".into(),
+                day: "Today".into(),
+                body: format!("message {i}"),
+                ..Message::default()
+            });
+        }
+        for (message, info) in room.messages[1..].iter_mut().zip(&pictures) {
+            message.image = Some(info.clone());
+        }
+        room.messages[2].body = "🎞  clip.mp4 · 1:05 · 4 MB".to_owned();
+        room.messages[2].file = Some(Attachment {
+            key: "mxc://example.org/menu-video".into(),
+            name: "clip.mp4".into(),
+            size: Some(4_000_000),
+            kind: MediaKind::Video,
+            source: Box::new(MediaSource::Plain(
+                mxc_uri!("mxc://example.org/menu-video").to_owned(),
+            )),
+            audio: None,
+        });
+        app.rooms = vec![room];
+        app.active = 0;
+
+        let mut terminal = Terminal::new(TestBackend::new(100, 40)).unwrap();
+        let mut draw = |app: &mut App| {
+            terminal.draw(|frame| crate::ui::draw(frame, app)).unwrap();
+            terminal.backend().buffer().clone()
+        };
+        draw(&mut app);
+        let _ = app.images.take_requests();
+        for info in &pictures {
+            let size = info.dimensions.unwrap();
+            app.on_matrix(MatrixEvent::ImageBytes {
+                key: info.key.clone(),
+                full: false,
+                bytes: vec![1, 2, 3],
+                mime: "image/png",
+                original: size,
+                target: size,
+            });
+            let requests = app.take_os_requests();
+            let [OsRequest::DecodeImage { id, .. }] = requests.as_slice() else {
+                panic!("expected DecodeImage: {requests:?}");
+            };
+            app.on_browser_image_decoded(*id, Ok(size));
+        }
+        draw(&mut app);
+        let before = app.picture_placements().to_vec();
+        assert_eq!(before.len(), 3, "{before:?}");
+        let mut from_the_top = before.clone();
+        from_the_top.sort_by_key(|p| p.y);
+        let [above, video, below]: [PicturePlacement; 3] = from_the_top.try_into().unwrap();
+        assert_eq!(video.kind, PictureKind::Inline { play_mark: true });
+
+        // A right click (a long press on a phone) on the video's top row, well inside
+        // it: the menu opens below, over the rest of the video and the picture after it.
+        app.on_event(InputEvent::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Right),
+            column: video.x + 8,
+            row: video.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        let buffer = draw(&mut app);
+        let Some(Modal::Menu(menu)) = &app.modal else {
+            panic!("no menu: {:?}", app.modal);
+        };
+        let (rect, _) = menu.place(app.screen).unwrap();
+        assert!(video.rect().intersects(rect), "{rect:?} {video:?}");
+        assert!(below.rect().intersects(rect), "{rect:?} {below:?}");
+        assert!(!above.rect().intersects(rect), "{rect:?} {above:?}");
+        // The pictures under the menu go, the one beside it stays.
+        let after = app.picture_placements().to_vec();
+        assert_eq!(after, [above], "{rect:?}");
+        assert_eq!(buffer[(rect.x, rect.y)].symbol(), "╭");
+        // The video's cells beside the menu are its framed placeholder again, the play
+        // mark on its bottom row included (left of the menu).
+        let mark_row = video.y + video.height - 1;
+        assert!(rect.x > video.x + 3, "{rect:?} {video:?}");
+        let mark: String = (video.x + 1..video.x + 4)
+            .map(|x| buffer[(x, mark_row)].symbol())
+            .collect();
+        assert_eq!(mark, " ▶ ");
+        assert_eq!(buffer[(video.x, video.y)].symbol(), "╭");
+        assert_eq!(buffer[(video.x, mark_row)].symbol(), "╰");
+
+        // Closed, every picture is back.
+        app.modal = None;
+        draw(&mut app);
+        assert_eq!(app.picture_placements(), before.as_slice());
     }
 
     #[test]
