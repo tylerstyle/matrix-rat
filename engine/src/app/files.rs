@@ -30,6 +30,13 @@ impl App {
         self.current_attachment().is_some()
     }
 
+    /// Whether saving acts on what the picture viewer shows (a picture, or the
+    /// gallery's video): with no message selected and no chat open too, as from the
+    /// gallery, which needs neither.
+    pub(crate) fn viewer_saves(&self) -> bool {
+        self.images.viewer_open() && self.can_save()
+    }
+
     pub(crate) fn download_dir(&self) -> PathBuf {
         files::resolve_dir(&self.download_dir)
     }

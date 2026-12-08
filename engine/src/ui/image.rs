@@ -541,6 +541,14 @@ pub fn draw_viewer(frame: &mut Frame, app: &mut App, area: Rect) {
         (None, None) => " Esc close ".to_owned(),
     };
     let max_hint = usize::from(area.width.saturating_sub(2));
+    // A notice (see below) gets up to half the bottom line: the hint gives way.
+    let max_hint = match &app.toast {
+        Some((text, _)) => {
+            let notice = width(&crate::text::sanitize_line(text)) + 2;
+            max_hint.saturating_sub(notice.min(usize::from(area.width) / 2) + 6)
+        }
+        None => max_hint,
+    };
     let hint = if let Some(view) = gallery {
         gallery_hint(view, save_key, open_key, max_hint)
     } else if crate::text::width(&full_hint) <= max_hint {
@@ -706,14 +714,20 @@ fn gallery_hint(
             .collect();
         format!(" {} ", parts.join(" · "))
     };
-    [joined(&long), joined(&short), joined(&[])]
-        .into_iter()
-        .find(|hint| width(hint) <= max)
-        .unwrap_or_else(|| " Esc back ".to_owned())
+    [
+        joined(&long),
+        joined(&short),
+        joined(&[]),
+        " Esc back ".to_owned(),
+    ]
+    .into_iter()
+    .find(|hint| width(hint) <= max)
+    .unwrap_or_default()
 }
 
 /// The buttons on the viewer's last row, side by side: Play (a video of the
-/// gallery) and Download. Where both do not fit, Download gets shorter, then goes.
+/// gallery) and Download. Where both do not fit, Download gets shorter, then Play
+/// goes: Enter still plays, and Download works everywhere.
 fn viewer_buttons(frame: &mut Frame, app: &mut App, inner: Rect, download: bool, play: bool) {
     const GAP: usize = 2;
     let room = usize::from(inner.width);
@@ -739,8 +753,8 @@ fn viewer_buttons(frame: &mut Frame, app: &mut App, inner: Rect, download: bool,
     {
         last.0 = " Download ";
     }
-    while total(&buttons) > room && buttons.len() > 1 {
-        buttons.pop();
+    if total(&buttons) > room && buttons.len() > 1 {
+        buttons.remove(0);
     }
     let mut x = inner.x + (room.saturating_sub(total(&buttons)) / 2) as u16;
     for (label, hit) in buttons {

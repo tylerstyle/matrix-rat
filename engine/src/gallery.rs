@@ -14,7 +14,7 @@
 //! Nothing here draws or talks to the worker: the popup is drawn by `ui::gallery`,
 //! and keys and clicks are handled in `app::gallery`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use jiff::ZonedDateTime;
@@ -132,7 +132,8 @@ impl Item {
             kind,
             name,
             size,
-            sender: sanitize_line(&message.sender),
+            // As the other lists name them: told apart where two share a name.
+            sender: sanitize_line(&message.sender_name()),
             sent_at: message.sent_at,
             when,
             image: message.image.clone(),
@@ -167,7 +168,8 @@ impl Item {
     }
 
     /// What the viewer shows of it: the picture, or the video's still picture. A
-    /// video without one is shown by its name, with why there is no picture.
+    /// video without one is shown by its name, with why there is no picture; a
+    /// picture sent as a file is shown from the file.
     pub fn viewer_picture(&self) -> Option<(ImageInfo, Option<&'static str>)> {
         if !self.kind.viewable() {
             return None;
@@ -189,7 +191,14 @@ impl Item {
             mime: None,
             sticker: false,
         };
-        Some((info, Some("no still picture; play it to see it")))
+        let why = (self.kind == Kind::Video).then_some("no still picture; play it to see it");
+        Some((info, why))
+    }
+
+    /// What the viewer shows of it, to tell whether that changed: the picture's
+    /// address and name.
+    fn viewer_key(&self) -> Option<(String, String)> {
+        self.viewer_picture().map(|(info, _)| (info.key, info.name))
     }
 }
 
@@ -246,7 +255,8 @@ impl Found {
     /// at the same moment keep the order they came in.
     pub fn merge(&mut self, found: Vec<Item>, gone: &[String]) {
         if !gone.is_empty() {
-            self.items.retain(|item| !gone.contains(&item.id));
+            let gone: HashSet<&str> = gone.iter().map(String::as_str).collect();
+            self.items.retain(|item| !gone.contains(item.id.as_str()));
         }
         if found.is_empty() {
             return;
@@ -350,6 +360,18 @@ impl Pause {
     }
 }
 
+/// What a page of the walk did to the entry the viewer shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViewerChange {
+    /// It shows something else now (edited into another picture or video, or
+    /// renamed): the viewer shows it anew.
+    Changed,
+    /// It went (`deleted`, or edited into a text), or it is a file now: the viewer
+    /// shows the nearest picture or video instead, an older one first, or, with none
+    /// left, closes (`viewing` is then `None`).
+    Lost { deleted: bool },
+}
+
 /// Where the viewer's entry is in the gallery: for the viewer's title, sides and
 /// buttons.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -449,9 +471,11 @@ impl GalleryPopup {
 
     /// Takes a page of the walk, keeping the selection on its entry. On the last row
     /// it stays there, unless the list was empty: then the first entry found is it.
-    pub fn take(&mut self, found: Vec<Item>, gone: &[String]) {
+    /// Says what the page did to the entry the viewer shows, if it did anything.
+    pub fn take(&mut self, found: Vec<Item>, gone: &[String]) -> Option<ViewerChange> {
         let was_empty = self.found.is_empty();
         let keep = self.selected_item().map(|item| item.id.clone());
+        let viewed = self.viewed().map(|item| (item.viewer_key(), item.sent_at));
         self.found.merge(found, gone);
         self.selected = match keep {
             Some(id) => self
@@ -461,13 +485,34 @@ impl GalleryPopup {
             None if was_empty => 0,
             None => self.found.len(),
         };
-        if self
-            .viewing
-            .as_ref()
-            .is_some_and(|id| self.found.position(id).is_none())
+        let (shown, sent_at) = viewed?;
+        let at = self.found.position(self.viewing.as_deref()?);
+        if let Some(at) = at
+            && self.found.items()[at].kind.viewable()
         {
-            self.viewing = None;
+            let now = self.found.items()[at].viewer_key();
+            return (now != shown).then_some(ViewerChange::Changed);
         }
+        let next = match at {
+            // A file now: the nearest picture or video from its place.
+            Some(at) => self
+                .found
+                .step(at, true)
+                .or_else(|| self.found.step(at, false)),
+            // Gone: from the place it had.
+            None => {
+                let items = self.found.items();
+                let when = |item: &Item| item.sent_at.unwrap_or(u64::MAX);
+                let place = items.partition_point(|item| when(item) > sent_at.unwrap_or(u64::MAX));
+                (place..items.len())
+                    .find(|&at| items[at].kind.viewable())
+                    .or_else(|| (0..place).rev().find(|&at| items[at].kind.viewable()))
+            }
+        };
+        self.viewing = next.map(|at| self.found.items()[at].id.clone());
+        Some(ViewerChange::Lost {
+            deleted: at.is_none(),
+        })
     }
 
     pub fn step(&mut self, delta: isize) {
@@ -715,6 +760,27 @@ mod tests {
             file.unwrap().viewer_picture().is_none(),
             "a file is not viewed"
         );
+
+        // A picture sent as a file is shown from the file, with nothing to explain.
+        let sent_as_file = with_file("$g", NOON, MediaKind::Picture);
+        let entry = Item::of(&sent_as_file, &Zone::UTC, &now()).unwrap();
+        assert_eq!(entry.kind, Kind::Picture);
+        let (shown, why) = entry.viewer_picture().unwrap();
+        assert_eq!(shown.name, "$g.bin");
+        assert_eq!(why, None);
+    }
+
+    /// Named as the other lists name senders: told apart where two share a name.
+    #[test]
+    fn a_sender_who_shares_a_name_is_told_apart() {
+        let mut message = with_picture("$p", NOON);
+        message.sender = "Erin".to_owned();
+        message.sender_id = Some("@erin:example.org".to_owned());
+        let entry = Item::of(&message, &Zone::UTC, &now()).unwrap();
+        assert_eq!(entry.sender, "Erin");
+        message.sender_ambiguous = true;
+        let entry = Item::of(&message, &Zone::UTC, &now()).unwrap();
+        assert_eq!(entry.sender, "Erin (@erin:example.org)");
     }
 
     #[test]

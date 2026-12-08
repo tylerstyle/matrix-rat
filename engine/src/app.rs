@@ -4180,7 +4180,9 @@ impl App {
         ) {
             self.cancel_pending_jump();
         }
-        if self.chat_closed && action.needs_open_chat() {
+        // The picture viewer's picture (one of the gallery's, say) needs no chat.
+        let viewer = matches!(action, Action::Save | Action::OpenExternal) && self.viewer_saves();
+        if self.chat_closed && action.needs_open_chat() && !viewer {
             // No chat is open, so there is nothing for it to act on. Moving about
             // just does not happen; a command says why nothing did.
             if !matches!(
@@ -7118,6 +7120,7 @@ impl App {
 
     pub fn on_tick(&mut self) {
         self.verify_tick();
+        self.end_lost_gallery_walk();
         self.maybe_open_startup_target();
         self.devices_watch();
         self.keywords_watch();

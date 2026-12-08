@@ -415,6 +415,9 @@ pub struct PaletteContext {
     pub has_room: bool,
     /// The user closed the chat: what is about the open chat is not on offer.
     pub chat_closed: bool,
+    /// The picture viewer is open on something that can be saved: saving and opening
+    /// in another program act on it, with no message selected and no chat open too.
+    pub viewer_saves: bool,
     pub has_messages: bool,
     /// Whether "edit your last message" has something to edit right now.
     pub can_edit_last: bool,
@@ -514,6 +517,7 @@ impl std::fmt::Debug for PaletteContext {
             .field("thread_open", &self.thread_open)
             .field("has_room", &self.has_room)
             .field("chat_closed", &self.chat_closed)
+            .field("viewer_saves", &self.viewer_saves)
             .field("has_messages", &self.has_messages)
             .field("can_edit_last", &self.can_edit_last)
             .field("open_unread", &self.open_unread)
@@ -1499,8 +1503,10 @@ fn include_keymap_action(action: Action) -> ActionInclusion {
 fn action_enabled(action: Action, ctx: &PaletteContext) -> bool {
     let sel = ctx.selection;
     let in_pending = ctx.in_invite || ctx.in_knock;
-    // With no chat open, nothing about the open chat would be performed.
-    if ctx.chat_closed && action.needs_open_chat() {
+    // With no chat open, nothing about the open chat would be performed; the
+    // viewer's picture is not about it.
+    let viewer = matches!(action, Action::Save | Action::OpenExternal) && ctx.viewer_saves;
+    if ctx.chat_closed && action.needs_open_chat() && !viewer {
         return false;
     }
     match action {
@@ -1532,7 +1538,7 @@ fn action_enabled(action: Action, ctx: &PaletteContext) -> bool {
         }
         Action::Copy => sel.can_copy,
         Action::CopyCode => sel.can_copy_code,
-        Action::Save | Action::OpenExternal => sel.can_save,
+        Action::Save | Action::OpenExternal => sel.can_save || ctx.viewer_saves,
         Action::PlayAudio => ctx.audio.can_play || ctx.audio.active,
         Action::PauseAudio => ctx.audio.can_pause,
         Action::Transcribe => ctx.notes.transcribe.possible(),
@@ -2660,6 +2666,7 @@ mod tests {
             thread_open: false,
             has_room: true,
             chat_closed: false,
+            viewer_saves: false,
             has_messages: true,
             can_edit_last: true,
             open_unread: Some(false),
@@ -2917,6 +2924,27 @@ mod tests {
             ctx.chat_closed = chat_closed;
             let (count, ..) = line_break(ctx);
             assert_eq!(count, 0, "{focus:?} room={has_room} closed={chat_closed}");
+        }
+    }
+
+    /// The picture viewer's picture (one of the gallery's, say) is saved and opened
+    /// elsewhere with no message selected and no chat open; the rest about the chat
+    /// stays off.
+    #[test]
+    fn the_viewers_picture_is_saved_with_no_chat_open() {
+        let mut ctx = sample_context();
+        ctx.chat_closed = true;
+        ctx.selection = MessageCaps::default();
+        for viewer_saves in [false, true] {
+            ctx.viewer_saves = viewer_saves;
+            for action in [Action::Save, Action::OpenExternal] {
+                assert_eq!(
+                    action_enabled(action, &ctx),
+                    viewer_saves,
+                    "{action:?} viewer={viewer_saves}"
+                );
+            }
+            assert!(!action_enabled(Action::Reply, &ctx));
         }
     }
 

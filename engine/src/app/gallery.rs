@@ -9,7 +9,7 @@
 //! closes.
 
 use super::App;
-use crate::gallery::{GalleryPopup, GalleryView, Item, Kind, Pause, Walk};
+use crate::gallery::{GalleryPopup, GalleryView, Item, Kind, Pause, ViewerChange, Walk};
 use crate::input::{KeyCode, KeyModifiers};
 use crate::matrix::{CollectCmd, GalleryEnd, MatrixCmd, WalkMemory};
 use crate::modal::Modal;
@@ -17,6 +17,9 @@ use crate::time::Zone;
 
 /// The key that opens an entry, named when a large download asks to be confirmed.
 const ENTER: &str = "Enter";
+
+/// Enter on a video in the browser's list without pictures: the list saves with `s`.
+const VIDEO_LATER: &str = "Playing videos comes in a later version; s saves it";
 
 impl App {
     /// Opens the gallery of the room the room-level commands act on now (in the room
@@ -116,15 +119,53 @@ impl App {
             }
             return;
         };
-        list.take(found, gone);
-        // The entry in the viewer was deleted: the viewer has nothing to show.
-        let lost = self
+        let change = list.take(found, gone);
+        // What the viewer shows changed: it shows it anew, or the nearest picture or
+        // video if it is none any more; with none left, the list comes back.
+        let Some(change) = change.filter(|_| self.images.viewer_open()) else {
+            return;
+        };
+        let Some(list) = &mut self.gallery_behind else {
+            return;
+        };
+        let shown = list.viewed().cloned();
+        if let Some(at) = shown
+            .as_ref()
+            .and_then(|item| list.found.position(&item.id))
+        {
+            list.selected = at;
+            list.reveal = true;
+        }
+        match shown {
+            Some(item) => self.view_gallery_item(&item),
+            None => self.close_viewer(),
+        }
+        match change {
+            ViewerChange::Changed => {}
+            ViewerChange::Lost { deleted: true } => {
+                self.show_toast("That message was deleted or changed");
+            }
+            ViewerChange::Lost { deleted: false } => {
+                self.show_toast("That message is a file now");
+            }
+        }
+    }
+
+    /// A walk whose gallery went without Esc (another window took its place, or the
+    /// viewer it waited behind gave way to another picture) ends here, at the next
+    /// tick, rather than when its next page finds no gallery.
+    pub(super) fn end_lost_gallery_walk(&mut self) {
+        let Some(request) = self.collect.gallery else {
+            return;
+        };
+        let shown = matches!(&self.modal, Some(Modal::Gallery(list)) if list.walk.runs(request));
+        let behind = self
             .gallery_behind
             .as_ref()
-            .is_some_and(|list| list.viewing.is_none());
-        if lost && self.images.viewer_open() {
-            self.close_viewer();
-            self.show_toast("That message was deleted");
+            .is_some_and(|list| list.walk.runs(request));
+        if !shown && !behind {
+            self.collect.gallery = None;
+            self.send_matrix(MatrixCmd::Collect(CollectCmd::Cancel));
         }
     }
 
@@ -238,11 +279,18 @@ impl App {
             // No pictures in here: the system's viewer or player has it instead.
             Kind::Picture if !self.images.enabled() => self.save_gallery_item(&item, true, ENTER),
             Kind::Video if !self.images.enabled() => {
+                if self.platform.is_browser() {
+                    return self.show_toast(VIDEO_LATER);
+                }
                 if let Some(file) = item.attachment() {
                     self.play_video(file, ENTER);
                 }
             }
             Kind::Picture | Kind::Video => {
+                // Nothing to show: the list stays.
+                if item.viewer_picture().is_none() {
+                    return;
+                }
                 if let Some(Modal::Gallery(list)) = self.modal.take() {
                     self.gallery_behind = Some(list);
                 }
@@ -370,7 +418,7 @@ mod tests {
     use super::*;
     use crate::action::{Action, Pane};
     use crate::collect::Cut;
-    use crate::gallery::testing::{with_file, with_picture, with_video};
+    use crate::gallery::testing::{picture, with_file, with_picture, with_video};
     use crate::images::{Graphics, ImageStore};
     use crate::input::{InputEvent, KeyEvent};
     use crate::manage::InfoRow;
@@ -775,6 +823,190 @@ mod tests {
         assert_eq!(asked(&mut commands), (vec![], 1));
         page(&mut app, 1, Vec::new(), &[]);
         assert_eq!(asked(&mut commands), (vec![], 0));
+    }
+
+    /// The first place on screen that `hit` covers, as last drawn.
+    fn hit_at(app: &App, hit: crate::ui::hit::HitId) -> Option<(u16, u16)> {
+        (0..24u16)
+            .flat_map(|y| (0..80u16).map(move |x| (x, y)))
+            .find(|&(x, y)| app.hits.at(x, y) == Some(hit))
+    }
+
+    fn click(app: &mut App, (column, row): (u16, u16)) {
+        app.on_event(InputEvent::Mouse(crate::input::MouseEvent {
+            kind: crate::input::MouseEventKind::Down(crate::input::MouseButton::Left),
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        }));
+    }
+
+    /// "Download original" saves the viewer's picture with no chat open too, as the
+    /// gallery is opened from the room list then; so does the palette.
+    #[test]
+    fn the_viewer_saves_with_no_chat_open() {
+        let (mut app, mut commands) = app_with(held());
+        app.close_chat();
+        assert!(app.chat_closed);
+        app.perform(Action::OpenGallery);
+        app.on_event(key(KeyCode::Enter));
+        assert_eq!(shown_key(&app), Some("mxc://example.org/$p2.png"));
+        screen(&mut app, 80);
+        let download = hit_at(&app, crate::ui::hit::HitId::Do(Action::Save)).expect("a button");
+        saved(&mut commands);
+        click(&mut app, download);
+        assert_eq!(
+            saved(&mut commands),
+            [("mxc://example.org/$p2.png".to_owned(), false)]
+        );
+        assert!(app.palette_context().viewer_saves);
+        // As if that download had ended.
+        app.saving.clear();
+        app.perform(Action::OpenExternal);
+        assert_eq!(
+            saved(&mut commands),
+            [("mxc://example.org/$p2.png".to_owned(), true)]
+        );
+        // Without the viewer, there is nothing for them to act on.
+        app.on_event(key(KeyCode::Esc));
+        assert!(!app.palette_context().viewer_saves);
+        app.perform(Action::Save);
+        assert_eq!(toast(&app), "No chat is open");
+        assert!(saved(&mut commands).is_empty());
+    }
+
+    /// An entry in the viewer that a page changes is shown anew; one that is a file
+    /// now, or went, gives way to the nearest picture or video, older first; with
+    /// none left the list comes back.
+    #[test]
+    fn the_viewer_follows_what_pages_do_to_its_entry() {
+        let (mut app, _commands) = app_with(held());
+        app.perform(Action::OpenGallery);
+        app.on_event(key(KeyCode::Enter));
+        assert_eq!(shown_key(&app), Some("mxc://example.org/$p2.png"));
+        // Found again as it is (the walk passes what the app holds): nothing changes.
+        page(
+            &mut app,
+            1,
+            entries(&[with_picture("$p2", NOON - HOUR)]),
+            &[],
+        );
+        assert_eq!(shown_key(&app), Some("mxc://example.org/$p2.png"));
+        assert_eq!(toast(&app), "");
+        // Edited into another picture.
+        let mut changed = with_picture("$p2", NOON - HOUR);
+        changed.image = Some(picture("$p2-new.png"));
+        page(&mut app, 1, entries(&[changed]), &[]);
+        assert_eq!(shown_key(&app), Some("mxc://example.org/$p2-new.png"));
+        assert_eq!(toast(&app), "");
+        // Edited into a file: the video, the next older one, shows.
+        let file = with_file("$p2", NOON - HOUR, MediaKind::File);
+        page(&mut app, 1, entries(&[file]), &[]);
+        assert_eq!(shown_key(&app), Some("mxc://example.org/$v-still.jpg"));
+        assert_eq!(toast(&app), "That message is a file now");
+        let view = app.gallery_view().unwrap();
+        assert_eq!((view.at, view.of, view.newer), (1, 2, false));
+        assert_eq!(app.gallery_behind.as_ref().unwrap().selected, 2);
+        // Deleted while shown.
+        page(&mut app, 1, Vec::new(), &["$v"]);
+        assert_eq!(shown_key(&app), Some("mxc://example.org/$p1.png"));
+        assert_eq!(toast(&app), "That message was deleted or changed");
+        assert_eq!(
+            app.gallery_view().map(|view| (view.at, view.of)),
+            Some((1, 1))
+        );
+        // The last picture goes: the list comes back.
+        page(&mut app, 1, Vec::new(), &["$p1"]);
+        assert!(!app.images.viewer_open());
+        assert_eq!(ids(list(&app)), ["$p2", "$f"]);
+        assert_eq!(list(&app).viewing, None);
+    }
+
+    /// The newest picture going gives way to the one after it, a newer one when
+    /// there is no older one.
+    #[test]
+    fn the_viewer_steps_to_a_newer_one_when_no_older_one_is_left() {
+        let (mut app, _commands) = app_with(held());
+        app.perform(Action::OpenGallery);
+        app.on_event(key(KeyCode::End));
+        app.on_event(key(KeyCode::Up));
+        app.on_event(key(KeyCode::Enter));
+        assert_eq!(shown_key(&app), Some("mxc://example.org/$p1.png"));
+        page(&mut app, 1, Vec::new(), &["$p1"]);
+        assert_eq!(shown_key(&app), Some("mxc://example.org/$v-still.jpg"));
+    }
+
+    /// A gallery that goes some other way than Esc (another window took its place)
+    /// ends its walk at the next tick; one waiting behind the viewer does not.
+    #[test]
+    fn a_gallery_that_went_ends_its_walk_at_the_next_tick() {
+        let (mut app, mut commands) = app_with(held());
+        app.perform(Action::OpenGallery);
+        app.on_event(key(KeyCode::Enter));
+        asked(&mut commands);
+        app.on_tick();
+        assert_eq!(asked(&mut commands), (vec![], 0), "behind the viewer");
+        app.on_event(key(KeyCode::Esc));
+        app.modal = None;
+        app.on_tick();
+        assert_eq!(asked(&mut commands), (vec![], 1));
+        app.on_tick();
+        page(&mut app, 1, Vec::new(), &[]);
+        assert_eq!(asked(&mut commands), (vec![], 0), "once");
+    }
+
+    /// What a walk of the session before brings, after a logout, is dropped.
+    #[test]
+    fn a_walk_of_the_session_before_is_dropped() {
+        let (mut app, mut commands) = app_with(held());
+        app.perform(Action::OpenGallery);
+        asked(&mut commands);
+        app.reset_session();
+        assert!(app.collect.gallery.is_none());
+        page(&mut app, 1, entries(&[with_picture("$late", NOON)]), &[]);
+        done(&mut app, 1, Some(Cut::Limit), Some("t9"));
+        assert!(app.modal.is_none());
+        assert!(app.gallery_behind.is_none());
+        assert_eq!(asked(&mut commands), (vec![], 0));
+    }
+
+    /// In the browser without pictures, Enter on a video says what the list can do.
+    #[test]
+    fn a_video_in_the_browsers_list_without_pictures_points_to_saving() {
+        let (mut app, mut commands) = app_with(held());
+        app.set_platform(crate::platform::Platform::Browser);
+        app.images = ImageStore::new(Graphics::off());
+        app.perform(Action::OpenGallery);
+        app.on_event(key(KeyCode::Down));
+        app.on_event(key(KeyCode::Down));
+        app.on_event(key(KeyCode::Enter));
+        assert_eq!(
+            toast(&app),
+            "Playing videos comes in a later version; s saves it"
+        );
+        assert!(saved(&mut commands).is_empty());
+    }
+
+    /// On a phone, a notice in the viewer gets room beside the hint, and where the
+    /// buttons do not both fit, Download stays.
+    #[test]
+    fn the_viewer_on_a_phone_says_its_notice_and_keeps_download() {
+        let (mut app, _commands) = app_with(held());
+        app.set_platform(crate::platform::Platform::Browser);
+        app.perform(Action::OpenGallery);
+        app.on_event(key(KeyCode::Down));
+        app.on_event(key(KeyCode::Down));
+        app.on_event(key(KeyCode::Enter));
+        app.on_event(key(KeyCode::Enter));
+        let shown = screen(&mut app, 41);
+        assert!(shown.contains("Playing videos comes"), "{shown}");
+        app.toast = None;
+        // Play and Download side by side take 20 columns; 19 are inside the frame.
+        let mut terminal = Terminal::new(TestBackend::new(21, 24)).unwrap();
+        terminal.draw(|frame| ui::draw(frame, &mut app)).unwrap();
+        let narrow = format!("{}", terminal.backend());
+        assert!(narrow.contains("Download"), "{narrow}");
+        assert!(!narrow.contains("Play"), "{narrow}");
     }
 
     #[test]
