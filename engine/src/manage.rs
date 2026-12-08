@@ -336,12 +336,22 @@ pub fn parse_alias_local(input: &str) -> Result<String, String> {
 pub const DIR_FALLBACK: &str = "matrix.org";
 
 /// What an address in Browse's search field names.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum BrowseTarget {
     /// A room: its address or id, and the servers to ask about it.
     Room { target: String, via: Vec<String> },
     /// A person: their profile, where a chat with them starts.
     Person(String),
+}
+
+/// Hand-written, as for [`Address`]: the room or person stays out of logs.
+impl std::fmt::Debug for BrowseTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Room { via, .. } => write!(f, "BrowseTarget::Room(via {} servers)", via.len()),
+            Self::Person(_) => f.write_str("BrowseTarget::Person"),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2969,13 +2979,22 @@ mod tests {
     #[test]
     fn debug_output_of_addresses_and_questions() {
         let text = format!(
-            "{:?} {:?} {:?} {:?}",
+            "{:?} {:?} {:?} {:?} {:?} {:?}",
             parse_address("#secret:example.org").unwrap(),
             parse_address("@bob:example.org").unwrap(),
             Confirm::Remove("@bob:example.org".into()),
             Confirm::NewChat("@bob:example.org".into()),
+            BrowseTarget::Room {
+                target: "#secret:example.org".into(),
+                via: vec!["hidden.example".into()],
+            },
+            BrowseTarget::Person("@bob:example.org".into()),
         );
-        assert!(!text.contains("secret") && !text.contains("bob"), "{text}");
+        assert!(
+            !text.contains("secret") && !text.contains("bob") && !text.contains("hidden"),
+            "{text}"
+        );
+        assert!(text.contains("BrowseTarget::Room(via 1 servers)"), "{text}");
         assert_eq!(
             confirm_keys("Enter again, Esc to stay · and more"),
             "Enter again, Esc to stay"
