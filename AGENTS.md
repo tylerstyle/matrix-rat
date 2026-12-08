@@ -23,6 +23,7 @@ cargo deny --all-features --workspace check  # every crate as a root, the browse
 # Server-backed ignored tests — run against BOTH Continuwuity and Tuwunel before each release:
 #   scripts/dev-homeserver.sh              # Continuwuity (default; data in target/dev-homeserver)
 #   scripts/dev-homeserver.sh tuwunel      # Tuwunel (data in target/dev-homeserver-tuwunel)
+#   scripts/dev-homeserver.sh tuwunel-2.1  # Tuwunel 2.1 from nixos-26.11 (data in target/dev-homeserver-tuwunel-2.1)
 # Clean stale test devices/rooms between runs with `scripts/dev-homeserver-clean.sh`, then run:
 MATRIX_RAT_TEST_USER=alice MATRIX_RAT_TEST_PASSWORD=alicepass \
   cargo test matrix:: -- --ignored --test-threads=1 --skip measure_
