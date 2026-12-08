@@ -1857,7 +1857,7 @@ mod tests {
             global_search_modal,
             with_keybinds,
             Some(Modal::New(Box::new(NewPopup::new(Stage::Choose)))),
-            Some(Modal::New(Box::new(NewPopup::new(Stage::Join)))),
+            Some(Modal::New(Box::new(NewPopup::new(Stage::Browse)))),
             Some(Modal::New(Box::new(create))),
             Some(Modal::RoomInfo(info)),
             menu_modal(false),
@@ -4441,8 +4441,9 @@ mod tests {
             let modal_body: String = v.lines().take(18).collect::<Vec<_>>().join("\n");
             assert!(
                 !modal_body.contains('…')
-                    && modal_body.contains("matrix.to link")
-                    && modal_body.contains("another server"),
+                    && modal_body.contains("an address or a link")
+                    && modal_body.contains("to tidy ")
+                    && modal_body.contains("     up "),
                 "NewPopup chooser summaries must wrap rather than cut at 36 cols:\n{v}"
             );
         }
@@ -4565,11 +4566,11 @@ mod tests {
         }
 
         // Item 3: NewPopup chooser at 36x12 never hides the selected choice:
-        // - on a 36x12 screen without key bar (inner height 9), all 5 choices stay visible
+        // - on a 36x12 screen without key bar (inner height 9), all 4 choices stay visible
         //   plus the selected choice's summary wraps;
         // - on a 36x12 phone screen with key bar + composer (inner height 4), scrolling
-        //   keeps the selected choice visible for every selection 0..5;
-        // - at 36x18 on phone (inner height 11 = 2*5 + 1), unselected summaries compact to
+        //   keeps the selected choice visible for every selection 0..4;
+        // - on a phone with an inner height of 2*4 + 1, unselected summaries compact to
         //   1 line with `…` while the selected choice wraps.
         for selected in 0..Stage::CHOICES.len() {
             let mut app = App::demo();
@@ -4603,21 +4604,31 @@ mod tests {
             );
         }
         {
-            let mut app = make_phone();
-            let mut popup = NewPopup::new(Stage::Choose);
-            popup.choice = 4;
-            app.modal = Some(Modal::New(Box::new(popup)));
-            let v = render(&mut app, 36, 19);
+            // Some phone height between too short and roomy enough for every summary in
+            // full: there the selected choice wraps its summary while the others compact.
+            let wraps_and_compacts = |height: u16| {
+                let mut app = make_phone();
+                let mut popup = NewPopup::new(Stage::Choose);
+                popup.choice = 3;
+                app.modal = Some(Modal::New(Box::new(popup)));
+                let v = render(&mut app, 36, height);
+                let ok = v.contains("› 4 Create a space")
+                    && v.contains("A place that gathers")
+                    // Wrapped in full: its last word on a line of its own.
+                    && v.contains("to tidy ")
+                    && v.contains("     up ")
+                    && v.contains("1 Join a room")
+                    && v.lines()
+                        .any(|line| line.contains("Search by name") && line.contains('…'));
+                (ok, v)
+            };
             assert!(
-                v.contains("› 5 Browse public rooms")
-                    && v.contains("Discover rooms on this or")
-                    && v.contains("another server"),
-                "selected choice may wrap its summary when extra rows exist at 36x19:\n{v}"
-            );
-            let modal_body: String = v.lines().take(13).collect::<Vec<_>>().join("\n");
-            assert!(
-                modal_body.contains("1 Join a room") && modal_body.contains('…'),
-                "unselected summaries compact to one line with ellipsis at 36x19:\n{v}"
+                (14..=30).any(|height| wraps_and_compacts(height).0),
+                "no phone height where the selected summary wraps and the others compact:\n{}",
+                (18..=25)
+                    .map(|height| format!("{height}:\n{}", wraps_and_compacts(height).1))
+                    .collect::<Vec<_>>()
+                    .join("\n")
             );
         }
     }

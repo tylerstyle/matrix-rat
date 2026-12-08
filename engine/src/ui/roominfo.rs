@@ -13,8 +13,9 @@ use super::modal::{button, centered, field, popup, row};
 use crate::action::Action;
 use crate::app::App;
 use crate::manage::{
-    BanPrompt, Click, Confirm, InfoPopup, InfoRow, NewPopup, PermAction, RoleChooser, RoomSetting,
-    SettingSubview, Stage, address_entries, confirm_keys, notify_label, validate_permissions_draft,
+    BanPrompt, BrowseTarget, Click, Confirm, InfoPopup, InfoRow, NewPopup, PermAction, RoleChooser,
+    RoomSetting, SettingSubview, Stage, address_entries, confirm_keys, notify_label,
+    validate_permissions_draft,
 };
 use crate::matrix::{
     PreviewMembership, RoomHistory, RoomJoinRule, RoomKnockRequest, RoomMember, RoomRetention,
@@ -71,7 +72,7 @@ pub fn draw_new(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopu
         Stage::Create | Stage::CreateSpace => create(frame, app, area, form),
         Stage::Browse => browse(frame, app, area, form),
         Stage::Preview => preview(frame, app, area, form),
-        Stage::Join | Stage::Direct | Stage::Invite => one_field(frame, app, area, form),
+        Stage::Direct | Stage::Invite => one_field(frame, app, area, form),
     }
 }
 
@@ -323,12 +324,6 @@ fn one_field(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) 
         0
     };
     let (hint, label, action) = match form.stage {
-        Stage::Join => (
-            "An address like #room:server or !id:server, or a matrix.to link pasted as it is."
-                .to_owned(),
-            "Address",
-            " Join ",
-        ),
         Stage::Invite => (
             format!(
                 "Who to invite to {}? Search by name or enter @name:server.",
@@ -403,7 +398,6 @@ fn one_field(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) 
     let input = row(inner, input_y);
     app.hits.add(input, hit(Click::Slot(0)));
     let value = match form.stage {
-        Stage::Join => &mut form.address,
         Stage::Direct
         | Stage::Invite
         | Stage::Choose
@@ -514,35 +508,63 @@ fn browse(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) {
     let status_rect = row(inner, 2);
     let address = form.dir_address();
     let own_server = form.dir_server.as_str().trim().is_empty();
-    let (status, status_role) = if address.is_some() {
-        (
-            "A room's address: Enter shows the room.".to_owned(),
-            Role::Text,
-        )
-    } else if form.dir_searching {
-        ("Searching public rooms…".to_owned(), Role::Muted)
-    } else if let Some(err) = &form.dir_error {
-        (sanitize_line(err), Role::Error)
-    } else if form.dir_results.is_empty() && form.dir_query.as_str().trim().is_empty() {
-        let which = if own_server { "This" } else { "That" };
-        (
-            format!("{which} server lists no public rooms."),
-            Role::Muted,
-        )
-    } else if form.dir_results.is_empty() {
-        ("No matching public rooms found.".to_owned(), Role::Muted)
-    } else {
-        let plus = if form.dir_has_more { "+" } else { "" };
-        let more = if form.dir_loading_more {
-            " · loading more…"
+    let no_words = form.dir_query.as_str().trim().is_empty();
+    // The server whose list is shown when ours had nothing (matrix.org).
+    let fallback = form.dir_fallback.as_deref().map(sanitize_line);
+    let (status, status_role) =
+        if let Some(err) = form.dir_error.as_deref().filter(|_| address.is_some()) {
+            (sanitize_line(err), Role::Error)
+        } else if let Some(address) = &address {
+            let status = match address {
+                BrowseTarget::Room { .. } => "A room's address: Enter shows the room.",
+                BrowseTarget::Person(_) => "A person's address: Enter shows their profile.",
+            };
+            (status.to_owned(), Role::Text)
+        } else if let (true, Some(fallback)) = (form.dir_searching, &fallback) {
+            (
+                format!("Nothing on this server; searching {fallback}…"),
+                Role::Muted,
+            )
+        } else if form.dir_searching {
+            ("Searching public rooms…".to_owned(), Role::Muted)
+        } else if let Some(err) = &form.dir_error {
+            (sanitize_line(err), Role::Error)
+        } else if let (true, Some(fallback)) = (form.dir_results.is_empty(), &fallback) {
+            let matching = if no_words { "" } else { "matching " };
+            (
+                format!("No {matching}public rooms here or on {fallback}."),
+                Role::Muted,
+            )
+        } else if form.dir_results.is_empty() && no_words {
+            let which = if own_server { "This" } else { "That" };
+            (
+                format!("{which} server lists no public rooms."),
+                Role::Muted,
+            )
+        } else if form.dir_results.is_empty() {
+            ("No matching public rooms found.".to_owned(), Role::Muted)
         } else {
-            ""
+            let plus = if form.dir_has_more { "+" } else { "" };
+            let more = if form.dir_loading_more {
+                " · loading more…"
+            } else {
+                ""
+            };
+            let found = format!("{}{plus} public rooms", form.dir_results.len());
+            let found = match &fallback {
+                Some(fallback) => format!("{found} on {fallback} (none on this server)"),
+                None => found,
+            };
+            let status = format!("{found}{more}");
+            // What else Search takes, while there is room for it on the line.
+            let tip = " · Search also takes an address or a link";
+            let status = if no_words && width(&status) + width(tip) <= status_rect.width as usize {
+                format!("{status}{tip}")
+            } else {
+                status
+            };
+            (status, Role::Muted)
         };
-        (
-            format!("{}{} public rooms{more}", form.dir_results.len(), plus),
-            Role::Muted,
-        )
-    };
     frame.render_widget(
         Line::from(Span::styled(
             truncate(&status, status_rect.width as usize),
@@ -552,19 +574,34 @@ fn browse(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) {
     );
 
     let list_top = 3u16;
-    if let Some((target, _)) = &address {
-        address_row(frame, app, inner, list_top, target, busy);
-    } else if form.dir_results.is_empty()
+    if let Some(address) = &address {
+        // Only the room (or person) named; the list is not drawn under it.
+        let (target, hint) = match address {
+            BrowseTarget::Room { target, .. } => (target, "Enter or a click shows this room"),
+            BrowseTarget::Person(user_id) => (user_id, "Enter or a click shows their profile"),
+        };
+        address_row(frame, app, inner, list_top, target, hint, busy);
+        if let Some(cursor) = search_cursor.or(server_cursor) {
+            frame.set_cursor_position(cursor);
+        }
+        return;
+    }
+    if form.dir_results.is_empty()
         && !form.dir_searching
         && form.dir_error.is_none()
         && inner.height > list_top + 1
     {
         // Where else to look: the user may not know that each server has its own list.
-        let elsewhere = if own_server {
-            "Each server lists its own public rooms. To look at another one, type its name \
-             under Server (Tab), for example matrix.org. "
-        } else {
-            ""
+        let elsewhere = match (own_server, &fallback) {
+            (true, None) => {
+                "Each server lists its own public rooms. To look at another one, type its \
+                 name under Server (Tab), for example matrix.org. "
+            }
+            (true, Some(_)) => {
+                "Each server lists its own public rooms. To look at another one, type its \
+                 name under Server (Tab). "
+            }
+            (false, _) => "",
         };
         let text = format!(
             "{elsewhere}To open a room that is not listed, paste its address, like \
@@ -715,10 +752,18 @@ fn browse(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) {
     }
 }
 
-/// Browse's one row when its search field holds a room's address: the room, to be shown
-/// with Enter or a click.
-fn address_row(frame: &mut Frame, app: &mut App, inner: Rect, top: u16, target: &str, busy: bool) {
-    if top + 1 >= inner.height {
+/// Browse's one row when its search field holds an address: the room or person, to be
+/// shown with Enter or a click. On a short screen the second line (the `hint`) goes first.
+fn address_row(
+    frame: &mut Frame,
+    app: &mut App,
+    inner: Rect,
+    top: u16,
+    target: &str,
+    hint: &str,
+    busy: bool,
+) {
+    if top >= inner.height {
         return;
     }
     let theme = &app.theme;
@@ -732,19 +777,21 @@ fn address_row(frame: &mut Frame, app: &mut App, inner: Rect, top: u16, target: 
         Span::styled(title, theme.style(Role::TitleFocused)),
     ]);
     frame.render_widget(line, r1);
-    let hint = truncate(
-        "Enter or a click shows this room",
-        (r2.width as usize).saturating_sub(5),
-    );
+    if !busy {
+        app.hits.add(r1, hit(Click::BrowseAddress));
+    }
+    if top + 1 >= inner.height {
+        return;
+    }
+    let hint = truncate(hint, (r2.width as usize).saturating_sub(5));
     frame.render_widget(
         Line::from(Span::styled(
             format!("     {hint}"),
-            theme.style(Role::Muted),
+            app.theme.style(Role::Muted),
         )),
         r2,
     );
     if !busy {
-        app.hits.add(r1, hit(Click::BrowseAddress));
         app.hits.add(r2, hit(Click::BrowseAddress));
     }
 }

@@ -2505,7 +2505,7 @@ mod tests {
 
         let mut new = crate::manage::NewPopup::new(crate::manage::Stage::Invite);
         new.user = typed("@alice:secret.example.org");
-        new.address = typed("#secret:example.org");
+        new.dir_query = typed("#secret:example.org");
         new.room = Some(("!secret-room:example.org".into(), "Secret Room".into()));
         new.error = Some("secret.example.org refused".into());
 

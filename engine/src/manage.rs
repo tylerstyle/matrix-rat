@@ -331,16 +331,29 @@ pub fn parse_alias_local(input: &str) -> Result<String, String> {
 
 // ----- "New chat or room" ------------------------------------------------------------
 
+/// The server whose public rooms Browse shows when the own server lists none for the
+/// search: the biggest list there is.
+pub const DIR_FALLBACK: &str = "matrix.org";
+
+/// What an address in Browse's search field names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BrowseTarget {
+    /// A room: its address or id, and the servers to ask about it.
+    Room { target: String, via: Vec<String> },
+    /// A person: their profile, where a chat with them starts.
+    Person(String),
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stage {
     /// Pick one of the ways below.
     Choose,
-    Join,
     Direct,
     Create,
     /// A space: a room that gathers other rooms.
     CreateSpace,
-    /// Search the public room directory.
+    /// Join a room: search the public room directory, or name a room (or a person) by
+    /// its address or a link.
     Browse,
     /// Inspect an unjoined room's summary before joining or asking to join.
     Preview,
@@ -349,22 +362,20 @@ pub enum Stage {
 }
 
 impl Stage {
-    pub const CHOICES: [Stage; 5] = [
-        Stage::Join,
+    pub const CHOICES: [Stage; 4] = [
+        Stage::Browse,
         Stage::Direct,
         Stage::Create,
         Stage::CreateSpace,
-        Stage::Browse,
     ];
 
     pub fn title(self) -> &'static str {
         match self {
             Stage::Choose => "New chat or room",
-            Stage::Join => "Join a room",
             Stage::Direct => "Start a direct chat",
             Stage::Create => "Create a room",
             Stage::CreateSpace => "Create a space",
-            Stage::Browse => "Browse public rooms",
+            Stage::Browse => "Join a room",
             Stage::Preview => "Room preview",
             Stage::Invite => "Invite to this room",
         }
@@ -373,11 +384,10 @@ impl Stage {
     /// What the chooser says under the title.
     pub fn summary(self) -> &'static str {
         match self {
-            Stage::Join => "By its address or a matrix.to link",
             Stage::Direct => "With one person, by user ID",
             Stage::Create => "Private or public, with a name of your choice",
             Stage::CreateSpace => "A place that gathers rooms, to share or to tidy up",
-            Stage::Browse => "Discover rooms on this or another server",
+            Stage::Browse => "Search by name, or paste an address or a link",
             Stage::Choose | Stage::Preview | Stage::Invite => "",
         }
     }
@@ -495,7 +505,6 @@ pub struct NewPopup {
     pub choice: usize,
     /// Opened at a form directly: Esc closes instead of going back to the chooser.
     pub single: bool,
-    pub address: LineEdit,
     pub user: LineEdit,
     pub name: LineEdit,
     pub topic: LineEdit,
@@ -547,6 +556,9 @@ pub struct NewPopup {
     pub dir_search_gen: Option<u64>,
     /// Directory lookup error shown cleanly instead of hanging.
     pub dir_error: Option<String>,
+    /// The server whose list is shown because the own server's had nothing for the
+    /// search ([`DIR_FALLBACK`]); `None` while the list is the one asked for.
+    pub dir_fallback: Option<String>,
     /// Room ID or alias for the room preview screen.
     pub preview_target: String,
     /// Homeservers passed via `via=` for previewing/joining/knocking.
@@ -589,7 +601,6 @@ impl NewPopup {
             stage,
             choice: 0,
             single: stage != Stage::Choose,
-            address: LineEdit::new().with_max_bytes(FIELD_MAX),
             user: LineEdit::new().with_max_bytes(FIELD_MAX),
             name: LineEdit::new().with_max_bytes(NAME_MAX),
             topic: LineEdit::new().with_max_bytes(FIELD_MAX),
@@ -619,6 +630,7 @@ impl NewPopup {
             dir_loading_more: false,
             dir_search_gen: None,
             dir_error: None,
+            dir_fallback: None,
             preview_target: String::new(),
             preview_via: Vec::new(),
             preview_loading: false,
@@ -635,7 +647,7 @@ impl NewPopup {
             Stage::Create | Stage::CreateSpace => Self::BUTTON + 1,
             Stage::Browse => 2,
             Stage::Preview => usize::from(self.preview_has_reason()) + self.preview_buttons().len(),
-            Stage::Join | Stage::Direct | Stage::Invite => 1,
+            Stage::Direct | Stage::Invite => 1,
         }
     }
 
@@ -646,7 +658,6 @@ impl NewPopup {
 
     pub fn field_at_mut(&mut self, slot: usize) -> Option<&mut LineEdit> {
         match (self.stage, slot) {
-            (Stage::Join, 0) => Some(&mut self.address),
             (Stage::Direct | Stage::Invite, 0) => Some(&mut self.user),
             (Stage::Browse, Self::DIR_SEARCH) => Some(&mut self.dir_query),
             (Stage::Browse, Self::DIR_SERVER) => Some(&mut self.dir_server),
@@ -663,7 +674,6 @@ impl NewPopup {
     /// [`Self::field_at_mut`], to read.
     pub fn field_at(&self, slot: usize) -> Option<&LineEdit> {
         match (self.stage, slot) {
-            (Stage::Join, 0) => Some(&self.address),
             (Stage::Direct | Stage::Invite, 0) => Some(&self.user),
             (Stage::Browse, Self::DIR_SEARCH) => Some(&self.dir_query),
             (Stage::Browse, Self::DIR_SERVER) => Some(&self.dir_server),
@@ -739,17 +749,31 @@ impl NewPopup {
         };
     }
 
-    /// The search field holds a room's address or a link to a room (or to a message in
-    /// one): the room and the servers to ask. A directory search for it finds the room only
-    /// if that server happens to list it, so Browse offers the room itself instead.
-    pub fn dir_address(&self) -> Option<(String, Vec<String>)> {
-        match parse_address(self.dir_query.as_str()).ok()? {
+    /// The search field holds an address or a link instead of words to search for: a
+    /// room's (or a message's, for its room) or a person's. A directory search for it finds
+    /// the room only if that server happens to list it, so Browse offers it itself instead.
+    pub fn dir_address(&self) -> Option<BrowseTarget> {
+        Some(match parse_address(self.dir_query.as_str()).ok()? {
             Address::Room { target, via }
             | Address::Event {
                 room: target, via, ..
-            } => Some((target, via)),
-            Address::User(_) => None,
-        }
+            } => BrowseTarget::Room { target, via },
+            Address::User(user_id) => BrowseTarget::Person(user_id),
+        })
+    }
+
+    /// The words to ask [`DIR_FALLBACK`]'s list for, when the own server's list just came
+    /// back empty for them: only once per search, and not when that server is ours or
+    /// another server was asked for by name.
+    pub fn dir_fallback_query(&self) -> Option<String> {
+        let ours = self.dir_default_server.as_deref().unwrap_or_default();
+        (self.stage == Stage::Browse
+            && self.busy.is_none()
+            && self.dir_fallback.is_none()
+            && self.dir_results.is_empty()
+            && clean_input(self.dir_server.as_str()).trim().is_empty()
+            && !ours.eq_ignore_ascii_case(DIR_FALLBACK))
+        .then(|| clean_input(self.dir_query.as_str()).trim().to_owned())
     }
 
     pub fn clear_dir_search(&mut self) {
@@ -761,6 +785,7 @@ impl NewPopup {
         self.dir_loading_more = false;
         self.dir_search_gen = None;
         self.dir_error = None;
+        self.dir_fallback = None;
     }
 
     pub fn step_dir(&mut self, delta: isize) {
@@ -2280,10 +2305,10 @@ mod tests {
             form.dir_address()
         };
         let found = |target: &str, via: &[&str]| {
-            Some((
-                target.to_owned(),
-                via.iter().map(|&s| s.to_owned()).collect::<Vec<_>>(),
-            ))
+            Some(BrowseTarget::Room {
+                target: target.to_owned(),
+                via: via.iter().map(|&s| s.to_owned()).collect(),
+            })
         };
         assert_eq!(address("#rust:matrix.org"), found("#rust:matrix.org", &[]));
         assert_eq!(
@@ -2299,13 +2324,19 @@ mod tests {
             address("https://matrix.to/#/!abc:example.org/$event?via=example.org"),
             found("!abc:example.org", &["example.org"])
         );
+        // A person, by their ID or a link to them.
+        for person in ["@bob:example.org", "https://matrix.to/#/@bob:example.org"] {
+            assert_eq!(
+                address(person),
+                Some(BrowseTarget::Person("@bob:example.org".to_owned())),
+                "{person}"
+            );
+        }
         for words in [
             "",
             "rust",
             "#rust",
             "rust:matrix.org",
-            "@bob:example.org",
-            "https://matrix.to/#/@bob:example.org",
             "https://example.org",
         ] {
             assert_eq!(address(words), None, "{words}");
@@ -2825,10 +2856,11 @@ mod tests {
     fn form_state() {
         let mut form = NewPopup::new(Stage::Choose);
         assert!(!form.single && form.field_mut().is_none());
+        assert_eq!(Stage::CHOICES[form.choice], Stage::Browse);
         form.step(-1);
         assert_eq!(form.choice, Stage::CHOICES.len() - 1);
-        assert_eq!(Stage::CHOICES[form.choice], Stage::Browse);
-        form.step(-2);
+        assert_eq!(Stage::CHOICES[form.choice], Stage::CreateSpace);
+        form.step(-1);
         assert_eq!(form.choice, 2);
         form.go(Stage::CHOICES[form.choice]);
         assert_eq!(form.stage, Stage::Create);
@@ -2848,7 +2880,7 @@ mod tests {
         assert_eq!(form.focus, NewPopup::NAME);
         // Going elsewhere drops the complaint, not what was typed.
         form.error = Some("no".into());
-        form.go(Stage::Join);
+        form.go(Stage::Browse);
         assert!(form.error.is_none());
         form.go(Stage::Create);
         assert_eq!(form.name, "n");
