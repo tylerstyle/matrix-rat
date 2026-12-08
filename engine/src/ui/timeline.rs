@@ -812,7 +812,7 @@ fn message_rows(i: usize, message: &Message, before: Before, lay: &Lay, out: &mu
                 if 2 + name_w + 2 <= max_width {
                     spans.push(Span::raw(" "));
                     spans.push(Span::styled(MISMATCH_MARK, theme.style(Role::Error)));
-                } else if 2 + name_w + 1 <= max_width {
+                } else if 2 + name_w < max_width {
                     spans.push(Span::styled(MISMATCH_MARK, theme.style(Role::Error)));
                 }
             }
