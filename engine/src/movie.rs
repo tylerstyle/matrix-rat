@@ -41,13 +41,18 @@ pub struct Movie {
     /// The first video track's pictures are HDR: the `colr` box of its sample entry
     /// names the PQ or the HLG transfer function (an iPhone's "HDR video").
     pub hdr: bool,
-    /// The sample entry of the first audio track: `mp4a` (AAC), `lpcm`, ...
+    /// The sample entry of the first audio track: `mp4a` (AAC), `lpcm`, ...; `None`
+    /// when there is none (or its entry cannot be read).
     pub audio: Option<[u8; 4]>,
 }
 
 /// Video codecs an MP4 holds, so a QuickTime file with one of them is an MP4 in all but
 /// its brand. Others (ProRes, raw, ...) stay QuickTime: no MP4 player would play them.
 const MP4_CODECS: [&[u8; 4]; 6] = [b"avc1", b"avc3", b"hvc1", b"hev1", b"av01", b"mp4v"];
+/// Audio codecs an MP4 holds: AAC, (E-)AC-3, Opus, FLAC and MP3. QuickTime's PCM
+/// (`lpcm`, `sowt`, `twos`, `in24`, `fl32`, ...), as a camera or a Mac may write, is not
+/// among them: a browser and the stricter players refuse it in an MP4.
+const MP4_AUDIO: [&[u8; 4]; 6] = [b"mp4a", b"ac-3", b"ec-3", b"Opus", b"fLaC", b".mp3"];
 /// The sample entries of HEVC: parameter sets in the entry (`hvc1`, what an iPhone
 /// writes) or in the stream (`hev1`).
 #[cfg(any(not(target_family = "wasm"), test))]
@@ -118,17 +123,21 @@ impl Movie {
     /// The video is HEVC (H.265), as an iPhone set to "High Efficiency" records it.
     #[cfg(any(not(target_family = "wasm"), test))]
     pub fn hevc(&self) -> bool {
-        self.codec
-            .is_some_and(|codec| HEVC_CODECS.iter().any(|known| **known == codec))
+        self.codec.is_some_and(|codec| among(&HEVC_CODECS, codec))
     }
 
-    /// A QuickTime file whose video an MP4 holds: [`quicktime_to_mp4`] makes an MP4 of it.
+    /// A QuickTime file whose video, and sound if it has any, an MP4 holds:
+    /// [`quicktime_to_mp4`] makes an MP4 of it.
     pub fn mp4_in_all_but_brand(&self) -> bool {
         self.quicktime
-            && self
-                .codec
-                .is_some_and(|codec| MP4_CODECS.iter().any(|known| **known == codec))
+            && self.codec.is_some_and(|codec| among(&MP4_CODECS, codec))
+            && self.audio.is_none_or(|audio| among(&MP4_AUDIO, audio))
     }
+}
+
+/// Whether `codec` is one of `known`.
+fn among(known: &[&[u8; 4]], codec: [u8; 4]) -> bool {
+    known.iter().any(|known| **known == codec)
 }
 
 /// Rewrites the `ftyp` box of a QuickTime file as an MP4's, in place and at the same
@@ -204,23 +213,32 @@ fn descend<'a>(data: &'a [u8], path: &[&[u8; 4]]) -> Option<&'a [u8]> {
         .try_fold(data, |inside, kind| child(inside, kind))
 }
 
+/// The 32-bit number at `at` in `data`; `None` past its end (however far).
 fn u32_at(data: &[u8], at: usize) -> Option<u32> {
-    Some(u32::from_be_bytes(data.get(at..at + 4)?.try_into().ok()?))
+    let bytes = data.get(at..at.checked_add(4)?)?;
+    Some(u32::from_be_bytes(bytes.try_into().ok()?))
 }
 
+/// The 64-bit number at `at` in `data`; `None` past its end (however far).
 fn u64_at(data: &[u8], at: usize) -> Option<u64> {
-    Some(u64::from_be_bytes(data.get(at..at + 8)?.try_into().ok()?))
+    let bytes = data.get(at..at.checked_add(8)?)?;
+    Some(u64::from_be_bytes(bytes.try_into().ok()?))
 }
 
 /// The length an `mvhd` body gives: its duration in its time scale.
 fn movie_duration(mvhd: &[u8]) -> Option<Duration> {
-    let (scale, units) = match mvhd.first()? {
-        0 => (u32_at(mvhd, 12)?, u64::from(u32_at(mvhd, 16)?)),
-        1 => (u32_at(mvhd, 20)?, u64_at(mvhd, 24)?),
+    // All ones in the duration's width says "not known": 32 bits in version 0, 64 in
+    // version 1 (where 32 ones are a length like any other).
+    let (scale, units, unknown) = match mvhd.first()? {
+        0 => (
+            u32_at(mvhd, 12)?,
+            u64::from(u32_at(mvhd, 16)?),
+            u64::from(u32::MAX),
+        ),
+        1 => (u32_at(mvhd, 20)?, u64_at(mvhd, 24)?, u64::MAX),
         _ => return None,
     };
-    // All ones: "not known".
-    if scale == 0 || units == u64::MAX || units == u64::from(u32::MAX) {
+    if scale == 0 || units == unknown {
         return None;
     }
     let millis = u128::from(units) * 1000 / u128::from(scale);
@@ -255,22 +273,26 @@ fn media<'a>(trak: &'a [u8], handler: &[u8; 4]) -> Option<&'a [u8]> {
     (child(mdia, b"hdlr")?.get(8..12)? == handler).then_some(mdia)
 }
 
-/// The type of the first sample entry of an `mdia` body: after the version, the flags
-/// and the count, its size and then its type.
+/// The type of the first sample entry of an `mdia` body (its codec).
 fn sample_codec(mdia: &[u8]) -> Option<[u8; 4]> {
-    sample_descriptions(mdia)?.get(12..16)?.try_into().ok()
-}
-
-fn sample_descriptions(mdia: &[u8]) -> Option<&[u8]> {
-    descend(mdia, &[b"minf", b"stbl", b"stsd"])
+    first_sample(mdia).map(|(kind, _)| kind)
 }
 
 /// The body of the first sample entry of an `mdia` body.
 fn first_entry(mdia: &[u8]) -> Option<&[u8]> {
-    let stsd = sample_descriptions(mdia)?;
-    // After the version, the flags and the count.
-    let (_, header, size) = box_at(stsd, 8)?;
-    stsd.get(8 + header..8 + size)
+    first_sample(mdia).map(|(_, body)| body)
+}
+
+/// The first sample entry of an `mdia` body, as its type and its body. The count of
+/// entries (after the version and the flags) must say there is one, and the entry after
+/// it must be a whole box.
+fn first_sample(mdia: &[u8]) -> Option<([u8; 4], &[u8])> {
+    let stsd = descend(mdia, &[b"minf", b"stbl", b"stsd"])?;
+    if u32_at(stsd, 4)? == 0 {
+        return None;
+    }
+    let (kind, header, size) = box_at(stsd, 8)?;
+    Some((kind, stsd.get(8 + header..8 + size)?))
 }
 
 /// Whether a visual sample entry's `colr` box gives an HDR transfer function. Its
@@ -362,10 +384,14 @@ fn shown_size(tkhd: &[u8]) -> Option<(u32, u32)> {
     let size = matrix + 36;
     let width = u32_at(tkhd, size)? >> 16;
     let height = u32_at(tkhd, size + 4)? >> 16;
-    // a, b, c, d of the matrix: a and d both 0 is a quarter (or three-quarter) turn.
+    // a, b, c, d of the matrix (a row of three 32-bit numbers, then the next): a and d
+    // both 0 with b and c not is a quarter (or three-quarter) turn. All four 0, as a
+    // careless writer may leave them, is no turn.
     let a = u32_at(tkhd, matrix)?;
+    let b = u32_at(tkhd, matrix + 4)?;
+    let c = u32_at(tkhd, matrix + 12)?;
     let d = u32_at(tkhd, matrix + 16)?;
-    Some(if a == 0 && d == 0 {
+    Some(if a == 0 && d == 0 && b != 0 && c != 0 {
         (height, width)
     } else {
         (width, height)
@@ -398,15 +424,22 @@ pub(crate) mod tests {
         bx(b"mvhd", &full(0, &rest))
     }
 
+    /// 1 in the matrix's 16.16 fixed point.
+    const ONE: u32 = 0x0001_0000;
+
     /// The identity matrix, or a quarter turn.
     fn tkhd(width: u32, height: u32, turned: bool) -> Vec<u8> {
-        let mut rest = vec![0; 20 + 8 + 8];
-        let one = 0x0001_0000u32;
-        let (a, b, c, d) = if turned {
-            (0, one, one.wrapping_neg(), 0)
+        let matrix = if turned {
+            [0, ONE, ONE.wrapping_neg(), 0]
         } else {
-            (one, 0, 0, one)
+            [ONE, 0, 0, ONE]
         };
+        tkhd_with(width, height, matrix)
+    }
+
+    /// A track header with `a`, `b`, `c`, `d` of its matrix.
+    fn tkhd_with(width: u32, height: u32, [a, b, c, d]: [u32; 4]) -> Vec<u8> {
+        let mut rest = vec![0; 20 + 8 + 8];
         for value in [a, b, 0, c, d, 0, 0, 0, 0x4000_0000] {
             rest.extend_from_slice(&value.to_be_bytes());
         }
@@ -470,13 +503,21 @@ pub(crate) mod tests {
     }
 
     /// A file as an iPhone writes it: `ftyp`, `wide`, `mdat`, then `moov` with an audio
-    /// track before the video track, and `mdat` before `moov` (as the camera writes).
+    /// track (AAC) before the video track, and `mdat` before `moov` (as the camera
+    /// writes).
     pub(crate) fn iphone_mov(codec: &[u8; 4], turned: bool) -> Vec<u8> {
+        quicktime_mov(codec, Some(b"mp4a"), turned)
+    }
+
+    /// [`iphone_mov`] with this sound (none, or a track of this codec).
+    pub(crate) fn quicktime_mov(codec: &[u8; 4], sound: Option<&[u8; 4]>, turned: bool) -> Vec<u8> {
         let mut file = ftyp(b"qt  ", &[b"qt  "]);
         file.extend_from_slice(&bx(b"wide", &[]));
         file.extend_from_slice(&bx(b"mdat", &[0x5a; 64]));
         let mut moov = mvhd(600, 600 * 75 / 10);
-        moov.extend_from_slice(&trak(b"soun", b"mp4a", 0, 0, false));
+        if let Some(sound) = sound {
+            moov.extend_from_slice(&trak(b"soun", sound, 0, 0, false));
+        }
         moov.extend_from_slice(&trak(b"vide", codec, 1920, 1080, turned));
         file.extend_from_slice(&bx(b"moov", &moov));
         file
@@ -870,5 +911,112 @@ pub(crate) mod tests {
         unknown.extend_from_slice(&u32::MAX.to_be_bytes());
         assert_eq!(movie_duration(&full(0, &unknown)), None);
         assert_eq!(movie_duration(&full(2, &[0; 40])), None);
+    }
+
+    #[test]
+    fn in_version_1_only_64_ones_are_an_unknown_length() {
+        // The times are 64 bits wide, and so is the duration.
+        let mvhd = |scale: u32, units: u64| {
+            let mut rest = vec![0; 16];
+            rest.extend_from_slice(&scale.to_be_bytes());
+            rest.extend_from_slice(&units.to_be_bytes());
+            rest.extend_from_slice(&[0; 80]);
+            full(1, &rest)
+        };
+        assert_eq!(
+            movie_duration(&mvhd(1000, 2500)),
+            Some(Duration::from_millis(2500))
+        );
+        // 32 ones are a length (some 83 days at 600 a second).
+        assert_eq!(
+            movie_duration(&mvhd(600, u64::from(u32::MAX))),
+            Some(Duration::from_millis(7_158_278_825))
+        );
+        assert_eq!(movie_duration(&mvhd(600, u64::MAX)), None);
+        assert_eq!(movie_duration(&mvhd(0, 2500)), None);
+    }
+
+    #[test]
+    fn only_a_real_quarter_turn_swaps_the_size() {
+        let shown = |matrix| shown_size(child(&tkhd_with(1920, 1080, matrix), b"tkhd").unwrap());
+        let minus = ONE.wrapping_neg();
+        assert_eq!(shown([ONE, 0, 0, ONE]), Some((1920, 1080)));
+        assert_eq!(shown([0, ONE, minus, 0]), Some((1080, 1920)));
+        assert_eq!(shown([0, minus, ONE, 0]), Some((1080, 1920)));
+        // Upside down is no quarter turn.
+        assert_eq!(shown([minus, 0, 0, minus]), Some((1920, 1080)));
+        // A matrix left all zeros, or half of one, turns nothing.
+        assert_eq!(shown([0, 0, 0, 0]), Some((1920, 1080)));
+        assert_eq!(shown([0, ONE, 0, 0]), Some((1920, 1080)));
+        assert_eq!(shown([0, 0, minus, 0]), Some((1920, 1080)));
+    }
+
+    #[test]
+    fn a_sample_description_must_list_a_whole_entry() {
+        // An `mdia` body down to its `stsd`, whose body after the version and flags is
+        // `listed`.
+        let mdia = |listed: &[u8]| bx(b"minf", &bx(b"stbl", &bx(b"stsd", &full(0, listed))));
+        let mut whole = 1u32.to_be_bytes().to_vec();
+        whole.extend_from_slice(&entry(b"avc1", &[]));
+        assert_eq!(sample_codec(&mdia(&whole)), Some(*b"avc1"));
+        assert_eq!(
+            first_entry(&mdia(&whole)).map(<[u8]>::len),
+            Some(VISUAL_ENTRY)
+        );
+        // None counted, though an entry's bytes follow.
+        let mut none = whole.clone();
+        none[..4].copy_from_slice(&0u32.to_be_bytes());
+        // An entry cut short: it claims more than is there, or not even its header is.
+        let cut = &whole[..4 + 8 + 10];
+        let stub = &whole[..4 + 6];
+        for listed in [&none[..], cut, stub, &whole[..4]] {
+            assert_eq!(sample_codec(&mdia(listed)), None, "{listed:?}");
+            assert_eq!(first_entry(&mdia(listed)), None, "{listed:?}");
+        }
+        // As a file: no codec, so no MP4 made of it.
+        let mut file = ftyp(b"qt  ", &[b"qt  "]);
+        let mut moov = mvhd(600, 600);
+        let mut trak = tkhd(1920, 1080, false);
+        let mut hdlr = vec![0; 4];
+        hdlr.extend_from_slice(b"vide");
+        hdlr.extend_from_slice(&[0; 13]);
+        let mut inside = bx(b"hdlr", &full(0, &hdlr));
+        inside.extend_from_slice(&mdia(&none));
+        trak.extend_from_slice(&bx(b"mdia", &inside));
+        moov.extend_from_slice(&bx(b"trak", &trak));
+        file.extend_from_slice(&bx(b"moov", &moov));
+        let movie = Movie::read(&file).unwrap();
+        assert_eq!(movie.codec, None);
+        assert!(!movie.mp4_in_all_but_brand());
+    }
+
+    #[test]
+    fn quicktime_with_sound_an_mp4_does_not_hold_stays_quicktime() {
+        // A camera's or a Mac's PCM, in its many forms.
+        for sound in [
+            b"lpcm", b"sowt", b"twos", b"in24", b"in32", b"fl32", b"raw ",
+        ] {
+            let movie = Movie::read(&quicktime_mov(b"avc1", Some(sound), false)).unwrap();
+            assert_eq!(movie.audio, Some(*sound));
+            assert!(!movie.mp4_in_all_but_brand(), "{sound:?}");
+        }
+        // What an MP4 holds, or no sound at all.
+        let held = [b"mp4a", b"ac-3", b"ec-3", b"Opus", b"fLaC", b".mp3"];
+        for sound in held.map(Some).into_iter().chain([None]) {
+            let movie = Movie::read(&quicktime_mov(b"avc1", sound, false)).unwrap();
+            assert_eq!(movie.audio, sound.copied());
+            assert!(movie.mp4_in_all_but_brand(), "{sound:?}");
+        }
+    }
+
+    #[test]
+    fn numbers_past_the_end_are_none_however_far() {
+        let data = [7; 16];
+        assert_eq!(u32_at(&data, 12), Some(0x0707_0707));
+        assert_eq!(u64_at(&data, 8), Some(0x0707_0707_0707_0707));
+        for at in [13, 100, usize::MAX - 7, usize::MAX - 3, usize::MAX] {
+            assert_eq!(u32_at(&data, at), None, "{at}");
+            assert_eq!(u64_at(&data, at), None, "{at}");
+        }
     }
 }

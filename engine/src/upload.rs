@@ -366,11 +366,14 @@ fn movie_video(movie: Movie) -> Option<Video> {
     })
 }
 
-/// `name` with `.mp4` for its `.mov` (or `.qt`): the file is an MP4 now.
+/// `name` with `.mp4` for its `.mov` (or `.qt`): the file is an MP4 now. A name that is
+/// only the ending (`.mov`, a hidden file's) is no such name, and stays.
 fn mp4_name(name: String) -> String {
     match name.rsplit_once('.') {
         Some((stem, extension))
-            if extension.eq_ignore_ascii_case("mov") || extension.eq_ignore_ascii_case("qt") =>
+            if !stem.is_empty()
+                && (extension.eq_ignore_ascii_case("mov")
+                    || extension.eq_ignore_ascii_case("qt")) =>
         {
             format!("{stem}.mp4")
         }
@@ -426,7 +429,8 @@ fn validated_video(meta: &VideoMeta) -> Option<Video> {
 /// by whether it looks like text), and for a picture its size and a small version.
 /// A QuickTime video whose tracks an MP4 holds (an iPhone's .mov) goes as an MP4, its
 /// brand rewritten in place ([`crate::movie`]): the mautrix bridges refuse QuickTime.
-/// A video's size and length are the browser's (`video`), else read from the file.
+/// A video's size and length are the browser's (`video`), else read from the file; a
+/// length the browser could not tell is the file's too.
 fn prepared(
     mut name: String,
     mut bytes: Vec<u8>,
@@ -448,9 +452,17 @@ fn prepared(
         name = mp4_name(name);
     }
     let video = if is_video {
-        video
-            .and_then(validated_video)
-            .or_else(|| movie.and_then(movie_video))
+        match video.and_then(validated_video) {
+            Some(given) => Some(Video {
+                duration: given.duration.or_else(|| {
+                    movie
+                        .and_then(|movie| movie.duration)
+                        .and_then(crate::audio::bounded_duration)
+                }),
+                ..given
+            }),
+            None => movie.and_then(movie_video),
+        }
     } else {
         None
     };
@@ -602,6 +614,7 @@ const BY_EXTENSION: &[(&str, &str)] = &[
         "pptx",
         "application/vnd.openxmlformats-officedocument.presentationml.presentation",
     ),
+    ("qt", "video/quicktime"),
     ("rtf", "application/rtf"),
     ("svg", "image/svg+xml"),
     ("tar", "application/x-tar"),
@@ -1151,7 +1164,7 @@ pub(crate) mod tests {
     #[test]
     fn an_iphone_mov_goes_as_mp4_without_re_encoding() {
         use crate::files::VideoMeta;
-        use crate::movie::tests::iphone_mov;
+        use crate::movie::tests::{iphone_mov, quicktime_mov};
 
         // From the browser's picker (as from the Files app on an iPhone): the brand is
         // rewritten, the rest of the file is the same, and it is called .mp4.
@@ -1208,6 +1221,22 @@ pub(crate) mod tests {
         );
         assert_eq!(&prep.bytes[8..12], b"qt  ");
 
+        // So does H.264 with sound an MP4 does not hold (a camera's PCM): untouched.
+        let pcm = quicktime_mov(b"avc1", Some(b"sowt"), false);
+        let camera = Source::Bytes {
+            name: "camera.mov".to_owned(),
+            mime: "video/quicktime".to_owned(),
+            data: pcm.clone().into(),
+            video: None,
+        };
+        let prep = prepare_source(&camera, None).unwrap();
+        assert_eq!(
+            (prep.mime.as_str(), prep.name.as_str()),
+            ("video/quicktime", "camera.mov")
+        );
+        assert_eq!(prep.bytes, pcm);
+        assert!(prep.video.is_some());
+
         // Something called .mov that is no movie goes as it is.
         let fake = Source::Bytes {
             name: "notes.mov".to_owned(),
@@ -1229,10 +1258,85 @@ pub(crate) mod tests {
             ("IMG_1.MOV", "IMG_1.mp4"),
             ("a.b.mov", "a.b.mp4"),
             ("clip.qt", "clip.mp4"),
+            ("clip.QT", "clip.mp4"),
             ("clip.mp4", "clip.mp4"),
             ("movie", "movie"),
+            // Only the ending: a hidden file's name, kept.
+            (".mov", ".mov"),
+            (".QT", ".QT"),
         ] {
             assert_eq!(mp4_name(name.to_owned()), renamed);
         }
+    }
+
+    #[test]
+    fn a_qt_file_goes_as_a_mov_does() {
+        use crate::movie::tests::iphone_mov;
+
+        // Searched by halving: the table must stay in order.
+        assert!(BY_EXTENSION.is_sorted_by_key(|(extension, _)| *extension));
+        assert_eq!(mime_type("old.qt", b"", None), "video/quicktime");
+        assert_eq!(mime_type("OLD.QT", b"", None), "video/quicktime");
+        // From the terminal, by its path: an MP4 made of it, or QuickTime as it is.
+        let scratch = Scratch::new("upload-qt");
+        let h264 = scratch.file("clip.qt", &iphone_mov(b"avc1", false));
+        let prep = prepare_source(&Source::Path(h264), None).unwrap();
+        assert_eq!(
+            (prep.mime.as_str(), prep.name.as_str()),
+            ("video/mp4", "clip.mp4")
+        );
+        assert_eq!(&prep.bytes[8..12], b"mp42");
+        let prores = scratch.file("master.qt", &iphone_mov(b"apcn", false));
+        let prep = prepare_source(&Source::Path(prores), None).unwrap();
+        assert_eq!(
+            (prep.mime.as_str(), prep.name.as_str()),
+            ("video/quicktime", "master.qt")
+        );
+    }
+
+    #[test]
+    fn a_length_the_browser_could_not_tell_is_the_files() {
+        use std::sync::Arc;
+
+        use crate::files::{VideoMeta, VideoThumbnail};
+        use crate::movie::tests::iphone_mov;
+
+        let jpeg: Arc<[u8]> = vec![0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10].into();
+        let meta = |duration| VideoMeta {
+            width: 720,
+            height: 1280,
+            duration,
+            thumbnail: Some(VideoThumbnail {
+                width: 338,
+                height: 600,
+                mime: "image/jpeg",
+                bytes: jpeg.clone(),
+            }),
+        };
+        let picked = |data: Vec<u8>, duration| Source::Bytes {
+            name: "IMG_0042.MOV".to_owned(),
+            mime: "video/quicktime".to_owned(),
+            data: data.into(),
+            video: Some(meta(duration)),
+        };
+        // The browser's size and small picture, the file's length (7.5 s).
+        let prep = prepare_source(&picked(iphone_mov(b"hvc1", true), None), None).unwrap();
+        let video = prep.video.unwrap();
+        assert_eq!(
+            (video.width, video.height, video.duration),
+            (720, 1280, Some(Duration::from_millis(7500)))
+        );
+        assert_eq!(
+            video.thumbnail.map(|small| small.bytes),
+            Some(jpeg.to_vec())
+        );
+        // A length the browser told wins.
+        let told = Some(Duration::from_secs(9));
+        let prep = prepare_source(&picked(iphone_mov(b"hvc1", true), told), None).unwrap();
+        assert_eq!(prep.video.unwrap().duration, told);
+        // A file whose length is not to be read: none.
+        let prep = prepare_source(&picked(b"not a movie".to_vec(), None), None).unwrap();
+        let video = prep.video.unwrap();
+        assert_eq!((video.width, video.duration), (720, None));
     }
 }

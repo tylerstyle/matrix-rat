@@ -64,10 +64,11 @@ pub fn worth_a_look(name: &str) -> bool {
 }
 
 /// What the converted video of a file of this name is called: its ending becomes
-/// `.mp4` (`IMG_0042.MOV` becomes `IMG_0042.mp4`); the room sees this name.
+/// `.mp4` (`IMG_0042.MOV` becomes `IMG_0042.mp4`); the room sees this name. A name that
+/// is only the ending (`.mov`) keeps it, as an MP4 made of a QuickTime file does.
 pub fn converted_name(name: &str) -> String {
     match name.rsplit_once('.') {
-        Some((stem, _)) if worth_a_look(name) => format!("{stem}.{MP4}"),
+        Some((stem, _)) if !stem.is_empty() && worth_a_look(name) => format!("{stem}.{MP4}"),
         _ => format!("{name}.{MP4}"),
     }
 }
@@ -381,6 +382,7 @@ mod tests {
         assert_eq!(converted_name("a.b.m4v"), "a.b.mp4");
         assert_eq!(converted_name("clip.mp4"), "clip.mp4");
         assert_eq!(converted_name("movie"), "movie.mp4");
+        assert_eq!(converted_name(".MOV"), ".MOV.mp4");
     }
 
     #[test]
