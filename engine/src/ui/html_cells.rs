@@ -758,7 +758,7 @@ fn the_room_directory_and_people_found() {
     // The room directory: names, addresses and topics of public rooms.
     let (mut app, _commands) = connected_app();
     app.perform(Action::NewRoom);
-    key(&mut app, KeyCode::Char('5'));
+    key(&mut app, KeyCode::Char('1'));
     key(&mut app, KeyCode::Enter);
     let Some(Modal::New(popup)) = &app.modal else {
         panic!("the room directory did not open");

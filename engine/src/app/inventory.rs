@@ -686,7 +686,7 @@ fn fixtures() -> Vec<Fixture> {
             name: "new sub-stage back to choose",
             setup: |app| {
                 let mut popup = NewPopup::new(NewStage::Choose);
-                popup.go(NewStage::Join);
+                popup.go(NewStage::Direct);
                 app.modal = Some(Modal::New(Box::new(popup)));
             },
             has_esc_footer: true,
