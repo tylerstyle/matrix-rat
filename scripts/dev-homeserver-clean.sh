@@ -16,10 +16,16 @@ case "$hs" in
   http://127.0.0.1:*|http://localhost:*) ;;
   *) echo "refusing to clean $hs: not a local test server" >&2; exit 1 ;;
 esac
-python3 - "$hs" "${MATRIX_RAT_TEST_REG_TOKEN:-devtoken}" <<'PY'
-import json, sys, urllib.request, urllib.error
+python3 - "$hs" <<'PY'
+import json, os, sys, urllib.parse, urllib.request, urllib.error
 
-hs, reg_token = sys.argv[1], sys.argv[2]
+hs = sys.argv[1]
+# From the environment, not the command line: a token of one's own stays out of `ps`.
+reg_token = os.environ.get("MATRIX_RAT_TEST_REG_TOKEN", "devtoken")
+
+def q(room):
+    """A room id as one part of a path."""
+    return urllib.parse.quote(room, safe="")
 
 def call(method, path, token=None, body=None):
     request = urllib.request.Request(hs + path, method=method,
@@ -46,7 +52,7 @@ def register(user, password):
         status, answer = call("POST", "/_matrix/client/v3/register", body=body)
     return status == 200
 
-lounge = None  # The shared room's id, once alice has (or made) it.
+lounge = None  # Alice's Test Lounge, the one both are in, once she has (or made) it.
 
 for user in ("alice", "bob"):
     password = user + "pass"
@@ -87,27 +93,30 @@ for user in ("alice", "bob"):
     _, joined = call("GET", "/_matrix/client/v3/joined_rooms", token)
     left = 0
     rooms = joined.get("joined_rooms", [])
-    names = {room: call("GET", f"/_matrix/client/v3/rooms/{room}/state/m.room.name",
+    names = {room: call("GET", f"/_matrix/client/v3/rooms/{q(room)}/state/m.room.name",
                         token)[1].get("name") for room in rooms}
-    own_lounge = next((room for room in rooms if names[room] == "Test Lounge"), None)
     if user == "alice":
-        if own_lounge is None:
+        lounge = next((room for room in rooms if names[room] == "Test Lounge"), None)
+        if lounge is None:
+            # Public, so bob joins it below (he may not be registered yet to be invited).
             status, made = call("POST", "/_matrix/client/v3/createRoom", token,
-                {"name": "Test Lounge", "preset": "public_chat", "invite": ["@bob:localhost"]})
+                {"name": "Test Lounge", "preset": "public_chat"})
             if status == 200:
-                own_lounge = made["room_id"]
+                lounge = made["room_id"]
                 print("alice: made the Test Lounge")
-        lounge = own_lounge
-    elif own_lounge is None and lounge is not None:
-        status, _ = call("POST", f"/_matrix/client/v3/join/{lounge}", token, {})
-        print(f"bob: joined the Test Lounge" if status == 200 else
+    elif lounge is not None and lounge not in rooms:
+        status, _ = call("POST", f"/_matrix/client/v3/join/{q(lounge)}", token, {})
+        print("bob: joined the Test Lounge" if status == 200 else
               f"bob: could not join the Test Lounge ({status})")
     for room in rooms:
-        if names[room] == "Test Lounge":
+        # Alice's lounge stays (any room so named, if she has none); others named so go.
+        if room == lounge or (lounge is None and names[room] == "Test Lounge"):
             continue
-        call("POST", f"/_matrix/client/v3/rooms/{room}/leave", token, {})
-        call("POST", f"/_matrix/client/v3/rooms/{room}/forget", token, {})
-        left += 1
+        # Not every room may be left (a new Tuwunel's admin room, for its first user).
+        status, _ = call("POST", f"/_matrix/client/v3/rooms/{q(room)}/leave", token, {})
+        if status == 200:
+            call("POST", f"/_matrix/client/v3/rooms/{q(room)}/forget", token, {})
+            left += 1
 
     call("POST", "/_matrix/client/v3/logout", token, {})
     print(f"{user}: removed {removed} of {len(stale)} stale devices, left {left} rooms")
