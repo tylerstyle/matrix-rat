@@ -13,9 +13,9 @@ use crate::files::Source;
 use crate::input::{KeyCode, KeyModifiers};
 use crate::lineedit::{EditKeys, LineEdit};
 use crate::manage::{
-    Address, BanPrompt, Click, Confirm, FIELD_MAX, InfoPopup, InfoRow, NAME_MAX, NewPopup, Pending,
-    PermAction, PreviewButton, RoleChooser, RoomSetting, SettingSubview, Stage, address_entries,
-    clean_input, normalize_alias_input, parse_address, parse_alias_local, parse_user,
+    BanPrompt, BrowseTarget, Click, Confirm, DIR_FALLBACK, FIELD_MAX, InfoPopup, InfoRow, NAME_MAX,
+    NewPopup, Pending, PermAction, PreviewButton, RoleChooser, RoomSetting, SettingSubview, Stage,
+    address_entries, clean_input, normalize_alias_input, parse_alias_local, parse_user,
     validate_permissions_draft,
 };
 use crate::matrix::{
@@ -249,7 +249,9 @@ impl App {
         let prepared: Result<(ManageCmd, &'static str), String> = match popup.stage {
             Stage::Choose => return,
             Stage::Browse => {
-                if self.dir_search_debounce.take().is_some() {
+                if let Some(target) = popup.dir_address() {
+                    self.show_browse_target(target);
+                } else if self.dir_search_debounce.take().is_some() {
                     self.dispatch_armed_dir_search();
                 } else if popup.dir_results.is_empty() && !popup.dir_searching {
                     self.start_dir_search();
@@ -264,24 +266,6 @@ impl App {
                 }
                 return;
             }
-            Stage::Join => parse_address(&popup.address).and_then(|address| match address {
-                Address::Room { target, via }
-                | Address::Event {
-                    room: target, via, ..
-                } => Ok((
-                    ManageCmd::Join {
-                        request,
-                        target,
-                        via,
-                    },
-                    "Joining…",
-                )),
-                // A link to a person: a chat with them is what can be opened.
-                Address::User(user_id) => {
-                    not_yourself(&user_id)?;
-                    Ok((chat(user_id), "Opening the chat…"))
-                }
-            }),
             Stage::Direct => parse_user(&popup.user).and_then(|user_id| {
                 not_yourself(&user_id)?;
                 Ok((chat(user_id), "Opening the chat…"))
@@ -386,7 +370,10 @@ impl App {
                     popup.go(Stage::CHOICES[popup.choice]);
                     entered = true;
                 }
-                KeyCode::Char(c @ '1'..='5') if plain => {
+                // A choice's number; one past the last is no choice.
+                KeyCode::Char(c @ '1'..='9')
+                    if plain && (c as usize - '1' as usize) < Stage::CHOICES.len() =>
+                {
                     popup.choice = c as usize - '1' as usize;
                     popup.go(Stage::CHOICES[popup.choice]);
                     entered = true;
@@ -577,6 +564,13 @@ impl App {
         }
         popup.clear_dir_search();
         popup.dir_search_gen = Some(next_gen);
+        if popup.dir_address().is_some() {
+            // Browse offers that room itself; no server's list is asked about it.
+            if has_matrix && had_worker_task {
+                self.send_matrix(MatrixCmd::CancelDirectorySearch);
+            }
+            return;
+        }
         popup.dir_searching = has_matrix;
         if has_matrix {
             if had_worker_task {
@@ -636,7 +630,9 @@ impl App {
             Some(Modal::New(popup)) if popup.stage == Stage::Browse && popup.busy.is_none() => {
                 popup.clear_dir_search();
                 popup.dir_search_gen = Some(generation);
-                if has_matrix {
+                if popup.dir_address().is_some() {
+                    None
+                } else if has_matrix {
                     popup.dir_searching = true;
                     let filter = sanitize_line(popup.dir_query.as_str()).trim().to_owned();
                     let server = sanitize_line(popup.dir_server.as_str()).trim().to_owned();
@@ -697,10 +693,28 @@ impl App {
     }
 
     pub(super) fn on_directory_results(&mut self, page: DirectoryPage) {
+        let has_matrix = self.matrix.is_some();
         let Some(Modal::New(popup)) = &mut self.modal else {
             return;
         };
         if popup.dir_search_gen != Some(page.generation) {
+            return;
+        }
+        // Nothing on the own server's list: the same words go to matrix.org's, once.
+        if !page.append
+            && page.rooms.is_empty()
+            && has_matrix
+            && let Some(query) = popup.dir_fallback_query()
+        {
+            popup.dir_fallback = Some(DIR_FALLBACK.to_owned());
+            popup.dir_searching = true;
+            popup.dir_loading_more = false;
+            popup.dir_error = None;
+            self.send_matrix(MatrixCmd::SearchDirectory {
+                query,
+                server: Some(DIR_FALLBACK.to_owned()),
+                generation: page.generation,
+            });
             return;
         }
         popup.dir_searching = false;
@@ -735,6 +749,13 @@ impl App {
         popup.dir_searching = false;
         popup.dir_loading_more = false;
         popup.dir_has_more = false;
+        if popup.dir_fallback.is_some() && popup.dir_results.is_empty() {
+            // matrix.org could not be asked: the own server's empty list is what is shown,
+            // as it would be without the second look.
+            popup.dir_fallback = None;
+            popup.dir_error = None;
+            return;
+        }
         popup.dir_error = Some(message);
     }
 
@@ -754,37 +775,85 @@ impl App {
     }
 
     fn preview_dir_entry(&mut self) {
-        let (entry, server_hint) = match &self.modal {
+        let entry = match &self.modal {
             Some(Modal::New(popup)) if popup.stage == Stage::Browse => {
-                let Some(entry) = popup.dir_results.get(popup.dir_selected).cloned() else {
-                    return;
-                };
-                let server_hint = sanitize_line(popup.dir_server.as_str()).trim().to_owned();
-                (entry, server_hint)
+                popup.dir_results.get(popup.dir_selected).cloned()
             }
-            _ => return,
+            _ => None,
         };
-        if let Some(index) = self.find_joined_room(&entry.room_id).or_else(|| {
-            entry
-                .alias
-                .as_deref()
-                .and_then(|alias| self.find_joined_room(alias))
-        }) {
-            self.close_manage();
-            self.open_joined_room_index(index);
+        let Some(entry) = entry else {
             return;
-        }
+        };
         let target = entry
             .alias
             .clone()
             .filter(|a| !a.is_empty())
             .unwrap_or_else(|| entry.room_id.clone());
-        let mut via = Vec::new();
-        if !server_hint.is_empty() {
+        let mut names = vec![entry.room_id.as_str()];
+        names.extend(entry.alias.as_deref());
+        self.preview_from_browse(&names, target, Some(entry.room_id.as_str()), Vec::new());
+    }
+
+    /// What the address (or link) in Browse's search field names: a room is shown (opened
+    /// when we are in it), a person's profile opens, where a chat with them starts.
+    fn show_browse_target(&mut self, target: BrowseTarget) {
+        if self.matrix.is_none() {
+            if let Some(Modal::New(popup)) = &mut self.modal {
+                popup.dir_error = Some(NO_ACCOUNT.to_owned());
+            }
+            return;
+        }
+        match target {
+            BrowseTarget::Room { target, via } => {
+                let room_id = target.starts_with('!').then(|| target.clone());
+                self.preview_from_browse(
+                    &[target.as_str()],
+                    target.clone(),
+                    room_id.as_deref(),
+                    via,
+                );
+            }
+            BrowseTarget::Person(user_id) => {
+                let room_id = self.room_id();
+                self.open_user_info(user_id, room_id, None);
+            }
+        }
+    }
+
+    /// Shows a room found in Browse: one we are in opens; any other is previewed, and the
+    /// preview's Esc comes back to Browse. `names` are what the room is known by here (id,
+    /// address); `via` the servers to ask, to which the server whose list is shown (typed
+    /// into Browse, or [`DIR_FALLBACK`]) and the server in the room's id (when known) are
+    /// added.
+    fn preview_from_browse(
+        &mut self,
+        names: &[&str],
+        target: String,
+        room_id: Option<&str>,
+        mut via: Vec<String>,
+    ) {
+        let server_hint = match &self.modal {
+            Some(Modal::New(popup)) if popup.stage == Stage::Browse => {
+                let typed = sanitize_line(popup.dir_server.as_str()).trim().to_owned();
+                if typed.is_empty() {
+                    popup.dir_fallback.clone().unwrap_or_default()
+                } else {
+                    typed
+                }
+            }
+            _ => return,
+        };
+        if let Some(index) = names.iter().find_map(|name| self.find_joined_room(name)) {
+            self.close_manage();
+            self.open_joined_room_index(index);
+            return;
+        }
+        // Server names are not case-sensitive.
+        if !server_hint.is_empty() && !via.iter().any(|s| s.eq_ignore_ascii_case(&server_hint)) {
             via.push(server_hint);
         }
-        if let Some((_, hs)) = entry.room_id.split_once(':')
-            && !via.iter().any(|s| s == hs)
+        if let Some((_, hs)) = room_id.and_then(|id| id.split_once(':'))
+            && !via.iter().any(|s| s.eq_ignore_ascii_case(hs))
         {
             via.push(hs.to_owned());
         }
@@ -1358,6 +1427,19 @@ impl App {
                 {
                     popup.dir_selected = index;
                     self.preview_dir_entry();
+                }
+            }
+            Click::BrowseAddress => {
+                let address = match &self.modal {
+                    Some(Modal::New(popup))
+                        if popup.stage == Stage::Browse && popup.busy.is_none() =>
+                    {
+                        popup.dir_address()
+                    }
+                    _ => None,
+                };
+                if let Some(target) = address {
+                    self.show_browse_target(target);
                 }
             }
             Click::PreviewBtn(index) => {
@@ -3740,6 +3822,48 @@ mod tests {
         app.on_matrix(MatrixEvent::Manage(event));
     }
 
+    /// Joining by address: Ctrl-N's "Join a room" with `address` typed, the room's
+    /// preview answered (a public room), and its Join pressed.
+    fn join_by_address(app: &mut App, commands: &mut UnboundedReceiver<MatrixCmd>, address: &str) {
+        app.perform(Action::Manage(Click::Stage(Stage::Browse)));
+        type_text(app, address);
+        app.on_event(key(KeyCode::Enter));
+        // What the test had the server do before is not looked at here.
+        let request = sent(commands)
+            .into_iter()
+            .find_map(|command| match command {
+                ManageCmd::Preview { request, .. } => Some(request),
+                _ => None,
+            })
+            .expect("the room's preview is asked for");
+        answer(
+            app,
+            ManageEvent::Preview {
+                request,
+                result: Ok(Box::new(public_preview(address))),
+            },
+        );
+        app.on_event(key(KeyCode::Enter));
+    }
+
+    /// What the server says about the public room at `alias`.
+    fn public_preview(alias: &str) -> crate::matrix::RoomPreview {
+        crate::matrix::RoomPreview {
+            room_id: format!("!{}", alias.trim_start_matches('#')),
+            canonical_alias: Some(alias.to_owned()),
+            name: None,
+            topic: None,
+            avatar: None,
+            joined_members: 3,
+            join_rule: crate::matrix::PreviewJoinRule::Public,
+            encrypted: None,
+            world_readable: false,
+            membership: crate::matrix::PreviewMembership::None,
+            via: Vec::new(),
+            space: false,
+        }
+    }
+
     fn member(name: &str, role: MemberRole, invited: bool) -> RoomMember {
         RoomMember {
             user_id: format!("@{name}:example.org"),
@@ -3908,6 +4032,9 @@ mod tests {
         // Esc goes back to the chooser, then closes.
         app.on_event(key(KeyCode::Esc));
         assert_eq!(new_popup(&app).stage, Stage::Choose);
+        // A number past the last choice is none.
+        app.on_event(key(KeyCode::Char('5')));
+        assert_eq!(new_popup(&app).stage, Stage::Choose);
         app.on_event(key(KeyCode::Char('3')));
         assert_eq!(new_popup(&app).stage, Stage::Create);
         app.on_event(key(KeyCode::Esc));
@@ -3916,23 +4043,44 @@ mod tests {
     }
 
     #[test]
-    fn joining_validates_reports_and_opens_the_room() {
+    fn joining_by_address_previews_reports_and_opens_the_room() {
         let (mut app, mut terminal, mut commands) = connected();
         app.on_event(ctrl('n'));
         app.on_event(key(KeyCode::Enter));
-        assert_eq!(new_popup(&app).stage, Stage::Join);
-        // Garbage never reaches the server.
+        assert_eq!(new_popup(&app).stage, Stage::Browse);
+        // Words are searched for in the list of public rooms; nothing is joined.
         type_text(&mut app, "not an address");
         app.on_event(key(KeyCode::Enter));
         assert!(sent(&mut commands).is_empty());
-        assert!(new_popup(&app).error.is_some());
-        find(&screen(&mut app, &mut terminal), "not a room address");
-        // A pasted link, as it is.
+        // A pasted link, as it is: the room's preview first.
         app.on_event(ctrl('u'));
         app.on_event(InputEvent::Paste(
             "https://matrix.to/#/#new:example.org?via=example.org\n".into(),
         ));
-        assert!(new_popup(&app).error.is_none());
+        find(&screen(&mut app, &mut terminal), "Enter shows the room");
+        app.on_event(key(KeyCode::Enter));
+        let request = match sent(&mut commands).as_slice() {
+            [
+                ManageCmd::Preview {
+                    request,
+                    target,
+                    via,
+                },
+            ] => {
+                assert_eq!(target, "#new:example.org");
+                assert_eq!(via, &["example.org"]);
+                *request
+            }
+            other => panic!("{other:?}"),
+        };
+        answer(
+            &mut app,
+            ManageEvent::Preview {
+                request,
+                result: Ok(Box::new(public_preview("#new:example.org"))),
+            },
+        );
+        // Then its Join.
         app.on_event(key(KeyCode::Enter));
         match sent(&mut commands).as_slice() {
             [ManageCmd::Join { target, via, .. }] => {
@@ -3977,15 +4125,35 @@ mod tests {
     }
 
     #[test]
-    fn a_link_to_a_person_in_the_join_form_opens_a_chat() {
-        let (mut app, _terminal, mut commands) = connected();
-        app.perform(Action::Manage(Click::Stage(Stage::Join)));
+    fn a_person_in_join_a_room_opens_their_profile() {
+        let (mut app, mut terminal, mut commands) = connected();
+        app.perform(Action::Manage(Click::Stage(Stage::Browse)));
+        all_commands(&mut commands);
         type_text(&mut app, "https://matrix.to/#/@carol:example.org");
+        app.tick_dir_search();
+        find(
+            &screen(&mut app, &mut terminal),
+            "A person's address: Enter shows their profile.",
+        );
         app.on_event(key(KeyCode::Enter));
-        assert!(matches!(
-            sent(&mut commands).as_slice(),
-            [ManageCmd::DirectChat { user_id, .. }] if user_id == "@carol:example.org"
-        ));
+        // Their profile, where a chat starts; no chat is made and nothing is searched.
+        assert!(
+            matches!(&app.modal, Some(Modal::UserInfo(p)) if p.user_id == "@carol:example.org")
+        );
+        let cmds = all_commands(&mut commands);
+        assert!(
+            cmds.iter().any(|c| matches!(
+                c,
+                MatrixCmd::FetchUserProfile { user_id, .. } if user_id == "@carol:example.org"
+            )),
+            "{cmds:?}"
+        );
+        assert!(
+            !cmds
+                .iter()
+                .any(|c| matches!(c, MatrixCmd::SearchDirectory { .. } | MatrixCmd::Manage(_))),
+            "{cmds:?}"
+        );
     }
 
     #[test]
@@ -4555,7 +4723,8 @@ mod tests {
     fn palette_entries_lead_to_the_same_places() {
         let (mut app, _terminal, mut commands) = connected();
         for (query, check) in [
-            ("join a room", Stage::Join),
+            ("join a room", Stage::Browse),
+            ("browse public rooms", Stage::Browse),
             ("direct chat", Stage::Direct),
             ("create a room", Stage::Create),
             ("invite", Stage::Invite),
@@ -4602,9 +4771,8 @@ mod tests {
     fn answers_without_a_popup_do_not_get_lost_or_reopen_anything() {
         let (mut app, _terminal, mut commands) = connected();
         // The form was closed while the server was still busy.
-        app.perform(Action::Manage(Click::Stage(Stage::Join)));
-        type_text(&mut app, "#slow:example.org");
-        app.on_event(key(KeyCode::Enter));
+        join_by_address(&mut app, &mut commands, "#slow:example.org");
+        assert!(new_popup(&app).busy.is_some());
         app.on_event(key(KeyCode::Esc));
         assert!(app.modal.is_none());
         sent(&mut commands);
@@ -4656,11 +4824,13 @@ mod tests {
         app.on_event(key(KeyCode::Enter));
         assert_eq!(info(&app).error.as_deref(), Some(NO_ACCOUNT));
         app.on_event(key(KeyCode::Esc));
-        app.perform(Action::Manage(Click::Stage(Stage::Join)));
+        app.perform(Action::Manage(Click::Stage(Stage::Browse)));
         type_text(&mut app, "#rust:matrix.org");
         app.on_event(key(KeyCode::Enter));
-        assert_eq!(new_popup(&app).error.as_deref(), Some(NO_ACCOUNT));
+        assert_eq!(new_popup(&app).stage, Stage::Browse);
+        assert_eq!(new_popup(&app).dir_error.as_deref(), Some(NO_ACCOUNT));
         assert!(new_popup(&app).busy.is_none());
+        find(&screen(&mut app, &mut terminal), NO_ACCOUNT);
     }
 
     #[test]
@@ -4668,10 +4838,17 @@ mod tests {
         // The worker makes names and topics safe; errors pass through the same
         // helpers. What is typed is validated before it is sent anywhere.
         let (mut app, mut terminal, mut commands) = connected();
-        app.perform(Action::Manage(Click::Stage(Stage::Join)));
+        app.perform(Action::Manage(Click::Stage(Stage::Browse)));
+        all_commands(&mut commands);
         app.on_event(InputEvent::Paste("#room:example.org\u{1b}[2J".into()));
         app.on_event(key(KeyCode::Enter));
-        assert!(sent(&mut commands).is_empty());
+        for command in all_commands(&mut commands) {
+            match command {
+                MatrixCmd::SearchDirectory { query, .. } => assert!(!query.contains('\u{1b}')),
+                MatrixCmd::CancelDirectorySearch => {}
+                other => panic!("{other:?}"),
+            }
+        }
         let text = screen(&mut app, &mut terminal);
         assert!(!text.contains('\u{1b}'));
     }
@@ -4813,9 +4990,7 @@ mod tests {
     fn late_answers_touch_only_who_asked() {
         let (mut app, _terminal, mut commands) = connected();
         // A slow join whose form was closed.
-        app.perform(Action::Manage(Click::Stage(Stage::Join)));
-        type_text(&mut app, "#slow:example.org");
-        app.on_event(key(KeyCode::Enter));
+        join_by_address(&mut app, &mut commands, "#slow:example.org");
         let old = app.manage.requests;
         app.on_event(key(KeyCode::Esc));
         sent(&mut commands);
@@ -4876,9 +5051,7 @@ mod tests {
         assert!(info(&app).busy.is_none());
         // A second form does not take the first one's answer for its own.
         app.on_event(key(KeyCode::F(4)));
-        app.perform(Action::Manage(Click::Stage(Stage::Join)));
-        type_text(&mut app, "#other:example.org");
-        app.on_event(key(KeyCode::Enter));
+        join_by_address(&mut app, &mut commands, "#other:example.org");
         answer(
             &mut app,
             ManageEvent::Opened {
@@ -5213,7 +5386,7 @@ mod tests {
         let clean = "a[31mbcd    e";
         let (mut app, mut terminal, mut commands) = connected();
         // Every one-line input of the forms, by paste and by key.
-        for stage in [Stage::Join, Stage::Direct, Stage::Create] {
+        for stage in [Stage::Browse, Stage::Direct, Stage::Create] {
             app.perform(Action::Manage(Click::Stage(stage)));
             app.on_event(InputEvent::Paste(format!("{nasty}\nsecond line")));
             for c in nasty.chars() {
@@ -5221,7 +5394,7 @@ mod tests {
             }
             let popup = new_popup(&app);
             let field = match stage {
-                Stage::Join => &popup.address,
+                Stage::Browse => &popup.dir_query,
                 Stage::Direct => &popup.user,
                 _ => &popup.name,
             };
@@ -5281,11 +5454,11 @@ mod tests {
         // No input grows without bound.
         app.on_event(key(KeyCode::Esc));
         app.on_event(key(KeyCode::Esc));
-        app.perform(Action::Manage(Click::Stage(Stage::Join)));
+        app.perform(Action::Manage(Click::Stage(Stage::Browse)));
         for _ in 0..40 {
             app.on_event(InputEvent::Paste("x".repeat(100)));
         }
-        assert_eq!(new_popup(&app).address.len(), FIELD_MAX);
+        assert_eq!(new_popup(&app).dir_query.len(), FIELD_MAX);
     }
 
     #[test]
@@ -5720,7 +5893,7 @@ mod tests {
 
         // Choosing option 4 opens Browse with own HS hint and searches immediately.
         app.on_event(ctrl('n'));
-        app.on_event(key(KeyCode::Char('5')));
+        app.on_event(key(KeyCode::Char('1')));
         match &app.modal {
             Some(Modal::New(popup)) => {
                 assert_eq!(popup.stage, Stage::Browse);
@@ -5975,6 +6148,257 @@ mod tests {
     }
 
     #[test]
+    fn browse_takes_a_room_address_and_says_where_else_to_look() {
+        let (mut app, mut terminal, mut commands) = connected();
+        all_commands(&mut commands);
+        app.on_event(ctrl('n'));
+        app.on_event(key(KeyCode::Char('1')));
+        let g = app.dir_search_gen;
+        all_commands(&mut commands);
+
+        // This server lists nothing: matrix.org's list is asked, once, for the same words.
+        app.on_matrix(MatrixEvent::DirectoryResults(DirectoryPage {
+            generation: g,
+            append: false,
+            rooms: Vec::new(),
+            has_more: false,
+        }));
+        assert!(matches!(
+            all_commands(&mut commands).as_slice(),
+            [MatrixCmd::SearchDirectory { query, server: Some(server), generation }]
+                if query.is_empty() && server == "matrix.org" && *generation == g
+        ));
+        find(
+            &screen(&mut app, &mut terminal),
+            "Nothing on this server; searching matrix.org…",
+        );
+        // matrix.org cannot be asked (a server that does not federate): quietly, this
+        // server's empty list is what is shown, and the hint names another server and
+        // pasting an address.
+        app.on_matrix(MatrixEvent::DirectoryError {
+            generation: g,
+            message: "Could not search: not allowed".into(),
+        });
+        assert!(all_commands(&mut commands).is_empty());
+        let view = screen(&mut app, &mut terminal);
+        assert!(!view.contains("not allowed"), "{view}");
+        assert!(
+            view.contains("This server lists no public rooms."),
+            "{view}"
+        );
+        assert!(view.contains("for example matrix.org"), "{view}");
+        assert!(view.contains("#room:server"), "{view}");
+
+        // An address does not go to the directory as a search term; Browse offers the room.
+        type_text(&mut app, "#rust:matrix.org");
+        app.tick_dir_search();
+        let cmds = all_commands(&mut commands);
+        assert!(
+            !cmds
+                .iter()
+                .any(|c| matches!(c, MatrixCmd::SearchDirectory { .. })),
+            "{cmds:?}"
+        );
+        assert!(app.dir_search_debounce.is_none());
+        assert!(matches!(&app.modal, Some(Modal::New(p)) if !p.dir_searching));
+        let view = screen(&mut app, &mut terminal);
+        assert!(
+            view.contains("A room's address: Enter shows the room."),
+            "{view}"
+        );
+        assert!(view.contains("#rust:matrix.org"), "{view}");
+        assert!(view.contains("Enter or a click shows this room"), "{view}");
+        assert!(!view.contains("lists no public rooms"), "{view}");
+
+        // Enter previews it, Esc comes back to Browse with the address still there.
+        app.on_event(key(KeyCode::Enter));
+        assert!(matches!(
+            &app.modal,
+            Some(Modal::New(p)) if p.stage == Stage::Preview && p.preview_from_browse
+        ));
+        assert!(matches!(
+            sent(&mut commands).as_slice(),
+            [ManageCmd::Preview { target, via, .. }]
+                if target == "#rust:matrix.org" && via.is_empty()
+        ));
+        app.on_event(key(KeyCode::Esc));
+        assert!(matches!(
+            &app.modal,
+            Some(Modal::New(p)) if p.stage == Stage::Browse && p.dir_query.as_str() == "#rust:matrix.org"
+        ));
+
+        // A click on the room does the same; a room id brings its server along.
+        if let Some(Modal::New(popup)) = &mut app.modal {
+            popup
+                .dir_query
+                .set("https://matrix.to/#/!abc:other.org?via=third.org");
+        }
+        app.on_dir_search_input_changed();
+        app.perform(Action::Manage(Click::BrowseAddress));
+        assert!(matches!(
+            sent(&mut commands).as_slice(),
+            [ManageCmd::Preview { target, via, .. }]
+                if target == "!abc:other.org" && via == &["third.org".to_owned(), "other.org".to_owned()]
+        ));
+
+        // The address of a room we are in opens it.
+        app.on_event(key(KeyCode::Esc));
+        if let Some(Modal::New(popup)) = &mut app.modal {
+            popup.dir_query.set(ROOM);
+        }
+        app.on_dir_search_input_changed();
+        app.on_event(key(KeyCode::Enter));
+        assert!(app.modal.is_none());
+        assert_eq!(app.open_room_id(), Some(ROOM));
+    }
+
+    #[test]
+    fn browse_asks_matrix_org_when_this_server_has_nothing() {
+        use crate::matrix::PublicRoom;
+
+        let (mut app, mut terminal, mut commands) = connected();
+        app.on_event(ctrl('n'));
+        app.on_event(key(KeyCode::Char('1')));
+        // The typing pause is over: the search goes out (or does not), with what it sent.
+        let fire = |app: &mut App, commands: &mut UnboundedReceiver<MatrixCmd>| {
+            all_commands(commands);
+            app.dir_search_debounce = Instant::now().checked_sub(Duration::from_millis(300));
+            app.tick_dir_search();
+            (app.dir_search_gen, all_commands(commands))
+        };
+        let page = |app: &mut App, generation: u64, rooms: Vec<PublicRoom>, has_more: bool| {
+            app.on_matrix(MatrixEvent::DirectoryResults(DirectoryPage {
+                generation,
+                append: false,
+                rooms,
+                has_more,
+            }));
+        };
+        let room = |room_id: &str, name: &str| PublicRoom {
+            room_id: room_id.into(),
+            name: Some(name.into()),
+            alias: None,
+            topic: None,
+            avatar: None,
+            joined_members: 5,
+            world_readable: false,
+            knock: false,
+            joined: false,
+        };
+
+        // Words this server's list has nothing for: matrix.org's is asked for them, once.
+        type_text(&mut app, "rust");
+        let (g, sent_now) = fire(&mut app, &mut commands);
+        assert!(matches!(
+            sent_now.as_slice(),
+            [MatrixCmd::SearchDirectory { query, server: None, .. }] if query == "rust"
+        ));
+        page(&mut app, g, Vec::new(), false);
+        assert!(matches!(
+            all_commands(&mut commands).as_slice(),
+            [MatrixCmd::SearchDirectory { query, server: Some(server), generation }]
+                if query == "rust" && server == "matrix.org" && *generation == g
+        ));
+        page(
+            &mut app,
+            g,
+            vec![
+                room("!rust:Matrix.org", "Rust"),
+                room("!tools:other.org", "Rust tools"),
+            ],
+            true,
+        );
+        assert!(all_commands(&mut commands).is_empty());
+        find(
+            &screen(&mut app, &mut terminal),
+            "2+ public rooms on matrix.org (none on this server)",
+        );
+
+        // A room from that list is asked about through matrix.org (server names are not
+        // case-sensitive: the room id's server is the same one).
+        app.on_event(key(KeyCode::Enter));
+        assert!(matches!(
+            sent(&mut commands).as_slice(),
+            [ManageCmd::Preview { target, via, .. }]
+                if target == "!rust:Matrix.org" && via == &["matrix.org".to_owned()]
+        ));
+        app.on_event(key(KeyCode::Esc));
+        find(
+            &screen(&mut app, &mut terminal),
+            "on matrix.org (none on this server)",
+        );
+
+        // Nothing there either: said so; the hint still names the Server field.
+        app.on_event(ctrl('u'));
+        type_text(&mut app, "zzz");
+        let (g, _) = fire(&mut app, &mut commands);
+        page(&mut app, g, Vec::new(), false);
+        assert_eq!(all_commands(&mut commands).len(), 1);
+        page(&mut app, g, Vec::new(), false);
+        assert!(all_commands(&mut commands).is_empty());
+        let view = screen(&mut app, &mut terminal);
+        assert!(
+            view.contains("No matching public rooms here or on matrix.org."),
+            "{view}"
+        );
+        assert!(view.contains("under Server (Tab)"), "{view}");
+        assert!(!view.contains("for example matrix.org"), "{view}");
+
+        // An address pasted while a search runs: the search is called off, and its late
+        // answer is not shown.
+        app.on_event(ctrl('u'));
+        type_text(&mut app, "tea");
+        let (g, _) = fire(&mut app, &mut commands);
+        app.on_event(ctrl('u'));
+        app.on_event(InputEvent::Paste("#tea:example.org".into()));
+        assert!(
+            all_commands(&mut commands)
+                .iter()
+                .any(|c| matches!(c, MatrixCmd::CancelDirectorySearch))
+        );
+        page(&mut app, g, vec![room("!late:example.org", "Late")], false);
+        let view = screen(&mut app, &mut terminal);
+        assert!(
+            view.contains("#tea:example.org") && !view.contains("Late"),
+            "{view}"
+        );
+
+        // A server typed in while Search holds an address: nothing is searched; the server
+        // is asked about the room too.
+        app.on_event(key(KeyCode::Tab));
+        type_text(&mut app, "Example.org");
+        let (_, sent_now) = fire(&mut app, &mut commands);
+        assert!(sent_now.is_empty(), "{sent_now:?}");
+        app.perform(Action::Manage(Click::BrowseAddress));
+        assert!(matches!(
+            sent(&mut commands).as_slice(),
+            [ManageCmd::Preview { target, via, .. }]
+                if target == "#tea:example.org" && via == &["Example.org".to_owned()]
+        ));
+        app.on_event(key(KeyCode::Esc));
+
+        // A server asked for by name is not swapped for matrix.org; its empty list is its own.
+        if let Some(Modal::New(popup)) = &mut app.modal {
+            popup.dir_query.set("");
+            popup.dir_server.set("other.org");
+        }
+        app.on_dir_search_input_changed();
+        let (g, sent_now) = fire(&mut app, &mut commands);
+        assert!(matches!(
+            sent_now.as_slice(),
+            [MatrixCmd::SearchDirectory { server: Some(server), .. }] if server == "other.org"
+        ));
+        page(&mut app, g, Vec::new(), false);
+        assert!(all_commands(&mut commands).is_empty());
+        let view = screen(&mut app, &mut terminal);
+        assert!(
+            view.contains("That server lists no public rooms."),
+            "{view}"
+        );
+        assert!(!view.contains("Each server lists"), "{view}");
+    }
+
+    #[test]
     fn preview_and_knock_flow_and_pending_withdraw() {
         use crate::matrix::{PreviewJoinRule, PreviewMembership, PublicRoom, RoomPreview};
 
@@ -5983,7 +6407,7 @@ mod tests {
 
         // Browse -> Enter on unjoined knock room -> Preview -> Esc back to Browse -> Re-enter -> Knock.
         app.on_event(ctrl('n'));
-        app.on_event(key(KeyCode::Char('5')));
+        app.on_event(key(KeyCode::Char('1')));
         let g = app.dir_search_gen;
         all_commands(&mut commands);
         app.on_matrix(MatrixEvent::DirectoryResults(DirectoryPage {

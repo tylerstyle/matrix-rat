@@ -104,6 +104,7 @@ fn snapshot_of(event: &MatrixEvent) -> Option<Snapshot<'_>> {
         | MatrixEvent::ReportResult(_)
         | MatrixEvent::UserSearchResults { .. }
         | MatrixEvent::RoomPower { .. }
+        | MatrixEvent::RoomBridges { .. }
         | MatrixEvent::PinnedEvents { .. }
         | MatrixEvent::PinnedList { .. }
         | MatrixEvent::ForwardResult { .. }
