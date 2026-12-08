@@ -6,6 +6,10 @@ cd "$(dirname "$0")/.."
 # Every crate of the workspace (Cargo.toml): the app, its engine and the browser's shell
 # (natively, the web crate's pure modules and their tests).
 cargo fmt --all --check
+# The dependencies held to deny.toml, with the same flags as checks.yml on every push: a
+# new advisory (RUSTSEC) is caught here, before a release, not only by CI after the push;
+# early, as it takes seconds. It reads the advisory database from the network.
+cargo deny --all-features --workspace check
 cargo clippy --workspace --all-targets -- -D warnings  # clippy.toml: no blocking calls without a reason
 # The engine and the browser's shell (web/) build and pass clippy for the browser too
 # (docs/WEB-PHASE-2.md): their libraries only, the command line is the terminal's.
@@ -15,8 +19,4 @@ cargo clippy --target wasm32-unknown-unknown -p matrix-rat-engine -p matrix-rat-
 cargo test --workspace  # server-backed tests are extra — run against BOTH Continuwuity (`scripts/dev-homeserver.sh`) and Tuwunel (`scripts/dev-homeserver.sh tuwunel`) before each release: cargo test matrix:: -- --ignored --test-threads=1 --skip measure_
 python3 -I -B web/tools/test_tools.py
 python3 -I -B .forgejo/test_release.py
-# The dependencies held to deny.toml, as checks.yml does on every push: a new advisory
-# (RUSTSEC) is caught here, before a release, not only by CI after the push. It reads
-# the advisory database from the network.
-cargo deny --workspace check
 cargo build  # keep target/debug/matrix-rat current for manual runs
