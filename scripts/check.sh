@@ -6,6 +6,10 @@ cd "$(dirname "$0")/.."
 # Every crate of the workspace (Cargo.toml): the app, its engine and the browser's shell
 # (natively, the web crate's pure modules and their tests).
 cargo fmt --all --check
+# The dependencies held to deny.toml, with the same flags as checks.yml on every push: a
+# new advisory (RUSTSEC) is caught here, before a release, not only by CI after the push;
+# early, as it takes seconds. It reads the advisory database from the network.
+cargo deny --all-features --workspace check
 cargo clippy --workspace --all-targets -- -D warnings  # clippy.toml: no blocking calls without a reason
 # The engine and the browser's shell (web/) build and pass clippy for the browser too
 # (docs/WEB-PHASE-2.md): their libraries only, the command line is the terminal's.
