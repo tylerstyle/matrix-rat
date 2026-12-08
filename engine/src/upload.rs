@@ -57,6 +57,7 @@ use image::{DynamicImage, ImageDecoder, ImageReader, Limits};
 pub use crate::files::Source;
 use crate::files::{LARGE_FILE, VideoMeta};
 use crate::images::{MAX_DECODE_ALLOC, MAX_DECODE_SIDE, human_size};
+use crate::movie::Movie;
 use crate::text::sanitize_line;
 
 pub use disk::{check, command_files, complete, dropped_files, prepare, prepare_as};
@@ -347,6 +348,36 @@ pub fn prepare_source_as(
     }
 }
 
+/// What a video file says of its size and length, within the same bounds as the
+/// browser's; no small version (the terminal makes none).
+fn movie_video(movie: Movie) -> Option<Video> {
+    if movie.width == 0
+        || movie.height == 0
+        || movie.width > MAX_DECODE_SIDE
+        || movie.height > MAX_DECODE_SIDE
+    {
+        return None;
+    }
+    Some(Video {
+        width: movie.width,
+        height: movie.height,
+        duration: movie.duration.and_then(crate::audio::bounded_duration),
+        thumbnail: None,
+    })
+}
+
+/// `name` with `.mp4` for its `.mov` (or `.qt`): the file is an MP4 now.
+fn mp4_name(name: String) -> String {
+    match name.rsplit_once('.') {
+        Some((stem, extension))
+            if extension.eq_ignore_ascii_case("mov") || extension.eq_ignore_ascii_case("qt") =>
+        {
+            format!("{stem}.mp4")
+        }
+        _ => name,
+    }
+}
+
 /// Validates browser-extracted video metadata against engine bounds (fail-open).
 fn validated_video(meta: &VideoMeta) -> Option<Video> {
     if meta.width == 0
@@ -393,20 +424,33 @@ fn validated_video(meta: &VideoMeta) -> Option<Video> {
 /// A file's bytes, read, with what the message about it will say: its type (for a
 /// picture this app can read, by its content; else by its name, then by `hint`, then
 /// by whether it looks like text), and for a picture its size and a small version.
+/// A QuickTime video whose tracks an MP4 holds (an iPhone's .mov) goes as an MP4, its
+/// brand rewritten in place ([`crate::movie`]): the mautrix bridges refuse QuickTime.
+/// A video's size and length are the browser's (`video`), else read from the file.
 fn prepared(
-    name: String,
-    bytes: Vec<u8>,
+    mut name: String,
+    mut bytes: Vec<u8>,
     hint: Option<&str>,
     video: Option<&VideoMeta>,
 ) -> Prepared {
     let format = image::guess_format(&bytes).ok();
     let picture = format.and_then(|format| picture(&bytes, format, true));
-    let mime = match (&picture, format) {
+    let mut mime = match (&picture, format) {
         (Some(_), Some(format)) => format.to_mime_type().to_owned(),
         _ => mime_type(&name, &bytes, hint),
     };
-    let video = if picture.is_none() && mime.starts_with("video/") {
-        video.and_then(validated_video)
+    let is_video = picture.is_none() && mime.starts_with("video/");
+    let movie = is_video.then(|| Movie::read(&bytes)).flatten();
+    if movie.is_some_and(|movie| movie.mp4_in_all_but_brand())
+        && crate::movie::quicktime_to_mp4(&mut bytes)
+    {
+        mime = "video/mp4".to_owned();
+        name = mp4_name(name);
+    }
+    let video = if is_video {
+        video
+            .and_then(validated_video)
+            .or_else(|| movie.and_then(movie_video))
     } else {
         None
     };
@@ -1102,5 +1146,84 @@ pub(crate) mod tests {
         assert_eq!(prep.mime, "image/png");
         assert!(prep.picture.is_some());
         assert!(prep.video.is_none());
+    }
+
+    #[test]
+    fn an_iphone_mov_goes_as_mp4_without_re_encoding() {
+        use crate::files::VideoMeta;
+        use crate::movie::tests::iphone_mov;
+
+        // From the browser's picker (as from the Files app on an iPhone): the brand is
+        // rewritten, the rest of the file is the same, and it is called .mp4.
+        let original = iphone_mov(b"hvc1", true);
+        let picked = Source::Bytes {
+            name: "IMG_0042.MOV".to_owned(),
+            mime: "video/quicktime".to_owned(),
+            data: original.clone().into(),
+            video: None,
+        };
+        let prep = prepare_source(&picked, None).unwrap();
+        assert_eq!(prep.mime, "video/mp4");
+        assert_eq!(prep.name, "IMG_0042.mp4");
+        assert_eq!(prep.bytes.len(), original.len());
+        assert_eq!(&prep.bytes[8..12], b"mp42");
+        assert_eq!(prep.bytes[20..], original[20..]);
+        // Its size (turned upright) and length, read from the file.
+        let video = prep.video.expect("read from the file");
+        assert_eq!((video.width, video.height), (1080, 1920));
+        assert_eq!(video.duration, Some(Duration::from_millis(7500)));
+        assert!(video.thumbnail.is_none());
+
+        // The browser's own reading of the video wins.
+        let with_meta = Source::Bytes {
+            name: "clip.mov".to_owned(),
+            mime: "video/quicktime".to_owned(),
+            data: original.clone().into(),
+            video: Some(VideoMeta {
+                width: 720,
+                height: 1280,
+                duration: Some(Duration::from_secs(9)),
+                thumbnail: None,
+            }),
+        };
+        let prep = prepare_source(&with_meta, None).unwrap();
+        assert_eq!(prep.name, "clip.mp4");
+        let video = prep.video.unwrap();
+        assert_eq!((video.width, video.height, video.duration), (720, 1280, Some(Duration::from_secs(9))));
+
+        // ProRes stays QuickTime, under its own name.
+        let prores = Source::Bytes {
+            name: "master.mov".to_owned(),
+            mime: "video/quicktime".to_owned(),
+            data: iphone_mov(b"apcn", false).into(),
+            video: None,
+        };
+        let prep = prepare_source(&prores, None).unwrap();
+        assert_eq!((prep.mime.as_str(), prep.name.as_str()), ("video/quicktime", "master.mov"));
+        assert_eq!(&prep.bytes[8..12], b"qt  ");
+
+        // Something called .mov that is no movie goes as it is.
+        let fake = Source::Bytes {
+            name: "notes.mov".to_owned(),
+            mime: String::new(),
+            data: b"not a movie at all".as_slice().into(),
+            video: None,
+        };
+        let prep = prepare_source(&fake, None).unwrap();
+        assert_eq!((prep.mime.as_str(), prep.name.as_str()), ("video/quicktime", "notes.mov"));
+        assert!(prep.video.is_none());
+    }
+
+    #[test]
+    fn a_mov_name_becomes_mp4() {
+        for (name, renamed) in [
+            ("IMG_1.MOV", "IMG_1.mp4"),
+            ("a.b.mov", "a.b.mp4"),
+            ("clip.qt", "clip.mp4"),
+            ("clip.mp4", "clip.mp4"),
+            ("movie", "movie"),
+        ] {
+            assert_eq!(mp4_name(name.to_owned()), renamed);
+        }
     }
 }

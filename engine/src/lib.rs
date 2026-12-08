@@ -52,6 +52,7 @@ mod measure;
 mod menu;
 mod modal;
 mod model;
+mod movie;
 mod notes;
 mod notify;
 mod palette;
