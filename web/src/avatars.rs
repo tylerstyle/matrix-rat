@@ -226,6 +226,101 @@ pub fn cover_crop(src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> (f64, f64, 
     }
 }
 
+/// The pixels of a tile's canvas: the [`cover_crop`] of the packed RGBA8 `src`
+/// (`src_w × src_h`, straight alpha) scaled to `dst_w × dst_h`, as straight-alpha RGBA8
+/// ready for `putImageData`.
+///
+/// The page used to stage the source on one canvas shared by every paint and `drawImage`
+/// it into the tile; Safari on the iPad then painted some tiles with the next paint's
+/// pixels (the adjacent room's picture). Scaling here leaves no canvas-to-canvas copy.
+///
+/// Each destination pixel is the area-weighted mean of the source pixels it covers, with
+/// colours weighted by their alpha (premultiplied), so transparent pixels do not darken
+/// the edges. Area averaging is the filter for shrinking: no ringing, no skipped pixels.
+/// `None` for empty sizes or a buffer shorter than `src_w × src_h` pixels.
+pub fn scale_cover(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Option<Vec<u8>> {
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
+        return None;
+    }
+    let (sw_px, sh_px) = (usize::try_from(src_w).ok()?, usize::try_from(src_h).ok()?);
+    let (dw_px, dh_px) = (usize::try_from(dst_w).ok()?, usize::try_from(dst_h).ok()?);
+    let src_len = sw_px.checked_mul(sh_px)?.checked_mul(4)?;
+    let src = src.get(..src_len)?;
+    if dst_w == src_w && dst_h == src_h {
+        // The same size is the same aspect, so nothing is cropped either.
+        return Some(src.to_vec());
+    }
+    let (sx, sy, sw, sh) = cover_crop(src_w, src_h, dst_w, dst_h);
+    let cols = area_weights(sx, sw, sw_px, dw_px);
+    let rows = area_weights(sy, sh, sh_px, dh_px);
+    let mut out = Vec::with_capacity(dw_px.checked_mul(dh_px)?.checked_mul(4)?);
+    for row in &rows {
+        for col in &cols {
+            let mut sum = [0.0_f64; 4];
+            for &(y, wy) in row {
+                for &(x, wx) in col {
+                    let at = (y * sw_px + x) * 4;
+                    let px = &src[at..at + 4];
+                    let w = wx * wy;
+                    let alpha = f64::from(px[3]);
+                    sum[0] += w * f64::from(px[0]) * alpha;
+                    sum[1] += w * f64::from(px[1]) * alpha;
+                    sum[2] += w * f64::from(px[2]) * alpha;
+                    sum[3] += w * alpha;
+                }
+            }
+            let alpha = sum[3];
+            let channel = |premultiplied: f64| -> u8 {
+                if alpha <= 0.0 {
+                    0
+                } else {
+                    (premultiplied / alpha).round().clamp(0.0, 255.0) as u8
+                }
+            };
+            out.extend_from_slice(&[
+                channel(sum[0]),
+                channel(sum[1]),
+                channel(sum[2]),
+                alpha.round().clamp(0.0, 255.0) as u8,
+            ]);
+        }
+    }
+    Some(out)
+}
+
+/// For each of `dst_len` destination pixels along one axis, the source pixels under it
+/// and their share of it: the span `start .. start + len` (in source pixels, from
+/// [`cover_crop`]) cut into `dst_len` equal parts. The shares of one pixel add up to 1.
+fn area_weights(start: f64, len: f64, src_len: usize, dst_len: usize) -> Vec<Vec<(usize, f64)>> {
+    let last = src_len.saturating_sub(1);
+    let step = len / dst_len as f64;
+    (0..dst_len)
+        .map(|i| {
+            let lo = (start + step * i as f64).clamp(0.0, src_len as f64);
+            let hi = (lo + step).clamp(0.0, src_len as f64);
+            let mut parts = Vec::new();
+            let mut j = lo.floor() as usize;
+            while (j as f64) < hi && j <= last {
+                let cover = hi.min(j as f64 + 1.0) - lo.max(j as f64);
+                if cover > 0.0 {
+                    parts.push((j, cover));
+                }
+                j += 1;
+            }
+            let total: f64 = parts.iter().map(|&(_, w)| w).sum();
+            if total > 0.0 {
+                for part in &mut parts {
+                    part.1 /= total;
+                }
+            } else {
+                // A span narrower than float rounding: the nearest pixel.
+                parts.push(((lo as usize).min(last), 1.0));
+            }
+            parts
+        })
+        .collect()
+}
+
 /// Filters `placements` to those whose ids did not fail canvas creation, so failed
 /// avatars are never counted as placed in `last_placements`.
 pub fn placed_without_failed(
@@ -804,6 +899,86 @@ mod tests {
         // Tall source (48×96) into square dst (36×36): trims top & bottom equally.
         let (sx, sy, sw, sh) = cover_crop(48, 96, 36, 36);
         assert_eq!((sx, sy, sw, sh), (0.0, 24.0, 48.0, 48.0));
+    }
+
+    fn solid(w: u32, h: u32, px: [u8; 4]) -> Vec<u8> {
+        px.repeat((w * h) as usize)
+    }
+
+    #[test]
+    fn scale_cover_keeps_a_source_of_the_same_size() {
+        let src: Vec<u8> = (0..2 * 2 * 4).map(|v| v as u8 * 9).collect();
+        assert_eq!(scale_cover(&src, 2, 2, 2, 2), Some(src));
+    }
+
+    #[test]
+    fn scale_cover_averages_the_area_of_each_pixel() {
+        let src = [
+            [255, 0, 0, 255],
+            [0, 255, 0, 255],
+            [0, 0, 255, 255],
+            [255, 255, 255, 255],
+        ]
+        .concat();
+        assert_eq!(
+            scale_cover(&src, 2, 2, 1, 1),
+            Some(vec![128, 128, 128, 255])
+        );
+        // A uniform picture stays uniform at an uneven ratio (96 -> 40, as on a phone).
+        let src = solid(96, 96, [10, 200, 30, 255]);
+        let out = scale_cover(&src, 96, 96, 40, 40).unwrap();
+        assert_eq!(out, solid(40, 40, [10, 200, 30, 255]));
+    }
+
+    #[test]
+    fn scale_cover_weights_colour_by_alpha() {
+        // Opaque red beside fully transparent black: half-transparent red, not dark red.
+        let src = [[255, 0, 0, 255], [0, 0, 0, 0]].concat();
+        assert_eq!(scale_cover(&src, 2, 1, 1, 1), Some(vec![255, 0, 0, 128]));
+        let clear = solid(4, 4, [0, 0, 0, 0]);
+        assert_eq!(
+            scale_cover(&clear, 4, 4, 2, 2),
+            Some(solid(2, 2, [0, 0, 0, 0]))
+        );
+    }
+
+    #[test]
+    fn scale_cover_crops_like_cover() {
+        // A wide 4×2 picture into a square: only the middle two columns show.
+        let black = [0, 0, 0, 255];
+        let white = [255, 255, 255, 255];
+        let src = [black, white, white, black, black, white, white, black].concat();
+        assert_eq!(scale_cover(&src, 4, 2, 1, 1), Some(white.to_vec()));
+        assert_eq!(scale_cover(&src, 4, 2, 2, 2), Some(solid(2, 2, white)));
+    }
+
+    #[test]
+    fn scale_cover_refuses_empty_sizes_and_short_buffers() {
+        let src = solid(2, 2, [1, 2, 3, 255]);
+        assert_eq!(scale_cover(&src, 0, 2, 1, 1), None);
+        assert_eq!(scale_cover(&src, 2, 2, 0, 1), None);
+        assert_eq!(scale_cover(&src[..15], 2, 2, 1, 1), None);
+    }
+
+    #[test]
+    fn area_weights_cover_each_pixel_once() {
+        for (start, len, src_len, dst_len) in [
+            (0.0, 96.0, 96, 40),
+            (24.0, 48.0, 96, 36),
+            (0.0, 37.0, 37, 11),
+            (0.5, 3.0, 4, 3),
+        ] {
+            let weights = area_weights(start, len, src_len, dst_len);
+            assert_eq!(weights.len(), dst_len);
+            for parts in &weights {
+                let total: f64 = parts.iter().map(|&(_, w)| w).sum();
+                assert!(
+                    (total - 1.0).abs() < 1e-9,
+                    "{start} {len} {dst_len}: {total}"
+                );
+                assert!(parts.iter().all(|&(j, w)| j < src_len && w > 0.0));
+            }
+        }
     }
 
     #[test]
