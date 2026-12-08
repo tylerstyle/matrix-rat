@@ -1189,7 +1189,10 @@ pub(crate) mod tests {
         let prep = prepare_source(&with_meta, None).unwrap();
         assert_eq!(prep.name, "clip.mp4");
         let video = prep.video.unwrap();
-        assert_eq!((video.width, video.height, video.duration), (720, 1280, Some(Duration::from_secs(9))));
+        assert_eq!(
+            (video.width, video.height, video.duration),
+            (720, 1280, Some(Duration::from_secs(9)))
+        );
 
         // ProRes stays QuickTime, under its own name.
         let prores = Source::Bytes {
@@ -1199,7 +1202,10 @@ pub(crate) mod tests {
             video: None,
         };
         let prep = prepare_source(&prores, None).unwrap();
-        assert_eq!((prep.mime.as_str(), prep.name.as_str()), ("video/quicktime", "master.mov"));
+        assert_eq!(
+            (prep.mime.as_str(), prep.name.as_str()),
+            ("video/quicktime", "master.mov")
+        );
         assert_eq!(&prep.bytes[8..12], b"qt  ");
 
         // Something called .mov that is no movie goes as it is.
@@ -1210,7 +1216,10 @@ pub(crate) mod tests {
             video: None,
         };
         let prep = prepare_source(&fake, None).unwrap();
-        assert_eq!((prep.mime.as_str(), prep.name.as_str()), ("video/quicktime", "notes.mov"));
+        assert_eq!(
+            (prep.mime.as_str(), prep.name.as_str()),
+            ("video/quicktime", "notes.mov")
+        );
         assert!(prep.video.is_none());
     }
 

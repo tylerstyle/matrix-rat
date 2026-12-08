@@ -138,7 +138,8 @@ fn first_box<'a>(data: &'a [u8], kind: &[u8; 4]) -> Option<&'a [u8]> {
 
 /// The path of boxes `path` down from `data`.
 fn descend<'a>(data: &'a [u8], path: &[&[u8; 4]]) -> Option<&'a [u8]> {
-    path.iter().try_fold(data, |inside, kind| child(inside, kind))
+    path.iter()
+        .try_fold(data, |inside, kind| child(inside, kind))
 }
 
 fn u32_at(data: &[u8], at: usize) -> Option<u32> {
@@ -177,9 +178,7 @@ fn video_track(trak: &[u8]) -> Option<(Option<[u8; 4]>, u32, u32)> {
     let codec = descend(mdia, &[b"minf", b"stbl", b"stsd"])
         .and_then(|stsd| stsd.get(12..16))
         .and_then(|codec| codec.try_into().ok());
-    let (width, height) = child(trak, b"tkhd")
-        .and_then(shown_size)
-        .unwrap_or((0, 0));
+    let (width, height) = child(trak, b"tkhd").and_then(shown_size).unwrap_or((0, 0));
     Some((codec, width, height))
 }
 
@@ -422,7 +421,14 @@ pub(crate) mod tests {
             .args(["-display_rotation", "90", "-f", "lavfi"])
             .args(["-i", "testsrc=size=320x240:rate=30:duration=2"])
             .args(["-f", "lavfi", "-i", "sine=frequency=440:duration=2"])
-            .args(["-c:v", "libx265", "-x265-params", "log-level=error", "-tag:v", "hvc1"])
+            .args([
+                "-c:v",
+                "libx265",
+                "-x265-params",
+                "log-level=error",
+                "-tag:v",
+                "hvc1",
+            ])
             .args(["-c:a", "aac", "-shortest", "-f", "mov"])
             .arg(&mov)
             .status()
@@ -452,8 +458,16 @@ pub(crate) mod tests {
             .args(["-f", "null", "-"])
             .output()
             .unwrap();
-        assert!(decoded.status.success(), "{}", String::from_utf8_lossy(&decoded.stderr));
-        assert!(decoded.stderr.is_empty(), "{}", String::from_utf8_lossy(&decoded.stderr));
+        assert!(
+            decoded.status.success(),
+            "{}",
+            String::from_utf8_lossy(&decoded.stderr)
+        );
+        assert!(
+            decoded.stderr.is_empty(),
+            "{}",
+            String::from_utf8_lossy(&decoded.stderr)
+        );
     }
 
     #[test]
