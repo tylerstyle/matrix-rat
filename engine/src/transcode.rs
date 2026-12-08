@@ -15,6 +15,11 @@
 //! has the `zscale` and `tonemap` filters: made 8-bit SDR without that, its colours
 //! wash out. Where it has not, it is converted plainly all the same.
 //!
+//! One video is converted at a time, the others in line in the order they were found to
+//! be HEVC (as good as the order they were attached in): ffmpeg takes every core it
+//! finds, so two at once would each take twice as long. One waiting for its turn says
+//! so on its chip.
+//!
 //! What is looked at, ffmpeg's arguments, its progress lines and what the app and the
 //! job tell each other are here; finding ffmpeg, the temporary file and the job itself
 //! are in [`run`].
@@ -292,6 +297,9 @@ pub enum Event {
     /// Nothing to convert: no HEVC (or no movie at all), or no ffmpeg that can. The
     /// file goes as it is.
     Unchanged,
+    /// Another video is being converted: this one is in line for its turn (one at a
+    /// time) and is converted after those before it.
+    Waiting,
     /// ffmpeg runs: the share done, if the movie's length is known.
     Progress(Option<u8>),
     /// The last word, one of three: the converted video.

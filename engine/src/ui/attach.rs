@@ -23,7 +23,8 @@ const STOP: &str = " ■ ";
 const CLOSE: &str = " ✕ ";
 /// Cells of the bar of a video being converted.
 const BAR: usize = 10;
-/// The fewest cells a video's name is shortened to before the word "converting" goes.
+/// The fewest cells a video's name is shortened to before the words after it give way
+/// to fewer ("converting", "waiting to convert").
 const MIN_NAME: usize = 8;
 
 /// Rows needed to show `count` waiting files.
@@ -134,11 +135,10 @@ pub fn draw(
                 hits.add(close, id);
             }
         } else {
+            let budget = (row.width as usize).saturating_sub(width(CLOSE) + 1);
             let label = match state.conversion(scope, file) {
-                Some(ConvertView::Converting(share)) => {
-                    let budget = (row.width as usize).saturating_sub(width(CLOSE) + 1);
-                    converting(&file.name, share, budget)
-                }
+                Some(ConvertView::Converting(share)) => converting(&file.name, share, budget),
+                Some(ConvertView::Waiting) => waiting(&file.name, budget),
                 Some(ConvertView::Checking) | None => {
                     let fixed = 3 + width(&size) + width(CLOSE) + 1;
                     let name = truncate(
@@ -214,7 +214,19 @@ fn converting(name: &str, share: Option<u8>, budget: usize) -> String {
         }
         None => ("  converting…".to_owned(), " converting…".to_owned()),
     };
-    for tail in [&long, &short] {
+    shortened(name, &long, &short, budget)
+}
+
+/// The chip of a video waiting for its turn to be converted, in at most `budget` cells:
+/// `📎 IMG_0042.MOV  waiting to convert`, shortened as [`converting`]'s is.
+fn waiting(name: &str, budget: usize) -> String {
+    shortened(name, "  waiting to convert", " waiting…", budget)
+}
+
+/// `📎`, `name` and `long` in at most `budget` cells: the name shortened first (to no
+/// fewer than [`MIN_NAME`] cells), then `short` in place of `long`, then the name gone.
+fn shortened(name: &str, long: &str, short: &str, budget: usize) -> String {
+    for tail in [long, short] {
         let room = budget.saturating_sub(3 + width(tail));
         if room >= width(name).min(MIN_NAME) {
             return format!("📎 {}{tail}", truncate(name, room));
@@ -267,6 +279,27 @@ mod tests {
             for share in [None, Some(0), Some(42), Some(100)] {
                 assert!(width(&converting(name, share, budget)) <= budget);
             }
+        }
+    }
+
+    #[test]
+    fn a_waiting_chip_shortens_as_a_converting_one() {
+        let name = "IMG_0042.MOV";
+        let at = |budget| waiting(name, budget);
+        assert_eq!(at(80), "📎 IMG_0042.MOV  waiting to convert");
+        assert_eq!(at(35), "📎 IMG_0042.MOV  waiting to convert");
+        assert_eq!(at(34), "📎 IMG_0042.M…  waiting to convert");
+        assert_eq!(at(31), "📎 IMG_004…  waiting to convert");
+        assert_eq!(at(30), "📎 IMG_0042.MOV waiting…");
+        assert_eq!(at(24), "📎 IMG_0042.MOV waiting…");
+        assert_eq!(at(23), "📎 IMG_0042.M… waiting…");
+        assert_eq!(at(20), "📎 IMG_004… waiting…");
+        assert_eq!(at(19), "📎 waiting…");
+        assert_eq!(at(6), "📎 wa…");
+        assert_eq!(at(0), "");
+        assert_eq!(waiting("a.mov", 80), "📎 a.mov  waiting to convert");
+        for budget in 0..60 {
+            assert!(width(&waiting(name, budget)) <= budget);
         }
     }
 }

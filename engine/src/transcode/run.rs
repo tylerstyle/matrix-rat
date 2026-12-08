@@ -8,6 +8,9 @@
 //! with all it started when the app says stop or the task is dropped, and by the kernel
 //! when the app dies any other way. What ffmpeg says of errors goes nowhere: it could
 //! name the file.
+//!
+//! One job converts at a time ([`TURN`]): the others have looked at their videos and
+//! wait in line for their turn.
 
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io;
@@ -18,6 +21,7 @@ use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use tokio::io::AsyncReadExt;
+use tokio::sync::Semaphore;
 use tokio::sync::mpsc::UnboundedSender;
 
 use super::{
@@ -49,6 +53,11 @@ struct Asked {
 /// The last ffmpeg asked. Another one (installed meanwhile, or a system update that
 /// points the same name at a new one) is asked again.
 static ASKED: Mutex<Option<Asked>> = Mutex::new(None);
+
+/// The one turn to convert, taken by a job once it has looked at its video and held
+/// until its ffmpeg has ended. Fair: the jobs waiting for it get it in the order they
+/// asked for it.
+static TURN: Semaphore = Semaphore::const_new(1);
 
 /// The ffmpeg on this process's `PATH` that can convert, or what was found instead.
 /// Runs it (twice, the first time) to ask: on a blocking thread, or on the command line.
@@ -205,14 +214,16 @@ fn look(
 /// it goes; the converted video is put in a new private folder in `dir`. Run it as a
 /// task of its own: ffmpeg is started from it.
 pub async fn run(request: Request, dir: PathBuf, news: UnboundedSender<Update>) {
-    run_with(request, dir, news, converter_here).await;
+    run_with(request, dir, news, &TURN, converter_here).await;
 }
 
-/// [`run`], with ffmpeg found by `find` (a test's stands in for it).
+/// [`run`], with the turn to convert taken from `turn` and ffmpeg found by `find` (a
+/// test's own stand in for them).
 async fn run_with(
     request: Request,
     dir: PathBuf,
     news: UnboundedSender<Update>,
+    turn: &'static Semaphore,
     find: impl FnOnce() -> Result<Converter, Found> + Send + 'static,
 ) {
     let Request {
@@ -254,6 +265,24 @@ async fn run_with(
             return tell(Event::Failed);
         }
     };
+    // In line for the turn (asked once), then its turn at once or after the jobs before
+    // it; it says it waits only once it is in line. Told to stop meanwhile, it leaves
+    // the line (the next one is not held up), and its file goes with `output`.
+    let mut asking = std::pin::pin!(turn.acquire());
+    let waited = match futures::FutureExt::now_or_never(asking.as_mut()) {
+        Some(at_once) => at_once,
+        None => {
+            tell(Event::Waiting);
+            tokio::select! {
+                waited = &mut asking => waited,
+                _ = &mut stop => return tell(Event::Stopped),
+            }
+        }
+    };
+    // An error is a closed semaphore, which this one never is.
+    let Ok(my_turn) = waited else {
+        return tell(Event::Failed);
+    };
     let mut ffmpeg = match start(&converter, &input, output.path(), plan) {
         Ok(ffmpeg) => ffmpeg,
         Err(err) => {
@@ -269,9 +298,11 @@ async fn run_with(
     };
     let Some(succeeded) = ended else {
         ffmpeg.put_down().await;
-        // Its file goes as `output` is dropped.
+        // Its file goes as `output` is dropped, and the turn as ffmpeg has ended.
         return tell(Event::Stopped);
     };
+    // ffmpeg has ended: the next one may start while this one's file is checked.
+    drop(my_turn);
     if !succeeded {
         tracing::debug!("ffmpeg could not convert a video");
         return tell(Event::Failed);
@@ -410,14 +441,16 @@ mod tests {
             .unwrap_or_default()
     }
 
-    /// A stand-in for ffmpeg: a shell script that notes its process number in `dir`, then
-    /// does `body` (`$out` is the file it is to write).
-    fn fake(dir: &Scratch, body: &str) -> Converter {
+    /// A stand-in for ffmpeg called `name`: a shell script that notes its process number
+    /// in `dir` (in `{name}.pid`), then does `body` (`$out` is the file it is to write).
+    fn fake(dir: &Scratch, name: &str, body: &str) -> Converter {
         let at = dir.0.display();
         let script = format!(
-            "for last; do :; done\nout=${{last#file:}}\necho $$ > '{at}/pid.new' && mv '{at}/pid.new' '{at}/pid'\n{body}\n"
+            "for last; do :; done\nout=${{last#file:}}\n\
+             echo $$ > '{at}/{name}.new' && mv '{at}/{name}.new' '{at}/{name}.pid'\n{body}\n"
         );
-        Converter::for_test(dir.file("ffmpeg.sh", script.as_bytes()), false)
+        let script = dir.file(&format!("{name}.sh"), script.as_bytes());
+        Converter::for_test(script, false)
     }
 
     async fn number(path: &Path) -> libc::pid_t {
@@ -508,10 +541,12 @@ mod tests {
         let h264 = scratch.file("clip.mov", &iphone_mov(b"avc1", true));
         let hevc = scratch.file("IMG_0042.MOV", &iphone_mov(b"hvc1", true));
         let text = scratch.file("notes.mov", b"not a movie");
+        // A turn of its own: the tests run at once.
+        static OWN_TURN: Semaphore = Semaphore::const_new(1);
         let (news, mut answers) = unbounded_channel();
         for (id, input) in [(1, h264), (2, text), (3, scratch.0.join("gone.mov"))] {
             let (request, _stop) = asked(id, input, "x.mp4");
-            run_with(request, dir.clone(), news.clone(), || {
+            run_with(request, dir.clone(), news.clone(), &OWN_TURN, || {
                 panic!("ffmpeg is not looked for")
             })
             .await;
@@ -522,7 +557,10 @@ mod tests {
         }
         for (id, found) in [(4, Found::NoFfmpeg), (5, Found::NoH264)] {
             let (request, _stop) = asked(id, hevc.clone(), "IMG_0042.mp4");
-            run_with(request, dir.clone(), news.clone(), move || Err(found)).await;
+            run_with(request, dir.clone(), news.clone(), &OWN_TURN, move || {
+                Err(found)
+            })
+            .await;
             let seen = events(&mut answers, id).await;
             assert!(
                 matches!(seen[..], [Event::Found(told), Event::Unchanged] if told == found),
@@ -544,10 +582,14 @@ mod tests {
                         echo out_time_us=3000000; echo progress=continue; \
                         echo out_time_ms=7500000; echo progress=end";
         let body = format!("{progress}\ncat '{}' > \"$out\"", made.display());
-        let converter = fake(&scratch, &body);
+        let converter = fake(&scratch, "ffmpeg", &body);
+        static OWN_TURN: Semaphore = Semaphore::const_new(1);
         let (news, mut answers) = unbounded_channel();
         let (request, _stop) = asked(1, hevc.clone(), "IMG_0042.mp4");
-        run_with(request, dir.clone(), news.clone(), move || Ok(converter)).await;
+        run_with(request, dir.clone(), news.clone(), &OWN_TURN, move || {
+            Ok(converter)
+        })
+        .await;
         let seen = events(&mut answers, 1).await;
         let [
             Event::Found(Found::Ready { tone_map: false }),
@@ -574,9 +616,12 @@ mod tests {
             (3, format!("cat '{}' > \"$out\"", hevc.display())),
             (4, format!("cat '{}' > \"$out\"; exit 1", made.display())),
         ] {
-            let converter = fake(&scratch, &body);
+            let converter = fake(&scratch, "ffmpeg", &body);
             let (request, _stop) = asked(id, hevc.clone(), "IMG_0042.mp4");
-            run_with(request, dir.clone(), news.clone(), move || Ok(converter)).await;
+            run_with(request, dir.clone(), news.clone(), &OWN_TURN, move || {
+                Ok(converter)
+            })
+            .await;
             let seen = events(&mut answers, id).await;
             assert!(matches!(seen.last(), Some(Event::Failed)), "{id}: {seen:?}");
             assert!(folders(&dir).is_empty());
@@ -584,7 +629,7 @@ mod tests {
         // ffmpeg could not be started.
         let missing = Converter::new(scratch.0.join("no-such-ffmpeg"), true);
         let (request, _stop) = asked(5, hevc, "IMG_0042.mp4");
-        run_with(request, dir.clone(), news, move || Ok(missing)).await;
+        run_with(request, dir.clone(), news, &OWN_TURN, move || Ok(missing)).await;
         let seen = events(&mut answers, 5).await;
         assert!(matches!(seen.last(), Some(Event::Failed)), "{seen:?}");
         assert!(folders(&dir).is_empty());
@@ -596,18 +641,21 @@ mod tests {
         let dir = scratch.0.join("run");
         let hevc = scratch.file("IMG_0042.MOV", &iphone_mov(b"hvc1", true));
         let child = scratch.0.join("child");
+        let pid_file = scratch.0.join("ffmpeg.pid");
+        static OWN_TURN: Semaphore = Semaphore::const_new(1);
         let body = format!(
             "echo out_time_us=1000000; echo progress=continue\nsleep 60 &\necho $! > '{}'\nwait",
             child.display()
         );
         for told_to_stop in [true, false] {
-            let _ = fs::remove_file(scratch.0.join("pid"));
+            let _ = fs::remove_file(&pid_file);
             let _ = fs::remove_file(&child);
-            let converter = fake(&scratch, &body);
+            let converter = fake(&scratch, "ffmpeg", &body);
             let (news, mut answers) = unbounded_channel();
             let (request, stop) = asked(1, hevc.clone(), "IMG_0042.mp4");
-            let task = tokio::spawn(run_with(request, dir.clone(), news, move || Ok(converter)));
-            let pid = number(&scratch.0.join("pid")).await;
+            let job = run_with(request, dir.clone(), news, &OWN_TURN, move || Ok(converter));
+            let task = tokio::spawn(job);
+            let pid = number(&pid_file).await;
             let started = number(&child).await;
             assert!(alive(pid) && alive(started));
             assert_eq!(folders(&dir).len(), 1);
@@ -626,16 +674,99 @@ mod tests {
         }
 
         // The task dropped (the app ended): nothing is left either.
-        let converter = fake(&scratch, "exec sleep 60");
+        let converter = fake(&scratch, "ffmpeg", "exec sleep 60");
         let (news, _answers) = unbounded_channel();
         let (request, _stop) = asked(2, hevc, "IMG_0042.mp4");
-        let _ = fs::remove_file(scratch.0.join("pid"));
-        let task = tokio::spawn(run_with(request, dir.clone(), news, move || Ok(converter)));
-        let pid = number(&scratch.0.join("pid")).await;
+        let _ = fs::remove_file(&pid_file);
+        let task = tokio::spawn(run_with(request, dir.clone(), news, &OWN_TURN, move || {
+            Ok(converter)
+        }));
+        let pid = number(&pid_file).await;
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
         assert!(stops_running(pid).await, "ffmpeg is killed");
         assert!(folders(&dir).is_empty());
+        // And its turn with it.
+        assert_eq!(OWN_TURN.available_permits(), 1);
+    }
+
+    /// The next event of a job, which is to come.
+    async fn next(news: &mut UnboundedReceiver<Update>) -> Event {
+        let update = tokio::time::timeout(WAIT, news.recv())
+            .await
+            .expect("an answer in time")
+            .expect("the job answers");
+        update.event
+    }
+
+    #[tokio::test]
+    async fn one_video_is_converted_at_a_time_and_a_waiting_one_stops_cleanly() {
+        static OWN_TURN: Semaphore = Semaphore::const_new(1);
+        let scratch = Scratch::new("transcode-turns");
+        let dir = scratch.0.join("run");
+        let hevc = scratch.file("IMG_0042.MOV", &iphone_mov(b"hvc1", true));
+        let made = scratch.file("made.mp4", &iphone_mov(b"avc1", false));
+        let pid = |id: u64| scratch.0.join(format!("ffmpeg{id}.pid"));
+        // Each job its own ffmpeg, its own answers and its own stop.
+        let job = |id, body: &str| {
+            let name = format!("ffmpeg{id}");
+            let converter = fake(&scratch, &name, body);
+            let (news, answers) = unbounded_channel();
+            let (request, stop) = asked(id, hevc.clone(), "IMG_0042.mp4");
+            let task = tokio::spawn(run_with(request, dir.clone(), news, &OWN_TURN, move || {
+                Ok(converter)
+            }));
+            (task, answers, stop)
+        };
+
+        // The first converts until it is stopped.
+        let body = "echo out_time_us=1000000; echo progress=continue\nexec sleep 60";
+        let (first, mut first_news, first_stop) = job(1, body);
+        let first_pid = number(&pid(1)).await;
+        assert!(matches!(next(&mut first_news).await, Event::Found(_)));
+        assert!(matches!(next(&mut first_news).await, Event::Progress(_)));
+        // The two after it look at their videos and wait in line, one after the other
+        // (each says so once it is in line), their ffmpeg not started.
+        let done = format!("echo progress=end\ncat '{}' > \"$out\"", made.display());
+        let (second, mut second_news, second_stop) = job(2, &done);
+        assert!(matches!(next(&mut second_news).await, Event::Found(_)));
+        assert!(matches!(next(&mut second_news).await, Event::Waiting));
+        let (third, mut third_news, _third_stop) = job(3, &done);
+        assert!(matches!(next(&mut third_news).await, Event::Found(_)));
+        assert!(matches!(next(&mut third_news).await, Event::Waiting));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!pid(2).exists() && !pid(3).exists());
+        assert_eq!(folders(&dir).len(), 3);
+
+        // The second's chip taken off while it waits, first in line: it stops, and
+        // nothing of it is left.
+        drop(second_stop);
+        assert!(matches!(
+            events(&mut second_news, 2).await[..],
+            [Event::Stopped]
+        ));
+        second.await.unwrap();
+        assert!(!pid(2).exists());
+        assert_eq!(folders(&dir).len(), 2);
+        assert!(alive(first_pid) && !pid(3).exists());
+
+        // The first stopped: the third gets the turn the second gave up, once the
+        // first's ffmpeg has ended.
+        first_stop.send(()).unwrap();
+        let seen = events(&mut first_news, 1).await;
+        assert!(matches!(seen.last(), Some(Event::Stopped)), "{seen:?}");
+        first.await.unwrap();
+        let third_pid = number(&pid(3)).await;
+        assert!(reaped(first_pid));
+        assert_ne!(third_pid, first_pid);
+        let seen = events(&mut third_news, 3).await;
+        assert!(matches!(seen.last(), Some(Event::Done(_))), "{seen:?}");
+        assert!(!seen.iter().any(|event| matches!(event, Event::Waiting)));
+        third.await.unwrap();
+        assert!(!pid(2).exists());
+        drop(seen);
+        assert!(folders(&dir).is_empty());
+        assert_eq!(OWN_TURN.available_permits(), 1);
     }
 
     /// Whether this machine's ffmpeg can make HEVC and H.264; says why not.

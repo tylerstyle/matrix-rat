@@ -6,10 +6,12 @@
 //! [`App::on_transcode`], which a test can call with any of them. While the job runs,
 //! the chip stays the user's file and shows how far the conversion got, and Enter sends
 //! nothing in that conversation (the text and the files stay): the video is not sent as
-//! it is by mistake, nor the others without it. Once converted, the chip is the
-//! converted file (its new name and size), a file of ours kept and removed as the
-//! pasted pictures are. Taking the chip off, a logout and quitting stop the job: ffmpeg
-//! is killed and its file removed. When it fails, the user's file goes as it is.
+//! it is by mistake, nor the others without it. One video is converted at a time; the
+//! chip of one waiting for its turn says so. Once converted, the chip is the converted
+//! file (its new name and size), a file of ours kept and removed as the pasted pictures
+//! are. Taking the chip off, a logout and quitting stop the job: ffmpeg is killed and
+//! its file removed. When it fails, or the converted file would be larger than the
+//! server takes, the user's file goes as it is.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -74,6 +76,15 @@ pub enum ConvertView {
     /// The video is read and ffmpeg looked for, a moment; the chip shows nothing yet
     /// (most videos are no HEVC, and stay as they are).
     Checking,
+    /// It is HEVC, and waits for another video's conversion to end (one at a time).
+    #[cfg_attr(
+        target_family = "wasm",
+        expect(
+            dead_code,
+            reason = "set when the terminal's job reports: the browser converts nothing"
+        )
+    )]
+    Waiting,
     /// ffmpeg runs: the share done, if the video's length is known.
     #[cfg_attr(
         target_family = "wasm",
@@ -150,6 +161,7 @@ impl App {
         self.dirty = true;
         match update.event {
             Event::Found(_) => {}
+            Event::Waiting => self.attach.conversions[at].view = ConvertView::Waiting,
             Event::Progress(share) => {
                 self.attach.conversions[at].view = ConvertView::Converting(share);
             }
@@ -171,8 +183,8 @@ impl App {
     }
 
     /// The converted video takes the place of the user's file among the waiting ones,
-    /// unless it is larger than the server takes: then it is refused as any file that
-    /// large is, and the chip goes.
+    /// unless it would be larger than the server takes: then it is removed at once, and
+    /// the user's file (taken under the limit) goes as it is, as when converting fails.
     #[cfg(any(not(target_family = "wasm"), test))]
     fn take_converted(&mut self, conversion: Conversion, converted: Converted) {
         let Some(waiting) = self.attach.pending.get_mut(&conversion.scope) else {
@@ -186,10 +198,12 @@ impl App {
             name: transcode::converted_name(&conversion.name),
             size: converted.size,
         };
-        if let Some(reason) = upload::too_large(&chip.name, chip.size, self.attach.limit) {
-            waiting.remove(index);
-            self.attach.sweep();
-            return self.show_toast(reason);
+        if upload::too_large(&chip.name, chip.size, self.attach.limit).is_some() {
+            drop(converted);
+            return self.show_toast(format!(
+                "{} would be larger than the server takes; {} goes as it is",
+                chip.name, conversion.name
+            ));
         }
         waiting[index] = chip;
         self.attach.converted.push(converted.file);
@@ -212,6 +226,7 @@ impl App {
         let name = &conversion.name;
         let said = match conversion.view {
             ConvertView::Checking => format!("{name} is still being checked"),
+            ConvertView::Waiting => format!("{name} is waiting to be converted"),
             ConvertView::Converting(Some(share)) => {
                 format!("{name} is still being converted ({share}%)")
             }
@@ -495,23 +510,80 @@ mod tests {
     }
 
     #[test]
-    fn a_converted_video_larger_than_the_server_takes_is_refused() {
+    fn a_converted_video_larger_than_the_server_takes_leaves_the_users_file() {
         let scratch = Scratch::new("app-convert-large");
         let original = scratch.file("IMG_0042.MOV", &[1; 900]);
         let (mut app, mut commands) = connected();
         app.on_matrix(MatrixEvent::UploadLimit(1000));
         let request = drop_file(&mut app, &original);
+        says(&mut app, request.id, Event::Progress(Some(99)));
         let done = converted(&scratch.0.join("run"), "IMG_0042.mp4", &[2; 2500]);
         let made = done.file.path().to_owned();
         says(&mut app, request.id, Event::Done(done));
         assert_eq!(
             toast(&app),
-            "IMG_0042.mp4 is too large: 2.5 kB, the server takes up to 1.0 kB"
+            "IMG_0042.mp4 would be larger than the server takes; IMG_0042.MOV goes as it is"
         );
-        assert!(app.attachments().is_empty());
-        assert!(!made.exists());
+        // The user's own file stays, as it was; the converted one is removed at once.
+        assert_eq!(paths(&app), std::slice::from_ref(&original));
+        assert_eq!(app.attachments()[0].size, 900);
+        let shown = screen(&mut app, 80, 24);
+        assert!(shown.contains("📎 IMG_0042.MOV · 900 B  ✕"), "{shown}");
+        assert!(!made.exists() && !made.parent().unwrap().exists());
+        assert!(app.attach.converted.is_empty() && app.attach.conversions.is_empty());
         app.on_event(key(KeyCode::Enter));
+        assert_eq!(sent(&mut commands), [vec![original.clone()]]);
+        assert!(original.exists());
+    }
+
+    #[test]
+    fn a_video_waiting_for_its_turn_says_so() {
+        let scratch = Scratch::new("app-convert-wait");
+        let busy = scratch.file("IMG_0042.MOV", b"movie");
+        let next = scratch.file("IMG_0043.MOV", b"movie");
+        let last = scratch.file("IMG_0044.MOV", b"movie");
+        let (mut app, mut commands) = connected();
+        let mut first = drop_file(&mut app, &busy);
+        let mut second = drop_file(&mut app, &next);
+        let mut third = drop_file(&mut app, &last);
+        says(&mut app, first.id, Event::Progress(Some(30)));
+        for waiting in [&second, &third] {
+            let ready = Event::Found(Found::Ready { tone_map: false });
+            says(&mut app, waiting.id, ready);
+            says(&mut app, waiting.id, Event::Waiting);
+        }
+        let shown = screen(&mut app, 80, 24);
+        for chip in [
+            "📎 IMG_0042.MOV  converting ▕███░░░░░░░▏ 30%  ✕",
+            "📎 IMG_0043.MOV  waiting to convert  ✕",
+            "📎 IMG_0044.MOV  waiting to convert  ✕",
+        ] {
+            assert!(shown.contains(chip), "{shown}");
+        }
+        // Enter names the first in the way.
+        app.on_event(key(KeyCode::Enter));
+        assert_eq!(toast(&app), "IMG_0042.MOV is still being converted (30%)");
+
+        // The ✕ of a waiting chip stops its job as any other's; the rest go on.
+        app.remove_attachment(2);
+        let closed = Err(oneshot::error::TryRecvError::Closed);
+        assert_eq!(third.stop.try_recv(), closed);
+        // The first's chip taken off: Enter now names the one that waits, and its chip
+        // says so until its turn comes.
+        app.remove_attachment(0);
+        assert_eq!(first.stop.try_recv(), closed);
+        assert_eq!(paths(&app), std::slice::from_ref(&next));
+        app.on_event(key(KeyCode::Enter));
+        assert_eq!(toast(&app), "IMG_0043.MOV is waiting to be converted");
         assert!(sent(&mut commands).is_empty());
+        let open = Err(oneshot::error::TryRecvError::Empty);
+        assert_eq!(second.stop.try_recv(), open);
+        says(&mut app, second.id, Event::Progress(Some(0)));
+        let shown = screen(&mut app, 80, 24);
+        assert!(
+            shown.contains("📎 IMG_0043.MOV  converting ▕░░░░░░░░░░▏ 0%  ✕"),
+            "{shown}"
+        );
     }
 
     #[test]
@@ -578,8 +650,8 @@ mod tests {
         assert_eq!(app.attach.conversions[0].id(), second.id);
     }
 
-    /// The demo, with a converting chip in the open room at `share`.
-    fn converting_demo(share: Option<u8>) -> App {
+    /// The demo, with a chip in the open room whose video's conversion is at `view`.
+    fn converting_demo(view: ConvertView) -> App {
         let mut app = App::demo();
         let file = Chosen {
             source: Source::Path(PathBuf::from("/nowhere/IMG_0042.MOV")),
@@ -593,22 +665,32 @@ mod tests {
         };
         assert_eq!(app.attach_files(vec![file, other]), 2);
         let [request] = app.take_transcode_starts().try_into().unwrap();
-        says(&mut app, request.id, Event::Progress(share));
+        let event = match view {
+            ConvertView::Checking => return app,
+            ConvertView::Waiting => Event::Waiting,
+            ConvertView::Converting(share) => Event::Progress(share),
+        };
+        says(&mut app, request.id, event);
         app
     }
 
     #[test]
     fn converting_chip_snapshots() {
-        let mut app = converting_demo(Some(42));
+        let mut app = converting_demo(ConvertView::Converting(Some(42)));
         insta::assert_snapshot!("converting_chip", screen(&mut app, 80, 16));
         insta::assert_snapshot!("converting_chip_phone", screen(&mut app, 41, 16));
+        let mut app = converting_demo(ConvertView::Waiting);
+        insta::assert_snapshot!("waiting_chip", screen(&mut app, 80, 16));
+        insta::assert_snapshot!("waiting_chip_phone", screen(&mut app, 41, 16));
         // With no length known: no number. Nothing breaks however narrow it gets.
-        let mut app = converting_demo(None);
+        let mut app = converting_demo(ConvertView::Converting(None));
         let shown = screen(&mut app, 80, 16);
         assert!(shown.contains("📎 IMG_0042.MOV  converting…  ✕"), "{shown}");
         for width in [24, 30, 36, 41, 50, 60] {
             screen(&mut app, width, 16);
-            screen(&mut converting_demo(Some(100)), width, 16);
+            for view in [ConvertView::Converting(Some(100)), ConvertView::Waiting] {
+                screen(&mut converting_demo(view), width, 16);
+            }
         }
     }
 }
