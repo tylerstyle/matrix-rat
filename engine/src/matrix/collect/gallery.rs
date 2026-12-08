@@ -435,16 +435,30 @@ fn role(event: &TimelineEvent, rules: &RoomVersionRules) -> Role {
             of: replacement.event_id,
         };
     }
-    let msgtype = &message.content.msgtype;
-    let media = matches!(
+    // Or the edit a server holds among its relations, which may make a text a file:
+    // checked with the others when the messages are made.
+    let bundled = message
+        .unsigned
+        .relations
+        .replace
+        .as_deref()
+        .and_then(|edit| {
+            let Some(Relation::Replacement(replacement)) = &edit.content.relates_to else {
+                return None;
+            };
+            Some(&replacement.new_content.msgtype)
+        });
+    let media = is_media(&message.content.msgtype) || bundled.is_some_and(is_media);
+    Role::Message { id, media }
+}
+
+/// Whether a message of this type may be an entry: a picture, a video, a file or
+/// a sound file. A voice message is talk, not something shared.
+fn is_media(msgtype: &MessageType) -> bool {
+    matches!(
         msgtype,
         MessageType::Image(_) | MessageType::Video(_) | MessageType::File(_)
-    ) || matches!(
-        // A voice message is talk, not something shared.
-        msgtype,
-        MessageType::Audio(audio) if audio.voice.is_none()
-    );
-    Role::Message { id, media }
+    ) || matches!(msgtype, MessageType::Audio(audio) if audio.voice.is_none())
 }
 
 /// What a page (or the late decryption) brought: messages to list, by their event,
@@ -1659,6 +1673,28 @@ mod tests {
         assert_eq!(names(&kept), ["renamed.pdf"], "a bundled edit counts");
         let deleted = walked(&mut bundled(true), 5_000).await;
         assert_eq!(names(&deleted), ["first.pdf"]);
+    }
+
+    /// A text that the edit a server holds among its relations made a file is
+    /// listed as that file.
+    #[tokio::test]
+    async fn a_text_a_bundled_edit_made_a_file_is_listed() {
+        let mut message = json!({
+            "type": "m.room.message",
+            "event_id": "$t",
+            "sender": ERIN,
+            "origin_server_ts": AT - 3,
+            "content": { "msgtype": "m.text", "body": "the report follows" },
+        });
+        message["unsigned"] = json!({
+            "m.relations": { "m.replace": edit_json("$e", AT - 2, "$t", "report.pdf", ERIN) }
+        });
+        let mut source = Pages::new(vec![(vec![event(message), text("$u", AT - 4)], None)]);
+        let told = walked(&mut source, 5_000).await;
+        assert_eq!(
+            told.found,
+            [vec![("$t".to_owned(), Kind::File, "report.pdf".to_owned())]]
+        );
     }
 
     /// Of one message's many edits, the newest are kept; deletions of events never
