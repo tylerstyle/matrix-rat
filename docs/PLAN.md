@@ -200,6 +200,7 @@ Rust 1.99 or newer.
 | 2026-12-08 | The message menu ("Reply and options") hides only the room pictures it covers, as the completion popup does, instead of all of them (the user, terminal, after the iPad check of 1.4.3). In 1.5. |
 | 2026-12-08 | "Join a room" and "Browse public rooms" become one entry (the user, terminal): an address (a room's or a person's) goes there; words search this server's public rooms, and matrix.org's when it has none for them. In 1.4.3. |
 | 2026-12-08 | The three fixes ship as 1.4.3, built on 1.4.2 (not with main's 1.5 work), straight to a release once they are in; the iPad is checked in the release, anything after goes into the next round. "via Signal" only in the room header, no mark in the room list. Answers for 1.5: see §6.1. |
+| 2026-12-08 | Answers of the evening (the user, terminal): photos and videos go as attached, location included (no stripping; the HEVC conversion keeps the phone's metadata too). Videos in the browser: 100 MB on phones, 250 MB on desktop; browser downloads rise to 250 MB on desktop to match (phones 100 MB), so a video's card never offers a download that cannot work. The gallery is called "Media and files" (room info, the room's menu, the palette). The build machine's own SSD takes all builds, phone tests and the CI runner's storage. |
 
 ## 6. What comes next
 
