@@ -450,6 +450,8 @@ pub enum Click {
     LowPriority,
     /// Pick a room directory search result.
     BrowseRow(usize),
+    /// Show the room whose address is in Browse's search field.
+    BrowseAddress,
     /// Click a button in the room preview screen.
     PreviewBtn(usize),
     /// Open the room info for the open room, whatever has the focus (its name was clicked).
@@ -735,6 +737,19 @@ impl NewPopup {
             Some(i) if delta < 0 => Some(i - 1),
             other => other,
         };
+    }
+
+    /// The search field holds a room's address or a link to a room (or to a message in
+    /// one): the room and the servers to ask. A directory search for it finds the room only
+    /// if that server happens to list it, so Browse offers the room itself instead.
+    pub fn dir_address(&self) -> Option<(String, Vec<String>)> {
+        match parse_address(self.dir_query.as_str()).ok()? {
+            Address::Room { target, via }
+            | Address::Event {
+                room: target, via, ..
+            } => Some((target, via)),
+            Address::User(_) => None,
+        }
     }
 
     pub fn clear_dir_search(&mut self) {
@@ -2255,6 +2270,46 @@ mod tests {
         );
         assert!(parse_address("https://matrix.to/#/").is_err());
         assert!(parse_address("https://matrix.to/#/nonsense").is_err());
+    }
+
+    #[test]
+    fn browse_recognises_room_addresses_and_links() {
+        let mut form = NewPopup::new(Stage::Browse);
+        let mut address = |text: &str| {
+            form.dir_query.set(text);
+            form.dir_address()
+        };
+        let found = |target: &str, via: &[&str]| {
+            Some((
+                target.to_owned(),
+                via.iter().map(|&s| s.to_owned()).collect::<Vec<_>>(),
+            ))
+        };
+        assert_eq!(address("#rust:matrix.org"), found("#rust:matrix.org", &[]));
+        assert_eq!(
+            address("  https://matrix.to/#/%23rust%3Amatrix.org  "),
+            found("#rust:matrix.org", &[])
+        );
+        assert_eq!(
+            address("https://matrix.to/#/!abc:example.org?via=other.org"),
+            found("!abc:example.org", &["other.org"])
+        );
+        // A link to a message: its room.
+        assert_eq!(
+            address("https://matrix.to/#/!abc:example.org/$event?via=example.org"),
+            found("!abc:example.org", &["example.org"])
+        );
+        for words in [
+            "",
+            "rust",
+            "#rust",
+            "rust:matrix.org",
+            "@bob:example.org",
+            "https://matrix.to/#/@bob:example.org",
+            "https://example.org",
+        ] {
+            assert_eq!(address(words), None, "{words}");
+        }
     }
 
     #[test]

@@ -512,10 +512,23 @@ fn browse(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) {
     }
 
     let status_rect = row(inner, 2);
-    let (status, status_role) = if form.dir_searching {
+    let address = form.dir_address();
+    let own_server = form.dir_server.as_str().trim().is_empty();
+    let (status, status_role) = if address.is_some() {
+        (
+            "A room's address: Enter shows the room.".to_owned(),
+            Role::Text,
+        )
+    } else if form.dir_searching {
         ("Searching public rooms…".to_owned(), Role::Muted)
     } else if let Some(err) = &form.dir_error {
         (sanitize_line(err), Role::Error)
+    } else if form.dir_results.is_empty() && form.dir_query.as_str().trim().is_empty() {
+        let which = if own_server { "This" } else { "That" };
+        (
+            format!("{which} server lists no public rooms."),
+            Role::Muted,
+        )
     } else if form.dir_results.is_empty() {
         ("No matching public rooms found.".to_owned(), Role::Muted)
     } else {
@@ -539,6 +552,37 @@ fn browse(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) {
     );
 
     let list_top = 3u16;
+    if let Some((target, _)) = &address {
+        address_row(frame, app, inner, list_top, target, busy);
+    } else if form.dir_results.is_empty()
+        && !form.dir_searching
+        && form.dir_error.is_none()
+        && inner.height > list_top + 1
+    {
+        // Where else to look: the user may not know that each server has its own list.
+        let elsewhere = if own_server {
+            "Each server lists its own public rooms. To look at another one, type its name \
+             under Server (Tab), for example matrix.org. "
+        } else {
+            ""
+        };
+        let text = format!(
+            "{elsewhere}To open a room that is not listed, paste its address, like \
+             #room:server, or a matrix.to link into Search."
+        );
+        let area = Rect::new(
+            inner.x + 2,
+            inner.y + list_top + 1,
+            inner.width.saturating_sub(4),
+            inner.height - list_top - 1,
+        );
+        frame.render_widget(
+            Paragraph::new(text)
+                .style(theme.style(Role::Muted))
+                .wrap(Wrap { trim: true }),
+            area,
+        );
+    }
     let avail = inner.height.saturating_sub(list_top) as usize;
     let per_page = (avail / 2).max(1);
     form.dir_page = per_page;
@@ -668,6 +712,40 @@ fn browse(frame: &mut Frame, app: &mut App, area: Rect, form: &mut NewPopup) {
 
     if let Some(cursor) = search_cursor.or(server_cursor) {
         frame.set_cursor_position(cursor);
+    }
+}
+
+/// Browse's one row when its search field holds a room's address: the room, to be shown
+/// with Enter or a click.
+fn address_row(frame: &mut Frame, app: &mut App, inner: Rect, top: u16, target: &str, busy: bool) {
+    if top + 1 >= inner.height {
+        return;
+    }
+    let theme = &app.theme;
+    let (r1, r2) = (row(inner, top), row(inner, top + 1));
+    let shown = sanitize_line(target);
+    let title = truncate(&shown, (r1.width as usize).saturating_sub(6).max(4));
+    let line = Line::from(vec![
+        Span::styled("› ", theme.style(Role::TitleFocused)),
+        avatar_tile(theme, target, &shown),
+        Span::raw(" "),
+        Span::styled(title, theme.style(Role::TitleFocused)),
+    ]);
+    frame.render_widget(line, r1);
+    let hint = truncate(
+        "Enter or a click shows this room",
+        (r2.width as usize).saturating_sub(5),
+    );
+    frame.render_widget(
+        Line::from(Span::styled(
+            format!("     {hint}"),
+            theme.style(Role::Muted),
+        )),
+        r2,
+    );
+    if !busy {
+        app.hits.add(r1, hit(Click::BrowseAddress));
+        app.hits.add(r2, hit(Click::BrowseAddress));
     }
 }
 
