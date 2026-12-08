@@ -15,4 +15,8 @@ cargo clippy --target wasm32-unknown-unknown -p matrix-rat-engine -p matrix-rat-
 cargo test --workspace  # server-backed tests are extra — run against BOTH Continuwuity (`scripts/dev-homeserver.sh`) and Tuwunel (`scripts/dev-homeserver.sh tuwunel`) before each release: cargo test matrix:: -- --ignored --test-threads=1 --skip measure_
 python3 -I -B web/tools/test_tools.py
 python3 -I -B .forgejo/test_release.py
+# The dependencies held to deny.toml, as checks.yml does on every push: a new advisory
+# (RUSTSEC) is caught here, before a release, not only by CI after the push. It reads
+# the advisory database from the network.
+cargo deny --workspace check
 cargo build  # keep target/debug/matrix-rat current for manual runs

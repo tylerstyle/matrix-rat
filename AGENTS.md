@@ -7,7 +7,7 @@
 - `engine/` — the package `matrix-rat-engine` (library `matrix_rat_engine`): Rust TUI, Matrix client, audio/media, and `engine/src/agent/` (`serve`, `mcp`, `send`/`read`/`listen`)
 - `web/` — the package `matrix-rat-web`: the browser's page around the engine (ratzilla's DOM grid, `index.html`, `Trunk.toml`; build with `web/shell.nix`: `trunk build --release --cargo-profile web`). Not a default member: `cargo build` at the root builds only the terminal app and the engine
 - `docs/` — Design docs (`PLAN.md`, `REVIEW-LOG.md`, `reviews/`, `screenshots/`)
-- `scripts/check.sh` — Milestone gate (`fmt`, `clippy`, `test`, `build`)
+- `scripts/check.sh` — Milestone gate (`fmt`, `clippy`, `test`, `deny`, `build`)
 - `default.nix`, `shell.nix` — Nix package & matching Rust toolchain dev shell
 
 ## Build & Verification
