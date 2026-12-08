@@ -532,7 +532,7 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
     // Copies of sounds and mpv's sockets, and converted videos; what an earlier run left
     // there goes now.
     crate::audio::remove_leftovers(&paths.audio_dir());
-    crate::transcode::remove_leftovers(&paths.audio_dir());
+    crate::transcode::remove_leftovers(&paths.video_dir());
     app.set_audio_dir(paths.audio_dir());
     // The demo keeps no notes in a file, as it writes no settings.
     if !demo {
@@ -682,8 +682,8 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
             while summaries.try_join_next().is_some() {}
             for request in app.take_transcode_starts() {
                 // As the players: ffmpeg is tied to the thread that starts it. The
-                // converted video goes into the profile's own folder, as voice messages.
-                let dir = paths.audio_dir();
+                // converted video goes into the profile's own folder, on disk.
+                let dir = paths.video_dir();
                 conversions.spawn(crate::transcode::run(request, dir, video_news.clone()));
             }
             while conversions.try_join_next().is_some() {}
@@ -814,7 +814,7 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
     }
     drop(app);
     crate::audio::remove_leftovers(&paths.audio_dir());
-    crate::transcode::remove_leftovers(&paths.audio_dir());
+    crate::transcode::remove_leftovers(&paths.video_dir());
     outcome
 }
 

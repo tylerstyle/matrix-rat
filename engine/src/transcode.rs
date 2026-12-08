@@ -5,9 +5,12 @@
 //! play there. A video attached in the terminal by its path is looked at in the
 //! background (its `moov` box only, [`Movie::read_from`]); if it is HEVC and an ffmpeg
 //! with the libx264 encoder is here, it is converted to an H.264 MP4 in a private
-//! temporary file, without asking, while its chip shows how far it got. Nothing else
-//! changes: ffmpeg keeps what the file says of itself (its metadata) as it does by
-//! default, and turns the frames upright as the file says to. The browser converts
+//! file of its own, without asking, while its chip shows how far it got. Nothing else
+//! changes: what the file says of itself (its metadata, the place it was recorded at
+//! included) is kept, and the frames are turned upright as the file says to. The
+//! converted file goes to the profile's data folder, on disk (a phone's video can be
+//! large, and the runtime folder may live in memory), and ffmpeg is stopped once it has
+//! written more than can be sent: then the original goes as it is. The browser converts
 //! nothing: Safari hands a page H.264 already, and an HEVC file from the Files app goes
 //! as it is (as an MP4, [`crate::movie::quicktime_to_mp4`]).
 //!
@@ -37,7 +40,7 @@ use std::time::Duration;
 use tokio::sync::oneshot;
 
 #[cfg(any(not(target_family = "wasm"), test))]
-use crate::movie::Movie;
+use crate::movie::{Hdr, Movie};
 #[cfg(not(target_family = "wasm"))]
 pub use run::{found_here, remove_leftovers, run};
 
@@ -47,11 +50,16 @@ const ENDINGS: [&str; 4] = ["mov", "qt", "mp4", "m4v"];
 const MP4: &str = "mp4";
 /// Tone mapping from HDR (PQ or HLG, BT.2020) to SDR (BT.709): to linear light at
 /// 100 nits, to the smaller colour space, the highlights rolled off by the Hable
-/// curve with the colours kept, then back to BT.709's transfer, 8-bit 4:2:0.
+/// curve with the colours kept, then back to BT.709's transfer, 8-bit 4:2:0. What the
+/// frames are comes first ([`tone_map`]).
 #[cfg(any(not(target_family = "wasm"), test))]
 const TONE_MAP: &str = "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,\
                         tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,\
                         format=yuv420p";
+/// What ffmpeg's own metadata keys would say of the original's brands: dropped (given
+/// empty), the converted file has its own.
+#[cfg(any(not(target_family = "wasm"), test))]
+const BRAND_KEYS: [&str; 3] = ["major_brand", "minor_version", "compatible_brands"];
 
 /// Whether a file of this name is looked at for HEVC: an MP4 or QuickTime file by its
 /// name's ending. Nothing is read; the job reads the file.
@@ -154,8 +162,8 @@ fn lists(listing: &str, name: &str) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg(any(not(target_family = "wasm"), test))]
 pub struct Plan {
-    /// HDR, tone-mapped to SDR.
-    pub tone_map: bool,
+    /// HDR of this kind, tone-mapped to SDR.
+    pub tone_map: Option<Hdr>,
     /// The sound is AAC already: it is copied as it is, not encoded again (which would
     /// cost a little of it). Any other sound is encoded as AAC, which every player of
     /// an MP4 plays.
@@ -167,10 +175,23 @@ impl Plan {
     /// For `movie`, with what `converter` can do.
     fn for_movie(movie: &Movie, converter: &Converter) -> Self {
         Self {
-            tone_map: movie.hdr && converter.tone_map,
+            tone_map: movie.hdr.filter(|_| converter.tone_map),
             copy_audio: movie.audio == Some(*b"mp4a"),
         }
     }
+}
+
+/// The filter that tone-maps HDR frames of this kind ([`TONE_MAP`]). What they are is
+/// said first (BT.2020 with this transfer function), as the file said it: an
+/// iPhone's frames may say nothing of it themselves, and ffmpeg's `zscale` cannot
+/// convert what it does not know.
+#[cfg(any(not(target_family = "wasm"), test))]
+fn tone_map(hdr: Hdr) -> String {
+    let transfer = match hdr {
+        Hdr::Pq => "smpte2084",
+        Hdr::Hlg => "arib-std-b67",
+    };
+    format!("setparams=color_trc={transfer}:color_primaries=bt2020:colorspace=bt2020nc,{TONE_MAP}")
 }
 
 /// ffmpeg's arguments to convert `input` into an H.264 MP4 at `output`, telling how far
@@ -179,9 +200,13 @@ impl Plan {
 /// The first video and the first sound (if there is one) are kept; H.264 at a quality
 /// close to the phone's (`-crf 23`) and quickly (`veryfast`), in the 8-bit 4:2:0 every
 /// player takes, with the index at the front so the video plays while it downloads.
-/// Rotation is left to ffmpeg's default (it turns the frames upright), and so is the
-/// metadata (copied from the original). Both paths go as `file:` so that nothing in a
-/// name is taken for a protocol, and the output's format is named, not guessed.
+/// Rotation is left to ffmpeg's default (it turns the frames upright). The metadata is
+/// copied, Apple's own keys too (`use_metadata_tags`: the place an iPhone recorded at
+/// is one, which an MP4 would leave out otherwise), but not what ffmpeg says of the
+/// original's brands. Only the input file itself is read, as a QuickTime or MP4 file
+/// whatever it claims to be (a playlist would name other files or addresses); both paths
+/// go as `file:` so that nothing in a name is taken for a protocol or an option, and
+/// the output's format is named, not guessed.
 #[cfg(any(not(target_family = "wasm"), test))]
 pub fn arguments(input: &Path, output: &Path, plan: Plan) -> Vec<OsString> {
     let file = |path: &Path| {
@@ -190,11 +215,14 @@ pub fn arguments(input: &Path, output: &Path, plan: Plan) -> Vec<OsString> {
         arg
     };
     let words = |words: &[&str]| words.iter().map(OsString::from).collect::<Vec<_>>();
-    let mut args = words(&["-nostdin", "-hide_banner", "-loglevel", "error", "-y", "-i"]);
+    let mut args = words(&["-nostdin", "-hide_banner", "-loglevel", "error", "-y"]);
+    args.extend(words(&["-protocol_whitelist", "file", "-f", "mov", "-i"]));
     args.push(file(input));
     args.extend(words(&["-map", "0:v:0", "-map", "0:a:0?"]));
-    if plan.tone_map {
-        args.extend(words(&["-vf", TONE_MAP]));
+    args.extend(words(&["-map_metadata", "0"]));
+    if let Some(hdr) = plan.tone_map {
+        args.push("-vf".into());
+        args.push(tone_map(hdr).into());
         // Said of the result too, not left to what the frames carry: a player that took
         // it for HDR still would show it wrong.
         args.extend(words(&["-color_primaries", "bt709", "-color_trc", "bt709"]));
@@ -203,7 +231,11 @@ pub fn arguments(input: &Path, output: &Path, plan: Plan) -> Vec<OsString> {
     args.extend(words(&["-c:v", "libx264", "-preset", "veryfast"]));
     args.extend(words(&["-crf", "23", "-pix_fmt", "yuv420p"]));
     let audio = if plan.copy_audio { "copy" } else { "aac" };
-    args.extend(words(&["-c:a", audio, "-movflags", "+faststart"]));
+    args.extend(words(&["-c:a", audio]));
+    for key in BRAND_KEYS {
+        args.extend(words(&["-metadata", &format!("{key}=")]));
+    }
+    args.extend(words(&["-movflags", "+faststart+use_metadata_tags"]));
     args.extend(words(&["-progress", "pipe:1", "-nostats", "-f", "mp4"]));
     args.push(file(output));
     args
@@ -214,8 +246,10 @@ pub fn arguments(input: &Path, output: &Path, plan: Plan) -> Vec<OsString> {
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 #[cfg(any(not(target_family = "wasm"), test))]
 pub struct Progress {
-    /// How much of the movie is written, by the movie's own clock.
+    /// How much of the movie is written, by the movie's own clock: the most said yet.
     pub done: Option<Duration>,
+    /// How many bytes are written.
+    pub size: Option<u64>,
     /// `progress=end` came: all of it is written.
     pub ended: bool,
 }
@@ -235,7 +269,15 @@ impl Progress {
             // write only it.
             "out_time_us" | "out_time_ms" => {
                 if let Ok(micros) = value.parse::<u64>() {
-                    self.done = Some(Duration::from_micros(micros));
+                    let now = Duration::from_micros(micros);
+                    // Never back: the share told only grows.
+                    self.done = Some(self.done.map_or(now, |done| done.max(now)));
+                }
+                false
+            }
+            "total_size" => {
+                if let Ok(bytes) = value.parse::<u64>() {
+                    self.size = Some(bytes);
                 }
                 false
             }
@@ -249,14 +291,17 @@ impl Progress {
 
     /// The share done of a movie `length` long, in percent: never more than 99 until
     /// ffmpeg says it has ended, then 100. `None` while the length is not known (or
-    /// nothing is written yet with no length): no number rather than a wrong one.
+    /// shorter than a microsecond): no number rather than a wrong one.
     pub fn percent(&self, length: Option<Duration>) -> Option<u8> {
         if self.ended {
             return Some(100);
         }
-        let length = length.filter(|length| !length.is_zero())?;
+        let length = length?.as_micros();
+        if length == 0 {
+            return None;
+        }
         let done = self.done.unwrap_or_default();
-        let share = done.as_micros().saturating_mul(100) / length.as_micros();
+        let share = done.as_micros().saturating_mul(100) / length;
         Some(u8::try_from(share.min(99)).unwrap_or(99))
     }
 }
@@ -276,6 +321,9 @@ pub struct Request {
     pub input: PathBuf,
     /// What the converted file is called ([`converted_name`]): the room sees it.
     pub name: String,
+    /// The most bytes the converted file may have (what the server takes, or what is
+    /// tried when that is not known): ffmpeg is stopped once it has written more.
+    pub limit: u64,
     /// Sent to, or dropped by the app: stop. ffmpeg is killed and its file removed.
     pub stop: oneshot::Receiver<()>,
 }
@@ -303,11 +351,14 @@ pub enum Event {
     Waiting,
     /// ffmpeg runs: the share done, if the movie's length is known.
     Progress(Option<u8>),
-    /// The last word, one of three: the converted video.
+    /// The last word, one of four: the converted video.
     Done(Converted),
-    /// ffmpeg could not be started, failed, or wrote no H.264 movie: the original
-    /// goes as it is. Nothing of ffmpeg's is left.
+    /// ffmpeg could not be started, failed, got no further for a long while, or wrote
+    /// no H.264 movie: the original goes as it is. Nothing of ffmpeg's is left.
     Failed,
+    /// ffmpeg wrote more than the request's limit and was stopped: the original goes as
+    /// it is. Nothing of ffmpeg's is left.
+    TooLarge,
     /// It was told to stop: ffmpeg is gone and waited for, its file removed.
     Stopped,
 }
@@ -331,9 +382,9 @@ pub struct Converted {
 }
 
 /// A converted video in a file of its own: under the name the room sees, alone in a
-/// private folder (`video-<random>`) of the profile's own folder in the app's runtime
-/// folder (where its voice messages are), owner-only; the file
-/// and its folder are gone when this is dropped (made and removed in [`run`]).
+/// private folder (`video-<random>`) of the profile's folder for videos (with its data,
+/// on disk), owner-only; the file and its folder are gone when this is dropped (made
+/// and removed in [`run`]).
 #[cfg_attr(
     target_family = "wasm",
     expect(
@@ -406,15 +457,13 @@ mod tests {
     #[test]
     fn the_arguments_for_sdr_and_hdr() {
         let input = Path::new("/home/a/my clip -i x.MOV");
-        let output = Path::new("/run/user/1/matrix-rat/video-1/my clip -i x.mp4");
-        let sdr = arguments(
-            input,
-            output,
-            Plan {
-                tone_map: false,
-                copy_audio: true,
-            },
-        );
+        let output =
+            Path::new("/home/a/.local/share/matrix-rat/default/videos/video-1/my clip -i x.mp4");
+        let plain = Plan {
+            tone_map: None,
+            copy_audio: true,
+        };
+        let sdr = arguments(input, output, plain);
         assert_eq!(
             words(&sdr),
             [
@@ -423,12 +472,18 @@ mod tests {
                 "-loglevel",
                 "error",
                 "-y",
+                "-protocol_whitelist",
+                "file",
+                "-f",
+                "mov",
                 "-i",
                 "file:/home/a/my clip -i x.MOV",
                 "-map",
                 "0:v:0",
                 "-map",
                 "0:a:0?",
+                "-map_metadata",
+                "0",
                 "-c:v",
                 "libx264",
                 "-preset",
@@ -439,55 +494,78 @@ mod tests {
                 "yuv420p",
                 "-c:a",
                 "copy",
+                "-metadata",
+                "major_brand=",
+                "-metadata",
+                "minor_version=",
+                "-metadata",
+                "compatible_brands=",
                 "-movflags",
-                "+faststart",
+                "+faststart+use_metadata_tags",
                 "-progress",
                 "pipe:1",
                 "-nostats",
                 "-f",
                 "mp4",
-                "file:/run/user/1/matrix-rat/video-1/my clip -i x.mp4",
+                "file:/home/a/.local/share/matrix-rat/default/videos/video-1/my clip -i x.mp4",
             ]
         );
         // Never told not to turn the frames: ffmpeg's autorotation stays on.
         assert!(!words(&sdr).contains(&"-noautorotate"));
         assert!(!words(&sdr).contains(&"-vf"));
+        // A name that starts like an option, or names a protocol, is a file all the same.
+        for (name, said) in [
+            ("-i", "file:-i"),
+            ("-y.mov", "file:-y.mov"),
+            ("http://x/a.mov", "file:http://x/a.mov"),
+            ("concat:a.mov|b.mov", "file:concat:a.mov|b.mov"),
+            ("c:d.mov", "file:c:d.mov"),
+        ] {
+            let args = arguments(Path::new(name), Path::new(name), plain);
+            let args = words(&args);
+            let at = args.iter().position(|word| *word == "-i").unwrap();
+            assert_eq!(args[at + 1], said);
+            assert_eq!(args.last(), Some(&said));
+        }
 
-        // HDR: the tone mapping, before the encoder; a sound that is no AAC is made so.
-        let hdr = arguments(
-            input,
-            output,
-            Plan {
-                tone_map: true,
+        // HDR: the tone mapping, before the encoder, from what the file said the frames
+        // are; a sound that is no AAC is made so.
+        let tone_map = "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p";
+        for (hdr, transfer) in [(Hdr::Hlg, "arib-std-b67"), (Hdr::Pq, "smpte2084")] {
+            let plan = Plan {
+                tone_map: Some(hdr),
                 copy_audio: false,
-            },
-        );
-        let hdr = words(&hdr);
-        let vf = hdr.iter().position(|word| *word == "-vf").unwrap();
-        assert_eq!(
-            hdr[vf + 1],
-            "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p"
-        );
-        assert_eq!(
-            hdr[vf + 2..vf + 8],
-            [
-                "-color_primaries",
-                "bt709",
-                "-color_trc",
-                "bt709",
-                "-colorspace",
-                "bt709"
-            ]
-        );
-        assert!(vf < hdr.iter().position(|word| *word == "-c:v").unwrap());
-        let audio = hdr.iter().position(|word| *word == "-c:a").unwrap();
-        assert_eq!(hdr[audio + 1], "aac");
-        assert_eq!(hdr.len(), sdr.len() + 8);
+            };
+            let args = arguments(input, output, plan);
+            let args = words(&args);
+            let vf = args.iter().position(|word| *word == "-vf").unwrap();
+            assert_eq!(
+                args[vf + 1],
+                format!(
+                    "setparams=color_trc={transfer}:color_primaries=bt2020:colorspace=bt2020nc,{tone_map}"
+                )
+            );
+            assert_eq!(
+                args[vf + 2..vf + 8],
+                [
+                    "-color_primaries",
+                    "bt709",
+                    "-color_trc",
+                    "bt709",
+                    "-colorspace",
+                    "bt709"
+                ]
+            );
+            assert!(vf < args.iter().position(|word| *word == "-c:v").unwrap());
+            let audio = args.iter().position(|word| *word == "-c:a").unwrap();
+            assert_eq!(args[audio + 1], "aac");
+            assert_eq!(args.len(), sdr.len() + 8);
+        }
     }
 
     #[test]
     fn the_plan_follows_the_movie_and_what_ffmpeg_can_do() {
-        let movie = |hdr: bool, audio: Option<&[u8; 4]>| Movie {
+        let movie = |hdr: Option<Hdr>, audio: Option<&[u8; 4]>| Movie {
             quicktime: true,
             codec: Some(*b"hvc1"),
             width: 1080,
@@ -495,6 +573,7 @@ mod tests {
             duration: None,
             hdr,
             audio: audio.copied(),
+            mp4_sound: true,
         };
         let with = Converter::new(PathBuf::from("/bin/ffmpeg"), true);
         let without = Converter::new(PathBuf::from("/bin/ffmpeg"), false);
@@ -506,12 +585,14 @@ mod tests {
             (tone_map, copy_audio)
         };
         // With zscale and tonemap: HDR is tone-mapped; without: converted plainly.
-        assert_eq!(plan(&movie(true, Some(b"mp4a")), &with), (true, true));
-        assert_eq!(plan(&movie(true, Some(b"mp4a")), &without), (false, true));
-        assert_eq!(plan(&movie(false, Some(b"mp4a")), &with), (false, true));
+        let (hlg, pq) = (Some(Hdr::Hlg), Some(Hdr::Pq));
+        assert_eq!(plan(&movie(hlg, Some(b"mp4a")), &with), (hlg, true));
+        assert_eq!(plan(&movie(pq, Some(b"mp4a")), &with), (pq, true));
+        assert_eq!(plan(&movie(hlg, Some(b"mp4a")), &without), (None, true));
+        assert_eq!(plan(&movie(None, Some(b"mp4a")), &with), (None, true));
         // AAC is copied; anything else, or none, is AAC from ffmpeg.
-        assert_eq!(plan(&movie(false, Some(b"lpcm")), &with), (false, false));
-        assert_eq!(plan(&movie(false, None), &with), (false, false));
+        assert_eq!(plan(&movie(None, Some(b"lpcm")), &with), (None, false));
+        assert_eq!(plan(&movie(None, None), &with), (None, false));
         assert_eq!(with.found(), Found::Ready { tone_map: true });
         // The path stays out of the log.
         assert_eq!(format!("{with:?}"), "Converter { tone_map: true, .. }");
@@ -567,8 +648,25 @@ mod tests {
         // With no length known: no number, until the end.
         let (_, told) = blocks(text, None);
         assert_eq!(told, [None, None, None, None, Some(100)]);
-        let (_, told) = blocks("out_time_us=1\nprogress=continue\n", Some(Duration::ZERO));
-        assert_eq!(told, [None]);
+        // Nor with none, or less than a microsecond, to share.
+        for length in [
+            Duration::ZERO,
+            Duration::from_nanos(1),
+            Duration::from_nanos(999),
+        ] {
+            let (_, told) = blocks("out_time_us=1\nprogress=continue\n", Some(length));
+            assert_eq!(told, [None], "{length:?}");
+        }
+        // The bytes written so far; and the time told never goes back.
+        let (progress, told) = blocks(
+            "total_size=1000\nout_time_us=5000000\nprogress=continue\n\
+             total_size=N/A\nout_time_us=4000000\nprogress=continue\n\
+             total_size=2500\nprogress=continue\n",
+            ten,
+        );
+        assert_eq!(told, [Some(50), Some(50), Some(50)]);
+        assert_eq!(progress.size, Some(2500));
+        assert_eq!(progress.done, Some(Duration::from_secs(5)));
         // The end, with spaces and a carriage return about it.
         let (progress, told) = blocks("progress = end \r\n", ten);
         assert!(progress.ended);
@@ -582,6 +680,7 @@ mod tests {
             id: 7,
             input: PathBuf::from("/home/alice/secret/IMG_0042.MOV"),
             name: "IMG_0042.mp4".to_owned(),
+            limit: 1000,
             stop: stopped,
         };
         let video = TempVideo {

@@ -38,21 +38,36 @@ pub struct Movie {
     pub height: u32,
     /// The movie's length, from its header.
     pub duration: Option<Duration>,
-    /// The first video track's pictures are HDR: the `colr` box of its sample entry
-    /// names the PQ or the HLG transfer function (an iPhone's "HDR video").
-    pub hdr: bool,
+    /// The first video track's pictures are HDR: a `colr` box of its sample entry names
+    /// the PQ or the HLG transfer function (an iPhone's "HDR video" is HLG).
+    pub hdr: Option<Hdr>,
     /// The sample entry of the first audio track: `mp4a` (AAC), `lpcm`, ...; `None`
     /// when there is none (or its entry cannot be read).
     pub audio: Option<[u8; 4]>,
+    /// The first audio track's sample entry can be read and is one an MP4 holds, or
+    /// there is no audio track. Only the first counts: an iPhone 16 records its spatial
+    /// sound (`apac`) as a second track beside the AAC one, which players that cannot
+    /// play it pass over.
+    pub mp4_sound: bool,
+}
+
+/// The transfer function of an HDR video.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hdr {
+    /// SMPTE ST 2084, "HDR10".
+    Pq,
+    /// ARIB STD-B67, hybrid log-gamma: an iPhone's.
+    Hlg,
 }
 
 /// Video codecs an MP4 holds, so a QuickTime file with one of them is an MP4 in all but
 /// its brand. Others (ProRes, raw, ...) stay QuickTime: no MP4 player would play them.
 const MP4_CODECS: [&[u8; 4]; 6] = [b"avc1", b"avc3", b"hvc1", b"hev1", b"av01", b"mp4v"];
-/// Audio codecs an MP4 holds: AAC, (E-)AC-3, Opus, FLAC and MP3. QuickTime's PCM
-/// (`lpcm`, `sowt`, `twos`, `in24`, `fl32`, ...), as a camera or a Mac may write, is not
-/// among them: a browser and the stricter players refuse it in an MP4.
-const MP4_AUDIO: [&[u8; 4]; 6] = [b"mp4a", b"ac-3", b"ec-3", b"Opus", b"fLaC", b".mp3"];
+/// Audio codecs an MP4 holds, by their sample entries: AAC (and MP3, which an MP4 holds
+/// as `mp4a` too), (E-)AC-3, Opus and FLAC. QuickTime's PCM (`lpcm`, `sowt`, `twos`,
+/// `in24`, `fl32`, ...), as a camera or a Mac may write, is not among them, nor is its
+/// own entry for MP3 (`.mp3`): a browser and the stricter players refuse them in an MP4.
+const MP4_AUDIO: [&[u8; 4]; 5] = [b"mp4a", b"ac-3", b"ec-3", b"Opus", b"fLaC"];
 /// The sample entries of HEVC: parameter sets in the entry (`hvc1`, what an iPhone
 /// writes) or in the stream (`hev1`).
 #[cfg(any(not(target_family = "wasm"), test))]
@@ -106,9 +121,9 @@ impl Movie {
                 .map(|(_, trak)| trak)
         };
         let video = tracks().find_map(video_track).unwrap_or_default();
-        let audio = tracks()
-            .find_map(|trak| media(trak, b"soun"))
-            .and_then(sample_codec);
+        let sound = tracks().find_map(|trak| media(trak, b"soun"));
+        let audio = sound.and_then(sample_codec);
+        let mp4_sound = sound.is_none() || audio.is_some_and(|codec| among(&MP4_AUDIO, codec));
         Some(Self {
             quicktime,
             codec: video.codec,
@@ -117,6 +132,7 @@ impl Movie {
             duration,
             hdr: video.hdr,
             audio,
+            mp4_sound,
         })
     }
 
@@ -131,7 +147,7 @@ impl Movie {
     pub fn mp4_in_all_but_brand(&self) -> bool {
         self.quicktime
             && self.codec.is_some_and(|codec| among(&MP4_CODECS, codec))
-            && self.audio.is_none_or(|audio| among(&MP4_AUDIO, audio))
+            && self.mp4_sound
     }
 }
 
@@ -252,7 +268,7 @@ struct VideoTrack {
     codec: Option<[u8; 4]>,
     width: u32,
     height: u32,
-    hdr: bool,
+    hdr: Option<Hdr>,
 }
 
 /// A `trak` body's codec, shown size and colours, if it is a video track.
@@ -263,7 +279,7 @@ fn video_track(trak: &[u8]) -> Option<VideoTrack> {
         codec: sample_codec(mdia),
         width,
         height,
-        hdr: first_entry(mdia).is_some_and(hdr_colours),
+        hdr: first_entry(mdia).and_then(hdr_colours),
     })
 }
 
@@ -295,23 +311,23 @@ fn first_sample(mdia: &[u8]) -> Option<([u8; 4], &[u8])> {
     Some((kind, stsd.get(8 + header..8 + size)?))
 }
 
-/// Whether a visual sample entry's `colr` box gives an HDR transfer function. Its
-/// colours as code points: `nclx` (ISO) or `nclc` (QuickTime), each with the colour
+/// The HDR transfer function a visual sample entry's `colr` boxes give, if one does.
+/// Colours as code points: `nclx` (ISO) or `nclc` (QuickTime), each with the colour
 /// primaries, then the transfer function, then the matrix, 16 bits each. A colour
-/// profile (`rICC`, `prof`) or no box at all: not HDR.
-fn hdr_colours(entry: &[u8]) -> bool {
-    let Some(colr) = entry
-        .get(VISUAL_ENTRY..)
-        .and_then(|inside| child(inside, b"colr"))
-    else {
-        return false;
-    };
-    let code_points = matches!(colr.get(..4), Some(b"nclx" | b"nclc"));
-    let transfer = colr
-        .get(6..8)
-        .and_then(|bytes| bytes.try_into().ok())
-        .map(u16::from_be_bytes);
-    code_points && matches!(transfer, Some(PQ | HLG))
+/// profile (`rICC`, `prof`), which may come before them, or no box at all: not HDR.
+fn hdr_colours(entry: &[u8]) -> Option<Hdr> {
+    boxes(entry.get(VISUAL_ENTRY..)?)
+        .filter(|(kind, _)| kind == b"colr")
+        .find_map(|(_, colr)| {
+            if !matches!(colr.get(..4), Some(b"nclx" | b"nclc")) {
+                return None;
+            }
+            match u16::from_be_bytes(colr.get(6..8)?.try_into().ok()?) {
+                PQ => Some(Hdr::Pq),
+                HLG => Some(Hdr::Hlg),
+                _ => None,
+            }
+        })
 }
 
 /// The bodies of a file's `ftyp` box (which must come first) and its `moov` box, found
@@ -506,16 +522,16 @@ pub(crate) mod tests {
     /// track (AAC) before the video track, and `mdat` before `moov` (as the camera
     /// writes).
     pub(crate) fn iphone_mov(codec: &[u8; 4], turned: bool) -> Vec<u8> {
-        quicktime_mov(codec, Some(b"mp4a"), turned)
+        quicktime_mov(codec, &[b"mp4a"], turned)
     }
 
-    /// [`iphone_mov`] with this sound (none, or a track of this codec).
-    pub(crate) fn quicktime_mov(codec: &[u8; 4], sound: Option<&[u8; 4]>, turned: bool) -> Vec<u8> {
+    /// [`iphone_mov`] with these sound tracks (their codecs), in this order.
+    pub(crate) fn quicktime_mov(codec: &[u8; 4], sounds: &[&[u8; 4]], turned: bool) -> Vec<u8> {
         let mut file = ftyp(b"qt  ", &[b"qt  "]);
         file.extend_from_slice(&bx(b"wide", &[]));
         file.extend_from_slice(&bx(b"mdat", &[0x5a; 64]));
         let mut moov = mvhd(600, 600 * 75 / 10);
-        if let Some(sound) = sound {
+        for sound in sounds {
             moov.extend_from_slice(&trak(b"soun", sound, 0, 0, false));
         }
         moov.extend_from_slice(&trak(b"vide", codec, 1920, 1080, turned));
@@ -555,8 +571,9 @@ pub(crate) mod tests {
                 width: 1080,
                 height: 1920,
                 duration: Some(Duration::from_millis(7500)),
-                hdr: false,
+                hdr: None,
                 audio: Some(*b"mp4a"),
+                mp4_sound: true,
             }
         );
         assert!(movie.mp4_in_all_but_brand());
@@ -704,7 +721,7 @@ pub(crate) mod tests {
         assert_eq!((movie.width, movie.height), (240, 320));
         assert_eq!(movie.duration, Some(Duration::from_secs(2)));
         assert!(movie.mp4_in_all_but_brand());
-        assert!(movie.hevc() && !movie.hdr);
+        assert!(movie.hevc() && movie.hdr.is_none());
         assert_eq!(movie.audio, Some(*b"mp4a"));
         let mut file = std::fs::File::open(&mov).unwrap();
         assert_eq!(Movie::read_from(&mut file), Some(movie));
@@ -741,24 +758,32 @@ pub(crate) mod tests {
     fn hdr_is_told_by_the_colour_box_of_the_video() {
         let hdr = |colr: &[u8]| Movie::read(&iphone_hdr_mov(&hdr_entry(colr))).unwrap().hdr;
         // HLG (an iPhone's) and PQ, as code points in either form.
-        assert!(hdr(&colr(b"nclx", HLG)));
-        assert!(hdr(&colr(b"nclx", PQ)));
-        assert!(hdr(&colr(b"nclc", HLG)));
-        assert!(hdr(&colr(b"nclc", PQ)));
+        assert_eq!(hdr(&colr(b"nclx", HLG)), Some(Hdr::Hlg));
+        assert_eq!(hdr(&colr(b"nclx", PQ)), Some(Hdr::Pq));
+        assert_eq!(hdr(&colr(b"nclc", HLG)), Some(Hdr::Hlg));
+        assert_eq!(hdr(&colr(b"nclc", PQ)), Some(Hdr::Pq));
         // BT.709 and the rest: not HDR.
         for transfer in [0, 1, 6, 13, 14, 15, 17, 0xffff] {
-            assert!(!hdr(&colr(b"nclx", transfer)), "{transfer}");
+            assert_eq!(hdr(&colr(b"nclx", transfer)), None, "{transfer}");
         }
         // A colour profile, or no colours at all.
         let mut profile = b"rICC".to_vec();
         profile.extend_from_slice(&[0, 9, 0, 16, 0, 9]);
-        assert!(!hdr(&bx(b"colr", &profile)));
-        assert!(!hdr(&[]));
+        let profile = bx(b"colr", &profile);
+        assert_eq!(hdr(&profile), None);
+        assert_eq!(hdr(&[]), None);
         // A box too short to hold the transfer function.
-        assert!(!hdr(&bx(b"colr", b"nclx\0\x09\0")));
+        let short = bx(b"colr", b"nclx\0\x09\0");
+        assert_eq!(hdr(&short), None);
+        // Code points after a profile, or after a box too short, count too.
+        for first in [&profile, &short] {
+            let mut both = first.clone();
+            both.extend_from_slice(&colr(b"nclx", HLG));
+            assert_eq!(hdr(&both), Some(Hdr::Hlg));
+        }
         // The whole movie is read as ever, the colour box first in the entry too.
         let movie = Movie::read(&iphone_hdr_mov(&colr(b"nclx", HLG))).unwrap();
-        assert!(movie.hdr && movie.hevc() && movie.mp4_in_all_but_brand());
+        assert!(movie.hdr.is_some() && movie.hevc() && movie.mp4_in_all_but_brand());
         assert_eq!((movie.width, movie.height), (1080, 1920));
         assert_eq!(movie.duration, Some(Duration::from_secs(3)));
         // Only the video's colours count: the same box in the audio's entry says
@@ -774,7 +799,7 @@ pub(crate) mod tests {
         ));
         moov.extend_from_slice(&trak(b"vide", b"hvc1", 640, 360, false));
         file.extend_from_slice(&bx(b"moov", &moov));
-        assert!(!Movie::read(&file).unwrap().hdr);
+        assert_eq!(Movie::read(&file).unwrap().hdr, None);
     }
 
     #[test]
@@ -798,11 +823,11 @@ pub(crate) mod tests {
         let mut file = ftyp(b"isom", &[]);
         file.extend_from_slice(&bx(b"moov", &moov));
         let movie = Movie::read(&file).unwrap();
-        assert!(!movie.hdr);
+        assert_eq!(movie.hdr, None);
         assert_eq!(movie.codec, Some(*b"hvc1"));
         let mut lying = 200u32.to_be_bytes().to_vec();
         lying.extend_from_slice(b"colrnclx");
-        assert!(!Movie::read(&iphone_hdr_mov(&lying)).unwrap().hdr);
+        assert_eq!(Movie::read(&iphone_hdr_mov(&lying)).unwrap().hdr, None);
     }
 
     /// Counts what is read of a file, to show that the media data is stepped over.
@@ -992,21 +1017,38 @@ pub(crate) mod tests {
 
     #[test]
     fn quicktime_with_sound_an_mp4_does_not_hold_stays_quicktime() {
-        // A camera's or a Mac's PCM, in its many forms.
+        let read =
+            |sounds: &[&[u8; 4]]| Movie::read(&quicktime_mov(b"avc1", sounds, false)).unwrap();
+        // A camera's or a Mac's PCM, in its many forms, and QuickTime's own MP3 entry.
         for sound in [
-            b"lpcm", b"sowt", b"twos", b"in24", b"in32", b"fl32", b"raw ",
+            b"lpcm", b"sowt", b"twos", b"in24", b"in32", b"fl32", b"raw ", b".mp3",
         ] {
-            let movie = Movie::read(&quicktime_mov(b"avc1", Some(sound), false)).unwrap();
+            let movie = read(&[sound]);
             assert_eq!(movie.audio, Some(*sound));
             assert!(!movie.mp4_in_all_but_brand(), "{sound:?}");
+            // First, before one an MP4 holds: what is played is what counts.
+            assert!(!read(&[sound, b"mp4a"]).mp4_in_all_but_brand(), "{sound:?}");
         }
         // What an MP4 holds, or no sound at all.
-        let held = [b"mp4a", b"ac-3", b"ec-3", b"Opus", b"fLaC", b".mp3"];
-        for sound in held.map(Some).into_iter().chain([None]) {
-            let movie = Movie::read(&quicktime_mov(b"avc1", sound, false)).unwrap();
-            assert_eq!(movie.audio, sound.copied());
-            assert!(movie.mp4_in_all_but_brand(), "{sound:?}");
+        for sound in [b"mp4a", b"ac-3", b"ec-3", b"Opus", b"fLaC"] {
+            assert!(read(&[sound]).mp4_in_all_but_brand(), "{sound:?}");
         }
+        let silent = read(&[]);
+        assert_eq!(silent.audio, None);
+        assert!(silent.mp4_sound && silent.mp4_in_all_but_brand());
+        // An iPhone 16's: AAC, then its spatial sound, which players pass over.
+        let spatial = read(&[b"mp4a", b"apac"]);
+        assert_eq!(spatial.audio, Some(*b"mp4a"));
+        assert!(spatial.mp4_in_all_but_brand());
+        // A sound track whose entry cannot be read is no sound an MP4 is known to hold.
+        let mut file = ftyp(b"qt  ", &[b"qt  "]);
+        let mut moov = mvhd(600, 600);
+        moov.extend_from_slice(&trak_with(b"soun", &[], 0, 0, false));
+        moov.extend_from_slice(&trak(b"vide", b"avc1", 1920, 1080, false));
+        file.extend_from_slice(&bx(b"moov", &moov));
+        let movie = Movie::read(&file).unwrap();
+        assert_eq!((movie.audio, movie.mp4_sound), (None, false));
+        assert!(!movie.mp4_in_all_but_brand());
     }
 
     #[test]

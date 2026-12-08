@@ -1222,7 +1222,7 @@ pub(crate) mod tests {
         assert_eq!(&prep.bytes[8..12], b"qt  ");
 
         // So does H.264 with sound an MP4 does not hold (a camera's PCM): untouched.
-        let pcm = quicktime_mov(b"avc1", Some(b"sowt"), false);
+        let pcm = quicktime_mov(b"avc1", &[b"sowt"], false);
         let camera = Source::Bytes {
             name: "camera.mov".to_owned(),
             mime: "video/quicktime".to_owned(),

@@ -9,18 +9,19 @@
 //! it is by mistake, nor the others without it. One video is converted at a time; the
 //! chip of one waiting for its turn says so. Once converted, the chip is the converted
 //! file (its new name and size), a file of ours kept and removed as the pasted pictures
-//! are. Taking the chip off, a logout and quitting stop the job: ffmpeg is killed and
-//! its file removed. When it fails, or the converted file would be larger than the
-//! server takes, the user's file goes as it is.
+//! are; the user's file is still the one attached, should it be attached again.
+//! Taking the chip off, a logout and quitting stop the job: ffmpeg is killed and its
+//! file removed. When it fails, or the converted file would be larger than the server
+//! takes (than what is tried, while that is not known), the user's file goes as it is.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use tokio::sync::oneshot;
 
 use super::App;
 use super::attach::Scope;
-use crate::transcode::{self, Found, Request};
+use crate::transcode::{self, Found, Request, TempVideo};
 #[cfg(any(not(target_family = "wasm"), test))]
 use crate::transcode::{Converted, Event, Update};
 use crate::upload::Chosen;
@@ -67,6 +68,25 @@ impl Conversion {
 
     pub(super) fn id(&self) -> u64 {
         self.id
+    }
+}
+
+/// A converted video of ours, kept while a chip may show it, and the user's file it
+/// was made of.
+pub(in crate::app) struct Kept {
+    file: TempVideo,
+    original: PathBuf,
+}
+
+impl Kept {
+    pub(super) fn path(&self) -> &Path {
+        self.file.path()
+    }
+
+    /// `chip` shows this converted video, and `file` is the user's file it was made of:
+    /// attaching `file` again would attach the same video twice.
+    pub(super) fn made_of(&self, chip: &Chosen, file: &Chosen) -> bool {
+        chip.path() == Some(self.path()) && file.path() == Some(self.original.as_path())
     }
 }
 
@@ -123,6 +143,9 @@ impl App {
             id,
             input: path.clone(),
             name: transcode::converted_name(&name),
+            // What the server takes, or what is tried while that is not known: ffmpeg
+            // stops once its file would be larger.
+            limit: self.attach.limit.unwrap_or(crate::upload::FALLBACK_LIMIT),
             stop: stopped,
         });
         self.attach.conversions.push(Conversion {
@@ -175,6 +198,10 @@ impl App {
                     conversion.name
                 ));
             }
+            Event::TooLarge => {
+                let conversion = self.attach.conversions.remove(at);
+                self.converted_too_large(&conversion);
+            }
             Event::Done(converted) => {
                 let conversion = self.attach.conversions.remove(at);
                 self.take_converted(conversion, converted);
@@ -185,6 +212,8 @@ impl App {
     /// The converted video takes the place of the user's file among the waiting ones,
     /// unless it would be larger than the server takes: then it is removed at once, and
     /// the user's file (taken under the limit) goes as it is, as when converting fails.
+    /// (ffmpeg was stopped at the limit the app knew when it started; this one is the
+    /// limit known now.)
     #[cfg(any(not(target_family = "wasm"), test))]
     fn take_converted(&mut self, conversion: Conversion, converted: Converted) {
         let Some(waiting) = self.attach.pending.get_mut(&conversion.scope) else {
@@ -200,13 +229,31 @@ impl App {
         };
         if upload::too_large(&chip.name, chip.size, self.attach.limit).is_some() {
             drop(converted);
-            return self.show_toast(format!(
-                "{} would be larger than the server takes; {} goes as it is",
-                chip.name, conversion.name
-            ));
+            return self.converted_too_large(&conversion);
         }
         waiting[index] = chip;
-        self.attach.converted.push(converted.file);
+        self.attach.converted.push(Kept {
+            file: converted.file,
+            original: conversion.original,
+        });
+    }
+
+    /// Says that the video of `conversion` would be larger, converted, than can be
+    /// sent, and that the user's file goes as it is.
+    #[cfg(any(not(target_family = "wasm"), test))]
+    fn converted_too_large(&mut self, conversion: &Conversion) {
+        let converted = transcode::converted_name(&conversion.name);
+        let than = match self.attach.limit {
+            Some(_) => "the server takes".to_owned(),
+            None => format!(
+                "{} (the server's limit is not known)",
+                crate::images::human_size(upload::FALLBACK_LIMIT)
+            ),
+        };
+        self.show_toast(format!(
+            "{converted} would be larger than {than}; {} goes as it is",
+            conversion.name
+        ));
     }
 
     /// Enter while a video of the open conversation is being looked at or converted:
@@ -393,6 +440,11 @@ mod tests {
         let shown = screen(&mut app, 80, 24);
         assert!(shown.contains("📎 IMG_0042.mp4 · 2.0 kB"), "{shown}");
         assert!(!shown.contains("converting"), "{shown}");
+        // The user's file dropped again: it is attached already, converted.
+        app.on_event(InputEvent::Paste(original.display().to_string()));
+        assert_eq!(toast(&app), "IMG_0042.MOV is already attached");
+        assert_eq!(paths(&app), std::slice::from_ref(&made));
+        assert!(app.take_transcode_starts().is_empty());
         app.composer.set_text("look");
         app.on_event(key(KeyCode::Enter));
         assert_eq!(sent(&mut commands), [vec![made.clone()]]);
@@ -516,6 +568,8 @@ mod tests {
         let (mut app, mut commands) = connected();
         app.on_matrix(MatrixEvent::UploadLimit(1000));
         let request = drop_file(&mut app, &original);
+        // ffmpeg is told to stop past the server's limit.
+        assert_eq!(request.limit, 1000);
         says(&mut app, request.id, Event::Progress(Some(99)));
         let done = converted(&scratch.0.join("run"), "IMG_0042.mp4", &[2; 2500]);
         let made = done.file.path().to_owned();
@@ -534,6 +588,66 @@ mod tests {
         app.on_event(key(KeyCode::Enter));
         assert_eq!(sent(&mut commands), [vec![original.clone()]]);
         assert!(original.exists());
+
+        // Stopped by the job as it grew too large: the same.
+        app.toast = None;
+        let request = drop_file(&mut app, &original);
+        says(&mut app, request.id, Event::Progress(Some(40)));
+        says(&mut app, request.id, Event::TooLarge);
+        assert_eq!(
+            toast(&app),
+            "IMG_0042.mp4 would be larger than the server takes; IMG_0042.MOV goes as it is"
+        );
+        assert_eq!(paths(&app), std::slice::from_ref(&original));
+        assert!(app.attach.conversions.is_empty());
+        app.clear_attachments();
+
+        // The server's limit not known: what is tried is the limit, and said so.
+        let (mut app, _commands) = connected();
+        assert_eq!(app.attach.limit, None);
+        let request = drop_file(&mut app, &original);
+        assert_eq!(request.limit, upload::FALLBACK_LIMIT);
+        says(&mut app, request.id, Event::TooLarge);
+        assert_eq!(
+            toast(&app),
+            "IMG_0042.mp4 would be larger than 100 MB (the server's limit is not known); \
+             IMG_0042.MOV goes as it is"
+        );
+        assert_eq!(paths(&app), std::slice::from_ref(&original));
+    }
+
+    #[test]
+    fn a_late_answer_for_a_chip_taken_off_leaves_the_new_one_alone() {
+        let scratch = Scratch::new("app-convert-again");
+        let original = scratch.file("IMG_0042.MOV", b"movie");
+        let (mut app, _commands) = connected();
+        let first = drop_file(&mut app, &original);
+        says(&mut app, first.id, Event::Progress(Some(50)));
+        app.remove_attachment(0);
+        // Attached again at once: a new look, while the first job still answers.
+        let second = drop_file(&mut app, &original);
+        assert_ne!(first.id, second.id);
+        let late = converted(&scratch.0.join("run"), "IMG_0042.mp4", b"late");
+        let late_path = late.file.path().to_owned();
+        says(&mut app, first.id, Event::Progress(Some(90)));
+        says(&mut app, first.id, Event::Done(late));
+        // Nothing of it: the chip is the user's file, being checked anew, and the late
+        // file is gone.
+        assert_eq!(paths(&app), std::slice::from_ref(&original));
+        assert!(!late_path.exists());
+        assert!(app.attach.converted.is_empty());
+        app.on_event(key(KeyCode::Enter));
+        assert_eq!(toast(&app), "IMG_0042.MOV is still being checked");
+        // Nor does a late failure say anything.
+        app.toast = None;
+        says(&mut app, first.id, Event::Failed);
+        says(&mut app, first.id, Event::TooLarge);
+        assert_eq!(toast(&app), "");
+        // The new job's answer counts.
+        let done = converted(&scratch.0.join("run"), "IMG_0042.mp4", b"done");
+        let made = done.file.path().to_owned();
+        says(&mut app, second.id, Event::Done(done));
+        assert_eq!(paths(&app), std::slice::from_ref(&made));
     }
 
     #[test]

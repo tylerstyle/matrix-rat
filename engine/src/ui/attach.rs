@@ -227,7 +227,10 @@ fn waiting(name: &str, budget: usize) -> String {
 /// fewer than [`MIN_NAME`] cells), then `short` in place of `long`, then the name gone.
 fn shortened(name: &str, long: &str, short: &str, budget: usize) -> String {
     for tail in [long, short] {
-        let room = budget.saturating_sub(3 + width(tail));
+        // Not even the tail fits (an empty name would fit in nothing): the next one.
+        let Some(room) = budget.checked_sub(3 + width(tail)) else {
+            continue;
+        };
         if room >= width(name).min(MIN_NAME) {
             return format!("📎 {}{tail}", truncate(name, room));
         }
@@ -278,8 +281,15 @@ mod tests {
         for budget in 0..60 {
             for share in [None, Some(0), Some(42), Some(100)] {
                 assert!(width(&converting(name, share, budget)) <= budget);
+                // A name of nothing too.
+                assert!(width(&converting("", share, budget)) <= budget, "{budget}");
             }
+            assert!(width(&waiting("", budget)) <= budget, "{budget}");
         }
+        assert_eq!(converting("", None, 80), "📎   converting…");
+        // Just room for the empty name's place and the tail; one cell less, the tail alone.
+        assert_eq!(waiting("", 12), "📎  waiting…");
+        assert_eq!(waiting("", 11), "📎 waiting…");
     }
 
     #[test]

@@ -61,6 +61,8 @@ mod tests {
         assert_ne!(a.notify_icons_dir(), b.notify_icons_dir());
         assert_ne!(a.audio_dir(), b.audio_dir());
         assert!(a.audio_dir().starts_with(&a.runtime_dir));
+        assert_ne!(a.video_dir(), b.video_dir());
+        assert!(a.video_dir().starts_with(&a.data_dir));
         assert_ne!(a.agent_socket(), b.agent_socket());
         assert_eq!(a.agent_socket().parent(), Some(a.runtime_dir.as_path()));
         assert!(a.agent_socket().to_string_lossy().ends_with("/a.sock"));

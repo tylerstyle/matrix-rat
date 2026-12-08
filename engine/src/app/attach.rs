@@ -75,7 +75,7 @@ pub struct AttachState {
     /// Looks at videos for the run loop to start.
     pub(super) transcode_starts: Vec<crate::transcode::Request>,
     /// Videos converted here: files of ours, kept and removed as the pasted pictures are.
-    pub(super) converted: Vec<crate::transcode::TempVideo>,
+    pub(super) converted: Vec<super::transcode::Kept>,
     /// Conversions numbered so far; kept by `clear`, as `readings` is.
     pub(super) conversion_ids: u64,
     /// What the last look for ffmpeg found, for the doctor; kept by `clear`.
@@ -271,7 +271,13 @@ impl App {
         let mut videos = Vec::new();
         for file in files {
             let waiting = self.attach.pending.entry(scope.clone()).or_default();
-            if waiting.iter().any(|other| other.source == file.source) {
+            // The same file, or a video converted from it.
+            let converted = &self.attach.converted;
+            let same = |other: &Chosen| {
+                other.source == file.source
+                    || converted.iter().any(|kept| kept.made_of(other, &file))
+            };
+            if waiting.iter().any(same) {
                 refusal = Some(format!("{} is already attached", file.name));
             } else if let Some(reason) = upload::too_large(&file.name, file.size, self.attach.limit)
             {

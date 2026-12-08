@@ -93,6 +93,12 @@ impl Paths {
     pub fn audio_dir(&self) -> PathBuf {
         self.runtime_dir.join(format!("{}-audio", self.profile))
     }
+
+    /// The videos converted to be sent, until they went: on disk with the profile's
+    /// data (a phone's video can be large, and the runtime folder may live in memory).
+    pub fn video_dir(&self) -> PathBuf {
+        self.data_dir.join("videos")
+    }
 }
 
 /// Profiles become directory names, so keep them to a safe character set.
