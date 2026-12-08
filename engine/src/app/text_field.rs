@@ -664,7 +664,6 @@ impl App {
                 let field = popup.field_at(slot)?;
                 let target = T::NewField(slot);
                 match popup.stage {
-                    NewStage::Join => line(target, field, "Address", "Join", Go),
                     // Enter on a person picked from the search: their profile (a chat
                     // starts from there), or their ID into the field.
                     NewStage::Direct if popup.user_selected.is_some() => {
@@ -681,9 +680,17 @@ impl App {
                         } else {
                             "Search"
                         };
-                        // Enter searches until there is something to preview (and does
-                        // nothing while a search is already in flight with no results).
-                        if self.dir_search_debounce.is_some() || popup.dir_results.is_empty() {
+                        // An address: Enter shows what it names. Otherwise Enter searches
+                        // until there is something to preview (and does nothing while a
+                        // search is already in flight with no results).
+                        if let Some(address) = popup.dir_address() {
+                            let submit = match address {
+                                crate::manage::BrowseTarget::Room { .. } => "Preview",
+                                crate::manage::BrowseTarget::Person(_) => "Open profile",
+                            };
+                            line(target, field, label, submit, Go)
+                        } else if self.dir_search_debounce.is_some() || popup.dir_results.is_empty()
+                        {
                             let enabled =
                                 self.dir_search_debounce.is_some() || !popup.dir_searching;
                             line_when(target, field, label, "Search", enabled, Search)
@@ -1060,7 +1067,6 @@ impl App {
                         NewStage::Direct | NewStage::Invite => self.on_user_search_input_changed(),
                         NewStage::Browse => self.on_dir_search_input_changed(),
                         NewStage::Choose
-                        | NewStage::Join
                         | NewStage::Create
                         | NewStage::CreateSpace
                         | NewStage::Preview => {}
@@ -1840,19 +1846,48 @@ mod tests {
                 hook: None,
             },
             Case {
+                // An address in Browse's search: Enter shows that room, nothing is searched.
                 setup: |app| {
-                    let popup = new_popup(app, NewStage::Join);
-                    popup.address.set("#ro");
-                    popup.error = Some("no such room".into());
+                    let popup = new_popup(app, NewStage::Browse);
+                    popup.dir_query.set("#ro:example.org");
                 },
                 kind: LINE,
-                label: "Address",
-                text: "#ro",
-                cursor: 3,
-                submit: "Join",
+                label: "Search",
+                text: "#ro:example.org",
+                cursor: 15,
+                submit: "Preview",
+                enter: EnterHint::Go,
+                typed: "@bob:example.org",
+                // Now a person's: still nothing searched.
+                hook: Some(|app| {
+                    matches!(
+                        &app.modal,
+                        Some(Modal::New(p)) if matches!(p.dir_address(), Some(crate::manage::BrowseTarget::Person(_)))
+                            && !p.dir_searching
+                    ) && app.dir_search_debounce.is_none()
+                }),
+            },
+            Case {
+                // A person's: Enter opens their profile.
+                setup: |app| {
+                    let popup = new_popup(app, NewStage::Browse);
+                    popup.dir_query.set("@bo:example.org");
+                },
+                kind: LINE,
+                label: "Search",
+                text: "@bo:example.org",
+                cursor: 15,
+                submit: "Open profile",
                 enter: EnterHint::Go,
                 typed: "#room:example.org",
-                hook: Some(|app| matches!(&app.modal, Some(Modal::New(p)) if p.error.is_none())),
+                // Now a room's.
+                hook: Some(|app| {
+                    matches!(
+                        &app.modal,
+                        Some(Modal::New(p)) if matches!(p.dir_address(), Some(crate::manage::BrowseTarget::Room { .. }))
+                            && !p.dir_searching
+                    ) && app.dir_search_debounce.is_none()
+                }),
             },
             Case {
                 setup: |app| {

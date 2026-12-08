@@ -13,6 +13,50 @@ use crate::theme::{Role, Theme};
 const MOUSE_HINT: &str =
     "Mouse: click to focus · right click for a menu · wheel scrolls · drag the room list's edge";
 const KEYBAR_HINT: &str = "Ctrl/Alt: tap = next key, hold = lock, tap = release";
+const MISMATCH_LEGEND: &str =
+    "by a sender's name: sent on their behalf (not this room's bridge); press i for details";
+
+/// Appends the short timeline warning-sign legend at the end of the flowed columns so it
+/// stays reachable when scrolling `?` on both desktop and narrow phone screens.
+fn append_signs_legend(
+    columns: &mut [Vec<Line<'static>>],
+    theme: &Theme,
+    col_w: usize,
+    spaced: bool,
+) {
+    let Some(target) = columns.last_mut() else {
+        return;
+    };
+    if spaced && !target.is_empty() {
+        target.push(Line::default());
+    }
+    target.push(Line::from(Span::styled(
+        "Signs",
+        theme.style(Role::SidebarSection),
+    )));
+    for (idx, (prefix, part)) in super::wrap_choice(" \u{26a0} ", MISMATCH_LEGEND, col_w)
+        .into_iter()
+        .enumerate()
+    {
+        if idx == 0 {
+            if let Some(rest) = prefix.strip_prefix(" \u{26a0}") {
+                target.push(Line::from(vec![
+                    Span::raw(" "),
+                    Span::styled("\u{26a0}", theme.style(Role::Error)),
+                    Span::raw(rest.to_owned()),
+                    Span::raw(part),
+                ]));
+            } else {
+                target.push(Line::from(vec![
+                    Span::styled(prefix, theme.style(Role::Error)),
+                    Span::raw(part),
+                ]));
+            }
+        } else {
+            target.push(Line::from(vec![Span::raw(prefix), Span::raw(part)]));
+        }
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RowKind {
@@ -203,8 +247,10 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
     let room = area.height.saturating_sub(3) as usize;
     let rows_of = |columns: &[Vec<Line>]| columns.iter().map(Vec::len).max().unwrap_or(0);
     let mut columns = flow(&theme, &sections, columns_wanted, true);
+    append_signs_legend(&mut columns, &theme, col_w, true);
     if rows_of(&columns) > room {
         columns = flow(&theme, &sections, columns_wanted, false);
+        append_signs_legend(&mut columns, &theme, col_w, false);
     }
     let rows = rows_of(&columns);
     let keybar_visible = app.key_bar_visible();
@@ -396,6 +442,38 @@ mod tests {
                     assert!(!flowed[1][0].starts_with(' '));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn signs_legend_explains_mismatch_mark_and_fits_column_width() {
+        let theme = Theme::builtin(crate::theme::DEFAULT_THEME).unwrap();
+        let warn_style = theme.style(Role::Error);
+        for col_w in [20, 32, 46] {
+            let mut cols = vec![vec![Line::from("existing")]];
+            append_signs_legend(&mut cols, &theme, col_w, true);
+            for line in &cols[0] {
+                assert!(
+                    crate::text::width(&line.to_string()) <= col_w,
+                    "legend line wider than {col_w}: {:?}",
+                    line.to_string()
+                );
+            }
+            let joined: String = cols[0]
+                .iter()
+                .map(|l| l.to_string().trim().to_owned())
+                .collect::<Vec<_>>()
+                .join(" ");
+            assert!(joined.contains("Signs"), "{joined}");
+            assert!(joined.contains("\u{26a0}"), "{joined}");
+            assert!(joined.contains("not this room's bridge"), "{joined}");
+            assert!(
+                cols[0]
+                    .iter()
+                    .flat_map(|l| &l.spans)
+                    .any(|s| s.content == "\u{26a0}" && s.style == warn_style),
+                "legend ⚠ should use Role::Error"
+            );
         }
     }
 }

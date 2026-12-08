@@ -2069,17 +2069,19 @@ fn collect_room_management(ctx: &PaletteContext, out: &mut Vec<Entry>) {
         Some(crate::model::RoomKind::Knock) => format!("Withdraw join request for {name}…"),
         _ => format!("Leave {name}…"),
     };
-    let entries: [(Action, &str, &[&str], bool); 8] = [
-        (
-            Action::Manage(Click::Stage(Stage::Join)),
-            "Join a room…",
-            &["join by address", "matrix.to link", "alias"],
-            true,
-        ),
+    let entries: [(Action, &str, &[&str], bool); 7] = [
         (
             Action::Manage(Click::Stage(Stage::Browse)),
-            "Browse public rooms…",
-            &["public rooms", "directory", "discover", "search rooms"],
+            "Join a room…",
+            &[
+                "join by address",
+                "matrix.to link",
+                "alias",
+                "browse public rooms",
+                "directory",
+                "discover",
+                "search rooms",
+            ],
             true,
         ),
         (

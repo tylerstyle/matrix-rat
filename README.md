@@ -100,7 +100,7 @@ Ubuntu 22.04, Debian 12, Fedora 36 and later): releases from 0.7.0 on carry a
 [releases page](https://git.tergelius.de/tylerstyle/matrix-rat/releases).
 
 ```sh
-f=matrix-rat-1.4.2-x86_64-unknown-linux-gnu   # the archive you downloaded, without .tar.gz
+f=matrix-rat-1.4.3-x86_64-unknown-linux-gnu   # the archive you downloaded, without .tar.gz
 sha256sum -c $f.tar.gz.sha256                 # the file is the one that was built
 tar -xzf $f.tar.gz
 install -Dm755 $f/matrix-rat ~/.local/bin/matrix-rat
@@ -285,7 +285,7 @@ You need an existing Matrix account; matrix-rat does not register new ones.
 | `Esc` | one step back at a time: closes the help or a popup, clears the room list's filter, goes back to the composer, gives up a reply or an edit, leaves a thread. In the composer with nothing left to cancel it closes the chat: no room is open (nothing in it counts as read, and its messages notify you like any other room's), your draft waits there, and the room list has the focus; `Enter` or a click opens a room again. Set `esc_closes_chat = false` (or switch off "Esc closes the chat" in the settings) to have `Esc` stop at the composer |
 | `Alt-U` | jump to the first unread message (the "new" line) |
 | `Ctrl-K` · `Ctrl-F` · `Ctrl-G` · `Ctrl-P` | find a room · find in this room · search all rooms · command palette |
-| `Ctrl-N` | join a room, browse public rooms, start a chat (search people by name or ID), create a room or a space (`info` or `Enter` for User info) |
+| `Ctrl-N` | join a room (search public rooms, or an address or a link), start a chat (search people by name or ID), create a room or a space (`info` or `Enter` for User info) |
 | `F4` | room details, Room settings (join rule, history, encryption, picture, addresses, direct chat, permissions), join requests, members (`Enter` on a member for User info) |
 | `Alt-S` | step through your spaces (header shows unread counts; or pick a space in `Ctrl-P`); right-click the header for the space's info and its rooms (see Spaces below) |
 | `Alt-O` · `Alt-D` | filter the room list to unread rooms · direct chats (`Esc` clears filters) |
@@ -391,9 +391,11 @@ them, or change their role / remove / ban them in the current room. Open **Setti
 (`F2`, `Ctrl-P`, or click your name badge on the message box's top border) to update your
 display name or avatar picture (`Tab` completes file paths, or drop an image file onto the
 window), and use **Name in room…** in Room info (`F4`) to set or clear a per-room display name.
-In `Ctrl-N`, **Browse public rooms** searches your homeserver's (or another server's) directory
-and previews rooms before joining or knocking; opening an unjoined room link uses the same
-preview. In Room info (`F4`), see which spaces the room belongs to (`In spaces`), the server's
+In `Ctrl-N`, **Join a room** searches your homeserver's (or another server's) list of public
+rooms, and matrix.org's when yours has nothing for the search; a room's address
+(`#room:server`) or a matrix.to link goes straight to that room, a person's (`@name:server`) to
+their profile. Rooms are previewed before joining or knocking; opening an unjoined room link
+uses the same preview. In Room info (`F4`), see which spaces the room belongs to (`In spaces`), the server's
 message retention policy when advertised (`Retention`), and any room image packs (with
 **"Use this pack in all rooms"** on stable packs); moderators can accept, decline, or ban
 incoming join requests, and expand **Room settings** above Members to inspect or (where
