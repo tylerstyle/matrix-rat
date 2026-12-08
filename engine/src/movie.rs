@@ -84,9 +84,9 @@ pub fn quicktime_to_mp4(data: &mut [u8]) -> bool {
     let body = &mut data[header..size];
     body[..4].copy_from_slice(b"mp42");
     body[4..8].copy_from_slice(&0u32.to_be_bytes());
-    for brand in body[8..].chunks_exact_mut(4) {
-        if *brand == *b"qt  " {
-            brand.copy_from_slice(b"isom");
+    for brand in body[8..].as_chunks_mut::<4>().0 {
+        if brand == b"qt  " {
+            *brand = *b"isom";
         }
     }
     true
