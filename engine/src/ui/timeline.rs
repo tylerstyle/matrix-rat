@@ -2304,7 +2304,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, popup: Option<Rect>) {
     // such a transmission never arrives, and the other copies of that picture on
     // screen would stay empty (see `ImageStore::verify`). A picture already sent
     // shows around them.
-    let covered = app.modal.is_some() || app.help_open || app.images.viewer_open();
+    let covered = super::image::background_covered(app);
     let pills = corner_pills(app, content, scroll);
     let overlays: Vec<Rect> = pills.iter().map(|pill| pill.0).chain(popup).collect();
     // Check the whole picture/emote rectangle against overlays so a canvas never floats

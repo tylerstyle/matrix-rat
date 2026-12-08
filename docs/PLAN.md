@@ -269,7 +269,8 @@ in [`history/1.4-plan.md`](history/1.4-plan.md).
   and person pictures (`ui/sidebar.rs`, `ui/rooms_bar.rs`, `ui/composer.rs`). The menu (`Modal::Menu`) dims
   nothing and covers a small area, so it hides only the pictures under it, with the tool the completion popup
   uses (`image::occlude_browser_overlays` with the menu's rect). Popups that dim the background keep today's
-  rule (pictures cannot be dimmed with the letters); not asked for. Check the terminal's pictures the same way.
+  rule (pictures cannot be dimmed with the letters); not asked for. The terminal keeps the rule for the menu too:
+  a picture sent to the terminal where something is drawn over it later in the frame never arrives.
 - **A gallery of a room's files and pictures** (from §6.2). The user, 2026-12-08: pictures, videos and files;
   reached from the room info; a plain list is enough for now. A picture opened from it goes full screen with
   buttons at the sides (and ← / → on a keyboard) to go through the room's pictures and videos one by one, in the

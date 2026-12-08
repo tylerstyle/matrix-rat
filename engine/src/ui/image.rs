@@ -291,6 +291,26 @@ fn restore_cleared_cells(buffer: &mut ratatui::buffer::Buffer, restored: Vec<Sav
     }
 }
 
+/// Whether the open popup hides every picture behind it. The message menu does not in
+/// the browser: it dims nothing and covers a small box, so only the pictures under it go
+/// (`occlude_browser_overlays` with its box, as for the completion popup). In the
+/// terminal a picture sent where something is drawn over it never arrives, so there the
+/// menu, like every popup, keeps them all back.
+fn modal_hides_pictures(app: &App) -> bool {
+    match &app.modal {
+        Some(crate::modal::Modal::Menu(_)) => !app.platform().is_browser(),
+        Some(_) => true,
+        None => false,
+    }
+}
+
+/// Whether the pictures of the room list, the timeline and the composer are held back
+/// this frame: a popup that hides them (see `modal_hides_pictures`), the help or the
+/// picture viewer.
+pub fn background_covered(app: &App) -> bool {
+    modal_hides_pictures(app) || app.help_open || app.images.viewer_open()
+}
+
 /// Drops browser avatar and picture placements intersecting `rect` and restores any cells
 /// that still hold the cleared sentinel back to their original cells before `rect` is
 /// drawn over them (e.g. a completion popup). Already-overwritten cells are left
@@ -896,6 +916,92 @@ mod tests {
         assert_eq!((preview_room.width, preview_room.height), (4, 2));
         assert_eq!(preview_room.total_rows, 2);
         assert_eq!(preview_room.skip, 0);
+    }
+
+    #[test]
+    fn browser_message_menu_hides_only_the_pictures_under_it() {
+        use crate::action::Action;
+        use crate::images::AvatarPlacement;
+        use crate::input::{InputEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+        use crate::matrix::MatrixEvent;
+        use crate::modal::Modal;
+        use crate::platform::Platform;
+
+        // Every room in the list has a picture.
+        let mut app = App::demo();
+        app.set_platform(Platform::Browser);
+        let urls: Vec<String> = (0..app.rooms.len())
+            .map(|n| format!("mxc://example.org/room-{n}"))
+            .collect();
+        for (room, url) in app.rooms.iter_mut().zip(&urls) {
+            room.avatar = Some(url.clone());
+        }
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        let mut draw = |app: &mut App| {
+            terminal.draw(|frame| crate::ui::draw(frame, app)).unwrap();
+            terminal.backend().buffer().clone()
+        };
+        draw(&mut app);
+        for url in &urls {
+            app.on_matrix(MatrixEvent::Avatar {
+                url: url.clone(),
+                result: Ok(decoded(96, 96)),
+            });
+        }
+        draw(&mut app);
+        let before = app.avatar_placements().to_vec();
+        assert!(before.len() >= 4, "{before:?}");
+        let cells = |p: &AvatarPlacement| Rect::new(p.x, p.y, p.width, p.height);
+
+        // A right click (a long press on a phone) on the top room's picture: its menu
+        // opens below, over the pictures of the rooms under it.
+        let top = before.iter().min_by_key(|p| (p.y, p.x)).copied().unwrap();
+        app.on_event(InputEvent::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Right),
+            column: top.x,
+            row: top.y,
+            modifiers: KeyModifiers::NONE,
+        }));
+        let buffer = draw(&mut app);
+        let Some(Modal::Menu(menu)) = &app.modal else {
+            panic!("no menu: {:?}", app.modal);
+        };
+        let (rect, _) = menu.place(app.screen).unwrap();
+        assert!(
+            before.iter().any(|p| cells(p).intersects(rect)),
+            "the menu {rect:?} covers no picture: {before:?}"
+        );
+        // None is left under the menu, whose border is drawn where they were ...
+        let after = app.avatar_placements().to_vec();
+        assert!(
+            after.iter().all(|p| !cells(p).intersects(rect)),
+            "{rect:?} {after:?}"
+        );
+        assert_eq!(buffer[(rect.x, rect.y)].symbol(), "╭");
+        // ... and every picture beside it stays where it was.
+        for p in before.iter().filter(|p| !cells(p).intersects(rect)) {
+            assert!(
+                after.iter().any(|q| cells(q) == cells(p) && q.id == p.id),
+                "{p:?} went: {after:?}"
+            );
+        }
+        assert!(!background_covered(&app));
+        // In the terminal the menu keeps them all back, as every popup does: a picture
+        // sent where something is drawn over it never arrives.
+        app.set_platform(Platform::Terminal);
+        assert!(background_covered(&app));
+        app.set_platform(Platform::Browser);
+
+        // Closed, every picture is back.
+        app.modal = None;
+        draw(&mut app);
+        assert_eq!(app.avatar_placements().len(), before.len());
+
+        // A popup that dims what lies behind it still hides them all.
+        app.perform(Action::OpenSettings);
+        assert!(background_covered(&app));
+        draw(&mut app);
+        assert!(app.avatar_placements().is_empty());
     }
 
     #[test]
