@@ -10,9 +10,11 @@ now public release and compares it with the record (on any difference the releas
 back to a draft). Forgejo serves a draft's files only to who may write the releases, which
 the job's token is not on web paths, so nothing reads a draft's bytes. `take` copies a
 build's output out of the build user's home for root to pack, following no link. A
-rehearsal (any run that is not a tag push) does the same with a draft for a made-up tag,
-`rehearsal-<run>`, and `finalize` deletes it: a draft makes no tag, so nothing of a
-rehearsal stays behind.
+`workflow_dispatch` on an existing `vX.Y.Z` tag with `--retry true` retries a failed
+release (reusing its draft and never touching a published release). Any other run (not
+a tag push and not a tag retry) is a rehearsal: it does the same with a draft for a
+made-up tag, `rehearsal-<run>`, and `finalize` deletes it: a draft makes no tag, so
+nothing of a rehearsal stays behind.
 
 Reads SERVER, REPOSITORY and TOKEN (the job's automatic token) from the environment.
 Prints no token, no response body beyond Forgejo's error message, and nothing secret.
@@ -280,7 +282,19 @@ def preflight(args: argparse.Namespace) -> None:
     commit = args.sha[:7]
     if not re.fullmatch(r"[0-9a-f]{40}", args.sha):
         die("the commit is no full sha")
-    if args.event == "push" and args.ref_type == "tag":
+    retry = args.retry == "true"
+    if retry:
+        if args.event != "workflow_dispatch":
+            die("--retry is only for workflow_dispatch")
+        if args.ref_type != "tag":
+            die(f"retry needs an existing vX.Y.Z tag (got {args.ref_type or 'no ref type'} {args.ref_name!r})")
+        tag = args.ref_name
+        if not tag.startswith("v") or not VERSION_RE.fullmatch(tag[1:]):
+            die(f"retry needs a vX.Y.Z tag, got {tag!r}")
+        if tag != f"v{version}":
+            die(f"tag {tag}, but Cargo.toml says {version}")
+        mode = "release"
+    elif args.event == "push" and args.ref_type == "tag":
         mode, tag = "release", args.ref_name
         if tag != f"v{version}":
             die(f"tag {tag}, but Cargo.toml says {version}")
@@ -292,8 +306,11 @@ def preflight(args: argparse.Namespace) -> None:
     release_id = "0"
     if api:
         if mode == "release":
-            # The tag a push made, at the commit this run builds.
-            if api.tag_commit(tag) != args.sha:
+            # The tag (from a push or a retry), at the commit this run builds.
+            tag_sha = api.tag_commit(tag)
+            if tag_sha is None:
+                die(f"the tag {tag} does not exist")
+            if tag_sha != args.sha:
                 die(f"the tag {tag} does not point at the commit this run builds")
         else:
             # The drafts of rehearsals that failed before their end (rehearsals run one at a
@@ -701,6 +718,7 @@ def main() -> None:
     p.add_argument("--ref-name", default="")
     p.add_argument("--sha", required=True)
     p.add_argument("--run-id", required=True)
+    p.add_argument("--retry", choices=("", "false", "true"), default="false")
     p.add_argument("--offline", action="store_true", help="check the version and notes only (no API)")
     p = sub.add_parser("upload")
     p.add_argument("--release-id", type=int, required=True)
