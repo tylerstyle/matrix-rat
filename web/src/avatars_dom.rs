@@ -1,8 +1,9 @@
 //! DOM layer for browser picture avatars (`#avatars`).
 //!
 //! Draws one `<canvas>` per active [`AvatarPlacement`] sized to the tile's device pixels
-//! capped at the source pixel slice (downscaled once from the 96 px source with high
-//! smoothing; above source size the browser scales), positions it strictly via CSS custom
+//! capped at the source pixel slice (scaled down in Rust, [`avatars::scale_cover`], and put
+//! in with `putImageData` from a copy the page owns: no canvas is ever drawn from another,
+//! see there why; above source size the browser scales), positions it strictly via CSS custom
 //! properties (`--mr-av-x/y/w/h` multiplied by `--mr-cell-w/h` in `style.css` — CSSOM
 //! only, no inline `style="..."` attributes and no `blob:`/`data:` URLs), reuses canvases
 //! across frames (such as scrolling), frees backing buffers immediately on
@@ -11,7 +12,7 @@
 //! neither placements nor backing scale changed.
 
 use matrix_rat_engine::engine::App;
-use wasm_bindgen::{Clamped, JsCast, JsValue};
+use wasm_bindgen::JsCast;
 use web_sys::{CanvasRenderingContext2d, Element, HtmlCanvasElement, ImageData};
 
 use crate::avatars::{
@@ -62,7 +63,6 @@ impl CanvasSlot {
 
 struct DomOps<'a> {
     container: &'a Element,
-    scratch: &'a mut Option<HtmlCanvasElement>,
 }
 
 impl SlotOps<CanvasSlot> for DomOps<'_> {
@@ -87,7 +87,7 @@ impl SlotOps<CanvasSlot> for DomOps<'_> {
     ) -> Option<CanvasSlot> {
         let document = dom::document()?;
         let canvas: HtmlCanvasElement = document.create_element("canvas").ok()?.dyn_into().ok()?;
-        let Some(backing) = paint_canvas(&canvas, self.scratch, host, key, geom, scale) else {
+        let Some(backing) = paint_canvas(&canvas, host, key, geom, scale) else {
             canvas.set_width(0);
             canvas.set_height(0);
             return None;
@@ -126,7 +126,7 @@ impl SlotOps<CanvasSlot> for DomOps<'_> {
         geom: SlotGeometry,
         scale: BackingScale,
     ) -> bool {
-        match paint_canvas(&slot.canvas, self.scratch, host, key, geom, scale) {
+        match paint_canvas(&slot.canvas, host, key, geom, scale) {
             Some(backing) => {
                 slot.backing = backing;
                 true
@@ -142,9 +142,6 @@ impl SlotOps<CanvasSlot> for DomOps<'_> {
 
 pub(crate) struct AvatarLayer {
     container: Element,
-    /// Single reusable offscreen canvas staging the 96 px source slice before high-quality
-    /// downscaling into tile-sized `<canvas>` backing stores; zeroed on [`Self::clear`].
-    scratch: Option<HtmlCanvasElement>,
     state: AvatarSlots<CanvasSlot>,
 }
 
@@ -153,7 +150,6 @@ impl AvatarLayer {
         let container = dom::element("avatars").ok_or("no #avatars")?;
         Ok(Self {
             container,
-            scratch: None,
             state: AvatarSlots::default(),
         })
     }
@@ -165,7 +161,6 @@ impl AvatarLayer {
     pub(crate) fn sync(&mut self, app: &mut App, cell_size: (f32, f32), dpr: f64) {
         let mut ops = DomOps {
             container: &self.container,
-            scratch: &mut self.scratch,
         };
         let _ = self.state.sync_with_host(app, cell_size, dpr, &mut ops);
     }
@@ -179,19 +174,13 @@ impl AvatarLayer {
     pub(crate) fn clear(&mut self) {
         let mut ops = DomOps {
             container: &self.container,
-            scratch: &mut self.scratch,
         };
         self.state.clear(&mut ops);
-        if let Some(scratch) = self.scratch.take() {
-            scratch.set_width(0);
-            scratch.set_height(0);
-        }
     }
 }
 
 fn paint_canvas<H: AvatarHost>(
     canvas: &HtmlCanvasElement,
-    scratch: &mut Option<HtmlCanvasElement>,
     host: &H,
     key: CanvasKey,
     geom: SlotGeometry,
@@ -202,57 +191,15 @@ fn paint_canvas<H: AvatarHost>(
         avatars::pixel_slice(img_w, img_h, key.skip, key.area_rows, key.total_rows)?;
     let slice = rgba.get(start..end)?;
     let (dst_w, dst_h) = avatars::backing_size(img_w, slice_h, geom.w, geom.h, scale)?;
-    let image_data =
-        ImageData::new_with_u8_clamped_array_and_sh(Clamped(slice), img_w, slice_h).ok()?;
+    let pixels = avatars::scale_cover(slice, img_w, slice_h, dst_w, dst_h)?;
+    // A copy in the page's own memory, not a view of wasm memory: nothing can change or
+    // move it under the canvas, whenever the browser reads it.
+    let data = js_sys::Uint8ClampedArray::from(pixels.as_ref());
+    let image_data = ImageData::new_with_js_u8_clamped_array_and_sh(&data, dst_w, dst_h).ok()?;
 
     canvas.set_width(dst_w);
     canvas.set_height(dst_h);
     let ctx: CanvasRenderingContext2d = canvas.get_context("2d").ok()??.dyn_into().ok()?;
-
-    if dst_w == img_w && dst_h == slice_h {
-        // At or above source pixel size: keep source pixels and let the browser scale.
-        ctx.put_image_data(&image_data, 0.0, 0.0).ok()?;
-    } else {
-        // Below source pixel size: stage on the single reusable scratch canvas and
-        // downscale once with high-quality smoothing to the tile's device pixels.
-        let src_canvas = match scratch.as_ref() {
-            Some(el) => el,
-            None => {
-                let doc = dom::document()?;
-                let el: HtmlCanvasElement = doc.create_element("canvas").ok()?.dyn_into().ok()?;
-                scratch.insert(el)
-            }
-        };
-        if src_canvas.width() != img_w {
-            src_canvas.set_width(img_w);
-        }
-        if src_canvas.height() != slice_h {
-            src_canvas.set_height(slice_h);
-        }
-        let src_ctx: CanvasRenderingContext2d =
-            src_canvas.get_context("2d").ok()??.dyn_into().ok()?;
-        src_ctx.put_image_data(&image_data, 0.0, 0.0).ok()?;
-
-        let (sx, sy, sw, sh) = avatars::cover_crop(img_w, slice_h, dst_w, dst_h);
-        ctx.clear_rect(0.0, 0.0, f64::from(dst_w), f64::from(dst_h));
-        ctx.set_image_smoothing_enabled(true);
-        let _ = js_sys::Reflect::set(
-            ctx.as_ref(),
-            &JsValue::from_str("imageSmoothingQuality"),
-            &JsValue::from_str("high"),
-        );
-        ctx.draw_image_with_html_canvas_element_and_sw_and_sh_and_dx_and_dy_and_dw_and_dh(
-            src_canvas,
-            sx,
-            sy,
-            sw,
-            sh,
-            0.0,
-            0.0,
-            f64::from(dst_w),
-            f64::from(dst_h),
-        )
-        .ok()?;
-    }
+    ctx.put_image_data(&image_data, 0.0, 0.0).ok()?;
     Some((dst_w, dst_h))
 }
