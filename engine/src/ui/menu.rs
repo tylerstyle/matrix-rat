@@ -1,5 +1,5 @@
 //! Drawing the context menu: a small box next to the pointer. Nothing is dimmed, and
-//! what lies around it stays as it is.
+//! what lies around it stays as it is, pictures included (in the browser).
 
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -16,6 +16,8 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, menu: &Menu) {
     let Some((rect, first)) = menu.place(area) else {
         return;
     };
+    // The pictures under the box go (their letter tiles come back); the rest stay.
+    super::image::occlude_browser_overlays(frame, app, rect);
     let theme = &app.theme;
     frame.render_widget(Clear, rect);
     let mut block = Block::bordered()
