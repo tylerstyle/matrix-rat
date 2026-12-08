@@ -21,7 +21,7 @@ use crate::images::{EMOTE_CELLS, ImageStore, Slot};
 use crate::matrix::{EmoteCatalog, is_valid_mxc};
 #[cfg(test)]
 use crate::model::Room;
-use crate::model::{Message, MsgKind, RoomKind, SendState, ThreadSummary};
+use crate::model::{Message, MsgKind, RoomKind, SendState, Shield, ThreadSummary};
 use crate::previews::{Preview, PreviewStore};
 use crate::rich::{self, Format, Rich, Segment};
 use crate::text::{truncate, width, wrap};
@@ -204,13 +204,20 @@ const FAILED_CHIP: &str = " ✕ ";
 /// The label that copies a code block, at the right end of its first line.
 const COPY_LABEL: &str = "copy";
 
+/// Warning sign placed next to a sender's name for an unrecognised sender mismatch.
+/// Plain U+26A0 without VS16 so its display width is 1 cell across terminals and web.
+const MISMATCH_MARK: &str = "\u{26a0}";
+
 /// What is shown after a message's text, each part in its own role: "(edited)" and
 /// the other badges, "sending" or "not sent", and a change of ours to it that could not
 /// be sent. Empty for nothing.
 /// `repeated_shield`: the message before it, from the same sender, carries the same
-/// shield, which is then not said again (in a bridged room every line would say it).
+/// shield, which is then not said again. [`Shield::SenderMismatch`] is omitted here
+/// because its warning sign is shown next to the sender's name instead.
 fn marker(message: &Message, repeated_shield: bool) -> Vec<(String, Role)> {
-    let shield = message.shield.filter(|_| !repeated_shield);
+    let shield = message
+        .shield
+        .filter(|shield| !repeated_shield && *shield != Shield::SenderMismatch);
     let mut parts = Vec::new();
     match (message.state, message.edited, message.pinned) {
         // Behind something in the room that could not be sent: it goes once that is
@@ -696,9 +703,11 @@ impl<'a> Flow<'a> {
         };
         let day = self.last_day != Some(message.day.as_str());
         let is_emote = message.kind == MsgKind::Emote;
-        let same = self
-            .last_sender
-            .is_some_and(|last| last.same_sender(message));
+        let same = self.last_sender.is_some_and(|last| {
+            last.same_sender(message)
+                && (last.shield == Some(Shield::SenderMismatch))
+                    == (message.shield == Some(Shield::SenderMismatch))
+        });
         let header = !is_emote && (day || !same);
         let gap = !day && (header || (is_emote && self.last_sender.is_some()));
         // An action line names its sender itself, and never goes on a run: no dot.
@@ -789,11 +798,24 @@ fn message_rows(i: usize, message: &Message, before: Before, lay: &Lay, out: &mu
             let color = Style::new().fg(theme.user_color(message.sender_key()));
             let mut spans = vec![Span::styled("● ", color)];
             let sender = message.sender_name();
-            let with_time = 2 + width(&sender) + 2 + width(&message.time) <= max_width;
+            let mismatch = message.shield == Some(Shield::SenderMismatch);
+            // " ⚠" sits right next to the sender's name; reserve its 2 cells so narrow
+            // panes drop the timestamp and shorten the name rather than clip the warning.
+            let warn_w = if mismatch { 2 } else { 0 };
+            let with_time = 2 + width(&sender) + warn_w + 2 + width(&message.time) <= max_width;
             // A name told apart by its ID keeps the ID (see `fit_name`).
-            let name = crate::model::fit_name(&sender, max_width.saturating_sub(2));
-            let hit_w = (2 + width(&name)).min(max_width) as u16;
+            let name = crate::model::fit_name(&sender, max_width.saturating_sub(2 + warn_w));
+            let name_w = width(&name);
+            let hit_w = (2 + name_w).min(max_width) as u16;
             spans.push(Span::styled(name, color.add_modifier(Modifier::BOLD)));
+            if mismatch {
+                if 2 + name_w + 2 <= max_width {
+                    spans.push(Span::raw(" "));
+                    spans.push(Span::styled(MISMATCH_MARK, theme.style(Role::Error)));
+                } else if 2 + name_w < max_width {
+                    spans.push(Span::styled(MISMATCH_MARK, theme.style(Role::Error)));
+                }
+            }
             if with_time {
                 spans.push(Span::raw("  "));
                 spans.push(Span::styled(
@@ -910,6 +932,8 @@ fn message_rows(i: usize, message: &Message, before: Before, lay: &Lay, out: &mu
             }
 
             let playable = message.is_playable() && message.state != SendState::Failed;
+            let emote_mismatch =
+                message.kind == MsgKind::Emote && message.shield == Some(Shield::SenderMismatch);
             let (body_style, intro) = match message.kind {
                 MsgKind::Emote => (
                     Style::new().fg(theme.user_color(message.sender_key())),
@@ -928,6 +952,15 @@ fn message_rows(i: usize, message: &Message, before: Before, lay: &Lay, out: &mu
                     0,
                     Segment {
                         text: intro,
+                        format: Format::default(),
+                    },
+                );
+            }
+            if emote_mismatch && let Some(first) = rich.lines.first_mut() {
+                first.segments.insert(
+                    0,
+                    Segment {
+                        text: format!("{MISMATCH_MARK} "),
                         format: Format::default(),
                     },
                 );
@@ -1045,6 +1078,15 @@ fn message_rows(i: usize, message: &Message, before: Before, lay: &Lay, out: &mu
                         && let Some(rest) = text.strip_prefix("▶ ")
                     {
                         spans.push(Span::styled("▶ ", play_style));
+                        if !rest.is_empty() {
+                            spans.push(Span::styled(rest.to_owned(), style));
+                        }
+                    } else if n == 0
+                        && seg_idx == 0
+                        && emote_mismatch
+                        && let Some(rest) = text.strip_prefix(MISMATCH_MARK)
+                    {
+                        spans.push(Span::styled(MISMATCH_MARK, theme.style(Role::Error)));
                         if !rest.is_empty() {
                             spans.push(Span::styled(rest.to_owned(), style));
                         }
@@ -1799,6 +1841,42 @@ fn draw_call_banner(
     }
 }
 
+/// Builds the timeline pane title (`#room`, `@person`, or `Thread · …`), appending
+/// ` · via <networks>` for bridged rooms. When the full title does not fit in
+/// `max_width`, the room name is shortened first so ` · via …` stays visible.
+fn timeline_title(
+    prefix: &str,
+    name: &str,
+    bridges: &[String],
+    in_thread: bool,
+    max_width: usize,
+) -> String {
+    let head = if in_thread {
+        format!("Thread · {prefix}")
+    } else {
+        prefix.to_owned()
+    };
+    if bridges.is_empty() {
+        return format!("{head}{name}");
+    }
+    let via = format!(" · via {}", bridges.join(", "));
+    let full = format!("{head}{name}{via}");
+    if width(&full) <= max_width {
+        return full;
+    }
+    let head_w = width(&head);
+    let via_w = width(&via);
+    let min_name = width(name).min(2);
+    if head_w + via_w + min_name <= max_width {
+        let name_budget = max_width - head_w - via_w;
+        return format!("{head}{}{via}", truncate(name, name_budget));
+    }
+    let short_name = truncate(name, min_name);
+    let via_budget = max_width.saturating_sub(head_w + width(&short_name));
+    let short_via = truncate(&via, via_budget);
+    truncate(&format!("{head}{short_name}{short_via}"), max_width)
+}
+
 /// Draws the timeline into `area`. `popup`: where the completion popup goes over it
 /// later in this frame.
 pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, popup: Option<Rect>) {
@@ -1818,11 +1896,24 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, popup: Option<Rect>) {
     };
     let prefix = if room.direct { "@" } else { "#" };
     let in_thread = app.threads.open.is_some();
-    let title = if in_thread {
-        format!("Thread · {prefix}{}", room.name)
+    // The mouse's way out of a thread, at the right end of the title row.
+    let back = " ← back ";
+    let back_width = width(back) as u16;
+    // Pane border: 2 corner cells + " 2 " prefix (3) + trailing " " (1) = 6 cells.
+    let full_title_budget = usize::from(area.width.saturating_sub(6));
+    let title_budget = if in_thread && !room.bridges.is_empty() {
+        let with_back = usize::from(area.width.saturating_sub(back_width + 9));
+        let head_w = width("Thread · ") + width(prefix);
+        let via_w = width(" · via ") + width(&room.bridges.join(", "));
+        if with_back >= head_w + via_w + width(&room.name).min(2) {
+            with_back
+        } else {
+            full_title_budget
+        }
     } else {
-        format!("{prefix}{}", room.name)
+        full_title_budget
     };
+    let title = timeline_title(prefix, &room.name, &room.bridges, in_thread, title_budget);
     let mut block = super::pane_block(app, Pane::Timeline, &title);
     if let Some(who) = &room.typing {
         block = block.title_bottom(Line::from(Span::styled(
@@ -1834,9 +1925,6 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, popup: Option<Rect>) {
     frame.render_widget(block, area);
     app.hits.add(area, HitId::Pane(Pane::Timeline));
     super::roominfo::title_hit(&mut app.hits, area, &title);
-    // The mouse's way out of a thread, at the right end of the title row.
-    let back = " ← back ";
-    let back_width = width(back) as u16;
     if in_thread && area.width > back_width + width(&title) as u16 + 8 {
         let rect = Rect::new(area.right() - back_width - 2, area.y, back_width, 1);
         frame.render_widget(
@@ -2392,7 +2480,6 @@ mod tests {
 
     #[test]
     fn shields_are_marked_after_the_text() {
-        use crate::model::Shield;
         let mut message = Message {
             body: "hello".into(),
             ..Message::default()
@@ -2963,7 +3050,6 @@ mod tests {
     /// each in the colour of their id, a shield said again for the other.
     #[test]
     fn senders_who_share_a_name_are_told_apart() {
-        use crate::model::Shield;
         let theme = Theme::builtin(DEFAULT_THEME).unwrap();
         let images = ImageStore::new(Graphics::halfblocks());
         let here = "@samuelsson:home1.test";
@@ -2984,22 +3070,39 @@ mod tests {
                 [(name.to_owned(), one), (name.to_owned(), two)],
                 "{name}"
             );
-            // A doubt about the sender is said for each of them.
+            // A sender mismatch puts ⚠ in warning colour on each sender's header,
+            // never the long text after message bodies.
             for message in &mut room.messages {
                 message.shield = Some(Shield::SenderMismatch);
             }
-            let text: Vec<String> = build_rows(&room, 60, &theme, None, &images)
+            let mismatch_rows = build_rows(&room, 60, &theme, None, &images);
+            let text: Vec<String> = mismatch_rows
                 .iter()
                 .map(|row| row.line.to_string())
                 .collect();
             let label = Shield::SenderMismatch.label();
-            let said: Vec<usize> = (0..text.len())
-                .filter(|at| text[*at].contains(label))
+            assert!(
+                text.iter().all(|row| !row.contains(label)),
+                "long label must not appear in timeline rows: {text:#?}"
+            );
+            let warn_style = theme.style(Role::Error);
+            let warned: Vec<usize> = mismatch_rows
+                .iter()
+                .enumerate()
+                .filter(|(_, row)| {
+                    row.line.spans.first().is_some_and(|s| s.content == "● ")
+                        && row
+                            .line
+                            .spans
+                            .iter()
+                            .any(|s| s.content == MISMATCH_MARK && s.style == warn_style)
+                })
+                .map(|(idx, _)| idx)
                 .collect();
-            assert_eq!(said.len(), 2, "{text:#?}");
+            assert_eq!(warned.len(), 2, "{text:#?}");
             let other = text.iter().position(|row| row.contains("from the other"));
             assert!(
-                other.is_some_and(|other| said[0] < other && other <= said[1]),
+                other.is_some_and(|other| warned[0] < warned[1] && warned[1] < other),
                 "{text:#?}"
             );
 
@@ -3016,16 +3119,22 @@ mod tests {
                 "{name}"
             );
             let text: Vec<String> = rows.iter().map(|row| row.line.to_string()).collect();
-            let action = format!("* {name} (@samuelsson:home2.test) from the other");
+            let action =
+                format!("{MISMATCH_MARK} * {name} (@samuelsson:home2.test) from the other");
             assert!(text.iter().any(|row| row.contains(&action)), "{text:#?}");
             // Narrower, the time goes first, then the name gives way before the id
-            // does; nothing is wider than the pane.
-            for max in [10, 20, 30, 40] {
+            // does (while keeping room for " ⚠"); nothing is wider than the pane.
+            for max in [10, 20, 30, 32, 40] {
                 for row in build_rows(&room, max, &theme, None, &images) {
                     assert!(row.line.width() <= max, "{max}: {:?}", row.line);
                 }
             }
-            let narrow = build_rows(&room, 30, &theme, None, &images);
+            // At 30 cols with " ⚠" reserved (26 left for name), fit_name keeps the bare id;
+            // at 32 cols (28 left), it keeps a shortened display name plus " (@id)".
+            let tight = build_rows(&room, 30, &theme, None, &images);
+            let (tight_header, _) = &headers(&tight)[0];
+            assert_eq!(tight_header, "@samuelsson:home1.test");
+            let narrow = build_rows(&room, 32, &theme, None, &images);
             let (header, _) = &headers(&narrow)[0];
             assert!(header.ends_with(" (@samuelsson:home1.test)"), "{header:?}");
         }
@@ -3039,6 +3148,162 @@ mod tests {
         let rows = build_rows(&room, 60, &theme, None, &images);
         let alice = Some(theme.user_color("@alice:example.org"));
         assert_eq!(headers(&rows), [("alice".to_owned(), alice)]);
+    }
+
+    #[test]
+    fn mismatch_mark_is_single_cell_without_vs16() {
+        assert_eq!(MISMATCH_MARK, "\u{26a0}");
+        assert!(!MISMATCH_MARK.contains('\u{fe0f}'));
+        assert_eq!(width(MISMATCH_MARK), 1);
+    }
+
+    #[test]
+    fn timeline_title_keeps_via_label_at_narrow_widths() {
+        let signal = vec!["Signal".to_owned()];
+        let both = vec!["Signal".to_owned(), "IRC".to_owned()];
+
+        assert_eq!(timeline_title("@", "Alice", &[], false, 40), "@Alice");
+        assert_eq!(timeline_title("#", "rust", &[], true, 40), "Thread · #rust");
+        assert_eq!(
+            timeline_title("@", "Alice", &signal, false, 40),
+            "@Alice · via Signal"
+        );
+        assert_eq!(
+            timeline_title("#", "ops", &both, false, 40),
+            "#ops · via Signal, IRC"
+        );
+        assert_eq!(
+            timeline_title("@", "Alice", &signal, true, 40),
+            "Thread · @Alice · via Signal"
+        );
+
+        // Phone width: room name shortens first so " · via Signal" stays intact.
+        let narrow = timeline_title("@", "A Very Long Contact Name", &signal, false, 24);
+        assert!(narrow.ends_with(" · via Signal"), "{narrow:?}");
+        assert!(narrow.starts_with('@'), "{narrow:?}");
+        assert!(width(&narrow) <= 24, "{narrow:?}");
+
+        // Narrow thread title still preserves " · via Signal".
+        let narrow_thread = timeline_title("#", "engineering-updates", &signal, true, 30);
+        assert!(narrow_thread.starts_with("Thread · #"), "{narrow_thread:?}");
+        assert!(
+            narrow_thread.ends_with(" · via Signal"),
+            "{narrow_thread:?}"
+        );
+        assert!(width(&narrow_thread) <= 30, "{narrow_thread:?}");
+
+        // Extremely small budget never exceeds max_width.
+        for max in [0, 4, 8, 12] {
+            let tiny = timeline_title("@", "Alice", &signal, false, max);
+            assert!(width(&tiny) <= max, "{max}: {tiny:?}");
+        }
+    }
+
+    #[test]
+    fn sender_mismatch_splits_mixed_runs_stays_on_narrow_headers_and_marks_emotes() {
+        let theme = Theme::builtin(DEFAULT_THEME).unwrap();
+        let warn_style = theme.style(Role::Error);
+        let images = ImageStore::new(Graphics::halfblocks());
+        let alice = "@alice:example.org";
+
+        let mut clean1 = by(alice, "Alice", "clean one");
+        clean1.time = "12:00".into();
+        let mut bad1 = by(alice, "Alice", "spoofed one");
+        bad1.time = "12:01".into();
+        bad1.shield = Some(Shield::SenderMismatch);
+        let mut bad2 = by(alice, "Alice", "spoofed two");
+        bad2.time = "12:02".into();
+        bad2.shield = Some(Shield::SenderMismatch);
+        let mut clean2 = by(alice, "Alice", "clean two");
+        clean2.time = "12:03".into();
+
+        // SenderMismatch never emits a trailing marker badge.
+        assert_eq!(marker(&bad1, false), []);
+        bad1.edited = true;
+        assert_eq!(marker(&bad1, false), [("(edited)".to_owned(), Role::Muted)]);
+        bad1.edited = false;
+
+        let mut room = demo_rooms().remove(0);
+        room.messages = vec![clean1, bad1, bad2, clean2];
+        let rows = build_rows(&room, 60, &theme, None, &images);
+        let hdrs: Vec<(String, bool)> = rows
+            .iter()
+            .filter(|row| row.line.spans.first().is_some_and(|s| s.content == "● "))
+            .map(|row| {
+                let has_warn = row
+                    .line
+                    .spans
+                    .iter()
+                    .any(|s| s.content == MISMATCH_MARK && s.style == warn_style);
+                (row.line.spans[1].content.to_string(), has_warn)
+            })
+            .collect();
+        // clean1 -> header without ⚠; [bad1, bad2] -> shared header with ⚠; clean2 -> clean header.
+        assert_eq!(
+            hdrs,
+            vec![
+                ("Alice".to_owned(), false),
+                ("Alice".to_owned(), true),
+                ("Alice".to_owned(), false),
+            ]
+        );
+        for row in &rows {
+            let line = row.line.to_string();
+            if line.contains("spoofed") {
+                assert!(!line.contains(MISMATCH_MARK), "body row had ⚠: {line:?}");
+                assert!(
+                    !line.contains(Shield::SenderMismatch.label()),
+                    "body row had long label: {line:?}"
+                );
+            }
+        }
+
+        // Narrow header truncates the name and drops the timestamp so ⚠ stays visible.
+        let mut long_sender = by(alice, "VeryLongDisplayNameHere", "hi");
+        long_sender.time = "12:34".into();
+        long_sender.shield = Some(Shield::SenderMismatch);
+        room.messages = vec![long_sender];
+        let narrow_rows = build_rows(&room, 14, &theme, None, &images);
+        let header = narrow_rows
+            .iter()
+            .find(|row| row.line.spans.first().is_some_and(|s| s.content == "● "))
+            .expect("header row");
+        assert!(header.line.width() <= 14, "{:?}", header.line);
+        assert!(
+            header
+                .line
+                .spans
+                .iter()
+                .any(|s| s.content == MISMATCH_MARK && s.style == warn_style),
+            "narrow header dropped ⚠: {:?}",
+            header.line
+        );
+        assert!(!header.line.to_string().contains("12:34"));
+
+        // Emote has no sender header row, so ⚠ precedes "* Alice" in warning colour.
+        let mut emote = by(alice, "Alice", "waves");
+        emote.kind = MsgKind::Emote;
+        emote.shield = Some(Shield::SenderMismatch);
+        room.messages = vec![emote];
+        let emote_rows = build_rows(&room, 50, &theme, None, &images);
+        let emote_row = emote_rows
+            .iter()
+            .find(|row| row.line.to_string().contains("waves"))
+            .expect("emote row");
+        assert!(
+            emote_row.line.to_string().contains("⚠ * Alice waves"),
+            "{:?}",
+            emote_row.line
+        );
+        assert!(
+            emote_row
+                .line
+                .spans
+                .iter()
+                .any(|s| s.content == MISMATCH_MARK && s.style == warn_style),
+            "emote ⚠ missing error style: {:?}",
+            emote_row.line
+        );
     }
 
     #[test]
