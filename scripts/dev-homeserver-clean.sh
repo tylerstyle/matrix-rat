@@ -6,17 +6,19 @@
 #
 # Removes all devices of the test users except the one this script logs in with (which
 # it logs out at the end), and leaves and forgets every room that is not the shared
-# "Test Lounge". Only ever point this at the throwaway test server.
+# "Test Lounge". On a new server (a fresh data folder) it first registers the test users
+# the tests log in as (alice and bob, with the registration token). Only ever point this
+# at the throwaway test server.
 set -euo pipefail
 hs=${MATRIX_RAT_TEST_HOMESERVER:-http://127.0.0.1:6167}
 case "$hs" in
   http://127.0.0.1:*|http://localhost:*) ;;
   *) echo "refusing to clean $hs: not a local test server" >&2; exit 1 ;;
 esac
-python3 - "$hs" <<'PY'
+python3 - "$hs" "${MATRIX_RAT_TEST_REG_TOKEN:-devtoken}" <<'PY'
 import json, sys, urllib.request, urllib.error
 
-hs = sys.argv[1]
+hs, reg_token = sys.argv[1], sys.argv[2]
 
 def call(method, path, token=None, body=None):
     request = urllib.request.Request(hs + path, method=method,
@@ -33,12 +35,32 @@ def call(method, path, token=None, body=None):
         except Exception:
             return err.code, {}
 
+def register(user, password):
+    """Registers `user` with the registration token; True when the account is new."""
+    body = {"username": user, "password": password, "inhibit_login": True}
+    status, answer = call("POST", "/_matrix/client/v3/register", body=body)
+    if status == 401 and "session" in answer:
+        body["auth"] = {"type": "m.login.registration_token", "token": reg_token,
+                        "session": answer["session"]}
+        status, answer = call("POST", "/_matrix/client/v3/register", body=body)
+    return status == 200
+
 for user in ("alice", "bob"):
     password = user + "pass"
     ident = {"type": "m.id.user", "user": user}
-    status, login = call("POST", "/_matrix/client/v3/login",
-        body={"type": "m.login.password", "identifier": ident, "password": password,
-              "initial_device_display_name": "test server cleanup"})
+    login_body = {"type": "m.login.password", "identifier": ident, "password": password,
+                  "initial_device_display_name": "test server cleanup"}
+    status, login = call("POST", "/_matrix/client/v3/login", body=login_body)
+    # A new server knows no test users yet: the tests expect these two (Continuwuity
+    # says 404 for an unknown account, Tuwunel 403).
+    if status in (403, 404):
+        if register(user, password):
+            print(f"{user}: registered")
+            status, login = call("POST", "/_matrix/client/v3/login", body=login_body)
+        else:
+            print(f"{user}: could not register: a new Continuwuity takes the configured "
+                  "token only after its first account, made with the one-time token it "
+                  "printed at start")
     if status != 200:
         print(f"{user}: could not log in ({status})")
         continue
