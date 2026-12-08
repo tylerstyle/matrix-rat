@@ -198,6 +198,15 @@ pub enum HitId {
     ThreadsMore,
     /// The "only mine" switch of the threads popup.
     ThreadsMine,
+    /// An entry of the gallery (index into its list); clicking opens it.
+    GalleryRow(usize),
+    /// The gallery's last row: goes on with the walk back where it stopped.
+    GalleryMore,
+    /// A side of the picture viewer opened from the gallery: the next picture or
+    /// video towards older ones (`true`) or newer ones.
+    ViewerStep(bool),
+    /// "Play" under a video's still picture in the viewer.
+    ViewerPlay,
     /// A row of the "how far back" list or a button in the popup of an archive or of
     /// catching up (see `app::collect`).
     Collect(u8),

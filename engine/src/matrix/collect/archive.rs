@@ -83,12 +83,12 @@ use crate::rt;
 use crate::text::{sanitize, sanitize_line, truncate};
 
 /// Events requested per `/messages` call.
-const PAGE_LIMIT: u32 = 100;
+pub(super) const PAGE_LIMIT: u32 = 100;
 /// Hard ceiling on raw events fetched per archive so a room flooded with reactions or
 /// edits cannot exhaust memory or loop indefinitely.
-const MAX_RAW_EVENTS: usize = ARCHIVE_EVENTS * 10;
+pub(super) const MAX_RAW_EVENTS: usize = ARCHIVE_EVENTS * 10;
 /// Maximum consecutive empty `/messages` pages with changing tokens before stopping.
-const MAX_EMPTY_PAGES: usize = 20;
+pub(super) const MAX_EMPTY_PAGES: usize = 20;
 /// Maximum total time to wait after paging for per-session key backup downloads.
 const BACKUP_RETRY_BUDGET: Duration = Duration::from_secs(5);
 /// Stop waiting early if no needed room key arrives within this idle window.
@@ -862,7 +862,7 @@ async fn decrypt_utd_indices_with<D: UtdDecrypter>(
     }
 }
 
-async fn try_decrypt_utd(room: &Room, event: &TimelineEvent) -> Option<TimelineEvent> {
+pub(super) async fn try_decrypt_utd(room: &Room, event: &TimelineEvent) -> Option<TimelineEvent> {
     if !event.kind.is_utd() {
         return None;
     }
@@ -1202,7 +1202,7 @@ fn event_timestamp_ms(ev: &TimelineEvent) -> Option<u64> {
 /// (displayable messages, state events, undecryptable events, non-reaction redactions).
 /// Edits, reactions, redaction events, poll responses/ends, and redacted reactions do not
 /// count towards [`ARCHIVE_EVENTS`].
-fn is_counted_event(ev: &TimelineEvent, rules: &RoomVersionRules) -> bool {
+pub(super) fn is_counted_event(ev: &TimelineEvent, rules: &RoomVersionRules) -> bool {
     if ev.kind.is_utd() {
         return true;
     }
@@ -2758,6 +2758,28 @@ fn extract_bundled_poll_edit(
         raw: edit_raw,
         encryption_info: bundled_edit_encryption_info(unsigned_enc),
     })
+}
+
+/// Aggregates chronological (oldest-first) `raw` events and converts them into the
+/// messages an archive would hold: edits applied, deletions honoured, ignored people
+/// left out. With `room`, senders are named by their room profiles; without (tests),
+/// by their user IDs. For the gallery's walk (`super::gallery`), which pages as an
+/// archive does but hands over what it finds page by page.
+pub(super) async fn messages_from(
+    raw: Vec<TimelineEvent>,
+    rules: &RoomVersionRules,
+    room: Option<&Room>,
+    own: &UserId,
+    ignored: &HashSet<OwnedUserId>,
+    now: &ZonedDateTime,
+    yielder: &mut Yielder,
+) -> Vec<Message> {
+    let aggregated = aggregate_events(raw, rules, yielder).await;
+    let profiles = match room {
+        Some(room) => load_profiles(room, &aggregated.items, yielder).await,
+        None => HashMap::new(),
+    };
+    build_messages(&aggregated, &profiles, own, ignored, now, yielder).await
 }
 
 // ----- Converting aggregated items to `Message` (matching `convert::event_message`) -----

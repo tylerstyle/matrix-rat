@@ -2278,6 +2278,8 @@ pub enum Modal {
     /// An archive of a room being asked for and written, or a summary of what is
     /// unread being made and shown.
     Collect(crate::app::collect::Popup),
+    /// A room's pictures, videos and files.
+    Gallery(Box<crate::gallery::GalleryPopup>),
     /// Full text of a status-line toast that did not fit on one phone row.
     Toast(ToastPopup),
 }
@@ -2332,6 +2334,7 @@ impl std::fmt::Debug for Modal {
             Self::Doctor(popup) => ("Doctor", popup),
             Self::Saved(popup) => ("Saved", popup),
             Self::Collect(popup) => ("Collect", popup),
+            Self::Gallery(popup) => ("Gallery", popup),
             Self::Toast(popup) => ("Toast", popup),
         };
         f.debug_tuple(name).field(popup).finish()

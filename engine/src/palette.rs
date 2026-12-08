@@ -930,6 +930,7 @@ fn collect_actions(ctx: &PaletteContext, out: &mut Vec<Entry>) {
         // Named after the space, with the spaces.
         Action::SpaceInfo,
         Action::Doctor,
+        Action::OpenGallery,
         Action::ArchiveRoom,
         Action::CatchUp,
         Action::LeaveRoom,
@@ -1300,7 +1301,27 @@ fn collect_actions(ctx: &PaletteContext, out: &mut Vec<Entry>) {
             0,
         );
     }
+    collect_gallery_action(ctx, out);
     collect_room_text_actions(ctx, out);
+}
+
+/// The room's gallery of pictures, videos and files: listed whether a key is bound
+/// to it or not (none is by default).
+fn collect_gallery_action(ctx: &PaletteContext, out: &mut Vec<Entry>) {
+    let action = Action::OpenGallery;
+    let description = keymap::action_spec(action).map_or("", |spec| spec.description);
+    let (title, aliases) = action_meta(action, description, ctx);
+    push_entry(
+        out,
+        Target::Action(action),
+        Category::Action,
+        title.clone(),
+        ctx.keymap.label_for(action).map(str::to_owned),
+        title,
+        aliases,
+        action_enabled(action, ctx),
+        1,
+    );
 }
 
 /// The two room-level entries that work on a room's text: an archive, and a summary
@@ -1447,6 +1468,7 @@ fn include_keymap_action(action: Action) -> ActionInclusion {
         | Action::PinMessage
         | Action::OpenPinned
         | Action::OpenThreads
+        | Action::OpenGallery
         | Action::ForwardMessage
         | Action::Devices(_)
         | Action::RetryDecryption
@@ -1496,7 +1518,7 @@ fn action_enabled(action: Action, ctx: &PaletteContext) -> bool {
         Action::SaveForLater | Action::RemindMe => sel.can_keep,
         Action::OpenPinned => ctx.has_room && !in_pending,
         // About the room that room info would show, as in the room's menu.
-        Action::OpenThreads | Action::InviteUser => ctx
+        Action::OpenThreads | Action::OpenGallery | Action::InviteUser => ctx
             .target
             .as_ref()
             .is_some_and(|(_, kind)| !kind.is_pending()),
@@ -1745,6 +1767,20 @@ fn action_meta<'a>(
         Action::OpenThreads => (
             Cow::Borrowed(description),
             &["threads", "thread list", "replies", "conversations"],
+        ),
+        Action::OpenGallery => (
+            Cow::Borrowed(description),
+            &[
+                "gallery",
+                "files",
+                "pictures",
+                "photos",
+                "images",
+                "videos",
+                "media",
+                "attachments",
+                "downloads",
+            ],
         ),
         Action::WithdrawKnock => (
             Cow::Borrowed(description),

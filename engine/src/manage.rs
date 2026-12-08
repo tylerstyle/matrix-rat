@@ -917,6 +917,8 @@ pub enum InfoRow {
     Favourite,
     LowPriority,
     Pinned,
+    /// The room's pictures, videos and files (the gallery).
+    Gallery,
     Notify,
     Name,
     Topic,
@@ -954,6 +956,7 @@ impl InfoRow {
             | InfoRow::Favourite
             | InfoRow::LowPriority
             | InfoRow::Pinned
+            | InfoRow::Gallery
             | InfoRow::Notify
             | InfoRow::Invite
             | InfoRow::AddToSpace
@@ -1785,6 +1788,7 @@ impl InfoPopup {
                 rows.push(InfoRow::Favourite);
                 rows.push(InfoRow::LowPriority);
                 rows.push(InfoRow::Pinned);
+                rows.push(InfoRow::Gallery);
             }
             if let Some(details) = &self.details {
                 if details.notify.is_some() && !self.space {
@@ -2463,6 +2467,7 @@ mod tests {
                 InfoRow::Favourite,
                 InfoRow::LowPriority,
                 InfoRow::Pinned,
+                InfoRow::Gallery,
                 InfoRow::Leave
             ]
         );
@@ -2471,9 +2476,9 @@ mod tests {
             ("bob", false),
             ("carol", true),
         ]));
-        assert_eq!(popup.rows().len(), 10 + 3);
+        assert_eq!(popup.rows().len(), 11 + 3);
         popup.set_filter("BO".into());
-        assert_eq!(popup.rows().len(), 10 + 1);
+        assert_eq!(popup.rows().len(), 11 + 1);
         assert_eq!(popup.selected_member().unwrap().name, "bob");
         // Emptying the filter keeps the member selected, wherever it is now.
         popup.set_filter(String::new());
@@ -2497,6 +2502,7 @@ mod tests {
                 InfoRow::Favourite,
                 InfoRow::LowPriority,
                 InfoRow::Pinned,
+                InfoRow::Gallery,
                 InfoRow::Notify,
                 InfoRow::OwnName,
                 InfoRow::Leave,
@@ -2943,6 +2949,7 @@ mod tests {
                 InfoRow::Favourite,
                 InfoRow::LowPriority,
                 InfoRow::Pinned,
+                InfoRow::Gallery,
                 InfoRow::Leave
             ]
         );

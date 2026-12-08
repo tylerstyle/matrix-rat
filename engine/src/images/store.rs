@@ -2694,6 +2694,20 @@ impl ImageStore {
         self.viewer = Some(viewer);
     }
 
+    /// Opens the full-window view for something without a picture to load (a video
+    /// without a still picture): it shows its name and `why`.
+    pub fn open_viewer_without_picture(&mut self, info: &ImageInfo, why: &str) {
+        self.close_viewer();
+        self.viewer = Some(Viewer {
+            info: info.clone(),
+            state: ViewerState::Failed(why.to_owned()),
+            original: None,
+            encoded: None,
+            encoding: None,
+            encoding_stale: false,
+        });
+    }
+
     pub fn close_viewer(&mut self) {
         if let Some(viewer) = self.viewer.take() {
             Self::discard(&mut self.garbage, viewer.encoded);

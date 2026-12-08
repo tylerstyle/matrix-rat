@@ -1,0 +1,28 @@
+---
+source: engine/src/app/gallery.rs
+expression: shown
+---
+"╭ 2/2 · boat-trip.mp4 · 2.0 MB ────────────────────────────────────────────────╮"
+"│                                                                              │"
+"│                                                                              │"
+"│                                                                              │"
+"│                                                                              │"
+"│                                                                              │"
+"│                                                                              │"
+"│                                                                              │"
+"│                                                                              │"
+"│                                                                              │"
+"│                                                                              │"
+"│ ‹            boat-trip.mp4: no still picture; play it to see it            › │"
+"│                                                                              │"
+"│                                                                              │"
+"│                                                                              │"
+"│                                                                              │"
+"│                                                                              │"
+"│                                                                              │"
+"│                                                                              │"
+"│                                                                              │"
+"│                                                                              │"
+"│                                                                              │"
+"│                         ▶ Play    Download original                          │"
+"╰────────────────── ← → · Enter play · s download · O system viewer · Esc back ╯"

@@ -286,6 +286,8 @@ impl App {
         );
         if self.images.viewer_open() && !keeps_viewer {
             self.images.close_viewer();
+            // What was picked is done instead: the gallery does not come back.
+            self.gallery_behind = None;
         }
         match entry.target {
             Target::Action(action) => self.perform(action),

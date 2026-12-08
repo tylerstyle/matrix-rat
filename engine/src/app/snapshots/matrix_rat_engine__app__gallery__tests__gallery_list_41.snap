@@ -1,0 +1,28 @@
+---
+source: engine/src/app/gallery.rs
+expression: "screen(&mut app, 41)"
+---
+" ‹ Rooms B ² D ⁵ O ¹²                    "
+"╭╭ Files and pictures — Alpha Plans ───╮╮"
+"││ › 🖼  sunset-over-the…  erin · 11:00 ││"
+"││   📎 quarterly-repor…  erin · 10:00 ││" Hidden by multi-width symbols: [(6, " ")]
+"││   🎞  boat-trip.mp4     erin · 7 Dec ││"
+"││   📎 sea-shanty…  erin · 3 Nov 2025 ││" Hidden by multi-width symbols: [(6, " ")]
+"││   Look further back (4 so far)      ││"
+"││                                     ││"
+"││                                     ││"
+"││                                     ││"
+"││                                     ││"
+"││                                     ││"
+"││                                     ││"
+"││                                     ││"
+"││                                     ││"
+"││                                     ││"
+"││                                     ││"
+"││                                     ││"
+"││                                     ││"
+"╰│                                     │╯"
+"╭│                                     │╮"
+"││                                     ││"
+"╰╰──── Enter open · s save · Esc close ╯╯"
+" @1 in 1 room                F3 rat-dark "

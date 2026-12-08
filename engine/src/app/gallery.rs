@@ -1,0 +1,795 @@
+//! The gallery of a room's pictures, videos and files (`crate::gallery` holds the
+//! list): opening it, filling it from the worker's walk back through the room's
+//! history, its keys and clicks, and the picture viewer stepping through it.
+//!
+//! The walk runs while the gallery is open and stops at a bound (one archive's worth
+//! of events) or at the room's first message; going further is the user's call, on
+//! the last row. While the viewer shows an entry, the list waits in
+//! `App::gallery_behind` (the walk goes on into it) and comes back when the viewer
+//! closes.
+
+use super::App;
+use crate::gallery::{GalleryPopup, GalleryView, Item, Kind, Pause, Walk};
+use crate::input::{KeyCode, KeyModifiers};
+use crate::matrix::{CollectCmd, GalleryEnd, MatrixCmd};
+use crate::modal::Modal;
+use crate::time::Zone;
+
+/// The key that opens an entry, named when a large download asks to be confirmed.
+const ENTER: &str = "Enter";
+
+impl App {
+    /// Opens the gallery of the room the room-level commands act on now (in the room
+    /// list: the one under the cursor).
+    pub(super) fn open_gallery(&mut self) {
+        let Some(index) = self.target_room() else {
+            return self.show_toast("No room is open");
+        };
+        let room_id = self.rooms[index].id.clone();
+        self.open_gallery_of(&room_id);
+    }
+
+    /// Opens the gallery of room `room_id`: what the app holds of it shows at once,
+    /// and the walk back through its history starts.
+    pub(super) fn open_gallery_of(&mut self, room_id: &str) {
+        let Some(index) = self.rooms.iter().position(|room| room.id == room_id) else {
+            return;
+        };
+        let room = &self.rooms[index];
+        if room.is_pending() {
+            return self.show_toast(room.kind.pending_hint());
+        }
+        let (room_id, room_name) = (room.id.clone(), room.name.clone());
+        let zone = Zone::Local;
+        let held = Item::all_of(self.room_messages_of(index), &zone, &zone.now());
+        // Connected, the walk starts from the newest message right below.
+        let walk = if self.matrix.is_some() {
+            Walk::Paused {
+                why: Pause::Stopped,
+                from: None,
+            }
+        } else {
+            Walk::Offline
+        };
+        self.gallery_behind = None;
+        let popup = GalleryPopup::new(room_id, room_name, held, walk);
+        self.open_modal(Modal::Gallery(Box::new(popup)));
+        if self.matrix.is_some() {
+            self.walk_gallery_on();
+        }
+    }
+
+    /// The gallery's list, shown or waiting behind the viewer.
+    fn gallery_mut(&mut self) -> Option<&mut GalleryPopup> {
+        match &mut self.modal {
+            Some(Modal::Gallery(list)) => Some(list),
+            _ => self.gallery_behind.as_deref_mut(),
+        }
+    }
+
+    /// Goes on with the walk where it stopped, if it stopped: the worker is asked
+    /// for the next stretch of history. Not while an archive is written: the worker
+    /// does one collection at a time.
+    pub(super) fn walk_gallery_on(&mut self) {
+        let busy = self.archive_runs();
+        let Some(list) = self.gallery_mut() else {
+            return;
+        };
+        let Walk::Paused { from, .. } = &list.walk else {
+            return;
+        };
+        let from = from.clone();
+        if busy {
+            list.walk = Walk::Paused {
+                why: Pause::Busy,
+                from,
+            };
+            return;
+        }
+        let room_id = list.room_id.clone();
+        let request = self.next_collect_request();
+        if let Some(list) = self.gallery_mut() {
+            list.walk = Walk::Running {
+                request,
+                from: from.clone(),
+            };
+        }
+        self.collect.gallery = Some(request);
+        self.send_matrix(MatrixCmd::Collect(CollectCmd::Gallery {
+            request,
+            room_id,
+            from,
+            most: GalleryPopup::WALK,
+        }));
+    }
+
+    /// A page of the walk: what it found, and what is no longer an entry.
+    pub(super) fn on_gallery_found(&mut self, request: u64, found: Vec<Item>, gone: &[String]) {
+        let Some(list) = self.gallery_mut().filter(|list| list.walk.runs(request)) else {
+            // The gallery it was for is gone: the walk ends here.
+            if self.collect.gallery == Some(request) {
+                self.collect.gallery = None;
+                self.send_matrix(MatrixCmd::Collect(CollectCmd::Cancel));
+            }
+            return;
+        };
+        list.take(found, gone);
+        // The entry in the viewer was deleted: the viewer has nothing to show.
+        let lost = self
+            .gallery_behind
+            .as_ref()
+            .is_some_and(|list| list.viewing.is_none());
+        if lost && self.images.viewer_open() {
+            self.close_viewer();
+            self.show_toast("That message was deleted");
+        }
+    }
+
+    /// The walk ended: at the room's first message, or where it stopped.
+    pub(super) fn on_gallery_done(&mut self, request: u64, end: GalleryEnd) {
+        if self.collect.gallery == Some(request) {
+            self.collect.gallery = None;
+        }
+        let Some(list) = self.gallery_mut().filter(|list| list.walk.runs(request)) else {
+            return;
+        };
+        list.walk = match end.cut {
+            None => Walk::Start,
+            Some(cut) => Walk::Paused {
+                why: Pause::of(cut),
+                from: end.from,
+            },
+        };
+    }
+
+    /// Another collection took the worker: the walk stopped where it was, and the
+    /// last row offers to go on from there.
+    pub(super) fn gallery_walk_stopped(&mut self) {
+        if let Some(list) = self.gallery_mut()
+            && let Walk::Running { from, .. } = &list.walk
+        {
+            list.walk = Walk::Paused {
+                why: Pause::Stopped,
+                from: from.clone(),
+            };
+        }
+    }
+
+    /// Esc: the gallery closes, and its walk ends.
+    pub(super) fn close_gallery(&mut self) {
+        if let Some(Modal::Gallery(list)) = self.modal.take()
+            && matches!(list.walk, Walk::Running { .. })
+            && self.collect.gallery.take().is_some()
+        {
+            self.send_matrix(MatrixCmd::Collect(CollectCmd::Cancel));
+        }
+    }
+
+    pub(super) fn on_gallery_key(&mut self, code: KeyCode, mods: KeyModifiers) {
+        let Some(Modal::Gallery(list)) = &mut self.modal else {
+            return;
+        };
+        let page = list.page.max(1) as isize;
+        let last = list.rows() as isize;
+        match (code, mods) {
+            (KeyCode::Enter, _) => {
+                let selected = list.selected;
+                self.activate_gallery_row(selected);
+            }
+            (KeyCode::Char('s'), KeyModifiers::NONE) => {
+                if let Some(item) = list.selected_item().cloned() {
+                    self.save_gallery_item(&item, false, "s");
+                }
+            }
+            // Keep App::binds in step with any Ctrl/Alt/F-key chord handled here.
+            (KeyCode::Up, _)
+            | (KeyCode::Char('k'), KeyModifiers::NONE)
+            | (KeyCode::Char('p'), KeyModifiers::CONTROL) => list.step(-1),
+            (KeyCode::Down, _)
+            | (KeyCode::Char('j'), KeyModifiers::NONE)
+            | (KeyCode::Char('n'), KeyModifiers::CONTROL) => list.step(1),
+            (KeyCode::PageUp, _) => list.step(-page),
+            (KeyCode::PageDown, _) => list.step(page),
+            (KeyCode::Home, _) => list.step(-last),
+            (KeyCode::End, _) => list.step(last),
+            _ => {}
+        }
+    }
+
+    /// The wheel moves the list, not the selection.
+    pub(super) fn scroll_gallery(&mut self, delta: isize) {
+        if let Some(Modal::Gallery(list)) = &mut self.modal {
+            list.scroll_by(delta.signum());
+        }
+    }
+
+    /// A click (or a tap) on an entry opens it.
+    pub(super) fn click_gallery_row(&mut self, row: usize) {
+        self.activate_gallery_row(row);
+    }
+
+    /// Enter on a row: an entry opens; the last row goes on with the walk.
+    fn activate_gallery_row(&mut self, row: usize) {
+        let Some(Modal::Gallery(list)) = &mut self.modal else {
+            return;
+        };
+        if row < list.rows() {
+            list.selected = row;
+            list.reveal = true;
+        }
+        let Some(item) = list.found.get(row).cloned() else {
+            if row == list.found.len() && list.can_walk_on() {
+                self.walk_gallery_on();
+            }
+            return;
+        };
+        match item.kind {
+            Kind::File => self.save_gallery_item(&item, true, ENTER),
+            // No pictures in here: the system's viewer or player has it instead.
+            Kind::Picture if !self.images.enabled() => self.save_gallery_item(&item, true, ENTER),
+            Kind::Video if !self.images.enabled() => {
+                if let Some(file) = item.attachment() {
+                    self.play_video(file, ENTER);
+                }
+            }
+            Kind::Picture | Kind::Video => {
+                if let Some(Modal::Gallery(list)) = self.modal.take() {
+                    self.gallery_behind = Some(list);
+                }
+                self.view_gallery_item(&item);
+            }
+        }
+    }
+
+    /// Saves an entry's file, or the picture's original; with `open` the desktop's
+    /// program for it gets it.
+    fn save_gallery_item(&mut self, item: &Item, open: bool, again: &str) {
+        match item.attachment() {
+            Some(file) => self.save_file_for(file, open, again),
+            None => self.show_toast("This picture cannot be saved"),
+        }
+    }
+
+    /// Shows the entry in the viewer, the list waiting behind it: the picture, or the
+    /// video's still picture (a video without one by its name).
+    fn view_gallery_item(&mut self, item: &Item) {
+        let Some((info, why)) = item.viewer_picture() else {
+            return;
+        };
+        if let Some(list) = &mut self.gallery_behind {
+            list.viewing = Some(item.id.clone());
+        }
+        self.cancel_pending_jump();
+        self.composer.set_selection(None);
+        self.help_open = false;
+        match why {
+            Some(why) => self.images.open_viewer_without_picture(&info, why),
+            None => self.images.open_viewer(&info),
+        }
+        // The request goes out with the next frame.
+        self.dirty = true;
+    }
+
+    /// The gallery's entry the viewer shows, if it shows one.
+    pub(crate) fn gallery_viewed(&self) -> Option<&Item> {
+        if !self.images.viewer_open() {
+            return None;
+        }
+        self.gallery_behind.as_ref()?.viewed()
+    }
+
+    /// Where the viewer's entry is in the gallery, for drawing; `None` when the viewer
+    /// was not opened from the gallery.
+    pub(crate) fn gallery_view(&self) -> Option<GalleryView> {
+        if !self.images.viewer_open() {
+            return None;
+        }
+        self.gallery_behind.as_ref()?.view()
+    }
+
+    /// The viewer's keys that are the gallery's: ← and → step, Enter plays a video.
+    /// True if the key was one of them.
+    pub(super) fn on_gallery_viewer_key(&mut self, code: KeyCode, mods: KeyModifiers) -> bool {
+        let plain = !mods.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        let video = self
+            .gallery_viewed()
+            .is_some_and(|item| item.kind == Kind::Video);
+        match (code, plain) {
+            (KeyCode::Left, true) => self.step_gallery_viewer(false),
+            (KeyCode::Right, true) => self.step_gallery_viewer(true),
+            (KeyCode::Enter, _) if video => self.play_gallery_video(),
+            _ => return false,
+        }
+        true
+    }
+
+    /// Shows the next picture or video of the gallery, towards older ones (`older`)
+    /// or newer ones. At either end the viewer stays, and says so.
+    pub(super) fn step_gallery_viewer(&mut self, older: bool) {
+        let Some(list) = &mut self.gallery_behind else {
+            return;
+        };
+        let Some(from) = list
+            .viewing
+            .as_deref()
+            .and_then(|id| list.found.position(id))
+        else {
+            return;
+        };
+        let Some(at) = list.found.step(from, older) else {
+            let end = gallery_end(list, older);
+            return self.show_toast(end);
+        };
+        list.selected = at;
+        list.reveal = true;
+        let item = list.found.items()[at].clone();
+        self.view_gallery_item(&item);
+    }
+
+    /// "Play" on a video in the viewer.
+    pub(super) fn play_gallery_video(&mut self) {
+        if let Some(file) = self
+            .gallery_viewed()
+            .filter(|item| item.kind == Kind::Video)
+            .and_then(Item::attachment)
+        {
+            self.play_video(file, ENTER);
+        }
+    }
+}
+
+/// What the viewer says at the end of the gallery, towards `older` ones or newer.
+fn gallery_end(list: &GalleryPopup, older: bool) -> &'static str {
+    if !older {
+        return "This is the newest picture or video";
+    }
+    match list.walk {
+        Walk::Running { .. } => "Still looking further back…",
+        Walk::Start => "This is the oldest picture or video",
+        Walk::Offline => "This is the oldest in the loaded messages",
+        Walk::Paused { .. } => "The oldest found so far: the list's last row looks further back",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use tokio::sync::mpsc::UnboundedReceiver;
+
+    use super::*;
+    use crate::action::{Action, Pane};
+    use crate::collect::Cut;
+    use crate::gallery::testing::{with_file, with_picture, with_video};
+    use crate::images::{Graphics, ImageStore};
+    use crate::input::{InputEvent, KeyEvent};
+    use crate::manage::InfoRow;
+    use crate::matrix::{CollectEvent, MatrixEvent, MatrixHandle};
+    use crate::model::{MediaKind, Message, Room, RoomKind};
+    use crate::ui;
+
+    const ROOM: &str = "!a:example.org";
+    /// 2026-12-08 12:00 UTC.
+    const NOON: u64 = 1_796_731_200_000;
+    const HOUR: u64 = 3_600_000;
+
+    fn key(code: KeyCode) -> InputEvent {
+        InputEvent::Key(KeyEvent::new(code, KeyModifiers::NONE))
+    }
+
+    /// Oldest first, as a room holds them: a picture, a video with its still picture,
+    /// a file, a newer picture.
+    fn held() -> Vec<Message> {
+        vec![
+            with_picture("$p1", NOON - 4 * HOUR),
+            with_video("$v", NOON - 3 * HOUR, true),
+            with_file("$f", NOON - 2 * HOUR, MediaKind::File),
+            with_picture("$p2", NOON - HOUR),
+        ]
+    }
+
+    /// Connected, pictures shown in here, the room holding `messages`.
+    fn app_with(messages: Vec<Message>) -> (App, UnboundedReceiver<MatrixCmd>) {
+        let mut app = App::demo();
+        let (handle, commands) = MatrixHandle::for_test();
+        app.matrix = Some(handle);
+        app.images = ImageStore::new(Graphics::halfblocks());
+        app.rooms = vec![Room::new(ROOM, "Alpha Plans", RoomKind::Room)];
+        app.rooms[0].messages = messages;
+        app.active = 0;
+        app.focus = Pane::Timeline;
+        app.download_dir = "/tmp/matrix-rat-never-written".to_owned();
+        (app, commands)
+    }
+
+    /// The entries of `messages`, dated as at noon UTC.
+    fn entries(messages: &[Message]) -> Vec<Item> {
+        let now = Zone::UTC.at_millis(NOON).unwrap();
+        messages
+            .iter()
+            .filter_map(|message| Item::of(message, &Zone::UTC, &now))
+            .collect()
+    }
+
+    fn list(app: &App) -> &GalleryPopup {
+        match &app.modal {
+            Some(Modal::Gallery(list)) => list,
+            other => panic!("no gallery: {other:?}"),
+        }
+    }
+
+    fn ids(list: &GalleryPopup) -> Vec<&str> {
+        list.found
+            .items()
+            .iter()
+            .map(|item| item.id.as_str())
+            .collect()
+    }
+
+    /// The walks asked of the worker (request, where from), and how many were
+    /// cancelled.
+    fn asked(commands: &mut UnboundedReceiver<MatrixCmd>) -> (Vec<(u64, Option<String>)>, usize) {
+        let (mut walks, mut cancels) = (Vec::new(), 0);
+        while let Ok(command) = commands.try_recv() {
+            match command {
+                MatrixCmd::Collect(CollectCmd::Gallery {
+                    request,
+                    room_id,
+                    from,
+                    most,
+                }) => {
+                    assert_eq!((room_id.as_str(), most), (ROOM, 5_000));
+                    walks.push((request, from));
+                }
+                MatrixCmd::Collect(CollectCmd::Cancel) => cancels += 1,
+                _ => {}
+            }
+        }
+        (walks, cancels)
+    }
+
+    /// The files saved (their keys), and whether each was to be opened.
+    fn saved(commands: &mut UnboundedReceiver<MatrixCmd>) -> Vec<(String, bool)> {
+        std::iter::from_fn(|| commands.try_recv().ok())
+            .filter_map(|command| match command {
+                MatrixCmd::SaveFile { file, open, .. } => Some((file.key, open)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn page(app: &mut App, request: u64, found: Vec<Item>, gone: &[&str]) {
+        app.on_matrix(MatrixEvent::Collect(CollectEvent::Gallery {
+            request,
+            found,
+            gone: gone.iter().map(|id| (*id).to_owned()).collect(),
+            looked: 100,
+        }));
+    }
+
+    fn done(app: &mut App, request: u64, cut: Option<Cut>, from: Option<&str>) {
+        app.on_matrix(MatrixEvent::Collect(CollectEvent::GalleryDone {
+            request,
+            end: GalleryEnd {
+                cut,
+                from: from.map(str::to_owned),
+            },
+        }));
+    }
+
+    fn screen(app: &mut App, width: u16) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(width, 24)).unwrap();
+        terminal.draw(|frame| ui::draw(frame, app)).unwrap();
+        format!("{}", terminal.backend())
+    }
+
+    fn shown_key(app: &App) -> Option<&str> {
+        app.images.viewer_info().map(|info| info.key.as_str())
+    }
+
+    fn toast(app: &App) -> String {
+        app.toast.clone().map(|(text, _)| text).unwrap_or_default()
+    }
+
+    #[test]
+    fn room_info_and_the_palette_open_it_with_what_is_held_and_a_walk_back() {
+        let (mut app, mut commands) = app_with(held());
+        app.perform(Action::RoomInfo);
+        let Some(Modal::RoomInfo(info)) = &mut app.modal else {
+            panic!("no room info");
+        };
+        info.select(InfoRow::Gallery);
+        app.on_event(key(KeyCode::Enter));
+        assert_eq!(ids(list(&app)), ["$p2", "$f", "$v", "$p1"]);
+        assert_eq!(
+            list(&app).walk,
+            Walk::Running {
+                request: 1,
+                from: None
+            }
+        );
+        assert_eq!(asked(&mut commands), (vec![(1, None)], 0));
+        assert!(screen(&mut app, 80).contains("Looking further back… (4 found)"));
+        // Esc closes it, and the walk ends.
+        app.on_event(key(KeyCode::Esc));
+        assert!(app.modal.is_none());
+        assert_eq!(asked(&mut commands), (vec![], 1));
+
+        app.perform(Action::OpenPalette);
+        for c in "files and pictures".chars() {
+            app.on_event(key(KeyCode::Char(c)));
+        }
+        app.on_event(key(KeyCode::Enter));
+        assert_eq!(ids(list(&app)).len(), 4);
+        assert_eq!(asked(&mut commands), (vec![(2, None)], 0));
+    }
+
+    #[test]
+    fn pages_come_into_the_list_and_its_last_row_goes_further_back() {
+        let (mut app, mut commands) = app_with(held());
+        app.perform(Action::OpenGallery);
+        asked(&mut commands);
+        // An older picture, one held already, and the file deleted meanwhile.
+        let older = entries(&[
+            with_picture("$p0", NOON - 30 * HOUR),
+            with_picture("$p2", NOON - HOUR),
+        ]);
+        page(&mut app, 1, older, &["$f"]);
+        assert_eq!(ids(list(&app)), ["$p2", "$v", "$p1", "$p0"]);
+        // The walk stopped at its bound.
+        done(&mut app, 1, Some(Cut::Limit), Some("t9"));
+        assert_eq!(
+            list(&app).walk,
+            Walk::Paused {
+                why: Pause::Bound,
+                from: Some("t9".to_owned())
+            }
+        );
+        assert!(screen(&mut app, 80).contains("Look further back (4 so far)"));
+        // Enter on the last row goes on from there.
+        app.on_event(key(KeyCode::End));
+        assert_eq!(list(&app).selected, 4);
+        app.on_event(key(KeyCode::Enter));
+        assert_eq!(asked(&mut commands), (vec![(2, Some("t9".to_owned()))], 0));
+        // What is left of the walk before is no longer taken.
+        page(&mut app, 1, entries(&[with_picture("$late", NOON)]), &[]);
+        assert_eq!(list(&app).found.len(), 4);
+        done(&mut app, 2, None, None);
+        assert_eq!(list(&app).walk, Walk::Start);
+        assert!(screen(&mut app, 80).contains("That is all, back to the room's start (4 found)"));
+        // Nothing more to walk: Enter there does nothing.
+        app.on_event(key(KeyCode::Enter));
+        assert_eq!(asked(&mut commands), (vec![], 0));
+    }
+
+    #[test]
+    fn the_viewer_steps_over_files_stops_at_the_ends_and_esc_goes_back_to_the_list() {
+        let (mut app, _commands) = app_with(held());
+        app.perform(Action::OpenGallery);
+        app.on_event(key(KeyCode::Enter));
+        assert!(app.modal.is_none());
+        assert_eq!(shown_key(&app), Some("mxc://example.org/$p2.png"));
+        // The file is stepped over; the video shows by its still picture.
+        app.on_event(key(KeyCode::Right));
+        assert_eq!(shown_key(&app), Some("mxc://example.org/$v-still.jpg"));
+        app.on_event(key(KeyCode::Right));
+        assert_eq!(shown_key(&app), Some("mxc://example.org/$p1.png"));
+        app.on_event(key(KeyCode::Right));
+        assert_eq!(shown_key(&app), Some("mxc://example.org/$p1.png"));
+        assert_eq!(toast(&app), "Still looking further back…");
+        app.on_event(key(KeyCode::Left));
+        app.on_event(key(KeyCode::Left));
+        app.on_event(key(KeyCode::Left));
+        assert_eq!(shown_key(&app), Some("mxc://example.org/$p2.png"));
+        assert_eq!(toast(&app), "This is the newest picture or video");
+        // Back in the list, on the entry shown last.
+        app.on_event(key(KeyCode::Right));
+        app.on_event(key(KeyCode::Esc));
+        assert!(!app.images.viewer_open());
+        assert_eq!(list(&app).selected, 2);
+        assert_eq!(list(&app).viewing, None);
+        app.on_event(key(KeyCode::Esc));
+        assert!(app.modal.is_none());
+    }
+
+    #[test]
+    fn a_video_plays_in_the_desktops_player_and_not_yet_in_the_browser() {
+        let (mut app, mut commands) = app_with(held());
+        app.perform(Action::OpenGallery);
+        app.on_event(key(KeyCode::Down));
+        app.on_event(key(KeyCode::Down));
+        app.on_event(key(KeyCode::Enter));
+        assert_eq!(shown_key(&app), Some("mxc://example.org/$v-still.jpg"));
+        assert!(screen(&mut app, 80).contains("▶ Play"));
+        // Enter plays the video (not its still picture); the viewer stays.
+        app.on_event(key(KeyCode::Enter));
+        assert_eq!(
+            saved(&mut commands),
+            [("mxc://example.org/$v.bin".to_owned(), true)]
+        );
+        assert!(app.images.viewer_open());
+        app.set_platform(crate::platform::Platform::Browser);
+        app.on_event(key(KeyCode::Enter));
+        assert_eq!(
+            toast(&app),
+            "Playing videos comes in a later version; use Download original"
+        );
+        assert!(saved(&mut commands).is_empty());
+    }
+
+    #[test]
+    fn a_video_without_a_still_picture_says_so_and_nothing_is_fetched_for_it() {
+        let (mut app, mut commands) = app_with(vec![with_video("$v", NOON, false)]);
+        app.perform(Action::OpenGallery);
+        asked(&mut commands);
+        app.on_event(key(KeyCode::Enter));
+        let shown = screen(&mut app, 80);
+        assert!(
+            shown.contains("no still picture; play it to see it"),
+            "{shown}"
+        );
+        assert!(
+            std::iter::from_fn(|| commands.try_recv().ok())
+                .all(|command| !matches!(command, MatrixCmd::FetchImage { .. }))
+        );
+    }
+
+    #[test]
+    fn a_file_opens_and_s_saves_any_entry() {
+        let (mut app, mut commands) = app_with(held());
+        app.perform(Action::OpenGallery);
+        app.on_event(key(KeyCode::Down));
+        app.on_event(key(KeyCode::Enter));
+        assert!(!app.images.viewer_open());
+        assert!(matches!(app.modal, Some(Modal::Gallery(_))));
+        app.on_event(key(KeyCode::Down));
+        app.on_event(key(KeyCode::Char('s')));
+        assert_eq!(
+            saved(&mut commands),
+            [
+                ("mxc://example.org/$f.bin".to_owned(), true),
+                // The video, not its still picture.
+                ("mxc://example.org/$v.bin".to_owned(), false)
+            ]
+        );
+    }
+
+    #[test]
+    fn another_collection_stops_the_walk_and_it_goes_on_from_where_it_was() {
+        let (mut app, mut commands) = app_with(held());
+        app.perform(Action::OpenGallery);
+        done(&mut app, 1, Some(Cut::Limit), Some("t9"));
+        app.on_event(key(KeyCode::End));
+        app.on_event(key(KeyCode::Enter));
+        asked(&mut commands);
+        // An archive, say, takes the worker.
+        app.next_collect_request();
+        assert_eq!(
+            list(&app).walk,
+            Walk::Paused {
+                why: Pause::Stopped,
+                from: Some("t9".to_owned())
+            }
+        );
+        app.on_event(key(KeyCode::Enter));
+        assert_eq!(asked(&mut commands), (vec![(4, Some("t9".to_owned()))], 0));
+    }
+
+    #[test]
+    fn while_an_archive_is_written_the_walk_waits() {
+        let (mut app, mut commands) = app_with(held());
+        app.perform(Action::ArchiveRoom);
+        app.on_event(key(KeyCode::Enter));
+        // The archive's popup made way; the worker is still at it.
+        app.modal = None;
+        asked(&mut commands);
+        app.perform(Action::OpenGallery);
+        assert_eq!(
+            list(&app).walk,
+            Walk::Paused {
+                why: Pause::Busy,
+                from: None
+            }
+        );
+        assert_eq!(asked(&mut commands), (vec![], 0));
+        assert!(screen(&mut app, 80).contains("An archive is being written · Try again"));
+    }
+
+    #[test]
+    fn a_page_for_a_gallery_that_is_gone_ends_its_walk() {
+        let (mut app, mut commands) = app_with(held());
+        app.perform(Action::OpenGallery);
+        asked(&mut commands);
+        // Another popup took its place.
+        app.modal = None;
+        page(&mut app, 1, Vec::new(), &[]);
+        assert_eq!(asked(&mut commands), (vec![], 1));
+        page(&mut app, 1, Vec::new(), &[]);
+        assert_eq!(asked(&mut commands), (vec![], 0));
+    }
+
+    #[test]
+    fn the_demo_lists_what_it_holds() {
+        let mut app = App::demo();
+        let design = app
+            .rooms
+            .iter()
+            .find(|room| room.name == "design")
+            .unwrap()
+            .id
+            .clone();
+        app.open_gallery_of(&design);
+        assert_eq!(list(&app).walk, Walk::Offline);
+        assert_eq!(list(&app).found.len(), 1);
+        let shown = screen(&mut app, 80);
+        assert!(shown.contains("palette.png"), "{shown}");
+        assert!(
+            shown.contains("In the loaded messages (1 found)"),
+            "{shown}"
+        );
+    }
+
+    /// A list as a walk leaves it at its bound: long names, a year-old file.
+    fn walked_list() -> GalleryPopup {
+        let mut sunset = with_picture("$sunset", NOON - HOUR);
+        if let Some(image) = &mut sunset.image {
+            image.name = "sunset-over-the-harbour-at-low-tide.jpg".to_owned();
+        }
+        let mut report = with_file("$report", NOON - 2 * HOUR, MediaKind::File);
+        let mut trip = with_video("$trip", NOON - 26 * HOUR, false);
+        let mut song = with_file("$song", NOON - 400 * 24 * HOUR, MediaKind::Audio);
+        for (message, name) in [
+            (&mut report, "quarterly-report-final-v3.pdf"),
+            (&mut trip, "boat-trip.mp4"),
+            (&mut song, "sea-shanty.ogg"),
+        ] {
+            if let Some(file) = &mut message.file {
+                file.name = name.to_owned();
+            }
+        }
+        GalleryPopup::new(
+            ROOM.to_owned(),
+            "Alpha Plans".to_owned(),
+            entries(&[sunset, report, trip, song]),
+            Walk::Paused {
+                why: Pause::Bound,
+                from: Some("t9".to_owned()),
+            },
+        )
+    }
+
+    #[test]
+    fn the_list_on_a_desktop_and_on_a_phone() {
+        let mut app = App::demo();
+        app.modal = Some(Modal::Gallery(Box::new(walked_list())));
+        insta::assert_snapshot!("gallery_list_80", screen(&mut app, 80));
+        let mut app = App::demo();
+        app.set_platform(crate::platform::Platform::Browser);
+        app.modal = Some(Modal::Gallery(Box::new(walked_list())));
+        insta::assert_snapshot!("gallery_list_41", screen(&mut app, 41));
+    }
+
+    #[test]
+    fn the_viewer_from_the_gallery_has_sides_to_step_and_a_play_button() {
+        let mut app = App::demo();
+        app.images = ImageStore::new(Graphics::halfblocks());
+        app.modal = Some(Modal::Gallery(Box::new(walked_list())));
+        app.on_event(key(KeyCode::Down));
+        app.on_event(key(KeyCode::Down));
+        app.on_event(key(KeyCode::Enter));
+        let shown = screen(&mut app, 80);
+        insta::assert_snapshot!("gallery_viewer_80", shown);
+        // The sides are clicked (or tapped) to step; the right one is the end here.
+        let (width, height) = (80, 24);
+        let at = |x: u16| app.hits.at(x, height / 2);
+        assert_eq!(at(2), Some(crate::ui::hit::HitId::ViewerStep(false)));
+        assert_eq!(at(width - 3), Some(crate::ui::hit::HitId::ViewerStep(true)));
+        app.on_event(InputEvent::Mouse(crate::input::MouseEvent {
+            kind: crate::input::MouseEventKind::Down(crate::input::MouseButton::Left),
+            column: 2,
+            row: height / 2,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert_eq!(shown_key(&app), Some("mxc://example.org/$sunset.png"));
+    }
+}

@@ -10,9 +10,14 @@ use crate::matrix::MatrixCmd;
 use crate::model::Attachment;
 
 impl App {
-    /// What `s` would save right now: the picture in the viewer, else the selected
-    /// message's file or picture.
+    /// What `s` would save right now: the gallery's entry in the viewer, else the
+    /// picture in the viewer, else the selected message's file or picture.
     fn current_attachment(&self) -> Option<Attachment> {
+        // A video of the gallery is shown by its still picture: what is saved is the
+        // video.
+        if let Some(item) = self.gallery_viewed() {
+            return item.attachment();
+        }
         if let Some(info) = self.images.viewer_info() {
             return info.attachment();
         }
@@ -50,9 +55,27 @@ impl App {
         let Some(file) = self.current_attachment() else {
             return false;
         };
+        let timeline = crate::keymap::Context::Timeline;
+        let again = if asked_by == crate::action::Action::Open {
+            // Its last key: the first one is the picture viewer's.
+            self.keymap.last_label_in(timeline, asked_by)
+        } else {
+            self.keymap.label_in(timeline, asked_by)
+        }
+        .or_else(|| self.keymap.label_for(asked_by))
+        .unwrap_or("this action")
+        .to_owned();
+        self.save_file_for(file, open, &again);
+        true
+    }
+
+    /// Saves `file`; with `open` it is then handed to the desktop's program for it (in
+    /// the browser: downloaded). A question before a large download names `again` as
+    /// the key to press again.
+    pub(super) fn save_file_for(&mut self, file: Attachment, open: bool, again: &str) {
         if self.matrix.is_none() {
             self.show_toast("Not connected to an account");
-            return true;
+            return;
         }
         if !self.platform.is_browser()
             && open
@@ -60,7 +83,7 @@ impl App {
             && path.exists()
         {
             self.open_saved(&path);
-            return true;
+            return;
         }
         if self.saving.contains(&file.key) {
             let shown = if self.platform.is_browser() {
@@ -69,7 +92,7 @@ impl App {
                 file.name.clone()
             };
             self.show_toast(format!("Still saving {shown}…"));
-            return true;
+            return;
         }
         if self.platform.is_browser() {
             let shown = files::safe_name(&file.name);
@@ -82,7 +105,7 @@ impl App {
             {
                 self.confirm_large = None;
                 self.show_toast(reason);
-                return true;
+                return;
             }
             self.confirm_large = None;
             self.saving.insert(file.key.clone());
@@ -92,19 +115,10 @@ impl App {
                 to: SaveTo::Download,
                 open,
             });
-            return true;
+            return;
         }
         // The whole file passes through memory, and the size is only the sender's
         // word: ask once for large files and for those that do not state a size.
-        let timeline = crate::keymap::Context::Timeline;
-        let again = if asked_by == crate::action::Action::Open {
-            // Its last key: the first one is the picture viewer's.
-            self.keymap.last_label_in(timeline, asked_by)
-        } else {
-            self.keymap.label_in(timeline, asked_by)
-        }
-        .or_else(|| self.keymap.label_for(asked_by))
-        .unwrap_or("this action");
         let question = match file.size {
             Some(size) if size > files::LARGE_FILE => Some(format!(
                 "{} is {}. Press {again} again to download it",
@@ -122,7 +136,7 @@ impl App {
         {
             self.show_toast(question);
             self.confirm_large = Some(file.key);
-            return true;
+            return;
         }
         self.confirm_large = None;
         self.saving.insert(file.key.clone());
@@ -132,7 +146,6 @@ impl App {
             to: SaveTo::Dir(self.download_dir()),
             open,
         });
-        true
     }
 
     pub(super) fn on_file_saved(&mut self, key: String, open: bool, result: Result<Saved, String>) {

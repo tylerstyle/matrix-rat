@@ -48,6 +48,8 @@ pub struct CollectState {
     running: Option<(u64, oneshot::Sender<()>)>,
     /// The archive the worker is at, by its request: also when its popup is gone.
     archive: Option<u64>,
+    /// The gallery's walk the worker is at, by its request (see `app::gallery`).
+    pub(super) gallery: Option<u64>,
 }
 
 impl Default for CollectState {
@@ -59,6 +61,7 @@ impl Default for CollectState {
             start: None,
             running: None,
             archive: None,
+            gallery: None,
         }
     }
 }
@@ -73,6 +76,7 @@ impl std::fmt::Debug for CollectState {
             .field("start", &self.start.is_some())
             .field("running", &self.running.is_some())
             .field("archive", &self.archive.is_some())
+            .field("gallery", &self.gallery.is_some())
             .finish()
     }
 }
@@ -306,7 +310,12 @@ pub fn cut_note(cut: Option<Cut>) -> Option<String> {
 }
 
 impl App {
-    fn next_collect_request(&mut self) -> u64 {
+    /// The number of a new collection. The worker does one at a time: a gallery's walk
+    /// that runs stops for it.
+    pub(super) fn next_collect_request(&mut self) -> u64 {
+        if self.collect.gallery.take().is_some() {
+            self.gallery_walk_stopped();
+        }
         self.collect.requests = self.collect.requests.wrapping_add(1);
         self.collect.requests
     }
@@ -330,6 +339,11 @@ impl App {
         Ok(index)
     }
 
+    /// Whether the worker writes an archive, which nothing else may end.
+    pub(super) fn archive_runs(&self) -> bool {
+        self.collect.archive.is_some()
+    }
+
     /// Whether `index` is the room whose messages are on screen (not one of its
     /// threads).
     fn shows_room(&self, index: usize) -> bool {
@@ -340,6 +354,7 @@ impl App {
     pub(super) fn forget_collections(&mut self) {
         self.stop_summary();
         self.collect.archive = None;
+        self.collect.gallery = None;
     }
 
     // ----- the archive -------------------------------------------------------------
@@ -784,6 +799,13 @@ impl App {
             },
             CollectEvent::Archived { request, result } => self.on_archived(request, result),
             CollectEvent::Unread { request, result } => self.on_unread_text(request, result),
+            CollectEvent::Gallery {
+                request,
+                found,
+                gone,
+                looked: _,
+            } => self.on_gallery_found(request, found, &gone),
+            CollectEvent::GalleryDone { request, end } => self.on_gallery_done(request, end),
         }
     }
 

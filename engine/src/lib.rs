@@ -37,6 +37,7 @@ mod editor;
 mod emoji;
 mod files;
 mod format;
+mod gallery;
 mod highlight;
 mod images;
 mod input;

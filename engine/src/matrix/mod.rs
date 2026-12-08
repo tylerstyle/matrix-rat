@@ -59,7 +59,9 @@ pub(crate) use auth::LOGGED_OUT_EXPIRED;
 #[cfg(target_family = "wasm")]
 pub use auth::browser::{browser_login_offered, hand_over_oauth_answer, is_oauth_answer};
 pub use calls::{RingingCall, checked_matrix_to_url};
-pub use collect::{ARCHIVE_EVENTS, Archived, CollectCmd, CollectEvent, LAST_EVENTS, UnreadText};
+pub use collect::{
+    ARCHIVE_EVENTS, Archived, CollectCmd, CollectEvent, GalleryEnd, LAST_EVENTS, UnreadText,
+};
 pub use devices::{
     BackupUpload, DevicesCmd, DevicesEvent, ServerBackup, Session, SessionList, SessionTrust,
     SignOutOutcome,
@@ -3802,7 +3804,51 @@ mod tests {
             command.describe(),
             "Collect(Last(request 8, !room:example.org, 50 messages))"
         );
+        // The gallery's walk: no room, no place in the history, no file names.
+        let command = MatrixCmd::Collect(CollectCmd::Gallery {
+            request: 9,
+            room_id: "!room:example.org".into(),
+            from: Some("s72_secret_place".into()),
+            most: 5_000,
+        });
+        assert_eq!(
+            format!("{command:?}"),
+            "Collect(Gallery(request 9, from: true, 5000 events))"
+        );
+        assert_eq!(
+            command.describe(),
+            "Collect(Gallery(request 9, !room:example.org, from: true, 5000 events))"
+        );
         for (event, shown) in [
+            (
+                CollectEvent::Gallery {
+                    request: 9,
+                    found: vec![crate::gallery::Item {
+                        id: "$event:example.org".into(),
+                        kind: crate::gallery::Kind::File,
+                        name: "secret-plans.pdf".into(),
+                        size: Some(12),
+                        sender: "Alice of example.org".into(),
+                        sent_at: Some(1),
+                        when: "8 Dec".into(),
+                        image: None,
+                        file: None,
+                    }],
+                    gone: vec!["$gone:example.org".into()],
+                    looked: 100,
+                },
+                "Collect(Gallery(request 9, 1 found, 1 gone, 100 looked at))",
+            ),
+            (
+                CollectEvent::GalleryDone {
+                    request: 9,
+                    end: GalleryEnd {
+                        cut: Some(crate::collect::Cut::Limit),
+                        from: Some("s72_secret_place".into()),
+                    },
+                },
+                "Collect(GalleryDone(request 9, GalleryEnd { cut: Some(Limit), from: true }))",
+            ),
             (
                 CollectEvent::Progress {
                     request: 6,
