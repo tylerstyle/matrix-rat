@@ -1,0 +1,614 @@
+//! An HEVC video attached in the terminal, converted to H.264 before it is sent (see
+//! [`crate::transcode`] for why and how).
+//!
+//! A video attached by its path (dropped, pasted, `/upload`) is handed to the run loop
+//! to be looked at (`attach.transcode_starts`); the job's answers come back to
+//! [`App::on_transcode`], which a test can call with any of them. While the job runs,
+//! the chip stays the user's file and shows how far the conversion got, and Enter sends
+//! nothing in that conversation (the text and the files stay): the video is not sent as
+//! it is by mistake, nor the others without it. Once converted, the chip is the
+//! converted file (its new name and size), a file of ours kept and removed as the
+//! pasted pictures are. Taking the chip off, a logout and quitting stop the job: ffmpeg
+//! is killed and its file removed. When it fails, the user's file goes as it is.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+use tokio::sync::oneshot;
+
+use super::App;
+use super::attach::Scope;
+use crate::transcode::{self, Found, Request};
+#[cfg(any(not(target_family = "wasm"), test))]
+use crate::transcode::{Converted, Event, Update};
+use crate::upload::Chosen;
+#[cfg(any(not(target_family = "wasm"), test))]
+use crate::upload::{self, Source};
+
+/// A video attached here that is being looked at or converted, for one chip.
+pub(in crate::app) struct Conversion {
+    /// Answers about another are dropped.
+    id: u64,
+    /// The conversation its chip waits in.
+    scope: Scope,
+    /// The user's own file, which the chip shows until the converted one takes its place.
+    original: PathBuf,
+    /// The chip's name, for what is said about it.
+    name: String,
+    view: ConvertView,
+    /// Dropped with this: the job stops.
+    _stop: oneshot::Sender<()>,
+}
+
+/// Hand-written: the conversation is ids, the file the user's.
+impl std::fmt::Debug for Conversion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Conversion")
+            .field("id", &self.id)
+            .field("view", &self.view)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Conversion {
+    /// Its chip is among the files waiting in `pending`.
+    pub(super) fn waits_in(&self, pending: &HashMap<Scope, Vec<Chosen>>) -> bool {
+        pending
+            .get(&self.scope)
+            .is_some_and(|files| files.iter().any(|file| self.is(file)))
+    }
+
+    /// `file` is the chip this conversion is for.
+    fn is(&self, file: &Chosen) -> bool {
+        file.path() == Some(self.original.as_path())
+    }
+
+    pub(super) fn id(&self) -> u64 {
+        self.id
+    }
+}
+
+/// What a chip shows of its video's conversion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConvertView {
+    /// The video is read and ffmpeg looked for, a moment; the chip shows nothing yet
+    /// (most videos are no HEVC, and stay as they are).
+    Checking,
+    /// ffmpeg runs: the share done, if the video's length is known.
+    #[cfg_attr(
+        target_family = "wasm",
+        expect(
+            dead_code,
+            reason = "set when the terminal's job reports: the browser converts nothing"
+        )
+    )]
+    Converting(Option<u8>),
+}
+
+impl super::AttachState {
+    /// What the chip of `file` in `scope` shows of its conversion, if one is on.
+    pub fn conversion(&self, scope: Option<&Scope>, file: &Chosen) -> Option<ConvertView> {
+        let scope = scope?;
+        self.conversions
+            .iter()
+            .find(|conversion| conversion.scope == *scope && conversion.is(file))
+            .map(|conversion| conversion.view)
+    }
+}
+
+impl App {
+    /// A file just attached in `scope` by its path (`name` is its chip's), in the
+    /// terminal: if its name says MP4 or QuickTime, it is looked at in the background
+    /// and converted if it is HEVC. Never in the browser, whose files are bytes it hands
+    /// over itself (and H.264 already, from Safari).
+    pub(super) fn look_at_video(&mut self, scope: &Scope, path: PathBuf, name: String) {
+        if self.platform.is_browser() || !transcode::worth_a_look(&name) {
+            return;
+        }
+        let (stop, stopped) = oneshot::channel();
+        self.attach.conversion_ids += 1;
+        let id = self.attach.conversion_ids;
+        self.attach.transcode_starts.push(Request {
+            id,
+            input: path.clone(),
+            name: transcode::converted_name(&name),
+            stop: stopped,
+        });
+        self.attach.conversions.push(Conversion {
+            id,
+            scope: scope.clone(),
+            original: path,
+            name,
+            view: ConvertView::Checking,
+            _stop: stop,
+        });
+    }
+
+    /// The looks at videos for the run loop to start.
+    #[cfg(any(not(target_family = "wasm"), test))]
+    pub(crate) fn take_transcode_starts(&mut self) -> Vec<Request> {
+        std::mem::take(&mut self.attach.transcode_starts)
+    }
+
+    /// What a look at a video, or its conversion, says. An answer about one that was
+    /// stopped meanwhile (its chip taken off, a logout) is dropped, and a converted
+    /// file that came with it is removed with it.
+    #[cfg(any(not(target_family = "wasm"), test))]
+    pub(crate) fn on_transcode(&mut self, update: Update) {
+        if let Event::Found(found) = update.event {
+            self.attach.video_found = Some(found);
+            return;
+        }
+        let Some(at) = self
+            .attach
+            .conversions
+            .iter()
+            .position(|conversion| conversion.id == update.id)
+        else {
+            return;
+        };
+        self.dirty = true;
+        match update.event {
+            Event::Found(_) => {}
+            Event::Progress(share) => {
+                self.attach.conversions[at].view = ConvertView::Converting(share);
+            }
+            Event::Unchanged | Event::Stopped => {
+                self.attach.conversions.remove(at);
+            }
+            Event::Failed => {
+                let conversion = self.attach.conversions.remove(at);
+                self.show_toast(format!(
+                    "Could not convert {}; it goes as it is",
+                    conversion.name
+                ));
+            }
+            Event::Done(converted) => {
+                let conversion = self.attach.conversions.remove(at);
+                self.take_converted(conversion, converted);
+            }
+        }
+    }
+
+    /// The converted video takes the place of the user's file among the waiting ones,
+    /// unless it is larger than the server takes: then it is refused as any file that
+    /// large is, and the chip goes.
+    #[cfg(any(not(target_family = "wasm"), test))]
+    fn take_converted(&mut self, conversion: Conversion, converted: Converted) {
+        let Some(waiting) = self.attach.pending.get_mut(&conversion.scope) else {
+            return;
+        };
+        let Some(index) = waiting.iter().position(|file| conversion.is(file)) else {
+            return;
+        };
+        let chip = Chosen {
+            source: Source::Path(converted.file.path().to_owned()),
+            name: transcode::converted_name(&conversion.name),
+            size: converted.size,
+        };
+        if let Some(reason) = upload::too_large(&chip.name, chip.size, self.attach.limit) {
+            waiting.remove(index);
+            self.attach.sweep();
+            return self.show_toast(reason);
+        }
+        waiting[index] = chip;
+        self.attach.converted.push(converted.file);
+    }
+
+    /// Enter while a video of the open conversation is being looked at or converted:
+    /// nothing is sent, and the text and the files stay; says why. False where none is.
+    pub(super) fn conversion_refuses_send(&mut self) -> bool {
+        let Some(scope) = self.attach_scope() else {
+            return false;
+        };
+        let Some(conversion) = self
+            .attach
+            .conversions
+            .iter()
+            .find(|conversion| conversion.scope == scope)
+        else {
+            return false;
+        };
+        let name = &conversion.name;
+        let said = match conversion.view {
+            ConvertView::Checking => format!("{name} is still being checked"),
+            ConvertView::Converting(Some(share)) => {
+                format!("{name} is still being converted ({share}%)")
+            }
+            ConvertView::Converting(None) => format!("{name} is still being converted"),
+        };
+        self.show_toast(said);
+        true
+    }
+
+    /// Stops every conversion, at the end: ffmpeg is killed, its files removed. The
+    /// chips stay as they were.
+    #[cfg(any(not(target_family = "wasm"), test))]
+    pub(crate) fn stop_conversions(&mut self) {
+        self.attach.conversions.clear();
+        self.attach.transcode_starts.clear();
+    }
+
+    /// For the doctor: what the last look for ffmpeg found; `None` before the first.
+    pub(super) fn video_found(&self) -> Option<Found> {
+        self.attach.video_found
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use tokio::sync::mpsc::UnboundedReceiver;
+
+    use super::*;
+    use crate::action::Pane;
+    use crate::input::{InputEvent, KeyCode, KeyEvent, KeyModifiers};
+    use crate::matrix::{MatrixCmd, MatrixEvent, MatrixHandle};
+    use crate::model::{Room, RoomKind};
+    use crate::transcode::TempVideo;
+    use crate::upload::tests::Scratch;
+
+    fn key(code: KeyCode) -> InputEvent {
+        InputEvent::Key(KeyEvent::new(code, KeyModifiers::NONE))
+    }
+
+    /// Connected to a fake worker, with two rooms, the first one open.
+    fn connected() -> (App, UnboundedReceiver<MatrixCmd>) {
+        let mut app = App::demo();
+        let (handle, commands) = MatrixHandle::for_test();
+        app.matrix = Some(handle);
+        app.rooms = vec![
+            Room::new("!a", "Alpha", RoomKind::Room),
+            Room::new("!b", "Beta", RoomKind::Room),
+        ];
+        app.active = 0;
+        (app, commands)
+    }
+
+    fn toast(app: &App) -> &str {
+        app.toast.as_ref().map_or("", |(text, _)| text.as_str())
+    }
+
+    fn paths(app: &App) -> Vec<PathBuf> {
+        app.attachments()
+            .iter()
+            .map(|file| file.path().expect("a file on disk").to_owned())
+            .collect()
+    }
+
+    /// The paths of the files the commands sent so far ask to send.
+    fn sent(commands: &mut UnboundedReceiver<MatrixCmd>) -> Vec<Vec<PathBuf>> {
+        let mut seen = Vec::new();
+        while let Ok(command) = commands.try_recv() {
+            if let MatrixCmd::SendFiles { files, .. } = command {
+                seen.push(
+                    files
+                        .iter()
+                        .map(|file| file.source.path().expect("on disk").to_owned())
+                        .collect(),
+                );
+            }
+        }
+        seen
+    }
+
+    fn screen(app: &mut App, width: u16, height: u16) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|frame| crate::ui::draw(frame, app)).unwrap();
+        format!("{}", terminal.backend())
+    }
+
+    /// The job of the one look the app asked for says `event`.
+    fn says(app: &mut App, id: u64, event: Event) {
+        app.on_transcode(Update { id, event });
+    }
+
+    /// Attaches `path` as if dropped on the terminal; the look it asked for.
+    fn drop_file(app: &mut App, path: &Path) -> Request {
+        app.on_event(InputEvent::Paste(path.display().to_string()));
+        let [request] = app.take_transcode_starts().try_into().expect("one look");
+        request
+    }
+
+    /// A converted video, as the job makes it, in `dir`.
+    fn converted(dir: &Path, name: &str, bytes: &[u8]) -> Converted {
+        let file = TempVideo::create(dir, name).unwrap();
+        std::fs::write(file.path(), bytes).unwrap();
+        Converted {
+            file,
+            size: bytes.len() as u64,
+        }
+    }
+
+    #[test]
+    fn a_video_is_converted_and_enter_sends_the_converted_file() {
+        let scratch = Scratch::new("app-convert");
+        let original = scratch.file("IMG_0042.MOV", &[1; 3000]);
+        let (mut app, mut commands) = connected();
+        app.composer.set_text("look");
+        let request = drop_file(&mut app, &original);
+        assert_eq!(request.input, original);
+        assert_eq!(request.name, "IMG_0042.mp4");
+        assert_eq!(paths(&app), std::slice::from_ref(&original));
+
+        // While it is looked at: the chip as ever, but Enter sends nothing yet.
+        let shown = screen(&mut app, 80, 24);
+        assert!(shown.contains("📎 IMG_0042.MOV · 3.0 kB"), "{shown}");
+        app.on_event(key(KeyCode::Enter));
+        assert_eq!(toast(&app), "IMG_0042.MOV is still being checked");
+        assert!(sent(&mut commands).is_empty());
+
+        // Converting: the bar and the share on its chip; Enter says how far it is.
+        says(
+            &mut app,
+            request.id,
+            Event::Found(Found::Ready { tone_map: true }),
+        );
+        says(&mut app, request.id, Event::Progress(Some(0)));
+        says(&mut app, request.id, Event::Progress(Some(42)));
+        let shown = screen(&mut app, 80, 24);
+        assert!(
+            shown.contains("📎 IMG_0042.MOV  converting ▕████░░░░░░▏ 42%  ✕"),
+            "{shown}"
+        );
+        app.on_event(key(KeyCode::Enter));
+        assert_eq!(toast(&app), "IMG_0042.MOV is still being converted (42%)");
+        assert!(sent(&mut commands).is_empty());
+        assert_eq!(app.composer.text(), "look");
+        assert_eq!(paths(&app), std::slice::from_ref(&original));
+        // In another room nothing is in the way.
+        app.open_room(1);
+        app.focus = Pane::Composer;
+        app.toast = None;
+        app.composer.set_text("elsewhere");
+        app.on_event(key(KeyCode::Enter));
+        assert_eq!(toast(&app), "");
+        assert!(app.composer.is_empty());
+        app.open_room(0);
+        app.focus = Pane::Composer;
+
+        // Done: the chip is the converted file, under its new name; Enter sends it.
+        let done = converted(&scratch.0.join("run"), "IMG_0042.mp4", &[2; 2000]);
+        let made = done.file.path().to_owned();
+        says(&mut app, request.id, Event::Done(done));
+        assert_eq!(paths(&app), std::slice::from_ref(&made));
+        let shown = screen(&mut app, 80, 24);
+        assert!(shown.contains("📎 IMG_0042.mp4 · 2.0 kB"), "{shown}");
+        assert!(!shown.contains("converting"), "{shown}");
+        app.composer.set_text("look");
+        app.on_event(key(KeyCode::Enter));
+        assert_eq!(sent(&mut commands), [vec![made.clone()]]);
+        assert!(app.attachments().is_empty() && app.composer.is_empty());
+        // Kept until the worker has read it, then removed with its folder; the user's
+        // own file stays where it was.
+        assert!(made.exists());
+        app.on_matrix(MatrixEvent::FilesSent(app.attach.last_send()));
+        assert!(!made.exists() && !made.parent().unwrap().exists());
+        assert!(original.exists());
+        assert_eq!(app.video_found(), Some(Found::Ready { tone_map: true }));
+    }
+
+    #[test]
+    fn taking_the_chip_off_stops_the_conversion() {
+        let scratch = Scratch::new("app-convert-stop");
+        let original = scratch.file("IMG_0042.MOV", b"movie");
+        let (mut app, mut commands) = connected();
+        let mut request = drop_file(&mut app, &original);
+        says(&mut app, request.id, Event::Progress(Some(10)));
+        assert!(
+            request
+                .stop
+                .try_recv()
+                .is_err_and(|err| err == oneshot::error::TryRecvError::Empty)
+        );
+
+        // The ✕ of its chip.
+        let shown = screen(&mut app, 80, 24);
+        let row = shown
+            .lines()
+            .position(|line| line.contains("IMG_0042"))
+            .unwrap();
+        let line = shown.lines().nth(row).unwrap();
+        let close = crate::text::width(&line[..line.find('✕').unwrap()]) as u16 - 1;
+        app.on_event(InputEvent::Mouse(crate::input::MouseEvent {
+            kind: crate::input::MouseEventKind::Down(crate::input::MouseButton::Left),
+            column: close,
+            row: row as u16,
+            modifiers: KeyModifiers::NONE,
+        }));
+        assert!(app.attachments().is_empty());
+        // The job is told to stop.
+        assert_eq!(
+            request.stop.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        );
+        // What it says after that changes nothing, and its file goes.
+        let late = converted(&scratch.0.join("run"), "IMG_0042.mp4", b"late");
+        let made = late.file.path().to_owned();
+        says(&mut app, request.id, Event::Done(late));
+        assert!(app.attachments().is_empty());
+        assert!(!made.exists());
+        app.on_event(key(KeyCode::Enter));
+        assert!(sent(&mut commands).is_empty());
+
+        // Taken off with Backspace before the run loop even started the job: it is
+        // never started.
+        app.on_event(InputEvent::Paste(original.display().to_string()));
+        app.on_event(key(KeyCode::Backspace));
+        assert!(app.attachments().is_empty());
+        assert!(app.take_transcode_starts().is_empty());
+
+        // Ctrl-C, the end and a logout stop it too.
+        for how in ["ctrl-c", "quit", "logout"] {
+            let mut request = drop_file(&mut app, &original);
+            says(&mut app, request.id, Event::Progress(None));
+            match how {
+                "ctrl-c" => app.on_event(InputEvent::Key(KeyEvent::new(
+                    KeyCode::Char('c'),
+                    KeyModifiers::CONTROL,
+                ))),
+                "logout" => app.on_matrix(MatrixEvent::NeedLogin { reason: None }),
+                _ => app.stop_conversions(),
+            }
+            assert_eq!(
+                request.stop.try_recv(),
+                Err(oneshot::error::TryRecvError::Closed),
+                "{how}"
+            );
+            app.clear_attachments();
+        }
+    }
+
+    #[test]
+    fn a_failure_or_nothing_to_convert_leaves_the_users_file() {
+        let scratch = Scratch::new("app-convert-fail");
+        let original = scratch.file("IMG_0042.MOV", b"movie");
+        let (mut app, mut commands) = connected();
+        let request = drop_file(&mut app, &original);
+        says(&mut app, request.id, Event::Progress(Some(70)));
+        says(&mut app, request.id, Event::Failed);
+        assert_eq!(
+            toast(&app),
+            "Could not convert IMG_0042.MOV; it goes as it is"
+        );
+        assert_eq!(paths(&app), std::slice::from_ref(&original));
+        assert!(!screen(&mut app, 80, 24).contains("converting"));
+        app.on_event(key(KeyCode::Enter));
+        assert_eq!(sent(&mut commands), [vec![original.clone()]]);
+
+        // No HEVC, or no ffmpeg that can: nothing is said, and it goes as it is.
+        for found in [None, Some(Found::NoFfmpeg), Some(Found::NoH264)] {
+            app.toast = None;
+            let request = drop_file(&mut app, &original);
+            if let Some(found) = found {
+                says(&mut app, request.id, Event::Found(found));
+            }
+            says(&mut app, request.id, Event::Unchanged);
+            assert_eq!(toast(&app), "");
+            app.on_event(key(KeyCode::Enter));
+            assert_eq!(sent(&mut commands), [vec![original.clone()]]);
+        }
+        assert_eq!(app.video_found(), Some(Found::NoH264));
+    }
+
+    #[test]
+    fn a_converted_video_larger_than_the_server_takes_is_refused() {
+        let scratch = Scratch::new("app-convert-large");
+        let original = scratch.file("IMG_0042.MOV", &[1; 900]);
+        let (mut app, mut commands) = connected();
+        app.on_matrix(MatrixEvent::UploadLimit(1000));
+        let request = drop_file(&mut app, &original);
+        let done = converted(&scratch.0.join("run"), "IMG_0042.mp4", &[2; 2500]);
+        let made = done.file.path().to_owned();
+        says(&mut app, request.id, Event::Done(done));
+        assert_eq!(
+            toast(&app),
+            "IMG_0042.mp4 is too large: 2.5 kB, the server takes up to 1.0 kB"
+        );
+        assert!(app.attachments().is_empty());
+        assert!(!made.exists());
+        app.on_event(key(KeyCode::Enter));
+        assert!(sent(&mut commands).is_empty());
+    }
+
+    #[test]
+    fn only_videos_attached_by_path_in_the_terminal_are_looked_at() {
+        let scratch = Scratch::new("app-convert-which");
+        let notes = scratch.file("notes.txt", b"text");
+        let video = scratch.file("clip.mp4", b"movie");
+        let (mut app, _commands) = connected();
+        app.on_event(InputEvent::Paste(notes.display().to_string()));
+        assert!(app.take_transcode_starts().is_empty());
+        // `/upload` looks at a video as a drop does.
+        app.composer
+            .set_text(&format!("/upload {}", video.display()));
+        app.on_event(key(KeyCode::Enter));
+        assert_eq!(app.take_transcode_starts().len(), 1);
+        app.clear_attachments();
+
+        // The browser converts nothing: neither the files it hands over...
+        app.set_platform(crate::platform::Platform::Browser);
+        let bytes = Chosen {
+            source: Source::Bytes {
+                name: "IMG_0042.MOV".to_owned(),
+                mime: "video/quicktime".to_owned(),
+                data: b"movie".as_slice().into(),
+                video: None,
+            },
+            name: "IMG_0042.MOV".to_owned(),
+            size: 5,
+        };
+        assert_eq!(app.attach_files(vec![bytes.clone()]), 1);
+        // ...nor a path, should one ever come.
+        let path = Chosen {
+            source: Source::Path(video.clone()),
+            name: "clip.mp4".to_owned(),
+            size: 5,
+        };
+        assert_eq!(app.attach_files(vec![path]), 1);
+        assert!(app.take_transcode_starts().is_empty());
+        assert!(app.attach.conversions.is_empty());
+        // Nor does the terminal for bytes.
+        app.set_platform(crate::platform::Platform::Terminal);
+        app.clear_attachments();
+        assert_eq!(app.attach_files(vec![bytes]), 1);
+        assert!(app.take_transcode_starts().is_empty());
+    }
+
+    #[test]
+    fn the_same_video_in_two_rooms_is_two_conversions() {
+        let scratch = Scratch::new("app-convert-rooms");
+        let original = scratch.file("IMG_0042.MOV", b"movie");
+        let (mut app, _commands) = connected();
+        let first = drop_file(&mut app, &original);
+        app.open_room(1);
+        app.focus = Pane::Composer;
+        let second = drop_file(&mut app, &original);
+        assert_ne!(first.id, second.id);
+        says(&mut app, second.id, Event::Progress(Some(80)));
+        says(&mut app, first.id, Event::Progress(Some(5)));
+        app.on_event(key(KeyCode::Enter));
+        assert_eq!(toast(&app), "IMG_0042.MOV is still being converted (80%)");
+        // The first room's chip goes when that room does; the second's stays.
+        app.attach.forget_room("!a");
+        assert_eq!(app.attach.conversions.len(), 1);
+        assert_eq!(app.attach.conversions[0].id(), second.id);
+    }
+
+    /// The demo, with a converting chip in the open room at `share`.
+    fn converting_demo(share: Option<u8>) -> App {
+        let mut app = App::demo();
+        let file = Chosen {
+            source: Source::Path(PathBuf::from("/nowhere/IMG_0042.MOV")),
+            name: "IMG_0042.MOV".to_owned(),
+            size: 48_200_000,
+        };
+        let other = Chosen {
+            source: Source::Path(PathBuf::from("/nowhere/notes.txt")),
+            name: "notes.txt".to_owned(),
+            size: 1200,
+        };
+        assert_eq!(app.attach_files(vec![file, other]), 2);
+        let [request] = app.take_transcode_starts().try_into().unwrap();
+        says(&mut app, request.id, Event::Progress(share));
+        app
+    }
+
+    #[test]
+    fn converting_chip_snapshots() {
+        let mut app = converting_demo(Some(42));
+        insta::assert_snapshot!("converting_chip", screen(&mut app, 80, 16));
+        insta::assert_snapshot!("converting_chip_phone", screen(&mut app, 41, 16));
+        // With no length known: no number. Nothing breaks however narrow it gets.
+        let mut app = converting_demo(None);
+        let shown = screen(&mut app, 80, 16);
+        assert!(shown.contains("📎 IMG_0042.MOV  converting…  ✕"), "{shown}");
+        for width in [24, 30, 36, 41, 50, 60] {
+            screen(&mut app, width, 16);
+            screen(&mut converting_demo(Some(100)), width, 16);
+        }
+    }
+}

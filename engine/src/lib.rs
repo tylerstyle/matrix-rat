@@ -72,6 +72,7 @@ mod text;
 mod textcmd;
 mod theme;
 mod time;
+mod transcode;
 mod ui;
 mod upload;
 mod verify;

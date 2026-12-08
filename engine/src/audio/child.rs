@@ -1,5 +1,6 @@
-//! A program started for a sound, playing or recording: in a process group of its own,
-//! which is killed as a whole, and never outliving the app.
+//! A program started for a sound, playing or recording (and ffmpeg converting a video,
+//! [`crate::transcode`]): in a process group of its own, which is killed as a whole, and
+//! never outliving the app.
 //!
 //! It is killed, with everything it started, when its owner says so and when this is
 //! dropped (the task was: the runtime shutting down, a panic that unwinds); the kernel
@@ -9,7 +10,7 @@ use std::io;
 use std::process::ExitStatus;
 
 /// A started program, the leader of its own process group.
-pub(super) struct Group {
+pub(crate) struct Group {
     /// Private: whoever waited for it behind this type's back would leave it sending
     /// signals to a number that may be another's by then.
     child: tokio::process::Child,

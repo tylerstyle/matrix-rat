@@ -69,6 +69,17 @@ pub struct AttachState {
     pub(super) readings: u64,
     /// A reading for the run loop to start.
     pub(super) paste_request: Option<crate::clipboard::Request>,
+    /// Videos attached here that are being looked at or converted, one for each chip
+    /// (`app::transcode`); dropped (and so stopped) when their chip goes.
+    pub(super) conversions: Vec<super::transcode::Conversion>,
+    /// Looks at videos for the run loop to start.
+    pub(super) transcode_starts: Vec<crate::transcode::Request>,
+    /// Videos converted here: files of ours, kept and removed as the pasted pictures are.
+    pub(super) converted: Vec<crate::transcode::TempVideo>,
+    /// Conversions numbered so far; kept by `clear`, as `readings` is.
+    pub(super) conversion_ids: u64,
+    /// What the last look for ffmpeg found, for the doctor; kept by `clear`.
+    pub(super) video_found: Option<crate::transcode::Found>,
 }
 
 /// Hand-written: rooms, file paths and drafts stay out of logs; counts say enough.
@@ -92,6 +103,11 @@ impl std::fmt::Debug for AttachState {
             )
             .field("readings", &self.readings)
             .field("paste_request", &self.paste_request.is_some())
+            .field("conversions", &self.conversions)
+            .field("transcode_starts", &self.transcode_starts.len())
+            .field("converted", &self.converted.len())
+            .field("conversion_ids", &self.conversion_ids)
+            .field("video_found", &self.video_found)
             .finish()
     }
 }
@@ -146,16 +162,31 @@ impl AttachState {
         self.sweep();
     }
 
+    /// Forgets everything (a logout), which stops the conversions going on.
     pub fn clear(&mut self) {
         let readings = self.readings;
+        let conversion_ids = self.conversion_ids;
+        let video_found = self.video_found;
         *self = Self::default();
         self.readings = readings;
+        self.conversion_ids = conversion_ids;
+        self.video_found = video_found;
     }
 
-    /// Removes the pasted pictures that nothing needs any more: no chip shows them, and
-    /// the worker has answered every send (it may still be about to read one that went).
-    /// Called wherever a chip goes or a send is answered.
-    fn sweep(&mut self) {
+    /// Stops the conversions whose chip is gone, and removes the files of ours (pasted
+    /// pictures, voice messages, converted videos) that nothing needs any more: no chip
+    /// shows them, and the worker has answered every send (it may still be about to
+    /// read one that went). Called wherever a chip goes or a send is answered.
+    pub(super) fn sweep(&mut self) {
+        let pending = &self.pending;
+        self.conversions
+            .retain(|conversion| conversion.waits_in(pending));
+        let conversions = &self.conversions;
+        self.transcode_starts.retain(|start| {
+            conversions
+                .iter()
+                .any(|conversion| conversion.id() == start.id)
+        });
         if !self.handed.is_empty() {
             return;
         }
@@ -168,6 +199,7 @@ impl AttachState {
         };
         self.pasted.retain(|picture| waits(picture.path()));
         self.voices.retain(|voice| waits(voice.path()));
+        self.converted.retain(|video| waits(video.path()));
     }
 
     /// A send was handed to the worker and not answered yet.
@@ -236,6 +268,7 @@ impl App {
         };
         let mut taken = 0;
         let mut refusal = None;
+        let mut videos = Vec::new();
         for file in files {
             let waiting = self.attach.pending.entry(scope.clone()).or_default();
             if waiting.iter().any(|other| other.source == file.source) {
@@ -244,9 +277,15 @@ impl App {
             {
                 refusal = Some(reason);
             } else {
+                if let Some(path) = file.path() {
+                    videos.push((path.to_owned(), file.name.clone()));
+                }
                 waiting.push(file);
                 taken += 1;
             }
+        }
+        for (path, name) in videos {
+            self.look_at_video(&scope, path, name);
         }
         if let Some(reason) = refusal {
             self.show_toast(reason);
@@ -485,6 +524,10 @@ impl App {
         if room.is_pending() {
             let hint = room.kind.pending_hint();
             self.show_toast(hint);
+            return true;
+        }
+        // A video being converted goes neither as it is nor without the others.
+        if self.conversion_refuses_send() {
             return true;
         }
         // Never send what is not on the screen.

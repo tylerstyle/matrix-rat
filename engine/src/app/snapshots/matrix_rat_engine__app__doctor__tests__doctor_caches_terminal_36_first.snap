@@ -3,14 +3,14 @@ source: engine/src/app/doctor.rs
 expression: shown
 ---
 " ☰ Rooms B ² D ⁵ O ¹²              " Hidden by multi-width symbols: [(2, " ")]
-"╭╭ What the app found · 28–45 of 6╮╮"
-"││   Transcribing… whisper-cli,   ││"
-"││                 with ffmpeg    ││"
+"╭╭ What the app found · 30–47 of 6╮╮"
 "││ ~ Translating … not offered    ││"
 "││                 translate_comm ││"
 "││                 and names no   ││"
 "││                 program        ││"
 "││                 (optional)     ││"
+"││   Converting H… ffmpeg with    ││"
+"││                 libx264        ││"
 "││   Catching up … a command of   ││"
 "││                 your own       ││"
 "││   Writing in a… VISUAL or      ││"

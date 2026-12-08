@@ -1,5 +1,6 @@
 //! The files waiting to be sent, shown above the message text: one line each, with a
-//! ✕ to take it off again (and a ▶ / ■ on recorded voice notes to listen before sending).
+//! ✕ to take it off again (and a ▶ / ■ on recorded voice notes to listen before sending,
+//! and how far it got on a video being converted).
 
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -8,7 +9,7 @@ use ratatui::text::{Line, Span};
 
 use super::hit::{HitId, HitMap};
 use crate::action::Action;
-use crate::app::AudioView;
+use crate::app::{AudioView, ConvertView, Scope};
 use crate::images::human_size;
 use crate::platform::Platform;
 use crate::text::{truncate, width};
@@ -20,6 +21,10 @@ const MAX_ROWS: usize = 4;
 const PLAY: &str = " ▶ ";
 const STOP: &str = " ■ ";
 const CLOSE: &str = " ✕ ";
+/// Cells of the bar of a video being converted.
+const BAR: usize = 10;
+/// The fewest cells a video's name is shortened to before the word "converting" goes.
+const MIN_NAME: usize = 8;
 
 /// Rows needed to show `count` waiting files.
 pub fn rows(count: usize) -> u16 {
@@ -30,6 +35,7 @@ pub fn rows(count: usize) -> u16 {
 pub fn draw(
     frame: &mut Frame,
     files: &[Chosen],
+    scope: Option<&Scope>,
     state: &crate::app::AttachState,
     audio: &crate::app::AudioState,
     platform: Platform,
@@ -128,12 +134,20 @@ pub fn draw(
                 hits.add(close, id);
             }
         } else {
-            let fixed = 3 + width(&size) + width(CLOSE) + 1;
-            let name = truncate(
-                &file.name,
-                (row.width as usize).saturating_sub(fixed).max(1),
-            );
-            let label = format!("📎 {name}{size}");
+            let label = match state.conversion(scope, file) {
+                Some(ConvertView::Converting(share)) => {
+                    let budget = (row.width as usize).saturating_sub(width(CLOSE) + 1);
+                    converting(&file.name, share, budget)
+                }
+                Some(ConvertView::Checking) | None => {
+                    let fixed = 3 + width(&size) + width(CLOSE) + 1;
+                    let name = truncate(
+                        &file.name,
+                        (row.width as usize).saturating_sub(fixed).max(1),
+                    );
+                    format!("📎 {name}{size}")
+                }
+            };
             let label_width = (width(&label) as u16).min(row.width);
             frame.render_widget(
                 Line::from(Span::styled(label, theme.style(Role::Banner))),
@@ -180,5 +194,79 @@ pub fn draw(
             )),
             row,
         );
+    }
+}
+
+/// The chip of a video being converted, `share` percent done (if known), in at most
+/// `budget` cells: `📎 IMG_0042.MOV  converting ▕████░░░░░░▏ 42%`. Where that is too
+/// wide the name is shortened first, then the word goes, then the name.
+fn converting(name: &str, share: Option<u8>, budget: usize) -> String {
+    let (long, short) = match share {
+        Some(share) => {
+            let share = share.min(100);
+            let filled = usize::from(share) * BAR / 100;
+            let bar = format!(
+                "▕{}{}▏ {share}%",
+                "█".repeat(filled),
+                "░".repeat(BAR - filled)
+            );
+            (format!("  converting {bar}"), format!(" {bar}"))
+        }
+        None => ("  converting…".to_owned(), " converting…".to_owned()),
+    };
+    for tail in [&long, &short] {
+        let room = budget.saturating_sub(3 + width(tail));
+        if room >= width(name).min(MIN_NAME) {
+            return format!("📎 {}{tail}", truncate(name, room));
+        }
+    }
+    truncate(&format!("📎{short}"), budget)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_converting_chip_shortens_the_name_first() {
+        let name = "IMG_0042.MOV";
+        let full = "📎 IMG_0042.MOV  converting ▕████░░░░░░▏ 42%";
+        assert_eq!(width(full), 44);
+        let at = |budget| converting(name, Some(42), budget);
+        assert_eq!(at(80), full);
+        assert_eq!(at(44), full);
+        assert_eq!(at(43), "📎 IMG_0042.M…  converting ▕████░░░░░░▏ 42%");
+        assert_eq!(at(40), "📎 IMG_004…  converting ▕████░░░░░░▏ 42%");
+        // The name is never cut below eight cells: the word goes first.
+        assert_eq!(at(39), "📎 IMG_0042.MOV ▕████░░░░░░▏ 42%");
+        assert_eq!(at(32), "📎 IMG_0042.MOV ▕████░░░░░░▏ 42%");
+        assert_eq!(at(31), "📎 IMG_0042.M… ▕████░░░░░░▏ 42%");
+        assert_eq!(at(28), "📎 IMG_004… ▕████░░░░░░▏ 42%");
+        // Then the name.
+        assert_eq!(at(27), "📎 ▕████░░░░░░▏ 42%");
+        assert_eq!(at(10), "📎 ▕████░…");
+        assert_eq!(at(0), "");
+        // A short name is never cut to make room; the ends of the bar.
+        let short = |share| converting("a.mov", Some(share), 80);
+        assert_eq!(short(0), "📎 a.mov  converting ▕░░░░░░░░░░▏ 0%");
+        assert_eq!(short(99), "📎 a.mov  converting ▕█████████░▏ 99%");
+        assert_eq!(short(100), "📎 a.mov  converting ▕██████████▏ 100%");
+        assert_eq!(short(250), short(100));
+        assert_eq!(
+            converting("a.mov", Some(42), 25),
+            "📎 a.mov ▕████░░░░░░▏ 42%"
+        );
+        assert_eq!(converting("a.mov", Some(42), 24), "📎 ▕████░░░░░░▏ 42%");
+        // With no length known: no bar and no number.
+        assert_eq!(converting(name, None, 80), "📎 IMG_0042.MOV  converting…");
+        assert_eq!(converting(name, None, 24), "📎 IMG_004…  converting…");
+        assert_eq!(converting(name, None, 23), "📎 IMG_004… converting…");
+        assert_eq!(converting(name, None, 22), "📎 converting…");
+        assert_eq!(converting(name, None, 8), "📎 conv…");
+        for budget in 0..60 {
+            for share in [None, Some(0), Some(42), Some(100)] {
+                assert!(width(&converting(name, share, budget)) <= budget);
+            }
+        }
     }
 }

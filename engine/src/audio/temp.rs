@@ -93,7 +93,7 @@ pub fn private_dir(dir: &Path) -> io::Result<()> {
 
 /// Sixteen random hex digits, from the system's random source (or, should it not be
 /// there, from the standard library's randomly seeded hasher).
-fn random_hex() -> String {
+pub(crate) fn random_hex() -> String {
     let mut bytes = [0u8; 8];
     let random = fs::File::open("/dev/urandom")
         .and_then(|mut source| source.read_exact(&mut bytes))

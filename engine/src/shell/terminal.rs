@@ -529,8 +529,10 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
         app.set_saved_stored(true);
     }
     app.set_startup_target(target);
-    // Copies of sounds and mpv's sockets; what an earlier run left there goes now.
+    // Copies of sounds and mpv's sockets, and converted videos; what an earlier run left
+    // there goes now.
     crate::audio::remove_leftovers(&paths.audio_dir());
+    crate::transcode::remove_leftovers(&paths.audio_dir());
     app.set_audio_dir(paths.audio_dir());
     // The demo keeps no notes in a file, as it writes no settings.
     if !demo {
@@ -567,6 +569,9 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
     // The same for the summary command of "catch up".
     let (summary_news, mut summary_back) = tokio::sync::mpsc::unbounded_channel();
     let mut summaries = rt::JoinSet::new();
+    // And how the looks at attached videos, and their conversions, go.
+    let (video_news, mut video_back) = tokio::sync::mpsc::unbounded_channel();
+    let mut conversions = rt::JoinSet::new();
     // What the worker said while the external editor had the terminal.
     let mut held_events = external_editor::HeldEvents::default();
 
@@ -675,6 +680,13 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
                 summaries.spawn(crate::catchup::run(request, summary_news.clone()));
             }
             while summaries.try_join_next().is_some() {}
+            for request in app.take_transcode_starts() {
+                // As the players: ffmpeg is tied to the thread that starts it. The
+                // converted video goes into the profile's own folder, as voice messages.
+                let dir = paths.audio_dir();
+                conversions.spawn(crate::transcode::run(request, dir, video_news.clone()));
+            }
+            while conversions.try_join_next().is_some() {}
             set_mouse(app.mouse_on())?;
             set_window_title(app.window_title_on())?;
             if app.take_repaint() {
@@ -737,6 +749,7 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
                 Some(update) = player_back.recv() => app.on_audio(update),
                 Some(done) = note_back.recv() => app.on_note_done(done),
                 Some(done) = summary_back.recv() => app.on_summary(done),
+                Some(update) = video_back.recv() => app.on_transcode(update),
                 Some(update) = record_back.recv() => app.on_recording(update),
                 _ = theme_watch.changed() => app.reload_theme(),
                 scheme = scheme_watch.changed() => app.on_color_scheme(scheme),
@@ -760,15 +773,19 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
     // So do the programs that transcribe and translate, and a recording.
     app.stop_notes();
     app.cancel_recording();
+    // And a conversion: ffmpeg is killed, its file removed.
+    app.stop_conversions();
     let stopped = async {
         while players.join_next().await.is_some() {}
         while recorders.join_next().await.is_some() {}
         while note_programs.join_next().await.is_some() {}
+        while conversions.join_next().await.is_some() {}
     };
     let _ = rt::timeout(Duration::from_secs(2), stopped).await;
     drop(players);
     drop(recorders);
     drop(note_programs);
+    drop(conversions);
     // A summary command that still runs is killed as its task is dropped.
     drop(summaries);
     // Let the worker finish handing any queued files to the send queue and stop
@@ -797,6 +814,7 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
     }
     drop(app);
     crate::audio::remove_leftovers(&paths.audio_dir());
+    crate::transcode::remove_leftovers(&paths.audio_dir());
     outcome
 }
 

@@ -1923,6 +1923,7 @@ mod tests {
                     crate::ui::attach::draw(
                         frame,
                         files,
+                        app.attach_scope().as_ref(),
                         &app.attach,
                         &app.audio,
                         app.platform,

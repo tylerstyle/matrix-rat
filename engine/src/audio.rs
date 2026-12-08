@@ -38,6 +38,8 @@ use std::time::Duration;
 
 use tokio::sync::mpsc::UnboundedReceiver;
 
+#[cfg(not(target_family = "wasm"))]
+pub(crate) use child::Group;
 #[cfg(test)]
 pub use find::choose;
 #[cfg(not(target_family = "wasm"))]
@@ -47,6 +49,8 @@ pub(crate) use find::{find_on_path, is_executable};
 pub use formats::{Format, Formats};
 #[cfg(not(target_family = "wasm"))]
 pub use play::run;
+#[cfg(not(target_family = "wasm"))]
+pub(crate) use temp::random_hex;
 #[cfg(not(target_family = "wasm"))]
 pub use temp::{private_dir, remove_leftovers, socket_path};
 
