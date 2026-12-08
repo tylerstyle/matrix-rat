@@ -197,6 +197,7 @@ Rust 1.99 or newer.
 | 2026-12-04 | Push (notifications while the web app is closed) moves from 1.5 to 1.6. |
 | 2026-12-04 | Recording voice messages in the browser comes in 1.5 behind a setting, off by default, so the microphone is never asked for unless wanted. Calls move to 1.6. |
 | 2026-12-07 | Bridged rooms: no "sent on the sender's behalf" on messages the room's own bridge encrypted; the room header says "via Signal" (the bridge's network) instead. A message encrypted by anyone else keeps a mark. |
+| 2026-12-08 | The message menu ("Reply and options") hides only the room pictures it covers, as the completion popup does, instead of all of them (the user, terminal, after the iPad check of 1.4.3). In 1.5. |
 | 2026-12-08 | "Join a room" and "Browse public rooms" become one entry (the user, terminal): an address (a room's or a person's) goes there; words search this server's public rooms, and matrix.org's when it has none for them. In 1.4.3. |
 | 2026-12-08 | The three fixes ship as 1.4.3, built on 1.4.2 (not with main's 1.5 work), straight to a release once they are in; the iPad is checked in the release, anything after goes into the next round. "via Signal" only in the room header, no mark in the room list. Answers for 1.5: see §6.1. |
 
@@ -262,6 +263,13 @@ in [`history/1.4-plan.md`](history/1.4-plan.md).
      bridge state, keeps a mark, kept short (a glyph by the sender's name, the words in the help)
      but obvious (the user): a warning sign in the warning colour, as for an unverified device,
      no longer the quiet grey of today, since it is then a real warning.
+- **Room pictures stay while the message menu is open** (found in use on the iPad, 2026-12-08; the user's
+  decision the same evening). A long press (a right click) opens "Reply and options", and every picture in the
+  room list goes, leaving the letter tiles, until the menu closes: any open popup sets `covered` for all room
+  and person pictures (`ui/sidebar.rs`, `ui/rooms_bar.rs`, `ui/composer.rs`). The menu (`Modal::Menu`) dims
+  nothing and covers a small area, so it hides only the pictures under it, with the tool the completion popup
+  uses (`image::occlude_browser_overlays` with the menu's rect). Popups that dim the background keep today's
+  rule (pictures cannot be dimmed with the letters); not asked for. Check the terminal's pictures the same way.
 - **A gallery of a room's files and pictures** (from §6.2). The user, 2026-12-08: pictures, videos and files;
   reached from the room info; a plain list is enough for now. A picture opened from it goes full screen with
   buttons at the sides (and ← / → on a keyboard) to go through the room's pictures and videos one by one, in the
