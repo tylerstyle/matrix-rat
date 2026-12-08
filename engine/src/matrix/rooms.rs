@@ -145,6 +145,7 @@ pub struct Timelines {
     /// Bumped whenever our own account/room member profile syncs.
     own_refresh: watch::Receiver<u64>,
     own_room_names: super::people::OwnRoomNames,
+    bridges: super::bridge::BridgeStates,
     unread_flags: UnreadFlags,
     pinned_cache: Arc<std::sync::Mutex<super::moderation::PinnedCache>>,
     /// Lookups of saved messages at a time, over all requests.
@@ -196,6 +197,7 @@ impl Timelines {
             ignored,
             own_refresh,
             own_room_names,
+            bridges: super::bridge::BridgeStates::default(),
             unread_flags: UnreadFlags::start(events.clone(), left.clone()),
             pinned_cache: Arc::default(),
             saved_limit: Arc::new(tokio::sync::Semaphore::new(super::saved::CONCURRENCY)),
@@ -205,6 +207,11 @@ impl Timelines {
             left,
             events,
         }
+    }
+
+    pub(super) fn with_bridges(mut self, bridges: super::bridge::BridgeStates) -> Self {
+        self.bridges = bridges;
+        self
     }
 
     pub(super) async fn next_opened(&mut self) -> Option<OpenedTimeline> {
@@ -703,6 +710,7 @@ impl Timelines {
                     self.ignored.clone(),
                     self.own_refresh.clone(),
                     self.own_room_names.clone(),
+                    self.bridges.clone(),
                     self.left.clone(),
                 )));
                 return;
@@ -903,6 +911,7 @@ impl Timelines {
                     self.ignored.clone(),
                     self.own_refresh.clone(),
                     self.own_room_names.clone(),
+                    self.bridges.clone(),
                     self.left.clone(),
                 )));
             }
@@ -972,6 +981,7 @@ impl Timelines {
                     self.ignored.clone(),
                     self.own_refresh.clone(),
                     self.own_room_names.clone(),
+                    self.bridges.clone(),
                     self.left.clone(),
                 )));
                 if need_page {
@@ -1024,6 +1034,7 @@ impl Timelines {
                     self.ignored.clone(),
                     self.own_refresh.clone(),
                     self.own_room_names.clone(),
+                    self.bridges.clone(),
                     self.left.clone(),
                 )));
             }
@@ -1097,6 +1108,7 @@ impl Timelines {
                             self.ignored.clone(),
                             self.own_refresh.clone(),
                             self.own_room_names.clone(),
+                            self.bridges.clone(),
                             self.left.clone(),
                         )));
                         if need_page {
@@ -2911,6 +2923,7 @@ async fn prepare_messages(
     own: &UserId,
     ignored: &watch::Receiver<IgnoredSet>,
     own_room_names: &super::people::OwnRoomNames,
+    bridge: &super::bridge::RoomBridge,
     readers: &mut super::receipts::Names,
     dedup: &mut super::convert::EventDedup,
     reuse: &mut super::convert::Reuse,
@@ -2919,6 +2932,7 @@ async fn prepare_messages(
     // the whole room would hold the channel's lock, and a change of the list would wait.
     let ignored = IgnoredSet::clone(&ignored.borrow());
     let mut messages = reuse.convert(items, own, &ignored);
+    super::bridge::clear_known_bridge_shields(room, &mut messages, items, bridge).await;
     mark_held(&mut messages);
     let own_name = super::people::room_own_display_name(room, own_room_names).await;
     super::convert::apply_own_display_name(&mut messages, own_name.as_deref());
@@ -3050,6 +3064,7 @@ async fn forward(
     mut ignored: watch::Receiver<IgnoredSet>,
     mut own_refresh: watch::Receiver<u64>,
     own_room_names: super::people::OwnRoomNames,
+    bridges: super::bridge::BridgeStates,
     left: super::left::LeftRooms,
 ) {
     if !is_joined(&room, &left) {
@@ -3136,6 +3151,7 @@ async fn forward(
         }
     };
     fetch_replies(&items);
+    let mut bridge = bridges.for_room(&room).await;
     let marks = unread(&items, &ignored).await;
     let messages = prepare_messages(
         &room,
@@ -3143,6 +3159,7 @@ async fn forward(
         &own,
         &ignored,
         &own_room_names,
+        &bridge,
         &mut readers,
         &mut dedup,
         &mut reuse,
@@ -3152,6 +3169,15 @@ async fn forward(
         return;
     }
     super::manage::emit_room_power(&events, &room).await;
+    if events
+        .send(MatrixEvent::RoomBridges {
+            room_id: room_id.clone(),
+            networks: bridge.networks.clone(),
+        })
+        .is_err()
+    {
+        return;
+    }
     if !is_joined(&room, &left) {
         return;
     }
@@ -3250,6 +3276,18 @@ async fn forward(
                 // of a timeline that started over, and it is rare.
                 if saw_clear {
                     reuse.forget();
+                    let next = bridges.for_room(&room).await;
+                    if next.networks != bridge.networks
+                        && events
+                            .send(MatrixEvent::RoomBridges {
+                                room_id: room_id.clone(),
+                                networks: next.networks.clone(),
+                            })
+                            .is_err()
+                    {
+                        return;
+                    }
+                    bridge = next;
                 }
                 fetch_replies(&items);
                 let marks = unread(&items, &ignored).await;
@@ -3259,6 +3297,7 @@ async fn forward(
                     &own,
                     &ignored,
                     &own_room_names,
+                    &bridge,
                     &mut readers,
                     &mut dedup,
                     &mut reuse,
@@ -3279,6 +3318,7 @@ async fn forward(
                     &own,
                     &ignored,
                     &own_room_names,
+                    &bridge,
                     &mut readers,
                     &mut dedup,
                     &mut reuse,
@@ -3303,6 +3343,18 @@ async fn forward(
                 if changed.is_err() {
                     return;
                 }
+                let next = bridges.for_room(&room).await;
+                if next.networks != bridge.networks
+                    && events
+                        .send(MatrixEvent::RoomBridges {
+                            room_id: room_id.clone(),
+                            networks: next.networks.clone(),
+                        })
+                        .is_err()
+                {
+                    return;
+                }
+                bridge = next;
                 let marks = unread(&items, &ignored).await;
                 let messages = prepare_messages(
                     &room,
@@ -3310,6 +3362,7 @@ async fn forward(
                     &own,
                     &ignored,
                     &own_room_names,
+                    &bridge,
                     &mut readers,
                     &mut dedup,
                     &mut reuse,

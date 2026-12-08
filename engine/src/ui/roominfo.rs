@@ -1349,6 +1349,21 @@ pub fn draw_info(frame: &mut Frame, app: &mut App, area: Rect, info: &mut InfoPo
                     None => ("unknown", Role::Muted),
                 };
                 entries.push(fact(&theme, "Encryption", text.to_owned(), role, room));
+                if let Some(bridges) = app
+                    .rooms
+                    .iter()
+                    .find(|r| r.id == info.room_id)
+                    .map(|r| &r.bridges)
+                    .filter(|b| !b.is_empty())
+                {
+                    entries.extend(wrapped_fact(
+                        &theme,
+                        "Bridge",
+                        &format!("via {}", bridges.join(", ")),
+                        Role::Text,
+                        room,
+                    ));
+                }
             }
             let members = match (details.joined, details.invited) {
                 (joined, 0) => format!("{joined}"),

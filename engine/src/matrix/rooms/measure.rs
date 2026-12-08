@@ -450,6 +450,7 @@ impl Forward {
             room.own_user_id(),
             &self.ignored,
             &self.own_room_names,
+            &super::super::bridge::RoomBridge::default(),
             &mut self.readers,
             &mut self.dedup,
             &mut self.reuse,

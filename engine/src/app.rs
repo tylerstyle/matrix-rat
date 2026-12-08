@@ -5399,6 +5399,14 @@ impl App {
                     room.power = power;
                 }
             }
+            MatrixEvent::RoomBridges { room_id, networks } => {
+                if let Some(room) = self.rooms.iter_mut().find(|r| r.id == room_id)
+                    && room.bridges != networks
+                {
+                    room.bridges = networks;
+                    self.dirty = true;
+                }
+            }
             MatrixEvent::PinnedEvents { room_id, ids } => self.on_pinned_events(room_id, ids),
             MatrixEvent::PinnedList {
                 room_id,

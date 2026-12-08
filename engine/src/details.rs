@@ -508,6 +508,22 @@ mod tests {
         );
         assert!(popup.facts().iter().any(|fact| fact.tone == Tone::Warning));
 
+        encrypted.shield = Some(Shield::SenderMismatch);
+        let popup = DetailsPopup::new(&encrypted, true, true, 1);
+        let mismatch = value(&popup, "Security");
+        assert_eq!(
+            mismatch,
+            format!("Encrypted · {}", Shield::SenderMismatch.label())
+        );
+        assert!(mismatch.contains("sent on the sender's behalf"));
+        assert!(mismatch.contains("not this room's bridge"));
+        assert!(
+            popup
+                .facts()
+                .iter()
+                .any(|fact| fact.label == "Security" && fact.tone == Tone::Warning)
+        );
+
         let mut locked = message();
         locked.kind = MsgKind::Undecryptable;
         locked.utd = Some(UtdWhy::SentBeforeJoin);

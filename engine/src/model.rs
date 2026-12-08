@@ -462,17 +462,20 @@ impl Shield {
         match self {
             Shield::UnverifiedDevice => "⚠ from an unverified device",
             Shield::IdentityChanged => "⚠ sender's identity has changed",
-            Shield::SenderMismatch => "sent on the sender's behalf (bridge or relay)",
+            Shield::SenderMismatch => "⚠ sent on the sender's behalf (not this room's bridge)",
             Shield::NotEncrypted => "not encrypted",
             Shield::Unconfirmed => "sender not confirmed",
         }
     }
 
-    /// A warning, as opposed to a remark. A sender mismatch is what every bridged
-    /// message looks like (the bridge encrypts on behalf of the people on the other
-    /// side), so it is stated but not painted as an alarm.
+    /// A warning, as opposed to a remark. Messages encrypted by the room's own bridge bot
+    /// have [`Shield::SenderMismatch`] cleared before reaching the UI, so a remaining
+    /// mismatch is a genuine warning.
     pub fn serious(self) -> bool {
-        matches!(self, Shield::UnverifiedDevice | Shield::IdentityChanged)
+        matches!(
+            self,
+            Shield::UnverifiedDevice | Shield::IdentityChanged | Shield::SenderMismatch
+        )
     }
 }
 
@@ -1261,6 +1264,8 @@ pub struct Room {
     pub power: RoomPower,
     /// Event IDs listed in `m.room.pinned_events` (server order).
     pub pinned_ids: Vec<String>,
+    /// Deduplicated bridge network names declared by `m.bridge` / `uk.half-shot.bridge`.
+    pub bridges: Vec<String>,
     /// Number of unique participants currently in an active room call (`m.call.member`).
     pub call_participants: usize,
 }
@@ -1282,6 +1287,7 @@ impl fmt::Debug for Room {
             .field("encrypted", &self.encrypted)
             .field("power", &self.power)
             .field("pinned", &self.pinned_ids.len())
+            .field("bridges", &self.bridges.len())
             .field("call_participants", &self.call_participants)
             .finish_non_exhaustive()
     }
@@ -1509,6 +1515,7 @@ fn room(name: &str, kind: RoomKind, unread: u32, messages: Vec<Message>) -> Room
         encrypted: true,
         power: RoomPower::default(),
         pinned_ids: Vec::new(),
+        bridges: Vec::new(),
         call_participants: 0,
     }
 }
@@ -1650,16 +1657,19 @@ pub fn demo_rooms() -> Vec<Room> {
         ),
     ]);
 
+    let mut carol = room(
+        "carol",
+        RoomKind::Person,
+        0,
+        vec![msg("carol", "Yesterday", "18:03", "See you tomorrow!")],
+    );
+    carol.bridges = vec!["Signal".into()];
+
     vec![
         rust,
         welcome,
         bob,
-        room(
-            "carol",
-            RoomKind::Person,
-            0,
-            vec![msg("carol", "Yesterday", "18:03", "See you tomorrow!")],
-        ),
+        carol,
         design,
         room(
             "nixos",
@@ -1959,10 +1969,11 @@ mod tests {
             encrypted: true,
             power: RoomPower::default(),
             pinned_ids: vec!["$event:example.org".into()],
+            bridges: vec!["Signal".into()],
             call_participants: 0,
         };
         for text in [format!("{message:?}"), format!("{room:?}")] {
-            for private in ["example.org", "secret", "Secret", "Alice", "Bob"] {
+            for private in ["example.org", "secret", "Secret", "Alice", "Bob", "Signal"] {
                 assert!(!text.contains(private), "{private} in {text}");
             }
         }
