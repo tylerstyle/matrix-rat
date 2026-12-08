@@ -194,7 +194,7 @@ fn paint_canvas<H: AvatarHost>(
     let pixels = avatars::scale_cover(slice, img_w, slice_h, dst_w, dst_h)?;
     // A copy in the page's own memory, not a view of wasm memory: nothing can change or
     // move it under the canvas, whenever the browser reads it.
-    let data = js_sys::Uint8ClampedArray::from(pixels.as_slice());
+    let data = js_sys::Uint8ClampedArray::from(pixels.as_ref());
     let image_data = ImageData::new_with_js_u8_clamped_array_and_sh(&data, dst_w, dst_h).ok()?;
 
     canvas.set_width(dst_w);

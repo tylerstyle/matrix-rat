@@ -2,6 +2,7 @@
 //! (built and unit-tested natively in `cargo test --workspace`; DOM wiring lives in
 //! `avatars_dom`).
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use matrix_rat_engine::engine::{App, AvatarKind, AvatarPlacement};
@@ -237,8 +238,15 @@ pub fn cover_crop(src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> (f64, f64, 
 /// Each destination pixel is the area-weighted mean of the source pixels it covers, with
 /// colours weighted by their alpha (premultiplied), so transparent pixels do not darken
 /// the edges. Area averaging is the filter for shrinking: no ringing, no skipped pixels.
-/// `None` for empty sizes or a buffer shorter than `src_w × src_h` pixels.
-pub fn scale_cover(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Option<Vec<u8>> {
+/// `None` for empty sizes or a buffer shorter than `src_w × src_h` pixels; at the same
+/// size, the source itself (borrowed, not copied).
+pub fn scale_cover(
+    src: &[u8],
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+) -> Option<Cow<'_, [u8]>> {
     if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
         return None;
     }
@@ -248,7 +256,7 @@ pub fn scale_cover(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -
     let src = src.get(..src_len)?;
     if dst_w == src_w && dst_h == src_h {
         // The same size is the same aspect, so nothing is cropped either.
-        return Some(src.to_vec());
+        return Some(Cow::Borrowed(src));
     }
     let (sx, sy, sw, sh) = cover_crop(src_w, src_h, dst_w, dst_h);
     let cols = area_weights(sx, sw, sw_px, dw_px);
@@ -285,7 +293,7 @@ pub fn scale_cover(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -
             ]);
         }
     }
-    Some(out)
+    Some(Cow::Owned(out))
 }
 
 /// For each of `dst_len` destination pixels along one axis, the source pixels under it
@@ -716,6 +724,11 @@ impl<S> AvatarSlots<S> {
 mod tests {
     use super::*;
 
+    /// [`scale_cover`], owned, to compare.
+    fn scaled(src: &[u8], src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Option<Vec<u8>> {
+        scale_cover(src, src_w, src_h, dst_w, dst_h).map(Cow::into_owned)
+    }
+
     fn placement(id: u64, x: u16, y: u16, kind: AvatarKind) -> AvatarPlacement {
         AvatarPlacement {
             id,
@@ -908,7 +921,12 @@ mod tests {
     #[test]
     fn scale_cover_keeps_a_source_of_the_same_size() {
         let src: Vec<u8> = (0..2 * 2 * 4).map(|v| v as u8 * 9).collect();
-        assert_eq!(scale_cover(&src, 2, 2, 2, 2), Some(src));
+        // Not even copied.
+        assert!(matches!(
+            scale_cover(&src, 2, 2, 2, 2),
+            Some(Cow::Borrowed(_))
+        ));
+        assert_eq!(scaled(&src, 2, 2, 2, 2), Some(src));
     }
 
     #[test]
@@ -920,13 +938,10 @@ mod tests {
             [255, 255, 255, 255],
         ]
         .concat();
-        assert_eq!(
-            scale_cover(&src, 2, 2, 1, 1),
-            Some(vec![128, 128, 128, 255])
-        );
+        assert_eq!(scaled(&src, 2, 2, 1, 1), Some(vec![128, 128, 128, 255]));
         // A uniform picture stays uniform at an uneven ratio (96 -> 40, as on a phone).
         let src = solid(96, 96, [10, 200, 30, 255]);
-        let out = scale_cover(&src, 96, 96, 40, 40).unwrap();
+        let out = scaled(&src, 96, 96, 40, 40).unwrap();
         assert_eq!(out, solid(40, 40, [10, 200, 30, 255]));
     }
 
@@ -934,12 +949,9 @@ mod tests {
     fn scale_cover_weights_colour_by_alpha() {
         // Opaque red beside fully transparent black: half-transparent red, not dark red.
         let src = [[255, 0, 0, 255], [0, 0, 0, 0]].concat();
-        assert_eq!(scale_cover(&src, 2, 1, 1, 1), Some(vec![255, 0, 0, 128]));
+        assert_eq!(scaled(&src, 2, 1, 1, 1), Some(vec![255, 0, 0, 128]));
         let clear = solid(4, 4, [0, 0, 0, 0]);
-        assert_eq!(
-            scale_cover(&clear, 4, 4, 2, 2),
-            Some(solid(2, 2, [0, 0, 0, 0]))
-        );
+        assert_eq!(scaled(&clear, 4, 4, 2, 2), Some(solid(2, 2, [0, 0, 0, 0])));
     }
 
     #[test]
@@ -948,16 +960,16 @@ mod tests {
         let black = [0, 0, 0, 255];
         let white = [255, 255, 255, 255];
         let src = [black, white, white, black, black, white, white, black].concat();
-        assert_eq!(scale_cover(&src, 4, 2, 1, 1), Some(white.to_vec()));
-        assert_eq!(scale_cover(&src, 4, 2, 2, 2), Some(solid(2, 2, white)));
+        assert_eq!(scaled(&src, 4, 2, 1, 1), Some(white.to_vec()));
+        assert_eq!(scaled(&src, 4, 2, 2, 2), Some(solid(2, 2, white)));
     }
 
     #[test]
     fn scale_cover_refuses_empty_sizes_and_short_buffers() {
         let src = solid(2, 2, [1, 2, 3, 255]);
-        assert_eq!(scale_cover(&src, 0, 2, 1, 1), None);
-        assert_eq!(scale_cover(&src, 2, 2, 0, 1), None);
-        assert_eq!(scale_cover(&src[..15], 2, 2, 1, 1), None);
+        assert_eq!(scaled(&src, 0, 2, 1, 1), None);
+        assert_eq!(scaled(&src, 2, 2, 0, 1), None);
+        assert_eq!(scaled(&src[..15], 2, 2, 1, 1), None);
     }
 
     #[test]
