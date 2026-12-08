@@ -44,9 +44,9 @@ its header instead of a label on every message its bridge sends.
   ([RUSTSEC-2026-0649](https://rustsec.org/advisories/RUSTSEC-2026-0649),
   [RUSTSEC-2026-0650](https://rustsec.org/advisories/RUSTSEC-2026-0650),
   [RUSTSEC-2026-0659](https://rustsec.org/advisories/RUSTSEC-2026-0659)): crafted JSON
-  could get past its nesting limit and overflow the stack, come out of a raw value as more
-  than one value, or (for maps with `bool` keys) make an error message that is not valid
-  text. matrix-rat reads JSON written by servers and by other people, so it
+  could give a raw value that is not one valid JSON value, get past the nesting limit and
+  overflow the stack, or, in a map with `bool` keys, produce an error message that is not
+  valid UTF-8, which is undefined behaviour in Rust. matrix-rat reads JSON written by servers and by other people, so it
   takes the fixed version.
 - **Room pictures in the browser no longer swap places.** After scrolling the room list,
   a room could show its neighbour's picture (seen in Safari on the iPad). Every picture
