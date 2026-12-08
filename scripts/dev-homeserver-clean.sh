@@ -7,8 +7,9 @@
 # Removes all devices of the test users except the one this script logs in with (which
 # it logs out at the end), and leaves and forgets every room that is not the shared
 # "Test Lounge". On a new server (a fresh data folder) it first registers the test users
-# the tests log in as (alice and bob, with the registration token). Only ever point this
-# at the throwaway test server.
+# the tests log in as (alice and bob, with the registration token) and makes the shared
+# "Test Lounge" (a public room of alice's that bob joins), which some tests wait for.
+# Only ever point this at the throwaway test server.
 set -euo pipefail
 hs=${MATRIX_RAT_TEST_HOMESERVER:-http://127.0.0.1:6167}
 case "$hs" in
@@ -44,6 +45,8 @@ def register(user, password):
                         "session": answer["session"]}
         status, answer = call("POST", "/_matrix/client/v3/register", body=body)
     return status == 200
+
+lounge = None  # The shared room's id, once alice has (or made) it.
 
 for user in ("alice", "bob"):
     password = user + "pass"
@@ -83,9 +86,24 @@ for user in ("alice", "bob"):
 
     _, joined = call("GET", "/_matrix/client/v3/joined_rooms", token)
     left = 0
-    for room in joined.get("joined_rooms", []):
-        _, name = call("GET", f"/_matrix/client/v3/rooms/{room}/state/m.room.name", token)
-        if name.get("name") == "Test Lounge":
+    rooms = joined.get("joined_rooms", [])
+    names = {room: call("GET", f"/_matrix/client/v3/rooms/{room}/state/m.room.name",
+                        token)[1].get("name") for room in rooms}
+    own_lounge = next((room for room in rooms if names[room] == "Test Lounge"), None)
+    if user == "alice":
+        if own_lounge is None:
+            status, made = call("POST", "/_matrix/client/v3/createRoom", token,
+                {"name": "Test Lounge", "preset": "public_chat", "invite": ["@bob:localhost"]})
+            if status == 200:
+                own_lounge = made["room_id"]
+                print("alice: made the Test Lounge")
+        lounge = own_lounge
+    elif own_lounge is None and lounge is not None:
+        status, _ = call("POST", f"/_matrix/client/v3/join/{lounge}", token, {})
+        print(f"bob: joined the Test Lounge" if status == 200 else
+              f"bob: could not join the Test Lounge ({status})")
+    for room in rooms:
+        if names[room] == "Test Lounge":
             continue
         call("POST", f"/_matrix/client/v3/rooms/{room}/leave", token, {})
         call("POST", f"/_matrix/client/v3/rooms/{room}/forget", token, {})
