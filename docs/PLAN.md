@@ -195,6 +195,7 @@ Rust 1.99 or newer.
 | 2026-12-04 | Push (notifications while the web app is closed) moves from 1.5 to 1.6. |
 | 2026-12-04 | Recording voice messages in the browser comes in 1.5 behind a setting, off by default, so the microphone is never asked for unless wanted. Calls move to 1.6. |
 | 2026-12-07 | Bridged rooms: no "sent on the sender's behalf" on messages the room's own bridge encrypted; the room header says "via Signal" (the bridge's network) instead. A message encrypted by anyone else keeps a mark. |
+| 2026-12-08 | "Join a room" and "Browse public rooms" become one entry (the user, terminal): an address (a room's or a person's) goes there; words search this server's public rooms, and matrix.org's when it has none for them. In 1.4.3. |
 | 2026-12-08 | The three fixes ship as 1.4.3, built on 1.4.2 (not with main's 1.5 work), straight to a release once they are in; the iPad is checked in the release, anything after goes into the next round. "via Signal" only in the room header, no mark in the room list. Answers for 1.5: see §6.1. |
 
 ## 6. What comes next
@@ -261,11 +262,14 @@ in [`history/1.4-plan.md`](history/1.4-plan.md).
      no longer the quiet grey of today, since it is then a real warning.
 - **A gallery of a room's files and pictures** (from §6.2). The user, 2026-12-08: pictures, videos and files;
   reached from the room info; a plain list is enough for now. A picture opened from it goes full screen with
-  buttons at the sides (and ← / → on a keyboard) to go through the room's media one by one.
+  buttons at the sides (and ← / → on a keyboard) to go through the room's pictures and videos one by one, in the
+  gallery's order (the existing picture viewer grows them).
 - **The user's answers of 2026-12-08** for the items below: videos first, then voice, then the gallery. Videos in
   the browser: a cap of about 100 MB on phones for now, shown over the chat. Voice in the browser: tap to start,
-  tap to stop, stops by itself after 10 minutes (an accidental tap does not record for ever). HEVC from the iPhone
-  in the terminal: converted without asking, with a visible progress bar under the file while ffmpeg runs.
+  tap to stop, stops by itself after 10 minutes (an accidental tap does not record for ever); a running timer, a
+  hint 30 seconds before the end, and at 10 minutes the recording stops but is not sent (send or discard it then).
+  HEVC from the iPhone in the terminal: converted without asking, with a progress bar and a percentage under the
+  file while ffmpeg runs (from its progress and the video's length).
   Tuwunel 2.1: tested from nixos-26.11, which has it already, without waiting for nixos-unstable.
 - **Shared rooms in a person's info on a fresh login** (from §6.2, `matrix-agy`, 2026-11-27):
   ask for only the one member of each room and remember which rooms were checked, instead of
