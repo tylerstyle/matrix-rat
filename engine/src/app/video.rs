@@ -1,0 +1,937 @@
+//! Browser video playback overlay state, rules, and key handling.
+//!
+//! Mirrors [`super::playback`] for the browser `<video>` element: one long-lived element
+//! lives in the page over the chat (`#video-overlay`) and is unlocked synchronously inside
+//! the user's tap or key gesture (`OsRequest::UnlockVideo`), so iOS Safari allows playback
+//! with sound once the video has been downloaded and decrypted.
+//!
+//! Any over-cap size, unsupported stated or sniffed container/codec, download error,
+//! timeout, or runtime decode/`0x0` failure keeps the overlay open in [`Phase::Failed`]
+//! with a clear message and `"Download original"` — never a silent black box.
+
+use std::fmt;
+
+use super::{App, OsRequest};
+use crate::action::Action;
+use crate::images::human_size;
+use crate::input::{KeyCode, KeyEvent, KeyModifiers};
+use crate::keymap::Context;
+use crate::matrix::MatrixCmd;
+use crate::model::{Attachment, Message, MsgKind};
+use crate::video::{self, Event, FetchError, Format, Formats, Overlay, Phase, Update};
+
+/// Video playback state held on [`App`].
+#[derive(Default)]
+pub struct VideoState {
+    /// What the browser's `<video>` element said it plays (`canPlayType` at page start);
+    /// `None` on the terminal or in a browser whose page has no `<video>` element.
+    browser: Option<Formats>,
+    next_id: u64,
+    current: Option<Video>,
+}
+
+/// Hand-written: the open video's file name, MXC address, and error prose stay out of logs.
+impl fmt::Debug for VideoState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VideoState")
+            .field("browser", &self.browser)
+            .field("next_id", &self.next_id)
+            .field("current", &self.current)
+            .finish()
+    }
+}
+
+struct Video {
+    id: u64,
+    room_id: String,
+    message_id: String,
+    event: Option<String>,
+    file: Attachment,
+    stated: Option<Format>,
+    max_bytes: u64,
+    phone: bool,
+    stage: Stage,
+}
+
+impl fmt::Debug for Video {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Video")
+            .field("id", &self.id)
+            .field("file", &self.file)
+            .field("stated", &self.stated)
+            .field("max_bytes", &self.max_bytes)
+            .field("phone", &self.phone)
+            .field("stage", &self.stage)
+            .finish()
+    }
+}
+
+enum Stage {
+    /// `UnlockVideo` sent and `MatrixCmd::FetchVideo` is in flight.
+    Fetching,
+    /// `PlayVideo` sent; waiting for `<video>` to decode a non-zero frame (kept visually
+    /// hidden in the DOM until then so an unplayable clip never flashes a black box).
+    Decoding,
+    /// At least one visible video frame decoded; native controls are shown.
+    Playing,
+    /// Autoplay was blocked (`NotAllowedError`); native controls stay visible with a short
+    /// prompt to tap Play without re-downloading.
+    TapToPlay,
+    /// Refused or failed with a plain-language message for the user.
+    Failed(String),
+}
+
+impl fmt::Debug for Stage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Fetching => "Fetching",
+            Self::Decoding => "Decoding",
+            Self::Playing => "Playing",
+            Self::TapToPlay => "TapToPlay",
+            Self::Failed(_) => "Failed",
+        })
+    }
+}
+
+fn cannot_play_format(format: Format) -> String {
+    format!(
+        "This browser cannot play {} videos. Use Download original to save it.",
+        format.name()
+    )
+}
+
+fn too_large_message(name: &str, size: Option<u64>, max_bytes: u64, phone: bool) -> String {
+    let scope = if phone { " on phones" } else { "" };
+    match size {
+        Some(size) => format!(
+            "{name} is {}, too large to play here (limit {}{scope}). Use Download original to save it.",
+            human_size(size),
+            human_size(max_bytes),
+        ),
+        None => format!(
+            "{name} is too large to play here (over {}{scope}). Use Download original to save it.",
+            human_size(max_bytes),
+        ),
+    }
+}
+
+impl App {
+    /// Records the video container/codec kinds the browser shell's `<video>` element
+    /// reported via `canPlayType` at page start.
+    pub fn set_video_formats(&mut self, formats: Formats) {
+        self.video.browser = Some(formats);
+        self.dirty = true;
+    }
+
+    /// Whether the browser shell registered a `<video>` element.
+    pub(crate) fn video_offered(&self) -> bool {
+        self.video.browser.is_some()
+    }
+
+    /// Whether the browser video overlay is currently open (even if temporarily covered by
+    /// Help or a modal popup such as the Command Palette).
+    pub fn video_open(&self) -> bool {
+        self.video.current.is_some()
+    }
+
+    /// Whether the browser video overlay is open and topmost (not covered by Help or a
+    /// modal popup), so keys and touch gestures belong to it.
+    pub fn video_interactive(&self) -> bool {
+        self.video.current.is_some() && self.modal.is_none() && !self.help_open
+    }
+
+    /// Snapshot of the open browser video overlay for the web shell to mirror into DOM.
+    pub fn video_overlay(&self) -> Option<Overlay> {
+        let video = self.video.current.as_ref()?;
+        let (phase, message) = match &video.stage {
+            Stage::Fetching | Stage::Decoding => {
+                (Phase::Loading, Some("Loading video…".to_owned()))
+            }
+            Stage::Playing => (Phase::Playing, None),
+            Stage::TapToPlay => (
+                Phase::TapToPlay,
+                Some("Tap Play to start the video.".to_owned()),
+            ),
+            Stage::Failed(reason) => (Phase::Failed, Some(reason.clone())),
+        };
+        let title = if video.file.name.trim().is_empty() {
+            "video".to_owned()
+        } else {
+            video.file.name.clone()
+        };
+        Some(Overlay {
+            id: video.id,
+            phase,
+            title,
+            message,
+            can_download: true,
+            notice: self.toast.as_ref().map(|(text, _)| text.clone()),
+        })
+    }
+
+    /// Rows reserved below the overlay area on the last frame (phone key bar + composer +
+    /// status area), so the web shell keeps the phone key bar uncovered and tappable.
+    pub fn video_bottom_rows(&self) -> u16 {
+        self.video_bottom_rows
+    }
+
+    /// The open video's attachment, so `Action::Save` / `"Download original"` always saves
+    /// the video currently shown in the overlay even if timeline selection moved.
+    pub(super) fn video_attachment(&self) -> Option<Attachment> {
+        self.video.current.as_ref().map(|video| video.file.clone())
+    }
+
+    /// Triggers `"Download original"` for the currently open browser video overlay.
+    pub fn save_video_original(&mut self) {
+        if self.video.current.is_some() {
+            self.save_attachment(false);
+            self.dirty = true;
+        }
+    }
+
+    /// Opens the browser video overlay for message `index`. Returns `false` if `index` is
+    /// not a playable video message or no room is open.
+    pub(super) fn open_video(&mut self, index: usize) -> bool {
+        let Some(room_id) = self.room_id() else {
+            return false;
+        };
+        let Some(message) = self.messages().get(index).cloned() else {
+            return false;
+        };
+        if !message.is_video() {
+            return false;
+        }
+        let Some(file) = message.file.clone() else {
+            return false;
+        };
+        if self.matrix.is_none() {
+            self.show_toast("The demo has no account to play videos with");
+            return true;
+        }
+
+        self.cancel_pending_jump();
+        self.composer.set_selection(None);
+        self.help_open = false;
+        self.images.close_viewer();
+        // Mutually exclusive with audio playback so only one medium plays and holds
+        // Media Session metadata at a time.
+        self.stop_audio();
+
+        let prev = self.video.current.take();
+        self.video.next_id += 1;
+        let id = self.video.next_id;
+        let event = message.event_id().map(str::to_owned);
+        let phone = self.coarse_pointer;
+        let max_bytes = video::max_file(phone);
+        let stated = file.mime.as_deref().and_then(Format::of);
+
+        let refusal = match self.video.browser {
+            None => Some(
+                "This browser cannot play videos here. Use Download original to save it."
+                    .to_owned(),
+            ),
+            Some(formats) => {
+                if let Some(size) = file.size.filter(|size| *size > max_bytes) {
+                    Some(too_large_message(&file.name, Some(size), max_bytes, phone))
+                } else {
+                    stated
+                        .filter(|format| !formats.can(*format))
+                        .map(cannot_play_format)
+                }
+            }
+        };
+
+        if let Some(reason) = refusal {
+            if let Some(old) = prev {
+                self.finish_replaced_video(old, false);
+            }
+            self.video.current = Some(Video {
+                id,
+                room_id,
+                message_id: message.id,
+                event,
+                file,
+                stated,
+                max_bytes,
+                phone,
+                stage: Stage::Failed(reason),
+            });
+            self.dirty = true;
+            return true;
+        }
+
+        if let Some(old) = prev {
+            self.finish_replaced_video(old, true);
+        }
+        self.video.current = Some(Video {
+            id,
+            room_id,
+            message_id: message.id,
+            event,
+            file: file.clone(),
+            stated,
+            max_bytes,
+            phone,
+            stage: Stage::Fetching,
+        });
+        // Synchronously inside the user's tap or key gesture so iOS Safari unlocks sound.
+        self.os_requests.push(OsRequest::UnlockVideo);
+        self.send_matrix(MatrixCmd::FetchVideo {
+            id,
+            file,
+            max_bytes,
+        });
+        self.dirty = true;
+        true
+    }
+
+    fn finish_replaced_video(&mut self, old: Video, starting_new_fetch: bool) {
+        match old.stage {
+            Stage::Fetching => {
+                if !starting_new_fetch {
+                    self.send_matrix(MatrixCmd::CancelVideo);
+                    self.os_requests.push(OsRequest::ReleaseVideo);
+                }
+            }
+            Stage::Decoding | Stage::Playing | Stage::TapToPlay => {
+                self.os_requests.push(OsRequest::CloseVideo);
+            }
+            Stage::Failed(_) => {}
+        }
+    }
+
+    /// Worker response for [`MatrixCmd::FetchVideo`]. Late responses for closed or replaced
+    /// attempts are ignored.
+    pub(super) fn on_video_fetched(&mut self, id: u64, result: Result<Vec<u8>, FetchError>) {
+        let Some(current) = self.video.current.as_mut() else {
+            return;
+        };
+        if current.id != id || !matches!(current.stage, Stage::Fetching) {
+            return;
+        }
+        self.dirty = true;
+        match result {
+            Err(FetchError::TooLarge) => {
+                current.stage = Stage::Failed(too_large_message(
+                    &current.file.name,
+                    None,
+                    current.max_bytes,
+                    current.phone,
+                ));
+                self.os_requests.push(OsRequest::ReleaseVideo);
+            }
+            Err(FetchError::TimedOut) => {
+                current.stage = Stage::Failed(
+                    "The video download took too long. Use Download original to try saving it."
+                        .to_owned(),
+                );
+                self.os_requests.push(OsRequest::ReleaseVideo);
+            }
+            Err(FetchError::Failed) => {
+                current.stage = Stage::Failed(
+                    "Could not download or decrypt this video. Use Download original to try saving it."
+                        .to_owned(),
+                );
+                self.os_requests.push(OsRequest::ReleaseVideo);
+            }
+            Ok(bytes) => {
+                if bytes.len() as u64 > current.max_bytes {
+                    current.stage = Stage::Failed(too_large_message(
+                        &current.file.name,
+                        Some(bytes.len() as u64),
+                        current.max_bytes,
+                        current.phone,
+                    ));
+                    self.os_requests.push(OsRequest::ReleaseVideo);
+                    return;
+                }
+                let format = Format::resolve(current.stated, &bytes);
+                let unsupported = match (self.video.browser, format) {
+                    (None, _) => Some(
+                        "This browser cannot play videos here. Use Download original to save it."
+                            .to_owned(),
+                    ),
+                    (Some(formats), Some(format)) if !formats.can(format) => {
+                        Some(cannot_play_format(format))
+                    }
+                    (Some(_), _) => None,
+                };
+                if let Some(reason) = unsupported {
+                    current.stage = Stage::Failed(reason);
+                    self.os_requests.push(OsRequest::ReleaseVideo);
+                    return;
+                }
+                current.stage = Stage::Decoding;
+                self.os_requests.push(OsRequest::PlayVideo {
+                    id,
+                    bytes,
+                    mime: format.map_or("", Format::blob_type),
+                });
+            }
+        }
+    }
+
+    /// Reports an event from the browser `<video>` overlay back to the engine. Late
+    /// updates for closed or replaced videos are ignored.
+    pub fn on_video(&mut self, update: Update) {
+        let Some(current) = self.video.current.as_mut() else {
+            return;
+        };
+        if current.id != update.id {
+            return;
+        }
+        match update.event {
+            Event::Closed => self.close_video(),
+            Event::Ready => {
+                if matches!(current.stage, Stage::Decoding | Stage::TapToPlay) {
+                    current.stage = Stage::Playing;
+                    self.dirty = true;
+                }
+            }
+            Event::Refused => {
+                if matches!(current.stage, Stage::Decoding | Stage::Playing) {
+                    current.stage = Stage::TapToPlay;
+                    self.dirty = true;
+                }
+            }
+            Event::Unsupported => {
+                if matches!(
+                    current.stage,
+                    Stage::Decoding | Stage::Playing | Stage::TapToPlay
+                ) {
+                    current.stage = Stage::Failed(
+                        "This browser cannot play this video. Use Download original to save it."
+                            .to_owned(),
+                    );
+                    self.os_requests.push(OsRequest::CloseVideo);
+                    self.dirty = true;
+                }
+            }
+        }
+    }
+
+    /// Closes the browser video overlay, aborting any in-flight download and asking the
+    /// browser shell to stop playback and revoke its `blob:` URL.
+    pub fn close_video(&mut self) {
+        let Some(video) = self.video.current.take() else {
+            return;
+        };
+        match video.stage {
+            Stage::Fetching => {
+                self.send_matrix(MatrixCmd::CancelVideo);
+                self.os_requests.push(OsRequest::ReleaseVideo);
+            }
+            Stage::Decoding | Stage::Playing | Stage::TapToPlay => {
+                self.os_requests.push(OsRequest::CloseVideo);
+            }
+            Stage::Failed(_) => {}
+        }
+        self.dirty = true;
+    }
+
+    /// Handles a key press while the browser video overlay is topmost.
+    pub(super) fn on_video_key(&mut self, code: KeyCode, mods: KeyModifiers) {
+        if let Some(action) = self
+            .keymap
+            .lookup_popup_global(code, mods)
+            .filter(|a| a.available_on(self.platform))
+        {
+            #[expect(
+                clippy::wildcard_enum_match_arm,
+                reason = "lookup_popup_global only returns Action::Quit or Action::Suspend"
+            )]
+            match action {
+                Action::Quit => self.should_quit = true,
+                Action::Suspend => {
+                    self.stop_audio();
+                    self.stop_recording();
+                    self.close_video();
+                    self.suspend_requested = true;
+                }
+                _ => {}
+            }
+            return;
+        }
+        let key_event = KeyEvent::new(code, mods);
+        let timeline_action = self.keymap.lookup(Context::Timeline, key_event);
+        if code == KeyCode::F(1) || timeline_action == Some(Action::ToggleHelp) {
+            self.perform(Action::ToggleHelp);
+            return;
+        }
+        if timeline_action == Some(Action::OpenPalette) {
+            self.perform(Action::OpenPalette);
+            return;
+        }
+        if timeline_action == Some(Action::Save) {
+            self.save_video_original();
+            return;
+        }
+        if matches!(
+            (code, mods),
+            (KeyCode::Esc | KeyCode::Char('q'), KeyModifiers::NONE)
+        ) {
+            self.close_video();
+        }
+    }
+
+    /// Closes the video overlay if the room changed, the chat closed, or the message was
+    /// deleted/redacted while open.
+    pub(super) fn video_tick(&mut self) {
+        let Some(video) = &self.video.current else {
+            return;
+        };
+        let still_here =
+            !self.chat_closed && self.room_id().as_deref() == Some(video.room_id.as_str());
+        if !still_here || self.video_deleted() {
+            self.close_video();
+        }
+    }
+
+    fn video_deleted(&self) -> bool {
+        let Some(video) = &self.video.current else {
+            return false;
+        };
+        let same = |message: &&Message| {
+            message.id == video.message_id
+                || video
+                    .event
+                    .as_deref()
+                    .is_some_and(|event| message.event_id() == Some(event))
+        };
+        self.rooms
+            .iter()
+            .filter(|room| room.id == video.room_id)
+            .flat_map(|room| room.messages.iter())
+            .chain(self.messages().iter())
+            .filter(same)
+            .any(|message| message.kind == MsgKind::Redacted || message.file.is_none())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use matrix_sdk::ruma::events::room::MediaSource;
+    use tokio::sync::mpsc::UnboundedReceiver;
+
+    use super::*;
+    use crate::action::Pane;
+    use crate::input::InputEvent;
+    use crate::matrix::{MatrixEvent, MatrixHandle, SyncStatus};
+    use crate::model::{ItemRef, MediaKind, Room, RoomKind, SendState};
+    use crate::platform::Platform;
+
+    fn video_msg(id: &str, name: &str, size: Option<u64>, mime: Option<&str>) -> Message {
+        let key = format!("mxc://example.org/{id}");
+        Message {
+            id: id.to_owned(),
+            item: Some(ItemRef::Event(format!("${id}"))),
+            sender: "alice".to_owned(),
+            time: "10:00".to_owned(),
+            day: "Today".to_owned(),
+            body: format!("🎞 {name}"),
+            state: SendState::Sent,
+            file: Some(Attachment {
+                key: key.clone(),
+                name: name.to_owned(),
+                size,
+                kind: MediaKind::Video,
+                source: Box::new(MediaSource::Plain(key.into())),
+                audio: None,
+                mime: mime.map(str::to_owned),
+            }),
+            ..Message::default()
+        }
+    }
+
+    fn browser_app(messages: Vec<Message>, phone: bool) -> (App, UnboundedReceiver<MatrixCmd>) {
+        let mut app = App::demo();
+        let (handle, commands) = MatrixHandle::for_test();
+        app.matrix = Some(handle);
+        app.sync = Some(SyncStatus::Synced);
+        let mut alpha = Room::new("!alpha", "Alpha", RoomKind::Room);
+        alpha.messages = messages;
+        app.rooms = vec![alpha, Room::new("!beta", "Beta", RoomKind::Room)];
+        app.active = 0;
+        app.focus = Pane::Timeline;
+        app.timeline.selected = Some(0);
+        app.set_platform(Platform::Browser);
+        app.set_coarse_pointer(phone);
+        app.set_video_formats(Formats::ALL);
+        (app, commands)
+    }
+
+    fn video_cmds(commands: &mut UnboundedReceiver<MatrixCmd>) -> Vec<String> {
+        let mut out = Vec::new();
+        while let Ok(cmd) = commands.try_recv() {
+            if matches!(
+                cmd,
+                MatrixCmd::FetchVideo { .. } | MatrixCmd::CancelVideo | MatrixCmd::SaveFile { .. }
+            ) {
+                out.push(cmd.describe());
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn opens_unlocks_fetches_decodes_plays_and_closes_on_esc() {
+        let (mut app, mut cmds) = browser_app(
+            vec![video_msg("v1", "clip.mp4", Some(4096), Some("video/mp4"))],
+            false,
+        );
+        app.take_os_requests();
+
+        app.perform(Action::Open);
+        assert!(app.video_open());
+        assert!(app.video_interactive());
+        assert_eq!(app.video_overlay().unwrap().phase, Phase::Loading);
+        assert_eq!(app.take_os_requests(), vec![OsRequest::UnlockVideo]);
+        assert_eq!(
+            video_cmds(&mut cmds),
+            vec!["FetchVideo(video 1, max 250000000)"]
+        );
+
+        let mp4 = b"\0\0\0\x18ftypisom\0\0\x02\0".to_vec();
+        app.on_matrix(MatrixEvent::VideoFetched {
+            id: 1,
+            result: Ok(mp4.clone()),
+        });
+        assert_eq!(app.video_overlay().unwrap().phase, Phase::Loading);
+        assert_eq!(
+            app.take_os_requests(),
+            vec![OsRequest::PlayVideo {
+                id: 1,
+                bytes: mp4,
+                mime: "video/mp4",
+            }]
+        );
+
+        app.on_video(Update {
+            id: 1,
+            event: Event::Ready,
+        });
+        let overlay = app.video_overlay().unwrap();
+        assert_eq!(overlay.phase, Phase::Playing);
+        assert_eq!(overlay.message, None);
+
+        app.on_event(InputEvent::Key(KeyEvent::new(
+            KeyCode::Esc,
+            KeyModifiers::NONE,
+        )));
+        assert!(!app.video_open());
+        assert_eq!(app.take_os_requests(), vec![OsRequest::CloseVideo]);
+    }
+
+    #[test]
+    fn phone_and_desktop_size_caps_refuse_before_and_after_fetch() {
+        let mid = 150_000_000;
+        let huge = 300_000_000;
+
+        // Phone: 150 MB refused before fetch, no unlock.
+        let (mut phone_app, mut phone_cmds) = browser_app(
+            vec![video_msg("v1", "big.mp4", Some(mid), Some("video/mp4"))],
+            true,
+        );
+        phone_app.take_os_requests();
+        phone_app.click_image(0);
+        let ov = phone_app.video_overlay().unwrap();
+        assert_eq!(ov.phase, Phase::Failed);
+        assert!(ov.can_download);
+        let msg = ov.message.unwrap();
+        assert!(
+            msg.contains("on phones") && msg.contains("Download original"),
+            "{msg}"
+        );
+        assert!(phone_app.take_os_requests().is_empty());
+        assert!(video_cmds(&mut phone_cmds).is_empty());
+
+        // Desktop: 150 MB allowed (limit 250 MB).
+        let (mut desk_app, mut desk_cmds) = browser_app(
+            vec![
+                video_msg("v1", "mid.mp4", Some(mid), Some("video/mp4")),
+                video_msg("v2", "huge.mp4", Some(huge), Some("video/mp4")),
+                video_msg("v3", "liar.mp4", None, Some("video/mp4")),
+            ],
+            false,
+        );
+        desk_app.take_os_requests();
+        desk_app.click_image(0);
+        assert_eq!(desk_app.video_overlay().unwrap().phase, Phase::Loading);
+        assert_eq!(desk_app.take_os_requests(), vec![OsRequest::UnlockVideo]);
+        assert_eq!(
+            video_cmds(&mut desk_cmds),
+            vec!["FetchVideo(video 1, max 250000000)"]
+        );
+
+        // Desktop: 300 MB refused before fetch; replaces loading video 1 cleanly.
+        desk_app.click_image(1);
+        assert_eq!(desk_app.video_overlay().unwrap().phase, Phase::Failed);
+        assert_eq!(desk_app.take_os_requests(), vec![OsRequest::ReleaseVideo]);
+        assert_eq!(video_cmds(&mut desk_cmds), vec!["CancelVideo"]);
+
+        // Unstated size hitting FetchError::TooLarge after download starts releases element.
+        desk_app.click_image(2);
+        desk_app.take_os_requests();
+        video_cmds(&mut desk_cmds);
+        desk_app.on_matrix(MatrixEvent::VideoFetched {
+            id: 3,
+            result: Err(FetchError::TooLarge),
+        });
+        let ov = desk_app.video_overlay().unwrap();
+        assert_eq!(ov.phase, Phase::Failed);
+        assert!(ov.message.unwrap().contains("too large"));
+        assert_eq!(desk_app.take_os_requests(), vec![OsRequest::ReleaseVideo]);
+    }
+
+    #[test]
+    fn stated_and_sniffed_unsupported_codecs_fail_clearly_without_black_box() {
+        let formats = Formats::default()
+            .with(Format::Mp4, true)
+            .with(Format::Webm, true);
+        let (mut app, mut cmds) = browser_app(
+            vec![
+                video_msg("avi", "old.avi", Some(1024), Some("video/x-msvideo")),
+                video_msg(
+                    "hevc",
+                    "hdr.mp4",
+                    Some(1024),
+                    Some("video/mp4; codecs=\"hvc1.1.6.L93.B0\""),
+                ),
+                video_msg("disguised", "fake.mp4", Some(1024), Some("video/mp4")),
+            ],
+            false,
+        );
+        app.set_video_formats(formats);
+        app.take_os_requests();
+
+        // Stated AVI: refused before fetch.
+        app.click_image(0);
+        let ov = app.video_overlay().unwrap();
+        assert_eq!(ov.phase, Phase::Failed);
+        assert!(ov.message.unwrap().contains("AVI"));
+        assert!(app.take_os_requests().is_empty());
+        assert!(video_cmds(&mut cmds).is_empty());
+
+        // Stated HEVC: refused before fetch.
+        app.click_image(1);
+        let ov = app.video_overlay().unwrap();
+        assert_eq!(ov.phase, Phase::Failed);
+        assert!(ov.message.unwrap().contains("HEVC"));
+        assert!(app.take_os_requests().is_empty());
+
+        // Stated MP4, sniffed AVI bytes: released after fetch, no PlayVideo emitted.
+        app.click_image(2);
+        app.take_os_requests();
+        app.on_matrix(MatrixEvent::VideoFetched {
+            id: 3,
+            result: Ok(b"RIFF\0\0\0\0AVI LIST".to_vec()),
+        });
+        let ov = app.video_overlay().unwrap();
+        assert_eq!(ov.phase, Phase::Failed);
+        assert!(ov.message.unwrap().contains("AVI"));
+        assert_eq!(app.take_os_requests(), vec![OsRequest::ReleaseVideo]);
+    }
+
+    #[test]
+    fn runtime_refused_and_unsupported_events_and_download_original() {
+        let (mut app, mut cmds) = browser_app(
+            vec![video_msg("v1", "clip.webm", Some(2048), Some("video/webm"))],
+            false,
+        );
+        app.click_image(0);
+        app.on_matrix(MatrixEvent::VideoFetched {
+            id: 1,
+            result: Ok(b"\x1a\x45\xdf\xa3\x42\x82\x84webm".to_vec()),
+        });
+        app.take_os_requests();
+
+        // Autoplay refused -> TapToPlay (controls stay visible).
+        app.on_video(Update {
+            id: 1,
+            event: Event::Refused,
+        });
+        assert_eq!(app.video_overlay().unwrap().phase, Phase::TapToPlay);
+
+        // User taps Play -> Ready -> Playing.
+        app.on_video(Update {
+            id: 1,
+            event: Event::Ready,
+        });
+        assert_eq!(app.video_overlay().unwrap().phase, Phase::Playing);
+
+        // Runtime decode/0x0 error -> Failed + CloseVideo.
+        app.on_video(Update {
+            id: 1,
+            event: Event::Unsupported,
+        });
+        let ov = app.video_overlay().unwrap();
+        assert_eq!(ov.phase, Phase::Failed);
+        assert!(ov.message.unwrap().contains("Download original"));
+        assert_eq!(app.take_os_requests(), vec![OsRequest::CloseVideo]);
+
+        // Download original saves the open video and mirrors toast into Overlay::notice.
+        video_cmds(&mut cmds);
+        app.timeline.selected = None;
+        app.save_video_original();
+        assert_eq!(
+            video_cmds(&mut cmds),
+            vec!["SaveFile(Download, open: false)"]
+        );
+        assert!(
+            app.video_overlay()
+                .unwrap()
+                .notice
+                .unwrap()
+                .contains("Saving clip.webm")
+        );
+    }
+
+    #[test]
+    fn second_video_replaces_first_and_late_answers_are_ignored() {
+        let (mut app, mut cmds) = browser_app(
+            vec![
+                video_msg("v1", "one.mp4", Some(1024), Some("video/mp4")),
+                video_msg("v2", "two.mp4", Some(1024), Some("video/mp4")),
+            ],
+            false,
+        );
+        app.click_image(0);
+        app.take_os_requests();
+        video_cmds(&mut cmds);
+
+        // Replacing loading video 1 with loading video 2.
+        app.click_image(1);
+        assert_eq!(app.video_overlay().unwrap().id, 2);
+        assert_eq!(app.take_os_requests(), vec![OsRequest::UnlockVideo]);
+        assert_eq!(
+            video_cmds(&mut cmds),
+            vec!["FetchVideo(video 2, max 250000000)"]
+        );
+
+        // Late fetch result for video 1 is ignored.
+        app.on_matrix(MatrixEvent::VideoFetched {
+            id: 1,
+            result: Ok(b"\0\0\0\x18ftypisom".to_vec()),
+        });
+        assert!(app.take_os_requests().is_empty());
+        assert_eq!(app.video_overlay().unwrap().id, 2);
+
+        // Video 2 arrives and plays.
+        app.on_matrix(MatrixEvent::VideoFetched {
+            id: 2,
+            result: Ok(b"\0\0\0\x18ftypisom".to_vec()),
+        });
+        app.take_os_requests();
+        app.on_video(Update {
+            id: 2,
+            event: Event::Ready,
+        });
+
+        // Replacing playing video 2 with video 1 emits CloseVideo before UnlockVideo.
+        app.click_image(0);
+        assert_eq!(
+            app.take_os_requests(),
+            vec![OsRequest::CloseVideo, OsRequest::UnlockVideo]
+        );
+        // Late error for video 2 is ignored.
+        app.on_video(Update {
+            id: 2,
+            event: Event::Unsupported,
+        });
+        assert_eq!(app.video_overlay().unwrap().phase, Phase::Loading);
+
+        // Closing loading video 3 cancels fetch and releases element.
+        video_cmds(&mut cmds);
+        app.close_video();
+        assert!(!app.video_open());
+        assert_eq!(video_cmds(&mut cmds), vec!["CancelVideo"]);
+        assert_eq!(app.take_os_requests(), vec![OsRequest::ReleaseVideo]);
+
+        // Late fetch for closed video 3 is ignored.
+        app.on_matrix(MatrixEvent::VideoFetched {
+            id: 3,
+            result: Ok(b"\0\0\0\x18ftypisom".to_vec()),
+        });
+        assert!(!app.video_open());
+        assert!(app.take_os_requests().is_empty());
+    }
+
+    #[test]
+    fn closes_on_room_change_deleted_message_and_logout_and_redacts_debug() {
+        let (mut app, _) = browser_app(
+            vec![video_msg(
+                "v1",
+                "private-family.mp4",
+                Some(1024),
+                Some("video/mp4"),
+            )],
+            false,
+        );
+        app.click_image(0);
+        let dbg = format!("{:?}", app.video);
+        assert!(!dbg.contains("private-family"), "{dbg}");
+        assert!(!dbg.contains("mxc://"), "{dbg}");
+
+        // Switching rooms closes video.
+        app.perform(Action::OpenRoom(1));
+        assert!(!app.video_open());
+
+        // Deleting message closes video on tick.
+        app.perform(Action::OpenRoom(0));
+        app.click_image(0);
+        assert!(app.video_open());
+        app.rooms[0].messages[0].kind = MsgKind::Redacted;
+        app.rooms[0].messages[0].file = None;
+        app.on_tick();
+        assert!(!app.video_open());
+
+        // Logout / session reset closes video.
+        app.rooms[0].messages[0] = video_msg("v2", "two.mp4", Some(1024), Some("video/mp4"));
+        app.click_image(0);
+        assert!(app.video_open());
+        app.reset_session();
+        assert!(!app.video_open());
+    }
+
+    #[test]
+    fn demo_mode_and_missing_video_element_behave_cleanly() {
+        let mut demo = App::demo();
+        demo.set_platform(Platform::Browser);
+        demo.set_video_formats(Formats::ALL);
+        demo.rooms[0]
+            .messages
+            .push(video_msg("v1", "clip.mp4", Some(1024), Some("video/mp4")));
+        let idx = demo.rooms[0].messages.len() - 1;
+        demo.click_image(idx);
+        assert!(!demo.video_open());
+        assert!(demo.toast.unwrap().0.contains("demo"));
+
+        let (mut no_el, mut cmds) = browser_app(
+            vec![video_msg("v1", "clip.mp4", Some(1024), Some("video/mp4"))],
+            false,
+        );
+        no_el.video.browser = None;
+        no_el.click_image(0);
+        let ov = no_el.video_overlay().unwrap();
+        assert_eq!(ov.phase, Phase::Failed);
+        assert!(ov.message.unwrap().contains("cannot play videos here"));
+        assert!(video_cmds(&mut cmds).is_empty());
+    }
+
+    #[test]
+    fn video_overlay_and_os_request_debug_redact_bytes_and_names() {
+        let req = OsRequest::PlayVideo {
+            id: 5,
+            bytes: b"secret-video-bytes".to_vec(),
+            mime: "video/webm",
+        };
+        let dbg = format!("{req:?}");
+        assert_eq!(
+            dbg,
+            "PlayVideo { id: 5, bytes_len: 18, mime: \"video/webm\" }"
+        );
+        assert_eq!(format!("{:?}", OsRequest::UnlockVideo), "UnlockVideo");
+        assert_eq!(format!("{:?}", OsRequest::ReleaseVideo), "ReleaseVideo");
+        assert_eq!(format!("{:?}", OsRequest::CloseVideo), "CloseVideo");
+    }
+}

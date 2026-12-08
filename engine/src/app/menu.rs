@@ -260,7 +260,7 @@ impl App {
 
     /// The menu key: the menu of what has the focus, next to it.
     pub(super) fn open_menu_by_key(&mut self) {
-        if self.modal.is_some() || self.images.viewer_open() {
+        if self.modal.is_some() || self.images.viewer_open() || self.video_open() {
             return;
         }
         match self.focus {
@@ -358,7 +358,11 @@ impl App {
                     if matches!(hit, Some(HitId::Menu(_) | HitId::Overlay)) {
                         return true;
                     }
-                } else if self.modal.is_some() || self.help_open || self.images.viewer_open() {
+                } else if self.modal.is_some()
+                    || self.help_open
+                    || self.images.viewer_open()
+                    || self.video_open()
+                {
                     // Another popup has the screen.
                     return false;
                 }

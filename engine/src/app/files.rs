@@ -10,9 +10,12 @@ use crate::matrix::MatrixCmd;
 use crate::model::Attachment;
 
 impl App {
-    /// What `s` would save right now: the picture in the viewer, else the selected
-    /// message's file or picture.
+    /// What `s` would save right now: the open video overlay, else the picture in the
+    /// viewer, else the selected message's file or picture.
     fn current_attachment(&self) -> Option<Attachment> {
+        if let Some(file) = self.video_attachment() {
+            return Some(file);
+        }
         if let Some(info) = self.images.viewer_info() {
             return info.attachment();
         }
@@ -224,6 +227,7 @@ mod tests {
                 kind: crate::model::MediaKind::File,
                 source: Box::new(MediaSource::Plain(OwnedMxcUri::from(key))),
                 audio: None,
+                mime: None,
             }),
             ..Message::default()
         }

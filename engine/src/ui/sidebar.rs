@@ -289,7 +289,10 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
                         ),
                         surface: None,
                     };
-                    let covered = app.modal.is_some() || app.help_open || app.images.viewer_open();
+                    let covered = app.modal.is_some()
+                        || app.help_open
+                        || app.images.viewer_open()
+                        || app.video_open();
                     super::image::draw_avatar(frame, &mut app.images, theme, url, avatar, covered);
                 }
                 if badge_width > 0 && rect.width > badge_width + 4 {
@@ -378,7 +381,10 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
                         ),
                         surface: None,
                     };
-                    let covered = app.modal.is_some() || app.help_open || app.images.viewer_open();
+                    let covered = app.modal.is_some()
+                        || app.help_open
+                        || app.images.viewer_open()
+                        || app.video_open();
                     super::image::draw_avatar(frame, &mut app.images, theme, url, avatar, covered);
                 }
                 app.hits.add(rect, HitId::Room(*index));

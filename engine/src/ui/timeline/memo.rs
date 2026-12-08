@@ -812,6 +812,7 @@ fn hash_file(file: &Attachment, h: &mut impl Hasher) {
         kind,
         source,
         audio,
+        mime: _,
     } = file;
     key.hash(h);
     name.hash(h);
@@ -1180,6 +1181,7 @@ mod tests {
                 waveform: vec![100, 300, 600, 1000],
                 mime: None,
             })),
+            mime: None,
         });
         let mut poll = message("d1", "dave", "📊 Lunch?");
         poll.poll = Some(PollInfo {

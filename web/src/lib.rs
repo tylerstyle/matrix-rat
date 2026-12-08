@@ -43,6 +43,7 @@ pub mod pictures;
 pub mod pointer;
 pub mod storage;
 pub mod update;
+pub mod video;
 pub mod video_poster;
 pub mod viewport;
 
@@ -72,6 +73,8 @@ mod service_worker;
 mod shell;
 #[cfg(target_family = "wasm")]
 mod start;
+#[cfg(target_family = "wasm")]
+mod video_dom;
 #[cfg(target_family = "wasm")]
 mod video_poster_dom;
 

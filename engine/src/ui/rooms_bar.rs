@@ -203,7 +203,8 @@ fn draw_labelled(frame: &mut Frame, app: &mut App, area: Rect, label: &str) {
     // The pictures are those of the room list, at its one-line size. With room
     // previews on the list draws them larger; each size is kept, so going between
     // list and chat makes none of them again.
-    let covered = app.modal.is_some() || app.help_open || app.images.viewer_open();
+    let covered =
+        app.modal.is_some() || app.help_open || app.images.viewer_open() || app.video_open();
     let mut x = area.x + label_width;
     for ((index, count), room_width) in rooms.iter().zip(&widths).take(plan.shown) {
         let room = &app.rooms[*index];

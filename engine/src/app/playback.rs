@@ -585,7 +585,8 @@ impl App {
                 return;
             }
         };
-        // One sound at a time.
+        // One playable medium at a time.
+        self.close_video();
         self.stop_audio();
         self.audio.next_id += 1;
         let id = self.audio.next_id;
@@ -696,7 +697,8 @@ impl App {
                 return;
             }
         };
-        // One sound at a time.
+        // One playable medium at a time.
+        self.close_video();
         self.stop_audio();
         self.audio.next_id += 1;
         let id = self.audio.next_id;
@@ -1155,6 +1157,7 @@ mod tests {
                 kind: MediaKind::Voice,
                 source: Box::new(MediaSource::Plain(address.as_str().into())),
                 audio: Some(Arc::new(meta)),
+                mime: None,
             }),
             ..Message::default()
         }

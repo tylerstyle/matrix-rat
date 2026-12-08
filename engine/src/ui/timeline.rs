@@ -2304,7 +2304,8 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect, popup: Option<Rect>) {
     // such a transmission never arrives, and the other copies of that picture on
     // screen would stay empty (see `ImageStore::verify`). A picture already sent
     // shows around them.
-    let covered = app.modal.is_some() || app.help_open || app.images.viewer_open();
+    let covered =
+        app.modal.is_some() || app.help_open || app.images.viewer_open() || app.video_open();
     let pills = corner_pills(app, content, scroll);
     let overlays: Vec<Rect> = pills.iter().map(|pill| pill.0).chain(popup).collect();
     // Check the whole picture/emote rectangle against overlays so a canvas never floats
@@ -3437,6 +3438,7 @@ mod tests {
                 mxc_uri!("mxc://example.org/v").to_owned(),
             )),
             audio: None,
+            mime: None,
         });
 
         let mut video = room.messages[0].clone();
@@ -3451,6 +3453,7 @@ mod tests {
                 mxc_uri!("mxc://example.org/vid").to_owned(),
             )),
             audio: None,
+            mime: None,
         });
         let thumb_key = "mxc://example.org/vthumb";
         video.image = Some(crate::images::testing::remote_image(
@@ -3882,6 +3885,7 @@ mod tests {
                 mxc_uri!("mxc://example.org/v").to_owned(),
             )),
             audio: None,
+            mime: None,
         });
         let mut room = demo_rooms().remove(0);
         room.messages = vec![by(alice, "alice", "listen"), voice];

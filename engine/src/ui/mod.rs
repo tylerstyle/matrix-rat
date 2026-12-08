@@ -41,6 +41,8 @@ pub use composer::Mic;
 #[cfg(test)]
 pub use composer::SYMBOLS;
 pub(crate) use status::sync_status_label;
+#[cfg(test)]
+pub(crate) use status::timeline_open_hint;
 pub use timeline::RowCache;
 
 use ratatui::Frame;
@@ -207,7 +209,8 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         .buffer_mut()
         .set_style(area, app.theme.style(Role::Text));
 
-    let overlay_open = app.modal.is_some() || app.help_open || app.images.viewer_open();
+    let overlay_open =
+        app.modal.is_some() || app.help_open || app.images.viewer_open() || app.video_open();
     // Anchored context menus (`Modal::Menu`) point at a fixed screen coordinate (e.g. a
     // long-pressed message or composer cell): shrinking the composer would shift the
     // timeline underneath the anchor and point the menu at another message.
@@ -393,7 +396,15 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         ),
         None => area,
     };
+    app.video_bottom_rows = area.height.saturating_sub(overlay_area.height);
     image::draw_viewer(frame, app, overlay_area);
+    if app.video_open() {
+        frame.buffer_mut().set_style(
+            overlay_area,
+            ratatui::style::Style::new().add_modifier(ratatui::style::Modifier::DIM),
+        );
+        app.hits.add(overlay_area, HitId::Backdrop);
+    }
     if app.help_open {
         help::draw(frame, app, overlay_area);
     }
@@ -405,12 +416,14 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         // trigger status buttons, while keeping the key bar bright and tappable above
         // the composer box (or above the status line when no composer fits it).
         let has_backdrop = app.images.viewer_open()
+            || app.video_open()
             || app.help_open
             || matches!(
                 &app.modal,
                 Some(modal) if !matches!(modal, crate::modal::Modal::Menu(_))
             );
         let dims_backdrop = app.images.viewer_open()
+            || app.video_open()
             || app.help_open
             || matches!(
                 &app.modal,

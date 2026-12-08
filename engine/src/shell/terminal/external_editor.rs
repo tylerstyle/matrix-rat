@@ -86,6 +86,7 @@ fn snapshot_of(event: &MatrixEvent) -> Option<Snapshot<'_>> {
         | MatrixEvent::NoticeClicked { .. }
         | MatrixEvent::FileSaved { .. }
         | MatrixEvent::AudioFetched { .. }
+        | MatrixEvent::VideoFetched { .. }
         | MatrixEvent::SpeechFetched { .. }
         | MatrixEvent::LinkPreview { .. }
         | MatrixEvent::Avatar { .. }

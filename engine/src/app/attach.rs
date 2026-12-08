@@ -1345,6 +1345,7 @@ mod tests {
                 matrix_sdk::ruma::OwnedMxcUri::from("mxc://example.org/report"),
             )),
             audio: None,
+            mime: None,
         });
         app.rooms[0].messages.push(file);
         app.timeline.selected = Some(3);

@@ -178,7 +178,7 @@ impl App {
             }
             _ => None,
         };
-        if self.images.viewer_open() {
+        if self.images.viewer_open() || self.video_open() {
             return;
         }
         if matches!(self.modal, Some(Modal::New(ref popup)) if popup.busy.is_none()) {

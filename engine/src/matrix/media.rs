@@ -38,6 +38,8 @@ const AVATAR_TIMEOUT: Duration = Duration::from_secs(20);
 const SAVE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 /// A sound to play is waited for; a large one may take a while.
 const AUDIO_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+/// A video played in the browser may be up to 250 MB on desktop.
+const VIDEO_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 /// Below this size the file itself is fetched instead of a thumbnail: it is needed for
 /// the viewer anyway and saves the server the scaling.
 const SMALL_FILE: u64 = 256 * 1024;
@@ -73,6 +75,9 @@ pub struct Media {
     /// The download of the sound to play, if one is on its way: one at a time, given
     /// up when another is asked for, when the app cancels it, and with the session.
     audio: Mutex<JoinSet<()>>,
+    /// The download of the browser video to play, if one is on its way: one at a time,
+    /// given up when another is asked for, when the app cancels it, and with the session.
+    video: Mutex<JoinSet<()>>,
     /// The downloads of sounds to transcribe, by the app's number for each: given up
     /// one by one when the app cancels, and all with the session.
     speech: Mutex<(JoinSet<()>, HashMap<u64, rt::AbortHandle>)>,
@@ -92,6 +97,7 @@ impl Media {
             save_slot: Arc::new(Semaphore::new(1)),
             fetches: Mutex::default(),
             audio: Mutex::default(),
+            video: Mutex::default(),
             speech: Mutex::default(),
         }
     }
@@ -363,6 +369,49 @@ impl Media {
     pub fn cancel_audio(&self) {
         self.audio.lock().expect("not poisoned").abort_all();
     }
+
+    /// Downloads and decrypts a video into memory for browser playback (at most
+    /// `max_bytes`), replacing any earlier in-flight video download. Skips writing back
+    /// into the SDK media store so large videos are not cloned or stored in IndexedDB.
+    pub fn fetch_video(&self, id: u64, file: Attachment, max_bytes: u64) {
+        let client = self.client.clone();
+        let events = self.events.clone();
+        let mut video = self.video.lock().expect("not poisoned");
+        video.abort_all();
+        while video.try_join_next().is_some() {}
+        video.spawn(async move {
+            let result =
+                match rt::timeout(VIDEO_TIMEOUT, load_video_bytes(&client, &file, max_bytes)).await
+                {
+                    Ok(result) => result,
+                    Err(_) => Err(crate::video::FetchError::TimedOut),
+                };
+            let _ = events.send(MatrixEvent::VideoFetched { id, result });
+        });
+    }
+
+    /// Gives up the download of the video to play, if one is on its way.
+    pub fn cancel_video(&self) {
+        self.video.lock().expect("not poisoned").abort_all();
+    }
+}
+
+/// The bytes of a video message (decrypted), at most `max_bytes`, without storing the
+/// downloaded copy back into the SDK's cache.
+async fn load_video_bytes(
+    client: &Client,
+    file: &Attachment,
+    max_bytes: u64,
+) -> Result<Vec<u8>, crate::video::FetchError> {
+    if file.size.is_some_and(|size| size > max_bytes) {
+        return Err(crate::video::FetchError::TooLarge);
+    }
+    get_with_cache(client, &file.source, None, max_bytes, false)
+        .await
+        .map_err(|refused| match refused {
+            Refused::TooLarge(_) => crate::video::FetchError::TooLarge,
+            Refused::Failed => crate::video::FetchError::Failed,
+        })
 }
 
 impl Media {
@@ -793,6 +842,19 @@ async fn get(
     thumbnail: Option<Thumb>,
     limit: u64,
 ) -> Result<Vec<u8>, Refused> {
+    get_with_cache(client, source, thumbnail, limit, true).await
+}
+
+/// Like [`get`], letting callers opt out of cloning downloaded bytes into the SDK media
+/// store (used for large browser videos; existing store entries such as local send-queue
+/// echoes are still read first).
+async fn get_with_cache(
+    client: &Client,
+    source: &MediaSource,
+    thumbnail: Option<Thumb>,
+    limit: u64,
+    cache: bool,
+) -> Result<Vec<u8>, Refused> {
     let uri = match source {
         MediaSource::Plain(uri) => uri,
         MediaSource::Encrypted(file) => &file.url,
@@ -845,20 +907,27 @@ async fn get(
         // As large as the encrypted file; the hash is checked at the end.
         MediaSource::Encrypted(file) => {
             let info = MediaEncryptionInfo::from((**file).clone());
+            let cipher_len = bytes.len();
             let mut input = std::io::Cursor::new(bytes);
-            let mut plain = Vec::new();
+            // Pre-size once (AES-CTR plaintext matches ciphertext length) so large videos
+            // do not trigger doubling reallocations inside 32-bit wasm linear memory.
+            let mut plain = Vec::with_capacity(cipher_len);
             let read = match AttachmentDecryptor::new(&mut input, info) {
                 Ok(mut reader) => reader.read_to_end(&mut plain).is_ok(),
                 Err(_) => false,
             };
+            drop(input);
             if !read {
                 tracing::debug!("could not decrypt media");
                 return Err(Refused::Failed);
             }
+            if plain.len() as u64 > limit {
+                return Err(Refused::TooLarge(Some(plain.len() as u64)));
+            }
             plain
         }
     };
-    if let Ok(store) = client.media_store().lock().await {
+    if cache && let Ok(store) = client.media_store().lock().await {
         let _ = store
             .add_media_content(&request, bytes.clone(), IgnoreMediaRetentionPolicy::No)
             .await;
@@ -1182,6 +1251,7 @@ mod tests {
                     mime: Some("audio/ogg".to_owned()),
                     ..Default::default()
                 })),
+                mime: None,
             }
         };
         let root = std::env::temp_dir().join(format!("matrix-rat-sound-{}", std::process::id()));

@@ -123,6 +123,7 @@ fn markup_app() -> App {
                     "mxc://example.org/file".into(),
                 )),
                 audio: None,
+                mime: None,
             }),
             ..message(3, "<img src=x onerror=alert(1)>.txt")
         },

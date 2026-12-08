@@ -255,7 +255,7 @@ const versionStates = new Map();
 const workerLog = [];
 // SMOKE_ONLY=<part>: only that part (plain, leftovers, demo, touch, keybar, viewport,
 // field, kb, doctor, framed, scheme, session, leftovers-live, avatars, decode, playback,
-// video-poster, links, files, worker).
+// video-poster, video, links, files, worker).
 const only = process.env.SMOKE_ONLY || null;
 const part = (name) => !only || only === name;
 function send(method, params = {}, sessionId) {
@@ -10564,6 +10564,462 @@ if (sessionUrl && part("video-poster")) {
   }
 } else if (part("video-poster")) {
   info("the browser video-poster check (part 5a-5) needs a session page URL: skipped");
+}
+
+// --- 5a-6. Browser video playback overlay (Task 235) ---------------------------------
+
+if (sessionUrl && part("video")) {
+  const homeserver = new URL(sessionUrl).origin;
+  const b64url = (buf) => buf.toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+  const b64std = (buf) => buf.toString("base64").replace(/=+$/, "");
+  const cs = async (method, path, token, body, contentType = "application/json") => {
+    const headers = {};
+    if (token) headers.Authorization = `Bearer ${token}`;
+    if (body !== undefined) headers["Content-Type"] = contentType;
+    const res = await fetch(`${homeserver}${path}`, {
+      method,
+      headers,
+      body: body === undefined ? undefined : (Buffer.isBuffer(body) ? body : JSON.stringify(body)),
+    });
+    const json = await res.json().catch(() => null);
+    return { ok: res.ok, status: res.status, json };
+  };
+  const makeSilentWav = (ms = 200) => {
+    const rate = 8000;
+    const samples = Math.floor((rate * ms) / 1000);
+    const buf = Buffer.alloc(44 + samples);
+    buf.write("RIFF", 0);
+    buf.writeUInt32LE(36 + samples, 4);
+    buf.write("WAVEfmt ", 8);
+    buf.writeUInt32LE(16, 16);
+    buf.writeUInt16LE(1, 20);
+    buf.writeUInt16LE(1, 22);
+    buf.writeUInt32LE(rate, 24);
+    buf.writeUInt32LE(rate, 28);
+    buf.writeUInt16LE(1, 32);
+    buf.writeUInt16LE(8, 34);
+    buf.write("data", 36);
+    buf.writeUInt32LE(samples, 40);
+    buf.fill(0x80, 44);
+    return buf;
+  };
+  const VIDEO_PLAY_WATCH = `(() => {
+    const log = window.__mrVidPlay = { plays: [], created: [], revoked: [] };
+    const create = URL.createObjectURL;
+    URL.createObjectURL = function (object) {
+      const url = create.call(URL, object);
+      log.created.push({ url, type: (object && object.type) || "" });
+      return url;
+    };
+    const revoke = URL.revokeObjectURL;
+    URL.revokeObjectURL = function (url) {
+      log.revoked.push(url);
+      return revoke.call(URL, url);
+    };
+    const play = HTMLMediaElement.prototype.play;
+    HTMLMediaElement.prototype.play = function () {
+      if (this.id === "video-player") {
+        const made = log.created.find((c) => c.url === this.src);
+        log.plays.push({
+          type: made ? made.type : (this.src ? "other" : "none"),
+          active: navigator.userActivation ? navigator.userActivation.isActive : null,
+        });
+      }
+      return play.call(this);
+    };
+  })();`;
+  const vidState = (page) => page.eval(`(() => {
+    const log = window.__mrVidPlay || { plays: [], created: [], revoked: [] };
+    const overlay = document.getElementById("video-overlay");
+    const card = document.getElementById("video-card");
+    const player = document.getElementById("video-player");
+    const msg = document.getElementById("video-message");
+    const dl = document.getElementById("video-download");
+    const ms = navigator.mediaSession;
+    const revokedSet = new Set(log.revoked);
+    const nonSilent = log.created.filter((c) => c.type !== "audio/wav");
+    const vidUrls = log.created.filter((c) => /^video\\//i.test(c.type));
+    const oRect = overlay && !overlay.hidden ? overlay.getBoundingClientRect() : null;
+    const cRect = card && overlay && !overlay.hidden ? card.getBoundingClientRect() : null;
+    return {
+      overlayVisible: !!overlay && !overlay.hidden,
+      failed: !!overlay && overlay.classList.contains("mr-video-failed"),
+      tap: !!overlay && overlay.classList.contains("mr-video-tap"),
+      covered: !!overlay && overlay.classList.contains("mr-video-covered"),
+      playerHidden: !!player && player.classList.contains("mr-video-hidden"),
+      hasSrc: !!player && player.hasAttribute("src"),
+      controls: !!player && player.controls,
+      playsInline: !!player && (player.playsInline || player.hasAttribute("playsinline")),
+      readyState: player ? player.readyState : 0,
+      videoWidth: player ? player.videoWidth : 0,
+      videoHeight: player ? player.videoHeight : 0,
+      paused: player ? player.paused : true,
+      ended: player ? player.ended : false,
+      t: player ? player.currentTime : -1,
+      message: msg && !msg.hidden ? (msg.textContent || "") : "",
+      downloadVisible: !!dl && !dl.hidden,
+      title: ms && ms.metadata ? ms.metadata.title : null,
+      artist: ms && ms.metadata ? ms.metadata.artist : null,
+      playback: ms ? ms.playbackState : null,
+      plays: log.plays,
+      videoUrlsCreated: vidUrls.length,
+      videoUrlsRevoked: vidUrls.filter((c) => revokedSet.has(c.url)).length,
+      nonSilentCreated: nonSilent.length,
+      nonSilentRevoked: nonSilent.filter((c) => revokedSet.has(c.url)).length,
+      scrollX: window.scrollX,
+      scrollY: window.scrollY,
+      overlayRect: oRect ? { top: oRect.top, left: oRect.left, right: oRect.right, bottom: oRect.bottom } : null,
+      cardRect: cRect ? { top: cRect.top, left: cRect.left, right: cRect.right, bottom: cRect.bottom } : null,
+    };
+  })()`);
+  const waitVid = async (page, pred, timeout = 15000) => {
+    const end = Date.now() + timeout;
+    let s = null;
+    while (Date.now() < end) {
+      s = await vidState(page).catch(() => null);
+      if (s && pred(s)) return s;
+      await sleep(100);
+    }
+    return s;
+  };
+  const selectMsg = async (page, needle) => {
+    await page.key("2", "Digit2", 50, 1); // Alt-2 -> timeline
+    await sleep(100);
+    await page.key("End", "End", 35);
+    await sleep(100);
+    const pos = await page.find(needle);
+    if (!pos) return false;
+    await page.click(pos[0], pos[1]);
+    return true;
+  };
+
+  let bobAuth = null;
+  let roomId = null;
+  const genPage = await Page.open("vid-play-gen", "about:blank", 640, 480, "dark");
+  const deskPage = await Page.open("video-desktop", null, 1280, 800, "dark");
+  const phonePage = await Page.open("video-phone", null, 390, 844, "dark");
+  try {
+    const webmB64 = await genPage.eval(`(async () => {
+      const c = document.createElement("canvas");
+      c.width = 320;
+      c.height = 240;
+      const ctx = c.getContext("2d");
+      const paint = (i) => {
+        ctx.fillStyle = i % 2 === 0 ? "#24476b" : "#c85a32";
+        ctx.fillRect(0, 0, c.width, c.height);
+        ctx.fillStyle = "#f4f1ea";
+        ctx.fillRect(20 + (i * 12) % 200, 60, 80, 80);
+      };
+      paint(0);
+      const stream = c.captureStream(15);
+      const mime = MediaRecorder.isTypeSupported("video/webm;codecs=vp8")
+        ? "video/webm;codecs=vp8"
+        : "video/webm";
+      const rec = new MediaRecorder(stream, { mimeType: mime });
+      const chunks = [];
+      rec.ondataavailable = (e) => { if (e.data && e.data.size > 0) chunks.push(e.data); };
+      const stopped = new Promise((resolve) => { rec.onstop = resolve; });
+      rec.start();
+      for (let i = 1; i <= 16; i++) {
+        await new Promise((r) => setTimeout(r, 90));
+        paint(i);
+      }
+      rec.stop();
+      await stopped;
+      stream.getTracks().forEach((t) => t.stop());
+      const buf = new Uint8Array(await new Blob(chunks, { type: "video/webm" }).arrayBuffer());
+      let bin = "";
+      for (let i = 0; i < buf.length; i++) bin += String.fromCharCode(buf[i]);
+      return btoa(bin);
+    })()`);
+    await genPage.close().catch(() => {});
+    const webmBytes = Buffer.from(webmB64 || "", "base64");
+
+    secret("bobpass");
+    bobAuth = (await cs("POST", "/_matrix/client/v3/login", null, {
+      type: "m.login.password",
+      identifier: { type: "m.id.user", user: "bob" },
+      password: "bobpass",
+      initial_device_display_name: "smoke video setup",
+    })).json;
+    const bobToken = bobAuth?.access_token;
+    if (bobToken) secret(bobToken);
+    if (bobAuth?.device_id) secrets.push(bobAuth.device_id);
+    if (bobAuth?.user_id) secrets.push(bobAuth.user_id);
+    const created = await cs("POST", "/_matrix/client/v3/createRoom", bobToken, {
+      name: "Video Play Room",
+      preset: "private_chat",
+    });
+    roomId = created.json?.room_id;
+    if (roomId) secrets.push(roomId);
+
+    const uploadEncryptedVideo = async (txn, filename, bytes, info) => {
+      const keyBytes = randomBytes(32);
+      const ivBytes = Buffer.concat([randomBytes(8), Buffer.alloc(8)]);
+      const cipher = createCipheriv("aes-256-ctr", keyBytes, ivBytes);
+      const ciphertext = Buffer.concat([cipher.update(bytes), cipher.final()]);
+      const up = await cs("POST", `/_matrix/media/v3/upload?filename=${encodeURIComponent(filename)}`,
+        bobToken, ciphertext, "application/octet-stream");
+      const mxc = up.json?.content_uri;
+      if (mxc) secrets.push(mxc.replace(/^mxc:\/\/[^/]+\//, ""));
+      secret(b64url(keyBytes));
+      return cs("PUT",
+        `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/send/m.room.message/${txn}`,
+        bobToken, {
+          msgtype: "m.video",
+          body: filename,
+          file: {
+            url: mxc,
+            key: { kty: "oct", key_ops: ["encrypt", "decrypt"], alg: "A256CTR", k: b64url(keyBytes), ext: true },
+            iv: b64std(ivBytes),
+            hashes: { sha256: b64std(createHash("sha256").update(ciphertext).digest()) },
+            v: "v2",
+          },
+          info,
+        });
+    };
+
+    const corruptWebm = Buffer.concat([
+      Buffer.from([0x1a, 0x45, 0xdf, 0xa3, 0x9f, 0x42, 0x82, 0x84]),
+      Buffer.from("webm-not-a-valid-stream-at-all"),
+    ]);
+    const audioOnlyWav = makeSilentWav(250);
+    const sentGood = roomId && webmBytes.length > 256
+      ? await uploadEncryptedVideo("vid-good", "demo-clip.webm", webmBytes, {
+        mimetype: "video/webm", size: webmBytes.length, w: 320, h: 240,
+      }) : { ok: false };
+    const sentBad = roomId ? await uploadEncryptedVideo("vid-bad", "broken.webm", corruptWebm, {
+      mimetype: "video/webm", size: corruptWebm.length,
+    }) : { ok: false };
+    const sentAudioOnly = roomId ? await uploadEncryptedVideo("vid-zero", "no-track.bin", audioOnlyWav, {
+      size: audioOnlyWav.length,
+    }) : { ok: false };
+    const sentAvi = roomId ? await uploadEncryptedVideo("vid-avi", "legacy.avi", Buffer.from("RIFF0000AVI "), {
+      mimetype: "video/x-msvideo", size: 12,
+    }) : { ok: false };
+    const sentPhoneBig = roomId ? await uploadEncryptedVideo("vid-pbig", "phone-big.webm", Buffer.from("x"), {
+      mimetype: "video/webm", size: 150_000_000,
+    }) : { ok: false };
+    const sentGiant = roomId ? await uploadEncryptedVideo("vid-giant", "giant.webm", Buffer.from("x"), {
+      mimetype: "video/webm", size: 300_000_000,
+    }) : { ok: false };
+    ok("video: encrypted video fixtures posted to test room",
+      !!(sentGood.ok && sentBad.ok && sentAudioOnly.ok && sentAvi.ok && sentPhoneBig.ok && sentGiant.ok),
+      `webm=${webmBytes.length} B`);
+
+    const loginAndOpen = async (page) => {
+      await page.navigate(sessionUrl);
+      await page.waitText("Log in to Matrix", 60000);
+      await page.clearField();
+      await page.type(homeserver);
+      await page.key("Tab", "Tab", 9);
+      await page.type("bob");
+      await page.key("Tab", "Tab", 9);
+      await page.type("bobpass");
+      await page.key("Enter", "Enter", 13);
+      await page.waitFor((t) => isSyncedScreen(t), "synced session for video", 60000);
+      const sess = await page.eval(`(() => {
+        let r = null; try { r = JSON.parse(localStorage.getItem('mr.session')); } catch (e) {}
+        return { r, p: localStorage.getItem('mr.passphrase') };
+      })()`);
+      if (sess?.r) {
+        secret(sess.r.store, sess.r.tokens?.access, sess.r.tokens?.refresh);
+        secrets.push(sess.r.user, sess.r.device);
+      }
+      if (sess?.p) secret(sess.p);
+      await page.key("k", "KeyK", 75, 2);
+      await page.type("video play");
+      await page.waitFor(
+        (t) => t.split("\n").slice(3).some((l) => l.slice(0, 24).toLowerCase().includes("video play")),
+        "filtered video play room",
+        15000,
+      );
+      await page.key("Enter", "Enter", 13);
+      await page.waitFor(
+        (t) => t.split("\n").slice(0, 3).some((l) => l.includes("Video Play Room")),
+        "opened video play room",
+        15000,
+      );
+      await page.waitText("giant.webm", 15000);
+    };
+
+    // Desktop checks.
+    await deskPage.cmd("Page.addScriptToEvaluateOnNewDocument", { source: VIDEO_PLAY_WATCH });
+    await loginAndOpen(deskPage);
+
+    // Select demo-clip.webm (navigate up from bottom message so we check status bar before opening).
+    await deskPage.key("2", "Digit2", 50, 1);
+    await sleep(150);
+    for (let i = 0; i < 6; i++) {
+      await deskPage.key("ArrowUp", "ArrowUp", 38);
+      await sleep(60);
+    }
+    const statusText = await deskPage.eval(`(() => {
+      const rows = Array.from(document.querySelectorAll('#term_ratzilla_grid pre'));
+      return rows.length ? rows[rows.length - 1].textContent : '';
+    })()`);
+    ok("video: browser status bar stays minimal and does not fall through to view",
+      !statusText.includes("view"), statusText.trim());
+
+    // Open demo-clip.webm with `o` -> unlocks synchronously in gesture, decrypts, decodes 320x240, plays.
+    await deskPage.key("o", "KeyO", 79, 0, "o");
+    const playing = await waitVid(deskPage,
+      (s) => s.overlayVisible && !s.playerHidden && s.videoWidth === 320 && s.videoHeight === 240 && (s.t > 0 || s.ended),
+      15000);
+    const unlockPlay = playing?.plays?.[0];
+    const realPlay = playing?.plays?.find((p) => p.type === "video/webm");
+    ok("video: unlocks in gesture, opens over chat with controls/playsinline, decodes and plays encrypted WebM",
+      !!playing && playing.overlayVisible && !playing.playerHidden && !playing.failed &&
+        playing.controls && playing.playsInline &&
+        playing.videoWidth === 320 && playing.videoHeight === 240 && (playing.t > 0 || playing.ended) &&
+        unlockPlay?.type === "audio/wav" && unlockPlay?.active === true && !!realPlay,
+      JSON.stringify({
+        vis: playing?.overlayVisible, hidden: playing?.playerHidden,
+        dims: `${playing?.videoWidth}x${playing?.videoHeight}`, t: playing?.t, ended: playing?.ended,
+        unlock: unlockPlay, real: realPlay,
+      }));
+    ok("video: Media Session exposes only generic Video / matrix-rat metadata",
+      playing?.title === "Video" && playing?.artist === "matrix-rat",
+      `title=${playing?.title} artist=${playing?.artist}`);
+
+    // visibilitychange(hidden) pauses playback while leaving overlay open.
+    const pausedOnHide = await deskPage.eval(`(async () => {
+      const p = document.getElementById("video-player");
+      if (p.ended || p.paused) { p.currentTime = 0; try { await p.play(); } catch (_) {} }
+      const before = p.paused;
+      Object.defineProperty(document, "hidden", { configurable: true, get: () => true });
+      document.dispatchEvent(new Event("visibilitychange"));
+      const after = p.paused;
+      delete document.hidden;
+      document.dispatchEvent(new Event("visibilitychange"));
+      return { before, after, overlayOpen: !document.getElementById("video-overlay").hidden };
+    })()`);
+    ok("video: pauses on visibilitychange(hidden) and keeps overlay open",
+      pausedOnHide.after === true && pausedOnHide.overlayOpen === true,
+      JSON.stringify(pausedOnHide));
+
+    // Esc closes overlay, stops playback, revokes blob URL, clears Media Session, no page scroll.
+    await deskPage.key("Escape", "Escape", 27);
+    const afterEsc = await waitVid(deskPage,
+      (s) => !s.overlayVisible && !s.hasSrc && s.videoUrlsCreated === s.videoUrlsRevoked, 8000);
+    ok("video: Esc closes overlay, clears src, revokes blob URL, clears Media Session, keeps scroll (0,0)",
+      !!afterEsc && !afterEsc.overlayVisible && !afterEsc.hasSrc &&
+        afterEsc.videoUrlsCreated === 1 && afterEsc.videoUrlsRevoked === 1 &&
+        afterEsc.title === null && afterEsc.scrollX === 0 && afterEsc.scrollY === 0,
+      JSON.stringify({
+        vis: afterEsc?.overlayVisible, src: afterEsc?.hasSrc,
+        made: afterEsc?.videoUrlsCreated, rev: afterEsc?.videoUrlsRevoked,
+        title: afterEsc?.title, scroll: [afterEsc?.scrollX, afterEsc?.scrollY],
+      }));
+
+    // Reopen and close via Close button.
+    await deskPage.key("o", "KeyO", 79, 0, "o");
+    await waitVid(deskPage, (s) => s.overlayVisible && !s.playerHidden, 12000);
+    await deskPage.eval(`document.getElementById("video-close").click()`);
+    const afterBtn = await waitVid(deskPage,
+      (s) => !s.overlayVisible && !s.hasSrc && s.videoUrlsRevoked === s.videoUrlsCreated, 8000);
+    ok("video: Close button stops playback and revokes blob URL",
+      !!afterBtn && !afterBtn.overlayVisible && !afterBtn.hasSrc &&
+        afterBtn.videoUrlsCreated === 2 && afterBtn.videoUrlsRevoked === 2,
+      JSON.stringify({ made: afterBtn?.videoUrlsCreated, rev: afterBtn?.videoUrlsRevoked }));
+
+    // Reopen and close via backdrop tap outside #video-card.
+    await deskPage.key("o", "KeyO", 79, 0, "o");
+    const openForBackdrop = await waitVid(deskPage, (s) => s.overlayVisible && !s.playerHidden && !!s.overlayRect, 12000);
+    if (openForBackdrop?.overlayRect) {
+      await deskPage.click(openForBackdrop.overlayRect.left + 2, openForBackdrop.overlayRect.top + 2);
+    }
+    const afterBackdrop = await waitVid(deskPage,
+      (s) => !s.overlayVisible && !s.hasSrc && s.videoUrlsRevoked === s.videoUrlsCreated, 8000);
+    ok("video: clicking backdrop outside card closes overlay and revokes blob URL",
+      !!afterBackdrop && !afterBackdrop.overlayVisible && !afterBackdrop.hasSrc &&
+        afterBackdrop.videoUrlsCreated === 3 && afterBackdrop.videoUrlsRevoked === 3,
+      JSON.stringify({ made: afterBackdrop?.videoUrlsCreated, rev: afterBackdrop?.videoUrlsRevoked }));
+
+    // Corrupt WebM -> runtime decode error -> clear message + Download original, no black box, URL revoked.
+    await selectMsg(deskPage, "broken.webm");
+    const badState = await waitVid(deskPage, (s) => s.overlayVisible && s.failed, 12000);
+    ok("video: corrupt video shows clear message and Download original (never black box) and revokes URL",
+      !!badState && badState.failed && badState.playerHidden && !badState.hasSrc &&
+        badState.downloadVisible && badState.message.includes("Download original") &&
+        badState.videoUrlsCreated === 4 && badState.videoUrlsRevoked === 4,
+      JSON.stringify({
+        failed: badState?.failed, hidden: badState?.playerHidden, src: badState?.hasSrc,
+        msg: badState?.message, made: badState?.videoUrlsCreated, rev: badState?.videoUrlsRevoked,
+      }));
+    await deskPage.key("Escape", "Escape", 27);
+    await waitVid(deskPage, (s) => !s.overlayVisible, 5000);
+
+    // Audio-only WAV masquerading as m.video (0x0 videoWidth/videoHeight) -> rejected as unsupported, never black box.
+    const beforeZero = await vidState(deskPage);
+    await selectMsg(deskPage, "no-track.bin");
+    const zeroState = await waitVid(deskPage, (s) => s.overlayVisible && s.failed, 12000);
+    ok("video: audio-only 0x0 decode rejected with clear message (no black box) and URL revoked",
+      !!zeroState && zeroState.failed && zeroState.playerHidden && !zeroState.hasSrc &&
+        zeroState.downloadVisible && zeroState.message.includes("Download original") &&
+        zeroState.nonSilentCreated === beforeZero.nonSilentCreated + 1 &&
+        zeroState.nonSilentRevoked === zeroState.nonSilentCreated,
+      JSON.stringify({
+        failed: zeroState?.failed, hidden: zeroState?.playerHidden, src: zeroState?.hasSrc,
+        made: zeroState?.nonSilentCreated, rev: zeroState?.nonSilentRevoked, msg: zeroState?.message,
+      }));
+    await deskPage.key("Escape", "Escape", 27);
+    await waitVid(deskPage, (s) => !s.overlayVisible, 5000);
+
+    // Unsupported MIME (AVI) -> refused before fetch (0 new video blobs).
+    const beforeAvi = (await vidState(deskPage)).videoUrlsCreated;
+    await selectMsg(deskPage, "legacy.avi");
+    const aviState = await waitVid(deskPage, (s) => s.overlayVisible && s.failed, 8000);
+    ok("video: unsupported AVI refused before fetch with message and Download original",
+      !!aviState && aviState.failed && aviState.playerHidden && aviState.downloadVisible &&
+        aviState.message.includes("AVI") && aviState.videoUrlsCreated === beforeAvi,
+      `msg=${aviState?.message} blobs=${aviState?.videoUrlsCreated}/${beforeAvi}`);
+    await deskPage.key("Escape", "Escape", 27);
+    await waitVid(deskPage, (s) => !s.overlayVisible, 5000);
+
+    // Over desktop cap (300 MB > 250 MB) -> refused before fetch (0 new video blobs).
+    await selectMsg(deskPage, "giant.webm");
+    const giantState = await waitVid(deskPage, (s) => s.overlayVisible && s.failed, 8000);
+    ok("video: over desktop cap (300 MB) refused before fetch with message and Download original",
+      !!giantState && giantState.failed && giantState.playerHidden && giantState.downloadVisible &&
+        giantState.message.includes("too large") && giantState.videoUrlsCreated === beforeAvi,
+      `msg=${giantState?.message} blobs=${giantState?.videoUrlsCreated}/${beforeAvi}`);
+    await deskPage.key("Escape", "Escape", 27);
+    await waitVid(deskPage, (s) => !s.overlayVisible, 5000);
+
+    // Phone viewport (390x844, coarse pointer): 150 MB hits phone 100 MB cap, key bar stays uncovered & Esc closes.
+    await phonePage.cmd("Emulation.setTouchEmulationEnabled", { enabled: true, configuration: "mobile", maxTouchPoints: 2 });
+    await phonePage.size(390, 844, true);
+    await phonePage.cmd("Page.addScriptToEvaluateOnNewDocument", { source: VIDEO_PLAY_WATCH });
+    await loginAndOpen(phonePage);
+    await selectMsg(phonePage, "phone-big.webm");
+    const phoneCap = await waitVid(phonePage, (s) => s.overlayVisible && s.failed && !!s.overlayRect, 8000);
+    const escChip = await phonePage.find("Esc");
+    const aboveKeybar = !!(phoneCap?.overlayRect && escChip && phoneCap.overlayRect.bottom <= escChip[1] + 2);
+    ok("video: phone 100 MB cap refuses 150 MB clip before fetch and keeps key bar uncovered",
+      !!phoneCap && phoneCap.failed && phoneCap.videoUrlsCreated === 0 &&
+        phoneCap.message.includes("on phones") && phoneCap.downloadVisible && aboveKeybar,
+      `msg=${phoneCap?.message} bottom=${phoneCap?.overlayRect?.bottom} escY=${escChip?.[1]}`);
+    if (escChip) await phonePage.click(escChip[0], escChip[1]);
+    const phoneClosed = await waitVid(phonePage, (s) => !s.overlayVisible, 5000);
+    ok("video: tapping phone key bar Esc closes video overlay with zero scroll",
+      !!phoneClosed && !phoneClosed.overlayVisible && phoneClosed.scrollX === 0 && phoneClosed.scrollY === 0,
+      JSON.stringify({ vis: phoneClosed?.overlayVisible, scroll: [phoneClosed?.scrollX, phoneClosed?.scrollY] }));
+  } finally {
+    await genPage.close().catch(() => {});
+    await deskPage.close().catch(() => {});
+    await phonePage.close().catch(() => {});
+    const bobToken = bobAuth?.access_token;
+    if (bobToken) {
+      if (roomId) {
+        await cs("POST", `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/leave`, bobToken, {}).catch(() => {});
+        await cs("POST", `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/forget`, bobToken, {}).catch(() => {});
+      }
+      await cs("POST", "/_matrix/client/v3/logout", bobToken, {}).catch(() => {});
+    }
+  }
+} else if (part("video")) {
+  info("the browser video check (part 5a-6) needs a session page URL: skipped");
 }
 
 // --- 5b. The browser's answer about notifications, links and copy (step 18, part 1) --

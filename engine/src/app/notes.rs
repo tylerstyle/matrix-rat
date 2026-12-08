@@ -1041,6 +1041,7 @@ mod tests {
                     waveform: Vec::new(),
                     mime: Some("audio/ogg".to_owned()),
                 })),
+                mime: None,
             }),
             ..Message::default()
         }

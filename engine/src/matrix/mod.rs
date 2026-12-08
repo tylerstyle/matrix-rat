@@ -355,6 +355,18 @@ pub enum MatrixCmd {
     },
     /// Give up the download of [`MatrixCmd::FetchAudio`]; it is not answered.
     CancelAudio,
+    /// Download and decrypt a video message into memory for browser playback (at most
+    /// `max_bytes`), replacing any earlier in-flight video download and skipping cache
+    /// insertion so large videos are not duplicated in memory/IndexedDB. Answered with
+    /// [`MatrixEvent::VideoFetched`].
+    FetchVideo {
+        /// The app's number for the video overlay attempt.
+        id: u64,
+        file: crate::model::Attachment,
+        max_bytes: u64,
+    },
+    /// Give up the download of [`MatrixCmd::FetchVideo`]; it is not answered.
+    CancelVideo,
     /// Download a voice or audio message into a private file in `dir`, to be
     /// transcribed, under the limits of [`MatrixCmd::FetchAudio`] but beside it (what
     /// plays is left alone, and several may be on their way); answered with
@@ -675,6 +687,14 @@ impl MatrixCmd {
             // The source of an encrypted file carries its key; the folder is a path.
             Self::FetchAudio { id, .. } => ("FetchAudio", vec![Some(format!("sound {id}"))]),
             Self::CancelAudio => ("CancelAudio", vec![]),
+            Self::FetchVideo { id, max_bytes, .. } => (
+                "FetchVideo",
+                vec![
+                    Some(format!("video {id}")),
+                    Some(format!("max {max_bytes}")),
+                ],
+            ),
+            Self::CancelVideo => ("CancelVideo", vec![]),
             Self::FetchSpeech { id, .. } => ("FetchSpeech", vec![Some(format!("run {id}"))]),
             Self::CancelSpeech { id } => ("CancelSpeech", vec![Some(format!("run {id}"))]),
             Self::OpenThread { room_id, root, .. } => ("OpenThread", vec![id(room_id), id(root)]),
@@ -1123,6 +1143,12 @@ pub enum MatrixEvent {
         id: u64,
         result: Result<crate::audio::Fetched, String>,
     },
+    /// Outcome of [`MatrixCmd::FetchVideo`]: decrypted bytes for the browser `<video>`
+    /// overlay, or a bounded [`crate::video::FetchError`].
+    VideoFetched {
+        id: u64,
+        result: Result<Vec<u8>, crate::video::FetchError>,
+    },
     /// Outcome of [`MatrixCmd::FetchSpeech`]: the private copy to transcribe (removed
     /// when dropped), or a short reason for the user.
     SpeechFetched {
@@ -1482,6 +1508,10 @@ impl MatrixEvent {
             Self::AudioFetched { id, result } => (
                 "AudioFetched",
                 vec![Some(format!("sound {id}")), ok(result.is_ok())],
+            ),
+            Self::VideoFetched { id, result } => (
+                "VideoFetched",
+                vec![Some(format!("video {id}")), ok(result.is_ok())],
             ),
             Self::SpeechFetched { id, result } => (
                 "SpeechFetched",
@@ -2112,6 +2142,8 @@ impl Worker {
                 | MatrixCmd::SaveFile { .. }
                 | MatrixCmd::FetchAudio { .. }
                 | MatrixCmd::CancelAudio
+                | MatrixCmd::FetchVideo { .. }
+                | MatrixCmd::CancelVideo
                 | MatrixCmd::FetchSpeech { .. }
                 | MatrixCmd::CancelSpeech { .. }
                 | MatrixCmd::LinkPreview { .. }
@@ -3753,6 +3785,7 @@ mod tests {
                 matrix_sdk::ruma::OwnedMxcUri::from("mxc://example.org/secret-media"),
             )),
             audio: None,
+            mime: None,
         };
         let save_dir = MatrixCmd::SaveFile {
             file: attachment.clone(),
@@ -3761,7 +3794,7 @@ mod tests {
         };
         assert_eq!(format!("{save_dir:?}"), "SaveFile(Dir, open: false)");
         let save_download = MatrixCmd::SaveFile {
-            file: attachment,
+            file: attachment.clone(),
             to: crate::files::SaveTo::Download,
             open: true,
         };
@@ -3769,6 +3802,30 @@ mod tests {
             format!("{save_download:?}"),
             "SaveFile(Download, open: true)"
         );
+        let fetch_video = MatrixCmd::FetchVideo {
+            id: 9,
+            file: crate::model::Attachment {
+                mime: Some("video/x-secret-vendor".into()),
+                ..attachment
+            },
+            max_bytes: 100_000_000,
+        };
+        let fetch_video_dbg = format!("{fetch_video:?}");
+        assert_eq!(fetch_video_dbg, "FetchVideo(video 9, max 100000000)");
+        assert_eq!(format!("{:?}", MatrixCmd::CancelVideo), "CancelVideo");
+        let video_fetched = MatrixEvent::VideoFetched {
+            id: 9,
+            result: Ok(b"classified-video".to_vec()),
+        };
+        assert_eq!(
+            format!("{video_fetched:?}"),
+            "VideoFetched(video 9, ok: true)"
+        );
+        let video_err = MatrixEvent::VideoFetched {
+            id: 9,
+            result: Err(crate::video::FetchError::TooLarge),
+        };
+        assert_eq!(format!("{video_err:?}"), "VideoFetched(video 9, ok: false)");
         let saved_bytes_event = MatrixEvent::FileSaved {
             key: "mxc://example.org/secret-media".into(),
             open: true,
