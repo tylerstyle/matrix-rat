@@ -289,12 +289,14 @@ impl App {
         );
         if self.images.viewer_open() && !keeps_viewer {
             self.images.close_viewer();
-            // What was picked is done instead: the gallery does not come back.
-            self.gallery_behind = None;
         }
         if self.video_open() && !keeps_viewer {
             self.drop_video();
-            // Nor does the gallery a video was played from.
+        }
+        // What was picked is done instead: the gallery does not come back, from behind
+        // the viewer or a video played from it, nor from behind the palette (what it
+        // showed went meanwhile).
+        if !keeps_viewer {
             self.gallery_behind = None;
         }
         match entry.target {

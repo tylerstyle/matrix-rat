@@ -185,16 +185,15 @@ impl App {
     }
 
     /// Closes the picture viewer. Opened from the gallery, the gallery's list comes
-    /// back, its selection on the entry that was shown last.
+    /// back, its selection on the entry that was shown last: at once, or, while a
+    /// window or the help is over the viewer, once that closes.
     pub(super) fn close_viewer(&mut self) {
         self.images.close_viewer();
-        if let Some(mut list) = self.gallery_behind.take() {
+        if let Some(list) = &mut self.gallery_behind {
             list.viewing = None;
             list.reveal = true;
-            if self.modal.is_none() {
-                self.modal = Some(crate::modal::Modal::Gallery(list));
-            }
         }
+        self.gallery_back();
     }
 }
 

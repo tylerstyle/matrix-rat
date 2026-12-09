@@ -209,6 +209,20 @@ impl App {
         }
     }
 
+    /// The gallery's list waiting with nothing left in front of it (its viewer, or a
+    /// video of it, went while a window or the help was over them) comes back once
+    /// nothing is over it: at once, or when that window or the help closes.
+    pub(super) fn gallery_back(&mut self) {
+        if self.modal.is_none()
+            && !self.help_open
+            && !self.images.viewer_open()
+            && !self.video_open()
+            && let Some(list) = self.gallery_behind.take()
+        {
+            self.modal = Some(Modal::Gallery(list));
+        }
+    }
+
     /// A walk whose gallery went without Esc (another window took its place, or the
     /// viewer it waited behind gave way to another picture) ends here, at the next
     /// tick, rather than when its next page finds no gallery.
@@ -361,7 +375,10 @@ impl App {
     }
 
     /// Shows the entry in the viewer, the list waiting behind it: the picture, or the
-    /// video's still picture (a video without one by its name).
+    /// video's still picture (a video without one by its name). The help stays as it
+    /// is: a key or a click that opens an entry comes with the help closed, and an
+    /// entry shown in place of one that went (a page of the walk, a video that
+    /// closed) is no reason to close it.
     fn view_gallery_item(&mut self, item: &Item) {
         let Some((info, why)) = item.viewer_picture() else {
             return;
@@ -371,7 +388,6 @@ impl App {
         }
         self.cancel_pending_jump();
         self.composer.set_selection(None);
-        self.help_open = false;
         match why {
             Some(why) => self.images.open_viewer_without_picture(&info, why),
             None => self.images.open_viewer(&info),
@@ -1462,6 +1478,129 @@ mod tests {
         assert!(!app.video_open());
         assert_eq!(toast(&app), "That message was deleted or changed");
         assert_eq!(ids(list(&app)), ["$p2", "$f", "$p1"]);
+    }
+
+    /// What the viewer shows, or a video plays from, going while a window is over
+    /// it (the palette, the settings): the gallery waits behind that window, its walk
+    /// going on, and comes back when the window closes.
+    #[test]
+    fn the_gallery_waits_behind_a_window_over_its_viewer_or_video() {
+        // The viewer's last picture or video goes.
+        let (mut app, mut commands) = app_with(held());
+        app.perform(Action::OpenGallery);
+        asked(&mut commands);
+        app.on_event(key(KeyCode::Enter));
+        assert_eq!(shown_key(&app), Some("mxc://example.org/$p2.png"));
+        app.on_event(ctrl_p());
+        assert!(matches!(app.modal, Some(Modal::Palette(_))));
+        page(&mut app, 1, Vec::new(), &["$p2", "$v", "$p1"]);
+        assert!(!app.images.viewer_open());
+        assert!(matches!(app.modal, Some(Modal::Palette(_))));
+        app.on_tick();
+        assert_eq!(asked(&mut commands), (vec![], 0), "the walk goes on");
+        app.on_event(key(KeyCode::Esc));
+        assert_eq!(ids(list(&app)), ["$f"]);
+        assert_eq!(list(&app).viewing, None);
+        assert_eq!(toast(&app), "That message was deleted or changed");
+
+        // A video played from the list, stopped from the desktop (its media keys)
+        // under the settings.
+        let (mut app, mut commands) = browser_with(held(), false);
+        app.images = ImageStore::new(Graphics::off());
+        app.perform(Action::OpenGallery);
+        asked(&mut commands);
+        app.on_event(key(KeyCode::Down));
+        app.on_event(key(KeyCode::Down));
+        app.on_event(key(KeyCode::Enter));
+        plays(&mut app, 1);
+        // As the palette opens them over the video.
+        app.perform(Action::OpenSettings);
+        assert!(matches!(app.modal, Some(Modal::Settings(_))));
+        assert!(app.video_open());
+        app.on_video(Update {
+            id: 1,
+            event: Event::Closed,
+        });
+        assert!(!app.video_open());
+        assert!(matches!(app.modal, Some(Modal::Settings(_))));
+        app.on_tick();
+        assert_eq!(asked(&mut commands), (vec![], 0), "the walk goes on");
+        app.on_event(key(KeyCode::Esc));
+        assert_eq!(list(&app).selected, 2);
+
+        // Something else picked in the palette instead: the gallery does not come back.
+        let (mut app, mut commands) = app_with(held());
+        app.rooms
+            .push(Room::new("!b:example.org", "Beta Notes", RoomKind::Room));
+        app.perform(Action::OpenGallery);
+        asked(&mut commands);
+        app.on_event(key(KeyCode::Enter));
+        app.on_event(ctrl_p());
+        page(&mut app, 1, Vec::new(), &["$p2", "$v", "$p1"]);
+        for c in "beta notes".chars() {
+            app.on_event(key(KeyCode::Char(c)));
+        }
+        app.on_event(key(KeyCode::Enter));
+        assert_eq!(
+            app.room().map(|room| room.name.as_str()),
+            Some("Beta Notes")
+        );
+        assert!(app.modal.is_none());
+        assert!(app.gallery_behind.is_none());
+        app.on_tick();
+        assert!(app.modal.is_none());
+        assert_eq!(asked(&mut commands), (vec![], 1), "its walk ends");
+    }
+
+    /// The help stays open over what goes behind it: the viewer moves on to the
+    /// nearest picture or video, and a gallery's list waits until the help closes.
+    #[test]
+    fn the_help_stays_open_when_the_gallery_changes_behind_it() {
+        // A video played from the viewer is deleted: the viewer shows the nearest
+        // picture behind the help.
+        let (mut app, _commands) = browser_with(held(), false);
+        play_from_viewer(&mut app);
+        plays(&mut app, 1);
+        app.on_event(key(KeyCode::F(1)));
+        assert!(app.help_open);
+        page(&mut app, 1, Vec::new(), &["$v"]);
+        assert!(!app.video_open());
+        assert!(app.help_open);
+        assert_eq!(shown_key(&app), Some("mxc://example.org/$p1.png"));
+        app.on_event(key(KeyCode::Esc));
+        assert!(!app.help_open);
+        assert_eq!(shown_key(&app), Some("mxc://example.org/$p1.png"));
+
+        // The viewer's picture changed into a file: the next one shows behind it.
+        let (mut app, _commands) = app_with(held());
+        app.perform(Action::OpenGallery);
+        app.on_event(key(KeyCode::Enter));
+        app.on_event(key(KeyCode::F(1)));
+        assert!(app.help_open);
+        let file = with_file("$p2", NOON - HOUR, MediaKind::File);
+        page(&mut app, 1, entries(&[file]), &[]);
+        assert!(app.help_open);
+        assert_eq!(shown_key(&app), Some("mxc://example.org/$v-still.jpg"));
+
+        // A video played from the list closes: the list waits for the help to close.
+        let (mut app, _commands) = browser_with(held(), false);
+        app.images = ImageStore::new(Graphics::off());
+        app.perform(Action::OpenGallery);
+        app.on_event(key(KeyCode::Down));
+        app.on_event(key(KeyCode::Down));
+        app.on_event(key(KeyCode::Enter));
+        plays(&mut app, 1);
+        app.on_event(key(KeyCode::F(1)));
+        app.on_video(Update {
+            id: 1,
+            event: Event::Closed,
+        });
+        assert!(!app.video_open());
+        assert!(app.help_open);
+        assert!(app.modal.is_none());
+        app.on_event(key(KeyCode::Esc));
+        assert!(!app.help_open);
+        assert_eq!(list(&app).selected, 2);
     }
 
     /// A video of the gallery goes with the gallery, not with the open room (the

@@ -6047,6 +6047,9 @@ impl App {
             // A key coming up: only presses (and their repeats) count.
             InputEvent::Key(_) => {}
         }
+        // A window or the help that was over the gallery's viewer or video, gone
+        // meanwhile, closed: the gallery shows again.
+        self.gallery_back();
         self.prune_pending_pastes();
     }
 
@@ -7306,6 +7309,8 @@ impl App {
 
     pub fn on_tick(&mut self) {
         self.verify_tick();
+        // Also after a window closed by itself (`on_event` sees the others close).
+        self.gallery_back();
         self.end_lost_gallery_walk();
         self.maybe_open_startup_target();
         self.devices_watch();
