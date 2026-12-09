@@ -801,9 +801,9 @@ impl VideoOut {
             let _ = self.overlay.set_attribute("aria-modal", "false");
             let _ = self.overlay.set_attribute("aria-hidden", "true");
             let _ = self.overlay.set_attribute("inert", "");
-            if exit_fullscreen_if_inside(&self.overlay, &self.player) {
-                self.in_fullscreen.set(false);
-            }
+            // Leave `in_fullscreen` set until `fullscreenchange` fires so its
+            // handler runs `reset_scroll_only()` and re-pins the viewport outside `draw`.
+            let _ = exit_fullscreen_if_inside(&self.overlay, &self.player);
             self.blur_if_focused_inside();
         }
 

@@ -472,6 +472,8 @@ impl App {
         };
         let said = if view.phase == TakePhase::Saving {
             "Still saving the recording: wait a moment before editing".to_owned()
+        } else if self.key_bar_visible() {
+            "The recording still runs: tap ■ to stop before editing a message".to_owned()
         } else {
             match self.record_key() {
                 Some(key) => {
@@ -2902,7 +2904,8 @@ mod tests {
             event: RecordEvent::Started,
         });
 
-        // L6: phone recording banner and send-refusal toast say `■`, not desktop `Alt-M`.
+        // L6: phone recording banner, send-refusal toast, and edit-refusal toast say `■`,
+        // not desktop `Alt-M`.
         let rendered = screen(&mut app, 41);
         assert!(rendered.contains("■ stops"), "{rendered}");
         assert!(!rendered.contains("Alt-M"), "{rendered}");
@@ -2911,6 +2914,13 @@ mod tests {
             KeyModifiers::NONE,
         )));
         assert!(toast(&app).contains("tap ■ to stop"), "{}", toast(&app));
+        assert!(!toast(&app).contains("Alt-M"), "{}", toast(&app));
+        app.perform(Action::EditLast);
+        assert!(
+            toast(&app).contains("tap ■ to stop before editing"),
+            "{}",
+            toast(&app)
+        );
         assert!(!toast(&app).contains("Alt-M"), "{}", toast(&app));
 
         // H3: tapping phone key bar ` ■ ` stops an active recording even while a modal

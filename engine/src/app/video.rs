@@ -1518,4 +1518,44 @@ mod tests {
         assert!(app.modal.is_none() && !app.images.viewer_open());
         assert!(app.take_os_requests().contains(&OsRequest::ReleaseVideo));
     }
+
+    /// M9: `App::binds` in video mode follows a rebound `Action::Save` key (true for the
+    /// new key, false for the old default `s`, and false for native `<video>` controls).
+    #[test]
+    fn video_binds_follows_rebound_save_key() {
+        let (mut app, _cmds) = browser_app(
+            vec![video_msg("v1", "clip.mp4", Some(4096), Some("video/mp4"))],
+            false,
+        );
+        assert!(app.open_video(0));
+        let id = app.video.current.as_ref().unwrap().id;
+        app.on_video_fetched(id, Ok(b"\0\0\0\x18ftypisom\0\0\x02\0".to_vec()));
+        app.on_video(Update {
+            id,
+            event: Event::Ready,
+        });
+        app.take_os_requests();
+
+        let key = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
+        assert!(app.binds(key('s')));
+        assert!(!app.binds(key('d')));
+        assert!(!app.binds(key(' ')));
+
+        app.keymap.apply_rebind(
+            Context::Timeline,
+            Action::Save,
+            KeyCode::Char('d'),
+            KeyModifiers::NONE,
+        );
+        assert!(app.binds(key('d')));
+        assert!(!app.binds(key('s')));
+        assert!(!app.binds(key(' ')));
+
+        app.on_event(InputEvent::Key(key('d')));
+        assert!(
+            app.take_os_requests()
+                .iter()
+                .any(|req| matches!(req, OsRequest::DownloadVideo { .. }))
+        );
+    }
 }

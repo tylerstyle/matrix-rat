@@ -11507,6 +11507,7 @@ if (sessionUrl && part("video")) {
     await deskPage.waitGone("Media and files —", 5000);
 
     // H1: fullscreen <video> + Ctrl-P exits fullscreen before opening Command Palette.
+    const beforeFsPlay = await vidState(deskPage);
     await selectMsg(deskPage, "demo-clip.webm");
     const fsPlay = await waitVid(deskPage, (s) => s.overlayVisible && !s.failed && s.videoWidth > 0, 15000);
     await deskPage.eval(`(() => {
@@ -11547,13 +11548,18 @@ if (sessionUrl && part("video")) {
     await deskPage.eval(`window.dispatchEvent(new Event("resize"));`);
     await sleep(150);
     const afterPagehideVid = await vidState(deskPage);
+    const pagehideBlobs = await waitVideoBlobsSince(
+      deskPage,
+      beforeFsPlay.videoUrlsCreated,
+      (b) => b.made > 0 && b.revoked === b.made,
+    );
     ok("video: pagehide clears engine and DOM video so redraw/bfcache does not re-open a dead player (M2)",
       !afterPagehideVid.overlayVisible && !afterPagehideVid.hasSrc &&
-        afterPagehideVid.videoUrlsRevoked >= afterPagehideVid.videoUrlsCreated,
+        pagehideBlobs?.made === 1 && pagehideBlobs?.revoked === 1,
       JSON.stringify({
         vis: afterPagehideVid.overlayVisible,
         src: afterPagehideVid.hasSrc,
-        urls: [afterPagehideVid.videoUrlsCreated, afterPagehideVid.videoUrlsRevoked],
+        blobs: pagehideBlobs,
       }));
 
     // Phone viewport (390x844, coarse pointer): 150 MB hits phone 100 MB cap, Download original hidden, key bar uncovered & Esc closes.

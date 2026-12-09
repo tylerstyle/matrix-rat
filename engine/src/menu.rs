@@ -874,9 +874,6 @@ pub fn space_items(selected: Option<bool>, keys: &Keymap) -> Vec<Item> {
     items
 }
 
-/// The entries for the composer. Pasting is the terminal's business.
-/// `can_record`: a voice message can be recorded on this machine (and a file could
-/// be attached). `recording`: a recording runs now (always offered to stop it).
 /// State of any waiting recorded voice message in the open composer, for [`composer_items`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ComposerVoiceNote {
@@ -886,6 +883,9 @@ pub enum ComposerVoiceNote {
     Playing,
 }
 
+/// The entries for the composer. Pasting is the terminal's business.
+/// `can_record`: a voice message can be recorded on this machine (and a file could
+/// be attached). `recording`: a recording runs now (always offered to stop it).
 pub fn composer_items(
     can_attach: bool,
     can_record: bool,
