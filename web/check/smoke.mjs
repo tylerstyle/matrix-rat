@@ -10799,6 +10799,26 @@ if (sessionUrl && part("video")) {
     }
     return s;
   };
+  // Of the videos' blob URLs, those made after the first `since`: how many, and how many
+  // of them are revoked. A download's own URL, made before, is revoked a minute after it,
+  // whenever that falls, so counts over all of them would not tell.
+  const videoBlobsSince = (page, since) => page.eval(`(() => {
+    const log = window.__mrVidPlay;
+    if (!log) return null;
+    const revoked = new Set(log.revoked);
+    const made = log.created.filter((c) => /^video\\//i.test(c.type)).slice(${since});
+    return { made: made.length, revoked: made.filter((c) => revoked.has(c.url)).length };
+  })()`);
+  const waitVideoBlobsSince = async (page, since, pred, timeout = 5000) => {
+    const end = Date.now() + timeout;
+    let b = null;
+    while (Date.now() < end) {
+      b = await videoBlobsSince(page, since).catch(() => null);
+      if (b && pred(b)) return b;
+      await sleep(100);
+    }
+    return b;
+  };
   // Task 235d (B1): force `count` real app draw()/VideoOut::sync() frames via window
   // resize (`shell.ask_frame()`) and count executed requestAnimationFrame callbacks so
   // live-region dedupe checks never pass on an idle screen.
@@ -11425,7 +11445,11 @@ if (sessionUrl && part("video")) {
     await deskPage.key("p", "KeyP", 80, 2);
     await deskPage.waitText("Command palette", 5000);
     await deskPage.type("media and files");
-    await sleep(200);
+    const galleryInPalette = await deskPage.waitFor(
+      (t) => t.includes("⌕ media and files") && t.includes("Media and files of this room"),
+      "the palette filtered to the gallery",
+      5000,
+    );
     await deskPage.key("Enter", "Enter", 13);
     const galleryWalked = await deskPage.waitFor(
       (t) => t.includes("Media and files —") && t.includes("That is all, back to the room's start"),
@@ -11449,6 +11473,9 @@ if (sessionUrl && part("video")) {
       15000);
     await deskPage.key("Escape", "Escape", 27);
     const galleryClosed = await waitVid(deskPage, (s) => !s.overlayVisible && !s.hasSrc, 5000);
+    // Its blob URL: one made, and revoked as it closed.
+    const galleryBlobs = await waitVideoBlobsSince(deskPage, beforeGalleryPlay.videoUrlsCreated,
+      (b) => b.made > 0 && b.revoked === b.made);
     const backInViewer = await deskPage.waitFor(
       (t) => t.includes("demo-clip.webm") && t.includes("Enter play"),
       "back in the gallery viewer",
@@ -11460,12 +11487,14 @@ if (sessionUrl && part("video")) {
       "back in the gallery list",
       5000,
     );
-    ok("video: Play on a video of the gallery plays it in the player, and Esc comes back to the gallery's viewer, then its list",
-      !!galleryWalked && !!galleryViewer && !!galleryPlaying && !galleryPlaying.failed &&
+    ok("video: Play on a video of the gallery plays it in the player (its blob URL revoked at the close), and Esc comes back to the gallery's viewer, then its list",
+      !!galleryInPalette && !!galleryWalked && !!galleryViewer && !!galleryPlaying && !galleryPlaying.failed &&
         !!galleryClosed && !galleryClosed.overlayVisible && !galleryClosed.hasSrc &&
+        galleryBlobs?.made === 1 && galleryBlobs?.revoked === 1 &&
         !!backInViewer && !!backInList,
       JSON.stringify({
-        walked: !!galleryWalked, viewer: !!galleryViewer,
+        palette: !!galleryInPalette, walked: !!galleryWalked, viewer: !!galleryViewer,
+        blobs: galleryBlobs,
         playing: galleryPlaying && {
           vis: galleryPlaying.overlayVisible, failed: galleryPlaying.failed,
           dims: `${galleryPlaying.videoWidth}x${galleryPlaying.videoHeight}`,
