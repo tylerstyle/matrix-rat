@@ -15,6 +15,7 @@ use std::fmt;
 
 use super::{App, OsRequest};
 use crate::action::Action;
+use crate::files;
 use crate::images::human_size;
 use crate::input::{KeyCode, KeyEvent, KeyModifiers};
 use crate::keymap::Context;
@@ -149,8 +150,10 @@ impl App {
     pub fn video_overlay(&self) -> Option<Overlay> {
         let video = self.video.current.as_ref()?;
         let (phase, message, can_download) = match &video.stage {
+            // Hide Download while fetching/decoding so a second copy is never downloaded
+            // and decrypted in parallel in wasm memory.
             Stage::Fetching | Stage::Decoding => {
-                (Phase::Loading, Some("Loading video…".to_owned()), true)
+                (Phase::Loading, Some("Loading video…".to_owned()), false)
             }
             Stage::Playing => (Phase::Playing, None, true),
             Stage::TapToPlay => (
@@ -184,42 +187,64 @@ impl App {
         self.video_bottom_rows
     }
 
-    /// Whether the open video overlay allows `"Download original"` (false on over-cap
-    /// failure cards where browser download would also be refused).
-    fn video_can_download(&self) -> bool {
-        self.video.current.as_ref().is_some_and(|video| {
-            !matches!(
-                video.stage,
-                Stage::Failed {
-                    can_download: false,
-                    ..
-                }
-            )
-        })
+    /// Whether the open video overlay already has its decrypted `Blob` held by the shell
+    /// (`Stage::Playing` or `Stage::TapToPlay`), so saving reuses that `Blob` directly.
+    pub(super) fn video_has_blob(&self) -> bool {
+        self.video
+            .current
+            .as_ref()
+            .is_some_and(|video| matches!(video.stage, Stage::Playing | Stage::TapToPlay))
     }
 
     /// The open video's attachment, so `Action::Save` / `"Download original"` always saves
     /// the video currently shown in the overlay even if timeline selection moved. Returns
-    /// `None` when the overlay is showing an over-cap failure card.
+    /// `None` while loading (no parallel second fetch/decrypt) and on over-cap failure cards.
     pub(super) fn video_attachment(&self) -> Option<Attachment> {
         let video = self.video.current.as_ref()?;
-        if matches!(
-            video.stage,
-            Stage::Failed {
+        match video.stage {
+            Stage::Fetching
+            | Stage::Decoding
+            | Stage::Failed {
                 can_download: false,
                 ..
-            }
-        ) {
-            return None;
+            } => None,
+            Stage::Playing
+            | Stage::TapToPlay
+            | Stage::Failed {
+                can_download: true, ..
+            } => Some(video.file.clone()),
         }
-        Some(video.file.clone())
     }
 
     /// Triggers `"Download original"` for the currently open browser video overlay.
+    ///
+    /// While `Playing` or `TapToPlay`, reuses the decrypted `Blob` already held by the web
+    /// shell (`OsRequest::DownloadVideo`, zero extra fetch/copy). While `Fetching` or
+    /// `Decoding`, does nothing so no parallel fetch doubles wasm memory. On a retryable
+    /// `Failed` card, falls back to `save_attachment(false)`.
     pub fn save_video_original(&mut self) {
-        if self.video_can_download() {
-            self.save_attachment(false);
-            self.dirty = true;
+        let Some(video) = self.video.current.as_ref() else {
+            return;
+        };
+        match video.stage {
+            Stage::Fetching
+            | Stage::Decoding
+            | Stage::Failed {
+                can_download: false,
+                ..
+            } => {}
+            Stage::Playing | Stage::TapToPlay => {
+                let name = files::safe_name(&video.file.name);
+                self.show_toast(format!("Downloading {name}"));
+                self.os_requests.push(OsRequest::DownloadVideo { name });
+                self.dirty = true;
+            }
+            Stage::Failed {
+                can_download: true, ..
+            } => {
+                self.save_attachment(false);
+                self.dirty = true;
+            }
         }
     }
 
@@ -727,12 +752,17 @@ mod tests {
         desk_app.take_os_requests();
         desk_app.click_image(0);
         assert_eq!(desk_app.video_overlay().unwrap().phase, Phase::Loading);
-        assert!(desk_app.video_overlay().unwrap().can_download);
+        assert!(!desk_app.video_overlay().unwrap().can_download);
         assert_eq!(desk_app.take_os_requests(), vec![OsRequest::UnlockVideo]);
         assert_eq!(
             video_cmds(&mut desk_cmds),
             vec!["FetchVideo(video 1, max 250000000)"]
         );
+        // While loading, saving does nothing (no parallel second download/decrypt).
+        desk_app.save_video_original();
+        desk_app.perform(Action::Save);
+        assert!(desk_app.take_os_requests().is_empty());
+        assert!(video_cmds(&mut desk_cmds).is_empty());
 
         // Desktop: 300 MB refused before fetch; replaces loading video 1 cleanly.
         desk_app.click_image(1);
@@ -932,6 +962,35 @@ mod tests {
             event: Event::Ready,
         });
         assert_eq!(app.video_overlay().unwrap().phase, Phase::Playing);
+        assert!(app.video_overlay().unwrap().can_download);
+
+        // While Playing, Download original / Action::Save reuses the existing Blob
+        // without triggering a second MatrixCmd::SaveFile fetch/decrypt.
+        video_cmds(&mut cmds);
+        app.take_os_requests();
+        app.save_video_original();
+        assert!(video_cmds(&mut cmds).is_empty());
+        assert_eq!(
+            app.take_os_requests(),
+            vec![OsRequest::DownloadVideo {
+                name: "clip.webm".to_owned(),
+            }]
+        );
+        assert!(
+            app.video_overlay()
+                .unwrap()
+                .notice
+                .unwrap()
+                .contains("Downloading clip.webm")
+        );
+        app.perform(Action::Save);
+        assert!(video_cmds(&mut cmds).is_empty());
+        assert_eq!(
+            app.take_os_requests(),
+            vec![OsRequest::DownloadVideo {
+                name: "clip.webm".to_owned(),
+            }]
+        );
 
         // Runtime decode/0x0 error -> Failed + CloseVideo.
         app.on_video(Update {
@@ -1111,6 +1170,15 @@ mod tests {
         );
         assert_eq!(format!("{:?}", OsRequest::UnlockVideo), "UnlockVideo");
         assert_eq!(format!("{:?}", OsRequest::ReleaseVideo), "ReleaseVideo");
+        assert_eq!(
+            format!(
+                "{:?}",
+                OsRequest::DownloadVideo {
+                    name: "secret-clip.mp4".to_owned(),
+                }
+            ),
+            "DownloadVideo"
+        );
         assert_eq!(format!("{:?}", OsRequest::CloseVideo), "CloseVideo");
     }
 }

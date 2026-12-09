@@ -18,15 +18,15 @@ use matrix_rat_engine::engine::{VideoEvent, VideoFormats, VideoOverlay, VideoPha
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
-use web_sys::{EventTarget, HtmlButtonElement, HtmlElement, HtmlVideoElement, Node, Url};
+use web_sys::{Blob, EventTarget, HtmlButtonElement, HtmlElement, HtmlVideoElement, Node, Url};
 
 use crate::audio_dom::{
-    self, SessionAct, clear_position, object_url, set_metadata_title, set_playback_state,
-    set_position, silent_wav,
+    self, SessionAct, blob_from_bytes, clear_position, object_url, set_metadata_title,
+    set_playback_state, set_position, silent_wav,
 };
 use crate::shell::{Shell, Work};
 use crate::video::{self, Element, Event, Out};
-use crate::{audio, dom, viewport};
+use crate::{audio, dom, files_dom, viewport};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FocusStage {
@@ -47,6 +47,9 @@ pub(crate) struct VideoOut {
     out: RefCell<Out>,
     /// Active video's `blob:` URL, revoked on replace, failure, close, logout, or `pagehide`.
     url: RefCell<Option<String>>,
+    /// Handle to the active video's `Blob` so `"Download original"` while playing saves
+    /// straight from the loaded bytes without copying or re-fetching. Dropped on unload.
+    blob: RefCell<Option<Blob>>,
     /// Silent WAV clip's `blob:` URL used for synchronous iOS gesture unlock; revoked only
     /// at `pagehide` and `Shell::stop`.
     silent: RefCell<Option<String>>,
@@ -68,6 +71,12 @@ pub(crate) struct VideoOut {
     /// Element focused before the overlay opened, restored on close (without popping the
     /// soft keyboard on coarse-pointer devices).
     prev_focus: RefCell<Option<HtmlElement>>,
+    /// Whether the most recent plain `Tab` key inside the overlay held `Shift`, used by
+    /// the `focusin` catcher to wrap escaped focus to the last visible control.
+    last_shift_tab: Cell<bool>,
+    /// Whether `reclaim_focus` is currently calling `.focus()` (guards against nested
+    /// `focusin` loops if the browser redirects focus outside the overlay again).
+    reclaiming_focus: Cell<bool>,
     /// Cached DOM text for title and `role="status"` live regions so unchanged frames do
     /// not rewrite `textContent` or re-trigger screen-reader announcements.
     last_title: RefCell<Option<String>>,
@@ -101,6 +110,7 @@ impl VideoOut {
             download_btn,
             out: RefCell::new(Out::default()),
             url: RefCell::new(None),
+            blob: RefCell::new(None),
             silent: RefCell::new(None),
             shown_id: Cell::new(None),
             last_bottom_tenths: Cell::new(-1),
@@ -110,6 +120,8 @@ impl VideoOut {
             focus_stage: Cell::new(None),
             was_interactive: Cell::new(false),
             prev_focus: RefCell::new(None),
+            last_shift_tab: Cell::new(false),
+            reclaiming_focus: Cell::new(false),
             last_title: RefCell::new(None),
             last_message: RefCell::new(None),
             last_notice: RefCell::new(None),
@@ -297,6 +309,37 @@ impl VideoOut {
                 closure.as_ref().unchecked_ref(),
             );
             closure.forget();
+
+            // Keep native Tab traversal (so `<video controls>` buttons remain reachable
+            // and fullscreen never traps focus), pulling focus back only when `focusin`
+            // lands outside the topmost modal overlay while not in fullscreen. Uses `Fn`
+            // (not `FnMut`) because `reclaim_focus()` calls `.focus()`, which dispatches
+            // a nested synchronous `focusin` on `document`.
+            let weak = Rc::downgrade(shell);
+            let closure = Closure::<dyn Fn(web_sys::Event)>::new(move |event: web_sys::Event| {
+                let Some(shell) = weak.upgrade() else {
+                    return;
+                };
+                if shell.stopped()
+                    || !shell.video_interactive()
+                    || document_fullscreen_element().is_some()
+                {
+                    return;
+                }
+                let Some(video) = shell.video() else {
+                    return;
+                };
+                let inside = event
+                    .target()
+                    .and_then(|target| target.dyn_into::<Node>().ok())
+                    .is_some_and(|node| video.overlay.contains(Some(&node)));
+                if !inside {
+                    video.reclaim_focus();
+                }
+            });
+            let _ = document
+                .add_event_listener_with_callback("focusin", closure.as_ref().unchecked_ref());
+            closure.forget();
         }
     }
 
@@ -319,9 +362,18 @@ impl VideoOut {
         })
     }
 
-    /// Moves focus forward or backward within `#video-overlay`'s visible controls so
-    /// `Tab` / `Shift+Tab` stays trapped inside the modal dialog.
-    pub(crate) fn cycle_tab(&self, shift: bool) {
+    /// Records the direction of a native `Tab` / `Shift+Tab` press so `reclaim_focus`
+    /// picks the right boundary control if browser traversal leaves `#video-overlay`.
+    pub(crate) fn note_tab_direction(&self, shift: bool) {
+        self.last_shift_tab.set(shift);
+    }
+
+    /// Pulls escaped focus back into `#video-overlay`'s first (or last, after
+    /// `Shift+Tab`) visible interactive control.
+    fn reclaim_focus(&self) {
+        if self.reclaiming_focus.replace(true) {
+            return;
+        }
         let mut nodes: Vec<&HtmlElement> = Vec::with_capacity(3);
         if !self.close_btn.hidden() {
             nodes.push(self.close_btn.unchecked_ref());
@@ -332,13 +384,11 @@ impl VideoOut {
         if !self.download_btn.hidden() {
             nodes.push(self.download_btn.unchecked_ref());
         }
-        let active = dom::document().and_then(|doc| doc.active_element());
-        let current = active
-            .as_ref()
-            .and_then(|el| nodes.iter().position(|n| n.contains(Some(el.as_ref()))));
-        if let Some(next) = video::trap_tab_index(current, nodes.len(), shift) {
-            let _ = nodes[next].focus();
+        let shift = self.last_shift_tab.replace(false);
+        if let Some(index) = video::reclaim_focus_index(nodes.len(), shift) {
+            let _ = nodes[index].focus();
         }
+        self.reclaiming_focus.set(false);
     }
 
     fn set_title(&self, text: &str) {
@@ -476,6 +526,7 @@ impl VideoOut {
     pub(crate) fn unlock(&self) {
         self.capture_prev_focus();
         self.backdrop_down.set(false);
+        self.last_shift_tab.set(false);
         self.out.borrow_mut().unlock();
         let _ = self.player.class_list().add_1("mr-video-hidden");
         let _ = self.overlay.class_list().remove_3(
@@ -489,6 +540,7 @@ impl VideoOut {
         self.set_title("");
         self.set_message(Some("Loading video…"));
         self.set_notice(None);
+        self.download_btn.set_hidden(true);
         self.overlay.set_hidden(false);
         let _ = self.overlay.set_attribute("aria-busy", "true");
         let silent = {
@@ -504,7 +556,7 @@ impl VideoOut {
             return;
         };
         set_metadata_title(Some(video::TITLE));
-        self.set_source(&silent, None);
+        self.set_source(&silent, None, None);
         match self.player.play() {
             Ok(promise) => wasm_bindgen_futures::spawn_local(async move {
                 let _ = JsFuture::from(promise).await;
@@ -522,10 +574,15 @@ impl VideoOut {
         bytes: Vec<u8>,
         mime: &str,
     ) -> Option<VideoUpdate> {
-        let url = object_url(&bytes, mime);
+        let blob = blob_from_bytes(&bytes, mime);
         drop(bytes);
+        let loaded = blob.and_then(|blob| {
+            Url::create_object_url_with_blob(&blob)
+                .ok()
+                .map(|url| (url, blob))
+        });
         let generation = self.out.borrow_mut().play(id);
-        let Some(url) = url else {
+        let Some((url, blob)) = loaded else {
             self.unload(shell.audio_active());
             self.out.borrow_mut().clear();
             dom::log_kind("a video could not be played");
@@ -535,13 +592,25 @@ impl VideoOut {
             });
         };
         set_metadata_title(Some(video::TITLE));
-        self.set_source(&url, Some(url.clone()));
+        self.set_source(&url, Some(url.clone()), Some(blob));
         self.start(shell, generation)
     }
 
-    fn set_source(&self, src: &str, own: Option<String>) {
+    /// Saves the currently loaded video straight from its existing `Blob` (zero byte copy,
+    /// zero extra network request).
+    pub(crate) fn download_active(&self, name: &str) {
+        let blob = self.blob.borrow().clone();
+        let Some(blob) = blob else {
+            dom::log_kind("a download could not be started");
+            return;
+        };
+        files_dom::download_blob(name, &blob);
+    }
+
+    fn set_source(&self, src: &str, own: Option<String>, blob: Option<Blob>) {
         self.player.set_src(src);
         let before = std::mem::replace(&mut *self.url.borrow_mut(), own);
+        *self.blob.borrow_mut() = blob;
         if let Some(before) = before {
             let _ = Url::revoke_object_url(&before);
         }
@@ -671,6 +740,7 @@ impl VideoOut {
         let Some(state) = overlay else {
             let was_open = self.shown_id.replace(None).is_some() || !self.overlay.hidden();
             self.backdrop_down.set(false);
+            self.last_shift_tab.set(false);
             self.focus_stage.set(None);
             self.was_interactive.set(false);
             self.overlay.set_hidden(true);
@@ -763,6 +833,7 @@ impl VideoOut {
             let _ = self.player.remove_attribute("src");
             self.player.load();
         }
+        self.blob.borrow_mut().take();
         if let Some(url) = self.url.borrow_mut().take() {
             let _ = Url::revoke_object_url(&url);
         }

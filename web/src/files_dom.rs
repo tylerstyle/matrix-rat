@@ -297,8 +297,19 @@ pub(crate) fn drop_files(shell: &Rc<Shell>, event: &DragEvent) {
 /// Triggers a browser download (`OsRequest::Download`) using a `Blob`, an object URL and a
 /// temporary `<a download>` element, revoking the URL after [`files::REVOKE_DELAY`].
 pub(crate) fn download(name: &str, mime: &str, bytes: &[u8]) {
-    let name = files::download_name(name);
     let mime = files::download_mime(mime);
+    let Some(blob) = blob_from_bytes(bytes, mime) else {
+        dom::log_kind("a download could not be started");
+        return;
+    };
+    download_blob(name, &blob);
+}
+
+/// Triggers a browser download from an existing `Blob` without copying its bytes, minting
+/// a dedicated object URL that is revoked after [`files::REVOKE_DELAY`] so closing a media
+/// overlay immediately afterwards never cancels an in-flight browser save.
+pub(crate) fn download_blob(name: &str, blob: &web_sys::Blob) {
+    let name = files::download_name(name);
     let Some(document) = dom::document() else {
         dom::log_kind("a download could not be started");
         return;
@@ -307,11 +318,7 @@ pub(crate) fn download(name: &str, mime: &str, bytes: &[u8]) {
         dom::log_kind("a download could not be started");
         return;
     };
-    let Some(blob) = blob_from_bytes(bytes, mime) else {
-        dom::log_kind("a download could not be started");
-        return;
-    };
-    let Ok(url) = Url::create_object_url_with_blob(&blob) else {
+    let Ok(url) = Url::create_object_url_with_blob(blob) else {
         dom::log_kind("a download could not be started");
         return;
     };

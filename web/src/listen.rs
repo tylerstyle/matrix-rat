@@ -991,22 +991,19 @@ fn keydown(shell: &Rc<Shell>, event: &KeyboardEvent) {
                 .is_some_and(|video| video.is_control_target(t))
         });
         let fullscreen = crate::video_dom::document_fullscreen_element().is_some();
-        match crate::video::route_key(
-            &key,
-            event.ctrl_key() || shell.latch().ctrl.is_active(),
-            event.alt_key() || shell.latch().alt.is_active(),
-            event.meta_key(),
-            on_control,
-            fullscreen,
-        ) {
+        let ctrl = event.ctrl_key() || shell.latch().ctrl.is_active();
+        let alt = event.alt_key() || shell.latch().alt.is_active();
+        let meta = event.meta_key();
+        if !ctrl
+            && !alt
+            && !meta
+            && key == "Tab"
+            && let Some(video) = shell.video()
+        {
+            video.note_tab_direction(event.shift_key());
+        }
+        match crate::video::route_key(&key, ctrl, alt, meta, on_control, fullscreen) {
             crate::video::KeyRoute::Native | crate::video::KeyRoute::ExitFullscreen => return,
-            crate::video::KeyRoute::TrapTab => {
-                event.prevent_default();
-                if let Some(video) = shell.video() {
-                    video.cycle_tab(event.shift_key());
-                }
-                return;
-            }
             crate::video::KeyRoute::Swallow => {
                 event.prevent_default();
                 return;

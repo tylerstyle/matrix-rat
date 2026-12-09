@@ -68,10 +68,9 @@ pub fn refused(error_name: &str) -> Option<VideoEvent> {
 /// How `keydown` should handle a key while the video overlay is topmost.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyRoute {
-    /// Leave the event to the browser's `<video controls>` or focused overlay button.
+    /// Leave the event to the browser's `<video controls>`, native `Tab` traversal, or
+    /// focused overlay button.
     Native,
-    /// Move focus cyclically among the overlay's visible controls (`Tab` / `Shift+Tab`).
-    TrapTab,
     /// Consume with `preventDefault()` so keys like `Space`/arrows do not scroll an
     /// ancestor when focus rests on the bare `#video-overlay` container instead of a control.
     Swallow,
@@ -85,7 +84,10 @@ pub enum KeyRoute {
 ///
 /// `on_control` is true when the event's target is an interactive control inside the
 /// overlay (`#video-player`, `#video-close`, or `#video-download`), as opposed to the
-/// bare `#video-overlay` container or a non-control label.
+/// bare `#video-overlay` container or a non-control label. `Tab` is always left
+/// [`KeyRoute::Native`] so the browser's internal `<video controls>` buttons (mute,
+/// fullscreen, speed/PiP menu) stay keyboard-reachable and fullscreen never traps focus;
+/// focus that leaves the overlay in non-fullscreen mode is pulled back on `focusin`.
 pub fn route_key(
     key: &str,
     ctrl: bool,
@@ -103,7 +105,7 @@ pub fn route_key(
         };
     }
     if plain && key == "Tab" {
-        return KeyRoute::TrapTab;
+        return KeyRoute::Native;
     }
     if plain && matches!(key, "q" | "s" | "F1" | "?") {
         return KeyRoute::Engine;
@@ -129,18 +131,13 @@ pub fn route_key(
     KeyRoute::Engine
 }
 
-/// Picks the next focused index inside a modal `Tab` / `Shift+Tab` focus ring of length `len`.
-pub fn trap_tab_index(current: Option<usize>, len: usize, shift: bool) -> Option<usize> {
+/// Picks the overlay control index to focus when `focusin` lands outside the modal dialog
+/// (`0` for forward traversal / default, `len - 1` after `Shift+Tab`).
+pub fn reclaim_focus_index(len: usize, shift_tab: bool) -> Option<usize> {
     if len == 0 {
         return None;
     }
-    Some(match (current, shift) {
-        (Some(i), false) => (i + 1) % len,
-        (Some(i), true) if i == 0 || i >= len => len - 1,
-        (Some(i), true) => i - 1,
-        (None, false) => 0,
-        (None, true) => len - 1,
-    })
+    Some(if shift_tab { len - 1 } else { 0 })
 }
 
 /// Media Session `playbackState` string (`"playing"` or `"paused"`).
@@ -492,7 +489,7 @@ mod tests {
     }
 
     #[test]
-    fn key_routing_preserves_native_controls_traps_tab_and_swallows_bare_scroll() {
+    fn key_routing_keeps_tab_and_controls_native_and_swallows_bare_scroll() {
         assert_eq!(
             route_key("Escape", false, false, false, true, true),
             KeyRoute::ExitFullscreen
@@ -503,11 +500,15 @@ mod tests {
         );
         assert_eq!(
             route_key("Tab", false, false, false, true, false),
-            KeyRoute::TrapTab
+            KeyRoute::Native
         );
         assert_eq!(
             route_key("Tab", false, false, false, false, false),
-            KeyRoute::TrapTab
+            KeyRoute::Native
+        );
+        assert_eq!(
+            route_key("Tab", false, false, false, true, true),
+            KeyRoute::Native
         );
         for native_key in [" ", "Enter", "ArrowLeft", "ArrowRight", "f", "m", "0"] {
             assert_eq!(
@@ -546,19 +547,13 @@ mod tests {
     }
 
     #[test]
-    fn trap_tab_index_cycles_forward_and_backward() {
-        assert_eq!(trap_tab_index(None, 0, false), None);
-        assert_eq!(trap_tab_index(Some(0), 0, true), None);
-        assert_eq!(trap_tab_index(None, 3, false), Some(0));
-        assert_eq!(trap_tab_index(None, 3, true), Some(2));
-        assert_eq!(trap_tab_index(Some(0), 3, false), Some(1));
-        assert_eq!(trap_tab_index(Some(1), 3, false), Some(2));
-        assert_eq!(trap_tab_index(Some(2), 3, false), Some(0));
-        assert_eq!(trap_tab_index(Some(0), 3, true), Some(2));
-        assert_eq!(trap_tab_index(Some(2), 3, true), Some(1));
-        assert_eq!(trap_tab_index(Some(5), 3, true), Some(2));
-        assert_eq!(trap_tab_index(Some(0), 1, false), Some(0));
-        assert_eq!(trap_tab_index(Some(0), 1, true), Some(0));
+    fn reclaim_focus_index_picks_first_or_last_control() {
+        assert_eq!(reclaim_focus_index(0, false), None);
+        assert_eq!(reclaim_focus_index(0, true), None);
+        assert_eq!(reclaim_focus_index(3, false), Some(0));
+        assert_eq!(reclaim_focus_index(3, true), Some(2));
+        assert_eq!(reclaim_focus_index(1, false), Some(0));
+        assert_eq!(reclaim_focus_index(1, true), Some(0));
     }
 
     #[test]

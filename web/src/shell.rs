@@ -1564,17 +1564,10 @@ impl Shell {
         if self.busy.replace(true) {
             return;
         }
-        // Reset `busy` even if a DOM call unwinds so the shell cannot lock permanently.
-        struct BusyGuard<'a>(&'a Cell<bool>);
-        impl Drop for BusyGuard<'_> {
-            fn drop(&mut self) {
-                self.0.set(false);
-            }
-        }
-        {
-            let _busy = BusyGuard(&self.busy);
-            self.drain();
-        }
+        // `wasm32-unknown-unknown` builds with `panic=abort`, so a Rust `Drop` guard
+        // cannot intercept a JS throw or trap; match `frame()` and clear `busy` directly.
+        self.drain();
+        self.busy.set(false);
         self.settle();
     }
 
@@ -2135,6 +2128,11 @@ impl Shell {
                     };
                     if let Some(update) = update {
                         self.run(Work::Video(update));
+                    }
+                }
+                OsRequest::DownloadVideo { name } => {
+                    if let Some(out) = self.video() {
+                        out.download_active(&name);
                     }
                 }
                 OsRequest::CloseVideo => {

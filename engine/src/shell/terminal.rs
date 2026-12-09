@@ -445,6 +445,7 @@ fn carry_out(requests: Vec<OsRequest>, notice_icons: &icon_cache::IconCache) {
             | OsRequest::UnlockVideo
             | OsRequest::ReleaseVideo
             | OsRequest::PlayVideo { .. }
+            | OsRequest::DownloadVideo { .. }
             | OsRequest::CloseVideo => {}
         }
     }

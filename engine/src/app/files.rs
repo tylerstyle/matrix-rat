@@ -50,6 +50,10 @@ impl App {
         open: bool,
         asked_by: crate::action::Action,
     ) -> bool {
+        if self.platform.is_browser() && self.video_has_blob() {
+            self.save_video_original();
+            return true;
+        }
         let Some(file) = self.current_attachment() else {
             return false;
         };

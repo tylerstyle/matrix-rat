@@ -227,6 +227,11 @@ pub enum OsRequest {
         bytes: Vec<u8>,
         mime: &'static str,
     },
+    /// The browser's: save the video already loaded in `<video>` (`Stage::Playing` or
+    /// `Stage::TapToPlay`) straight from its existing `Blob` without re-fetching or
+    /// re-decrypting. `name` is already cleaned with [`crate::files::safe_name`]. The
+    /// terminal never gets it.
+    DownloadVideo { name: String },
     /// The browser's: stop playback, clear `<video>` `src`, and revoke its `blob:` URL.
     /// The terminal never gets it.
     CloseVideo,
@@ -341,6 +346,7 @@ impl std::fmt::Debug for OsRequest {
                     .field("mime", mime)
                     .finish();
             }
+            Self::DownloadVideo { .. } => "DownloadVideo",
             Self::CloseVideo => "CloseVideo",
         })
     }
@@ -1945,6 +1951,7 @@ impl App {
                 | OsRequest::UnlockVideo
                 | OsRequest::ReleaseVideo
                 | OsRequest::PlayVideo { .. }
+                | OsRequest::DownloadVideo { .. }
                 | OsRequest::CloseVideo => None,
             })
             .collect()

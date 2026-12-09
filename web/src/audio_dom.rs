@@ -342,19 +342,39 @@ fn on_refused(weak: &Weak<Shell>, generation: u64, end: AudioEnd) {
 
 /// Builds a `Blob` directly over `bytes` in wasm linear memory using a short-lived
 /// `Uint8Array` view so only the `Blob`'s own copy is allocated (no intermediate JS
-/// `ArrayBuffer` copy). Returns `None` if the browser refuses the allocation.
+/// `ArrayBuffer` copy).
+///
+/// With `externref`, `wasm-bindgen`'s slot-table slab (`Slab::alloc`) can allocate in
+/// linear memory when full and trigger `memory.grow`, detaching `view`'s buffer so
+/// `new Blob([view])` silently returns a 0-byte `Blob`. Verifying `blob.size()` catches
+/// that case and falls back once to a standalone JS `Uint8Array` copy (which is immune
+/// to `memory.grow`). Returns `None` if the browser refuses allocation or the size still
+/// does not match.
 pub(crate) fn blob_from_bytes(bytes: &[u8], mime: &str) -> Option<Blob> {
     let bag = BlobPropertyBag::new();
     if !mime.is_empty() {
         bag.set_type(mime);
     }
-    // SAFETY: `bytes` is a live shared slice in wasm linear memory. No Rust allocation
-    // (which could run `memory.grow` and detach the view's underlying `ArrayBuffer`) runs
-    // between creating `view` and the synchronous `Blob` constructor copying its bytes.
-    // `parts` and `view` are dropped before returning.
+    let expected = bytes.len() as f64;
+    // SAFETY: `bytes` is a live shared slice in wasm linear memory; we perform no direct
+    // Rust allocation between creating `view` and the synchronous `Blob` constructor, and
+    // we drop `parts` and `view` before returning. If `wasm-bindgen`'s externref slab
+    // happens to grow linear memory while wrapping `view`/`parts`, the view detaches and
+    // produces a shorter (0-byte) Blob, which the `size()` check below rejects before
+    // falling back to a detached JS copy.
     let view = unsafe { Uint8Array::view(bytes) };
     let parts = Array::of1(&view);
-    Blob::new_with_u8_array_sequence_and_options(&parts, &bag).ok()
+    if let Ok(blob) = Blob::new_with_u8_array_sequence_and_options(&parts, &bag)
+        && blob.size() == expected
+    {
+        return Some(blob);
+    }
+    drop(parts);
+    drop(view);
+    let copy = Uint8Array::from(bytes);
+    let fallback_parts = Array::of1(&copy);
+    let blob = Blob::new_with_u8_array_sequence_and_options(&fallback_parts, &bag).ok()?;
+    (blob.size() == expected).then_some(blob)
 }
 
 /// An object URL of a `Blob` of `bytes` of type `mime` (none if empty). Copies directly
