@@ -167,7 +167,7 @@ message you have read no longer notifies a second time.
   an encrypted file is decrypted in slices, between which the page goes on (closing a
   video stops its download half-way).
 - **Sending from the browser: 64 MB per file on a phone or tablet**, 100 MB on a computer
-  as before (the terminal app's limit is the server's). A larger file is refused before it
+  as before (the terminal app is unchanged). A larger file is refused before it
   is read, with its size and what to do ("holiday.mp4 is 80 MB, too large to send from a
   phone or tablet (limit 64 MB). Send it from a computer instead."); when the server takes
   less, its limit is the one named. Why: even after the fix below, the page holds about
