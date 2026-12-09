@@ -126,7 +126,10 @@ impl<S: MediaStore> MediaStore for LeanMediaStore<S> {
         ignore_policy: IgnoreMediaRetentionPolicy,
     ) -> Result<(), Self::Error> {
         let key = request.unique_key();
-        // The newest content of a key is the one that counts.
+        // The newest content of a key is the one that counts: what was held of it goes,
+        // and so does an older small copy in the SDK's store, which would come back once
+        // this is let go (keys are written once in practice: a send's own, or the
+        // server's for good).
         self.let_go(&key);
         if content.len() <= SMALL {
             return self
@@ -135,6 +138,10 @@ impl<S: MediaStore> MediaStore for LeanMediaStore<S> {
                 .await
                 .map_err(Into::into);
         }
+        self.inner
+            .remove_media_content(request)
+            .await
+            .map_err(Into::into)?;
         // A file waiting for its upload. Anything else this large is not cached.
         if ignore_policy.is_yes() {
             let bytes = Held::new(content);
@@ -153,14 +160,14 @@ impl<S: MediaStore> MediaStore for LeanMediaStore<S> {
         to: &MediaRequestParameters,
     ) -> Result<(), Self::Error> {
         let (from_key, to_key) = (from.unique_key(), to.unique_key());
-        {
+        if from_key != to_key {
             let mut held = self.held();
-            if from_key != to_key && held.iter().any(|held| held.key == from_key) {
-                held.retain(|held| held.key != to_key);
-                for file in held.iter_mut().filter(|held| held.key == from_key) {
-                    file.key.clone_from(&to_key);
-                    file.request = to.clone();
-                }
+            // What `to` had goes, wherever `from` is: a file held under `to` would hide
+            // `from`'s content renamed in the SDK's store.
+            held.retain(|held| held.key != to_key);
+            for file in held.iter_mut().filter(|held| held.key == from_key) {
+                file.key.clone_from(&to_key);
+                file.request = to.clone();
             }
         }
         self.inner
@@ -452,6 +459,51 @@ mod tests {
         assert_eq!(
             store.get_media_content(&local).await.unwrap(),
             Some(vec![2; 10])
+        );
+        // And the other way: a small copy does not come back from under a larger one
+        // once that is let go.
+        store
+            .add_media_content(&local, large(), IgnoreMediaRetentionPolicy::Yes)
+            .await
+            .unwrap();
+        assert_eq!(store.inner.get_media_content(&local).await.unwrap(), None);
+        store
+            .set_ignore_media_retention_policy(&local, IgnoreMediaRetentionPolicy::No)
+            .await
+            .unwrap();
+        assert_eq!(store.get_media_content(&local).await.unwrap(), None);
+        // Nor from under one not kept at all.
+        store
+            .add_media_content(&local, vec![2; 10], IgnoreMediaRetentionPolicy::No)
+            .await
+            .unwrap();
+        store
+            .add_media_content(&local, large(), IgnoreMediaRetentionPolicy::No)
+            .await
+            .unwrap();
+        assert_eq!(store.get_media_content(&local).await.unwrap(), None);
+    }
+
+    /// A small file renamed onto a key a held file has: the renamed one is what the key
+    /// gives, not the held one.
+    #[tokio::test]
+    async fn a_rename_onto_a_held_key_is_not_hidden_by_it() {
+        let store = LeanMediaStore::new(MemoryMediaStore::new());
+        let small = file(mxc_uri!("mxc://send-queue.localhost/txn6"));
+        let taken = file(mxc_uri!("mxc://localhost/taken"));
+        store
+            .add_media_content(&small, vec![4; 10], IgnoreMediaRetentionPolicy::Yes)
+            .await
+            .unwrap();
+        store
+            .add_media_content(&taken, large(), IgnoreMediaRetentionPolicy::Yes)
+            .await
+            .unwrap();
+        store.replace_media_key(&small, &taken).await.unwrap();
+        assert!(store.held().is_empty());
+        assert_eq!(
+            store.get_media_content(&taken).await.unwrap(),
+            Some(vec![4; 10])
         );
     }
 

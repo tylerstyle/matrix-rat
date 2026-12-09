@@ -10683,7 +10683,8 @@ if (sessionUrl && part("send-memory")) {
       return answer;
     };
   })();`;
-  // SMOKE_SEND_MB: another size, for its numbers (the bounds hold for any).
+  // SMOKE_SEND_MB: another size, for its numbers (the bounds are for large files, of
+  // 20 MB and more: a send's fixed cost of some 10 to 15 MB weighs on smaller ones).
   const SIZE = Math.round(Number(process.env.SMOKE_SEND_MB || 50) * 1e6);
   const SMALL_ONE = 3_000_000;
   const dir = mkdtempSync(join(tmpdir(), "mr-send-memory-"));
