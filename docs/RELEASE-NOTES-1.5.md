@@ -167,7 +167,7 @@ message you have read no longer notifies a second time.
 ## Changed
 
 - **Voice messages sound fuller in the terminal app too:** Opus at 64 kbit/s instead of 24,
-  as in the browser; ten minutes come to about 4.8 MB instead of 1.8 MB.
+  as in the browser; its five minutes at most come to about 2.4 MB instead of 0.9 MB.
 - **Browser downloads up to 250 MB on a computer.** **Download original** and `s` take up
   to 250 MB on a computer, as much as a video plays, and 100 MB on a touch screen as
   before; archiving a room stays at 100 MB. A download is now checked
