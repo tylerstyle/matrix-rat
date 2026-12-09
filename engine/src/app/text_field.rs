@@ -917,6 +917,7 @@ impl App {
             | Modal::Details(_)
             | Modal::Doctor(_)
             | Modal::Collect(_)
+            | Modal::Gallery(_)
             | Modal::Toast(_) => None,
         }
     }

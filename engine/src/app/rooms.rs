@@ -1609,6 +1609,7 @@ impl App {
                 | InfoRow::Topic
                 | InfoRow::Invite
                 | InfoRow::Pinned
+                | InfoRow::Gallery
                 | InfoRow::SettingsToggle
                 | InfoRow::Member(_)
                 // The demo changes its own space.
@@ -1694,6 +1695,7 @@ impl App {
                         | InfoRow::Favourite
                         | InfoRow::LowPriority
                         | InfoRow::Pinned
+                        | InfoRow::Gallery
                         | InfoRow::Notify
                         | InfoRow::Invite
                         | InfoRow::AddToSpace
@@ -1717,6 +1719,7 @@ impl App {
                 return;
             }
             InfoRow::Pinned => return self.open_pinned_of(&room_id),
+            InfoRow::Gallery => return self.open_gallery_of(&room_id),
             InfoRow::Invite => return self.open_new(Stage::Invite),
             InfoRow::Leave => {
                 if confirmed != Some(Confirm::Leave) {
@@ -2216,6 +2219,7 @@ impl App {
             | InfoRow::Favourite
             | InfoRow::LowPriority
             | InfoRow::Pinned
+            | InfoRow::Gallery
             | InfoRow::Notify
             | InfoRow::Invite
             | InfoRow::AddToSpace
@@ -3624,6 +3628,7 @@ pub(super) fn room_text_change(
         | InfoRow::Favourite
         | InfoRow::LowPriority
         | InfoRow::Pinned
+        | InfoRow::Gallery
         | InfoRow::Notify
         | InfoRow::Invite
         | InfoRow::AddToSpace
@@ -4276,6 +4281,17 @@ mod tests {
         app.on_event(click(column, row));
     }
 
+    /// The wheel over the room info, once it is drawn: its last member comes into view.
+    fn wheel_down(app: &mut App, terminal: &mut Terminal<TestBackend>) {
+        screen(app, terminal);
+        app.on_event(InputEvent::Mouse(MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: 50,
+            row: 15,
+            modifiers: KeyModifiers::NONE,
+        }));
+    }
+
     #[test]
     fn inviting_from_room_info() {
         let (mut app, mut terminal, mut commands) = connected();
@@ -4485,6 +4501,7 @@ mod tests {
     fn member_buttons_by_mouse() {
         let (mut app, mut terminal, mut commands) = connected();
         with_info(&mut app, &mut commands);
+        wheel_down(&mut app, &mut terminal);
         click_on(&mut app, &mut terminal, "@bob:example.org");
         // Selecting a member does nothing by itself.
         assert!(sent(&mut commands).is_empty());
@@ -4560,9 +4577,12 @@ mod tests {
                 result: Ok(()),
             },
         );
-        // Notifications (after Pinned messages): arrows step through the three modes.
+        // Notifications (after Pinned messages and Media and files): arrows step
+        // through the three modes.
         app.on_event(key(KeyCode::Down));
         app.on_event(key(KeyCode::Down));
+        app.on_event(key(KeyCode::Down));
+        assert_eq!(info(&app).current(), Some(InfoRow::Notify));
         app.on_event(key(KeyCode::Right));
         assert!(matches!(
             sent(&mut commands).as_slice(),
@@ -4952,6 +4972,7 @@ mod tests {
     fn the_chat_button_asks_first_too_and_the_question_finds_its_row() {
         let (mut app, mut terminal, mut commands) = connected();
         with_info(&mut app, &mut commands);
+        wheel_down(&mut app, &mut terminal);
         click_on(&mut app, &mut terminal, "@bob:example.org");
         click_on(&mut app, &mut terminal, " chat ");
         let (request, user, create) = chat_request(&sent(&mut commands)[0]);
@@ -5200,6 +5221,7 @@ mod tests {
                 InfoRow::Favourite,
                 InfoRow::LowPriority,
                 InfoRow::Pinned,
+                InfoRow::Gallery,
                 InfoRow::Leave
             ]
         );
@@ -5281,10 +5303,10 @@ mod tests {
         let (mut app, mut terminal, mut commands) = connected();
         with_info(&mut app, &mut commands);
         // In the middle of renaming, the right to do so is taken away.
-        app.on_event(key(KeyCode::Down));
-        app.on_event(key(KeyCode::Down));
-        app.on_event(key(KeyCode::Down));
-        app.on_event(key(KeyCode::Down));
+        for _ in 0..5 {
+            app.on_event(key(KeyCode::Down));
+        }
+        assert_eq!(info(&app).current(), Some(InfoRow::Name));
         app.on_event(key(KeyCode::Enter));
         type_text(&mut app, "!");
         assert!(info(&app).editing.is_some());
@@ -5362,11 +5384,13 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
         app.perform(Action::RoomInfo);
         let before = info(&app).details.clone().unwrap();
-        // Favourite, Low priority, skip Pinned messages, Notifications in both directions, then leaving.
+        // Favourite, Low priority, skip Pinned messages and Media and files,
+        // Notifications in both directions, then leaving.
         app.on_event(key(KeyCode::Enter));
-        app.on_event(key(KeyCode::Down));
-        app.on_event(key(KeyCode::Down));
-        app.on_event(key(KeyCode::Down));
+        for _ in 0..4 {
+            app.on_event(key(KeyCode::Down));
+        }
+        assert_eq!(info(&app).current(), Some(InfoRow::Notify));
         app.on_event(key(KeyCode::Right));
         app.on_event(key(KeyCode::Left));
         app.on_event(key(KeyCode::Enter));
@@ -5523,6 +5547,8 @@ mod tests {
         find(&screen(&mut app, &mut small), "› Low priority");
         app.on_event(key(KeyCode::Down));
         find(&screen(&mut app, &mut small), "› Pinned messages");
+        app.on_event(key(KeyCode::Down));
+        find(&screen(&mut app, &mut small), "› Media and files");
         app.on_event(key(KeyCode::Down));
         find(&screen(&mut app, &mut small), "› Notifications");
     }

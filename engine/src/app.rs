@@ -12,6 +12,7 @@ mod drafts;
 mod emotes;
 mod external_editor;
 mod files;
+mod gallery;
 pub mod global_search;
 #[cfg(test)]
 mod inventory;
@@ -756,6 +757,9 @@ pub struct App {
     notes: notes::NotesState,
     /// Archiving a room and catching up on it: the requests, and the summary command.
     collect: collect::CollectState,
+    /// The gallery's list while the picture viewer shows one of its entries: it comes
+    /// back when the viewer closes, and ← / → step through it meanwhile.
+    gallery_behind: Option<Box<crate::gallery::GalleryPopup>>,
     /// Incoming call (`m.rtc.notification`) currently ringing.
     pub(crate) ringing_call: Option<crate::matrix::RingingCall>,
     /// What the machine has (colours, programs, SSH), asked of the shell's probes at
@@ -784,6 +788,7 @@ impl std::fmt::Debug for App {
             .field("compose_mode", &self.compose_mode)
             .field("help_open", &self.help_open)
             .field("modal", &self.modal)
+            .field("gallery_behind", &self.gallery_behind)
             .field("connected", &self.matrix.is_some())
             .field("sync", &self.sync)
             .field("logged_in", &self.user_id.is_some())
@@ -1137,6 +1142,7 @@ impl App {
             video_bottom_rows: 0,
             notes: Default::default(),
             collect: Default::default(),
+            gallery_behind: None,
             ringing_call: None,
             probes,
             os_requests: Vec::new(),
@@ -2643,6 +2649,8 @@ impl App {
         }
         self.help_open = false;
         self.images.close_viewer();
+        // The jump goes to the room: the gallery does not come back.
+        self.gallery_behind = None;
         if let Some((event_id, _)) = &event
             && self.reminder_clicked(room_id, event_id)
         {
@@ -2876,11 +2884,13 @@ impl App {
                     | Modal::Keywords(_)
                     | Modal::Saved(_)
                     | Modal::Collect(_)
+                    | Modal::Gallery(_)
                     | Modal::Toast(_)
             )
         ) {
             self.modal = None;
         }
+        self.gallery_behind = None;
         self.toast = None;
         self.toast_truncated = false;
         self.toast_room = None;
@@ -4228,7 +4238,9 @@ impl App {
         ) {
             self.cancel_pending_jump();
         }
-        if self.chat_closed && action.needs_open_chat() {
+        // The picture viewer's picture (one of the gallery's, say) needs no chat.
+        let viewer = matches!(action, Action::Save | Action::OpenExternal) && self.viewer_saves();
+        if self.chat_closed && action.needs_open_chat() && !viewer {
             // No chat is open, so there is nothing for it to act on. Moving about
             // just does not happen; a command says why nothing did.
             if !matches!(
@@ -4671,6 +4683,7 @@ impl App {
             Action::RemindMe => self.open_reminder_for_selected(),
             Action::OpenSaved => self.open_saved_list(),
             Action::OpenThreads => self.open_threads(),
+            Action::OpenGallery => self.open_gallery(),
             Action::ForwardMessage => self.open_forward_picker(None),
             Action::RetryDecryption => self.retry_decryption(),
             Action::Devices(click) => match (&self.modal, click) {
@@ -4850,6 +4863,7 @@ impl App {
                 self.modal = None;
             }
             Some(Modal::Collect(_)) => self.close_collect(),
+            Some(Modal::Gallery(_)) => self.close_gallery(),
             Some(Modal::Palette(_)) => self.close_palette(),
             Some(Modal::Search(_)) => self.close_search(),
             Some(Modal::GlobalSearch(_)) => self.close_global_search(),
@@ -5114,6 +5128,7 @@ impl App {
             Some(Modal::Saved(_)) => self.on_saved_key(code, mods),
             Some(Modal::Doctor(_)) => self.on_doctor_key(code, mods),
             Some(Modal::Collect(_)) => self.on_collect_key(code, mods),
+            Some(Modal::Gallery(_)) => self.on_gallery_key(code, mods),
             Some(Modal::Toast(_)) => {
                 if matches!(
                     (code, mods),
@@ -6016,10 +6031,12 @@ impl App {
                         == Some(Action::SearchEverywhere)
                         && Action::SearchEverywhere.available_on(self.platform))
                 }
-                Modal::Threads(_) | Modal::Keywords(_) | Modal::Stickers(_) => matches!(
-                    (code, mods),
-                    (KeyCode::Char('p' | 'n'), KeyModifiers::CONTROL)
-                ),
+                Modal::Threads(_) | Modal::Keywords(_) | Modal::Stickers(_) | Modal::Gallery(_) => {
+                    matches!(
+                        (code, mods),
+                        (KeyCode::Char('p' | 'n'), KeyModifiers::CONTROL)
+                    )
+                }
                 Modal::IgnoredUsers(_) => matches!(
                     (code, mods),
                     (KeyCode::Char('p'), KeyModifiers::ALT)
@@ -6485,6 +6502,7 @@ impl App {
                 | Modal::Details(_)
                 | Modal::Doctor(_)
                 | Modal::Collect(_)
+                | Modal::Gallery(_)
                 | Modal::Toast(_),
             ) => {
                 return;
@@ -6583,7 +6601,7 @@ impl App {
                         } else if self.video_open() {
                             self.close_video();
                         } else {
-                            self.images.close_viewer();
+                            self.close_viewer();
                         }
                     }
                     Some(HitId::Field(slot)) => match &mut self.modal {
@@ -6813,6 +6831,10 @@ impl App {
                     Some(HitId::ThreadRow(index)) => self.activate_thread_row(index),
                     Some(HitId::ThreadsMore) => self.click_threads_more(),
                     Some(HitId::ThreadsMine) => self.toggle_threads_mine(),
+                    Some(HitId::GalleryRow(index)) => self.click_gallery_row(index),
+                    Some(HitId::GalleryMore) => self.walk_gallery_on(),
+                    Some(HitId::ViewerStep(older)) => self.step_gallery_viewer(older),
+                    Some(HitId::ViewerPlay) => self.play_gallery_video(),
                     Some(HitId::KeywordRow(index)) => self.click_keyword_row(index),
                     Some(HitId::KeywordRemove(index)) => self.remove_keyword(Some(index)),
                     Some(HitId::SavedRow(index)) => self.activate_saved(Some(index)),
@@ -6869,6 +6891,7 @@ impl App {
                             | Modal::Saved(_)
                             | Modal::Doctor(_)
                             | Modal::Collect(_)
+                            | Modal::Gallery(_)
                     )
                 ) =>
             {
@@ -6901,6 +6924,7 @@ impl App {
                     Some(Modal::Saved(_)) => self.scroll_saved(delta),
                     Some(Modal::Doctor(_)) => self.scroll_doctor(delta),
                     Some(Modal::Collect(_)) => self.scroll_collect(delta),
+                    Some(Modal::Gallery(_)) => self.scroll_gallery(delta),
                     // Row by row: the list follows the selected row. Not while a
                     // value is being typed.
                     Some(Modal::Settings(menu)) if menu.editing.is_none() => {
@@ -7182,6 +7206,7 @@ impl App {
 
     pub fn on_tick(&mut self) {
         self.verify_tick();
+        self.end_lost_gallery_walk();
         self.maybe_open_startup_target();
         self.devices_watch();
         self.keywords_watch();
@@ -13127,6 +13152,7 @@ mod tests {
             (Action::ForwardMessage, true),
             (Action::Doctor, false),
             (Action::ArchiveRoom, false),
+            (Action::OpenGallery, false),
         ] {
             app.modal = None;
             app.focus = Pane::Timeline;
@@ -13221,6 +13247,7 @@ mod tests {
             "Login(",
             "Doctor(",
             "Collect(",
+            "Gallery(",
         ] {
             assert!(all.contains(popup), "{popup} never open in {all}");
         }

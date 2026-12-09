@@ -415,6 +415,9 @@ pub struct PaletteContext {
     pub has_room: bool,
     /// The user closed the chat: what is about the open chat is not on offer.
     pub chat_closed: bool,
+    /// The picture viewer is open on something that can be saved: saving and opening
+    /// in another program act on it, with no message selected and no chat open too.
+    pub viewer_saves: bool,
     pub has_messages: bool,
     /// Whether "edit your last message" has something to edit right now.
     pub can_edit_last: bool,
@@ -514,6 +517,7 @@ impl std::fmt::Debug for PaletteContext {
             .field("thread_open", &self.thread_open)
             .field("has_room", &self.has_room)
             .field("chat_closed", &self.chat_closed)
+            .field("viewer_saves", &self.viewer_saves)
             .field("has_messages", &self.has_messages)
             .field("can_edit_last", &self.can_edit_last)
             .field("open_unread", &self.open_unread)
@@ -930,6 +934,7 @@ fn collect_actions(ctx: &PaletteContext, out: &mut Vec<Entry>) {
         // Named after the space, with the spaces.
         Action::SpaceInfo,
         Action::Doctor,
+        Action::OpenGallery,
         Action::ArchiveRoom,
         Action::CatchUp,
         Action::LeaveRoom,
@@ -1300,7 +1305,27 @@ fn collect_actions(ctx: &PaletteContext, out: &mut Vec<Entry>) {
             0,
         );
     }
+    collect_gallery_action(ctx, out);
     collect_room_text_actions(ctx, out);
+}
+
+/// The room's gallery of pictures, videos and files: listed whether a key is bound
+/// to it or not (none is by default).
+fn collect_gallery_action(ctx: &PaletteContext, out: &mut Vec<Entry>) {
+    let action = Action::OpenGallery;
+    let description = keymap::action_spec(action).map_or("", |spec| spec.description);
+    let (title, aliases) = action_meta(action, description, ctx);
+    push_entry(
+        out,
+        Target::Action(action),
+        Category::Action,
+        title.clone(),
+        ctx.keymap.label_for(action).map(str::to_owned),
+        title,
+        aliases,
+        action_enabled(action, ctx),
+        1,
+    );
 }
 
 /// The two room-level entries that work on a room's text: an archive, and a summary
@@ -1447,6 +1472,7 @@ fn include_keymap_action(action: Action) -> ActionInclusion {
         | Action::PinMessage
         | Action::OpenPinned
         | Action::OpenThreads
+        | Action::OpenGallery
         | Action::ForwardMessage
         | Action::Devices(_)
         | Action::RetryDecryption
@@ -1477,8 +1503,10 @@ fn include_keymap_action(action: Action) -> ActionInclusion {
 fn action_enabled(action: Action, ctx: &PaletteContext) -> bool {
     let sel = ctx.selection;
     let in_pending = ctx.in_invite || ctx.in_knock;
-    // With no chat open, nothing about the open chat would be performed.
-    if ctx.chat_closed && action.needs_open_chat() {
+    // With no chat open, nothing about the open chat would be performed; the
+    // viewer's picture is not about it.
+    let viewer = matches!(action, Action::Save | Action::OpenExternal) && ctx.viewer_saves;
+    if ctx.chat_closed && action.needs_open_chat() && !viewer {
         return false;
     }
     match action {
@@ -1496,7 +1524,7 @@ fn action_enabled(action: Action, ctx: &PaletteContext) -> bool {
         Action::SaveForLater | Action::RemindMe => sel.can_keep,
         Action::OpenPinned => ctx.has_room && !in_pending,
         // About the room that room info would show, as in the room's menu.
-        Action::OpenThreads | Action::InviteUser => ctx
+        Action::OpenThreads | Action::OpenGallery | Action::InviteUser => ctx
             .target
             .as_ref()
             .is_some_and(|(_, kind)| !kind.is_pending()),
@@ -1510,7 +1538,7 @@ fn action_enabled(action: Action, ctx: &PaletteContext) -> bool {
         }
         Action::Copy => sel.can_copy,
         Action::CopyCode => sel.can_copy_code,
-        Action::Save | Action::OpenExternal => sel.can_save,
+        Action::Save | Action::OpenExternal => sel.can_save || ctx.viewer_saves,
         Action::PlayAudio => ctx.audio.can_play || ctx.audio.active,
         Action::PauseAudio => ctx.audio.can_pause,
         Action::Transcribe => ctx.notes.transcribe.possible(),
@@ -1745,6 +1773,20 @@ fn action_meta<'a>(
         Action::OpenThreads => (
             Cow::Borrowed(description),
             &["threads", "thread list", "replies", "conversations"],
+        ),
+        Action::OpenGallery => (
+            Cow::Borrowed(description),
+            &[
+                "gallery",
+                "files",
+                "pictures",
+                "photos",
+                "images",
+                "videos",
+                "media",
+                "attachments",
+                "downloads",
+            ],
         ),
         Action::WithdrawKnock => (
             Cow::Borrowed(description),
@@ -2624,6 +2666,7 @@ mod tests {
             thread_open: false,
             has_room: true,
             chat_closed: false,
+            viewer_saves: false,
             has_messages: true,
             can_edit_last: true,
             open_unread: Some(false),
@@ -2881,6 +2924,27 @@ mod tests {
             ctx.chat_closed = chat_closed;
             let (count, ..) = line_break(ctx);
             assert_eq!(count, 0, "{focus:?} room={has_room} closed={chat_closed}");
+        }
+    }
+
+    /// The picture viewer's picture (one of the gallery's, say) is saved and opened
+    /// elsewhere with no message selected and no chat open; the rest about the chat
+    /// stays off.
+    #[test]
+    fn the_viewers_picture_is_saved_with_no_chat_open() {
+        let mut ctx = sample_context();
+        ctx.chat_closed = true;
+        ctx.selection = MessageCaps::default();
+        for viewer_saves in [false, true] {
+            ctx.viewer_saves = viewer_saves;
+            for action in [Action::Save, Action::OpenExternal] {
+                assert_eq!(
+                    action_enabled(action, &ctx),
+                    viewer_saves,
+                    "{action:?} viewer={viewer_saves}"
+                );
+            }
+            assert!(!action_enabled(Action::Reply, &ctx));
         }
     }
 

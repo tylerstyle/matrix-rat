@@ -415,6 +415,7 @@ fn modal_variant(modal: &Modal) -> &'static str {
         Modal::Doctor(_) => "Doctor",
         Modal::Saved(_) => "Saved",
         Modal::Collect(_) => "Collect",
+        Modal::Gallery(_) => "Gallery",
         Modal::Toast(_) => "Toast",
     }
 }
@@ -506,6 +507,7 @@ fn popup_state(app: &App) -> String {
                 | Modal::Threads(_)
                 | Modal::Doctor(_)
                 | Modal::Collect(_)
+                | Modal::Gallery(_)
                 | Modal::Toast(_) => String::new(),
             };
             format!("Some({tag}:{sub})")
@@ -1239,6 +1241,15 @@ fn fixtures() -> Vec<Fixture> {
             backdrop_ignored: false,
         },
         Fixture {
+            name: "gallery list",
+            setup: |app| {
+                app.focus = Pane::Timeline;
+                app.perform(Action::OpenGallery);
+            },
+            has_esc_footer: true,
+            backdrop_ignored: false,
+        },
+        Fixture {
             name: "toast details popup",
             setup: |app| {
                 app.modal = Some(Modal::Toast(crate::modal::ToastPopup {
@@ -1494,6 +1505,7 @@ fn every_popup_escape_footer_tap_and_backdrop_agree_and_fit_narrow() {
         "Doctor",
         "Saved",
         "Collect",
+        "Gallery",
         "Toast",
     ]
     .into();
@@ -1768,8 +1780,8 @@ fn every_popup_draws_non_empty_at_smallest_phone_sizes() {
     }
     assert_eq!(
         seen_variants.len(),
-        30,
-        "expected all 30 Modal variants tested, got {}",
+        31,
+        "expected all 31 Modal variants tested, got {}",
         seen_variants.len()
     );
 }

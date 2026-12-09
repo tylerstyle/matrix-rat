@@ -83,12 +83,12 @@ use crate::rt;
 use crate::text::{sanitize, sanitize_line, truncate};
 
 /// Events requested per `/messages` call.
-const PAGE_LIMIT: u32 = 100;
+pub(super) const PAGE_LIMIT: u32 = 100;
 /// Hard ceiling on raw events fetched per archive so a room flooded with reactions or
 /// edits cannot exhaust memory or loop indefinitely.
-const MAX_RAW_EVENTS: usize = ARCHIVE_EVENTS * 10;
+pub(super) const MAX_RAW_EVENTS: usize = ARCHIVE_EVENTS * 10;
 /// Maximum consecutive empty `/messages` pages with changing tokens before stopping.
-const MAX_EMPTY_PAGES: usize = 20;
+pub(super) const MAX_EMPTY_PAGES: usize = 20;
 /// Maximum total time to wait after paging for per-session key backup downloads.
 const BACKUP_RETRY_BUDGET: Duration = Duration::from_secs(5);
 /// Stop waiting early if no needed room key arrives within this idle window.
@@ -766,7 +766,7 @@ async fn retry_utd_events<S, E>(
     decrypt_utd_indices(room, events, to_retry, yielder).await;
 }
 
-trait UtdDecrypter {
+pub(super) trait UtdDecrypter {
     async fn decrypt(&mut self, event: &TimelineEvent) -> Option<TimelineEvent>;
 }
 
@@ -774,11 +774,15 @@ struct RoomUtdDecrypter<'a>(&'a Room);
 
 impl UtdDecrypter for RoomUtdDecrypter<'_> {
     async fn decrypt(&mut self, event: &TimelineEvent) -> Option<TimelineEvent> {
+        // Counted here, not in `decrypt_utd_indices_with`: a test's own decrypter (the
+        // gallery's walk tests, running alongside) leaves the room tests' count alone.
+        #[cfg(test)]
+        LAST_UTD_RETRY_ATTEMPTS.fetch_add(1, Ordering::Relaxed);
         try_decrypt_utd(self.0, event).await
     }
 }
 
-async fn decrypt_utd_indices(
+pub(super) async fn decrypt_utd_indices(
     room: &Room,
     events: &mut [TimelineEvent],
     indices: Vec<usize>,
@@ -794,7 +798,7 @@ async fn decrypt_utd_indices(
 ///
 /// Keeps decryption attempts — and the SDK's per-UTD background download tasks — at
 /// O(sessions) when keys are missing, across every retry pass (Loaded/M3, lag, post-wait).
-async fn decrypt_utd_indices_with<D: UtdDecrypter>(
+pub(super) async fn decrypt_utd_indices_with<D: UtdDecrypter>(
     events: &mut [TimelineEvent],
     indices: Vec<usize>,
     yielder: &mut Yielder,
@@ -825,8 +829,6 @@ async fn decrypt_utd_indices_with<D: UtdDecrypter>(
             yielder.maybe_yield().await;
         }
         attempts += 1;
-        #[cfg(test)]
-        LAST_UTD_RETRY_ATTEMPTS.fetch_add(1, Ordering::Relaxed);
         let decrypted = decrypter.decrypt(&events[probe_idx]).await;
         yielder.reset();
         let Some(decrypted) = decrypted else {
@@ -838,8 +840,6 @@ async fn decrypt_utd_indices_with<D: UtdDecrypter>(
                 yielder.maybe_yield().await;
             }
             attempts += 1;
-            #[cfg(test)]
-            LAST_UTD_RETRY_ATTEMPTS.fetch_add(1, Ordering::Relaxed);
             let decrypted = decrypter.decrypt(&events[idx]).await;
             yielder.reset();
             if let Some(decrypted) = decrypted {
@@ -852,8 +852,6 @@ async fn decrypt_utd_indices_with<D: UtdDecrypter>(
             yielder.maybe_yield().await;
         }
         attempts += 1;
-        #[cfg(test)]
-        LAST_UTD_RETRY_ATTEMPTS.fetch_add(1, Ordering::Relaxed);
         let decrypted = decrypter.decrypt(&events[idx]).await;
         yielder.reset();
         if let Some(decrypted) = decrypted {
@@ -862,7 +860,7 @@ async fn decrypt_utd_indices_with<D: UtdDecrypter>(
     }
 }
 
-async fn try_decrypt_utd(room: &Room, event: &TimelineEvent) -> Option<TimelineEvent> {
+pub(super) async fn try_decrypt_utd(room: &Room, event: &TimelineEvent) -> Option<TimelineEvent> {
     if !event.kind.is_utd() {
         return None;
     }
@@ -1202,7 +1200,7 @@ fn event_timestamp_ms(ev: &TimelineEvent) -> Option<u64> {
 /// (displayable messages, state events, undecryptable events, non-reaction redactions).
 /// Edits, reactions, redaction events, poll responses/ends, and redacted reactions do not
 /// count towards [`ARCHIVE_EVENTS`].
-fn is_counted_event(ev: &TimelineEvent, rules: &RoomVersionRules) -> bool {
+pub(super) fn is_counted_event(ev: &TimelineEvent, rules: &RoomVersionRules) -> bool {
     if ev.kind.is_utd() {
         return true;
     }
@@ -1220,34 +1218,61 @@ async fn load_profiles(
     items: &[AggItem],
     yielder: &mut Yielder,
 ) -> HashMap<OwnedUserId, Profile> {
+    let mut profiles = Profiles::default();
+    load_profiles_into(room, items, &mut profiles, yielder).await;
+    profiles.known
+}
+
+/// The room profiles looked up so far, by user, and the users who have none: for the
+/// gallery's walk, which makes messages page by page and looks each sender up once.
+#[derive(Default)]
+pub(super) struct Profiles {
+    known: HashMap<OwnedUserId, Profile>,
+    unknown: HashSet<OwnedUserId>,
+}
+
+/// [`load_profiles`] into `profiles`, for the users it has not looked up yet.
+async fn load_profiles_into(
+    room: &Room,
+    items: &[AggItem],
+    profiles: &mut Profiles,
+    yielder: &mut Yielder,
+) {
     let mut unique: Vec<OwnedUserId> = Vec::new();
     let mut seen: HashSet<OwnedUserId> = HashSet::new();
+    let mut wanted = |user: &OwnedUserId, unique: &mut Vec<OwnedUserId>| {
+        if !profiles.known.contains_key(user)
+            && !profiles.unknown.contains(user)
+            && seen.insert(user.clone())
+        {
+            unique.push(user.clone());
+        }
+    };
     for (idx, item) in items.iter().enumerate() {
         if idx > 0 && idx.is_multiple_of(YIELD_CHECK_STRIDE) {
             yielder.maybe_yield().await;
         }
-        if seen.insert(item.sender.clone()) {
-            unique.push(item.sender.clone());
-        }
-        if let Some(by) = &item.redacted_by
-            && seen.insert(by.clone())
-        {
-            unique.push(by.clone());
+        wanted(&item.sender, &mut unique);
+        if let Some(by) = &item.redacted_by {
+            wanted(by, &mut unique);
         }
         if let Some(latest) = item
             .thread_summary
             .as_ref()
             .and_then(|t| t.latest_sender.as_ref())
-            && seen.insert(latest.clone())
         {
-            unique.push(latest.clone());
+            wanted(latest, &mut unique);
         }
     }
-    let mut profiles = HashMap::with_capacity(unique.len());
     for uid in unique {
         let before = crate::time::Instant::now();
-        if let Some(profile) = Profile::load(room, &uid).await {
-            profiles.insert(uid, profile);
+        match Profile::load(room, &uid).await {
+            Some(profile) => {
+                profiles.known.insert(uid, profile);
+            }
+            None => {
+                profiles.unknown.insert(uid);
+            }
         }
         if before.elapsed() >= Duration::from_millis(1) {
             yielder.reset();
@@ -1255,7 +1280,6 @@ async fn load_profiles(
             yielder.maybe_yield().await;
         }
     }
-    profiles
 }
 
 // ----- Pure chronological aggregator ----------------------------------------------------
@@ -2758,6 +2782,30 @@ fn extract_bundled_poll_edit(
         raw: edit_raw,
         encryption_info: bundled_edit_encryption_info(unsigned_enc),
     })
+}
+
+/// Aggregates chronological (oldest-first) `raw` events and converts them into the
+/// messages an archive would hold: edits applied, deletions honoured, ignored people
+/// left out. With `room`, senders are named by their room profiles (looked up into
+/// `profiles` once each); without (tests), by their user IDs. For the gallery's walk
+/// (`super::gallery`), which pages as an archive does but hands over what it finds
+/// page by page.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn messages_from(
+    raw: Vec<TimelineEvent>,
+    rules: &RoomVersionRules,
+    room: Option<&Room>,
+    own: &UserId,
+    ignored: &HashSet<OwnedUserId>,
+    now: &ZonedDateTime,
+    profiles: &mut Profiles,
+    yielder: &mut Yielder,
+) -> Vec<Message> {
+    let aggregated = aggregate_events(raw, rules, yielder).await;
+    if let Some(room) = room {
+        load_profiles_into(room, &aggregated.items, profiles, yielder).await;
+    }
+    build_messages(&aggregated, &profiles.known, own, ignored, now, yielder).await
 }
 
 // ----- Converting aggregated items to `Message` (matching `convert::event_message`) -----
@@ -4576,7 +4624,6 @@ mod tests {
         }
         assert_eq!(good_count, 333);
 
-        LAST_UTD_RETRY_ATTEMPTS.store(0, Ordering::Relaxed);
         let mut yielder = Yielder::new();
         let mut mock = MockDecrypter {
             good_session: "sess-good",
@@ -4589,7 +4636,6 @@ mod tests {
         // events; the two undecryptable sessions stop after their single probe.
         let expected_attempts = 3 + (good_count - 1);
         assert_eq!(mock.attempts, expected_attempts);
-        assert_eq!(last_utd_retry_attempts(), expected_attempts);
         assert_eq!(
             events.iter().filter(|e| !e.kind.is_utd()).count(),
             good_count

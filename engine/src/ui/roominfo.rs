@@ -2023,6 +2023,7 @@ fn status_text(info: &InfoPopup, current: Option<InfoRow>, joined: Option<bool>)
         Some(InfoRow::Notify) => "←→ choose which messages here notify you.",
         Some(InfoRow::Name | InfoRow::Topic) => "Enter to edit.",
         Some(InfoRow::Pinned) => "View and jump to pinned messages.",
+        Some(InfoRow::Gallery) => "The pictures, videos and files sent here, newest first.",
         Some(InfoRow::Invite) => "Invite someone by user ID.",
         Some(InfoRow::OwnName) => "Set a display name just for this room (clear for default).",
         Some(InfoRow::AddToSpace) => "Pick one of your spaces to put this room into.",
@@ -2411,6 +2412,7 @@ fn info_row(
         InfoRow::LowPriority => ("Low priority", label_style),
         InfoRow::Notify => ("Notifications", label_style),
         InfoRow::Pinned => ("Pinned messages", label_style),
+        InfoRow::Gallery => ("Media and files", label_style),
         InfoRow::Name => ("Rename…", label_style),
         InfoRow::Topic => ("Change topic…", label_style),
         InfoRow::Invite => ("Invite someone…", label_style),
@@ -2588,6 +2590,7 @@ fn info_row(
         }
         InfoRow::Notify
         | InfoRow::Pinned
+        | InfoRow::Gallery
         | InfoRow::Name
         | InfoRow::Topic
         | InfoRow::Invite

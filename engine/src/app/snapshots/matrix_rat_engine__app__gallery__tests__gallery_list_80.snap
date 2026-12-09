@@ -1,0 +1,28 @@
+---
+source: engine/src/app/gallery.rs
+expression: "screen(&mut app, 80)"
+---
+"╭ 1 Rooms ────────── + ╮╭ 2 #rust ─────────────────────────────────────────────╮"
+"│ ╭ Media and files — Alpha Plans ───────────────────────────────────────────╮││"
+"│ │ › 🖼  sunset-over-the-harbour-at-low-tide.jpg       120 kB · erin · 11:00 │││"
+"│ │   📎 quarterly-report-final-v3.pdf                 2.0 MB · erin · 10:00 │││" Hidden by multi-width symbols: [(7, " ")]
+"│▌│   🎞  boat-trip.mp4                                 2.0 MB · erin · 7 Dec │││"
+"│ │   📎 sea-shanty.ogg                           2.0 MB · erin · 3 Nov 2025 │││" Hidden by multi-width symbols: [(7, " ")]
+"│ │   Look further back (4 so far)                                           │┃│"
+"│ │                                                                          │┃│"
+"│ │                                                                          │┃│"
+"│ │                                                                          │┃│"
+"│ │                                                                          │┃│"
+"│ │                                                                          │┃│"
+"│ │                                                                          │┃│"
+"│ │                                                                          │┃│"
+"│ │                                                                          │┃│"
+"│ │                                                                          │┃│"
+"│ │                                                                          │┃│"
+"│ │                                                                          │┃│"
+"│ │                                                                          │┃│"
+"│ │                                                                          │─╯"
+"│ │                                                                          │─╮"
+"│ │                                                                          │ │"
+"╰─╰───────────────────────────────────────── Enter open · s save · Esc close ╯─╯"
+" ● demo data  Enter send      Ctrl-P palette  F1 help  F2 settings  F3 rat-dark "

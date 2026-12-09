@@ -1690,6 +1690,10 @@ fn renumber_hit(id: HitId, to: usize) -> HitId {
         | HitId::ThreadRow(_)
         | HitId::ThreadsMore
         | HitId::ThreadsMine
+        | HitId::GalleryRow(_)
+        | HitId::GalleryMore
+        | HitId::ViewerStep(_)
+        | HitId::ViewerPlay
         | HitId::Collect(_)
         | HitId::KeywordRow(_)
         | HitId::KeywordRemove(_)

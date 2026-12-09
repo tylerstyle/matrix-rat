@@ -8,6 +8,7 @@ mod composer;
 mod details;
 mod devices;
 mod doctor;
+mod gallery;
 mod global_search;
 #[cfg(test)]
 pub(crate) mod help;

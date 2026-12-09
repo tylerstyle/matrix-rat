@@ -20,8 +20,15 @@
 //! (plus a hard ceiling on raw events fetched), drops raw JSON before rendering, and
 //! writes Markdown in a single pass. A room with more gets its newest messages archived,
 //! and the archive says so.
+//!
+//! The gallery (`mod gallery`) walks back as an archive does, page by page with
+//! `room.messages`, and hands each page's pictures, videos and files to the app as it
+//! goes.
 
 mod archive;
+mod gallery;
+
+pub use gallery::{GalleryEnd, WalkMemory};
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -113,6 +120,18 @@ pub enum CollectCmd {
         /// so minute/day rollovers cannot change the saved/downloaded name.
         file_name: String,
     },
+    /// The pictures, videos and files of a joined room, for the gallery: walks back
+    /// from `from` (where a walk before stopped, as [`GalleryEnd::from`] says; `None`:
+    /// the newest message) over about `most` events, with what that walk learned
+    /// (`memory`, from its [`CollectEvent::GalleryDone`]). Answered with
+    /// [`CollectEvent::Gallery`] for every page and [`CollectEvent::GalleryDone`].
+    Gallery {
+        request: u64,
+        room_id: String,
+        from: Option<String>,
+        most: usize,
+        memory: Option<WalkMemory>,
+    },
     /// Give up the collection that runs; it is not answered.
     Cancel,
 }
@@ -159,6 +178,22 @@ impl CollectCmd {
             } => (
                 "Archive",
                 vec![request(r), id(room_id), Some(format!("{span:?}"))],
+            ),
+            Self::Gallery {
+                request: r,
+                room_id,
+                from,
+                most,
+                memory,
+            } => (
+                "Gallery",
+                vec![
+                    request(r),
+                    id(room_id),
+                    Some(format!("from: {}", from.is_some())),
+                    Some(format!("{most} events")),
+                    Some(format!("memory: {}", memory.is_some())),
+                ],
             ),
             Self::Cancel => ("Cancel", vec![]),
         };
@@ -231,6 +266,22 @@ pub enum CollectEvent {
         request: u64,
         result: Result<Archived, String>,
     },
+    /// A page of the gallery's walk ([`CollectCmd::Gallery`]): the entries found on it,
+    /// the events of entries that are none any more (deleted, or edited into a text),
+    /// and how many events the walk has looked at by now.
+    Gallery {
+        request: u64,
+        found: Vec<crate::gallery::Item>,
+        gone: Vec<String>,
+        looked: usize,
+    },
+    /// The gallery's walk has ended, where [`GalleryEnd`] says, and what it learned
+    /// for the walk that goes on from there (`None` at the room's first message).
+    GalleryDone {
+        request: u64,
+        end: GalleryEnd,
+        memory: Option<WalkMemory>,
+    },
 }
 
 /// Never prints a text, a path or the reason of a failure.
@@ -270,6 +321,32 @@ impl CollectEvent {
                         Err(_) => "ok: false".to_owned(),
                     }),
                     result.as_ref().err().and_then(|err| reason(err)),
+                ],
+            ),
+            Self::Gallery {
+                request: r,
+                found,
+                gone,
+                looked,
+            } => (
+                "Gallery",
+                vec![
+                    request(r),
+                    Some(format!("{} found", found.len())),
+                    Some(format!("{} gone", gone.len())),
+                    Some(format!("{looked} looked at")),
+                ],
+            ),
+            Self::GalleryDone {
+                request: r,
+                end,
+                memory,
+            } => (
+                "GalleryDone",
+                vec![
+                    request(r),
+                    Some(format!("{end:?}")),
+                    Some(format!("memory: {}", memory.is_some())),
                 ],
             ),
         };
@@ -321,6 +398,13 @@ impl Collector {
                 room_id,
                 count,
             } => self.summary_text(request, &room_id, Wanted::Last(count)),
+            CollectCmd::Gallery {
+                request,
+                room_id,
+                from,
+                most,
+                memory,
+            } => self.gallery(request, &room_id, from, most, memory),
             CollectCmd::Archive {
                 request,
                 room_id,
@@ -386,6 +470,53 @@ impl Collector {
             let _ = events.send(MatrixEvent::Collect(CollectEvent::Unread {
                 request,
                 result: result.map_err(|err| format!("{err:#}")),
+            }));
+        });
+    }
+
+    /// Walks back through the room for the gallery, telling the app each page.
+    fn gallery(
+        &mut self,
+        request: u64,
+        room_id: &str,
+        from: Option<String>,
+        most: usize,
+        memory: Option<WalkMemory>,
+    ) {
+        let room = super::left::joined_room(&self.client, &self.left, room_id);
+        let events = self.events.clone();
+        let ignored = self.ignored.clone();
+        self.running.spawn(async move {
+            let (end, memory) = match room {
+                Ok(room) => {
+                    let tell = |found, gone, looked| {
+                        let _ = events.send(MatrixEvent::Collect(CollectEvent::Gallery {
+                            request,
+                            found,
+                            gone,
+                            looked,
+                        }));
+                    };
+                    let (end, learned) =
+                        gallery::walk_room(&room, from, most, memory, &ignored, tell).await;
+                    (end, Some(learned))
+                }
+                Err(err) => {
+                    tracing::warn!(why = %logsafe::kind_any(&err), "could not list a room's files");
+                    let end = GalleryEnd {
+                        cut: Some(Cut::LoadFailed),
+                        from,
+                    };
+                    // Nothing was looked at: the next walk goes on with what this one had.
+                    (end, memory)
+                }
+            };
+            // At the room's first message there is nothing left to walk.
+            let memory = memory.filter(|_| end.cut.is_some());
+            let _ = events.send(MatrixEvent::Collect(CollectEvent::GalleryDone {
+                request,
+                end,
+                memory,
             }));
         });
     }
@@ -3218,8 +3349,9 @@ mod tests {
                 };
                 let of = match &event {
                     CollectEvent::Unread { request, .. }
-                    | CollectEvent::Archived { request, .. } => Some(*request),
-                    CollectEvent::Progress { .. } => None,
+                    | CollectEvent::Archived { request, .. }
+                    | CollectEvent::GalleryDone { request, .. } => Some(*request),
+                    CollectEvent::Progress { .. } | CollectEvent::Gallery { .. } => None,
                 };
                 if of == Some(request) {
                     return event;
@@ -3765,7 +3897,9 @@ mod tests {
                         } if of == request => return result,
                         CollectEvent::Unread { .. }
                         | CollectEvent::Archived { .. }
-                        | CollectEvent::Progress { .. } => {}
+                        | CollectEvent::Progress { .. }
+                        | CollectEvent::Gallery { .. }
+                        | CollectEvent::GalleryDone { .. } => {}
                     }
                 }
             };
@@ -5744,6 +5878,168 @@ mod tests {
         assert_eq!(
             loaded_after, loaded_before,
             "RoomEventCache grew from {loaded_before} to {loaded_after}!"
+        );
+
+        handle.send(MatrixCmd::Shutdown);
+        while events.recv().await.is_some() {}
+        let _ = other.matrix_auth().logout().await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// The gallery's walk against a real homeserver, through the worker, in a fresh
+    /// room: a picture, a video and a file sent there long before the newest messages
+    /// (the file edited, another picture deleted) are found newest first, each once,
+    /// the file with its new name, and the walk ends at the room's start. Walking back
+    /// past what the open room shows puts nothing into its timeline.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "needs a local homeserver"]
+    async fn the_gallery_finds_pictures_videos_and_files_newest_first() {
+        use matrix_sdk::ruma::OwnedMxcUri;
+        use matrix_sdk::ruma::events::room::message::{
+            FileMessageEventContent, ImageMessageEventContent, MessageType, ReplacementMetadata,
+            RoomMessageEventContent, VideoMessageEventContent,
+        };
+
+        use crate::gallery::{Found, Kind};
+        use crate::matrix::MatrixCmd;
+
+        let Joined {
+            handle,
+            mut events,
+            other,
+            other_room,
+            room_id,
+            root,
+            run,
+            ..
+        } = joined_room("gallery").await;
+        let mxc = |name: &str| OwnedMxcUri::from(format!("mxc://example.org/{name}-{run}"));
+        let send = |content: RoomMessageEventContent| {
+            let room = other_room.clone();
+            async move {
+                room.send(content)
+                    .await
+                    .expect("a message of the second user")
+                    .response
+                    .event_id
+            }
+        };
+        let picture = format!("picture-{run}.png");
+        let video = format!("video-{run}.mp4");
+        let draft = format!("draft-{run}.pdf");
+        let file = format!("final-{run}.pdf");
+        send(RoomMessageEventContent::new(MessageType::Image(
+            ImageMessageEventContent::plain(picture.clone(), mxc("picture")),
+        )))
+        .await;
+        send(RoomMessageEventContent::new(MessageType::Video(
+            VideoMessageEventContent::plain(video.clone(), mxc("video")),
+        )))
+        .await;
+        let deleted = send(RoomMessageEventContent::new(MessageType::Image(
+            ImageMessageEventContent::plain(format!("deleted-{run}.png"), mxc("deleted")),
+        )))
+        .await;
+        other_room
+            .redact(&deleted, None, None)
+            .await
+            .expect("the deletion");
+        let first = send(RoomMessageEventContent::new(MessageType::File(
+            FileMessageEventContent::plain(draft, mxc("draft")),
+        )))
+        .await;
+        send(
+            RoomMessageEventContent::new(MessageType::File(FileMessageEventContent::plain(
+                file.clone(),
+                mxc("final"),
+            )))
+            .make_replacement(ReplacementMetadata::new(first, None)),
+        )
+        .await;
+        // More than the open room shows at first and than one page holds.
+        const TEXTS: usize = 150;
+        for n in 0..TEXTS {
+            send(RoomMessageEventContent::text_plain(format!(
+                "gallery-{run}-{n:03}"
+            )))
+            .await;
+        }
+        let newest = format!("gallery-{run}-{:03}", TEXTS - 1);
+
+        handle.send(MatrixCmd::OpenRoom {
+            room_id: room_id.clone(),
+            generation: 1,
+        });
+        tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                if let MatrixEvent::Timeline {
+                    messages,
+                    generation: 1,
+                    ..
+                } = events.recv().await.expect("worker stopped")
+                    && messages.iter().any(|m| m.body == newest)
+                {
+                    return;
+                }
+            }
+        })
+        .await
+        .expect("the open room's timeline");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        while events.try_recv().is_ok() {}
+
+        handle.send(MatrixCmd::Collect(CollectCmd::Gallery {
+            request: 1,
+            room_id: room_id.clone(),
+            from: None,
+            most: ARCHIVE_EVENTS,
+            memory: None,
+        }));
+        let mut found = Found::default();
+        let mut pages = 0usize;
+        let mut timeline_updates = 0usize;
+        let end = tokio::time::timeout(Duration::from_secs(120), async {
+            loop {
+                match events.recv().await.expect("worker stopped") {
+                    MatrixEvent::Timeline { generation: 1, .. } => timeline_updates += 1,
+                    MatrixEvent::Collect(CollectEvent::Gallery {
+                        request: 1,
+                        found: page,
+                        gone,
+                        ..
+                    }) => {
+                        pages += 1;
+                        found.merge(page, &gone);
+                    }
+                    MatrixEvent::Collect(CollectEvent::GalleryDone {
+                        request: 1, end, ..
+                    }) => {
+                        return end;
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("the walk ends");
+        let listed: Vec<(Kind, &str)> = found
+            .items()
+            .iter()
+            .map(|item| (item.kind, item.name.as_str()))
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                (Kind::File, file.as_str()),
+                (Kind::Video, video.as_str()),
+                (Kind::Picture, picture.as_str()),
+            ]
+        );
+        assert_eq!(end.cut, None, "back to the room's start");
+        assert!(pages >= 2, "page by page: {pages}");
+        assert_eq!(
+            timeline_updates, 0,
+            "the open room's timeline got what the walk loaded"
         );
 
         handle.send(MatrixCmd::Shutdown);

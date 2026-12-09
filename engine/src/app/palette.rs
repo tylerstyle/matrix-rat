@@ -85,6 +85,7 @@ impl App {
             thread_open,
             has_room: self.room().is_some(),
             chat_closed: self.chat_closed,
+            viewer_saves: self.viewer_saves(),
             has_messages: !self.messages().is_empty(),
             can_edit_last: self.last_editable().is_some(),
             open_unread: self
@@ -286,6 +287,8 @@ impl App {
         );
         if self.images.viewer_open() && !keeps_viewer {
             self.images.close_viewer();
+            // What was picked is done instead: the gallery does not come back.
+            self.gallery_behind = None;
         }
         if self.video_open() && !keeps_viewer {
             self.close_video();

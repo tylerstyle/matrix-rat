@@ -162,6 +162,8 @@ pub enum Action {
     OpenPinned,
     /// List the threads of the room (in the room list: the one under the cursor).
     OpenThreads,
+    /// List the pictures, videos and files of that room, newest first (the gallery).
+    OpenGallery,
     /// Forward the selected message to another room.
     ForwardMessage,
     /// A control of the sessions popup or the key backup popup. `Export` and
@@ -343,6 +345,7 @@ impl Action {
             | Action::ContextMenu
             | Action::MarkAllRead
             | Action::OpenThreads
+            | Action::OpenGallery
             | Action::ArchiveRoom
             | Action::CatchUp
             | Action::Devices(_)

@@ -1008,6 +1008,7 @@ mod tests {
             InfoRow::Favourite,
             InfoRow::LowPriority,
             InfoRow::Pinned,
+            InfoRow::Gallery,
             InfoRow::Notify,
             InfoRow::OwnName,
         ] {

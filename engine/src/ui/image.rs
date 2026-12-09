@@ -11,6 +11,7 @@ use ratatui_image::sliced::{SignedPosition, SlicedImage, SlicedProtocol};
 
 use super::hit::HitId;
 use crate::app::App;
+use crate::gallery::GalleryView;
 use crate::images::{
     AvatarKind, BrowserAvatarGuard, Encoded, ImageStore, SavedAvatarCell, ViewerContent, fit_cells,
     human_size,
@@ -520,13 +521,25 @@ pub fn draw_viewer(frame: &mut Frame, app: &mut App, area: Rect) {
         return;
     };
     let theme = &app.theme;
-    let name = viewer.info.name.clone();
-    let can_download = viewer.info.attachment().is_some();
-    let mut title = name.clone();
+    let gallery = app.gallery_view();
+    // From the gallery, the entry's own name and size: a video's, not its still
+    // picture's.
+    let (name, size, can_download) = match app.gallery_viewed() {
+        Some(item) => (item.name.clone(), item.size, item.attachment().is_some()),
+        None => (
+            viewer.info.name.clone(),
+            viewer.info.size,
+            viewer.info.attachment().is_some(),
+        ),
+    };
+    let mut title = match gallery {
+        Some(view) => format!("{}/{} · {name}", view.at, view.of),
+        None => name.clone(),
+    };
     if let Some((w, h)) = viewer.original {
         title.push_str(&format!(" · {w}×{h}"));
     }
-    if let Some(size) = viewer.info.size {
+    if let Some(size) = size {
         title.push_str(&format!(" · {}", human_size(size)));
     }
     let title = truncate(&title, usize::from(area.width.saturating_sub(6)));
@@ -553,7 +566,17 @@ pub fn draw_viewer(frame: &mut Frame, app: &mut App, area: Rect) {
         (None, None) => " Esc close ".to_owned(),
     };
     let max_hint = usize::from(area.width.saturating_sub(2));
-    let hint = if crate::text::width(&full_hint) <= max_hint {
+    // A notice (see below) gets up to half the bottom line: the hint gives way.
+    let max_hint = match &app.toast {
+        Some((text, _)) => {
+            let notice = width(&crate::text::sanitize_line(text)) + 2;
+            max_hint.saturating_sub(notice.min(usize::from(area.width) / 2) + 6)
+        }
+        None => max_hint,
+    };
+    let hint = if let Some(view) = gallery {
+        gallery_hint(view, save_key, open_key, max_hint)
+    } else if crate::text::width(&full_hint) <= max_hint {
         full_hint
     } else if let (Some(save), Some(open)) = (save_key, open_key) {
         let short = format!(" {save} save · {open} open · Esc close ");
@@ -603,27 +626,20 @@ pub fn draw_viewer(frame: &mut Frame, app: &mut App, area: Rect) {
         return;
     }
 
-    let show_download = can_download && inner.height >= 3 && inner.width >= 12;
-    let pic_area = if show_download {
+    let play = gallery.is_some_and(|view| view.video);
+    let show_buttons = (can_download || play) && inner.height >= 3 && inner.width >= 12;
+    let mut pic_area = if show_buttons {
         Rect::new(inner.x, inner.y, inner.width, inner.height - 1)
     } else {
         inner
     };
-    if show_download {
-        let label = if inner.width < 21 {
-            " Download "
-        } else {
-            " Download original "
-        };
-        let btn_w = crate::text::width(label) as u16;
-        let btn_x = inner.x + inner.width.saturating_sub(btn_w) / 2;
-        let btn_rect = Rect::new(btn_x, inner.bottom() - 1, btn_w, 1);
-        frame.render_widget(
-            Line::from(Span::styled(label, app.theme.style(Role::Pill))),
-            btn_rect,
-        );
-        app.hits
-            .add(btn_rect, HitId::Do(crate::action::Action::Save));
+    if show_buttons {
+        viewer_buttons(frame, app, inner, can_download, play);
+    }
+    if let Some(view) = gallery
+        && pic_area.width >= 4 * SIDE
+    {
+        pic_area = viewer_sides(frame, app, pic_area, view);
     }
 
     let covered = app.modal.is_some() || app.help_open;
@@ -689,6 +705,119 @@ pub fn draw_viewer(frame: &mut Frame, app: &mut App, area: Rect) {
             ),
         );
     }
+}
+
+/// Columns of each side of the viewer opened from the gallery: what is clicked (or
+/// tapped) to step to the next picture or video.
+const SIDE: u16 = 3;
+
+/// The viewer's hint when it was opened from the gallery: the arrows, Play for a
+/// video, then as much of saving as fits `max` columns; Esc goes back to the list.
+fn gallery_hint(
+    view: GalleryView,
+    save_key: Option<&str>,
+    open_key: Option<&str>,
+    max: usize,
+) -> String {
+    let start = if view.video {
+        "← → · Enter play"
+    } else {
+        "← →"
+    };
+    let long = [
+        save_key.map(|key| format!("{key} download")),
+        open_key.map(|key| format!("{key} system viewer")),
+    ];
+    let short = [
+        save_key.map(|key| format!("{key} save")),
+        open_key.map(|key| format!("{key} open")),
+    ];
+    let joined = |middle: &[Option<String>]| {
+        let parts: Vec<&str> = std::iter::once(start)
+            .chain(middle.iter().flatten().map(String::as_str))
+            .chain(std::iter::once("Esc back"))
+            .collect();
+        format!(" {} ", parts.join(" · "))
+    };
+    [
+        joined(&long),
+        joined(&short),
+        joined(&[]),
+        " Esc back ".to_owned(),
+    ]
+    .into_iter()
+    .find(|hint| width(hint) <= max)
+    .unwrap_or_default()
+}
+
+/// The buttons on the viewer's last row, side by side: Play (a video of the
+/// gallery) and Download. Where both do not fit, Download gets shorter, then Play
+/// goes: Enter still plays, and Download works everywhere.
+fn viewer_buttons(frame: &mut Frame, app: &mut App, inner: Rect, download: bool, play: bool) {
+    const GAP: usize = 2;
+    let room = usize::from(inner.width);
+    let mut buttons: Vec<(&str, HitId)> = Vec::new();
+    if play {
+        buttons.push((" ▶ Play ", HitId::ViewerPlay));
+    }
+    if download {
+        let label = if inner.width < 21 {
+            " Download "
+        } else {
+            " Download original "
+        };
+        buttons.push((label, HitId::Do(crate::action::Action::Save)));
+    }
+    let total = |buttons: &[(&str, HitId)]| {
+        buttons.iter().map(|(label, _)| width(label)).sum::<usize>()
+            + GAP * buttons.len().saturating_sub(1)
+    };
+    if total(&buttons) > room
+        && let Some(last) = buttons.last_mut()
+        && download
+    {
+        last.0 = " Download ";
+    }
+    if total(&buttons) > room && buttons.len() > 1 {
+        buttons.remove(0);
+    }
+    let mut x = inner.x + (room.saturating_sub(total(&buttons)) / 2) as u16;
+    for (label, hit) in buttons {
+        let w = width(label) as u16;
+        let rect = Rect::new(x, inner.bottom() - 1, w.min(inner.right() - x), 1);
+        frame.render_widget(
+            Line::from(Span::styled(label, app.theme.style(Role::Pill))),
+            rect,
+        );
+        app.hits.add(rect, hit);
+        x = x.saturating_add(w + GAP as u16);
+    }
+}
+
+/// The viewer's sides when it was opened from the gallery: a click or a tap on the
+/// left shows the newer picture or video, on the right the older one; a side with
+/// nothing more that way is dimmed. Gives what is left for the picture.
+fn viewer_sides(frame: &mut Frame, app: &mut App, area: Rect, view: GalleryView) -> Rect {
+    let middle = area.y + area.height / 2;
+    for (x, older, mark, there) in [
+        (area.x, false, "‹", view.newer),
+        (area.right() - SIDE, true, "›", view.older),
+    ] {
+        let role = if there {
+            Role::TitleFocused
+        } else {
+            Role::Muted
+        };
+        frame.render_widget(
+            Line::from(Span::styled(mark, app.theme.style(role))).alignment(Alignment::Center),
+            Rect::new(x, middle, SIDE, 1),
+        );
+        app.hits.add(
+            Rect::new(x, area.y, SIDE, area.height),
+            HitId::ViewerStep(older),
+        );
+    }
+    Rect::new(area.x + SIDE, area.y, area.width - 2 * SIDE, area.height)
 }
 
 /// Runs last in a frame: checks which picture transmissions and cleared browser avatar /
