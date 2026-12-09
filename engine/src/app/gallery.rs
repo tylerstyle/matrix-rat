@@ -1517,6 +1517,31 @@ mod tests {
         assert!(!app.images.viewer_open());
     }
 
+    /// A video of the timeline played while the gallery waits behind the viewer (no
+    /// key or click does that now) is none of the gallery's: the gallery goes, as for
+    /// a picture of the timeline, and its walk ends at the next tick. Left waiting,
+    /// its entry would be what `s` saves once the video closes.
+    #[test]
+    fn a_video_of_the_timeline_takes_the_gallerys_place() {
+        let (mut app, mut commands) = browser_with(held(), false);
+        app.perform(Action::OpenGallery);
+        asked(&mut commands);
+        app.on_event(key(KeyCode::Enter));
+        assert_eq!(shown_key(&app), Some("mxc://example.org/$p2.png"));
+        assert!(app.gallery_behind.is_some());
+        assert!(app.open_video(1));
+        assert!(app.video_open());
+        assert_eq!(app.video_from_gallery(), None);
+        assert!(app.gallery_behind.is_none());
+        app.on_tick();
+        assert_eq!(asked(&mut commands), (vec![], 1), "its walk ends");
+        app.on_event(key(KeyCode::Esc));
+        assert!(!app.video_open());
+        assert!(!app.images.viewer_open());
+        assert!(app.modal.is_none());
+        assert!(app.gallery_viewed().is_none());
+    }
+
     #[test]
     fn the_demo_lists_what_it_holds() {
         let mut app = App::demo();

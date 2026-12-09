@@ -339,6 +339,12 @@ impl App {
         self.composer.set_selection(None);
         self.help_open = false;
         self.images.close_viewer();
+        // A video of the timeline is none of the gallery's: closing it does not go back
+        // to a gallery waiting behind the viewer, which goes (as for a picture of the
+        // timeline, `open_image`) and ends its walk.
+        if matches!(origin, Origin::Timeline { .. }) {
+            self.gallery_behind = None;
+        }
         // Mutually exclusive with audio playback so only one medium plays and holds
         // Media Session metadata at a time.
         self.stop_audio();
