@@ -10880,17 +10880,19 @@ if (sessionUrl && part("send-memory")) {
       `held=${heldSeen} reopened=${reopened} failed=${failed} uploads after reload=${afterReload.uploads}`);
     await page.screenshot("send-memory-reload.png").catch(() => {});
 
-    // Selected, it offers no "try again" (that cannot help), only discard; Enter does not
-    // try it again. Discarded, it no longer holds up the room: a message after it goes out.
+    // Selected, Enter (which tries a failed message again) does not try it again but says
+    // what works, and no "try again" is offered on the status line. Discarded, it no
+    // longer holds up the room: a message after it goes out.
     const statusLine = (t) => t.split("\n").at(-1) ?? "";
     if (failed) await page.key("ArrowUp", "ArrowUp", 38);
-    const lostHints = failed && (await page.waitFor(
-      (t) => statusLine(t).includes("discard") && !statusLine(t).includes("try again"),
-      "a lost send's hints", 10000));
-    if (lostHints) await page.key("Enter", "Enter", 13);
-    const notTried = lostHints && (await page.waitText("Not sent: the file was lost", 5000));
-    if (lostHints) await page.key("Delete", "Delete", 46);
-    const discarded = lostHints && (await page.waitGone("not sent", 15000));
+    await sleep(500);
+    const lostStatus = statusLine(await page.text().catch(() => "")).trim();
+    info(`send-memory: the status line with the lost send selected: ${JSON.stringify(lostStatus)}`);
+    if (failed) await page.key("Enter", "Enter", 13);
+    const notTried = failed && (await page.waitText("Not sent: the file was lost", 5000));
+    const lostHints = !lostStatus.includes("try again");
+    if (notTried) await page.key("Delete", "Delete", 46);
+    const discarded = notTried && (await page.waitGone("not sent", 15000));
     const sentBefore = (await counts().catch(() => ({}))).sent ?? 0;
     if (discarded) {
       await page.key("Escape", "Escape", 27);
