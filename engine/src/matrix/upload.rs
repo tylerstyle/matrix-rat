@@ -160,7 +160,13 @@ async fn drain_set(tasks: &mut JoinSet<()>, wait: Duration) {
 
 impl Uploads {
     pub fn new(client: Client, events: UnboundedSender<MatrixEvent>) -> Self {
-        client.send_queue().enable_upload_progress(true);
+        // The browser's fetch tells nothing of an upload's progress: the SDK would read
+        // each file back from its store only to learn its size (twice for a video with a
+        // poster), for a figure that moves when a part is done. "uploading…" instead
+        // (`convert::event_message`).
+        client
+            .send_queue()
+            .enable_upload_progress(cfg!(not(target_family = "wasm")));
         let mut limit_task = JoinSet::new();
         // The UI refuses files that are too large before they are attached; for that
         // it has to know the limit. Asked again until the server answers.

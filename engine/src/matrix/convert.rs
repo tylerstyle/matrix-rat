@@ -598,9 +598,11 @@ pub(super) fn event_message(
         ..Message::default()
     };
     match event.send_state() {
+        // The browser learns nothing of an upload's progress (`Uploads::new`): all the
+        // SDK says there is that a part is done, as 100%, while the file itself still goes.
         Some(EventSendState::NotSentYet {
             progress: Some(upload),
-        }) => {
+        }) if cfg!(not(target_family = "wasm")) => {
             let progress = upload.progress;
             message.upload = Some((progress.current as u64, progress.total as u64));
         }
