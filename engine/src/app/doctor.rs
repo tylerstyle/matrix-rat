@@ -68,6 +68,14 @@ impl App {
             summary: crate::doctor::Summary::from_choice(&self.summary_command()),
             // What the last look for ffmpeg found; before the first, what is on `PATH`.
             video: self.video_found().or(environment.video),
+            browser_video: self.video.browser,
+            browser_voice: if !self.audio.browser_record_supported {
+                crate::doctor::BrowserVoice::Unsupported
+            } else if self.browser_voice_enabled() {
+                crate::doctor::BrowserVoice::On
+            } else {
+                crate::doctor::BrowserVoice::Off
+            },
             ..environment
         }
     }

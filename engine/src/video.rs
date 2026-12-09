@@ -227,6 +227,10 @@ impl Formats {
     pub fn can(self, format: Format) -> bool {
         self.0 & (1u8 << (format as u8)) != 0
     }
+
+    pub fn is_empty(self) -> bool {
+        self.0 == 0
+    }
 }
 
 impl fmt::Debug for Formats {

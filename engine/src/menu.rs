@@ -877,10 +877,20 @@ pub fn space_items(selected: Option<bool>, keys: &Keymap) -> Vec<Item> {
 /// The entries for the composer. Pasting is the terminal's business.
 /// `can_record`: a voice message can be recorded on this machine (and a file could
 /// be attached). `recording`: a recording runs now (always offered to stop it).
+/// State of any waiting recorded voice message in the open composer, for [`composer_items`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ComposerVoiceNote {
+    #[default]
+    None,
+    Waiting,
+    Playing,
+}
+
 pub fn composer_items(
     can_attach: bool,
     can_record: bool,
     recording: bool,
+    voice_note: ComposerVoiceNote,
     has_draft: bool,
     keys: &Keymap,
 ) -> Vec<Item> {
@@ -903,6 +913,21 @@ pub fn composer_items(
             Composer,
             Action::RecordVoice,
         ));
+    }
+    match voice_note {
+        ComposerVoiceNote::Playing => items.push(Item::action(
+            keys,
+            "Stop waiting voice message",
+            Composer,
+            Action::PlayVoiceNote,
+        )),
+        ComposerVoiceNote::Waiting => items.push(Item::action(
+            keys,
+            "Listen to waiting voice message",
+            Composer,
+            Action::PlayVoiceNote,
+        )),
+        ComposerVoiceNote::None => {}
     }
     items.push(Item::action(keys, "Emoji…", Composer, Action::OpenEmoji));
     items.push(Item::action(keys, "Line break", Composer, Action::Newline));
@@ -1067,7 +1092,7 @@ mod tests {
                     room_id: "!secret-room:example.org".into(),
                 },
                 "",
-                composer_items(true, false, false, true, &keys()),
+                composer_items(true, false, false, ComposerVoiceNote::None, true, &keys()),
                 Anchor::at(0, 0),
             ),
             Menu::new(
@@ -1587,16 +1612,37 @@ mod tests {
         assert_eq!(labels(&link_items()), ["Open link", "Copy link"]);
 
         assert_eq!(
-            labels(&composer_items(true, false, false, true, &keys())),
+            labels(&composer_items(
+                true,
+                false,
+                false,
+                ComposerVoiceNote::None,
+                true,
+                &keys()
+            )),
             ["Attach file…", "Emoji…", "Line break", "Clear draft"]
         );
         assert_eq!(
-            labels(&composer_items(false, true, false, false, &keys())),
+            labels(&composer_items(
+                false,
+                true,
+                false,
+                ComposerVoiceNote::None,
+                false,
+                &keys()
+            )),
             ["Emoji…", "Line break"]
         );
         // Recording has its entry where the machine can record.
         assert_eq!(
-            labels(&composer_items(true, true, false, false, &keys())),
+            labels(&composer_items(
+                true,
+                true,
+                false,
+                ComposerVoiceNote::None,
+                false,
+                &keys()
+            )),
             [
                 "Attach file…",
                 "Record voice message",
@@ -1607,12 +1653,57 @@ mod tests {
         // While a recording runs, the entry says "Stop recording" even if attaching
         // or the recorder is unavailable.
         assert_eq!(
-            labels(&composer_items(false, false, true, false, &keys())),
+            labels(&composer_items(
+                false,
+                false,
+                true,
+                ComposerVoiceNote::None,
+                false,
+                &keys()
+            )),
             ["Stop recording", "Emoji…", "Line break"]
+        );
+        // Waiting voice draft exposes Listen/Stop in the composer menu (L7) and respects
+        // browser voice opt-in filtering.
+        let mut waiting =
+            composer_items(true, true, false, ComposerVoiceNote::Waiting, true, &keys());
+        assert_eq!(
+            labels(&waiting),
+            [
+                "Attach file…",
+                "Record voice message",
+                "Listen to waiting voice message",
+                "Emoji…",
+                "Line break",
+                "Clear draft"
+            ]
+        );
+        let mut browser_off = waiting.clone();
+        filter_for_platform_with_voice(&mut browser_off, Platform::Browser, false);
+        assert!(!labels(&browser_off).contains(&"Listen to waiting voice message"));
+        filter_for_platform_with_voice(&mut waiting, Platform::Browser, true);
+        assert!(labels(&waiting).contains(&"Listen to waiting voice message"));
+        assert_eq!(
+            labels(&composer_items(
+                true,
+                true,
+                false,
+                ComposerVoiceNote::Playing,
+                true,
+                &keys()
+            )),
+            [
+                "Attach file…",
+                "Record voice message",
+                "Stop waiting voice message",
+                "Emoji…",
+                "Line break",
+                "Clear draft"
+            ]
         );
         // No word about pasting: that is the terminal's.
         assert!(
-            composer_items(true, false, false, true, &keys())
+            composer_items(true, false, false, ComposerVoiceNote::None, true, &keys())
                 .iter()
                 .all(|item| !item.label.contains("Paste"))
         );

@@ -123,8 +123,11 @@ pub fn remux_bounded(input: &[u8], max_output: usize) -> Result<Remuxed, RemuxEr
 /// Like [`remux_bounded`], but intended for the browser stop-failsafe salvage path where
 /// the final `dataavailable` chunk may be missing and the last chunk can end inside a
 /// `SimpleBlock`, `BlockGroup`, or trailing element of a streaming `Segment` / `Cluster`.
-/// Stops at the last complete block on EOF truncation while still rejecting corrupt EBML
-/// syntax, non-Opus tracks, truncated headers, or invalid complete Opus packets.
+/// Stops at the last complete block on EOF truncation while still rejecting invalid EBML
+/// ID/VINT syntax, non-Opus tracks, truncated headers, or invalid complete Opus packets.
+/// Note: inside a streaming `Segment` / `Cluster`, a corrupt valid-VINT element size
+/// pointing past `input.len()` is indistinguishable from EOF truncation and is salvaged
+/// as a prefix of complete, validated Opus packets.
 pub fn remux_salvage_bounded(input: &[u8], max_output: usize) -> Result<Remuxed, RemuxError> {
     remux_inner(input, max_output, true)
 }

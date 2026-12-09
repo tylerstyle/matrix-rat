@@ -268,6 +268,8 @@ fn recording_line(app: &App, view: crate::app::RecordingView, width: usize) -> S
         TakePhase::Running => {
             let ends = if view.held {
                 "let go to stop".to_owned()
+            } else if app.key_bar_visible() {
+                "■ stops".to_owned()
             } else {
                 match app.record_key() {
                     Some(key) => format!("{key} stops"),

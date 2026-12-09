@@ -349,6 +349,9 @@ pub(crate) enum Work {
     Video(VideoUpdate),
     /// The user clicked `"Download original"` inside `#video-overlay`.
     VideoDownload,
+    /// The page is hiding (`pagehide` / bfcache): close the engine's video state after
+    /// the DOM `<video>` overlay and `blob:` URLs were already torn down synchronously.
+    CloseVideo,
     /// The browser voice recorder reported progress, completion, or failure: `App::on_recording`.
     Recording(RecordUpdate),
     /// The tab became hidden (`visibilitychange`): stop and keep any active voice recording.
@@ -804,6 +807,12 @@ impl Shell {
         self.video.as_ref()
     }
 
+    pub(crate) fn video_active(&self) -> bool {
+        self.video
+            .as_ref()
+            .is_some_and(video_dom::VideoOut::has_media_session)
+    }
+
     pub(crate) fn video_interactive(&self) -> bool {
         self.app
             .try_borrow()
@@ -822,6 +831,14 @@ impl Shell {
             out.sync(None, false, 0.0);
         }
         self.video_interactive.set(false);
+    }
+
+    /// Closes the DOM video overlay synchronously and clears the engine's video state
+    /// (`pagehide` / bfcache) so a subsequent draw or bfcache restore cannot re-open a
+    /// dead `<video>` without a `src` or `Blob`.
+    pub(crate) fn close_video_and_notify(self: &Rc<Self>, drop_silent: bool) {
+        self.close_video(drop_silent);
+        self.run(Work::CloseVideo);
     }
 
     pub(crate) fn voice(&self) -> &voice_dom::VoiceRecorder {
@@ -847,7 +864,12 @@ impl Shell {
         let Some(out) = self.audio() else {
             return;
         };
-        let ended = if close { out.close() } else { out.stop() };
+        let video_active = self.video_active();
+        let ended = if close {
+            out.close(video_active)
+        } else {
+            out.stop(video_active)
+        };
         if let Some(update) = ended {
             self.run(Work::Audio(update));
         }
@@ -1492,6 +1514,13 @@ impl Shell {
         key
     }
 
+    /// Translates `down` using the current key-bar latch without consuming one-shot
+    /// latches (used to query [`Self::binds`] while routing keys on `#video-overlay`).
+    pub(crate) fn peek_keydown(&self, down: KeyDown<'_>) -> Option<KeyEvent> {
+        let mut latch = self.latch();
+        keybar::apply_keydown(&mut latch, down)
+    }
+
     /// Clears one-shot latches (`Latched -> Off`) while keeping locked modifiers.
     pub(crate) fn clear_latched(&self) -> bool {
         let mut latch = self.latch();
@@ -1667,6 +1696,7 @@ impl Shell {
                     | Work::Audio(_)
                     | Work::Video(_)
                     | Work::VideoDownload
+                    | Work::CloseVideo
                     | Work::Recording(_)
                     | Work::StopRecording
                     | Work::CancelRecording
@@ -1734,6 +1764,7 @@ impl Shell {
                     Work::Audio(update) => app.on_audio(update),
                     Work::Video(update) => app.on_video(update),
                     Work::VideoDownload => app.save_video_original(),
+                    Work::CloseVideo => app.close_video(),
                     Work::Recording(update) => app.on_recording(update),
                     Work::StopRecording => app.stop_browser_recording(),
                     Work::CancelRecording => app.cancel_browser_recording(),
@@ -2110,15 +2141,19 @@ impl Shell {
                 // tap that started it (an iPhone lets it play only so), before its
                 // bytes come.
                 OsRequest::UnlockAudio { voice } => {
-                    if let Some(update) = self.audio().and_then(|out| out.unlock(voice)) {
+                    let video_active = self.video_active();
+                    if let Some(update) =
+                        self.audio().and_then(|out| out.unlock(voice, video_active))
+                    {
                         self.run(Work::Audio(update));
                     }
                 }
                 // The sound readied for will not come: the element lets its silent clip
                 // go (not on the clip's own end, which comes before slow bytes do).
                 OsRequest::ReleaseAudio => {
+                    let video_active = self.video_active();
                     if let Some(out) = self.audio() {
-                        out.release();
+                        out.release(video_active);
                     }
                 }
                 OsRequest::PlayAudio {
@@ -2390,7 +2425,7 @@ impl Shell {
         // Sound, video, and any active recording stop with the app; mic tracks and Blobs go.
         self.voice.cancel();
         if let Some(out) = self.audio() {
-            let _ = out.close();
+            let _ = out.close(false);
         }
         self.close_video(true);
         self.field.clear_on_stop();

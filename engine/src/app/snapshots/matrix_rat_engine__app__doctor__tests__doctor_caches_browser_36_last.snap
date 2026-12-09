@@ -3,7 +3,7 @@ source: engine/src/app/doctor.rs
 expression: shown
 ---
 " ☰ Rooms B ² D ⁵ O ¹²              " Hidden by multi-width symbols: [(2, " ")]
-"╭╭ What the app found · 15–32 of 4╮╮"
+"╭╭ What the app found · 25–42 of 5╮╮"
 "││                 or another     ││"
 "││                 client; keys   ││"
 "││                 come through   ││"

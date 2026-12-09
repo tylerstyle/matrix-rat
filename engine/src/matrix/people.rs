@@ -1386,7 +1386,7 @@ async fn context_room_info(
         resolved.membership,
         MembershipState::Join | MembershipState::Invite
     );
-    let shared_room = if is_member {
+    let shared_room = if is_member && !room.is_space() {
         Some(build_shared_room(&room, state).await)
     } else {
         None
@@ -1522,7 +1522,9 @@ async fn collect_shared_rooms(
                 if member_avatar.is_none() {
                     member_avatar = member.avatar_url().and_then(safety::safe_mxc);
                 }
-                rooms_out.push(build_shared_room(&room, state).await);
+                if !room.is_space() {
+                    rooms_out.push(build_shared_room(&room, state).await);
+                }
             }
             continue;
         }
@@ -3151,6 +3153,95 @@ mod tests {
                 .any(|r| r.room_id == "!shared:localhost")
         );
         assert_eq!(state_requests(), 1);
+    }
+
+    #[tokio::test]
+    async fn fetch_user_profile_excludes_joined_spaces_from_shared_rooms() {
+        use crate::matrix::spaces::fake;
+
+        let bob_member = serde_json::json!({
+            "type": "m.room.member",
+            "state_key": "@bob:localhost",
+            "sender": "@bob:localhost",
+            "event_id": "$bob_in_space",
+            "origin_server_ts": 1,
+            "content": { "membership": "join", "displayname": "Bob In Space" }
+        });
+        let server = fake::Server::answering(
+            serde_json::json!({ "join": {
+                "!space:localhost": fake::joined(true, vec![bob_member]),
+                "!room:localhost": fake::joined(false, vec![]),
+            } }),
+            Box::new(|req| {
+                if req.method == "GET" && req.path == "/_matrix/client/v3/profile/@bob:localhost" {
+                    Some(fake::Reply::Json("{}".to_owned()))
+                } else if req.method == "GET"
+                    && req.path
+                        == "/_matrix/client/v3/rooms/!room:localhost/state/m.room.member/@bob:localhost"
+                {
+                    Some(fake::Reply::Json(r#"{"membership":"join"}"#.to_owned()))
+                } else {
+                    None
+                }
+            }),
+        )
+        .await;
+        let client = fake::client(&server).await;
+        let left = LeftRooms::default();
+        let names = OwnRoomNames::default();
+        let cooldown = MemberSyncCooldown::default();
+        let checks = SharedRoomChecks::default();
+
+        // M8 Pass 1: cached member in joined space contributes fallback display name,
+        // while the space itself MUST NOT appear in shared_rooms.
+        let profile = fetch_user_profile(
+            &client,
+            &left,
+            "@bob:localhost",
+            None,
+            &names,
+            &cooldown,
+            &checks,
+        )
+        .await
+        .unwrap();
+        assert_eq!(profile.display_name.as_deref(), Some("Bob In Space"));
+        assert!(
+            profile
+                .shared_rooms
+                .iter()
+                .all(|r| r.room_id != "!space:localhost"),
+            "joined space leaked into shared_rooms: {:?}",
+            profile.shared_rooms
+        );
+        assert!(
+            profile
+                .shared_rooms
+                .iter()
+                .any(|r| r.room_id == "!room:localhost")
+        );
+
+        // M8 context_room_info: opening a member from Space Info (`room_id = Some("!space:localhost")`)
+        // MUST also exclude the space from shared_rooms.
+        let from_space = fetch_user_profile(
+            &client,
+            &left,
+            "@bob:localhost",
+            Some("!space:localhost"),
+            &names,
+            &cooldown,
+            &checks,
+        )
+        .await
+        .unwrap();
+        assert!(
+            from_space
+                .shared_rooms
+                .iter()
+                .all(|r| r.room_id != "!space:localhost"),
+            "context space leaked into shared_rooms: {:?}",
+            from_space.shared_rooms
+        );
     }
 
     /// Your avatar from bytes in memory (the browser's, web phase 2 step 8): bytes

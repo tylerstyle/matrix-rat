@@ -161,6 +161,8 @@ impl Facts {
             // Looked for only: asking ffmpeg what it can do takes it running.
             video: (!on_path("ffmpeg", path.as_deref()))
                 .then_some(crate::transcode::Found::NoFfmpeg),
+            browser_video: None,
+            browser_voice: crate::doctor::BrowserVoice::Unsupported,
             editor_set: crate::editor::command_from_env().is_ok(),
             secret_store: SecretStoreMode::File,
             own_theme: false,

@@ -95,6 +95,7 @@ pub fn route_key(
     meta: bool,
     on_control: bool,
     fullscreen: bool,
+    engine_bound: bool,
 ) -> KeyRoute {
     let plain = !ctrl && !alt && !meta;
     if plain && key == "Escape" {
@@ -107,7 +108,7 @@ pub fn route_key(
     if plain && key == "Tab" {
         return KeyRoute::Native;
     }
-    if plain && matches!(key, "q" | "s" | "F1" | "?") {
+    if engine_bound {
         return KeyRoute::Engine;
     }
     if on_control && plain {
@@ -491,28 +492,28 @@ mod tests {
     #[test]
     fn key_routing_keeps_tab_and_controls_native_and_swallows_bare_scroll() {
         assert_eq!(
-            route_key("Escape", false, false, false, true, true),
+            route_key("Escape", false, false, false, true, true, true),
             KeyRoute::ExitFullscreen
         );
         assert_eq!(
-            route_key("Escape", false, false, false, true, false),
+            route_key("Escape", false, false, false, true, false, true),
             KeyRoute::Engine
         );
         assert_eq!(
-            route_key("Tab", false, false, false, true, false),
+            route_key("Tab", false, false, false, true, false, false),
             KeyRoute::Native
         );
         assert_eq!(
-            route_key("Tab", false, false, false, false, false),
+            route_key("Tab", false, false, false, false, false, false),
             KeyRoute::Native
         );
         assert_eq!(
-            route_key("Tab", false, false, false, true, true),
+            route_key("Tab", false, false, false, true, true, false),
             KeyRoute::Native
         );
         for native_key in [" ", "Enter", "ArrowLeft", "ArrowRight", "f", "m", "0"] {
             assert_eq!(
-                route_key(native_key, false, false, false, true, false),
+                route_key(native_key, false, false, false, true, false, false),
                 KeyRoute::Native,
                 "{native_key}"
             );
@@ -528,20 +529,27 @@ mod tests {
             "PageDown",
         ] {
             assert_eq!(
-                route_key(scroll_key, false, false, false, false, false),
+                route_key(scroll_key, false, false, false, false, false, false),
                 KeyRoute::Swallow,
                 "{scroll_key}"
             );
         }
-        for app_key in ["q", "s", "F1", "?"] {
+        // Default and custom engine-bound keys (e.g. rebound Save/Help/Palette like `d`,
+        // `h`, `F5`) route to the engine even while a control has focus (M9).
+        for app_key in ["q", "s", "F1", "?", "d", "h", "F5"] {
             assert_eq!(
-                route_key(app_key, false, false, false, true, false),
+                route_key(app_key, false, false, false, true, false, true),
                 KeyRoute::Engine,
                 "{app_key}"
             );
         }
+        // Unbound plain keys stay native on controls even if they were default keys.
         assert_eq!(
-            route_key("p", true, false, false, true, false),
+            route_key("s", false, false, false, true, false, false),
+            KeyRoute::Native
+        );
+        assert_eq!(
+            route_key("p", true, false, false, true, false, true),
             KeyRoute::Engine
         );
     }

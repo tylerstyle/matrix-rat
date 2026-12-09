@@ -11506,6 +11506,56 @@ if (sessionUrl && part("video")) {
     await deskPage.key("Escape", "Escape", 27);
     await deskPage.waitGone("Media and files —", 5000);
 
+    // H1: fullscreen <video> + Ctrl-P exits fullscreen before opening Command Palette.
+    await selectMsg(deskPage, "demo-clip.webm");
+    const fsPlay = await waitVid(deskPage, (s) => s.overlayVisible && !s.failed && s.videoWidth > 0, 15000);
+    await deskPage.eval(`(() => {
+      window.__mrFsExits = 0;
+      window.__mrFsOrigEl = Object.getOwnPropertyDescriptor(Document.prototype, "fullscreenElement");
+      window.__mrFsOrigExit = Document.prototype.exitFullscreen;
+      Object.defineProperty(document, "fullscreenElement", {
+        configurable: true,
+        get() { return window.__mrFsExits === 0 ? document.getElementById("video-player") : null; },
+      });
+      document.exitFullscreen = () => { window.__mrFsExits += 1; return Promise.resolve(); };
+    })()`);
+    let fsPalOpen = false;
+    let fsExits = 0;
+    let fsCovered = false;
+    try {
+      await deskPage.key("p", "KeyP", 80, 2);
+      fsPalOpen = await deskPage.waitText("Command palette", 5000);
+      fsExits = await deskPage.eval("window.__mrFsExits");
+      fsCovered = (await deskPage.eval("document.getElementById('video-overlay')?.classList.contains('mr-video-covered') === true")) === true;
+    } finally {
+      await deskPage.eval(`(() => {
+        delete document.fullscreenElement;
+        if (window.__mrFsOrigExit) document.exitFullscreen = window.__mrFsOrigExit;
+        else delete document.exitFullscreen;
+      })()`);
+    }
+    ok("video: Ctrl-P in fullscreen exits fullscreen before opening Command palette (H1)",
+      !!fsPlay && fsPalOpen && fsExits >= 1 && fsCovered,
+      JSON.stringify({ fsPlay: !!fsPlay, fsPalOpen, fsExits, fsCovered }));
+    await deskPage.key("Escape", "Escape", 27);
+    await deskPage.waitGone("Command palette", 5000);
+
+    // M2: pagehide closes both DOM and engine video so a subsequent draw (bfcache restore)
+    // does NOT re-open a dead <video> without a src/Blob.
+    await deskPage.eval(`window.dispatchEvent(new PageTransitionEvent("pagehide", { persisted: true }));`);
+    await sleep(150);
+    await deskPage.eval(`window.dispatchEvent(new Event("resize"));`);
+    await sleep(150);
+    const afterPagehideVid = await vidState(deskPage);
+    ok("video: pagehide clears engine and DOM video so redraw/bfcache does not re-open a dead player (M2)",
+      !afterPagehideVid.overlayVisible && !afterPagehideVid.hasSrc &&
+        afterPagehideVid.videoUrlsRevoked >= afterPagehideVid.videoUrlsCreated,
+      JSON.stringify({
+        vis: afterPagehideVid.overlayVisible,
+        src: afterPagehideVid.hasSrc,
+        urls: [afterPagehideVid.videoUrlsCreated, afterPagehideVid.videoUrlsRevoked],
+      }));
+
     // Phone viewport (390x844, coarse pointer): 150 MB hits phone 100 MB cap, Download original hidden, key bar uncovered & Esc closes.
     await phonePage.cmd("Emulation.setTouchEmulationEnabled", { enabled: true, configuration: "mobile", maxTouchPoints: 2 });
     await phonePage.size(390, 844, true);
@@ -12302,6 +12352,39 @@ if (sessionUrl && part("voice")) {
         off: !!recChipOff, on: !!recChipOn, gumBefore: phoneGumBeforeTap,
         recorded: phoneRecorded, stopChipFound, phoneDraftChip, tracks: phoneAfter?.trackStates,
       }));
+
+    // 8b. H3: tapping phone key bar " ■ " stops active recording even while a modal (Palette) is open.
+    const phoneDraftX = await phonePage.find("✕");
+    if (phoneDraftX) {
+      await phonePage.click(phoneDraftX[0], phoneDraftX[1]);
+      await phonePage.waitGone("✕", 4000);
+    }
+    const tracksBeforeModalStop = (await voiceState(phonePage)).trackCount;
+    const recAgain = await phonePage.find("Rec");
+    let modalStopStarted = false;
+    let modalPalOpen = false;
+    let modalStopEnded = null;
+    if (recAgain) {
+      await phonePage.click(recAgain[0], recAgain[1]);
+      modalStopStarted = await phonePage.waitFor((t) => /● 0:0\d/.test(t) && t.includes(" ■ "), "phone recording before modal", 10000);
+      const palChip = (await phonePage.find("≡")) ?? (await phonePage.find("☰"));
+      if (palChip) {
+        await phonePage.click(palChip[0], palChip[1]);
+        modalPalOpen = await phonePage.waitText("Command palette", 5000);
+      }
+      const stopOverModal = await phonePage.find(" ■ ");
+      if (stopOverModal) {
+        await phonePage.click(stopOverModal[0], stopOverModal[1]);
+        modalStopEnded = await waitVoice(
+          phonePage,
+          (s) => s.trackCount > tracksBeforeModalStop && s.allEnded,
+          6000,
+        );
+      }
+    }
+    ok("voice: tapping phone key bar ■ stops recording even while Command palette modal is open (H3)",
+      modalStopStarted && modalPalOpen && !!modalStopEnded && modalStopEnded.allEnded,
+      JSON.stringify({ modalStopStarted, modalPalOpen, tracks: modalStopEnded?.trackStates }));
   } finally {
     await unsupPage.close().catch(() => {});
     await deskPage.close().catch(() => {});
