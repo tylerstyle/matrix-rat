@@ -256,7 +256,7 @@ const versionStates = new Map();
 const workerLog = [];
 // SMOKE_ONLY=<part>: only that part (plain, leftovers, demo, touch, keybar, viewport,
 // field, kb, doctor, framed, scheme, session, leftovers-live, avatars, decode, playback,
-// video-poster, video, voice, links, files, worker).
+// video-poster, send-memory, video, voice, links, files, worker).
 const only = process.env.SMOKE_ONLY || null;
 const part = (name) => !only || only === name;
 function send(method, params = {}, sessionId) {
@@ -10565,6 +10565,308 @@ if (sessionUrl && part("video-poster")) {
   }
 } else if (part("video-poster")) {
   info("the browser video-poster check (part 5a-5) needs a session page URL: skipped");
+}
+
+// --- 5a-5b. Sending a large video: the page's wasm memory (send-memory) --------------
+
+// A 50 MB video sent in an encrypted room grew the browser's wasm memory by 27 times its
+// size (1.4.3: the SDK's IndexedDB media store encodes a file it keeps as a JSON array of
+// numbers, encrypted, in base64), and an iPhone killed the page. Here two such files
+// are sent one after the other, and the growth of the wasm memory (which never shrinks)
+// is held to a bound. The dev homeserver takes 20 MiB at most: the page's own fetch
+// answers the upload itself (and the question of the limit), so the file never leaves
+// the page; everything the page does with it before the request is real. Then a file is
+// sent and the page reloaded during its upload: it ends as a send that failed, with a
+// note, and nothing tries the upload again.
+if (sessionUrl && part("send-memory")) {
+  const homeserver = new URL(sessionUrl).origin;
+  const cs = async (method, path, token, body) => {
+    const headers = {};
+    if (token) headers.Authorization = `Bearer ${token}`;
+    if (body !== undefined) headers["Content-Type"] = "application/json";
+    const res = await fetch(`${homeserver}${path}`, {
+      method,
+      headers,
+      body: body === undefined ? undefined : JSON.stringify(body),
+    });
+    const json = await res.json().catch(() => null);
+    return { ok: res.ok, status: res.status, json };
+  };
+  // The wasm memories the page makes (as check/bench-archive.mjs), and a fetch that answers
+  // the upload and the upload limit itself: an upload is held unanswered while
+  // `__mrHoldUploads` is set. It counts what it saw.
+  const SEND_HOOK = `(() => {
+    window.__wasmMemories = [];
+    const OrigMemory = WebAssembly.Memory;
+    function TrackedMemory(desc) {
+      const mem = new OrigMemory(desc);
+      window.__wasmMemories.push(mem);
+      return mem;
+    }
+    TrackedMemory.prototype = OrigMemory.prototype;
+    WebAssembly.Memory = TrackedMemory;
+    const keep = (res) => {
+      const inst = res && res.instance ? res.instance : res;
+      const mem = inst && inst.exports && inst.exports.memory;
+      if (mem instanceof OrigMemory && !window.__wasmMemories.includes(mem)) window.__wasmMemories.push(mem);
+      return res;
+    };
+    const origInst = WebAssembly.instantiate;
+    WebAssembly.instantiate = function () { return origInst.apply(this, arguments).then(keep); };
+    const origStreaming = WebAssembly.instantiateStreaming;
+    if (origStreaming) {
+      WebAssembly.instantiateStreaming = function () { return origStreaming.apply(this, arguments).then(keep); };
+    }
+    const log = window.__mrSend = { config: 0, uploads: 0, held: 0, sent: 0, firstUpload: 0, firstSent: 0, atUpload: [], atSent: [] };
+    // The wasm memory's size when an upload goes out and when its event does: where it grew.
+    const wasmNow = () => window.__wasmMemories.reduce((m, mem) => Math.max(m, mem.buffer.byteLength), 0);
+    // Each size the wasm memory took, and when: the steps of a send between two of the page's tasks.
+    log.steps = [];
+    setInterval(() => {
+      const now = wasmNow();
+      if (now && (log.steps.length === 0 || log.steps[log.steps.length - 1][1] !== now)) log.steps.push([Date.now(), now]);
+    }, 0);
+    // reqwest reads the answer's address, which a made Response lacks.
+    const json = (url, body) => {
+      const res = new Response(JSON.stringify(body), { status: 200, headers: { "Content-Type": "application/json" } });
+      Object.defineProperty(res, "url", { value: new URL(url, location.href).href });
+      return res;
+    };
+    const realFetch = window.fetch.bind(window);
+    window.fetch = function (input, init) {
+      const url = typeof input === "string" ? input : (input && input.url) || "";
+      const method = String((init && init.method) || (input && input.method) || "GET").toUpperCase();
+      if (/\\/_matrix\\/(client\\/v1\\/media|media\\/v3)\\/config(\\?|$)/.test(url)) {
+        log.config++;
+        return Promise.resolve(json(url, { "m.upload.size": 209715200 }));
+      }
+      if (method === "POST" && /\\/_matrix\\/media\\/v3\\/upload(\\?|$)/.test(url)) {
+        log.uploads++;
+        log.firstUpload ||= Date.now();
+        log.atUpload.push(wasmNow());
+        if (window.__mrHoldUploads) {
+          log.held++;
+          return new Promise(() => {});
+        }
+        return Promise.resolve(json(url, { content_uri: "mxc://localhost/sendmemory" + log.uploads + "t" + Date.now() }));
+      }
+      const answer = realFetch(input, init);
+      if (method === "PUT" && /\\/send\\/m\\.room\\.encrypted\\//.test(url)) {
+        answer.then((res) => {
+          if (res.ok) {
+            log.sent++;
+            log.firstSent ||= Date.now();
+            log.atSent.push(wasmNow());
+          }
+        }, () => {});
+      }
+      return answer;
+    };
+  })();`;
+  // SMOKE_SEND_MB: another size, for its numbers (the bounds hold for any).
+  const SIZE = Math.round(Number(process.env.SMOKE_SEND_MB || 50) * 1e6);
+  const SMALL_ONE = 3_000_000;
+  const dir = mkdtempSync(join(tmpdir(), "mr-send-memory-"));
+  let bobAuth = null;
+  let roomId = null;
+  const page = await Page.open("send-memory", null, 1280, 800, "dark");
+  try {
+    for (const [name, size] of [["clip1.mp4", SIZE], ["clip2.mp4", SIZE], ["clip3.mp4", SMALL_ONE]]) {
+      writeFileSync(join(dir, name), randomBytes(size));
+    }
+    await page.cmd("Page.addScriptToEvaluateOnNewDocument", { source: SEND_HOOK });
+    secret("bobpass");
+    bobAuth = (await cs("POST", "/_matrix/client/v3/login", null, {
+      type: "m.login.password",
+      identifier: { type: "m.id.user", user: "bob" },
+      password: "bobpass",
+      initial_device_display_name: "smoke send-memory setup",
+    })).json;
+    const bobToken = bobAuth?.access_token;
+    if (bobToken) secret(bobToken);
+    if (bobAuth?.device_id) secrets.push(bobAuth.device_id);
+    if (bobAuth?.user_id) secrets.push(bobAuth.user_id);
+    roomId = (await cs("POST", "/_matrix/client/v3/createRoom", bobToken, {
+      name: "Send Memory Room",
+      preset: "private_chat",
+      initial_state: [{
+        type: "m.room.encryption",
+        state_key: "",
+        content: { algorithm: "m.megolm.v1.aes-sha2" },
+      }],
+    })).json?.room_id;
+    if (roomId) secrets.push(roomId);
+
+    const login = async () => {
+      await page.waitText("Log in to Matrix", 60000);
+      await page.clearField();
+      await page.type(homeserver);
+      await page.key("Tab", "Tab", 9);
+      await page.type("bob");
+      await page.key("Tab", "Tab", 9);
+      await page.type("bobpass");
+      await page.key("Enter", "Enter", 13);
+    };
+    const openRoom = async () => {
+      const synced = await page.waitFor((t) => isSyncedScreen(t), "synced session for send-memory", 60000);
+      await page.key("k", "KeyK", 75, 2);
+      await page.type("send memory");
+      await page.waitFor(
+        (t) => t.split("\n").slice(3).some((l) => l.slice(0, 24).toLowerCase().includes("send memory")),
+        "filtered send memory room",
+        15000,
+      );
+      await page.key("Enter", "Enter", 13);
+      return synced && (await page.waitFor(
+        (t) => t.split("\n")[0].includes("#Send Memory Room"),
+        "opened send memory room",
+        15000,
+      ));
+    };
+    await page.navigate(sessionUrl);
+    await login();
+    const opened = await openRoom();
+    const sess = await page.eval(`(() => {
+      let r = null; try { r = JSON.parse(localStorage.getItem('mr.session')); } catch (e) {}
+      return { r, p: localStorage.getItem('mr.passphrase') };
+    })()`);
+    if (sess?.r) {
+      secret(sess.r.store, sess.r.tokens?.access, sess.r.tokens?.refresh);
+      secrets.push(sess.r.user, sess.r.device);
+    }
+    if (sess?.p) secret(sess.p);
+    await page.cmd("DOM.enable");
+    await page.cmd("Page.setInterceptFileChooserDialog", { enabled: true });
+
+    const wasm = () => page.eval("(window.__wasmMemories || []).reduce((m, mem) => Math.max(m, mem.buffer.byteLength), 0)");
+    const counts = () => page.eval("JSON.parse(JSON.stringify(window.__mrSend || {}))");
+    const mb = (bytes) => `${(bytes / 1e6).toFixed(0)} MB`;
+    // The most memory a page's process has taken so far (its peak resident size, of the
+    // largest one): the wasm memory and the JS copies of a file together, as a phone
+    // counts them. The browser runs on this machine, without a sandbox.
+    const processPeak = async () => {
+      const procs = (await send("SystemInfo.getProcessInfo").catch(() => null))?.processInfo ?? [];
+      let peak = 0;
+      for (const proc of procs.filter((p) => p.type === "renderer")) {
+        try {
+          const hwm = /VmHWM:\s+(\d+) kB/.exec(readFileSync(`/proc/${proc.id}/status`, "utf8"));
+          if (hwm) peak = Math.max(peak, Number(hwm[1]) * 1024);
+        } catch {
+          // Gone, or not readable: not counted.
+        }
+      }
+      return peak;
+    };
+    // Picks `name` with Alt-A and sends it with Enter: whether its chip came and went.
+    const pickAndSend = async (name) => {
+      const chooserP = waitEvent("Page.fileChooserOpened", (d) => d.sessionId === page.sessionId, 15000);
+      await page.key("a", "KeyA", 65, 1);
+      const chooser = await chooserP.catch(() => null);
+      if (!chooser) return false;
+      await page.cmd("DOM.setFileInputFiles", { backendNodeId: chooser.backendNodeId, files: [join(dir, name)] });
+      const chip = await page.waitFor((t) => t.includes(name) && t.includes("✕"), `${name} attached`, 60000);
+      if (!chip) return false;
+      picked.push(await wasm());
+      entered = await page.eval("Date.now()");
+      await page.key("Enter", "Enter", 13);
+      return page.waitGone("✕", 60000);
+    };
+    let entered = 0;
+    const picked = [];
+    // Until the page has answered `uploads` uploads and sent `sent` events.
+    const waitSent = async (uploads, sent, timeout = 240000) => {
+      const end = Date.now() + timeout;
+      while (Date.now() < end) {
+        const c = await counts().catch(() => ({}));
+        if ((c.uploads ?? 0) >= uploads && (c.sent ?? 0) >= sent) return true;
+        await sleep(250);
+      }
+      return false;
+    };
+
+    await sleep(5000);
+    const before = await wasm();
+    const peak0 = await processPeak();
+    const sent1 = opened && (await pickAndSend("clip1.mp4")) && (await waitSent(1, 1));
+    const firstEntered = entered;
+    const first = await counts().catch(() => ({}));
+    const secs = (at) => (at ? `${((at - entered) / 1000).toFixed(1)} s` : "never");
+    info(`send-memory: the first video's upload began ${secs(first.firstUpload)} after Enter, ` +
+      `its event went out ${secs(first.firstSent)} after Enter`);
+    if (!sent1) {
+      // What the timeline says of it instead (the file's name and the message's state).
+      const lines = (await page.text().catch(() => "")).split("\n").filter((l) => /clip1|sending|uploading|not sent/.test(l));
+      info(`send-memory: the first video on the screen: ${JSON.stringify(lines.map((l) => l.trim()).slice(-4))}`);
+    }
+    await sleep(3000);
+    const after1 = await wasm();
+    const peak1 = await processPeak();
+    // Said at once: a slow first send (1.4.3) may leave no time for the rest.
+    info(`send-memory: after one ${mb(SIZE)} video the wasm memory is ${mb(after1)} (${mb(before)} before), ` +
+      `the page's process peaked at ${mb(peak1)} (${mb(peak0)} before)`);
+    const sent2 = sent1 && (await pickAndSend("clip2.mp4")) && (await waitSent(2, 2));
+    await sleep(3000);
+    const after2 = await wasm();
+    const peak2 = await processPeak();
+    const growth1 = (after1 - before) / SIZE;
+    const growth2 = (after2 - before) / SIZE;
+    info(`send-memory: wasm memory ${mb(before)} before, ${mb(after1)} after one ${mb(SIZE)} video ` +
+      `(+${growth1.toFixed(2)}x), ${mb(after2)} after a second (+${growth2.toFixed(2)}x)`);
+    const steps = await counts().catch(() => ({}));
+    info(`send-memory: the wasm memory's steps (ms after the first Enter, MB): ${JSON.stringify((steps.steps ?? [])
+      .filter(([t]) => t >= firstEntered - 50).map(([t, size]) => [t - firstEntered, Math.round(size / 1e6)]))}`);
+    info(`send-memory: the wasm memory when each file was picked ${JSON.stringify(picked.map(mb))}, when its upload ` +
+      `went out ${JSON.stringify((steps.atUpload ?? []).map(mb))}, when its event did ${JSON.stringify((steps.atSent ?? []).map(mb))}`);
+    info(`send-memory: the page's process at its peak: ${mb(peak0)} before, ${mb(peak1)} after one ` +
+      `(+${((peak1 - peak0) / SIZE).toFixed(2)}x), ${mb(peak2)} after a second (+${((peak2 - peak0) / SIZE).toFixed(2)}x)`);
+    const counted = await counts().catch(() => ({}));
+    ok(`send-memory: two ${mb(SIZE)} videos go out in an encrypted room`, sent1 && sent2,
+      `${counted.uploads ?? 0} uploads, ${counted.sent ?? 0} events`);
+    // 1.4.3: +27 times (and no upload begun after 4 minutes). Now some 5.3 times: the
+    // picked file and the copy handed to the SDK (2 times; both let go before the upload),
+    // then the SDK's own for the upload, which do not fit in the room those left: the file
+    // read back, its encrypted copy (grown by doubling), the request's body.
+    ok(`send-memory: one ${mb(SIZE)} video grows the wasm memory by at most 6 times its size`,
+      sent1 && growth1 <= 6, `+${growth1.toFixed(2)}x`);
+    // The second takes the room the first left.
+    ok(`send-memory: a second one right after it grows it by at most 6.5 times one file in all`,
+      sent2 && growth2 <= 6.5, `+${growth2.toFixed(2)}x`);
+
+    // A file larger than what is kept across a reload, its upload held, and the page
+    // reloaded: no upload again, and the send failed with a note.
+    await page.eval("window.__mrHoldUploads = true");
+    const held = sent2 && (await pickAndSend("clip3.mp4"));
+    let heldSeen = false;
+    for (let i = 0; i < 120 && held && !heldSeen; i++) {
+      heldSeen = ((await counts().catch(() => ({}))).held ?? 0) >= 1;
+      if (!heldSeen) await sleep(250);
+    }
+    await page.navigate(sessionUrl);
+    const reopened = heldSeen && (await openRoom());
+    // "✕ not sent: the file was lost in a reload of the page, attach it again"
+    const failed = reopened && (await page.waitFor(
+      (t) => t.includes("clip3.mp4") && t.includes("not sent") && t.includes("reload"),
+      "the reloaded send's failure", 30000));
+    await sleep(8000);
+    const afterReload = await counts().catch(() => ({}));
+    ok("send-memory: a reload during a large file's upload ends in a failed send with a note, not another upload",
+      failed && (afterReload.uploads ?? -1) === 0,
+      `held=${heldSeen} reopened=${reopened} failed=${failed} uploads after reload=${afterReload.uploads}`);
+    await page.screenshot("send-memory-reload.png").catch(() => {});
+  } finally {
+    await page.close().catch(() => {});
+    const bobToken = bobAuth?.access_token;
+    if (bobToken) {
+      if (roomId) {
+        await cs("POST", `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/leave`, bobToken, {}).catch(() => {});
+        await cs("POST", `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/forget`, bobToken, {}).catch(() => {});
+      }
+      await cs("POST", "/_matrix/client/v3/logout", bobToken, {}).catch(() => {});
+    }
+    rmSync(dir, { recursive: true, force: true });
+  }
+} else if (part("send-memory")) {
+  info("the send-memory check (part 5a-5b) needs a session page URL: skipped");
 }
 
 // --- 5a-6. Browser video playback overlay (Task 235) ---------------------------------
