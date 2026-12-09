@@ -217,7 +217,7 @@ it would ship: the user, 2026-11-20); the plans of 1.1.0, 1.2.0, 1.3.0 and 1.4.0
 [`history/1.1-plan.md`](history/1.1-plan.md), [`history/1.2-plan.md`](history/1.2-plan.md),
 [`history/1.3-plan.md`](history/1.3-plan.md) and [`history/1.4-plan.md`](history/1.4-plan.md).
 
-### 6.1 1.5 (merged on main, release check under way)
+### 6.1 1.5 (release prepared: checks, the iPhone pass and agy's release check done)
 
 Decided by the user on 2026-12-04 in the matrix-rat room, after 1.4.2. The plan of 1.4.0 is kept
 in [`history/1.4-plan.md`](history/1.4-plan.md).
