@@ -19,6 +19,9 @@ mod keywords;
 mod left;
 mod manage;
 mod media;
+// The browser's media store; built natively for its tests.
+#[cfg(any(target_family = "wasm", test))]
+mod media_store;
 mod moderation;
 mod notify;
 mod paging;

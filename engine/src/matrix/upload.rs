@@ -7,13 +7,13 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use matrix_sdk::Client;
 use matrix_sdk::attachment::{
     AttachmentInfo, BaseAudioInfo, BaseFileInfo, BaseImageInfo, BaseVideoInfo, Thumbnail,
 };
 use matrix_sdk::ruma::api::error::ErrorKind;
 use matrix_sdk::ruma::events::room::message::TextMessageEventContent;
 use matrix_sdk::ruma::{OwnedEventId, UInt};
+use matrix_sdk::{Client, QueueWedgeError};
 use matrix_sdk_ui::timeline::{AttachmentConfig, AttachmentSource, Timeline};
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -42,6 +42,14 @@ const VOICE_TOLD: &str = "The voice message";
 const VOICE_TOLD_WITHIN: &str = "the voice message";
 /// How many values stand in for a waveform that was not given.
 const FLAT_WAVEFORM: usize = 16;
+/// Why a file's upload failed when the SDK found no file to upload. The browser holds a
+/// large file in memory only (`matrix::media_store`), and a reload loses it; trying again
+/// cannot help.
+#[cfg(target_family = "wasm")]
+const FILE_GONE: &str = "the file was lost in a reload of the page, attach it again";
+/// Natively the SDK's store keeps it until it is uploaded: gone only if that was emptied.
+#[cfg(not(target_family = "wasm"))]
+const FILE_GONE: &str = "the file to send is gone, attach it again";
 
 /// What makes a file a voice message (MSC3245): how long the recording is and how
 /// loud it is along the way.
@@ -396,6 +404,11 @@ fn cannot(name: &str) -> String {
 
 /// Why a message of ours could not be sent, in a few words for the user.
 pub fn failure_reason(error: &matrix_sdk::Error) -> String {
+    if let matrix_sdk::Error::SendQueueWedgeError(wedge) = error
+        && matches!(**wedge, QueueWedgeError::MissingMediaContent)
+    {
+        return FILE_GONE.to_owned();
+    }
     let matrix_sdk::Error::Http(http) = error else {
         return short(&error.to_string());
     };
@@ -434,6 +447,18 @@ mod tests {
             .chain(std::iter::repeat(7))
             .take(len)
             .collect()
+    }
+
+    #[test]
+    fn a_file_gone_before_its_upload_says_so() {
+        let gone =
+            matrix_sdk::Error::SendQueueWedgeError(Box::new(QueueWedgeError::MissingMediaContent));
+        assert_eq!(failure_reason(&gone), FILE_GONE);
+        let other =
+            matrix_sdk::Error::SendQueueWedgeError(Box::new(QueueWedgeError::InvalidMimeType {
+                mime_type: "x".to_owned(),
+            }));
+        assert_ne!(failure_reason(&other), FILE_GONE);
     }
 
     #[test]
