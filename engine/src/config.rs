@@ -90,6 +90,9 @@ pub struct Config {
     /// and ignores it.
     #[serde(deserialize_with = "deserialize_text_size")]
     pub text_size: u8,
+    /// Whether voice message recording is offered in the browser (off by default, so the
+    /// microphone is never requested unless wanted). The terminal app reads and ignores it.
+    pub record_voice: bool,
     /// Where saved attachments go. Empty: the desktop's download folder.
     pub download_dir: String,
     /// What plays voice and audio messages: "auto" (the first of mpv, ffplay, pw-play,
@@ -348,6 +351,7 @@ impl Default for Config {
             link_previews: LinkPreviews::Off,
             phone_enter: PhoneEnter::Newline,
             text_size: TEXT_SIZE_DEFAULT,
+            record_voice: false,
             download_dir: String::new(),
             audio_player: "auto".to_owned(),
             audio_recorder: "auto".to_owned(),

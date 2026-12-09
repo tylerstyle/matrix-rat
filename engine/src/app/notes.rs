@@ -884,6 +884,7 @@ impl App {
             | Setting::Notifications
             | Setting::Keywords
             | Setting::KeepNotes
+            | Setting::RecordVoice
             | Setting::Keys
             | Setting::Connection
             | Setting::Encryption

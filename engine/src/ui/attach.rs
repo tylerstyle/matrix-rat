@@ -40,11 +40,12 @@ pub fn draw(
     state: &crate::app::AttachState,
     audio: &crate::app::AudioState,
     platform: Platform,
+    browser_voice: bool,
     theme: &Theme,
     hits: &mut HitMap,
     area: Rect,
 ) {
-    let show_play = Action::PlayVoiceNote.available_on(platform);
+    let show_play = Action::PlayVoiceNote.available_with_voice(platform, browser_voice);
     let available = area.height as usize;
     // With more files than rows, the last row says how many are not shown.
     let listed = if files.len() > available {
@@ -59,7 +60,7 @@ pub fn draw(
             // A voice message recorded here: drop size first, then the label, so
             // `🎤 0:12 ▶ ✕` stays legible and clickable at narrow widths.
             let playing = if show_play {
-                audio.playing_draft(voice.path())
+                audio.playing_draft(&voice.draft_key())
             } else {
                 None
             };

@@ -8,21 +8,20 @@
 //! conversation it was begun in, and goes when the user sends it.
 
 use std::fmt;
-use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
-use super::App;
 use super::attach::Scope;
-use crate::action::Action;
-#[cfg(any(not(target_family = "wasm"), test))]
-use crate::action::Pane;
-#[cfg(any(not(target_family = "wasm"), test))]
-use crate::audio::record::{Failure, RecordEvent, RecordUpdate, Recording};
-use crate::audio::record::{Limits, RecordControl, RecordRequest};
+use super::{App, OsRequest};
+use crate::action::{Action, Pane};
+use crate::audio::record::{
+    BROWSER_WARN_BEFORE, Failure, LimitStatus, Limits, RecordControl, RecordEvent, RecordRequest,
+    RecordUpdate, RecordedAudio, Recording, limit_status,
+};
 use crate::audio::{self, TempAudio, recorder};
+use crate::files::Source;
 use crate::keymap::Context;
 use crate::matrix::VoiceMeta;
 use crate::time::Instant;
@@ -34,7 +33,6 @@ use crate::ui::Mic;
 const HOLD: Duration = Duration::from_millis(400);
 /// What a recording is called among the waiting files; the room sees another, fixed
 /// name (the worker's).
-#[cfg(any(not(target_family = "wasm"), test))]
 pub const VOICE_NAME: &str = "Voice message";
 
 /// The recording that runs.
@@ -49,6 +47,14 @@ pub(in crate::app) struct Take {
     held: Option<Instant>,
     elapsed: Duration,
     level: u16,
+    /// Maximum allowed recording duration (5 min on terminal, 10 min on browser).
+    longest: Duration,
+    /// Optional pre-stop warning window (30 s on browser; `None` on terminal).
+    warn_before: Option<Duration>,
+    /// True once the one-shot pre-stop warning toast has been displayed.
+    warned_end: bool,
+    /// True when the engine auto-stopped this recording on hitting `longest`.
+    full: bool,
 }
 
 /// Hand-written: the conversation is ids.
@@ -63,17 +69,10 @@ impl fmt::Debug for Take {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TakePhase {
-    /// The programs were started; no sound has arrived.
+    /// The programs (or browser microphone request) were started; no sound has arrived.
     Starting,
-    #[cfg_attr(
-        target_family = "wasm",
-        expect(
-            dead_code,
-            reason = "set when the terminal's recorder reports: the browser records nothing before phase 2"
-        )
-    )]
     Running,
-    /// Told to end: the encoder finishes, the file is written.
+    /// Told to end: the encoder (or WebM -> Ogg remuxer) finishes, the note is prepared.
     Saving,
 }
 
@@ -86,18 +85,65 @@ pub struct RecordingView {
     pub level: u16,
     /// The mouse holds the microphone: letting go ends it.
     pub held: bool,
+    /// Seconds remaining before auto-stop once inside the pre-stop warning window (30..=1).
+    pub remaining: Option<u64>,
 }
 
-/// A voice message recorded here, waiting to be sent. Its file goes with it (and can
-/// be shared with the player while previewed without moving or removing it).
+/// Backing storage of a waiting [`VoiceNote`]: an owner-only file on the terminal, or
+/// shared Ogg/Opus bytes in memory in the browser.
+#[derive(Clone)]
+pub(super) enum VoiceData {
+    File(Arc<TempAudio>),
+    Bytes(Arc<[u8]>),
+}
+
+/// Stable identity for matching a waiting [`VoiceNote`] against a `Chosen` attachment or
+/// active preview playback (`Arc::ptr_eq` distinguishes two in-memory recordings even if
+/// their bytes are identical, and holding the `Arc` avoids any address reuse).
+#[derive(Clone)]
+pub(crate) enum DraftKey {
+    Path(std::path::PathBuf),
+    Bytes(Arc<[u8]>),
+}
+
+impl PartialEq for DraftKey {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Path(a), Self::Path(b)) => a == b,
+            (Self::Bytes(a), Self::Bytes(b)) => Arc::ptr_eq(a, b),
+            (Self::Path(_), Self::Bytes(_)) | (Self::Bytes(_), Self::Path(_)) => false,
+        }
+    }
+}
+
+impl Eq for DraftKey {}
+
+impl DraftKey {
+    pub(crate) fn from_source(source: &Source) -> Self {
+        match source {
+            Source::Path(path) => Self::Path(path.clone()),
+            Source::Bytes { data, .. } => Self::Bytes(Arc::clone(data)),
+        }
+    }
+
+    pub(crate) fn matches_source(&self, source: &Source) -> bool {
+        match (self, source) {
+            (Self::Path(path), Source::Path(other)) => path == other,
+            (Self::Bytes(bytes), Source::Bytes { data, .. }) => Arc::ptr_eq(bytes, data),
+            (Self::Path(_), Source::Bytes { .. }) | (Self::Bytes(_), Source::Path(_)) => false,
+        }
+    }
+}
+
+/// A voice message recorded here, waiting to be sent. Its file or bytes go with it (and
+/// can be shared with the player while previewed without moving or removing it).
 pub struct VoiceNote {
-    file: Arc<TempAudio>,
+    data: VoiceData,
     pub duration: Duration,
     waveform: Vec<u16>,
 }
 
-/// Hand-written: the path names the user's folder, the waveform is the shape of what
-/// was said.
+/// Hand-written: the path names the user's folder, the waveform and bytes are what was said.
 impl fmt::Debug for VoiceNote {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("VoiceNote").finish_non_exhaustive()
@@ -105,13 +151,54 @@ impl fmt::Debug for VoiceNote {
 }
 
 impl VoiceNote {
-    pub fn path(&self) -> &Path {
-        self.file.path()
+    pub(super) fn from_file(file: TempAudio, duration: Duration, waveform: Vec<u16>) -> Self {
+        Self {
+            data: VoiceData::File(Arc::new(file)),
+            duration,
+            waveform,
+        }
     }
 
-    /// A shared handle to the waiting note's file, for preview playback.
-    pub(super) fn file_arc(&self) -> Arc<TempAudio> {
-        Arc::clone(&self.file)
+    pub(super) fn from_bytes(ogg: Vec<u8>, duration: Duration, waveform: Vec<u16>) -> Self {
+        Self {
+            data: VoiceData::Bytes(Arc::from(ogg)),
+            duration,
+            waveform,
+        }
+    }
+
+    pub(crate) fn draft_key(&self) -> DraftKey {
+        match &self.data {
+            VoiceData::File(file) => DraftKey::Path(file.path().to_owned()),
+            VoiceData::Bytes(bytes) => DraftKey::Bytes(Arc::clone(bytes)),
+        }
+    }
+
+    pub(super) fn matches_source(&self, source: &Source) -> bool {
+        match (&self.data, source) {
+            (VoiceData::File(file), Source::Path(path)) => file.path() == path,
+            (VoiceData::Bytes(bytes), Source::Bytes { data, .. }) => Arc::ptr_eq(bytes, data),
+            (VoiceData::File(_), Source::Bytes { .. }) | (VoiceData::Bytes(_), Source::Path(_)) => {
+                false
+            }
+        }
+    }
+
+    pub(super) fn to_source(&self) -> Source {
+        match &self.data {
+            VoiceData::File(file) => Source::Path(file.path().to_owned()),
+            VoiceData::Bytes(bytes) => Source::Bytes {
+                name: "voice-message.ogg".to_owned(),
+                mime: "audio/ogg".to_owned(),
+                data: Arc::clone(bytes),
+                video: None,
+            },
+        }
+    }
+
+    /// A shared handle to the waiting note's file or bytes, for preview playback.
+    pub(super) fn data(&self) -> VoiceData {
+        self.data.clone()
     }
 
     /// What makes the file a voice message when it is sent.
@@ -125,7 +212,7 @@ impl VoiceNote {
     #[cfg(test)]
     pub(super) fn for_test(file: TempAudio, duration: Duration) -> Self {
         Self {
-            file: Arc::new(file),
+            data: VoiceData::File(Arc::new(file)),
             duration,
             waveform: Vec::new(),
         }
@@ -133,17 +220,25 @@ impl VoiceNote {
 }
 
 /// Why there is no recording, in the user's words.
-#[cfg(any(not(target_family = "wasm"), test))]
-fn failure_text(failure: Failure) -> &'static str {
+fn failure_text(failure: Failure, browser: bool) -> &'static str {
     match failure {
         Failure::Start => "The recorder could not be started",
         Failure::NoSound => "No sound arrived from the microphone",
         Failure::Capture => "The recorder ended before it recorded anything",
         Failure::Encoder => "The recording could not be encoded: nothing was kept",
         Failure::NotOpus => "The encoder did not write Ogg/Opus: nothing was kept",
+        Failure::TooShort if browser => "Too short to keep: record for at least half a second",
         Failure::TooShort => "Too short to keep: hold the microphone while you speak",
         Failure::TooLarge => "The recording grew too large: nothing was kept",
         Failure::NotKept => "The recording could not be kept",
+        Failure::PermissionDenied => {
+            "Microphone access was denied: allow microphone permission for this site in your browser settings, then try again"
+        }
+        Failure::NoMicrophone => "No microphone was found on this device",
+        Failure::MicBusy => "The microphone could not be opened (it may be in use by another app)",
+        Failure::Unsupported => {
+            "This browser cannot record voice messages (needs MediaRecorder with WebM/Opus)"
+        }
     }
 }
 
@@ -169,16 +264,42 @@ impl super::playback::AudioState {
 }
 
 impl App {
+    /// Records whether the browser page provides `navigator.mediaDevices.getUserMedia`
+    /// (in a secure context) and `MediaRecorder` with `audio/webm;codecs=opus`. Never
+    /// prompts for microphone access.
+    pub fn set_voice_recording_supported(&mut self, supported: bool) {
+        self.audio.browser_record_supported = supported;
+        if !supported {
+            self.record_voice = false;
+            self.cancel_recording();
+        }
+        self.dirty = true;
+    }
+
+    /// Whether the browser shell reported `MediaRecorder` + `audio/webm;codecs=opus`.
+    pub(crate) fn browser_voice_supported(&self) -> bool {
+        self.audio.browser_record_supported
+    }
+
+    /// Whether opt-in browser voice recording is both supported and switched on.
+    pub(crate) fn browser_voice_enabled(&self) -> bool {
+        self.platform.is_browser() && self.record_voice && self.audio.browser_record_supported
+    }
+
     /// Why recording a voice message is not offered on this machine; `None` where it
-    /// is: a capture program, an encoder and a plausible microphone are there.
+    /// is: a capture program, an encoder and a plausible microphone are there (or in the
+    /// browser, the opt-in setting is on and `MediaRecorder` + WebM/Opus are supported).
     pub(crate) fn recording_refused(&self) -> Option<recorder::NoRecorder> {
+        if self.platform.is_browser() {
+            return (!self.browser_voice_enabled()).then_some(recorder::NoRecorder::Missing);
+        }
         self.audio.recorder.as_ref().err().copied()
     }
 
     /// What the microphone button of the composer shows. A recording that runs keeps
     /// its stop button whatever became of the recorder since.
     pub(crate) fn mic_button(&self) -> Mic {
-        if !Action::RecordVoice.available_on(self.platform) {
+        if !Action::RecordVoice.available_with_voice(self.platform, self.browser_voice_enabled()) {
             Mic::Hidden
         } else if self.audio.take.is_some() {
             Mic::Recording
@@ -234,10 +355,13 @@ impl App {
         if self.modal.is_some() || self.help_open || self.images.viewer_open() {
             return;
         }
+        if !Action::RecordVoice.available_with_voice(self.platform, self.browser_voice_enabled()) {
+            return;
+        }
         if self.audio.take.is_some() {
             self.stop_recording();
         } else {
-            self.start_recording(true);
+            self.start_recording(!self.platform.is_browser());
         }
     }
 
@@ -286,11 +410,20 @@ impl App {
 
     /// What the status line shows of the recording, wherever it was begun.
     pub(crate) fn recording(&self) -> Option<RecordingView> {
-        self.audio.take.as_ref().map(|take| RecordingView {
-            phase: take.phase,
-            elapsed: take.elapsed,
-            level: take.level,
-            held: take.held.is_some(),
+        self.audio.take.as_ref().map(|take| {
+            let remaining = take.warn_before.and_then(|warn| {
+                match limit_status(take.elapsed, take.longest, warn) {
+                    LimitStatus::Warning { left_secs } => Some(left_secs),
+                    LimitStatus::Ok | LimitStatus::Reached => None,
+                }
+            });
+            RecordingView {
+                phase: take.phase,
+                elapsed: take.elapsed,
+                level: take.level,
+                held: take.held.is_some(),
+                remaining,
+            }
         })
     }
 
@@ -342,7 +475,44 @@ impl App {
     }
 
     fn start_recording(&mut self, held: bool) {
+        if !Action::RecordVoice.available_with_voice(self.platform, self.browser_voice_enabled()) {
+            return;
+        }
         if !self.can_record_here() {
+            return;
+        }
+        if self.platform.is_browser() {
+            let Some(scope) = self.attach_scope() else {
+                return;
+            };
+            let limits = Limits::browser();
+            // A sound or video that plays would be recorded with it; drain the old
+            // sound's stop request before pushing StartRecording so ordering is explicit.
+            self.close_video();
+            self.stop_audio();
+            self.drain_audio_controls();
+            self.drain_record_controls();
+            self.audio.next_id += 1;
+            let id = self.audio.next_id;
+            let (control, receiver) = unbounded_channel();
+            self.audio.take = Some(Take {
+                id,
+                scope,
+                control,
+                phase: TakePhase::Starting,
+                // Browser uses tap-to-start / tap-to-stop (PLAN.md §6.1).
+                held: None,
+                elapsed: Duration::ZERO,
+                level: 0,
+                longest: limits.longest,
+                warn_before: Some(BROWSER_WARN_BEFORE),
+                warned_end: false,
+                full: false,
+            });
+            self.audio.browser_record_control = Some((id, receiver));
+            self.os_requests
+                .push(OsRequest::StartRecording { id, limits });
+            self.dirty = true;
             return;
         }
         if self.recording_refused().is_some() {
@@ -362,10 +532,12 @@ impl App {
             self.show_toast("Voice messages cannot be recorded here");
             return;
         };
-        // A sound that plays would be recorded with it.
+        // A sound or video that plays would be recorded with it.
+        self.close_video();
         self.stop_audio();
         self.audio.next_id += 1;
         let id = self.audio.next_id;
+        let limits = Limits::default();
         let (control, receiver) = unbounded_channel();
         self.audio.take = Some(Take {
             id,
@@ -375,16 +547,45 @@ impl App {
             held: held.then(Instant::now),
             elapsed: Duration::ZERO,
             level: 0,
+            longest: limits.longest,
+            warn_before: None,
+            warned_end: false,
+            full: false,
         });
         self.audio.record_start = Some(RecordRequest {
             id,
             capture: recorder.capture,
             encoder: recorder.encoder,
             dir,
-            limits: Limits::default(),
+            limits,
             control: receiver,
         });
         self.dirty = true;
+    }
+
+    /// Moves browser recorder control messages from `browser_record_control` into
+    /// `os_requests` in order, mirroring [`App::drain_audio_controls`].
+    pub(super) fn drain_record_controls(&mut self) {
+        let Some((id, receiver)) = &mut self.audio.browser_record_control else {
+            return;
+        };
+        let id = *id;
+        let mut closed = false;
+        loop {
+            match receiver.try_recv() {
+                Ok(control) => self
+                    .os_requests
+                    .push(OsRequest::RecordControl { id, control }),
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
+                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                    closed = true;
+                    break;
+                }
+            }
+        }
+        if closed {
+            self.audio.browser_record_control = None;
+        }
     }
 
     /// Ends the recording and keeps it: its note will wait where it was begun.
@@ -409,13 +610,22 @@ impl App {
         self.dirty = true;
     }
 
+    /// Stops a running browser voice recording and keeps it as a draft (called by the web
+    /// shell on `visibilitychange` -> hidden; plain window `blur` does not stop a browser
+    /// recording so permission prompts cannot cancel the first take).
+    pub fn stop_browser_recording(&mut self) {
+        self.stop_recording();
+    }
+
     /// Discards a recording that is still open (`Starting` or `Running`) in the open
-    /// conversation. A take that is already `Saving`, or belongs to another chat, is
+    /// conversation — or `Saving` in the browser, as a safety escape if the recorder
+    /// stalls. A terminal take that is already `Saving`, or belongs to another chat, is
     /// left untouched.
     pub(super) fn discard_active_recording(&mut self) -> bool {
-        let active_here = self
-            .recording_here()
-            .is_some_and(|view| matches!(view.phase, TakePhase::Starting | TakePhase::Running));
+        let active_here = self.recording_here().is_some_and(|view| {
+            matches!(view.phase, TakePhase::Starting | TakePhase::Running)
+                || (self.platform.is_browser() && view.phase == TakePhase::Saving)
+        });
         active_here && self.cancel_recording()
     }
 
@@ -447,6 +657,18 @@ impl App {
         true
     }
 
+    /// Clears the engine's active recording state when the browser page hides
+    /// (`pagehide` / bfcache) after the web shell has already stopped all microphone
+    /// tracks synchronously, so restoring from bfcache never leaves the engine stuck in
+    /// `Saving`.
+    pub fn cancel_browser_recording(&mut self) {
+        self.audio.record_start = None;
+        self.audio.browser_record_control = None;
+        if self.audio.take.take().is_some() {
+            self.dirty = true;
+        }
+    }
+
     /// On every tick: a recording whose conversation is not the open one any more
     /// (another room, a thread opened or closed, the chat closed) ends and is kept.
     pub(super) fn recording_tick(&mut self) {
@@ -458,9 +680,8 @@ impl App {
         }
     }
 
-    #[cfg(any(not(target_family = "wasm"), test))]
-    pub(crate) fn on_recording(&mut self, update: RecordUpdate) {
-        // Of a recording given up meanwhile: a file that came with it goes with it.
+    pub fn on_recording(&mut self, update: RecordUpdate) {
+        // Of a recording given up meanwhile: a file or bytes that came with it go with it.
         if self
             .audio
             .take
@@ -479,19 +700,47 @@ impl App {
                 }
             }
             RecordEvent::Level { elapsed, level } => {
+                let mut warn_toast: Option<String> = None;
+                let mut hit_limit = false;
                 if let Some(take) = &mut self.audio.take {
                     take.elapsed = elapsed;
                     take.level = level;
+                    if take.phase == TakePhase::Running
+                        && let Some(warn_before) = take.warn_before
+                    {
+                        match limit_status(elapsed, take.longest, warn_before) {
+                            LimitStatus::Ok => {}
+                            LimitStatus::Warning { left_secs } => {
+                                if !take.warned_end {
+                                    take.warned_end = true;
+                                    warn_toast = Some(format!(
+                                        "{left_secs} seconds left before recording stops"
+                                    ));
+                                }
+                            }
+                            LimitStatus::Reached => {
+                                take.full = true;
+                                hit_limit = true;
+                            }
+                        }
+                    }
+                }
+                if let Some(text) = warn_toast {
+                    self.show_toast(text);
+                }
+                if hit_limit {
+                    self.stop_recording();
                 }
             }
-            RecordEvent::Done(recording) => {
+            RecordEvent::Done(mut recording) => {
                 if let Some(take) = self.audio.take.take() {
+                    recording.full |= take.full;
                     self.keep_recording(take.scope, recording);
                 }
             }
             RecordEvent::Failed(failure) => {
                 self.audio.take = None;
-                self.show_toast(failure_text(failure));
+                self.show_toast(failure_text(failure, self.platform.is_browser()));
             }
             RecordEvent::Cancelled => self.audio.take = None,
         }
@@ -499,29 +748,24 @@ impl App {
 
     /// A finished recording joins the files waiting in the conversation it was begun
     /// in, also when that is not the open one any more. Where that conversation's room
-    /// is gone, or the session, it is dropped, and its file with it.
-    #[cfg(any(not(target_family = "wasm"), test))]
+    /// is gone, or the session, it is dropped, and its file/bytes with it.
     fn keep_recording(&mut self, scope: Scope, recording: Recording) {
         if self.logged_out || !self.rooms.iter().any(|room| room.id == scope.0) {
             return;
         }
-        let Recording {
-            file,
-            duration,
-            waveform,
-            size,
-            silent,
-            full,
-        } = recording;
+        let duration = recording.duration;
+        let waveform = recording.waveform.clone();
+        let size = recording.size;
+        let silent = recording.silent;
+        let full = recording.full;
         if let Some(reason) = crate::upload::too_large(VOICE_NAME, size, self.attach.limit) {
             self.show_toast(reason);
             return;
         }
         let here = self.attach_scope().as_ref() == Some(&scope);
-        let voice = VoiceNote {
-            file: Arc::new(file),
-            duration,
-            waveform,
+        let voice = match recording.into_audio() {
+            RecordedAudio::File(file) => VoiceNote::from_file(file, duration, waveform),
+            RecordedAudio::Bytes(bytes) => VoiceNote::from_bytes(bytes, duration, waveform),
         };
         self.attach.add_voice(scope.clone(), voice, size);
         // Like a pasted picture, it answers an `/upload` command being typed,
@@ -529,6 +773,8 @@ impl App {
         self.restore_draft_for(&scope);
         let said = if silent {
             "Only silence was recorded: is the microphone the right one?"
+        } else if full && self.platform.is_browser() {
+            "10-minute limit reached: recording stopped — listen, send, or discard it"
         } else if full {
             "The longest voice message was reached: the recording waits to be sent"
         } else if here {
@@ -589,6 +835,10 @@ impl App {
             held: None,
             elapsed,
             level: 0,
+            longest: Limits::default().longest,
+            warn_before: None,
+            warned_end: false,
+            full: false,
         });
         rx
     }
@@ -627,14 +877,14 @@ mod tests {
         let path = file.path().to_owned();
         update(
             app,
-            RecordEvent::Done(Recording {
+            RecordEvent::Done(Recording::from_file(
                 file,
-                duration: Duration::from_secs(secs),
-                waveform: vec![100, 1024, 3],
-                size: 28_000,
-                silent: false,
-                full: false,
-            }),
+                Duration::from_secs(secs),
+                vec![100, 1024, 3],
+                28_000,
+                false,
+                false,
+            )),
         );
         path
     }
@@ -1040,14 +1290,14 @@ mod tests {
             let file = TempAudio::voice(&dir.0, b"OggS").unwrap();
             update(
                 &mut app,
-                RecordEvent::Done(Recording {
+                RecordEvent::Done(Recording::from_file(
                     file,
-                    duration: Duration::from_secs(300),
-                    waveform: Vec::new(),
-                    size: 4,
+                    Duration::from_secs(300),
+                    Vec::new(),
+                    4,
                     silent,
                     full,
-                }),
+                )),
             );
             assert!(toast(&app).starts_with(said), "{}", toast(&app));
             assert_eq!(app.attachments().len(), 1);
@@ -1927,6 +2177,7 @@ mod tests {
                         &app.attach,
                         &app.audio,
                         app.platform,
+                        app.browser_voice_enabled(),
                         &app.theme,
                         &mut hits,
                         Rect::new(0, 0, w, h),
@@ -2045,5 +2296,538 @@ mod tests {
         assert!(app.recording_here().is_none());
         assert!(app.composer_submit_enabled());
         assert!(app.composer_send_available());
+    }
+
+    #[test]
+    fn browser_voice_is_off_by_default_and_refuses_when_unsupported() {
+        use crate::modal::Setting;
+        use crate::platform::Platform;
+
+        let mut app = App::demo();
+        app.set_platform(Platform::Browser);
+        app.set_voice_recording_supported(false);
+        app.set_key_bar(true);
+        app.take_os_requests();
+
+        assert_eq!(app.setting_value(Setting::RecordVoice), "not available");
+        assert!(!app.browser_voice_enabled());
+        assert_eq!(app.mic_button(), Mic::Hidden);
+        assert!(!app.binds(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::ALT)));
+        // Attempting to toggle ON when browser lacks MediaRecorder/WebM-Opus stays off.
+        app.change_setting(Setting::RecordVoice, 0);
+        assert!(!app.record_voice);
+        assert!(toast(&app).contains("MediaRecorder"), "{}", toast(&app));
+        assert!(app.take_os_requests().is_empty());
+
+        // Phone key bar has no Rec chip while off.
+        let bar_off = screen(&mut app, 41);
+        assert!(!bar_off.contains("Rec"), "{bar_off}");
+
+        // Supported browser still starts OFF by default and hides RecordVoice everywhere.
+        app.set_voice_recording_supported(true);
+        assert_eq!(app.setting_value(Setting::RecordVoice), "off");
+        assert!(!app.browser_voice_enabled());
+        assert_eq!(app.mic_button(), Mic::Hidden);
+        assert!(!app.binds(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::ALT)));
+        app.perform(Action::RecordVoice);
+        app.press_mic();
+        assert!(app.take_os_requests().is_empty());
+        assert!(app.recording().is_none());
+
+        // Palette hides RecordVoice while off.
+        app.perform(Action::OpenPalette);
+        if let Some(Modal::Palette(p)) = &app.modal {
+            assert!(
+                !p.entries
+                    .iter()
+                    .any(|e| e.target == crate::palette::Target::Action(Action::RecordVoice))
+            );
+        } else {
+            panic!("expected palette");
+        }
+        app.modal = None;
+
+        // Switching ON does NOT call StartRecording (mic asked only on first recording).
+        app.change_setting(Setting::RecordVoice, 0);
+        assert!(app.browser_voice_enabled());
+        assert_eq!(app.setting_value(Setting::RecordVoice), "on");
+        assert!(app.take_os_requests().is_empty());
+        assert_eq!(app.mic_button(), Mic::Idle);
+        assert!(app.binds(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::ALT)));
+        let bar_on = screen(&mut app, 41);
+        assert!(bar_on.contains("Rec"), "{bar_on}");
+
+        // Palette exposes RecordVoice when ON.
+        app.perform(Action::OpenPalette);
+        if let Some(Modal::Palette(p)) = &app.modal {
+            assert!(
+                p.entries
+                    .iter()
+                    .any(|e| e.target == crate::palette::Target::Action(Action::RecordVoice))
+            );
+        } else {
+            panic!("expected palette");
+        }
+        app.modal = None;
+
+        // Help exposes RecordVoice only when ON (render tall enough to avoid scrolling).
+        app.help_open = true;
+        let mut help_term =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 50)).unwrap();
+        help_term.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+        let help_on = format!("{}", help_term.backend());
+        assert!(help_on.contains("Record a voice message"), "{help_on}");
+        app.help_open = false;
+
+        // Toggling OFF hides everything again.
+        app.change_setting(Setting::RecordVoice, 0);
+        assert!(!app.browser_voice_enabled());
+        assert_eq!(app.mic_button(), Mic::Hidden);
+        app.toast = None;
+        let bar_off2 = screen(&mut app, 41);
+        assert!(!bar_off2.contains("Rec"), "{bar_off2}");
+    }
+
+    #[test]
+    fn browser_ten_minute_state_machine_warns_at_nine_thirty_and_stops_without_sending() {
+        use crate::audio::Formats;
+        use crate::matrix::{MatrixCmd, MatrixHandle, SyncStatus};
+        use crate::modal::Setting;
+        use crate::platform::Platform;
+
+        let mut app = App::demo();
+        let (handle, mut cmds) = MatrixHandle::for_test();
+        app.matrix = Some(handle);
+        app.sync = Some(SyncStatus::Synced);
+        app.set_platform(Platform::Browser);
+        app.set_audio_formats(Formats::default().with(crate::audio::Format::OggOpus, true));
+        app.set_voice_recording_supported(true);
+        app.change_setting(Setting::RecordVoice, 0);
+        app.take_os_requests();
+
+        // Tap / Alt-M starts recording (tap-to-start, never held on browser).
+        app.press_mic();
+        let reqs = app.take_os_requests();
+        assert_eq!(reqs.len(), 1);
+        let id = match reqs[0] {
+            OsRequest::StartRecording { id, limits } => {
+                assert_eq!(limits.longest, Duration::from_secs(600));
+                id
+            }
+            ref other => panic!("expected StartRecording, got {other:?}"),
+        };
+        assert_eq!(app.recording_here().map(|v| v.held), Some(false));
+        app.on_recording(RecordUpdate {
+            id,
+            event: RecordEvent::Started,
+        });
+
+        // At 9:29 (569 s): no warning yet.
+        app.toast = None;
+        app.on_recording(RecordUpdate {
+            id,
+            event: RecordEvent::Level {
+                elapsed: Duration::from_secs(569),
+                level: 200,
+            },
+        });
+        assert_eq!(app.recording_here().unwrap().remaining, None);
+        assert_eq!(toast(&app), "");
+        assert!(app.take_os_requests().is_empty());
+
+        // At 9:30 (570 s): one-shot 30-second hint toast and countdown in recording line.
+        app.on_recording(RecordUpdate {
+            id,
+            event: RecordEvent::Level {
+                elapsed: Duration::from_secs(570),
+                level: 400,
+            },
+        });
+        assert_eq!(app.recording_here().unwrap().remaining, Some(30));
+        assert!(toast(&app).contains("30 seconds left"), "{}", toast(&app));
+        let rendered = screen(&mut app, 100);
+        assert!(
+            rendered.contains("9:30") && rendered.contains("30s left"),
+            "{rendered}"
+        );
+
+        // At 9:31 (571 s): countdown updates to 29s without repeating the toast.
+        app.toast = None;
+        app.on_recording(RecordUpdate {
+            id,
+            event: RecordEvent::Level {
+                elapsed: Duration::from_secs(571),
+                level: 300,
+            },
+        });
+        assert_eq!(app.recording_here().unwrap().remaining, Some(29));
+        assert_eq!(toast(&app), "");
+
+        // At 10:00 (600 s): auto-stops (RecordControl::Stop), enters Saving, does NOT send.
+        app.on_recording(RecordUpdate {
+            id,
+            event: RecordEvent::Level {
+                elapsed: Duration::from_secs(600),
+                level: 100,
+            },
+        });
+        assert_eq!(
+            app.recording_here().map(|v| v.phase),
+            Some(TakePhase::Saving)
+        );
+        assert_eq!(
+            app.take_os_requests(),
+            vec![OsRequest::RecordControl {
+                id,
+                control: RecordControl::Stop,
+            }]
+        );
+        while let Ok(cmd) = cmds.try_recv() {
+            assert!(!matches!(cmd, MatrixCmd::SendFiles { .. }), "auto-sent!");
+        }
+
+        // Remuxed Ogg/Opus completes -> waiting chip (still NOT sent!), clear toast.
+        let mut fake_ogg = vec![0u8; 40];
+        fake_ogg[..4].copy_from_slice(b"OggS");
+        fake_ogg[28..36].copy_from_slice(b"OpusHead");
+        app.on_recording(RecordUpdate {
+            id,
+            event: RecordEvent::Done(Recording::from_bytes(
+                fake_ogg.clone(),
+                Duration::from_secs(600),
+                vec![256, 1024, 512],
+                false,
+                true,
+            )),
+        });
+        assert!(app.recording().is_none());
+        assert_eq!(app.attachments().len(), 1);
+        assert!(
+            toast(&app).contains("10-minute limit reached"),
+            "{}",
+            toast(&app)
+        );
+        while let Ok(cmd) = cmds.try_recv() {
+            assert!(!matches!(cmd, MatrixCmd::SendFiles { .. }), "auto-sent!");
+        }
+
+        // Preview playback uses PlayVoicePreview (no Media Session metadata) with audio/ogg.
+        app.perform(Action::PlayVoiceNote);
+        let preview_reqs = app.take_os_requests();
+        assert_eq!(preview_reqs.len(), 1);
+        assert!(matches!(
+            &preview_reqs[0],
+            OsRequest::PlayVoicePreview { bytes, mime: "audio/ogg", .. } if bytes == &fake_ogg
+        ));
+        let dbg = format!("{:?}", preview_reqs[0]);
+        assert!(
+            dbg.contains("bytes_len: 40") && !dbg.contains("OggS"),
+            "{dbg}"
+        );
+
+        // Permission-denied failure gives clear browser-settings instruction.
+        app.stop_audio();
+        app.take_os_requests();
+        app.perform(Action::RecordVoice);
+        let id2 = match app.take_os_requests()[0] {
+            OsRequest::StartRecording { id, .. } => id,
+            ref other => panic!("{other:?}"),
+        };
+        app.on_recording(RecordUpdate {
+            id: id2,
+            event: RecordEvent::Failed(Failure::PermissionDenied),
+        });
+        assert!(
+            toast(&app).contains("Microphone access was denied")
+                && toast(&app).contains("browser settings"),
+            "{}",
+            toast(&app)
+        );
+
+        // Sending transmits Source::Bytes audio/ogg + VoiceMeta.
+        app.perform(Action::Send);
+        let mut sent_voice = false;
+        while let Ok(cmd) = cmds.try_recv() {
+            if let MatrixCmd::SendFiles { files, .. } = cmd {
+                assert_eq!(files.len(), 1);
+                let out = &files[0];
+                let meta = out.voice.as_ref().expect("voice metadata");
+                assert_eq!(meta.duration, Duration::from_secs(600));
+                assert_eq!(meta.waveform, vec![256, 1024, 512]);
+                match &out.source {
+                    Source::Bytes { mime, data, .. } => {
+                        assert_eq!(mime, "audio/ogg");
+                        assert!(crate::audio::record::is_ogg_opus(data));
+                    }
+                    Source::Path(_) => panic!("expected in-memory bytes"),
+                }
+                sent_voice = true;
+            }
+        }
+        assert!(sent_voice);
+    }
+
+    #[test]
+    fn browser_recording_stops_on_room_change_and_cancels_on_esc_logout_and_toggle_off() {
+        use crate::modal::Setting;
+        use crate::platform::Platform;
+
+        let mut app = App::demo();
+        app.set_platform(Platform::Browser);
+        app.set_voice_recording_supported(true);
+        app.change_setting(Setting::RecordVoice, 0);
+        app.take_os_requests();
+
+        // Esc discards and sends Cancel.
+        app.perform(Action::RecordVoice);
+        let id1 = match app.take_os_requests()[0] {
+            OsRequest::StartRecording { id, .. } => id,
+            _ => panic!("expected StartRecording"),
+        };
+        app.on_recording(RecordUpdate {
+            id: id1,
+            event: RecordEvent::Started,
+        });
+        assert!(app.discard_active_recording());
+        assert_eq!(
+            app.take_os_requests(),
+            vec![OsRequest::RecordControl {
+                id: id1,
+                control: RecordControl::Cancel,
+            }]
+        );
+
+        // Room switch stops recording (which releases mic tracks in web shell).
+        app.perform(Action::RecordVoice);
+        let id2 = match app.take_os_requests()[0] {
+            OsRequest::StartRecording { id, .. } => id,
+            _ => panic!("expected StartRecording"),
+        };
+        app.on_recording(RecordUpdate {
+            id: id2,
+            event: RecordEvent::Started,
+        });
+        app.perform(Action::OpenRoom(1));
+        assert_eq!(
+            app.take_os_requests(),
+            vec![OsRequest::RecordControl {
+                id: id2,
+                control: RecordControl::Stop,
+            }]
+        );
+        app.cancel_recording();
+        app.take_os_requests();
+
+        // Toggling setting off mid-recording sends Cancel immediately.
+        app.perform(Action::RecordVoice);
+        let id3 = match app.take_os_requests()[0] {
+            OsRequest::StartRecording { id, .. } => id,
+            _ => panic!("expected StartRecording"),
+        };
+        app.change_setting(Setting::RecordVoice, 0);
+        assert_eq!(
+            app.take_os_requests(),
+            vec![OsRequest::RecordControl {
+                id: id3,
+                control: RecordControl::Cancel,
+            }]
+        );
+    }
+
+    #[test]
+    fn browser_focus_lost_keeps_recording_and_pagehide_cancel_never_sticks_in_saving() {
+        use crate::audio::{
+            Control as AudioControl, End, Format, Formats, PlayerEvent, PlayerUpdate,
+        };
+        use crate::config::Config;
+        use crate::input::{InputEvent, KeyCode, KeyEvent, KeyModifiers};
+        use crate::keymap::Keymap;
+        use crate::modal::Setting;
+        use crate::platform::Platform;
+
+        // Doctor unbound_with_voice hides unbound Alt-M on browser when OFF, reports when ON.
+        let cfg = Config::parse("[keys.global]\nrecord_voice = \"none\"\n").unwrap();
+        let (km, problems) = Keymap::from_config(&cfg);
+        assert!(problems.is_empty(), "{problems:?}");
+        assert!(
+            !crate::doctor::unbound_with_voice(&km, Platform::Browser, false)
+                .contains(&"Record a voice message")
+        );
+        assert!(
+            crate::doctor::unbound_with_voice(&km, Platform::Browser, true)
+                .contains(&"Record a voice message")
+        );
+
+        let mut app = App::demo();
+        app.set_platform(Platform::Browser);
+        app.set_audio_formats(Formats::default().with(Format::OggOpus, true));
+        app.set_voice_recording_supported(true);
+        app.change_setting(Setting::RecordVoice, 0);
+        app.take_os_requests();
+
+        // Finding 1: plain window blur (FocusLost) while Starting (permission prompt open)
+        // must NOT stop or cancel a browser recording.
+        app.perform(Action::RecordVoice);
+        let id = match app.take_os_requests().as_slice() {
+            [OsRequest::StartRecording { id, .. }] => *id,
+            other => panic!("expected StartRecording, got {other:?}"),
+        };
+        assert_eq!(
+            app.recording_here().map(|v| v.phase),
+            Some(TakePhase::Starting)
+        );
+        app.on_event(InputEvent::FocusLost);
+        assert_eq!(
+            app.recording_here().map(|v| v.phase),
+            Some(TakePhase::Starting)
+        );
+        assert!(app.take_os_requests().is_empty());
+
+        // Plain blur while Running also keeps recording.
+        app.on_recording(RecordUpdate {
+            id,
+            event: RecordEvent::Started,
+        });
+        app.on_event(InputEvent::FocusLost);
+        assert_eq!(
+            app.recording_here().map(|v| v.phase),
+            Some(TakePhase::Running)
+        );
+        assert!(app.take_os_requests().is_empty());
+
+        // visibilitychange -> hidden calls stop_browser_recording(), which stops & keeps.
+        app.stop_browser_recording();
+        assert_eq!(
+            app.recording_here().map(|v| v.phase),
+            Some(TakePhase::Saving)
+        );
+        assert_eq!(
+            app.take_os_requests(),
+            vec![OsRequest::RecordControl {
+                id,
+                control: RecordControl::Stop,
+            }]
+        );
+
+        // Finding 2 (unknown-id reply): Cancelled clears Saving cleanly so user isn't stuck.
+        app.on_recording(RecordUpdate {
+            id,
+            event: RecordEvent::Cancelled,
+        });
+        assert!(app.recording_here().is_none());
+
+        // Finding 2 (pagehide sync cancel): clears take without sticking in Saving on Stop.
+        app.perform(Action::RecordVoice);
+        let id2 = match app.take_os_requests().as_slice() {
+            [OsRequest::StartRecording { id, .. }] => *id,
+            other => panic!("expected StartRecording, got {other:?}"),
+        };
+        app.on_recording(RecordUpdate {
+            id: id2,
+            event: RecordEvent::Started,
+        });
+        app.cancel_browser_recording();
+        assert!(app.recording_here().is_none());
+        app.stop_browser_recording();
+        assert!(app.recording_here().is_none());
+        assert!(app.take_os_requests().is_empty());
+
+        // Finding 2 (safety belt): Esc discards a browser recording stuck in Saving.
+        app.perform(Action::RecordVoice);
+        let id3 = match app.take_os_requests().as_slice() {
+            [OsRequest::StartRecording { id, .. }] => *id,
+            other => panic!("expected StartRecording, got {other:?}"),
+        };
+        app.stop_browser_recording();
+        assert_eq!(
+            app.recording_here().map(|v| v.phase),
+            Some(TakePhase::Saving)
+        );
+        app.take_os_requests();
+        app.on_event(InputEvent::Key(KeyEvent::new(
+            KeyCode::Esc,
+            KeyModifiers::NONE,
+        )));
+        assert!(app.recording_here().is_none());
+        assert_eq!(
+            app.take_os_requests(),
+            vec![OsRequest::RecordControl {
+                id: id3,
+                control: RecordControl::Cancel,
+            }]
+        );
+
+        // Nit 9c: starting a recording while a preview plays emits AudioControl::Stop
+        // strictly BEFORE StartRecording.
+        let mut ogg = b"OggS".to_vec();
+        ogg.resize(40, 0);
+        app.perform(Action::RecordVoice);
+        let id4 = match app.take_os_requests().as_slice() {
+            [OsRequest::StartRecording { id, .. }] => *id,
+            other => panic!("expected StartRecording, got {other:?}"),
+        };
+        app.on_recording(RecordUpdate {
+            id: id4,
+            event: RecordEvent::Done(Recording::from_bytes(
+                ogg,
+                Duration::from_secs(2),
+                vec![100, 400],
+                false,
+                false,
+            )),
+        });
+        app.perform(Action::PlayVoiceNote);
+        let preview_id = match app.take_os_requests().as_slice() {
+            [OsRequest::PlayVoicePreview { id, .. }] => *id,
+            other => panic!("expected PlayVoicePreview, got {other:?}"),
+        };
+        app.perform(Action::RecordVoice);
+        let ordered = app.take_os_requests();
+        assert_eq!(ordered.len(), 2, "{ordered:?}");
+        assert_eq!(
+            ordered[0],
+            OsRequest::AudioControl {
+                id: preview_id,
+                control: AudioControl::Stop,
+            }
+        );
+        assert!(matches!(ordered[1], OsRequest::StartRecording { .. }));
+        app.cancel_browser_recording();
+
+        // Nit 9d: browser failed draft preview uses browser wording, terminal keeps original.
+        app.perform(Action::PlayVoiceNote);
+        let preview_id2 = match app.take_os_requests().as_slice() {
+            [OsRequest::PlayVoicePreview { id, .. }] => *id,
+            other => panic!("expected PlayVoicePreview, got {other:?}"),
+        };
+        app.on_audio(PlayerUpdate {
+            id: preview_id2,
+            event: PlayerEvent::Ended(End::Failed),
+        });
+        assert_eq!(
+            toast(&app),
+            "Could not play back the recorded voice message"
+        );
+
+        // Terminal FocusLost still stops recording, and failed draft keeps terminal wording.
+        let dir = Bin::new("term-focus-and-draft", &[]);
+        let mut term = offered();
+        term.perform(Action::RecordVoice);
+        let mut term_req = recording(&mut term);
+        term.on_event(InputEvent::FocusLost);
+        assert_eq!(
+            term.recording_here().map(|v| v.phase),
+            Some(TakePhase::Saving)
+        );
+        assert_eq!(term_req.control.try_recv(), Ok(RecordControl::Stop));
+        done(&mut term, &dir, 2);
+        term.set_test_player(crate::audio::Kind::Mpv, dir.0.clone());
+        term.perform(Action::PlayVoiceNote);
+        let play_req = term.take_audio_start().expect("terminal draft start");
+        term.on_audio(PlayerUpdate {
+            id: play_req.id,
+            event: PlayerEvent::Ended(End::Failed),
+        });
+        assert_eq!(toast(&term), "The player could not play this file");
     }
 }

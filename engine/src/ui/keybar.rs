@@ -81,6 +81,7 @@ fn key_style(
         BarKey::Ctrl => modifier_style(theme, latch.ctrl),
         BarKey::Alt => modifier_style(theme, latch.alt),
         BarKey::Paste if !paste_enabled => disabled_paste_style(theme),
+        BarKey::Record => theme.style(Role::Reaction),
         BarKey::Paste
         | BarKey::Esc
         | BarKey::Tab
@@ -260,27 +261,50 @@ fn sizing(avail: usize) -> Sizing {
 /// 15. Drop `↵` (`< 15` cols; the arrows stay).
 ///
 /// `Paste`/`Pst` sits flush at the right edge when present.
+#[cfg(test)]
 fn layout_keys(
     area: Rect,
     paste_enabled: bool,
     theme: &Theme,
     latch: crate::keybar::ModifierLatch,
 ) -> Vec<PlacedKey> {
+    layout_keys_with_record(area, paste_enabled, None, theme, latch)
+}
+
+/// Optional state of the opt-in voice-recording key bar chip (`None` when the browser's
+/// `"Record voice messages"` setting is off and no recording runs).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RecordChip {
+    recording: bool,
+    interactive: bool,
+}
+
+fn layout_keys_with_record(
+    area: Rect,
+    paste_enabled: bool,
+    record: Option<RecordChip>,
+    theme: &Theme,
+    latch: crate::keybar::ModifierLatch,
+) -> Vec<PlacedKey> {
+    const REC_W: usize = 3; // "Rec" idle, " ■ " recording (no horizontal shift on toggle).
     let avail = usize::from(area.width);
     if avail == 0 {
         return Vec::new();
     }
-    let s = sizing(avail);
+    let show_record = record.filter(|_| avail >= 18);
+    let rec_reserve = if show_record.is_some() { REC_W + 1 } else { 0 };
+    let base_avail = avail.saturating_sub(rec_reserve);
+    let s = sizing(base_avail);
     let paste_label = s.paste;
     let paste_gap = s.paste_gap;
 
     let paste_w = paste_label.map_or(0, width);
-    let paste_reserve = if paste_w > 0 && paste_w + paste_gap < avail {
+    let paste_reserve = if paste_w > 0 && paste_w + paste_gap < base_avail {
         paste_w + paste_gap
     } else {
         0
     };
-    let left_limit = avail.saturating_sub(paste_reserve);
+    let left_limit = base_avail.saturating_sub(paste_reserve);
 
     let mut entries: Vec<(BarKey, String, usize)> = Vec::with_capacity(10);
     entries.push((BarKey::Palette, s.pal.to_owned(), 0));
@@ -304,7 +328,7 @@ fn layout_keys(
         entries.push((arrow, tile_text(arrow, s.tile_w), 1));
     }
 
-    let mut placed: Vec<PlacedKey> = Vec::with_capacity(entries.len() + 1);
+    let mut placed: Vec<PlacedKey> = Vec::with_capacity(entries.len() + 2);
     let mut x = 0usize;
     for (idx, (key, text, gap_before)) in entries.into_iter().enumerate() {
         let gap = if idx == 0 { 0 } else { gap_before };
@@ -324,12 +348,44 @@ fn layout_keys(
         x += w;
     }
 
+    let paste_x_opt = paste_label.and_then(|_| {
+        (paste_w <= avail && (x == 0 || x + paste_gap.max(1) + rec_reserve + paste_w <= avail))
+            .then(|| area.right().saturating_sub(paste_w as u16))
+    });
+
+    // Place the opt-in voice record chip just left of Paste (or flush right when Paste is
+    // dropped on very narrow phones).
+    if let Some(chip) = show_record {
+        let rec_x = match paste_x_opt {
+            Some(px) => px.saturating_sub((REC_W + 1) as u16),
+            None => area.right().saturating_sub(REC_W as u16),
+        };
+        if usize::from(rec_x.saturating_sub(area.x)) >= x + usize::from(x > 0) {
+            let (text, style) = if chip.recording {
+                (
+                    " ■ ".to_owned(),
+                    theme
+                        .style(Role::Error)
+                        .add_modifier(Modifier::REVERSED | Modifier::BOLD),
+                )
+            } else if chip.interactive {
+                ("Rec".to_owned(), theme.style(Role::Reaction))
+            } else {
+                ("Rec".to_owned(), disabled_paste_style(theme))
+            };
+            placed.push(PlacedKey {
+                key: BarKey::Record,
+                text,
+                x: rec_x,
+                w: REC_W as u16,
+                style,
+                interactive: chip.interactive,
+            });
+        }
+    }
+
     // Anchor Paste/Pst flush right whenever room allows.
-    if let Some(lbl) = paste_label
-        && paste_w <= avail
-        && (x == 0 || x + paste_gap.max(1) + paste_w <= avail)
-    {
-        let paste_x = area.right().saturating_sub(paste_w as u16);
+    if let (Some(lbl), Some(paste_x)) = (paste_label, paste_x_opt) {
         placed.push(PlacedKey {
             key: BarKey::Paste,
             text: lbl.to_owned(),
@@ -410,7 +466,24 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
     app.hits.add(area, HitId::Overlay);
 
     let paste = app.text_paste_available();
-    let placed = layout_keys(area, paste, &app.theme, app.key_bar_latch);
+    let record = if app.recording().is_some() {
+        Some(RecordChip {
+            recording: true,
+            interactive: true,
+        })
+    } else if app.browser_voice_enabled() {
+        Some(RecordChip {
+            recording: false,
+            interactive: !app.chat_closed()
+                && app.room().is_some()
+                && app.modal.is_none()
+                && !app.help_open
+                && !app.images.viewer_open(),
+        })
+    } else {
+        None
+    };
+    let placed = layout_keys_with_record(area, paste, record, &app.theme, app.key_bar_latch);
 
     // Render each key tile across `area.height` (normally 3 rows, or 1 on tiny screens),
     // with blank top/bottom padding rows and the label vertically centred on the middle row.

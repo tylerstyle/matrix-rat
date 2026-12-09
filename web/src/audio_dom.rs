@@ -17,7 +17,7 @@
 //! only "Voice message" or "Audio" by "matrix-rat" as what plays. Privacy: nothing of a
 //! sound (its size, kind, URL or an error's text) goes to the console; fixed kinds only.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 
 use js_sys::{Array, Function, Object, Reflect, Uint8Array};
@@ -51,6 +51,9 @@ pub(crate) struct AudioOut {
     /// The object URL of the silent clip that readies the element; made when first
     /// needed, revoked at `pagehide` and at the app's stop.
     silent: RefCell<Option<String>>,
+    /// Whether the active sound may update `navigator.mediaSession` (`false` for unsent
+    /// recorded voice-message previews so recordings stay out of lock-screen metadata).
+    media_session: Cell<bool>,
 }
 
 impl AudioOut {
@@ -64,6 +67,7 @@ impl AudioOut {
             out: RefCell::new(Out::default()),
             url: RefCell::new(None),
             silent: RefCell::new(None),
+            media_session: Cell::new(true),
         })
     }
 
@@ -72,8 +76,10 @@ impl AudioOut {
         audio::formats(|probe| self.element.can_play_type(probe))
     }
 
-    pub(crate) fn is_active(&self) -> bool {
-        self.out.borrow().current().is_some()
+    /// True when a sound that owns Media Session metadata (not an unsent voice-note
+    /// preview) is currently loaded in the audio element.
+    pub(crate) fn has_media_session(&self) -> bool {
+        self.out.borrow().current().is_some() && self.media_session.get()
     }
 
     /// The element's events and the lock screen's actions go to `shell`.
@@ -138,6 +144,7 @@ impl AudioOut {
             return ended;
         };
         // The lock screen names nothing even for this moment: only what kind it is.
+        self.media_session.set(true);
         set_metadata(Some(voice));
         self.set_source(&silent, None);
         match self.element.play() {
@@ -161,6 +168,7 @@ impl AudioOut {
         bytes: Vec<u8>,
         mime: &str,
         voice: bool,
+        media_session: bool,
     ) -> Option<PlayerUpdate> {
         let url = object_url(&bytes, mime);
         // The Blob holds them now.
@@ -171,7 +179,14 @@ impl AudioOut {
             dom::log_kind("a sound could not be played");
             return self.out.borrow_mut().end(AudioEnd::Failed);
         };
-        set_metadata(Some(voice));
+        self.media_session.set(media_session);
+        if media_session {
+            set_metadata(Some(voice));
+        } else {
+            set_metadata(None);
+            set_playback_state("none");
+            clear_position();
+        }
         self.set_source(&url, Some(url.clone()));
         self.start(shell, generation)
     }
@@ -195,7 +210,9 @@ impl AudioOut {
                 return self.out.borrow_mut().end(AudioEnd::Failed);
             }
         };
-        set_playback_state("playing");
+        if self.media_session.get() {
+            set_playback_state("playing");
+        }
         let weak = Rc::downgrade(shell);
         wasm_bindgen_futures::spawn_local(async move {
             let Err(error) = JsFuture::from(promise).await else {
@@ -220,7 +237,7 @@ impl AudioOut {
             if !updates.is_empty() {
                 self.unload();
             }
-        } else {
+        } else if self.media_session.get() {
             set_playback_state(if element.paused { "paused" } else { "playing" });
             if let Some((duration, position)) = audio::position_state(element) {
                 set_position(duration, position);
@@ -257,6 +274,9 @@ impl AudioOut {
 
     /// What the lock screen asked, of the sound the element has.
     pub(crate) fn session(&self, shell: &Rc<Shell>, asked: SessionAct) -> Option<PlayerUpdate> {
+        if !self.media_session.get() {
+            return None;
+        }
         self.out.borrow().current()?;
         let element = self.state();
         let act = match asked {

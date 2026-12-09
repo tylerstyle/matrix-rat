@@ -70,6 +70,7 @@ server=$!
 tls_flags=()
 [ -z "${SMOKE_OAUTH_HOMESERVER:-}" ] || tls_flags=(--ignore-certificate-errors)
 chromium --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage "${tls_flags[@]}" \
+  --use-fake-device-for-media-stream --use-fake-ui-for-media-stream \
   --host-resolver-rules="MAP plain.test 127.0.0.1" \
   --remote-debugging-address=127.0.0.1 --remote-debugging-port="$debug_port" \
   --user-data-dir="$work/profile" about:blank >/dev/null 2>&1 &

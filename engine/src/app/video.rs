@@ -339,9 +339,10 @@ impl App {
         self.composer.set_selection(None);
         self.help_open = false;
         self.images.close_viewer();
-        // Mutually exclusive with audio playback so only one medium plays and holds
-        // Media Session metadata at a time.
+        // Mutually exclusive with audio playback and voice recording so only one medium
+        // plays/records and holds Media Session metadata at a time.
         self.stop_audio();
+        self.stop_recording();
 
         let prev = self.video.current.take();
         self.video.next_id += 1;
@@ -1331,5 +1332,111 @@ mod tests {
         app.rooms[0].messages[0] = picture;
         app.on_tick();
         assert!(!app.video_open());
+    }
+
+    #[test]
+    fn browser_voice_and_video_are_mutually_exclusive() {
+        use std::time::Duration;
+
+        use crate::audio::record::{RecordControl, RecordEvent, RecordUpdate, Recording};
+        use crate::audio::{Control as AudioControl, Formats as AudioFormats};
+        use crate::modal::Setting;
+
+        let (mut app, _cmds) = browser_app(
+            vec![video_msg("v1", "clip.mp4", Some(1024), Some("video/mp4"))],
+            false,
+        );
+        app.set_audio_formats(AudioFormats::default().with(crate::audio::Format::OggOpus, true));
+        app.set_voice_recording_supported(true);
+        app.change_setting(Setting::RecordVoice, 0);
+        app.take_os_requests();
+
+        // 1. Opening a video while recording stops the recording cleanly (keeps draft).
+        app.perform(Action::RecordVoice);
+        let rec_id = match app.take_os_requests().as_slice() {
+            [OsRequest::StartRecording { id, .. }] => *id,
+            other => panic!("expected StartRecording, got {other:?}"),
+        };
+        app.on_recording(RecordUpdate {
+            id: rec_id,
+            event: RecordEvent::Started,
+        });
+        assert!(app.open_video(0));
+        assert!(app.video_open());
+        let reqs = app.take_os_requests();
+        assert!(reqs.contains(&OsRequest::RecordControl {
+            id: rec_id,
+            control: RecordControl::Stop,
+        }));
+        assert!(reqs.contains(&OsRequest::UnlockVideo));
+
+        // Deliver finished voice draft.
+        let mut ogg = b"OggS".to_vec();
+        ogg.resize(40, 0);
+        app.on_recording(RecordUpdate {
+            id: rec_id,
+            event: RecordEvent::Done(Recording::from_bytes(
+                ogg,
+                Duration::from_secs(2),
+                vec![100, 400],
+                false,
+                false,
+            )),
+        });
+        assert_eq!(app.attachments().len(), 1);
+
+        // 2. Previewing the waiting voice draft closes the open video overlay.
+        app.perform(Action::PlayVoiceNote);
+        assert!(!app.video_open());
+        let reqs = app.take_os_requests();
+        assert!(reqs.contains(&OsRequest::ReleaseVideo));
+        let preview_id = reqs
+            .iter()
+            .find_map(|r| match r {
+                OsRequest::PlayVoicePreview { id, .. } => Some(*id),
+                _ => None,
+            })
+            .expect("expected PlayVoicePreview");
+
+        // 3. Opening a video while a voice draft preview plays stops the preview.
+        assert!(app.open_video(0));
+        assert!(app.video_open());
+        let reqs = app.take_os_requests();
+        assert!(reqs.contains(&OsRequest::AudioControl {
+            id: preview_id,
+            control: AudioControl::Stop,
+        }));
+        assert!(reqs.contains(&OsRequest::UnlockVideo));
+
+        // 4. Starting a voice recording while a video overlay is open closes the video.
+        app.perform(Action::RecordVoice);
+        assert!(!app.video_open());
+        let reqs = app.take_os_requests();
+        assert!(reqs.contains(&OsRequest::ReleaseVideo));
+        let rec_id2 = reqs
+            .iter()
+            .find_map(|r| match r {
+                OsRequest::StartRecording { id, .. } => Some(*id),
+                _ => None,
+            })
+            .expect("expected StartRecording");
+        app.on_recording(RecordUpdate {
+            id: rec_id2,
+            event: RecordEvent::Started,
+        });
+
+        // 5. Playing a video from the gallery (`open_gallery_video` -> `start_video`)
+        //    also stops any running voice recording cleanly.
+        let gallery_file = video_msg("v2", "gal.mp4", Some(2048), Some("video/mp4"))
+            .file
+            .unwrap();
+        assert!(app.open_gallery_video("!beta".to_owned(), "$v2".to_owned(), gallery_file, true));
+        assert!(app.video_open());
+        let reqs = app.take_os_requests();
+        assert!(reqs.contains(&OsRequest::RecordControl {
+            id: rec_id2,
+            control: RecordControl::Stop,
+        }));
+        assert!(reqs.contains(&OsRequest::UnlockVideo));
     }
 }

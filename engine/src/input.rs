@@ -70,6 +70,9 @@ pub enum ShellCommand {
     /// from the message box. There it does what the phone keyboard's Enter does (the
     /// setting "Enter on phones"): a line break, or sends.
     Enter,
+    /// The phone key bar's opt-in voice record chip (`Rec` / `■`): shown only when
+    /// `"Record voice messages"` is on (or a recording is running); toggles recording.
+    RecordVoice,
 }
 
 /// Never prints what was pasted or typed: it may be a password or a recovery key.

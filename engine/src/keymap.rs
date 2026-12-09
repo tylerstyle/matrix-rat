@@ -1958,6 +1958,7 @@ pub struct Editor {
     /// `(message, is_error)` feedback shown inside the modal.
     pub feedback: Option<(String, bool)>,
     platform: Platform,
+    browser_voice: bool,
     rows: Vec<EditorRow>,
 }
 
@@ -1986,7 +1987,12 @@ impl Editor {
         Self::new_on(keymap, Platform::Terminal)
     }
 
+    #[cfg(test)]
     pub fn new_on(keymap: &Keymap, platform: Platform) -> Self {
+        Self::new_with_voice(keymap, platform, false)
+    }
+
+    pub fn new_with_voice(keymap: &Keymap, platform: Platform, browser_voice: bool) -> Self {
         let mut editor = Self {
             selected: 0,
             scroll: 0,
@@ -1994,6 +2000,7 @@ impl Editor {
             stage: EditorStage::Browse,
             feedback: None,
             platform,
+            browser_voice,
             rows: Vec::new(),
         };
         editor.rebuild_rows(keymap);
@@ -2006,7 +2013,10 @@ impl Editor {
         for ctx in Context::ALL {
             let mut included: BTreeSet<&'static str> = BTreeSet::new();
             for spec in ACTIONS {
-                if !spec.action.available_on(self.platform) {
+                if !spec
+                    .action
+                    .available_with_voice(self.platform, self.browser_voice)
+                {
                     continue;
                 }
                 let in_default = spec.default_context == ctx;

@@ -339,15 +339,20 @@ impl Recording {
 /// from the keymap table, each once.
 #[cfg(any(not(target_family = "wasm"), test))]
 pub fn unbound(keymap: &Keymap) -> Vec<&'static str> {
-    unbound_on(keymap, Platform::Terminal)
+    unbound_with_voice(keymap, Platform::Terminal, false)
 }
 
-/// Like [`unbound`], omitting actions hidden on `platform`.
-pub fn unbound_on(keymap: &Keymap, platform: Platform) -> Vec<&'static str> {
+/// Like [`unbound`], omitting actions hidden on `platform` and exposing browser voice
+/// actions only when `browser_voice` is enabled.
+pub fn unbound_with_voice(
+    keymap: &Keymap,
+    platform: Platform,
+    browser_voice: bool,
+) -> Vec<&'static str> {
     let preset = Keymap::preset_bindings(keymap.preset());
     let mut out: Vec<&'static str> = Vec::new();
     for spec in crate::keymap::ACTIONS {
-        if !spec.action.available_on(platform) {
+        if !spec.action.available_with_voice(platform, browser_voice) {
             continue;
         }
         let meant = preset.iter().any(|binding| binding.action == spec.action);

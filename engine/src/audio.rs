@@ -30,6 +30,7 @@ pub mod record;
 pub mod recorder;
 #[cfg(not(target_family = "wasm"))]
 mod temp;
+pub mod webm_opus;
 
 use std::ffi::OsString;
 use std::fmt;

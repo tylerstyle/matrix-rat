@@ -1112,6 +1112,7 @@ mod tests {
             Setting::Connection,
             Setting::KeyBackup,
             Setting::PhoneEnter,
+            Setting::RecordVoice,
         ] {
             let mut app = App::demo();
             app.set_platform(crate::platform::Platform::Browser);

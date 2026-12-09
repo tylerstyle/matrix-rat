@@ -78,11 +78,15 @@ pub(crate) const BROWSER_HIDDEN_SETTINGS: [Setting; 11] = [
 ];
 
 /// The settings rows only the browser offers (`docs/WEB-PHASE-3.md`, "Enter on phones",
-/// "Text size by pinching", `Connection`): absent from the terminal's settings menu,
-/// palette and help; a value of one in a native configuration file is read and ignored
-/// there.
-pub(crate) const BROWSER_ONLY_SETTINGS: [Setting; 3] =
-    [Setting::PhoneEnter, Setting::TextSize, Setting::Connection];
+/// "Text size by pinching", "Record voice messages", `Connection`): absent from the
+/// terminal's settings menu, palette and help; a value of one in a native configuration
+/// file is read and ignored there.
+pub(crate) const BROWSER_ONLY_SETTINGS: [Setting; 4] = [
+    Setting::PhoneEnter,
+    Setting::TextSize,
+    Setting::RecordVoice,
+    Setting::Connection,
+];
 
 /// The 1 action offered only on [`Platform::Browser`] (service worker update reload).
 pub(crate) const BROWSER_ONLY_ACTIONS: [Action; 1] = [Action::ApplyUpdate];
@@ -125,6 +129,19 @@ impl Action {
             Platform::Terminal => !BROWSER_ONLY_ACTIONS.contains(&self),
             Platform::Browser => !BROWSER_HIDDEN_ACTIONS.contains(&self),
         }
+    }
+
+    /// Like [`Self::available_on`], also exposing [`Action::RecordVoice`] and
+    /// [`Action::PlayVoiceNote`] on [`Platform::Browser`] when the opt-in
+    /// `"Record voice messages"` setting is on and supported by the browser.
+    pub fn available_with_voice(self, platform: Platform, browser_voice: bool) -> bool {
+        if browser_voice
+            && platform.is_browser()
+            && matches!(self, Action::RecordVoice | Action::PlayVoiceNote)
+        {
+            return true;
+        }
+        self.available_on(platform)
     }
 }
 
@@ -207,7 +224,7 @@ mod tests {
             assert!(!Action::Setting(*setting).available_on(Platform::Browser));
         }
 
-        assert_eq!(BROWSER_ONLY_SETTINGS.len(), 3);
+        assert_eq!(BROWSER_ONLY_SETTINGS.len(), 4);
         for (i, setting) in BROWSER_ONLY_SETTINGS.iter().enumerate() {
             assert!(
                 !BROWSER_ONLY_SETTINGS[..i].contains(setting),

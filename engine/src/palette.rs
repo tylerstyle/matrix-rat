@@ -449,6 +449,10 @@ pub struct PaletteContext {
     pub audio_player: String,
     /// What the settings show for the voice recorder.
     pub audio_recorder: String,
+    /// Browser-only `record_voice` switch (`Platform::Browser` only).
+    pub record_voice: bool,
+    /// Whether the browser supports `MediaRecorder` + `audio/webm;codecs=opus`.
+    pub record_voice_supported: bool,
     /// Why recording a voice message is not offered here, in a few words; `None`
     /// where it is.
     pub record_refused: Option<&'static str>,
@@ -607,8 +611,10 @@ impl Palette {
         collect_spaces(&ctx, &mut entries);
         collect_settings(&ctx, &mut entries);
         collect_themes(&ctx, &mut entries);
+        let browser_voice =
+            ctx.platform.is_browser() && ctx.record_voice && ctx.record_voice_supported;
         entries.retain(|entry| match entry.target {
-            Target::Action(action) => action.available_on(ctx.platform),
+            Target::Action(action) => action.available_with_voice(ctx.platform, browser_voice),
             Target::Room(_) | Target::Space(_) | Target::Theme(_) => true,
         });
 
@@ -2269,6 +2275,17 @@ fn collect_settings(ctx: &PaletteContext, out: &mut Vec<Entry>) {
             enabled: true,
         },
         SettingItem {
+            target: Target::Action(Action::Setting(Setting::RecordVoice)),
+            title: Setting::RecordVoice.label(),
+            hint: Some(if !ctx.record_voice_supported {
+                "not available".to_owned()
+            } else {
+                switch(ctx.record_voice)
+            }),
+            aliases: &["voice", "record", "microphone", "mic", "audio", "setting"],
+            enabled: true,
+        },
+        SettingItem {
             target: Target::Action(Action::Setting(Setting::RoomsBar)),
             title: Setting::RoomsBar.label(),
             hint: Some(switch(ctx.rooms_bar)),
@@ -2690,6 +2707,8 @@ mod tests {
             download_dir: "~/Downloads".to_owned(),
             audio_player: "auto: mpv".to_owned(),
             audio_recorder: "auto: pw-record + opusenc".to_owned(),
+            record_voice: false,
+            record_voice_supported: false,
             record_refused: None,
             summary_command: "not set".to_owned(),
             no_summary: Some("set summary_command first"),

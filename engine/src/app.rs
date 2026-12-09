@@ -209,6 +209,14 @@ pub enum OsRequest {
         mime: &'static str,
         voice: bool,
     },
+    /// The browser's: play an unsent recorded voice-message preview `bytes` (`audio/ogg`)
+    /// as sound `id` WITHOUT setting Media Session / lock-screen metadata. The terminal
+    /// never gets it.
+    PlayVoicePreview {
+        id: u64,
+        bytes: Vec<u8>,
+        mime: &'static str,
+    },
     /// The browser's: pause or go on, move, or stop sound `id`. The terminal never gets
     /// it.
     AudioControl {
@@ -239,6 +247,19 @@ pub enum OsRequest {
     /// The browser's: stop playback, clear `<video>` `src`, and revoke its `blob:` URL.
     /// The terminal never gets it.
     CloseVideo,
+    /// The browser's: ask for the microphone (only on user action, when the opt-in
+    /// setting is on) and record WebM/Opus as recording `id` within `limits`. Answers go
+    /// through [`App::on_recording`]. The terminal never gets it.
+    StartRecording {
+        id: u64,
+        limits: crate::audio::record::Limits,
+    },
+    /// The browser's: stop (keep) or cancel (discard) recording `id` and release the
+    /// microphone track. The terminal never gets it.
+    RecordControl {
+        id: u64,
+        control: crate::audio::record::RecordControl,
+    },
 }
 
 /// What the browser's status line says about a new build from the service worker.
@@ -333,6 +354,14 @@ impl std::fmt::Debug for OsRequest {
                     .field("voice", voice)
                     .finish();
             }
+            Self::PlayVoicePreview { id, bytes, mime } => {
+                return f
+                    .debug_struct("PlayVoicePreview")
+                    .field("id", id)
+                    .field("bytes_len", &bytes.len())
+                    .field("mime", mime)
+                    .finish();
+            }
             Self::AudioControl { id, control } => {
                 return f
                     .debug_struct("AudioControl")
@@ -352,6 +381,19 @@ impl std::fmt::Debug for OsRequest {
             }
             Self::DownloadVideo { .. } => "DownloadVideo",
             Self::CloseVideo => "CloseVideo",
+            Self::StartRecording { id, .. } => {
+                return f
+                    .debug_struct("StartRecording")
+                    .field("id", id)
+                    .finish_non_exhaustive();
+            }
+            Self::RecordControl { id, control } => {
+                return f
+                    .debug_struct("RecordControl")
+                    .field("id", id)
+                    .field("control", control)
+                    .finish();
+            }
         })
     }
 }
@@ -614,6 +656,8 @@ pub struct App {
     pub(crate) phone_enter: crate::config::PhoneEnter,
     /// Font size in pixels in the browser (10 to 24; the terminal never reads it).
     pub(crate) text_size: u8,
+    /// Opt-in browser switch `"Record voice messages"` (off by default; terminal ignores).
+    pub(crate) record_voice: bool,
     /// Which opening of the doctor the measurements asked for belong to (each opening
     /// counts up; an answer for another is dropped).
     pub(crate) doctor_generation: u64,
@@ -946,6 +990,7 @@ impl App {
         app.text_size = config
             .text_size
             .clamp(crate::config::TEXT_SIZE_MIN, crate::config::TEXT_SIZE_MAX);
+        app.record_voice = config.record_voice;
         app.notify_mode = config.notifications;
         app.notify_auto = app.probes.notify_auto();
         if config.notifications != crate::notify::NotifyMode::Off {
@@ -1066,6 +1111,7 @@ impl App {
             link_previews: crate::config::LinkPreviews::Off,
             phone_enter: crate::config::PhoneEnter::Newline,
             text_size: crate::config::TEXT_SIZE_DEFAULT,
+            record_voice: false,
             doctor_generation: 0,
             previews: crate::previews::PreviewStore::default(),
             spaces: Vec::new(),
@@ -1364,8 +1410,9 @@ impl App {
 
     /// What the desktop is to do, for the event loop.
     pub fn take_os_requests(&mut self) -> Vec<OsRequest> {
-        // What was asked of the browser's sound through its channel, in order.
+        // What was asked of the browser's sound and recorder through their channels, in order.
         self.drain_audio_controls();
+        self.drain_record_controls();
         let mut requests = std::mem::take(&mut self.os_requests);
         requests.extend(self.images.take_os_requests());
         requests
@@ -1956,12 +2003,15 @@ impl App {
                 | OsRequest::UnlockAudio { .. }
                 | OsRequest::ReleaseAudio
                 | OsRequest::PlayAudio { .. }
+                | OsRequest::PlayVoicePreview { .. }
                 | OsRequest::AudioControl { .. }
                 | OsRequest::UnlockVideo
                 | OsRequest::ReleaseVideo
                 | OsRequest::PlayVideo { .. }
                 | OsRequest::DownloadVideo { .. }
-                | OsRequest::CloseVideo => None,
+                | OsRequest::CloseVideo
+                | OsRequest::StartRecording { .. }
+                | OsRequest::RecordControl { .. } => None,
             })
             .collect()
     }
@@ -2296,6 +2346,15 @@ impl App {
                 1 => "1 user".to_owned(),
                 n => format!("{n} users"),
             },
+            Setting::RecordVoice => {
+                if !self.browser_voice_supported() {
+                    "not available".to_owned()
+                } else if self.record_voice {
+                    "on".to_owned()
+                } else {
+                    "off".to_owned()
+                }
+            }
             Setting::Logout => self.user_id.clone().unwrap_or_default(),
         }
     }
@@ -2459,6 +2518,26 @@ impl App {
                         NotifyMode::Off
                     };
                     self.save_setting("notifications", self.notify_mode.name());
+                }
+            }
+            Setting::RecordVoice => {
+                if !self.browser_voice_supported() {
+                    self.record_voice = false;
+                    self.show_toast(
+                        "This browser cannot record voice messages (needs MediaRecorder with WebM/Opus)",
+                    );
+                    return;
+                }
+                self.record_voice = !self.record_voice;
+                self.save_setting("record_voice", self.record_voice);
+                if self.record_voice {
+                    self.show_toast(
+                        "Voice message recording enabled; the microphone is asked when you first record",
+                    );
+                } else {
+                    self.cancel_recording();
+                    self.stop_draft_audio();
+                    self.show_toast("Record voice messages: off");
                 }
             }
             Setting::DownloadDir
@@ -4233,7 +4312,7 @@ impl App {
     }
 
     pub(crate) fn perform(&mut self, action: Action) {
-        if !action.available_on(self.platform) {
+        if !action.available_with_voice(self.platform, self.browser_voice_enabled()) {
             return;
         }
         self.dirty = true;
@@ -5068,6 +5147,7 @@ impl App {
                             | Setting::Notifications
                             | Setting::Keywords
                             | Setting::KeepNotes
+                            | Setting::RecordVoice
                             | Setting::Keys
                             | Setting::Connection
                             | Setting::Encryption
@@ -5950,8 +6030,13 @@ impl App {
                 self.dirty = true;
             }
             InputEvent::FocusLost => {
-                // Nobody watches the microphone from another window.
-                self.stop_recording();
+                // Terminal: nobody watches the microphone from another window.
+                // Browser: a plain `blur` fires while the microphone permission prompt
+                // takes focus (dropping the first take); the web shell stops recordings
+                // on `visibilitychange` -> hidden instead.
+                if !self.platform.is_browser() {
+                    self.stop_recording();
+                }
                 self.window_focused = false;
                 self.found.focus_reports = true;
                 if self.composer.set_selection(None) {
@@ -6127,7 +6212,7 @@ impl App {
                 || Action::Quit.available_on(self.platform);
         }
         if let Some(action) = self.keymap.lookup(context, key) {
-            return action.available_on(self.platform);
+            return action.available_with_voice(self.platform, self.browser_voice_enabled());
         }
         match self.focus {
             Pane::Composer if Self::is_composer_chord(code, mods) => return true,
@@ -13205,14 +13290,16 @@ mod tests {
         let voice_id = app.audio.next_id;
         app.on_recording(crate::audio::record::RecordUpdate {
             id: voice_id,
-            event: crate::audio::record::RecordEvent::Done(crate::audio::record::Recording {
-                file: temp_voice,
-                duration: Duration::from_secs(7),
-                waveform: vec![123, 456, 789],
-                size: 4,
-                silent: false,
-                full: false,
-            }),
+            event: crate::audio::record::RecordEvent::Done(
+                crate::audio::record::Recording::from_file(
+                    temp_voice,
+                    Duration::from_secs(7),
+                    vec![123, 456, 789],
+                    4,
+                    false,
+                    false,
+                ),
+            ),
         });
         assert_eq!(app.attachments().len(), 1);
         app.perform(Action::PlayVoiceNote);

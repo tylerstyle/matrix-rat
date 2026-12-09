@@ -112,6 +112,8 @@ impl App {
             download_dir: crate::files::display(&self.download_dir()),
             audio_player: self.audio.setting_text(),
             audio_recorder: self.audio.recorder_setting_text(),
+            record_voice: self.record_voice,
+            record_voice_supported: self.browser_voice_supported(),
             record_refused: self.recording_refused().map(|why| why.short()),
             summary_command: self.summary_setting_text(),
             no_summary: self.summary_command().err().map(|why| why.short()),
@@ -346,13 +348,16 @@ impl App {
             | Setting::LinkPreviews
             | Setting::PhoneEnter
             | Setting::KeepNotes
+            | Setting::RecordVoice
             | Setting::Notifications => {
                 self.change_setting(setting, 0);
-                self.show_toast(format!(
-                    "{}: {}",
-                    setting.label(),
-                    self.setting_value(setting)
-                ));
+                if setting != Setting::RecordVoice {
+                    self.show_toast(format!(
+                        "{}: {}",
+                        setting.label(),
+                        self.setting_value(setting)
+                    ));
+                }
             }
             Setting::DownloadDir
             | Setting::AudioPlayer

@@ -649,7 +649,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
                            ctx: Context,
                            action: A,
                            text: &'static str| {
-            if !action.available_on(app.platform) {
+            if !action.available_with_voice(app.platform, app.browser_voice_enabled()) {
                 return;
             }
             if let Some(k) = hint_key(ctx, action) {

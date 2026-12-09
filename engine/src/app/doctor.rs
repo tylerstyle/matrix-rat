@@ -54,7 +54,11 @@ impl App {
             own_theme: Theme::builtin(&self.wanted_theme).is_none(),
             key_preset: self.keymap.preset_summary(),
             key_problems: self.found.key_problems,
-            unbound: crate::doctor::unbound_on(&self.keymap, self.platform),
+            unbound: crate::doctor::unbound_with_voice(
+                &self.keymap,
+                self.platform,
+                self.browser_voice_enabled(),
+            ),
             ignored_settings: self.found.ignored_settings.clone(),
             config_broken: self.found.config_broken,
             audio: self.audio_found(),
