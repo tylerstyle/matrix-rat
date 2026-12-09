@@ -35,10 +35,10 @@ impl App {
     }
 
     /// Whether saving acts on what the picture viewer shows (a picture, or the
-    /// gallery's video): with no message selected and no chat open too, as from the
-    /// gallery, which needs neither.
+    /// gallery's video) or on the video that plays over the chat: with no message
+    /// selected and no chat open too, as from the gallery, which needs neither.
     pub(crate) fn viewer_saves(&self) -> bool {
-        self.images.viewer_open() && self.can_save()
+        (self.images.viewer_open() || self.video_open()) && self.can_save()
     }
 
     pub(crate) fn download_dir(&self) -> PathBuf {

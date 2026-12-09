@@ -7,10 +7,6 @@ use super::*;
 #[cfg(not(target_family = "wasm"))]
 use crate::images::{EncodeDone, Graphics, ImageStore};
 
-/// What Play on a video of the gallery does in the browser for now: the player over the
-/// chat plays only the open room's loaded messages.
-const VIDEO_LATER: &str = "Playing videos comes in a later version; use Download original";
-
 impl App {
     /// Sets up pictures for the real terminal. The receiver delivers viewer pictures
     /// that were prepared on another thread; pass them to [`App::on_image_encoded`].
@@ -90,24 +86,13 @@ impl App {
         self.cancel_pending_jump();
         self.composer.set_selection(None);
         self.help_open = false;
-        self.close_video();
+        self.drop_video();
         // Not one of the gallery's: ← and → do not step, and Esc does not go back to it.
         self.gallery_behind = None;
         self.images.open_viewer(&info);
         // The request goes out with the next frame.
         self.dirty = true;
         true
-    }
-
-    /// Plays a video file of the gallery: the desktop's player gets it, saved first as
-    /// `o` does; the browser does not play these yet. A question before a large download
-    /// names `again` as the key to press again.
-    pub(super) fn play_video(&mut self, file: crate::model::Attachment, again: &str) {
-        if self.platform.is_browser() {
-            self.show_toast(VIDEO_LATER);
-            return;
-        }
-        self.save_file_for(file, true, again);
     }
 
     /// A click on a picture or playable media selects its message and opens/plays it.

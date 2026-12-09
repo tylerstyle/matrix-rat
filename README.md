@@ -313,8 +313,10 @@ in, `Enter` opens one.
 pictures, videos and files, newest first, as far back as the room goes: the list grows
 while it looks further back and stops after a stretch, for `Enter` on its last row to go
 on. `Enter` opens an entry: a picture or a video's still picture in the viewer, where
-`←` `→` (or a click on its sides) step through the pictures and videos; a file opens,
-`s` saves it. Voice messages and stickers are left out.
+`←` `→` (or a click on its sides) step through the pictures and videos and `Enter` (or
+**Play**) plays a video: in the desktop's player, or in the browser in its own player,
+which `Esc` closes back to the gallery. A file opens, `s` saves it. Voice messages and
+stickers are left out.
 
 Commands for rooms and people do what the menus and popups do, and ask the same questions
 before anything changes:
