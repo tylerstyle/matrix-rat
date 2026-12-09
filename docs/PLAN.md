@@ -10,9 +10,9 @@ what comes next. It is kept current. Two things that used to live here have thei
 - the log of every review: [`docs/REVIEW-LOG.md`](REVIEW-LOG.md), with the reviews in
   [`docs/reviews/`](reviews/).
 
-Last brought up to date: 2026-12-08, with 1.4.3 released (three fixes from use, built on 1.4.2) and
-1.5 planned; releases up to 1.4.3. The
-plans of 0.8 and 0.9 moved to [`docs/history/`](history/) on 2026-11-20, the road to 1.0 on
+Last brought up to date: 2026-12-09, with 1.4.3 released (three fixes from use, built on 1.4.2) and
+1.5 merged on main, its release check under way; releases up to 1.4.3. The plans of 0.8 and
+0.9 moved to [`docs/history/`](history/) on 2026-11-20, the road to 1.0 on
 2026-11-21, the plan of 1.1.0 on 2026-11-28, the plan of 1.2.0 on 2026-11-30, the plan of
 1.3.0 on 2026-12-02, the plan of 1.4.0 on 2026-12-04.
 
@@ -201,6 +201,7 @@ Rust 1.99 or newer.
 | 2026-12-08 | "Join a room" and "Browse public rooms" become one entry (the user, terminal): an address (a room's or a person's) goes there; words search this server's public rooms, and matrix.org's when it has none for them. In 1.4.3. |
 | 2026-12-08 | The three fixes ship as 1.4.3, built on 1.4.2 (not with main's 1.5 work), straight to a release once they are in; the iPad is checked in the release, anything after goes into the next round. "via Signal" only in the room header, no mark in the room list. Answers for 1.5: see §6.1. |
 | 2026-12-08 | Answers of the evening (the user, terminal): photos and videos go as attached, location included (no stripping; the HEVC conversion keeps the phone's metadata too). Videos in the browser: 100 MB on phones, 250 MB on desktop; browser downloads rise to 250 MB on desktop to match (phones 100 MB), so a video's card never offers a download that cannot work. The gallery is called "Media and files" (room info, the room's menu, the palette). The build machine's own SSD takes all builds, phone tests and the CI runner's storage. |
+| 2026-12-09 | Sending a file from the browser on a touch screen (phones, tablets) is limited to 64 MB in 1.5; computers stay at 100 MB. Why: a 50 MB video made iOS reload the page (the encrypted IndexedDB media store encoded a pending upload at ~21x its size); after the fix a send still takes ~5x in the page, and a 100 MB one peaks near what crashed. A streaming upload in 1.6 (the file stays in the browser, encrypted in slices) lifts it. |
 
 ## 6. What comes next
 
@@ -212,7 +213,7 @@ it would ship: the user, 2026-11-20); the plans of 1.1.0, 1.2.0, 1.3.0 and 1.4.0
 [`history/1.1-plan.md`](history/1.1-plan.md), [`history/1.2-plan.md`](history/1.2-plan.md),
 [`history/1.3-plan.md`](history/1.3-plan.md) and [`history/1.4-plan.md`](history/1.4-plan.md).
 
-### 6.1 1.5 (planned)
+### 6.1 1.5 (merged on main, release check under way)
 
 Decided by the user on 2026-12-04 in the matrix-rat room, after 1.4.2. The plan of 1.4.0 is kept
 in [`history/1.4-plan.md`](history/1.4-plan.md).
@@ -310,12 +311,18 @@ in [`history/1.4-plan.md`](history/1.4-plan.md).
   rewrites to Ogg/Opus without re-encoding, the voice format every Matrix client plays (Element
   X on iOS refuses others). With the setting off there is no record key and the page never asks
   for the microphone; with it on, an iPhone's home-screen app asks again after each launch, at
-  the first recording (WebKit bug 215884).
+  the first recording (WebKit bug 215884). The browser keeps recording while another window has
+  focus and stops when the page is hidden (a tab switch, a locked phone, a covered window in
+  Chrome on Windows and macOS).
 - **Playing videos in the browser:** one `<video>` over the chat, unlocked in the tap as voice
   is; a size cap on phones first (an encrypted video is decrypted whole in memory); a clear
   message and "Download original" for a codec the browser cannot play.
 - **Not in 1.5:** notifications while the web app is closed (push) and calls move to 1.6 (the
   user, 2026-12-04). The matrix-sdk upgrade comes as a point release of its own once 0.21 is out.
+- **For 1.6, from the 1.5 release check:** a streaming upload in the browser (encrypt a picked file in
+  slices and upload it from the browser's own `File`, never whole in the page) to lift the 64 MB limit
+  on touch screens; converting HEVC to H.264 in the browser too (WebCodecs), since Safari hands the page
+  an iPhone's original HEVC video.
 
 Calls, for 1.6 (researched 2026-12-04): Tuwunel 2.1 issues LiveKit tokens itself (MSC4195) but
 still needs a LiveKit server and TURN, which the user's server leaves out on purpose today
