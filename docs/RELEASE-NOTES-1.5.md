@@ -162,10 +162,16 @@ message you have read no longer notifies a second time.
 
 - **Browser downloads up to 250 MB on a computer.** **Download original** and `s` take up
   to 250 MB on a computer, as much as a video plays, and 100 MB on a touch screen as
-  before; sending a file and archiving a room stay at 100 MB. A download is now checked
+  before; archiving a room stays at 100 MB. A download is now checked
   while it comes, so a file that states no size stops as soon as it passes the limit, and
   an encrypted file is decrypted in slices, between which the page goes on (closing a
   video stops its download half-way).
+- **Sending from the browser: 64 MB per file on a phone or tablet**, 100 MB on a computer
+  as before (the terminal app's limit is the server's). A larger file is refused before it
+  is read, with its size and what to do ("holiday.mp4 is 80 MB, too large to send from a
+  phone or tablet (limit 64 MB). Send it from a computer instead."); when the server takes
+  less, its limit is the one named. Why: even after the fix below, the page holds about
+  five times a file while it sends it, and a phone's browser allows a page only so much.
 - **Room pictures stay while the message menu is open** (the browser; seen on the iPad). A
   long press or a right click on a message took every picture away (rooms', people's and
   the chat's, leaving the letter tiles) until the menu closed. The menu dims nothing and
@@ -227,8 +233,18 @@ message you have read no longer notifies a second time.
   could end after it and put back "incomplete", and the app asked for the key it had just
   been given. Recovery now counts as set up once every cross-signing key is here and the key
   backup is in use, as the library itself defines it. Found by the server tests.
-- **Sending a video in the browser on an iPhone could make iOS reload the page.** TODO (fix
-  in progress; numbers to come).
+- **Sending a video in the browser could make an iPhone reload the page** (a 50 MB video
+  from the home-screen app; 37 MB went through). The library's encrypted browser store wrote
+  a file waiting to be sent at about 21 times its size in the page's memory, which a page
+  never gives back. Now a file over 1 MiB waiting to be sent is held once, as it is, and
+  never written to the browser's storage; what is stored there stays encrypted. Sending a
+  50 MB video took about 1.26 GB of the browser's memory at its peak and takes about
+  0.72 GB now (measured in headless Chromium), and the upload starts about a second after
+  `Enter`. Two things follow: a file that was still waiting when the page reloaded cannot be
+  sent any more; its message says so ("the file was lost when the page reloaded. Discard
+  this message, then attach the file again") and offers no retry. And full-size pictures
+  over 1 MiB are no longer kept in the browser's storage, so they are downloaded again after
+  a reload. A file 1.4.3 left waiting there is removed unread at the start.
 
 ## Good to know (the browser)
 
