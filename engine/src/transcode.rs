@@ -11,8 +11,9 @@
 //! converted file goes to the profile's data folder, on disk (a phone's video can be
 //! large, and the runtime folder may live in memory), and ffmpeg is stopped once it has
 //! written more than can be sent: then the original goes as it is. The browser converts
-//! nothing: Safari hands a page H.264 already, and an HEVC file from the Files app goes
-//! as it is (as an MP4, [`crate::movie::quicktime_to_mp4`]).
+//! nothing, as it has no ffmpeg: an HEVC video goes from there as it is. An iPhone's
+//! Safari hands the page the original HEVC .mov, which goes as an MP4 where only its
+//! brand says otherwise ([`crate::movie::quicktime_to_mp4`]).
 //!
 //! An HDR video (an iPhone's "HDR video" is HLG) is tone-mapped to SDR where ffmpeg
 //! has the `zscale` and `tonemap` filters: made 8-bit SDR without that, its colours
