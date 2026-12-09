@@ -126,13 +126,16 @@ pub mod engine {
     };
     // Opt-in browser voice recording (MediaRecorder WebM/Opus -> Ogg/Opus remux).
     pub use crate::audio::record::{
-        BROWSER_LONGEST, BROWSER_MAX_BYTES, BROWSER_WARN_BEFORE, Failure as RecordFailure,
-        LimitStatus as RecordLimitStatus, Limits as RecordLimits, QUIET as RECORD_QUIET,
-        RecordControl, RecordEvent, RecordUpdate, Recording, WAVE_VALUES,
+        BROWSER_LONGEST, BROWSER_MAX_BYTES, BROWSER_STOP_FALLBACK_MS, BROWSER_WARN_BEFORE,
+        Failure as RecordFailure, LimitStatus as RecordLimitStatus, Limits as RecordLimits,
+        QUIET as RECORD_QUIET, RecordControl, RecordEvent, RecordUpdate, Recording, WAVE_VALUES,
         build_waveform as build_voice_waveform, is_ogg_opus, limit_status as record_limit_status,
         scaled as scale_voice_level,
     };
-    pub use crate::audio::webm_opus::{RemuxError, Remuxed, remux_bounded as remux_webm_opus};
+    pub use crate::audio::webm_opus::{
+        RemuxError, Remuxed, remux_bounded as remux_webm_opus,
+        remux_salvage_bounded as remux_webm_opus_salvage,
+    };
     pub use crate::composer::floor_grapheme;
     pub use crate::config::Config;
     pub use crate::doctor::StorageEstimate;

@@ -4,8 +4,9 @@
 use std::time::Duration;
 
 use matrix_rat_engine::engine::{
-    BROWSER_WARN_BEFORE, RecordFailure, RecordLimitStatus, RecordLimits, Recording, RemuxError,
-    build_voice_waveform, is_ogg_opus, record_limit_status, remux_webm_opus, scale_voice_level,
+    BROWSER_STOP_FALLBACK_MS, BROWSER_WARN_BEFORE, RecordControl, RecordFailure, RecordLimitStatus,
+    RecordLimits, Recording, RemuxError, build_voice_waveform, is_ogg_opus, record_limit_status,
+    remux_webm_opus, remux_webm_opus_salvage, scale_voice_level,
 };
 
 /// Container/codec requested from `MediaRecorder` (supported by Chromium, Firefox, and
@@ -32,7 +33,7 @@ pub const SAMPLE_STEP_MS: u64 = 80;
 pub const REPORT_STEP_MS: f64 = 250.0;
 
 /// Failsafe timeout after calling `MediaRecorder.stop()` in case `onstop` never fires.
-pub const STOP_FALLBACK_MS: u64 = 2_000;
+pub const STOP_FALLBACK_MS: u64 = BROWSER_STOP_FALLBACK_MS;
 
 /// Hard cap on stored waveform peak windows (~20 min at 12.5 Hz).
 const MAX_WINDOWS: usize = 15_000;
@@ -89,6 +90,17 @@ impl BrowserMeter {
         }
     }
 
+    /// Samples one `AnalyserNode` time-domain buffer only when the `AudioContext` is
+    /// actually `Running`. Suspended or interrupted contexts (e.g. Safari/iOS WebKit)
+    /// return flat `128` silence; skipping `read` avoids both wasted copies and false
+    /// `"Only silence was recorded"` warnings.
+    pub fn sample_if_running<'a>(&mut self, ctx_running: bool, read: impl FnOnce() -> &'a [u8]) {
+        if ctx_running {
+            let peak = peak_from_time_domain(read());
+            self.push_peak(peak);
+        }
+    }
+
     /// Loudest moment since the last call, scaled to `0..=MAX_AMPLITUDE`.
     pub fn take_level(&mut self) -> u16 {
         let level = scale_voice_level(self.current, i16::MAX as u16);
@@ -110,12 +122,64 @@ pub fn check_elapsed(elapsed: Duration, limits: RecordLimits) -> RecordLimitStat
     record_limit_status(elapsed, limits.longest, BROWSER_WARN_BEFORE)
 }
 
+/// Snapshot of the currently active browser recording slot for [`classify_control`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ActiveTakeState {
+    pub id: u64,
+    pub stopping: bool,
+    pub has_recorder: bool,
+}
+
+/// Pure routing decision for a [`RecordControl`] arriving from the engine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ControlDecision {
+    /// Already stopping or finalizing (`arrayBuffer` / remux in flight): send no reply
+    /// so a spontaneous `onstop` followed by `Stop` cannot discard a finished take.
+    Ignore,
+    /// Cancel and drop the active take synchronously (the engine already cleared it).
+    CancelActive,
+    /// Tell `MediaRecorder` to stop and arm the failsafe timer.
+    StopActive,
+    /// Drop a pending `getUserMedia` take (no recorder yet) and reply `Cancelled`.
+    CancelPendingAndReply,
+    /// Unknown `id` (neither active nor finalizing, e.g. dropped on `pagehide` before
+    /// bfcache restore): reply `Cancelled` so the engine cannot stick in `Saving`.
+    ReplyCancelled,
+}
+
+/// Decides how [`crate::voice_dom::VoiceRecorder`] handles `control` for `id`.
+pub fn classify_control(
+    control: RecordControl,
+    active: Option<ActiveTakeState>,
+    finishing_id: Option<u64>,
+    id: u64,
+) -> ControlDecision {
+    match control {
+        RecordControl::Cancel => match active {
+            Some(take) if take.id == id => ControlDecision::CancelActive,
+            Some(_) | None if finishing_id == Some(id) => ControlDecision::Ignore,
+            Some(_) | None => ControlDecision::ReplyCancelled,
+        },
+        RecordControl::Stop => match active {
+            Some(take) if take.id == id && take.stopping => ControlDecision::Ignore,
+            Some(take) if take.id == id && take.has_recorder => ControlDecision::StopActive,
+            Some(take) if take.id == id => ControlDecision::CancelPendingAndReply,
+            Some(_) | None if finishing_id == Some(id) => ControlDecision::Ignore,
+            Some(_) | None => ControlDecision::ReplyCancelled,
+        },
+    }
+}
+
 /// Validates and remuxes captured WebM/Opus bytes into a finished in-memory [`Recording`].
+/// When `salvage` is `true` (used only by the stop-failsafe path when `onstop` did not
+/// complete cleanly), trailing EOF truncation inside a `SimpleBlock` or `BlockGroup` stops
+/// at the last complete block instead of discarding the whole take.
 pub fn finish_recording(
     raw: &[u8],
     limits: RecordLimits,
     meter: &BrowserMeter,
     full: bool,
+    salvage: bool,
 ) -> Result<Recording, RecordFailure> {
     if raw.is_empty() {
         return Err(RecordFailure::TooShort);
@@ -123,7 +187,12 @@ pub fn finish_recording(
     if raw.len() > limits.bytes {
         return Err(RecordFailure::TooLarge);
     }
-    let remuxed = remux_webm_opus(raw, limits.bytes).map_err(map_remux_error)?;
+    let remuxed = if salvage {
+        remux_webm_opus_salvage(raw, limits.bytes)
+    } else {
+        remux_webm_opus(raw, limits.bytes)
+    }
+    .map_err(map_remux_error)?;
     if !is_ogg_opus(&remuxed.ogg) {
         return Err(RecordFailure::NotOpus);
     }
@@ -228,28 +297,116 @@ mod tests {
     }
 
     #[test]
+    fn sample_if_running_skips_suspended_context_and_avoids_false_silence() {
+        let mut meter = BrowserMeter::default();
+        // While suspended/interrupted (Safari/iOS WebKit), closure is not even invoked
+        // and the meter stays unobserved (silent == false).
+        meter.sample_if_running(false, || panic!("must not read while suspended"));
+        assert_eq!(meter.finish(), (Vec::new(), false));
+
+        // Once running, genuine flat silence (128) IS recorded and flagged silent.
+        let mut running_silent = BrowserMeter::default();
+        let flat = [128u8; 16];
+        running_silent.sample_if_running(true, || &flat);
+        assert_eq!(running_silent.finish(), (vec![0], true));
+
+        // Suspended first, then resumed with audible input -> non-empty waveform, not silent.
+        let loud = [128u8, 220, 40, 128];
+        meter.sample_if_running(false, || &flat);
+        meter.sample_if_running(true, || &loud);
+        let (bars, silent) = meter.finish();
+        assert!(!silent);
+        assert_eq!(bars, vec![1024]);
+    }
+
+    #[test]
+    fn classify_control_ignores_controls_for_finishing_take_and_replies_to_unknown_ids() {
+        let running = Some(ActiveTakeState {
+            id: 7,
+            stopping: false,
+            has_recorder: true,
+        });
+        let stopping = Some(ActiveTakeState {
+            id: 7,
+            stopping: true,
+            has_recorder: true,
+        });
+        let pending = Some(ActiveTakeState {
+            id: 7,
+            stopping: false,
+            has_recorder: false,
+        });
+
+        // Active take transitions.
+        assert_eq!(
+            classify_control(RecordControl::Stop, running, None, 7),
+            ControlDecision::StopActive
+        );
+        assert_eq!(
+            classify_control(RecordControl::Stop, stopping, None, 7),
+            ControlDecision::Ignore
+        );
+        assert_eq!(
+            classify_control(RecordControl::Stop, pending, None, 7),
+            ControlDecision::CancelPendingAndReply
+        );
+        assert_eq!(
+            classify_control(RecordControl::Cancel, running, None, 7),
+            ControlDecision::CancelActive
+        );
+
+        // N1: spontaneous onstop removed `active` while finalize_take awaits arrayBuffer();
+        // Stop or Cancel for that finalizing id MUST NOT reply Cancelled.
+        assert_eq!(
+            classify_control(RecordControl::Stop, None, Some(7), 7),
+            ControlDecision::Ignore
+        );
+        assert_eq!(
+            classify_control(RecordControl::Cancel, None, Some(7), 7),
+            ControlDecision::Ignore
+        );
+        // A different id (e.g. stale bfcache take) still gets Cancelled.
+        assert_eq!(
+            classify_control(RecordControl::Stop, None, Some(7), 6),
+            ControlDecision::ReplyCancelled
+        );
+        assert_eq!(
+            classify_control(RecordControl::Cancel, None, Some(7), 6),
+            ControlDecision::ReplyCancelled
+        );
+        // No active and no finishing take -> ReplyCancelled (Finding 2).
+        assert_eq!(
+            classify_control(RecordControl::Stop, None, None, 7),
+            ControlDecision::ReplyCancelled
+        );
+        assert_eq!(
+            classify_control(RecordControl::Cancel, None, None, 7),
+            ControlDecision::ReplyCancelled
+        );
+        // Stale id while a newer recording is active -> ReplyCancelled (ignored by engine).
+        assert_eq!(
+            classify_control(RecordControl::Stop, running, None, 6),
+            ControlDecision::ReplyCancelled
+        );
+    }
+
+    #[test]
     fn finish_recording_rejects_empty_oversized_short_and_corrupt() {
         let limits = RecordLimits::browser();
         let meter = BrowserMeter::default();
         assert_eq!(
-            finish_recording(&[], limits, &meter, false).unwrap_err(),
+            finish_recording(&[], limits, &meter, false, false).unwrap_err(),
             RecordFailure::TooShort
         );
         assert_eq!(
-            finish_recording(b"not webm", limits, &meter, false).unwrap_err(),
+            finish_recording(b"not webm", limits, &meter, false, false).unwrap_err(),
             RecordFailure::Encoder
         );
         let tiny_limit = RecordLimits { bytes: 4, ..limits };
         assert_eq!(
-            finish_recording(b"12345", tiny_limit, &meter, false).unwrap_err(),
+            finish_recording(b"12345", tiny_limit, &meter, false, false).unwrap_err(),
             RecordFailure::TooLarge
         );
-        // When AudioContext stays suspended (zero observed samples), finish() must NOT
-        // claim "Only silence was recorded".
-        let (bars, silent) = meter.finish();
-        assert!(bars.is_empty() && !silent);
-        // Concatenated timeslice chunks (used by both onstop and the 2 s stop failsafe)
-        // remux cleanly when split mid-stream across chunk boundaries.
         let mut webm = Vec::new();
         for b in CHROMIUM_WEBM_300MS_HEX
             .bytes()
@@ -260,15 +417,33 @@ mod tests {
         {
             webm.push(u8::from_str_radix(std::str::from_utf8(b).unwrap(), 16).unwrap());
         }
-        let (c1, c2) = webm.split_at(140);
-        let joined = [c1, c2].concat();
         let short_ok = RecordLimits {
             shortest: Duration::from_millis(200),
             ..limits
         };
-        let salvaged = finish_recording(&joined, short_ok, &meter, false).expect("salvaged chunks");
-        assert_eq!(salvaged.duration, Duration::from_millis(300));
+        // N3 + 7(c): cut strictly mid-SimpleBlock inside cluster 3 (bytes 232..261 hold
+        // cluster 3 and its 5th 60 ms packet). Normal mode rejects truncation; failsafe
+        // salvage keeps the 4 complete 60 ms packets (240 ms exact).
+        let mid_block = &webm[..webm.len() - 5];
+        assert_eq!(
+            finish_recording(mid_block, short_ok, &meter, false, false).unwrap_err(),
+            RecordFailure::Encoder
+        );
+        let salvaged =
+            finish_recording(mid_block, short_ok, &meter, false, true).expect("salvaged mid-block");
+        assert_eq!(salvaged.duration, Duration::from_millis(240));
         assert!(!salvaged.silent);
+
+        // Salvage still rejects truncation inside the EBML/Tracks header.
+        assert_eq!(
+            finish_recording(&webm[..40], short_ok, &meter, false, true).unwrap_err(),
+            RecordFailure::Encoder
+        );
+        // Salvage still enforces shortest duration once truncated below `shortest`.
+        assert_eq!(
+            finish_recording(&webm[..195], short_ok, &meter, false, true).unwrap_err(),
+            RecordFailure::TooShort
+        );
     }
 
     const CHROMIUM_WEBM_300MS_HEX: &str = "\

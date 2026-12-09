@@ -17,8 +17,8 @@ use super::attach::Scope;
 use super::{App, OsRequest};
 use crate::action::{Action, Pane};
 use crate::audio::record::{
-    BROWSER_WARN_BEFORE, Failure, LimitStatus, Limits, RecordControl, RecordEvent, RecordRequest,
-    RecordUpdate, RecordedAudio, Recording, limit_status,
+    BROWSER_STOP_FALLBACK_MS, BROWSER_WARN_BEFORE, Failure, LimitStatus, Limits, RecordControl,
+    RecordEvent, RecordRequest, RecordUpdate, RecordedAudio, Recording, limit_status,
 };
 use crate::audio::{self, TempAudio, recorder};
 use crate::files::Source;
@@ -31,6 +31,11 @@ use crate::ui::Mic;
 /// the next click. A longer one is a hold: letting go ends it. It also covers a
 /// terminal that never says the button was let go.
 const HOLD: Duration = Duration::from_millis(400);
+/// Minimum time a browser recording must spend in [`TakePhase::Saving`] before `Esc` is
+/// allowed to discard it (`BROWSER_STOP_FALLBACK_MS` + 1.5 s margin so `Esc` cannot
+/// discard a normal save, e.g. remuxing a 10-minute take).
+const BROWSER_SAVING_ESCAPE_AFTER: Duration =
+    Duration::from_millis(BROWSER_STOP_FALLBACK_MS + 1_500);
 /// What a recording is called among the waiting files; the room sees another, fixed
 /// name (the worker's).
 pub const VOICE_NAME: &str = "Voice message";
@@ -43,6 +48,8 @@ pub(in crate::app) struct Take {
     scope: Scope,
     control: UnboundedSender<RecordControl>,
     phase: TakePhase,
+    /// When the take entered [`TakePhase::Saving`], if it has.
+    saving_since: Option<Instant>,
     /// The mouse button went down on the microphone then and has not come up.
     held: Option<Instant>,
     elapsed: Duration,
@@ -500,6 +507,7 @@ impl App {
                 scope,
                 control,
                 phase: TakePhase::Starting,
+                saving_since: None,
                 // Browser uses tap-to-start / tap-to-stop (PLAN.md §6.1).
                 held: None,
                 elapsed: Duration::ZERO,
@@ -544,6 +552,7 @@ impl App {
             scope,
             control,
             phase: TakePhase::Starting,
+            saving_since: None,
             held: held.then(Instant::now),
             elapsed: Duration::ZERO,
             level: 0,
@@ -604,6 +613,7 @@ impl App {
             return;
         }
         take.phase = TakePhase::Saving;
+        take.saving_since = Some(Instant::now());
         take.held = None;
         // Its task gone already: its last word is on the way, or it was dropped.
         let _ = take.control.send(RecordControl::Stop);
@@ -618,13 +628,20 @@ impl App {
     }
 
     /// Discards a recording that is still open (`Starting` or `Running`) in the open
-    /// conversation — or `Saving` in the browser, as a safety escape if the recorder
-    /// stalls. A terminal take that is already `Saving`, or belongs to another chat, is
-    /// left untouched.
+    /// conversation — or `Saving` in the browser only after [`BROWSER_SAVING_ESCAPE_AFTER`]
+    /// (`BROWSER_STOP_FALLBACK_MS` + margin), as a safety escape if the recorder truly
+    /// stalls without throwing away a normal save. A terminal take that is already
+    /// `Saving`, or belongs to another chat, is left untouched.
     pub(super) fn discard_active_recording(&mut self) -> bool {
+        let browser_stalled = self.platform.is_browser()
+            && self.audio.take.as_ref().is_some_and(|take| {
+                take.phase == TakePhase::Saving
+                    && take
+                        .saving_since
+                        .is_some_and(|since| since.elapsed() >= BROWSER_SAVING_ESCAPE_AFTER)
+            });
         let active_here = self.recording_here().is_some_and(|view| {
-            matches!(view.phase, TakePhase::Starting | TakePhase::Running)
-                || (self.platform.is_browser() && view.phase == TakePhase::Saving)
+            matches!(view.phase, TakePhase::Starting | TakePhase::Running) || browser_stalled
         });
         active_here && self.cancel_recording()
     }
@@ -832,6 +849,7 @@ impl App {
             scope: self.attach_scope().expect("open room for test recording"),
             control: tx,
             phase: TakePhase::Running,
+            saving_since: None,
             held: None,
             elapsed,
             level: 0,
@@ -2732,7 +2750,9 @@ mod tests {
         assert!(app.recording_here().is_none());
         assert!(app.take_os_requests().is_empty());
 
-        // Finding 2 (safety belt): Esc discards a browser recording stuck in Saving.
+        // Finding 2 + N2: Esc during a fresh browser Saving window does NOT discard a
+        // normal save (e.g. remuxing a 10-minute take); only once Saving stalls past
+        // BROWSER_SAVING_ESCAPE_AFTER does Esc discard it with a toast.
         app.perform(Action::RecordVoice);
         let id3 = match app.take_os_requests().as_slice() {
             [OsRequest::StartRecording { id, .. }] => *id,
@@ -2744,11 +2764,28 @@ mod tests {
             Some(TakePhase::Saving)
         );
         app.take_os_requests();
+        app.toast = None;
+        app.set_focus(Pane::Timeline);
         app.on_event(InputEvent::Key(KeyEvent::new(
             KeyCode::Esc,
             KeyModifiers::NONE,
         )));
+        assert_eq!(app.focus, Pane::Composer);
+        assert_eq!(
+            app.recording_here().map(|v| v.phase),
+            Some(TakePhase::Saving)
+        );
+        assert!(app.take_os_requests().is_empty());
+        assert_eq!(toast(&app), "");
+        app.audio.take.as_mut().unwrap().saving_since =
+            Some(Instant::now() - BROWSER_SAVING_ESCAPE_AFTER - Duration::from_millis(10));
+        app.on_event(InputEvent::Key(KeyEvent::new(
+            KeyCode::Esc,
+            KeyModifiers::NONE,
+        )));
+        assert!(!app.chat_closed());
         assert!(app.recording_here().is_none());
+        assert_eq!(toast(&app), "The recording was discarded");
         assert_eq!(
             app.take_os_requests(),
             vec![OsRequest::RecordControl {

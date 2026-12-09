@@ -11549,6 +11549,8 @@ if (sessionUrl && part("voice")) {
       denyNext: false,
       holdGum: false,
       heldGum: [],
+      holdNextArrayBuffer: false,
+      heldArrayBuffers: [],
       suppressNextOnstop: false,
       recorders: [],
       tracks: [],
@@ -11607,6 +11609,18 @@ if (sessionUrl && part("voice")) {
       WrappedMR.prototype = OrigMR.prototype;
       WrappedMR.isTypeSupported = (t) => OrigMR.isTypeSupported(t);
       window.MediaRecorder = WrappedMR;
+    }
+    if (typeof Blob === "function" && typeof Blob.prototype.arrayBuffer === "function") {
+      const origArrayBuffer = Blob.prototype.arrayBuffer;
+      Blob.prototype.arrayBuffer = function () {
+        if (log.holdNextArrayBuffer) {
+          log.holdNextArrayBuffer = false;
+          return new Promise((resolve) => {
+            log.heldArrayBuffers.push(() => resolve(origArrayBuffer.call(this)));
+          });
+        }
+        return origArrayBuffer.call(this);
+      };
     }
     const create = URL.createObjectURL;
     URL.createObjectURL = function (object) {
@@ -11979,8 +11993,9 @@ if (sessionUrl && part("voice")) {
       recSwitch && !!afterSwitch && afterSwitch.allEnded,
       JSON.stringify({ started: recSwitch, tracks: afterSwitch?.trackStates }));
 
-    // 7b. Finding 1 (HIGH): window blur while getUserMedia permission prompt is pending
-    // must NOT cancel the first recording; visibilitychange -> hidden stops it cleanly.
+    // 7b. Finding 1 (HIGH) + 7(e): window blur while getUserMedia permission prompt is
+    // pending must NOT cancel the first recording; visibilitychange -> hidden stops it
+    // cleanly and KEEPS the take as a draft chip.
     const tracksBeforeBlur = (await voiceState(deskPage)).trackCount;
     await deskPage.eval(`window.__mrVoice.holdGum = true;`);
     await deskPage.key("m", "KeyM", 77, 1);
@@ -11988,9 +12003,10 @@ if (sessionUrl && part("voice")) {
     await deskPage.eval(`window.dispatchEvent(new Event("blur"));`);
     await sleep(180);
     const stillStarting = (await deskPage.text()).includes("starting…");
-    await deskPage.eval(`const r = window.__mrVoice.heldGum.shift(); if (r) r();`);
-    const ranAfterBlur = await deskPage.waitFor((t) => /● 0:0\d/.test(t), "recording started after blur", 10000);
-    // Simulate visibilitychange -> hidden (stopping the take cleanly).
+    await deskPage.eval(`(() => { const r = window.__mrVoice.heldGum.shift(); if (r) r(); })()`);
+    const ranAfterBlur = await deskPage.waitFor((t) => /● 0:0[1-9]/.test(t), "recording >= 1 s after blur", 10000);
+    await sleep(200);
+    // Simulate visibilitychange -> hidden (stopping the take cleanly and keeping its draft).
     await deskPage.eval(`(() => {
       Object.defineProperty(document, "hidden", { value: true, configurable: true });
       document.dispatchEvent(new Event("visibilitychange"));
@@ -12001,10 +12017,19 @@ if (sessionUrl && part("voice")) {
       (s) => s.trackCount > tracksBeforeBlur && s.allEnded,
       6000,
     );
-    await deskPage.waitFor((t) => !/● 0:0\d/.test(t) && !t.includes("saving…"), "settled after visibilitychange", 6000);
-    ok("voice: window blur during pending getUserMedia keeps recording alive; visibilitychange(hidden) stops it",
-      startingShown && stillStarting && ranAfterBlur && !!afterVisHide && afterVisHide.allEnded,
-      JSON.stringify({ startingShown, stillStarting, ranAfterBlur, tracks: afterVisHide?.trackStates }));
+    const visDraftKept = await deskPage.waitFor(
+      (t) => t.includes("Voice message · 0:0") && t.includes("✕") && !/● 0:0\d/.test(t) && !t.includes("saving…"),
+      "draft kept after visibilitychange(hidden)",
+      6000,
+    );
+    ok("voice: window blur during pending getUserMedia keeps recording alive; visibilitychange(hidden) stops and keeps draft",
+      startingShown && stillStarting && ranAfterBlur && !!afterVisHide && afterVisHide.allEnded && visDraftKept,
+      JSON.stringify({ startingShown, stillStarting, ranAfterBlur, visDraftKept, tracks: afterVisHide?.trackStates }));
+    const visX = await deskPage.find("✕");
+    if (visX) {
+      await deskPage.click(visX[0], visX[1]);
+      await deskPage.waitGone("✕", 4000);
+    }
 
     // 7c. Finding 2 (MEDIUM): pagehide (bfcache) releases mic tracks AND clears engine take (never stuck in Saving).
     const tracksBeforeHide = (await voiceState(deskPage)).trackCount;
@@ -12031,12 +12056,6 @@ if (sessionUrl && part("voice")) {
       JSON.stringify({ recBeforeHide, clearedAfterHide, recAfterRestore, tracks: afterPagehide?.trackStates }));
 
     // 7d. Finding 3 + 7: 2 s stop failsafe salvages collected timeslice chunks when onstop never fires.
-    // Remove any leftover draft from 7b first.
-    const leftoverX = await deskPage.find("✕");
-    if (leftoverX) {
-      await deskPage.click(leftoverX[0], leftoverX[1]);
-      await deskPage.waitGone("✕", 4000);
-    }
     const tracksBeforeFail = (await voiceState(deskPage)).trackCount;
     await deskPage.key("m", "KeyM", 77, 1);
     await deskPage.waitFor((t) => /● 0:0[1-9]/.test(t), "recording >= 1 s before failsafe", 10000);
@@ -12093,6 +12112,87 @@ if (sessionUrl && part("voice")) {
     ok("voice: exceeding 16 MiB size cap aborts capture immediately and stops all mic tracks",
       capToast && !!afterCap && afterCap.allEnded,
       JSON.stringify({ capToast, tracks: afterCap?.trackStates }));
+
+    // 7g-pre (N1): spontaneous onstop awaiting arrayBuffer() followed by Stop (Alt-M)
+    // must NOT reply Cancelled and lose the finished take.
+    const tracksBeforeFin = (await voiceState(deskPage)).trackCount;
+    await deskPage.key("m", "KeyM", 77, 1);
+    await deskPage.waitFor((t) => /● 0:0[1-9]/.test(t), "recording >= 1 s before N1 stop-in-finalize", 10000);
+    await sleep(250);
+    await deskPage.eval(`(() => {
+      window.__mrVoice.holdNextArrayBuffer = true;
+      const e = window.__mrVoice.recorders.at(-1);
+      if (e && e.rec) e.rec.stop();
+    })()`);
+    let heldAb = false;
+    for (let i = 0; i < 60 && !heldAb; i++) {
+      await sleep(50);
+      heldAb = (await deskPage.eval("window.__mrVoice.heldArrayBuffers.length > 0")) === true;
+    }
+    // Engine is still Running while finalize_take awaits arrayBuffer(); Alt-M sends Stop.
+    await deskPage.key("m", "KeyM", 77, 1);
+    await sleep(180);
+    const stillSavingDuringFin = (await deskPage.text()).includes("saving…");
+    await deskPage.eval(`(() => { const r = window.__mrVoice.heldArrayBuffers.shift(); if (r) r(); })()`);
+    const finDraftKept = await deskPage.waitFor(
+      (t) => t.includes("Voice message · 0:0") && t.includes("✕"),
+      "finished draft kept after Stop during finalize_take",
+      6000,
+    );
+    const afterFin = await waitVoice(deskPage, (s) => s.trackCount > tracksBeforeFin && s.allEnded, 5000);
+    ok("voice: Stop arriving while finalize_take awaits arrayBuffer keeps the finished draft (N1)",
+      heldAb && stillSavingDuringFin && finDraftKept && !!afterFin && afterFin.allEnded,
+      JSON.stringify({ heldAb, stillSavingDuringFin, finDraftKept, tracks: afterFin?.trackStates }));
+    const finX = await deskPage.find("✕");
+    if (finX) {
+      await deskPage.click(finX[0], finX[1]);
+      await deskPage.waitGone("✕", 4000);
+    }
+
+    // 7h (7d): suspended AudioContext (Safari/iOS WebKit) never polls AnalyserNode and
+    // never triggers a false "Only silence was recorded" toast.
+    await deskPage.eval(`(() => {
+      window.__mrVoiceSuspReads = 0;
+      window.__mrVoiceOrigState = Object.getOwnPropertyDescriptor(BaseAudioContext.prototype, "state");
+      window.__mrVoiceOrigRead = AnalyserNode.prototype.getByteTimeDomainData;
+      Object.defineProperty(BaseAudioContext.prototype, "state", {
+        configurable: true,
+        get() { return "suspended"; },
+      });
+      AnalyserNode.prototype.getByteTimeDomainData = function (arr) {
+        window.__mrVoiceSuspReads += 1;
+        arr.fill(128);
+      };
+    })()`);
+    let suspDraftKept = false;
+    let suspReads = -1;
+    let suspNoSilenceToast = false;
+    try {
+      await deskPage.key("m", "KeyM", 77, 1);
+      await deskPage.waitFor((t) => /● 0:0[1-9]/.test(t), "recording >= 1 s with suspended AudioContext", 10000);
+      await sleep(250);
+      await deskPage.key("m", "KeyM", 77, 1);
+      suspDraftKept = await deskPage.waitFor(
+        (t) => t.includes("Voice message · 0:0") && t.includes("✕"),
+        "draft kept with suspended AudioContext",
+        6000,
+      );
+      suspReads = await deskPage.eval("window.__mrVoiceSuspReads");
+      suspNoSilenceToast = !(await deskPage.text()).includes("Only silence");
+    } finally {
+      await deskPage.eval(`(() => {
+        if (window.__mrVoiceOrigState) Object.defineProperty(BaseAudioContext.prototype, "state", window.__mrVoiceOrigState);
+        if (window.__mrVoiceOrigRead) AnalyserNode.prototype.getByteTimeDomainData = window.__mrVoiceOrigRead;
+      })()`);
+    }
+    ok("voice: suspended AudioContext skips AnalyserNode polling and avoids false silence warning",
+      suspDraftKept && suspReads === 0 && suspNoSilenceToast,
+      JSON.stringify({ suspDraftKept, suspReads, suspNoSilenceToast }));
+    const suspX = await deskPage.find("✕");
+    if (suspX) {
+      await deskPage.click(suspX[0], suspX[1]);
+      await deskPage.waitGone("✕", 4000);
+    }
 
     // 7g. Finding 7: logout while recording stops every mic track before reloading to login.
     await deskPage.key("m", "KeyM", 77, 1);

@@ -115,8 +115,21 @@ pub fn remux(input: &[u8]) -> Result<Remuxed, RemuxError> {
 }
 
 /// Remuxes a WebM/Matroska Opus byte slice into an RFC 7845 Ogg/Opus stream, refusing
-/// output larger than `max_output` bytes.
+/// output larger than `max_output` bytes. Rejects any truncated element or block.
 pub fn remux_bounded(input: &[u8], max_output: usize) -> Result<Remuxed, RemuxError> {
+    remux_inner(input, max_output, false)
+}
+
+/// Like [`remux_bounded`], but intended for the browser stop-failsafe salvage path where
+/// the final `dataavailable` chunk may be missing and the last chunk can end inside a
+/// `SimpleBlock`, `BlockGroup`, or trailing element of a streaming `Segment` / `Cluster`.
+/// Stops at the last complete block on EOF truncation while still rejecting corrupt EBML
+/// syntax, non-Opus tracks, truncated headers, or invalid complete Opus packets.
+pub fn remux_salvage_bounded(input: &[u8], max_output: usize) -> Result<Remuxed, RemuxError> {
+    remux_inner(input, max_output, true)
+}
+
+fn remux_inner(input: &[u8], max_output: usize, salvage: bool) -> Result<Remuxed, RemuxError> {
     let mut pos = 0usize;
     let mut saw_ebml = false;
     let mut saw_segment = false;
@@ -125,7 +138,11 @@ pub fn remux_bounded(input: &[u8], max_output: usize) -> Result<Remuxed, RemuxEr
     let mut last_discard_ns: i64 = 0;
 
     while pos < input.len() {
-        let (id, size, payload_start) = read_element_header(input, pos)?;
+        let (id, size, payload_start) = match read_element_header_checked(input, pos) {
+            Ok(header) => header,
+            Err(ReadErr::Truncated) if salvage && saw_segment && !packets.is_empty() => break,
+            Err(ReadErr::Truncated | ReadErr::Malformed) => return Err(RemuxError::Malformed),
+        };
         match id {
             ID_EBML => {
                 let end = known_end(payload_start, size, input.len())?;
@@ -138,17 +155,27 @@ pub fn remux_bounded(input: &[u8], max_output: usize) -> Result<Remuxed, RemuxEr
                     return Err(RemuxError::Malformed);
                 }
                 saw_segment = true;
-                let seg_end = match size {
-                    Some(len) => payload_start
-                        .checked_add(usize::try_from(len).map_err(|_| RemuxError::Malformed)?)
-                        .filter(|&end| end <= input.len())
-                        .ok_or(RemuxError::Malformed)?,
-                    None => input.len(),
+                let (seg_end, seg_salvage) = match size {
+                    Some(len) => {
+                        let len = usize::try_from(len).map_err(|_| RemuxError::Malformed)?;
+                        let end = payload_start
+                            .checked_add(len)
+                            .ok_or(RemuxError::Malformed)?;
+                        if end <= input.len() {
+                            (end, false)
+                        } else if salvage {
+                            (input.len(), true)
+                        } else {
+                            return Err(RemuxError::Malformed);
+                        }
+                    }
+                    None => (input.len(), salvage),
                 };
                 pos = parse_segment(
                     input,
                     payload_start,
                     seg_end,
+                    seg_salvage,
                     &mut opus_track,
                     &mut packets,
                     &mut last_discard_ns,
@@ -241,12 +268,17 @@ fn parse_segment<'a>(
     input: &'a [u8],
     mut pos: usize,
     seg_end: usize,
+    salvage: bool,
     opus_track: &mut Option<OpusTrack<'a>>,
     packets: &mut Vec<(&'a [u8], u64)>,
     last_discard_ns: &mut i64,
 ) -> Result<usize, RemuxError> {
     while pos < seg_end {
-        let (id, size, start) = read_element_header(input, pos)?;
+        let (id, size, start) = match read_element_header_checked(input, pos) {
+            Ok(header) => header,
+            Err(ReadErr::Truncated) if salvage && !packets.is_empty() => return Ok(seg_end),
+            Err(ReadErr::Truncated | ReadErr::Malformed) => return Err(RemuxError::Malformed),
+        };
         match id {
             ID_EBML | ID_SEGMENT => {
                 // Unknown-size segment followed by a new top-level EBML/Segment.
@@ -265,27 +297,38 @@ fn parse_segment<'a>(
             }
             ID_CLUSTER => {
                 let track_num = opus_track.as_ref().ok_or(RemuxError::NotOpus)?.number;
-                let (end, unknown) = match size {
-                    Some(_) => (known_end(start, size, seg_end)?, false),
-                    None => (seg_end, true),
+                let (end, unknown, cluster_salvage) = match size {
+                    Some(_) => match known_end_checked(start, size, seg_end) {
+                        Ok(end) => (end, false, false),
+                        Err(ReadErr::Truncated) if salvage => (seg_end, false, true),
+                        Err(ReadErr::Truncated | ReadErr::Malformed) => {
+                            return Err(RemuxError::Malformed);
+                        }
+                    },
+                    None => (seg_end, true, salvage),
                 };
                 pos = parse_cluster(
                     input,
                     start,
                     end,
                     unknown,
+                    cluster_salvage,
                     track_num,
                     packets,
                     last_discard_ns,
                 )?;
             }
             ID_SEEK_HEAD | ID_INFO | ID_CUES | ID_TAGS | ID_CHAPTERS | ID_ATTACHMENTS | ID_VOID
-            | ID_CRC32 => {
-                pos = known_end(start, size, seg_end)?;
-            }
-            _ => {
-                pos = known_end(start, size, seg_end)?;
-            }
+            | ID_CRC32 => match known_end_checked(start, size, seg_end) {
+                Ok(end) => pos = end,
+                Err(ReadErr::Truncated) if salvage && !packets.is_empty() => return Ok(seg_end),
+                Err(ReadErr::Truncated | ReadErr::Malformed) => return Err(RemuxError::Malformed),
+            },
+            _ => match known_end_checked(start, size, seg_end) {
+                Ok(end) => pos = end,
+                Err(ReadErr::Truncated) if salvage && !packets.is_empty() => return Ok(seg_end),
+                Err(ReadErr::Truncated | ReadErr::Malformed) => return Err(RemuxError::Malformed),
+            },
         }
     }
     Ok(pos)
@@ -376,21 +419,31 @@ fn parse_track_entry(entry: &[u8]) -> Result<Option<OpusTrack<'_>>, RemuxError> 
     }))
 }
 
+#[expect(clippy::too_many_arguments)]
 fn parse_cluster<'a>(
     input: &'a [u8],
     mut pos: usize,
     limit: usize,
     unknown_size: bool,
+    salvage_tail: bool,
     track_num: u64,
     packets: &mut Vec<(&'a [u8], u64)>,
     last_discard_ns: &mut i64,
 ) -> Result<usize, RemuxError> {
     while pos < limit {
-        let (id, size, start) = read_element_header(input, pos)?;
+        let (id, size, start) = match read_element_header_checked(input, pos) {
+            Ok(header) => header,
+            Err(ReadErr::Truncated) if salvage_tail => return Ok(limit),
+            Err(ReadErr::Truncated | ReadErr::Malformed) => return Err(RemuxError::Malformed),
+        };
         if unknown_size && is_segment_boundary(id) {
             return Ok(pos);
         }
-        let end = known_end(start, size, limit)?;
+        let end = match known_end_checked(start, size, limit) {
+            Ok(end) => end,
+            Err(ReadErr::Truncated) if salvage_tail => return Ok(limit),
+            Err(ReadErr::Truncated | ReadErr::Malformed) => return Err(RemuxError::Malformed),
+        };
         match id {
             ID_SIMPLE_BLOCK => {
                 if extract_block(&input[start..end], track_num, packets)? {
@@ -880,24 +933,44 @@ fn ogg_crc32(bytes: &[u8]) -> u32 {
 
 // --- EBML primitive readers -------------------------------------------------------------
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReadErr {
+    /// Ran out of input bytes mid-header or mid-element (EOF truncation).
+    Truncated,
+    /// Invalid EBML ID/VINT syntax or overflow (never ignored, even when salvaging).
+    Malformed,
+}
+
 fn read_element_header(input: &[u8], pos: usize) -> Result<(u32, Option<u64>, usize), RemuxError> {
-    let (id, id_len) = read_element_id(&input[pos..])?;
-    let size_pos = pos.checked_add(id_len).ok_or(RemuxError::Malformed)?;
-    let (size, size_len) = read_element_size(&input[size_pos..])?;
-    let payload_start = size_pos
-        .checked_add(size_len)
-        .ok_or(RemuxError::Malformed)?;
+    read_element_header_checked(input, pos).map_err(|err| match err {
+        ReadErr::Truncated | ReadErr::Malformed => RemuxError::Malformed,
+    })
+}
+
+fn read_element_header_checked(
+    input: &[u8],
+    pos: usize,
+) -> Result<(u32, Option<u64>, usize), ReadErr> {
+    let slice = input.get(pos..).ok_or(ReadErr::Truncated)?;
+    let (id, id_len) = read_element_id_checked(slice)?;
+    let size_pos = pos.checked_add(id_len).ok_or(ReadErr::Malformed)?;
+    let size_slice = input.get(size_pos..).ok_or(ReadErr::Truncated)?;
+    let (size, size_len) = read_element_size_checked(size_slice)?;
+    let payload_start = size_pos.checked_add(size_len).ok_or(ReadErr::Malformed)?;
     Ok((id, size, payload_start))
 }
 
-fn read_element_id(input: &[u8]) -> Result<(u32, usize), RemuxError> {
-    let &first = input.first().ok_or(RemuxError::Malformed)?;
+fn read_element_id_checked(input: &[u8]) -> Result<(u32, usize), ReadErr> {
+    let &first = input.first().ok_or(ReadErr::Truncated)?;
     if first == 0 {
-        return Err(RemuxError::Malformed);
+        return Err(ReadErr::Malformed);
     }
     let len = first.leading_zeros() as usize + 1;
-    if len > 4 || input.len() < len {
-        return Err(RemuxError::Malformed);
+    if len > 4 {
+        return Err(ReadErr::Malformed);
+    }
+    if input.len() < len {
+        return Err(ReadErr::Truncated);
     }
     let mut value = 0u32;
     for &b in &input[..len] {
@@ -907,19 +980,22 @@ fn read_element_id(input: &[u8]) -> Result<(u32, usize), RemuxError> {
     let mask = (1u32 << (7 * len)) - 1;
     let payload = value & mask;
     if payload == 0 || payload == mask {
-        return Err(RemuxError::Malformed);
+        return Err(ReadErr::Malformed);
     }
     Ok((value, len))
 }
 
-fn read_element_size(input: &[u8]) -> Result<(Option<u64>, usize), RemuxError> {
-    let &first = input.first().ok_or(RemuxError::Malformed)?;
+fn read_element_size_checked(input: &[u8]) -> Result<(Option<u64>, usize), ReadErr> {
+    let &first = input.first().ok_or(ReadErr::Truncated)?;
     if first == 0 {
-        return Err(RemuxError::Malformed);
+        return Err(ReadErr::Malformed);
     }
     let len = first.leading_zeros() as usize + 1;
-    if len > 8 || input.len() < len {
-        return Err(RemuxError::Malformed);
+    if len > 8 {
+        return Err(ReadErr::Malformed);
+    }
+    if input.len() < len {
+        return Err(ReadErr::Truncated);
     }
     let mut value = u64::from(first) & ((1u64 << (8 - len)) - 1);
     for &b in &input[1..len] {
@@ -934,7 +1010,9 @@ fn read_element_size(input: &[u8]) -> Result<(Option<u64>, usize), RemuxError> {
 }
 
 fn read_vint_u64(input: &[u8]) -> Result<(u64, usize), RemuxError> {
-    let (value, len) = read_element_size(input)?;
+    let (value, len) = read_element_size_checked(input).map_err(|err| match err {
+        ReadErr::Truncated | ReadErr::Malformed => RemuxError::Malformed,
+    })?;
     Ok((value.ok_or(RemuxError::Malformed)?, len))
 }
 
@@ -949,11 +1027,17 @@ fn read_vint_s64(input: &[u8]) -> Result<(i64, usize), RemuxError> {
 }
 
 fn known_end(start: usize, size: Option<u64>, limit: usize) -> Result<usize, RemuxError> {
-    let len = size.ok_or(RemuxError::Malformed)?;
-    let len = usize::try_from(len).map_err(|_| RemuxError::Malformed)?;
-    let end = start.checked_add(len).ok_or(RemuxError::Malformed)?;
+    known_end_checked(start, size, limit).map_err(|err| match err {
+        ReadErr::Truncated | ReadErr::Malformed => RemuxError::Malformed,
+    })
+}
+
+fn known_end_checked(start: usize, size: Option<u64>, limit: usize) -> Result<usize, ReadErr> {
+    let len = size.ok_or(ReadErr::Malformed)?;
+    let len = usize::try_from(len).map_err(|_| ReadErr::Malformed)?;
+    let end = start.checked_add(len).ok_or(ReadErr::Malformed)?;
     if end > limit {
-        return Err(RemuxError::Malformed);
+        return Err(ReadErr::Truncated);
     }
     Ok(end)
 }
@@ -1361,6 +1445,190 @@ a0c6a1bb81008d00789c44e5ab96e7ebd90275efadb59227cc6d78f46df700506bd09dc2\
         assert!(
             dbg.contains("ogg_len") && dbg.contains("duration_ms: 300"),
             "{dbg}"
+        );
+    }
+
+    /// Real 1,312-byte `audio/webm;codecs=opus` recording captured headlessly from
+    /// Firefox 158.0.1 (`getUserMedia` fake microphone + `MediaRecorder.start(100)`,
+    /// 3 timeslice chunks of `[688, 386, 238]` bytes). Exercises Gecko/libwebm quirks not
+    /// seen in Chromium or ffmpeg: 8-byte VINT sizes on EBML/SeekHead/Info/Tracks/Audio,
+    /// empty 0-byte `SeekHead`, `Duration = 0.0`, `TrackNumber = 2`, 4-byte `SimpleBlock`
+    /// VINT sizes (`a3 100000xx`), `CodecDelay = 6.5 ms` (`pre_skip = 312`), `44100 Hz`
+    /// float64 `SamplingFrequency`, `CodecName = "OPUS"`, and `QTmuxingAppLibWebM-0.0.1`.
+    const FIREFOX_WEBM_HEX: &str = "\
+1a45dfa3010000000000001f4286810142f7810142f2810442f381084282847765626d4287810242858102\
+1853806701ffffffffffffff\
+114d9b740100000000000000\
+1549a96601000000000000492ad7b1830f42404489880000000000000000\
+4d809851546d7578696e674170704c69625765624d2d302e302e31\
+574199515477726974696e674170704c69625765624d2d302e302e31\
+1654ae6b0100000000000060ae0100000000000057d7810273c584e44af2f0838102\
+56aa8400632ea056bb8404c4b4008686415f4f505553\
+63a2934f707573486561640101380144ac0000000000258688844f505553\
+e1010000000000000db58840e58880000000009f8101\
+1f43b67501ffffffffffffffe78106\
+a31000005f820000007882b4520b9a46c71fda74eed3f458f7438c0fd9c0998382ac19e40075ab6442b29f0bd034753a2a7e495423e1046128b4f93fc33b0eebbb35fe44fa9b25543e969b5292aff8ec78c1d70f3b19fb19e31953e02d15e235692dcace\
+a31000004d82001400789be5e2164f20ba396a5282862d4344320abf8c2399a43be655c840b559652c93beaafc14f67dfa1973cd48397ec5e73b0f04bd960afe000af4eea6c55de2583a4426481e18e2b389\
+a31000004982002800789946efa44117f63e8b3119b5e04d5fde87de1f017b6708e17c0f23d446b6c1f7939bc575371e7edc1eaa30d07390eb8a74a03eaa1e7f1319a91d6af81024014818e70e4e\
+a31000004682003c00789946efa44117f63e8b31199b5d1505cd85edaaf28fcdbdb7095312205f9e5caebd449daba461268160d3c465949241f3d6b93cb68a7b8b89c42c50518418e6fb4d\
+a31000004982005000789946efa44117f63e8b310e6c348f3176089e54e4288e1f6e279e311922224e37bd426473542b5e3ef595d8b9b563817c04529898ffbbed14d1ec538858a06df098a0570d\
+a31000004882006400789946efa44117f63e8b310e60d5c35d62e9245e7d484ee604c2d483c2682fb9451f7343e1a9acff6f7ad35312333736b369dafb5e1f7768951ecf6014a05c2c26b9074d\
+a31000004982007800789946efa44117f63e8b3119b5399cc5a01cd3da3d24eaebeb109cac15ae9b775584ce815866dab0e43f83e7a8b2c760a77b57315096fe4e215ec548f3a3d01c913a7b69cd\
+a31000004782008c00789946efa44117f63e8b310ca7be7768aa9429dd2f4a03655e65d0119335caced5f340be9be420c4b95ef7b9c85fc6996b8ec59c42ce8bd1e74f62acc30280c10e2e4d\
+a3100000498200a000789946efa44117f63e8b311834b2494738aa8be8b0c48af0f25d6c72ed084b76504d09b1bc1de071272c3dd1164089c46d25372a2c30b19ec4d3a2f834cc5959663108b60c\
+a3100000488200b400789946efa44117f63e8b3124a2afa59159da2fd6fcc0a0560f478f10422ab3e4dce844e2a942d50b5ea23190f867162a47a774bf509a1ec4d3a2f2a3bc8ddd663108b64d\
+a3100000488200c800789946efa44117f63e8b31199b72f68973601b21e66dda8bec5dd7183bcf1bdca056dc118638f60cf1860f66aba247a2067b5221653541926f626479d4507c2618e70b4d\
+a3100000458200dc00789946efa44117f63bfcaca55c1a7f9cf1908f58235b977e9f5f6dca92c4086a1b6fa235512420b1f7a2df7dcdcc82558c7e3c6f6269d178e6641f577014b9028c\
+a3100000528200f000789c52f77d1ee385d4a6929d1573ca39982d31ca153ee7d6877e170face4ece93d4005f55dd44c535d20db963919ca1ff26343257ceb47b0272c52b2ed9d6e1685160107dd5490c67426c1d93b3b";
+
+    #[test]
+    fn remuxes_real_firefox_mediarecorder_fixture_with_exact_duration_and_no_tags() {
+        let webm = decode_hex(FIREFOX_WEBM_HEX);
+        assert_eq!(webm.len(), 1_312);
+        let out = remux(&webm).expect("valid Firefox MediaRecorder WebM/Opus");
+        assert_eq!(out.channels, 1);
+        assert_eq!(out.pre_skip, 312);
+        assert_eq!(out.packets, 13);
+        // 13 x 20 ms (12,480 samples) - 312 pre_skip = 12,168 samples @ 48 kHz = 253.5 ms.
+        assert_eq!(out.duration, Duration::from_micros(253_500));
+        assert!(crate::audio::record::is_ogg_opus(&out.ogg));
+
+        let pages = parse_ogg_pages(&out.ogg);
+        assert_eq!(pages.len(), 3);
+        assert_eq!(&pages[0].body[..8], b"OpusHead");
+        assert_eq!(&pages[1].body[..8], b"OpusTags");
+        assert!(pages[1].body.windows(10).any(|w| w == b"matrix-rat"));
+        assert_eq!(pages[2].flags, OGG_EOS);
+        assert_eq!(pages[2].granule, 12_480);
+        // Zero Gecko / libwebm tags leaked into Ogg output.
+        for tag in [
+            b"LibWebM".as_slice(),
+            b"QTmux",
+            b"QTwrit",
+            b"Firefox",
+            b"Gecko",
+        ] {
+            assert!(
+                !out.ogg.windows(tag.len()).any(|w| w == tag),
+                "leaked tag {tag:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn salvage_stops_at_last_complete_block_on_mid_block_and_mid_group_cuts() {
+        // Exhaustively cut Chromium (multi-cluster) and Firefox (timeslice) fixtures at
+        // every single byte boundary past the first complete packet.
+        for (name, hex, expected_total) in [
+            ("chromium", CHROMIUM_WEBM_HEX, 5usize),
+            ("firefox", FIREFOX_WEBM_HEX, 13usize),
+        ] {
+            let webm = decode_hex(hex);
+            let mut first_ok = None;
+            let mut prev_packets = 0usize;
+            for cut in 1..webm.len() {
+                match remux_salvage_bounded(&webm[..cut], DEFAULT_MAX_OUTPUT) {
+                    Ok(out) => {
+                        first_ok.get_or_insert(cut);
+                        assert!(
+                            out.packets >= prev_packets && out.packets <= expected_total,
+                            "{name} cut={cut}: packets={} prev={prev_packets}",
+                            out.packets
+                        );
+                        assert!(
+                            crate::audio::record::is_ogg_opus(&out.ogg),
+                            "{name} cut={cut}"
+                        );
+                        assert!(!parse_ogg_pages(&out.ogg).is_empty(), "{name} cut={cut}");
+                        prev_packets = out.packets;
+                    }
+                    Err(err) => {
+                        assert!(
+                            first_ok.is_none(),
+                            "{name} cut={cut} failed after first complete block ({first_ok:?}): {err:?}"
+                        );
+                    }
+                }
+            }
+            assert!(first_ok.is_some(), "{name} never salvaged any prefix");
+            assert_eq!(
+                prev_packets,
+                expected_total - 1,
+                "{name} last cut before EOF"
+            );
+            // Strict mode MUST reject cutting 1 byte before EOF.
+            assert_eq!(
+                remux(&webm[..webm.len() - 1]).unwrap_err(),
+                RemuxError::Malformed,
+                "{name} strict mode accepted truncated tail"
+            );
+        }
+
+        // Real Firefox timeslice chunk prefixes ([688, 386, 238]) also salvage cleanly.
+        let ff = decode_hex(FIREFOX_WEBM_HEX);
+        let c1 = remux_salvage_bounded(&ff[..688], DEFAULT_MAX_OUTPUT).expect("ff chunk 1");
+        let c12 =
+            remux_salvage_bounded(&ff[..688 + 386], DEFAULT_MAX_OUTPUT).expect("ff chunks 1+2");
+        assert!(c1.packets >= 4 && c12.packets > c1.packets && c12.packets < 13);
+
+        // Mid-BlockGroup truncation inside an unknown-size Cluster preserves the previous
+        // complete BlockGroup (including its DiscardPadding) and drops the partial second.
+        let opus_head = [
+            b'O', b'p', b'u', b's', b'H', b'e', b'a', b'd', 1, 1, 0, 0, 0x80, 0xBB, 0, 0, 0, 0, 0,
+        ];
+        let track = ebml_elem(
+            &[0xAE],
+            &[
+                ebml_elem(&[0xD7], &[1]),
+                ebml_elem(&[0x83], &[2]),
+                ebml_elem(&[0x86], b"A_OPUS"),
+                ebml_elem(&[0x63, 0xA2], &opus_head),
+            ]
+            .concat(),
+        );
+        let tracks = ebml_elem(&[0x16, 0x54, 0xAE, 0x6B], &track);
+        // 20 ms mono Opus packet (TOC 0xF8 = 960 samples).
+        let pkt = [0x81, 0x00, 0x00, 0x00, 0xF8, 0xFF, 0xFE];
+        // DiscardPadding = 5,000,000 ns (240 samples @ 48 kHz = 5 ms) on block group 1.
+        let discard_5ms: [u8; 4] = 5_000_000i32.to_be_bytes();
+        let bg1 = ebml_elem(
+            &[0xA0],
+            &[
+                ebml_elem(&[0xA1], &pkt),
+                ebml_elem(&[0x75, 0xA2], &discard_5ms),
+            ]
+            .concat(),
+        );
+        let bg2 = ebml_elem(&[0xA0], &ebml_elem(&[0xA1], &pkt));
+        let mut stream = minimal_ebml_header();
+        stream.extend_from_slice(&[
+            0x18, 0x53, 0x80, 0x67, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+        ]);
+        stream.extend_from_slice(&tracks);
+        stream.extend_from_slice(&[
+            0x1F, 0x43, 0xB6, 0x75, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+        ]);
+        stream.extend_from_slice(&ebml_elem(&[0xE7], &[0]));
+        stream.extend_from_slice(&bg1);
+        stream.extend_from_slice(&bg2);
+        let cut_mid_bg2 = stream.len() - 4;
+        assert_eq!(
+            remux(&stream[..cut_mid_bg2]).unwrap_err(),
+            RemuxError::Malformed
+        );
+        let salvaged_bg = remux_salvage_bounded(&stream[..cut_mid_bg2], DEFAULT_MAX_OUTPUT)
+            .expect("salvaged block group 1");
+        assert_eq!(salvaged_bg.packets, 1);
+        // 20 ms - 5 ms DiscardPadding = 15 ms exact (720 samples @ 48 kHz).
+        assert_eq!(salvaged_bg.duration, Duration::from_millis(15));
+
+        // Corrupt invalid EBML byte (0x00) inside an unknown-size Cluster is NOT EOF
+        // truncation and MUST still fail with Malformed even in salvage mode.
+        let mut corrupt = decode_hex(CHROMIUM_WEBM_HEX);
+        corrupt.push(0x00);
+        assert_eq!(
+            remux_salvage_bounded(&corrupt, DEFAULT_MAX_OUTPUT).unwrap_err(),
+            RemuxError::Malformed
         );
     }
 }
