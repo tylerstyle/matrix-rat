@@ -159,7 +159,7 @@ async fn read_batch(weak: &Weak<Shell>, batch: Vec<File>) -> Vec<Picked> {
                             size: actual_len,
                         });
                     } else {
-                        let data: Arc<[u8]> = array.to_vec().into();
+                        let data = to_shared(&array);
                         // The JS copy is not kept while a video's poster is read.
                         drop(array);
                         drop(buffer);
@@ -187,6 +187,22 @@ async fn read_batch(weak: &Weak<Shell>, batch: Vec<File>) -> Vec<Picked> {
         }
     }
     picked
+}
+
+/// The bytes of `array`, copied once into wasm's memory: through a `Vec` they would be
+/// copied twice (a `Vec` cannot become an `Arc<[u8]>` in place), and for a moment take
+/// twice the file's size in a memory that never shrinks.
+fn to_shared(array: &Uint8Array) -> Arc<[u8]> {
+    // Collected from an iterator of known length: allocated once, at its size.
+    let mut data: Arc<[u8]> = std::iter::repeat_n(0, array.length() as usize).collect();
+    match Arc::get_mut(&mut data) {
+        Some(slot) => {
+            array.copy_to(slot);
+            data
+        }
+        // Never: nothing else has it yet.
+        None => array.to_vec().into(),
+    }
 }
 
 /// Snapshots every `File` out of a `FileList`.
