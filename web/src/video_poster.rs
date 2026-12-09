@@ -45,7 +45,7 @@ const MIN_SEEK_DURATION: f64 = 0.02;
 const MAX_SEEK_OFFSET: f64 = 0.1;
 
 /// Video file extensions probed when the browser leaves `File.type` empty or generic.
-const VIDEO_EXTENSIONS: [&str; 6] = ["mp4", "m4v", "webm", "ogv", "mov", "mkv"];
+const VIDEO_EXTENSIONS: [&str; 7] = ["mp4", "m4v", "webm", "ogv", "mov", "qt", "mkv"];
 
 /// Whether a picked browser `File` should be probed for a video poster frame.
 ///
@@ -172,6 +172,7 @@ mod tests {
         assert!(is_video_candidate("", "movie.webm"));
         assert!(is_video_candidate("application/octet-stream", "clip.MP4"));
         assert!(is_video_candidate("", "take.mov"));
+        assert!(is_video_candidate("", "take.QT"));
         assert!(is_video_candidate("", "film.mkv"));
         // Explicit non-video MIME is never probed even with a video extension.
         assert!(!is_video_candidate("image/png", "fake.mp4"));

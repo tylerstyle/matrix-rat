@@ -3,9 +3,9 @@ source: engine/src/app/doctor.rs
 expression: shown
 ---
 " ☰ Rooms B ² D ⁵ O ¹²                   " Hidden by multi-width symbols: [(2, " ")]
-"╭╭ What the app found · 30–47 of 55 ───╮╮"
-"││                   names no program  ││"
-"││                   (optional)        ││"
+"╭╭ What the app found · 32–49 of 57 ───╮╮"
+"││   Converting HEV… ffmpeg with       ││"
+"││                   libx264           ││"
 "││   Catching up on… a command of your ││"
 "││                   own               ││"
 "││   Writing in an … VISUAL or EDITOR  ││"

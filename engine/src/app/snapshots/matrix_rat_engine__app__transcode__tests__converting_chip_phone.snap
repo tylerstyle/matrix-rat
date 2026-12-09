@@ -1,0 +1,20 @@
+---
+source: engine/src/app/transcode.rs
+expression: "screen(&mut app, 41, 16)"
+---
+" ☰ Rooms B ² D ⁵ O ¹²                   " Hidden by multi-width symbols: [(2, " ")]
+"╭ 2 #rust ──────────────────────────────╮"
+"│                                      ││"
+"│● you  09:20                          ││"
+"│  Good to know, thanks. (edited)      ││"
+"│                                      ││"
+"│● dave  10:02                         ││"
+"│  Shipping a TUI client on top of it  ┃│"
+"│  this week 🐀                        ┃│" Hidden by multi-width symbols: [(14, " ")]
+"╰ carol is typing… ─────────────────────╯"
+"╭ 3 Message ────────────────────────────╮"
+"│ 📎 IMG_0042.MOV ▕████░░░░░░▏ 42%  ✕   │" Hidden by multi-width symbols: [(3, " ")]
+"│ 📎 notes.txt · 1.2 kB  ✕              │" Hidden by multi-width symbols: [(3, " ")]
+"│ Add a caption, or press Enter … 📎 🙂 │" Hidden by multi-width symbols: [(35, " "), (38, " ")]
+"╰───────────────────────────────────────╯"
+" ● demo data  ☰ rooms       F3 rat-dark " Hidden by multi-width symbols: [(15, " ")]

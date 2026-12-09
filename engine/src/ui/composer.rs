@@ -373,6 +373,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
         super::attach::draw(
             frame,
             files,
+            scope.as_ref(),
             &app.attach,
             &app.audio,
             app.platform,

@@ -1052,6 +1052,7 @@ fn browser_hides_note_and_voice_play_targets_and_shows_play_media_note() {
                 ui::attach::draw(
                     frame,
                     &files,
+                    None,
                     &voice_app.attach,
                     &voice_app.audio,
                     platform,

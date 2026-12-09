@@ -36,6 +36,7 @@ impl App {
     /// The facts for the report: the environment, and what the app itself knows (the
     /// terminal's answers from the start, the settings in force now, the keymap).
     pub(super) fn doctor_facts(&self) -> Facts {
+        let environment = self.probes.environment();
         Facts {
             platform: self.platform,
             preview: self.preview_commit.clone(),
@@ -61,7 +62,9 @@ impl App {
             transcribe: self.notes_found().0,
             translate: self.notes_found().1,
             summary: crate::doctor::Summary::from_choice(&self.summary_command()),
-            ..self.probes.environment()
+            // What the last look for ffmpeg found; before the first, what is on `PATH`.
+            video: self.video_found().or(environment.video),
+            ..environment
         }
     }
 
@@ -424,6 +427,12 @@ mod tests {
         let facts = app.doctor_facts();
         assert_eq!(facts.focus_reports, Some(false));
         assert_eq!(facts.keyboard_enhanced, None);
+        // Converting videos: what the last look for ffmpeg found (before the first,
+        // what this machine's `PATH` says).
+        let mut app = App::demo();
+        let found = crate::transcode::Found::Ready { tone_map: false };
+        app.attach.video_found = Some(found);
+        assert_eq!(app.doctor_facts().video, Some(found));
     }
 
     #[test]

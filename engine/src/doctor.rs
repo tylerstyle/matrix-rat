@@ -114,6 +114,10 @@ pub struct Facts {
     pub transcribe: crate::notes::TranscribeFound,
     pub translate: crate::notes::TranslateFound,
     pub summary: Summary,
+    /// What would convert an HEVC video to H.264 before it is sent ([`crate::transcode`]);
+    /// `None`: ffmpeg is on `PATH` but was not asked yet (the app asks it when the first
+    /// HEVC video is attached, `matrix-rat doctor` at once).
+    pub video: Option<crate::transcode::Found>,
     /// `VISUAL` or `EDITOR` names an editor (never what it names).
     pub editor_set: bool,
     pub secret_store: SecretStoreMode,
@@ -235,6 +239,7 @@ impl Facts {
             transcribe: crate::notes::TranscribeFound::Not(crate::notes::NoTranscriber::NoProgram),
             translate: crate::notes::TranslateFound::Not(crate::notes::NoTranslator::NotSet),
             summary: Summary::NotSet,
+            video: None,
             editor_set: false,
             secret_store: SecretStoreMode::File,
             own_theme: false,
@@ -398,6 +403,41 @@ fn with(label: &'static str, value: impl Into<String>, level: Level, hint: &str)
         value: value.into(),
         hint: Some(hint.to_owned()),
         level,
+    }
+}
+
+/// Converting HEVC videos is optional: without it they go as they are, which most
+/// players play, and that is a remark only.
+fn video_line(found: Option<crate::transcode::Found>) -> Line {
+    use crate::transcode::Found;
+    const LABEL: &str = "Converting HEVC videos";
+    const AS_THEY_ARE: &str = "HEVC videos go as they are, and Signal Desktop may not play them";
+    match found {
+        Some(Found::Ready { tone_map: true }) => fine(LABEL, "ffmpeg with libx264"),
+        Some(Found::Ready { tone_map: false }) => with(
+            LABEL,
+            "ffmpeg with libx264",
+            Level::Note,
+            "without its zscale and tonemap filters, HDR videos come out pale",
+        ),
+        None => with(
+            LABEL,
+            "ffmpeg",
+            Level::Fine,
+            "whether it has libx264 is asked when an HEVC video is attached",
+        ),
+        Some(Found::NoH264) => with(
+            LABEL,
+            "not possible",
+            Level::Note,
+            &format!("ffmpeg has no libx264: {AS_THEY_ARE}"),
+        ),
+        Some(Found::NoFfmpeg) => with(
+            LABEL,
+            "not possible",
+            Level::Note,
+            &format!("ffmpeg was not found: {AS_THEY_ARE}"),
+        ),
     }
 }
 
@@ -829,6 +869,7 @@ fn desktop(facts: &Facts) -> Section {
     });
     lines.push(transcribe_line(facts.transcribe));
     lines.push(translate_line(facts.translate));
+    lines.push(video_line(facts.video));
     lines.push(match facts.summary {
         Summary::Own => fine("Catching up on a room", "a command of your own"),
         Summary::NotSet => with(
@@ -1212,6 +1253,7 @@ pub(crate) fn sample() -> Facts {
         transcribe: crate::notes::TranscribeFound::Whisper { ffmpeg: true },
         translate: crate::notes::TranslateFound::Not(crate::notes::NoTranslator::NotSet),
         summary: Summary::Own,
+        video: Some(crate::transcode::Found::Ready { tone_map: true }),
         editor_set: true,
         secret_store: SecretStoreMode::File,
         own_theme: false,
@@ -1228,6 +1270,57 @@ pub(crate) fn sample() -> Facts {
 mod tests {
     use super::*;
     use crate::config::Config;
+
+    #[test]
+    fn converting_hevc_videos_says_what_ffmpeg_can_do() {
+        use crate::transcode::Found;
+        let line = |facts: &Facts| {
+            Report::new(facts)
+                .sections
+                .iter()
+                .flat_map(|section| section.lines.clone())
+                .find(|line| line.label == "Converting HEVC videos")
+        };
+        let mut facts = sample();
+        let fine = line(&facts).unwrap();
+        assert_eq!(
+            (fine.value.as_str(), fine.level),
+            ("ffmpeg with libx264", Level::Fine)
+        );
+        assert_eq!(fine.hint, None);
+        facts.video = Some(Found::Ready { tone_map: false });
+        let pale = line(&facts).unwrap();
+        assert_eq!(pale.level, Level::Note);
+        assert!(pale.hint.unwrap().contains("HDR"));
+        // Not asked yet (the app, before the first HEVC video): fine, and says when.
+        facts.video = None;
+        let later = line(&facts).unwrap();
+        assert_eq!((later.value.as_str(), later.level), ("ffmpeg", Level::Fine));
+        assert!(
+            later
+                .hint
+                .unwrap()
+                .contains("when an HEVC video is attached")
+        );
+        // Without it they go as they are: optional, so a remark that says what it means.
+        for (found, why) in [
+            (Found::NoH264, "ffmpeg has no libx264"),
+            (Found::NoFfmpeg, "ffmpeg was not found"),
+        ] {
+            facts.video = Some(found);
+            let line = line(&facts).unwrap();
+            assert_eq!(
+                (line.value.as_str(), line.level),
+                ("not possible", Level::Note)
+            );
+            assert_eq!(
+                line.hint.unwrap(),
+                format!("{why}: HEVC videos go as they are, and Signal Desktop may not play them")
+            );
+        }
+        // The browser converts nothing, and says nothing of it.
+        assert!(line(&Facts::nothing_here()).is_none());
+    }
 
     #[test]
     fn transcribing_and_translating_say_what_is_set_up_and_why_not() {

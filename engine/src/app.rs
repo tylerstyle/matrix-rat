@@ -42,14 +42,17 @@ mod text_field;
 mod thread;
 mod thread_list;
 mod title;
+mod transcode;
 mod unread;
 mod verify;
 mod video;
 mod voice;
 
 pub use attach::AttachState;
+pub(crate) use attach::Scope;
 pub use playback::{AudioState, AudioView};
 pub use text_field::{EnterHint, TextFocus, TextKind};
+pub use transcode::ConvertView;
 pub use voice::{RecordingView, TakePhase};
 
 use std::path::PathBuf;
