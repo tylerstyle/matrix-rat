@@ -1406,6 +1406,34 @@ mod tests {
         assert_eq!(toast(&app), "This message cannot be edited");
     }
 
+    /// Ctrl-C while an earlier message is being edited gives up the edit, as Esc
+    /// does: the draft put aside for it comes back with the files waiting with it.
+    /// Ctrl-C on that draft then clears both.
+    #[test]
+    fn ctrl_c_on_an_edit_keeps_the_drafts_files() {
+        let scratch = Scratch::new("app-edit-files");
+        let notes = scratch.file("notes.txt", b"hello");
+        let (mut app, mut commands) = connected();
+        let ctrl_c = || InputEvent::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        app.on_event(InputEvent::Paste(notes.display().to_string()));
+        type_text(&mut app, "caption");
+        let mut own = remote("mine", "typo");
+        own.own = true;
+        app.rooms[0].messages.push(own);
+        app.timeline.selected = Some(2);
+        app.perform(Action::Edit);
+        assert_eq!(app.compose_mode, ComposeMode::Edit(2));
+        assert_eq!(app.composer.text(), "typo");
+        app.on_event(ctrl_c());
+        assert_eq!(app.compose_mode, ComposeMode::Normal);
+        assert_eq!(app.composer.text(), "caption");
+        assert_eq!(paths(&app), std::slice::from_ref(&notes));
+        app.on_event(ctrl_c());
+        assert!(app.composer.is_empty());
+        assert!(app.attachments().is_empty());
+        assert!(sent(&mut commands).is_empty());
+    }
+
     #[test]
     fn an_invitation_takes_no_files() {
         let scratch = Scratch::new("app-invite");

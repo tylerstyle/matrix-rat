@@ -6360,8 +6360,17 @@ impl App {
         }
     }
 
-    /// Empties the draft, with what is attached to it. False if there was nothing.
+    /// Empties the draft, with what is attached to it; while an earlier message is
+    /// edited, gives up the edit instead. False if there was nothing.
     fn clear_draft(&mut self) -> bool {
+        // The draft put aside for the edit comes back as it was, with the files
+        // waiting with it (a video being converted, a voice message).
+        if matches!(self.compose_mode, ComposeMode::Edit(_)) {
+            self.composer.take();
+            self.clear_completion_marks();
+            self.cancel_compose();
+            return true;
+        }
         // What is attached goes with the draft.
         let had_files = self.clear_attachments();
         // Also with nothing typed: a reply or an edit that was begun is given up (an
