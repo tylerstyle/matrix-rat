@@ -220,6 +220,8 @@ impl App {
             && let Some(list) = self.gallery_behind.take()
         {
             self.modal = Some(Modal::Gallery(list));
+            // Also when a tick brings it back: nothing else may draw meanwhile.
+            self.dirty = true;
         }
     }
 
@@ -1115,6 +1117,29 @@ mod tests {
         app.on_notice_click(ROOM, None);
         assert!(!app.images.viewer_open() && app.gallery_behind.is_none());
         assert_eq!(asked(&mut commands), (vec![], 1));
+    }
+
+    /// A gallery that waited behind a window comes back on the screen when the window
+    /// closes by itself (a tick finds it gone), not only once something else is drawn.
+    #[test]
+    fn a_gallery_back_after_a_window_closed_by_itself_is_drawn() {
+        let (mut app, mut commands) = app_with(held());
+        app.perform(Action::OpenGallery);
+        asked(&mut commands);
+        app.on_event(key(KeyCode::Enter));
+        assert!(app.images.viewer_open());
+        app.perform(Action::OpenSettings);
+        assert!(app.modal.is_some() && app.images.viewer_open());
+        // What the viewer showed went meanwhile: the list waits behind the window.
+        app.close_viewer();
+        assert!(app.gallery_behind.is_some());
+        // The window closes by itself (as the verification's does), and that is drawn.
+        app.modal = None;
+        app.take_dirty();
+        app.on_tick();
+        assert!(matches!(app.modal, Some(Modal::Gallery(_))));
+        assert!(app.take_dirty());
+        assert_eq!(asked(&mut commands), (vec![], 0));
     }
 
     /// What a walk of the session before brings, after a logout, is dropped.
