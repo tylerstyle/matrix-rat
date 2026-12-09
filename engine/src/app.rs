@@ -2729,10 +2729,11 @@ impl App {
         }
         self.help_open = false;
         self.images.close_viewer();
-        // The jump goes to the room: the gallery does not come back. A video makes
-        // way too, the gallery's or one of the timeline's (playing over the room the
-        // notification is about, or over the saved messages it opens).
+        // The jump goes to the room: the gallery does not come back, and its walk ends.
+        // A video makes way too, the gallery's or one of the timeline's (playing over
+        // the room the notification is about, or over the saved messages it opens).
         self.gallery_behind = None;
+        self.end_lost_gallery_walk();
         self.drop_video();
         if let Some((event_id, _)) = &event
             && self.reminder_clicked(room_id, event_id)

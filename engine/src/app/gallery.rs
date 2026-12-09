@@ -1097,7 +1097,8 @@ mod tests {
         assert_eq!(asked(&mut commands), (vec![], 0), "once");
     }
 
-    /// A click on a notification takes the gallery's place: its walk ends at once.
+    /// A click on a notification takes the gallery's place: its walk ends at once,
+    /// also when the gallery waited behind its viewer.
     #[test]
     fn a_notification_clicked_ends_the_gallerys_walk() {
         let (mut app, mut commands) = app_with(held());
@@ -1105,6 +1106,14 @@ mod tests {
         asked(&mut commands);
         app.on_notice_click(ROOM, None);
         assert!(app.modal.is_none());
+        assert_eq!(asked(&mut commands), (vec![], 1));
+
+        app.perform(Action::OpenGallery);
+        asked(&mut commands);
+        app.on_event(key(KeyCode::Enter));
+        assert!(app.images.viewer_open() && app.gallery_behind.is_some());
+        app.on_notice_click(ROOM, None);
+        assert!(!app.images.viewer_open() && app.gallery_behind.is_none());
         assert_eq!(asked(&mut commands), (vec![], 1));
     }
 
