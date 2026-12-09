@@ -79,8 +79,8 @@ build's tools; 2193 and 75 at 1.3.0, with 41 tests of the browser build's tools,
 and 6 doc-tests in vendored `ratzilla` and 277 headless browser checks; 2235 and 84 at 1.4.0,
 with 36 tests of the browser build's tools and 23 of the release workflow, and 290 headless
 browser checks; 2253 and 84 at 1.4.1; 2265 and 84 at 1.4.2, with 37 tests of the browser build's
-tools and 294 headless browser checks; 2286 and 85 at 1.4.3; 2502 and 86 at 1.5.0, with 37 tests of the browser build's tools, 27 of the
-release workflow and 345 headless browser checks; besides 13 measurements that are run by hand).
+tools and 294 headless browser checks; 2286 and 85 at 1.4.3; 2503 and 86 at 1.5.0, with 37 tests of the browser build's tools, 27 of the
+release workflow and 346 headless browser checks; besides 13 measurements that are run by hand).
 
 **Stack.** `matrix-sdk`, `matrix-sdk-ui` and `matrix-sdk-base` 0.20.0 (0.19.1 up to 1.0.3),
 and in the browser since 1.5.0 `matrix-sdk-indexeddb` 0.20.0 too, all pinned exactly (every

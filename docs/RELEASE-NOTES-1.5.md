@@ -269,10 +269,10 @@ message you have read no longer notifies a second time.
 - **Size**: the first visit loads about 7.24 MiB compressed (6.93 MiB for the 17.84 MiB
   WebAssembly module; 18.36 MiB uncompressed across 16 published files); later visits
   start from the browser's cache.
-- **Testing**: 2,502 unit tests (`matrix-rat`, `matrix-rat-engine`, `matrix-rat-web`, plus 3
+- **Testing**: 2,503 unit tests (`matrix-rat`, `matrix-rat-engine`, `matrix-rat-web`, plus 3
   unit and 6 doc-tests in vendored `ratzilla`), 86 tests against a real homeserver (the
   whole server suite passing in one run on Continuwuity 26.11, in one on Tuwunel 2.0 and in
-  one on Tuwunel 2.1), 37 browser-tool tests and 27 tests of the release workflow, and 345
+  one on Tuwunel 2.1), 37 browser-tool tests and 27 tests of the release workflow, and 346
   headless Chromium checks (0 CSP violations, 0 console errors), plus live testing on an
   iPhone (videos, voice messages, the 64 MB limit) and in a Signal-bridged room. New among
   them: a fake ffmpeg (progress, waiting in line, stops, failures, the limit) and, where
