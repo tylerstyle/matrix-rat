@@ -320,13 +320,6 @@ impl TempAudio {
     pub fn path(&self) -> &Path {
         &self.path
     }
-
-    /// Inert placeholder (no file on disk) used by browser in-memory recordings.
-    pub(crate) fn empty() -> Self {
-        Self {
-            path: PathBuf::new(),
-        }
-    }
 }
 
 /// The ending of a file of the stated type: one of a fixed few, `audio` for anything

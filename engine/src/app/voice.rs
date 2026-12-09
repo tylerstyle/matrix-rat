@@ -486,9 +486,11 @@ impl App {
                 return;
             };
             let limits = Limits::browser();
-            // A sound or video that plays would be recorded with it.
+            // A sound or video that plays would be recorded with it; drain the old
+            // sound's stop request before pushing StartRecording so ordering is explicit.
             self.close_video();
             self.stop_audio();
+            self.drain_audio_controls();
             self.drain_record_controls();
             self.audio.next_id += 1;
             let id = self.audio.next_id;
@@ -608,13 +610,22 @@ impl App {
         self.dirty = true;
     }
 
+    /// Stops a running browser voice recording and keeps it as a draft (called by the web
+    /// shell on `visibilitychange` -> hidden; plain window `blur` does not stop a browser
+    /// recording so permission prompts cannot cancel the first take).
+    pub fn stop_browser_recording(&mut self) {
+        self.stop_recording();
+    }
+
     /// Discards a recording that is still open (`Starting` or `Running`) in the open
-    /// conversation. A take that is already `Saving`, or belongs to another chat, is
+    /// conversation — or `Saving` in the browser, as a safety escape if the recorder
+    /// stalls. A terminal take that is already `Saving`, or belongs to another chat, is
     /// left untouched.
     pub(super) fn discard_active_recording(&mut self) -> bool {
-        let active_here = self
-            .recording_here()
-            .is_some_and(|view| matches!(view.phase, TakePhase::Starting | TakePhase::Running));
+        let active_here = self.recording_here().is_some_and(|view| {
+            matches!(view.phase, TakePhase::Starting | TakePhase::Running)
+                || (self.platform.is_browser() && view.phase == TakePhase::Saving)
+        });
         active_here && self.cancel_recording()
     }
 
@@ -644,6 +655,18 @@ impl App {
         let _ = take.control.send(RecordControl::Cancel);
         self.dirty = true;
         true
+    }
+
+    /// Clears the engine's active recording state when the browser page hides
+    /// (`pagehide` / bfcache) after the web shell has already stopped all microphone
+    /// tracks synchronously, so restoring from bfcache never leaves the engine stuck in
+    /// `Saving`.
+    pub fn cancel_browser_recording(&mut self) {
+        self.audio.record_start = None;
+        self.audio.browser_record_control = None;
+        if self.audio.take.take().is_some() {
+            self.dirty = true;
+        }
     }
 
     /// On every tick: a recording whose conversation is not the open one any more
@@ -854,15 +877,14 @@ mod tests {
         let path = file.path().to_owned();
         update(
             app,
-            RecordEvent::Done(Recording {
+            RecordEvent::Done(Recording::from_file(
                 file,
-                bytes: None,
-                duration: Duration::from_secs(secs),
-                waveform: vec![100, 1024, 3],
-                size: 28_000,
-                silent: false,
-                full: false,
-            }),
+                Duration::from_secs(secs),
+                vec![100, 1024, 3],
+                28_000,
+                false,
+                false,
+            )),
         );
         path
     }
@@ -1268,15 +1290,14 @@ mod tests {
             let file = TempAudio::voice(&dir.0, b"OggS").unwrap();
             update(
                 &mut app,
-                RecordEvent::Done(Recording {
+                RecordEvent::Done(Recording::from_file(
                     file,
-                    bytes: None,
-                    duration: Duration::from_secs(300),
-                    waveform: Vec::new(),
-                    size: 4,
+                    Duration::from_secs(300),
+                    Vec::new(),
+                    4,
                     silent,
                     full,
-                }),
+                )),
             );
             assert!(toast(&app).starts_with(said), "{}", toast(&app));
             assert_eq!(app.attachments().len(), 1);
@@ -2611,5 +2632,202 @@ mod tests {
                 control: RecordControl::Cancel,
             }]
         );
+    }
+
+    #[test]
+    fn browser_focus_lost_keeps_recording_and_pagehide_cancel_never_sticks_in_saving() {
+        use crate::audio::{
+            Control as AudioControl, End, Format, Formats, PlayerEvent, PlayerUpdate,
+        };
+        use crate::config::Config;
+        use crate::input::{InputEvent, KeyCode, KeyEvent, KeyModifiers};
+        use crate::keymap::Keymap;
+        use crate::modal::Setting;
+        use crate::platform::Platform;
+
+        // Doctor unbound_with_voice hides unbound Alt-M on browser when OFF, reports when ON.
+        let cfg = Config::parse("[keys.global]\nrecord_voice = \"none\"\n").unwrap();
+        let (km, problems) = Keymap::from_config(&cfg);
+        assert!(problems.is_empty(), "{problems:?}");
+        assert!(
+            !crate::doctor::unbound_with_voice(&km, Platform::Browser, false)
+                .contains(&"Record a voice message")
+        );
+        assert!(
+            crate::doctor::unbound_with_voice(&km, Platform::Browser, true)
+                .contains(&"Record a voice message")
+        );
+
+        let mut app = App::demo();
+        app.set_platform(Platform::Browser);
+        app.set_audio_formats(Formats::default().with(Format::OggOpus, true));
+        app.set_voice_recording_supported(true);
+        app.change_setting(Setting::RecordVoice, 0);
+        app.take_os_requests();
+
+        // Finding 1: plain window blur (FocusLost) while Starting (permission prompt open)
+        // must NOT stop or cancel a browser recording.
+        app.perform(Action::RecordVoice);
+        let id = match app.take_os_requests().as_slice() {
+            [OsRequest::StartRecording { id, .. }] => *id,
+            other => panic!("expected StartRecording, got {other:?}"),
+        };
+        assert_eq!(
+            app.recording_here().map(|v| v.phase),
+            Some(TakePhase::Starting)
+        );
+        app.on_event(InputEvent::FocusLost);
+        assert_eq!(
+            app.recording_here().map(|v| v.phase),
+            Some(TakePhase::Starting)
+        );
+        assert!(app.take_os_requests().is_empty());
+
+        // Plain blur while Running also keeps recording.
+        app.on_recording(RecordUpdate {
+            id,
+            event: RecordEvent::Started,
+        });
+        app.on_event(InputEvent::FocusLost);
+        assert_eq!(
+            app.recording_here().map(|v| v.phase),
+            Some(TakePhase::Running)
+        );
+        assert!(app.take_os_requests().is_empty());
+
+        // visibilitychange -> hidden calls stop_browser_recording(), which stops & keeps.
+        app.stop_browser_recording();
+        assert_eq!(
+            app.recording_here().map(|v| v.phase),
+            Some(TakePhase::Saving)
+        );
+        assert_eq!(
+            app.take_os_requests(),
+            vec![OsRequest::RecordControl {
+                id,
+                control: RecordControl::Stop,
+            }]
+        );
+
+        // Finding 2 (unknown-id reply): Cancelled clears Saving cleanly so user isn't stuck.
+        app.on_recording(RecordUpdate {
+            id,
+            event: RecordEvent::Cancelled,
+        });
+        assert!(app.recording_here().is_none());
+
+        // Finding 2 (pagehide sync cancel): clears take without sticking in Saving on Stop.
+        app.perform(Action::RecordVoice);
+        let id2 = match app.take_os_requests().as_slice() {
+            [OsRequest::StartRecording { id, .. }] => *id,
+            other => panic!("expected StartRecording, got {other:?}"),
+        };
+        app.on_recording(RecordUpdate {
+            id: id2,
+            event: RecordEvent::Started,
+        });
+        app.cancel_browser_recording();
+        assert!(app.recording_here().is_none());
+        app.stop_browser_recording();
+        assert!(app.recording_here().is_none());
+        assert!(app.take_os_requests().is_empty());
+
+        // Finding 2 (safety belt): Esc discards a browser recording stuck in Saving.
+        app.perform(Action::RecordVoice);
+        let id3 = match app.take_os_requests().as_slice() {
+            [OsRequest::StartRecording { id, .. }] => *id,
+            other => panic!("expected StartRecording, got {other:?}"),
+        };
+        app.stop_browser_recording();
+        assert_eq!(
+            app.recording_here().map(|v| v.phase),
+            Some(TakePhase::Saving)
+        );
+        app.take_os_requests();
+        app.on_event(InputEvent::Key(KeyEvent::new(
+            KeyCode::Esc,
+            KeyModifiers::NONE,
+        )));
+        assert!(app.recording_here().is_none());
+        assert_eq!(
+            app.take_os_requests(),
+            vec![OsRequest::RecordControl {
+                id: id3,
+                control: RecordControl::Cancel,
+            }]
+        );
+
+        // Nit 9c: starting a recording while a preview plays emits AudioControl::Stop
+        // strictly BEFORE StartRecording.
+        let mut ogg = b"OggS".to_vec();
+        ogg.resize(40, 0);
+        app.perform(Action::RecordVoice);
+        let id4 = match app.take_os_requests().as_slice() {
+            [OsRequest::StartRecording { id, .. }] => *id,
+            other => panic!("expected StartRecording, got {other:?}"),
+        };
+        app.on_recording(RecordUpdate {
+            id: id4,
+            event: RecordEvent::Done(Recording::from_bytes(
+                ogg,
+                Duration::from_secs(2),
+                vec![100, 400],
+                false,
+                false,
+            )),
+        });
+        app.perform(Action::PlayVoiceNote);
+        let preview_id = match app.take_os_requests().as_slice() {
+            [OsRequest::PlayVoicePreview { id, .. }] => *id,
+            other => panic!("expected PlayVoicePreview, got {other:?}"),
+        };
+        app.perform(Action::RecordVoice);
+        let ordered = app.take_os_requests();
+        assert_eq!(ordered.len(), 2, "{ordered:?}");
+        assert_eq!(
+            ordered[0],
+            OsRequest::AudioControl {
+                id: preview_id,
+                control: AudioControl::Stop,
+            }
+        );
+        assert!(matches!(ordered[1], OsRequest::StartRecording { .. }));
+        app.cancel_browser_recording();
+
+        // Nit 9d: browser failed draft preview uses browser wording, terminal keeps original.
+        app.perform(Action::PlayVoiceNote);
+        let preview_id2 = match app.take_os_requests().as_slice() {
+            [OsRequest::PlayVoicePreview { id, .. }] => *id,
+            other => panic!("expected PlayVoicePreview, got {other:?}"),
+        };
+        app.on_audio(PlayerUpdate {
+            id: preview_id2,
+            event: PlayerEvent::Ended(End::Failed),
+        });
+        assert_eq!(
+            toast(&app),
+            "Could not play back the recorded voice message"
+        );
+
+        // Terminal FocusLost still stops recording, and failed draft keeps terminal wording.
+        let dir = Bin::new("term-focus-and-draft", &[]);
+        let mut term = offered();
+        term.perform(Action::RecordVoice);
+        let mut term_req = recording(&mut term);
+        term.on_event(InputEvent::FocusLost);
+        assert_eq!(
+            term.recording_here().map(|v| v.phase),
+            Some(TakePhase::Saving)
+        );
+        assert_eq!(term_req.control.try_recv(), Ok(RecordControl::Stop));
+        done(&mut term, &dir, 2);
+        term.set_test_player(crate::audio::Kind::Mpv, dir.0.clone());
+        term.perform(Action::PlayVoiceNote);
+        let play_req = term.take_audio_start().expect("terminal draft start");
+        term.on_audio(PlayerUpdate {
+            id: play_req.id,
+            event: PlayerEvent::Ended(End::Failed),
+        });
+        assert_eq!(toast(&term), "The player could not play this file");
     }
 }

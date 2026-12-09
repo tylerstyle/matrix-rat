@@ -167,12 +167,10 @@ pub enum RecordedAudio {
     Bytes(Vec<u8>),
 }
 
-/// A finished recording, waiting in a file of its own or in memory (browser).
+/// A finished recording, waiting in a file of its own (terminal) or in memory (browser).
 pub struct Recording {
-    /// Removed when this is dropped (or freed from memory in the browser).
-    pub file: TempAudio,
-    /// In-memory Ogg/Opus bytes for browser recordings (`Some` on browser, `None` on terminal).
-    pub bytes: Option<Vec<u8>>,
+    /// Underlying owner-only temp file (terminal) or Ogg/Opus buffer (browser).
+    pub audio: RecordedAudio,
     pub duration: Duration,
     /// At most [`WAVE_VALUES`] values, each at most [`MAX_AMPLITUDE`].
     pub waveform: Vec<u16>,
@@ -185,6 +183,26 @@ pub struct Recording {
 }
 
 impl Recording {
+    /// Builds a finished terminal voice recording backed by an owner-only temp file.
+    #[cfg(any(not(target_family = "wasm"), test))]
+    pub fn from_file(
+        file: TempAudio,
+        duration: Duration,
+        waveform: Vec<u16>,
+        size: u64,
+        silent: bool,
+        full: bool,
+    ) -> Self {
+        Self {
+            audio: RecordedAudio::File(file),
+            duration,
+            waveform,
+            size,
+            silent,
+            full,
+        }
+    }
+
     /// Builds a finished browser voice recording held in memory (no temp file on disk).
     pub fn from_bytes(
         ogg: Vec<u8>,
@@ -195,8 +213,7 @@ impl Recording {
     ) -> Self {
         let size = ogg.len() as u64;
         Self {
-            file: TempAudio::empty(),
-            bytes: Some(ogg),
+            audio: RecordedAudio::Bytes(ogg),
             duration,
             waveform,
             size,
@@ -207,10 +224,7 @@ impl Recording {
 
     /// Extracts the underlying terminal file or in-memory Ogg/Opus buffer.
     pub fn into_audio(self) -> RecordedAudio {
-        match self.bytes {
-            Some(bytes) => RecordedAudio::Bytes(bytes),
-            None => RecordedAudio::File(self.file),
-        }
+        self.audio
     }
 }
 

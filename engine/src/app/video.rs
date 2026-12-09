@@ -1370,9 +1370,30 @@ mod tests {
         assert!(!app.video_open());
         let reqs = app.take_os_requests();
         assert!(reqs.contains(&OsRequest::ReleaseVideo));
-        assert!(
-            reqs.iter()
-                .any(|r| matches!(r, OsRequest::StartRecording { .. }))
-        );
+        let rec_id2 = reqs
+            .iter()
+            .find_map(|r| match r {
+                OsRequest::StartRecording { id, .. } => Some(*id),
+                _ => None,
+            })
+            .expect("expected StartRecording");
+        app.on_recording(RecordUpdate {
+            id: rec_id2,
+            event: RecordEvent::Started,
+        });
+
+        // 5. Playing a video from the gallery (`open_gallery_video` -> `start_video`)
+        //    also stops any running voice recording cleanly.
+        let gallery_file = video_msg("v2", "gal.mp4", Some(2048), Some("video/mp4"))
+            .file
+            .unwrap();
+        assert!(app.open_gallery_video("!beta".to_owned(), "$v2".to_owned(), gallery_file, true));
+        assert!(app.video_open());
+        let reqs = app.take_os_requests();
+        assert!(reqs.contains(&OsRequest::RecordControl {
+            id: rec_id2,
+            control: RecordControl::Stop,
+        }));
+        assert!(reqs.contains(&OsRequest::UnlockVideo));
     }
 }

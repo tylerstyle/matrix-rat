@@ -351,6 +351,11 @@ pub(crate) enum Work {
     VideoDownload,
     /// The browser voice recorder reported progress, completion, or failure: `App::on_recording`.
     Recording(RecordUpdate),
+    /// The tab became hidden (`visibilitychange`): stop and keep any active voice recording.
+    StopRecording,
+    /// The page is hiding (`pagehide` / bfcache): clear the engine's voice recording state
+    /// after microphone tracks were already stopped synchronously.
+    CancelRecording,
     /// Wake or restart the Matrix worker's sync after returning from background / offline.
     NudgeSync,
 }
@@ -824,9 +829,16 @@ impl Shell {
     }
 
     /// Cancels any running browser voice recording immediately, releasing microphone
-    /// tracks (logout, `pagehide`, session end).
+    /// tracks (logout, session end).
     pub(crate) fn cancel_recording(&self) {
         self.voice.cancel();
+    }
+
+    /// Cancels any running browser voice recording synchronously and clears the engine's
+    /// active take (`pagehide` / bfcache) so restoring the page cannot stick in `Saving`.
+    pub(crate) fn cancel_recording_and_notify(self: &Rc<Self>) {
+        self.voice.cancel();
+        self.run(Work::CancelRecording);
     }
 
     /// Stops the sound that plays, and lets its `Blob` go (logout, `pagehide`): the app
@@ -1656,6 +1668,8 @@ impl Shell {
                     | Work::Video(_)
                     | Work::VideoDownload
                     | Work::Recording(_)
+                    | Work::StopRecording
+                    | Work::CancelRecording
             );
             let (effects, room_changed) = {
                 let mut app = self.app.borrow_mut();
@@ -1721,6 +1735,8 @@ impl Shell {
                     Work::Video(update) => app.on_video(update),
                     Work::VideoDownload => app.save_video_original(),
                     Work::Recording(update) => app.on_recording(update),
+                    Work::StopRecording => app.stop_browser_recording(),
+                    Work::CancelRecording => app.cancel_browser_recording(),
                 }
                 let room_changed = self.last_room_id.try_borrow_mut().is_ok_and(|mut prev| {
                     let next_room = app.open_room_id();

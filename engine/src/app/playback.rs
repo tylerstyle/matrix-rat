@@ -996,7 +996,7 @@ impl App {
                 self.audio.shown = None;
                 self.dirty = true;
                 match end {
-                    End::Failed if was_draft => {
+                    End::Failed if was_draft && self.audio.browser.is_some() => {
                         self.show_toast("Could not play back the recorded voice message");
                     }
                     End::Failed if self.audio.browser.is_some() => {

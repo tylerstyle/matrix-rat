@@ -6030,8 +6030,13 @@ impl App {
                 self.dirty = true;
             }
             InputEvent::FocusLost => {
-                // Nobody watches the microphone from another window.
-                self.stop_recording();
+                // Terminal: nobody watches the microphone from another window.
+                // Browser: a plain `blur` fires while the microphone permission prompt
+                // takes focus (dropping the first take); the web shell stops recordings
+                // on `visibilitychange` -> hidden instead.
+                if !self.platform.is_browser() {
+                    self.stop_recording();
+                }
                 self.window_focused = false;
                 self.found.focus_reports = true;
                 if self.composer.set_selection(None) {
@@ -13285,15 +13290,16 @@ mod tests {
         let voice_id = app.audio.next_id;
         app.on_recording(crate::audio::record::RecordUpdate {
             id: voice_id,
-            event: crate::audio::record::RecordEvent::Done(crate::audio::record::Recording {
-                file: temp_voice,
-                bytes: None,
-                duration: Duration::from_secs(7),
-                waveform: vec![123, 456, 789],
-                size: 4,
-                silent: false,
-                full: false,
-            }),
+            event: crate::audio::record::RecordEvent::Done(
+                crate::audio::record::Recording::from_file(
+                    temp_voice,
+                    Duration::from_secs(7),
+                    vec![123, 456, 789],
+                    4,
+                    false,
+                    false,
+                ),
+            ),
         });
         assert_eq!(app.attachments().len(), 1);
         app.perform(Action::PlayVoiceNote);

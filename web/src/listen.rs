@@ -736,6 +736,7 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
         move |_| {
             if document.hidden() {
                 shell.pause_video();
+                shell.run(Work::StopRecording);
                 shell.cancel_glide();
                 held.set(None);
                 bar_hold.set(None);
@@ -765,7 +766,7 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
                 // its `Blob`s go. A locked screen is no `pagehide`: there it plays on.
                 shell.stop_audio(true);
                 shell.close_video(true);
-                shell.cancel_recording();
+                shell.cancel_recording_and_notify();
                 shell.run(Work::FlushDraft);
                 shell.field().wipe_secret();
             }

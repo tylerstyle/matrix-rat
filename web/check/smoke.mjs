@@ -11547,13 +11547,17 @@ if (sessionUrl && part("voice")) {
     const log = window.__mrVoice = {
       gumCalls: 0,
       denyNext: false,
+      holdGum: false,
+      heldGum: [],
+      suppressNextOnstop: false,
+      recorders: [],
       tracks: [],
       stopCalls: 0,
+      markStopKey: null,
       created: [],
       revoked: [],
       plays: [],
       element: null,
-      msUpdates: [],
     };
     if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
       const origGum = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
@@ -11563,17 +11567,46 @@ if (sessionUrl && part("voice")) {
           log.denyNext = false;
           throw new DOMException("Permission denied", "NotAllowedError");
         }
+        if (log.holdGum) {
+          log.holdGum = false;
+          await new Promise((resolve) => { log.heldGum.push(resolve); });
+        }
         const stream = await origGum(constraints);
         for (const track of stream.getTracks()) {
           log.tracks.push(track);
           const origStop = track.stop.bind(track);
           track.stop = function () {
             log.stopCalls += 1;
+            if (log.markStopKey) {
+              try { sessionStorage.setItem(log.markStopKey, String(log.stopCalls)); } catch (_) {}
+            }
             return origStop();
           };
         }
         return stream;
       };
+    }
+    if (typeof window.MediaRecorder === "function") {
+      const OrigMR = window.MediaRecorder;
+      const WrappedMR = function (stream, opts) {
+        const rec = opts !== undefined ? new OrigMR(stream, opts) : new OrigMR(stream);
+        const entry = { rec, suppressOnstop: false, origOnstop: null };
+        log.recorders.push(entry);
+        const origStop = rec.stop.bind(rec);
+        rec.stop = function () {
+          if (log.suppressNextOnstop) {
+            log.suppressNextOnstop = false;
+            entry.suppressOnstop = true;
+            // Suppress only onstop so the 2 s failsafe salvages the collected 1 s chunks.
+            rec.onstop = null;
+          }
+          return origStop();
+        };
+        return rec;
+      };
+      WrappedMR.prototype = OrigMR.prototype;
+      WrappedMR.isTypeSupported = (t) => OrigMR.isTypeSupported(t);
+      window.MediaRecorder = WrappedMR;
     }
     const create = URL.createObjectURL;
     URL.createObjectURL = function (object) {
@@ -11946,7 +11979,151 @@ if (sessionUrl && part("voice")) {
       recSwitch && !!afterSwitch && afterSwitch.allEnded,
       JSON.stringify({ started: recSwitch, tracks: afterSwitch?.trackStates }));
 
-    // 8. Phone key bar (390x844, coarse pointer): "Rec" absent when OFF, appears when ON, tap records & stops.
+    // 7b. Finding 1 (HIGH): window blur while getUserMedia permission prompt is pending
+    // must NOT cancel the first recording; visibilitychange -> hidden stops it cleanly.
+    const tracksBeforeBlur = (await voiceState(deskPage)).trackCount;
+    await deskPage.eval(`window.__mrVoice.holdGum = true;`);
+    await deskPage.key("m", "KeyM", 77, 1);
+    const startingShown = await deskPage.waitText("starting…", 5000);
+    await deskPage.eval(`window.dispatchEvent(new Event("blur"));`);
+    await sleep(180);
+    const stillStarting = (await deskPage.text()).includes("starting…");
+    await deskPage.eval(`const r = window.__mrVoice.heldGum.shift(); if (r) r();`);
+    const ranAfterBlur = await deskPage.waitFor((t) => /● 0:0\d/.test(t), "recording started after blur", 10000);
+    // Simulate visibilitychange -> hidden (stopping the take cleanly).
+    await deskPage.eval(`(() => {
+      Object.defineProperty(document, "hidden", { value: true, configurable: true });
+      document.dispatchEvent(new Event("visibilitychange"));
+      delete document.hidden;
+    })()`);
+    const afterVisHide = await waitVoice(
+      deskPage,
+      (s) => s.trackCount > tracksBeforeBlur && s.allEnded,
+      6000,
+    );
+    await deskPage.waitFor((t) => !/● 0:0\d/.test(t) && !t.includes("saving…"), "settled after visibilitychange", 6000);
+    ok("voice: window blur during pending getUserMedia keeps recording alive; visibilitychange(hidden) stops it",
+      startingShown && stillStarting && ranAfterBlur && !!afterVisHide && afterVisHide.allEnded,
+      JSON.stringify({ startingShown, stillStarting, ranAfterBlur, tracks: afterVisHide?.trackStates }));
+
+    // 7c. Finding 2 (MEDIUM): pagehide (bfcache) releases mic tracks AND clears engine take (never stuck in Saving).
+    const tracksBeforeHide = (await voiceState(deskPage)).trackCount;
+    await deskPage.key("m", "KeyM", 77, 1);
+    const recBeforeHide = await deskPage.waitFor((t) => /● 0:0\d/.test(t), "recording before pagehide", 10000);
+    await deskPage.eval(`window.dispatchEvent(new PageTransitionEvent("pagehide", { persisted: true }));`);
+    const afterPagehide = await waitVoice(
+      deskPage,
+      (s) => s.trackCount > tracksBeforeHide && s.allEnded,
+      5000,
+    );
+    const clearedAfterHide = await deskPage.waitFor(
+      (t) => !/● 0:0\d/.test(t) && !t.includes("saving…") && !t.includes("starting…"),
+      "engine cleared after pagehide",
+      5000,
+    );
+    // Prove a new recording can start immediately after simulated bfcache restore.
+    await deskPage.key("m", "KeyM", 77, 1);
+    const recAfterRestore = await deskPage.waitFor((t) => /● 0:0\d/.test(t), "new take after pagehide", 10000);
+    await deskPage.key("Escape", "Escape", 27);
+    await waitVoice(deskPage, (s) => s.allEnded, 5000);
+    ok("voice: pagehide (bfcache) stops mic tracks and clears engine take without sticking in Saving",
+      recBeforeHide && !!afterPagehide && afterPagehide.allEnded && clearedAfterHide && recAfterRestore,
+      JSON.stringify({ recBeforeHide, clearedAfterHide, recAfterRestore, tracks: afterPagehide?.trackStates }));
+
+    // 7d. Finding 3 + 7: 2 s stop failsafe salvages collected timeslice chunks when onstop never fires.
+    // Remove any leftover draft from 7b first.
+    const leftoverX = await deskPage.find("✕");
+    if (leftoverX) {
+      await deskPage.click(leftoverX[0], leftoverX[1]);
+      await deskPage.waitGone("✕", 4000);
+    }
+    const tracksBeforeFail = (await voiceState(deskPage)).trackCount;
+    await deskPage.key("m", "KeyM", 77, 1);
+    await deskPage.waitFor((t) => /● 0:0[1-9]/.test(t), "recording >= 1 s before failsafe", 10000);
+    await sleep(450);
+    await deskPage.eval(`window.__mrVoice.suppressNextOnstop = true;`);
+    await deskPage.key("m", "KeyM", 77, 1);
+    const salvagedChip = await deskPage.waitFor(
+      (t) => t.includes("Voice message · 0:0") && t.includes("✕"),
+      "2 s failsafe salvaged draft chip",
+      8000,
+    );
+    const afterFailsafe = await waitVoice(
+      deskPage,
+      (s) => s.trackCount > tracksBeforeFail && s.allEnded,
+      5000,
+    );
+    ok("voice: 2 s stop failsafe salvages collected WebM/Opus chunks into a draft chip and stops mic tracks",
+      salvagedChip && !!afterFailsafe && afterFailsafe.allEnded,
+      JSON.stringify({ salvagedChip, tracks: afterFailsafe?.trackStates }));
+    const salvX = await deskPage.find("✕");
+    if (salvX) {
+      await deskPage.click(salvX[0], salvX[1]);
+      await deskPage.waitGone("✕", 4000);
+    }
+
+    // 7e. Finding 7: MediaRecorder.onerror tears down mic tracks and reports error cleanly.
+    const tracksBeforeErr = (await voiceState(deskPage)).trackCount;
+    await deskPage.key("m", "KeyM", 77, 1);
+    await deskPage.waitFor((t) => /● 0:0\d/.test(t), "recording before onerror", 10000);
+    await deskPage.eval(`(() => {
+      const e = window.__mrVoice.recorders.at(-1);
+      if (e && e.rec && typeof e.rec.onerror === "function") e.rec.onerror(new Event("error"));
+    })()`);
+    const errToast = await deskPage.waitText("could not be encoded", 5000);
+    const afterErr = await waitVoice(deskPage, (s) => s.trackCount > tracksBeforeErr && s.allEnded, 5000);
+    ok("voice: MediaRecorder.onerror shows clear toast and stops all mic tracks",
+      errToast && !!afterErr && afterErr.allEnded,
+      JSON.stringify({ errToast, tracks: afterErr?.trackStates }));
+
+    // 7f. Finding 7: live size-cap abort stops mic tracks and reports too large.
+    const tracksBeforeCap = (await voiceState(deskPage)).trackCount;
+    await deskPage.key("m", "KeyM", 77, 1);
+    await deskPage.waitFor((t) => /● 0:0\d/.test(t), "recording before size cap", 10000);
+    await deskPage.eval(`(() => {
+      const e = window.__mrVoice.recorders.at(-1);
+      if (e && e.rec && typeof e.rec.ondataavailable === "function") {
+        const fakeBlob = new Blob([]);
+        Object.defineProperty(fakeBlob, "size", { value: 17 * 1024 * 1024 });
+        e.rec.ondataavailable(new BlobEvent("dataavailable", { data: fakeBlob }));
+      }
+    })()`);
+    const capToast = await deskPage.waitText("grew too large", 5000);
+    const afterCap = await waitVoice(deskPage, (s) => s.trackCount > tracksBeforeCap && s.allEnded, 5000);
+    ok("voice: exceeding 16 MiB size cap aborts capture immediately and stops all mic tracks",
+      capToast && !!afterCap && afterCap.allEnded,
+      JSON.stringify({ capToast, tracks: afterCap?.trackStates }));
+
+    // 7g. Finding 7: logout while recording stops every mic track before reloading to login.
+    await deskPage.key("m", "KeyM", 77, 1);
+    await deskPage.waitFor((t) => /● 0:0\d/.test(t), "recording before logout", 10000);
+    await deskPage.eval(`(() => {
+      sessionStorage.removeItem("__mrVoiceLogoutStop");
+      window.__mrVoice.markStopKey = "__mrVoiceLogoutStop";
+      window.__beforeVoiceLogout = 1;
+    })()`);
+    await deskPage.key("p", "KeyP", 80, 2);
+    await deskPage.waitText("Command palette", 5000);
+    await deskPage.type("log out");
+    await sleep(200);
+    await deskPage.key("Enter", "Enter", 13);
+    await sleep(250);
+    await deskPage.key("Enter", "Enter", 13);
+    await sleep(250);
+    await deskPage.key("Enter", "Enter", 13);
+    let loggedOut = false;
+    for (let i = 0; i < 200 && !loggedOut; i++) {
+      await sleep(100);
+      loggedOut = (await deskPage.eval("document.readyState === 'complete' && window.__beforeVoiceLogout === undefined").catch(() => false)) === true;
+    }
+    const loginAgain = loggedOut && (await deskPage.waitText("Log in to Matrix", 30000));
+    const stoppedBeforeReload = await deskPage.eval("sessionStorage.getItem('__mrVoiceLogoutStop') !== null").catch(() => false);
+    ok("voice: logout during recording stops mic tracks before reloading to the login screen",
+      loggedOut && loginAgain && stoppedBeforeReload,
+      JSON.stringify({ loggedOut, loginAgain, stoppedBeforeReload }));
+
+    // 8. Phone key bar (390x844, coarse pointer): "Rec" absent when OFF, appears when ON,
+    // tap Rec starts recording and tap " ■ " stops it into a real draft chip (no Esc fallback!).
     await phonePage.cmd("Emulation.setTouchEmulationEnabled", { enabled: true, configuration: "mobile", maxTouchPoints: 2 });
     await phonePage.size(390, 844, true);
     await phonePage.cmd("Page.addScriptToEvaluateOnNewDocument", { source: VOICE_WATCH });
@@ -11971,24 +12148,30 @@ if (sessionUrl && part("voice")) {
     const recChipOn = await phonePage.find("Rec");
     const phoneGumBeforeTap = (await voiceState(phonePage)).gumCalls;
     let phoneRecorded = false;
+    let stopChipFound = false;
+    let phoneDraftChip = false;
     if (recChipOn) {
       await phonePage.click(recChipOn[0], recChipOn[1]);
-      phoneRecorded = await phonePage.waitFor((t) => /● 0:0\d/.test(t) || t.includes(" ■ "), "phone recording started", 10000);
-      await sleep(1100);
+      phoneRecorded = await phonePage.waitFor((t) => /● 0:0[1-9]/.test(t) && t.includes(" ■ "), "phone recording >= 1 s with stop chip", 10000);
+      await sleep(300);
       const stopChip = await phonePage.find(" ■ ");
+      stopChipFound = !!stopChip;
       if (stopChip) {
         await phonePage.click(stopChip[0], stopChip[1]);
-      } else {
-        await phonePage.key("Escape", "Escape", 27);
+        phoneDraftChip = await phonePage.waitFor(
+          (t) => t.includes("Voice message · 0:0") && t.includes("✕"),
+          "phone voice draft chip after tapping stop",
+          8000,
+        );
       }
     }
     const phoneAfter = await waitVoice(phonePage, (s) => s.trackCount >= 1 && s.allEnded, 6000);
-    ok("voice: phone key bar hides Rec when OFF, shows Rec when ON, and tap starts/stops recording cleanly",
+    ok("voice: phone key bar hides Rec when OFF, shows Rec when ON, tap Rec starts and tap ■ keeps draft",
       !recChipOff && !!recChipOn && phoneGumBeforeTap === 0 &&
-        phoneRecorded && !!phoneAfter && phoneAfter.allEnded,
+        phoneRecorded && stopChipFound && phoneDraftChip && !!phoneAfter && phoneAfter.allEnded,
       JSON.stringify({
         off: !!recChipOff, on: !!recChipOn, gumBefore: phoneGumBeforeTap,
-        recorded: phoneRecorded, tracks: phoneAfter?.trackStates,
+        recorded: phoneRecorded, stopChipFound, phoneDraftChip, tracks: phoneAfter?.trackStates,
       }));
   } finally {
     await unsupPage.close().catch(() => {});

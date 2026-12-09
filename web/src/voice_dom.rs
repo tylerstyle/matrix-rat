@@ -17,14 +17,15 @@ use std::time::Duration;
 
 use js_sys::{Array, Reflect, Uint8Array};
 use matrix_rat_engine::engine::{
-    Instant, RecordControl, RecordEvent, RecordFailure, RecordLimits, RecordUpdate, sleep_until,
+    Instant, RecordControl, RecordEvent, RecordFailure, RecordLimitStatus, RecordLimits,
+    RecordUpdate, sleep_until,
 };
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{
-    AnalyserNode, AudioContext, Blob, BlobEvent, MediaRecorder, MediaRecorderOptions, MediaStream,
-    MediaStreamConstraints, MediaStreamTrack,
+    AnalyserNode, AudioContext, AudioContextState, Blob, BlobEvent, MediaRecorder,
+    MediaRecorderOptions, MediaStream, MediaStreamConstraints, MediaStreamTrack,
 };
 
 use crate::dom;
@@ -188,8 +189,16 @@ impl VoiceRecorder {
                 });
             }
         };
+        // Best-effort AudioContext created and resumed synchronously inside the user's
+        // tap/key gesture (required on Safari/iOS WebKit so it does not stay suspended
+        // and feed flat 128s into the waveform meter).
+        let audio_ctx = AudioContext::new().ok().inspect(|ctx| {
+            let _ = ctx.resume();
+        });
         let gen_tag = self.next_gen();
-        *self.active.borrow_mut() = Some(ActiveTake::new(id, gen_tag, limits));
+        let mut take = ActiveTake::new(id, gen_tag, limits);
+        take.audio_ctx = audio_ctx;
+        *self.active.borrow_mut() = Some(take);
 
         let weak = Rc::downgrade(shell);
         wasm_bindgen_futures::spawn_local(async move {
@@ -241,12 +250,19 @@ impl VoiceRecorder {
     }
 
     /// Handles `Stop` (finish and keep) or `Cancel` (discard immediately) for `id`.
+    /// Unknown `id`s (e.g. already cancelled on `pagehide` before bfcache restore) are
+    /// answered with [`RecordEvent::Cancelled`] so the engine can never stick in `Saving`.
     pub(crate) fn control(&self, shell: &Rc<Shell>, id: u64, control: RecordControl) {
         match control {
             RecordControl::Cancel => {
                 let is_this = self.active.borrow().as_ref().is_some_and(|t| t.id == id);
                 if is_this {
                     self.cancel();
+                } else {
+                    shell.run(Work::Recording(RecordUpdate {
+                        id,
+                        event: RecordEvent::Cancelled,
+                    }));
                 }
             }
             RecordControl::Stop => self.stop_internal(shell, id, false),
@@ -277,28 +293,23 @@ impl VoiceRecorder {
 
     fn begin_with_stream(&self, shell: &Rc<Shell>, id: u64, gen_tag: u64, stream: MediaStream) {
         let state = {
-            let slot = self.active.borrow();
-            match slot.as_ref() {
-                Some(t) if t.gen_tag == gen_tag => Some((t.stopping, t.limits)),
+            let mut slot = self.active.borrow_mut();
+            match slot.as_mut() {
+                Some(t) if t.gen_tag == gen_tag => Some((t.limits, t.audio_ctx.take())),
                 _ => None,
             }
         };
-        let Some((stopping, limits)) = state else {
-            // Cancelled or replaced while the browser permission prompt was open.
+        let Some((limits, prewarmed_ctx)) = state else {
+            // Cancelled, stopped while pending, or replaced while the permission prompt
+            // was open.
             stop_stream_tracks(&stream);
             return;
         };
-        if stopping {
-            stop_stream_tracks(&stream);
-            let _ = self.take_if_gen(gen_tag);
-            shell.run(Work::Recording(RecordUpdate {
-                id,
-                event: RecordEvent::Cancelled,
-            }));
-            return;
-        }
 
         let Some(recorder) = make_media_recorder(&stream) else {
+            if let Some(ctx) = prewarmed_ctx {
+                let _ = ctx.close();
+            }
             stop_stream_tracks(&stream);
             let _ = self.take_if_gen(gen_tag);
             dom::log_kind("microphone recording is not supported");
@@ -311,7 +322,7 @@ impl VoiceRecorder {
 
         // Best-effort AnalyserNode for live level bar and outgoing waveform (never
         // connected to `ctx.destination` so there is zero speaker feedback).
-        let (audio_ctx, analyser, sample_buf) = make_analyser(&stream);
+        let (audio_ctx, analyser, sample_buf) = make_analyser(prewarmed_ctx, &stream);
 
         let on_data = {
             let weak = Rc::downgrade(shell);
@@ -383,56 +394,10 @@ impl VoiceRecorder {
                 if shell.stopped() {
                     return;
                 }
-                let Some(mut take) = shell.voice().take_if_gen(gen_tag) else {
+                let Some(take) = shell.voice().take_if_gen(gen_tag) else {
                     return;
                 };
-                // Immediately release microphone tracks and close AudioContext.
-                take.teardown_media();
-                let chunks = std::mem::take(&mut take.chunks);
-                let meter = std::mem::take(&mut take.meter);
-                let full = take.full;
-                let limits = take.limits;
-                drop(take);
-
-                let arr = Array::new();
-                for chunk in chunks {
-                    arr.push(&chunk);
-                }
-                let Ok(blob) = Blob::new_with_blob_sequence(&arr) else {
-                    dom::log_kind("microphone recording could not be read");
-                    shell.run(Work::Recording(RecordUpdate {
-                        id,
-                        event: RecordEvent::Failed(RecordFailure::Encoder),
-                    }));
-                    return;
-                };
-                let weak_inner = Rc::downgrade(&shell);
-                wasm_bindgen_futures::spawn_local(async move {
-                    let buf = JsFuture::from(blob.array_buffer()).await;
-                    let Some(shell) = weak_inner.upgrade() else {
-                        return;
-                    };
-                    if shell.stopped() {
-                        return;
-                    }
-                    let event = match buf {
-                        Ok(ab) => {
-                            let bytes = Uint8Array::new(&ab).to_vec();
-                            match voice::finish_recording(&bytes, limits, &meter, full) {
-                                Ok(recording) => RecordEvent::Done(recording),
-                                Err(failure) => {
-                                    dom::log_kind("microphone recording could not be kept");
-                                    RecordEvent::Failed(failure)
-                                }
-                            }
-                        }
-                        Err(_) => {
-                            dom::log_kind("microphone recording could not be read");
-                            RecordEvent::Failed(RecordFailure::Encoder)
-                        }
-                    };
-                    shell.run(Work::Recording(RecordUpdate { id, event }));
-                });
+                finalize_take(&shell, id, take, false);
             })
         };
 
@@ -510,14 +475,21 @@ impl VoiceRecorder {
                     else {
                         return;
                     };
-                    if let Some(analyser) = take.analyser.clone() {
+                    let ctx_running = take
+                        .audio_ctx
+                        .as_ref()
+                        .is_some_and(|ctx| ctx.state() == AudioContextState::Running);
+                    if ctx_running && let Some(analyser) = take.analyser.clone() {
                         analyser.get_byte_time_domain_data(&mut take.sample_buf);
                         let peak = voice::peak_from_time_domain(&take.sample_buf);
                         take.meter.push_peak(peak);
                     }
                     let secs = ((now - take.started_ms).max(0.0)) / 1000.0;
                     let elapsed = Duration::from_secs_f64(secs);
-                    if elapsed >= limits.longest {
+                    if matches!(
+                        voice::check_elapsed(elapsed, limits),
+                        RecordLimitStatus::Reached
+                    ) {
                         take.full = true;
                         let level = take.meter.take_level();
                         Some((limits.longest, level, true))
@@ -545,8 +517,8 @@ impl VoiceRecorder {
 
     fn stop_internal(&self, shell: &Rc<Shell>, id: u64, full: bool) {
         enum Action {
-            None,
-            CancelPending,
+            AlreadyStopping,
+            Cancelled,
             StopRecorder {
                 recorder: MediaRecorder,
                 gen_tag: u64,
@@ -555,7 +527,8 @@ impl VoiceRecorder {
         let action = {
             let mut slot = self.active.borrow_mut();
             match slot.as_mut() {
-                Some(take) if take.id == id && !take.stopping => {
+                Some(take) if take.id == id && take.stopping => Action::AlreadyStopping,
+                Some(take) if take.id == id => {
                     take.stopping = true;
                     take.full |= full;
                     match take.recorder.clone() {
@@ -565,16 +538,16 @@ impl VoiceRecorder {
                         },
                         None => {
                             *slot = None;
-                            Action::CancelPending
+                            Action::Cancelled
                         }
                     }
                 }
-                _ => Action::None,
+                _ => Action::Cancelled,
             }
         };
         match action {
-            Action::None => {}
-            Action::CancelPending => {
+            Action::AlreadyStopping => {}
+            Action::Cancelled => {
                 shell.run(Work::Recording(RecordUpdate {
                     id,
                     event: RecordEvent::Cancelled,
@@ -582,16 +555,14 @@ impl VoiceRecorder {
             }
             Action::StopRecorder { recorder, gen_tag } => {
                 if recorder.stop().is_err() {
-                    if self.take_if_gen(gen_tag).is_some() {
-                        dom::log_kind("microphone recording could not be stopped");
-                        shell.run(Work::Recording(RecordUpdate {
-                            id,
-                            event: RecordEvent::Failed(RecordFailure::Encoder),
-                        }));
+                    if let Some(take) = self.take_if_gen(gen_tag) {
+                        finalize_take(shell, id, take, true);
                     }
                     return;
                 }
-                // Failsafe in case a browser drops `onstop`: release mic tracks cleanly.
+                // Failsafe in case a browser drops or suspends `onstop`: release mic
+                // tracks cleanly and salvage any collected timeslice chunks instead of
+                // throwing the recording away.
                 let weak = Rc::downgrade(shell);
                 wasm_bindgen_futures::spawn_local(async move {
                     sleep_until(Instant::now() + Duration::from_millis(voice::STOP_FALLBACK_MS))
@@ -602,17 +573,74 @@ impl VoiceRecorder {
                     if shell.stopped() {
                         return;
                     }
-                    if shell.voice().take_if_gen(gen_tag).is_some() {
-                        dom::log_kind("microphone recording did not finish stopping");
-                        shell.run(Work::Recording(RecordUpdate {
-                            id,
-                            event: RecordEvent::Failed(RecordFailure::Encoder),
-                        }));
+                    if let Some(take) = shell.voice().take_if_gen(gen_tag) {
+                        finalize_take(&shell, id, take, true);
                     }
                 });
             }
         }
     }
+}
+
+/// Immediately releases microphone tracks / `AudioContext`, concatenates `take.chunks`,
+/// and remuxes them to Ogg/Opus. When `from_failsafe` is true and no chunks were captured
+/// yet, reports `RecordFailure::Encoder`.
+fn finalize_take(shell: &Rc<Shell>, id: u64, mut take: ActiveTake, from_failsafe: bool) {
+    take.teardown_media();
+    let chunks = std::mem::take(&mut take.chunks);
+    let meter = std::mem::take(&mut take.meter);
+    let full = take.full;
+    let limits = take.limits;
+    drop(take);
+
+    if from_failsafe && chunks.is_empty() {
+        dom::log_kind("microphone recording did not finish stopping");
+        shell.run(Work::Recording(RecordUpdate {
+            id,
+            event: RecordEvent::Failed(RecordFailure::Encoder),
+        }));
+        return;
+    }
+
+    let arr = Array::new();
+    for chunk in chunks {
+        arr.push(&chunk);
+    }
+    let Ok(blob) = Blob::new_with_blob_sequence(&arr) else {
+        dom::log_kind("microphone recording could not be read");
+        shell.run(Work::Recording(RecordUpdate {
+            id,
+            event: RecordEvent::Failed(RecordFailure::Encoder),
+        }));
+        return;
+    };
+    let weak_inner = Rc::downgrade(shell);
+    wasm_bindgen_futures::spawn_local(async move {
+        let buf = JsFuture::from(blob.array_buffer()).await;
+        let Some(shell) = weak_inner.upgrade() else {
+            return;
+        };
+        if shell.stopped() {
+            return;
+        }
+        let event = match buf {
+            Ok(ab) => {
+                let bytes = Uint8Array::new(&ab).to_vec();
+                match voice::finish_recording(&bytes, limits, &meter, full) {
+                    Ok(recording) => RecordEvent::Done(recording),
+                    Err(failure) => {
+                        dom::log_kind("microphone recording could not be kept");
+                        RecordEvent::Failed(failure)
+                    }
+                }
+            }
+            Err(_) => {
+                dom::log_kind("microphone recording could not be read");
+                RecordEvent::Failed(RecordFailure::Encoder)
+            }
+        };
+        shell.run(Work::Recording(RecordUpdate { id, event }));
+    });
 }
 
 fn make_media_recorder(stream: &MediaStream) -> Option<MediaRecorder> {
@@ -629,8 +657,11 @@ fn make_media_recorder(stream: &MediaStream) -> Option<MediaRecorder> {
     MediaRecorder::new_with_media_stream_and_media_recorder_options(stream, &plain).ok()
 }
 
-fn make_analyser(stream: &MediaStream) -> (Option<AudioContext>, Option<AnalyserNode>, Vec<u8>) {
-    let Ok(ctx) = AudioContext::new() else {
+fn make_analyser(
+    prewarmed: Option<AudioContext>,
+    stream: &MediaStream,
+) -> (Option<AudioContext>, Option<AnalyserNode>, Vec<u8>) {
+    let Some(ctx) = prewarmed.or_else(|| AudioContext::new().ok()) else {
         return (None, None, Vec::new());
     };
     let _ = ctx.resume();
@@ -642,12 +673,12 @@ fn make_analyser(stream: &MediaStream) -> (Option<AudioContext>, Option<Analyser
         let _ = ctx.close();
         return (None, None, Vec::new());
     };
-    analyser.set_fft_size(256);
+    analyser.set_fft_size(voice::ANALYSER_FFT_SIZE);
     if source.connect_with_audio_node(&analyser).is_err() {
         let _ = ctx.close();
         return (None, None, Vec::new());
     }
-    let buf = vec![128u8; analyser.frequency_bin_count() as usize * 2];
+    let buf = vec![128u8; voice::ANALYSER_FFT_SIZE as usize];
     (Some(ctx), Some(analyser), buf)
 }
 

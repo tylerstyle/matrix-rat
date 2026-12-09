@@ -299,15 +299,14 @@ async fn keep(taken: Taken, limits: Limits, dir: PathBuf) -> RecordEvent {
     let size = ogg.len() as u64;
     let written = tokio::task::spawn_blocking(move || TempAudio::voice(&dir, &ogg)).await;
     match written {
-        Ok(Ok(file)) => RecordEvent::Done(Recording {
+        Ok(Ok(file)) => RecordEvent::Done(Recording::from_file(
             file,
-            bytes: None,
             duration,
-            waveform: meter.waveform(),
+            meter.waveform(),
             size,
-            silent: meter.loudest == 0,
+            meter.loudest == 0,
             full,
-        }),
+        )),
         Ok(Err(err)) => {
             tracing::debug!(why = %crate::logsafe::kind(&err), "could not write a recording");
             RecordEvent::Failed(Failure::NotKept)
@@ -518,7 +517,13 @@ mod tests {
         assert_eq!(recording.waveform, vec![1024; 20]);
         assert!(!recording.silent && !recording.full);
         // The file holds what the encoder wrote, which here is all the sound.
-        let bytes = std::fs::read(recording.file.path()).unwrap();
+        let path = match &recording.audio {
+            crate::audio::record::RecordedAudio::File(file) => file.path().to_owned(),
+            crate::audio::record::RecordedAudio::Bytes(_) => {
+                panic!("expected terminal file recording")
+            }
+        };
+        let bytes = std::fs::read(&path).unwrap();
         assert_eq!(bytes.len(), HEAD.len() + SECOND);
         assert_eq!(recording.size, bytes.len() as u64);
         assert!(bytes.starts_with(HEAD.as_bytes()));
@@ -530,10 +535,7 @@ mod tests {
             "{names:?}"
         );
         use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(recording.file.path())
-            .unwrap()
-            .permissions()
-            .mode();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
         // It goes with the recording.
         drop(recording);
@@ -955,15 +957,14 @@ mod tests {
     fn what_is_printed_for_debugging_names_no_file_and_no_shape() {
         let dir = Dir::new("record-debug");
         let folder = dir.0.join("audio");
-        let recording = Recording {
-            file: TempAudio::voice(&folder, HEAD.as_bytes()).unwrap(),
-            bytes: None,
-            duration: Duration::from_secs(3),
-            waveform: vec![777; 5],
-            size: 36,
-            silent: false,
-            full: false,
-        };
+        let recording = Recording::from_file(
+            TempAudio::voice(&folder, HEAD.as_bytes()).unwrap(),
+            Duration::from_secs(3),
+            vec![777; 5],
+            36,
+            false,
+            false,
+        );
         let (_control, receiver) = unbounded_channel();
         let request = RecordRequest {
             id: 7,

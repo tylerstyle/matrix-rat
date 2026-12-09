@@ -19,9 +19,14 @@ pub const AUDIO_BITS_PER_SECOND: u32 = 32_000;
 /// aborted during capture instead of after stopping.
 pub const TIMESLICE_MS: i32 = 1_000;
 
-/// Interval between `AnalyserNode` time-domain waveform samples (10 Hz -> 6,000 samples
-/// for a full 10-minute recording).
-pub const SAMPLE_STEP_MS: u64 = 100;
+/// `AnalyserNode.fftSize` for time-domain peak reads (`4096` samples ~= 85.3 ms at 48 kHz
+/// and 92.9 ms at 44.1 kHz). Paired with [`SAMPLE_STEP_MS`] = 80 ms, consecutive reads
+/// slightly overlap so peaks across the entire recording are captured without gaps.
+pub const ANALYSER_FFT_SIZE: u32 = 4_096;
+
+/// Interval between `AnalyserNode` time-domain waveform samples (12.5 Hz -> 7,500 samples
+/// for a full 10-minute recording; overlaps [`ANALYSER_FFT_SIZE`] so no audio is skipped).
+pub const SAMPLE_STEP_MS: u64 = 80;
 
 /// Interval between `RecordEvent::Level` updates pushed to the engine.
 pub const REPORT_STEP_MS: f64 = 250.0;
@@ -29,8 +34,8 @@ pub const REPORT_STEP_MS: f64 = 250.0;
 /// Failsafe timeout after calling `MediaRecorder.stop()` in case `onstop` never fires.
 pub const STOP_FALLBACK_MS: u64 = 2_000;
 
-/// Hard cap on stored waveform peak windows (~20 min at 10 Hz).
-const MAX_WINDOWS: usize = 12_000;
+/// Hard cap on stored waveform peak windows (~20 min at 12.5 Hz).
+const MAX_WINDOWS: usize = 15_000;
 
 /// Maps a browser `DOMException.name` from `getUserMedia` / `MediaRecorder` to a static
 /// [`RecordFailure`] (raw browser error text is never surfaced or logged).
@@ -239,5 +244,40 @@ mod tests {
             finish_recording(b"12345", tiny_limit, &meter, false).unwrap_err(),
             RecordFailure::TooLarge
         );
+        // When AudioContext stays suspended (zero observed samples), finish() must NOT
+        // claim "Only silence was recorded".
+        let (bars, silent) = meter.finish();
+        assert!(bars.is_empty() && !silent);
+        // Concatenated timeslice chunks (used by both onstop and the 2 s stop failsafe)
+        // remux cleanly when split mid-stream across chunk boundaries.
+        let mut webm = Vec::new();
+        for b in CHROMIUM_WEBM_300MS_HEX
+            .bytes()
+            .filter(|b| !b.is_ascii_whitespace())
+            .collect::<Vec<_>>()
+            .as_chunks::<2>()
+            .0
+        {
+            webm.push(u8::from_str_radix(std::str::from_utf8(b).unwrap(), 16).unwrap());
+        }
+        let (c1, c2) = webm.split_at(140);
+        let joined = [c1, c2].concat();
+        let short_ok = RecordLimits {
+            shortest: Duration::from_millis(200),
+            ..limits
+        };
+        let salvaged = finish_recording(&joined, short_ok, &meter, false).expect("salvaged chunks");
+        assert_eq!(salvaged.duration, Duration::from_millis(300));
+        assert!(!salvaged.silent);
     }
+
+    const CHROMIUM_WEBM_300MS_HEX: &str = "\
+1a45dfa39f4286810142f7810142f2810442f381084282847765626d4287810442858102\
+1853806701ffffffffffffff\
+1549a966992ad7b1830f42404d80864368726f6d655741864368726f6d65\
+1654ae6bbfaebdd7810173c587d016ff484c098b8381028686415f4f505553\
+63a2934f707573486561640101000080bb0000000000e18db584473b80009f810162648120\
+1f43b67501ffffffffffffffe78100a38c81000080fb03fffefffefffea38c81003c80fb03fffefffefffe\
+1f43b67501ffffffffffffffe78178a38c81000080fb03fffefffefffea38c81003c80fb03fffefffefffe\
+1f43b67501ffffffffffffffe781f0a38c81000080fb03fffefffefffe";
 }
