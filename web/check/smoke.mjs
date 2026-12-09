@@ -12010,6 +12010,8 @@ if (sessionUrl && part("voice")) {
   const VOICE_WATCH = `(() => {
     const log = window.__mrVoice = {
       gumCalls: 0,
+      gumConstraints: [],
+      mrOptions: [],
       denyNext: false,
       holdGum: false,
       heldGum: [],
@@ -12029,6 +12031,18 @@ if (sessionUrl && part("voice")) {
       const origGum = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
       navigator.mediaDevices.getUserMedia = async function (constraints) {
         log.gumCalls += 1;
+        const audio = constraints && constraints.audio;
+        log.gumConstraints.push({
+          audioType: typeof audio,
+          audio: audio && typeof audio === "object"
+            ? {
+                echoCancellation: audio.echoCancellation,
+                noiseSuppression: audio.noiseSuppression,
+                autoGainControl: audio.autoGainControl,
+              }
+            : audio,
+          hasVideo: !!(constraints && constraints.video),
+        });
         if (log.denyNext) {
           log.denyNext = false;
           throw new DOMException("Permission denied", "NotAllowedError");
@@ -12055,6 +12069,11 @@ if (sessionUrl && part("voice")) {
     if (typeof window.MediaRecorder === "function") {
       const OrigMR = window.MediaRecorder;
       const WrappedMR = function (stream, opts) {
+        log.mrOptions.push(
+          opts
+            ? { mimeType: opts.mimeType, audioBitsPerSecond: opts.audioBitsPerSecond }
+            : null,
+        );
         const rec = opts !== undefined ? new OrigMR(stream, opts) : new OrigMR(stream);
         const entry = { rec, suppressOnstop: false, origOnstop: null };
         log.recorders.push(entry);
@@ -12109,7 +12128,7 @@ if (sessionUrl && part("voice")) {
   })();`;
   const voiceState = (page) => page.eval(`(() => {
     const log = window.__mrVoice || {
-      gumCalls: 0, tracks: [], stopCalls: 0, created: [], revoked: [], plays: [], element: null,
+      gumCalls: 0, gumConstraints: [], mrOptions: [], tracks: [], stopCalls: 0, created: [], revoked: [], plays: [], element: null,
     };
     const el = log.element;
     const ms = navigator.mediaSession;
@@ -12117,6 +12136,8 @@ if (sessionUrl && part("voice")) {
     const states = log.tracks.map((t) => t.readyState);
     return {
       gumCalls: log.gumCalls,
+      gumConstraints: log.gumConstraints,
+      mrOptions: log.mrOptions,
       trackCount: log.tracks.length,
       trackStates: states,
       allEnded: states.every((s) => s === "ended"),
@@ -12329,6 +12350,17 @@ if (sessionUrl && part("voice")) {
         running: recRunning, chip: draftChip, tracks: afterStop?.trackStates,
         msTitle: afterStop?.msTitle, msState: afterStop?.msState,
       }));
+    const lastGum = afterStop?.gumConstraints?.at(-1) || null;
+    const lastMr = afterStop?.mrOptions?.at(-1) || null;
+    const rawMicOk = !!lastGum && lastGum.audioType === "object" && !lastGum.hasVideo &&
+      lastGum.audio?.echoCancellation === false &&
+      lastGum.audio?.noiseSuppression === false &&
+      lastGum.audio?.autoGainControl === false;
+    const mrBitrateOk = !!lastMr && lastMr.mimeType === "audio/webm;codecs=opus" &&
+      lastMr.audioBitsPerSecond === 64000;
+    ok("voice: getUserMedia disables call processing with plain false flags and MediaRecorder requests 64 kbps",
+      rawMicOk && mrBitrateOk,
+      JSON.stringify({ gum: lastGum, mr: lastMr }));
 
     // Listen to the unsent draft with Alt-L: plays audio/ogg Blob, NEVER touches Media Session.
     await deskPage.key("3", "Digit3", 51, 1); // ensure composer focus
