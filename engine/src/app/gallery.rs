@@ -1601,4 +1601,36 @@ mod tests {
         }));
         assert_eq!(shown_key(&app), Some("mxc://example.org/$sunset.png"));
     }
+
+    #[test]
+    fn gallery_video_ignores_deleted_message_with_same_event_id_in_other_room() {
+        let (mut app, _commands) = browser_with(held(), false);
+        let mut other = Room::new("!b:example.org", "Beta Notes", RoomKind::Room);
+        let mut redacted = with_video("$v", NOON - 3 * HOUR, true);
+        redacted.kind = MsgKind::Redacted;
+        redacted.file = None;
+        other.messages.push(redacted);
+        app.rooms.push(other);
+
+        play_from_viewer(&mut app);
+        plays(&mut app, 1);
+        app.take_os_requests();
+
+        // Switch the open room under the gallery to Beta Notes, whose own redacted
+        // message shares the event ID "$v": must NOT close Alpha's gallery video.
+        app.open_room(1);
+        app.on_tick();
+        assert!(app.video_open());
+        assert_eq!(toast(&app), "");
+
+        // Editing the video's message in Alpha itself into a file closes it on tick.
+        app.rooms[0].messages[1]
+            .file
+            .as_mut()
+            .expect("video attachment")
+            .kind = MediaKind::File;
+        app.on_tick();
+        assert!(!app.video_open());
+        assert_eq!(toast(&app), "That message was deleted or changed");
+    }
 }
