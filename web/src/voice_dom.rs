@@ -146,6 +146,10 @@ impl Drop for ActiveTake {
 pub(crate) struct VoiceRecorder {
     active: RefCell<Option<ActiveTake>>,
     generation: Cell<u64>,
+    /// Recording ID currently awaiting `blob.arrayBuffer()` / remux in [`finalize_take`],
+    /// so a concurrent `Stop` or `Cancel` (e.g. spontaneous track end followed by `Alt-M`)
+    /// is ignored instead of answering `Cancelled` and dropping the finished take.
+    finishing: Cell<Option<u64>>,
 }
 
 impl VoiceRecorder {
@@ -250,19 +254,37 @@ impl VoiceRecorder {
     }
 
     /// Handles `Stop` (finish and keep) or `Cancel` (discard immediately) for `id`.
-    /// Unknown `id`s (e.g. already cancelled on `pagehide` before bfcache restore) are
-    /// answered with [`RecordEvent::Cancelled`] so the engine can never stick in `Saving`.
+    /// Unknown `id`s (neither active nor finalizing, e.g. already cancelled on `pagehide`
+    /// before bfcache restore) are answered with [`RecordEvent::Cancelled`] so the engine
+    /// can never stick in `Saving`.
     pub(crate) fn control(&self, shell: &Rc<Shell>, id: u64, control: RecordControl) {
         match control {
             RecordControl::Cancel => {
-                let is_this = self.active.borrow().as_ref().is_some_and(|t| t.id == id);
-                if is_this {
-                    self.cancel();
-                } else {
-                    shell.run(Work::Recording(RecordUpdate {
-                        id,
-                        event: RecordEvent::Cancelled,
-                    }));
+                let active_state = self
+                    .active
+                    .borrow()
+                    .as_ref()
+                    .map(|t| voice::ActiveTakeState {
+                        id: t.id,
+                        stopping: t.stopping,
+                        has_recorder: t.recorder.is_some(),
+                    });
+                match voice::classify_control(
+                    RecordControl::Cancel,
+                    active_state,
+                    self.finishing.get(),
+                    id,
+                ) {
+                    voice::ControlDecision::CancelActive => self.cancel(),
+                    voice::ControlDecision::Ignore => {}
+                    voice::ControlDecision::ReplyCancelled
+                    | voice::ControlDecision::StopActive
+                    | voice::ControlDecision::CancelPendingAndReply => {
+                        shell.run(Work::Recording(RecordUpdate {
+                            id,
+                            event: RecordEvent::Cancelled,
+                        }));
+                    }
                 }
             }
             RecordControl::Stop => self.stop_internal(shell, id, false),
@@ -273,6 +295,7 @@ impl VoiceRecorder {
     /// closing `AudioContext` synchronously (`pagehide`, logout, `Shell::stop`, discard).
     pub(crate) fn cancel(&self) {
         let _ = self.next_gen();
+        self.finishing.set(None);
         let _dropped = self.active.borrow_mut().take();
     }
 
@@ -479,10 +502,11 @@ impl VoiceRecorder {
                         .audio_ctx
                         .as_ref()
                         .is_some_and(|ctx| ctx.state() == AudioContextState::Running);
-                    if ctx_running && let Some(analyser) = take.analyser.clone() {
-                        analyser.get_byte_time_domain_data(&mut take.sample_buf);
-                        let peak = voice::peak_from_time_domain(&take.sample_buf);
-                        take.meter.push_peak(peak);
+                    if let Some(analyser) = take.analyser.clone() {
+                        take.meter.sample_if_running(ctx_running, || {
+                            analyser.get_byte_time_domain_data(&mut take.sample_buf);
+                            &take.sample_buf
+                        });
                     }
                     let secs = ((now - take.started_ms).max(0.0)) / 1000.0;
                     let elapsed = Duration::from_secs_f64(secs);
@@ -526,23 +550,42 @@ impl VoiceRecorder {
         }
         let action = {
             let mut slot = self.active.borrow_mut();
-            match slot.as_mut() {
-                Some(take) if take.id == id && take.stopping => Action::AlreadyStopping,
-                Some(take) if take.id == id => {
-                    take.stopping = true;
-                    take.full |= full;
-                    match take.recorder.clone() {
-                        Some(recorder) => Action::StopRecorder {
-                            recorder,
-                            gen_tag: take.gen_tag,
-                        },
-                        None => {
-                            *slot = None;
-                            Action::Cancelled
+            let active_state = slot.as_ref().map(|t| voice::ActiveTakeState {
+                id: t.id,
+                stopping: t.stopping,
+                has_recorder: t.recorder.is_some(),
+            });
+            match voice::classify_control(
+                RecordControl::Stop,
+                active_state,
+                self.finishing.get(),
+                id,
+            ) {
+                voice::ControlDecision::Ignore => Action::AlreadyStopping,
+                voice::ControlDecision::StopActive => match slot.as_mut() {
+                    Some(take) => {
+                        take.stopping = true;
+                        take.full |= full;
+                        match take.recorder.clone() {
+                            Some(recorder) => Action::StopRecorder {
+                                recorder,
+                                gen_tag: take.gen_tag,
+                            },
+                            None => {
+                                *slot = None;
+                                Action::Cancelled
+                            }
                         }
                     }
+                    None => Action::Cancelled,
+                },
+                voice::ControlDecision::CancelPendingAndReply => {
+                    *slot = None;
+                    Action::Cancelled
                 }
-                _ => Action::Cancelled,
+                voice::ControlDecision::ReplyCancelled | voice::ControlDecision::CancelActive => {
+                    Action::Cancelled
+                }
             }
         };
         match action {
@@ -614,19 +657,23 @@ fn finalize_take(shell: &Rc<Shell>, id: u64, mut take: ActiveTake, from_failsafe
         }));
         return;
     };
+    shell.voice().finishing.set(Some(id));
     let weak_inner = Rc::downgrade(shell);
     wasm_bindgen_futures::spawn_local(async move {
         let buf = JsFuture::from(blob.array_buffer()).await;
         let Some(shell) = weak_inner.upgrade() else {
             return;
         };
+        if shell.voice().finishing.get() == Some(id) {
+            shell.voice().finishing.set(None);
+        }
         if shell.stopped() {
             return;
         }
         let event = match buf {
             Ok(ab) => {
                 let bytes = Uint8Array::new(&ab).to_vec();
-                match voice::finish_recording(&bytes, limits, &meter, full) {
+                match voice::finish_recording(&bytes, limits, &meter, full, from_failsafe) {
                     Ok(recording) => RecordEvent::Done(recording),
                     Err(failure) => {
                         dom::log_kind("microphone recording could not be kept");

@@ -60,6 +60,8 @@ pub const BROWSER_LONGEST: Duration = Duration::from_secs(10 * 60);
 pub const BROWSER_WARN_BEFORE: Duration = Duration::from_secs(30);
 /// Maximum remuxed Ogg/Opus bytes kept for a browser voice message (16 MiB).
 pub const BROWSER_MAX_BYTES: usize = super::webm_opus::DEFAULT_MAX_OUTPUT;
+/// Browser stop failsafe timeout (ms) before salvaging collected chunks if `onstop` stalls.
+pub const BROWSER_STOP_FALLBACK_MS: u64 = 2_000;
 
 /// Where a running recording stands relative to its maximum length and warning threshold.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
