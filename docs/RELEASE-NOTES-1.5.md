@@ -88,9 +88,9 @@ message you have read no longer notifies a second time.
   as Ogg/Opus, rewritten from the browser's WebM without re-encoding, with its length and
   waveform; ten minutes come to about 2.4 MB.
   - **When it stops:** the browser keeps recording while another window has focus, and
-    stops when the page is hidden (a tab switch, a locked phone, a covered window in Chrome
-    on Windows and macOS; TODO: the covered window is Chrome's own behaviour, not checked
-    here); what was recorded until then waits to be sent. Opening another room or thread
+    stops when the page is hidden (a tab switch, a locked phone, and in Chrome on Windows
+    and macOS a window covered completely, by Chrome's own rule, which we have not tried);
+    what was recorded until then waits to be sent. Opening another room or thread
     ends it too, and it waits in the chat it was begun in.
   - **Never together with a video or a sound:** starting a recording closes the video and
     stops the sound; a sound asked for during a recording says "Stop the recording before
