@@ -20,7 +20,7 @@ anything to focus it, or never leave the keyboard: you start in the composer, `E
 sends, `↑` walks into the messages. Encrypted chats, pictures in the terminal, threads,
 notifications and themes that follow your desktop are all there.
 
-> **Status: 1.4.** Used every day by its author, and checked against a real homeserver
+> **Status: 1.5.** Used every day by its author, and checked against a real homeserver
 > before each release. Some things are still done in another client (creating a key backup
 > or recovery, see below); please report what breaks.
 
