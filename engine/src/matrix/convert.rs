@@ -608,6 +608,7 @@ pub(super) fn event_message(
         }
         Some(EventSendState::SendingFailed { error, .. }) => {
             message.send_error = Some(super::upload::failure_reason(error));
+            message.send_lost = super::upload::file_gone(error);
         }
         _ => {}
     }

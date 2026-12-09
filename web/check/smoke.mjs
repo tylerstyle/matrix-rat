@@ -10843,7 +10843,8 @@ if (sessionUrl && part("send-memory")) {
     }
     await page.navigate(sessionUrl);
     const reopened = heldSeen && (await openRoom());
-    // "✕ not sent: the file was lost in a reload of the page, attach it again"
+    // "✕ not sent: the file was lost when the page reloaded. Discard this message, then
+    // attach the file again."
     const failed = reopened && (await page.waitFor(
       (t) => t.includes("clip3.mp4") && t.includes("not sent") && t.includes("reload"),
       "the reloaded send's failure", 30000));
@@ -10853,6 +10854,29 @@ if (sessionUrl && part("send-memory")) {
       failed && (afterReload.uploads ?? -1) === 0,
       `held=${heldSeen} reopened=${reopened} failed=${failed} uploads after reload=${afterReload.uploads}`);
     await page.screenshot("send-memory-reload.png").catch(() => {});
+
+    // Selected, it offers no "try again" (that cannot help), only discard; Enter does not
+    // try it again. Discarded, it no longer holds up the room: a message after it goes out.
+    const statusLine = (t) => t.split("\n").at(-1) ?? "";
+    if (failed) await page.key("ArrowUp", "ArrowUp", 38);
+    const lostHints = failed && (await page.waitFor(
+      (t) => statusLine(t).includes("discard") && !statusLine(t).includes("try again"),
+      "a lost send's hints", 10000));
+    if (lostHints) await page.key("Enter", "Enter", 13);
+    const notTried = lostHints && (await page.waitText("Not sent: the file was lost", 5000));
+    if (lostHints) await page.key("Delete", "Delete", 46);
+    const discarded = lostHints && (await page.waitGone("not sent", 15000));
+    const sentBefore = (await counts().catch(() => ({}))).sent ?? 0;
+    if (discarded) {
+      await page.key("Escape", "Escape", 27);
+      await page.type("after the lost one");
+      await page.key("Enter", "Enter", 13);
+    }
+    const unblocked = discarded && (await waitSent(0, sentBefore + 1, 30000));
+    const afterDiscard = await counts().catch(() => ({}));
+    ok("send-memory: a lost send is not offered or tried again; discarded, the room sends again",
+      lostHints && notTried && discarded && unblocked && (afterDiscard.uploads ?? -1) === 0,
+      `hints=${lostHints} enter=${notTried} discarded=${discarded} sent=${unblocked} uploads=${afterDiscard.uploads}`);
 
     // On a touch screen (a coarse pointer, as the video player's phone cap) the browser
     // sends up to 64 MB of one file: a 70 MB pick is refused with a note, and not read.

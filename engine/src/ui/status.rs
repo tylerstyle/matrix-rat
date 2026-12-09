@@ -703,7 +703,10 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
                 }
             }
             Pane::Timeline if app.selected_failed() => {
-                push_action(&mut hints, Context::Timeline, A::Reply, "try again");
+                // A send whose file was lost is not tried again: it can only be discarded.
+                if !app.selected_lost() {
+                    push_action(&mut hints, Context::Timeline, A::Reply, "try again");
+                }
                 // What Del throws away of a message on the server: the change that did
                 // not go out.
                 let discard = match app.selected_failed_change() {

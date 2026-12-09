@@ -57,7 +57,8 @@ impl App {
                         && (self.matrix.is_none()
                             || matches!(m.item, Some(crate::model::ItemRef::Event(_)))),
                     can_jump_to_reply: m.reply_event.is_some(),
-                    failed_retry: self.matrix.is_some() && m.failed_any(),
+                    failed_retry: self.matrix.is_some() && m.can_retry(),
+                    send_lost: m.send_lost,
                     undecryptable: self.matrix.is_some()
                         && m.kind == MsgKind::Undecryptable
                         && m.utd.is_some(),

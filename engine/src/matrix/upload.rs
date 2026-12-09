@@ -42,14 +42,17 @@ const VOICE_TOLD: &str = "The voice message";
 const VOICE_TOLD_WITHIN: &str = "the voice message";
 /// How many values stand in for a waveform that was not given.
 const FLAT_WAVEFORM: usize = 16;
-/// Why a file's upload failed when the SDK found no file to upload. The browser holds a
-/// large file in memory only (`matrix::media_store`), and a reload loses it; trying again
-/// cannot help.
+/// Why a file's upload failed when the SDK found no file to upload ([`file_gone`]), and
+/// what works: trying again cannot help, and the message holds up what is sent after it
+/// in the room until it is discarded (Discard in its menu, Del). The browser holds a
+/// large file in memory only (`matrix::media_store`), and a reload loses it.
 #[cfg(target_family = "wasm")]
-const FILE_GONE: &str = "the file was lost in a reload of the page, attach it again";
+const FILE_GONE: &str =
+    "the file was lost when the page reloaded. Discard this message, then attach the file again.";
 /// Natively the SDK's store keeps it until it is uploaded: gone only if that was emptied.
 #[cfg(not(target_family = "wasm"))]
-const FILE_GONE: &str = "the file to send is gone, attach it again";
+const FILE_GONE: &str =
+    "the file to send is gone. Discard this message, then attach the file again.";
 
 /// What makes a file a voice message (MSC3245): how long the recording is and how
 /// loud it is along the way.
@@ -408,11 +411,16 @@ fn cannot(name: &str) -> String {
     format!("Could not send {name}")
 }
 
+/// Whether a send failed because the SDK found no file to upload: lost for good, so
+/// trying again cannot help (`Message::send_lost`).
+pub fn file_gone(error: &matrix_sdk::Error) -> bool {
+    matches!(error, matrix_sdk::Error::SendQueueWedgeError(wedge)
+        if matches!(**wedge, QueueWedgeError::MissingMediaContent))
+}
+
 /// Why a message of ours could not be sent, in a few words for the user.
 pub fn failure_reason(error: &matrix_sdk::Error) -> String {
-    if let matrix_sdk::Error::SendQueueWedgeError(wedge) = error
-        && matches!(**wedge, QueueWedgeError::MissingMediaContent)
-    {
+    if file_gone(error) {
         return FILE_GONE.to_owned();
     }
     let matrix_sdk::Error::Http(http) = error else {
@@ -460,11 +468,18 @@ mod tests {
         let gone =
             matrix_sdk::Error::SendQueueWedgeError(Box::new(QueueWedgeError::MissingMediaContent));
         assert_eq!(failure_reason(&gone), FILE_GONE);
+        assert!(file_gone(&gone));
+        // What works is said: discard it, then attach again.
+        assert!(
+            FILE_GONE.ends_with("Discard this message, then attach the file again."),
+            "{FILE_GONE}"
+        );
         let other =
             matrix_sdk::Error::SendQueueWedgeError(Box::new(QueueWedgeError::InvalidMimeType {
                 mime_type: "x".to_owned(),
             }));
         assert_ne!(failure_reason(&other), FILE_GONE);
+        assert!(!file_gone(&other));
     }
 
     #[test]

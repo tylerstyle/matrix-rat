@@ -163,6 +163,9 @@ pub struct MessageCaps {
     pub can_open_thread: bool,
     pub can_jump_to_reply: bool,
     pub failed_retry: bool,
+    /// A send of ours whose file was lost (`Message::send_lost`): neither tried again
+    /// nor replied to; Discard takes it away.
+    pub send_lost: bool,
     /// The message could not be decrypted, and its key can be looked for again.
     pub undecryptable: bool,
 }
@@ -1517,7 +1520,7 @@ fn action_enabled(action: Action, ctx: &PaletteContext) -> bool {
         return false;
     }
     match action {
-        Action::Reply => sel.has_selection,
+        Action::Reply => sel.has_selection && !sel.send_lost,
         Action::Edit => sel.can_edit,
         Action::React => sel.has_selection,
         Action::Delete => sel.has_selection && sel.can_redact,
@@ -2945,6 +2948,36 @@ mod tests {
             let (count, ..) = line_break(ctx);
             assert_eq!(count, 0, "{focus:?} room={has_room} closed={chat_closed}");
         }
+    }
+
+    /// A send of ours whose file was lost: no "Try sending again" and no Reply, which
+    /// could not help; a failed one that can be tried again keeps it.
+    #[test]
+    fn a_lost_send_is_not_tried_again() {
+        let mut ctx = sample_context();
+        ctx.focus = Pane::Timeline;
+        ctx.selection = MessageCaps {
+            has_selection: true,
+            own: true,
+            failed_retry: true,
+            ..MessageCaps::default()
+        };
+        assert!(action_enabled(Action::Reply, &ctx));
+        assert_eq!(
+            action_meta(Action::Reply, "Reply", &ctx).0,
+            "Try sending again"
+        );
+        ctx.selection.failed_retry = false;
+        ctx.selection.send_lost = true;
+        assert!(!action_enabled(Action::Reply, &ctx));
+        assert_eq!(action_meta(Action::Reply, "Reply", &ctx).0, "Reply");
+        let p = Palette::open(ctx);
+        assert!(
+            !p.entries
+                .iter()
+                .any(|entry| entry.enabled && entry.title.contains("Try sending again")),
+            "no retry offered"
+        );
     }
 
     /// The picture viewer's picture (one of the gallery's, say) is saved and opened

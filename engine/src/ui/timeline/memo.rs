@@ -608,6 +608,7 @@ fn hash_message(message: &Message, h: &mut impl Hasher) {
         poll,
         upload,
         send_error,
+        send_lost,
         edit_error,
         delete_error,
         held,
@@ -722,6 +723,7 @@ fn hash_message(message: &Message, h: &mut impl Hasher) {
     }
     upload.hash(h);
     send_error.hash(h);
+    send_lost.hash(h);
     edit_error.hash(h);
     delete_error.hash(h);
     held.hash(h);

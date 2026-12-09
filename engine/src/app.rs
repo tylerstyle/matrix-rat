@@ -3793,6 +3793,15 @@ impl App {
             .is_some_and(Message::failed_any)
     }
 
+    /// Whether the selected message is a send of ours whose file was lost
+    /// ([`Message::send_lost`]): it can be discarded, not tried again.
+    pub(crate) fn selected_lost(&self) -> bool {
+        self.timeline
+            .selected
+            .and_then(|i| self.messages().get(i))
+            .is_some_and(|message| message.send_lost)
+    }
+
     /// Which change of ours to the selected message could not be sent, if it is on the
     /// server (what Del throws away, see [`Message::failed_change`]). Of what is shown:
     /// the open thread's messages while one is open.
@@ -4510,12 +4519,17 @@ impl App {
                         .and_then(|i| self.messages().get(i))
                         .is_some_and(Message::failed_any) =>
             {
-                let item = self
-                    .timeline
-                    .selected
-                    .and_then(|i| self.messages().get(i))
-                    .and_then(|m| m.item.clone());
-                if let (Some(item), Some(room_id)) = (item, self.room_id()) {
+                let selected = self.timeline.selected.and_then(|i| self.messages().get(i));
+                // A send whose file was lost: trying again cannot help, and is not asked
+                // for. What works is said again.
+                if let Some(reason) = selected
+                    .filter(|m| m.send_lost)
+                    .map(|m| m.send_error.clone().unwrap_or_default())
+                {
+                    self.show_toast(format!("Not sent: {reason}"));
+                } else if let (Some(item), Some(room_id)) =
+                    (selected.and_then(|m| m.item.clone()), self.room_id())
+                {
                     self.send_matrix(MatrixCmd::Retry { room_id, item });
                 }
             }
@@ -9688,6 +9702,43 @@ mod tests {
         app.on_event(key(KeyCode::Esc));
         type_text(&mut app, "quiet");
         assert!(drain(&mut commands).is_empty());
+    }
+
+    /// A send of ours whose file was lost (a reload of the page in the browser): the
+    /// status line offers no "try again", Enter does not try it again but says what
+    /// works, and Del discards it, as any message that was not sent.
+    #[test]
+    fn a_lost_send_is_discarded_not_tried_again() {
+        let (mut app, mut terminal, mut commands) = connected();
+        let mut lost = remote("9", "me", "clip.mp4");
+        lost.state = SendState::Failed;
+        lost.item = Some(ItemRef::Transaction("txn1".into()));
+        lost.send_error =
+            Some("the file was lost when the page reloaded. Discard this message, then attach the file again.".into());
+        lost.send_lost = true;
+        app.on_matrix(timeline(&app, vec![lost]));
+        drain(&mut commands);
+        app.on_event(key(KeyCode::Up));
+        redraw(&mut app, &mut terminal);
+        let screen = format!("{}", terminal.backend());
+        let status = screen.lines().last().unwrap();
+        assert!(!status.contains("try again"), "{status}");
+        assert!(status.contains("Del discard"), "{status}");
+        app.on_event(key(KeyCode::Enter));
+        assert!(drain(&mut commands).is_empty(), "nothing tried again");
+        assert_eq!(app.compose_mode, ComposeMode::Normal);
+        let toast = app
+            .toast
+            .as_ref()
+            .map(|(text, _)| text.as_str())
+            .unwrap_or("");
+        assert!(
+            toast.starts_with("Not sent: the file was lost")
+                && toast.ends_with("Discard this message, then attach the file again."),
+            "{toast}"
+        );
+        app.on_event(key(KeyCode::Delete));
+        assert_eq!(drain(&mut commands), ["Redact(!a)"]);
     }
 
     /// A change of ours that could not be sent, on our own message or someone else's

@@ -435,7 +435,8 @@ pub fn message_items(message: &Message, facts: MessageFacts, keys: &Keymap) -> V
 
     // A change of ours to a message on the server that could not be sent.
     let failed_change = message.failed_change().filter(|_| sent);
-    if facts.connected && message.failed_any() {
+    // Not a send whose file was lost: only Discard helps there.
+    if facts.connected && message.can_retry() {
         // The reply key retries what was not sent.
         items.push(Item::action(
             keys,
@@ -1381,6 +1382,13 @@ mod tests {
         sending.state = SendState::Sending;
         assert_eq!(
             labels(&message_items(&sending, CONNECTED, &keys())),
+            ["Copy text", "Message details", "Discard"]
+        );
+        // Its file lost (a reload of the page): not tried again, only discarded.
+        let mut lost = failed.clone();
+        lost.send_lost = true;
+        assert_eq!(
+            labels(&message_items(&lost, CONNECTED, &keys())),
             ["Copy text", "Message details", "Discard"]
         );
     }
