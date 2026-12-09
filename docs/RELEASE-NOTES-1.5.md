@@ -29,12 +29,12 @@ message you have read no longer notifies a second time.
   until you turn on **Settings → Record voice messages**. The site's headers do not change:
   a video plays from a `blob:` address, which the page's policy allows since 1.4
   (`media-src blob:`).
-- **For packagers:** no new crate; `matrix-sdk`, `matrix-sdk-ui` and `matrix-sdk-base` stay
-  pinned at `=0.20.0`. `matrix-rat-engine` uses `jiff` itself now (it was in `Cargo.lock`
-  already, through `matrix-sdk-ui`) in place of `chrono`, which stays in the tree only
-  through `oauth2`. The terminal app reads the system's time zone (`TZ`, `/etc/localtime`)
-  and the system's time zone database, as before; none is bundled. ffmpeg is needed
-  neither to build nor to run. The browser build turns on more `web-sys` features
+- **For packagers:** no new crate name; `matrix-sdk`, `matrix-sdk-ui` and `matrix-sdk-base`
+  stay pinned at `=0.20.0`. `matrix-rat-engine` uses `jiff` itself now (it was in
+  `Cargo.lock` already, through `matrix-sdk-ui`) in place of `chrono`, which stays in the
+  tree only through `oauth2`. The terminal app reads the system's time zone (`TZ`,
+  `/etc/localtime`) and the system's time zone database, as before; none is bundled. ffmpeg
+  is needed neither to build nor to run. The browser build turns on more `web-sys` features
   (`MediaRecorder`, `MediaStream`, `AudioContext`, `AnalyserNode` and their kin). The lock
   file was refreshed within its declared ranges (see **Dependencies**).
 
@@ -226,12 +226,13 @@ message you have read no longer notifies a second time.
 
 ## Dependencies
 
-- No new crate. `jiff` is a direct dependency of `matrix-rat-engine` now (it was in the
-  tree through `matrix-sdk-ui`), with the system time zone on the terminal and its `js`
-  feature in the browser; `chrono` stays in the tree only through `oauth2` (through
-  `matrix-sdk`), and `deny.toml`'s note on it says so.
-- The lock file was refreshed within the declared ranges, 29 crates: among them rustls
-  0.23.48, http 1.6.0, zbus 6.6.0, comrak 1.3.0, jiff 1.1.0 and nix 0.32.0 (through
-  mac_address 1.2.2). `gloo-timers` 0.3 drops out; `windows-sys` and `windows-link` 0.101
-  come in beside the older ones (Windows only, never built). `serde_json` stays at 1.0.157.
+- No new crate name in `Cargo.lock`. `jiff` is a direct dependency of `matrix-rat-engine`
+  now (it was in the tree through `matrix-sdk-ui`), with the system time zone on the
+  terminal and its `js` feature in the browser; `chrono` stays in the tree only through
+  `oauth2` (through `matrix-sdk`), and `deny.toml`'s note on it says so.
+- The lock file was refreshed within the declared ranges, 29 crates: 27 move to a newer
+  version, among them rustls 0.23.48, http 1.6.0, zbus 6.6.0, comrak 1.3.0, jiff 1.1.0
+  and nix 0.32.0 (through mac_address 1.2.2), and `windows-sys` and `windows-link` 0.101
+  come in beside their older versions (Windows only, never built). `gloo-timers` 0.3
+  drops out (0.4 stays). `serde_json` stays at 1.0.157.
 - `matrix-sdk`, `matrix-sdk-ui` and `matrix-sdk-base` stay pinned at `=0.20.0`.

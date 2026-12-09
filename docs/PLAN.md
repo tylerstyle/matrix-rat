@@ -10,9 +10,9 @@ what comes next. It is kept current. Two things that used to live here have thei
 - the log of every review: [`docs/REVIEW-LOG.md`](REVIEW-LOG.md), with the reviews in
   [`docs/reviews/`](reviews/).
 
-Last brought up to date: 2026-12-08, with 1.4.3 released (three fixes from use, built on 1.4.2) and
-1.5 planned; releases up to 1.4.3. The
-plans of 0.8 and 0.9 moved to [`docs/history/`](history/) on 2026-11-20, the road to 1.0 on
+Last brought up to date: 2026-12-09, with 1.4.3 released (three fixes from use, built on 1.4.2) and
+1.5 merged on main, its release check under way; releases up to 1.4.3. The plans of 0.8 and
+0.9 moved to [`docs/history/`](history/) on 2026-11-20, the road to 1.0 on
 2026-11-21, the plan of 1.1.0 on 2026-11-28, the plan of 1.2.0 on 2026-11-30, the plan of
 1.3.0 on 2026-12-02, the plan of 1.4.0 on 2026-12-04.
 
