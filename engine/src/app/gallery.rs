@@ -223,6 +223,29 @@ impl App {
         }
     }
 
+    /// Room `room_id` is gone (left, or the user was removed from it): its gallery
+    /// goes with it, shown or waiting behind the viewer, a video of it or a window
+    /// over them, and its walk ends. Nothing of it comes back.
+    pub(super) fn close_gallery_of(&mut self, room_id: &str) {
+        if matches!(&self.modal, Some(Modal::Gallery(list)) if list.room_id == room_id) {
+            self.close_gallery();
+        }
+        if self
+            .gallery_behind
+            .as_ref()
+            .is_some_and(|list| list.room_id == room_id)
+        {
+            self.gallery_behind = None;
+            // What showed one of its entries: the viewer (none other has the gallery
+            // behind it), or a video played from it.
+            self.images.close_viewer();
+            if self.video_from_gallery().is_some() {
+                self.drop_video();
+            }
+            self.end_lost_gallery_walk();
+        }
+    }
+
     /// A walk whose gallery went without Esc (another window took its place, or the
     /// viewer it waited behind gave way to another picture) ends here, at the next
     /// tick, rather than when its next page finds no gallery.
@@ -1664,6 +1687,77 @@ mod tests {
         assert!(app.modal.is_none());
         assert!(app.gallery_behind.is_none());
         assert!(!app.images.viewer_open());
+    }
+
+    /// The room list as the server sends it, with only `id` in it.
+    fn only(id: &str) -> MatrixEvent {
+        MatrixEvent::Rooms(vec![crate::matrix::RoomSummary {
+            id: id.to_owned(),
+            name: "Beta Notes".to_owned(),
+            category: crate::matrix::RoomCategory::Room,
+            notifications: 0,
+            preview: None,
+            server_notifications: 0,
+            mention: false,
+            mentions: 0,
+            unread: false,
+            marked_unread: false,
+            avatar: None,
+            alias: None,
+            direct: false,
+            muted: false,
+            encrypted: false,
+            call_participants: 0,
+        }])
+    }
+
+    /// A room gone from the list (left, or the user was removed from it) takes its
+    /// gallery with it, shown or waiting behind the viewer or a video of it: its walk
+    /// ends, and nothing of it comes back.
+    #[test]
+    fn a_room_that_is_gone_takes_its_gallery_with_it() {
+        const BETA: &str = "!b:example.org";
+        // The list.
+        let (mut app, mut commands) = app_with(held());
+        app.rooms
+            .push(Room::new(BETA, "Beta Notes", RoomKind::Room));
+        app.perform(Action::OpenGallery);
+        asked(&mut commands);
+        app.on_matrix(only(BETA));
+        assert!(app.modal.is_none());
+        assert_eq!(asked(&mut commands), (vec![], 1), "its walk ends");
+
+        // The viewer.
+        let (mut app, mut commands) = app_with(held());
+        app.rooms
+            .push(Room::new(BETA, "Beta Notes", RoomKind::Room));
+        app.perform(Action::OpenGallery);
+        asked(&mut commands);
+        app.on_event(key(KeyCode::Enter));
+        assert!(app.images.viewer_open());
+        app.on_matrix(only(BETA));
+        assert!(!app.images.viewer_open());
+        assert!(app.gallery_behind.is_none());
+        assert!(app.modal.is_none());
+        assert_eq!(asked(&mut commands), (vec![], 1), "its walk ends");
+
+        // A video played from the viewer.
+        let (mut app, mut commands) = browser_with(held(), false);
+        app.rooms
+            .push(Room::new(BETA, "Beta Notes", RoomKind::Room));
+        play_from_viewer(&mut app);
+        plays(&mut app, 1);
+        asked(&mut commands);
+        app.take_os_requests();
+        app.on_matrix(only(BETA));
+        assert!(!app.video_open());
+        assert!(app.take_os_requests().contains(&OsRequest::CloseVideo));
+        assert!(!app.images.viewer_open());
+        assert!(app.gallery_behind.is_none());
+        assert!(app.modal.is_none());
+        assert_eq!(asked(&mut commands), (vec![], 1), "its walk ends");
+        app.on_tick();
+        assert!(app.modal.is_none() && !app.images.viewer_open());
     }
 
     /// The gallery going some other way than through the video (a picture of the

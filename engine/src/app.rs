@@ -5797,13 +5797,15 @@ impl App {
             })
             .collect();
 
-        // What is left over is gone from the list, and its drafts with it.
+        // What is left over is gone from the list, and its drafts with it, and its
+        // gallery.
         for room_id in old.keys() {
             self.forget_room_drafts(room_id);
             self.unread.forget(room_id);
             if self.cancel_recording_in(room_id) {
                 self.show_toast("That room is gone: the recording was discarded");
             }
+            self.close_gallery_of(room_id);
         }
         if self.ringing_call.as_ref().is_some_and(|ring| {
             ended_calls.contains(&ring.room_id) || old.contains_key(&ring.room_id)
