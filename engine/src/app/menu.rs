@@ -646,6 +646,7 @@ impl App {
         room.unread = 0;
         room.bold = false;
         room.mention = false;
+        room.mentions = 0;
         if let Some(matrix) = &self.matrix {
             // About the room, also while one of its threads is open.
             matrix.send(MatrixCmd::MarkRead {
@@ -1320,16 +1321,21 @@ mod tests {
         let mut beta = summary("!b:example.org", "Beta", RoomCategory::Room);
         beta.unread = true;
         beta.notifications = 3;
+        beta.mention = true;
+        beta.mentions = 2;
         app.on_matrix(MatrixEvent::Rooms(vec![
             summary(ROOM, "Alpha", RoomCategory::Room),
             beta,
         ]));
         sent(&mut commands);
+        assert_eq!(app.rooms[1].mention_count(), 2);
         right_click(&mut app, &mut terminal, "Beta");
         choose(&mut app, &mut terminal, "Mark as read");
         assert_eq!(sent(&mut commands), ["MarkRead(!b:example.org)"]);
         assert_eq!(app.rooms[1].unread, 0);
         assert!(!app.rooms[1].bold);
+        // Its mentions are read too: the status line's `@` no longer counts them.
+        assert_eq!(app.rooms[1].mention_count(), 0);
         // Read now, so the other way round is offered: unread, by hand.
         right_click(&mut app, &mut terminal, "Beta");
         assert!(!labels(&app).contains(&"Mark as read".to_owned()));
