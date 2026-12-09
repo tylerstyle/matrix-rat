@@ -212,7 +212,7 @@ it would ship: the user, 2026-11-20); the plans of 1.1.0, 1.2.0, 1.3.0 and 1.4.0
 [`history/1.1-plan.md`](history/1.1-plan.md), [`history/1.2-plan.md`](history/1.2-plan.md),
 [`history/1.3-plan.md`](history/1.3-plan.md) and [`history/1.4-plan.md`](history/1.4-plan.md).
 
-### 6.1 1.5 (planned)
+### 6.1 1.5 (merged on main, release check under way)
 
 Decided by the user on 2026-12-04 in the matrix-rat room, after 1.4.2. The plan of 1.4.0 is kept
 in [`history/1.4-plan.md`](history/1.4-plan.md).
@@ -310,7 +310,9 @@ in [`history/1.4-plan.md`](history/1.4-plan.md).
   rewrites to Ogg/Opus without re-encoding, the voice format every Matrix client plays (Element
   X on iOS refuses others). With the setting off there is no record key and the page never asks
   for the microphone; with it on, an iPhone's home-screen app asks again after each launch, at
-  the first recording (WebKit bug 215884).
+  the first recording (WebKit bug 215884). The browser keeps recording while another window has
+  focus and stops when the page is hidden (a tab switch, a locked phone, a covered window in
+  Chrome on Windows and macOS).
 - **Playing videos in the browser:** one `<video>` over the chat, unlocked in the tap as voice
   is; a size cap on phones first (an encrypted video is decrypted whole in memory); a clear
   message and "Download original" for a codec the browser cannot play.
