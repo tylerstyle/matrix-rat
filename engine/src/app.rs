@@ -5342,6 +5342,9 @@ impl App {
                 if matches!(self.modal, Some(Modal::Recovery(_))) {
                     self.modal = None;
                 }
+                // Asked and answered: not asked for again this session, also when the
+                // window was opened by hand before any prompt.
+                self.recovery_prompted = true;
                 self.show_toast("Encrypted history unlocked");
                 self.maybe_open_startup_target();
             }
@@ -9166,6 +9169,24 @@ mod tests {
         redraw(&mut app, &mut terminal);
         let (col, row) = find(&terminal, "Later");
         app.on_event(click(col, row));
+        assert!(app.modal.is_none());
+    }
+
+    /// A recovery the user asked for (the window opened from the keys or the
+    /// verification popup, before any prompt) counts as the session's prompt: a
+    /// "needs the key" coming after it succeeded does not open the window again.
+    #[test]
+    fn a_recovery_that_succeeded_is_not_asked_for_again() {
+        let (mut app, _terminal) = drawn();
+        app.on_matrix(MatrixEvent::LoggedIn {
+            user_id: "@alice:example.org".into(),
+        });
+        app.open_modal(Modal::Recovery(RecoveryForm::default()));
+        type_text(&mut app, "EsTc 1234");
+        app.on_event(key(KeyCode::Enter));
+        app.on_matrix(MatrixEvent::RecoverResult(Ok(())));
+        assert!(app.modal.is_none());
+        app.on_matrix(MatrixEvent::Recovery(RecoveryStatus::NeedsKey));
         assert!(app.modal.is_none());
     }
 

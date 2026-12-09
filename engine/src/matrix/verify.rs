@@ -1687,7 +1687,7 @@ async fn security(client: &Client, user_id: &UserId, checks: &mut IdentityChecks
 /// `Recovery::update_recovery_state`; a key query of this account, which the
 /// recovery's signing of this device sets off, begins one), and that stays until
 /// something else works it out again: the recovery key would be asked for again.
-async fn recovery_here(client: &Client) -> RecoveryStatus {
+pub(super) async fn recovery_here(client: &Client) -> RecoveryStatus {
     let encryption = client.encryption();
     let status = recovery_status(encryption.recovery().state());
     if status == RecoveryStatus::NeedsKey
