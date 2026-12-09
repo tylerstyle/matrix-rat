@@ -415,8 +415,9 @@ pub struct PaletteContext {
     pub has_room: bool,
     /// The user closed the chat: what is about the open chat is not on offer.
     pub chat_closed: bool,
-    /// The picture viewer is open on something that can be saved: saving and opening
-    /// in another program act on it, with no message selected and no chat open too.
+    /// The picture viewer, or the video that plays over the chat, is open on something
+    /// that can be saved: saving and opening in another program act on it, with no
+    /// message selected and no chat open too.
     pub viewer_saves: bool,
     pub has_messages: bool,
     /// Whether "edit your last message" has something to edit right now.
@@ -1503,8 +1504,8 @@ fn include_keymap_action(action: Action) -> ActionInclusion {
 fn action_enabled(action: Action, ctx: &PaletteContext) -> bool {
     let sel = ctx.selection;
     let in_pending = ctx.in_invite || ctx.in_knock;
-    // With no chat open, nothing about the open chat would be performed; the
-    // viewer's picture is not about it.
+    // With no chat open, nothing about the open chat would be performed; what the
+    // picture viewer shows, or the video that plays over the chat, is not about it.
     let viewer = matches!(action, Action::Save | Action::OpenExternal) && ctx.viewer_saves;
     if ctx.chat_closed && action.needs_open_chat() && !viewer {
         return false;

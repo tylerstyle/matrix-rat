@@ -4243,7 +4243,8 @@ impl App {
         ) {
             self.cancel_pending_jump();
         }
-        // The picture viewer's picture (one of the gallery's, say) needs no chat.
+        // What the picture viewer shows (one of the gallery's, say), or the video that
+        // plays over the chat, needs no chat.
         let viewer = matches!(action, Action::Save | Action::OpenExternal) && self.viewer_saves();
         if self.chat_closed && action.needs_open_chat() && !viewer {
             // No chat is open, so there is nothing for it to act on. Moving about
