@@ -4,9 +4,9 @@
 //!
 //! The walk runs while the gallery is open and stops at a bound (one archive's worth
 //! of events) or at the room's first message; going further is the user's call, on
-//! the last row. While the viewer shows an entry, the list waits in
-//! `App::gallery_behind` (the walk goes on into it) and comes back when the viewer
-//! closes.
+//! the last row. While the viewer shows an entry, or a video of it plays (in the
+//! browser, over the chat: `app::video`), the list waits in `App::gallery_behind`
+//! (the walk goes on into it) and comes back when the viewer or the video closes.
 
 use super::App;
 use crate::gallery::{GalleryPopup, GalleryView, Item, Kind, Pause, ViewerChange, Walk};
@@ -18,8 +18,10 @@ use crate::time::Zone;
 /// The key that opens an entry, named when a large download asks to be confirmed.
 const ENTER: &str = "Enter";
 
-/// Enter on a video in the browser's list without pictures: the list saves with `s`.
-const VIDEO_LATER: &str = "Playing videos comes in a later version; s saves it";
+/// What is said when the entry the viewer shows, or a video plays from, went.
+const DELETED: &str = "That message was deleted or changed";
+/// ... or is a file now, which the viewer does not show.
+const A_FILE_NOW: &str = "That message is a file now";
 
 impl App {
     /// Opens the gallery of the room the room-level commands act on now (in the room
@@ -120,6 +122,9 @@ impl App {
             return;
         };
         let change = list.take(found, gone);
+        if self.video_from_gallery().is_some() {
+            return self.check_gallery_video();
+        }
         // What the viewer shows changed: it shows it anew, or the nearest picture or
         // video if it is none any more; with none left, the list comes back.
         let Some(change) = change.filter(|_| self.images.viewer_open()) else {
@@ -142,12 +147,65 @@ impl App {
         }
         match change {
             ViewerChange::Changed => {}
-            ViewerChange::Lost { deleted: true } => {
-                self.show_toast("That message was deleted or changed");
+            ViewerChange::Lost { deleted: true } => self.show_toast(DELETED),
+            ViewerChange::Lost { deleted: false } => self.show_toast(A_FILE_NOW),
+        }
+    }
+
+    /// After a page of the walk, while a video of the gallery plays: it plays on while
+    /// its entry is a video still (edited into another one too, as a message of the
+    /// timeline plays on). Deleted, or no video any more, it closes, and the gallery
+    /// comes back as the page left it: its viewer on the nearest picture or video, if
+    /// Play was pressed there, else its list.
+    fn check_gallery_video(&mut self) {
+        let (Some(event), Some(list)) = (self.video_from_gallery(), &self.gallery_behind) else {
+            return;
+        };
+        let why = match list
+            .found
+            .position(event)
+            .map(|at| list.found.items()[at].kind)
+        {
+            Some(Kind::Video) => return,
+            Some(Kind::Picture) => "That message is a picture now",
+            Some(Kind::File) => A_FILE_NOW,
+            None => DELETED,
+        };
+        self.close_video();
+        self.show_toast(why);
+    }
+
+    /// The message a video of the gallery plays from was deleted, as the messages the
+    /// app holds say: the gallery leaves it out, as a page of its walk would, and the
+    /// video closes back to it.
+    pub(super) fn gallery_video_deleted(&mut self) {
+        let Some(event) = self.video_from_gallery().map(str::to_owned) else {
+            return;
+        };
+        if let Some(list) = &mut self.gallery_behind {
+            list.take(Vec::new(), &[event]);
+        }
+        self.close_video();
+        self.show_toast(DELETED);
+    }
+
+    /// A video played from the gallery closed: back to where Play was pressed, the
+    /// viewer on its entry (or, if that went meanwhile, on the nearest picture or
+    /// video; with none left, the list), or the list.
+    pub(super) fn back_to_gallery(&mut self, viewer: bool) {
+        let Some(list) = &mut self.gallery_behind else {
+            return;
+        };
+        let shown = if viewer { list.viewed().cloned() } else { None };
+        match shown {
+            Some(item) => {
+                if let Some(at) = list.found.position(&item.id) {
+                    list.selected = at;
+                    list.reveal = true;
+                }
+                self.view_gallery_item(&item);
             }
-            ViewerChange::Lost { deleted: false } => {
-                self.show_toast("That message is a file now");
-            }
+            None => self.close_viewer(),
         }
     }
 
@@ -276,16 +334,10 @@ impl App {
         };
         match item.kind {
             Kind::File => self.save_gallery_item(&item, true, ENTER),
-            // No pictures in here: the system's viewer or player has it instead.
+            // No pictures in here: the system's viewer has it instead, and a video
+            // plays without its still picture first.
             Kind::Picture if !self.images.enabled() => self.save_gallery_item(&item, true, ENTER),
-            Kind::Video if !self.images.enabled() => {
-                if self.platform.is_browser() {
-                    return self.show_toast(VIDEO_LATER);
-                }
-                if let Some(file) = item.attachment() {
-                    self.play_video(file, ENTER);
-                }
-            }
+            Kind::Video if !self.images.enabled() => self.play_gallery_entry(&item, false),
             Kind::Picture | Kind::Video => {
                 // Nothing to show: the list stays.
                 if item.viewer_picture().is_none() {
@@ -386,12 +438,38 @@ impl App {
 
     /// "Play" on a video in the viewer.
     pub(super) fn play_gallery_video(&mut self) {
-        if let Some(file) = self
+        if let Some(item) = self
             .gallery_viewed()
             .filter(|item| item.kind == Kind::Video)
-            .and_then(Item::attachment)
+            .cloned()
         {
-            self.play_video(file, ENTER);
+            self.play_gallery_entry(&item, true);
+        }
+    }
+
+    /// Plays a video entry of the gallery: in the browser in the page's player over
+    /// the chat, as a video of the timeline plays (with no chat open too), the list
+    /// waiting behind it; in the terminal in the desktop's player, saved first as `o`
+    /// does. `viewer`: Play was pressed in the viewer, which comes back when the video
+    /// closes; else the list does.
+    fn play_gallery_entry(&mut self, item: &Item, viewer: bool) {
+        let Some(file) = item.attachment() else {
+            return;
+        };
+        if !self.platform.is_browser() {
+            return self.save_file_for(file, true, ENTER);
+        }
+        let Some(room_id) = self.gallery_mut().map(|list| list.room_id.clone()) else {
+            return;
+        };
+        if !self.open_gallery_video(room_id, item.id.clone(), file, viewer) {
+            return;
+        }
+        if matches!(self.modal, Some(Modal::Gallery(_)))
+            && let Some(Modal::Gallery(mut list)) = self.modal.take()
+        {
+            list.viewing = None;
+            self.gallery_behind = Some(list);
         }
     }
 }
@@ -417,14 +495,17 @@ mod tests {
 
     use super::*;
     use crate::action::{Action, Pane};
+    use crate::app::OsRequest;
     use crate::collect::Cut;
     use crate::gallery::testing::{picture, with_file, with_picture, with_video};
     use crate::images::{Graphics, ImageStore};
     use crate::input::{InputEvent, KeyEvent};
     use crate::manage::InfoRow;
     use crate::matrix::{CollectEvent, MatrixEvent, MatrixHandle};
-    use crate::model::{MediaKind, Message, Room, RoomKind};
+    use crate::model::{MediaKind, Message, MsgKind, Room, RoomKind};
     use crate::ui;
+    use crate::ui::hit::HitId;
+    use crate::video::{Event, Format, Formats, Phase, Update};
 
     const ROOM: &str = "!a:example.org";
     /// 2026-12-08 12:00 UTC.
@@ -672,8 +753,10 @@ mod tests {
         assert!(app.modal.is_none());
     }
 
+    /// In the terminal, the desktop's player plays a video of the gallery, from the
+    /// viewer and from the list without pictures: it is saved first, as `o` does.
     #[test]
-    fn a_video_plays_in_the_desktops_player_and_not_yet_in_the_browser() {
+    fn a_video_plays_in_the_desktops_player_in_the_terminal() {
         let (mut app, mut commands) = app_with(held());
         app.perform(Action::OpenGallery);
         app.on_event(key(KeyCode::Down));
@@ -688,13 +771,21 @@ mod tests {
             [("mxc://example.org/$v.bin".to_owned(), true)]
         );
         assert!(app.images.viewer_open());
-        app.set_platform(crate::platform::Platform::Browser);
+        assert!(!app.video_open());
+        assert!(app.take_os_requests().is_empty());
+
+        let (mut app, mut commands) = app_with(held());
+        app.images = ImageStore::new(Graphics::off());
+        app.perform(Action::OpenGallery);
+        app.on_event(key(KeyCode::Down));
+        app.on_event(key(KeyCode::Down));
         app.on_event(key(KeyCode::Enter));
         assert_eq!(
-            toast(&app),
-            "Playing videos comes in a later version; use Download original"
+            saved(&mut commands),
+            [("mxc://example.org/$v.bin".to_owned(), true)]
         );
-        assert!(saved(&mut commands).is_empty());
+        assert!(matches!(app.modal, Some(Modal::Gallery(_))));
+        assert!(!app.video_open());
     }
 
     #[test]
@@ -970,23 +1061,6 @@ mod tests {
         assert_eq!(asked(&mut commands), (vec![], 0));
     }
 
-    /// In the browser without pictures, Enter on a video says what the list can do.
-    #[test]
-    fn a_video_in_the_browsers_list_without_pictures_points_to_saving() {
-        let (mut app, mut commands) = app_with(held());
-        app.set_platform(crate::platform::Platform::Browser);
-        app.images = ImageStore::new(Graphics::off());
-        app.perform(Action::OpenGallery);
-        app.on_event(key(KeyCode::Down));
-        app.on_event(key(KeyCode::Down));
-        app.on_event(key(KeyCode::Enter));
-        assert_eq!(
-            toast(&app),
-            "Playing videos comes in a later version; s saves it"
-        );
-        assert!(saved(&mut commands).is_empty());
-    }
-
     /// On a phone, a notice in the viewer gets room beside the hint, and where the
     /// buttons do not both fit, Download stays.
     #[test]
@@ -997,9 +1071,12 @@ mod tests {
         app.on_event(key(KeyCode::Down));
         app.on_event(key(KeyCode::Down));
         app.on_event(key(KeyCode::Enter));
+        // A page without a player: Play says so, and the viewer stays.
         app.on_event(key(KeyCode::Enter));
+        assert!(app.images.viewer_open());
+        assert!(!app.video_open());
         let shown = screen(&mut app, 41);
-        assert!(shown.contains("Playing videos comes"), "{shown}");
+        assert!(shown.contains("This browser cannot"), "{shown}");
         app.toast = None;
         // Play and Download side by side take 20 columns; 19 are inside the frame.
         let mut terminal = Terminal::new(TestBackend::new(21, 24)).unwrap();
@@ -1007,6 +1084,437 @@ mod tests {
         let narrow = format!("{}", terminal.backend());
         assert!(narrow.contains("Download"), "{narrow}");
         assert!(!narrow.contains("Play"), "{narrow}");
+    }
+
+    /// In the browser, its page's player playing every kind; on a phone or not.
+    fn browser_with(messages: Vec<Message>, phone: bool) -> (App, UnboundedReceiver<MatrixCmd>) {
+        let (mut app, commands) = app_with(messages);
+        app.set_platform(crate::platform::Platform::Browser);
+        app.set_coarse_pointer(phone);
+        app.set_video_formats(Formats::ALL);
+        app.take_os_requests();
+        (app, commands)
+    }
+
+    /// What the worker was asked to download: videos to play (their number, file and
+    /// the most they may be), files to save, and downloads given up.
+    fn downloads(commands: &mut UnboundedReceiver<MatrixCmd>) -> Vec<String> {
+        std::iter::from_fn(|| commands.try_recv().ok())
+            .filter_map(|command| match command {
+                MatrixCmd::FetchVideo {
+                    id,
+                    file,
+                    max_bytes,
+                } => Some(format!("play {id} {} {max_bytes}", file.key)),
+                MatrixCmd::SaveFile { file, open, .. } => Some(format!("save {} {open}", file.key)),
+                MatrixCmd::CancelVideo => Some("cancel".to_owned()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Opens the gallery, the viewer on its video, and presses Play.
+    fn play_from_viewer(app: &mut App) {
+        app.perform(Action::OpenGallery);
+        app.on_event(key(KeyCode::Down));
+        app.on_event(key(KeyCode::Down));
+        app.on_event(key(KeyCode::Enter));
+        assert_eq!(shown_key(app), Some("mxc://example.org/$v-still.jpg"));
+        app.on_event(key(KeyCode::Enter));
+        assert!(app.video_open());
+    }
+
+    /// Video `id` came, and plays.
+    fn plays(app: &mut App, id: u64) {
+        app.on_matrix(MatrixEvent::VideoFetched {
+            id,
+            result: Ok(b"\0\0\0\x18ftypisom\0\0\x02\0".to_vec()),
+        });
+        app.on_video(Update {
+            id,
+            event: Event::Ready,
+        });
+        assert_eq!(
+            app.video_overlay().map(|shown| shown.phase),
+            Some(Phase::Playing)
+        );
+    }
+
+    fn ctrl_p() -> InputEvent {
+        InputEvent::Key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL))
+    }
+
+    /// In the browser, Play in the viewer plays the video in the page's player over
+    /// the chat, the gallery waiting behind it; Esc, a click outside it and the
+    /// page's own close come back to the viewer on its entry.
+    #[test]
+    fn the_browser_plays_a_video_of_the_viewer_and_closing_it_comes_back() {
+        let (mut app, mut commands) = browser_with(held(), false);
+        app.perform(Action::OpenGallery);
+        asked(&mut commands);
+        app.on_event(key(KeyCode::Down));
+        app.on_event(key(KeyCode::Down));
+        app.on_event(key(KeyCode::Enter));
+        let shown = screen(&mut app, 80);
+        assert!(shown.contains("▶ Play"), "{shown}");
+        assert!(shown.contains("Enter play"), "{shown}");
+        app.take_os_requests();
+        app.on_event(key(KeyCode::Enter));
+        assert!(app.video_interactive());
+        assert!(!app.images.viewer_open());
+        assert!(app.modal.is_none());
+        assert_eq!(app.video_overlay().unwrap().title, "$v.bin");
+        assert_eq!(app.take_os_requests(), [OsRequest::UnlockVideo]);
+        assert_eq!(
+            downloads(&mut commands),
+            ["play 1 mxc://example.org/$v.bin 250000000"]
+        );
+        plays(&mut app, 1);
+        // The walk goes on behind it.
+        page(
+            &mut app,
+            1,
+            entries(&[with_picture("$old", NOON - 5 * HOUR)]),
+            &[],
+        );
+        assert!(app.video_open());
+        assert!(matches!(
+            app.take_os_requests().as_slice(),
+            [OsRequest::PlayVideo { id: 1, .. }]
+        ));
+
+        app.on_event(key(KeyCode::Esc));
+        assert!(!app.video_open());
+        assert_eq!(app.take_os_requests(), [OsRequest::CloseVideo]);
+        assert!(app.modal.is_none());
+        assert_eq!(shown_key(&app), Some("mxc://example.org/$v-still.jpg"));
+        let view = app.gallery_view().unwrap();
+        assert_eq!((view.at, view.of), (2, 4));
+        // ← and → step from it as before.
+        app.on_event(key(KeyCode::Right));
+        assert_eq!(shown_key(&app), Some("mxc://example.org/$p1.png"));
+        app.on_event(key(KeyCode::Left));
+
+        // A click outside the video.
+        app.on_event(key(KeyCode::Enter));
+        screen(&mut app, 80);
+        let outside = hit_at(&app, HitId::Backdrop).expect("a backdrop");
+        click(&mut app, outside);
+        assert!(!app.video_open());
+        assert_eq!(shown_key(&app), Some("mxc://example.org/$v-still.jpg"));
+        assert_eq!(
+            app.take_os_requests(),
+            [OsRequest::UnlockVideo, OsRequest::ReleaseVideo]
+        );
+        assert_eq!(
+            downloads(&mut commands),
+            ["play 2 mxc://example.org/$v.bin 250000000", "cancel"]
+        );
+
+        // The page's own close.
+        app.on_event(key(KeyCode::Enter));
+        plays(&mut app, 3);
+        app.on_video(Update {
+            id: 3,
+            event: Event::Closed,
+        });
+        assert!(!app.video_open());
+        assert_eq!(shown_key(&app), Some("mxc://example.org/$v-still.jpg"));
+        // Esc then goes back to the list, on the video.
+        app.on_event(key(KeyCode::Esc));
+        assert_eq!(list(&app).selected, 2);
+        assert_eq!(toast(&app), "");
+    }
+
+    /// In the browser's list without pictures, Enter on a video plays it; closing it
+    /// comes back to the list.
+    #[test]
+    fn the_browsers_list_without_pictures_plays_a_video() {
+        let (mut app, mut commands) = browser_with(held(), false);
+        app.images = ImageStore::new(Graphics::off());
+        app.perform(Action::OpenGallery);
+        asked(&mut commands);
+        app.on_event(key(KeyCode::Down));
+        app.on_event(key(KeyCode::Down));
+        app.on_event(key(KeyCode::Enter));
+        assert!(app.video_interactive());
+        assert!(app.modal.is_none());
+        assert_eq!(
+            downloads(&mut commands),
+            ["play 1 mxc://example.org/$v.bin 250000000"]
+        );
+        app.on_event(key(KeyCode::Esc));
+        assert!(!app.video_open());
+        // It was still on its way: given up.
+        assert_eq!(downloads(&mut commands), ["cancel"]);
+        assert!(!app.images.viewer_open());
+        assert_eq!(list(&app).selected, 2);
+        assert_eq!(list(&app).viewing, None);
+        assert_eq!(toast(&app), "");
+        // Enter on a file still saves it.
+        app.on_event(key(KeyCode::Up));
+        app.on_event(key(KeyCode::Enter));
+        assert_eq!(
+            downloads(&mut commands),
+            ["save mxc://example.org/$f.bin true"]
+        );
+        assert!(!app.video_open());
+    }
+
+    /// The gallery's video has the player's caps (100 MB on a phone, 250 MB on a
+    /// desktop) and checks: what is refused says why at once, with nothing fetched;
+    /// what the browser cannot play offers Download original.
+    #[test]
+    fn a_video_of_the_gallery_has_the_players_caps_and_checks() {
+        let sized = |size: u64, mime: Option<&str>| {
+            let mut messages = held();
+            let file = messages[1].file.as_mut().unwrap();
+            file.size = Some(size);
+            file.mime = mime.map(str::to_owned);
+            messages
+        };
+        // A phone: 150 MB is too large; nothing is fetched, nor saved by `s`.
+        let (mut app, mut commands) = browser_with(sized(150_000_000, None), true);
+        play_from_viewer(&mut app);
+        let shown = app.video_overlay().unwrap();
+        assert_eq!(shown.phase, Phase::Failed);
+        assert!(!shown.can_download);
+        let why = shown.message.unwrap();
+        assert!(
+            why.contains("on phones") && why.contains("terminal app"),
+            "{why}"
+        );
+        app.on_event(key(KeyCode::Char('s')));
+        assert!(app.take_os_requests().is_empty());
+        assert!(downloads(&mut commands).is_empty());
+        app.on_event(key(KeyCode::Esc));
+        assert_eq!(shown_key(&app), Some("mxc://example.org/$v-still.jpg"));
+        // ... 50 MB plays, up to 100 MB.
+        let (mut app, mut commands) = browser_with(sized(50_000_000, None), true);
+        play_from_viewer(&mut app);
+        assert_eq!(
+            downloads(&mut commands),
+            ["play 1 mxc://example.org/$v.bin 100000000"]
+        );
+        // A desktop: 150 MB plays; 300 MB is too large.
+        let (mut app, mut commands) = browser_with(sized(150_000_000, None), false);
+        play_from_viewer(&mut app);
+        assert_eq!(
+            downloads(&mut commands),
+            ["play 1 mxc://example.org/$v.bin 250000000"]
+        );
+        let (mut app, mut commands) = browser_with(sized(300_000_000, None), false);
+        play_from_viewer(&mut app);
+        let shown = app.video_overlay().unwrap();
+        assert_eq!(shown.phase, Phase::Failed);
+        assert!(!shown.can_download);
+        assert!(downloads(&mut commands).is_empty());
+        // A kind the browser cannot play: Download original saves it.
+        let (mut app, mut commands) =
+            browser_with(sized(1_000_000, Some("video/x-msvideo")), false);
+        app.set_video_formats(Formats::default().with(Format::Mp4, true));
+        play_from_viewer(&mut app);
+        let shown = app.video_overlay().unwrap();
+        assert_eq!(shown.phase, Phase::Failed);
+        assert!(shown.can_download);
+        assert!(shown.message.unwrap().contains("AVI"));
+        assert!(app.take_os_requests().is_empty());
+        app.on_event(key(KeyCode::Char('s')));
+        assert_eq!(
+            downloads(&mut commands),
+            ["save mxc://example.org/$v.bin false"]
+        );
+        assert!(app.video_open());
+    }
+
+    /// `s`, Save in the palette, and the palette's own Save over it save the video
+    /// that plays (from the page's copy, nothing downloaded again), with no chat
+    /// open too; while it loads, nothing is saved, not the gallery's entry either.
+    #[test]
+    fn saving_while_a_video_of_the_gallery_plays_saves_it() {
+        let (mut app, mut commands) = browser_with(held(), false);
+        app.close_chat();
+        play_from_viewer(&mut app);
+        downloads(&mut commands);
+        app.take_os_requests();
+        app.on_event(key(KeyCode::Char('s')));
+        app.perform(Action::Save);
+        assert!(!app.palette_context().viewer_saves);
+        assert!(app.take_os_requests().is_empty());
+        assert!(downloads(&mut commands).is_empty());
+
+        plays(&mut app, 1);
+        app.take_os_requests();
+        let downloaded = || OsRequest::DownloadVideo {
+            name: "$v.bin".to_owned(),
+        };
+        app.on_event(key(KeyCode::Char('s')));
+        assert_eq!(app.take_os_requests(), [downloaded()]);
+        assert!(app.palette_context().viewer_saves);
+        app.perform(Action::Save);
+        assert_eq!(app.take_os_requests(), [downloaded()]);
+        app.on_event(ctrl_p());
+        for c in "save file".chars() {
+            app.on_event(key(KeyCode::Char(c)));
+        }
+        app.on_event(key(KeyCode::Enter));
+        assert_eq!(app.take_os_requests(), [downloaded()]);
+        assert!(app.video_open());
+        assert!(downloads(&mut commands).is_empty());
+        app.on_event(key(KeyCode::Esc));
+        assert_eq!(shown_key(&app), Some("mxc://example.org/$v-still.jpg"));
+    }
+
+    /// A video of the gallery plays on while its entry is a video still (edited into
+    /// another one too). Gone, or no video any more, it closes, says why, and the
+    /// gallery comes back as the page left it: its viewer on the nearest picture or
+    /// video, or its list. So it does when the app learns of a deletion first.
+    #[test]
+    fn a_video_of_the_gallery_closes_when_its_entry_goes() {
+        let at = NOON - 3 * HOUR;
+        // Edited into another video: it plays on. Into a file: it closes, and the
+        // viewer shows the nearest picture, older first.
+        let (mut app, _commands) = browser_with(held(), false);
+        play_from_viewer(&mut app);
+        plays(&mut app, 1);
+        app.take_os_requests();
+        let mut renamed = with_video("$v", at, true);
+        renamed.file.as_mut().unwrap().name = "renamed.mp4".to_owned();
+        page(&mut app, 1, entries(&[renamed]), &[]);
+        assert!(app.video_open());
+        assert_eq!(toast(&app), "");
+        page(
+            &mut app,
+            1,
+            entries(&[with_file("$v", at, MediaKind::File)]),
+            &[],
+        );
+        assert!(!app.video_open());
+        assert_eq!(app.take_os_requests(), [OsRequest::CloseVideo]);
+        assert_eq!(toast(&app), "That message is a file now");
+        assert_eq!(shown_key(&app), Some("mxc://example.org/$p1.png"));
+
+        // Into a picture: the viewer shows it.
+        let (mut app, _commands) = browser_with(held(), false);
+        play_from_viewer(&mut app);
+        page(&mut app, 1, entries(&[with_picture("$v", at)]), &[]);
+        assert!(!app.video_open());
+        assert_eq!(toast(&app), "That message is a picture now");
+        assert_eq!(shown_key(&app), Some("mxc://example.org/$v.png"));
+
+        // Deleted, in a page of the walk.
+        let (mut app, _commands) = browser_with(held(), false);
+        play_from_viewer(&mut app);
+        page(&mut app, 1, Vec::new(), &["$v"]);
+        assert!(!app.video_open());
+        assert_eq!(toast(&app), "That message was deleted or changed");
+        assert_eq!(shown_key(&app), Some("mxc://example.org/$p1.png"));
+
+        // Deleted, in the messages the app holds: the gallery leaves it out too.
+        let (mut app, _commands) = browser_with(held(), false);
+        play_from_viewer(&mut app);
+        plays(&mut app, 1);
+        app.take_os_requests();
+        app.on_tick();
+        assert!(app.video_open());
+        app.rooms[0].messages[1].kind = MsgKind::Redacted;
+        app.rooms[0].messages[1].file = None;
+        app.on_tick();
+        assert!(!app.video_open());
+        assert!(app.take_os_requests().contains(&OsRequest::CloseVideo));
+        assert_eq!(toast(&app), "That message was deleted or changed");
+        assert_eq!(shown_key(&app), Some("mxc://example.org/$p1.png"));
+        app.on_event(key(KeyCode::Esc));
+        assert_eq!(ids(list(&app)), ["$p2", "$f", "$p1"]);
+
+        // Played from the list, the list comes back without it.
+        let (mut app, _commands) = browser_with(held(), false);
+        app.images = ImageStore::new(Graphics::off());
+        app.perform(Action::OpenGallery);
+        app.on_event(key(KeyCode::Down));
+        app.on_event(key(KeyCode::Down));
+        app.on_event(key(KeyCode::Enter));
+        assert!(app.video_open());
+        page(&mut app, 1, Vec::new(), &["$v"]);
+        assert!(!app.video_open());
+        assert_eq!(toast(&app), "That message was deleted or changed");
+        assert_eq!(ids(list(&app)), ["$p2", "$f", "$p1"]);
+    }
+
+    /// A video of the gallery goes with the gallery, not with the open room (the
+    /// gallery is of a room, open or not): a room change under it, or the chat
+    /// closing, leaves it playing. What takes the place of both (a pick in the
+    /// palette, a logout) closes it, and the gallery does not come back.
+    #[test]
+    fn a_video_of_the_gallery_goes_with_the_gallery() {
+        let (mut app, mut commands) = browser_with(held(), false);
+        app.rooms
+            .push(Room::new("!b:example.org", "Beta Notes", RoomKind::Room));
+        play_from_viewer(&mut app);
+        plays(&mut app, 1);
+        app.take_os_requests();
+        app.open_room(1);
+        app.on_tick();
+        assert!(app.video_open());
+        app.close_chat();
+        app.on_tick();
+        assert!(app.video_open());
+        let requests = app.take_os_requests();
+        assert!(
+            !requests
+                .iter()
+                .any(|request| matches!(request, OsRequest::CloseVideo | OsRequest::ReleaseVideo)),
+            "{requests:?}"
+        );
+        app.on_event(key(KeyCode::Esc));
+        assert_eq!(shown_key(&app), Some("mxc://example.org/$v-still.jpg"));
+
+        // A room picked in the palette.
+        app.on_event(key(KeyCode::Enter));
+        downloads(&mut commands);
+        app.take_os_requests();
+        app.on_event(ctrl_p());
+        for c in "beta notes".chars() {
+            app.on_event(key(KeyCode::Char(c)));
+        }
+        app.on_event(key(KeyCode::Enter));
+        assert_eq!(
+            app.room().map(|room| room.name.as_str()),
+            Some("Beta Notes")
+        );
+        assert!(!app.video_open());
+        assert!(!app.images.viewer_open());
+        assert!(app.modal.is_none());
+        assert!(app.gallery_behind.is_none());
+        assert_eq!(downloads(&mut commands), ["cancel"]);
+        assert!(app.take_os_requests().contains(&OsRequest::ReleaseVideo));
+        app.on_tick();
+        assert!(app.modal.is_none());
+
+        // A logout.
+        let (mut app, _commands) = browser_with(held(), false);
+        play_from_viewer(&mut app);
+        plays(&mut app, 1);
+        app.take_os_requests();
+        app.reset_session();
+        assert!(!app.video_open());
+        assert!(app.take_os_requests().contains(&OsRequest::CloseVideo));
+        assert!(app.modal.is_none());
+        assert!(app.gallery_behind.is_none());
+        assert!(!app.images.viewer_open());
+    }
+
+    /// The gallery going some other way than through the video (a picture of the
+    /// timeline opened over it, say) takes its video with it at the next tick.
+    #[test]
+    fn a_video_of_a_gallery_that_went_closes() {
+        let (mut app, _commands) = browser_with(held(), false);
+        play_from_viewer(&mut app);
+        app.gallery_behind = None;
+        app.on_tick();
+        assert!(!app.video_open());
+        assert!(app.modal.is_none());
+        assert!(!app.images.viewer_open());
     }
 
     #[test]

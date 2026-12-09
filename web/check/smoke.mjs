@@ -11375,6 +11375,64 @@ if (sessionUrl && part("video")) {
     await deskPage.key("Escape", "Escape", 27);
     await waitVid(deskPage, (s) => !s.overlayVisible && !s.hasSrc, 5000);
 
+    // 1.5 (polish-15): Play on a video of the gallery ("Media and files") plays it in the
+    // same player over the chat; Esc comes back to the gallery's viewer on that entry, and
+    // Esc again to its list. demo-clip.webm went first: it is the list's last entry.
+    await deskPage.key("p", "KeyP", 80, 2);
+    await deskPage.waitText("Command palette", 5000);
+    await deskPage.type("media and files");
+    await sleep(200);
+    await deskPage.key("Enter", "Enter", 13);
+    const galleryWalked = await deskPage.waitFor(
+      (t) => t.includes("Media and files —") && t.includes("That is all, back to the room's start"),
+      "gallery walked back to the room's start",
+      30000,
+    );
+    await deskPage.key("End", "End", 35);
+    await sleep(80);
+    await deskPage.key("ArrowUp", "ArrowUp", 38);
+    await sleep(80);
+    await deskPage.key("Enter", "Enter", 13);
+    const galleryViewer = await deskPage.waitFor(
+      (t) => t.includes("demo-clip.webm") && t.includes("Enter play"),
+      "gallery viewer on demo-clip.webm",
+      8000,
+    );
+    const beforeGalleryPlay = await vidState(deskPage);
+    await deskPage.key("Enter", "Enter", 13);
+    const galleryPlaying = await waitVid(deskPage,
+      (s) => s.overlayVisible && !s.failed && !s.playerHidden && s.videoWidth === 320 && s.videoHeight === 240,
+      15000);
+    await deskPage.key("Escape", "Escape", 27);
+    const galleryClosed = await waitVid(deskPage, (s) => !s.overlayVisible && !s.hasSrc, 5000);
+    const backInViewer = await deskPage.waitFor(
+      (t) => t.includes("demo-clip.webm") && t.includes("Enter play"),
+      "back in the gallery viewer",
+      5000,
+    );
+    await deskPage.key("Escape", "Escape", 27);
+    const backInList = await deskPage.waitFor(
+      (t) => t.includes("Enter open · s save · Esc close"),
+      "back in the gallery list",
+      5000,
+    );
+    ok("video: Play on a video of the gallery plays it in the player, and Esc comes back to the gallery's viewer, then its list",
+      !!galleryWalked && !!galleryViewer && !!galleryPlaying && !galleryPlaying.failed &&
+        !!galleryClosed && !galleryClosed.overlayVisible && !galleryClosed.hasSrc &&
+        !!backInViewer && !!backInList,
+      JSON.stringify({
+        walked: !!galleryWalked, viewer: !!galleryViewer,
+        playing: galleryPlaying && {
+          vis: galleryPlaying.overlayVisible, failed: galleryPlaying.failed,
+          dims: `${galleryPlaying.videoWidth}x${galleryPlaying.videoHeight}`,
+          fetches: [beforeGalleryPlay.mediaFetches, galleryPlaying.mediaFetches],
+        },
+        closed: galleryClosed && { vis: galleryClosed.overlayVisible, src: galleryClosed.hasSrc },
+        viewerAgain: !!backInViewer, list: !!backInList,
+      }));
+    await deskPage.key("Escape", "Escape", 27);
+    await deskPage.waitGone("Media and files —", 5000);
+
     // Phone viewport (390x844, coarse pointer): 150 MB hits phone 100 MB cap, Download original hidden, key bar uncovered & Esc closes.
     await phonePage.cmd("Emulation.setTouchEmulationEnabled", { enabled: true, configuration: "mobile", maxTouchPoints: 2 });
     await phonePage.size(390, 844, true);
