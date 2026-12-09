@@ -1046,6 +1046,17 @@ mod tests {
         assert_eq!(asked(&mut commands), (vec![], 0), "once");
     }
 
+    /// A click on a notification takes the gallery's place: its walk ends at once.
+    #[test]
+    fn a_notification_clicked_ends_the_gallerys_walk() {
+        let (mut app, mut commands) = app_with(held());
+        app.perform(Action::OpenGallery);
+        asked(&mut commands);
+        app.on_notice_click(ROOM, None);
+        assert!(app.modal.is_none());
+        assert_eq!(asked(&mut commands), (vec![], 1));
+    }
+
     /// What a walk of the session before brings, after a logout, is dropped.
     #[test]
     fn a_walk_of_the_session_before_is_dropped() {

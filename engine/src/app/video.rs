@@ -1246,6 +1246,31 @@ mod tests {
         assert!(!app.video_open());
     }
 
+    /// A click on a notification shows what it is about: a video of the timeline
+    /// playing over the room makes way, as a picture does, also when the room is the
+    /// open one (nothing else moves then) and for the list of saved messages.
+    #[test]
+    fn a_notification_clicked_closes_a_video_of_the_timeline() {
+        let (mut app, _) = browser_app(
+            vec![video_msg("v1", "clip.mp4", Some(1024), Some("video/mp4"))],
+            false,
+        );
+        app.click_image(0);
+        assert!(app.video_open());
+        app.take_os_requests();
+        app.on_notice_click("!alpha", None);
+        assert!(!app.video_open());
+        assert!(app.take_os_requests().contains(&OsRequest::ReleaseVideo));
+        assert_eq!(app.room_id().as_deref(), Some("!alpha"));
+
+        // The notification that stood for several reminders.
+        app.click_image(0);
+        assert!(app.video_open());
+        app.on_notice_click("", None);
+        assert!(!app.video_open());
+        assert!(matches!(app.modal, Some(crate::modal::Modal::Saved(_))));
+    }
+
     #[test]
     fn demo_mode_and_missing_video_element_behave_cleanly() {
         let mut demo = App::demo();
