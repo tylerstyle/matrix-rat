@@ -1120,12 +1120,28 @@ async fn get_with_cache(
             decrypt_media(bytes, info).await?
         }
     };
-    if cache && let Ok(store) = client.media_store().lock().await {
+    if cache
+        && cacheable(bytes.len())
+        && let Ok(store) = client.media_store().lock().await
+    {
         let _ = store
             .add_media_content(&request, bytes.clone(), IgnoreMediaRetentionPolicy::No)
             .await;
     }
     Ok(bytes)
+}
+
+/// Whether a download of `len` bytes goes into the SDK's cache. In the browser not when
+/// it is large: its store keeps nothing that large (`matrix::media_store`), and the copy
+/// made for it would only take the page's memory.
+#[cfg(target_family = "wasm")]
+fn cacheable(len: usize) -> bool {
+    len <= super::media_store::SMALL
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn cacheable(_len: usize) -> bool {
+    true
 }
 
 /// Decrypts an AES-256-CTR Matrix attachment in [`DECRYPT_CHUNK`] slices, verifying its

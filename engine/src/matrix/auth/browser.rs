@@ -17,12 +17,14 @@ use matrix_sdk::authentication::oauth::registration::{
     ApplicationType, ClientMetadata, Localized, OAuthGrantType,
 };
 use matrix_sdk::authentication::oauth::{ClientId, OAuthSession, UserSession};
+use matrix_sdk::config::StoreConfig;
 use matrix_sdk::encryption::{BackupDownloadStrategy, EncryptionSettings};
 use matrix_sdk::ruma::api::client::discovery::get_authorization_server_metadata;
 use matrix_sdk::ruma::serde::Raw;
 use matrix_sdk::ruma::{DeviceId, OwnedDeviceId};
 use matrix_sdk::{AuthSession, Client, SessionMeta, SessionTokens};
 use matrix_sdk_base::cross_process_lock::CrossProcessLockConfig;
+use matrix_sdk_indexeddb::IndexeddbStores;
 use tokio::sync::mpsc::UnboundedSender;
 use url::Url;
 use zeroize::Zeroizing;
@@ -36,6 +38,7 @@ use super::page;
 use super::record::{self, Login, Record, Relogin, Saved, Tokens};
 pub use super::{ActiveSession, ReauthKind, ReauthOutcome, ReauthTarget, RestoreOutcome};
 use crate::logsafe::Why;
+use crate::matrix::media_store::LeanMediaStore;
 use crate::matrix::{MatrixCmd, MatrixEvent, WorkerOptions};
 use crate::paths::Paths;
 
@@ -323,19 +326,32 @@ async fn memory_client(homeserver: &str) -> Result<Client> {
 }
 
 /// A client on a login's stores, at the known address (no request: a saved session
-/// starts offline too).
+/// starts offline too). The stores are the SDK's IndexedDB stores, encrypted with the
+/// passphrase, as `ClientBuilder::indexeddb_store` opens them; only its media store has
+/// ours in front of it, which keeps large files out of it (`matrix::media_store`).
 async fn store_client(
     homeserver: &str,
     store: &str,
     passphrase: &str,
     back_pagination: bool,
 ) -> Result<Client> {
+    let stores = IndexeddbStores::open(store, Some(passphrase))
+        .await
+        .map_err(|_| {
+            page::log_kind("the local stores could not be opened");
+            anyhow!(NO_STORES)
+        })?;
+    // One page holds the stores, as one process does natively: the lease of the SDK's
+    // lock between processes would be written to IndexedDB 20 times a second. (One page
+    // per origin: the Web Locks of web/src/lock.rs.)
+    let config = StoreConfig::new(CrossProcessLockConfig::SingleProcess)
+        .state_store(stores.state)
+        .crypto_store(stores.crypto)
+        .event_cache_store(stores.event_cache)
+        .media_store(LeanMediaStore::new(stores.media));
     Client::builder()
         .homeserver_url(homeserver)
-        .indexeddb_store(store, Some(passphrase))
-        // One page holds the stores, as one process does natively: the lease of the
-        // SDK's lock between processes would be written to IndexedDB 20 times a second.
-        // (One page per origin: the Web Locks of web/src/lock.rs.)
+        .store_config(config)
         .cross_process_store_config(CrossProcessLockConfig::SingleProcess)
         .with_encryption_settings(encryption_settings())
         .with_threading_support(crate::matrix::threads::SUPPORT)

@@ -35,9 +35,9 @@ impl App {
     /// your profile and in the room's picture they are the picture its field waits with
     /// (one picture, checked as a path is); elsewhere they join the files waiting in the
     /// composer of the open conversation, as files dropped on a terminal do. In the
-    /// browser a file larger than [`crate::files::LARGE_FILE`] is refused with a note
-    /// (there it would sit in memory whole), whatever the server takes; the shell need
-    /// not read it for that ([`Picked::TooLarge`]). Other popups, a popup waiting for
+    /// browser a file larger than it sends ([`Self::send_limit`]) is refused with a note
+    /// (there it would sit in memory whole), unless the server takes less; the shell
+    /// need not read it for that ([`Picked::TooLarge`]). Other popups, a popup waiting for
     /// an answer, the help and the picture viewer take none (as they take no dropped
     /// paths), and nothing of them is read.
     pub fn on_files(&mut self, files: Vec<Picked>) {
@@ -75,8 +75,26 @@ impl App {
         }
     }
 
+    /// The most one file the browser sends: 64 MB on a phone or tablet (the coarse
+    /// pointer the video player's cap goes by), 100 MB on a computer
+    /// ([`crate::files::browser_send_limit`]). The shell reads no larger file.
+    pub fn send_limit(&self) -> u64 {
+        crate::files::browser_send_limit(self.coarse_pointer)
+    }
+
+    /// Why the browser does not send a file of `size` bytes, if it does not: over the
+    /// server's limit where that is the smaller, else over its own.
+    fn too_large_to_send(&self, name: &str, size: u64) -> Option<String> {
+        match self.attach.limit {
+            Some(server) if server < self.send_limit() => {
+                upload::too_large(name, size, Some(server))
+            }
+            _ => upload::too_large_to_send(name, size, self.coarse_pointer),
+        }
+    }
+
     /// The files given that can be taken, and why the last of the others cannot. In
-    /// the browser a file larger than [`crate::files::LARGE_FILE`] is refused.
+    /// the browser a file larger than it sends ([`Self::send_limit`]) is refused.
     fn read_picked(&self, files: Vec<Picked>) -> (Vec<Chosen>, Option<String>) {
         let mut taken = Vec::new();
         let mut refusal = None;
@@ -87,7 +105,7 @@ impl App {
                         let in_memory = self
                             .platform
                             .is_browser()
-                            .then(|| upload::too_large_in_memory(&file.name, file.size))
+                            .then(|| self.too_large_to_send(&file.name, file.size))
                             .flatten();
                         match in_memory {
                             Some(reason) => refusal = Some(reason),
@@ -99,7 +117,7 @@ impl App {
                 Picked::TooLarge { name, size } => {
                     let name = upload::bytes_name(&name);
                     refusal = Some(
-                        upload::too_large_in_memory(&name, size)
+                        self.too_large_to_send(&name, size)
                             .unwrap_or_else(|| format!("{name} could not be read")),
                     );
                 }
@@ -215,7 +233,7 @@ mod tests {
 
     use super::*;
     use crate::action::Action;
-    use crate::files::{LARGE_FILE, Source};
+    use crate::files::{LARGE_FILE, PHONE_SEND_LIMIT, Source};
     use crate::input::{
         InputEvent, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
     };
@@ -369,14 +387,16 @@ mod tests {
         assert!(app.attachments().is_empty());
         assert_eq!(
             toast(&app),
-            "film.mkv is too large: 150 MB, the browser takes up to 100 MB"
+            "film.mkv is 150 MB, too large to send from the browser (limit 100 MB). \
+             Send it with the terminal app instead."
         );
         // Read anyway (a shell that did not look first): the same.
         app.on_files(vec![Picked::Read(Source::Path(large.clone()))]);
         assert!(app.attachments().is_empty());
         assert_eq!(
             toast(&app),
-            "film.mkv is too large: 100 MB, the browser takes up to 100 MB"
+            "film.mkv is 100 MB, too large to send from the browser (limit 100 MB). \
+             Send it with the terminal app instead."
         );
         // One too large among others: the others are taken.
         app.on_files(vec![
@@ -387,7 +407,7 @@ mod tests {
             bytes("notes.txt", b"notes"),
         ]);
         assert_eq!(app.attachments().len(), 1);
-        assert!(toast(&app).starts_with("film.mkv is too large"));
+        assert!(toast(&app).starts_with("film.mkv is 200 MB, too large"));
 
         // The terminal: the file dropped (pasted as its path) is taken, the server
         // takes it.
@@ -404,6 +424,83 @@ mod tests {
             toast(&app).contains("the server's limit is not known"),
             "{}",
             toast(&app)
+        );
+    }
+
+    /// On a touch screen the browser sends up to 64 MB of one file, on a computer up
+    /// to 100 MB, read or not; a server that takes less still says so itself.
+    #[test]
+    fn a_phone_or_tablet_sends_up_to_64_mb_and_a_computer_more() {
+        let scratch = Scratch::new("phone-limit");
+        // Sparse: as large as they say, without taking the room.
+        let sized = |name: &str, len: u64| {
+            let path = scratch.0.join(name);
+            std::fs::File::create(&path).unwrap().set_len(len).unwrap();
+            path
+        };
+        let at_limit = sized("at.mp4", PHONE_SEND_LIMIT);
+        let over = sized("over.mp4", 70_000_000);
+
+        let (mut phone, _receiver) = connected(Platform::Browser);
+        phone.set_coarse_pointer(true);
+        phone.attach.limit = Some(4 * LARGE_FILE);
+        assert_eq!(phone.send_limit(), PHONE_SEND_LIMIT);
+        phone.on_files(vec![Picked::Read(Source::Path(at_limit.clone()))]);
+        assert_eq!(phone.attachments().len(), 1);
+        phone.on_files(vec![Picked::Read(Source::Path(over.clone()))]);
+        assert_eq!(phone.attachments().len(), 1);
+        assert_eq!(
+            toast(&phone),
+            "over.mp4 is 70 MB, too large to send from a phone or tablet (limit 64 MB). \
+             Send it from a computer instead."
+        );
+        // Not read by the shell (as a phone's shell does with it): the same.
+        phone.on_files(vec![Picked::TooLarge {
+            name: "holiday.mp4".into(),
+            size: 80_000_000,
+        }]);
+        assert_eq!(
+            toast(&phone),
+            "holiday.mp4 is 80 MB, too large to send from a phone or tablet (limit 64 MB). \
+             Send it from a computer instead."
+        );
+        // A server that takes less than 64 MB: its limit is the one said.
+        phone.attach.limit = Some(20_000_000);
+        phone.on_files(vec![Picked::TooLarge {
+            name: "holiday.mp4".into(),
+            size: 80_000_000,
+        }]);
+        assert_eq!(
+            toast(&phone),
+            "holiday.mp4 is too large: 80 MB, the server takes up to 20 MB"
+        );
+
+        // A computer (a fine pointer): 70 MB is sent, over 100 MB is not.
+        let (mut desk, _receiver) = connected(Platform::Browser);
+        desk.set_coarse_pointer(false);
+        desk.attach.limit = Some(4 * LARGE_FILE);
+        assert_eq!(desk.send_limit(), LARGE_FILE);
+        desk.on_files(vec![Picked::Read(Source::Path(over))]);
+        assert_eq!(desk.attachments().len(), 1);
+        desk.on_files(vec![Picked::TooLarge {
+            name: "film.mkv".into(),
+            size: 3 * LARGE_FILE / 2,
+        }]);
+        assert_eq!(desk.attachments().len(), 1);
+        assert!(
+            toast(&desk).starts_with("film.mkv is 150 MB, too large to send from the browser"),
+            "{}",
+            toast(&desk)
+        );
+        // Its server's smaller limit wins as well.
+        desk.attach.limit = Some(50_000_000);
+        desk.on_files(vec![Picked::TooLarge {
+            name: "film.mkv".into(),
+            size: 3 * LARGE_FILE / 2,
+        }]);
+        assert_eq!(
+            toast(&desk),
+            "film.mkv is too large: 150 MB, the server takes up to 50 MB"
         );
     }
 
@@ -673,7 +770,8 @@ mod tests {
                     size: 2 * LARGE_FILE
                 }]
             ),
-            "huge.png is too large: 200 MB, the browser takes up to 100 MB"
+            // The server's limit, the smaller, is the one said.
+            "huge.png is too large: 200 MB, the server takes up to 1.0 kB"
         );
         assert!(commands(&mut receiver).is_empty());
 

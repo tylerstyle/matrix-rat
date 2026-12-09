@@ -1,10 +1,9 @@
 //! Pure rules for files in the browser (docs/WEB-PHASE-2.md §4): picker attributes,
-//! pre-read size checks against [`LARGE_FILE`], fallback names for unnamed pasted files,
+//! pre-read size checks against what the app sends (`App::send_limit`: 64 MB on a phone
+//! or tablet, 100 MB on a computer), fallback names for unnamed pasted files,
 //! drag-type detection and download defaults. Tested natively in `cargo test --workspace`.
 
 use std::time::Duration;
-
-use matrix_rat_engine::engine::LARGE_FILE;
 
 /// The `accept` attribute when the app asks for pictures only (avatars).
 pub const IMAGE_ACCEPT: &str = "image/*";
@@ -35,38 +34,39 @@ pub fn picker_attrs(images_only: bool, multiple: bool) -> PickerAttrs {
 /// Whether a browser `File` (whose `size` is a JS `f64`) may be read into memory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SizeDecision {
-    /// Within [`LARGE_FILE`]: safe to read via `File.arrayBuffer()`.
+    /// Within the limit: safe to read via `File.arrayBuffer()`.
     Read(u64),
-    /// Strictly above [`LARGE_FILE`]: report `Picked::TooLarge` without reading bytes.
+    /// Strictly above the limit: report `Picked::TooLarge` without reading bytes.
     TooLarge(u64),
     /// Non-finite (`NaN`, `±Infinity`) or negative: invalid metadata, never read.
     Invalid,
 }
 
-/// Checks `File.size` before calling `File.arrayBuffer()`.
+/// Checks `File.size` before calling `File.arrayBuffer()`, against `limit` (what the app
+/// sends of one file, `App::send_limit`).
 ///
-/// Anything strictly above [`LARGE_FILE`] is refused without reading it; non-finite or
+/// Anything strictly above `limit` is refused without reading it; non-finite or
 /// negative values are marked invalid so a malformed `File` is never read either.
-pub fn check_size(size: f64) -> SizeDecision {
+pub fn check_size(size: f64, limit: u64) -> SizeDecision {
     if !size.is_finite() || size < 0.0 {
         return SizeDecision::Invalid;
     }
-    if size > LARGE_FILE as f64 {
+    if size > limit as f64 {
         let reported = if size >= u64::MAX as f64 {
             u64::MAX
         } else {
-            (size.ceil() as u64).max(LARGE_FILE + 1)
+            (size.ceil() as u64).max(limit.saturating_add(1))
         };
         return SizeDecision::TooLarge(reported);
     }
     SizeDecision::Read(size.trunc() as u64)
 }
 
-/// Whether an actual byte count returned by `arrayBuffer()` exceeds [`LARGE_FILE`].
-/// Checked before copying JS bytes into WASM linear memory in case a file grew or
-/// misreported its size.
-pub fn exceeds_limit(len: u64) -> bool {
-    len > LARGE_FILE
+/// Whether an actual byte count returned by `arrayBuffer()` exceeds `limit` (as for
+/// [`check_size`]). Checked before copying JS bytes into WASM linear memory in case a
+/// file grew or misreported its size.
+pub fn exceeds_limit(len: u64, limit: u64) -> bool {
+    len > limit
 }
 
 /// Name to hand to the engine for a picked, pasted or dropped file.
@@ -129,6 +129,8 @@ pub fn download_mime(mime: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
+    use matrix_rat_engine::engine::{LARGE_FILE, PHONE_SEND_LIMIT};
+
     use super::*;
 
     #[test]
@@ -165,38 +167,62 @@ mod tests {
 
     #[test]
     fn size_check_enforces_large_file_boundary_and_rejects_bad_numbers() {
-        assert_eq!(check_size(0.0), SizeDecision::Read(0));
-        assert_eq!(check_size(-0.0), SizeDecision::Read(0));
-        assert_eq!(check_size(1.0), SizeDecision::Read(1));
+        let check = |size| check_size(size, LARGE_FILE);
+        assert_eq!(check(0.0), SizeDecision::Read(0));
+        assert_eq!(check(-0.0), SizeDecision::Read(0));
+        assert_eq!(check(1.0), SizeDecision::Read(1));
+        assert_eq!(check(LARGE_FILE as f64), SizeDecision::Read(LARGE_FILE));
         assert_eq!(
-            check_size(LARGE_FILE as f64),
-            SizeDecision::Read(LARGE_FILE)
-        );
-        assert_eq!(
-            check_size((LARGE_FILE + 1) as f64),
+            check((LARGE_FILE + 1) as f64),
             SizeDecision::TooLarge(LARGE_FILE + 1)
         );
         // A fractional value just above the limit still rounds up strictly above it.
         assert_eq!(
-            check_size(LARGE_FILE as f64 + 0.5),
+            check(LARGE_FILE as f64 + 0.5),
             SizeDecision::TooLarge(LARGE_FILE + 1)
         );
+        assert_eq!(check(150_000_000.0), SizeDecision::TooLarge(150_000_000));
+        assert_eq!(check(1e30), SizeDecision::TooLarge(u64::MAX));
+        assert_eq!(check(f64::NAN), SizeDecision::Invalid);
+        assert_eq!(check(f64::INFINITY), SizeDecision::Invalid);
+        assert_eq!(check(f64::NEG_INFINITY), SizeDecision::Invalid);
+        assert_eq!(check(-1.0), SizeDecision::Invalid);
+    }
+
+    /// A phone or tablet's limit (64 MB): a 70 MB file is not read there, as it is on a
+    /// computer.
+    #[test]
+    fn size_check_holds_to_a_touch_screens_limit() {
         assert_eq!(
-            check_size(150_000_000.0),
-            SizeDecision::TooLarge(150_000_000)
+            check_size(PHONE_SEND_LIMIT as f64, PHONE_SEND_LIMIT),
+            SizeDecision::Read(PHONE_SEND_LIMIT)
         );
-        assert_eq!(check_size(1e30), SizeDecision::TooLarge(u64::MAX));
-        assert_eq!(check_size(f64::NAN), SizeDecision::Invalid);
-        assert_eq!(check_size(f64::INFINITY), SizeDecision::Invalid);
-        assert_eq!(check_size(f64::NEG_INFINITY), SizeDecision::Invalid);
-        assert_eq!(check_size(-1.0), SizeDecision::Invalid);
+        assert_eq!(
+            check_size(PHONE_SEND_LIMIT as f64 + 0.5, PHONE_SEND_LIMIT),
+            SizeDecision::TooLarge(PHONE_SEND_LIMIT + 1)
+        );
+        assert_eq!(
+            check_size(70_000_000.0, PHONE_SEND_LIMIT),
+            SizeDecision::TooLarge(70_000_000)
+        );
+        assert_eq!(
+            check_size(70_000_000.0, LARGE_FILE),
+            SizeDecision::Read(70_000_000)
+        );
+        assert_eq!(
+            check_size(1.0, u64::MAX),
+            SizeDecision::Read(1),
+            "no limit overflows"
+        );
     }
 
     #[test]
-    fn exceeds_limit_matches_large_file_boundary() {
-        assert!(!exceeds_limit(0));
-        assert!(!exceeds_limit(LARGE_FILE));
-        assert!(exceeds_limit(LARGE_FILE + 1));
+    fn exceeds_limit_matches_the_boundary() {
+        assert!(!exceeds_limit(0, LARGE_FILE));
+        assert!(!exceeds_limit(LARGE_FILE, LARGE_FILE));
+        assert!(exceeds_limit(LARGE_FILE + 1, LARGE_FILE));
+        assert!(!exceeds_limit(PHONE_SEND_LIMIT, PHONE_SEND_LIMIT));
+        assert!(exceeds_limit(PHONE_SEND_LIMIT + 1, PHONE_SEND_LIMIT));
     }
 
     #[test]

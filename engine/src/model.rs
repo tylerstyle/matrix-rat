@@ -181,6 +181,10 @@ pub struct Message {
     pub upload: Option<(u64, u64)>,
     /// Why sending failed, in a few words.
     pub send_error: Option<String>,
+    /// Sending failed for good: the file to send was lost before its upload (in the
+    /// browser, by a reload of the page). Trying again cannot help; it waits to be
+    /// discarded, and holds up what we send after it in the room until then.
+    pub send_lost: bool,
     /// Our edit of it could not be sent: why, in a few words.
     pub edit_error: Option<String>,
     /// Our deletion of it could not be sent: why, in a few words.
@@ -282,6 +286,7 @@ impl fmt::Debug for Message {
             .field("poll", &self.poll)
             .field("upload", &self.upload)
             .field("send_error", &self.send_error.is_some())
+            .field("send_lost", &self.send_lost)
             .field("edit_error", &self.edit_error.is_some())
             .field("delete_error", &self.delete_error.is_some())
             .field("held", &self.held)
@@ -901,6 +906,12 @@ impl Message {
     /// change of ours to it (an edit, a deletion, a reaction).
     pub fn failed_any(&self) -> bool {
         self.state == SendState::Failed || self.failed_change().is_some()
+    }
+
+    /// What of this message could not be sent can be tried again: not a send whose
+    /// file was lost ([`Self::send_lost`]), which can only be discarded.
+    pub fn can_retry(&self) -> bool {
+        self.failed_any() && !self.send_lost
     }
 
     /// Which change of ours to this message could not be sent, if any. The message

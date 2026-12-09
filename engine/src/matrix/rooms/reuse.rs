@@ -858,6 +858,7 @@ fn whole(message: &Message) -> String {
         poll,
         upload,
         send_error,
+        send_lost,
         edit_error,
         delete_error,
         held,
@@ -989,7 +990,7 @@ fn whole(message: &Message) -> String {
          own {own}; edited {edited}; pinned {pinned}; saved {saved}; html {html:?}; \
          reply {reply_to:?} {reply_sender:?} {reply_event:?}; subject {subject:?}; reactions {reactions:?}; image {image:?}; \
          file {file:?}; thread {thread:?}; poll {poll:?}; upload {upload:?}; \
-         send error {send_error:?}; edit error {edit_error:?}; delete error {delete_error:?}; \
+         send error {send_error:?} {send_lost}; edit error {edit_error:?}; delete error {delete_error:?}; \
          held {held}; shield {shield:?}; mentions {mentions:?}; \
          read by {readers:?} {total}; utd {utd:?}; deleted {deleted:?}"
     )
