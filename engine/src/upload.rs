@@ -148,8 +148,8 @@ fn unreadable(name: &str, err: &std::io::Error) -> String {
 }
 
 /// Why the browser does not take a file of `size` bytes under `limit` (100 MB for
-/// uploads/archives and phone downloads; 250 MB for desktop downloads,
-/// docs/WEB-PHASE-2.md §4).
+/// archives and phone downloads; 250 MB for desktop downloads, docs/WEB-PHASE-2.md §4).
+/// What it sends has its own: [`too_large_to_send`].
 pub fn too_large_for_limit(name: &str, size: u64, limit: u64) -> Option<String> {
     (size > limit).then(|| {
         format!(
@@ -160,9 +160,23 @@ pub fn too_large_for_limit(name: &str, size: u64, limit: u64) -> Option<String> 
     })
 }
 
-/// Why the browser does not take a file of `size` bytes under [`LARGE_FILE`] (100 MB).
-pub fn too_large_in_memory(name: &str, size: u64) -> Option<String> {
-    too_large_for_limit(name, size, LARGE_FILE)
+/// Why the browser does not send a file of `size` bytes: over what it sends of one file
+/// ([`crate::files::browser_send_limit`]), 64 MB on a phone or tablet (`phone`), 100 MB
+/// on a computer. Each says where it can be sent from instead.
+pub fn too_large_to_send(name: &str, size: u64, phone: bool) -> Option<String> {
+    let limit = crate::files::browser_send_limit(phone);
+    (size > limit).then(|| {
+        let (from, instead) = if phone {
+            ("a phone or tablet", "from a computer")
+        } else {
+            ("the browser", "with the terminal app")
+        };
+        format!(
+            "{name} is {}, too large to send from {from} (limit {}). Send it {instead} instead.",
+            human_size(size),
+            human_size(limit)
+        )
+    })
 }
 
 /// Why a file of `size` bytes is refused, if it is. `limit` is the server's, if known.
@@ -811,12 +825,24 @@ pub(crate) mod tests {
         }
     }
 
+    /// A phone or tablet sends up to 64 MB, a computer up to 100 MB; each refusal says
+    /// the size, the limit and where to send it from instead.
     #[test]
-    fn the_browser_takes_up_to_what_it_keeps_in_memory() {
-        assert_eq!(too_large_in_memory("a", LARGE_FILE), None);
+    fn the_browser_sends_up_to_its_limit_for_the_pointer() {
+        use crate::files::PHONE_SEND_LIMIT;
+        assert_eq!(too_large_to_send("a", PHONE_SEND_LIMIT, true), None);
         assert_eq!(
-            too_large_in_memory("film.mkv", 150_000_000).unwrap(),
-            "film.mkv is too large: 150 MB, the browser takes up to 100 MB"
+            too_large_to_send("holiday.mp4", 80_000_000, true).unwrap(),
+            "holiday.mp4 is 80 MB, too large to send from a phone or tablet (limit 64 MB). \
+             Send it from a computer instead."
+        );
+        assert!(too_large_to_send("a", PHONE_SEND_LIMIT + 1, true).is_some());
+        assert_eq!(too_large_to_send("holiday.mp4", 80_000_000, false), None);
+        assert_eq!(too_large_to_send("a", LARGE_FILE, false), None);
+        assert_eq!(
+            too_large_to_send("film.mkv", 150_000_000, false).unwrap(),
+            "film.mkv is 150 MB, too large to send from the browser (limit 100 MB). \
+             Send it with the terminal app instead."
         );
     }
 

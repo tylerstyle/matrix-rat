@@ -25,8 +25,8 @@ use std::time::Duration;
 use matrix_rat_engine::engine::{
     App, AudioEnd, ColorScheme, Config, InputEvent, Instant, KeyEvent, KeyModifiers, MatrixEvent,
     MatrixHandle, MissedTickBehavior, MouseEvent, NothingHere, NotificationFailure,
-    NotificationPermission, OsRequest, PageColors, Paths, Picked, PictureKind, Platform,
-    PlayerEvent, PlayerUpdate, ReadyNotices, RecordUpdate, SecretStoreMode, Storage,
+    NotificationPermission, OsRequest, PHONE_SEND_LIMIT, PageColors, Paths, Picked, PictureKind,
+    Platform, PlayerEvent, PlayerUpdate, ReadyNotices, RecordUpdate, SecretStoreMode, Storage,
     StorageEstimate, TextKind, UpdateBanner, VideoEvent, VideoUpdate, WorkerOptions,
     browser_login_offered, draw, interval, sleep_until, spawn_with,
 };
@@ -728,6 +728,15 @@ impl Shell {
         #[cfg(feature = "bench-pictures")]
         crate::bench::register(&shell);
         Ok(shell)
+    }
+
+    /// The most one file the app sends ([`App::send_limit`]: 64 MB on a phone or tablet,
+    /// 100 MB on a computer): no larger file is read. While the app is busy (never
+    /// between two of its tasks), a phone's, the smaller.
+    pub(crate) fn send_limit(&self) -> u64 {
+        self.app
+            .try_borrow()
+            .map_or(PHONE_SEND_LIMIT, |app| app.send_limit())
     }
 
     #[cfg(feature = "bench-pictures")]

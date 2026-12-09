@@ -124,20 +124,25 @@ async fn drain_batches(weak: &Weak<Shell>) {
     }
 }
 
-/// Reads one batch of `File` handles sequentially, checking size against `LARGE_FILE`
-/// BEFORE calling `arrayBuffer()` and re-checking the returned buffer length before
-/// copying into WASM memory.
+/// Reads one batch of `File` handles sequentially, checking size against what the app
+/// sends of one file (`App::send_limit`: 64 MB on a phone or tablet, 100 MB on a
+/// computer) BEFORE calling `arrayBuffer()` and re-checking the returned buffer length
+/// before copying into WASM memory.
 async fn read_batch(weak: &Weak<Shell>, batch: Vec<File>) -> Vec<Picked> {
     let mut picked = Vec::with_capacity(batch.len());
     for file in batch {
-        if weak.upgrade().is_none_or(|shell| shell.stopped()) {
+        let Some(limit) = weak
+            .upgrade()
+            .filter(|shell| !shell.stopped())
+            .map(|shell| shell.send_limit())
+        else {
             return Vec::new();
-        }
+        };
         let mime = file.type_();
         let name = files::file_name(&file.name(), &mime);
-        match files::check_size(file.size()) {
+        match files::check_size(file.size(), limit) {
             SizeDecision::TooLarge(size) => {
-                // Larger than `LARGE_FILE`: never call `arrayBuffer()`.
+                // Larger than the app sends: never call `arrayBuffer()`.
                 picked.push(Picked::TooLarge { name, size });
             }
             SizeDecision::Invalid => {
@@ -153,7 +158,7 @@ async fn read_batch(weak: &Weak<Shell>, batch: Vec<File>) -> Vec<Picked> {
                     }
                     let array = Uint8Array::new(&buffer);
                     let actual_len = u64::from(array.byte_length());
-                    if files::exceeds_limit(actual_len) {
+                    if files::exceeds_limit(actual_len, limit) {
                         picked.push(Picked::TooLarge {
                             name,
                             size: actual_len,

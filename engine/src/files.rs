@@ -90,6 +90,20 @@ pub const fn browser_download_limit(phone: bool) -> u64 {
     }
 }
 
+/// Most one file a phone or tablet sends from the browser: 64 MB (decimal). A touch
+/// screen is a coarse pointer, as for [`crate::video::PHONE_MAX_FILE`]. The page holds
+/// the file whole, and the SDK's copies to encrypt and upload it: some five times its
+/// size at once, which a phone's tab does not survive for much larger ones (1.4.3 lost a
+/// 50 MB video's send on an iPhone). 1.6 lifts it with a streaming upload.
+pub const PHONE_SEND_LIMIT: u64 = 64 * 1000 * 1000;
+
+/// Most one file the browser sends for the current pointer class: [`PHONE_SEND_LIMIT`]
+/// (64 MB) on a phone or tablet, [`LARGE_FILE`] (100 MB) on a computer. The terminal
+/// sends from its disk, up to what the server takes.
+pub const fn browser_send_limit(phone: bool) -> u64 {
+    if phone { PHONE_SEND_LIMIT } else { LARGE_FILE }
+}
+
 /// Poster thumbnail extracted from a video frame in the browser before upload.
 #[derive(Clone, PartialEq, Eq)]
 pub struct VideoThumbnail {
@@ -190,9 +204,9 @@ impl From<PathBuf> for Source {
 pub enum Picked {
     /// Read: in the browser a [`Source::Bytes`].
     Read(Source),
-    /// Not read, being larger than [`LARGE_FILE`]: in the browser it would sit in
-    /// memory whole. `App` says why it was not taken; the shell need not read it for
-    /// that.
+    /// Not read, being larger than the browser sends ([`browser_send_limit`]): it
+    /// would sit in memory whole. `App` says why it was not taken; the shell need not
+    /// read it for that. A size of 0: it could not be read.
     TooLarge { name: String, size: u64 },
 }
 

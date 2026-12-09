@@ -10853,6 +10853,32 @@ if (sessionUrl && part("send-memory")) {
       failed && (afterReload.uploads ?? -1) === 0,
       `held=${heldSeen} reopened=${reopened} failed=${failed} uploads after reload=${afterReload.uploads}`);
     await page.screenshot("send-memory-reload.png").catch(() => {});
+
+    // On a touch screen (a coarse pointer, as the video player's phone cap) the browser
+    // sends up to 64 MB of one file: a 70 MB pick is refused with a note, and not read.
+    writeFileSync(join(dir, "clip4.mp4"), Buffer.alloc(70_000_000));
+    await page.cmd("Emulation.setTouchEmulationEnabled", { enabled: true, configuration: "mobile", maxTouchPoints: 2 });
+    const coarse = await page.eval("window.matchMedia('(pointer: coarse)').matches");
+    await sleep(500);
+    await page.eval(`(() => {
+      window.__reads = 0;
+      const read = File.prototype.arrayBuffer;
+      File.prototype.arrayBuffer = function () { window.__reads++; return read.apply(this, arguments); };
+      return true;
+    })()`);
+    const touchChooserP = waitEvent("Page.fileChooserOpened", (d) => d.sessionId === page.sessionId, 15000);
+    if (reopened) await page.key("a", "KeyA", 65, 1);
+    const touchChooser = reopened ? await touchChooserP.catch(() => null) : null;
+    if (touchChooser) {
+      await page.cmd("DOM.setFileInputFiles", { backendNodeId: touchChooser.backendNodeId, files: [join(dir, "clip4.mp4")] });
+    }
+    const touchRefused = !!touchChooser && (await page.waitText(
+      "clip4.mp4 is 70 MB, too large to send from a phone or tablet (limit 64 MB)", 15000));
+    const touchReads = await page.eval("window.__reads");
+    ok("send-memory: on a touch screen a 70 MB pick is refused with a note (limit 64 MB), and not read",
+      coarse && touchRefused && touchReads === 0,
+      `coarse=${coarse} chooser=${!!touchChooser} refused=${touchRefused} reads=${touchReads}`);
+    await page.screenshot("send-memory-touch-limit.png").catch(() => {});
   } finally {
     await page.close().catch(() => {});
     const bobToken = bobAuth?.access_token;
@@ -12917,7 +12943,9 @@ if (fixturesDir && part("files")) {
       files: [hugePath],
     });
   }
-  const hugeToast = !!hugeChooser && (await page.waitText("huge.bin is too large"));
+  const hugeToast = !!hugeChooser && (await page.waitFor(
+    (t) => t.includes("huge.bin is") && t.includes("too large to send from the browser (limit 100 MB)"),
+    "huge.bin refused"));
   const hugeReads = await page.eval("window.__reads.slice()");
   ok("too-large file (picker): named as too large and never read",
     hugeToast && hugeReads.length === 0,
@@ -12935,7 +12963,7 @@ if (fixturesDir && part("files")) {
     document.dispatchEvent(ev);
     return true;
   })()`);
-  const giantToast = await page.waitText("giant.mkv is too large");
+  const giantToast = await page.waitText("giant.mkv is 150 MB, too large to send");
   const giantReads = await page.eval("window.__reads.slice()");
   ok("too-large file (drop): named as too large and never read",
     giantToast && giantReads.length === 0,
