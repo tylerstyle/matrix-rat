@@ -201,6 +201,7 @@ Rust 1.99 or newer.
 | 2026-12-08 | "Join a room" and "Browse public rooms" become one entry (the user, terminal): an address (a room's or a person's) goes there; words search this server's public rooms, and matrix.org's when it has none for them. In 1.4.3. |
 | 2026-12-08 | The three fixes ship as 1.4.3, built on 1.4.2 (not with main's 1.5 work), straight to a release once they are in; the iPad is checked in the release, anything after goes into the next round. "via Signal" only in the room header, no mark in the room list. Answers for 1.5: see §6.1. |
 | 2026-12-08 | Answers of the evening (the user, terminal): photos and videos go as attached, location included (no stripping; the HEVC conversion keeps the phone's metadata too). Videos in the browser: 100 MB on phones, 250 MB on desktop; browser downloads rise to 250 MB on desktop to match (phones 100 MB), so a video's card never offers a download that cannot work. The gallery is called "Media and files" (room info, the room's menu, the palette). The build machine's own SSD takes all builds, phone tests and the CI runner's storage. |
+| 2026-12-09 | Sending a file from the browser on a touch screen (phones, tablets) is limited to 64 MB in 1.5; computers stay at 100 MB. Why: a 50 MB video made iOS reload the page (the encrypted IndexedDB media store encoded a pending upload at ~21x its size); after the fix a send still takes ~5x in the page, and a 100 MB one peaks near what crashed. A streaming upload in 1.6 (the file stays in the browser, encrypted in slices) lifts it. |
 
 ## 6. What comes next
 
@@ -318,6 +319,10 @@ in [`history/1.4-plan.md`](history/1.4-plan.md).
   message and "Download original" for a codec the browser cannot play.
 - **Not in 1.5:** notifications while the web app is closed (push) and calls move to 1.6 (the
   user, 2026-12-04). The matrix-sdk upgrade comes as a point release of its own once 0.21 is out.
+- **For 1.6, from the 1.5 release check:** a streaming upload in the browser (encrypt a picked file in
+  slices and upload it from the browser's own `File`, never whole in the page) to lift the 64 MB limit
+  on touch screens; converting HEVC to H.264 in the browser too (WebCodecs), since Safari hands the page
+  an iPhone's original HEVC video.
 
 Calls, for 1.6 (researched 2026-12-04): Tuwunel 2.1 issues LiveKit tokens itself (MSC4195) but
 still needs a LiveKit server and TURN, which the user's server leaves out on purpose today
