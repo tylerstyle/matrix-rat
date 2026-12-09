@@ -34,7 +34,9 @@ message you have read no longer notifies a second time.
 - **For packagers:** no new crate name; `matrix-sdk`, `matrix-sdk-ui` and `matrix-sdk-base`
   stay pinned at `=0.20.0`. `matrix-rat-engine` uses `jiff` itself now (it was in
   `Cargo.lock` already, through `matrix-sdk-ui`) in place of `chrono`, which stays in the
-  tree only through `oauth2`. The terminal app reads the system's time zone (`TZ`,
+  tree only through `oauth2`. The browser build names `matrix-sdk-indexeddb` (`=0.20.0`)
+  directly now, for its own media store in front of the library's (it was in `Cargo.lock`
+  already, through `matrix-sdk`). The terminal app reads the system's time zone (`TZ`,
   `/etc/localtime`) and the system's time zone database, as before; none is bundled. ffmpeg
   is needed neither to build nor to run. The browser build turns on more `web-sys` features
   (`MediaRecorder`, `MediaStream`, `AudioContext`, `AnalyserNode` and their kin). The lock
@@ -68,22 +70,23 @@ message you have read no longer notifies a second time.
   - **One at a time:** a video stops a voice or audio message that plays, and a recording.
     It closes when its message is deleted or edited into something that is not a video,
     and when you leave its room.
-- **Voice messages recorded in the browser, behind a setting**, off by default.
-  **Settings → Record voice messages** turns it on; it says "not available" where the
-  browser cannot record (it needs `MediaRecorder` with WebM/Opus; on an iPhone, iOS 18.4 or
-  later; TODO: confirm with a real Safari recording on the iPhone). Then the message box
-  has 🎤 as in the terminal app, the phone's key bar a `Rec` key left of `Paste`, and
-  `Alt-M` or **Record a voice message** in the command palette starts a recording. A tap
-  starts it and a tap on ■ (or `Alt-M`) ends it; nothing is held down. The microphone is
-  asked for at the first recording. While it records, the message box shows the time and
-  the level ("● 0:12 ▃ · Alt-M stops · Esc discards") and the phone's bottom bar
-  "● 0:12". It stops by itself at 10 minutes: 30 seconds before, a notice says "30 seconds
-  left before recording stops" and the message box counts the seconds down. However it
-  ends, nothing is sent by itself: the recording waits in the message box with its
+- **Voice messages recorded in the browser, behind a setting**, off by default. **Settings →
+  Record voice messages** turns it on; it says "not available" where the browser cannot
+  record (it needs `MediaRecorder` with WebM/Opus; on an iPhone, iOS 18.4 or later; TODO:
+  confirm with a real Safari recording on the iPhone). Then the message box has 🎤 as in the
+  terminal app, the phone's key bar a `Rec` key left of `Paste`, and `Alt-M` or **Record a
+  voice message** in the command palette starts a recording. A tap starts it and a tap on ■
+  (or `Alt-M`) ends it; nothing is held down. The microphone is asked for at the first
+  recording. While it records, the message box shows the time and the level ("● 0:12 ▃ ·
+  Alt-M stops · Esc discards") and the bottom bar "● 0:12", which stops it when tapped or
+  clicked. The doctor says what the browser can do, under **Videos** and **Voice
+  recording**. It stops by itself at 10 minutes: 30 seconds before, a notice says "30
+  seconds left before recording stops" and the message box counts the seconds down. However
+  it ends, nothing is sent by itself: the recording waits in the message box with its
   waveform, to be listened to (its `▶`, or `Alt-L`), sent with `Enter`, or thrown away
-  ("10-minute limit reached: recording stopped — listen, send, or discard it"). It goes
-  out as Ogg/Opus, rewritten from the browser's WebM without re-encoding, with its length
-  and waveform; ten minutes come to about 2.4 MB.
+  ("10-minute limit reached: recording stopped — listen, send, or discard it"). It goes out
+  as Ogg/Opus, rewritten from the browser's WebM without re-encoding, with its length and
+  waveform; ten minutes come to about 2.4 MB.
   - **When it stops:** the browser keeps recording while another window has focus, and
     stops when the page is hidden (a tab switch, a locked phone, a covered window in Chrome
     on Windows and macOS; TODO: the covered window is Chrome's own behaviour, not checked
@@ -237,14 +240,15 @@ message you have read no longer notifies a second time.
   from the home-screen app; 37 MB went through). The library's encrypted browser store wrote
   a file waiting to be sent at about 21 times its size in the page's memory, which a page
   never gives back. Now a file over 1 MiB waiting to be sent is held once, as it is, and
-  never written to the browser's storage; what is stored there stays encrypted. Sending a
-  50 MB video took about 1.26 GB of the browser's memory at its peak and takes about
-  0.72 GB now (measured in headless Chromium), and the upload starts about a second after
-  `Enter`. Two things follow: a file that was still waiting when the page reloaded cannot be
-  sent any more; its message says so ("the file was lost when the page reloaded. Discard
-  this message, then attach the file again") and offers no retry. And full-size pictures
-  over 1 MiB are no longer kept in the browser's storage, so they are downloaded again after
-  a reload. A file 1.4.3 left waiting there is removed unread at the start.
+  never written to the browser's storage; what is stored there stays encrypted. Sending a 50
+  MB video took about 1.26 GB of the browser's memory at its peak and takes about 0.72 GB
+  now (measured in headless Chromium), and the upload starts about a second after `Enter`.
+  Two things follow: a file that was still waiting when the page reloaded cannot be sent any
+  more; its message says so ("the file was lost when the page reloaded. Discard this
+  message, then attach the file again.") and offers no retry. And nothing downloaded over 1
+  MiB (a full-size picture, a file) is kept in the browser's storage any more, so it is
+  downloaded again after a reload. A large file 1.4.3 left waiting there (over 16 MiB as
+  stored) is removed unread at the start.
 
 ## Good to know (the browser)
 
@@ -279,9 +283,12 @@ message you have read no longer notifies a second time.
   now (it was in the tree through `matrix-sdk-ui`), with the system time zone on the
   terminal and its `js` feature in the browser; `chrono` stays in the tree only through
   `oauth2` (through `matrix-sdk`), and `deny.toml`'s note on it says so.
+  `matrix-sdk-indexeddb` is a direct dependency of the browser build now, pinned at
+  `=0.20.0` as the rest of the SDK (it was in the tree through `matrix-sdk`).
 - The lock file was refreshed within the declared ranges, 29 crates: 27 move to a newer
   version, among them rustls 0.23.48, http 1.6.0, zbus 6.6.0, comrak 1.3.0, jiff 1.1.0
   and nix 0.32.0 (through mac_address 1.2.2), and `windows-sys` and `windows-link` 0.101
   come in beside their older versions (Windows only, never built). `gloo-timers` 0.3
   drops out (0.4 stays). `serde_json` stays at 1.0.157.
-- `matrix-sdk`, `matrix-sdk-ui` and `matrix-sdk-base` stay pinned at `=0.20.0`.
+- `matrix-sdk`, `matrix-sdk-ui`, `matrix-sdk-base` and `matrix-sdk-indexeddb` are pinned at
+  `=0.20.0`.

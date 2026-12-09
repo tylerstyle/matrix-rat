@@ -210,22 +210,24 @@ no analytics, and nothing loaded from another origin.
   (`Alt-L`), sent with `Enter` or thrown away. It stops by itself at 10 minutes (a notice
   comes 30 seconds before) and when the page is hidden (another tab, a locked phone); what
   was recorded until then waits.
-- **The bottom bar.** On a monitor its left shows what is going on (mentions in other
-  rooms, a sound playing, uploads, reminders that are due, do not disturb, the connection
-  when it is not synced) and its right the keys `Ctrl-P`, `F1`, `F2` and `F3`. A click on
-  the mentions, an upload or a due reminder opens its room or the reminder; one on the
-  sound pauses it or goes on. On a phone it shows only what matters right now, centred
-  clear of the screen's corners, and the connection state is in Settings (`Connection`).
-  The rooms bar above the chat reads `‹ Rooms` in the browser.
+- **The bottom bar.** On a monitor its left shows what is going on (mentions in other rooms,
+  a sound playing, a recording, uploads, reminders that are due, do not disturb, the
+  connection when it is not synced) and its right the keys `Ctrl-P`, `F1`, `F2` and `F3`. A
+  click on the mentions, an upload or a due reminder opens its room or the reminder; one on
+  the sound pauses it or goes on; one on the recording (`● 0:12`) stops it, on a phone too.
+  On a phone it shows only what matters right now, centred clear of the screen's corners,
+  and the connection state is in Settings (`Connection`). The rooms bar above the chat reads
+  `‹ Rooms` in the browser.
 - **Updates, full viewport, and offline use.** While running, the top bar is hidden so the
   grid fills the whole viewport (the version is in Help `F1` and Doctor). When a new
   version is ready, the status line offers to reload (waiting until any outgoing sends
   finish). Offline, the app still opens and shows stored rooms; Matrix itself needs the
   network.
 - **Files and encryption.** Attach files through the picker, paste or drag-and-drop (up to
-  64 MB a file on a phone or tablet, 100 MB on a computer); archiving a room downloads its archive (up to 100 MB too). A video you send gets
-  its size, its length and a poster frame, read in the page within 3 seconds (one the
-  browser cannot read goes out as before, without them). Room key export and
+  64 MB a file on a phone or tablet, 100 MB on a computer); archiving a room downloads its
+  archive (up to 100 MB too). A video you send gets its size, its length and a poster frame,
+  read in the page within 3 seconds (one the browser cannot read goes out as before,
+  without them). Room key export and
   import are not available in the browser: unlock history with your recovery key (key
   backup) or by verifying from another device.
 - **On phones.** You type with the phone's own keyboard (autocorrect, dictation, other
@@ -331,7 +333,7 @@ while it looks further back and stops after a stretch, for `Enter` on its last r
 on. `Enter` opens an entry: a picture or a video's still picture in the viewer, where
 `←` `→` (or a click on its sides) step through the pictures and videos and `Enter` (or
 **Play**) plays a video: in the desktop's player, or in the browser in its own player,
-which `Esc` closes back to the gallery. A file opens, `s` saves it. Voice messages and
+which `Esc` closes back to the viewer. A file opens, `s` saves it. Voice messages and
 stickers are left out.
 
 Commands for rooms and people do what the menus and popups do, and ask the same questions
