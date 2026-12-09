@@ -141,8 +141,9 @@ impl super::AttachState {
 impl App {
     /// A file just attached in `scope` by its path (`name` is its chip's), in the
     /// terminal: if its name says MP4 or QuickTime, it is looked at in the background
-    /// and converted if it is HEVC. Never in the browser, whose files are bytes it hands
-    /// over itself (and H.264 already, from Safari).
+    /// and converted if it is HEVC. Never in the browser, which has no ffmpeg: an HEVC
+    /// video goes from there as it is (an iPhone's Safari hands over the original .mov,
+    /// sent as an MP4 where only its brand says otherwise).
     pub(super) fn look_at_video(&mut self, scope: &Scope, path: PathBuf, name: String) {
         if self.platform.is_browser() || !transcode::worth_a_look(&name) {
             return;

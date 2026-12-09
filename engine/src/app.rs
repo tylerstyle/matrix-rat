@@ -2724,16 +2724,17 @@ impl App {
             Some(Modal::Search(_)) => self.close_search(),
             Some(Modal::GlobalSearch(_)) => self.close_global_search(),
             Some(Modal::New(_) | Modal::RoomInfo(_)) => self.close_manage(),
+            Some(Modal::Gallery(_)) => self.close_gallery(),
             _ => self.modal = None,
         }
         self.help_open = false;
         self.images.close_viewer();
-        // The jump goes to the room: the gallery does not come back, nor a video
-        // played from it.
+        // The jump goes to the room: the gallery does not come back, and its walk ends.
+        // A video makes way too, the gallery's or one of the timeline's (playing over
+        // the room the notification is about, or over the saved messages it opens).
         self.gallery_behind = None;
-        if self.video_from_gallery().is_some() {
-            self.drop_video();
-        }
+        self.end_lost_gallery_walk();
+        self.drop_video();
         if let Some((event_id, _)) = &event
             && self.reminder_clicked(room_id, event_id)
         {
@@ -5350,6 +5351,9 @@ impl App {
                 if matches!(self.modal, Some(Modal::Recovery(_))) {
                     self.modal = None;
                 }
+                // Asked and answered: not asked for again this session, also when the
+                // window was opened by hand before any prompt.
+                self.recovery_prompted = true;
                 self.show_toast("Encrypted history unlocked");
                 self.maybe_open_startup_target();
             }
@@ -5806,13 +5810,15 @@ impl App {
             })
             .collect();
 
-        // What is left over is gone from the list, and its drafts with it.
+        // What is left over is gone from the list, and its drafts with it, and its
+        // gallery.
         for room_id in old.keys() {
             self.forget_room_drafts(room_id);
             self.unread.forget(room_id);
             if self.cancel_recording_in(room_id) {
                 self.show_toast("That room is gone: the recording was discarded");
             }
+            self.close_gallery_of(room_id);
         }
         if self.ringing_call.as_ref().is_some_and(|ring| {
             ended_calls.contains(&ring.room_id) || old.contains_key(&ring.room_id)
@@ -6056,6 +6062,9 @@ impl App {
             // A key coming up: only presses (and their repeats) count.
             InputEvent::Key(_) => {}
         }
+        // A window or the help that was over the gallery's viewer or video, gone
+        // meanwhile, closed: the gallery shows again.
+        self.gallery_back();
         self.prune_pending_pastes();
     }
 
@@ -6369,8 +6378,17 @@ impl App {
         }
     }
 
-    /// Empties the draft, with what is attached to it. False if there was nothing.
+    /// Empties the draft, with what is attached to it; while an earlier message is
+    /// edited, gives up the edit instead. False if there was nothing.
     fn clear_draft(&mut self) -> bool {
+        // The draft put aside for the edit comes back as it was, with the files
+        // waiting with it (a video being converted, a voice message).
+        if matches!(self.compose_mode, ComposeMode::Edit(_)) {
+            self.composer.take();
+            self.clear_completion_marks();
+            self.cancel_compose();
+            return true;
+        }
         // What is attached goes with the draft.
         let had_files = self.clear_attachments();
         // Also with nothing typed: a reply or an edit that was begun is given up (an
@@ -7306,6 +7324,8 @@ impl App {
 
     pub fn on_tick(&mut self) {
         self.verify_tick();
+        // Also after a window closed by itself (`on_event` sees the others close).
+        self.gallery_back();
         self.end_lost_gallery_walk();
         self.maybe_open_startup_target();
         self.devices_watch();
@@ -9158,6 +9178,24 @@ mod tests {
         redraw(&mut app, &mut terminal);
         let (col, row) = find(&terminal, "Later");
         app.on_event(click(col, row));
+        assert!(app.modal.is_none());
+    }
+
+    /// A recovery the user asked for (the window opened from the keys or the
+    /// verification popup, before any prompt) counts as the session's prompt: a
+    /// "needs the key" coming after it succeeded does not open the window again.
+    #[test]
+    fn a_recovery_that_succeeded_is_not_asked_for_again() {
+        let (mut app, _terminal) = drawn();
+        app.on_matrix(MatrixEvent::LoggedIn {
+            user_id: "@alice:example.org".into(),
+        });
+        app.open_modal(Modal::Recovery(RecoveryForm::default()));
+        type_text(&mut app, "EsTc 1234");
+        app.on_event(key(KeyCode::Enter));
+        app.on_matrix(MatrixEvent::RecoverResult(Ok(())));
+        assert!(app.modal.is_none());
+        app.on_matrix(MatrixEvent::Recovery(RecoveryStatus::NeedsKey));
         assert!(app.modal.is_none());
     }
 

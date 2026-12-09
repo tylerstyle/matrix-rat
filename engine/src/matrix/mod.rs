@@ -2422,10 +2422,11 @@ impl Worker {
             history.caught_up();
             self.emit(MatrixEvent::CaughtUp);
         }
-        let recovery = client.encryption().recovery();
-        let recovery_states = recovery.state_stream();
+        // As the status line has it: not a stale "needs the key" of the SDK's
+        // (`verify::recovery_here`).
+        let recovery_states = client.encryption().recovery().state_stream();
         pin_mut!(recovery_states);
-        self.emit(MatrixEvent::Recovery(recovery_status(recovery.state())));
+        self.emit(MatrixEvent::Recovery(verify::recovery_here(client).await));
 
         let mut rooms: Vector<RoomListItem> = Vector::new();
         let own_refresh = std::sync::Arc::new(tokio::sync::watch::Sender::new(0u64));
@@ -2844,8 +2845,8 @@ impl Worker {
                     }
                 }
                 report = history.next() => history.on_report(report),
-                Some(state) = recovery_states.next() => {
-                    self.emit(MatrixEvent::Recovery(recovery_status(state)));
+                Some(_) = recovery_states.next() => {
+                    self.emit(MatrixEvent::Recovery(verify::recovery_here(client).await));
                 }
                 change = session_changes.recv() => match change {
                     Ok(SessionChange::UnknownToken(info)) => {

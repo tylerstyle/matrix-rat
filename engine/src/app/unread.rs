@@ -671,6 +671,7 @@ impl App {
             room.unread = 0;
             room.bold = false;
             room.mention = false;
+            room.mentions = 0;
             room_ids.push(room.id.clone());
         }
         let text = match room_ids.len() {
@@ -1524,6 +1525,7 @@ mod tests {
         invite.category = RoomCategory::Invite;
         let mut mention = unread("!c", "Gamma", 1);
         mention.mention = true;
+        mention.mentions = 2;
         app.on_matrix(MatrixEvent::Rooms(vec![
             listed("!a", "Alpha"),
             marked("!b", "Beta"),
@@ -1547,6 +1549,9 @@ mod tests {
         for room in &app.rooms {
             let invite = room.kind == RoomKind::Invite;
             assert_eq!(room.shows_unread(), invite, "{}", room.name);
+            // Nor are its mentions counted (the status line's `@`) until the server
+            // says otherwise.
+            assert_eq!(room.mention_count(), 0, "{}", room.name);
         }
         // The mark set by hand stays away while the server catches up.
         let mut invite = listed("!i", "Invited");

@@ -97,7 +97,13 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
         let key_style = app.theme.style(Role::StatusKey);
         let max_cols = (filter_text_area.width as usize).saturating_sub(4);
         let view = app.sidebar.filter.view(max_cols, false);
-        filter_cursor = (focused && !app.help_open && app.modal.is_none()).then(|| {
+        // Not through what is over the list (see the message box's).
+        let typing_here = focused
+            && !app.help_open
+            && app.modal.is_none()
+            && !app.images.viewer_open()
+            && !app.video_open();
+        filter_cursor = typing_here.then(|| {
             Position::new(
                 (filter_text_area.x + 3 + view.cursor_col as u16)
                     .min(filter_text_area.right().saturating_sub(1)),

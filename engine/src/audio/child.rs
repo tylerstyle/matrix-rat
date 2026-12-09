@@ -64,8 +64,8 @@ impl Group {
         })
     }
 
-    /// The number of the program, which is its group's.
-    #[cfg(test)]
+    /// The number of the program, which is its group's. Its own only until it is
+    /// waited for: whoever signals it by this number stops before ([`Group::wait`]).
     pub fn id(&self) -> libc::pid_t {
         self.group
     }

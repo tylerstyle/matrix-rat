@@ -1340,7 +1340,7 @@ mod tests {
     use tokio::sync::mpsc::UnboundedReceiver;
 
     use crate::matrix::verify::tests::{
-        first_device, homeserver, new_account, trace, wait_for, worker_paths,
+        came, first_device, homeserver, new_account, trace, wait_for, worker_paths,
     };
     use crate::matrix::{MatrixHandle, Security, spawn};
 
@@ -1935,7 +1935,7 @@ mod tests {
             key: recovery_key.into(),
         });
         let mut recovered = false;
-        wait_for(&mut events, "the backup to be in use", |e| {
+        let in_use = came(&mut events, "the backup to be in use", |e| {
             match e {
                 MatrixEvent::RecoverResult(result) => {
                     assert_eq!(*result, Ok(()));
@@ -1957,6 +1957,14 @@ mod tests {
                 })
         })
         .await;
+        // Which of the three did not come.
+        assert!(
+            in_use,
+            "timed out waiting for the backup to be in use: recovered {recovered}, backup {:?}, \
+             recovery {:?}",
+            security.map(|s| s.backup),
+            security.map(|s| s.recovery)
+        );
         let text = words(security.unwrap(), server.as_ref().unwrap());
         eprintln!("after the recovery key:\n{text}\n");
         assert!(

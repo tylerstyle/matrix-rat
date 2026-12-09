@@ -102,6 +102,10 @@ pub(super) const YIELD_CHECK_STRIDE: usize = 64;
 #[cfg(test)]
 static LAST_UTD_RETRY_ATTEMPTS: AtomicUsize = AtomicUsize::new(0);
 
+/// How many events the last archive's paging left undecrypted, before its retry.
+#[cfg(test)]
+static LAST_UTD_AFTER_PAGING: AtomicUsize = AtomicUsize::new(0);
+
 #[cfg(test)]
 static LAST_KEY_STREAM_LAGS: AtomicUsize = AtomicUsize::new(0);
 
@@ -119,6 +123,11 @@ pub(super) fn last_utd_retry_attempts() -> usize {
 #[cfg(test)]
 pub(super) fn last_key_stream_lags() -> usize {
     LAST_KEY_STREAM_LAGS.load(Ordering::Relaxed)
+}
+
+#[cfg(test)]
+pub(super) fn last_utd_after_paging() -> usize {
+    LAST_UTD_AFTER_PAGING.load(Ordering::Relaxed)
 }
 
 #[cfg(test)]
@@ -693,6 +702,8 @@ async fn retry_utd_events<S, E>(
         LAST_UTD_RETRY_ATTEMPTS.store(0, Ordering::Relaxed);
         LAST_KEY_STREAM_LAGS.store(*stream_lag_count, Ordering::Relaxed);
         LAST_WAITED_FOR_KEYS.store(false, Ordering::Relaxed);
+        let undecrypted = events.iter().filter(|ev| ev.kind.is_utd()).count();
+        LAST_UTD_AFTER_PAGING.store(undecrypted, Ordering::Relaxed);
     }
 
     let mut needed_sessions = collect_needed_utd_sessions(events);

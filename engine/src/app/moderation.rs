@@ -688,7 +688,7 @@ impl App {
         if self.space.is_some() && !self.space_rooms.contains(&room_id) {
             self.select_space(None);
         }
-        self.threads.open = None;
+        // A thread open here is left as any room change leaves it (`open_room`).
         self.open_room(index);
         if let Some(at) = self.visible_rooms().iter().position(|i| *i == index) {
             self.sidebar.cursor = at;
@@ -1434,8 +1434,11 @@ mod tests {
             ..Default::default()
         }];
         app.select_space(Some(0));
+        app.composer.set_text("room words");
+        let room_messages: Vec<String> = app.messages().iter().map(|m| m.id.clone()).collect();
         app.open_thread(0);
         assert!(app.threads.open.is_some());
+        app.composer.set_text("thread words");
 
         app.on_matrix(MatrixEvent::ForwardResult {
             to_room_id: ROOM_B.into(),
@@ -1450,6 +1453,12 @@ mod tests {
         assert_eq!(app.rooms[app.active].id, ROOM_B);
         assert!(app.space.is_none());
         assert!(app.threads.open.is_none());
+        // The thread was left as any room change leaves it: its room has its own
+        // messages and draft back (the thread's draft waits with the thread).
+        let rats = app.rooms.iter().find(|room| room.id == ROOM_A).unwrap();
+        let ids: Vec<String> = rats.messages.iter().map(|m| m.id.clone()).collect();
+        assert_eq!(ids, room_messages);
+        assert_eq!(rats.draft, "room words");
     }
 
     #[test]
