@@ -44,18 +44,18 @@ message you have read no longer notifies a second time.
 
 ## New
 
-- **Videos play in the browser.** A tap or a click on a video, or `o` on it, plays it in
-  the page: one `<video>` over the chat with the browser's own controls (play, seek, sound,
-  full screen). **Close**, `Esc` or a click beside it closes it; on a phone the key bar
-  stays free below it. The video is downloaded and decrypted in the page and played from a
-  `blob:` address; it is readied inside the tap or key that opens it, as voice messages
-  are, so iPhones let it play with sound (TODO: confirm on a real iPhone). "Loading
-  video…" shows until the first frame, and where the browser will not start it by itself,
-  "Tap Play to start the video." It pauses when the page is hidden (another tab, a locked
-  phone) and stays open at its end, to be played again. **Download original** (or `s`)
-  saves it; while it plays, from the copy the page holds, without a second download.
-  Closing it while it loads stops the download. The lock screen names only "Video" by
-  "matrix-rat", never the sender, the room or the file.
+- **Videos play in the browser.** A tap or a click on a video, or `o` on it, plays it in the
+  page: one `<video>` over the chat with the browser's own controls (play, seek, sound, full
+  screen). **Close**, `Esc` or a click beside it closes it; on a phone the key bar stays
+  free below it. The video is downloaded and decrypted in the page and played from a `blob:`
+  address; it is readied inside the tap or key that opens it, as voice messages are, so
+  iPhones let it play with sound (tried on an iPhone). "Loading video…" shows until the
+  first frame, and where the browser will not start it by itself, "Tap Play to start the
+  video." It pauses when the page is hidden (another tab, a locked phone) and stays open at
+  its end, to be played again. **Download original** (or `s`) saves it; while it plays, from
+  the copy the page holds, without a second download. Closing it while it loads stops the
+  download. The lock screen names only "Video" by "matrix-rat", never the sender, the room
+  or the file.
   - **How large:** up to 100 MB on a phone or tablet (a touch screen) and 250 MB on a
     computer, as the whole video sits in the page's memory. A larger one is not downloaded:
     "holiday.mp4 is 312 MB, too large for the browser (limit 250 MB). Open it in the
@@ -72,21 +72,23 @@ message you have read no longer notifies a second time.
     and when you leave its room.
 - **Voice messages recorded in the browser, behind a setting**, off by default. **Settings →
   Record voice messages** turns it on; it says "not available" where the browser cannot
-  record (it needs `MediaRecorder` with WebM/Opus; on an iPhone, iOS 18.4 or later; TODO:
-  confirm with a real Safari recording on the iPhone). Then the message box has 🎤 as in the
-  terminal app, the phone's key bar a `Rec` key left of `Paste`, and `Alt-M` or **Record a
-  voice message** in the command palette starts a recording. A tap starts it and a tap on ■
-  (or `Alt-M`) ends it; nothing is held down. The microphone is asked for at the first
-  recording. While it records, the message box shows the time and the level ("● 0:12 ▃ ·
-  Alt-M stops · Esc discards") and the bottom bar "● 0:12", which stops it when tapped or
-  clicked. The doctor says what the browser can do, under **Videos** and **Voice
-  recording**. It stops by itself at 10 minutes: 30 seconds before, a notice says "30
-  seconds left before recording stops" and the message box counts the seconds down. However
-  it ends, nothing is sent by itself: the recording waits in the message box with its
-  waveform, to be listened to (its `▶`, or `Alt-L`), sent with `Enter`, or thrown away
-  ("10-minute limit reached: recording stopped — listen, send, or discard it"). It goes out
-  as Ogg/Opus, rewritten from the browser's WebM without re-encoding, with its length and
-  waveform; ten minutes come to about 2.4 MB.
+  record (it needs `MediaRecorder` with WebM/Opus; on an iPhone, iOS 18.4 or later; tried on
+  an iPhone). Then the message box has 🎤 as in the terminal app, the phone's key bar a `Rec`
+  key left of `Paste`, and `Alt-M` or **Record a voice message** in the command palette
+  starts a recording. A tap starts it and a tap on ■ (or `Alt-M`) ends it; nothing is held
+  down. The microphone is asked for at the first recording. While it records, the message
+  box shows the time and the level ("● 0:12 ▃ · Alt-M stops · Esc discards") and the bottom
+  bar "● 0:12", which stops it when tapped or clicked. The doctor says what the browser can
+  do, under **Videos** and **Voice recording**. It stops by itself at 10 minutes: 30 seconds
+  before, a notice says "30 seconds left before recording stops" and the message box counts
+  the seconds down. However it ends, nothing is sent by itself: the recording waits in the
+  message box with its waveform, to be listened to (its `▶`, or `Alt-L`), sent with `Enter`,
+  or thrown away ("10-minute limit reached: recording stopped — listen, send, or discard
+  it"). It is recorded without the processing meant for calls (echo cancellation, noise
+  suppression, automatic gain: on an iPhone that narrows the sound to a phone call's), so
+  background noise is not filtered out, at 64 kbit/s. It goes out as Ogg/Opus, rewritten
+  from the browser's WebM without re-encoding, with its length and waveform; ten minutes
+  come to about 4.8 MB.
   - **When it stops:** the browser keeps recording while another window has focus, and
     stops when the page is hidden (a tab switch, a locked phone, and in Chrome on Windows
     and macOS a window covered completely, by Chrome's own rule, which we have not tried);
@@ -95,10 +97,10 @@ message you have read no longer notifies a second time.
   - **Never together with a video or a sound:** starting a recording closes the video and
     stops the sound; a sound asked for during a recording says "Stop the recording before
     playing a sound"; opening a video ends the recording (which is kept).
-  - **The microphone:** a refusal says how to allow it ("Microphone access was denied:
-    allow microphone permission for this site in your browser settings, then try again").
-    On an iPhone the app on the home screen asks again at the first recording after each
-    launch, as WebKit does (TODO: confirm on the iPhone).
+  - **The microphone:** a refusal says how to allow it ("Microphone access was denied: allow
+    microphone permission for this site in your browser settings, then try again"). On an
+    iPhone the app on the home screen asks again at the first recording after each launch,
+    as WebKit does (tried: only when you start a recording, not when the app opens).
 - **Media and files** (both apps): a room's pictures, videos and files, newest first, each
   with its kind, name, size, sender and date; on a phone's 41 columns the name gives way
   first. It opens from **Media and files** in the room info (`F4`), in a room's menu (a
@@ -119,8 +121,8 @@ message you have read no longer notifies a second time.
     **Download original** in the viewer the picture's or video's original. `Esc` goes back
     to the list, and closes it.
 - **An iPhone's video gets through to bridged rooms** (both apps). The mautrix bridges
-  refuse a video sent as QuickTime (`video/quicktime`; the Signal bridge takes only MP4,
-  Ogg and WebM), and an iPhone's `.mov` is QuickTime. A QuickTime file whose contents an MP4
+  refuse a video sent as QuickTime (`video/quicktime`; the Signal bridge takes only MP4, Ogg
+  and WebM), and an iPhone's `.mov` is QuickTime. A QuickTime file whose contents an MP4
   holds (H.264, HEVC, AV1 or MPEG-4 video; AAC, AC-3, E-AC-3, Opus or FLAC sound, or none)
   now goes out as an MP4: only the type named at the file's start is rewritten, in place,
   nothing is re-encoded, and `IMG_0042.MOV` goes as `IMG_0042.mp4`. ProRes, or a camera's
@@ -129,8 +131,9 @@ message you have read no longer notifies a second time.
   10, 4K HDR (HLG) at 60 and at 120 frames a second, stereo AAC, a 4-channel spatial sound
   track and six Apple metadata tracks): relabelled, both decode in ffmpeg without an error,
   and MP4Box reads every track (Apple's own sound and metadata boxes it names unknown,
-  without an error). (TODO: a real iPhone `.mov` through a Signal-bridged room, before the
-  release.)
+  without an error). Sent from the terminal app (and so converted to H.264, see below), two
+  real iPhone clips, one of them 4K at 120 frames a second, arrived in a Signal-bridged room
+  and played.
 - **An HEVC video is converted to H.264 in the terminal app.** An iPhone set to "High
   Efficiency" films HEVC (H.265), which Signal Desktop does not play everywhere. A video
   attached in the terminal app (dropped, pasted, `/upload`) is looked at in the
@@ -163,6 +166,8 @@ message you have read no longer notifies a second time.
 
 ## Changed
 
+- **Voice messages sound fuller in the terminal app too:** Opus at 64 kbit/s instead of 24,
+  as in the browser; ten minutes come to about 4.8 MB instead of 1.8 MB.
 - **Browser downloads up to 250 MB on a computer.** **Download original** and `s` take up
   to 250 MB on a computer, as much as a video plays, and 100 MB on a touch screen as
   before; archiving a room stays at 100 MB. A download is now checked
@@ -267,15 +272,15 @@ message you have read no longer notifies a second time.
 - **Testing**: 2,502 unit tests (`matrix-rat`, `matrix-rat-engine`, `matrix-rat-web`, plus 3
   unit and 6 doc-tests in vendored `ratzilla`), 86 tests against a real homeserver (the
   whole server suite passing in one run on Continuwuity 26.11, in one on Tuwunel 2.0 and in
-  one on Tuwunel 2.1), 37 browser-tool tests and 27 tests of the release workflow, and
-  345 headless Chromium checks (0 CSP violations, 0 console errors), plus live phone
-  testing on iPhone and OnePlus 8 Pro (TODO). New among them: a fake ffmpeg (progress,
-  waiting in line, stops, failures, the limit) and, where ffmpeg has `libx265` and
-  `libx264`, real conversions of a turned SDR, an HLG and a 120 fps HEVC clip (60 come out);
-  iPhone-shaped QuickTime files, cut and garbled at every byte; a real Firefox recording for
-  the WebM to Ogg rewrite; the gallery's walk through edits, deletions and locked messages;
-  and headless checks that play a real H.264 `.mov` and a gallery video in the page's player
-  and record with a fake microphone.
+  one on Tuwunel 2.1), 37 browser-tool tests and 27 tests of the release workflow, and 345
+  headless Chromium checks (0 CSP violations, 0 console errors), plus live testing on an
+  iPhone (videos, voice messages, the 64 MB limit) and in a Signal-bridged room. New among
+  them: a fake ffmpeg (progress, waiting in line, stops, failures, the limit) and, where
+  ffmpeg has `libx265` and `libx264`, real conversions of a turned SDR, an HLG and a 120 fps
+  HEVC clip (60 come out); iPhone-shaped QuickTime files, cut and garbled at every byte; a
+  real Firefox recording for the WebM to Ogg rewrite; the gallery's walk through edits,
+  deletions and locked messages; and headless checks that play a real H.264 `.mov` and a
+  gallery video in the page's player and record with a fake microphone.
 
 ## Dependencies
 
