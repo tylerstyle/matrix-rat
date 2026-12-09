@@ -24,7 +24,7 @@
 //! whatever they bring, or when the server is stuck (it names the same place again,
 //! or its pages bring nothing new for a while).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::sync::Arc;
 
@@ -33,7 +33,9 @@ use matrix_sdk::Room;
 use matrix_sdk::deserialized_responses::TimelineEvent;
 use matrix_sdk::room::MessagesOptions;
 use matrix_sdk::ruma::events::room::message::{MessageType, Relation, SyncRoomMessageEvent};
-use matrix_sdk::ruma::events::{AnySyncMessageLikeEvent, AnySyncTimelineEvent};
+use matrix_sdk::ruma::events::{
+    AnySyncMessageLikeEvent, AnySyncTimelineEvent, SyncMessageLikeEvent,
+};
 use matrix_sdk::ruma::room_version_rules::RoomVersionRules;
 use matrix_sdk::ruma::serde::Raw;
 use matrix_sdk::ruma::{OwnedEventId, OwnedUserId, UInt};
@@ -68,6 +70,10 @@ const EDITS_PER_MESSAGE: usize = 8;
 const WALK_EDITED: usize = 256;
 /// Of them, those of messages not reached yet that a walk hands on to the next one.
 const KEPT_EDITED: usize = 32;
+/// Events the server deleted that a walk reached after their deletion, kept, at most:
+/// the last reached. Their relation went with their content, so an edit among them
+/// is not known as one, and its message, not reached yet, may still hold it.
+const KEPT_REDACTED: usize = 256;
 
 /// Where a walk ended.
 #[derive(Clone, PartialEq, Eq)]
@@ -109,7 +115,7 @@ impl fmt::Debug for WalkMemory {
         f.debug_struct("WalkMemory")
             .field("seen", &self.0.seen.len())
             .field("edited", &self.0.edits.len())
-            .field("deleted", &self.0.deleted_count())
+            .field("deleted", &(self.0.deleted_count() + self.0.redacted.len()))
             .finish()
     }
 }
@@ -137,6 +143,10 @@ struct Learned {
     /// Edits deleted, by the edit, of the message they changed, until it is passed: a
     /// server may still hold such an edit among the message's relations.
     deleted_edits: HashMap<OwnedEventId, OwnedEventId>,
+    /// Events deleted that were reached as the server deleted them, with nothing left
+    /// to tell an edit by (nor its message): the last [`KEPT_REDACTED`], for a
+    /// message that still holds one of them among its relations.
+    redacted: VecDeque<OwnedEventId>,
     /// The place of the next event looked at: counts up going back through the room,
     /// from one walk to the next.
     next_place: u64,
@@ -173,6 +183,25 @@ impl Learned {
         }
     }
 
+    /// Event `id`, deleted, was reached as the server deleted it: kept among the last
+    /// [`KEPT_REDACTED`] such, in case it was an edit.
+    fn keep_redacted(&mut self, id: OwnedEventId) {
+        if self.redacted.contains(&id) {
+            return;
+        }
+        if self.redacted.len() >= KEPT_REDACTED {
+            self.redacted.pop_front();
+        }
+        self.redacted.push_back(id);
+    }
+
+    /// Whether edit `id` is known as deleted.
+    fn edit_deleted(&self, id: &OwnedEventId) -> bool {
+        self.deleted_edits.contains_key(id)
+            || self.deleted.contains(id)
+            || self.redacted.contains(id)
+    }
+
     /// The edits of message `of` go.
     fn drop_edits(&mut self, of: &OwnedEventId) {
         if let Some(kept) = self.edits.remove(of) {
@@ -182,14 +211,18 @@ impl Learned {
         }
     }
 
-    /// Keeps the edits of the `most` messages whose newest edit came last.
-    fn cap_edited(&mut self, most: usize) {
+    /// Keeps the edits of the `most` messages whose newest edit came last, and those
+    /// of the messages `needed` says are needed still (passed, but listed or not
+    /// decrypted yet: an edit, or the message, may still be decrypted at the end of
+    /// the walk), however many.
+    fn cap_edited(&mut self, most: usize, needed: impl Fn(&OwnedEventId) -> bool) {
         if self.edits.len() <= most {
             return;
         }
         let mut waiting: Vec<(u64, OwnedEventId)> = self
             .edits
             .iter()
+            .filter(|(of, _)| !needed(of))
             .map(|(of, kept)| {
                 let newest = kept.iter().map(|edit| edit.place).min().unwrap_or(0);
                 (newest, of.clone())
@@ -197,7 +230,7 @@ impl Learned {
             .collect();
         // The longest waiting have the lowest places: they were seen first.
         waiting.sort_unstable_by_key(|(place, _)| *place);
-        let over = waiting.len() - most;
+        let over = self.edits.len() - most;
         for (_, of) in waiting.into_iter().take(over) {
             self.drop_edits(&of);
         }
@@ -383,7 +416,7 @@ enum Role {
         id: OwnedEventId,
         media: bool,
     },
-    /// A message the server deleted already: nothing of it is left.
+    /// A message the server deleted already, encrypted or not: nothing of it is left.
     Deleted {
         id: OwnedEventId,
     },
@@ -414,6 +447,16 @@ fn role(event: &TimelineEvent, rules: &RoomVersionRules) -> Role {
         return match deletion.redacts(&rules.redaction) {
             Some(of) => Role::Deletion { of: of.to_owned() },
             None => Role::Other,
+        };
+    }
+    // In an encrypted room, what the server deleted is left as an encrypted event
+    // with nothing in it: no ciphertext to decrypt, and no telling what it was.
+    if let AnySyncTimelineEvent::MessageLike(AnySyncMessageLikeEvent::RoomEncrypted(
+        SyncMessageLikeEvent::Redacted(deleted),
+    )) = &parsed
+    {
+        return Role::Deleted {
+            id: deleted.event_id.clone(),
         };
     }
     let AnySyncTimelineEvent::MessageLike(AnySyncMessageLikeEvent::RoomMessage(message)) = parsed
@@ -512,14 +555,17 @@ struct Walker {
 impl Walker {
     /// A walk that goes on with what `memory` says, on a copy of its own.
     fn new(rules: RoomVersionRules, memory: Option<WalkMemory>) -> Self {
+        let learned: Learned = memory
+            .map(|memory| Arc::unwrap_or_clone(memory.0))
+            .unwrap_or_default();
         Self {
             rules,
             counted: 0,
             raw: 0,
-            learned: memory
-                .map(|memory| Arc::unwrap_or_clone(memory.0))
-                .unwrap_or_default(),
-            last_page: Vec::new(),
+            // Until a page comes, the page looked at last is the last walk's: a walk
+            // whose first page cannot be loaded hands it on as it was.
+            last_page: learned.seen.iter().cloned().collect(),
+            learned,
             messages: HashMap::new(),
             locked: Vec::new(),
             locked_ids: HashSet::new(),
@@ -561,7 +607,11 @@ impl Walker {
             }
             Role::Deletion { of } => self.delete(of, sorted),
             Role::Deleted { id } => {
-                self.learned.deleted.remove(&id);
+                if self.learned.deleted.remove(&id) {
+                    // Its deletion came first, so it may be an edit whose message is
+                    // not reached yet, and that may still hold it.
+                    self.learned.keep_redacted(id.clone());
+                }
                 self.drop_deleted(&id, sorted);
             }
             Role::Edit { id, of } => {
@@ -611,6 +661,10 @@ impl Walker {
             Some(message) => {
                 self.learned.deleted_edits.insert(of, message);
             }
+            // Passed already (a deletion that comes after its event): it is not
+            // reached again, unless it is tried once more at the end, not decrypted
+            // yet.
+            None if self.learned.seen.contains(&of) && !self.locked_ids.contains(&of) => {}
             None => {
                 self.learned.deleted.insert(of);
             }
@@ -628,6 +682,9 @@ impl Walker {
         };
         if let Some(edits) = self.learned.edits.get_mut(&message) {
             edits.retain(|edit| edit.id != *id);
+            if edits.is_empty() {
+                self.learned.edits.remove(&message);
+            }
         }
         if self.messages.contains_key(&message) {
             sorted.list(message.clone());
@@ -664,13 +721,17 @@ impl Walker {
         for of in &passed {
             self.learned.drop_edits(of);
         }
-        self.learned.cap_edited(WALK_EDITED);
+        // Those of a message passed are left now only while it is listed or not
+        // decrypted yet: they are needed when what is locked is tried again.
+        let (messages, locked_ids) = (&self.messages, &self.locked_ids);
+        self.learned.cap_edited(WALK_EDITED, |of| {
+            messages.contains_key(of) || locked_ids.contains(of)
+        });
         let Learned {
             seen,
             deleted_edits,
             ..
         } = &mut self.learned;
-        let (messages, locked_ids) = (&self.messages, &self.locked_ids);
         deleted_edits.retain(|_, of| {
             !seen.contains(of) || messages.contains_key(of) || locked_ids.contains(of)
         });
@@ -745,8 +806,7 @@ impl Walker {
         }
         let unsigned: Unsigned = message.kind.raw().get_field("unsigned").ok()??;
         let edit = unsigned.relations?.replace?.event_id;
-        if !self.learned.deleted_edits.contains_key(&edit) && !self.learned.deleted.contains(&edit)
-        {
+        if !self.learned.edit_deleted(&edit) {
             return None;
         }
         let sender = message
@@ -778,7 +838,6 @@ impl Walker {
         tell: &mut impl FnMut(Vec<Item>, Vec<String>, usize),
     ) -> HashSet<OwnedEventId> {
         let locked = std::mem::take(&mut self.locked);
-        self.locked_ids.clear();
         if locked.is_empty() {
             return HashSet::new();
         }
@@ -799,6 +858,9 @@ impl Walker {
                 self.sort(place, id, event, &mut sorted);
             }
         }
+        // Not before: a deletion decrypted here still counts for an event of them
+        // decrypted after it.
+        self.locked_ids.clear();
         if !sorted.is_empty() {
             let (found, gone) = self.entries(source, sorted, zone, yielder).await;
             tell(found, gone, self.counted);
@@ -821,7 +883,7 @@ impl Walker {
         for of in &passed {
             learned.drop_edits(of);
         }
-        learned.cap_edited(KEPT_EDITED);
+        learned.cap_edited(KEPT_EDITED, |_| false);
         let Learned {
             seen,
             deleted_edits,
@@ -929,6 +991,19 @@ mod tests {
     fn deleted_message(id: &str, at: u64, by: &str) -> TimelineEvent {
         event(json!({
             "type": "m.room.message",
+            "event_id": id,
+            "sender": ERIN,
+            "origin_server_ts": at,
+            "content": {},
+            "unsigned": { "redacted_because": deletion_json(by, at + 1, id) }
+        }))
+    }
+
+    /// An encrypted message the server deleted already, by deletion `by`: an
+    /// encrypted event with nothing in it.
+    fn deleted_encrypted(id: &str, at: u64, by: &str) -> TimelineEvent {
+        event(json!({
+            "type": "m.room.encrypted",
             "event_id": id,
             "sender": ERIN,
             "origin_server_ts": at,
@@ -1729,6 +1804,175 @@ mod tests {
             on.found,
             [vec![("$f".to_owned(), Kind::File, "v0.pdf".to_owned())]],
             "the newest edit"
+        );
+    }
+
+    /// In an encrypted room, a message the server deleted already is an encrypted
+    /// event with nothing in it: an entry the app holds of it goes all the same, and
+    /// so do the edits waiting for it.
+    #[tokio::test]
+    async fn an_encrypted_message_the_server_deleted_drops_out() {
+        let mut source = Pages::new(vec![
+            (vec![edit("$e", AT - 1, "$p", "renamed.png")], Some("t1")),
+            (vec![deleted_encrypted("$p", AT - 3, "$d")], None),
+        ]);
+        let told = walked(&mut source, 5_000).await;
+        assert_eq!(told.gone, ["$p"]);
+        assert!(told.found.concat().is_empty());
+        assert_eq!(
+            format!("{:?}", told.memory),
+            "WalkMemory { seen: 1, edited: 0, deleted: 0 }"
+        );
+    }
+
+    /// A walk that goes on and cannot load its first page hands on what it was
+    /// handed: the next one, from the same place, still knows the events of the last
+    /// page seen, which its first page may bring again.
+    #[tokio::test]
+    async fn a_walk_whose_first_page_fails_keeps_what_it_knew() {
+        let mut first = Pages::new(vec![(
+            vec![
+                media("$p", AT - 1, "m.image", "cat.png"),
+                text("$t", AT - 2),
+            ],
+            Some("t1"),
+        )]);
+        let told = walked(&mut first, 1).await;
+        assert_eq!(
+            format!("{:?}", told.memory),
+            "WalkMemory { seen: 2, edited: 0, deleted: 0 }"
+        );
+        let mut failing = Pages::new(Vec::new());
+        let failed = walked_on(&mut failing, 5_000, Some("t1"), Some(told.memory)).await;
+        assert_eq!(
+            failed.end,
+            GalleryEnd {
+                cut: Some(Cut::LoadFailed),
+                from: Some("t1".to_owned())
+            }
+        );
+        assert_eq!(
+            format!("{:?}", failed.memory),
+            "WalkMemory { seen: 2, edited: 0, deleted: 0 }"
+        );
+        // The page it then gets brings the last one's picture again: it is not
+        // listed twice.
+        let mut again = Pages::new(vec![(
+            vec![
+                media("$p", AT - 1, "m.image", "cat.png"),
+                media("$q", AT - 3, "m.image", "dog.png"),
+            ],
+            None,
+        )]);
+        let on = walked_on(&mut again, 5_000, Some("t1"), Some(failed.memory)).await;
+        assert_eq!(ids(&on), [vec!["$q"]]);
+    }
+
+    /// An edit the server deleted comes without content, and with it went what it
+    /// was the edit of. Its message, further back, may still hold it among its
+    /// relations: the message is listed without it.
+    #[tokio::test]
+    async fn a_deleted_edit_the_server_emptied_and_still_bundles_is_left_out() {
+        let mut message = json!({
+            "type": "m.room.message",
+            "event_id": "$f",
+            "sender": ERIN,
+            "origin_server_ts": AT - 3,
+            "content": {
+                "msgtype": "m.file",
+                "body": "first.pdf",
+                "url": "mxc://example.org/first.pdf",
+            },
+        });
+        message["unsigned"] = json!({
+            "m.relations": { "m.replace": edit_json("$e", AT - 2, "$f", "renamed.pdf", ERIN) }
+        });
+        let mut source = Pages::new(vec![
+            (vec![deletion("$d", AT - 1, "$e")], Some("t1")),
+            (vec![deleted_message("$e", AT - 2, "$d")], Some("t2")),
+            (vec![event(message)], None),
+        ]);
+        let told = walked(&mut source, 5_000).await;
+        assert_eq!(
+            told.found.concat(),
+            [("$f".to_owned(), Kind::File, "first.pdf".to_owned())]
+        );
+    }
+
+    /// The deletion of an edit that came before it (a server's pages in another
+    /// order) leaves nothing kept for its message: a text of it found later is no
+    /// entry, and nothing is said about it.
+    #[tokio::test]
+    async fn an_edit_deleted_after_it_came_leaves_nothing_kept() {
+        let mut source = Pages::new(vec![
+            (vec![edit("$e", AT - 2, "$f", "renamed.pdf")], Some("t1")),
+            (
+                vec![deletion("$d", AT - 1, "$e"), text("$t", AT - 3)],
+                Some("t2"),
+            ),
+        ]);
+        let told = walked(&mut source, 1).await;
+        assert_eq!(told.end.cut, Some(Cut::Limit));
+        assert_eq!(
+            format!("{:?}", told.memory),
+            "WalkMemory { seen: 2, edited: 0, deleted: 1 }"
+        );
+        let mut on = Pages::new(vec![(vec![text("$f", AT - 4)], None)]);
+        let on = walked_on(&mut on, 5_000, Some("t2"), Some(told.memory)).await;
+        assert!(on.found.concat().is_empty());
+        assert!(on.gone.is_empty(), "{:?}", on.gone);
+    }
+
+    /// A deletion that comes after its message drops the entry, and is not kept: the
+    /// message is not reached again. One of a message not decrypted yet still
+    /// counts when it is.
+    #[tokio::test]
+    async fn a_deletion_after_its_message_is_kept_only_for_one_still_locked() {
+        let mut source = Pages::new(vec![
+            (vec![media("$p", AT - 2, "m.image", "cat.png")], Some("t1")),
+            (
+                vec![deletion("$d", AT - 1, "$p"), text("$t", AT - 3)],
+                Some("t2"),
+            ),
+        ]);
+        let told = walked(&mut source, 2).await;
+        assert_eq!(told.end.cut, Some(Cut::Limit));
+        assert_eq!(told.gone, ["$p"]);
+        assert_eq!(
+            format!("{:?}", told.memory),
+            "WalkMemory { seen: 2, edited: 0, deleted: 0 }"
+        );
+
+        let mut source = Pages::new(vec![
+            (vec![locked("$p", AT - 2, "s1")], Some("t1")),
+            (vec![deletion("$d", AT - 1, "$p")], None),
+        ]);
+        source
+            .keys
+            .insert("$p".to_owned(), media("$p", AT - 2, "m.image", "cat.png"));
+        let told = walked(&mut source, 5_000).await;
+        assert_eq!(source.tries, 1);
+        assert!(told.found.concat().is_empty(), "{:?}", ids(&told));
+    }
+
+    /// The edits of a message not decrypted yet are kept for when it is tried again,
+    /// however many other messages' edits wait meanwhile.
+    #[tokio::test]
+    async fn the_edits_of_a_locked_message_outlast_the_bound() {
+        let mut chunk = vec![edit("$e", AT - 1, "$f", "renamed.pdf")];
+        chunk.extend((0..WALK_EDITED + 10).map(|n| {
+            let of = format!("$none{n}");
+            edit(&format!("$x{n}"), AT - 2, &of, "x.pdf")
+        }));
+        chunk.push(locked("$f", AT - 3, "s1"));
+        let mut source = Pages::new(vec![(chunk, None)]);
+        source
+            .keys
+            .insert("$f".to_owned(), media("$f", AT - 3, "m.file", "first.pdf"));
+        let told = walked(&mut source, 5_000).await;
+        assert_eq!(
+            told.found.last().map(Vec::as_slice),
+            Some([("$f".to_owned(), Kind::File, "renamed.pdf".to_owned())].as_slice())
         );
     }
 

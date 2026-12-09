@@ -10,6 +10,12 @@
 //! with a clear message — offering `"Download original"` when saving fits the browser
 //! download cap, or advising the terminal app / another Matrix client when over cap —
 //! never a silent black box.
+//!
+//! A video plays from a message of the open room's timeline ([`App::open_video`]) or
+//! from an entry of the gallery (`app::gallery`), which may be of a room that is not
+//! open, or of none: the same overlay, caps and checks for both. The timeline's goes
+//! with the open room; the gallery's with the gallery, and closing it goes back to
+//! where Play was pressed there. Either closes when its message is deleted.
 
 use std::fmt;
 
@@ -47,8 +53,10 @@ impl fmt::Debug for VideoState {
 struct Video {
     id: u64,
     room_id: String,
-    message_id: String,
+    /// Its message's event, for a deletion to close it; `None` for one that is not on
+    /// the server yet.
     event: Option<String>,
+    origin: Origin,
     file: Attachment,
     stated: Option<Format>,
     max_bytes: u64,
@@ -60,6 +68,7 @@ impl fmt::Debug for Video {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Video")
             .field("id", &self.id)
+            .field("gallery", &matches!(self.origin, Origin::Gallery { .. }))
             .field("file", &self.file)
             .field("stated", &self.stated)
             .field("max_bytes", &self.max_bytes)
@@ -67,6 +76,16 @@ impl fmt::Debug for Video {
             .field("stage", &self.stage)
             .finish()
     }
+}
+
+/// Where a video was played from: what closes it, and where closing it goes back to.
+enum Origin {
+    /// A message of the open room's timeline, by its ID there: the video goes with the
+    /// room.
+    Timeline { message_id: String },
+    /// An entry of the gallery, played from its viewer (`viewer`) or its list: the
+    /// video goes with the gallery, and closing it goes back there.
+    Gallery { viewer: bool },
 }
 
 enum Stage {
@@ -254,7 +273,7 @@ impl App {
         let Some(room_id) = self.room_id() else {
             return false;
         };
-        let Some(message) = self.messages().get(index).cloned() else {
+        let Some(message) = self.messages().get(index) else {
             return false;
         };
         if !message.is_video() {
@@ -263,16 +282,57 @@ impl App {
         let Some(file) = message.file.clone() else {
             return false;
         };
+        let event = message.event_id().map(str::to_owned);
+        let origin = Origin::Timeline {
+            message_id: message.id.clone(),
+        };
+        self.start_video(room_id, event, origin, file);
+        true
+    }
+
+    /// Opens the browser video overlay for the video `file` of the gallery's entry
+    /// `event` in room `room_id`, played from the gallery's viewer (`viewer`) or its
+    /// list. False if it did not open (the demo, a page without a `<video>` element):
+    /// a notice says why.
+    pub(super) fn open_gallery_video(
+        &mut self,
+        room_id: String,
+        event: String,
+        file: Attachment,
+        viewer: bool,
+    ) -> bool {
+        self.start_video(room_id, Some(event), Origin::Gallery { viewer }, file)
+    }
+
+    /// The event of the gallery's entry the open video was played from, if it was.
+    pub(super) fn video_from_gallery(&self) -> Option<&str> {
+        let video = self.video.current.as_ref()?;
+        match video.origin {
+            Origin::Gallery { .. } => video.event.as_deref(),
+            Origin::Timeline { .. } => None,
+        }
+    }
+
+    /// Opens the overlay for video `file` of the message `event` in room `room_id`:
+    /// refused at once where it is too large or a kind the browser cannot play, else
+    /// fetched and played. False if it did not open: a notice says why.
+    fn start_video(
+        &mut self,
+        room_id: String,
+        event: Option<String>,
+        origin: Origin,
+        file: Attachment,
+    ) -> bool {
         if self.matrix.is_none() {
             self.show_toast("The demo has no account to play videos with");
-            return true;
+            return false;
         }
         let Some(formats) = self.video.browser else {
             // No `#video-overlay` DOM registered in the page: keep the toast behaviour
             // instead of opening an invisible dimmed overlay that captures keys.
             self.close_video();
             self.show_toast(NO_BROWSER_VIDEO_TOAST);
-            return true;
+            return false;
         };
 
         self.cancel_pending_jump();
@@ -287,7 +347,6 @@ impl App {
         let prev = self.video.current.take();
         self.video.next_id += 1;
         let id = self.video.next_id;
-        let event = message.event_id().map(str::to_owned);
         let phone = self.coarse_pointer;
         let max_bytes = video::max_file(phone);
         let stated = file.mime.as_deref().and_then(Format::of);
@@ -310,8 +369,8 @@ impl App {
             self.video.current = Some(Video {
                 id,
                 room_id,
-                message_id: message.id,
                 event,
+                origin,
                 file,
                 stated,
                 max_bytes,
@@ -331,8 +390,8 @@ impl App {
         self.video.current = Some(Video {
             id,
             room_id,
-            message_id: message.id,
             event,
+            origin,
             file: file.clone(),
             stated,
             max_bytes,
@@ -413,8 +472,11 @@ impl App {
             }
             Ok(bytes) => {
                 let Some(formats) = self.video.browser else {
-                    self.video.current = None;
+                    let origin = self.video.current.take().map(|video| video.origin);
                     self.os_requests.push(OsRequest::ReleaseVideo);
+                    if let Some(Origin::Gallery { viewer }) = origin {
+                        self.back_to_gallery(viewer);
+                    }
                     self.show_toast(NO_BROWSER_VIDEO_TOAST);
                     return;
                 };
@@ -496,11 +558,37 @@ impl App {
     }
 
     /// Closes the browser video overlay, aborting any in-flight download and asking the
-    /// browser shell to stop playback and revoke its `blob:` URL.
+    /// browser shell to stop playback and revoke its `blob:` URL. One played from the
+    /// gallery goes back to where Play was pressed there: its viewer, or its list.
     pub fn close_video(&mut self) {
-        let Some(video) = self.video.current.take() else {
-            return;
-        };
+        if let Some(Origin::Gallery { viewer }) = self.end_video() {
+            self.back_to_gallery(viewer);
+        }
+    }
+
+    /// Closes the video overlay for what takes its place (another picture, a pick in
+    /// the palette, a logout): nothing comes back.
+    pub(super) fn drop_video(&mut self) {
+        self.end_video();
+    }
+
+    /// Closes the video overlay of a message of the timeline, as the open room is
+    /// left. One played from the gallery is the gallery's, which stays over a room
+    /// change: it plays on.
+    pub(super) fn close_room_video(&mut self) {
+        if self
+            .video
+            .current
+            .as_ref()
+            .is_some_and(|video| matches!(video.origin, Origin::Timeline { .. }))
+        {
+            self.drop_video();
+        }
+    }
+
+    /// Closes the video overlay; where it was played from, if it was open.
+    fn end_video(&mut self) -> Option<Origin> {
+        let video = self.video.current.take()?;
         match video.stage {
             Stage::Fetching => {
                 self.send_matrix(MatrixCmd::CancelVideo);
@@ -512,6 +600,7 @@ impl App {
             Stage::Failed { .. } => {}
         }
         self.dirty = true;
+        Some(video.origin)
     }
 
     /// Handles a key press while the browser video overlay is topmost.
@@ -559,25 +648,44 @@ impl App {
         }
     }
 
-    /// Closes the video overlay if the room changed, the chat closed, or the message was
-    /// deleted/redacted while open.
+    /// Closes the video overlay of a message of the timeline if the room changed, the
+    /// chat closed, or the message was deleted/redacted while open. One played from
+    /// the gallery goes with the gallery (whatever room is open, if any) and closes
+    /// when its message was deleted, which the gallery then leaves out.
     pub(super) fn video_tick(&mut self) {
         let Some(video) = &self.video.current else {
             return;
         };
-        let still_here =
-            !self.chat_closed && self.room_id().as_deref() == Some(video.room_id.as_str());
-        if !still_here || self.video_deleted() {
-            self.close_video();
+        match video.origin {
+            Origin::Timeline { .. } => {
+                let still_here =
+                    !self.chat_closed && self.room_id().as_deref() == Some(video.room_id.as_str());
+                if !still_here || self.video_deleted() {
+                    self.close_video();
+                }
+            }
+            Origin::Gallery { .. } => {
+                let with_gallery = self
+                    .gallery_behind
+                    .as_ref()
+                    .is_some_and(|list| list.room_id == video.room_id);
+                if !with_gallery {
+                    self.drop_video();
+                } else if self.video_deleted() {
+                    self.gallery_video_deleted();
+                }
+            }
         }
     }
 
+    /// Whether the open video's message, as the app holds it, was deleted or has no
+    /// file any more.
     fn video_deleted(&self) -> bool {
         let Some(video) = &self.video.current else {
             return false;
         };
         let same = |message: &&Message| {
-            message.id == video.message_id
+            matches!(&video.origin, Origin::Timeline { message_id } if message.id == *message_id)
                 || video
                     .event
                     .as_deref()

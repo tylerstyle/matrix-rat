@@ -2728,8 +2728,12 @@ impl App {
         }
         self.help_open = false;
         self.images.close_viewer();
-        // The jump goes to the room: the gallery does not come back.
+        // The jump goes to the room: the gallery does not come back, nor a video
+        // played from it.
         self.gallery_behind = None;
+        if self.video_from_gallery().is_some() {
+            self.drop_video();
+        }
         if let Some((event_id, _)) = &event
             && self.reminder_clicked(room_id, event_id)
         {
@@ -2867,7 +2871,7 @@ impl App {
     pub(crate) fn reset_session(&mut self) {
         // The sound and video belong to a room of the session, and so does a recording.
         self.stop_audio();
-        self.close_video();
+        self.drop_video();
         // So do the transcripts and translations: they are the account's messages.
         self.forget_notes();
         // So do a summary that is being made and an archive that is being written.
@@ -3071,10 +3075,11 @@ impl App {
     /// for another room or for none: the typing notice is taken back, the unsent text
     /// goes to the store and waits with the room, an edit is given up.
     fn leave_open_room(&mut self) {
-        // What plays belongs to the room. A recording ends here and waits in the
-        // conversation it was begun in.
+        // What plays belongs to the room (a video played from the gallery is the
+        // gallery's). A recording ends here and waits in the conversation it was
+        // begun in.
         self.stop_audio();
-        self.close_video();
+        self.close_room_video();
         self.stop_recording();
         if self.typing_sent.take().is_some()
             && let Some(room_id) = self.room_id()

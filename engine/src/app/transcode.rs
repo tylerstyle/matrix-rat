@@ -38,6 +38,17 @@ pub(in crate::app) struct Conversion {
     original: PathBuf,
     /// The chip's name, for what is said about it.
     name: String,
+    /// The server's limit when the job started, `None` while not known: ffmpeg stops
+    /// once its file would be larger than it (than [`crate::upload::FALLBACK_LIMIT`]
+    /// while not known), whatever is learned meanwhile.
+    #[cfg_attr(
+        target_family = "wasm",
+        expect(
+            dead_code,
+            reason = "read when the terminal's job reports: the browser converts nothing"
+        )
+    )]
+    limit: Option<u64>,
     view: ConvertView,
     /// Dropped with this: the job stops.
     _stop: oneshot::Sender<()>,
@@ -153,6 +164,7 @@ impl App {
             scope: scope.clone(),
             original: path,
             name,
+            limit: self.attach.limit,
             view: ConvertView::Checking,
             _stop: stop,
         });
@@ -199,8 +211,10 @@ impl App {
                 ));
             }
             Event::TooLarge => {
+                // ffmpeg stopped at the limit the job started with, which the server
+                // may have named a higher one since.
                 let conversion = self.attach.conversions.remove(at);
-                self.converted_too_large(&conversion);
+                self.converted_too_large(&conversion, conversion.limit);
             }
             Event::Done(converted) => {
                 let conversion = self.attach.conversions.remove(at);
@@ -229,7 +243,7 @@ impl App {
         };
         if upload::too_large(&chip.name, chip.size, self.attach.limit).is_some() {
             drop(converted);
-            return self.converted_too_large(&conversion);
+            return self.converted_too_large(&conversion, self.attach.limit);
         }
         waiting[index] = chip;
         self.attach.converted.push(Kept {
@@ -239,15 +253,27 @@ impl App {
     }
 
     /// Says that the video of `conversion` would be larger, converted, than can be
-    /// sent, and that the user's file goes as it is.
+    /// sent, and that the user's file goes as it is. `limit` is the server's limit it
+    /// was measured against (`None`: not known, and what is tried was): the one the
+    /// job started with, or the one known now. A limit learned since is not the one
+    /// meant, and is not named as if it were.
     #[cfg(any(not(target_family = "wasm"), test))]
-    fn converted_too_large(&mut self, conversion: &Conversion) {
+    fn converted_too_large(&mut self, conversion: &Conversion, limit: Option<u64>) {
+        use crate::images::human_size;
         let converted = transcode::converted_name(&conversion.name);
-        let than = match self.attach.limit {
-            Some(_) => "the server takes".to_owned(),
-            None => format!(
+        let than = match (limit, self.attach.limit) {
+            (Some(limit), Some(now)) if limit == now => "the server takes".to_owned(),
+            (Some(limit), _) => format!(
+                "{} (the server's limit when the conversion started)",
+                human_size(limit)
+            ),
+            (None, None) => format!(
                 "{} (the server's limit is not known)",
-                crate::images::human_size(upload::FALLBACK_LIMIT)
+                human_size(upload::FALLBACK_LIMIT)
+            ),
+            (None, Some(_)) => format!(
+                "{} (the server's limit was not known when the conversion started)",
+                human_size(upload::FALLBACK_LIMIT)
             ),
         };
         self.show_toast(format!(
@@ -612,6 +638,42 @@ mod tests {
             toast(&app),
             "IMG_0042.mp4 would be larger than 100 MB (the server's limit is not known); \
              IMG_0042.MOV goes as it is"
+        );
+        assert_eq!(paths(&app), std::slice::from_ref(&original));
+    }
+
+    /// The server names its limit (or another one) while a video is converted: ffmpeg
+    /// stopped at the limit the job started with, and that is the one the notice
+    /// names, not the one known by then.
+    #[test]
+    fn too_large_names_the_limit_the_conversion_started_with() {
+        let scratch = Scratch::new("app-convert-limit");
+        let original = scratch.file("IMG_0042.MOV", &[1; 900]);
+        // Started while the server's limit was not known: 100 MB is tried.
+        let (mut app, _commands) = connected();
+        let request = drop_file(&mut app, &original);
+        assert_eq!(request.limit, upload::FALLBACK_LIMIT);
+        says(&mut app, request.id, Event::Progress(Some(60)));
+        app.on_matrix(MatrixEvent::UploadLimit(500_000_000));
+        says(&mut app, request.id, Event::TooLarge);
+        assert_eq!(
+            toast(&app),
+            "IMG_0042.mp4 would be larger than 100 MB (the server's limit was not known \
+             when the conversion started); IMG_0042.MOV goes as it is"
+        );
+        assert_eq!(paths(&app), std::slice::from_ref(&original));
+        app.clear_attachments();
+
+        // Started under a limit the server has changed since.
+        app.on_matrix(MatrixEvent::UploadLimit(1000));
+        let request = drop_file(&mut app, &original);
+        assert_eq!(request.limit, 1000);
+        app.on_matrix(MatrixEvent::UploadLimit(5000));
+        says(&mut app, request.id, Event::TooLarge);
+        assert_eq!(
+            toast(&app),
+            "IMG_0042.mp4 would be larger than 1.0 kB (the server's limit when the \
+             conversion started); IMG_0042.MOV goes as it is"
         );
         assert_eq!(paths(&app), std::slice::from_ref(&original));
     }

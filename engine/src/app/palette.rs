@@ -293,7 +293,9 @@ impl App {
             self.gallery_behind = None;
         }
         if self.video_open() && !keeps_viewer {
-            self.close_video();
+            self.drop_video();
+            // Nor does the gallery a video was played from.
+            self.gallery_behind = None;
         }
         match entry.target {
             Target::Action(action) => self.perform(action),

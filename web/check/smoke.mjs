@@ -10610,6 +10610,8 @@ if (sessionUrl && part("video")) {
       created: [],
       revoked: [],
       resizes: 0,
+      syntheticResize: false,
+      rafCallbacks: 0,
       mediaFetches: 0,
       holdNext: false,
       held: [],
@@ -10619,7 +10621,16 @@ if (sessionUrl && part("video")) {
       downloads: [],
       tabDefaultPrevented: [],
     };
-    window.addEventListener("resize", () => { log.resizes += 1; });
+    const origRaf = window.requestAnimationFrame.bind(window);
+    window.requestAnimationFrame = function (cb) {
+      return origRaf(function (ts) {
+        log.rafCallbacks += 1;
+        return cb(ts);
+      });
+    };
+    window.addEventListener("resize", () => {
+      if (!log.syntheticResize) log.resizes += 1;
+    });
     window.addEventListener("keydown", (e) => {
       if (e.key === "Tab" && !e.ctrlKey && !e.altKey && !e.metaKey) {
         log.tabDefaultPrevented.push(e.defaultPrevented);
@@ -10709,7 +10720,7 @@ if (sessionUrl && part("video")) {
   })();`;
   const vidState = (page) => page.eval(`(() => {
     const log = window.__mrVidPlay || {
-      plays: [], created: [], revoked: [], resizes: 0, mediaFetches: 0, held: [],
+      plays: [], created: [], revoked: [], resizes: 0, rafCallbacks: 0, mediaFetches: 0, held: [],
       titleMutations: 0, msgMutations: 0, noticeMutations: 0, downloads: [], tabDefaultPrevented: [],
     };
     const overlay = document.getElementById("video-overlay");
@@ -10717,6 +10728,7 @@ if (sessionUrl && part("video")) {
     const titleEl = document.getElementById("video-title");
     const player = document.getElementById("video-player");
     const msg = document.getElementById("video-message");
+    const noticeEl = document.getElementById("video-notice");
     const dl = document.getElementById("video-download");
     const ms = navigator.mediaSession;
     const active = document.activeElement;
@@ -10759,9 +10771,12 @@ if (sessionUrl && part("video")) {
       nonSilentCreated: nonSilent.length,
       nonSilentRevoked: nonSilent.filter((c) => revokedSet.has(c.url)).length,
       resizes: log.resizes,
+      rafCallbacks: log.rafCallbacks,
       mediaFetches: log.mediaFetches,
       heldCount: log.held.length,
       heldAborted: log.held.map((h) => h.aborted),
+      overlayTitle: titleEl ? (titleEl.textContent || "") : "",
+      overlayNotice: noticeEl && !noticeEl.hidden ? (noticeEl.textContent || "") : "",
       titleMutations: log.titleMutations,
       msgMutations: log.msgMutations,
       noticeMutations: log.noticeMutations,
@@ -10783,6 +10798,21 @@ if (sessionUrl && part("video")) {
       await sleep(100);
     }
     return s;
+  };
+  // Task 235d (B1): force `count` real app draw()/VideoOut::sync() frames via window
+  // resize (`shell.ask_frame()`) and count executed requestAnimationFrame callbacks so
+  // live-region dedupe checks never pass on an idle screen.
+  const forceSteadyFrames = async (page, count = 2) => {
+    const start = (await vidState(page)).rafCallbacks;
+    for (let i = 1; i <= count; i++) {
+      await page.eval(`(() => {
+        window.__mrVidPlay.syntheticResize = true;
+        try { window.dispatchEvent(new Event("resize")); }
+        finally { window.__mrVidPlay.syntheticResize = false; }
+      })()`);
+      await waitVid(page, (s) => s.rafCallbacks >= start + i, 2000);
+    }
+    return (await vidState(page)).rafCallbacks - start;
   };
   const selectMsg = async (page, needle) => {
     await page.key("2", "Digit2", 50, 1); // Alt-2 -> timeline
@@ -11211,14 +11241,14 @@ if (sessionUrl && part("video")) {
     const beforeBad = await vidState(deskPage);
     await selectMsg(deskPage, "broken.webm");
     const badState = await waitVid(deskPage, (s) => s.overlayVisible && s.failed, 12000);
-    // N3: verify #video-title, #video-message, and #video-notice are NOT rewritten across
-    // steady frames while displaying non-empty Failed card text.
+    // N3 + B1: force real draw()/sync() frames while displaying non-empty Failed card text
+    // and verify #video-title, #video-message, and #video-notice are NOT rewritten.
     const failMutBefore = {
       title: badState?.titleMutations ?? 0,
       msg: badState?.msgMutations ?? 0,
       notice: badState?.noticeMutations ?? 0,
     };
-    await sleep(350);
+    const failFrames = await forceSteadyFrames(deskPage, 2);
     const failMutAfterState = await vidState(deskPage);
     ok("video: corrupt video shows clear message and focused Download original (never black box) and revokes URL",
       !!badState && badState.failed && badState.playerHidden && !badState.hasSrc &&
@@ -11231,12 +11261,14 @@ if (sessionUrl && part("video")) {
         active: badState?.activeId, msg: badState?.message,
         made: badState?.videoUrlsCreated, rev: badState?.videoUrlsRevoked,
       }));
-    ok("video: live regions (#video-title, #video-message, #video-notice) stay quiet on steady Failed card",
-      failMutBefore.title > 0 && failMutBefore.msg > 0 &&
+    ok("video: live regions (#video-title, #video-message, #video-notice) stay quiet across forced frames on Failed card",
+      failFrames >= 2 && failMutBefore.title > 0 && failMutBefore.msg > 0 &&
+        badState?.overlayTitle === "broken.webm" &&
         failMutAfterState.titleMutations === failMutBefore.title &&
         failMutAfterState.msgMutations === failMutBefore.msg &&
         failMutAfterState.noticeMutations === failMutBefore.notice,
       JSON.stringify({
+        frames: failFrames,
         before: failMutBefore,
         after: {
           title: failMutAfterState.titleMutations,
@@ -11282,24 +11314,26 @@ if (sessionUrl && part("video")) {
     await deskPage.eval(`window.__mrVidPlay.holdNext = true;`);
     await selectMsg(deskPage, "slow-cancel.webm");
     const loadingState = await waitVid(deskPage,
-      (s) => s.overlayVisible && !s.failed && s.playerHidden && s.ariaBusy === "true" && s.heldCount === beforeCancel.heldCount + 1,
+      (s) => s.overlayVisible && !s.failed && s.playerHidden && s.ariaBusy === "true" &&
+        s.overlayTitle === "slow-cancel.webm" && s.heldCount === beforeCancel.heldCount + 1,
       10000);
-    // N1 + N3: while Loading, Download original is hidden, `s` starts no second fetch,
-    // and non-empty "Loading video…" text is not rewritten across steady frames.
+    // N1 + N3 + B1: while Loading, Download original is hidden, `s` starts no second fetch,
+    // and non-empty title/"Loading video…" text is not rewritten across forced draw frames.
     await deskPage.key("s", "KeyS", 83);
     const loadMutBefore = await vidState(deskPage);
-    await sleep(350);
+    const loadFrames = await forceSteadyFrames(deskPage, 2);
     const loadMutAfter = await vidState(deskPage);
-    ok("video: while loading Download original is hidden, s starts no parallel fetch, and live regions stay quiet",
+    ok("video: while loading Download original is hidden, s starts no parallel fetch, and live regions stay quiet across forced frames",
       !!loadingState && !loadingState.downloadVisible &&
         loadingState.message.includes("Loading video") &&
+        loadFrames >= 2 &&
         loadMutAfter.mediaFetches === loadingState.mediaFetches &&
         loadMutAfter.downloads.length === beforeCancel.downloads.length &&
         loadMutAfter.titleMutations === loadMutBefore.titleMutations &&
         loadMutAfter.msgMutations === loadMutBefore.msgMutations &&
         loadMutAfter.noticeMutations === loadMutBefore.noticeMutations,
       JSON.stringify({
-        dl: loadingState?.downloadVisible, msg: loadingState?.message,
+        dl: loadingState?.downloadVisible, msg: loadingState?.message, frames: loadFrames,
         fetches: [loadingState?.mediaFetches, loadMutAfter.mediaFetches],
         muts: [
           [loadMutBefore.titleMutations, loadMutAfter.titleMutations],
@@ -11357,23 +11391,91 @@ if (sessionUrl && part("video")) {
       5000,
     );
     await sleep(60);
-    const noticeMutBefore = (await vidState(deskPage)).noticeMutations;
-    await sleep(350);
+    const noticeBefore = await vidState(deskPage);
+    const noticeFrames = await forceSteadyFrames(deskPage, 2);
     const afterDlSteady = await vidState(deskPage);
     const dlRec = afterDl?.downloads?.[dlsBefore];
-    ok("video: Download original while playing saves from existing Blob with zero extra fetch (and quiet notice)",
+    ok("video: Download original while playing saves from existing Blob with zero extra fetch (and quiet notice across forced frames)",
       !!playForDl && !!afterDl &&
+        noticeFrames >= 2 &&
         afterDlSteady.mediaFetches === fetchesBeforeDl &&
         dlRec?.name === "demo-clip.webm" &&
         dlRec?.href?.startsWith("blob:") &&
-        noticeMutBefore > 0 &&
-        afterDlSteady.noticeMutations === noticeMutBefore,
+        noticeBefore.noticeMutations > 0 &&
+        noticeBefore.overlayNotice.includes("Downloading demo-clip.webm") &&
+        afterDlSteady.titleMutations === noticeBefore.titleMutations &&
+        afterDlSteady.msgMutations === noticeBefore.msgMutations &&
+        afterDlSteady.noticeMutations === noticeBefore.noticeMutations,
       JSON.stringify({
+        frames: noticeFrames,
         fetches: [fetchesBeforeDl, afterDlSteady.mediaFetches],
-        dlRec, noticeMuts: [noticeMutBefore, afterDlSteady.noticeMutations],
+        dlRec,
+        muts: [
+          [noticeBefore.titleMutations, afterDlSteady.titleMutations],
+          [noticeBefore.msgMutations, afterDlSteady.msgMutations],
+          [noticeBefore.noticeMutations, afterDlSteady.noticeMutations],
+        ],
       }));
     await deskPage.key("Escape", "Escape", 27);
     await waitVid(deskPage, (s) => !s.overlayVisible && !s.hasSrc, 5000);
+
+    // 1.5 (polish-15): Play on a video of the gallery ("Media and files") plays it in the
+    // same player over the chat; Esc comes back to the gallery's viewer on that entry, and
+    // Esc again to its list. demo-clip.webm went first: it is the list's last entry.
+    await deskPage.key("p", "KeyP", 80, 2);
+    await deskPage.waitText("Command palette", 5000);
+    await deskPage.type("media and files");
+    await sleep(200);
+    await deskPage.key("Enter", "Enter", 13);
+    const galleryWalked = await deskPage.waitFor(
+      (t) => t.includes("Media and files —") && t.includes("That is all, back to the room's start"),
+      "gallery walked back to the room's start",
+      30000,
+    );
+    await deskPage.key("End", "End", 35);
+    await sleep(80);
+    await deskPage.key("ArrowUp", "ArrowUp", 38);
+    await sleep(80);
+    await deskPage.key("Enter", "Enter", 13);
+    const galleryViewer = await deskPage.waitFor(
+      (t) => t.includes("demo-clip.webm") && t.includes("Enter play"),
+      "gallery viewer on demo-clip.webm",
+      8000,
+    );
+    const beforeGalleryPlay = await vidState(deskPage);
+    await deskPage.key("Enter", "Enter", 13);
+    const galleryPlaying = await waitVid(deskPage,
+      (s) => s.overlayVisible && !s.failed && !s.playerHidden && s.videoWidth === 320 && s.videoHeight === 240,
+      15000);
+    await deskPage.key("Escape", "Escape", 27);
+    const galleryClosed = await waitVid(deskPage, (s) => !s.overlayVisible && !s.hasSrc, 5000);
+    const backInViewer = await deskPage.waitFor(
+      (t) => t.includes("demo-clip.webm") && t.includes("Enter play"),
+      "back in the gallery viewer",
+      5000,
+    );
+    await deskPage.key("Escape", "Escape", 27);
+    const backInList = await deskPage.waitFor(
+      (t) => t.includes("Enter open · s save · Esc close"),
+      "back in the gallery list",
+      5000,
+    );
+    ok("video: Play on a video of the gallery plays it in the player, and Esc comes back to the gallery's viewer, then its list",
+      !!galleryWalked && !!galleryViewer && !!galleryPlaying && !galleryPlaying.failed &&
+        !!galleryClosed && !galleryClosed.overlayVisible && !galleryClosed.hasSrc &&
+        !!backInViewer && !!backInList,
+      JSON.stringify({
+        walked: !!galleryWalked, viewer: !!galleryViewer,
+        playing: galleryPlaying && {
+          vis: galleryPlaying.overlayVisible, failed: galleryPlaying.failed,
+          dims: `${galleryPlaying.videoWidth}x${galleryPlaying.videoHeight}`,
+          fetches: [beforeGalleryPlay.mediaFetches, galleryPlaying.mediaFetches],
+        },
+        closed: galleryClosed && { vis: galleryClosed.overlayVisible, src: galleryClosed.hasSrc },
+        viewerAgain: !!backInViewer, list: !!backInList,
+      }));
+    await deskPage.key("Escape", "Escape", 27);
+    await deskPage.waitGone("Media and files —", 5000);
 
     // Phone viewport (390x844, coarse pointer): 150 MB hits phone 100 MB cap, Download original hidden, key bar uncovered & Esc closes.
     await phonePage.cmd("Emulation.setTouchEmulationEnabled", { enabled: true, configuration: "mobile", maxTouchPoints: 2 });
