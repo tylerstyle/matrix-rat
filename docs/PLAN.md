@@ -10,8 +10,8 @@ what comes next. It is kept current. Two things that used to live here have thei
 - the log of every review: [`docs/REVIEW-LOG.md`](REVIEW-LOG.md), with the reviews in
   [`docs/reviews/`](reviews/).
 
-Last brought up to date: 2026-12-09, with 1.4.3 released (three fixes from use, built on 1.4.2) and
-1.5 merged on main, its release check under way; releases up to 1.4.3. The plans of 0.8 and
+Last brought up to date: 2026-12-09, with 1.5.0 prepared (videos in the browser, voice messages
+recorded in the browser, iPhone videos for bridged rooms, Media and files); releases up to 1.4.3. The plans of 0.8 and
 0.9 moved to [`docs/history/`](history/) on 2026-11-20, the road to 1.0 on
 2026-11-21, the plan of 1.1.0 on 2026-11-28, the plan of 1.2.0 on 2026-11-30, the plan of
 1.3.0 on 2026-12-02, the plan of 1.4.0 on 2026-12-04.
@@ -57,6 +57,7 @@ Not goals: calls, widgets, creating or deactivating accounts, a Windows build.
 | 1.4.1 | 2026-12-03 | The browser's sync no longer starts over in a hot loop when it keeps failing (an iPhone after a fresh login: one aborted IndexedDB write left matrix-sdk 0.20's event cache ahead of its store, every later sync failed against it, and the SDK's offline mode started the sync again about once a second while the status blinked "offline"): matrix-rat starts it again itself after pauses that grow (1 s to 30 s), says offline only after 3 s and synced only once the sync has held 3 s, starts the event cache anew at the second failure of its own in a row, offers Reload in the browser from the third, and Settings > Connection names the last problem's kind. |
 | 1.4.2 | 2026-12-04 | An Enter key (`↵`) on the phone's key bar between `Alt` and `←` (the user's idea): with the on-screen keyboard closed the arrows pick and `↵` acts (a Settings row changes, a room opens, a menu item runs); in the message box it does what the phone keyboard's Enter does (Settings > Enter on phones: a line break, or send), and `Alt` then `↵` is always a line break. The bar's shrink cascade became a table of steps (`Ctrl` to `Ctl` and `☰` to `≡` before the keys get narrower). And nothing more is asked of a room that is no longer joined: no read receipts, no older messages, no member list (the server refused them after a leave, also one from another device; on Tuwunel this failed the headless check). A room new to the session no longer shows as "Empty Room": the app no longer asks the SDK to work out a room's name while a sync answer is being stored (that early answer could overwrite the right name until the room's next update; on Tuwunel it failed the headless check now and then since 1.4.1); `Room::display_name` is banned in `clippy.toml`. |
 | 1.4.3 | 2026-12-08 | Three fixes from use, built on 1.4.2 (the 1.5 work stays on main): room pictures in the browser no longer swap places after scrolling (seen on the iPad; each picture is scaled by the app and put on its own canvas, nothing shared); "Join a room" and "Browse public rooms" are one entry (the user's decision): an address or a link goes to its room's preview or the person's profile, words search this server's public rooms and matrix.org's when it has none for them; a bridged room says "via Signal" in its header (read from `m.bridge`), the label "sent on the sender's behalf" is gone from its bridge's messages, and a real mismatch keeps a short ⚠ in the warning colour. |
+| 1.5.0 | 2026-12-09 | Videos play in the browser, in its own player, and the browser records voice messages once **Settings → Record voice messages** is on; an iPhone's `.mov` goes out as an MP4 so bridges take it, and the terminal app converts an HEVC video to H.264 with ffmpeg; **Media and files** lists a room's pictures, videos and files in both apps; sending a video from an iPhone no longer runs the page out of memory, and the browser sends at most 64 MB a file from a phone or tablet (100 MB from a computer); room pictures stay while the message menu is open, a person's shared rooms fill in on a fresh login, and a message already read no longer notifies a second time. |
 
 Each release is a tag, a release with notes, the Nix package in the NUR with a binary cache,
 and (from 0.7.0) archives for x86-64 and ARM64 Linux; from 1.2.0 also the browser app, on
@@ -78,7 +79,8 @@ build's tools; 2193 and 75 at 1.3.0, with 41 tests of the browser build's tools,
 and 6 doc-tests in vendored `ratzilla` and 277 headless browser checks; 2235 and 84 at 1.4.0,
 with 36 tests of the browser build's tools and 23 of the release workflow, and 290 headless
 browser checks; 2253 and 84 at 1.4.1; 2265 and 84 at 1.4.2, with 37 tests of the browser build's
-tools and 294 headless browser checks; 2286 and 85 at 1.4.3; besides 13 measurements that are run by hand).
+tools and 294 headless browser checks; 2286 and 85 at 1.4.3; 2502 and 86 at 1.5.0, with 37 tests of the browser build's tools, 27 of the
+release workflow and 345 headless browser checks; besides 13 measurements that are run by hand).
 
 **Stack.** `matrix-sdk`, `matrix-sdk-ui` and `matrix-sdk-base` 0.20.0 (0.19.1 up to 1.0.3),
 pinned exactly (every minor release breaks APIs); `ratatui` 0.30 on `crossterm` 0.29; `tokio`;
