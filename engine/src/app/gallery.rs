@@ -1638,6 +1638,51 @@ mod tests {
         assert_eq!(shown_key(&app), Some("mxc://example.org/$sunset.png"));
     }
 
+    /// The text cursor of the message box, or of the room filter, does not show
+    /// through the viewer of the gallery (which leaves the focus where it was), nor
+    /// stay lit under a video playing over the chat.
+    #[test]
+    fn no_text_cursor_shows_over_the_viewer_or_under_a_video() {
+        let cursor_shown = |app: &mut App| {
+            let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+            terminal.draw(|frame| ui::draw(frame, app)).unwrap();
+            terminal.backend().cursor_visible()
+        };
+        let (mut app, _commands) = browser_with(held(), false);
+        app.focus = Pane::Composer;
+        app.composer.set_text("draft");
+        assert!(cursor_shown(&mut app));
+        app.perform(Action::OpenGallery);
+        app.on_event(key(KeyCode::Down));
+        app.on_event(key(KeyCode::Down));
+        app.on_event(key(KeyCode::Enter));
+        assert!(app.images.viewer_open());
+        assert_eq!(app.focus, Pane::Composer);
+        assert!(!cursor_shown(&mut app), "over the viewer");
+        app.on_event(key(KeyCode::Enter));
+        assert!(app.video_open());
+        assert!(!cursor_shown(&mut app), "under the video");
+        app.on_event(key(KeyCode::Esc));
+        app.on_event(key(KeyCode::Esc));
+        app.on_event(key(KeyCode::Esc));
+        assert!(app.modal.is_none() && !app.images.viewer_open());
+        assert!(cursor_shown(&mut app));
+
+        // The room filter's.
+        app.focus = Pane::Sidebar;
+        app.sidebar.filter.set("al");
+        assert!(cursor_shown(&mut app));
+        app.perform(Action::OpenGallery);
+        app.on_event(key(KeyCode::Down));
+        app.on_event(key(KeyCode::Down));
+        app.on_event(key(KeyCode::Enter));
+        assert!(app.images.viewer_open());
+        assert!(!cursor_shown(&mut app), "over the viewer");
+        app.on_event(key(KeyCode::Enter));
+        assert!(app.video_open());
+        assert!(!cursor_shown(&mut app), "under the video");
+    }
+
     #[test]
     fn gallery_video_ignores_deleted_message_with_same_event_id_in_other_room() {
         let (mut app, _commands) = browser_with(held(), false);
