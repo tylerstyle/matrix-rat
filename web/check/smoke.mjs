@@ -10617,7 +10617,7 @@ if (sessionUrl && part("send-memory")) {
     if (origStreaming) {
       WebAssembly.instantiateStreaming = function () { return origStreaming.apply(this, arguments).then(keep); };
     }
-    const log = window.__mrSend = { config: 0, uploads: 0, held: 0, sent: 0, firstUpload: 0, firstSent: 0, atUpload: [], atSent: [] };
+    const log = window.__mrSend = { config: 0, uploads: 0, held: 0, sent: 0, firstUpload: 0, firstSent: 0, atUpload: [], atSent: [], uploadBytes: [] };
     // The wasm memory's size when an upload goes out and when its event does: where it grew.
     const wasmNow = () => window.__wasmMemories.reduce((m, mem) => Math.max(m, mem.buffer.byteLength), 0);
     // Each size the wasm memory took, and when: the steps of a send between two of the page's tasks.
@@ -10631,6 +10631,22 @@ if (sessionUrl && part("send-memory")) {
       const res = new Response(JSON.stringify(body), { status: 200, headers: { "Content-Type": "application/json" } });
       Object.defineProperty(res, "url", { value: new URL(url, location.href).href });
       return res;
+    };
+    // How many bytes an upload's body carries, counted a chunk at a time (no copy of it
+    // kept): reqwest hands \`fetch\` a Request with the body in it.
+    const bodyLength = async (input, init) => {
+      const body = init && init.body != null ? init.body : input && input.body;
+      if (!body) return 0;
+      if (typeof body.byteLength === "number") return body.byteLength;
+      if (typeof body.size === "number") return body.size;
+      if (typeof body.getReader !== "function") return -1;
+      const reader = body.getReader();
+      let length = 0;
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) return length;
+        length += value.byteLength;
+      }
     };
     const realFetch = window.fetch.bind(window);
     window.fetch = function (input, init) {
@@ -10648,7 +10664,11 @@ if (sessionUrl && part("send-memory")) {
           log.held++;
           return new Promise(() => {});
         }
-        return Promise.resolve(json(url, { content_uri: "mxc://localhost/sendmemory" + log.uploads + "t" + Date.now() }));
+        const uri = "mxc://localhost/sendmemory" + log.uploads + "t" + Date.now();
+        return bodyLength(input, init).catch(() => -1).then((length) => {
+          log.uploadBytes.push(length);
+          return json(url, { content_uri: uri });
+        });
       }
       const answer = realFetch(input, init);
       if (method === "PUT" && /\\/send\\/m\\.room\\.encrypted\\//.test(url)) {
@@ -10822,6 +10842,10 @@ if (sessionUrl && part("send-memory")) {
     const counted = await counts().catch(() => ({}));
     ok(`send-memory: two ${mb(SIZE)} videos go out in an encrypted room`, sent1 && sent2,
       `${counted.uploads ?? 0} uploads, ${counted.sent ?? 0} events`);
+    // Each upload carried the whole file (encrypted: as long as the file).
+    const whole = (counted.uploadBytes ?? []).filter((length) => length >= SIZE).length;
+    ok(`send-memory: each video's upload carries all of its ${mb(SIZE)}`, sent2 && whole >= 2,
+      `upload bodies ${JSON.stringify((counted.uploadBytes ?? []).map(mb))}`);
     // 1.4.3: +27 times (and no upload begun after 4 minutes). Now some 5.3 times: the
     // picked file and the copy handed to the SDK (2 times; both let go before the upload),
     // then the SDK's own for the upload, which do not fit in the room those left: the file
