@@ -1514,7 +1514,14 @@ fn every_popup_escape_footer_tap_and_backdrop_agree_and_fit_narrow() {
 
 #[test]
 fn composer_menu_has_line_break_next_to_clear_draft() {
-    let items = menu::composer_items(true, false, false, true, &Keymap::default());
+    let items = menu::composer_items(
+        true,
+        false,
+        false,
+        menu::ComposerVoiceNote::None,
+        true,
+        &Keymap::default(),
+    );
     let labels: Vec<&str> = items.iter().map(|i| i.label.as_str()).collect();
     let lb = labels.iter().position(|&l| l == "Line break").unwrap();
     let cd = labels.iter().position(|&l| l == "Clear draft").unwrap();

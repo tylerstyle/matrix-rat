@@ -703,6 +703,13 @@ impl VideoOut {
         }
     }
 
+    /// True when the video element currently holds a loaded/unlocked video that owns
+    /// Media Session metadata (used by `AudioOut::unload` so stopping an earlier sound
+    /// never wipes the active video's lock-screen metadata).
+    pub(crate) fn has_media_session(&self) -> bool {
+        self.out.borrow().is_active() || self.player.has_attribute("src")
+    }
+
     /// Releases the silent unlock clip if the requested video failed or was cancelled
     /// before `PlayVideo`.
     pub(crate) fn release(&self, audio_active: bool) {
@@ -794,6 +801,9 @@ impl VideoOut {
             let _ = self.overlay.set_attribute("aria-modal", "false");
             let _ = self.overlay.set_attribute("aria-hidden", "true");
             let _ = self.overlay.set_attribute("inert", "");
+            // Leave `in_fullscreen` set until `fullscreenchange` fires so its
+            // handler runs `reset_scroll_only()` and re-pins the viewport outside `draw`.
+            let _ = exit_fullscreen_if_inside(&self.overlay, &self.player);
             self.blur_if_focused_inside();
         }
 

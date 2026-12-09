@@ -118,6 +118,11 @@ pub struct Facts {
     /// `None`: ffmpeg is on `PATH` but was not asked yet (the app asks it when the first
     /// HEVC video is attached, `matrix-rat doctor` at once).
     pub video: Option<crate::transcode::Found>,
+    /// Video container formats the browser's `<video>` element can play in the page
+    /// (`None` on terminal or when no video element is mounted).
+    pub browser_video: Option<crate::video::Formats>,
+    /// Browser voice-recording availability and opt-in setting state.
+    pub browser_voice: BrowserVoice,
     /// `VISUAL` or `EDITOR` names an editor (never what it names).
     pub editor_set: bool,
     pub secret_store: SecretStoreMode,
@@ -204,6 +209,15 @@ pub enum Summary {
     Missing,
 }
 
+/// Browser voice-recording availability and opt-in state for [`browser`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum BrowserVoice {
+    #[default]
+    Unsupported,
+    Off,
+    On,
+}
+
 impl Facts {
     /// What a browser shell (with no local terminal, desktop helpers or programs,
     /// `probes::NothingHere`) tells the doctor: `Platform::Browser`, not over SSH, and
@@ -240,6 +254,8 @@ impl Facts {
             translate: crate::notes::TranslateFound::Not(crate::notes::NoTranslator::NotSet),
             summary: Summary::NotSet,
             video: None,
+            browser_video: None,
+            browser_voice: BrowserVoice::Unsupported,
             editor_set: false,
             secret_store: SecretStoreMode::File,
             own_theme: false,
@@ -592,6 +608,37 @@ fn browser(facts: &Facts) -> Section {
         ));
     }
     lines.push(fine("Pictures", "coloured blocks"));
+    lines.push(match facts.browser_video.filter(|f| !f.is_empty()) {
+        Some(formats) => {
+            let names: Vec<&'static str> = crate::video::Format::ALL
+                .into_iter()
+                .filter(|&fmt| formats.can(fmt))
+                .map(crate::video::Format::name)
+                .collect();
+            fine("Videos", format!("in the page ({})", names.join(", ")))
+        }
+        None => with(
+            "Videos",
+            "not available",
+            Level::Note,
+            "this browser cannot play videos in the page; Download still works",
+        ),
+    });
+    lines.push(match facts.browser_voice {
+        BrowserVoice::On => fine("Voice recording", "on (WebM/Opus -> Ogg/Opus)"),
+        BrowserVoice::Off => with(
+            "Voice recording",
+            "off",
+            Level::Note,
+            "available in this browser; turn on in Settings",
+        ),
+        BrowserVoice::Unsupported => with(
+            "Voice recording",
+            "not available",
+            Level::Note,
+            "requires MediaRecorder with WebM/Opus",
+        ),
+    });
     lines.push(fine("Storage", "the browser's storage"));
     lines.push(with(
         "Key export and import",
@@ -1259,6 +1306,8 @@ pub(crate) fn sample() -> Facts {
         translate: crate::notes::TranslateFound::Not(crate::notes::NoTranslator::NotSet),
         summary: Summary::Own,
         video: Some(crate::transcode::Found::Ready { tone_map: true }),
+        browser_video: None,
+        browser_voice: BrowserVoice::Unsupported,
         editor_set: true,
         secret_store: SecretStoreMode::File,
         own_theme: false,
@@ -1931,6 +1980,30 @@ mod tests {
             },
         );
         assert_eq!(value_of(&report, "Media cache"), "not available");
+        // N4: browser doctor surfaces video playback and voice recording capabilities
+        // without reporting any missing desktop tool.
+        let mut cap_facts = Facts::nothing_here();
+        cap_facts.browser_video = Some(
+            crate::video::Formats::default()
+                .with(crate::video::Format::Mp4, true)
+                .with(crate::video::Format::Webm, true),
+        );
+        cap_facts.browser_voice = BrowserVoice::Off;
+        let cap_report = Report::new(&cap_facts);
+        assert_eq!(value_of(&cap_report, "Videos"), "in the page (MP4, WebM)");
+        assert_eq!(value_of(&cap_report, "Voice recording"), "off");
+        assert_eq!(cap_report.missing(), 0);
+        cap_facts.browser_voice = BrowserVoice::On;
+        assert_eq!(
+            value_of(&Report::new(&cap_facts), "Voice recording"),
+            "on (WebM/Opus -> Ogg/Opus)"
+        );
+        cap_facts.browser_video = Some(crate::video::Formats::default());
+        cap_facts.browser_voice = BrowserVoice::Unsupported;
+        let unsup_report = Report::new(&cap_facts);
+        assert_eq!(value_of(&unsup_report, "Videos"), "not available");
+        assert_eq!(value_of(&unsup_report, "Voice recording"), "not available");
+        assert_eq!(unsup_report.missing(), 0);
         // A store that does tell its size is shown, and not named as unmeasured.
         let report = with_caches(
             Platform::Browser,

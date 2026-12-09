@@ -242,8 +242,21 @@ impl App {
         self.set_focus(Pane::Composer);
         let can_record = self.recording_refused().is_none();
         let recording = self.recording().is_some();
-        let mut items =
-            menu::composer_items(can_attach, can_record, recording, has_draft, &self.keymap);
+        let voice_note = if self.playing_voice_note_here() {
+            menu::ComposerVoiceNote::Playing
+        } else if self.can_play_voice_note() {
+            menu::ComposerVoiceNote::Waiting
+        } else {
+            menu::ComposerVoiceNote::None
+        };
+        let mut items = menu::composer_items(
+            can_attach,
+            can_record,
+            recording,
+            voice_note,
+            has_draft,
+            &self.keymap,
+        );
         if self.platform.is_browser() && self.coarse_pointer {
             items.insert(0, menu::Item::new("Paste", "", Run::Paste));
         }

@@ -128,7 +128,7 @@ impl AudioOut {
     /// Inside the user's key or tap that starts a sound: the element plays a short
     /// silent clip, so that it may play the sound when its bytes come (`play`). `voice`:
     /// the sound is a voice message (what the lock screen says while it loads).
-    pub(crate) fn unlock(&self, voice: bool) -> Option<PlayerUpdate> {
+    pub(crate) fn unlock(&self, voice: bool, video_active: bool) -> Option<PlayerUpdate> {
         // What played before was stopped already; the app hears of nothing more of it.
         let ended = self.out.borrow_mut().end(AudioEnd::Stopped);
         let silent = {
@@ -139,7 +139,7 @@ impl AudioOut {
             silent.clone()
         };
         let Some(silent) = silent else {
-            self.unload();
+            self.unload(video_active);
             dom::log_kind("the sound could not be readied");
             return ended;
         };
@@ -175,14 +175,14 @@ impl AudioOut {
         drop(bytes);
         let generation = self.out.borrow_mut().play(id, voice);
         let Some(url) = url else {
-            self.unload();
+            self.unload(shell.video_active());
             dom::log_kind("a sound could not be played");
             return self.out.borrow_mut().end(AudioEnd::Failed);
         };
         self.media_session.set(media_session);
         if media_session {
             set_metadata(Some(voice));
-        } else {
+        } else if !shell.video_active() {
             set_metadata(None);
             set_playback_state("none");
             clear_position();
@@ -206,7 +206,7 @@ impl AudioOut {
         let promise = match self.element.play() {
             Ok(promise) => promise,
             Err(_) => {
-                self.unload();
+                self.unload(shell.video_active());
                 return self.out.borrow_mut().end(AudioEnd::Failed);
             }
         };
@@ -230,12 +230,12 @@ impl AudioOut {
     }
 
     /// What the app hears of an event of the element's; a sound that ended is let go.
-    pub(crate) fn on_event(&self, event: Event) -> Vec<PlayerUpdate> {
+    pub(crate) fn on_event(&self, event: Event, video_active: bool) -> Vec<PlayerUpdate> {
         let element = self.state();
         let updates = self.out.borrow_mut().on_event(event, element);
         if self.out.borrow().current().is_none() {
             if !updates.is_empty() {
-                self.unload();
+                self.unload(video_active);
             }
         } else if self.media_session.get() {
             set_playback_state(if element.paused { "paused" } else { "playing" });
@@ -267,7 +267,7 @@ impl AudioOut {
                 let _ = self.element.pause();
             }
             Act::SeekTo(seconds) => self.element.set_current_time(seconds),
-            Act::Stop => return self.stop(),
+            Act::Stop => return self.stop(shell.video_active()),
         }
         None
     }
@@ -296,24 +296,24 @@ impl AudioOut {
 
     /// Stops what plays and lets its `Blob` go: logout, `pagehide`, the lock screen's
     /// stop. What the app is to hear (once).
-    pub(crate) fn stop(&self) -> Option<PlayerUpdate> {
+    pub(crate) fn stop(&self, video_active: bool) -> Option<PlayerUpdate> {
         let _ = self.element.pause();
-        self.unload();
+        self.unload(video_active);
         self.out.borrow_mut().end(AudioEnd::Stopped)
     }
 
     /// The sound the element was readied for will not come (`OsRequest::ReleaseAudio`):
     /// unless it plays one of the app's sounds already, it lets the silent clip go, and
     /// the lock screen names nothing.
-    pub(crate) fn release(&self) {
+    pub(crate) fn release(&self, video_active: bool) {
         if self.out.borrow().may_let_go() {
-            self.unload();
+            self.unload(video_active);
         }
     }
 
     /// As [`Self::stop`], and the silent clip goes too (`pagehide`, the app's stop).
-    pub(crate) fn close(&self) -> Option<PlayerUpdate> {
-        let ended = self.stop();
+    pub(crate) fn close(&self, video_active: bool) -> Option<PlayerUpdate> {
+        let ended = self.stop(video_active);
         if let Some(silent) = self.silent.borrow_mut().take() {
             let _ = Url::revoke_object_url(&silent);
         }
@@ -322,7 +322,7 @@ impl AudioOut {
 
     /// The element lets its source go (`removeAttribute("src")` and `load()`: an empty
     /// `src` would be the page's own address), and the sound's URL is revoked.
-    fn unload(&self) {
+    fn unload(&self, video_active: bool) {
         let _ = self.element.pause();
         if self.element.has_attribute("src") {
             let _ = self.element.remove_attribute("src");
@@ -331,9 +331,11 @@ impl AudioOut {
         if let Some(url) = self.url.borrow_mut().take() {
             let _ = Url::revoke_object_url(&url);
         }
-        set_metadata(None);
-        set_playback_state("none");
-        clear_position();
+        if !video_active {
+            set_metadata(None);
+            set_playback_state("none");
+            clear_position();
+        }
     }
 }
 
@@ -353,7 +355,7 @@ fn on_refused(weak: &Weak<Shell>, generation: u64, end: AudioEnd) {
         AudioEnd::Refused => "the browser did not let a sound start",
         AudioEnd::Finished | AudioEnd::Failed | AudioEnd::Stopped => "a sound could not be played",
     });
-    out.unload();
+    out.unload(shell.video_active());
     let ended = out.out.borrow_mut().end(end);
     if let Some(update) = ended {
         shell.run(Work::Audio(update));
@@ -565,7 +567,7 @@ impl Shell {
         let Some(out) = self.audio() else {
             return;
         };
-        for update in out.on_event(event) {
+        for update in out.on_event(event, self.video_active()) {
             self.run(Work::Audio(update));
         }
     }

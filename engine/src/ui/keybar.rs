@@ -364,9 +364,13 @@ fn layout_keys_with_record(
             let (text, style) = if chip.recording {
                 (
                     " ■ ".to_owned(),
-                    theme
-                        .style(Role::Error)
-                        .add_modifier(Modifier::REVERSED | Modifier::BOLD),
+                    if chip.interactive {
+                        theme
+                            .style(Role::Error)
+                            .add_modifier(Modifier::REVERSED | Modifier::BOLD)
+                    } else {
+                        disabled_paste_style(theme)
+                    },
                 )
             } else if chip.interactive {
                 ("Rec".to_owned(), theme.style(Role::Reaction))
@@ -466,10 +470,10 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
     app.hits.add(area, HitId::Overlay);
 
     let paste = app.text_paste_available();
-    let record = if app.recording().is_some() {
+    let record = if let Some(rec) = app.recording() {
         Some(RecordChip {
             recording: true,
-            interactive: true,
+            interactive: rec.phase != crate::app::TakePhase::Saving,
         })
     } else if app.browser_voice_enabled() {
         Some(RecordChip {
@@ -478,7 +482,8 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
                 && app.room().is_some()
                 && app.modal.is_none()
                 && !app.help_open
-                && !app.images.viewer_open(),
+                && !app.images.viewer_open()
+                && !app.video_open(),
         })
     } else {
         None

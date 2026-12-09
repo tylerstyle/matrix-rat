@@ -359,7 +359,8 @@ impl App {
     /// The mouse button went down on the microphone: a recording starts and is held,
     /// or the one that runs ends (its button is the stop sign).
     pub(super) fn press_mic(&mut self) {
-        if self.modal.is_some() || self.help_open || self.images.viewer_open() {
+        if self.modal.is_some() || self.help_open || self.images.viewer_open() || self.video_open()
+        {
             return;
         }
         if !Action::RecordVoice.available_with_voice(self.platform, self.browser_voice_enabled()) {
@@ -449,6 +450,8 @@ impl App {
         };
         let said = if view.phase == TakePhase::Saving {
             "Still saving the recording: wait a moment, then send it".to_owned()
+        } else if self.key_bar_visible() {
+            "The recording still runs: tap ■ to stop, then it can be sent".to_owned()
         } else {
             match self.record_key() {
                 Some(key) => {
@@ -469,6 +472,8 @@ impl App {
         };
         let said = if view.phase == TakePhase::Saving {
             "Still saving the recording: wait a moment before editing".to_owned()
+        } else if self.key_bar_visible() {
+            "The recording still runs: tap ■ to stop before editing a message".to_owned()
         } else {
             match self.record_key() {
                 Some(key) => {
@@ -495,7 +500,8 @@ impl App {
             let limits = Limits::browser();
             // A sound or video that plays would be recorded with it; drain the old
             // sound's stop request before pushing StartRecording so ordering is explicit.
-            self.close_video();
+            self.drop_video();
+            self.gallery_behind = None;
             self.stop_audio();
             self.drain_audio_controls();
             self.drain_record_controls();
@@ -541,7 +547,8 @@ impl App {
             return;
         };
         // A sound or video that plays would be recorded with it.
-        self.close_video();
+        self.drop_video();
+        self.gallery_behind = None;
         self.stop_audio();
         self.audio.next_id += 1;
         let id = self.audio.next_id;
@@ -800,7 +807,12 @@ impl App {
             "Recorded: it waits in the chat it was begun in"
         };
         self.show_toast(said);
-        if here && self.modal.is_none() && !self.help_open && !self.images.viewer_open() {
+        if here
+            && self.modal.is_none()
+            && !self.help_open
+            && !self.images.viewer_open()
+            && !self.video_open()
+        {
             self.set_focus(Pane::Composer);
         }
     }
@@ -2866,5 +2878,159 @@ mod tests {
             event: PlayerEvent::Ended(End::Failed),
         });
         assert_eq!(toast(&term), "The player could not play this file");
+    }
+
+    #[test]
+    fn phone_keybar_stop_works_over_modals_and_phone_hints_use_stop_glyph() {
+        use crate::input::{InputEvent, KeyCode, KeyEvent, KeyModifiers, ShellCommand};
+        use crate::modal::Setting;
+        use crate::platform::Platform;
+
+        let mut app = App::demo();
+        app.set_platform(Platform::Browser);
+        app.set_coarse_pointer(true);
+        app.set_key_bar(true);
+        app.set_voice_recording_supported(true);
+        app.change_setting(Setting::RecordVoice, 0);
+        app.take_os_requests();
+
+        app.perform(Action::RecordVoice);
+        let id = match app.take_os_requests().as_slice() {
+            [OsRequest::StartRecording { id, .. }] => *id,
+            other => panic!("expected StartRecording, got {other:?}"),
+        };
+        app.on_recording(RecordUpdate {
+            id,
+            event: RecordEvent::Started,
+        });
+
+        // L6: phone recording banner, send-refusal toast, and edit-refusal toast say `■`,
+        // not desktop `Alt-M`.
+        let rendered = screen(&mut app, 41);
+        assert!(rendered.contains("■ stops"), "{rendered}");
+        assert!(!rendered.contains("Alt-M"), "{rendered}");
+        app.on_event(InputEvent::Key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+        )));
+        assert!(toast(&app).contains("tap ■ to stop"), "{}", toast(&app));
+        assert!(!toast(&app).contains("Alt-M"), "{}", toast(&app));
+        app.perform(Action::EditLast);
+        assert!(
+            toast(&app).contains("tap ■ to stop before editing"),
+            "{}",
+            toast(&app)
+        );
+        assert!(!toast(&app).contains("Alt-M"), "{}", toast(&app));
+
+        // H3: tapping phone key bar ` ■ ` stops an active recording even while a modal
+        // (e.g. Command Palette) is open on top.
+        app.perform(Action::OpenPalette);
+        assert!(app.modal.is_some());
+        app.on_event(InputEvent::Shell(ShellCommand::RecordVoice));
+        assert_eq!(app.recording().map(|v| v.phase), Some(TakePhase::Saving));
+        assert_eq!(
+            app.take_os_requests(),
+            vec![OsRequest::RecordControl {
+                id,
+                control: RecordControl::Stop,
+            }]
+        );
+    }
+
+    #[test]
+    fn record_chip_is_disabled_under_video_overlay_and_during_saving() {
+        use crate::keybar::BarKey;
+        use crate::modal::Setting;
+        use crate::platform::Platform;
+        use crate::ui::hit::HitId;
+        use crate::video::Formats;
+        use ratatui::style::Modifier;
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let mut app = App::demo();
+        app.set_platform(Platform::Browser);
+        app.set_coarse_pointer(true);
+        app.set_key_bar(true);
+        app.set_video_formats(Formats::ALL);
+        app.set_voice_recording_supported(true);
+        app.change_setting(Setting::RecordVoice, 0);
+        app.take_os_requests();
+
+        let render = |app: &mut App| {
+            let mut terminal = Terminal::new(TestBackend::new(41, 24)).unwrap();
+            terminal
+                .draw(|frame| crate::ui::draw(frame, app))
+                .expect("draw frame");
+            let buf = terminal.backend().buffer().clone();
+            let hit = app.hits.rect_of(HitId::KeyBar(BarKey::Record));
+            (buf, hit)
+        };
+
+        // Idle Rec in open chat: interactive (hit present, not dimmed).
+        let (buf, idle_hit) = render(&mut app);
+        let rect = idle_hit.expect("idle Rec hit rect");
+        let mid_y = rect.y + rect.height / 2;
+        let idle_style = buf[(rect.x + 1, mid_y)].style();
+        assert!(
+            !idle_style.add_modifier.contains(Modifier::DIM),
+            "idle Rec should be interactive: {idle_style:?}"
+        );
+
+        // H2: while a video overlay is open, idle Rec MUST be dimmed and inert (no hit).
+        let vid_file = crate::model::Attachment {
+            key: "mxc://example.org/v".to_owned(),
+            name: "clip.mp4".to_owned(),
+            size: Some(1024),
+            kind: crate::model::MediaKind::Video,
+            source: Box::new(matrix_sdk::ruma::events::room::MediaSource::Plain(
+                "mxc://example.org/v".into(),
+            )),
+            audio: None,
+            mime: Some("video/mp4".to_owned()),
+        };
+        let (handle, _cmds) = crate::matrix::MatrixHandle::for_test();
+        app.matrix = Some(handle);
+        assert!(app.open_gallery_video("!a".to_owned(), "$v".to_owned(), vid_file, true));
+        let (buf, video_hit) = render(&mut app);
+        assert_eq!(video_hit, None, "Rec hit must be omitted under video");
+        let under_video = buf[(rect.x + 1, mid_y)].style();
+        assert!(
+            under_video.add_modifier.contains(Modifier::DIM),
+            "Rec must be dimmed while video overlay is open: {under_video:?}"
+        );
+        app.close_video();
+        app.take_os_requests();
+
+        // L8: active recording ` ■ ` is reversed/bright + interactive while Running,
+        // then dimmed + inert (no hit) while Saving.
+        app.perform(Action::RecordVoice);
+        let rec_id = match app.take_os_requests().as_slice() {
+            [OsRequest::StartRecording { id, .. }] => *id,
+            other => panic!("expected StartRecording, got {other:?}"),
+        };
+        app.on_recording(RecordUpdate {
+            id: rec_id,
+            event: RecordEvent::Started,
+        });
+        let (buf, run_hit) = render(&mut app);
+        let run_rect = run_hit.expect("Running ■ must have a hit rect");
+        assert_eq!(run_rect.x, rect.x, "■ must not shift horizontally");
+        assert_eq!(run_rect.width, rect.width);
+        let run_mid_y = run_rect.y + run_rect.height / 2;
+        let running_stop = buf[(run_rect.x + 1, run_mid_y)].style();
+        assert!(
+            running_stop.add_modifier.contains(Modifier::REVERSED)
+                && !running_stop.add_modifier.contains(Modifier::DIM),
+            "Running ■ must be bright reversed: {running_stop:?}"
+        );
+        app.stop_browser_recording();
+        let (buf, save_hit) = render(&mut app);
+        assert_eq!(save_hit, None, "Saving ■ must be inert (no hit rect)");
+        let saving_stop = buf[(run_rect.x + 1, run_mid_y)].style();
+        assert!(
+            saving_stop.add_modifier.contains(Modifier::DIM),
+            "Saving ■ must be dimmed: {saving_stop:?}"
+        );
     }
 }

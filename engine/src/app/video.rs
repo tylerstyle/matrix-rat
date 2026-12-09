@@ -34,7 +34,7 @@ use crate::video::{self, Event, FetchError, Format, Formats, Overlay, Phase, Upd
 pub struct VideoState {
     /// What the browser's `<video>` element said it plays (`canPlayType` at page start);
     /// `None` on the terminal or in a browser whose page has no `<video>` element.
-    browser: Option<Formats>,
+    pub(super) browser: Option<Formats>,
     next_id: u64,
     current: Option<Video>,
 }
@@ -346,9 +346,13 @@ impl App {
             self.gallery_behind = None;
         }
         // Mutually exclusive with audio playback and voice recording so only one medium
-        // plays/records and holds Media Session metadata at a time.
+        // plays/records and holds Media Session metadata at a time. Drain their Stop
+        // controls before pushing `UnlockVideo` so old audio/mic stops strictly precede
+        // the video unlock and cannot clobber video Media Session metadata.
         self.stop_audio();
         self.stop_recording();
+        self.drain_audio_controls();
+        self.drain_record_controls();
 
         let prev = self.video.current.take();
         self.video.next_id += 1;
@@ -1357,7 +1361,11 @@ mod tests {
         app.change_setting(Setting::RecordVoice, 0);
         app.take_os_requests();
 
-        // 1. Opening a video while recording stops the recording cleanly (keeps draft).
+        // 1. Opening a video while recording stops the recording cleanly (keeps draft),
+        //    drains RecordControl::Stop strictly BEFORE UnlockVideo (M1), and does NOT
+        //    steal focus back to Composer when the saved recording finishes under video (M5).
+        app.set_focus(Pane::Timeline);
+        app.timeline.selected = Some(0);
         app.perform(Action::RecordVoice);
         let rec_id = match app.take_os_requests().as_slice() {
             [OsRequest::StartRecording { id, .. }] => *id,
@@ -1370,13 +1378,22 @@ mod tests {
         assert!(app.open_video(0));
         assert!(app.video_open());
         let reqs = app.take_os_requests();
-        assert!(reqs.contains(&OsRequest::RecordControl {
-            id: rec_id,
-            control: RecordControl::Stop,
-        }));
-        assert!(reqs.contains(&OsRequest::UnlockVideo));
+        let stop_rec_pos = reqs
+            .iter()
+            .position(|r| {
+                *r == OsRequest::RecordControl {
+                    id: rec_id,
+                    control: RecordControl::Stop,
+                }
+            })
+            .expect("RecordControl::Stop emitted");
+        let unlock_pos = reqs
+            .iter()
+            .position(|r| *r == OsRequest::UnlockVideo)
+            .expect("UnlockVideo emitted");
+        assert!(stop_rec_pos < unlock_pos, "M1 ordering: {reqs:?}");
 
-        // Deliver finished voice draft.
+        // Deliver finished voice draft while video overlay is still open (M5).
         let mut ogg = b"OggS".to_vec();
         ogg.resize(40, 0);
         app.on_recording(RecordUpdate {
@@ -1390,8 +1407,18 @@ mod tests {
             )),
         });
         assert_eq!(app.attachments().len(), 1);
+        assert_eq!(app.focus, Pane::Timeline);
+        assert_eq!(app.timeline.selected, Some(0));
 
-        // 2. Previewing the waiting voice draft closes the open video overlay.
+        // L3: pre-frame stale clicks on mic / waiting voice play are ignored while video is open.
+        app.press_mic();
+        assert!(app.video_open() && app.recording().is_none());
+        app.play_voice_note_at(0);
+        assert!(app.video_open() && app.playback_bar().is_none());
+        assert!(app.take_os_requests().is_empty());
+
+        // 2. Previewing the waiting voice draft closes the open video overlay (dropping it
+        //    without popping Gallery back up).
         app.perform(Action::PlayVoiceNote);
         assert!(!app.video_open());
         let reqs = app.take_os_requests();
@@ -1404,21 +1431,38 @@ mod tests {
             })
             .expect("expected PlayVoicePreview");
 
-        // 3. Opening a video while a voice draft preview plays stops the preview.
+        // 3. Opening a video while a voice draft preview plays stops the preview
+        //    strictly BEFORE UnlockVideo (M1).
         assert!(app.open_video(0));
         assert!(app.video_open());
         let reqs = app.take_os_requests();
-        assert!(reqs.contains(&OsRequest::AudioControl {
-            id: preview_id,
-            control: AudioControl::Stop,
-        }));
-        assert!(reqs.contains(&OsRequest::UnlockVideo));
+        let stop_audio_pos = reqs
+            .iter()
+            .position(|r| {
+                *r == OsRequest::AudioControl {
+                    id: preview_id,
+                    control: AudioControl::Stop,
+                }
+            })
+            .expect("AudioControl::Stop emitted");
+        let unlock_pos2 = reqs
+            .iter()
+            .position(|r| *r == OsRequest::UnlockVideo)
+            .expect("UnlockVideo emitted");
+        assert!(stop_audio_pos < unlock_pos2, "M1 ordering: {reqs:?}");
 
-        // 4. Starting a voice recording while a video overlay is open closes the video.
+        // 4. H2: direct Action::RecordVoice while a video overlay is open (e.g. phone key
+        //    bar Rec tap) does NOT kill the video or start recording behind it; closing
+        //    the video first (or via Command Palette) lets recording start cleanly.
         app.perform(Action::RecordVoice);
-        assert!(!app.video_open());
+        assert!(app.video_open());
+        assert!(app.recording().is_none());
+        assert!(app.take_os_requests().is_empty());
+        app.close_video();
+        app.take_os_requests();
+
+        app.perform(Action::RecordVoice);
         let reqs = app.take_os_requests();
-        assert!(reqs.contains(&OsRequest::ReleaseVideo));
         let rec_id2 = reqs
             .iter()
             .find_map(|r| match r {
@@ -1432,17 +1476,86 @@ mod tests {
         });
 
         // 5. Playing a video from the gallery (`open_gallery_video` -> `start_video`)
-        //    also stops any running voice recording cleanly.
+        //    stops any running voice recording strictly BEFORE UnlockVideo (M1).
         let gallery_file = video_msg("v2", "gal.mp4", Some(2048), Some("video/mp4"))
             .file
             .unwrap();
         assert!(app.open_gallery_video("!beta".to_owned(), "$v2".to_owned(), gallery_file, true));
         assert!(app.video_open());
         let reqs = app.take_os_requests();
-        assert!(reqs.contains(&OsRequest::RecordControl {
+        let stop_rec2_pos = reqs
+            .iter()
+            .position(|r| {
+                *r == OsRequest::RecordControl {
+                    id: rec_id2,
+                    control: RecordControl::Stop,
+                }
+            })
+            .expect("RecordControl::Stop emitted");
+        let unlock_gal_pos = reqs
+            .iter()
+            .position(|r| *r == OsRequest::UnlockVideo)
+            .expect("UnlockVideo emitted");
+        assert!(stop_rec2_pos < unlock_gal_pos, "M1 ordering: {reqs:?}");
+
+        // Finish the stopped recording so `audio.take` clears before starting draft playback.
+        app.on_recording(RecordUpdate {
             id: rec_id2,
-            control: RecordControl::Stop,
-        }));
-        assert!(reqs.contains(&OsRequest::UnlockVideo));
+            event: RecordEvent::Cancelled,
+        });
+
+        // H2: starting audio playback while a Gallery video is open drops the video and
+        // clears `gallery_behind` without bouncing back into Gallery.
+        app.gallery_behind = Some(Box::new(crate::gallery::GalleryPopup::new(
+            "!beta".to_owned(),
+            "Beta".to_owned(),
+            Vec::new(),
+            crate::gallery::Walk::Start,
+        )));
+        app.perform(Action::PlayVoiceNote);
+        assert!(!app.video_open());
+        assert!(app.gallery_behind.is_none());
+        assert!(app.modal.is_none() && !app.images.viewer_open());
+        assert!(app.take_os_requests().contains(&OsRequest::ReleaseVideo));
+    }
+
+    /// M9: `App::binds` in video mode follows a rebound `Action::Save` key (true for the
+    /// new key, false for the old default `s`, and false for native `<video>` controls).
+    #[test]
+    fn video_binds_follows_rebound_save_key() {
+        let (mut app, _cmds) = browser_app(
+            vec![video_msg("v1", "clip.mp4", Some(4096), Some("video/mp4"))],
+            false,
+        );
+        assert!(app.open_video(0));
+        let id = app.video.current.as_ref().unwrap().id;
+        app.on_video_fetched(id, Ok(b"\0\0\0\x18ftypisom\0\0\x02\0".to_vec()));
+        app.on_video(Update {
+            id,
+            event: Event::Ready,
+        });
+        app.take_os_requests();
+
+        let key = |c| KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
+        assert!(app.binds(key('s')));
+        assert!(!app.binds(key('d')));
+        assert!(!app.binds(key(' ')));
+
+        app.keymap.apply_rebind(
+            Context::Timeline,
+            Action::Save,
+            KeyCode::Char('d'),
+            KeyModifiers::NONE,
+        );
+        assert!(app.binds(key('d')));
+        assert!(!app.binds(key('s')));
+        assert!(!app.binds(key(' ')));
+
+        app.on_event(InputEvent::Key(key('d')));
+        assert!(
+            app.take_os_requests()
+                .iter()
+                .any(|req| matches!(req, OsRequest::DownloadVideo { .. }))
+        );
     }
 }

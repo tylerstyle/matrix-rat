@@ -2750,6 +2750,9 @@ impl App {
             if self.timeline.detached {
                 self.return_to_live();
             }
+            if let Some(open_id) = self.open_room_at_main_bottom().map(str::to_owned) {
+                self.clear_room_notice_cooldown(&open_id);
+            }
             return;
         }
         // The room list shows where we went, also when a space hid that room.
@@ -4735,7 +4738,13 @@ impl App {
                 }
             }
             Action::RecordVoice => {
-                if self.modal.is_none() {
+                if self.audio.take.is_some() {
+                    self.stop_recording();
+                } else if self.modal.is_none()
+                    && !self.help_open
+                    && !self.images.viewer_open()
+                    && !self.video_open()
+                {
                     self.record_voice();
                 }
             }
@@ -11103,6 +11112,24 @@ mod tests {
         fresh.on_event(InputEvent::FocusLost);
         fresh.on_matrix(make_notice("!a", "after seeing room"));
         assert_eq!(fresh.take_notices().0.len(), 1);
+
+        // 3b. L5: clicking a notification for the already-open room while window_focused
+        // is true dismisses the covering overlay AND clears `!a`'s cooldown.
+        fresh.on_event(InputEvent::FocusGained);
+        fresh.help_open = true;
+        fresh.on_matrix(make_notice("!a", "covered notice"));
+        assert_eq!(fresh.take_notices().0.len(), 1);
+        fresh.on_matrix(MatrixEvent::NoticeClicked {
+            room_id: "!a".to_owned(),
+            event: None,
+        });
+        assert!(!fresh.help_open);
+        // Re-cover immediately: because clicking the notice cleared `!a`'s cooldown, the
+        // next notice for `!a` is NOT suppressed.
+        fresh.help_open = true;
+        fresh.on_matrix(make_notice("!a", "after notice click"));
+        assert_eq!(fresh.take_notices().0.len(), 1);
+        fresh.help_open = false;
 
         // 4. Opening a room NEVER weakens the global `NOTICE_MOST`/`NOTICE_WINDOW` cap.
         app.shown_notices.clear();

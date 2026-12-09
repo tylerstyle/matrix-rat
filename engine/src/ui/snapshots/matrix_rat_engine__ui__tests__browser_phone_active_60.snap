@@ -21,7 +21,7 @@ expression: view
 "                                                            "
 "                                                            "
 "╭ 3 Message ────────────────────────────────────────╮       "
-"│ ● 0:07 ▁ · Alt-M stops · Esc discards             │       "
+"│ ● 0:07 ▁ · ■ stops · Esc discards                 │       "
 "│ Type a message…                             📎 🙂 │   ➤   " Hidden by multi-width symbols: [(47, " "), (50, " ")]
 "╰───────────────────────────────────────────────────╯       "
 "                 ● 0:07  ▶ 0:12  ⬆ 40%  @2                  "

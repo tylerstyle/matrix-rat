@@ -419,7 +419,7 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
     on_active(&document, "gestureend", {
         let (shell, pinch) = (shell.clone(), pinch.clone());
         move |event| {
-            if !shell.stopped() && !dom::is_page_zoomed() {
+            if !shell.stopped() && !dom::is_page_zoomed() && !shell.video_interactive() {
                 event.prevent_default();
             }
             pinch.borrow_mut().end_scale();
@@ -450,7 +450,7 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
             if count >= 2 {
                 shell.cancel_glide();
                 touch.borrow_mut().clear();
-                if !dom::is_page_zoomed() && touch_ev.cancelable() {
+                if !dom::is_page_zoomed() && !shell.video_interactive() && touch_ev.cancelable() {
                     touch_ev.prevent_default();
                 }
             }
@@ -459,7 +459,7 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
     on_active(&document, "touchmove", {
         let shell = shell.clone();
         move |event| {
-            if shell.stopped() || dom::is_page_zoomed() {
+            if shell.stopped() || dom::is_page_zoomed() || shell.video_interactive() {
                 return;
             }
             let Some(touch_ev) = event.dyn_ref::<TouchEvent>() else {
@@ -703,7 +703,10 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
     // The window's focus, for the engine's notices and read receipts.
     on(&window, "focus", {
         let shell = shell.clone();
-        move |_| shell.run(Work::Input(InputEvent::FocusGained))
+        move |_| {
+            shell.run(Work::Input(InputEvent::FocusGained));
+            shell.close_open_room_notifications();
+        }
     })?;
     on(&window, "blur", {
         let (shell, held, bar_hold, touch, pinch) = (
@@ -765,7 +768,7 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
                 // The page goes (or into the back-forward cache): its sound stops and
                 // its `Blob`s go. A locked screen is no `pagehide`: there it plays on.
                 shell.stop_audio(true);
-                shell.close_video(true);
+                shell.close_video_and_notify(true);
                 shell.cancel_recording_and_notify();
                 shell.run(Work::FlushDraft);
                 shell.field().wipe_secret();
@@ -982,10 +985,23 @@ fn keydown(shell: &Rc<Shell>, event: &KeyboardEvent) {
             ReloadButtonKey::Pass => {}
         }
     }
+    let down = KeyDown {
+        key: &key,
+        code: &code,
+        ctrl: event.ctrl_key(),
+        alt: event.alt_key(),
+        shift: event.shift_key(),
+        meta: event.meta_key(),
+        alt_graph: event.get_modifier_state("AltGraph"),
+        composing: event.is_composing(),
+        key_code: event.key_code(),
+        repeat: event.repeat(),
+    };
     // While the video overlay is topmost, let the browser exit element fullscreen on Esc
-    // first, trap Tab inside the overlay's visible controls, let native `<video controls>`
-    // / overlay buttons keep Space, Enter, Arrow, etc., swallow scrolling keys on the bare
-    // overlay container, and route Esc, q, s, F1, ?, and chords to the engine.
+    // first, trap Tab inside the overlay's visible controls, route keys bound by the
+    // engine in video mode (Esc, q, F1, plus Save/Help/Palette under custom bindings),
+    // let native `<video controls>` / overlay buttons keep Space, Enter, Arrow, etc., and
+    // swallow scrolling keys on the bare overlay container.
     if shell.video_interactive() {
         let on_control = target.as_ref().is_some_and(|t| {
             shell
@@ -1004,7 +1020,8 @@ fn keydown(shell: &Rc<Shell>, event: &KeyboardEvent) {
         {
             video.note_tab_direction(event.shift_key());
         }
-        match crate::video::route_key(&key, ctrl, alt, meta, on_control, fullscreen) {
+        let engine_bound = shell.peek_keydown(down).is_some_and(|k| shell.binds(k));
+        match crate::video::route_key(&key, ctrl, alt, meta, on_control, fullscreen, engine_bound) {
             crate::video::KeyRoute::Native | crate::video::KeyRoute::ExitFullscreen => return,
             crate::video::KeyRoute::Swallow => {
                 event.prevent_default();
@@ -1013,18 +1030,6 @@ fn keydown(shell: &Rc<Shell>, event: &KeyboardEvent) {
             crate::video::KeyRoute::Engine => {}
         }
     }
-    let down = KeyDown {
-        key: &key,
-        code: &code,
-        ctrl: event.ctrl_key(),
-        alt: event.alt_key(),
-        shift: event.shift_key(),
-        meta: event.meta_key(),
-        alt_graph: event.get_modifier_state("AltGraph"),
-        composing: event.is_composing(),
-        key_code: event.key_code(),
-        repeat: event.repeat(),
-    };
     // Step 15: keys in the native text field edit natively unless they mean more than
     // editing (Enter, Esc, Tab, Up/Down, PageUp/PageDown, F-keys, app Ctrl/Alt chords,
     // or any key with step 14's key-bar latch active).

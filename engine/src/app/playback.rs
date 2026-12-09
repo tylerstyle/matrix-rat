@@ -593,7 +593,8 @@ impl App {
             }
         };
         // One playable medium at a time.
-        self.close_video();
+        self.drop_video();
+        self.gallery_behind = None;
         self.stop_audio();
         self.audio.next_id += 1;
         let id = self.audio.next_id;
@@ -665,7 +666,8 @@ impl App {
     /// Click on `▶` / `■` on waiting attachment `index`: plays that waiting voice
     /// message, or stops it if it is what plays.
     pub(super) fn play_voice_note_at(&mut self, index: usize) {
-        if self.modal.is_some() || self.help_open || self.images.viewer_open() {
+        if self.modal.is_some() || self.help_open || self.images.viewer_open() || self.video_open()
+        {
             return;
         }
         if !crate::action::Action::PlayVoiceNote
@@ -714,7 +716,8 @@ impl App {
                     return;
                 }
                 // One playable medium at a time.
-                self.close_video();
+                self.drop_video();
+                self.gallery_behind = None;
                 self.stop_audio();
                 self.drain_audio_controls();
                 self.audio.next_id += 1;
@@ -760,7 +763,8 @@ impl App {
                     }
                 };
                 // One playable medium at a time.
-                self.close_video();
+                self.drop_video();
+                self.gallery_behind = None;
                 self.stop_audio();
                 self.audio.next_id += 1;
                 let id = self.audio.next_id;

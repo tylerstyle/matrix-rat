@@ -3,14 +3,14 @@ source: engine/src/app/doctor.rs
 expression: shown
 ---
 " ☰ Rooms B ² D ⁵ O ¹²                   " Hidden by multi-width symbols: [(2, " ")]
-"╭╭ What the app found · 1–18 of 36 ────╮╮"
-"││ Browser                             ││"
-"││   matrix-rat      1.2.3             ││"
-"││   Grid size       120 x 40          ││"
-"││   Colours         16 million        ││"
-"││   Notifications   browser (while    ││"
-"││                   the app is open)  ││"
-"││   Pictures        coloured blocks   ││"
+"╭╭ What the app found · 11–28 of 46 ───╮╮"
+"││                   videos in the     ││"
+"││                   page; Download    ││"
+"││                   still works       ││"
+"││ ~ Voice recording not available     ││"
+"││                   requires          ││"
+"││                   MediaRecorder     ││"
+"││                   with WebM/Opus    ││"
 "││   Storage         the browser's     ││"
 "││                   storage           ││"
 "││ ~ Key export and… not available     ││"
