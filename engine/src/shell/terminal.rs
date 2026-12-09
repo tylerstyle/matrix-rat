@@ -603,7 +603,12 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
                 // The terminal frees its copies of the pictures now, in case we are
                 // never resumed; they are sent again when drawn.
                 flush_images(&mut app, true);
-                suspend(&mut terminal)?;
+                // A video being converted is not given up: its ffmpeg (a process group
+                // of its own, too) stops with us and goes on when we are back.
+                crate::transcode::hold(true);
+                let suspended = suspend(&mut terminal);
+                crate::transcode::hold(false);
+                suspended?;
                 // The shell's title was put back meanwhile.
                 app.window_title_lost();
                 app.mark_dirty();
