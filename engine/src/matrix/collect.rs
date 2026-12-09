@@ -6253,6 +6253,11 @@ mod tests {
     /// Server-backed M2 test: an encrypted message whose Megolm key exists ONLY in the
     /// server-side key backup (Device A logs out after backing up; fresh Device B recovers
     /// the backup without opening a live timeline) is decrypted on the archive's UTD retry.
+    ///
+    /// Device B's sync sees no timeline: a message it saw there undecryptable would make
+    /// the SDK fetch its key from the backup by itself (`AfterDecryptionFailure`), racing
+    /// the recovery, and the archive could then find it decrypted already and prove
+    /// nothing of its own retry (it did so once, on Continuwuity).
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "needs a local homeserver"]
     async fn archive_decrypts_utd_from_key_backup() {
@@ -6354,7 +6359,31 @@ mod tests {
             .send()
             .await
             .expect("login B");
-        dev_b.sync_once(SyncSettings::default()).await.unwrap();
+        let mut no_timeline = matrix_sdk::ruma::api::client::filter::FilterDefinition::default();
+        no_timeline.room.timeline.limit = Some(matrix_sdk::ruma::UInt::MIN);
+        let synced = dev_b
+            .sync_once(SyncSettings::default().filter(
+                matrix_sdk::ruma::api::client::sync::sync_events::v3::Filter::FilterDefinition(
+                    no_timeline,
+                ),
+            ))
+            .await
+            .unwrap();
+        let seen_encrypted = synced.rooms.joined.get(&room_id).is_some_and(|joined| {
+            joined.timeline.events.iter().any(|event| {
+                event
+                    .raw()
+                    .get_field::<String>("type")
+                    .ok()
+                    .flatten()
+                    .as_deref()
+                    == Some("m.room.encrypted")
+            })
+        });
+        assert!(
+            !seen_encrypted,
+            "Device B's sync must not show the message (its key would be fetched by the SDK)"
+        );
         dev_b
             .encryption()
             .recovery()
@@ -6390,6 +6419,12 @@ mod tests {
         assert!(
             !md.contains("*(could not be decrypted)*"),
             "archive must not leave backup-backed message as UTD:\n{md}"
+        );
+        // Its paging found the message undecryptable, and its retry decrypted it.
+        assert!(
+            archive::last_utd_after_paging() >= 1,
+            "the archive's paging must find the message undecryptable (else its key came by \
+             another path, and this proves nothing of the retry)"
         );
         assert!(
             archive::last_utd_retry_attempts() >= 1,
