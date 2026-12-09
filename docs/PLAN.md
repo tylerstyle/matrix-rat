@@ -10,9 +10,9 @@ what comes next. It is kept current. Two things that used to live here have thei
 - the log of every review: [`docs/REVIEW-LOG.md`](REVIEW-LOG.md), with the reviews in
   [`docs/reviews/`](reviews/).
 
-Last brought up to date: 2026-12-08, with 1.4.3 released (three fixes from use, built on 1.4.2) and
-1.5 planned; releases up to 1.4.3. The
-plans of 0.8 and 0.9 moved to [`docs/history/`](history/) on 2026-11-20, the road to 1.0 on
+Last brought up to date: 2026-12-09, with 1.5.0 prepared (videos in the browser, voice messages
+recorded in the browser, iPhone videos for bridged rooms, Media and files); releases up to 1.4.3. The plans of 0.8 and
+0.9 moved to [`docs/history/`](history/) on 2026-11-20, the road to 1.0 on
 2026-11-21, the plan of 1.1.0 on 2026-11-28, the plan of 1.2.0 on 2026-11-30, the plan of
 1.3.0 on 2026-12-02, the plan of 1.4.0 on 2026-12-04.
 
@@ -57,6 +57,7 @@ Not goals: calls, widgets, creating or deactivating accounts, a Windows build.
 | 1.4.1 | 2026-12-03 | The browser's sync no longer starts over in a hot loop when it keeps failing (an iPhone after a fresh login: one aborted IndexedDB write left matrix-sdk 0.20's event cache ahead of its store, every later sync failed against it, and the SDK's offline mode started the sync again about once a second while the status blinked "offline"): matrix-rat starts it again itself after pauses that grow (1 s to 30 s), says offline only after 3 s and synced only once the sync has held 3 s, starts the event cache anew at the second failure of its own in a row, offers Reload in the browser from the third, and Settings > Connection names the last problem's kind. |
 | 1.4.2 | 2026-12-04 | An Enter key (`↵`) on the phone's key bar between `Alt` and `←` (the user's idea): with the on-screen keyboard closed the arrows pick and `↵` acts (a Settings row changes, a room opens, a menu item runs); in the message box it does what the phone keyboard's Enter does (Settings > Enter on phones: a line break, or send), and `Alt` then `↵` is always a line break. The bar's shrink cascade became a table of steps (`Ctrl` to `Ctl` and `☰` to `≡` before the keys get narrower). And nothing more is asked of a room that is no longer joined: no read receipts, no older messages, no member list (the server refused them after a leave, also one from another device; on Tuwunel this failed the headless check). A room new to the session no longer shows as "Empty Room": the app no longer asks the SDK to work out a room's name while a sync answer is being stored (that early answer could overwrite the right name until the room's next update; on Tuwunel it failed the headless check now and then since 1.4.1); `Room::display_name` is banned in `clippy.toml`. |
 | 1.4.3 | 2026-12-08 | Three fixes from use, built on 1.4.2 (the 1.5 work stays on main): room pictures in the browser no longer swap places after scrolling (seen on the iPad; each picture is scaled by the app and put on its own canvas, nothing shared); "Join a room" and "Browse public rooms" are one entry (the user's decision): an address or a link goes to its room's preview or the person's profile, words search this server's public rooms and matrix.org's when it has none for them; a bridged room says "via Signal" in its header (read from `m.bridge`), the label "sent on the sender's behalf" is gone from its bridge's messages, and a real mismatch keeps a short ⚠ in the warning colour. |
+| 1.5.0 | 2026-12-09 | Videos play in the browser, in its own player, and the browser records voice messages once **Settings → Record voice messages** is on; an iPhone's `.mov` goes out as an MP4 so bridges take it, and the terminal app converts an HEVC video to H.264 with ffmpeg; **Media and files** lists a room's pictures, videos and files in both apps; sending a video from an iPhone no longer runs the page out of memory, and the browser sends at most 64 MB a file from a phone or tablet (100 MB from a computer); room pictures stay while the message menu is open, a person's shared rooms fill in on a fresh login, and a message already read no longer notifies a second time. |
 
 Each release is a tag, a release with notes, the Nix package in the NUR with a binary cache,
 and (from 0.7.0) archives for x86-64 and ARM64 Linux; from 1.2.0 also the browser app, on
@@ -67,7 +68,7 @@ package `matrix-rat-web`, pinned by hash. GitHub mirrors branches and tags only.
 
 ## 3. How it is built
 
-About 279,000 lines of Rust with its tests, in a Cargo workspace since 1.2.0: the package
+About 315,000 lines of Rust with its tests, in a Cargo workspace since 1.2.0: the package
 `matrix-rat` at the root is the terminal app (`src/main.rs`, the command line),
 `matrix-rat-engine` in `engine/` the library with everything else, which also builds for the
 browser, and `matrix-rat-web` in `web/` the browser's page around it. Before, one package: a binary crate up to 1.0.3, in 1.1 a library and the binary (945
@@ -78,10 +79,12 @@ build's tools; 2193 and 75 at 1.3.0, with 41 tests of the browser build's tools,
 and 6 doc-tests in vendored `ratzilla` and 277 headless browser checks; 2235 and 84 at 1.4.0,
 with 36 tests of the browser build's tools and 23 of the release workflow, and 290 headless
 browser checks; 2253 and 84 at 1.4.1; 2265 and 84 at 1.4.2, with 37 tests of the browser build's
-tools and 294 headless browser checks; 2286 and 85 at 1.4.3; besides 13 measurements that are run by hand).
+tools and 294 headless browser checks; 2286 and 85 at 1.4.3; 2503 and 86 at 1.5.0, with 37 tests of the browser build's tools, 27 of the
+release workflow and 346 headless browser checks; besides 13 measurements that are run by hand).
 
 **Stack.** `matrix-sdk`, `matrix-sdk-ui` and `matrix-sdk-base` 0.20.0 (0.19.1 up to 1.0.3),
-pinned exactly (every minor release breaks APIs); `ratatui` 0.30 on `crossterm` 0.29; `tokio`;
+and in the browser since 1.5.0 `matrix-sdk-indexeddb` 0.20.0 too, all pinned exactly (every
+minor release breaks APIs); `ratatui` 0.30 on `crossterm` 0.29; `tokio`;
 `ratatui-image`, `image` and `imagesize` 0.15.0 for pictures; `comrak` for Markdown; `syntect` (pure-Rust matcher)
 for code colours; `nucleo-matcher` for fuzzy search; `toml` and `toml_edit` for the config
 (comments survive a write-back); `zbus` and `notify-rust` for the desktop; `notify` for watching
@@ -201,6 +204,8 @@ Rust 1.99 or newer.
 | 2026-12-08 | "Join a room" and "Browse public rooms" become one entry (the user, terminal): an address (a room's or a person's) goes there; words search this server's public rooms, and matrix.org's when it has none for them. In 1.4.3. |
 | 2026-12-08 | The three fixes ship as 1.4.3, built on 1.4.2 (not with main's 1.5 work), straight to a release once they are in; the iPad is checked in the release, anything after goes into the next round. "via Signal" only in the room header, no mark in the room list. Answers for 1.5: see §6.1. |
 | 2026-12-08 | Answers of the evening (the user, terminal): photos and videos go as attached, location included (no stripping; the HEVC conversion keeps the phone's metadata too). Videos in the browser: 100 MB on phones, 250 MB on desktop; browser downloads rise to 250 MB on desktop to match (phones 100 MB), so a video's card never offers a download that cannot work. The gallery is called "Media and files" (room info, the room's menu, the palette). The build machine's own SSD takes all builds, phone tests and the CI runner's storage. |
+| 2026-12-09 | Sending a file from the browser on a touch screen (phones, tablets) is limited to 64 MB in 1.5; computers stay at 100 MB. Why: a 50 MB video made iOS reload the page (the encrypted IndexedDB media store encoded a pending upload at ~21x its size); after the fix a send still takes ~5x in the page, and a 100 MB one peaks near what crashed. A streaming upload in 1.6 (the file stays in the browser, encrypted in slices) lifts it. |
+| 2026-12-09 | Voice messages are recorded without the processing meant for calls (echo cancellation, noise suppression, automatic gain) and sent as Opus at 64 kbit/s, in both apps (browser from 32, terminal from 24), in 1.5.0 (the user, terminal, after the iPhone pass: "It sounds very tinny"; chose 64 over the recommended 48). Why: on an iPhone echo cancellation switches the microphone to the narrow voice-call mode; nothing plays while recording, so there is no echo to cancel. Ten minutes come to about 4.8 MB, well under the 16 MiB cap; background noise is no longer filtered. |
 
 ## 6. What comes next
 
@@ -212,7 +217,7 @@ it would ship: the user, 2026-11-20); the plans of 1.1.0, 1.2.0, 1.3.0 and 1.4.0
 [`history/1.1-plan.md`](history/1.1-plan.md), [`history/1.2-plan.md`](history/1.2-plan.md),
 [`history/1.3-plan.md`](history/1.3-plan.md) and [`history/1.4-plan.md`](history/1.4-plan.md).
 
-### 6.1 1.5 (planned)
+### 6.1 1.5 (release prepared: checks, the iPhone pass and agy's release check done)
 
 Decided by the user on 2026-12-04 in the matrix-rat room, after 1.4.2. The plan of 1.4.0 is kept
 in [`history/1.4-plan.md`](history/1.4-plan.md).
@@ -310,12 +315,18 @@ in [`history/1.4-plan.md`](history/1.4-plan.md).
   rewrites to Ogg/Opus without re-encoding, the voice format every Matrix client plays (Element
   X on iOS refuses others). With the setting off there is no record key and the page never asks
   for the microphone; with it on, an iPhone's home-screen app asks again after each launch, at
-  the first recording (WebKit bug 215884).
+  the first recording (WebKit bug 215884). The browser keeps recording while another window has
+  focus and stops when the page is hidden (a tab switch, a locked phone, a covered window in
+  Chrome on Windows and macOS).
 - **Playing videos in the browser:** one `<video>` over the chat, unlocked in the tap as voice
   is; a size cap on phones first (an encrypted video is decrypted whole in memory); a clear
   message and "Download original" for a codec the browser cannot play.
 - **Not in 1.5:** notifications while the web app is closed (push) and calls move to 1.6 (the
   user, 2026-12-04). The matrix-sdk upgrade comes as a point release of its own once 0.21 is out.
+- **For 1.6, from the 1.5 release check:** a streaming upload in the browser (encrypt a picked file in
+  slices and upload it from the browser's own `File`, never whole in the page) to lift the 64 MB limit
+  on touch screens; converting HEVC to H.264 in the browser too (WebCodecs), since Safari hands the page
+  an iPhone's original HEVC video.
 
 Calls, for 1.6 (researched 2026-12-04): Tuwunel 2.1 issues LiveKit tokens itself (MSC4195) but
 still needs a LiveKit server and TURN, which the user's server leaves out on purpose today

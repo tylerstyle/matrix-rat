@@ -220,7 +220,7 @@ impl Encoder {
                 "--raw-chan",
                 "1",
                 "--bitrate",
-                "24",
+                "64",
                 "-",
                 "-",
             ],
@@ -250,7 +250,7 @@ impl Encoder {
                 "-application",
                 "voip",
                 "-b:a",
-                "24k",
+                "64k",
                 "-f",
                 "ogg",
                 "pipe:1",
@@ -512,9 +512,9 @@ mod tests {
                 line.contains("--raw-bits 16") || line.contains("-f s16le"),
                 "{line}"
             );
-            // Speech at 24 kbit/s, read from the input and written to the output.
+            // Speech at 64 kbit/s, read from the input and written to the output.
             assert!(
-                line.contains("--bitrate 24") || line.contains("-b:a 24k"),
+                line.contains("--bitrate 64") || line.contains("-b:a 64k"),
                 "{line}"
             );
             assert!(
@@ -566,13 +566,13 @@ mod tests {
         assert!(args(Capture::Own).is_empty());
         assert_eq!(
             Encoder::Opusenc.args().join(" "),
-            "--quiet --raw --raw-bits 16 --raw-rate 48000 --raw-chan 1 --bitrate 24 - -"
+            "--quiet --raw --raw-bits 16 --raw-rate 48000 --raw-chan 1 --bitrate 64 - -"
         );
         assert_eq!(
             Encoder::Ffmpeg.args().join(" "),
             "-hide_banner -loglevel error -nostdin -f s16le -ar 48000 -ac 1 -i pipe:0 \
              -map_metadata -1 -fflags +bitexact -flags:a +bitexact -c:a libopus \
-             -application voip -b:a 24k -f ogg pipe:1"
+             -application voip -b:a 64k -f ogg pipe:1"
         );
     }
 

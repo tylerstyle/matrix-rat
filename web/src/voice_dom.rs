@@ -15,7 +15,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
 
-use js_sys::{Array, Reflect, Uint8Array};
+use js_sys::{Array, Object, Reflect, Uint8Array};
 use matrix_rat_engine::engine::{
     Instant, RecordControl, RecordEvent, RecordFailure, RecordLimitStatus, RecordLimits,
     RecordUpdate, sleep_until,
@@ -182,7 +182,7 @@ impl VoiceRecorder {
             });
         };
         let constraints = MediaStreamConstraints::new();
-        constraints.set_audio(&JsValue::TRUE);
+        constraints.set_audio(&raw_mic_audio_constraints());
         let promise = match devices.get_user_media_with_constraints(&constraints) {
             Ok(promise) => promise,
             Err(err) => {
@@ -688,6 +688,18 @@ fn finalize_take(shell: &Rc<Shell>, id: u64, mut take: ActiveTake, from_failsafe
         };
         shell.run(Work::Recording(RecordUpdate { id, event }));
     });
+}
+
+/// Builds a plain `MediaTrackConstraints` dictionary turning off call processing
+/// (`echoCancellation`, `noiseSuppression`, `autoGainControl`) as bare `false` booleans
+/// (never `{ exact: false }`), so unsupported toggles degrade cleanly instead of throwing
+/// `OverconstrainedError`.
+fn raw_mic_audio_constraints() -> JsValue {
+    let audio = Object::new();
+    for key in voice::RAW_MIC_FALSE_CONSTRAINTS {
+        let _ = Reflect::set(&audio, &JsValue::from_str(key), &JsValue::FALSE);
+    }
+    audio.into()
 }
 
 fn make_media_recorder(stream: &MediaStream) -> Option<MediaRecorder> {

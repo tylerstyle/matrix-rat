@@ -20,7 +20,7 @@ anything to focus it, or never leave the keyboard: you start in the composer, `E
 sends, `↑` walks into the messages. Encrypted chats, pictures in the terminal, threads,
 notifications and themes that follow your desktop are all there.
 
-> **Status: 1.4.** Used every day by its author, and checked against a real homeserver
+> **Status: 1.5.** Used every day by its author, and checked against a real homeserver
 > before each release. Some things are still done in another client (creating a key backup
 > or recovery, see below); please report what breaks.
 
@@ -100,7 +100,7 @@ Ubuntu 22.04, Debian 12, Fedora 36 and later): releases from 0.7.0 on carry a
 [releases page](https://git.tergelius.de/tylerstyle/matrix-rat/releases).
 
 ```sh
-f=matrix-rat-1.4.3-x86_64-unknown-linux-gnu   # the archive you downloaded, without .tar.gz
+f=matrix-rat-1.5.0-x86_64-unknown-linux-gnu   # the archive you downloaded, without .tar.gz
 sha256sum -c $f.tar.gz.sha256                 # the file is the one that was built
 tar -xzf $f.tar.gz
 install -Dm755 $f/matrix-rat ~/.local/bin/matrix-rat
@@ -187,38 +187,55 @@ no analytics, and nothing loaded from another origin.
 - **Pictures and downloads.** Inline pictures and the picture viewer render real images
   into `<canvas>` overlays (keeping half-blocks as fallback); tap `" Download original "`
   in the viewer or choose `"Download original"` in a message's menu to download and
-  decrypt the original file.
+  decrypt the original file: up to 250 MB on a computer and 100 MB on a touch screen (a
+  phone or tablet), as the whole file is held in the page's memory.
 - **Voice and audio messages play in the page.** Tap a voice or audio message's `▶` (or
   select it and press `x`): it plays with its waveform and clock as in the terminal app;
   `Space` pauses, `←` `→` go 5 seconds back or on, and `x` stops it. It goes on while the
   screen is locked, where the lock screen shows only "Voice message" (or "Audio") by
   "matrix-rat", never who sent it or the room. A kind of file the browser cannot play is
   not downloaded: a message says so (Safari before iOS 18.4 plays no Ogg/Opus, which is
-  what most Matrix voice messages are; there use `"Download original"`). Videos do not
-  play in the browser yet.
-- **The bottom bar.** On a monitor its left shows what is going on (mentions in other
-  rooms, a sound playing, uploads, reminders that are due, do not disturb, the connection
-  when it is not synced) and its right the keys `Ctrl-P`, `F1`, `F2` and `F3`. A click on
-  the mentions, an upload or a due reminder opens its room or the reminder; one on the
-  sound pauses it or goes on. On a phone it shows only what matters right now, centred
-  clear of the screen's corners, and the connection state is in Settings (`Connection`).
-  The rooms bar above the chat reads `‹ Rooms` in the browser.
+  what most Matrix voice messages are; there use `"Download original"`).
+- **Videos play in the page.** Tap a video (or select it and press `o`, or **Play video**
+  in its menu): it plays over the chat with the browser's own controls, and **Close**,
+  `Esc` or a tap beside it closes it. It pauses when the page is hidden. It is downloaded
+  and decrypted in the page, so the limits of `"Download original"` apply; a larger one,
+  or a kind the browser says it cannot play, is not downloaded, and the player says so
+  (a QuickTime `.mov` plays where the browser plays MP4).
+- **Recording voice messages** is off until you turn on **Settings → Record voice
+  messages** ("not available" where the browser cannot record); the microphone is asked
+  for at the first recording. Then `Alt-M`, the 🎤 in the message box or `Rec` on a phone's
+  key bar starts one, and a tap on its `■` (or `Alt-M`) ends it. As in the terminal app,
+  nothing is sent by itself: the recording waits in the message box to be listened to
+  (`Alt-L`), sent with `Enter` or thrown away. It stops by itself at 10 minutes (a notice
+  comes 30 seconds before) and when the page is hidden (another tab, a locked phone); what
+  was recorded until then waits.
+- **The bottom bar.** On a monitor its left shows what is going on (mentions in other rooms,
+  a sound playing, a recording, uploads, reminders that are due, do not disturb, the
+  connection when it is not synced) and its right the keys `Ctrl-P`, `F1`, `F2` and `F3`. A
+  click on the mentions, an upload or a due reminder opens its room or the reminder; one on
+  the sound pauses it or goes on; one on the recording (`● 0:12`) stops it, on a phone too.
+  On a phone it shows only what matters right now, centred clear of the screen's corners,
+  and the connection state is in Settings (`Connection`). The rooms bar above the chat reads
+  `‹ Rooms` in the browser.
 - **Updates, full viewport, and offline use.** While running, the top bar is hidden so the
   grid fills the whole viewport (the version is in Help `F1` and Doctor). When a new
   version is ready, the status line offers to reload (waiting until any outgoing sends
   finish). Offline, the app still opens and shows stored rooms; Matrix itself needs the
   network.
 - **Files and encryption.** Attach files through the picker, paste or drag-and-drop (up to
-  100 MB); `"Download original"` or archiving a room downloads it. A video you send gets
-  its size, its length and a poster frame, read in the page within 3 seconds (one the
-  browser cannot read goes out as before, without them). Room key export and
+  64 MB a file on a phone or tablet, 100 MB on a computer); archiving a room downloads its
+  archive (up to 100 MB too). A video you send gets its size, its length and a poster frame,
+  read in the page within 3 seconds (one the browser cannot read goes out as before,
+  without them). Room key export and
   import are not available in the browser: unlock history with your recovery key (key
   backup) or by verifying from another device.
 - **On phones.** You type with the phone's own keyboard (autocorrect, dictation, other
   languages) into the message box with mirrored native text selection and tap-to-caret
   placement; its Enter starts a new line, and the matching square `➤` Send block beside the
   box sends without closing the keyboard. Above the box, taller helper keys form the key
-  bar: `☰ · Esc Tab Ctrl Alt · ↵ ← ↑ ↓ → · Paste` (`☰` opens the command palette, from which
+  bar: `☰ · Esc Tab Ctrl Alt · ↵ ← ↑ ↓ → · Paste`, with `Rec` before `Paste` while
+  **Record voice messages** is on (`☰` opens the command palette, from which
   every action is reachable; `↵` is Enter, so what the arrows reach opens or toggles with
   the keyboard closed, and in the message box it starts a new line, as the keyboard's Enter
   does). `Ctrl` and `Alt` toggle for the next key on a short tap, lock across keys on a
@@ -236,10 +253,11 @@ no analytics, and nothing loaded from another origin.
   Installed apps also sync their unread count via the Badging API (and clear it on log
   out). There is no push yet: a closed tab gets none, and Android may pause a tab in the
   background.
-- **Terminal-only features** stay in the terminal app: voice recording, playing videos, local
-  transcripts, translations and summaries, writing in `$EDITOR`, searching across all rooms
-  (`Ctrl-G`), opening a picture or file in the system's viewer (`O`; the browser offers
-  `"Download original"`), theme files of your own, and the agent commands (`serve`, `mcp`).
+- **Terminal-only features** stay in the terminal app: converting HEVC videos (see Good to
+  know), local transcripts, translations and summaries, writing in `$EDITOR`, searching
+  across all rooms (`Ctrl-G`), opening a picture or file in the system's viewer (`O`; the
+  browser offers `"Download original"`), theme files of your own, and the agent commands
+  (`serve`, `mcp`).
 
 **The address rule (origin security).** A browser keeps a site's storage per origin, and
 the app shares its origin (`https://tergelius.de`) with the rest of that site. A script
@@ -290,7 +308,7 @@ You need an existing Matrix account; matrix-rat does not register new ones.
 | `Alt-S` | step through your spaces (header shows unread counts; or pick a space in `Ctrl-P`); right-click the header for the space's info and its rooms (see Spaces below) |
 | `Alt-O` · `Alt-D` | filter the room list to unread rooms · direct chats (`Esc` clears filters) |
 | `Alt-E` / `Alt-A` | emoji picker / attach a file |
-| `Alt-M` | record a voice message; `Alt-M` again ends it and the recording waits in the composer to be sent (`Esc` throws it away). Also the 🎤 in the composer: hold it to record, let go to stop, or click it once to start and once more to stop. Shown where the machine can record: see `audio_recorder` |
+| `Alt-M` | record a voice message; `Alt-M` again ends it and the recording waits in the composer to be sent (`Esc` throws it away). Also the 🎤 in the composer: hold it to record, let go to stop, or click it once to start and once more to stop. Shown where the machine can record: see `audio_recorder` (in the browser: once **Record voice messages** is on in the settings, and a tap starts and ends it) |
 | `Alt-L` | listen to the waiting voice message in the composer before sending, or stop it (also clicking `▶` / `■` on its chip) |
 | `Alt-I` | attach the picture in the clipboard (a screenshot, a picture copied in the browser); needs `wl-clipboard` on Wayland or `xclip` on X11 |
 | `Alt-V` | write the message in your editor (`$VISUAL`, else `$EDITOR`); what you save comes back into the composer, unsent |
@@ -315,7 +333,7 @@ while it looks further back and stops after a stretch, for `Enter` on its last r
 on. `Enter` opens an entry: a picture or a video's still picture in the viewer, where
 `←` `→` (or a click on its sides) step through the pictures and videos and `Enter` (or
 **Play**) plays a video: in the desktop's player, or in the browser in its own player,
-which `Esc` closes back to the gallery. A file opens, `s` saves it. Voice messages and
+which `Esc` closes back to the viewer. A file opens, `s` saves it. Voice messages and
 stickers are left out.
 
 Commands for rooms and people do what the menus and popups do, and ask the same questions
@@ -935,6 +953,28 @@ There is no command that lists or removes profiles; a profile is its two folders
   removed when the voice message is sent or taken off. The room gets an Ogg/Opus file
   with its length and waveform, shown as a voice message by other clients. What records
   is a program you have: see `audio_recorder` and `matrix-rat doctor`.
+- **Sending a video**: the mautrix bridges refuse a video sent as QuickTime (the Signal
+  bridge takes only MP4, Ogg and WebM), and an iPhone's `.mov` is QuickTime. So in both apps
+  a `.mov` (or `.qt`) whose contents an MP4 holds (H.264, HEVC, AV1 or MPEG-4 video; AAC,
+  AC-3, E-AC-3, Opus or FLAC sound, or none) goes as an MP4: only the type named at the
+  file's start is rewritten, nothing is re-encoded, and `IMG_0042.MOV` goes as
+  `IMG_0042.mp4`. ProRes, or a camera's PCM sound, stays QuickTime. An iPhone set to "High
+  Efficiency" films HEVC, which Signal Desktop does not play everywhere. A video attached in
+  the terminal app by its path (dropped, pasted, `/upload`) is looked at in the background,
+  and an HEVC one is converted to an H.264 MP4 without asking, by `ffmpeg` 4.4 or later with
+  the `libx264` encoder from `PATH`: one at a time, with `converting ▕████░░░░░░▏ 42%` on
+  its chip and `Enter` sending nothing in that chat meanwhile (`✕` stops it). It keeps what
+  the file says of itself, the place it was filmed included, and at most 60 frames a second
+  (a 4K video at 120 would otherwise be H.264 that many phones cannot decode; one at 30 or
+  60 is unchanged); an HDR video is tone-mapped where ffmpeg has the `zscale` and `tonemap`
+  filters (else its colours come out pale). The converted copy waits, owner-only, in the
+  profile's data folder (`videos`) until it is sent. Without such an ffmpeg, when converting
+  fails (as with an older ffmpeg) or gets no further for two minutes, or when the copy would
+  be larger than the server takes, the original goes as it is. `matrix-rat doctor` says what
+  it found ("Converting HEVC videos"). In the browser an HEVC video goes as it is (a `.mov`
+  as an MP4), as Safari on an iPhone hands the page the original: converting is the terminal
+  app's. A video sent from the terminal app carries its size and length, read from the file,
+  so other apps show it in the right shape.
 - **Custom emoji and stickers** come from image packs: your own, the open room's, and
   those of other rooms you switched on for everywhere (packs are made in another client,
   such as Cinny or FluffyChat). They are loaded the first time something needs them
@@ -978,21 +1018,21 @@ There is no command that lists or removes profiles; a profile is its two folders
   that reads the keyboard keep their own copies for a while, so do the Matrix
   libraries while a request is on its way, and the system may write memory to swap or
   into a crash dump.
-- **Something not working?** (no pictures, `Shift-Enter` sends, no notifications,
-  pasting a picture fails, a key does nothing): "What the app found here" in the command
-  palette (`Ctrl-P`, type `doctor`), or "What the app found" in the settings (`F2`), shows
-  what matrix-rat found: the terminal and its colours, keyboard and mouse, how pictures are
-  shown and why, the notification service, the clipboard tool, `xdg-open` and the editor,
-  what plays, records, transcribes, translates and summarises (or what is missing for any
-  of them), where the store's key is kept, store and cache sizes (`Stores`, `Cached media`,
-  browser `Site storage`), and key bindings or settings in the config that
-  were not understood or took a key away. Lines marked `!` need seeing to, `~` are limits worth
-  knowing. `c` (or "Copy as text") copies it for a bug report. Nothing private is in
+- **Something not working?** (no pictures, `Shift-Enter` sends, no notifications, pasting a
+  picture fails, a key does nothing): "What the app found here" in the command palette
+  (`Ctrl-P`, type `doctor`), or "What the app found" in the settings (`F2`), shows what
+  matrix-rat found: the terminal and its colours, keyboard and mouse, how pictures are shown
+  and why, the notification service, the clipboard tool, `xdg-open` and the editor, what
+  plays, records, converts videos, transcribes, translates and summarises (or what is
+  missing for any of them), where the store's key is kept, store and cache sizes (`Stores`,
+  `Cached media`, browser `Site storage`), and key bindings or settings in the config that
+  were not understood or took a key away. Lines marked `!` need seeing to, `~` are limits
+  worth knowing. `c` (or "Copy as text") copies it for a bug report. Nothing private is in
   it: no account, server, room, path or file name. The same report comes from
   `matrix-rat doctor` in a shell, which needs no login and also runs beside a running
-  matrix-rat: it only reads the config, and asks the terminal what the app asks it at
-  start (in a terminal only; piped elsewhere, those lines say "not asked"). The popup
-  does not open over another one, such as the login form: use the command there.
+  matrix-rat: it only reads the config, and asks the terminal what the app asks it at start
+  (in a terminal only; piped elsewhere, those lines say "not asked"). The popup does not
+  open over another one, such as the login form: use the command there.
 - **Logs** are in `~/.local/state/matrix-rat/<profile>/`. By default they hold only the
   app's own notes, without message text, passwords, keys, or room and user ids; the
   libraries' lines stay out. `MATRIX_RAT_LOG` sets what goes in (for example
