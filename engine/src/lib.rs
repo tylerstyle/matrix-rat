@@ -74,6 +74,7 @@ mod time;
 mod ui;
 mod upload;
 mod verify;
+mod video;
 
 // The terminal's and the OS's alone: `serve` and its clients, the desktop's portal and
 // window focus, the theme watch and the profile lock, the log file, the program's
@@ -123,6 +124,14 @@ pub mod engine {
     pub use crate::composer::floor_grapheme;
     pub use crate::config::Config;
     pub use crate::doctor::StorageEstimate;
+    // The browser's page plays videos in an overlay of its own: what it is asked
+    // (`OsRequest::UnlockVideo`, `OsRequest::PlayVideo`, `OsRequest::CloseVideo`,
+    // `OsRequest::ReleaseVideo`), what it can play, and what it answers (`App::on_video`).
+    pub use crate::video::{
+        DESKTOP_MAX_FILE as VIDEO_DESKTOP_MAX_FILE, Event as VideoEvent, Format as VideoFormat,
+        Formats as VideoFormats, Overlay as VideoOverlay, PHONE_MAX_FILE as VIDEO_PHONE_MAX_FILE,
+        Phase as VideoPhase, Update as VideoUpdate, max_file as video_max_file,
+    };
     // Files the shell was given (the browser's picker, a paste, a drop), for
     // `App::on_files`; the browser reads none larger than `LARGE_FILE`.
     pub use crate::files::{LARGE_FILE, Picked, Source, VideoMeta, VideoThumbnail};

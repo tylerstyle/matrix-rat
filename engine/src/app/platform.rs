@@ -86,6 +86,7 @@ fn voice_message(id: &str) -> Message {
                 waveform: Vec::new(),
                 mime: Some("audio/ogg".into()),
             })),
+            mime: None,
         }),
         ..Message::default()
     }
@@ -184,6 +185,7 @@ fn rich_app(platform: Platform) -> App {
     if platform.is_browser() {
         // As the web shell does at its start: its page plays every kind.
         app.set_audio_formats(audio::Formats::ALL);
+        app.set_video_formats(crate::video::Formats::ALL);
     }
     app
 }
@@ -975,7 +977,8 @@ fn browser_hides_note_and_voice_play_targets_and_shows_play_media_note() {
             .contains(&OsRequest::UnlockAudio { voice: true })
     );
     assert!(web.audio_caps().active);
-    // A video does not play there yet.
+    // Clicking a video in the browser opens the video overlay, stops active audio, and
+    // unlocks the `<video>` element inside the gesture.
     let mut video = picture_message("vid");
     let key = "mxc://example.org/vid-clip".to_owned();
     video.file = Some(Attachment {
@@ -985,13 +988,16 @@ fn browser_hides_note_and_voice_play_targets_and_shows_play_media_note() {
         kind: MediaKind::Video,
         size: Some(1024),
         audio: None,
+        mime: Some("video/mp4".into()),
     });
     web.rooms[0].messages.push(video);
+    web.take_os_requests();
     web.click_image(3);
-    assert_eq!(
-        web.toast.as_ref().map(|(t, _)| t.as_str()),
-        Some("Playing videos comes in a later version; use Download original")
-    );
+    assert!(web.toast.is_none(), "{:?}", web.toast);
+    assert!(web.video_open());
+    assert!(!web.audio_caps().active);
+    assert!(web.take_os_requests().contains(&OsRequest::UnlockVideo));
+    web.close_video();
 
     // --- NoteButton (transcribe / translate) drawn on Terminal, absent on Browser ---
     let has_note_button = |app: &App| -> bool {
@@ -1151,6 +1157,7 @@ fn browser_hides_login_quit_catchup_completion_viewer_external_and_status_play()
             size: Some(1024 * 1024),
             source: Box::new(source),
             audio: None,
+            mime: None,
         });
         msg
     };
@@ -1171,13 +1178,39 @@ fn browser_hides_login_quit_catchup_completion_viewer_external_and_status_play()
     assert!(term_last.contains("play"), "{term_last}");
     let web_last = status_bar_for_msg(Platform::Browser, voice_message("v2"));
     assert!(!web_last.contains("play"), "{web_last}");
-    // Video with a thumbnail: "play" on Terminal, neither "play" nor "view" on Browser.
-    let term_vid = status_bar_for_msg(Platform::Terminal, video_with_thumbnail("vid1"));
+    // Video with a thumbnail: "play" (never "view") on Terminal and from
+    // `timeline_open_hint` on Browser once the page registers its `<video>` element
+    // (`draw_browser` intentionally omits per-message hints on the browser bottom bar).
+    let vid_msg = video_with_thumbnail("vid1");
+    let term_vid = status_bar_for_msg(Platform::Terminal, vid_msg.clone());
     assert!(term_vid.contains("play"), "{term_vid}");
-    let web_vid = status_bar_for_msg(Platform::Browser, video_with_thumbnail("vid1"));
+    let web_no_vid = status_bar_for_msg(Platform::Browser, vid_msg);
     assert!(
-        !web_vid.contains("play") && !web_vid.contains("view"),
-        "video with thumbnail must show neither play nor view in Browser:\n{web_vid}"
+        !web_no_vid.contains("play") && !web_no_vid.contains("view"),
+        "browser bottom bar omits per-message hints:\n{web_no_vid}"
+    );
+    let mut web_vid_app = App::demo();
+    let mut vid_room = Room::new("!room:example.org", "general", RoomKind::Room);
+    vid_room.messages = vec![video_with_thumbnail("vid2")];
+    web_vid_app.rooms = vec![vid_room];
+    web_vid_app.active = 0;
+    web_vid_app.set_platform(Platform::Browser);
+    web_vid_app.set_focus(Pane::Timeline);
+    web_vid_app.timeline.selected = Some(0);
+    assert_eq!(
+        crate::ui::timeline_open_hint(&web_vid_app, &web_vid_app.rooms[0].messages[0], false),
+        None
+    );
+    web_vid_app.set_video_formats(crate::video::Formats::ALL);
+    assert_eq!(
+        crate::ui::timeline_open_hint(&web_vid_app, &web_vid_app.rooms[0].messages[0], false),
+        Some("play")
+    );
+    let (_, web_vid_screen) = render(&mut web_vid_app, 120, 30);
+    let web_vid = web_vid_screen.lines().last().unwrap_or("");
+    assert!(
+        !web_vid.contains("view"),
+        "video with thumbnail must never show view in Browser:\n{web_vid}"
     );
 }
 

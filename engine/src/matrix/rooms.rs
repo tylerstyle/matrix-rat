@@ -1731,9 +1731,20 @@ impl Timelines {
                 full,
                 max_pixels,
             } => self.media.fetch(key, *media, size, full, max_pixels),
-            MatrixCmd::SaveFile { file, to, open } => self.media.save(file, to, open),
+            MatrixCmd::SaveFile {
+                file,
+                to,
+                open,
+                max_bytes,
+            } => self.media.save(file, to, open, max_bytes),
             MatrixCmd::FetchAudio { id, file, dir } => self.media.fetch_audio(id, file, dir),
             MatrixCmd::CancelAudio => self.media.cancel_audio(),
+            MatrixCmd::FetchVideo {
+                id,
+                file,
+                max_bytes,
+            } => self.media.fetch_video(id, file, max_bytes),
+            MatrixCmd::CancelVideo => self.media.cancel_video(),
             MatrixCmd::FetchSpeech { id, file, dir } => self.media.fetch_speech(id, file, dir),
             MatrixCmd::CancelSpeech { id } => self.media.cancel_speech(id),
             MatrixCmd::OpenThread {

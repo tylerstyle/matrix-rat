@@ -1082,6 +1082,7 @@ mod tests {
                 mxc_uri!("mxc://example.org/f").to_owned(),
             )),
             audio: None,
+            mime: None,
         }
     }
 

@@ -372,7 +372,7 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
     on_active(&document, "gesturestart", {
         let (shell, touch, pinch) = (shell.clone(), touch.clone(), pinch.clone());
         move |event| {
-            if shell.stopped() || dom::is_page_zoomed() {
+            if shell.stopped() || dom::is_page_zoomed() || shell.video_interactive() {
                 return;
             }
             event.prevent_default();
@@ -389,7 +389,7 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
     on_active(&document, "gesturechange", {
         let (shell, pinch) = (shell.clone(), pinch.clone());
         move |event| {
-            if shell.stopped() || dom::is_page_zoomed() {
+            if shell.stopped() || dom::is_page_zoomed() || shell.video_interactive() {
                 return;
             }
             event.prevent_default();
@@ -735,6 +735,7 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
         );
         move |_| {
             if document.hidden() {
+                shell.pause_video();
                 shell.cancel_glide();
                 held.set(None);
                 bar_hold.set(None);
@@ -763,6 +764,7 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
                 // The page goes (or into the back-forward cache): its sound stops and
                 // its `Blob`s go. A locked screen is no `pagehide`: there it plays on.
                 shell.stop_audio(true);
+                shell.close_video(true);
                 shell.run(Work::FlushDraft);
                 shell.field().wipe_secret();
             }
@@ -976,6 +978,37 @@ fn keydown(shell: &Rc<Shell>, event: &KeyboardEvent) {
                 return;
             }
             ReloadButtonKey::Pass => {}
+        }
+    }
+    // While the video overlay is topmost, let the browser exit element fullscreen on Esc
+    // first, trap Tab inside the overlay's visible controls, let native `<video controls>`
+    // / overlay buttons keep Space, Enter, Arrow, etc., swallow scrolling keys on the bare
+    // overlay container, and route Esc, q, s, F1, ?, and chords to the engine.
+    if shell.video_interactive() {
+        let on_control = target.as_ref().is_some_and(|t| {
+            shell
+                .video()
+                .is_some_and(|video| video.is_control_target(t))
+        });
+        let fullscreen = crate::video_dom::document_fullscreen_element().is_some();
+        let ctrl = event.ctrl_key() || shell.latch().ctrl.is_active();
+        let alt = event.alt_key() || shell.latch().alt.is_active();
+        let meta = event.meta_key();
+        if !ctrl
+            && !alt
+            && !meta
+            && key == "Tab"
+            && let Some(video) = shell.video()
+        {
+            video.note_tab_direction(event.shift_key());
+        }
+        match crate::video::route_key(&key, ctrl, alt, meta, on_control, fullscreen) {
+            crate::video::KeyRoute::Native | crate::video::KeyRoute::ExitFullscreen => return,
+            crate::video::KeyRoute::Swallow => {
+                event.prevent_default();
+                return;
+            }
+            crate::video::KeyRoute::Engine => {}
         }
     }
     let down = KeyDown {

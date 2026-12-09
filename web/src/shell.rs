@@ -27,7 +27,8 @@ use matrix_rat_engine::engine::{
     MatrixHandle, MissedTickBehavior, MouseEvent, NothingHere, NotificationFailure,
     NotificationPermission, OsRequest, PageColors, Paths, Picked, PictureKind, Platform,
     PlayerEvent, PlayerUpdate, ReadyNotices, SecretStoreMode, Storage, StorageEstimate, TextKind,
-    UpdateBanner, WorkerOptions, browser_login_offered, draw, interval, sleep_until, spawn_with,
+    UpdateBanner, VideoEvent, VideoUpdate, WorkerOptions, browser_login_offered, draw, interval,
+    sleep_until, spawn_with,
 };
 use ratzilla::CellSized;
 use ratzilla::DomBackend;
@@ -279,7 +280,7 @@ use crate::notify::{DeliveryState, FallbackNote, NoticeClick};
 use crate::storage::{BrowserStorage, LocalStore, MemoryStore};
 use crate::{
     audio_dom, avatars_dom, bitmaps, dom, field_dom, files_dom, listen, notify_dom, page,
-    pictures_dom, pointer, service_worker, viewport,
+    pictures_dom, pointer, service_worker, video_dom, viewport,
 };
 
 /// The module stopped: a panic ran its hook (the module runs no more after it, but a
@@ -344,6 +345,10 @@ pub(crate) enum Work {
     FlushDraft,
     /// The page's audio element said something of the sound it plays: `App::on_audio`.
     Audio(PlayerUpdate),
+    /// The page's `<video>` overlay reported an event: `App::on_video`.
+    Video(VideoUpdate),
+    /// The user clicked `"Download original"` inside `#video-overlay`.
+    VideoDownload,
     /// Wake or restart the Matrix worker's sync after returning from background / offline.
     NudgeSync,
 }
@@ -467,6 +472,11 @@ pub(crate) struct Shell {
     /// The `<audio>` element voice and audio messages play in; `None` where the browser
     /// has none (then the app offers none).
     audio: Option<audio_dom::AudioOut>,
+    /// The static `#video-overlay` / `#video-player` element videos play in; `None` if
+    /// missing from `index.html`.
+    video: Option<video_dom::VideoOut>,
+    /// Last `App::video_interactive()` state mirrored for DOM listeners.
+    video_interactive: Cell<bool>,
 }
 
 /// A start that failed: its kind (for the console), and the handle of the worker it had
@@ -602,6 +612,12 @@ impl Shell {
             Some(out) => app.set_audio_formats(out.formats()),
             None => dom::log_kind("no audio element in this browser: sounds are not played"),
         }
+        // The page plays video messages in its static `#video-overlay` `<video>` element.
+        let video = video_dom::VideoOut::new();
+        match &video {
+            Some(out) => app.set_video_formats(out.formats()),
+            None => dom::log_kind("no video element in this page: videos are not played"),
+        }
         let shell = Rc::new(Self {
             app: RefCell::new(app),
             terminal: RefCell::new(terminal),
@@ -646,6 +662,8 @@ impl Shell {
             badge: Cell::new(page::BadgeSync::default()),
             sync_nudge: Cell::new(page::SyncNudgeGate::default()),
             audio,
+            video,
+            video_interactive: Cell::new(false),
         });
         shell.sync_theme();
         shell.sync_field(GestureFocus::None, true);
@@ -667,6 +685,10 @@ impl Shell {
             return Err(failed(kind, shell.worker.as_ref()));
         }
         audio_dom::AudioOut::install(&shell);
+        video_dom::VideoOut::install(&shell);
+        if shell.audio().is_some() || shell.video().is_some() {
+            shell.install_media_session();
+        }
         if let Some(mut events) = events {
             // What the worker says, each handled as it comes.
             let weak = Rc::downgrade(&shell);
@@ -758,6 +780,36 @@ impl Shell {
 
     pub(crate) fn audio(&self) -> Option<&audio_dom::AudioOut> {
         self.audio.as_ref()
+    }
+
+    pub(crate) fn audio_active(&self) -> bool {
+        self.audio
+            .as_ref()
+            .is_some_and(audio_dom::AudioOut::is_active)
+    }
+
+    pub(crate) fn video(&self) -> Option<&video_dom::VideoOut> {
+        self.video.as_ref()
+    }
+
+    pub(crate) fn video_interactive(&self) -> bool {
+        self.app
+            .try_borrow()
+            .map_or(self.video_interactive.get(), |app| app.video_interactive())
+    }
+
+    pub(crate) fn pause_video(&self) {
+        if let Some(out) = self.video() {
+            out.pause();
+        }
+    }
+
+    pub(crate) fn close_video(&self, drop_silent: bool) {
+        if let Some(out) = self.video() {
+            out.close(drop_silent, self.audio_active());
+            out.sync(None, false, 0.0);
+        }
+        self.video_interactive.set(false);
     }
 
     /// Stops the sound that plays, and lets its `Blob` go (logout, `pagehide`): the app
@@ -1512,6 +1564,8 @@ impl Shell {
         if self.busy.replace(true) {
             return;
         }
+        // `wasm32-unknown-unknown` builds with `panic=abort`, so a Rust `Drop` guard
+        // cannot intercept a JS throw or trap; match `frame()` and clear `busy` directly.
         self.drain();
         self.busy.set(false);
         self.settle();
@@ -1539,8 +1593,9 @@ impl Shell {
                 )
             );
             if session_ended {
-                // The sound belonged to the session.
+                // Sound and video belonged to the session.
                 self.stop_audio(false);
+                self.close_video(false);
                 self.cancel_composition_state();
                 self.clear_badge();
                 notify_dom::clear_notice_key_cache();
@@ -1580,6 +1635,8 @@ impl Shell {
                     | Work::FlushDraft
                     | Work::NudgeSync
                     | Work::Audio(_)
+                    | Work::Video(_)
+                    | Work::VideoDownload
             );
             let (effects, room_changed) = {
                 let mut app = self.app.borrow_mut();
@@ -1642,6 +1699,8 @@ impl Shell {
                     Work::FlushDraft => app.flush_draft(),
                     Work::NudgeSync => app.nudge_sync(),
                     Work::Audio(update) => app.on_audio(update),
+                    Work::Video(update) => app.on_video(update),
+                    Work::VideoDownload => app.save_video_original(),
                 }
                 let room_changed = self.last_room_id.try_borrow_mut().is_ok_and(|mut prev| {
                     let next_room = app.open_room_id();
@@ -1852,6 +1911,13 @@ impl Shell {
                 viewer_transform,
             );
         }
+        let video_overlay = app.video_overlay();
+        let video_interactive = app.video_interactive();
+        self.video_interactive.set(video_interactive);
+        if let Some(out) = self.video() {
+            let bottom_px = f64::from(app.video_bottom_rows()) * f64::from(cell_size.1);
+            out.sync(video_overlay.as_ref(), video_interactive, bottom_px);
+        }
         self.sync_overlay_rect_for(
             app.text_focus_rect(),
             cell_size,
@@ -2040,6 +2106,38 @@ impl Shell {
                     let update = self.audio().and_then(|out| out.control(self, id, control));
                     if let Some(update) = update {
                         self.run(Work::Audio(update));
+                    }
+                }
+                OsRequest::UnlockVideo => {
+                    if let Some(out) = self.video() {
+                        out.unlock();
+                    }
+                }
+                OsRequest::ReleaseVideo => {
+                    if let Some(out) = self.video() {
+                        out.release(self.audio_active());
+                    }
+                }
+                OsRequest::PlayVideo { id, bytes, mime } => {
+                    let update = match self.video() {
+                        Some(out) => out.play(self, id, bytes, mime),
+                        None => Some(VideoUpdate {
+                            id,
+                            event: VideoEvent::Unsupported,
+                        }),
+                    };
+                    if let Some(update) = update {
+                        self.run(Work::Video(update));
+                    }
+                }
+                OsRequest::DownloadVideo { name } => {
+                    if let Some(out) = self.video() {
+                        out.download_active(&name);
+                    }
+                }
+                OsRequest::CloseVideo => {
+                    if let Some(out) = self.video() {
+                        out.close(false, self.audio_active());
                     }
                 }
             }
@@ -2233,10 +2331,11 @@ impl Shell {
         if let Ok(mut bitmaps) = self.bitmaps.try_borrow_mut() {
             bitmaps.clear();
         }
-        // The sound stops with the app, and its `Blob` goes.
+        // Sound and video stop with the app, and their `Blob`s go.
         if let Some(out) = self.audio() {
             let _ = out.close();
         }
+        self.close_video(true);
         self.field.clear_on_stop();
         if let Ok(mut app) = self.app.try_borrow_mut() {
             app.set_key_bar_latch(ModifierLatch::default());

@@ -110,15 +110,15 @@ pub fn rescale_size(actual: (u32, u32), target: (u32, u32)) -> (u32, u32) {
 mod dom_impl {
     use std::collections::HashMap;
 
-    use js_sys::{Array, Uint8Array};
     use wasm_bindgen::{JsCast, JsValue};
     use wasm_bindgen_futures::JsFuture;
     use web_sys::{
-        Blob, BlobPropertyBag, CanvasRenderingContext2d, HtmlCanvasElement, ImageBitmap,
-        ImageBitmapOptions, ResizeQuality, Window,
+        Blob, CanvasRenderingContext2d, HtmlCanvasElement, ImageBitmap, ImageBitmapOptions,
+        ResizeQuality, Window,
     };
 
     use super::{ResizeAxis, needs_rescale, rescale_size, single_axis_resize};
+    use crate::audio_dom::blob_from_bytes;
     use crate::dom;
 
     #[derive(Default)]
@@ -240,11 +240,7 @@ mod dom_impl {
     }
 
     fn make_blob(bytes: &[u8], mime: &'static str) -> Result<Blob, String> {
-        let parts = Array::of1(&Uint8Array::from(bytes));
-        let bag = BlobPropertyBag::new();
-        bag.set_type(mime);
-        Blob::new_with_u8_array_sequence_and_options(&parts, &bag)
-            .map_err(|_| "could not be loaded".to_owned())
+        blob_from_bytes(bytes, mime).ok_or_else(|| "could not be loaded".to_owned())
     }
 
     async fn decode_blob_with_options(

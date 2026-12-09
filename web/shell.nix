@@ -19,5 +19,5 @@ pkgs.mkShell {
     binaryen
     # tools/post_build.py, trunk's post_build hook.
     python3
-  ] ++ pkgs.lib.optionals browser [ chromium nodejs ];
+  ] ++ pkgs.lib.optionals browser [ chromium nodejs ffmpeg ];
 }

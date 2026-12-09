@@ -10,15 +10,16 @@ use std::collections::VecDeque;
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
 
-use js_sys::{Array, Uint8Array};
+use js_sys::Uint8Array;
 use matrix_rat_engine::engine::{Instant, Picked, Source, sleep_until};
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{
-    Blob, BlobPropertyBag, ClipboardEvent, DataTransfer, DragEvent, File, FileList,
-    HtmlAnchorElement, HtmlInputElement, Url,
+    ClipboardEvent, DataTransfer, DragEvent, File, FileList, HtmlAnchorElement, HtmlInputElement,
+    Url,
 };
 
+use crate::audio_dom::blob_from_bytes;
 use crate::dom;
 use crate::files::{self, SizeDecision};
 use crate::shell::{Shell, Work};
@@ -296,8 +297,19 @@ pub(crate) fn drop_files(shell: &Rc<Shell>, event: &DragEvent) {
 /// Triggers a browser download (`OsRequest::Download`) using a `Blob`, an object URL and a
 /// temporary `<a download>` element, revoking the URL after [`files::REVOKE_DELAY`].
 pub(crate) fn download(name: &str, mime: &str, bytes: &[u8]) {
-    let name = files::download_name(name);
     let mime = files::download_mime(mime);
+    let Some(blob) = blob_from_bytes(bytes, mime) else {
+        dom::log_kind("a download could not be started");
+        return;
+    };
+    download_blob(name, &blob);
+}
+
+/// Triggers a browser download from an existing `Blob` without copying its bytes, minting
+/// a dedicated object URL that is revoked after [`files::REVOKE_DELAY`] so closing a media
+/// overlay immediately afterwards never cancels an in-flight browser save.
+pub(crate) fn download_blob(name: &str, blob: &web_sys::Blob) {
+    let name = files::download_name(name);
     let Some(document) = dom::document() else {
         dom::log_kind("a download could not be started");
         return;
@@ -306,14 +318,7 @@ pub(crate) fn download(name: &str, mime: &str, bytes: &[u8]) {
         dom::log_kind("a download could not be started");
         return;
     };
-    let parts = Array::of1(&Uint8Array::from(bytes));
-    let bag = BlobPropertyBag::new();
-    bag.set_type(mime);
-    let Ok(blob) = Blob::new_with_u8_array_sequence_and_options(&parts, &bag) else {
-        dom::log_kind("a download could not be started");
-        return;
-    };
-    let Ok(url) = Url::create_object_url_with_blob(&blob) else {
+    let Ok(url) = Url::create_object_url_with_blob(blob) else {
         dom::log_kind("a download could not be started");
         return;
     };

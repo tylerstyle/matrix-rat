@@ -146,16 +146,22 @@ fn unreadable(name: &str, err: &std::io::Error) -> String {
     }
 }
 
-/// Why the browser does not take a file of `size` bytes, if it does not: there the whole
-/// file sits in memory (docs/WEB-PHASE-2.md §4), whatever the server takes.
-pub fn too_large_in_memory(name: &str, size: u64) -> Option<String> {
-    (size > LARGE_FILE).then(|| {
+/// Why the browser does not take a file of `size` bytes under `limit` (100 MB for
+/// uploads/archives and phone downloads; 250 MB for desktop downloads,
+/// docs/WEB-PHASE-2.md §4).
+pub fn too_large_for_limit(name: &str, size: u64, limit: u64) -> Option<String> {
+    (size > limit).then(|| {
         format!(
             "{name} is too large: {}, the browser takes up to {}",
             human_size(size),
-            human_size(LARGE_FILE)
+            human_size(limit)
         )
     })
+}
+
+/// Why the browser does not take a file of `size` bytes under [`LARGE_FILE`] (100 MB).
+pub fn too_large_in_memory(name: &str, size: u64) -> Option<String> {
+    too_large_for_limit(name, size, LARGE_FILE)
 }
 
 /// Why a file of `size` bytes is refused, if it is. `limit` is the server's, if known.

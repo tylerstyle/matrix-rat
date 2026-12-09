@@ -33,7 +33,7 @@ use crate::shell::{Shell, Work};
 
 /// What the lock screen asks.
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum SessionAct {
+pub(crate) enum SessionAct {
     Play,
     Pause,
     /// Back (negative) or forward, by this many seconds.
@@ -72,6 +72,10 @@ impl AudioOut {
         audio::formats(|probe| self.element.can_play_type(probe))
     }
 
+    pub(crate) fn is_active(&self) -> bool {
+        self.out.borrow().current().is_some()
+    }
+
     /// The element's events and the lock screen's actions go to `shell`.
     pub(crate) fn install(shell: &Rc<Shell>) {
         let Some(out) = shell.audio() else {
@@ -102,7 +106,6 @@ impl AudioOut {
             }
             closure.forget();
         }
-        install_session(shell);
     }
 
     /// What the element says of itself now.
@@ -253,7 +256,7 @@ impl AudioOut {
     }
 
     /// What the lock screen asked, of the sound the element has.
-    fn session(&self, shell: &Rc<Shell>, asked: SessionAct) -> Option<PlayerUpdate> {
+    pub(crate) fn session(&self, shell: &Rc<Shell>, asked: SessionAct) -> Option<PlayerUpdate> {
         self.out.borrow().current()?;
         let element = self.state();
         let act = match asked {
@@ -337,23 +340,54 @@ fn on_refused(weak: &Weak<Shell>, generation: u64, end: AudioEnd) {
     }
 }
 
-/// An object URL of a `Blob` of `bytes` of type `mime` (none if empty). The bytes are
-/// copied into a JS array first, so for a moment a sound is held twice (up to twice
-/// `audio::MAX_FILE`), as a picked file is in `files_dom`; the caller drops its copy at
-/// once.
-fn object_url(bytes: &[u8], mime: &str) -> Option<String> {
-    let parts = Array::of1(&Uint8Array::from(bytes));
+/// Builds a `Blob` directly over `bytes` in wasm linear memory using a short-lived
+/// `Uint8Array` view so only the `Blob`'s own copy is allocated (no intermediate JS
+/// `ArrayBuffer` copy).
+///
+/// With `externref`, `wasm-bindgen`'s slot-table slab (`Slab::alloc`) can allocate in
+/// linear memory when full and trigger `memory.grow`, detaching `view`'s buffer so
+/// `new Blob([view])` silently returns a 0-byte `Blob`. Verifying `blob.size()` catches
+/// that case and falls back once to a standalone JS `Uint8Array` copy (which is immune
+/// to `memory.grow`). Returns `None` if the browser refuses allocation or the size still
+/// does not match.
+pub(crate) fn blob_from_bytes(bytes: &[u8], mime: &str) -> Option<Blob> {
     let bag = BlobPropertyBag::new();
     if !mime.is_empty() {
         bag.set_type(mime);
     }
-    let blob = Blob::new_with_u8_array_sequence_and_options(&parts, &bag).ok()?;
+    let expected = bytes.len() as f64;
+    // SAFETY: `bytes` is a live shared slice in wasm linear memory; we perform no direct
+    // Rust allocation between creating `view` and the synchronous `Blob` constructor, and
+    // we drop `parts` and `view` before returning. If `wasm-bindgen`'s externref slab
+    // happens to grow linear memory while wrapping `view`/`parts`, the view detaches and
+    // produces a shorter (0-byte) Blob, which the `size()` check below rejects before
+    // falling back to a detached JS copy.
+    let view = unsafe { Uint8Array::view(bytes) };
+    let parts = Array::of1(&view);
+    if let Ok(blob) = Blob::new_with_u8_array_sequence_and_options(&parts, &bag)
+        && blob.size() == expected
+    {
+        return Some(blob);
+    }
+    drop(parts);
+    drop(view);
+    let copy = Uint8Array::from(bytes);
+    let fallback_parts = Array::of1(&copy);
+    let blob = Blob::new_with_u8_array_sequence_and_options(&fallback_parts, &bag).ok()?;
+    (blob.size() == expected).then_some(blob)
+}
+
+/// An object URL of a `Blob` of `bytes` of type `mime` (none if empty). Copies directly
+/// from wasm linear memory into the `Blob` via [`blob_from_bytes`]; the caller drops its
+/// slice/buffer immediately after.
+pub(crate) fn object_url(bytes: &[u8], mime: &str) -> Option<String> {
+    let blob = blob_from_bytes(bytes, mime)?;
     Url::create_object_url_with_blob(&blob).ok()
 }
 
 /// A tenth of a second of silence: 8-bit mono PCM at 8 kHz in a WAV file, which every
 /// browser plays.
-fn silent_wav() -> Vec<u8> {
+pub(crate) fn silent_wav() -> Vec<u8> {
     const RATE: u32 = 8_000;
     const SAMPLES: u32 = RATE / 10;
     let mut wav = Vec::with_capacity(44 + SAMPLES as usize);
@@ -385,18 +419,23 @@ fn media_session() -> Option<JsValue> {
 
 /// What the lock screen names as playing: a voice message, other audio, or nothing.
 fn set_metadata(voice: Option<bool>) {
+    set_metadata_title(voice.map(audio::title));
+}
+
+/// Sets generic Media Session metadata (`title` by `"matrix-rat"`), or clears it on `None`.
+pub(crate) fn set_metadata_title(title: Option<&str>) {
     let Some(session) = media_session() else {
         return;
     };
-    let metadata = voice
-        .and_then(|voice| {
+    let metadata = title
+        .and_then(|title| {
             let window: JsValue = dom::window()?.into();
             let constructor = Reflect::get(&window, &JsValue::from_str("MediaMetadata"))
                 .ok()?
                 .dyn_into::<Function>()
                 .ok()?;
             let init = Object::new();
-            Reflect::set(&init, &"title".into(), &audio::title(voice).into()).ok()?;
+            Reflect::set(&init, &"title".into(), &title.into()).ok()?;
             Reflect::set(&init, &"artist".into(), &audio::ARTIST.into()).ok()?;
             Reflect::construct(&constructor, &Array::of1(&init)).ok()
         })
@@ -405,14 +444,14 @@ fn set_metadata(voice: Option<bool>) {
 }
 
 /// `playing`, `paused` or `none`.
-fn set_playback_state(state: &str) {
+pub(crate) fn set_playback_state(state: &str) {
     if let Some(session) = media_session() {
         let _ = Reflect::set(&session, &"playbackState".into(), &state.into());
     }
 }
 
 /// The lock screen's progress.
-fn set_position(duration: f64, position: f64) {
+pub(crate) fn set_position(duration: f64, position: f64) {
     let Some(session) = media_session() else {
         return;
     };
@@ -432,7 +471,7 @@ fn set_position(duration: f64, position: f64) {
 
 /// The lock screen forgets the progress it showed: `setPositionState()` with nothing
 /// clears it (where the browser has it; an error is no matter).
-fn clear_position() {
+pub(crate) fn clear_position() {
     let Some(session) = media_session() else {
         return;
     };
@@ -454,7 +493,7 @@ fn number(details: &JsValue, name: &str) -> Option<f64> {
 
 /// The lock screen's play, pause, seek and stop act on the element; what it then says
 /// goes to the app as any of its events does.
-fn install_session(shell: &Rc<Shell>) {
+pub(crate) fn install_session(shell: &Rc<Shell>) {
     let Some(session) = media_session() else {
         return;
     };
@@ -488,7 +527,7 @@ fn install_session(shell: &Rc<Shell>) {
                 return;
             };
             if let Some(shell) = weak.upgrade() {
-                shell.on_audio_session(asked);
+                shell.on_media_session(asked);
             }
         });
         // A browser that knows no such action throws: it is left out.
@@ -507,19 +546,6 @@ impl Shell {
             return;
         };
         for update in out.on_event(event) {
-            self.run(Work::Audio(update));
-        }
-    }
-
-    /// What the lock screen asked.
-    fn on_audio_session(self: &Rc<Self>, asked: SessionAct) {
-        if self.stopped() {
-            return;
-        }
-        let Some(out) = self.audio() else {
-            return;
-        };
-        if let Some(update) = out.session(self, asked) {
             self.run(Work::Audio(update));
         }
     }

@@ -733,6 +733,12 @@ pub(super) fn event_message(
                                 info.and_then(|i| i.duration),
                                 None,
                             );
+                            if let Some(file) = &mut message.file {
+                                file.mime = info
+                                    .and_then(|i| i.mimetype.as_deref())
+                                    .map(sanitize_line)
+                                    .filter(|m| !m.is_empty());
+                            }
                             if let Some(thumb_src) = info.and_then(|i| i.thumbnail_source.clone()) {
                                 let thumb_info = info.and_then(|i| i.thumbnail_info.as_deref());
                                 let dimensions = thumb_info
@@ -1133,6 +1139,7 @@ pub(super) fn attach_media(
         kind,
         source: Box::new(source.clone()),
         audio: None,
+        mime: None,
     });
     text
 }

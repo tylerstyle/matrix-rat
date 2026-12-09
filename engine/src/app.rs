@@ -44,6 +44,7 @@ mod thread_list;
 mod title;
 mod unread;
 mod verify;
+mod video;
 mod voice;
 
 pub use attach::AttachState;
@@ -210,6 +211,30 @@ pub enum OsRequest {
         id: u64,
         control: crate::audio::Control,
     },
+    /// The browser's: unlock its long-lived `<video>` element inside this user gesture so
+    /// iOS Safari allows playback with sound once the bytes arrive via
+    /// [`OsRequest::PlayVideo`]. The terminal never gets it.
+    UnlockVideo,
+    /// The browser's: the video prepared by [`OsRequest::UnlockVideo`] will not play
+    /// (cancelled, failed, over cap, or unsupported sniffed container); drop any silent
+    /// unlock clip unless a newer video plays. The terminal never gets it.
+    ReleaseVideo,
+    /// The browser's: load `bytes` into the `<video>` overlay as a `Blob` of static type
+    /// `mime` (empty: let the browser probe) for attempt `id` and start playback. Outcomes
+    /// come back through [`App::on_video`]. The terminal never gets it.
+    PlayVideo {
+        id: u64,
+        bytes: Vec<u8>,
+        mime: &'static str,
+    },
+    /// The browser's: save the video already loaded in `<video>` (`Stage::Playing` or
+    /// `Stage::TapToPlay`) straight from its existing `Blob` without re-fetching or
+    /// re-decrypting. `name` is already cleaned with [`crate::files::safe_name`]. The
+    /// terminal never gets it.
+    DownloadVideo { name: String },
+    /// The browser's: stop playback, clear `<video>` `src`, and revoke its `blob:` URL.
+    /// The terminal never gets it.
+    CloseVideo,
 }
 
 /// What the browser's status line says about a new build from the service worker.
@@ -311,6 +336,18 @@ impl std::fmt::Debug for OsRequest {
                     .field("control", control)
                     .finish();
             }
+            Self::UnlockVideo => "UnlockVideo",
+            Self::ReleaseVideo => "ReleaseVideo",
+            Self::PlayVideo { id, bytes, mime } => {
+                return f
+                    .debug_struct("PlayVideo")
+                    .field("id", id)
+                    .field("bytes_len", &bytes.len())
+                    .field("mime", mime)
+                    .finish();
+            }
+            Self::DownloadVideo { .. } => "DownloadVideo",
+            Self::CloseVideo => "CloseVideo",
         })
     }
 }
@@ -707,6 +744,11 @@ pub struct App {
     pub(crate) emotes: emotes::EmoteState,
     /// Voice and audio played in here: the player, and the sound there is.
     pub(crate) audio: playback::AudioState,
+    /// Videos played in the browser overlay over the chat.
+    pub(crate) video: video::VideoState,
+    /// Rows reserved below the overlay area on the last frame (phone key bar band), so
+    /// the browser shell keeps the key bar uncovered beneath `#video-overlay`.
+    pub(crate) video_bottom_rows: u16,
     /// Transcripts and translations under messages, and the programs that make them.
     notes: notes::NotesState,
     /// Archiving a room and catching up on it: the requests, and the summary command.
@@ -1088,6 +1130,8 @@ impl App {
             bookmarks: Default::default(),
             emotes: Default::default(),
             audio: Default::default(),
+            video: Default::default(),
+            video_bottom_rows: 0,
             notes: Default::default(),
             collect: Default::default(),
             ringing_call: None,
@@ -1246,6 +1290,7 @@ impl App {
             && self.room_id().is_some()
             && !(crate::ui::one_pane(self, self.screen.width) && self.focus == Pane::Sidebar)
             && !self.images.viewer_open()
+            && !self.video_open()
             && !self.help_open
             && self.modal.is_none()
     }
@@ -1704,6 +1749,7 @@ impl App {
             || self.modal.is_some()
             || self.help_open
             || self.images.viewer_open()
+            || self.video_open()
             || self.timeline.scroll != 0
             || self.timeline.detached
             || self.thread_open()
@@ -1901,7 +1947,12 @@ impl App {
                 | OsRequest::UnlockAudio { .. }
                 | OsRequest::ReleaseAudio
                 | OsRequest::PlayAudio { .. }
-                | OsRequest::AudioControl { .. } => None,
+                | OsRequest::AudioControl { .. }
+                | OsRequest::UnlockVideo
+                | OsRequest::ReleaseVideo
+                | OsRequest::PlayVideo { .. }
+                | OsRequest::DownloadVideo { .. }
+                | OsRequest::CloseVideo => None,
             })
             .collect()
     }
@@ -2518,6 +2569,7 @@ impl App {
             && self.modal.is_none()
             && !self.help_open
             && !self.images.viewer_open()
+            && !self.video_open()
             && self.timeline.scroll == 0
             && !self.timeline.detached
             && self.room().is_some_and(|room| room.id == notice.room_id)
@@ -2723,8 +2775,9 @@ impl App {
 
     /// Nothing of a previous session may linger behind the login form.
     pub(crate) fn reset_session(&mut self) {
-        // The sound belongs to a room of the session, and so does a recording.
+        // The sound and video belong to a room of the session, and so does a recording.
         self.stop_audio();
+        self.close_video();
         // So do the transcripts and translations: they are the account's messages.
         self.forget_notes();
         // So do a summary that is being made and an archive that is being written.
@@ -2929,6 +2982,7 @@ impl App {
         // What plays belongs to the room. A recording ends here and waits in the
         // conversation it was begun in.
         self.stop_audio();
+        self.close_video();
         self.stop_recording();
         if self.typing_sent.take().is_some()
             && let Some(room_id) = self.room_id()
@@ -3725,6 +3779,7 @@ impl App {
             && self.modal.is_none()
             && !self.help_open
             && !self.images.viewer_open()
+            && !self.video_open()
             && self.window_focused;
         // A thread whose replies have not arrived yet shows nothing to have read.
         if !seen || self.matrix.is_none() || self.thread_loading() {
@@ -4468,10 +4523,13 @@ impl App {
                                 && m.kind != MsgKind::Redacted
                                 && m.state == SendState::Sent
                         });
+                        let is_video = self.messages().get(i).is_some_and(Message::is_video);
                         if votable {
                             // Opening a poll is voting in it.
                             self.open_poll_vote(i);
                             true
+                        } else if self.platform.is_browser() && is_video {
+                            self.open_video(i)
                         } else if has_file {
                             self.save_attachment(true)
                         } else {
@@ -5339,6 +5397,7 @@ impl App {
             }
             MatrixEvent::FileSaved { key, open, result } => self.on_file_saved(key, open, result),
             MatrixEvent::AudioFetched { id, result } => self.on_audio_fetched(id, result),
+            MatrixEvent::VideoFetched { id, result } => self.on_video_fetched(id, result),
             MatrixEvent::SpeechFetched { id, result } => self.on_speech_fetched(id, result),
             MatrixEvent::Security(security) => self.on_security(security),
             MatrixEvent::Verification(update) => self.on_verification(update),
@@ -5888,7 +5947,8 @@ impl App {
         let allowed = self.focus == Pane::Composer
             && self.modal.is_none()
             && !self.help_open
-            && !self.images.viewer_open();
+            && !self.images.viewer_open()
+            && !self.video_open();
         let next = if allowed { range } else { None };
         if self.composer.set_selection(next) {
             self.dirty = true;
@@ -5906,7 +5966,10 @@ impl App {
         if self.is_keybinds_capturing() {
             return true;
         }
-        if (self.modal.is_some() || self.help_open || self.images.viewer_open())
+        if (self.modal.is_some()
+            || self.help_open
+            || self.images.viewer_open()
+            || self.video_open())
             && self
                 .keymap
                 .lookup_popup_global(code, mods)
@@ -6003,6 +6066,17 @@ impl App {
             }
             return Self::is_plain_app_key(code, mods);
         }
+        if self.video_open() {
+            return code == KeyCode::F(1)
+                || matches!(
+                    (code, mods),
+                    (KeyCode::Esc | KeyCode::Char('q'), KeyModifiers::NONE)
+                )
+                || self.keymap.lookup(Context::Timeline, key).is_some_and(|a| {
+                    matches!(a, Action::Save | Action::ToggleHelp | Action::OpenPalette)
+                        && a.available_on(self.platform)
+                });
+        }
         if self.images.viewer_open() {
             if code == KeyCode::F(1)
                 || self.keymap.lookup(Context::Timeline, key).is_some_and(|a| {
@@ -6090,6 +6164,10 @@ impl App {
                 (KeyCode::PageDown | KeyCode::End, _) => self.help_scroll += 10,
                 _ => {}
             }
+            return;
+        }
+        if self.video_open() {
+            self.on_video_key(code, mods);
             return;
         }
         if self.images.viewer_open() {
@@ -6414,7 +6492,7 @@ impl App {
         }
         // The picture viewer and the help cover the composer: nothing is pasted
         // (or attached) where it cannot be seen.
-        if self.help_open || self.images.viewer_open() {
+        if self.help_open || self.images.viewer_open() || self.video_open() {
             return;
         }
         self.cancel_pending_jump();
@@ -6499,6 +6577,8 @@ impl App {
                             }
                         } else if self.help_open {
                             self.help_open = false;
+                        } else if self.video_open() {
+                            self.close_video();
                         } else {
                             self.images.close_viewer();
                         }
@@ -6860,7 +6940,10 @@ impl App {
                 self.dirty = true;
             }
             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
-                if !self.help_open && self.modal.is_none() && !self.images.viewer_open() =>
+                if !self.help_open
+                    && self.modal.is_none()
+                    && !self.images.viewer_open()
+                    && !self.video_open() =>
             {
                 let up = mouse.kind == MouseEventKind::ScrollUp;
                 // The wheel scrolls what is under the pointer, wherever the focus is.
@@ -7123,6 +7206,7 @@ impl App {
             self.dirty = true;
         }
         self.audio_tick();
+        self.video_tick();
         self.recording_tick();
     }
 }
@@ -7647,6 +7731,7 @@ mod tests {
                 "mxc://example.org/a".into(),
             )),
             audio: None,
+            mime: None,
         });
         app.rooms[0].messages[4].kind = MsgKind::Redacted;
         app.perform(Action::EditLast);

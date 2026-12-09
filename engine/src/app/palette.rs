@@ -287,6 +287,9 @@ impl App {
         if self.images.viewer_open() && !keeps_viewer {
             self.images.close_viewer();
         }
+        if self.video_open() && !keeps_viewer {
+            self.close_video();
+        }
         match entry.target {
             Target::Action(action) => self.perform(action),
             Target::Room(room_id) => {
@@ -706,6 +709,7 @@ mod tests {
                 matrix_sdk::ruma::OwnedMxcUri::from(key_url),
             )),
             audio: None,
+            mime: None,
         });
         assert!(app.can_save());
         app.on_event(ctrl_p());

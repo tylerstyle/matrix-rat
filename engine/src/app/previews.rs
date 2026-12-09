@@ -223,6 +223,7 @@ mod tests {
                 "mxc://example.org/f".into(),
             )),
             audio: None,
+            mime: None,
         });
         let (mut app, mut terminal, mut commands) = app_with(
             vec![

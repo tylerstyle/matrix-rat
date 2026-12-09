@@ -562,6 +562,8 @@ impl App {
                 | MatrixCmd::SaveFile { .. }
                 | MatrixCmd::FetchAudio { .. }
                 | MatrixCmd::CancelAudio
+                | MatrixCmd::FetchVideo { .. }
+                | MatrixCmd::CancelVideo
                 | MatrixCmd::FetchSpeech { .. }
                 | MatrixCmd::CancelSpeech { .. }
                 | MatrixCmd::LinkPreview { .. }

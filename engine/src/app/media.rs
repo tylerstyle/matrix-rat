@@ -86,6 +86,7 @@ impl App {
         self.cancel_pending_jump();
         self.composer.set_selection(None);
         self.help_open = false;
+        self.close_video();
         self.images.open_viewer(&info);
         // The request goes out with the next frame.
         self.dirty = true;
@@ -99,14 +100,14 @@ impl App {
         if self.selectable(index) {
             self.timeline.selected = Some(index);
         }
-        // Voice and audio play in the browser too; a video not yet.
+        // Voice, audio, and video play in the browser directly.
         if self.platform.is_browser()
             && self
                 .messages()
                 .get(index)
-                .is_some_and(|m| m.is_playable() && !m.is_sound())
+                .is_some_and(crate::model::Message::is_video)
         {
-            self.show_toast("Playing videos comes in a later version; use Download original");
+            self.open_video(index);
             return;
         }
         let sound = self.messages().get(index).is_some_and(|m| m.is_sound());

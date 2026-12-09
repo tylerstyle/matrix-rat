@@ -58,7 +58,7 @@
          phones (coarse pointer) or with mr.keybar=always, the engine draws the key bar
          row directly inside the grid above the "3 Message" composer box (or above the
          status line on full-screen views). -->
-    <div id="term-wrap"><div id="term"></div><div id="avatars" aria-hidden="true"></div></div>
+    <div id="term-wrap"><div id="term"></div><div id="avatars" aria-hidden="true"></div><div id="video-overlay" role="dialog" aria-modal="true" aria-labelledby="video-title" tabindex="-1" hidden><div id="video-card"><div id="video-head"><span id="video-title"></span><button id="video-close" type="button" aria-label="Close video">Close</button></div><div id="video-stage"><video id="video-player" class="mr-video-hidden" controls playsinline webkit-playsinline preload="auto"></video><p id="video-message" role="status" hidden></p></div><div id="video-foot"><span id="video-notice" role="status" hidden></span><button id="video-download" type="button">Download original</button></div></div></div></div>
     <!-- Native text field (Task 129 / step 15): on phones (mr.text_field=auto) this stays
          invisible (opacity 0, class mr-field-overlay) over the focused text's grid cells
          so soft keyboards, autocorrect, dictation, IME, and paste callouts work while text

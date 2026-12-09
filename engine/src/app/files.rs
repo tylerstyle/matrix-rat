@@ -10,9 +10,12 @@ use crate::matrix::MatrixCmd;
 use crate::model::Attachment;
 
 impl App {
-    /// What `s` would save right now: the picture in the viewer, else the selected
-    /// message's file or picture.
+    /// What `s` would save right now: the open video overlay, else the picture in the
+    /// viewer, else the selected message's file or picture.
     fn current_attachment(&self) -> Option<Attachment> {
+        if self.video_open() {
+            return self.video_attachment();
+        }
         if let Some(info) = self.images.viewer_info() {
             return info.attachment();
         }
@@ -47,6 +50,10 @@ impl App {
         open: bool,
         asked_by: crate::action::Action,
     ) -> bool {
+        if self.platform.is_browser() && self.video_has_blob() {
+            self.save_video_original();
+            return true;
+        }
         let Some(file) = self.current_attachment() else {
             return false;
         };
@@ -73,12 +80,13 @@ impl App {
         }
         if self.platform.is_browser() {
             let shown = files::safe_name(&file.name);
-            // In the browser the whole file sits in memory, decrypted, and once more in
-            // the shell's `Blob` (docs/WEB-PHASE-2.md §4): refuse above `LARGE_FILE`
-            // before starting the fetch when the sender stated a size. Files without a
-            // stated size are checked on the result after the fetch.
+            let limit = files::browser_download_limit(self.coarse_pointer);
+            // Browser downloads hold the decrypted file in memory (100 MB on phones,
+            // 250 MB on desktop; docs/WEB-PHASE-2.md §4): refuse above `limit` before
+            // starting the fetch when the sender stated a size. Files without a stated
+            // size are bounded while streaming in the worker and re-checked on arrival.
             if let Some(size) = file.size
-                && let Some(reason) = crate::upload::too_large_in_memory(&shown, size)
+                && let Some(reason) = crate::upload::too_large_for_limit(&shown, size, limit)
             {
                 self.confirm_large = None;
                 self.show_toast(reason);
@@ -91,6 +99,7 @@ impl App {
                 file,
                 to: SaveTo::Download,
                 open,
+                max_bytes: Some(limit),
             });
             return true;
         }
@@ -131,6 +140,7 @@ impl App {
             file,
             to: SaveTo::Dir(self.download_dir()),
             open,
+            max_bytes: None,
         });
         true
     }
@@ -151,7 +161,10 @@ impl App {
             }
             Ok(Saved::Bytes { name, mime, data }) => {
                 let name = files::safe_name(&name);
-                if let Some(reason) = crate::upload::too_large_in_memory(&name, data.len() as u64) {
+                let limit = files::browser_download_limit(self.coarse_pointer);
+                if let Some(reason) =
+                    crate::upload::too_large_for_limit(&name, data.len() as u64, limit)
+                {
                     self.show_toast(reason);
                     return;
                 }
@@ -224,6 +237,7 @@ mod tests {
                 kind: crate::model::MediaKind::File,
                 source: Box::new(MediaSource::Plain(OwnedMxcUri::from(key))),
                 audio: None,
+                mime: None,
             }),
             ..Message::default()
         }
@@ -244,7 +258,13 @@ mod tests {
     fn saves(commands: &mut UnboundedReceiver<MatrixCmd>) -> Vec<(String, SaveTo, bool)> {
         let mut seen = Vec::new();
         while let Ok(command) = commands.try_recv() {
-            if let MatrixCmd::SaveFile { file, to, open } = command {
+            if let MatrixCmd::SaveFile {
+                file,
+                to,
+                open,
+                max_bytes: _,
+            } = command
+            {
                 seen.push((file.name, to, open));
             }
         }
@@ -582,14 +602,21 @@ mod tests {
 
     #[test]
     fn browser_refuses_files_over_the_limit_before_and_after_fetch() {
-        let huge = file_message("../secret/film.mkv", files::LARGE_FILE + 1);
-        let exact = file_message("exact.bin", files::LARGE_FILE);
+        let phone_huge = file_message("../secret/film.mkv", files::LARGE_FILE + 1);
+        let phone_exact = file_message("exact.bin", files::LARGE_FILE);
+        let mid_150 = file_message("mid.mp4", 150_000_000);
+        let desk_exact = file_message("desk.mp4", files::DESKTOP_DOWNLOAD_LIMIT);
+        let desk_huge = file_message("../secret/giant.mp4", files::DESKTOP_DOWNLOAD_LIMIT + 1);
         let mut unstated = file_message("mystery.bin", 0);
         unstated.file.as_mut().unwrap().size = None;
-        let (mut app, mut commands) = app_with(vec![huge, exact, unstated]);
-        app.set_platform(crate::platform::Platform::Browser);
 
-        // 1. Stated size over the limit: refused BEFORE the fetch, no SaveFile sent.
+        // Phone (coarse pointer): 100 MB limit before and after fetch.
+        let (mut app, mut commands) =
+            app_with(vec![phone_huge, phone_exact, mid_150.clone(), unstated]);
+        app.set_platform(crate::platform::Platform::Browser);
+        app.set_coarse_pointer(true);
+
+        // 1. Stated size over 100 MB: refused BEFORE the fetch, no SaveFile sent.
         app.timeline.selected = Some(0);
         app.perform(Action::Save);
         assert!(saves(&mut commands).is_empty());
@@ -603,7 +630,7 @@ mod tests {
         app.perform(Action::Save);
         assert!(saves(&mut commands).is_empty());
 
-        // 2. Exactly at the limit: allowed to fetch.
+        // 2. Exactly 100 MB: allowed to fetch with phone cap.
         app.timeline.selected = Some(1);
         app.perform(Action::Save);
         assert_eq!(
@@ -611,8 +638,8 @@ mod tests {
             [("exact.bin".to_owned(), SaveTo::Download, false)]
         );
 
-        // 3. No stated size: fetched directly, then refused and dropped if over the limit.
-        app.timeline.selected = Some(2);
+        // 3. No stated size: fetched directly, then refused and dropped if over 100 MB.
+        app.timeline.selected = Some(3);
         app.perform(Action::Save);
         assert_eq!(
             saves(&mut commands),
@@ -633,6 +660,42 @@ mod tests {
             toast(&app)
         );
         assert!(app.take_os_requests().is_empty());
+
+        // Desktop (fine pointer): 250 MB limit — 150 MB and 250 MB allowed, >250 MB refused.
+        let (mut desk, mut desk_cmds) = app_with(vec![mid_150, desk_exact, desk_huge]);
+        desk.set_platform(crate::platform::Platform::Browser);
+        desk.set_coarse_pointer(false);
+
+        desk.timeline.selected = Some(0);
+        desk.perform(Action::Save);
+        match desk_cmds.try_recv().unwrap() {
+            MatrixCmd::SaveFile {
+                file,
+                to: SaveTo::Download,
+                max_bytes,
+                ..
+            } => {
+                assert_eq!(file.name, "mid.mp4");
+                assert_eq!(max_bytes, Some(files::DESKTOP_DOWNLOAD_LIMIT));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        desk.timeline.selected = Some(1);
+        desk.perform(Action::Save);
+        assert_eq!(
+            saves(&mut desk_cmds),
+            [("desk.mp4".to_owned(), SaveTo::Download, false)]
+        );
+
+        desk.timeline.selected = Some(2);
+        desk.perform(Action::Save);
+        assert!(saves(&mut desk_cmds).is_empty());
+        assert!(
+            toast(&desk).starts_with("giant.mp4 is too large") && toast(&desk).contains("250 MB"),
+            "{}",
+            toast(&desk)
+        );
     }
 
     #[test]

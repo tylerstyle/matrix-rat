@@ -231,6 +231,7 @@ mod tests {
                 waveform,
                 mime: None,
             })),
+            mime: None,
         }
     }
 

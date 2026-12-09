@@ -3437,6 +3437,7 @@ mod tests {
                 mxc_uri!("mxc://example.org/v").to_owned(),
             )),
             audio: None,
+            mime: None,
         });
 
         let mut video = room.messages[0].clone();
@@ -3451,6 +3452,7 @@ mod tests {
                 mxc_uri!("mxc://example.org/vid").to_owned(),
             )),
             audio: None,
+            mime: None,
         });
         let thumb_key = "mxc://example.org/vthumb";
         video.image = Some(crate::images::testing::remote_image(
@@ -3882,6 +3884,7 @@ mod tests {
                 mxc_uri!("mxc://example.org/v").to_owned(),
             )),
             audio: None,
+            mime: None,
         });
         let mut room = demo_rooms().remove(0);
         room.messages = vec![by(alice, "alice", "listen"), voice];

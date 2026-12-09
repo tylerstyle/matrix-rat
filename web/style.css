@@ -480,6 +480,191 @@ body {
 #file-picker {
   display: none;
 }
+/* Browser video overlay over #term/#avatars (z-index: 6, below #overlay at 10). Bottom
+   inset follows --mr-video-bottom (set via CSSOM style.setProperty from the engine's
+   reserved phone key-bar rows) so the key bar stays visible and tappable underneath. */
+#video-overlay {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  bottom: var(--mr-video-bottom, 0px);
+  z-index: 6;
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 12px;
+  background: color-mix(in srgb, var(--mr-bg) 82%, transparent);
+  touch-action: manipulation;
+  overscroll-behavior: contain;
+  outline: none;
+}
+#video-overlay[hidden] {
+  display: none;
+}
+/* Temporarily covered by Help or a modal popup drawn inside #term: keep attached and
+   rendered (not display: none) so the decoded frame and iOS unlock stay intact. */
+#video-overlay.mr-video-covered {
+  opacity: 0;
+  pointer-events: none;
+}
+#video-card {
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  width: min(960px, 100%);
+  max-height: 100%;
+  background: var(--mr-surface);
+  color: var(--mr-fg);
+  border: 1px solid var(--mr-outline);
+  border-radius: 6px;
+  overflow: hidden;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+}
+#video-head,
+#video-foot {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 12px;
+  background: var(--mr-surface-high);
+}
+#video-head {
+  border-bottom: 1px solid var(--mr-outline);
+}
+#video-foot {
+  border-top: 1px solid var(--mr-outline);
+  justify-content: flex-end;
+  flex-wrap: wrap;
+}
+#video-title {
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: bold;
+  font-size: 14px;
+}
+#video-notice {
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
+  color: var(--mr-accent);
+}
+#video-notice[hidden] {
+  display: none;
+}
+#video-stage {
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 120px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  padding: 8px;
+  background: var(--mr-bg);
+  overflow: hidden;
+}
+#video-player {
+  display: block;
+  max-width: 100%;
+  max-height: 100%;
+  width: auto;
+  height: auto;
+  min-height: 0;
+  background: #000;
+  border-radius: 3px;
+  outline: none;
+}
+/* Hidden visually while loading, decoding, or showing a failure card, yet still rendered
+   (not display: none) so WebKit/iOS Safari allows synchronous gesture unlock via play(). */
+#video-player.mr-video-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  opacity: 0;
+  pointer-events: none;
+}
+#video-message {
+  margin: 0;
+  max-width: 56ch;
+  padding: 12px 16px;
+  text-align: center;
+  line-height: 1.45;
+  color: var(--mr-fg);
+  font-size: 14px;
+}
+#video-message[hidden] {
+  display: none;
+}
+#video-overlay.mr-video-tap #video-message {
+  padding: 4px 12px;
+  font-size: 13px;
+  color: var(--mr-accent);
+}
+#video-close,
+#video-download {
+  flex: none;
+  box-sizing: border-box;
+  margin: 0;
+  padding: 6px 12px;
+  font-family: inherit;
+  font-size: 13px;
+  line-height: 1.2;
+  color: var(--mr-fg);
+  background: var(--mr-surface);
+  border: 1px solid var(--mr-outline);
+  border-radius: 4px;
+  cursor: pointer;
+  touch-action: manipulation;
+  -webkit-appearance: none;
+  appearance: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
+#video-close:hover,
+#video-download:hover {
+  border-color: var(--mr-primary);
+}
+#video-close:focus-visible,
+#video-download:focus-visible {
+  outline: 2px solid var(--mr-primary);
+  outline-offset: 1px;
+}
+#video-overlay.mr-video-failed #video-download {
+  color: var(--mr-on-primary);
+  background: var(--mr-primary);
+  border-color: var(--mr-primary);
+  font-weight: bold;
+}
+#video-download[hidden] {
+  display: none;
+}
+@media (pointer: coarse) {
+  #video-overlay {
+    padding: 6px;
+  }
+  #video-title,
+  #video-message {
+    font-size: 16px;
+  }
+  #video-close,
+  #video-download {
+    min-height: 44px;
+    min-width: 44px;
+    padding: 0 14px;
+    font-size: 15px;
+  }
+}
 /* Over the page under the bar (which keeps saying the version and update prompt) when the
    app cannot go on, or does not start. Absolute inside the fixed body (above #term and
    #field) so it follows --bar-height and the visual viewport and never lets #field

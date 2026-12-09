@@ -550,6 +550,7 @@ impl Hub {
             | MatrixEvent::NoticeClicked { .. }
             | MatrixEvent::FileSaved { .. }
             | MatrixEvent::AudioFetched { .. }
+            | MatrixEvent::VideoFetched { .. }
             | MatrixEvent::SpeechFetched { .. }
             | MatrixEvent::LinkPreview { .. }
             | MatrixEvent::Avatar { .. }

@@ -58,7 +58,7 @@ impl App {
             Some(_) => return,
             // The picture viewer and the help cover the composer: nothing is attached
             // where it cannot be seen.
-            None if self.help_open || self.images.viewer_open() => return,
+            None if self.help_open || self.images.viewer_open() || self.video_open() => return,
             None => Destination::Composer,
         };
         let given = files.len();

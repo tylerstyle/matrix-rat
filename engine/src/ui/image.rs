@@ -310,10 +310,10 @@ fn modal_hides_pictures(app: &App) -> bool {
 }
 
 /// Whether the pictures of the room list, the timeline and the composer are held back
-/// this frame: a popup that hides them (see `modal_hides_pictures`), the help or the
-/// picture viewer.
+/// this frame: a popup that hides them (see `modal_hides_pictures`), the help, the
+/// picture viewer or a video played over the chat (in the browser).
 pub fn background_covered(app: &App) -> bool {
-    modal_hides_pictures(app) || app.help_open || app.images.viewer_open()
+    modal_hides_pictures(app) || app.help_open || app.images.viewer_open() || app.video_open()
 }
 
 /// Drops browser avatar and picture placements intersecting `rect` and restores any cells
@@ -1056,6 +1056,7 @@ mod tests {
                 mxc_uri!("mxc://example.org/menu-video").to_owned(),
             )),
             audio: None,
+            mime: None,
         });
         app.rooms = vec![room];
         app.active = 0;

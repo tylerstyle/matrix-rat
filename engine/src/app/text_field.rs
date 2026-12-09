@@ -334,6 +334,7 @@ impl App {
         self.modal.is_none()
             && !self.help_open
             && !self.images.viewer_open()
+            && !self.video_open()
             && !self.chat_closed()
             && self.composer_submit_enabled()
     }
@@ -418,6 +419,7 @@ impl App {
         self.modal.is_none()
             && !self.help_open
             && !self.images.viewer_open()
+            && !self.video_open()
             && self.focus == Pane::Composer
             && self.complete.active.is_some()
     }
@@ -524,6 +526,7 @@ impl App {
         self.modal.is_none()
             && !self.help_open
             && !self.images.viewer_open()
+            && !self.video_open()
             && self.hits.at_rect(col, row).map(|(_, id)| id)
                 == Some(crate::ui::hit::HitId::ComposerSend)
     }
@@ -557,9 +560,9 @@ impl App {
         use EnterHint::{Done, Go, Next, Search, Send};
         use InputTarget as T;
         let Some(modal) = &self.modal else {
-            // The help and the picture viewer cover the composer: nothing is typed
-            // where it cannot be seen (as with a paste).
-            if self.help_open || self.images.viewer_open() {
+            // The help, picture viewer, and video overlay cover the composer: nothing is
+            // typed where it cannot be seen (as with a paste).
+            if self.help_open || self.images.viewer_open() || self.video_open() {
                 return None;
             }
             return Some(match self.focus {

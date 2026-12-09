@@ -658,16 +658,21 @@ pub struct Attachment {
     /// For voice and audio: what the sender said about the sound, to draw how far it
     /// has played.
     pub audio: Option<std::sync::Arc<AudioMeta>>,
+    /// Stated MIME type from the sender (e.g. `"video/mp4"`), untrusted and never logged.
+    pub mime: Option<String>,
 }
 
-/// Hand-written: an encrypted source carries the key of the file, and the name can
-/// say what the file is about.
+/// Hand-written: an encrypted source carries the key of the file, and the name and MIME
+/// type come from the sender.
 impl std::fmt::Debug for Attachment {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "Attachment({:?}, size: {:?}, audio: {:?})",
-            self.kind, self.size, self.audio
+            "Attachment({:?}, size: {:?}, audio: {:?}, mime: {})",
+            self.kind,
+            self.size,
+            self.audio,
+            self.mime.is_some()
         )
     }
 }
@@ -785,6 +790,7 @@ impl ImageInfo {
                 kind: MediaKind::Picture,
                 source: Box::new(media.full.clone()),
                 audio: None,
+                mime: self.mime.clone(),
             }),
         }
     }
@@ -951,6 +957,15 @@ impl Message {
                 .file
                 .as_ref()
                 .is_some_and(|file| matches!(file.kind, MediaKind::Audio | MediaKind::Voice))
+    }
+
+    /// Whether this is a video message (not deleted).
+    pub fn is_video(&self) -> bool {
+        self.kind != MsgKind::Redacted
+            && self
+                .file
+                .as_ref()
+                .is_some_and(|file| file.kind == MediaKind::Video)
     }
 
     /// What saving this message would write to disk, if anything.

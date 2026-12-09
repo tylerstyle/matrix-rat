@@ -30,6 +30,7 @@ pub fn area(
         || app.help_open
         || app.modal.is_some()
         || app.images.viewer_open()
+        || app.video_open()
     {
         return None;
     }

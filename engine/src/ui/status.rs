@@ -753,20 +753,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
                     .timeline
                     .selected
                     .and_then(|i| app.room()?.messages.get(i))
-                    .and_then(|message| {
-                        if message.poll.as_ref().is_some_and(|poll| !poll.ended) {
-                            Some("vote")
-                        } else if message.is_playable() && !(in_app && message.is_sound()) {
-                            // Voice and audio: `x` above, where it plays them. In the
-                            // browser opening downloads (videos do not play there yet),
-                            // and a video with a thumbnail must not fall through to "view".
-                            (!app.platform.is_browser()).then_some("play")
-                        } else if message.image.is_some() {
-                            Some("view")
-                        } else {
-                            None
-                        }
-                    });
+                    .and_then(|message| timeline_open_hint(app, message, in_app));
                 if let Some(open) = open {
                     push_action(&mut hints, Context::Timeline, A::Open, open);
                 }
@@ -1583,6 +1570,27 @@ fn browser_height(app: &App, area_width: u16, area_height: u16) -> u16 {
             u16::try_from(lines.len()).unwrap_or(1).clamp(1, 2)
         }
         Some(FullWidthNotice::WithPrefix) | None => 1,
+    }
+}
+
+/// Short verb for `Action::Open` on a selected timeline message (`"vote"`, `"play"`, or
+/// `"view"`). Used directly by the terminal status bar; the browser status bar
+/// (`draw_browser`) omits per-message hints, while keeping the same non-fallthrough rule
+/// so a video with a thumbnail never turns into `"view"`.
+pub(crate) fn timeline_open_hint(
+    app: &App,
+    message: &crate::model::Message,
+    in_app_audio: bool,
+) -> Option<&'static str> {
+    if message.poll.as_ref().is_some_and(|poll| !poll.ended) {
+        Some("vote")
+    } else if message.is_playable() && !(in_app_audio && message.is_sound()) {
+        (!app.platform.is_browser() || (message.is_video() && app.video_offered()))
+            .then_some("play")
+    } else if message.image.is_some() {
+        Some("view")
+    } else {
+        None
     }
 }
 

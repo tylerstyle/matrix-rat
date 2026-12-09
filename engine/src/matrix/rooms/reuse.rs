@@ -911,6 +911,7 @@ fn whole(message: &Message) -> String {
              kind,
              source,
              audio,
+             mime,
          }| {
             let audio = audio.as_deref().map(
                 |AudioMeta {
@@ -919,7 +920,7 @@ fn whole(message: &Message) -> String {
                      mime,
                  }| format!("{duration:?} {waveform:?} {mime:?}"),
             );
-            format!("{key} {name} {size:?} {kind:?} {source:?} {audio:?}")
+            format!("{key} {name} {size:?} {kind:?} {source:?} {audio:?} {mime:?}")
         },
     );
     let thread = thread.as_ref().map(

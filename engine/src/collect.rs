@@ -310,6 +310,7 @@ pub(crate) mod tests {
                 "mxc://example.org/abc",
             ))),
             audio: None,
+            mime: None,
         });
         message
     }
