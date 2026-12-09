@@ -724,6 +724,9 @@ fn gallery_hint(
     } else {
         "← →"
     };
+    // A video's Play is the system's viewer (the desktop's player) where there is
+    // one: it is not named twice.
+    let open_key = open_key.filter(|_| !view.video);
     let long = [
         save_key.map(|key| format!("{key} download")),
         open_key.map(|key| format!("{key} system viewer")),

@@ -764,6 +764,18 @@ mod tests {
         app.on_event(key(KeyCode::Enter));
         assert_eq!(shown_key(&app), Some("mxc://example.org/$v-still.jpg"));
         assert!(screen(&mut app, 80).contains("▶ Play"));
+        // The system's viewer is not named beside Play: for a video they are the same.
+        let shown = screen(&mut app, 120);
+        assert!(
+            shown.contains("Enter play · s download · Esc back"),
+            "{shown}"
+        );
+        assert!(!shown.contains("system viewer"), "{shown}");
+        // For a picture it is.
+        app.on_event(key(KeyCode::Right));
+        let shown = screen(&mut app, 120);
+        assert!(shown.contains("system viewer"), "{shown}");
+        app.on_event(key(KeyCode::Left));
         // Enter plays the video (not its still picture); the viewer stays.
         app.on_event(key(KeyCode::Enter));
         assert_eq!(
