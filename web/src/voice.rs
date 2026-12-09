@@ -13,8 +13,17 @@ use matrix_rat_engine::engine::{
 /// Safari/iOS WebKit since 18.4).
 pub const MIME_TYPE: &str = "audio/webm;codecs=opus";
 
-/// Target voice bitrate (`32 kbps` ~= 240 KB/min, ~2.4 MB for a full 10-minute message).
-pub const AUDIO_BITS_PER_SECOND: u32 = 32_000;
+/// Target voice bitrate (`64 kbps` ~= 480 KB/min, ~4.8 MB for a full 10-minute message;
+/// well within the 16 MiB cap).
+pub const AUDIO_BITS_PER_SECOND: u32 = 64_000;
+
+/// Browser call-processing audio constraints turned off for voice messages so the mic
+/// captures raw audio instead of narrowband voice-call mode (on iOS WebKit, leaving
+/// `echoCancellation` on puts the mic in call-processing mode). Passed as plain `false`
+/// booleans, never `{ exact: false }`, so a device that cannot toggle one does not fail
+/// with `OverconstrainedError`.
+pub const RAW_MIC_FALSE_CONSTRAINTS: [&str; 3] =
+    ["echoCancellation", "noiseSuppression", "autoGainControl"];
 
 /// Chunk interval passed to `MediaRecorder.start(timeslice)` so oversized recordings are
 /// aborted during capture instead of after stopping.
@@ -212,6 +221,20 @@ pub fn finish_recording(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn raw_mic_constraints_and_64_kbps_bitrate_fit_within_browser_cap() {
+        assert_eq!(AUDIO_BITS_PER_SECOND, 64_000);
+        assert_eq!(
+            RAW_MIC_FALSE_CONSTRAINTS,
+            ["echoCancellation", "noiseSuppression", "autoGainControl"]
+        );
+        // Full 10-minute take at 64 kbps (~4.8 MB) fits comfortably inside the 16 MiB cap.
+        let limits = RecordLimits::browser();
+        let ten_min_bytes = (u64::from(AUDIO_BITS_PER_SECOND) / 8) * limits.longest.as_secs();
+        assert_eq!(ten_min_bytes, 4_800_000);
+        assert!(ten_min_bytes < limits.bytes as u64);
+    }
 
     #[test]
     fn maps_dom_and_remux_errors_without_raw_text() {
