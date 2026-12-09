@@ -211,8 +211,8 @@ impl App {
                 ));
             }
             Event::TooLarge => {
-                // ffmpeg stopped at the limit the job started with, which the server
-                // may have named a higher one since.
+                // ffmpeg stopped at the limit the job started with; the server may have
+                // named another since, so the notice names the job's.
                 let conversion = self.attach.conversions.remove(at);
                 self.converted_too_large(&conversion, conversion.limit);
             }
