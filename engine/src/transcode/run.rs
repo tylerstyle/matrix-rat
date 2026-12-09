@@ -1419,9 +1419,10 @@ mod tests {
     /// frames turned a quarter by the matrix, the place it was recorded at), converted
     /// by the real job with the real ffmpeg: H.264 comes out, its frames upright (no
     /// turn left to do), as long as before, played whole, and still saying where it was
-    /// recorded. An HDR one (HLG, as an iPhone's) comes out SDR where ffmpeg can
-    /// tone-map, also when only the file says it is HDR. Runs where ffmpeg has libx265
-    /// and libx264 (the build machine's gate); elsewhere it says so and checks nothing.
+    /// recorded; one at 120 frames a second comes out at 60. An HDR one (HLG, as an
+    /// iPhone's) comes out SDR where ffmpeg can tone-map, also when only the file says
+    /// it is HDR. Runs where ffmpeg has libx265 and libx264 (the build machine's gate);
+    /// elsewhere it says so and checks nothing.
     #[tokio::test]
     async fn a_real_hevc_video_becomes_an_upright_h264_mp4() {
         if !real_ffmpeg() {
@@ -1459,6 +1460,8 @@ mod tests {
             !said.contains("rotation") && !said.contains("Display Matrix"),
             "{said}"
         );
+        // 30 frames a second, as it was.
+        assert!(said.contains("\nr_frame_rate=30/1\n"), "{said}");
         let decoded = Command::new("ffmpeg")
             .args(["-v", "error", "-nostdin", "-xerror", "-i"])
             .arg(path)
@@ -1473,6 +1476,18 @@ mod tests {
         assert!(said.contains(&place), "{said}");
         assert!(said.contains("TAG:major_brand=isom\n"), "{said}");
         assert!(!said.contains("qt  "), "{said}");
+        drop(seen);
+        assert!(folders(&dir).is_empty());
+
+        // At 120 frames a second (as an iPhone 16 Pro records 4K): 60 come out, what a
+        // phone decodes.
+        let fast = scratch.0.join("IMG_0045.MOV");
+        assert!(make_hevc(&fast, &["-r", "120"]));
+        assert!(probe(&fast).contains("\nr_frame_rate=120/1\n"));
+        let seen = convert(&fast, &dir).await;
+        let said = probe(converted(&seen).file.path());
+        assert!(said.contains("\nr_frame_rate=60/1\n"), "{said}");
+        assert!(said.contains("\navg_frame_rate=60/1\n"), "{said}");
         drop(seen);
         assert!(folders(&dir).is_empty());
 

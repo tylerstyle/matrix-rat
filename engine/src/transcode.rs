@@ -200,6 +200,11 @@ fn tone_map(hdr: Hdr) -> String {
 /// The first video and the first sound (if there is one) are kept; H.264 at a quality
 /// close to the phone's (`-crf 23`) and quickly (`veryfast`), in the 8-bit 4:2:0 every
 /// player takes, with the index at the front so the video plays while it downloads.
+/// At most 60 frames a second (`-fpsmax`), as an iPhone records with its "Most
+/// Compatible" setting: H.264 of a 4K video at 120 is beyond what many phones decode
+/// (level 6), at 60 it is not (5.2). A video of 30 or 60 frames a second is unchanged.
+/// (An ffmpeg older than 4.4 knows no `-fpsmax` and refuses to start: the video goes as
+/// it is, as when converting fails.)
 /// Rotation is left to ffmpeg's default (it turns the frames upright). The metadata is
 /// copied, Apple's own keys too (`use_metadata_tags`: the place an iPhone recorded at
 /// is one, which an MP4 would leave out otherwise), but not what ffmpeg says of the
@@ -228,6 +233,7 @@ pub fn arguments(input: &Path, output: &Path, plan: Plan) -> Vec<OsString> {
         args.extend(words(&["-color_primaries", "bt709", "-color_trc", "bt709"]));
         args.extend(words(&["-colorspace", "bt709"]));
     }
+    args.extend(words(&["-fpsmax", "60"]));
     args.extend(words(&["-c:v", "libx264", "-preset", "veryfast"]));
     args.extend(words(&["-crf", "23", "-pix_fmt", "yuv420p"]));
     let audio = if plan.copy_audio { "copy" } else { "aac" };
@@ -484,6 +490,8 @@ mod tests {
                 "0:a:0?",
                 "-map_metadata",
                 "0",
+                "-fpsmax",
+                "60",
                 "-c:v",
                 "libx264",
                 "-preset",
@@ -556,7 +564,9 @@ mod tests {
                     "bt709"
                 ]
             );
-            assert!(vf < args.iter().position(|word| *word == "-c:v").unwrap());
+            // The frames are capped after the filters too.
+            let cap = args.iter().position(|word| *word == "-fpsmax").unwrap();
+            assert!(vf < cap && cap < args.iter().position(|word| *word == "-c:v").unwrap());
             let audio = args.iter().position(|word| *word == "-c:a").unwrap();
             assert_eq!(args[audio + 1], "aac");
             assert_eq!(args.len(), sdr.len() + 8);
