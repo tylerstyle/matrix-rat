@@ -34,9 +34,7 @@ use std::time::Duration;
 
 use tokio::sync::mpsc::UnboundedReceiver;
 
-#[cfg(any(not(target_family = "wasm"), test))]
 use super::MAX_AMPLITUDE;
-#[cfg(any(not(target_family = "wasm"), test))]
 use super::TempAudio;
 use super::recorder::Tool;
 
@@ -51,13 +49,44 @@ pub const RATE: u32 = 48_000;
 #[cfg(any(not(target_family = "wasm"), test))]
 const WINDOW: u32 = RATE / 20;
 /// The most values of a waveform sent with a voice message.
-#[cfg(any(not(target_family = "wasm"), test))]
 pub const WAVE_VALUES: usize = 100;
 /// The waveform is drawn against the loudest moment of the recording, but never
 /// against less than this (of 32767): a recording of near silence is not blown up
 /// into a loud one.
-#[cfg(any(not(target_family = "wasm"), test))]
-const QUIET: u16 = 1024;
+pub const QUIET: u16 = 1024;
+/// Longest voice message recorded in the browser (10 minutes; stops without sending).
+pub const BROWSER_LONGEST: Duration = Duration::from_secs(10 * 60);
+/// How long before [`BROWSER_LONGEST`] the browser shows the end-approaching hint (30 s).
+pub const BROWSER_WARN_BEFORE: Duration = Duration::from_secs(30);
+/// Maximum remuxed Ogg/Opus bytes kept for a browser voice message (16 MiB).
+pub const BROWSER_MAX_BYTES: usize = super::webm_opus::DEFAULT_MAX_OUTPUT;
+
+/// Where a running recording stands relative to its maximum length and warning threshold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LimitStatus {
+    /// More than `warn_before` remains.
+    Ok,
+    /// Within the final `warn_before` window; `left_secs` is rounded up (`1..=warn_before`).
+    Warning { left_secs: u64 },
+    /// Reached or passed `longest`: stop immediately and keep as a draft (do not send).
+    Reached,
+}
+
+/// Pure clock check for a recording's duration limit and pre-stop warning window.
+pub fn limit_status(elapsed: Duration, longest: Duration, warn_before: Duration) -> LimitStatus {
+    if elapsed >= longest {
+        return LimitStatus::Reached;
+    }
+    let remaining = longest.saturating_sub(elapsed);
+    if remaining <= warn_before {
+        let secs = remaining.as_secs() + u64::from(remaining.subsec_nanos() > 0);
+        return LimitStatus::Warning {
+            left_secs: secs.max(1),
+        };
+    }
+    LimitStatus::Ok
+}
+
 /// The bounds of a recording.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
@@ -69,6 +98,18 @@ pub struct Limits {
     pub shortest: Duration,
     /// The most bytes of Ogg/Opus kept.
     pub bytes: usize,
+}
+
+impl Limits {
+    /// Bounds for browser voice recording (`PLAN.md` §6.1: 10-minute auto-stop, 16 MiB cap).
+    pub const fn browser() -> Self {
+        Self {
+            start: Duration::from_secs(10),
+            longest: BROWSER_LONGEST,
+            shortest: Duration::from_millis(500),
+            bytes: BROWSER_MAX_BYTES,
+        }
+    }
 }
 
 impl Default for Limits {
@@ -94,9 +135,8 @@ pub enum RecordControl {
 
 /// Why there is no recording.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg(any(not(target_family = "wasm"), test))]
 pub enum Failure {
-    /// One of the two programs could not be started.
+    /// One of the two programs could not be started (or browser recorder failed to start).
     Start,
     /// No sound arrived in time.
     NoSound,
@@ -110,13 +150,29 @@ pub enum Failure {
     TooLarge,
     /// The file could not be written.
     NotKept,
+    /// Browser microphone permission was denied or blocked by browser settings.
+    PermissionDenied,
+    /// No microphone device is available.
+    NoMicrophone,
+    /// The microphone could not be opened (busy / hardware error).
+    MicBusy,
+    /// Browser lacks `MediaRecorder` + `audio/webm;codecs=opus` or secure context.
+    Unsupported,
 }
 
-/// A finished recording, waiting in a file of its own.
-#[cfg(any(not(target_family = "wasm"), test))]
+/// Where a finished recording's Ogg/Opus bytes live: an owner-only file on the terminal,
+/// or an in-memory buffer in the browser.
+pub enum RecordedAudio {
+    File(TempAudio),
+    Bytes(Vec<u8>),
+}
+
+/// A finished recording, waiting in a file of its own or in memory (browser).
 pub struct Recording {
-    /// Removed when this is dropped.
+    /// Removed when this is dropped (or freed from memory in the browser).
     pub file: TempAudio,
+    /// In-memory Ogg/Opus bytes for browser recordings (`Some` on browser, `None` on terminal).
+    pub bytes: Option<Vec<u8>>,
     pub duration: Duration,
     /// At most [`WAVE_VALUES`] values, each at most [`MAX_AMPLITUDE`].
     pub waveform: Vec<u16>,
@@ -128,8 +184,37 @@ pub struct Recording {
     pub full: bool,
 }
 
-/// Hand-written: the waveform is the shape of what was said.
-#[cfg(any(not(target_family = "wasm"), test))]
+impl Recording {
+    /// Builds a finished browser voice recording held in memory (no temp file on disk).
+    pub fn from_bytes(
+        ogg: Vec<u8>,
+        duration: Duration,
+        waveform: Vec<u16>,
+        silent: bool,
+        full: bool,
+    ) -> Self {
+        let size = ogg.len() as u64;
+        Self {
+            file: TempAudio::empty(),
+            bytes: Some(ogg),
+            duration,
+            waveform,
+            size,
+            silent,
+            full,
+        }
+    }
+
+    /// Extracts the underlying terminal file or in-memory Ogg/Opus buffer.
+    pub fn into_audio(self) -> RecordedAudio {
+        match self.bytes {
+            Some(bytes) => RecordedAudio::Bytes(bytes),
+            None => RecordedAudio::File(self.file),
+        }
+    }
+}
+
+/// Hand-written: the waveform and bytes are the shape and content of what was said.
 impl fmt::Debug for Recording {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Recording")
@@ -142,7 +227,6 @@ impl fmt::Debug for Recording {
 
 /// What the app hears of a recording.
 #[derive(Debug)]
-#[cfg(any(not(target_family = "wasm"), test))]
 pub enum RecordEvent {
     /// The first sound arrived: the microphone is heard.
     Started,
@@ -160,7 +244,6 @@ pub enum RecordEvent {
 
 /// A [`RecordEvent`] for the recording with this number. Nothing in it names a room.
 #[derive(Debug)]
-#[cfg(any(not(target_family = "wasm"), test))]
 pub struct RecordUpdate {
     pub id: u64,
     pub event: RecordEvent,
@@ -200,10 +283,30 @@ impl fmt::Debug for RecordRequest {
 
 /// Whether `bytes` begin as an Ogg stream of Opus does: a first page that holds the
 /// Opus header and nothing else.
-#[cfg(any(not(target_family = "wasm"), test))]
-fn is_ogg_opus(bytes: &[u8]) -> bool {
+pub fn is_ogg_opus(bytes: &[u8]) -> bool {
     // The page's header is 27 bytes and, for one packet, one more; then the packet.
     bytes.len() >= 36 && bytes.starts_with(b"OggS") && &bytes[28..36] == b"OpusHead"
+}
+
+/// Thins `windows` (each a peak amplitude in `0..=i16::MAX`) down to at most
+/// [`WAVE_VALUES`] MSC3246 bars scaled against `loudest.max(QUIET)`.
+pub fn build_waveform(windows: &[u16], loudest: u16) -> Vec<u16> {
+    let thinned = if windows.len() > WAVE_VALUES {
+        super::peaks(windows, WAVE_VALUES)
+    } else {
+        windows.to_vec()
+    };
+    let top = loudest.max(QUIET);
+    thinned
+        .into_iter()
+        .map(|value| scaled(value, top))
+        .collect()
+}
+
+/// Scales `value` of `top` into `0..=MAX_AMPLITUDE` (MSC3246).
+pub fn scaled(value: u16, top: u16) -> u16 {
+    let part = u32::from(value) * u32::from(MAX_AMPLITUDE) / u32::from(top.max(1));
+    part.min(u32::from(MAX_AMPLITUDE)) as u16
 }
 
 /// Counts the sound that passes: how much, and how loud.
@@ -304,19 +407,8 @@ impl Meter {
         if self.in_window > 0 {
             values.push(self.window);
         }
-        if values.len() > WAVE_VALUES {
-            values = super::peaks(&values, WAVE_VALUES);
-        }
-        let top = self.loudest.max(QUIET);
-        values.into_iter().map(|value| scaled(value, top)).collect()
+        build_waveform(&values, self.loudest)
     }
-}
-
-/// `value` of `top`, as a waveform's value.
-#[cfg(any(not(target_family = "wasm"), test))]
-fn scaled(value: u16, top: u16) -> u16 {
-    let part = u32::from(value) * u32::from(MAX_AMPLITUDE) / u32::from(top.max(1));
-    part.min(u32::from(MAX_AMPLITUDE)) as u16
 }
 
 #[cfg(test)]

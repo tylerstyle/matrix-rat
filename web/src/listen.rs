@@ -765,6 +765,7 @@ pub(crate) fn install(shell: &Rc<Shell>) -> Result<(), &'static str> {
                 // its `Blob`s go. A locked screen is no `pagehide`: there it plays on.
                 shell.stop_audio(true);
                 shell.close_video(true);
+                shell.cancel_recording();
                 shell.run(Work::FlushDraft);
                 shell.field().wipe_secret();
             }

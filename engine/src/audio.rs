@@ -30,6 +30,7 @@ pub mod record;
 pub mod recorder;
 #[cfg(not(target_family = "wasm"))]
 mod temp;
+pub mod webm_opus;
 
 use std::ffi::OsString;
 use std::fmt;
@@ -318,6 +319,13 @@ impl fmt::Debug for TempAudio {
 impl TempAudio {
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Inert placeholder (no file on disk) used by browser in-memory recordings.
+    pub(crate) fn empty() -> Self {
+        Self {
+            path: PathBuf::new(),
+        }
     }
 }
 

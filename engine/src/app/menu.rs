@@ -110,7 +110,11 @@ impl App {
         mut items: Vec<menu::Item>,
         at: Anchor,
     ) {
-        menu::filter_for_platform(&mut items, self.platform);
+        menu::filter_for_platform_with_voice(
+            &mut items,
+            self.platform,
+            self.browser_voice_enabled(),
+        );
         match Menu::new(target, title, items, at) {
             Some(menu) => self.open_modal(Modal::Menu(menu)),
             None => self.show_toast("Nothing to do here"),

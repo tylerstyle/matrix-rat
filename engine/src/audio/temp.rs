@@ -60,7 +60,9 @@ impl TempAudio {
 
 impl Drop for TempAudio {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        if !self.path.as_os_str().is_empty() {
+            let _ = fs::remove_file(&self.path);
+        }
     }
 }
 

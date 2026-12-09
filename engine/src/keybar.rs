@@ -29,6 +29,9 @@ pub enum BarKey {
     Down,
     Right,
     Palette,
+    /// Opt-in browser voice record/stop chip (`Rec` / ` ■ `), shown only when the
+    /// `"Record voice messages"` setting is enabled (or a recording is active).
+    Record,
 }
 
 impl BarKey {
@@ -63,7 +66,7 @@ impl BarKey {
             Self::Down => "↓",
             Self::Right => "→",
             Self::Palette => "☰",
-            Self::Paste => "",
+            Self::Paste | Self::Record => "",
         }
     }
 }
@@ -184,7 +187,8 @@ impl ModifierLatch {
             | BarKey::Up
             | BarKey::Down
             | BarKey::Right
-            | BarKey::Palette => false,
+            | BarKey::Palette
+            | BarKey::Record => false,
         }
     }
 
@@ -211,6 +215,10 @@ impl ModifierLatch {
             BarKey::Palette => {
                 self.clear_latched();
                 return Some(InputEvent::Shell(ShellCommand::Palette));
+            }
+            BarKey::Record => {
+                self.clear_latched();
+                return Some(InputEvent::Shell(ShellCommand::RecordVoice));
             }
             BarKey::Paste => {
                 self.clear_latched();

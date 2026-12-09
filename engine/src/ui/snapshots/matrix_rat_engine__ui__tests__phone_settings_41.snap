@@ -3,13 +3,13 @@ source: engine/src/ui/mod.rs
 expression: v
 ---
 " ╭ Settings ───────────────────────────╮ "
-"╭│   Read receipts         ● on      ▲ │╮"
-"││   Read markers          ● on        ││"
-"││   Notifications                     ││"
+"╭│   Notifications                   ▲ │╮"
 "││     ○ browser   Allow               ││"
 "││   Do not disturb        ○ off       ││"
 "││   Unread count in title ● on        ││"
 "││   Notification keywords             ││"
+"││   Record voice messages             ││"
+"││     ○ not available                 ││"
 "││ Help                                ││"
 "││   Key bindings          default     ││"
 "││   What the app found                ││"

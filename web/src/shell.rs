@@ -26,9 +26,9 @@ use matrix_rat_engine::engine::{
     App, AudioEnd, ColorScheme, Config, InputEvent, Instant, KeyEvent, KeyModifiers, MatrixEvent,
     MatrixHandle, MissedTickBehavior, MouseEvent, NothingHere, NotificationFailure,
     NotificationPermission, OsRequest, PageColors, Paths, Picked, PictureKind, Platform,
-    PlayerEvent, PlayerUpdate, ReadyNotices, SecretStoreMode, Storage, StorageEstimate, TextKind,
-    UpdateBanner, VideoEvent, VideoUpdate, WorkerOptions, browser_login_offered, draw, interval,
-    sleep_until, spawn_with,
+    PlayerEvent, PlayerUpdate, ReadyNotices, RecordUpdate, SecretStoreMode, Storage,
+    StorageEstimate, TextKind, UpdateBanner, VideoEvent, VideoUpdate, WorkerOptions,
+    browser_login_offered, draw, interval, sleep_until, spawn_with,
 };
 use ratzilla::CellSized;
 use ratzilla::DomBackend;
@@ -280,7 +280,7 @@ use crate::notify::{DeliveryState, FallbackNote, NoticeClick};
 use crate::storage::{BrowserStorage, LocalStore, MemoryStore};
 use crate::{
     audio_dom, avatars_dom, bitmaps, dom, field_dom, files_dom, listen, notify_dom, page,
-    pictures_dom, pointer, service_worker, video_dom, viewport,
+    pictures_dom, pointer, service_worker, video_dom, viewport, voice_dom,
 };
 
 /// The module stopped: a panic ran its hook (the module runs no more after it, but a
@@ -349,6 +349,8 @@ pub(crate) enum Work {
     Video(VideoUpdate),
     /// The user clicked `"Download original"` inside `#video-overlay`.
     VideoDownload,
+    /// The browser voice recorder reported progress, completion, or failure: `App::on_recording`.
+    Recording(RecordUpdate),
     /// Wake or restart the Matrix worker's sync after returning from background / offline.
     NudgeSync,
 }
@@ -477,6 +479,8 @@ pub(crate) struct Shell {
     video: Option<video_dom::VideoOut>,
     /// Last `App::video_interactive()` state mirrored for DOM listeners.
     video_interactive: Cell<bool>,
+    /// Opt-in browser voice message recorder (requests mic only when the user records).
+    voice: voice_dom::VoiceRecorder,
 }
 
 /// A start that failed: its kind (for the console), and the handle of the worker it had
@@ -618,6 +622,8 @@ impl Shell {
             Some(out) => app.set_video_formats(out.formats()),
             None => dom::log_kind("no video element in this page: videos are not played"),
         }
+        // Feature probe only: never calls `getUserMedia`.
+        app.set_voice_recording_supported(voice_dom::is_supported());
         let shell = Rc::new(Self {
             app: RefCell::new(app),
             terminal: RefCell::new(terminal),
@@ -664,6 +670,7 @@ impl Shell {
             audio,
             video,
             video_interactive: Cell::new(false),
+            voice: voice_dom::VoiceRecorder::default(),
         });
         shell.sync_theme();
         shell.sync_field(GestureFocus::None, true);
@@ -785,7 +792,7 @@ impl Shell {
     pub(crate) fn audio_active(&self) -> bool {
         self.audio
             .as_ref()
-            .is_some_and(audio_dom::AudioOut::is_active)
+            .is_some_and(audio_dom::AudioOut::has_media_session)
     }
 
     pub(crate) fn video(&self) -> Option<&video_dom::VideoOut> {
@@ -810,6 +817,16 @@ impl Shell {
             out.sync(None, false, 0.0);
         }
         self.video_interactive.set(false);
+    }
+
+    pub(crate) fn voice(&self) -> &voice_dom::VoiceRecorder {
+        &self.voice
+    }
+
+    /// Cancels any running browser voice recording immediately, releasing microphone
+    /// tracks (logout, `pagehide`, session end).
+    pub(crate) fn cancel_recording(&self) {
+        self.voice.cancel();
     }
 
     /// Stops the sound that plays, and lets its `Blob` go (logout, `pagehide`): the app
@@ -1593,9 +1610,10 @@ impl Shell {
                 )
             );
             if session_ended {
-                // Sound and video belonged to the session.
+                // Sound, video, and any active recording belonged to the session.
                 self.stop_audio(false);
                 self.close_video(false);
+                self.cancel_recording();
                 self.cancel_composition_state();
                 self.clear_badge();
                 notify_dom::clear_notice_key_cache();
@@ -1637,6 +1655,7 @@ impl Shell {
                     | Work::Audio(_)
                     | Work::Video(_)
                     | Work::VideoDownload
+                    | Work::Recording(_)
             );
             let (effects, room_changed) = {
                 let mut app = self.app.borrow_mut();
@@ -1701,6 +1720,7 @@ impl Shell {
                     Work::Audio(update) => app.on_audio(update),
                     Work::Video(update) => app.on_video(update),
                     Work::VideoDownload => app.save_video_original(),
+                    Work::Recording(update) => app.on_recording(update),
                 }
                 let room_changed = self.last_room_id.try_borrow_mut().is_ok_and(|mut prev| {
                     let next_room = app.open_room_id();
@@ -2092,7 +2112,19 @@ impl Shell {
                     voice,
                 } => {
                     let update = match self.audio() {
-                        Some(out) => out.play(self, id, bytes, mime, voice),
+                        Some(out) => out.play(self, id, bytes, mime, voice, true),
+                        None => Some(PlayerUpdate {
+                            id,
+                            event: PlayerEvent::Ended(AudioEnd::Failed),
+                        }),
+                    };
+                    if let Some(update) = update {
+                        self.run(Work::Audio(update));
+                    }
+                }
+                OsRequest::PlayVoicePreview { id, bytes, mime } => {
+                    let update = match self.audio() {
+                        Some(out) => out.play(self, id, bytes, mime, true, false),
                         None => Some(PlayerUpdate {
                             id,
                             event: PlayerEvent::Ended(AudioEnd::Failed),
@@ -2139,6 +2171,14 @@ impl Shell {
                     if let Some(out) = self.video() {
                         out.close(false, self.audio_active());
                     }
+                }
+                OsRequest::StartRecording { id, limits } => {
+                    if let Some(update) = self.voice.start(self, id, limits) {
+                        self.run(Work::Recording(update));
+                    }
+                }
+                OsRequest::RecordControl { id, control } => {
+                    self.voice.control(self, id, control);
                 }
             }
         }
@@ -2331,7 +2371,8 @@ impl Shell {
         if let Ok(mut bitmaps) = self.bitmaps.try_borrow_mut() {
             bitmaps.clear();
         }
-        // Sound and video stop with the app, and their `Blob`s go.
+        // Sound, video, and any active recording stop with the app; mic tracks and Blobs go.
+        self.voice.cancel();
         if let Some(out) = self.audio() {
             let _ = out.close();
         }

@@ -721,10 +721,12 @@ pub enum Setting {
     WindowTitle,
     /// What the app found where it runs (`Action::Doctor`).
     Doctor,
+    /// Browser-only switch enabling voice message recording (off by default).
+    RecordVoice,
 }
 
 impl Setting {
-    pub const ALL: [Setting; 38] = [
+    pub const ALL: [Setting; 39] = [
         Setting::Theme,
         Setting::ThemePairing,
         Setting::ThemeDark,
@@ -748,6 +750,7 @@ impl Setting {
         Setting::DownloadDir,
         Setting::AudioPlayer,
         Setting::AudioRecorder,
+        Setting::RecordVoice,
         Setting::TranscribeCommand,
         Setting::TranscribeModel,
         Setting::TranslateCommand,
@@ -791,6 +794,7 @@ impl Setting {
             | Setting::DownloadDir
             | Setting::AudioPlayer
             | Setting::AudioRecorder
+            | Setting::RecordVoice
             | Setting::TranscribeCommand
             | Setting::TranscribeModel
             | Setting::TranslateCommand
@@ -832,6 +836,7 @@ impl Setting {
             Setting::DownloadDir => "Download folder",
             Setting::AudioPlayer => "Audio player",
             Setting::AudioRecorder => "Voice recorder",
+            Setting::RecordVoice => "Record voice messages",
             Setting::TranscribeCommand => "Transcribe with",
             Setting::TranscribeModel => "Whisper model",
             Setting::TranslateCommand => "Translate with",
@@ -895,6 +900,7 @@ impl Setting {
                 | Setting::DownloadDir
                 | Setting::AudioPlayer
                 | Setting::AudioRecorder
+                | Setting::RecordVoice
                 | Setting::TranscribeCommand
                 | Setting::TranscribeModel
                 | Setting::TranslateCommand
@@ -960,6 +966,9 @@ impl Setting {
             }
             Setting::AudioRecorder => {
                 "What records voice messages: auto, or a command that writes raw sound (16-bit, mono, 48 kHz) to its output."
+            }
+            Setting::RecordVoice => {
+                "Off by default; asks for the microphone only on your first recording. Stops at 10 minutes without sending."
             }
             Setting::TranscribeCommand => {
                 "Audio to text on this machine: auto (whisper-cli, model below), or a command: given the file, it prints the text."

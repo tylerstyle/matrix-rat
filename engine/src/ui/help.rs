@@ -74,6 +74,7 @@ fn section_rows(
     keymap: &Keymap,
     context: Context,
     platform: Platform,
+    browser_voice: bool,
     max_width: Option<usize>,
 ) -> Vec<(RowKind, Line<'static>)> {
     let mut lines = vec![(
@@ -86,7 +87,7 @@ fn section_rows(
     for binding in keymap
         .bindings()
         .iter()
-        .filter(|b| b.context == context && b.action.available_on(platform))
+        .filter(|b| b.context == context && b.action.available_with_voice(platform, browser_voice))
     {
         let label = format!(" {:<11} ", binding.label);
         let description =
@@ -182,6 +183,7 @@ fn sections_rows(
     theme: &Theme,
     keymap: &Keymap,
     platform: Platform,
+    browser_voice: bool,
     max_width: Option<usize>,
 ) -> Vec<(Context, Vec<(RowKind, Line<'static>)>)> {
     Context::ALL
@@ -189,7 +191,7 @@ fn sections_rows(
         .map(|context| {
             (
                 context,
-                section_rows(theme, keymap, context, platform, max_width),
+                section_rows(theme, keymap, context, platform, browser_voice, max_width),
             )
         })
         .collect()
@@ -201,7 +203,7 @@ pub(crate) fn sections(
     keymap: &Keymap,
     platform: Platform,
 ) -> Vec<(Context, Vec<Line<'static>>)> {
-    sections_rows(theme, keymap, platform, None)
+    sections_rows(theme, keymap, platform, false, None)
         .into_iter()
         .map(|(context, rows)| (context, rows.into_iter().map(|(_, line)| line).collect()))
         .collect()
@@ -242,7 +244,13 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
     };
     let inner_text_w = width.saturating_sub(4).max(1) as usize;
     let col_w = (inner_text_w / columns_wanted).max(1);
-    let sections = sections_rows(&theme, &app.keymap, app.platform, Some(col_w));
+    let sections = sections_rows(
+        &theme,
+        &app.keymap,
+        app.platform,
+        app.browser_voice_enabled(),
+        Some(col_w),
+    );
     // Rows for keys when the status line below stays visible.
     let room = area.height.saturating_sub(3) as usize;
     let rows_of = |columns: &[Vec<Line>]| columns.iter().map(Vec::len).max().unwrap_or(0);
@@ -370,7 +378,7 @@ mod tests {
         let keymap = Keymap::default();
         text(&flow(
             &theme,
-            &sections_rows(&theme, &keymap, Platform::Terminal, None),
+            &sections_rows(&theme, &keymap, Platform::Terminal, false, None),
             columns,
             spaced,
         ))
@@ -383,7 +391,7 @@ mod tests {
         for screen_w in [41u16, 36] {
             let popup_w = 56.min(screen_w.saturating_sub(2));
             let col_w = popup_w.saturating_sub(4).max(1) as usize;
-            let rows = sections_rows(&theme, &keymap, Platform::Browser, Some(col_w));
+            let rows = sections_rows(&theme, &keymap, Platform::Browser, false, Some(col_w));
             let flowed = flow(&theme, &rows, 1, false);
             assert_eq!(flowed.len(), 1);
             let lines: Vec<String> = flowed[0].iter().map(ToString::to_string).collect();

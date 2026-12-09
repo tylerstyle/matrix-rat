@@ -191,15 +191,21 @@ impl AttachState {
             return;
         }
         let pending = &self.pending;
-        let waits = |path: &std::path::Path| {
+        let waits_path = |path: &std::path::Path| {
             pending
                 .values()
                 .flatten()
                 .any(|file| file.path() == Some(path))
         };
-        self.pasted.retain(|picture| waits(picture.path()));
-        self.voices.retain(|voice| waits(voice.path()));
-        self.converted.retain(|video| waits(video.path()));
+        let waits_voice = |voice: &super::voice::VoiceNote| {
+            pending
+                .values()
+                .flatten()
+                .any(|file| voice.matches_source(&file.source))
+        };
+        self.pasted.retain(|picture| waits_path(picture.path()));
+        self.voices.retain(waits_voice);
+        self.converted.retain(|video| waits_path(video.path()));
     }
 
     /// A send was handed to the worker and not answered yet.
@@ -209,15 +215,15 @@ impl AttachState {
 
     /// The voice message recorded here that waits as `file`, if it is one.
     pub fn voice(&self, file: &Chosen) -> Option<&super::voice::VoiceNote> {
-        let path = file.path()?;
-        self.voices.iter().find(|voice| voice.path() == path)
+        self.voices
+            .iter()
+            .find(|voice| voice.matches_source(&file.source))
     }
 
     /// A recording joins the files waiting in `scope`.
-    #[cfg(any(not(target_family = "wasm"), test))]
     pub(super) fn add_voice(&mut self, scope: Scope, voice: super::voice::VoiceNote, size: u64) {
         self.pending.entry(scope).or_default().push(Chosen {
-            source: Source::Path(voice.path().to_owned()),
+            source: voice.to_source(),
             name: super::voice::VOICE_NAME.to_owned(),
             size,
         });
@@ -339,9 +345,7 @@ impl App {
             && index < waiting.len()
         {
             let removed = waiting.remove(index);
-            if let Some(path) = removed.path() {
-                self.stop_draft_audio_for(path);
-            }
+            self.stop_draft_audio_for(&super::voice::DraftKey::from_source(&removed.source));
             self.attach.sweep();
         }
     }
@@ -401,7 +405,6 @@ impl App {
 
     /// Puts back the draft that `/upload` set aside for `scope` (or clears `/upload `),
     /// whether that conversation is still open or waiting in the background.
-    #[cfg(any(not(target_family = "wasm"), test))]
     pub(super) fn restore_draft_for(&mut self, scope: &Scope) {
         if self.attach_scope().as_ref() == Some(scope) {
             if upload::command_argument(self.composer.text()).is_some() {

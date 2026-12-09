@@ -504,7 +504,8 @@ impl App {
                 | BarKey::Up
                 | BarKey::Down
                 | BarKey::Right
-                | BarKey::Palette => return,
+                | BarKey::Palette
+                | BarKey::Record => return,
             };
             self.show_toast(note);
             self.dirty = true;
@@ -1337,6 +1338,7 @@ impl App {
                 }
             }
             ShellCommand::Palette => self.perform(Action::OpenPalette),
+            ShellCommand::RecordVoice => self.perform(Action::RecordVoice),
             ShellCommand::Paste => {
                 self.request_clipboard_paste();
             }

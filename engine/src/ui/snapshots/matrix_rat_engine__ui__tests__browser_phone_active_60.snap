@@ -17,7 +17,7 @@ expression: view
 "╰ carol is typing… ────────────────────────────────────────╯"
 "                                                            "
 "                                                            "
-" ☰   Esc Tab Ctrl Alt    ↵     ←     ↑     ↓     →    Paste" Hidden by multi-width symbols: [(2, " ")]
+" ☰   Esc Tab Ctrl Alt  ↵    ←    ↑    ↓    →       ■  Paste" Hidden by multi-width symbols: [(2, " ")]
 "                                                            "
 "                                                            "
 "╭ 3 Message ────────────────────────────────────────╮       "

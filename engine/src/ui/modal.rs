@@ -376,6 +376,8 @@ fn toggle_dot_role(app: &App, setting: Setting, value: &str) -> (&'static str, R
             | NotificationPermission::Default
             | NotificationPermission::Unavailable => ("○ ", Role::Muted),
         }
+    } else if setting == Setting::RecordVoice && !app.browser_voice_supported() {
+        ("○ ", Role::Muted)
     } else if value != "off" {
         ("● ", Role::StatusOk)
     } else {
@@ -469,6 +471,7 @@ fn setting_status_text_role(
         | Setting::DownloadDir
         | Setting::AudioPlayer
         | Setting::AudioRecorder
+        | Setting::RecordVoice
         | Setting::TranscribeCommand
         | Setting::TranscribeModel
         | Setting::TranslateCommand
@@ -514,6 +517,7 @@ fn push_setting_visuals(
         | Setting::SearchHistory
         | Setting::RoomPreviews
         | Setting::KeepNotes
+        | Setting::RecordVoice
         | Setting::Notifications => {
             let (dot, role, wants_allow) = toggle_dot_role(app, setting, &value);
             let state = format!("{dot}{value}");
@@ -969,6 +973,7 @@ fn settings(frame: &mut Frame, app: &mut App, area: Rect, menu: &mut SettingsMen
                     | Setting::SearchHistory
                     | Setting::RoomPreviews
                     | Setting::KeepNotes
+                    | Setting::RecordVoice
                     | Setting::Notifications => {
                         let (dot, role, wants_allow) = toggle_dot_role(app, setting, &value);
                         let state = truncate(&format!("{dot}{value}"), room);

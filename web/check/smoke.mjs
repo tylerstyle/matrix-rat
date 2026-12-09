@@ -256,7 +256,7 @@ const versionStates = new Map();
 const workerLog = [];
 // SMOKE_ONLY=<part>: only that part (plain, leftovers, demo, touch, keybar, viewport,
 // field, kb, doctor, framed, scheme, session, leftovers-live, avatars, decode, playback,
-// video-poster, video, links, files, worker).
+// video-poster, video, voice, links, files, worker).
 const only = process.env.SMOKE_ONLY || null;
 const part = (name) => !only || only === name;
 function send(method, params = {}, sessionId) {
@@ -11410,6 +11410,499 @@ if (sessionUrl && part("video")) {
   }
 } else if (part("video")) {
   info("the browser video check (part 5a-6) needs a session page URL: skipped");
+}
+
+// --- 5a-7. Browser voice message recording (Task 236) --------------------------------
+// Behind the browser-only "Record voice messages" switch (off by default). Requires
+// headless Chromium launched with --use-fake-device-for-media-stream and
+// --use-fake-ui-for-media-stream. Checks:
+//  1. Default OFF: no mic glyph, no Help / palette entry, Alt-M is a no-op, 0 getUserMedia calls.
+//  2. Unsupported browser (no MediaRecorder): setting says "not available", stays off, 0 getUserMedia.
+//  3. Toggle ON: setting persists, mic glyph shown, still 0 getUserMedia until first recording.
+//  4. Permission denied (NotAllowedError): clear message pointing to browser settings.
+//  5. Discard (Esc): cancels recording cleanly, stops every MediaStreamTrack ("ended").
+//  6. Record ~2.5 s -> stop (tracks "ended") -> listen preview (audio/ogg Blob, NO Media Session!)
+//     -> send -> verify m.audio + org.matrix.msc3245.voice + audio/ogg starting with OggS / OpusHead
+//     + duration + MSC3246 waveform -> play sent voice message via existing playback (`x`).
+//  7. Room change while recording: stops every MediaStreamTrack ("ended").
+//  8. Phone key bar (390x844, coarse pointer): "Rec" absent when OFF, shown when ON, tap to record/stop.
+
+if (sessionUrl && part("voice")) {
+  const homeserver = new URL(sessionUrl).origin;
+  const cs = async (method, path, token, body, contentType = "application/json") => {
+    const headers = {};
+    if (token) headers.Authorization = `Bearer ${token}`;
+    if (body !== undefined) headers["Content-Type"] = contentType;
+    const res = await fetch(`${homeserver}${path}`, {
+      method,
+      headers,
+      body: body === undefined ? undefined : (Buffer.isBuffer(body) ? body : JSON.stringify(body)),
+    });
+    const json = await res.json().catch(() => null);
+    return { ok: res.ok, status: res.status, json };
+  };
+  const VOICE_WATCH = `(() => {
+    const log = window.__mrVoice = {
+      gumCalls: 0,
+      denyNext: false,
+      tracks: [],
+      stopCalls: 0,
+      created: [],
+      revoked: [],
+      plays: [],
+      element: null,
+      msUpdates: [],
+    };
+    if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
+      const origGum = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
+      navigator.mediaDevices.getUserMedia = async function (constraints) {
+        log.gumCalls += 1;
+        if (log.denyNext) {
+          log.denyNext = false;
+          throw new DOMException("Permission denied", "NotAllowedError");
+        }
+        const stream = await origGum(constraints);
+        for (const track of stream.getTracks()) {
+          log.tracks.push(track);
+          const origStop = track.stop.bind(track);
+          track.stop = function () {
+            log.stopCalls += 1;
+            return origStop();
+          };
+        }
+        return stream;
+      };
+    }
+    const create = URL.createObjectURL;
+    URL.createObjectURL = function (object) {
+      const url = create.call(URL, object);
+      log.created.push({ url, type: (object && object.type) || "" });
+      return url;
+    };
+    const revoke = URL.revokeObjectURL;
+    URL.revokeObjectURL = function (url) {
+      log.revoked.push(url);
+      return revoke.call(URL, url);
+    };
+    const play = HTMLMediaElement.prototype.play;
+    HTMLMediaElement.prototype.play = function () {
+      if (this.tagName === "AUDIO") {
+        log.element = this;
+        const made = log.created.find((c) => c.url === this.src);
+        log.plays.push({ type: made ? made.type : (this.src ? "other" : "none") });
+      }
+      return play.call(this);
+    };
+  })();`;
+  const voiceState = (page) => page.eval(`(() => {
+    const log = window.__mrVoice || {
+      gumCalls: 0, tracks: [], stopCalls: 0, created: [], revoked: [], plays: [], element: null,
+    };
+    const el = log.element;
+    const ms = navigator.mediaSession;
+    const ogg = log.created.filter((c) => c.type === "audio/ogg");
+    const states = log.tracks.map((t) => t.readyState);
+    return {
+      gumCalls: log.gumCalls,
+      trackCount: log.tracks.length,
+      trackStates: states,
+      allEnded: states.every((s) => s === "ended"),
+      stopCalls: log.stopCalls,
+      oggMade: ogg.length,
+      oggRevoked: ogg.filter((c) => log.revoked.includes(c.url)).length,
+      plays: log.plays,
+      paused: el ? el.paused : true,
+      hasSrc: !!el && el.hasAttribute("src"),
+      t: el ? el.currentTime : -1,
+      duration: el ? el.duration : -1,
+      msTitle: ms && ms.metadata ? ms.metadata.title : null,
+      msArtist: ms && ms.metadata ? ms.metadata.artist : null,
+      msState: ms ? ms.playbackState : null,
+    };
+  })()`);
+  const waitVoice = async (page, pred, timeout = 12000) => {
+    const end = Date.now() + timeout;
+    let s = null;
+    while (Date.now() < end) {
+      s = await voiceState(page).catch(() => null);
+      if (s && pred(s)) return s;
+      await sleep(100);
+    }
+    return s;
+  };
+  const openVoiceSettingRow = async (page) => {
+    await page.key("F2", "F2", 113);
+    await page.waitText("Settings", 8000);
+    for (let i = 0; i < 45; i++) {
+      const txt = await page.text();
+      if (txt.includes("› Record voice messages")) {
+        const line = txt.split("\n").find((l) => l.includes("Record voice messages")) || "";
+        return { found: true, line };
+      }
+      await page.key("ArrowDown", "ArrowDown", 40);
+      await sleep(30);
+    }
+    return { found: false, line: "" };
+  };
+
+  secrets.push("Voice Record Room");
+  let bobAuth = null;
+  let roomId = null;
+  const deskPage = await Page.open("voice-desktop", null, 1280, 800, "dark");
+  const unsupPage = await Page.open("voice-unsupported", null, 1280, 800, "dark");
+  const phonePage = await Page.open("voice-phone", null, 390, 844, "dark");
+  try {
+    secret("bobpass");
+    bobAuth = (await cs("POST", "/_matrix/client/v3/login", null, {
+      type: "m.login.password",
+      identifier: { type: "m.id.user", user: "bob" },
+      password: "bobpass",
+      initial_device_display_name: "smoke voice setup",
+    })).json;
+    const bobToken = bobAuth?.access_token;
+    if (bobToken) secret(bobToken);
+    if (bobAuth?.device_id) secrets.push(bobAuth.device_id);
+    if (bobAuth?.user_id) secrets.push(bobAuth.user_id);
+    const created = await cs("POST", "/_matrix/client/v3/createRoom", bobToken, {
+      name: "Voice Record Room",
+      preset: "private_chat",
+    });
+    roomId = created.json?.room_id;
+    if (roomId) secrets.push(roomId);
+
+    // 2. Unsupported browser (MediaRecorder removed before load): switch says "not available", stays off, 0 getUserMedia.
+    await unsupPage.cmd("Page.addScriptToEvaluateOnNewDocument", { source: VOICE_WATCH });
+    await unsupPage.cmd("Page.addScriptToEvaluateOnNewDocument", { source: "delete window.MediaRecorder;" });
+    await unsupPage.navigate(demoUrl);
+    await unsupPage.waitText("Rooms", 30000);
+    const unsupRow = await openVoiceSettingRow(unsupPage);
+    let unsupToast = false;
+    let unsupAfter = "";
+    if (unsupRow.found) {
+      await unsupPage.key("Enter", "Enter", 13);
+      unsupToast = await unsupPage.waitText("MediaRecorder", 4000);
+      unsupAfter = (await unsupPage.text()).split("\n").find((l) => l.includes("Record voice messages")) || "";
+    }
+    const unsupSt = await voiceState(unsupPage);
+    ok("voice: unsupported browser (no MediaRecorder) shows 'not available', explains why, stays off, 0 getUserMedia",
+      unsupRow.found && unsupRow.line.includes("not available") &&
+        unsupToast && unsupAfter.includes("not available") && unsupSt.gumCalls === 0,
+      JSON.stringify({ row: unsupRow.line.trim(), toast: unsupToast, after: unsupAfter.trim(), gum: unsupSt.gumCalls }));
+    await unsupPage.close().catch(() => {});
+
+    // 1. Desktop session: default OFF -> hidden in composer, Help, palette; Alt-M is a no-op; 0 getUserMedia.
+    await deskPage.cmd("Page.addScriptToEvaluateOnNewDocument", { source: VOICE_WATCH });
+    await deskPage.navigate(sessionUrl);
+    await deskPage.waitText("Log in to Matrix", 60000);
+    await deskPage.clearField();
+    await deskPage.type(homeserver);
+    await deskPage.key("Tab", "Tab", 9);
+    await deskPage.type("bob");
+    await deskPage.key("Tab", "Tab", 9);
+    await deskPage.type("bobpass");
+    await deskPage.key("Enter", "Enter", 13);
+    const synced = await deskPage.waitFor((t) => isSyncedScreen(t), "synced session for voice", 60000);
+    const sess = await deskPage.eval(`(() => {
+      let r = null; try { r = JSON.parse(localStorage.getItem('mr.session')); } catch (e) {}
+      return { r, p: localStorage.getItem('mr.passphrase') };
+    })()`);
+    if (sess?.r) {
+      secret(sess.r.store, sess.r.tokens?.access, sess.r.tokens?.refresh);
+      secrets.push(sess.r.user, sess.r.device);
+    }
+    if (sess?.p) secret(sess.p);
+
+    await deskPage.key("k", "KeyK", 75, 2);
+    await deskPage.type("voice record");
+    await deskPage.waitFor(
+      (t) => t.split("\n").slice(3).some((l) => l.slice(0, 24).toLowerCase().includes("voice record")),
+      "filtered voice record room",
+      15000,
+    );
+    await deskPage.key("Enter", "Enter", 13);
+    const opened = synced && (await deskPage.waitFor(
+      (t) => t.split("\n")[0].includes("#Voice Record Room"),
+      "opened voice record room",
+      15000,
+    ));
+
+    const offText = await deskPage.text();
+    const noMicOff = !offText.includes("🎤");
+    // Help (F1) has no "Record a voice message".
+    await deskPage.key("F1", "F1", 112);
+    await deskPage.waitText("Keys", 5000);
+    const helpOff = !(await deskPage.text()).includes("Record a voice message");
+    await deskPage.key("Escape", "Escape", 27);
+    await sleep(100);
+    // Command palette (Ctrl-P) has no "Record a voice message".
+    await deskPage.key("p", "KeyP", 80, 2);
+    await deskPage.waitText("Command palette", 5000);
+    await deskPage.type("record a voice");
+    await sleep(120);
+    const paletteOff = !(await deskPage.text()).includes("Record a voice message");
+    await deskPage.key("Escape", "Escape", 27);
+    await sleep(100);
+    // Alt-M does nothing when OFF.
+    await deskPage.key("m", "KeyM", 77, 1);
+    await sleep(250);
+    const offSt = await voiceState(deskPage);
+    ok("voice: default OFF hides mic button, Help and palette entries; Alt-M is a no-op with 0 getUserMedia calls",
+      opened && noMicOff && helpOff && paletteOff && offSt.gumCalls === 0 && !(await deskPage.text()).includes("starting…"),
+      JSON.stringify({ opened, noMicOff, helpOff, paletteOff, gum: offSt.gumCalls }));
+
+    // 3. Toggle "Record voice messages" ON: setting updates, mic glyph appears, STILL 0 getUserMedia.
+    const rowOff = await openVoiceSettingRow(deskPage);
+    let rowOnLine = "";
+    if (rowOff.found) {
+      await deskPage.key("Enter", "Enter", 13);
+      await deskPage.waitFor(
+        (t) => (t.split("\n").find((l) => l.includes("Record voice messages")) || "").includes("on"),
+        "record voice toggled on",
+        4000,
+      );
+      rowOnLine = (await deskPage.text()).split("\n").find((l) => l.includes("Record voice messages")) || "";
+    }
+    await deskPage.key("Escape", "Escape", 27);
+    await sleep(120);
+    const onSt = await voiceState(deskPage);
+    const onText = await deskPage.text();
+    ok("voice: toggling setting ON shows composer mic glyph without calling getUserMedia yet",
+      rowOff.found && rowOff.line.includes("off") && rowOnLine.includes("on") &&
+        onSt.gumCalls === 0 && onText.includes("🎤"),
+      JSON.stringify({ before: rowOff.line.trim(), after: rowOnLine.trim(), gum: onSt.gumCalls, hasMic: onText.includes("🎤") }));
+
+    // 4. Denied microphone permission shows clear recovery instructions pointing to browser settings.
+    await deskPage.eval(`window.__mrVoice.denyNext = true;`);
+    await deskPage.key("m", "KeyM", 77, 1);
+    const deniedToast = await deskPage.waitFor(
+      (t) => t.includes("Microphone access was denied") && t.includes("browser settings"),
+      "microphone denied toast",
+      5000,
+    );
+    const deniedSt = await voiceState(deskPage);
+    ok("voice: denied microphone shows clear instructions on allowing permission in browser settings",
+      deniedToast && deniedSt.gumCalls === 1 && deniedSt.trackCount === 0,
+      JSON.stringify({ deniedToast, gum: deniedSt.gumCalls, tracks: deniedSt.trackCount }));
+
+    // 5. Discard with Esc cancels cleanly and stops all MediaStreamTracks ("ended").
+    await deskPage.key("m", "KeyM", 77, 1);
+    const recStarted1 = await deskPage.waitFor((t) => /● 0:0\d/.test(t), "running recording timer (discard)", 10000);
+    await deskPage.key("Escape", "Escape", 27);
+    const recCleared1 = await deskPage.waitFor((t) => !/● 0:0\d/.test(t) && !t.includes("starting…"), "recording discarded", 5000);
+    const afterDiscard = await waitVoice(deskPage, (s) => s.trackCount >= 1 && s.allEnded, 5000);
+    ok("voice: Esc discards active recording without chip and stops every MediaStreamTrack",
+      recStarted1 && recCleared1 && !(await deskPage.text()).includes("Voice message ·") &&
+        !!afterDiscard && afterDiscard.trackCount >= 1 && afterDiscard.allEnded && afterDiscard.stopCalls >= 1,
+      JSON.stringify({
+        started: recStarted1, cleared: recCleared1,
+        tracks: afterDiscard?.trackStates, stops: afterDiscard?.stopCalls,
+      }));
+
+    // 6. Record ~2.5 s -> stop -> listen preview (NO Media Session!) -> send -> inspect Ogg/Opus -> play sent message.
+    const tracksBeforeRec = (await voiceState(deskPage)).trackCount;
+    await deskPage.key("m", "KeyM", 77, 1);
+    const recRunning = await deskPage.waitFor((t) => /● 0:0[2-9]/.test(t), "recording reaches >= 2 s", 12000);
+    await sleep(450);
+    await deskPage.key("m", "KeyM", 77, 1);
+    const draftChip = await deskPage.waitFor(
+      (t) => t.includes("Voice message · 0:0") && t.includes("▶") && t.includes("✕"),
+      "waiting voice message draft chip",
+      10000,
+    );
+    const afterStop = await waitVoice(deskPage, (s) => s.trackCount > tracksBeforeRec && s.allEnded, 5000);
+    ok("voice: recording ~2.5 s produces composer voice draft chip and stops all mic tracks",
+      recRunning && draftChip && !!afterStop && afterStop.allEnded && afterStop.msTitle === null,
+      JSON.stringify({
+        running: recRunning, chip: draftChip, tracks: afterStop?.trackStates,
+        msTitle: afterStop?.msTitle, msState: afterStop?.msState,
+      }));
+
+    // Listen to the unsent draft with Alt-L: plays audio/ogg Blob, NEVER touches Media Session.
+    await deskPage.key("3", "Digit3", 51, 1); // ensure composer focus
+    await sleep(80);
+    await deskPage.key("l", "KeyL", 76, 1); // Alt-L -> PlayVoiceNote
+    const previewPlaying = await waitVoice(
+      deskPage,
+      (s) => s.oggMade >= 1 && !s.paused && s.t > 0.15,
+      8000,
+    );
+    await deskPage.key("l", "KeyL", 76, 1); // stop preview
+    const previewStopped = await waitVoice(
+      deskPage,
+      (s) => s.paused && !s.hasSrc && s.oggRevoked === s.oggMade,
+      5000,
+    );
+    ok("voice: previewing unsent voice draft plays audio/ogg Blob with zero Media Session metadata and revokes URL on stop",
+      !!previewPlaying && previewPlaying.oggMade === 1 && !previewPlaying.paused &&
+        previewPlaying.msTitle === null && previewPlaying.msArtist === null &&
+        (!previewPlaying.msState || previewPlaying.msState === "none") &&
+        !!previewStopped && previewStopped.oggRevoked === 1,
+      JSON.stringify({
+        made: previewPlaying?.oggMade, t: previewPlaying?.t?.toFixed(2),
+        ms: [previewPlaying?.msTitle, previewPlaying?.msArtist, previewPlaying?.msState],
+        revoked: previewStopped?.oggRevoked,
+      }));
+
+    // Send with Enter and inspect uploaded Matrix event + raw media bytes.
+    await deskPage.key("Enter", "Enter", 13);
+    const chipSent = await deskPage.waitGone("✕", 12000);
+    let voiceEv = null;
+    const endPoll = Date.now() + 20000;
+    while (Date.now() < endPoll && roomId && bobToken) {
+      const res = await cs(
+        "GET",
+        `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/messages?dir=b&limit=10`,
+        bobToken,
+      );
+      const found = (res.json?.chunk || []).find(
+        (e) => e.type === "m.room.message" && e.content?.msgtype === "m.audio",
+      );
+      if (found) {
+        voiceEv = found;
+        break;
+      }
+      await sleep(250);
+    }
+    const vContent = voiceEv?.content || {};
+    const vInfo = vContent.info || {};
+    const mscAudio = vContent["org.matrix.msc1767.audio"] || {};
+    const hasVoiceFlag = vContent["org.matrix.msc3245.voice"] !== undefined;
+    const waveform = Array.isArray(mscAudio.waveform) ? mscAudio.waveform : [];
+    const waveformOk = waveform.length > 0 && waveform.every((v) => Number.isInteger(v) && v >= 0 && v <= 1024);
+    const mxc = vContent.url || "";
+    let oggHeaderOk = false;
+    let opusHeadOk = false;
+    let oggLen = 0;
+    let leakedChrome = false;
+    if (mxc.startsWith("mxc://") && bobToken) {
+      const mxcParts = mxc.slice("mxc://".length).split("/");
+      if (mxcParts.length === 2) {
+        secrets.push(mxcParts[1]);
+        const dl = await fetch(
+          `${homeserver}/_matrix/client/v1/media/download/${encodeURIComponent(mxcParts[0])}/${encodeURIComponent(mxcParts[1])}`,
+          { headers: { Authorization: `Bearer ${bobToken}` } },
+        );
+        if (dl.ok) {
+          const bytes = Buffer.from(await dl.arrayBuffer());
+          oggLen = bytes.length;
+          oggHeaderOk = bytes.length >= 47 && bytes.subarray(0, 4).toString("ascii") === "OggS";
+          opusHeadOk = bytes.length >= 36 && bytes.subarray(28, 36).toString("ascii") === "OpusHead";
+          leakedChrome = bytes.includes(Buffer.from("Chrome"));
+        }
+      }
+    }
+    ok("voice: sent Matrix event is m.audio voice message (audio/ogg, OggS/OpusHead, duration, waveform, no browser tag)",
+      chipSent && vContent.msgtype === "m.audio" && vContent.body === "voice-message.ogg" &&
+        hasVoiceFlag && vInfo.mimetype === "audio/ogg" && Number(vInfo.duration) >= 1500 &&
+        waveformOk && oggHeaderOk && opusHeadOk && !leakedChrome,
+      JSON.stringify({
+        chipSent, msgtype: vContent.msgtype, body: vContent.body, voice: hasVoiceFlag,
+        mime: vInfo.mimetype, duration: vInfo.duration, waveLen: waveform.length,
+        oggLen, oggHeaderOk, opusHeadOk, leakedChrome,
+      }));
+
+    // Existing audio playback (`x`) plays back our remuxed Ogg/Opus voice message cleanly.
+    await deskPage.key("2", "Digit2", 50, 1); // Alt-2 -> timeline
+    await sleep(120);
+    await deskPage.key("End", "End", 35);
+    await sleep(120);
+    await deskPage.key("x", "KeyX", 88);
+    const sentPlaying = await waitVoice(
+      deskPage,
+      (s) => s.oggMade >= 2 && !s.paused && s.t > 0.15 && s.duration > 1.0,
+      12000,
+    );
+    await deskPage.key("x", "KeyX", 88);
+    const sentStopped = await waitVoice(deskPage, (s) => s.paused && !s.hasSrc && s.oggRevoked === s.oggMade, 5000);
+    ok("voice: sent remuxed Ogg/Opus voice message plays cleanly via existing audio playback (x)",
+      !!sentPlaying && !sentPlaying.paused && sentPlaying.duration >= 1.5 &&
+        sentPlaying.msTitle === "Voice message" && !!sentStopped && sentStopped.oggRevoked === sentStopped.oggMade,
+      JSON.stringify({
+        made: sentPlaying?.oggMade, dur: sentPlaying?.duration?.toFixed(2),
+        t: sentPlaying?.t?.toFixed(2), msTitle: sentPlaying?.msTitle, revoked: sentStopped?.oggRevoked,
+      }));
+
+    // 7. Switching rooms while recording stops every MediaStreamTrack.
+    const tracksBeforeSwitch = (await voiceState(deskPage)).trackCount;
+    await deskPage.key("m", "KeyM", 77, 1);
+    const recSwitch = await deskPage.waitFor((t) => /● 0:0\d/.test(t), "recording before room switch", 10000);
+    await deskPage.key("k", "KeyK", 75, 2);
+    await deskPage.type("test lounge");
+    await deskPage.waitFor(
+      (t) => t.split("\n").slice(3).some((l) => l.slice(0, 24).toLowerCase().includes("test lounge")),
+      "filtered Test Lounge",
+      10000,
+    );
+    await deskPage.key("Enter", "Enter", 13);
+    await deskPage.waitFor((t) => t.split("\n")[0].includes("Test Lounge"), "switched to Test Lounge", 10000);
+    const afterSwitch = await waitVoice(
+      deskPage,
+      (s) => s.trackCount > tracksBeforeSwitch && s.allEnded,
+      6000,
+    );
+    ok("voice: switching room during recording stops all MediaStreamTracks",
+      recSwitch && !!afterSwitch && afterSwitch.allEnded,
+      JSON.stringify({ started: recSwitch, tracks: afterSwitch?.trackStates }));
+
+    // 8. Phone key bar (390x844, coarse pointer): "Rec" absent when OFF, appears when ON, tap records & stops.
+    await phonePage.cmd("Emulation.setTouchEmulationEnabled", { enabled: true, configuration: "mobile", maxTouchPoints: 2 });
+    await phonePage.size(390, 844, true);
+    await phonePage.cmd("Page.addScriptToEvaluateOnNewDocument", { source: VOICE_WATCH });
+    await phonePage.navigate(demoUrl);
+    await phonePage.waitText("Rooms", 30000);
+    // Open the first demo room so the composer & phone key bar are visible.
+    await phonePage.key("Enter", "Enter", 13);
+    await phonePage.waitText("Message", 10000);
+    const recChipOff = await phonePage.find("Rec");
+    const phoneRow = await openVoiceSettingRow(phonePage);
+    if (phoneRow.found) {
+      await phonePage.key("Enter", "Enter", 13);
+      await phonePage.waitFor(
+        (t) => (t.split("\n").find((l) => l.includes("Record voice messages")) || "").includes("on"),
+        "phone record voice toggled on",
+        4000,
+      );
+    }
+    await phonePage.key("Escape", "Escape", 27);
+    await phonePage.waitGone("Record voice messages", 5000);
+    await phonePage.waitText("Rec", 5000);
+    const recChipOn = await phonePage.find("Rec");
+    const phoneGumBeforeTap = (await voiceState(phonePage)).gumCalls;
+    let phoneRecorded = false;
+    if (recChipOn) {
+      await phonePage.click(recChipOn[0], recChipOn[1]);
+      phoneRecorded = await phonePage.waitFor((t) => /● 0:0\d/.test(t) || t.includes(" ■ "), "phone recording started", 10000);
+      await sleep(1100);
+      const stopChip = await phonePage.find(" ■ ");
+      if (stopChip) {
+        await phonePage.click(stopChip[0], stopChip[1]);
+      } else {
+        await phonePage.key("Escape", "Escape", 27);
+      }
+    }
+    const phoneAfter = await waitVoice(phonePage, (s) => s.trackCount >= 1 && s.allEnded, 6000);
+    ok("voice: phone key bar hides Rec when OFF, shows Rec when ON, and tap starts/stops recording cleanly",
+      !recChipOff && !!recChipOn && phoneGumBeforeTap === 0 &&
+        phoneRecorded && !!phoneAfter && phoneAfter.allEnded,
+      JSON.stringify({
+        off: !!recChipOff, on: !!recChipOn, gumBefore: phoneGumBeforeTap,
+        recorded: phoneRecorded, tracks: phoneAfter?.trackStates,
+      }));
+  } finally {
+    await unsupPage.close().catch(() => {});
+    await deskPage.close().catch(() => {});
+    await phonePage.close().catch(() => {});
+    const bobToken = bobAuth?.access_token;
+    if (bobToken) {
+      if (roomId) {
+        await cs("POST", `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/leave`, bobToken, {}).catch(() => {});
+        await cs("POST", `/_matrix/client/v3/rooms/${encodeURIComponent(roomId)}/forget`, bobToken, {}).catch(() => {});
+      }
+      await cs("POST", "/_matrix/client/v3/logout", bobToken, {}).catch(() => {});
+    }
+  }
+} else if (part("voice")) {
+  info("the browser voice check (part 5a-7) needs a session page URL: skipped");
 }
 
 // --- 5b. The browser's answer about notifications, links and copy (step 18, part 1) --

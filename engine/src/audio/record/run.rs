@@ -301,6 +301,7 @@ async fn keep(taken: Taken, limits: Limits, dir: PathBuf) -> RecordEvent {
     match written {
         Ok(Ok(file)) => RecordEvent::Done(Recording {
             file,
+            bytes: None,
             duration,
             waveform: meter.waveform(),
             size,
@@ -956,6 +957,7 @@ mod tests {
         let folder = dir.0.join("audio");
         let recording = Recording {
             file: TempAudio::voice(&folder, HEAD.as_bytes()).unwrap(),
+            bytes: None,
             duration: Duration::from_secs(3),
             waveform: vec![777; 5],
             size: 36,

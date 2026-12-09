@@ -913,9 +913,20 @@ pub fn composer_items(
 }
 
 /// Drops entries whose action is hidden on `platform`.
+#[cfg(test)]
 pub fn filter_for_platform(items: &mut Vec<Item>, platform: Platform) {
+    filter_for_platform_with_voice(items, platform, false);
+}
+
+/// Drops entries whose action is hidden on `platform`, exposing voice-recording items on
+/// [`Platform::Browser`] only when `browser_voice` is enabled.
+pub fn filter_for_platform_with_voice(
+    items: &mut Vec<Item>,
+    platform: Platform,
+    browser_voice: bool,
+) {
     items.retain(|item| match item.run {
-        Some(Run::Do(action)) => action.available_on(platform),
+        Some(Run::Do(action)) => action.available_with_voice(platform, browser_voice),
         Some(Run::Paste) => platform.is_browser(),
         None
         | Some(

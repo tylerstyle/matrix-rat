@@ -1,0 +1,1366 @@
+//! Pure-Rust WebM/Matroska Opus -> Ogg/Opus container remuxer (RFC 8794, RFC 6716,
+//! RFC 3533, RFC 7845).
+//!
+//! Current browsers (Chromium, Firefox, and Safari/iOS WebKit since 18.4) record voice
+//! notes from `MediaRecorder` as `audio/webm;codecs=opus`. Matrix clients — notably
+//! Element X on iOS — require voice messages to be Ogg/Opus (`audio/ogg`). This module
+//! copies the already-encoded Opus packets without re-encoding, constructs clean
+//! `OpusHead` and minimal `OpusTags` headers (vendor `"matrix-rat"`, zero browser/device
+//! tags), and computes exact 48 kHz granule positions from each packet's RFC 6716 TOC
+//! byte (honouring `CodecDelay` and trailing `DiscardPadding`) so every player reports
+//! the true duration.
+
+use std::fmt;
+use std::time::Duration;
+
+/// Ogg/Opus granule clock rate mandated by RFC 7845 §4 (always 48 kHz, regardless of
+/// the microphone's input sample rate).
+pub const OPUS_CLOCK_HZ: u64 = 48_000;
+
+/// Target maximum decoded samples per Ogg audio page (~1 s, per RFC 7845 §4).
+const PAGE_TARGET_SAMPLES: u64 = OPUS_CLOCK_HZ;
+
+/// Fixed deterministic logical bitstream serial (`"MRV1"`). Voice notes hold a single
+/// logical stream, so no clock or random state is needed or leaked.
+const BITSTREAM_SERIAL: u32 = 0x4D52_5631;
+
+/// Maximum Opus packets accepted in one recording (10 min at 2.5 ms minimum frame is
+/// 240,000 packets; typical 20 ms frames are 30,000).
+const MAX_PACKETS: usize = 500_000;
+
+/// Maximum recursion / EBML header elements visited while parsing metadata.
+const MAX_TRACKS: usize = 64;
+
+/// Default maximum Ogg output size (16 MiB — 10 minutes of voice Opus at 128 kbps is
+/// ~9.6 MB; typical 24–48 kbps is 1.8–3.6 MB).
+pub const DEFAULT_MAX_OUTPUT: usize = 16 << 20;
+
+// EBML / Matroska element IDs (with leading VINT marker bit preserved).
+const ID_EBML: u32 = 0x1A45_DFA3;
+const ID_DOC_TYPE: u32 = 0x4282;
+const ID_VOID: u32 = 0xEC;
+const ID_CRC32: u32 = 0xBF;
+const ID_SEGMENT: u32 = 0x1853_8067;
+const ID_SEEK_HEAD: u32 = 0x114D_9B74;
+const ID_INFO: u32 = 0x1549_A966;
+const ID_TRACKS: u32 = 0x1654_AE6B;
+const ID_TRACK_ENTRY: u32 = 0xAE;
+const ID_TRACK_NUMBER: u32 = 0xD7;
+const ID_TRACK_TYPE: u32 = 0x83;
+const ID_CODEC_ID: u32 = 0x86;
+const ID_CODEC_PRIVATE: u32 = 0x63A2;
+const ID_CODEC_DELAY: u32 = 0x56AA;
+const ID_AUDIO: u32 = 0xE1;
+const ID_SAMPLING_FREQ: u32 = 0xB5;
+const ID_CHANNELS: u32 = 0x9F;
+const ID_CLUSTER: u32 = 0x1F43_B675;
+const ID_SIMPLE_BLOCK: u32 = 0xA3;
+const ID_BLOCK_GROUP: u32 = 0xA0;
+const ID_BLOCK: u32 = 0xA1;
+const ID_DISCARD_PADDING: u32 = 0x75A2;
+const ID_CUES: u32 = 0x1C53_BB6B;
+const ID_TAGS: u32 = 0x1254_C367;
+const ID_CHAPTERS: u32 = 0x1043_A770;
+const ID_ATTACHMENTS: u32 = 0x1941_A469;
+
+const TRACK_TYPE_AUDIO: u64 = 2;
+
+/// Ogg page header flags (RFC 3533 §6).
+const OGG_CONTINUED: u8 = 0x01;
+const OGG_BOS: u8 = 0x02;
+const OGG_EOS: u8 = 0x04;
+
+/// A remuxed Ogg/Opus voice message and its exact playable duration at 48 kHz.
+pub struct Remuxed {
+    pub ogg: Vec<u8>,
+    pub duration: Duration,
+    pub channels: u8,
+    pub pre_skip: u16,
+    pub packets: usize,
+}
+
+/// Hand-written: audio bytes stay out of logs.
+impl fmt::Debug for Remuxed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Remuxed")
+            .field("ogg_len", &self.ogg.len())
+            .field("duration_ms", &self.duration.as_millis())
+            .field("channels", &self.channels)
+            .field("pre_skip", &self.pre_skip)
+            .field("packets", &self.packets)
+            .finish()
+    }
+}
+
+/// Why a WebM buffer could not be rewritten into Ogg/Opus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemuxError {
+    /// Not a WebM/Matroska stream, truncated header/element, or invalid VINT/lacing.
+    Malformed,
+    /// No `A_OPUS` audio track was found (or `CodecPrivate` was not a valid `OpusHead`).
+    NotOpus,
+    /// An Opus packet had an invalid TOC or frame count.
+    InvalidPacket,
+    /// The stream contained no playable Opus audio past `pre_skip`.
+    Empty,
+    /// The remuxed output or packet count exceeded the configured cap.
+    TooLarge,
+}
+
+/// Remuxes a WebM/Matroska Opus byte slice into an RFC 7845 Ogg/Opus stream using
+/// [`DEFAULT_MAX_OUTPUT`].
+#[cfg(test)]
+pub fn remux(input: &[u8]) -> Result<Remuxed, RemuxError> {
+    remux_bounded(input, DEFAULT_MAX_OUTPUT)
+}
+
+/// Remuxes a WebM/Matroska Opus byte slice into an RFC 7845 Ogg/Opus stream, refusing
+/// output larger than `max_output` bytes.
+pub fn remux_bounded(input: &[u8], max_output: usize) -> Result<Remuxed, RemuxError> {
+    let mut pos = 0usize;
+    let mut saw_ebml = false;
+    let mut saw_segment = false;
+    let mut opus_track: Option<OpusTrack> = None;
+    let mut packets: Vec<(&[u8], u64)> = Vec::new();
+    let mut last_discard_ns: i64 = 0;
+
+    while pos < input.len() {
+        let (id, size, payload_start) = read_element_header(input, pos)?;
+        match id {
+            ID_EBML => {
+                let end = known_end(payload_start, size, input.len())?;
+                check_ebml_header(&input[payload_start..end])?;
+                saw_ebml = true;
+                pos = end;
+            }
+            ID_SEGMENT => {
+                if !saw_ebml {
+                    return Err(RemuxError::Malformed);
+                }
+                saw_segment = true;
+                let seg_end = match size {
+                    Some(len) => payload_start
+                        .checked_add(usize::try_from(len).map_err(|_| RemuxError::Malformed)?)
+                        .filter(|&end| end <= input.len())
+                        .ok_or(RemuxError::Malformed)?,
+                    None => input.len(),
+                };
+                pos = parse_segment(
+                    input,
+                    payload_start,
+                    seg_end,
+                    &mut opus_track,
+                    &mut packets,
+                    &mut last_discard_ns,
+                )?;
+            }
+            ID_VOID | ID_CRC32 => {
+                pos = known_end(payload_start, size, input.len())?;
+            }
+            _ => {
+                if !saw_ebml {
+                    return Err(RemuxError::Malformed);
+                }
+                pos = known_end(payload_start, size, input.len())?;
+            }
+        }
+    }
+
+    if !saw_ebml || !saw_segment {
+        return Err(RemuxError::Malformed);
+    }
+    let track = opus_track.ok_or(RemuxError::NotOpus)?;
+    if packets.is_empty() {
+        return Err(RemuxError::Empty);
+    }
+
+    let (opus_head, channels, pre_skip) = build_opus_head(&track)?;
+    let discard_samples = if last_discard_ns > 0 {
+        ns_to_opus_samples(last_discard_ns as u64)
+    } else {
+        0
+    };
+
+    let (ogg, final_granule) = write_ogg(&opus_head, &packets, discard_samples, max_output)?;
+    let playable_samples = final_granule.saturating_sub(u64::from(pre_skip));
+    if playable_samples == 0 {
+        return Err(RemuxError::Empty);
+    }
+    let duration_ns = (u128::from(playable_samples) * 1_000_000_000) / u128::from(OPUS_CLOCK_HZ);
+    let duration = Duration::from_nanos(u64::try_from(duration_ns).unwrap_or(u64::MAX));
+    Ok(Remuxed {
+        ogg,
+        duration,
+        channels,
+        pre_skip,
+        packets: packets.len(),
+    })
+}
+
+struct OpusTrack<'a> {
+    number: u64,
+    codec_private: Option<&'a [u8]>,
+    codec_delay_ns: u64,
+    sampling_freq: Option<f64>,
+    channels: Option<u64>,
+}
+
+fn check_ebml_header(header: &[u8]) -> Result<(), RemuxError> {
+    let mut pos = 0usize;
+    while pos < header.len() {
+        let (id, size, start) = read_element_header(header, pos)?;
+        let end = known_end(start, size, header.len())?;
+        if id == ID_DOC_TYPE {
+            let raw = trim_nul(&header[start..end]);
+            if raw != b"webm" && raw != b"matroska" {
+                return Err(RemuxError::Malformed);
+            }
+        }
+        pos = end;
+    }
+    Ok(())
+}
+
+fn is_segment_boundary(id: u32) -> bool {
+    matches!(
+        id,
+        ID_EBML
+            | ID_SEGMENT
+            | ID_SEEK_HEAD
+            | ID_INFO
+            | ID_TRACKS
+            | ID_CLUSTER
+            | ID_CUES
+            | ID_TAGS
+            | ID_CHAPTERS
+            | ID_ATTACHMENTS
+    )
+}
+
+fn parse_segment<'a>(
+    input: &'a [u8],
+    mut pos: usize,
+    seg_end: usize,
+    opus_track: &mut Option<OpusTrack<'a>>,
+    packets: &mut Vec<(&'a [u8], u64)>,
+    last_discard_ns: &mut i64,
+) -> Result<usize, RemuxError> {
+    while pos < seg_end {
+        let (id, size, start) = read_element_header(input, pos)?;
+        match id {
+            ID_EBML | ID_SEGMENT => {
+                // Unknown-size segment followed by a new top-level EBML/Segment.
+                return Ok(pos);
+            }
+            ID_TRACKS => {
+                let end = match size {
+                    Some(_) => known_end(start, size, seg_end)?,
+                    None => seg_end,
+                };
+                let (next, found) = parse_tracks(input, start, end, size.is_none())?;
+                if opus_track.is_none() {
+                    *opus_track = found;
+                }
+                pos = next;
+            }
+            ID_CLUSTER => {
+                let track_num = opus_track.as_ref().ok_or(RemuxError::NotOpus)?.number;
+                let (end, unknown) = match size {
+                    Some(_) => (known_end(start, size, seg_end)?, false),
+                    None => (seg_end, true),
+                };
+                pos = parse_cluster(
+                    input,
+                    start,
+                    end,
+                    unknown,
+                    track_num,
+                    packets,
+                    last_discard_ns,
+                )?;
+            }
+            ID_SEEK_HEAD | ID_INFO | ID_CUES | ID_TAGS | ID_CHAPTERS | ID_ATTACHMENTS | ID_VOID
+            | ID_CRC32 => {
+                pos = known_end(start, size, seg_end)?;
+            }
+            _ => {
+                pos = known_end(start, size, seg_end)?;
+            }
+        }
+    }
+    Ok(pos)
+}
+
+fn parse_tracks<'a>(
+    input: &'a [u8],
+    mut pos: usize,
+    limit: usize,
+    unknown_size: bool,
+) -> Result<(usize, Option<OpusTrack<'a>>), RemuxError> {
+    let mut found = None;
+    let mut count = 0usize;
+    while pos < limit {
+        let (id, size, start) = read_element_header(input, pos)?;
+        if unknown_size && is_segment_boundary(id) {
+            return Ok((pos, found));
+        }
+        let end = known_end(start, size, limit)?;
+        if id == ID_TRACK_ENTRY {
+            count += 1;
+            if count > MAX_TRACKS {
+                return Err(RemuxError::Malformed);
+            }
+            if found.is_none() {
+                found = parse_track_entry(&input[start..end])?;
+            }
+        }
+        pos = end;
+    }
+    Ok((pos, found))
+}
+
+fn parse_track_entry(entry: &[u8]) -> Result<Option<OpusTrack<'_>>, RemuxError> {
+    let mut number: Option<u64> = None;
+    let mut track_type: Option<u64> = None;
+    let mut codec_id: Option<&[u8]> = None;
+    let mut codec_private: Option<&[u8]> = None;
+    let mut codec_delay_ns: u64 = 0;
+    let mut sampling_freq: Option<f64> = None;
+    let mut channels: Option<u64> = None;
+
+    let mut pos = 0usize;
+    while pos < entry.len() {
+        let (id, size, start) = read_element_header(entry, pos)?;
+        let end = known_end(start, size, entry.len())?;
+        let data = &entry[start..end];
+        match id {
+            ID_TRACK_NUMBER => number = Some(read_uint(data)?),
+            ID_TRACK_TYPE => track_type = Some(read_uint(data)?),
+            ID_CODEC_ID => codec_id = Some(trim_nul(data)),
+            ID_CODEC_PRIVATE => codec_private = Some(data),
+            ID_CODEC_DELAY => codec_delay_ns = read_uint(data)?,
+            ID_AUDIO => {
+                let mut apos = 0usize;
+                while apos < data.len() {
+                    let (aid, asize, astart) = read_element_header(data, apos)?;
+                    let aend = known_end(astart, asize, data.len())?;
+                    let adata = &data[astart..aend];
+                    match aid {
+                        ID_SAMPLING_FREQ => sampling_freq = Some(read_float(adata)?),
+                        ID_CHANNELS => channels = Some(read_uint(adata)?),
+                        _ => {}
+                    }
+                    apos = aend;
+                }
+            }
+            _ => {}
+        }
+        pos = end;
+    }
+
+    if codec_id != Some(b"A_OPUS") {
+        return Ok(None);
+    }
+    if let Some(kind) = track_type
+        && kind != TRACK_TYPE_AUDIO
+    {
+        return Ok(None);
+    }
+    let number = number.filter(|&n| n > 0).ok_or(RemuxError::Malformed)?;
+    Ok(Some(OpusTrack {
+        number,
+        codec_private,
+        codec_delay_ns,
+        sampling_freq,
+        channels,
+    }))
+}
+
+fn parse_cluster<'a>(
+    input: &'a [u8],
+    mut pos: usize,
+    limit: usize,
+    unknown_size: bool,
+    track_num: u64,
+    packets: &mut Vec<(&'a [u8], u64)>,
+    last_discard_ns: &mut i64,
+) -> Result<usize, RemuxError> {
+    while pos < limit {
+        let (id, size, start) = read_element_header(input, pos)?;
+        if unknown_size && is_segment_boundary(id) {
+            return Ok(pos);
+        }
+        let end = known_end(start, size, limit)?;
+        match id {
+            ID_SIMPLE_BLOCK => {
+                if extract_block(&input[start..end], track_num, packets)? {
+                    *last_discard_ns = 0;
+                }
+            }
+            ID_BLOCK_GROUP => {
+                let mut gpos = start;
+                let mut block: Option<&'a [u8]> = None;
+                let mut discard: i64 = 0;
+                while gpos < end {
+                    let (gid, gsize, gstart) = read_element_header(input, gpos)?;
+                    let gend = known_end(gstart, gsize, end)?;
+                    match gid {
+                        ID_BLOCK => block = Some(&input[gstart..gend]),
+                        ID_DISCARD_PADDING => discard = read_sint(&input[gstart..gend])?,
+                        _ => {}
+                    }
+                    gpos = gend;
+                }
+                if let Some(block) = block
+                    && extract_block(block, track_num, packets)?
+                {
+                    *last_discard_ns = discard;
+                }
+            }
+            _ => {}
+        }
+        pos = end;
+    }
+    Ok(pos)
+}
+
+/// Parses a Matroska `SimpleBlock` or `Block`, appending each Opus frame belonging to
+/// `track_num` to `packets`. Returns `true` if at least one packet matched `track_num`.
+fn extract_block<'a>(
+    block: &'a [u8],
+    track_num: u64,
+    packets: &mut Vec<(&'a [u8], u64)>,
+) -> Result<bool, RemuxError> {
+    let (block_track, used) = read_vint_u64(block)?;
+    // Followed by 2-byte big-endian relative timestamp + 1-byte flags.
+    let header_len = used.checked_add(3).ok_or(RemuxError::Malformed)?;
+    if block.len() < header_len {
+        return Err(RemuxError::Malformed);
+    }
+    if block_track != track_num {
+        return Ok(false);
+    }
+    let flags = block[used + 2];
+    let lacing = (flags >> 1) & 0x03;
+    let payload = &block[header_len..];
+
+    let mut push_frame = |frame: &'a [u8]| -> Result<(), RemuxError> {
+        if packets.len() >= MAX_PACKETS {
+            return Err(RemuxError::TooLarge);
+        }
+        let samples = opus_packet_samples(frame)?;
+        packets.push((frame, samples));
+        Ok(())
+    };
+
+    match lacing {
+        // No lacing: one packet.
+        0 => push_frame(payload)?,
+        // Xiph lacing.
+        1 => {
+            let (&count_minus_one, rest) = payload.split_first().ok_or(RemuxError::Malformed)?;
+            let count = usize::from(count_minus_one) + 1;
+            let mut sizes = Vec::with_capacity(count - 1);
+            let mut at = 0usize;
+            for _ in 0..count - 1 {
+                let mut size = 0usize;
+                loop {
+                    let &b = rest.get(at).ok_or(RemuxError::Malformed)?;
+                    at += 1;
+                    size = size
+                        .checked_add(usize::from(b))
+                        .ok_or(RemuxError::Malformed)?;
+                    if b < 255 {
+                        break;
+                    }
+                }
+                sizes.push(size);
+            }
+            slice_laced_frames(&rest[at..], &sizes, push_frame)?;
+        }
+        // Fixed-size lacing.
+        2 => {
+            let (&count_minus_one, rest) = payload.split_first().ok_or(RemuxError::Malformed)?;
+            let count = usize::from(count_minus_one) + 1;
+            if rest.is_empty() || !rest.len().is_multiple_of(count) {
+                return Err(RemuxError::Malformed);
+            }
+            let step = rest.len() / count;
+            for chunk in rest.chunks_exact(step) {
+                push_frame(chunk)?;
+            }
+        }
+        // EBML lacing.
+        3 => {
+            let (&count_minus_one, rest) = payload.split_first().ok_or(RemuxError::Malformed)?;
+            let count = usize::from(count_minus_one) + 1;
+            let mut sizes = Vec::with_capacity(count - 1);
+            let mut at = 0usize;
+            if count > 1 {
+                let (first, used) = read_vint_u64(&rest[at..])?;
+                at += used;
+                let mut prev = i64::try_from(first).map_err(|_| RemuxError::Malformed)?;
+                sizes.push(usize::try_from(prev).map_err(|_| RemuxError::Malformed)?);
+                for _ in 1..count - 1 {
+                    let (delta, used) = read_vint_s64(&rest[at..])?;
+                    at += used;
+                    prev = prev.checked_add(delta).ok_or(RemuxError::Malformed)?;
+                    if prev < 0 {
+                        return Err(RemuxError::Malformed);
+                    }
+                    sizes.push(usize::try_from(prev).map_err(|_| RemuxError::Malformed)?);
+                }
+            }
+            slice_laced_frames(&rest[at..], &sizes, push_frame)?;
+        }
+        _ => unreachable!("2-bit mask"),
+    }
+    Ok(true)
+}
+
+fn slice_laced_frames<'a>(
+    data: &'a [u8],
+    prefix_sizes: &[usize],
+    mut push_frame: impl FnMut(&'a [u8]) -> Result<(), RemuxError>,
+) -> Result<(), RemuxError> {
+    let mut at = 0usize;
+    for &size in prefix_sizes {
+        let end = at.checked_add(size).ok_or(RemuxError::Malformed)?;
+        if end > data.len() {
+            return Err(RemuxError::Malformed);
+        }
+        push_frame(&data[at..end])?;
+        at = end;
+    }
+    push_frame(&data[at..])
+}
+
+/// Validates or synthesizes an RFC 7845 §5.1 `OpusHead` identification packet.
+fn build_opus_head(track: &OpusTrack<'_>) -> Result<(Vec<u8>, u8, u16), RemuxError> {
+    let delay_samples = ns_to_opus_samples(track.codec_delay_ns);
+    let fallback_rate = track
+        .sampling_freq
+        .filter(|r| r.is_finite() && *r >= 1.0 && *r <= f64::from(u32::MAX))
+        .map_or(OPUS_CLOCK_HZ as u32, |r| r.round() as u32);
+
+    if let Some(raw) = track.codec_private {
+        if raw.len() < 19 || &raw[..8] != b"OpusHead" {
+            return Err(RemuxError::NotOpus);
+        }
+        // RFC 7845 §5.1: major version (high nibble) must be 0.
+        if raw[8] & 0xF0 != 0 {
+            return Err(RemuxError::NotOpus);
+        }
+        let channels = raw[9];
+        if channels == 0 {
+            return Err(RemuxError::NotOpus);
+        }
+        let mapping_family = raw[18];
+        if mapping_family == 0 {
+            if raw.len() != 19 {
+                return Err(RemuxError::NotOpus);
+            }
+        } else {
+            let expected = 21usize
+                .checked_add(usize::from(channels))
+                .ok_or(RemuxError::NotOpus)?;
+            if raw.len() != expected {
+                return Err(RemuxError::NotOpus);
+            }
+            let stream_count = raw[19];
+            let coupled_count = raw[20];
+            if stream_count == 0 || coupled_count > stream_count {
+                return Err(RemuxError::NotOpus);
+            }
+        }
+        let mut head = raw.to_vec();
+        head[8] = 1;
+        let mut pre_skip = u16::from_le_bytes([head[10], head[11]]);
+        if pre_skip == 0 && delay_samples > 0 {
+            pre_skip = u16::try_from(delay_samples).unwrap_or(u16::MAX);
+            head[10..12].copy_from_slice(&pre_skip.to_le_bytes());
+        }
+        let rate = u32::from_le_bytes([head[12], head[13], head[14], head[15]]);
+        if rate == 0 {
+            head[12..16].copy_from_slice(&fallback_rate.to_le_bytes());
+        }
+        return Ok((head, channels, pre_skip));
+    }
+
+    // Minimal muxer omitted CodecPrivate: synthesize a mapping-family-0 OpusHead.
+    let channels_u64 = track.channels.unwrap_or(1);
+    if !(1..=2).contains(&channels_u64) {
+        return Err(RemuxError::NotOpus);
+    }
+    let channels = channels_u64 as u8;
+    let pre_skip = u16::try_from(delay_samples).unwrap_or(u16::MAX);
+    let mut head = Vec::with_capacity(19);
+    head.extend_from_slice(b"OpusHead");
+    head.push(1); // version
+    head.push(channels);
+    head.extend_from_slice(&pre_skip.to_le_bytes());
+    head.extend_from_slice(&fallback_rate.to_le_bytes());
+    head.extend_from_slice(&0i16.to_le_bytes()); // output gain
+    head.push(0); // channel mapping family
+    Ok((head, channels, pre_skip))
+}
+
+/// Minimal RFC 7845 §5.2 `OpusTags` packet: fixed vendor string, zero user comments.
+fn build_opus_tags() -> Vec<u8> {
+    const VENDOR: &[u8] = b"matrix-rat";
+    let mut tags = Vec::with_capacity(8 + 4 + VENDOR.len() + 4);
+    tags.extend_from_slice(b"OpusTags");
+    tags.extend_from_slice(&(VENDOR.len() as u32).to_le_bytes());
+    tags.extend_from_slice(VENDOR);
+    tags.extend_from_slice(&0u32.to_le_bytes());
+    tags
+}
+
+/// Returns the decoded duration (in 48 kHz samples) of one Opus packet from its RFC 6716
+/// TOC byte (and frame-count byte for code 3).
+pub fn opus_packet_samples(packet: &[u8]) -> Result<u64, RemuxError> {
+    let &toc = packet.first().ok_or(RemuxError::InvalidPacket)?;
+    let config = toc >> 3;
+    let frame_samples: u64 = match config {
+        // SILK-only NB (0..=3), MB (4..=7), WB (8..=11): 10, 20, 40, 60 ms.
+        0..=11 => match config & 0x03 {
+            0 => 480,
+            1 => 960,
+            2 => 1920,
+            _ => 2880,
+        },
+        // Hybrid SWB (12..=13), FB (14..=15): 10, 20 ms.
+        12..=15 => match config & 0x01 {
+            0 => 480,
+            _ => 960,
+        },
+        // CELT-only NB (16..=19), WB (20..=23), SWB (24..=27), FB (28..=31): 2.5, 5, 10, 20 ms.
+        16..=31 => match config & 0x03 {
+            0 => 120,
+            1 => 240,
+            2 => 480,
+            _ => 960,
+        },
+        _ => unreachable!("5-bit config"),
+    };
+    let frames: u64 = match toc & 0x03 {
+        0 => 1,
+        1 | 2 => 2,
+        3 => {
+            let &count_byte = packet.get(1).ok_or(RemuxError::InvalidPacket)?;
+            let count = u64::from(count_byte & 0x3F);
+            if !(1..=48).contains(&count) {
+                return Err(RemuxError::InvalidPacket);
+            }
+            count
+        }
+        _ => unreachable!("2-bit code"),
+    };
+    let total = frames.saturating_mul(frame_samples);
+    // RFC 6716 §3.2.5: a single Opus packet never exceeds 120 ms (5760 samples at 48 kHz).
+    if total == 0 || total > 5760 {
+        return Err(RemuxError::InvalidPacket);
+    }
+    Ok(total)
+}
+
+fn ns_to_opus_samples(ns: u64) -> u64 {
+    let scaled = (u128::from(ns) * u128::from(OPUS_CLOCK_HZ) + 500_000_000) / 1_000_000_000;
+    u64::try_from(scaled).unwrap_or(u64::MAX)
+}
+
+fn write_ogg(
+    opus_head: &[u8],
+    packets: &[(&[u8], u64)],
+    discard_samples: u64,
+    max_output: usize,
+) -> Result<(Vec<u8>, u64), RemuxError> {
+    let payload_sum: usize = packets
+        .iter()
+        .try_fold(0usize, |acc, (p, _)| acc.checked_add(p.len()))
+        .ok_or(RemuxError::TooLarge)?;
+    if payload_sum > max_output {
+        return Err(RemuxError::TooLarge);
+    }
+
+    let mut writer = OggWriter::new(BITSTREAM_SERIAL, max_output, payload_sum.min(max_output));
+    // Page 0: BOS with OpusHead only (RFC 7845 §3).
+    writer.write_single_packet(opus_head, OGG_BOS, 0)?;
+    // Page 1: OpusTags only (RFC 7845 §3).
+    let tags = build_opus_tags();
+    writer.write_single_packet(&tags, 0, 0)?;
+
+    let mut page_segments: Vec<u8> = Vec::with_capacity(255);
+    let mut page_body: Vec<u8> = Vec::with_capacity(4096);
+    let mut page_samples: u64 = 0;
+    let mut page_granule: u64 = 0;
+    let mut total_samples: u64 = 0;
+
+    let last_idx = packets.len() - 1;
+    for (idx, &(packet, samples)) in packets.iter().enumerate() {
+        let is_last = idx == last_idx;
+        total_samples = total_samples
+            .checked_add(samples)
+            .ok_or(RemuxError::TooLarge)?;
+        let packet_granule = if is_last {
+            // RFC 7845 §4.4: trim at most `samples - 1` from the final packet so the EOS
+            // page's granule always stays strictly after any earlier completed packet.
+            let trim = discard_samples.min(samples.saturating_sub(1));
+            total_samples - trim
+        } else {
+            total_samples
+        };
+
+        let segs_needed = packet.len() / 255 + 1;
+        // Flush current page before a packet that would push us past 255 lacing entries
+        // (or once we already accumulated ~1 s of audio).
+        if !page_segments.is_empty()
+            && (page_segments.len() + segs_needed > 255 || page_samples >= PAGE_TARGET_SAMPLES)
+        {
+            writer.write_page(0, page_granule, &page_segments, &page_body)?;
+            page_segments.clear();
+            page_body.clear();
+            page_samples = 0;
+        }
+
+        if segs_needed <= 255 {
+            push_packet_lacing(&mut page_segments, packet.len());
+            page_body.extend_from_slice(packet);
+            page_samples = page_samples.saturating_add(samples);
+            page_granule = packet_granule;
+        } else {
+            // Very large Opus packet (> 65,024 bytes): span across continuation pages.
+            let mut offset = 0usize;
+            let mut continued = 0u8;
+            while packet.len() - offset >= 255 * 255 {
+                let chunk_len = 255 * 255;
+                let full_segs = [255u8; 255];
+                writer.write_page(
+                    continued,
+                    u64::MAX,
+                    &full_segs,
+                    &packet[offset..offset + chunk_len],
+                )?;
+                offset += chunk_len;
+                continued = OGG_CONTINUED;
+            }
+            let tail = &packet[offset..];
+            push_packet_lacing(&mut page_segments, tail.len());
+            page_body.extend_from_slice(tail);
+            let flags = continued | if is_last { OGG_EOS } else { 0 };
+            writer.write_page(flags, packet_granule, &page_segments, &page_body)?;
+            page_segments.clear();
+            page_body.clear();
+            page_samples = 0;
+            page_granule = packet_granule;
+            continue;
+        }
+
+        if is_last {
+            writer.write_page(OGG_EOS, packet_granule, &page_segments, &page_body)?;
+            page_segments.clear();
+            page_body.clear();
+        }
+    }
+
+    Ok((writer.out, page_granule))
+}
+
+fn push_packet_lacing(segments: &mut Vec<u8>, len: usize) {
+    let full = len / 255;
+    let rem = (len % 255) as u8;
+    segments.extend(std::iter::repeat_n(255u8, full));
+    segments.push(rem);
+}
+
+struct OggWriter {
+    serial: u32,
+    seq: u32,
+    max_output: usize,
+    out: Vec<u8>,
+}
+
+impl OggWriter {
+    fn new(serial: u32, max_output: usize, hint: usize) -> Self {
+        let mut out = Vec::new();
+        let _ = out.try_reserve(hint.saturating_add(512).min(max_output));
+        Self {
+            serial,
+            seq: 0,
+            max_output,
+            out,
+        }
+    }
+
+    fn write_single_packet(
+        &mut self,
+        packet: &[u8],
+        flags: u8,
+        granule: u64,
+    ) -> Result<(), RemuxError> {
+        let mut segments = Vec::with_capacity(packet.len() / 255 + 1);
+        push_packet_lacing(&mut segments, packet.len());
+        if segments.len() > 255 {
+            return Err(RemuxError::Malformed);
+        }
+        self.write_page(flags, granule, &segments, packet)
+    }
+
+    fn write_page(
+        &mut self,
+        flags: u8,
+        granule: u64,
+        segments: &[u8],
+        body: &[u8],
+    ) -> Result<(), RemuxError> {
+        debug_assert!(segments.len() <= 255);
+        let page_len = 27usize
+            .checked_add(segments.len())
+            .and_then(|n| n.checked_add(body.len()))
+            .ok_or(RemuxError::TooLarge)?;
+        let new_len = self
+            .out
+            .len()
+            .checked_add(page_len)
+            .ok_or(RemuxError::TooLarge)?;
+        if new_len > self.max_output {
+            return Err(RemuxError::TooLarge);
+        }
+        if self.out.try_reserve(page_len).is_err() {
+            return Err(RemuxError::TooLarge);
+        }
+        let start = self.out.len();
+        self.out.extend_from_slice(b"OggS");
+        self.out.push(0); // structure version
+        self.out.push(flags);
+        self.out.extend_from_slice(&granule.to_le_bytes());
+        self.out.extend_from_slice(&self.serial.to_le_bytes());
+        self.out.extend_from_slice(&self.seq.to_le_bytes());
+        self.out.extend_from_slice(&0u32.to_le_bytes()); // CRC placeholder
+        self.out.push(segments.len() as u8);
+        self.out.extend_from_slice(segments);
+        self.out.extend_from_slice(body);
+        let crc = ogg_crc32(&self.out[start..]);
+        self.out[start + 22..start + 26].copy_from_slice(&crc.to_le_bytes());
+        self.seq = self.seq.wrapping_add(1);
+        Ok(())
+    }
+}
+
+/// Unreflected (MSB-first) Ogg CRC-32 table for generator polynomial `0x04C11DB7`
+/// (RFC 3533 §6).
+const OGG_CRC_TABLE: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut r = (i as u32) << 24;
+        let mut bit = 0;
+        while bit < 8 {
+            if r & 0x8000_0000 != 0 {
+                r = (r << 1) ^ 0x04C1_1DB7;
+            } else {
+                r <<= 1;
+            }
+            bit += 1;
+        }
+        table[i] = r;
+        i += 1;
+    }
+    table
+};
+
+fn ogg_crc32(bytes: &[u8]) -> u32 {
+    let mut crc = 0u32;
+    for &b in bytes {
+        let idx = ((crc >> 24) as u8 ^ b) as usize;
+        crc = (crc << 8) ^ OGG_CRC_TABLE[idx];
+    }
+    crc
+}
+
+// --- EBML primitive readers -------------------------------------------------------------
+
+fn read_element_header(input: &[u8], pos: usize) -> Result<(u32, Option<u64>, usize), RemuxError> {
+    let (id, id_len) = read_element_id(&input[pos..])?;
+    let size_pos = pos.checked_add(id_len).ok_or(RemuxError::Malformed)?;
+    let (size, size_len) = read_element_size(&input[size_pos..])?;
+    let payload_start = size_pos
+        .checked_add(size_len)
+        .ok_or(RemuxError::Malformed)?;
+    Ok((id, size, payload_start))
+}
+
+fn read_element_id(input: &[u8]) -> Result<(u32, usize), RemuxError> {
+    let &first = input.first().ok_or(RemuxError::Malformed)?;
+    if first == 0 {
+        return Err(RemuxError::Malformed);
+    }
+    let len = first.leading_zeros() as usize + 1;
+    if len > 4 || input.len() < len {
+        return Err(RemuxError::Malformed);
+    }
+    let mut value = 0u32;
+    for &b in &input[..len] {
+        value = (value << 8) | u32::from(b);
+    }
+    // Reserved all-zero or all-one ID payloads (RFC 8794 §5).
+    let mask = (1u32 << (7 * len)) - 1;
+    let payload = value & mask;
+    if payload == 0 || payload == mask {
+        return Err(RemuxError::Malformed);
+    }
+    Ok((value, len))
+}
+
+fn read_element_size(input: &[u8]) -> Result<(Option<u64>, usize), RemuxError> {
+    let &first = input.first().ok_or(RemuxError::Malformed)?;
+    if first == 0 {
+        return Err(RemuxError::Malformed);
+    }
+    let len = first.leading_zeros() as usize + 1;
+    if len > 8 || input.len() < len {
+        return Err(RemuxError::Malformed);
+    }
+    let mut value = u64::from(first) & ((1u64 << (8 - len)) - 1);
+    for &b in &input[1..len] {
+        value = (value << 8) | u64::from(b);
+    }
+    let unknown_marker = (1u64 << (7 * len)) - 1;
+    if value == unknown_marker {
+        Ok((None, len))
+    } else {
+        Ok((Some(value), len))
+    }
+}
+
+fn read_vint_u64(input: &[u8]) -> Result<(u64, usize), RemuxError> {
+    let (value, len) = read_element_size(input)?;
+    Ok((value.ok_or(RemuxError::Malformed)?, len))
+}
+
+fn read_vint_s64(input: &[u8]) -> Result<(i64, usize), RemuxError> {
+    let (raw, len) = read_vint_u64(input)?;
+    let bias = (1i64 << (7 * len - 1)) - 1;
+    let signed = i64::try_from(raw)
+        .map_err(|_| RemuxError::Malformed)?
+        .checked_sub(bias)
+        .ok_or(RemuxError::Malformed)?;
+    Ok((signed, len))
+}
+
+fn known_end(start: usize, size: Option<u64>, limit: usize) -> Result<usize, RemuxError> {
+    let len = size.ok_or(RemuxError::Malformed)?;
+    let len = usize::try_from(len).map_err(|_| RemuxError::Malformed)?;
+    let end = start.checked_add(len).ok_or(RemuxError::Malformed)?;
+    if end > limit {
+        return Err(RemuxError::Malformed);
+    }
+    Ok(end)
+}
+
+fn read_uint(data: &[u8]) -> Result<u64, RemuxError> {
+    if data.len() > 8 {
+        return Err(RemuxError::Malformed);
+    }
+    let mut value = 0u64;
+    for &b in data {
+        value = (value << 8) | u64::from(b);
+    }
+    Ok(value)
+}
+
+fn read_sint(data: &[u8]) -> Result<i64, RemuxError> {
+    if data.is_empty() {
+        return Ok(0);
+    }
+    if data.len() > 8 {
+        return Err(RemuxError::Malformed);
+    }
+    let mut value: i64 = if data[0] & 0x80 != 0 { -1 } else { 0 };
+    for &b in data {
+        value = (value << 8) | i64::from(b);
+    }
+    Ok(value)
+}
+
+fn read_float(data: &[u8]) -> Result<f64, RemuxError> {
+    match data.len() {
+        0 => Ok(0.0),
+        4 => Ok(f64::from(f32::from_be_bytes([
+            data[0], data[1], data[2], data[3],
+        ]))),
+        8 => Ok(f64::from_be_bytes([
+            data[0], data[1], data[2], data[3], data[4], data[5], data[6], data[7],
+        ])),
+        _ => Err(RemuxError::Malformed),
+    }
+}
+
+fn trim_nul(mut bytes: &[u8]) -> &[u8] {
+    while let Some(&0) = bytes.last() {
+        bytes = &bytes[..bytes.len() - 1];
+    }
+    bytes
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn decode_hex(hex: &str) -> Vec<u8> {
+        let bytes: Vec<u8> = hex.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+        assert!(bytes.len().is_multiple_of(2));
+        bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| {
+                let s = std::str::from_utf8(pair).unwrap();
+                u8::from_str_radix(s, 16).unwrap()
+            })
+            .collect()
+    }
+
+    /// Real 261-byte `audio/webm;codecs=opus` recording produced by headless Chromium 158
+    /// `MediaRecorder` (`timeslice=100ms`, 3 unknown-size clusters, 5 × 60 ms Opus packets
+    /// = 300 ms, mono 48 kHz, 19-byte `OpusHead`, `duration=N/A` in WebM header).
+    const CHROMIUM_WEBM_HEX: &str = "\
+1a45dfa39f4286810142f7810142f2810442f381084282847765626d4287810442858102\
+1853806701ffffffffffffff\
+1549a966992ad7b1830f42404d80864368726f6d655741864368726f6d65\
+1654ae6bbfaebdd7810173c587d016ff484c098b8381028686415f4f505553\
+63a2934f707573486561640101000080bb0000000000e18db584473b80009f810162648120\
+1f43b67501ffffffffffffffe78100a38c81000080fb03fffefffefffea38c81003c80fb03fffefffefffe\
+1f43b67501ffffffffffffffe78178a38c81000080fb03fffefffefffea38c81003c80fb03fffefffefffe\
+1f43b67501ffffffffffffffe781f0a38c81000080fb03fffefffefffe";
+
+    /// Real 1,041-byte `audio/webm;codecs=opus` file produced by `ffmpeg` / `libopus`
+    /// (0.15 s 440 Hz mono sine wave: `SeekHead`, `Void`, `Info`, `Tracks` with
+    /// `CodecDelay = 6.5 ms` / `pre_skip = 312`, `Tags`, `Cluster` with 7 `SimpleBlock`s
+    /// and 1 `BlockGroup` carrying `DiscardPadding = 3.5 ms` = 168 samples, `Cues`).
+    const FFMPEG_WEBM_HEX: &str = "\
+1a45dfa39f4286810142f7810142f2810442f381084282847765626d4287810442858102\
+1853806701000000000003e1\
+114d9b74ba4dbb8b53ab841549a96653ac81a14dbb8b53ab841654ae6b53ac81d64dbb8c\
+53ab841254c36753ac82014c4dbb8c53ab841c53bb6b53ac8203cb\
+ec0100000000000059000000000000000000000000000000000000000000000000000000\
+000000000000000000000000000000000000000000000000000000000000000000000000\
+0000000000000000000000000000000000000000000000000000\
+1549a966b02ad7b1830f42404d808c4c61766636332e312e31303257418c4c6176663633\
+2e312e3130324489884063c00000000000\
+1654ae6bf1ae0100000000000068d7810173c5888a528ee89ba671fc9c810022b59c8375\
+6e648881008686415f4f50555356aa83632ea056bb8404c4b40083810223e3838401312d\
+00e1919f8101b58840e77000000000006264811055ee810063a2934f7075734865616401\
+01380180bb0000000000\
+1254c367fb73739f63c08067c89945a387454e434f44455244878c4c61766636332e312e\
+3130327373d663c08b63c5888a528ee89ba671fc67c8a145a387454e434f444552448794\
+4c61766336332e312e313032206c69626f70757367c8a145a3884455524154494f4e4487\
+9330303a30303a30302e31353830303030303000\
+1f43b67541f9e78100\
+a3c981000080788201b76c4724ea02466ffab6038c8134d6e85e01eb1bb15eefc97818f2\
+0ab32141ccd1a69fe18a9b869d6b81ea049eeb408a2b47502809d0465300744db69f7ac3\
+f400f9\
+a3bf8100158078a33ff7ac9885035c260a579f8af28d3d6c854cc013ea41b661e777fb77\
+14cc5875af3512c7f70b2105785be14678b2f5e27d8fb578fa6929d3cb\
+a3b681002980789ba312514500ace3519b7321bcef9187fdc68624663449c8b7d860ecae\
+190d7a86c8920e5f8595498285dd463ef694298b\
+a3bb81003d80789ba311b41cbf5228817b3996b9647dae7017d4dedf70569539105b150f\
+ced14a1212c3cf420f97502ca6f56957cdf7d35bceb5449502\
+a3b681005180789ba35f759cfc4933bf71ad8f767cd900c7612842fccc59db7ae52e884e\
+c08f5e1c76dd857e13703bd9301679b95dc9029d\
+a3b681006580789ba3174bddb6949b04c9f1b57a66de0fd863232476f01dd50d296e4a13\
+7dad499b69cf4a5cdbb0dfdb193bfd749883eaa4\
+a3bb81007980789ba35f759cfc45ef5f529257cd7c2007fad7a1c801d133a084d2e61c57\
+96d1ba154b0938a6026004a4c3785e4cee04da068ba2eb4945\
+a0c6a1bb81008d00789c44e5ab96e7ebd90275efadb59227cc6d78f46df700506bd09dc2\
+6c87a48d88a3f9a5b2965c72543cc876dc7971e1fd7dec2493ef129b811175a2833567e0\
+1c53bb6b91bb8fb38100b78af78101f18201ccf08103";
+
+    struct ParsedPage<'a> {
+        flags: u8,
+        granule: u64,
+        serial: u32,
+        seq: u32,
+        segments: &'a [u8],
+        body: &'a [u8],
+    }
+
+    fn parse_ogg_pages(ogg: &[u8]) -> Vec<ParsedPage<'_>> {
+        let mut pages = Vec::new();
+        let mut pos = 0usize;
+        while pos < ogg.len() {
+            assert_eq!(&ogg[pos..pos + 4], b"OggS");
+            assert_eq!(ogg[pos + 4], 0);
+            let flags = ogg[pos + 5];
+            let granule = u64::from_le_bytes(ogg[pos + 6..pos + 14].try_into().unwrap());
+            let serial = u32::from_le_bytes(ogg[pos + 14..pos + 18].try_into().unwrap());
+            let seq = u32::from_le_bytes(ogg[pos + 18..pos + 22].try_into().unwrap());
+            let stored_crc = u32::from_le_bytes(ogg[pos + 22..pos + 26].try_into().unwrap());
+            let nseg = usize::from(ogg[pos + 26]);
+            let segments = &ogg[pos + 27..pos + 27 + nseg];
+            let body_len: usize = segments.iter().map(|&b| usize::from(b)).sum();
+            let body_start = pos + 27 + nseg;
+            let end = body_start + body_len;
+            let mut copy = ogg[pos..end].to_vec();
+            copy[22..26].fill(0);
+            assert_eq!(stored_crc, ogg_crc32(&copy), "CRC mismatch on page {seq}");
+            pages.push(ParsedPage {
+                flags,
+                granule,
+                serial,
+                seq,
+                segments,
+                body: &ogg[body_start..end],
+            });
+            pos = end;
+        }
+        assert_eq!(pos, ogg.len());
+        pages
+    }
+
+    fn ebml_elem(id: &[u8], payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::from(id);
+        let len = payload.len() as u64;
+        if len < 0x7F {
+            out.push(0x80 | len as u8);
+        } else if len < 0x3FFF {
+            out.extend_from_slice(&(0x4000u16 | len as u16).to_be_bytes());
+        } else {
+            out.extend_from_slice(&(0x1000_0000u32 | len as u32).to_be_bytes());
+        }
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn minimal_ebml_header() -> Vec<u8> {
+        ebml_elem(
+            &[0x1A, 0x45, 0xDF, 0xA3],
+            &ebml_elem(&[0x42, 0x82], b"webm"),
+        )
+    }
+
+    #[test]
+    fn remuxes_real_chromium_mediarecorder_webm_opus() {
+        let webm = decode_hex(CHROMIUM_WEBM_HEX);
+        assert_eq!(webm.len(), 261);
+        let out = remux(&webm).expect("valid Chromium MediaRecorder WebM/Opus");
+        assert_eq!(out.channels, 1);
+        assert_eq!(out.pre_skip, 0);
+        assert_eq!(out.packets, 5);
+        // 5 × 60 ms = 300 ms exact (14,400 samples at 48 kHz).
+        assert_eq!(out.duration, Duration::from_millis(300));
+        assert!(crate::audio::record::is_ogg_opus(&out.ogg));
+
+        let pages = parse_ogg_pages(&out.ogg);
+        assert_eq!(pages.len(), 3);
+        assert_eq!(pages[0].flags, OGG_BOS);
+        assert_eq!(pages[0].seq, 0);
+        assert_eq!(pages[0].granule, 0);
+        assert_eq!(&pages[0].body[..8], b"OpusHead");
+        assert_eq!(pages[0].body.len(), 19);
+
+        assert_eq!(pages[1].flags, 0);
+        assert_eq!(pages[1].seq, 1);
+        assert_eq!(pages[1].granule, 0);
+        assert_eq!(&pages[1].body[..8], b"OpusTags");
+        assert!(pages[1].body.windows(10).any(|w| w == b"matrix-rat"));
+        // Zero browser/encoder metadata leaked from WebM.
+        assert!(!out.ogg.windows(6).any(|w| w == b"Chrome"));
+
+        assert_eq!(pages[2].flags, OGG_EOS);
+        assert_eq!(pages[2].seq, 2);
+        assert_eq!(pages[2].granule, 14_400);
+        assert_eq!(pages[2].serial, BITSTREAM_SERIAL);
+        assert_eq!(pages[2].segments, &[8, 8, 8, 8, 8]);
+    }
+
+    #[test]
+    fn remuxes_real_ffmpeg_libopus_honouring_preskip_and_discard_padding() {
+        let webm = decode_hex(FFMPEG_WEBM_HEX);
+        assert_eq!(webm.len(), 1041);
+        let out = remux(&webm).expect("valid ffmpeg libopus WebM");
+        assert_eq!(out.channels, 1);
+        assert_eq!(out.pre_skip, 312);
+        assert_eq!(out.packets, 8);
+        // 8 × 960 = 7680 samples - 168 DiscardPadding = 7512 granule;
+        // 7512 - 312 pre_skip = 7200 playable samples = 150 ms exact.
+        assert_eq!(out.duration, Duration::from_millis(150));
+        let pages = parse_ogg_pages(&out.ogg);
+        assert_eq!(pages.len(), 3);
+        assert_eq!(pages[2].flags, OGG_EOS);
+        assert_eq!(pages[2].granule, 7512);
+        assert!(!out.ogg.windows(4).any(|w| w == b"Lavf"));
+    }
+
+    #[test]
+    fn synthesizes_opus_head_when_codec_private_absent_and_handles_webkit_style_lacing() {
+        // Stereo track 2 without CodecPrivate (CodecDelay = 6.5 ms = 312 samples),
+        // interleaved with a non-audio video track 1 that must be skipped, using Xiph,
+        // fixed-size, and EBML lacing (TOC 0x78 = Hybrid FB 20 ms, 1 frame = 960 samples).
+        let video_track = ebml_elem(
+            &[0xAE],
+            &[
+                ebml_elem(&[0xD7], &[1]),
+                ebml_elem(&[0x83], &[1]), // video
+                ebml_elem(&[0x86], b"V_VP8"),
+            ]
+            .concat(),
+        );
+        let audio_track = ebml_elem(
+            &[0xAE],
+            &[
+                ebml_elem(&[0xD7], &[2]),
+                ebml_elem(&[0x83], &[2]),
+                ebml_elem(&[0x86], b"A_OPUS"),
+                ebml_elem(&[0x56, 0xAA], &[0x63, 0x2E, 0xA0]), // 6,500,000 ns
+                ebml_elem(
+                    &[0xE1],
+                    &[
+                        ebml_elem(&[0x9F], &[2]),
+                        ebml_elem(&[0xB5], &48_000.0f32.to_be_bytes()),
+                    ]
+                    .concat(),
+                ),
+            ]
+            .concat(),
+        );
+        let tracks = ebml_elem(
+            &[0x16, 0x54, 0xAE, 0x6B],
+            &[video_track, audio_track].concat(),
+        );
+
+        // Ignored video block on track 1.
+        let vid_block = ebml_elem(&[0xA3], &[0x81, 0x00, 0x00, 0x80, 0xDE, 0xAD]);
+        // Xiph-laced block on track 2: 2 frames of 3 bytes and 4 bytes (flags = 0x82).
+        let xiph_block = ebml_elem(
+            &[0xA3],
+            &[
+                0x82, 0x00, 0x00, 0x82, 0x01, 0x03, // count-1=1, len0=3
+                0x78, 1, 2, 0x78, 3, 4, 5,
+            ],
+        );
+        // Fixed-size laced block on track 2: 2 frames of 2 bytes (flags = 0x84).
+        let fixed_block = ebml_elem(&[0xA3], &[0x82, 0x00, 0x28, 0x84, 0x01, 0x78, 9, 0x78, 8]);
+        // EBML-laced block on track 2: 3 frames of 2, 4 (+2), 1 bytes (flags = 0x86).
+        // Signed 1-byte EBML VINT for +2 = 0x80 | (2 + 63) = 0xC1.
+        let ebml_block = ebml_elem(
+            &[0xA3],
+            &[
+                0x82, 0x00, 0x50, 0x86, 0x02, 0x82, 0xC1, // count-1=2, len0=2, delta=+2
+                0x78, 1, 0x78, 2, 3, 4, 0x78,
+            ],
+        );
+        let cluster = ebml_elem(
+            &[0x1F, 0x43, 0xB6, 0x75],
+            &[vid_block, xiph_block, fixed_block, ebml_block].concat(),
+        );
+        let segment = ebml_elem(&[0x18, 0x53, 0x80, 0x67], &[tracks, cluster].concat());
+        let file = [minimal_ebml_header(), segment].concat();
+
+        let out = remux(&file).expect("laced stereo WebM");
+        assert_eq!(out.channels, 2);
+        assert_eq!(out.pre_skip, 312);
+        assert_eq!(out.packets, 7); // 2 + 2 + 3
+        let pages = parse_ogg_pages(&out.ogg);
+        assert_eq!(pages[0].body[9], 2);
+        assert_eq!(
+            u16::from_le_bytes([pages[0].body[10], pages[0].body[11]]),
+            312
+        );
+        assert_eq!(pages[2].granule, 7 * 960);
+    }
+
+    #[test]
+    fn splits_long_streams_into_one_second_pages_and_handles_exact_255_and_large_packets() {
+        let audio_track = ebml_elem(
+            &[0xAE],
+            &[
+                ebml_elem(&[0xD7], &[1]),
+                ebml_elem(&[0x83], &[2]),
+                ebml_elem(&[0x86], b"A_OPUS"),
+            ]
+            .concat(),
+        );
+        let tracks = ebml_elem(&[0x16, 0x54, 0xAE, 0x6B], &audio_track);
+        // 60 packets × 20 ms = 1.2 s -> splits across 2 audio pages (50 + 10 packets).
+        let mut cluster_body = Vec::new();
+        for i in 0..60usize {
+            let mut pkt = vec![0x78u8; if i == 0 { 255 } else { 4 }];
+            pkt[0] = 0x78;
+            let mut blk = vec![0x81, 0x00, 0x00, 0x80];
+            blk.extend_from_slice(&pkt);
+            cluster_body.extend_from_slice(&ebml_elem(&[0xA3], &blk));
+        }
+        let cluster = ebml_elem(&[0x1F, 0x43, 0xB6, 0x75], &cluster_body);
+        let segment = ebml_elem(&[0x18, 0x53, 0x80, 0x67], &[tracks, cluster].concat());
+        let file = [minimal_ebml_header(), segment].concat();
+
+        let out = remux(&file).expect("multi-page WebM");
+        assert_eq!(out.duration, Duration::from_millis(1200));
+        let pages = parse_ogg_pages(&out.ogg);
+        assert_eq!(pages.len(), 4); // OpusHead, OpusTags, 50-pkt audio, 10-pkt EOS audio
+        assert_eq!(pages[2].granule, 48_000);
+        assert_eq!(pages[2].segments[0..2], [255, 0]); // exact multiple of 255 terminates with 0
+        assert_eq!(pages[3].flags, OGG_EOS);
+        assert_eq!(pages[3].granule, 57_600);
+    }
+
+    #[test]
+    fn opus_toc_samples_match_rfc6716_and_reject_invalid() {
+        assert_eq!(opus_packet_samples(&[0x00]), Ok(480)); // SILK NB 10 ms × 1
+        assert_eq!(opus_packet_samples(&[0x0D]), Ok(1920)); // SILK NB 20 ms × 2
+        assert_eq!(opus_packet_samples(&[0x18]), Ok(2880)); // SILK NB 60 ms × 1
+        assert_eq!(opus_packet_samples(&[0x60]), Ok(480)); // Hybrid SWB 10 ms × 1
+        assert_eq!(opus_packet_samples(&[0x78]), Ok(960)); // Hybrid FB 20 ms × 1
+        assert_eq!(opus_packet_samples(&[0x80]), Ok(120)); // CELT NB 2.5 ms × 1
+        assert_eq!(opus_packet_samples(&[0x88]), Ok(240)); // CELT NB 5 ms × 1
+        assert_eq!(opus_packet_samples(&[0xFB, 0x03]), Ok(2880)); // CELT FB 20 ms × 3
+        assert_eq!(opus_packet_samples(&[]), Err(RemuxError::InvalidPacket));
+        assert_eq!(opus_packet_samples(&[0xFB]), Err(RemuxError::InvalidPacket)); // missing count
+        assert_eq!(
+            opus_packet_samples(&[0xFB, 0x00]),
+            Err(RemuxError::InvalidPacket)
+        );
+        // 7 × 20 ms = 140 ms > 120 ms RFC 6716 cap.
+        assert_eq!(
+            opus_packet_samples(&[0xFB, 0x07]),
+            Err(RemuxError::InvalidPacket)
+        );
+    }
+
+    #[test]
+    fn rejects_corrupt_non_opus_truncated_and_oversized_inputs() {
+        assert_eq!(remux(b"").unwrap_err(), RemuxError::Malformed);
+        assert_eq!(remux(b"OggSnotwebm").unwrap_err(), RemuxError::Malformed);
+        let good = decode_hex(CHROMIUM_WEBM_HEX);
+        // Truncating mid-block fails cleanly without panicking.
+        for cut in [1, 4, 16, 40, good.len() - 1] {
+            assert!(remux(&good[..cut]).is_err(), "cut={cut}");
+        }
+        // Output bound enforced.
+        assert_eq!(remux_bounded(&good, 100).unwrap_err(), RemuxError::TooLarge);
+        // Non-Opus audio track rejected with NotOpus.
+        let vorbis = ebml_elem(
+            &[0xAE],
+            &[
+                ebml_elem(&[0xD7], &[1]),
+                ebml_elem(&[0x83], &[2]),
+                ebml_elem(&[0x86], b"A_VORBIS"),
+            ]
+            .concat(),
+        );
+        let tracks = ebml_elem(&[0x16, 0x54, 0xAE, 0x6B], &vorbis);
+        let seg = ebml_elem(&[0x18, 0x53, 0x80, 0x67], &tracks);
+        assert_eq!(
+            remux(&[minimal_ebml_header(), seg].concat()).unwrap_err(),
+            RemuxError::NotOpus
+        );
+        // Redacted Debug never dumps audio bytes.
+        let out = remux(&good).unwrap();
+        let dbg = format!("{out:?}");
+        assert!(
+            dbg.contains("ogg_len") && dbg.contains("duration_ms: 300"),
+            "{dbg}"
+        );
+    }
+}

@@ -274,11 +274,13 @@ fn recording_line(app: &App, view: crate::app::RecordingView, width: usize) -> S
                     None => "click ■ to stop".to_owned(),
                 }
             };
-            vec![
-                format!("● {clock} {}", crate::audio::bars(&[view.level])),
-                ends,
-                "Esc discards".to_owned(),
-            ]
+            let mut parts = vec![format!("● {clock} {}", crate::audio::bars(&[view.level]))];
+            if let Some(left) = view.remaining {
+                parts.push(format!("{left}s left"));
+            }
+            parts.push(ends);
+            parts.push("Esc discards".to_owned());
+            parts
         }
     };
     let mut line = String::new();
@@ -377,6 +379,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
             &app.attach,
             &app.audio,
             app.platform,
+            app.browser_voice_enabled(),
             theme,
             &mut app.hits,
             rect,

@@ -46,6 +46,7 @@ pub mod update;
 pub mod video;
 pub mod video_poster;
 pub mod viewport;
+pub mod voice;
 
 #[cfg(target_family = "wasm")]
 mod audio_dom;
@@ -77,6 +78,8 @@ mod start;
 mod video_dom;
 #[cfg(target_family = "wasm")]
 mod video_poster_dom;
+#[cfg(target_family = "wasm")]
+mod voice_dom;
 
 #[cfg(test)]
 mod ratzilla_tests {

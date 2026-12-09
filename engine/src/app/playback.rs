@@ -20,7 +20,7 @@
 //! element go again (`OsRequest::ReleaseAudio`).
 
 use std::fmt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -33,7 +33,7 @@ use crate::action::Action;
 use crate::audio::recorder::{NoRecorder, Recorder};
 use crate::audio::{
     self, Control, End, Fetched, Format, Formats, NoPlayer, Player, PlayerEvent, PlayerUpdate,
-    Reported, TempAudio,
+    Reported,
 };
 use crate::images::human_size;
 use crate::keymap::Context;
@@ -68,6 +68,11 @@ pub struct AudioState {
     /// The browser's sound's control channel: what is sent on it goes to the page as
     /// [`OsRequest::AudioControl`] (see [`App::drain_audio_controls`]).
     browser_control: Option<(u64, UnboundedReceiver<Control>)>,
+    /// Whether the browser page reported `MediaRecorder` + `audio/webm;codecs=opus`.
+    pub(super) browser_record_supported: bool,
+    /// The browser's recorder control channel: drained to [`OsRequest::RecordControl`].
+    pub(super) browser_record_control:
+        Option<(u64, UnboundedReceiver<audio::record::RecordControl>)>,
     /// Sounds and recordings are numbered from the same count.
     pub(super) next_id: u64,
     current: Option<Sound>,
@@ -91,6 +96,8 @@ impl Default for AudioState {
             dir: None,
             browser: None,
             browser_control: None,
+            browser_record_supported: false,
+            browser_record_control: None,
             next_id: 0,
             current: None,
             start: None,
@@ -136,7 +143,7 @@ enum SoundSource {
     },
     Draft {
         scope: Scope,
-        path: PathBuf,
+        key: super::voice::DraftKey,
         duration: Duration,
     },
 }
@@ -172,9 +179,9 @@ impl Sound {
         same && message.file.as_ref().is_some_and(|file| file.key == *key)
     }
 
-    /// Whether this sound is a preview of the waiting voice note at `path`.
-    fn is_draft(&self, path: &Path) -> bool {
-        matches!(&self.source, SoundSource::Draft { path: p, .. } if p == path)
+    /// Whether this sound is a preview of the waiting voice note identified by `key`.
+    fn is_draft(&self, key: &super::voice::DraftKey) -> bool {
+        matches!(&self.source, SoundSource::Draft { key: k, .. } if k == key)
     }
 
     fn draft_scope(&self) -> Option<&Scope> {
@@ -268,17 +275,17 @@ impl AudioState {
     }
 
     /// What the composer chip shows for a waiting voice note that is playing.
-    pub(crate) fn playing_draft(&self, path: &Path) -> Option<AudioView> {
+    pub(crate) fn playing_draft(&self, key: &super::voice::DraftKey) -> Option<AudioView> {
         self.current
             .as_ref()
-            .filter(|sound| sound.is_draft(path))
+            .filter(|sound| sound.is_draft(key))
             .map(|sound| sound.view(None))
     }
 
-    pub(super) fn is_draft_playing(&self, path: &Path) -> bool {
+    pub(super) fn is_draft_playing(&self, key: &super::voice::DraftKey) -> bool {
         self.current
             .as_ref()
-            .is_some_and(|sound| sound.is_draft(path))
+            .is_some_and(|sound| sound.is_draft(key))
     }
 
     pub(crate) fn is_draft_playing_in(&self, scope: Option<&Scope>) -> bool {
@@ -647,10 +654,10 @@ impl App {
             .find_map(|file| {
                 self.attach
                     .voice(file)
-                    .map(|voice| (voice.file_arc(), voice.duration))
+                    .map(|voice| (voice.data(), voice.duration))
             });
         match chosen {
-            Some((file, duration)) => self.start_draft_audio(scope, file, duration),
+            Some((data, duration)) => self.start_draft_audio(scope, data, duration),
             None => self.show_toast("No voice message waiting in the composer"),
         }
     }
@@ -661,76 +668,133 @@ impl App {
         if self.modal.is_some() || self.help_open || self.images.viewer_open() {
             return;
         }
+        if !crate::action::Action::PlayVoiceNote
+            .available_with_voice(self.platform, self.browser_voice_enabled())
+        {
+            return;
+        }
         let Some(scope) = self.attach_scope() else {
             return;
         };
         // Only a voice message recorded here plays (or is playing).
-        let Some((file, duration)) = self
+        let Some((key, data, duration)) = self
             .attach
             .files(Some(&scope))
             .get(index)
             .and_then(|file| self.attach.voice(file))
-            .map(|voice| (voice.file_arc(), voice.duration))
+            .map(|voice| (voice.draft_key(), voice.data(), voice.duration))
         else {
             return;
         };
-        if self.audio.is_draft_playing(file.path()) {
+        if self.audio.is_draft_playing(&key) {
             self.stop_audio();
             return;
         }
-        self.start_draft_audio(scope, file, duration);
+        self.start_draft_audio(scope, data, duration);
     }
 
-    fn start_draft_audio(&mut self, scope: Scope, file: Arc<TempAudio>, duration: Duration) {
+    fn start_draft_audio(
+        &mut self,
+        scope: Scope,
+        data: super::voice::VoiceData,
+        duration: Duration,
+    ) {
         if self.audio.take.is_some() {
             self.show_toast("Stop the recording before playing a sound");
             return;
         }
-        if self.audio.ssh {
-            self.show_toast("Audio plays on the machine matrix-rat runs on");
-            return;
-        }
-        let player = match self.audio.player.clone() {
-            Ok(player) => player,
-            Err(why) => {
-                self.show_toast(why.message());
-                return;
+        match data {
+            super::voice::VoiceData::Bytes(bytes) => {
+                let Some(formats) = self.audio.browser else {
+                    self.show_toast("This browser cannot play audio here");
+                    return;
+                };
+                if !formats.can(Format::OggOpus) {
+                    self.show_toast("This browser cannot play Ogg/Opus previews here");
+                    return;
+                }
+                // One playable medium at a time.
+                self.close_video();
+                self.stop_audio();
+                self.drain_audio_controls();
+                self.audio.next_id += 1;
+                let id = self.audio.next_id;
+                let (control, receiver) = unbounded_channel();
+                let room_id = scope.0.clone();
+                let key = super::voice::DraftKey::Bytes(Arc::clone(&bytes));
+                self.audio.current = Some(Sound {
+                    id,
+                    room_id,
+                    source: SoundSource::Draft {
+                        scope,
+                        key,
+                        duration,
+                    },
+                    phase: Phase::Playing(Playing {
+                        control,
+                        started: Instant::now(),
+                        controllable: true,
+                        reported: Reported::default(),
+                    }),
+                    stated: Some(Format::OggOpus),
+                    voice: true,
+                });
+                self.audio.browser_control = Some((id, receiver));
+                self.os_requests.push(OsRequest::PlayVoicePreview {
+                    id,
+                    bytes: bytes.to_vec(),
+                    mime: Format::OggOpus.blob_type(),
+                });
+                self.dirty = true;
             }
-        };
-        // One playable medium at a time.
-        self.close_video();
-        self.stop_audio();
-        self.audio.next_id += 1;
-        let id = self.audio.next_id;
-        let (control, receiver) = unbounded_channel();
-        let path = file.path().to_owned();
-        let room_id = scope.0.clone();
-        self.audio.current = Some(Sound {
-            id,
-            room_id,
-            source: SoundSource::Draft {
-                scope,
-                path,
-                duration,
-            },
-            phase: Phase::Playing(Playing {
-                control,
-                started: Instant::now(),
-                controllable: false,
-                reported: Reported::default(),
-            }),
-            stated: None,
-            voice: true,
-        });
-        self.audio.start = Some(audio::Request {
-            id,
-            player,
-            file,
-            // Named by the shell, which starts the player.
-            socket: None,
-            control: receiver,
-        });
-        self.dirty = true;
+            super::voice::VoiceData::File(file) => {
+                if self.audio.ssh {
+                    self.show_toast("Audio plays on the machine matrix-rat runs on");
+                    return;
+                }
+                let player = match self.audio.player.clone() {
+                    Ok(player) => player,
+                    Err(why) => {
+                        self.show_toast(why.message());
+                        return;
+                    }
+                };
+                // One playable medium at a time.
+                self.close_video();
+                self.stop_audio();
+                self.audio.next_id += 1;
+                let id = self.audio.next_id;
+                let (control, receiver) = unbounded_channel();
+                let key = super::voice::DraftKey::Path(file.path().to_owned());
+                let room_id = scope.0.clone();
+                self.audio.current = Some(Sound {
+                    id,
+                    room_id,
+                    source: SoundSource::Draft {
+                        scope,
+                        key,
+                        duration,
+                    },
+                    phase: Phase::Playing(Playing {
+                        control,
+                        started: Instant::now(),
+                        controllable: false,
+                        reported: Reported::default(),
+                    }),
+                    stated: None,
+                    voice: true,
+                });
+                self.audio.start = Some(audio::Request {
+                    id,
+                    player,
+                    file,
+                    // Named by the shell, which starts the player.
+                    socket: None,
+                    control: receiver,
+                });
+                self.dirty = true;
+            }
+        }
     }
 
     /// Stops playback if a waiting voice note (not a timeline message) is playing.
@@ -745,9 +809,9 @@ impl App {
         }
     }
 
-    /// Stops playback if the waiting voice note at `path` is what plays.
-    pub(super) fn stop_draft_audio_for(&mut self, path: &Path) {
-        if self.audio.is_draft_playing(path) {
+    /// Stops playback if the waiting voice note identified by `key` is what plays.
+    pub(super) fn stop_draft_audio_for(&mut self, key: &super::voice::DraftKey) {
+        if self.audio.is_draft_playing(key) {
             self.stop_audio();
         }
     }
@@ -923,10 +987,18 @@ impl App {
                 self.note_audio_shown();
             }
             PlayerEvent::Ended(end) => {
+                let was_draft = self
+                    .audio
+                    .current
+                    .as_ref()
+                    .is_some_and(|sound| matches!(sound.source, SoundSource::Draft { .. }));
                 self.audio.current = None;
                 self.audio.shown = None;
                 self.dirty = true;
                 match end {
+                    End::Failed if was_draft => {
+                        self.show_toast("Could not play back the recorded voice message");
+                    }
                     End::Failed if self.audio.browser.is_some() => {
                         self.show_toast(
                             "This browser could not play this file; use Download original",
@@ -961,13 +1033,13 @@ impl App {
             SoundSource::Message { .. } => {
                 self.room_id().as_deref() == Some(sound.room_id.as_str())
             }
-            SoundSource::Draft { scope, path, .. } => {
+            SoundSource::Draft { scope, key, .. } => {
                 self.attach_scope().as_ref() == Some(scope)
                     && self
                         .attach
                         .files(Some(scope))
                         .iter()
-                        .any(|file| file.path() == Some(path.as_path()))
+                        .any(|file| key.matches_source(&file.source))
             }
         };
         if !still_here || self.sound_deleted() {
@@ -1087,7 +1159,7 @@ mod tests {
 
     use super::*;
     use crate::action::Pane;
-    use crate::audio::Kind;
+    use crate::audio::{Kind, TempAudio};
     use crate::input::{
         InputEvent, KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
     };
