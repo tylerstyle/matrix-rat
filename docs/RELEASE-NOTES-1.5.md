@@ -261,14 +261,14 @@ message you have read no longer notifies a second time.
   converting it is the terminal app's. Some installations of Signal Desktop do not play
   HEVC.
 - **Not yet**: notifications while the page is closed (push) and calls, planned for 1.6.
-- **Size**: the first visit loads about TODO MiB compressed (TODO MiB for the TODO MiB
-  WebAssembly module; TODO MiB uncompressed across TODO published files); later visits
+- **Size**: the first visit loads about 7.24 MiB compressed (6.93 MiB for the 17.84 MiB
+  WebAssembly module; 18.36 MiB uncompressed across 16 published files); later visits
   start from the browser's cache.
-- **Testing**: TODO unit tests (`matrix-rat`, `matrix-rat-engine`, `matrix-rat-web`, plus 3
-  unit and 6 doc-tests in vendored `ratzilla`), TODO tests against a real homeserver (the
+- **Testing**: 2,502 unit tests (`matrix-rat`, `matrix-rat-engine`, `matrix-rat-web`, plus 3
+  unit and 6 doc-tests in vendored `ratzilla`), 86 tests against a real homeserver (the
   whole server suite passing in one run on Continuwuity 26.11, in one on Tuwunel 2.0 and in
-  one on Tuwunel 2.1), TODO browser-tool tests and TODO tests of the release workflow, and
-  TODO headless Chromium checks (0 CSP violations, 0 console errors), plus live phone
+  one on Tuwunel 2.1), 37 browser-tool tests and 27 tests of the release workflow, and
+  345 headless Chromium checks (0 CSP violations, 0 console errors), plus live phone
   testing on iPhone and OnePlus 8 Pro (TODO). New among them: a fake ffmpeg (progress,
   waiting in line, stops, failures, the limit) and, where ffmpeg has `libx265` and
   `libx264`, real conversions of a turned SDR, an HLG and a 120 fps HEVC clip (60 come out);
