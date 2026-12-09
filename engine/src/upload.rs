@@ -601,6 +601,9 @@ const BY_EXTENSION: &[(&str, &str)] = &[
     ("jpg", "image/jpeg"),
     ("json", "application/json"),
     ("m4a", "audio/mp4"),
+    // An MP4 by Apple's name (`video/x-m4v`): sent as what it is, which every
+    // client plays.
+    ("m4v", "video/mp4"),
     ("md", "text/markdown"),
     ("mkv", "video/x-matroska"),
     ("mov", "video/quicktime"),
@@ -1298,6 +1301,34 @@ pub(crate) mod tests {
             (prep.mime.as_str(), prep.name.as_str()),
             ("video/quicktime", "master.qt")
         );
+    }
+
+    /// An `.m4v` is an MP4 by another name: it goes as a video, with its size and
+    /// length, as an `.mp4` does (and keeps its name).
+    #[test]
+    fn an_m4v_file_goes_as_a_video() {
+        use crate::movie::tests::iphone_mov;
+
+        assert_eq!(mime_type("clip.m4v", b"", None), "video/mp4");
+        assert_eq!(mime_type("CLIP.M4V", b"", None), "video/mp4");
+        let scratch = Scratch::new("upload-m4v");
+        let h264 = scratch.file("clip.m4v", &iphone_mov(b"avc1", false));
+        let prep = prepare_source(&Source::Path(h264), None).unwrap();
+        assert_eq!(
+            (prep.mime.as_str(), prep.name.as_str()),
+            ("video/mp4", "clip.m4v")
+        );
+        assert!(prep.video.is_some());
+        // Picked in a browser that says nothing of its type.
+        let picked = Source::Bytes {
+            name: "clip.m4v".to_owned(),
+            mime: String::new(),
+            data: iphone_mov(b"avc1", false).into(),
+            video: None,
+        };
+        let prep = prepare_source(&picked, None).unwrap();
+        assert_eq!(prep.mime, "video/mp4");
+        assert!(prep.video.is_some());
     }
 
     #[test]
