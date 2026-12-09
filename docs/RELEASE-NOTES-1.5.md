@@ -20,10 +20,12 @@ message you have read no longer notifies a second time.
   room**), has no default key; a key you give it under `[keys]` is skipped by 1.4.3 with a
   warning.
 - **ffmpeg is optional.** To convert HEVC videos, the terminal app looks for `ffmpeg` on
-  `PATH` when such a video is attached. It needs the `libx264` encoder, and for HDR videos
-  also the `zscale` and `tonemap` filters. Without it an HEVC video goes unconverted (a
-  `.mov` still as an MP4). `matrix-rat doctor` says what it found, under **Converting HEVC
-  videos**.
+  `PATH` when such a video is attached. It needs ffmpeg 4.4 or later (for `-fpsmax`, see
+  **New**) with the `libx264` encoder, and for HDR videos also the `zscale` and `tonemap`
+  filters. Without it an HEVC video goes unconverted (a `.mov` still as an MP4); with an
+  older ffmpeg converting fails at once and the original goes as it is, with the notice that
+  says so. `matrix-rat doctor` says what it found, under **Converting HEVC videos** (it asks
+  for the encoder and the filters, not for the version).
 - **The browser app: nothing to do.** The page offers the update in its status line as
   always. Recording voice messages stays off, and the page never asks for the microphone,
   until you turn on **Settings → Record voice messages**. The site's headers do not change:
@@ -120,31 +122,38 @@ message you have read no longer notifies a second time.
   now goes out as an MP4: only the type named at the file's start is rewritten, in place,
   nothing is re-encoded, and `IMG_0042.MOV` goes as `IMG_0042.mp4`. ProRes, or a camera's
   PCM sound, stays QuickTime, untouched. A `.qt` file counts as a `.mov`, and one picked in
-  the browser gets its poster frame too. (TODO: a real iPhone `.mov` through a
-  Signal-bridged room and through strict players, before the release.)
+  the browser gets its poster frame too. Tried on two clips of an iPhone 16 Pro (HEVC Main
+  10, 4K HDR (HLG) at 60 and at 120 frames a second, stereo AAC, a 4-channel spatial sound
+  track and six Apple metadata tracks): relabelled, both decode in ffmpeg without an error,
+  and MP4Box reads every track (Apple's own sound and metadata boxes it names unknown,
+  without an error). (TODO: a real iPhone `.mov` through a Signal-bridged room, before the
+  release.)
 - **An HEVC video is converted to H.264 in the terminal app.** An iPhone set to "High
   Efficiency" films HEVC (H.265), which Signal Desktop does not play everywhere. A video
   attached in the terminal app (dropped, pasted, `/upload`) is looked at in the
-  background; if it is HEVC and an ffmpeg with `libx264` is on `PATH`, it is converted to
-  an H.264 MP4 without asking, while its chip shows how far it got:
+  background; if it is HEVC and an ffmpeg 4.4 or later with `libx264` is on `PATH`, it is
+  converted to an H.264 MP4 without asking, while its chip shows how far it got:
   `📎 IMG_0042.MOV  converting ▕████░░░░░░▏ 42%`. One video is converted at a time (ffmpeg
   takes every core); the others say "waiting to convert". Meanwhile `Enter` sends nothing
   in that chat and keeps your text and files ("IMG_0042.MOV is still being converted
   (42%)"). Once done, the chip is the converted `IMG_0042.mp4` with its size.
   - **What it keeps:** what the file says of itself, the place it was filmed included
-    (photos and videos go as you attached them; nothing is stripped). The frames are
-    turned upright as the file says. An HDR video (an iPhone's "HDR video" is HLG) is
-    tone-mapped to ordinary colours where ffmpeg has `zscale` and `tonemap`, else
-    converted plainly (its colours then come out pale, and the doctor says so). AAC
-    sound is copied, other sound made AAC; only the first sound track is kept (an iPhone
-    16 adds its spatial sound as a second one). (TODO: an HDR clip and an iPhone 16 clip
-    through strict players, before the release.)
+    (photos and videos go as you attached them; nothing is stripped). The frames are turned
+    upright as the file says, and at most 60 a second come out: a 4K video at 120 (as an
+    iPhone 16 Pro films) would otherwise become H.264 that many phones cannot decode; one at
+    30 or 60 is unchanged. An HDR video (an iPhone's "HDR video" is HLG) is tone-mapped to
+    ordinary colours where ffmpeg has `zscale` and `tonemap`, else converted plainly (its
+    colours then come out pale, and the doctor says so). AAC sound is copied, other sound
+    made AAC; only the first sound track is kept (an iPhone 16 adds its spatial sound as a
+    second one). Tried on an iPhone 16 Pro clip: 37 MB of 4K HDR HEVC came out as 8 MB of 4K
+    H.264 in ordinary colours, the place kept.
   - **When it does not work out:** ✕ on the chip, logging out or quitting stops ffmpeg and
-    removes its file. When converting fails, or ffmpeg gets no further for two minutes,
-    the original goes as it is ("Could not convert IMG_0042.MOV; it goes as it is"); so it
-    does when the converted copy would be larger than the server takes ("IMG_0042.mp4
-    would be larger than the server takes; IMG_0042.MOV goes as it is"). ffmpeg is stopped
-    at that limit, or at 100 MB while the server's is not known yet.
+    removes its file. When converting fails (as with an ffmpeg older than 4.4), or ffmpeg
+    gets no further for two minutes, the original goes as it is ("Could not convert
+    IMG_0042.MOV; it goes as it is"); so it does when the converted copy would be larger
+    than the server takes ("IMG_0042.mp4 would be larger than the server takes; IMG_0042.MOV
+    goes as it is"). ffmpeg is stopped at that limit, or at 100 MB while the server's is not
+    known yet.
 - **A video sent from the terminal app carries its size and length**, read from the file
   (turned upright as the file says), so other apps show it in the right shape before it is
   played. The browser read them already.
@@ -191,12 +200,35 @@ message you have read no longer notifies a second time.
   checked, so each look gets further, and asks a room whose size it does not know yet only
   about that person, not for all its members; a join, a leave or a gap in the sync makes
   it ask again. A person's name and picture missing there, and your own name in a room's
-  info, now come from the room's member list.
+  info, now come from the room's member list. And a space you share with someone is no
+  longer listed among their shared rooms.
 - **A reminder for a time the clocks skip** (02:30 on the night they go forward) was set an
   hour early in the browser and came at 01:30. It is refused now, as in the terminal app:
   "That time does not exist on that day (the clocks change)". `/goto` to a day whose
   midnight is skipped goes to that day's first hour, not to the day before. (1.4 had both,
   through `chrono`.)
+- **An `.m4v` video goes as a video.** Apple's name for an MP4 was missing from the table of
+  endings, so the terminal app sent an `.m4v` as a file, not a video. It goes as `video/mp4`
+  now, with its size and length (and an HEVC one is converted, see **New**); so does one
+  picked in a browser that names no type for it.
+- **Marking a room as read clears its mentions too.** "Mark as read" and "Mark all rooms as
+  read" cleared the unread count but not the mentions, so the status line's `@` went on
+  counting them until the server's next room list. In both apps.
+- **`Ctrl-C` while you edit a message** gives up the edit, as `Esc` does, and keeps the
+  files that wait with the draft put aside for it; it threw them away with the edit. A
+  second `Ctrl-C` clears the draft, files and all.
+- **Opening a room from "Forwarded to …" while a thread is open.** A click on that notice
+  did not leave the thread properly: the room it was in kept the thread's messages as its
+  own and got the thread's draft as the room's. The thread is now left as when you open any
+  other room.
+- **The recovery key asked for again right after it was entered.** The Matrix library works
+  the recovery state out with requests to the server and keeps what the last one to end
+  found; one begun before the recovery (the recovery signs this device, which starts one)
+  could end after it and put back "incomplete", and the app asked for the key it had just
+  been given. Recovery now counts as set up once every cross-signing key is here and the key
+  backup is in use, as the library itself defines it. Found by the server tests.
+- **Sending a video in the browser on an iPhone could make iOS reload the page.** TODO (fix
+  in progress; numbers to come).
 
 ## Good to know (the browser)
 
@@ -204,24 +236,25 @@ message you have read no longer notifies a second time.
   videos, local transcripts, translations and catch-up summaries, writing in `$EDITOR`,
   opening a picture or file in the system's viewer (`O`; the browser downloads the
   original), theme files of your own, exporting and importing room keys to a file, and
-  `serve` and `mcp`. The browser needs no conversion: Safari on an iPhone hands the page
-  an H.264 video for one picked from Photos (TODO: confirm on a real iPhone); an HEVC file
-  picked from the Files app goes as it is, as an MP4.
+  `serve` and `mcp`. In the browser an HEVC video goes as it is (a `.mov` as an MP4): Safari
+  on an iPhone hands the page the original HEVC video, also one picked from Photos, and
+  converting it is the terminal app's. Some installations of Signal Desktop do not play
+  HEVC.
 - **Not yet**: notifications while the page is closed (push) and calls, planned for 1.6.
 - **Size**: the first visit loads about TODO MiB compressed (TODO MiB for the TODO MiB
   WebAssembly module; TODO MiB uncompressed across TODO published files); later visits
   start from the browser's cache.
-- **Testing**: TODO unit tests (`matrix-rat`, `matrix-rat-engine`, `matrix-rat-web`, plus
-  3 unit and 6 doc-tests in vendored `ratzilla`), TODO tests against a real homeserver (the
+- **Testing**: TODO unit tests (`matrix-rat`, `matrix-rat-engine`, `matrix-rat-web`, plus 3
+  unit and 6 doc-tests in vendored `ratzilla`), TODO tests against a real homeserver (the
   whole server suite passing in one run on Continuwuity 26.11, in one on Tuwunel 2.0 and in
   one on Tuwunel 2.1), TODO browser-tool tests and TODO tests of the release workflow, and
   TODO headless Chromium checks (0 CSP violations, 0 console errors), plus live phone
   testing on iPhone and OnePlus 8 Pro (TODO). New among them: a fake ffmpeg (progress,
   waiting in line, stops, failures, the limit) and, where ffmpeg has `libx265` and
-  `libx264`, real conversions of a turned SDR and an HLG HEVC clip; iPhone-shaped
-  QuickTime files, cut and garbled at every byte; a real Firefox recording for the WebM to
-  Ogg rewrite; the gallery's walk through edits, deletions and locked messages; and
-  headless checks that play a real H.264 `.mov` and a gallery video in the page's player
+  `libx264`, real conversions of a turned SDR, an HLG and a 120 fps HEVC clip (60 come out);
+  iPhone-shaped QuickTime files, cut and garbled at every byte; a real Firefox recording for
+  the WebM to Ogg rewrite; the gallery's walk through edits, deletions and locked messages;
+  and headless checks that play a real H.264 `.mov` and a gallery video in the page's player
   and record with a fake microphone.
 
 ## Dependencies

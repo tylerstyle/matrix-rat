@@ -959,17 +959,20 @@ There is no command that lists or removes profiles; a profile is its two folders
   `IMG_0042.mp4`. ProRes, or a camera's PCM sound, stays QuickTime. An iPhone set to "High
   Efficiency" films HEVC, which Signal Desktop does not play everywhere. A video attached in
   the terminal app by its path (dropped, pasted, `/upload`) is looked at in the background,
-  and an HEVC one is converted to an H.264 MP4 without asking, by `ffmpeg` with the
-  `libx264` encoder from `PATH`: one at a time, with `converting ▕████░░░░░░▏ 42%` on its
-  chip and `Enter` sending nothing in that chat meanwhile (`✕` stops it). It keeps what the
-  file says of itself, the place it was filmed included; an HDR video is tone-mapped where
-  ffmpeg has the `zscale` and `tonemap` filters (else its colours come out pale). The
-  converted copy waits, owner-only, in the profile's data folder (`videos`) until it is
-  sent. Without such an ffmpeg, when converting fails or gets no further for two minutes, or
-  when the copy would be larger than the server takes, the original goes as it is.
-  `matrix-rat doctor` says what it found ("Converting HEVC videos"). A video sent from the
-  terminal app carries its size and length, read from the file, so other apps show it in the
-  right shape.
+  and an HEVC one is converted to an H.264 MP4 without asking, by `ffmpeg` 4.4 or later with
+  the `libx264` encoder from `PATH`: one at a time, with `converting ▕████░░░░░░▏ 42%` on
+  its chip and `Enter` sending nothing in that chat meanwhile (`✕` stops it). It keeps what
+  the file says of itself, the place it was filmed included, and at most 60 frames a second
+  (a 4K video at 120 would otherwise be H.264 that many phones cannot decode; one at 30 or
+  60 is unchanged); an HDR video is tone-mapped where ffmpeg has the `zscale` and `tonemap`
+  filters (else its colours come out pale). The converted copy waits, owner-only, in the
+  profile's data folder (`videos`) until it is sent. Without such an ffmpeg, when converting
+  fails (as with an older ffmpeg) or gets no further for two minutes, or when the copy would
+  be larger than the server takes, the original goes as it is. `matrix-rat doctor` says what
+  it found ("Converting HEVC videos"). In the browser an HEVC video goes as it is (a `.mov`
+  as an MP4), as Safari on an iPhone hands the page the original: converting is the terminal
+  app's. A video sent from the terminal app carries its size and length, read from the file,
+  so other apps show it in the right shape.
 - **Custom emoji and stickers** come from image packs: your own, the open room's, and
   those of other rooms you switched on for everywhere (packs are made in another client,
   such as Cinny or FluffyChat). They are loaded the first time something needs them
