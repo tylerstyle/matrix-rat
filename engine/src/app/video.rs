@@ -26,7 +26,7 @@ use crate::images::human_size;
 use crate::input::{KeyCode, KeyEvent, KeyModifiers};
 use crate::keymap::Context;
 use crate::matrix::MatrixCmd;
-use crate::model::{Attachment, Message, MsgKind};
+use crate::model::{Attachment, Message};
 use crate::video::{self, Event, FetchError, Format, Formats, Overlay, Phase, Update};
 
 /// Video playback state held on [`App`].
@@ -677,8 +677,8 @@ impl App {
         }
     }
 
-    /// Whether the open video's message, as the app holds it, was deleted or has no
-    /// file any more.
+    /// Whether the open video's message, as the app holds it, was deleted or is no
+    /// longer a video.
     fn video_deleted(&self) -> bool {
         let Some(video) = &self.video.current else {
             return false;
@@ -690,13 +690,18 @@ impl App {
                     .as_deref()
                     .is_some_and(|event| message.event_id() == Some(event))
         };
+        let open_messages = if self.room().is_some_and(|room| room.id == video.room_id) {
+            self.messages()
+        } else {
+            &[]
+        };
         self.rooms
             .iter()
             .filter(|room| room.id == video.room_id)
             .flat_map(|room| room.messages.iter())
-            .chain(self.messages().iter())
+            .chain(open_messages.iter())
             .filter(same)
-            .any(|message| message.kind == MsgKind::Redacted || message.file.is_none())
+            .any(|message| !message.is_video())
     }
 }
 
@@ -709,7 +714,7 @@ mod tests {
     use crate::action::Pane;
     use crate::input::InputEvent;
     use crate::matrix::{MatrixEvent, MatrixHandle, SyncStatus};
-    use crate::model::{ItemRef, MediaKind, Room, RoomKind, SendState};
+    use crate::model::{ItemRef, MediaKind, MsgKind, Room, RoomKind, SendState};
     use crate::platform::Platform;
 
     fn video_msg(id: &str, name: &str, size: Option<u64>, mime: Option<&str>) -> Message {
@@ -1288,5 +1293,43 @@ mod tests {
             "DownloadVideo"
         );
         assert_eq!(format!("{:?}", OsRequest::CloseVideo), "CloseVideo");
+    }
+
+    #[test]
+    fn timeline_video_closes_when_edited_to_file_or_picture_but_not_another_video() {
+        let (mut app, _) = browser_app(
+            vec![video_msg("v1", "clip.mp4", Some(1024), Some("video/mp4"))],
+            false,
+        );
+        app.click_image(0);
+        assert!(app.video_open());
+
+        // Edited into another video: stays open.
+        app.rooms[0].messages[0]
+            .file
+            .as_mut()
+            .expect("video file")
+            .name = "clip-v2.mp4".to_owned();
+        app.on_tick();
+        assert!(app.video_open());
+
+        // Edited into a non-video file (m.file): file is still Some, but !is_video() closes it.
+        app.rooms[0].messages[0]
+            .file
+            .as_mut()
+            .expect("attachment")
+            .kind = MediaKind::File;
+        app.on_tick();
+        assert!(!app.video_open());
+
+        // Edited into a picture (m.image): closes it as well.
+        app.rooms[0].messages[0] = video_msg("v2", "two.mp4", Some(1024), Some("video/mp4"));
+        app.click_image(0);
+        assert!(app.video_open());
+        let mut picture = crate::gallery::testing::with_picture("$v2", 1_796_731_200_000);
+        picture.id = "v2".to_owned();
+        app.rooms[0].messages[0] = picture;
+        app.on_tick();
+        assert!(!app.video_open());
     }
 }
