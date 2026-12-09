@@ -1396,7 +1396,7 @@ async fn request_own(client: &Client) -> Result<VerificationRequest, String> {
                 .to_owned()
         })?;
     if !own_devices(client).await.1 {
-        let recovery = recovery_status(encryption.recovery().state());
+        let recovery = recovery_here(client).await;
         return Err(if recovery == RecoveryStatus::NeedsKey {
             "None of your other devices can verify this one. Use your recovery key instead."
         } else {
@@ -1674,9 +1674,32 @@ async fn security(client: &Client, user_id: &UserId, checks: &mut IdentityChecks
         signing_keys,
         other_devices,
         devices,
-        recovery: recovery_status(encryption.recovery().state()),
+        recovery: recovery_here(client).await,
         backup,
     }
+}
+
+/// The recovery state as the SDK keeps it, except that "incomplete" with every secret
+/// it counts here after all (all the cross-signing keys, and the backup in use) is
+/// ready. The SDK works the state out with requests to the server and sets what it
+/// found when they end, so one begun before a recovery ended can land after the
+/// recovery's own and put back its stale "incomplete" (matrix-sdk 0.20,
+/// `Recovery::update_recovery_state`; a key query of this account, which the
+/// recovery's signing of this device sets off, begins one), and that stays until
+/// something else works it out again: the recovery key would be asked for again.
+async fn recovery_here(client: &Client) -> RecoveryStatus {
+    let encryption = client.encryption();
+    let status = recovery_status(encryption.recovery().state());
+    if status == RecoveryStatus::NeedsKey
+        && encryption
+            .cross_signing_status()
+            .await
+            .is_some_and(|status| status.is_complete())
+        && encryption.backups().are_enabled().await
+    {
+        return RecoveryStatus::Ready;
+    }
+    status
 }
 
 #[cfg(test)]
@@ -2048,8 +2071,20 @@ pub(super) mod tests {
     pub(in crate::matrix) async fn wait_for(
         events: &mut UnboundedReceiver<MatrixEvent>,
         what: &str,
-        mut check: impl FnMut(&MatrixEvent) -> bool,
+        check: impl FnMut(&MatrixEvent) -> bool,
     ) {
+        if !came(events, what, check).await {
+            panic!("timed out waiting for {what}");
+        }
+    }
+
+    /// As [`wait_for`], but false when it does not come in time: the caller says what
+    /// it saw instead.
+    pub(in crate::matrix) async fn came(
+        events: &mut UnboundedReceiver<MatrixEvent>,
+        what: &str,
+        mut check: impl FnMut(&MatrixEvent) -> bool,
+    ) -> bool {
         let wait = async {
             loop {
                 let event = events.recv().await.expect("worker stopped");
@@ -2069,7 +2104,7 @@ pub(super) mod tests {
         };
         tokio::time::timeout(Duration::from_secs(60), wait)
             .await
-            .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+            .is_ok()
     }
 
     /// One side of a verification, driven the way the UI does: accept what comes in,
