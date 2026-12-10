@@ -170,6 +170,12 @@ the browser, so log in once at the new one (and add it to the home screen again)
 browser as WebAssembly and talks directly to your homeserver — there is no backend of ours,
 no analytics, and nothing loaded from another origin.
 
+<div align="center">
+
+<img src="docs/screenshots/browser-phone.png" alt="The browser app on a phone, from the demo: a chat with emoji reactions, the key bar with Esc, Tab, Ctrl, Alt and arrow keys above the message box, and the send button beside it" width="300">
+
+</div>
+
 **Install it as an app**
 
 - **iPhone and iPad (Safari):** open the link in Safari, tap **Share**, then **Add to Home
