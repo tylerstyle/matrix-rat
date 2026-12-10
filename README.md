@@ -22,7 +22,8 @@ notifications and themes that follow your desktop are all there.
 
 > **Status: 1.5.** Used every day by its author, and checked against a real homeserver
 > before each release. Some things are still done in another client (creating a key backup
-> or recovery, see below); please report what breaks.
+> or recovery, see below); please report what breaks in the
+> [issues on GitHub](https://github.com/tylerstyle/matrix-rat/issues).
 
 ## Highlights
 
@@ -97,7 +98,8 @@ Hype it, like it, use it and when traction hits critical, we'll go to nixpkgs.
 **A ready-made binary** (Linux on x86-64 or ARM64, glibc 2.35 or newer, which means
 Ubuntu 22.04, Debian 12, Fedora 36 and later): releases from 0.7.0 on carry a
 `matrix-rat-<version>-<target>.tar.gz` and its `.sha256` on the
-[releases page](https://git.tergelius.de/tylerstyle/matrix-rat/releases).
+[releases page](https://git.tergelius.de/tylerstyle/matrix-rat/releases) (the same files
+are on [GitHub](https://github.com/tylerstyle/matrix-rat/releases)).
 
 ```sh
 f=matrix-rat-1.5.0-x86_64-unknown-linux-gnu   # the archive you downloaded, without .tar.gz
@@ -702,8 +704,11 @@ There is no command that lists or removes profiles; a profile is its two folders
   keys are there (from the key backup or another device).
   "Search history" in the settings (`search_history = false`) turns it off, also in the
   middle of a run; `matrix-rat serve` never fetches.
-- **Bridged chats** (Signal, WhatsApp…) show a quiet "sent on the sender's behalf" remark:
-  the bridge encrypts for the people on the other side.
+- **Bridged chats** (Signal, WhatsApp…) name their bridge in the chat's title (`via Signal`)
+  and in Room info. Their messages carry no warning, although the bridge encrypts them for
+  the people on the other side. A `⚠` by a sender's name means that someone else, not this
+  room's bridge, sent the message on their behalf: worth a look (`i` on the message says
+  more).
 - **A message or a change that could not be sent** says so after the message:
   `✕ not sent`, `✕ edit not sent` or `✕ deletion not sent`, with the reason where there is
   one, or a `✕` on the chip of your reaction. It can be on someone else's message too:
@@ -1269,6 +1274,13 @@ line hints, menus and palette entries resolve to the same `Action`s. Where the p
 built and what comes next are in [docs/PLAN.md](docs/PLAN.md); every code review is listed in
 [docs/REVIEW-LOG.md](docs/REVIEW-LOG.md), with the reviews themselves in
 [docs/reviews/](docs/reviews/).
+
+## Home and bug reports
+
+matrix-rat's home is [git.tergelius.de](https://git.tergelius.de/tylerstyle/matrix-rat);
+[GitHub](https://github.com/tylerstyle/matrix-rat) carries a mirror with the same releases,
+and its [issues](https://github.com/tylerstyle/matrix-rat/issues) are the place for bug
+reports and wishes.
 
 ## Licence and credits
 
