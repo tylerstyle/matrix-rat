@@ -706,9 +706,9 @@ There is no command that lists or removes profiles; a profile is its two folders
   middle of a run; `matrix-rat serve` never fetches.
 - **Bridged chats** (Signal, WhatsApp…) name their bridge in the chat's title (`via Signal`)
   and in Room info. Their messages carry no warning, although the bridge encrypts them for
-  the people on the other side. A `⚠` by a sender's name means that a different bridge,
-  not this room's own, sent the message on their behalf: worth a look (`i` on the message
-  says more).
+  the people on the other side. A `⚠` by a sender's name means that someone else, not this
+  room's bridge, sent the message on their behalf: worth a look (`i` on the message says
+  more).
 - **A message or a change that could not be sent** says so after the message:
   `✕ not sent`, `✕ edit not sent` or `✕ deletion not sent`, with the reason where there is
   one, or a `✕` on the chip of your reaction. It can be on someone else's message too:
