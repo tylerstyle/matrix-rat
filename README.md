@@ -170,6 +170,12 @@ the browser, so log in once at the new one (and add it to the home screen again)
 browser as WebAssembly and talks directly to your homeserver — there is no backend of ours,
 no analytics, and nothing loaded from another origin.
 
+<div align="center">
+
+<img src="docs/screenshots/browser-phone.png" alt="The browser app on a phone, from the demo: a chat with emoji reactions, the key bar with Esc, Tab, Ctrl, Alt and arrow keys above the message box, and the send button beside it" width="300">
+
+</div>
+
 **Install it as an app**
 
 - **iPhone and iPad (Safari):** open the link in Safari, tap **Share**, then **Add to Home
@@ -1258,7 +1264,7 @@ scripts/check.sh               # fmt, clippy -D warnings, tests, build
 scripts/dev-homeserver.sh      # a throwaway local homeserver (continuwuity default, or `tuwunel`)
 MATRIX_RAT_TEST_USER=alice MATRIX_RAT_TEST_PASSWORD=alicepass \
   cargo test matrix:: -- --ignored --test-threads=1 --skip measure_
-cargo test write_screenshots -- --ignored   # regenerate the pictures above
+cargo test write_screenshots -- --ignored   # regenerate the terminal pictures above
 ```
 
 The code is a Cargo workspace of three packages: the `matrix-rat` command at the root
