@@ -364,6 +364,7 @@ Rust SDK is not pursued (a 150+ MB prebuilt WebRTC and a hard build).
   from source (the NUR's `matrix-rat-web` packages the release's archive); the headless
   check in CI on every push (today it runs before each merge; the full browser build with
   the publish checks runs in the release workflow); ratzilla's `WebGl2Backend`.
+- **Emoji Picker too small? Let's think about it.** (the user, 2026-12-10)
 
 ### 6.3 Not wanted or not pursued
 
