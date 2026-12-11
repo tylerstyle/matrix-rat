@@ -34,6 +34,11 @@ const WARNED_MAX: usize = 10_000;
 /// Shown when the store could not be written: the SDK's own words name the person.
 const NOT_SAVED: &str = "Could not save that: the encryption store failed.";
 
+/// Shown when a new identity was to be accepted, but the person had been verified
+/// meanwhile and changed again: accepting would leave that standing.
+const NOW_VERIFIED_CHANGED: &str =
+    "Their verified identity changed: withdraw the verification, or verify them again.";
+
 // ----- what the UI sees ---------------------------------------------------------------
 
 /// The room to watch, and the number the lists for it quote.
@@ -276,9 +281,11 @@ async fn listed(
     (people, warned.len())
 }
 
-/// Does what the user decided about the person. Only what was asked: a verification
-/// is withdrawn only where the identity that changed had been verified (and is not
-/// verified again). Asked again, or after another client did it, it does nothing.
+/// Does what the user decided about the person. Only what was asked, and only where
+/// it still fits ([`step`]): a verification is withdrawn only where the identity that
+/// changed had been verified (and is not verified again), and a new identity is not
+/// accepted over a verified one that changed. Asked again, or after another client
+/// did it, it does nothing.
 async fn resolve(client: &Client, user_id: &str, warning: Warning) -> Result<(), String> {
     let user_id = UserId::parse(user_id).map_err(|_| "That is not a user ID.".to_owned())?;
     let identity = match client.encryption().get_user_identity(&user_id).await {
@@ -289,18 +296,43 @@ async fn resolve(client: &Client, user_id: &str, warning: Warning) -> Result<(),
             return Err(NOT_SAVED.to_owned());
         }
     };
-    let result = match warning {
+    let result = match step(warning, identity.has_verification_violation()) {
         // Pinning the identity there is now: the one the user was told about.
-        Warning::Changed => identity.pin().await,
-        Warning::VerifiedChanged if identity.has_verification_violation() => {
-            identity.withdraw_verification().await
-        }
-        Warning::VerifiedChanged => Ok(()),
+        Step::Pin => identity.pin().await,
+        Step::Withdraw => identity.withdraw_verification().await,
+        Step::Nothing => Ok(()),
+        Step::Refuse => return Err(NOW_VERIFIED_CHANGED.to_owned()),
     };
     result.map_err(|err| {
         tracing::warn!(why = %crate::logsafe::kind(&err), "could not save an identity");
         NOT_SAVED.to_owned()
     })
+}
+
+/// What [`resolve`] does about a person.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Step {
+    /// Accept the new identity.
+    Pin,
+    /// Withdraw the verification (which accepts the new identity too).
+    Withdraw,
+    /// It is done already (another client did it, or they were verified again).
+    Nothing,
+    /// Not what they need now: nothing is done, and the warning stays.
+    Refuse,
+}
+
+/// What to do for `warning`, asked for, now that the identity has a verification
+/// violation or not. Accepting is refused where the person had been verified: the
+/// SDK's `pin` leaves the verification violation standing, and the user would see
+/// the warning go while it is still true.
+fn step(warning: Warning, verification_violation: bool) -> Step {
+    match (warning, verification_violation) {
+        (Warning::Changed, false) => Step::Pin,
+        (Warning::Changed, true) => Step::Refuse,
+        (Warning::VerifiedChanged, true) => Step::Withdraw,
+        (Warning::VerifiedChanged, false) => Step::Nothing,
+    }
 }
 
 /// Whether the person's identity changed since it was first seen, and was not
@@ -356,6 +388,17 @@ mod tests {
             ],
         );
         assert!(warned.is_empty());
+    }
+
+    #[test]
+    fn an_acceptance_is_refused_for_someone_whose_verified_identity_changed() {
+        assert_eq!(step(Warning::Changed, false), Step::Pin);
+        // They were verified meanwhile and changed again: pinning would leave the
+        // violation, and the warning would go while it still stands.
+        assert_eq!(step(Warning::Changed, true), Step::Refuse);
+        assert_eq!(step(Warning::VerifiedChanged, true), Step::Withdraw);
+        // Withdrawn, or verified again, elsewhere: nothing left to do.
+        assert_eq!(step(Warning::VerifiedChanged, false), Step::Nothing);
     }
 
     #[test]

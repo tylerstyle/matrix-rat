@@ -648,6 +648,106 @@ mod tests {
         assert_eq!(app.identities.banner(&open_room(&app)), None);
     }
 
+    /// The person's details as the worker answered them: `verify` says what changed.
+    fn details_of(app: &mut App, user_id: &str, name: &str, verify: UserVerifyStatus) {
+        app.open_user_info(user_id.into(), None, Some(name.into()));
+        let Some(Modal::UserInfo(popup)) = &mut app.modal else {
+            panic!("no details");
+        };
+        popup.loading = false;
+        popup.profile = Some(crate::matrix::UserProfile {
+            user_id: user_id.into(),
+            display_name: Some(name.into()),
+            verify,
+            ..Default::default()
+        });
+    }
+
+    #[test]
+    fn the_details_of_a_person_whose_verified_identity_changed_offer_to_withdraw_it() {
+        let (mut app, mut commands) = connected();
+        app.on_tick();
+        listed(
+            &mut app,
+            vec![person(CAROL, "Carol", Warning::VerifiedChanged)],
+        );
+        identity_commands(&mut commands);
+        details_of(&mut app, CAROL, "Carol", UserVerifyStatus::Violation);
+        let withdraw = UserInfoRow::Action(UserAction::WithdrawVerification);
+        let ctx = app.user_info_ctx(CAROL);
+        let Some(Modal::UserInfo(popup)) = &app.modal else {
+            unreachable!();
+        };
+        let rows = popup.rows(&ctx);
+        assert!(rows.contains(&withdraw), "{rows:?}");
+        assert!(
+            !rows.contains(&UserInfoRow::Action(UserAction::AcceptIdentity)),
+            "{rows:?}"
+        );
+        let shown = screen(&mut app, 100, 30);
+        assert!(shown.contains("verified identity changed"), "{shown}");
+        assert!(shown.contains("Withdraw verification"), "{shown}");
+        app.activate_user_info_row(withdraw);
+        let request = match identity_commands(&mut commands).as_slice() {
+            [
+                IdentityCmd::Resolve {
+                    request,
+                    user_id,
+                    warning: Warning::VerifiedChanged,
+                },
+            ] if user_id == CAROL => *request,
+            other => panic!("{other:?}"),
+        };
+        let Some(Modal::UserInfo(popup)) = &app.modal else {
+            panic!("the details closed");
+        };
+        assert_eq!(popup.busy, Some("Withdrawing…"));
+        app.on_matrix(MatrixEvent::Identity(IdentityEvent::Resolved {
+            request,
+            result: Ok(()),
+        }));
+        let Some(Modal::UserInfo(popup)) = &app.modal else {
+            panic!("the details closed");
+        };
+        assert_eq!(popup.verify_status(), UserVerifyStatus::Unverified);
+        assert!(popup.busy.is_none());
+        assert_eq!(
+            popup.notice.as_deref(),
+            Some("Withdrew the verification of Carol")
+        );
+        assert_eq!(app.identities.banner(&open_room(&app)), None);
+    }
+
+    /// The worker refused (Bob had been verified meanwhile and changed again): the
+    /// details say why, and nothing is taken as done.
+    #[test]
+    fn a_refused_acceptance_says_why_and_the_warning_stays() {
+        const WHY: &str =
+            "Their verified identity changed: withdraw the verification, or verify them again.";
+        let (mut app, mut commands) = connected();
+        app.on_tick();
+        listed(&mut app, vec![person(BOB, "Bob", Warning::Changed)]);
+        identity_commands(&mut commands);
+        details_of(&mut app, BOB, "Bob", UserVerifyStatus::Changed);
+        app.activate_user_info_row(UserInfoRow::Action(UserAction::AcceptIdentity));
+        let request = match identity_commands(&mut commands).as_slice() {
+            [IdentityCmd::Resolve { request, .. }] => *request,
+            other => panic!("{other:?}"),
+        };
+        app.on_matrix(MatrixEvent::Identity(IdentityEvent::Resolved {
+            request,
+            result: Err(WHY.into()),
+        }));
+        let Some(Modal::UserInfo(popup)) = &app.modal else {
+            panic!("the details closed");
+        };
+        assert_eq!(popup.error.as_deref(), Some(WHY));
+        assert!(popup.notice.is_none());
+        assert!(popup.busy.is_none());
+        assert_eq!(popup.verify_status(), UserVerifyStatus::Changed);
+        assert!(app.identities.banner(&open_room(&app)).is_some());
+    }
+
     /// The demo's open room with one person, or several, whose identity changed.
     fn warned_demo(people: Vec<ChangedPerson>) -> App {
         let mut app = App::demo();

@@ -319,9 +319,10 @@ fn draw_row(
     if !tag.is_empty() {
         spans.push(Span::styled(tag, theme.style(Role::Error)));
     }
-    // The ID tells apart two people of one name, where there is room for it.
+    // The ID tells apart two people of one name, where there is room for it (and the
+    // name does not carry it already).
     let id = format!(" · {}", sanitize_line(&person.user_id));
-    if left >= width(" · ") + 6 {
+    if !person.shows_id() && left >= width(" · ") + 6 {
         spans.push(Span::styled(truncate(&id, left), theme.style(Role::Muted)));
     }
     let text = Rect::new(at.x, at.y, text_w, 1);
@@ -416,6 +417,39 @@ mod tests {
         let (tiny, hits) = line(Banner::One(&long), 8);
         assert!(tiny.contains("Accept"), "{tiny}");
         assert!(hits.rect_of(HitId::Do(Action::AcceptIdentity)).is_some());
+    }
+
+    /// One row of the list, `width` wide, as drawn.
+    fn list_row(person: &ChangedPerson, width: u16) -> String {
+        let theme = Theme::builtin(crate::theme::DEFAULT_THEME).unwrap();
+        let mut hits = HitMap::default();
+        let mut terminal = Terminal::new(TestBackend::new(width, 1)).unwrap();
+        terminal
+            .draw(|frame| draw_row(frame, &mut hits, &theme, frame.area(), person, 0, true))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        (0..width)
+            .map(|x| buffer.cell((x, 0)).unwrap().symbol().to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn a_row_shows_the_id_once_whether_or_not_the_name_carries_it() {
+        let bob = "@bob:example.org";
+        let plain = ChangedPerson::new(bob.into(), Some("Bob"), false, Warning::Changed);
+        let row = list_row(&plain, 70);
+        assert!(row.contains("Bob · @bob:example.org"), "{row}");
+        assert_eq!(row.matches(bob).count(), 1, "{row}");
+        // Another member goes by "Bob": the name has the ID, and the row has it once.
+        let namesake = ChangedPerson::new(bob.into(), Some("Bob"), true, Warning::Changed);
+        let row = list_row(&namesake, 70);
+        assert!(row.contains("Bob (@bob:example.org)"), "{row}");
+        assert_eq!(row.matches(bob).count(), 1, "{row}");
+        // So with an ID too long for the name: cut there, and not added again.
+        let long_id = format!("@{}:example.org", "b".repeat(80));
+        let namesake = ChangedPerson::new(long_id, Some("Bob"), true, Warning::Changed);
+        let row = list_row(&namesake, 120);
+        assert_eq!(row.matches("@bbb").count(), 1, "{row}");
     }
 
     #[test]

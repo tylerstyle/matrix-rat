@@ -73,6 +73,14 @@ impl ChangedPerson {
             warning,
         }
     }
+
+    /// Whether the name carries the user ID already, as [`Self::new`] puts it there
+    /// where another member goes by the same name. Only the person's own ID counts: a
+    /// name that ends in someone else's is just a name.
+    pub fn shows_id(&self) -> bool {
+        let id = disambiguated("", &truncate(&self.user_id, NAME_MAX));
+        self.name.len() > id.len() && self.name.ends_with(&id)
+    }
 }
 
 /// What the open room's banner says: the one person, or how many there are.
@@ -354,6 +362,20 @@ mod tests {
         assert_eq!(crate::text::width(&person.name), NAME_MAX);
         let person = ChangedPerson::new(BOB.into(), Some("Bob"), true, Warning::Changed);
         assert_eq!(person.name, "Bob (@bob:example.org)");
+        assert!(person.shows_id());
+        // A long ID is cut where it goes into the name: still seen as there.
+        let long_id = format!("@{}:example.org", "b".repeat(80));
+        let person = ChangedPerson::new(long_id, Some("Bob"), true, Warning::Changed);
+        assert!(person.shows_id(), "{:?}", person.name);
+        // Not told apart, or told apart by someone else's ID: the name alone.
+        assert!(!ChangedPerson::new(BOB.into(), Some("Bob"), false, Warning::Changed).shows_id());
+        let posing = ChangedPerson::new(
+            BOB.into(),
+            Some("Carol (@carol:example.org)"),
+            false,
+            Warning::Changed,
+        );
+        assert!(!posing.shows_id());
         let person = ChangedPerson::new(BOB.into(), Some("  "), false, Warning::Changed);
         assert_eq!(person.name, "bob");
         let person = ChangedPerson::new(BOB.into(), None, false, Warning::Changed);
