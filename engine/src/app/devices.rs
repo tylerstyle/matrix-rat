@@ -1034,7 +1034,7 @@ mod tests {
     use tokio::sync::mpsc::UnboundedReceiver;
 
     use crate::action::Action;
-    use crate::app::App;
+    use crate::app::{App, OsRequest};
     use crate::config::Config;
     use crate::devices::{Click, KeysStage, SessionStage};
     use crate::input::{
@@ -1048,6 +1048,7 @@ mod tests {
     use crate::modal::{Modal, Setting};
     use crate::model::{ItemRef, Message, MsgKind, UtdWhy};
     use crate::ui;
+    use crate::ui::hit::HitId;
     use crate::verify::VerifyPopup;
 
     const ROOM: &str = "!room:example.org";
@@ -2013,7 +2014,10 @@ mod tests {
         assert!(shown_key(&mut app).is_some());
         // Copy: the key, as it is, to the clipboard.
         app.on_event(key(KeyCode::Char('c')));
-        assert_eq!(app.pending_copy.take().as_deref(), Some(RECOVERY_KEY));
+        assert_eq!(
+            app.pending_copy.take().as_deref().map(String::as_str),
+            Some(RECOVERY_KEY)
+        );
         find(&screen(&mut app, &mut terminal), "Copied.");
         // Nothing of the key in the app's own description of itself.
         let state = format!("{app:?}");
@@ -2121,13 +2125,13 @@ mod tests {
             .take_os_requests()
             .into_iter()
             .find_map(|request| match request {
-                crate::app::OsRequest::Download { name, mime, bytes } => Some((name, mime, bytes)),
+                // As a secret: its text is wiped once the browser has it.
+                crate::app::OsRequest::DownloadSecret { name, text } => Some((name, text)),
                 _ => None,
             });
-        let (name, mime, bytes) = download.expect("a download");
+        let (name, text) = download.expect("a download");
         assert!(name.starts_with("matrix-rat-recovery-key-"), "{name}");
-        assert_eq!(mime, "text/plain");
-        assert!(String::from_utf8(bytes).unwrap().contains(RECOVERY_KEY));
+        assert!(text.contains(RECOVERY_KEY));
         assert!(shown_key(&mut app).unwrap().save.is_none());
         find(&screen(&mut app, &mut terminal), "Downloaded as");
     }
@@ -2421,6 +2425,222 @@ mod tests {
         assert!(shown_key(&mut app).is_some());
         assert!(app.devices.pending_key.is_none());
         find(&screen(&mut app, &mut terminal), "EsTx Test Key1");
+    }
+
+    /// The key on screen, from a set-up just done.
+    fn key_on_screen() -> (App, Terminal<TestBackend>, UnboundedReceiver<MatrixCmd>) {
+        let (mut app, terminal, mut commands) = without_recovery();
+        app.perform(Action::Devices(Click::SetUpRecovery));
+        app.on_event(key(KeyCode::Enter));
+        let (request, _) = sent_recovery(&mut commands).expect("set up asked for");
+        app.on_matrix(recovery(request, done(false)));
+        assert!(shown_key(&mut app).is_some());
+        (app, terminal, commands)
+    }
+
+    #[test]
+    fn a_copy_of_the_key_that_failed_no_longer_says_copied() {
+        let (mut app, mut terminal, _commands) = key_on_screen();
+        app.on_event(key(KeyCode::Char('c')));
+        assert!(app.take_pending_copy().is_some());
+        find(&screen(&mut app, &mut terminal), "Copied.");
+        // The browser could not put it on the clipboard after all.
+        app.on_copy_failed();
+        let text = screen(&mut app, &mut terminal);
+        assert!(!text.contains("Copied."), "{text}");
+        find(&text, "could not be copied");
+        find(&text, "Save it as a .txt file");
+        assert_eq!(toast(&app), "Could not copy");
+        assert!(shown_key(&mut app).is_some());
+    }
+
+    #[test]
+    fn a_copy_of_the_key_not_sent_yet_goes_with_the_session() {
+        let (mut app, _terminal, _commands) = key_on_screen();
+        app.on_event(key(KeyCode::Char('c')));
+        assert!(app.pending_copy.is_some());
+        // (Wiped as it is dropped: `Zeroizing`.)
+        app.reset_session();
+        assert!(app.take_pending_copy().is_none());
+    }
+
+    #[test]
+    fn the_browser_reloads_only_once_the_recovery_key_is_saved() {
+        let (mut app, mut terminal, _commands) = key_on_screen();
+        app.set_platform(crate::platform::Platform::Browser);
+        app.set_update_banner(crate::app::UpdateBanner::Offer);
+        let reload = |app: &mut App, terminal: &mut Terminal<TestBackend>| {
+            // (A toast takes the place of the offer on the status line.)
+            app.toast = None;
+            screen(app, terminal);
+            let pill = app
+                .hits
+                .rect_of(HitId::UpdateReload)
+                .expect("the Reload pill");
+            app.take_os_requests();
+            app.on_event(click(pill.x, pill.y));
+            app.take_os_requests()
+        };
+        let asked = reload(&mut app, &mut terminal);
+        assert!(!asked.contains(&OsRequest::ApplyUpdate), "{asked:?}");
+        assert_eq!(toast(&app), super::super::recovery::SAVE_FIRST);
+        assert!(shown_key(&mut app).is_some());
+        // Nor while it waits behind another popup to be shown.
+        let shown = app.take_shown_recovery_key();
+        app.devices.pending_key = shown;
+        app.modal = None;
+        app.perform(Action::Setting(Setting::Sessions));
+        let asked = reload(&mut app, &mut terminal);
+        assert!(!asked.contains(&OsRequest::ApplyUpdate), "{asked:?}");
+        assert_eq!(toast(&app), super::super::recovery::SAVE_FIRST);
+        // Saved: the page loads again.
+        app.devices.pending_key = None;
+        app.modal = None;
+        assert_eq!(
+            reload(&mut app, &mut terminal),
+            vec![OsRequest::ApplyUpdate]
+        );
+    }
+
+    #[test]
+    fn a_recovery_answer_to_another_request_changes_nothing() {
+        let (mut app, mut terminal, mut commands) = without_recovery();
+        app.perform(Action::Devices(Click::SetUpRecovery));
+        app.on_event(key(KeyCode::Enter));
+        let (request, _) = sent_recovery(&mut commands).expect("set up asked for");
+        for outcome in [
+            done(false),
+            crate::matrix::RecoveryOutcome::NeedsPassword { rejected: false },
+            crate::matrix::RecoveryOutcome::Failed("Could not set up recovery".into()),
+        ] {
+            app.on_matrix(recovery(request + 1, outcome));
+            assert!(shown_key(&mut app).is_none());
+            assert!(app.devices.pending_key.is_none());
+            assert_eq!(set_up_form(&mut app).unwrap().request, Some(request));
+            assert_eq!(app.devices.recovery_request, Some(request));
+            assert_eq!(toast(&app), "");
+        }
+        find(
+            &screen(&mut app, &mut terminal),
+            "Setting up key backup and recovery…",
+        );
+        app.on_matrix(recovery(request, done(false)));
+        assert!(shown_key(&mut app).is_some());
+    }
+
+    #[test]
+    fn a_recovery_key_that_comes_with_nothing_open_is_shown_at_once() {
+        let (mut app, mut terminal, mut commands) = without_recovery();
+        app.perform(Action::Devices(Click::SetUpRecovery));
+        app.on_event(key(KeyCode::Enter));
+        let (request, _) = sent_recovery(&mut commands).expect("set up asked for");
+        // Back, and the popup closed, while it is under way.
+        app.on_event(key(KeyCode::Esc));
+        app.on_event(key(KeyCode::Esc));
+        assert!(app.modal.is_none());
+        app.on_matrix(recovery(request, done(false)));
+        assert!(shown_key(&mut app).is_some());
+        assert!(app.devices.pending_key.is_none());
+        assert!(!toast(&app).starts_with("Your recovery key is ready"));
+        find(&screen(&mut app, &mut terminal), "EsTx Test Key1");
+    }
+
+    /// On a phone (41×23 with the touch key bar, 36×24 with it and without), every
+    /// button of the steps of recovery shows whole, and a tap on it reaches it: the
+    /// words give way where the screen is short.
+    #[test]
+    fn every_recovery_button_shows_whole_on_a_phone() {
+        use crate::devices::KeysPopup;
+        use crate::recovery::{SetUpForm, SetUpStep, ShownKey};
+
+        #[derive(Clone, Copy, Debug)]
+        enum Stage {
+            /// The hint after login, on an account without an identity yet.
+            Hint,
+            /// Approval on the account's web page.
+            Web,
+            /// The status page, with "Reset recovery key…", its widest button.
+            Status,
+            Key,
+        }
+        for (width, height, key_bar) in [(41, 23, true), (36, 24, false), (36, 24, true)] {
+            for stage in [Stage::Hint, Stage::Web, Stage::Status, Stage::Key] {
+                let (mut app, _, _commands) = without_recovery();
+                app.set_platform(crate::platform::Platform::Browser);
+                app.set_key_bar(key_bar);
+                let mut security = app.verify.security.unwrap();
+                let (keys_stage, buttons): (KeysStage, Vec<(&str, Click)>) = match stage {
+                    Stage::Hint => {
+                        security.identity = Identity::Missing;
+                        let form = SetUpForm::new(false, true);
+                        let buttons = form.buttons();
+                        (KeysStage::SetUp(form), buttons)
+                    }
+                    Stage::Web => {
+                        let mut form = SetUpForm::new(false, false);
+                        form.step = SetUpStep::Web {
+                            url: Some(
+                                "https://account.example.org/account/?action=org.matrix.\
+                                 cross_signing_reset"
+                                    .into(),
+                            ),
+                        };
+                        let buttons = form.buttons();
+                        (KeysStage::SetUp(form), buttons)
+                    }
+                    Stage::Status => {
+                        security.recovery = RecoveryStatus::Ready;
+                        let labels = [
+                            " Reset recovery key… ",
+                            " Export keys… ",
+                            " Import keys… ",
+                            " Close ",
+                        ];
+                        let clicks = crate::devices::status_buttons(Some(security));
+                        assert_eq!(clicks[0], Click::ResetRecoveryKey);
+                        (KeysStage::Status, labels.into_iter().zip(clicks).collect())
+                    }
+                    Stage::Key => {
+                        let key = crate::matrix::RecoveryKey::new(RECOVERY_KEY.to_owned());
+                        (
+                            KeysStage::Key(ShownKey::new(key, false, false)),
+                            vec![
+                                (" Copy ", Click::CopyKey),
+                                (" Save as .txt… ", Click::SaveKey),
+                                (" I've saved it ", Click::KeySaved),
+                            ],
+                        )
+                    }
+                };
+                app.verify.security = Some(security);
+                app.modal = Some(Modal::Keys(Box::new(KeysPopup {
+                    stage: keys_stage,
+                    focus: None,
+                })));
+                let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+                terminal.draw(|f| ui::draw(f, &mut app)).unwrap();
+                let buffer = terminal.backend().buffer().clone();
+                let at = format!("{stage:?} at {width}x{height}, key bar {key_bar}");
+                for (label, click) in buttons {
+                    let id = HitId::Do(Action::Devices(click));
+                    let rect = app
+                        .hits
+                        .rect_of(id)
+                        .unwrap_or_else(|| panic!("no {label:?}: {at}"));
+                    assert_eq!(rect.height, 1, "{label:?}: {at}");
+                    assert_eq!(
+                        rect.width as usize,
+                        crate::text::width(label),
+                        "{label:?} cut: {at}"
+                    );
+                    let drawn: String = (rect.x..rect.right())
+                        .map(|x| buffer[(x, rect.y)].symbol())
+                        .collect();
+                    assert_eq!(drawn, label, "{at}");
+                    assert_eq!(app.hits.at(rect.x, rect.y), Some(id), "{label:?}: {at}");
+                }
+            }
+        }
     }
 
     fn scratch(name: &str) -> std::path::PathBuf {

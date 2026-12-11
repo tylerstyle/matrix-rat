@@ -161,6 +161,13 @@ pub enum OsRequest {
         mime: String,
         bytes: Vec<u8>,
     },
+    /// [`OsRequest::Download`] of a text that is secret (the recovery key, from the key
+    /// backup popup): a `text/plain` file under `name`. The text is wiped from memory
+    /// when the request is dropped, once handed to the browser.
+    DownloadSecret {
+        name: String,
+        text: zeroize::Zeroizing<String>,
+    },
     /// Read plain text from the browser clipboard (`navigator.clipboard.readText()`)
     /// inside a user gesture (the composer menu's or key bar's "Paste" entry on mobile
     /// browsers that show no native callout over the invisible field). The shell echoes
@@ -304,6 +311,7 @@ impl std::fmt::Debug for OsRequest {
             Self::Download { bytes, .. } => {
                 return write!(f, "Download({} bytes)", bytes.len());
             }
+            Self::DownloadSecret { .. } => "DownloadSecret",
             Self::ReadClipboard { .. } => "ReadClipboard",
             Self::EstimateStorage { generation } => {
                 return write!(f, "EstimateStorage({generation})");
@@ -633,8 +641,9 @@ pub struct App {
     pub(crate) history_run: crate::matrix::HistoryRun,
     /// Whether clicks go to the app; the event loop applies changes to the terminal.
     pub(crate) mouse: bool,
-    /// Text on its way to the system clipboard; the event loop sends it.
-    pub(crate) pending_copy: Option<String>,
+    /// Text on its way to the system clipboard; the event loop sends it. It may be a
+    /// recovery key: wiped from memory once sent, replaced, or dropped.
+    pub(crate) pending_copy: Option<zeroize::Zeroizing<String>>,
     /// How notifications are shown, and the mode to return to when switched back on.
     pub(crate) notify_mode: crate::notify::NotifyMode,
     notify_mode_on: crate::notify::NotifyMode,
@@ -1511,6 +1520,12 @@ impl App {
         if !self.platform.is_browser() {
             return;
         }
+        // The page that loads again would not have the recovery key that is shown, or
+        // waits to be: it is not shown again.
+        if self.recovery_key_shown() || self.devices.pending_key.is_some() {
+            self.show_toast(recovery::SAVE_FIRST);
+            return;
+        }
         match self.banner() {
             UpdateBanner::Offer => self.os_requests.push(OsRequest::ApplyUpdate),
             UpdateBanner::SyncReload => {
@@ -1668,8 +1683,9 @@ impl App {
         std::mem::take(&mut self.repaint)
     }
 
-    /// Text for the system clipboard, for the shell to send.
-    pub fn take_pending_copy(&mut self) -> Option<String> {
+    /// Text for the system clipboard, for the shell to send. It may be a recovery key:
+    /// wiped from memory when the shell drops it.
+    pub fn take_pending_copy(&mut self) -> Option<zeroize::Zeroizing<String>> {
         self.pending_copy.take()
     }
 
@@ -1768,6 +1784,7 @@ impl App {
         {
             popup.notice = None;
         }
+        self.recovery_copy_failed();
         self.show_toast("Could not copy");
         self.dirty = true;
     }
@@ -1995,6 +2012,7 @@ impl App {
                 | OsRequest::Reload
                 | OsRequest::PickFiles { .. }
                 | OsRequest::Download { .. }
+                | OsRequest::DownloadSecret { .. }
                 | OsRequest::ReadClipboard { .. }
                 | OsRequest::EstimateStorage { .. }
                 | OsRequest::ApplyUpdate
@@ -2936,6 +2954,8 @@ impl App {
         bump_search_gen(&mut self.user_search_gen, &mut self.user_search_debounce);
         bump_search_gen(&mut self.dir_search_gen, &mut self.dir_search_debounce);
         self.devices = Default::default();
+        // A copy not sent yet may be the account's recovery key: wiped as it goes.
+        self.pending_copy = None;
         // The worker's watch ended with the session.
         self.keywords.watch = None;
         // No reminder comes due over the login form, and what is saved there belongs
@@ -4622,7 +4642,7 @@ impl App {
                     .map(|message| message.body.clone())
                     .filter(|body| !body.is_empty());
                 if let Some(text) = text {
-                    self.pending_copy = Some(text);
+                    self.pending_copy = Some(text.into());
                     self.show_toast("Copied");
                 } else {
                     self.show_toast("Nothing to copy");
@@ -8206,7 +8226,10 @@ mod tests {
 
         // Copying hands the text to the event loop.
         app.on_event(key(KeyCode::Char('c')));
-        assert_eq!(app.pending_copy.as_deref(), Some("congrats!"));
+        assert_eq!(
+            app.pending_copy.as_deref().map(String::as_str),
+            Some("congrats!")
+        );
 
         // Delete own, refuse to delete or edit someone else's.
         app.on_event(key(KeyCode::Delete));
@@ -13324,7 +13347,7 @@ mod tests {
         app.link_previews = crate::config::LinkPreviews::All;
         app.download_dir = "/home/alice/Downloads".into();
         app.notification_click_command = Some("raise-alice-terminal".into());
-        app.pending_copy = Some("copied secret".into());
+        app.pending_copy = Some(zeroize::Zeroizing::new("copied secret".into()));
         app.toast = Some(("toast about Secret Garden".into(), Instant::now()));
         app.ignored_users.insert("@troll:example.org".into());
         app.timeline.marked_read = Some("$needle:example.org".into());
@@ -13433,7 +13456,13 @@ mod tests {
             focus: None,
         })));
         app.devices.pending_key = Some(recovery_key());
+        // Its file, on its way to the browser.
+        app.os_requests.push(OsRequest::DownloadSecret {
+            name: "matrix-rat-recovery-key-Hush.txt".into(),
+            text: zeroize::Zeroizing::new("Hush Hush Hush".into()),
+        });
         shown.push(format!("{app:?} {:?}", app.text_focus()));
+        app.os_requests.clear();
         let mut form = crate::recovery::SetUpForm::new(false, false);
         form.step = crate::recovery::SetUpStep::Password {
             field: LineEdit::secret(),

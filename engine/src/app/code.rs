@@ -55,7 +55,7 @@ impl App {
             return;
         };
         let lines = text.lines().count().max(1);
-        self.pending_copy = Some(text);
+        self.pending_copy = Some(text.into());
         self.show_toast(match lines {
             1 => "Copied 1 line".to_owned(),
             n => format!("Copied {n} lines"),
@@ -131,7 +131,7 @@ mod tests {
         let (mut app, _) = app_with(vec![message(Some(ONE), "try this")]);
         app.perform(Action::CopyCode);
         assert_eq!(
-            app.pending_copy.as_deref(),
+            app.pending_copy.as_deref().map(String::as_str),
             Some("fn main() {\n    println!(\"hi\");\n}")
         );
         assert_eq!(app.toast.as_ref().unwrap().0, "Copied 3 lines");
@@ -156,7 +156,10 @@ mod tests {
         app.on_event(key(KeyCode::Enter));
         assert!(app.modal.is_none());
         // The tab of the sender stays a tab.
-        assert_eq!(app.pending_copy.as_deref(), Some("\tindented\nsecond"));
+        assert_eq!(
+            app.pending_copy.as_deref().map(String::as_str),
+            Some("\tindented\nsecond")
+        );
         assert_eq!(app.toast.as_ref().unwrap().0, "Copied 2 lines");
     }
 
@@ -175,7 +178,10 @@ mod tests {
             .find(|(_, line)| line.contains("sh: ls -l"))
             .unwrap();
         app.on_event(click(column_of(line, "sh:") + 1, row as u16));
-        assert_eq!(app.pending_copy.as_deref(), Some("ls -l"));
+        assert_eq!(
+            app.pending_copy.as_deref().map(String::as_str),
+            Some("ls -l")
+        );
         assert_eq!(app.toast.as_ref().unwrap().0, "Copied 1 line");
     }
 
@@ -206,7 +212,10 @@ mod tests {
             .nth(1)
             .unwrap();
         app.on_event(click(column_of(line, "copy") + 1, row as u16));
-        assert_eq!(app.pending_copy.as_deref(), Some("\tindented\nsecond"));
+        assert_eq!(
+            app.pending_copy.as_deref().map(String::as_str),
+            Some("\tindented\nsecond")
+        );
         assert_eq!(app.timeline.selected, Some(0));
     }
 
@@ -223,7 +232,10 @@ mod tests {
         assert_eq!(text.lines().filter(|l| l.contains("copy")).count(), 1);
         app.timeline.selected = Some(0);
         app.perform(Action::CopyCode);
-        assert_eq!(app.pending_copy.as_deref(), Some("x".repeat(200).as_str()));
+        assert_eq!(
+            app.pending_copy.as_deref().map(String::as_str),
+            Some("x".repeat(200).as_str())
+        );
     }
 
     #[test]
