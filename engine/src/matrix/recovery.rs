@@ -8,6 +8,7 @@
 //! The recovery key leaves this module as a [`RecoveryKey`]: wiped from memory when it
 //! is dropped, never printed.
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 #[cfg(not(target_family = "wasm"))]
@@ -15,15 +16,25 @@ use std::path::Path;
 
 use futures::StreamExt;
 use matrix_sdk::encryption::recovery::{Recovery, RecoveryError, RecoveryState};
-use matrix_sdk::ruma::UserId;
+use matrix_sdk::ruma::api::client::backup::get_latest_backup_info;
 use matrix_sdk::ruma::api::client::discovery::get_authorization_server_metadata::v1::AccountManagementActionData;
+use matrix_sdk::ruma::api::client::keys::get_keys;
 use matrix_sdk::ruma::api::client::uiaa::{
     AuthData, AuthType, MatrixUserIdentifier, OAuthParams, Password, UiaaInfo, UserIdentifier,
 };
 use matrix_sdk::ruma::api::error::ErrorKind;
-use matrix_sdk::ruma::events::GlobalAccountDataEventType;
+use matrix_sdk::ruma::encryption::CrossSigningKey;
+use matrix_sdk::ruma::events::secret::request::SecretName;
+use matrix_sdk::ruma::events::secret_storage::key::SecretStorageKeyEventContent;
 use matrix_sdk::ruma::events::secret_storage::secret::SecretEventContent;
+use matrix_sdk::ruma::events::{EventContentFromType, GlobalAccountDataEventType};
+use matrix_sdk::ruma::serde::Raw;
+use matrix_sdk::ruma::{OwnedUserId, UserId};
 use matrix_sdk::{AuthApi, Client};
+use matrix_sdk_base::crypto::secret_storage::{AesHmacSha2EncryptedData, SecretStorageKey};
+use matrix_sdk_base::crypto::store::types::BackupDecryptionKey;
+use matrix_sdk_base::crypto::types::RoomKeyBackupInfo;
+use matrix_sdk_base::crypto::vodozemac::{Ed25519PublicKey, Ed25519SecretKey};
 use zeroize::Zeroizing;
 
 use super::devices::password_offered;
@@ -259,7 +270,8 @@ const RESET_FAILED: &str = "Could not make a new recovery key";
 
 /// Makes a new recovery key: a new secret storage key, with every secret of this device
 /// stored under it (`Recovery::reset_key`). Only from a verified device that holds all
-/// of them; then the copies locked with the old key are taken off the server.
+/// of them; then the copies locked with the old key are taken off the server, once the
+/// new copies are known to open with the new key ([`keep_only_new_key`]).
 pub(super) async fn reset_key(client: &Client) -> RecoveryOutcome {
     let encryption = client.encryption();
     let verified = matches!(
@@ -285,7 +297,7 @@ pub(super) async fn reset_key(client: &Client) -> RecoveryOutcome {
         Ok(key) => RecoveryKey::new(key),
         Err(err) => return failed(RESET_FAILED, &err),
     };
-    let old_key_left = !keep_only_default_key(client).await;
+    let old_key_left = !keep_only_new_key(client, &key).await;
     if old_key_left {
         tracing::warn!("the secrets locked with the old recovery key could not all be removed");
     }
@@ -293,49 +305,52 @@ pub(super) async fn reset_key(client: &Client) -> RecoveryOutcome {
 }
 
 /// After a new recovery key: each secret recovery keeps ([`Recovery::KNOWN_SECRETS`])
-/// is written again with only its copy for the new default key. matrix-sdk 0.20 adds
-/// the new copy next to the old ones (`SecretStore::put_secret`), so the old recovery
-/// key would otherwise still open the account's signing keys and backup key. A secret
-/// without a copy for the new key is left as it is. True if nothing is left behind.
-async fn keep_only_default_key(client: &Client) -> bool {
-    let new = match client
-        .encryption()
-        .secret_storage()
-        .fetch_default_key_id()
-        .await
-    {
-        Ok(Some(raw)) => match raw.deserialize() {
-            Ok(content) => content.key_id,
-            Err(_) => return false,
-        },
-        Ok(None) | Err(_) => return false,
+/// is written again with only its copy for the new key. matrix-sdk 0.20 adds the new
+/// copy next to the old ones (`SecretStore::put_secret`), so the old recovery key would
+/// otherwise still open the account's signing keys and backup key.
+///
+/// Nothing is taken off the server on trust. First every secret the server holds is
+/// opened with the new key, and each must be the private half of the key the account
+/// publishes for it: the check a device makes that recovers with the key. Only when all
+/// of them pass is anything written; otherwise nothing is. True if no old copy is left.
+async fn keep_only_new_key(client: &Client, recovery_key: &RecoveryKey) -> bool {
+    let Some((key_id, key)) = open_new_key(client, recovery_key).await else {
+        tracing::debug!("the new recovery key could not be opened again");
+        return false;
+    };
+    let Some(user_id) = client.user_id() else {
+        return false;
     };
     let account = client.account();
-    let mut all = true;
+    let mut stored = Vec::new();
     for name in Recovery::KNOWN_SECRETS {
         let event_type = GlobalAccountDataEventType::from(name.to_owned());
-        let raw = match account.fetch_account_data(event_type.clone()).await {
-            Ok(Some(raw)) => raw,
-            Ok(None) => continue,
-            Err(err) => {
-                tracing::debug!(why = %crate::logsafe::kind(&err), "could not read a secret");
-                all = false;
-                continue;
+        let read = match account.fetch_account_data(event_type).await {
+            Ok(Some(raw)) => raw
+                .deserialize_as_unchecked::<SecretEventContent>()
+                .map(Some)
+                .map_err(|err| crate::logsafe::kind(&err)),
+            Ok(None) => Ok(None),
+            Err(err) => Err(crate::logsafe::kind(&err)),
+        };
+        match read {
+            Ok(Some(content)) => stored.push((name.clone(), content)),
+            Ok(None) => {}
+            Err(why) => {
+                tracing::debug!(%why, "could not read a secret");
+                return false;
             }
-        };
-        let Ok(mut content) = raw.deserialize_as_unchecked::<SecretEventContent>() else {
-            all = false;
-            continue;
-        };
-        if !content.encrypted.contains_key(&new) {
-            all = false;
-            continue;
         }
-        if content.encrypted.len() == 1 {
-            continue;
-        }
-        content.encrypted.retain(|key_id, _| *key_id == new);
-        let written = match matrix_sdk::ruma::serde::Raw::new(&content) {
+    }
+    let published = Published::fetch(client, user_id).await;
+    let Some(rewrite) = without_old_copies(&key_id, &key, stored, &published) else {
+        tracing::debug!("a secret under the new recovery key could not be confirmed");
+        return false;
+    };
+    let mut all = true;
+    for (name, content) in rewrite {
+        let event_type = GlobalAccountDataEventType::from(name);
+        let written = match Raw::new(&content) {
             Ok(raw) => account
                 .set_account_data_raw(event_type, raw.cast_unchecked())
                 .await
@@ -349,6 +364,160 @@ async fn keep_only_default_key(client: &Client) -> bool {
         }
     }
     all
+}
+
+/// The secret storage key behind `recovery_key`, read from the account data the way
+/// `SecretStorage::open_secret_store` reads it (and checked against its description
+/// there), with its id. `None` if the default key is no longer the one it stands for.
+async fn open_new_key(
+    client: &Client,
+    recovery_key: &RecoveryKey,
+) -> Option<(String, SecretStorageKey)> {
+    let default = client
+        .encryption()
+        .secret_storage()
+        .fetch_default_key_id()
+        .await
+        .ok()??;
+    let key_id = default.deserialize().ok()?.key_id;
+    let event_type = GlobalAccountDataEventType::SecretStorageKey(key_id.clone());
+    let raw = client
+        .account()
+        .fetch_account_data(event_type.clone())
+        .await
+        .ok()??;
+    let content =
+        SecretStorageKeyEventContent::from_parts(&event_type.to_string(), raw.json()).ok()?;
+    let key = SecretStorageKey::from_account_data(recovery_key.as_str(), content).ok()?;
+    Some((key_id, key))
+}
+
+/// What to write back after a new recovery key: each secret that has more than one
+/// copy, with only its copy under `key_id`. `None`, so nothing is written, unless the
+/// copy under `key_id` of every secret opens with `key` and is the key the account
+/// publishes for it.
+fn without_old_copies(
+    key_id: &str,
+    key: &SecretStorageKey,
+    stored: Vec<(SecretName, SecretEventContent)>,
+    published: &Published,
+) -> Option<Vec<(SecretName, SecretEventContent)>> {
+    let all_good = stored
+        .iter()
+        .all(|(name, content)| copy_is_good(key_id, key, name, content, published));
+    if !all_good {
+        return None;
+    }
+    Some(
+        stored
+            .into_iter()
+            .filter(|(_, content)| content.encrypted.len() > 1)
+            .map(|(name, mut content)| {
+                content.encrypted.retain(|id, _| id == key_id);
+                (name, content)
+            })
+            .collect(),
+    )
+}
+
+/// Whether the copy of the secret `name` under `key_id` opens with `key` and holds the
+/// private half of the key the account publishes for it.
+fn copy_is_good(
+    key_id: &str,
+    key: &SecretStorageKey,
+    name: &SecretName,
+    content: &SecretEventContent,
+    published: &Published,
+) -> bool {
+    let Some(copy) = content.encrypted.get(key_id) else {
+        return false;
+    };
+    let Ok(data) = copy.deserialize_as_unchecked::<AesHmacSha2EncryptedData>() else {
+        return false;
+    };
+    // `decrypt` checks the copy's MAC first: only a holder of the key can have made it.
+    let Ok(plain) = key.decrypt(&data, name).map(Zeroizing::new) else {
+        return false;
+    };
+    std::str::from_utf8(&plain).is_ok_and(|secret| published.is_private_half(name, secret))
+}
+
+/// The public halves of the secrets recovery keeps, as the server has them now. What
+/// it could not tell is `None`, and its secret is not confirmed.
+#[derive(Default)]
+struct Published {
+    master: Option<Ed25519PublicKey>,
+    self_signing: Option<Ed25519PublicKey>,
+    user_signing: Option<Ed25519PublicKey>,
+    backup: Option<RoomKeyBackupInfo>,
+}
+
+impl Published {
+    /// The account's cross-signing keys and its current key backup.
+    async fn fetch(client: &Client, user_id: &UserId) -> Self {
+        let mut published = Self::default();
+        let mut request = get_keys::v3::Request::new();
+        request.device_keys.insert(user_id.to_owned(), Vec::new());
+        match client.send(request).await {
+            Ok(response) => {
+                published.master = only_key(&response.master_keys, user_id);
+                published.self_signing = only_key(&response.self_signing_keys, user_id);
+                published.user_signing = only_key(&response.user_signing_keys, user_id);
+            }
+            Err(err) => tracing::debug!(
+                why = %crate::logsafe::kind(&err),
+                "could not ask for the account's signing keys"
+            ),
+        }
+        match client
+            .send(get_latest_backup_info::v3::Request::new())
+            .await
+        {
+            Ok(info) => published.backup = info.algorithm.deserialize_as_unchecked().ok(),
+            Err(err) => tracing::debug!(
+                why = %crate::logsafe::kind(&err),
+                "could not ask for the key backup"
+            ),
+        }
+        published
+    }
+
+    /// Whether `secret` is the private half of what the account publishes for `name`,
+    /// checked as matrix-sdk checks a secret it imports.
+    fn is_private_half(&self, name: &SecretName, secret: &str) -> bool {
+        let signs_as = |public: Option<Ed25519PublicKey>| {
+            public.is_some_and(|public| {
+                Ed25519SecretKey::from_base64(secret).is_ok_and(|key| key.public_key() == public)
+            })
+        };
+        if *name == SecretName::CrossSigningMasterKey {
+            signs_as(self.master)
+        } else if *name == SecretName::CrossSigningSelfSigningKey {
+            signs_as(self.self_signing)
+        } else if *name == SecretName::CrossSigningUserSigningKey {
+            signs_as(self.user_signing)
+        } else if *name == SecretName::RecoveryKey {
+            self.backup.as_ref().is_some_and(|info| {
+                BackupDecryptionKey::from_base64(secret)
+                    .is_ok_and(|key| key.backup_key_matches(info))
+            })
+        } else {
+            false
+        }
+    }
+}
+
+/// The one public key of the cross-signing key the server lists for `user_id`.
+fn only_key(
+    keys: &BTreeMap<OwnedUserId, Raw<CrossSigningKey>>,
+    user_id: &UserId,
+) -> Option<Ed25519PublicKey> {
+    let key = keys.get(user_id)?.deserialize().ok()?;
+    let mut values = key.keys.values();
+    let (Some(public), None) = (values.next(), values.next()) else {
+        return None;
+    };
+    Ed25519PublicKey::from_base64(public).ok()
 }
 
 // ----- the hint after login -----------------------------------------------------------
@@ -439,7 +608,10 @@ pub(super) async fn save_key(
 
 #[cfg(test)]
 mod tests {
+    use serde_json::{Value, json};
+
     use super::*;
+    use crate::matrix::spaces::fake::{self, Reply};
 
     #[test]
     fn a_recovery_key_never_prints() {
@@ -492,6 +664,185 @@ mod tests {
         assert!(err.starts_with("Could not save the file"), "{err}");
         assert_eq!(std::fs::read_to_string(&first).unwrap(), "first");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // ----- a new key, against the fake homeserver ---------------------------------------
+
+    /// How the copies under the new key differ from what they should be.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Spoilt {
+        Nothing,
+        /// The self-signing key's copy is filed under the new key's id but locked with
+        /// another key.
+        LockedWithAnotherKey,
+        /// The master key's copy opens, but holds a signing key the account does not
+        /// publish.
+        AnotherSigningKey,
+        /// The backup key's copy opens, but does not open the account's backup.
+        AnotherBackupKey,
+        /// The user-signing key has no copy under the new key.
+        NoNewCopy,
+    }
+
+    /// What a new recovery key leaves on the fake server, each secret under the old key
+    /// and the new one (`spoilt` as said), and then [`keep_only_new_key`] with the new
+    /// key. Whether it says nothing is left, what it wrote, and the account data before.
+    async fn keep_only_new_key_after(
+        spoilt: Spoilt,
+    ) -> (bool, Vec<fake::Request>, BTreeMap<String, Value>, String) {
+        let new = SecretStorageKey::new();
+        let old = SecretStorageKey::new();
+        let stranger = SecretStorageKey::new();
+        let master = Ed25519SecretKey::new();
+        let self_signing = Ed25519SecretKey::new();
+        let user_signing = Ed25519SecretKey::new();
+        let backup = BackupDecryptionKey::new();
+        let secrets = [
+            (SecretName::CrossSigningMasterKey, master.to_base64()),
+            (
+                SecretName::CrossSigningSelfSigningKey,
+                self_signing.to_base64(),
+            ),
+            (
+                SecretName::CrossSigningUserSigningKey,
+                user_signing.to_base64(),
+            ),
+            (SecretName::RecoveryKey, backup.to_base64()),
+        ];
+        let copy = |key: &SecretStorageKey, name: &SecretName, secret: &str| {
+            serde_json::to_value(key.encrypt(secret.as_bytes().to_vec(), name)).unwrap()
+        };
+        let mut account = BTreeMap::new();
+        for (name, secret) in &secrets {
+            let mut encrypted = serde_json::Map::new();
+            encrypted.insert(old.key_id().to_owned(), copy(&old, name, secret));
+            let (locked_with, held) = match spoilt {
+                Spoilt::LockedWithAnotherKey if *name == SecretName::CrossSigningSelfSigningKey => {
+                    (&stranger, secret.clone())
+                }
+                Spoilt::AnotherSigningKey if *name == SecretName::CrossSigningMasterKey => {
+                    (&new, Ed25519SecretKey::new().to_base64())
+                }
+                Spoilt::AnotherBackupKey if *name == SecretName::RecoveryKey => {
+                    (&new, BackupDecryptionKey::new().to_base64())
+                }
+                _ => (&new, secret.clone()),
+            };
+            let without =
+                spoilt == Spoilt::NoNewCopy && *name == SecretName::CrossSigningUserSigningKey;
+            if !without {
+                encrypted.insert(new.key_id().to_owned(), copy(locked_with, name, &held));
+            }
+            account.insert(name.to_string(), json!({ "encrypted": encrypted }));
+        }
+        account.insert(
+            "m.secret_storage.default_key".to_owned(),
+            json!({ "key": new.key_id() }),
+        );
+        account.insert(
+            format!("m.secret_storage.key.{}", new.key_id()),
+            serde_json::to_value(new.event_content()).unwrap(),
+        );
+        let me = fake::ME;
+        let signing = |usage: &str, key: &Ed25519SecretKey| {
+            let public = key.public_key().to_base64();
+            json!({ me: {
+                "user_id": me,
+                "usage": [usage],
+                "keys": { format!("ed25519:{public}"): public },
+            }})
+        };
+        let keys = json!({
+            "device_keys": {},
+            "master_keys": signing("master", &master),
+            "self_signing_keys": signing("self_signing", &self_signing),
+            "user_signing_keys": signing("user_signing", &user_signing),
+        })
+        .to_string();
+        let backup_info = json!({
+            "algorithm": "m.megolm_backup.v1.curve25519-aes-sha2",
+            "auth_data": {
+                "public_key": backup.megolm_v1_public_key().to_base64(),
+                "signatures": {},
+            },
+            "count": 0,
+            "etag": "0",
+            "version": "1",
+        })
+        .to_string();
+        let served = account.clone();
+        let server = fake::Server::answering(
+            json!({}),
+            Box::new(move |request| {
+                if request.method == "GET"
+                    && let Some((_, kind)) = request.path.rsplit_once("/account_data/")
+                {
+                    return Some(served.get(kind).map_or_else(
+                        || Reply::Status(404, r#"{"errcode":"M_NOT_FOUND","error":"-"}"#.into()),
+                        |content| Reply::Json(content.to_string()),
+                    ));
+                }
+                if request.path.ends_with("/keys/query") {
+                    return Some(Reply::Json(keys.clone()));
+                }
+                if request.path.ends_with("/room_keys/version") {
+                    return Some(Reply::Json(backup_info.clone()));
+                }
+                None
+            }),
+        )
+        .await;
+        let client = fake::client(&server).await;
+        let kept = keep_only_new_key(&client, &RecoveryKey::new(new.to_base58())).await;
+        let written = server
+            .requests()
+            .into_iter()
+            .filter(|request| request.method == "PUT" && request.path.contains("/account_data/"))
+            .collect();
+        (kept, written, account, new.key_id().to_owned())
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn old_copies_go_once_every_new_copy_opens_and_is_the_account_s_key() {
+        let (kept, written, before, new) = keep_only_new_key_after(Spoilt::Nothing).await;
+        assert!(kept);
+        assert_eq!(written.len(), Recovery::KNOWN_SECRETS.len());
+        for request in written {
+            let name = request.path.rsplit_once("/account_data/").unwrap().1;
+            let body: Value = serde_json::from_str(&request.body).unwrap();
+            let copies = body["encrypted"].as_object().unwrap();
+            assert_eq!(copies.keys().collect::<Vec<_>>(), [&new], "{name}");
+            // Written back as it was read, and checked: the very same copy.
+            assert_eq!(copies[&new], before[name]["encrypted"][&new], "{name}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_new_copy_that_does_not_open_leaves_every_old_copy() {
+        let (kept, written, ..) = keep_only_new_key_after(Spoilt::LockedWithAnotherKey).await;
+        assert!(!kept);
+        assert!(written.is_empty(), "{written:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_new_copy_of_another_signing_key_leaves_every_old_copy() {
+        let (kept, written, ..) = keep_only_new_key_after(Spoilt::AnotherSigningKey).await;
+        assert!(!kept);
+        assert!(written.is_empty(), "{written:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_new_copy_of_another_backup_key_leaves_every_old_copy() {
+        let (kept, written, ..) = keep_only_new_key_after(Spoilt::AnotherBackupKey).await;
+        assert!(!kept);
+        assert!(written.is_empty(), "{written:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_secret_without_a_new_copy_leaves_every_old_copy() {
+        let (kept, written, ..) = keep_only_new_key_after(Spoilt::NoNewCopy).await;
+        assert!(!kept);
+        assert!(written.is_empty(), "{written:?}");
     }
 
     // ----- against a homeserver -------------------------------------------------------
@@ -773,6 +1124,17 @@ mod tests {
             let keys: Vec<_> = content.encrypted.keys().collect();
             assert_eq!(keys, [&default], "{secret}");
         }
+        // As matrix-sdk opens them: every secret with the new key, nothing with the old.
+        let storage = other.encryption().secret_storage();
+        let store = storage
+            .open_secret_store(new.as_str())
+            .await
+            .expect("the new key opens the store");
+        for secret in Recovery::KNOWN_SECRETS {
+            let opened = store.get_secret(secret.clone()).await.expect("opens");
+            assert!(opened.is_some(), "{secret} not under the new key");
+        }
+        assert!(storage.open_secret_store(old.as_str()).await.is_err());
         assert!(
             other
                 .encryption()
