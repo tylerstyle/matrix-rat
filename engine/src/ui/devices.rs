@@ -9,12 +9,13 @@ use super::modal::{button, centered, draw_paste_text, field, popup, row};
 use crate::action::Action;
 use crate::app::App;
 use crate::devices::{
-    BROWSER_KEYS_UNAVAILABLE, Click, ExportForm, ImportForm, KeysPopup, KeysStage, STATUS_BUTTONS,
-    SessionStage, SessionsPopup, Tone, backup_lines, label, last_seen, session_lines, trust_text,
-    trust_tone, wants_recovery_key,
+    BROWSER_KEYS_UNAVAILABLE, Click, ExportForm, ImportForm, KeysPopup, KeysStage, SessionStage,
+    SessionsPopup, Tone, backup_lines, label, last_seen, no_recovery_key_reason, session_lines,
+    status_buttons, trust_text, trust_tone, wants_recovery_key,
 };
 use crate::lineedit::LineEdit;
-use crate::matrix::Session;
+use crate::matrix::{Identity, Session};
+use crate::recovery::{KEY_BUTTONS, Refusal, SaveForm, SetUpForm, SetUpStep, ShownKey, key_rows};
 use crate::text::{sanitize_line, truncate, width, wrap};
 use crate::theme::Role;
 
@@ -50,7 +51,7 @@ struct Dialog<'a> {
     /// Label, what it does, and whether it has the keyboard focus.
     buttons: Vec<(&'static str, Click, bool)>,
     /// Buttons kept visible but drawn greyed out.
-    disabled: &'static [Click],
+    disabled: &'a [Click],
     note: Option<(String, Role)>,
     paste_text: bool,
 }
@@ -447,7 +448,7 @@ fn sessions_list(frame: &mut Frame, app: &mut App, area: Rect, state: &mut Sessi
 }
 
 pub fn draw_keys(frame: &mut Frame, app: &mut App, area: Rect, state: &mut KeysPopup) {
-    let focused = state.focused();
+    let focused = state.focused(app.verify.security);
     match &mut state.stage {
         KeysStage::Status => {
             let security = app.verify.security;
@@ -461,6 +462,12 @@ pub fn draw_keys(frame: &mut Frame, app: &mut App, area: Rect, state: &mut KeysP
                         Tone::Plain => (format!("  {text}"), Role::Text),
                     })
                     .collect();
+            if app.devices.recovery_request.is_some() {
+                body.push((
+                    "  Under way: the recovery key is shown here when it is ready.".to_owned(),
+                    Role::Muted,
+                ));
+            }
             if !key_files {
                 body.push((String::new(), Role::Muted));
                 body.push((
@@ -468,45 +475,61 @@ pub fn draw_keys(frame: &mut Frame, app: &mut App, area: Rect, state: &mut KeysP
                     Role::Muted,
                 ));
             }
-            let labels = [
-                " Enter recovery key ",
-                " Export keys… ",
-                " Import keys… ",
-                " Close ",
-            ];
-            let buttons = STATUS_BUTTONS
+            let order = status_buttons(security);
+            // What recovery needs next, and why it cannot be done from here if not.
+            let (first, refusal, first_key) = if order[0] == Click::SetUpRecovery {
+                (
+                    " Set up recovery… ",
+                    app.recovery_set_up_refusal(),
+                    "s set up recovery",
+                )
+            } else if order[0] == Click::ResetRecoveryKey {
+                (
+                    " Reset recovery key… ",
+                    app.recovery_reset_refusal(),
+                    "r reset key",
+                )
+            } else {
+                (" Enter recovery key ", None, "k recovery key")
+            };
+            let labels = [first, " Export keys… ", " Import keys… ", " Close "];
+            let buttons = order
                 .iter()
                 .zip(labels)
                 .map(|(click, text)| (text, *click, *click == focused))
                 .collect();
-            let note = (!wants_recovery_key(security)).then(|| {
-                (
-                    "The recovery key is only asked for while this device lacks what it \
-                     unlocks."
-                        .to_owned(),
-                    Role::Muted,
-                )
-            });
+            let note = if order[0] == Click::RecoveryKey && !wants_recovery_key(security) {
+                Some(no_recovery_key_reason(security))
+            } else {
+                refusal.map(Refusal::long)
+            }
+            .map(|text| (text.to_owned(), Role::Muted));
+            let mut disabled = Vec::new();
+            if refusal.is_some() {
+                disabled.push(order[0]);
+            }
+            if !key_files {
+                disabled.extend([Click::Export, Click::Import]);
+            }
+            let footer = if key_files {
+                format!("{first_key} · e export · i import · Esc close")
+            } else {
+                format!("{first_key} · Esc close")
+            };
             let dialog = Dialog {
                 title: "Key backup and recovery",
-                footer: if key_files {
-                    "k recovery key · e export · i import · Esc close"
-                } else {
-                    "k recovery key · Esc close"
-                },
+                footer: &footer,
                 body,
                 fields: Vec::new(),
                 buttons,
-                disabled: if key_files {
-                    &[]
-                } else {
-                    &[Click::Export, Click::Import]
-                },
+                disabled: &disabled,
                 note,
                 paste_text: false,
             };
             draw_dialog(frame, app, area, dialog);
         }
+        KeysStage::SetUp(form) => draw_set_up(frame, app, area, form),
+        KeysStage::Key(shown) => draw_key(frame, app, area, shown),
         KeysStage::Export(form) => {
             let busy = form.request.is_some();
             let focus = form.focus;
@@ -633,5 +656,329 @@ pub fn draw_keys(frame: &mut Frame, app: &mut App, area: Rect, state: &mut KeysP
             };
             draw_dialog(frame, app, area, dialog);
         }
+    }
+}
+
+/// The steps of setting up recovery, or of making a new key, before the key is shown.
+fn draw_set_up(frame: &mut Frame, app: &mut App, area: Rect, form: &mut SetUpForm) {
+    let busy = form.request.is_some();
+    let typing = form.typing();
+    let identity_missing = app
+        .verify
+        .security
+        .is_some_and(|security| security.identity == Identity::Missing);
+    let mut body: Vec<(String, Role)> = Vec::new();
+    let mut note = None;
+    let mut text = |line: &str, role: Role| body.push((line.to_owned(), role));
+    match &form.step {
+        _ if busy && form.reset => text("Making a new recovery key…", Role::Muted),
+        _ if busy => text("Setting up key backup and recovery…", Role::Muted),
+        SetUpStep::Ask if form.reset => {
+            text(
+                "A new recovery key takes the place of the one you have: the old key stops \
+                 working, on every device. Your backup and your signing keys stay as they \
+                 are.",
+                Role::Text,
+            );
+            text("", Role::Text);
+            text(
+                "The new key is shown once. Save it before you close it.",
+                Role::Muted,
+            );
+        }
+        SetUpStep::Ask => {
+            if form.from_hint {
+                text(
+                    "Your account has no key backup. Your encrypted history exists only on \
+                     your devices: if you lose them, it cannot be read again.",
+                    Role::Text,
+                );
+                text("", Role::Text);
+            }
+            text(
+                "Setting up recovery backs up your message keys on your server, encrypted, \
+                 and gives you a recovery key. With it, a new device can read your \
+                 encrypted history and is trusted at once.",
+                Role::Text,
+            );
+            if identity_missing {
+                text("", Role::Text);
+                text(
+                    "Your account has no encryption identity yet: it is created on the way. \
+                     Your server may ask for your password.",
+                    Role::Muted,
+                );
+            }
+            text("", Role::Text);
+            text(
+                "The key is shown once: save it somewhere safe, away from this device.",
+                Role::Muted,
+            );
+        }
+        SetUpStep::Password { rejected, .. } => {
+            text(
+                "Your server asks for your account password to create your encryption \
+                 identity.",
+                Role::Text,
+            );
+            if *rejected {
+                note = Some((
+                    "That password was not accepted. Nothing was changed.".to_owned(),
+                    Role::Error,
+                ));
+            }
+        }
+        SetUpStep::Web { url: Some(url) } => {
+            text(
+                "Your server takes no password for this: approve it on your account's web \
+                 page, then choose Try again here.",
+                Role::Text,
+            );
+            text("", Role::Text);
+            text(&sanitize_line(url), Role::StatusKey);
+        }
+        SetUpStep::Web { url: None } => text(
+            "Your server wants a confirmation that matrix-rat cannot give (single sign-on, \
+             or an account service), and names no web page for it. Nothing was changed. Set \
+             up recovery in another app such as Element (Settings → Encryption).",
+            Role::Text,
+        ),
+        SetUpStep::BackupExists => {
+            text(Refusal::OlderBackup.long(), Role::Text);
+            text("", Role::Text);
+            text("Nothing was changed.", Role::Muted);
+        }
+        SetUpStep::Failed(error) => {
+            text(
+                "That did not work. What was done so far is kept: trying again goes on \
+                 from there.",
+                Role::Text,
+            );
+            note = Some((error.clone(), Role::Error));
+        }
+    }
+    let focus = form.focus;
+    let buttons = form
+        .buttons()
+        .into_iter()
+        .enumerate()
+        .map(|(at, (label, click))| (label, click, at == focus))
+        .collect();
+    let footer = match () {
+        _ if busy => "Esc back",
+        _ if typing => "Enter continue · Esc cancel",
+        _ if form.from_hint => "Tab choose · Enter · Esc not now",
+        _ => "Tab choose · Enter · Esc back",
+    };
+    let paste_text = app.platform.is_browser() && typing;
+    let title = if form.reset {
+        "New recovery key"
+    } else {
+        "Set up recovery"
+    };
+    let fields = match form.password_mut() {
+        Some(password) => vec![FieldSpec {
+            label: "Password",
+            value: password,
+            masked: true,
+            focused: true,
+            slot: 0,
+        }],
+        None => Vec::new(),
+    };
+    let dialog = Dialog {
+        title,
+        footer,
+        body,
+        fields,
+        buttons,
+        disabled: &[],
+        note,
+        paste_text,
+    };
+    draw_dialog(frame, app, area, dialog);
+}
+
+/// Lays buttons out left to right, on as many rows as they need in `width` columns:
+/// for each, its row and its column.
+fn button_rows(labels: &[&str], width: usize) -> Vec<(u16, u16)> {
+    let mut at = Vec::with_capacity(labels.len());
+    let (mut row, mut x) = (0u16, 0usize);
+    for label in labels {
+        let w = crate::text::width(label);
+        if x > 0 && x + w > width {
+            row += 1;
+            x = 0;
+        }
+        at.push((row, x as u16));
+        x += w + 2;
+    }
+    at
+}
+
+/// The recovery key, until the user says it is saved. Where the screen is short, the
+/// words above it go first: the key, its buttons and what they did always show.
+fn draw_key(frame: &mut Frame, app: &mut App, area: Rect, shown: &mut ShownKey) {
+    let inner_width = DIALOG_WIDTH
+        .min(area.width.saturating_sub(2))
+        .saturating_sub(4) as usize;
+    let theme = app.theme.clone();
+    let intro_text = if shown.reset {
+        "This is your new recovery key: it takes the old one's place. With it, a new \
+         device can read your encrypted history and is trusted at once. It is shown only \
+         this once: copy it or save it, and keep it somewhere safe, away from this \
+         device."
+    } else {
+        "This is your recovery key. With it, a new device can read your encrypted history \
+         and is trusted at once. It is shown only this once: copy it or save it, and keep \
+         it somewhere safe, away from this device."
+    };
+    let mut intro: Vec<Line> = wrap(intro_text, inner_width.max(1))
+        .into_iter()
+        .map(|part| Line::from(Span::styled(part, theme.style(Role::Text))))
+        .collect();
+    let rows = key_rows(shown.key().as_str(), inner_width.saturating_sub(2).max(4));
+    let saving = shown.save.is_some();
+    let (labels, clicks, focus): (Vec<&str>, Vec<Click>, Option<usize>) = match &shown.save {
+        Some(save) => (
+            vec![" Save ", " Cancel "],
+            vec![Click::Confirm, Click::Cancel],
+            save.focus.checked_sub(SaveForm::CONFIRM),
+        ),
+        None => (
+            vec![" Copy ", " Save as .txt… ", " I've saved it "],
+            KEY_BUTTONS.to_vec(),
+            Some(shown.focus),
+        ),
+    };
+    let placed = button_rows(&labels, inner_width);
+    let button_count = placed.last().map_or(0, |(row, _)| *row as usize + 1);
+    let mut notes: Vec<(String, Role)> = Vec::new();
+    if let Some(save) = &shown.save {
+        if save.request.is_some() {
+            notes.push(("Saving…".to_owned(), Role::Muted));
+        } else if let Some(error) = &save.error {
+            notes.push((error.clone(), Role::Error));
+        } else {
+            notes.push((
+                "Only you can read the file. Nothing is overwritten: a file of that name \
+                 that exists already stays, and this one gets a number."
+                    .to_owned(),
+                Role::Muted,
+            ));
+        }
+    } else if let Some(note) = &shown.note {
+        notes.push((note.clone(), Role::Muted));
+    }
+    if shown.old_key_left {
+        notes.push((
+            "The copies of your keys locked with the old recovery key could not all be \
+             removed: the old key may still open them. Make a new key again later."
+                .to_owned(),
+            Role::Error,
+        ));
+    }
+    let note_lines: Vec<Line> = notes
+        .iter()
+        .flat_map(|(text, role)| {
+            wrap(&sanitize_line(text), inner_width.max(1))
+                .into_iter()
+                .map(|part| Line::from(Span::styled(part, theme.style(*role))))
+        })
+        .collect();
+    // The rows that always show: the key, a gap, the field, the buttons, the notes.
+    let fixed = rows.len()
+        + 1
+        + usize::from(saving)
+        + button_count
+        + if note_lines.is_empty() {
+            0
+        } else {
+            note_lines.len() + 1
+        };
+    // Borders, the blank first row, the words, a gap.
+    let height = (2 + 1 + intro.len() + 1 + fixed) as u16;
+    let Some(rect) = centered(area, DIALOG_WIDTH, height.max(6)) else {
+        return;
+    };
+    let title = if shown.reset {
+        "Your new recovery key"
+    } else {
+        "Your recovery key"
+    };
+    let footer = if saving {
+        "Tab next · Enter save · Esc back"
+    } else {
+        "c copy · s save · Tab choose · Enter"
+    };
+    let inner = popup(frame, app, area, rect, title, footer);
+    let inner_height = inner.height as usize;
+    // What is left for the words, after the blank first row and the gap below them.
+    let room = inner_height.saturating_sub(fixed + 2);
+    intro.truncate(room);
+    let mut y = u16::from(inner_height > fixed + 1);
+    let gap = !intro.is_empty();
+    for line in intro {
+        frame.render_widget(line, row(inner, y));
+        y += 1;
+    }
+    y += u16::from(gap);
+    for part in rows {
+        let at = row(inner, y);
+        frame.render_widget(
+            Line::from(vec![
+                Span::raw("  "),
+                Span::styled(part, theme.style(Role::StatusKey)),
+            ]),
+            at,
+        );
+        y += 1;
+    }
+    y += 1;
+    let mut cursor = None;
+    if let Some(save) = &mut shown.save {
+        let field_row = row(inner, y);
+        let (at, value_rect) = field(
+            frame,
+            &theme,
+            field_row,
+            "File",
+            &mut save.path,
+            false,
+            save.focus == 0 && save.request.is_none(),
+        );
+        app.hits
+            .add(field_row, HitId::InputLabel(InputTarget::Devices(0)));
+        app.hits
+            .add(value_rect, HitId::Input(InputTarget::Devices(0)));
+        cursor = at;
+        y += 1;
+    }
+    let busy = shown
+        .save
+        .as_ref()
+        .is_some_and(|save| save.request.is_some());
+    if !busy {
+        for (at, ((label, click), (button_row, x))) in
+            labels.iter().zip(&clicks).zip(&placed).enumerate()
+        {
+            let line = row(inner, y + button_row);
+            let start = line.x + x;
+            let w = (width(label) as u16).min(line.right().saturating_sub(start));
+            let rect = Rect::new(start, line.y, w, line.height);
+            button(frame, &theme, rect, label, focus == Some(at));
+            app.hits.add(rect, HitId::Do(Action::Devices(*click)));
+        }
+    }
+    y += button_count as u16 + 1;
+    for line in note_lines {
+        if y >= inner.height {
+            break;
+        }
+        frame.render_widget(line, row(inner, y));
+        y += 1;
+    }
+    if let Some(cursor) = cursor {
+        frame.set_cursor_position(cursor);
     }
 }

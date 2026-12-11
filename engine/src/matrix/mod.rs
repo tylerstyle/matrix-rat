@@ -28,6 +28,7 @@ mod paging;
 mod people;
 mod previews;
 mod receipts;
+mod recovery;
 mod rooms;
 mod safety;
 mod saved;
@@ -76,6 +77,7 @@ pub use directory::{DirectoryPage, PreviewMembership, PublicRoom, RoomPreview};
 #[cfg(test)]
 pub use emotes::EmotePack;
 pub use emotes::{CustomEmoji, EmoteCatalog, MAX_SHORTCODE_LEN, StickerItem, is_valid_mxc};
+pub use recovery::{RecoveryKey, RecoveryOutcome};
 // For `crate::logsafe`, which turns it into a word for the log.
 #[cfg(not(target_family = "wasm"))]
 pub(crate) use keyring::KeyringError;
@@ -2523,6 +2525,7 @@ impl Worker {
             space_service.clone(),
         );
         let mut devices = devices::Devices::new(client.clone(), self.events.clone());
+        devices.offer_recovery_hint();
         #[cfg(not(target_family = "wasm"))]
         let mut agent = agent::Agent::new(
             client.clone(),
@@ -4106,6 +4109,83 @@ mod tests {
         assert!(!res_dbg.contains("secret_state_key"), "{res_dbg}");
         assert!(!res_dbg.contains("raw error detail"), "{res_dbg}");
         assert!(res.describe().contains("!packroom:example.org"));
+
+        // Setting up recovery: neither the recovery key, nor the password, nor where the
+        // key file goes, nor the web page, nor what went wrong; not even in `describe`.
+        const KEY: &str = "EsTx Test Key1 2345 6789 abcd efgh ijkm nopq rstu vwxy zABC";
+        let commands = [
+            MatrixCmd::Devices(DevicesCmd::SetUpRecovery {
+                request: 1,
+                password: Some(zeroize::Zeroizing::new("hunter2".to_owned())),
+            }),
+            MatrixCmd::Devices(DevicesCmd::ResetRecoveryKey { request: 2 }),
+            MatrixCmd::Devices(DevicesCmd::SaveRecoveryKey {
+                request: 3,
+                dir: "/home/someone/Downloads".into(),
+                name: "matrix-rat-recovery-key-2026-12-11.txt".into(),
+                text: zeroize::Zeroizing::new(format!("Recovery key: {KEY}")),
+            }),
+            MatrixCmd::Devices(DevicesCmd::DismissRecoveryHint),
+        ];
+        let outcomes = [
+            RecoveryOutcome::Done {
+                key: RecoveryKey::new(KEY.to_owned()),
+                old_key_left: true,
+            },
+            RecoveryOutcome::NeedsPassword { rejected: true },
+            RecoveryOutcome::Web {
+                url: Some(
+                    "https://account.example.org/?action=org.matrix.cross_signing_reset".into(),
+                ),
+            },
+            RecoveryOutcome::BackupExists,
+            RecoveryOutcome::Failed("raw error detail".into()),
+        ];
+        let events = outcomes
+            .into_iter()
+            .map(|outcome| {
+                MatrixEvent::Devices(DevicesEvent::Recovery {
+                    request: 1,
+                    outcome,
+                })
+            })
+            .chain([
+                MatrixEvent::Devices(DevicesEvent::RecoveryKeySaved {
+                    request: 3,
+                    result: Ok("/home/someone/Downloads/recovery.txt".into()),
+                }),
+                MatrixEvent::Devices(DevicesEvent::RecoveryKeySaved {
+                    request: 3,
+                    result: Err("raw error detail".into()),
+                }),
+                MatrixEvent::Devices(DevicesEvent::RecoveryHint),
+            ]);
+        let mut text = String::new();
+        for command in &commands {
+            text.push_str(&format!("{command:?} {}\n", command.describe()));
+        }
+        for event in events {
+            text.push_str(&format!("{event:?} {}\n", event.describe()));
+        }
+        for secret in [
+            "EsTx",
+            "Key1",
+            "zABC",
+            "hunter2",
+            "someone",
+            "recovery-key",
+            "recovery.txt",
+            "account.example.org",
+            "raw error detail",
+        ] {
+            assert!(!text.contains(secret), "{secret} in {text}");
+        }
+        assert!(text.contains("SetUpRecovery(1, password: true)"), "{text}");
+        assert!(
+            text.contains("Recovery(1, Done(old key left: true))"),
+            "{text}"
+        );
+        assert!(text.contains("RecoveryKeySaved(3, ok: false)"), "{text}");
     }
 
     #[tokio::test(flavor = "multi_thread")]

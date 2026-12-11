@@ -62,6 +62,7 @@ mod people;
 mod platform;
 mod previews;
 mod probes;
+mod recovery;
 mod rich;
 mod rt;
 mod saved;

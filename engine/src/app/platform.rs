@@ -913,12 +913,12 @@ fn keys_popup_greys_export_and_import_with_reason_in_browser() {
     let Some(Modal::Keys(ref k)) = app.modal else {
         panic!("Keys modal unexpectedly closed on first Tab");
     };
-    assert_eq!(k.focused(), Click::RecoveryKey);
+    assert_eq!(k.focused(app.verify.security), Click::RecoveryKey);
     key(&mut app, KeyCode::Tab);
     let Some(Modal::Keys(ref k)) = app.modal else {
         panic!("Keys modal unexpectedly closed on second Tab");
     };
-    assert_eq!(k.focused(), Click::Cancel);
+    assert_eq!(k.focused(app.verify.security), Click::Cancel);
 
     // In Browser palette, Export and Import are present but disabled with reason.
     let palette = Palette::open(app.palette_context());
@@ -944,12 +944,12 @@ fn keys_popup_greys_export_and_import_with_reason_in_browser() {
     let Some(Modal::Keys(ref k)) = term_app.modal else {
         panic!("Terminal Keys modal unexpectedly closed on first Tab");
     };
-    assert_eq!(k.focused(), Click::RecoveryKey);
+    assert_eq!(k.focused(term_app.verify.security), Click::RecoveryKey);
     key(&mut term_app, KeyCode::Tab);
     let Some(Modal::Keys(ref k)) = term_app.modal else {
         panic!("Terminal Keys modal unexpectedly closed on second Tab");
     };
-    assert_eq!(k.focused(), Click::Export);
+    assert_eq!(k.focused(term_app.verify.security), Click::Export);
     key(&mut term_app, KeyCode::Char('e'));
     assert!(matches!(
         term_app.modal,

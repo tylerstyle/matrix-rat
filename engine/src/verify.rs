@@ -547,6 +547,7 @@ mod tests {
             identity: Identity::Present,
             device: DeviceTrust::Verified,
             signing_keys: false,
+            master_key: false,
             other_devices: true,
             recovery: RecoveryStatus::NeedsKey,
             ..Security::default()

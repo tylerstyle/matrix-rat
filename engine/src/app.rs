@@ -33,6 +33,7 @@ mod platform;
 mod playback;
 mod poll;
 mod previews;
+mod recovery;
 mod rooms;
 mod rooms_bar;
 mod safety;
@@ -2697,6 +2698,7 @@ impl App {
     /// names no room, and opens the list of saved messages.
     fn on_notice_click(&mut self, room_id: &str, event: Option<(String, Option<String>)>) {
         if self.logged_out
+            || self.recovery_key_shown()
             || matches!(
                 self.modal,
                 Some(Modal::Login(_) | Modal::Recovery(_) | Modal::Verify(_))
@@ -4359,6 +4361,11 @@ impl App {
             return;
         }
         match action {
+            // Quitting would throw the recovery key away unseen: saved first. (The shell
+            // ending the app, by a signal or a closed window, is not held up.)
+            Action::Quit if self.recovery_key_shown() => {
+                self.show_toast(recovery::SAVE_FIRST);
+            }
             Action::Quit => self.should_quit = true,
             Action::Suspend => {
                 // Nothing could stop it while the app is away, and no microphone
@@ -4799,6 +4806,10 @@ impl App {
                 (Some(Modal::Sessions(_) | Modal::Keys(_)), _) => self.devices_click(click),
                 (_, crate::devices::Click::Export) => self.open_key_export(),
                 (_, crate::devices::Click::Import) => self.open_key_import(),
+                (
+                    _,
+                    crate::devices::Click::SetUpRecovery | crate::devices::Click::ResetRecoveryKey,
+                ) => self.open_recovery_at(click),
                 _ => {}
             },
             Action::UserInfo => self.open_user_info_from_selection(),
@@ -4827,6 +4838,11 @@ impl App {
 
     /// Only one popup is shown at a time; the help overlay makes way too.
     fn open_modal(&mut self, modal: Modal) {
+        // The recovery key that is shown stays until the user says it is saved.
+        if self.recovery_key_shown() {
+            self.show_toast(recovery::SAVE_FIRST);
+            return;
+        }
         if !matches!(modal, Modal::Recovery(_)) {
             self.cancel_pending_jump();
         }
@@ -5269,7 +5285,11 @@ impl App {
             MatrixEvent::NeedReauth { target, reason } => {
                 // Soft logout: keep notes.json on disk until reauth, as with saved.json.
                 self.composer.set_selection(None);
+                // The same login goes on after it (the form keeps the account): a
+                // recovery key on screen is shown again then, as it cannot be later.
+                let shown_key = self.take_shown_recovery_key();
                 self.reset_session();
+                self.devices.pending_key = shown_key;
                 let form = LoginForm::reauth(target, reason).browser_login(self.browser_login);
                 self.open_modal(Modal::Login(form));
             }
@@ -6917,7 +6937,9 @@ impl App {
                     Some(HitId::ReasonConfirmBtn(false)) => self.modal = None,
                     Some(HitId::Toast) => self.click_forward_toast(),
                     Some(HitId::ToastDetails) => {
-                        if let Some((text, _)) = &self.toast {
+                        if let Some((text, _)) = &self.toast
+                            && !self.recovery_key_shown()
+                        {
                             self.composer.set_selection(None);
                             self.modal = Some(Modal::Toast(crate::modal::ToastPopup {
                                 text: text.clone(),
@@ -7342,6 +7364,7 @@ impl App {
         self.gallery_back();
         self.end_lost_gallery_walk();
         self.maybe_open_startup_target();
+        self.recovery_tick();
         self.devices_watch();
         self.keywords_watch();
         self.saved_tick(saved::TEXT_WAIT);
@@ -13387,6 +13410,42 @@ mod tests {
         )));
         type_text(&mut app, "typed into the password");
         shown.push(format!("{app:?} {:?}", app.text_focus()));
+
+        // A recovery key on its page, being saved under a private name, another
+        // waiting to be shown, and a password typed for setting recovery up.
+        let recovery_key = || {
+            crate::recovery::ShownKey::new(
+                crate::matrix::RecoveryKey::new("Hush Hush Hush".to_owned()),
+                false,
+                false,
+            )
+        };
+        let mut shown_key = recovery_key();
+        shown_key.save = Some(crate::recovery::SaveForm {
+            path: LineEdit::from("/home/alice/key.txt"),
+            focus: 0,
+            request: None,
+            error: Some("Could not save /home/alice/key.txt".into()),
+        });
+        shown_key.note = Some("Saved to /home/alice/key.txt".into());
+        app.modal = Some(Modal::Keys(Box::new(crate::devices::KeysPopup {
+            stage: crate::devices::KeysStage::Key(shown_key),
+            focus: None,
+        })));
+        app.devices.pending_key = Some(recovery_key());
+        shown.push(format!("{app:?} {:?}", app.text_focus()));
+        let mut form = crate::recovery::SetUpForm::new(false, false);
+        form.step = crate::recovery::SetUpStep::Password {
+            field: LineEdit::secret(),
+            rejected: false,
+        };
+        app.modal = Some(Modal::Keys(Box::new(crate::devices::KeysPopup {
+            stage: crate::devices::KeysStage::SetUp(form),
+            focus: None,
+        })));
+        type_text(&mut app, "typed into the password");
+        shown.push(format!("{app:?} {:?}", app.text_focus()));
+        app.devices.pending_key = None;
 
         // A waiting voice note, a draft playback, and a running recording with private
         // folders/commands: none of them leak into Debug.

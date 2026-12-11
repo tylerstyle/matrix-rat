@@ -1,0 +1,28 @@
+---
+source: engine/src/app/devices.rs
+expression: text
+---
+"╭ 1 Rooms ────────── + ╮╭ 2 #Rats ─────────────────────────────────────────────╮"
+"│ Filter rooms…        ││                                                      │"
+"│ ○ Unread  ○ People   ││                                                      │"
+"│ Rooms                ││                                                      │"
+"│▌ R   Rats            ││                                                      │"
+"│▌     bob: Unable to… ││                                                      │"
+"│    ╭ Your recovery key ─────────────────────────────────────────────────╮    │"
+"│    │                                                                    │    │"
+"│    │ This is your recovery key. With it, a new device can read your     │    │"
+"│    │ encrypted history and is trusted at once. It is shown only this    │    │"
+"│    │ once: copy it or save it, and keep it somewhere safe, away from    │    │"
+"│    │ this device.                                                       │    │"
+"│    │                                                                    │    │"
+"│    │   EsTx Test Key1 2345 6789 abcd efgh ijkm nopq rstu vwxy zABC      │    │"
+"│    │                                                                    │─── │"
+"│    │  Copy    Save as .txt…    I've saved it                            │    │"
+"│    ╰────────────────────────────── c copy · s save · Tab choose · Enter ╯    │"
+"│                      ││· Unable to decrypt: sent before this device was      │"
+"│                      ││  logged in. Verify this device to read it            │"
+"│                      │╰──────────────────────────────────────────────────────╯"
+"│                      │╭ 3 Message ──────────────────────────────── A  alice ─╮"
+"│                      ││ Type a message…                                📎 🙂 │" Hidden by multi-width symbols: [(74, " "), (77, " ")]
+"╰──────────────────────╯╰──────────────────────────────────────────────────────╯"
+" ◌ connecting…  Enter send    Ctrl-P palette  F1 help  F2 settings  F3 rat-dark "
