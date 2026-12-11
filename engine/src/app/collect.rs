@@ -935,7 +935,7 @@ impl App {
         let CatchUpStage::Done { summary, .. } = &popup.stage else {
             return;
         };
-        self.pending_copy = Some(summary.clone());
+        self.pending_copy = Some(summary.clone().into());
         self.show_toast("Copied the summary");
     }
 }
@@ -1849,7 +1849,7 @@ mod tests {
 
         app.on_event(key(KeyCode::Char('c')));
         assert_eq!(
-            app.pending_copy.as_deref(),
+            app.pending_copy.as_deref().map(String::as_str),
             Some("Ann has a plan.\nBob agrees.")
         );
         app.on_event(key(KeyCode::Esc));
