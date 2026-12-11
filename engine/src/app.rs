@@ -5862,8 +5862,8 @@ impl App {
             .collect();
 
         // What is left over is gone from the list, and its drafts with it. An old room
-        // left out as replaced is not gone: it keeps its drafts. What was under way in
-        // either ends (see `end_work_in`).
+        // left out as replaced is not gone: it keeps its drafts. The gallery of either
+        // closes, and a recording for a room that is gone ends (see `end_work_in`).
         for room_id in old.keys() {
             let replaced = self.is_left_out(room_id);
             if !replaced {

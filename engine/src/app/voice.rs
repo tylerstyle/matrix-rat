@@ -656,16 +656,20 @@ impl App {
     /// Cancels a recording that belongs to `room_id`, wherever the user is now.
     /// True if one was cancelled.
     pub(super) fn cancel_recording_in(&mut self, room_id: &str) -> bool {
-        if self
-            .audio
-            .take
-            .as_ref()
-            .is_some_and(|take| take.scope.0 == room_id)
-        {
+        if self.recording_in(room_id) {
             self.cancel_recording()
         } else {
             false
         }
+    }
+
+    /// Whether a recording that belongs to `room_id` is under way (or being saved),
+    /// wherever the user is now.
+    pub(super) fn recording_in(&self, room_id: &str) -> bool {
+        self.audio
+            .take
+            .as_ref()
+            .is_some_and(|take| take.scope.0 == room_id)
     }
 
     /// Ends the recording and keeps nothing, at any moment of it. False if none ran.
@@ -1912,41 +1916,111 @@ mod tests {
         }
     }
 
-    /// A room that leaves the list as replaced (its new room joined) while a voice
-    /// message for it is still being recorded or saved: the recording is discarded, as
-    /// for a room that is gone.
-    #[test]
-    fn a_room_left_out_as_replaced_cancels_its_recording() {
+    /// The list the worker sends once demo room 1, joined, continues demo room 0.
+    fn replaced_list(app: &App) -> Vec<crate::matrix::RoomSummary> {
         use crate::replaced::Lineage;
 
-        let dir = Bin::new("replaced", &[]);
-        let mut app = offered();
-        let (old_id, new_id) = (app.rooms[0].id.clone(), app.rooms[1].id.clone());
-        app.perform(Action::RecordVoice);
-        let mut request = recording(&mut app);
-        // Another room opened: the recording is told to stop, and is being saved.
-        app.open_room(1);
-        assert_eq!(told(&mut request), Some(RecordControl::Stop));
         let old = Lineage {
             tombstoned: true,
-            successor: Some(new_id.clone()),
+            successor: Some(app.rooms[1].id.clone()),
             ..Lineage::default()
         };
         let new = Lineage {
-            predecessor: Some(old_id.clone()),
+            predecessor: Some(app.rooms[0].id.clone()),
             ..Lineage::default()
         };
-        let list = vec![as_listed(&app, 0, old), as_listed(&app, 1, new)];
+        vec![as_listed(app, 0, old), as_listed(app, 1, new)]
+    }
+
+    /// A voice message is never lost to a room's replacement: the old room stays listed
+    /// while one is recorded for it, while it waits there and while it is being sent;
+    /// once it is sent, the old room leaves the list.
+    #[test]
+    fn a_replaced_room_stays_listed_until_its_voice_message_is_sent() {
+        use crate::matrix::{MatrixEvent, MatrixHandle};
+
+        let dir = Bin::new("replaced-sent", &[]);
+        let mut app = offered();
+        let (handle, _commands) = MatrixHandle::for_test();
+        app.matrix = Some(handle);
+        let (old_id, new_id) = (app.rooms[0].id.clone(), app.rooms[1].id.clone());
+        let origin = app.attach_scope().unwrap();
+        let list = replaced_list(&app);
+        let at = |app: &App, id: &str| app.rooms.iter().position(|room| room.id == id);
+        app.perform(Action::RecordVoice);
+        let mut request = recording(&mut app);
+        // The new room opened while it records: told to stop, and nothing discarded.
+        app.open_room(1);
+        assert_eq!(told(&mut request), Some(RecordControl::Stop));
+        app.apply_rooms(list.clone());
+        app.on_tick();
+        assert!(at(&app, &old_id).is_some());
+        assert_eq!(told(&mut request), None);
+        assert!(app.recording_in(&old_id));
+        // Saved: it waits in the old room, which stays.
+        let path = done(&mut app, &dir, 3);
+        assert!(path.exists());
+        assert_eq!(app.attach.files(Some(&origin)).len(), 1);
+        app.apply_rooms(list.clone());
+        app.on_tick();
+        let old = at(&app, &old_id).expect("listed while it waits");
+        // Sent from there, the new room opened again: listed until the worker has it.
+        app.open_room(old);
+        app.set_focus(Pane::Composer);
+        app.on_event(key(KeyCode::Enter));
+        let send = app.attach.last_send();
+        assert!(app.attach.files(Some(&origin)).is_empty());
+        let new = at(&app, &new_id).unwrap();
+        app.open_room(new);
+        app.on_tick();
         app.apply_rooms(list);
-        assert!(app.rooms.iter().all(|room| room.id != old_id));
-        assert_eq!(told(&mut request), Some(RecordControl::Cancel));
-        assert_eq!(app.mic_button(), Mic::Idle);
-        assert_eq!(
-            toast(&app),
-            "That room was replaced: the recording was discarded"
-        );
-        let late = done(&mut app, &dir, 3);
-        assert!(!late.exists());
+        assert!(at(&app, &old_id).is_some());
+        app.on_matrix(MatrixEvent::FilesSent(send));
+        assert!(at(&app, &old_id).is_none());
+        assert!(app.is_left_out(&old_id));
+    }
+
+    /// A voice message for a replaced room that ends without being sent (the recording
+    /// given up, or the message saved and then removed) lets the old room leave the list
+    /// once another room is open.
+    #[test]
+    fn a_replaced_room_leaves_the_list_once_its_voice_message_is_discarded() {
+        let dir = Bin::new("replaced-discarded", &[]);
+        let at = |app: &App, id: &str| app.rooms.iter().position(|room| room.id == id);
+
+        // The recording given up while the new room is open.
+        let mut app = offered();
+        let old_id = app.rooms[0].id.clone();
+        let list = replaced_list(&app);
+        app.perform(Action::RecordVoice);
+        let mut request = recording(&mut app);
+        app.open_room(1);
+        app.apply_rooms(list.clone());
+        assert!(at(&app, &old_id).is_some());
+        assert_eq!(told(&mut request), Some(RecordControl::Stop));
+        assert!(app.cancel_recording());
+        app.on_tick();
+        assert!(at(&app, &old_id).is_none());
+
+        // Saved, then removed from the old room before another room is opened.
+        let mut app = offered();
+        let (old_id, new_id) = (app.rooms[0].id.clone(), app.rooms[1].id.clone());
+        let list = replaced_list(&app);
+        app.perform(Action::RecordVoice);
+        let _request = recording(&mut app);
+        app.open_room(1);
+        let path = done(&mut app, &dir, 3);
+        assert!(path.exists());
+        app.apply_rooms(list);
+        let old = at(&app, &old_id).expect("listed while it waits");
+        app.open_room(old);
+        app.remove_attachment(0);
+        assert!(app.attachments().is_empty());
+        let new = at(&app, &new_id).unwrap();
+        app.open_room(new);
+        app.on_tick();
+        assert!(at(&app, &old_id).is_none());
+        assert!(!path.exists());
     }
 
     /// A room left out as replaced that then goes from the worker's list altogether (it

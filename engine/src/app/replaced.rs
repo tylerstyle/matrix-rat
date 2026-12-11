@@ -25,7 +25,8 @@ pub(super) struct Replaced {
     last: Vec<RoomSummary>,
     /// The rooms left out of the list.
     hidden: HashSet<String>,
-    /// Rooms that would have been left out, kept because they were open (or asked for).
+    /// Rooms that would have been left out, kept because they were open (or asked for),
+    /// or because a voice message is aimed at them (see `App::voice_aimed_at`).
     kept: HashSet<String>,
     /// An old room asked for: listed again from `last`, for the one list that does it.
     shown: Option<String>,
@@ -57,7 +58,8 @@ fn joined(category: RoomCategory) -> bool {
 
 impl App {
     /// The room list without the rooms that continue in a room we are in. The open room
-    /// stays while it is open, and so does an old room just asked for.
+    /// stays while it is open, and so does an old room just asked for, and one with a
+    /// voice message being recorded for it or waiting there to be sent.
     pub(super) fn leave_out_replaced(&mut self, summaries: Vec<RoomSummary>) -> Vec<RoomSummary> {
         // A room left out that is not even in the worker's list any more is gone (left,
         // forgotten): its drafts go with it, as those of any room that goes.
@@ -96,6 +98,7 @@ impl App {
                 listed.push(summary);
             } else if open.as_ref() == Some(&summary.id)
                 || self.replaced.shown.as_ref() == Some(&summary.id)
+                || self.voice_aimed_at(&summary.id)
             {
                 self.replaced.kept.insert(summary.id.clone());
                 listed.push(summary);
@@ -108,17 +111,21 @@ impl App {
     }
 
     /// Room `room_id` left the list (`replaced`: left out as an old room, else gone):
-    /// a voice message being recorded for it is discarded, as it would go to a room no
-    /// longer shown (or into a closed one), and its gallery closes.
+    /// its gallery closes (a view: nothing is lost). A voice message being recorded for
+    /// a room that is gone is discarded, as there is nowhere for it to go; an old room
+    /// is not left out while one is aimed at it (see `voice_aimed_at`).
     pub(super) fn end_work_in(&mut self, room_id: &str, replaced: bool) {
-        if self.cancel_recording_in(room_id) {
-            self.show_toast(if replaced {
-                "That room was replaced: the recording was discarded"
-            } else {
-                "That room is gone: the recording was discarded"
-            });
+        if !replaced && self.cancel_recording_in(room_id) {
+            self.show_toast("That room is gone: the recording was discarded");
         }
         self.close_gallery_of(room_id);
+    }
+
+    /// A voice message is being recorded for room `room_id`, or one recorded for it
+    /// waits there to be sent or is being sent: an old room stays listed for it until
+    /// it is sent or discarded, so that none is ever lost.
+    fn voice_aimed_at(&self, room_id: &str) -> bool {
+        self.recording_in(room_id) || self.attach.voice_waits_in(room_id)
     }
 
     /// Room `room_id` as if it had been left out of the list as replaced without
@@ -135,14 +142,14 @@ impl App {
     }
 
     /// A replaced room kept in the list while it was open leaves it once another room
-    /// is open.
+    /// is open, and no voice message is aimed at it any more (sent, or discarded).
     pub(super) fn hide_left_replaced(&mut self) {
         let open = self.room().map(|room| room.id.as_str());
         if self
             .replaced
             .kept
             .iter()
-            .any(|id| Some(id.as_str()) != open)
+            .any(|id| Some(id.as_str()) != open && !self.voice_aimed_at(id))
         {
             let last = self.replaced.last.clone();
             self.apply_rooms(last);

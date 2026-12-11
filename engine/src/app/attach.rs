@@ -119,6 +119,19 @@ impl AttachState {
         self.sends
     }
 
+    /// Whether a voice message recorded here waits to be sent in a conversation of
+    /// room `room_id`, or is being sent from one (handed to the worker, not answered).
+    pub(super) fn voice_waits_in(&self, room_id: &str) -> bool {
+        let voice = |file: &Chosen| self.voice(file).is_some();
+        self.pending
+            .iter()
+            .any(|(scope, files)| scope.0 == room_id && files.iter().any(voice))
+            || self
+                .handed
+                .values()
+                .any(|handed| handed.scope.0 == room_id && handed.files.iter().any(voice))
+    }
+
     /// The files waiting in `scope`.
     pub fn files(&self, scope: Option<&Scope>) -> &[Chosen] {
         scope
