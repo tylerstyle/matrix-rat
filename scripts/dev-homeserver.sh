@@ -5,12 +5,13 @@
 # Usage:
 #   scripts/dev-homeserver.sh                # continuwuity (default; data in target/dev-homeserver)
 #   scripts/dev-homeserver.sh continuwuity   # continuwuity (data in target/dev-homeserver)
-#   scripts/dev-homeserver.sh tuwunel        # tuwunel from host nixpkgs (data in target/dev-homeserver-tuwunel)
-#   scripts/dev-homeserver.sh tuwunel-2.1    # tuwunel from host nixpkgs (alias; data in target/dev-homeserver-tuwunel-2.1)
+#   scripts/dev-homeserver.sh tuwunel        # tuwunel 2.1 from host nixpkgs (data in target/dev-homeserver-tuwunel-2.1)
+#   scripts/dev-homeserver.sh tuwunel-2.1    # alias for tuwunel (same 2.1 data folder)
 #
 # MATRIX_RAT_HOMESERVER selects the server when no argument is given. Each server keeps
-# its own RocksDB directory so one-way schema migrations never collide (2.1 migrates a
-# 2.0 database for good, so the two never share one); all can be deleted at any time.
+# its own RocksDB directory so one-way schema migrations never collide (Tuwunel 2.1 keeps
+# `target/dev-homeserver-tuwunel-2.1` so an older 2.0 `target/dev-homeserver-tuwunel`
+# folder is never migrated silently); all can be deleted at any time.
 # Registration needs the token "devtoken".
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -23,14 +24,9 @@ case "$server" in
     pkg="matrix-continuwuity"
     bin="conduwuit"
     ;;
-  tuwunel)
-    dir="$PWD/target/dev-homeserver-tuwunel"
-    pkg="matrix-tuwunel"
-    bin="tuwunel"
-    ;;
-  tuwunel-2.1)
-    # Host nixpkgs now ships Tuwunel 2.1 directly; keep the separate data directory
-    # and argument so existing scripts and 2.1 test databases keep working.
+  tuwunel|tuwunel-2.1)
+    # Host nixpkgs ships Tuwunel 2.1; keep the 2.1 data folder for both names so an
+    # older 2.0 `target/dev-homeserver-tuwunel` directory is never migrated one-way.
     dir="$PWD/target/dev-homeserver-tuwunel-2.1"
     pkg="matrix-tuwunel"
     bin="tuwunel"
@@ -75,5 +71,11 @@ burst_count = 0
 CONF
 fi
 
-cmd=$(printf '%q -c %q' "$bin" "$dir/config.toml")
-exec nix-shell -p "$pkg" --run "$cmd"
+export MATRIX_RAT_DEV_BIN="$bin"
+export MATRIX_RAT_DEV_PORT="$port"
+export MATRIX_RAT_DEV_DIR="$dir"
+exec nix-shell -p "$pkg" --run '
+  ver=$("$MATRIX_RAT_DEV_BIN" --version 2>/dev/null || printf "%s" "$MATRIX_RAT_DEV_BIN")
+  printf "dev-homeserver: %s on 127.0.0.1:%s (data: %s)\n" "$ver" "$MATRIX_RAT_DEV_PORT" "$MATRIX_RAT_DEV_DIR"
+  exec "$MATRIX_RAT_DEV_BIN" -c "$MATRIX_RAT_DEV_DIR/config.toml"
+'
