@@ -625,7 +625,7 @@ impl App {
                 reason = "lookup_popup_global only returns Action::Quit or Action::Suspend"
             )]
             match action {
-                Action::Quit => self.should_quit = true,
+                Action::Quit => self.quit_asked(),
                 Action::Suspend => {
                     self.stop_audio();
                     self.stop_recording();

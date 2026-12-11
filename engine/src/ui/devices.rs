@@ -56,19 +56,21 @@ struct Dialog<'a> {
     paste_text: bool,
 }
 
+/// Where the screen is short (a phone), the words give way: its fields, buttons and
+/// note always show, and the buttons take as many rows as they need.
 fn draw_dialog(frame: &mut Frame, app: &mut App, area: Rect, dialog: Dialog) {
     let inner_width = DIALOG_WIDTH
         .min(area.width.saturating_sub(2))
         .saturating_sub(4) as usize;
     let theme = app.theme.clone();
-    let mut lines: Vec<Line> = Vec::new();
+    let mut body: Vec<(String, Role)> = Vec::new();
     for (text, role) in &dialog.body {
         if text.is_empty() {
-            lines.push(Line::default());
+            body.push((String::new(), *role));
             continue;
         }
         for part in wrap(text, inner_width.max(1)) {
-            lines.push(Line::from(Span::styled(part, theme.style(*role))));
+            body.push((part, *role));
         }
     }
     // A note often quotes what the server said.
@@ -81,26 +83,38 @@ fn draw_dialog(frame: &mut Frame, app: &mut App, area: Rect, dialog: Dialog) {
                 .map(|part| Line::from(Span::styled(part, theme.style(*role))))
         })
         .collect();
-    let fields = dialog.fields.len() as u16;
-    let paste_rows = u16::from(dialog.paste_text);
-    let height = 3
-        + lines.len() as u16
-        + if fields > 0 { fields + 1 } else { 0 }
-        + if dialog.buttons.is_empty() { 0 } else { 2 }
-        + if note.is_empty() {
-            0
+    let labels: Vec<&str> = dialog.buttons.iter().map(|(text, ..)| *text).collect();
+    let placed = button_rows(&labels, inner_width);
+    let button_count = placed.last().map_or(0, |(row, _)| *row as usize + 1);
+    let fields = dialog.fields.len();
+    let paste_rows = usize::from(dialog.paste_text);
+    // The rows that always show, below the words: the fields, the buttons and the note,
+    // each after a gap, and the paste button on the last row.
+    let fixed = if fields > 0 { fields + 1 } else { 0 }
+        + if button_count > 0 {
+            button_count + 1
         } else {
-            note.len() as u16 + 1
+            0
         }
+        + if note.is_empty() { 0 } else { note.len() + 1 }
         + paste_rows;
+    // Borders, the blank first row, the words.
+    let height = (3 + body.len() + fixed) as u16;
     // Never so flat that it would not be drawn at all (a lone "Asking the server…").
     let Some(rect) = centered(area, DIALOG_WIDTH, height.max(6)) else {
         return;
     };
     let inner = popup(frame, app, area, rect, dialog.title, dialog.footer);
-    let mut y = 1u16;
-    for line in lines {
-        frame.render_widget(line, row(inner, y));
+    let inner_height = inner.height as usize;
+    // The blank first row only while everything fits; then the words that fit.
+    let top = usize::from(inner_height > fixed + body.len());
+    let body = fit_lines(body, inner_height.saturating_sub(fixed + top), inner_width);
+    let mut y = top as u16;
+    for (text, role) in body {
+        frame.render_widget(
+            Line::from(Span::styled(text, theme.style(role))),
+            row(inner, y),
+        );
         y += 1;
     }
     let mut cursor = None;
@@ -127,13 +141,13 @@ fn draw_dialog(frame: &mut Frame, app: &mut App, area: Rect, dialog: Dialog) {
             y += 1;
         }
     }
-    if !dialog.buttons.is_empty() {
+    if button_count > 0 {
         y += 1;
-        let at = row(inner, y);
-        let mut x = at.x;
-        for (text, click, focused) in dialog.buttons {
-            let w = (width(text) as u16).min(at.right().saturating_sub(x));
-            let rect = Rect::new(x, at.y, w, at.height);
+        for ((text, click, focused), (button_row, x)) in dialog.buttons.into_iter().zip(placed) {
+            let line = row(inner, y + button_row);
+            let start = line.x + x;
+            let w = (width(text) as u16).min(line.right().saturating_sub(start));
+            let rect = Rect::new(start, line.y, w, line.height);
             if dialog.disabled.contains(&click) {
                 frame.render_widget(
                     Line::from(Span::styled(text.to_owned(), theme.style(Role::Muted))),
@@ -143,12 +157,11 @@ fn draw_dialog(frame: &mut Frame, app: &mut App, area: Rect, dialog: Dialog) {
                 button(frame, &theme, rect, text, focused);
             }
             app.hits.add(rect, HitId::Do(Action::Devices(click)));
-            x += w + 2;
         }
-        y += 1;
+        y += button_count as u16;
     }
     y += 1;
-    let note_limit = inner.height.saturating_sub(paste_rows);
+    let note_limit = inner.height.saturating_sub(paste_rows as u16);
     for line in note {
         if y >= note_limit {
             break;
@@ -162,6 +175,22 @@ fn draw_dialog(frame: &mut Frame, app: &mut App, area: Rect, dialog: Dialog) {
     if let Some(cursor) = cursor {
         frame.set_cursor_position(cursor);
     }
+}
+
+/// The lines of words that fit in `room` rows of `width` columns: first the blank lines
+/// between paragraphs go, then the end, and the last line shown ends with "…".
+fn fit_lines(mut lines: Vec<(String, Role)>, room: usize, width: usize) -> Vec<(String, Role)> {
+    if lines.len() <= room {
+        return lines;
+    }
+    lines.retain(|(text, _)| !text.is_empty());
+    if lines.len() > room {
+        lines.truncate(room);
+        if let Some((last, _)) = lines.last_mut() {
+            *last = truncate(&format!("{}…", last.trim_end()), width.max(1));
+        }
+    }
+    lines
 }
 
 pub fn draw_sessions(frame: &mut Frame, app: &mut App, area: Rect, state: &mut SessionsPopup) {

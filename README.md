@@ -473,7 +473,10 @@ The palette (`Ctrl-P`) offers the same while a room warns.
   on a verified device that has all of your keys; the old key stops working. The key is
   shown once, in groups of four: **Copy** (`c`), **Save as .txt** (`s`: a file only you
   can read, in the download folder unless you name another place, never over an
-  existing file) and **I've saved it**, the only way to close it. Both are in the
+  existing file) and **I've saved it**, the only way to close it; until then neither
+  quitting nor the browser's Reload throws it away. While the key is being made, the
+  first Quit (or Reload) waits and says so, and a second one within a few seconds
+  leaves anyway, without the key. Both are in the
   command palette too ("Set up key backup and recovery…", "Reset recovery key…"), greyed
   with the reason where they cannot be done. `e` exports all message keys of this device to a file protected
   by a passphrase, `i` imports such a file (from matrix-rat or Element); drop the file

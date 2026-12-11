@@ -2237,4 +2237,91 @@ mod tests {
         assert!(!screen.contains("Download original"), "{screen}");
         assert!(narrow.hits.rect_of(HitId::Do(Action::Save)).is_some());
     }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn sliced_picture_clipped_at_both_top_and_bottom_draws_kitty_and_halfblocks() {
+        let info = remote_image("mxc://example.org/tall-sliced", Some((160, 200)));
+        let theme = Theme::builtin(DEFAULT_THEME).unwrap();
+        let full_size = (16, 10);
+        // Viewport shows only rows 2..6 of the 10-row picture (clipped at both top and bottom).
+        let area = Rect::new(2, 1, 16, 4);
+
+        // 1. Kitty: carries virtual placement with explicit cell dimensions (c=16, r=10),
+        //    no POSIX shared-memory transmission (t=s), and stays strictly inside `area`.
+        let mut kitty_store = ImageStore::new(kitty());
+        kitty_store.begin_frame();
+        kitty_store.request(&info);
+        kitty_store.on_loaded(&info.key, false, Ok(decoded(160, 200)));
+        let mut terminal = Terminal::new(TestBackend::new(30, 10)).unwrap();
+        terminal
+            .draw(|frame| {
+                draw_inline(
+                    frame,
+                    &mut kitty_store,
+                    &theme,
+                    Inline {
+                        info: &info,
+                        area,
+                        skip: 2,
+                        size: full_size,
+                        play_mark: false,
+                        covered: false,
+                    },
+                );
+            })
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let anchor = buffer.cell((area.x, area.y)).unwrap().symbol();
+        assert!(
+            anchor.starts_with('\x1b'),
+            "expected kitty transmit at anchor: {anchor:?}"
+        );
+        assert!(
+            anchor.contains("c=16") && anchor.contains("r=10"),
+            "expected c=16,r=10 in {anchor:?}"
+        );
+        assert!(
+            !anchor.contains("t=s"),
+            "unexpected kitty shm medium in {anchor:?}"
+        );
+        // Cells outside the clipped area remain untouched blanks.
+        assert_eq!(buffer.cell((area.x, area.y - 1)).unwrap().symbol(), " ");
+        assert_eq!(buffer.cell((area.x, area.bottom())).unwrap().symbol(), " ");
+
+        // 2. Halfblocks: fills every cell inside `area` without overflowing above or below.
+        let mut hb_store = ImageStore::new(crate::images::Graphics::halfblocks());
+        hb_store.begin_frame();
+        hb_store.request(&info);
+        hb_store.on_loaded(&info.key, false, Ok(decoded(160, 200)));
+        let mut hb_term = Terminal::new(TestBackend::new(30, 10)).unwrap();
+        hb_term
+            .draw(|frame| {
+                draw_inline(
+                    frame,
+                    &mut hb_store,
+                    &theme,
+                    Inline {
+                        info: &info,
+                        area,
+                        skip: 2,
+                        size: full_size,
+                        play_mark: false,
+                        covered: false,
+                    },
+                );
+            })
+            .unwrap();
+        let hb_buf = hb_term.backend().buffer();
+        let filled = (area.top()..area.bottom())
+            .flat_map(|y| (area.left()..area.right()).map(move |x| (x, y)))
+            .filter(|&(x, y)| {
+                let c = hb_buf.cell((x, y)).unwrap();
+                c.symbol() != " " || c.bg != Color::Reset
+            })
+            .count();
+        assert_eq!(filled, usize::from(area.width) * usize::from(area.height));
+        assert_eq!(hb_buf.cell((area.x, area.y - 1)).unwrap().symbol(), " ");
+        assert_eq!(hb_buf.cell((area.x, area.bottom())).unwrap().symbol(), " ");
+    }
 }

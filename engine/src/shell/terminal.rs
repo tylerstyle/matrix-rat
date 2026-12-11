@@ -431,6 +431,7 @@ fn carry_out(requests: Vec<OsRequest>, notice_icons: &icon_cache::IconCache) {
             OsRequest::RequestNotificationPermission
             | OsRequest::PickFiles { .. }
             | OsRequest::Download { .. }
+            | OsRequest::DownloadSecret { .. }
             | OsRequest::ReadClipboard { .. }
             | OsRequest::EstimateStorage { .. } => {}
             // The browser's: the terminal's app never asks for them.
@@ -710,9 +711,8 @@ pub async fn run(paths: &Paths, config: &Config, demo: bool, target: Option<Stri
                 clear(&mut terminal)?;
                 app.mark_dirty();
             }
+            // A recovery key goes this way too: wiped once it is written.
             if let Some(text) = app.take_pending_copy() {
-                // A recovery key goes this way too: wiped once it is written.
-                let text = zeroize::Zeroizing::new(text);
                 copy_to_clipboard(&text)?;
             }
             let ready = app.take_notices_with_icons();

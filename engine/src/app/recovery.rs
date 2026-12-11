@@ -9,13 +9,22 @@ use crate::lineedit::{EditKeys, LineEdit};
 use crate::matrix::{DevicesCmd, MatrixCmd, RecoveryOutcome, RecoveryStatus};
 use crate::modal::Modal;
 use crate::recovery::{
-    KEY_BUTTONS, Refusal, SaveForm, SetUpForm, SetUpStep, ShownKey, key_file_name, key_file_text,
-    reset_refusal, set_up_refusal,
+    KEY_BUTTONS, LEAVE_AGAIN, Leave, Refusal, SaveForm, SetUpForm, SetUpStep, ShownKey,
+    key_file_name, key_file_text, reset_refusal, set_up_refusal,
 };
 
 /// What the user is told on trying to leave the recovery key before saying it is saved.
 pub(super) const SAVE_FIRST: &str =
     "Save your recovery key first, then choose “I've saved it”: it is not shown again.";
+
+/// Under the key, once Copy was chosen.
+const KEY_COPIED: &str = "Copied. Paste it where you keep it safe, then copy something else: \
+                          clipboard managers keep what was copied.";
+
+/// Under the key, when the copy did not reach the clipboard after all (the browser's
+/// copy fails later, on plain http or when refused).
+const KEY_NOT_COPIED: &str = "The key could not be copied. Save it as a .txt file, or write \
+                              it down.";
 
 fn today() -> String {
     crate::time::Zone::Local
@@ -45,6 +54,52 @@ impl App {
     /// take its place.
     pub(super) fn recovery_key_shown(&self) -> bool {
         matches!(&self.modal, Some(Modal::Keys(popup)) if popup.shows_key())
+    }
+
+    /// Whether leaving now (quitting, or loading the browser's page again) waits, and
+    /// why, in a toast. A recovery key on screen, or waiting to be, holds it until it is
+    /// saved. One being made holds it once: a second try within [`LEAVE_AGAIN`] goes
+    /// ahead, so that a request that hangs never keeps the user in.
+    pub(super) fn recovery_holds_leaving(&mut self, how: Leave) -> bool {
+        if self.recovery_key_shown() || self.devices.pending_key.is_some() {
+            self.show_toast(SAVE_FIRST);
+            return true;
+        }
+        if self.devices.recovery_request.is_none() || self.devices.leaving_anyway {
+            return false;
+        }
+        let now = crate::time::Instant::now();
+        let again = self.devices.leave_asked.is_some_and(|(asked, at)| {
+            asked == how && now.saturating_duration_since(at) < LEAVE_AGAIN
+        });
+        if again {
+            self.devices.leave_asked = None;
+            self.devices.leaving_anyway = true;
+            return false;
+        }
+        self.devices.leave_asked = Some((how, now));
+        let (what, it) = if self.devices.recovery_reset {
+            ("A new recovery key is being made", "it")
+        } else {
+            ("Recovery is being set up", "its key")
+        };
+        let again = match how {
+            Leave::Quit => "Quit",
+            Leave::Reload => "Reload",
+        };
+        self.show_toast(format!(
+            "{what}. {again} again to leave anyway: {it} would not be shown."
+        ));
+        true
+    }
+
+    /// Whether leaving the page now would lose a recovery key: one is shown, waits to
+    /// be, or is being made and the user has not chosen to leave anyway. For the
+    /// browser's question when the page is closed.
+    pub fn recovery_at_stake(&self) -> bool {
+        self.recovery_key_shown()
+            || self.devices.pending_key.is_some()
+            || (self.devices.recovery_request.is_some() && !self.devices.leaving_anyway)
     }
 
     /// The recovery key that is shown, or waits to be, taken off the screen.
@@ -115,12 +170,8 @@ impl App {
             },
             KeysStage::Key(shown) => match click {
                 Click::CopyKey if shown.save.is_none() => {
-                    self.pending_copy = Some(shown.key().as_str().to_owned());
-                    shown.note = Some(
-                        "Copied. Paste it where you keep it safe, then copy something else: \
-                         clipboard managers keep what was copied."
-                            .to_owned(),
-                    );
+                    self.pending_copy = Some(shown.key().as_str().to_owned().into());
+                    shown.note = Some(KEY_COPIED.to_owned());
                 }
                 Click::SaveKey if shown.save.is_none() => self.recovery_save_start(),
                 Click::KeySaved if shown.save.is_none() => self.recovery_key_saved(),
@@ -234,11 +285,8 @@ impl App {
             shown.note = Some(format!(
                 "Downloaded as {name}. Keep the file somewhere safe and private."
             ));
-            self.os_requests.push(OsRequest::Download {
-                name,
-                mime: "text/plain".to_owned(),
-                bytes: text.as_bytes().to_vec(),
-            });
+            self.os_requests
+                .push(OsRequest::DownloadSecret { name, text });
             return;
         }
         let path = self.download_dir().join(key_file_name(&date));
@@ -423,11 +471,27 @@ impl App {
         }
     }
 
-    pub(super) fn on_recovery(&mut self, request: u64, outcome: RecoveryOutcome) {
-        let reset = self.devices.recovery_reset;
-        if self.devices.recovery_request == Some(request) {
-            self.devices.recovery_request = None;
+    /// The copy of the key did not reach the clipboard: the page under the key no longer
+    /// says it did.
+    pub(super) fn recovery_copy_failed(&mut self) {
+        if let Some(Modal::Keys(popup)) = &mut self.modal
+            && let KeysStage::Key(shown) = &mut popup.stage
+            && shown.note.as_deref() == Some(KEY_COPIED)
+        {
+            shown.note = Some(KEY_NOT_COPIED.to_owned());
         }
+    }
+
+    pub(super) fn on_recovery(&mut self, request: u64, outcome: RecoveryOutcome) {
+        // Not the one under way (of a session that ended, say).
+        if self.devices.recovery_request != Some(request) {
+            return;
+        }
+        self.devices.recovery_request = None;
+        // Nothing is under way any more that leaving would lose.
+        self.devices.leave_asked = None;
+        self.devices.leaving_anyway = false;
+        let reset = self.devices.recovery_reset;
         // (The words for a step that is no longer on screen say where to go on.)
         let (step, gone) = match outcome {
             RecoveryOutcome::Done { key, old_key_left } => {
@@ -438,6 +502,11 @@ impl App {
                     Some(Modal::Keys(popup)) => {
                         popup.stage = KeysStage::Key(shown);
                         popup.focus = None;
+                    }
+                    // Nothing open: shown at once.
+                    None if !self.help_open => {
+                        self.devices.pending_key = Some(shown);
+                        self.show_pending_key();
                     }
                     // The tick shows it once nothing else is open.
                     _ => {
@@ -535,6 +604,20 @@ impl App {
         }
     }
 
+    /// The key that waits to be shown, on the key backup popup.
+    fn show_pending_key(&mut self) {
+        let Some(shown) = self.devices.pending_key.take() else {
+            return;
+        };
+        self.open_keys();
+        match &mut self.modal {
+            Some(Modal::Keys(popup)) => popup.stage = KeysStage::Key(shown),
+            // Not opened after all: kept for the next tick.
+            _ => self.devices.pending_key = Some(shown),
+        }
+        self.dirty = true;
+    }
+
     /// Called a few times a second: shows a recovery key that came while another popup
     /// was open, and the hint to set up recovery, once nothing else is open and the
     /// user is not typing.
@@ -547,14 +630,8 @@ impl App {
         {
             return;
         }
-        if let Some(shown) = self.devices.pending_key.take() {
-            self.open_keys();
-            match &mut self.modal {
-                Some(Modal::Keys(popup)) => popup.stage = KeysStage::Key(shown),
-                // Not opened after all: kept for the next tick.
-                _ => self.devices.pending_key = Some(shown),
-            }
-            self.dirty = true;
+        if self.devices.pending_key.is_some() {
+            self.show_pending_key();
             return;
         }
         let security = self.verify.security;
