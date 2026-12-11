@@ -1,0 +1,25 @@
+# AGENTS.md — `web/` (`matrix-rat-web`)
+
+Browser shell around `matrix-rat-engine`, compiled to `wasm32-unknown-unknown` with `trunk` and served as static files (`web/shell.nix`).
+
+## Build & Checks
+- **Wasm clippy** (part of `scripts/check.sh`):
+  `cargo clippy --target wasm32-unknown-unknown -p matrix-rat-engine -p matrix-rat-web --lib -- -D warnings`
+- **Pure native tests** (`rlib` crate type; DOM code is gated behind `cfg(target_family = "wasm")`):
+  `cargo test -p matrix-rat-web`
+- **Build tool & pin checks** (part of `scripts/check.sh`):
+  `python3 -I -B web/tools/test_tools.py` and `python3 -I -B web/tools/check_versions.py`
+- **Release bundle**: inside `web/shell.nix`:
+  `cd web && trunk build --release --cargo-profile web --locked`
+- **Headless Chromium suite**: `web/check/smoke.sh` (`SMOKE_ONLY=<part>` for one part; syntax-check edits with `node --check web/check/smoke.mjs`).
+
+## Hard Browser Rules
+- **Exact tool & crate pins**: `wasm-bindgen` in `Cargo.lock`, `web/Cargo.toml` (`=0.2.130`), `web/Trunk.toml`, `web/shell.nix`, and `.forgejo/workflows/release.yml` must match exactly (checked by `check_versions.py`), as must `wasm_opt`.
+- **Strict Content Security Policy & origin hygiene**: No `'unsafe-inline'` scripts or `style` attributes, no framing, and nothing loaded from third-party origins. `web/tools/post_build.py` extracts Trunk's module loader and updates `sw.js` and `manifest.webmanifest`. Never proxy a real user account through `Trunk.toml`'s dev proxy.
+- **Vendored `ratzilla`**: `web/vendor/ratzilla/` is locally patched (DOM grid with CSSOM diffing, `webgl2`/`canvas` disabled by default; see `PATCHES.md`). Check its unit/doc tests if touching it.
+- **Phone / iOS WebKit memory caps**: Whole files live in page memory during encrypt/decrypt. Respect the browser caps (64 MB send on touch screens / 100 MB on desktop; 100 MB download/video on touch screens / 250 MB on desktop) and keep uploads > 1 MiB out of the SDK's encrypted IndexedDB media store (`LeanMediaStore`; zero unencrypted media at rest).
+- **Audio, video & Safari quirks**:
+  - Release media elements, object URLs, canvases, and listeners on every exit path.
+  - Lock-screen / Media Session metadata never exposes sender names, rooms, or file names (only generic `"Voice message"` / `"Audio"` / `"Video"` by `"matrix-rat"`).
+  - Voice `getUserMedia` passes call-processing flags as plain `false` booleans (never `{ exact: false }`), encoding Opus at 64 kbit/s.
+- **Trunk watch-ignore**: Every entry in `web/Trunk.toml` `[watch].ignore` must exist in a fresh checkout (`trunk 0.21` refuses to start otherwise).

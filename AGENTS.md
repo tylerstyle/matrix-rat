@@ -1,14 +1,20 @@
 # AGENTS.md — `matrix-rat`
 
-`matrix-rat` is a mouse-friendly, keyboard-first, themeable Matrix terminal client (Ratatui + `matrix-sdk`, Rust 2024 edition, MSRV 1.99, Apache-2.0). It also provides an agent daemon (`matrix-rat serve`) and per-room MCP server (`matrix-rat mcp`).
+`matrix-rat` is a mouse-friendly, keyboard-first, themeable Matrix terminal client (Ratatui + `matrix-sdk`, Rust 2024 edition, MSRV 1.99, Apache-2.0). It also provides an agent daemon (`matrix-rat serve`), a per-room MCP server (`matrix-rat mcp`), and a browser app (`web/`).
 
 ## Structure
-- `Cargo.toml`, `src/main.rs` — the Cargo workspace and the package `matrix-rat`: the terminal app's command line
-- `engine/` — the package `matrix-rat-engine` (library `matrix_rat_engine`): Rust TUI, Matrix client, audio/media, and `engine/src/agent/` (`serve`, `mcp`, `send`/`read`/`listen`)
-- `web/` — the package `matrix-rat-web`: the browser's page around the engine (ratzilla's DOM grid, `index.html`, `Trunk.toml`; build with `web/shell.nix`: `trunk build --release --cargo-profile web`). Not a default member: `cargo build` at the root builds only the terminal app and the engine
-- `docs/` — Design docs (`PLAN.md`, `REVIEW-LOG.md`, `reviews/`, `screenshots/`)
-- `scripts/check.sh` — Milestone gate (`fmt`, `deny`, `clippy`, `test`, `build`)
+- `Cargo.toml`, `src/main.rs` — Cargo workspace and the `matrix-rat` terminal CLI
+- `engine/` — `matrix-rat-engine`: TUI, Matrix worker, audio/media, and `engine/src/agent/` (`serve`, `mcp`, `send`/`read`/`listen`)
+- `web/` — `matrix-rat-web`: browser shell around the engine (see `web/AGENTS.md` for browser rules; not a default workspace member)
+- `docs/` — Design docs (`PLAN.md` §3–4 for architecture & workflow, `REVIEW-LOG.md`, `reviews/`, `screenshots/`)
+- `scripts/check.sh` — Milestone gate (`fmt`, `deny`, `clippy` native + wasm32, `test`, tool tests, `build`)
 - `default.nix`, `shell.nix` — Nix package & matching Rust toolchain dev shell
+
+## Architecture & Invariants (see `docs/PLAN.md` §3–4)
+- **Strict UI / worker split**: UI thread (`engine/src/app*.rs`, `ui/*.rs`) owns all state and never calls `matrix-sdk`; the tokio worker (`engine/src/matrix/*.rs`) owns the SDK. Talk only via `MatrixCmd` / `MatrixEvent` with request IDs or generations dropping stale replies. Keep worker command handlers small (spawn or box heavy work).
+- **One way in**: Keys, mouse clicks (`HitMap` in `ui/hit.rs`), menus, palette entries, and slash commands resolve to the same `Action` (`action.rs`, `keymap.rs`). Omit or grey actions the user lacks rights for, with the reason.
+- **Hostile network input**: Bound all counts and lengths, sanitise untrusted text for the terminal (`text.rs`), validate addresses, and keep time/size budgets on remote media and work.
+- **Popups work at 80×24**: Popups scroll and keep their hint line.
 
 ## Build & Verification
 Run inside `nix-shell` so `rustc`, `clippy`, and `rustfmt` match:
@@ -18,23 +24,25 @@ nix-shell --run scripts/check.sh
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-cargo clippy --target wasm32-unknown-unknown -p matrix-rat-engine -p matrix-rat-web --lib -- -D warnings  # the engine and its shell for the browser (docs/WEB-PHASE-2.md)
-cargo deny --all-features --workspace check  # every crate as a root, the browser's too (as CI)
-# Server-backed ignored tests — run against BOTH Continuwuity and Tuwunel before each release:
+cargo clippy --target wasm32-unknown-unknown -p matrix-rat-engine -p matrix-rat-web --lib -- -D warnings
+cargo deny --all-features --workspace check
+# Server-backed ignored tests — run against Continuwuity, Tuwunel 2.0, and Tuwunel 2.1 before each release:
 #   scripts/dev-homeserver.sh              # Continuwuity (default; data in target/dev-homeserver)
-#   scripts/dev-homeserver.sh tuwunel      # Tuwunel (data in target/dev-homeserver-tuwunel)
-#   scripts/dev-homeserver.sh tuwunel-2.1  # Tuwunel 2.1 from nixos-26.11 (data in target/dev-homeserver-tuwunel-2.1)
+#   scripts/dev-homeserver.sh tuwunel      # Tuwunel 2.0 (data in target/dev-homeserver-tuwunel)
+#   scripts/dev-homeserver.sh tuwunel-2.1  # Tuwunel 2.1 (data in target/dev-homeserver-tuwunel-2.1)
 # Clean stale test devices/rooms between runs with `scripts/dev-homeserver-clean.sh`, then run:
 MATRIX_RAT_TEST_USER=alice MATRIX_RAT_TEST_PASSWORD=alicepass \
   cargo test matrix:: -- --ignored --test-threads=1 --skip measure_
 ```
 
 ## Key Rules & Safety
-- **Exact `matrix-sdk` pin**: `matrix-sdk` and `matrix-sdk-base` are pinned (`=0.20.0`, with `matrix-sdk-ui`) because minor releases break APIs; do not loosen carelessly.
-- **No blocking calls in async code**: Respect `clippy.toml` bans on blocking calls without justification.
-- **No concurrent profile sharing**: Interactive `matrix-rat` and `matrix-rat serve` cannot share the same `--profile` simultaneously; stop `serve` before opening that profile interactively.
-- **Privacy & security**: Never log message content, secrets, IDs, paths, or raw error text in logs/`Debug` output. Never use `--allow-unverified` in agent MCP configs and never bind agents to direct chats.
-- **Tags**: Never move a published tag; ship fixes as a new point release.
+- **Exact `matrix-sdk` pins**: `matrix-sdk`, `matrix-sdk-ui`, `matrix-sdk-base`, and `matrix-sdk-indexeddb` are pinned (`=0.20.0`) because minor releases break APIs; do not loosen carelessly.
+- **No blocking calls in async/UI code**: Respect `clippy.toml` bans (including `Room::display_name`); justify rare exceptions with `#[expect(..., reason = "...")]`.
+- **No concurrent profile sharing**: Interactive `matrix-rat` and `matrix-rat serve` cannot share `--profile` simultaneously; stop `serve` before opening that profile interactively.
+- **Privacy & security**: Never log message content, typed text, secrets, IDs, paths, addresses, keywords, or raw SDK/server error text in logs or `Debug` output (use `logsafe.rs`, hand-written `Debug`, and extend the privacy tests). Never use `--allow-unverified` in agent MCP configs and never bind agents to direct chats.
+- **Fix findings before release**: Every verified review finding (including lows) and unexplained test failure gets fixed before merge or release. Every bug fix gets a test that fails without it.
+- **Upstream `matrix-rust-sdk` policy**: Do not submit AI-written code, text, or reviews to `matrix-rust-sdk`. Work around SDK bugs locally, and check upstream issues, PRs, and `main` before drafting any issue.
+- **Forgejo is home; immutable tags**: `git.tergelius.de` is the canonical repository and release CI; GitHub is a mirror (issues and releases). Never push directly to the GitHub remote, and never move or delete a published tag (ship fixes as a new point release).
 
 ## Compact Instructions
 When compacting, always preserve: current release/milestone state, `scripts/check.sh` results, active worktrees/branches, open review items, and pending decisions.
