@@ -1885,6 +1885,91 @@ mod tests {
         assert!(!late.exists());
     }
 
+    /// Demo room `index` as the worker lists it, with `lineage`.
+    fn as_listed(
+        app: &App,
+        index: usize,
+        lineage: crate::replaced::Lineage,
+    ) -> crate::matrix::RoomSummary {
+        crate::matrix::RoomSummary {
+            id: app.rooms[index].id.clone(),
+            name: app.rooms[index].name.clone(),
+            category: crate::matrix::RoomCategory::Room,
+            notifications: 0,
+            preview: None,
+            server_notifications: 0,
+            mention: false,
+            mentions: 0,
+            unread: false,
+            marked_unread: false,
+            avatar: None,
+            alias: None,
+            direct: false,
+            muted: false,
+            encrypted: false,
+            call_participants: 0,
+            lineage,
+        }
+    }
+
+    /// A room that leaves the list as replaced (its new room joined) while a voice
+    /// message for it is still being recorded or saved: the recording is discarded, as
+    /// for a room that is gone.
+    #[test]
+    fn a_room_left_out_as_replaced_cancels_its_recording() {
+        use crate::replaced::Lineage;
+
+        let dir = Bin::new("replaced", &[]);
+        let mut app = offered();
+        let (old_id, new_id) = (app.rooms[0].id.clone(), app.rooms[1].id.clone());
+        app.perform(Action::RecordVoice);
+        let mut request = recording(&mut app);
+        // Another room opened: the recording is told to stop, and is being saved.
+        app.open_room(1);
+        assert_eq!(told(&mut request), Some(RecordControl::Stop));
+        let old = Lineage {
+            tombstoned: true,
+            successor: Some(new_id.clone()),
+            ..Lineage::default()
+        };
+        let new = Lineage {
+            predecessor: Some(old_id.clone()),
+            ..Lineage::default()
+        };
+        let list = vec![as_listed(&app, 0, old), as_listed(&app, 1, new)];
+        app.apply_rooms(list);
+        assert!(app.rooms.iter().all(|room| room.id != old_id));
+        assert_eq!(told(&mut request), Some(RecordControl::Cancel));
+        assert_eq!(app.mic_button(), Mic::Idle);
+        assert_eq!(
+            toast(&app),
+            "That room was replaced: the recording was discarded"
+        );
+        let late = done(&mut app, &dir, 3);
+        assert!(!late.exists());
+    }
+
+    /// A room left out as replaced that then goes from the worker's list altogether (it
+    /// was left elsewhere) ends a recording still aimed at it.
+    #[test]
+    fn a_left_out_room_that_goes_cancels_a_recording_still_aimed_at_it() {
+        let dir = Bin::new("replaced-gone", &[]);
+        let mut app = offered();
+        let gone_id = app.rooms[0].id.clone();
+        app.perform(Action::RecordVoice);
+        let mut request = recording(&mut app);
+        app.left_out_for_test(&gone_id);
+        let list = vec![as_listed(&app, 0, Default::default())];
+        app.apply_rooms(list);
+        assert_eq!(told(&mut request), Some(RecordControl::Cancel));
+        assert_eq!(
+            toast(&app),
+            "That room is gone: the recording was discarded"
+        );
+        let late = done(&mut app, &dir, 3);
+        assert!(!late.exists());
+    }
+
     #[test]
     fn clicking_elsewhere_clears_a_stale_mouse_hold_on_the_microphone() {
         let mut app = offered();

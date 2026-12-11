@@ -1795,6 +1795,53 @@ mod tests {
         assert!(app.modal.is_none() && !app.images.viewer_open());
     }
 
+    /// A room that leaves the list as replaced (another room opened under its gallery,
+    /// and the room it continues in is joined) takes its gallery with it; so does one
+    /// left out before, once it is gone from the list altogether.
+    #[test]
+    fn a_room_that_leaves_the_list_as_replaced_takes_its_gallery_with_it() {
+        const BETA: &str = "!b:example.org";
+        let replaced = || {
+            let MatrixEvent::Rooms(mut list) = only(BETA) else {
+                unreachable!()
+            };
+            list[0].lineage.predecessor = Some(ROOM.to_owned());
+            let MatrixEvent::Rooms(old) = only(ROOM) else {
+                unreachable!()
+            };
+            let mut old = old.into_iter().next().expect("one room");
+            old.lineage.tombstoned = true;
+            old.lineage.successor = Some(BETA.to_owned());
+            list.insert(0, old);
+            MatrixEvent::Rooms(list)
+        };
+        let (mut app, mut commands) = app_with(held());
+        app.perform(Action::OpenGallery);
+        asked(&mut commands);
+        // Open: it stays listed while it is, and its gallery stays.
+        app.on_matrix(replaced());
+        assert_eq!(app.room().map(|room| room.id.as_str()), Some(ROOM));
+        assert!(matches!(app.modal, Some(Modal::Gallery(_))));
+        // The new room opened under the gallery (as a join asked for before would).
+        app.manage.record_pending_open(BETA.to_owned());
+        app.on_matrix(replaced());
+        assert_eq!(app.room().map(|room| room.id.as_str()), Some(BETA));
+        assert!(app.rooms.iter().all(|room| room.id != ROOM));
+        assert!(app.modal.is_none());
+        assert_eq!(asked(&mut commands), (vec![], 1), "its walk ends");
+
+        // Left out with its gallery still there, then gone.
+        let (mut app, mut commands) = app_with(held());
+        app.rooms
+            .push(Room::new(BETA, "Beta Notes", RoomKind::Room));
+        app.perform(Action::OpenGallery);
+        asked(&mut commands);
+        app.left_out_for_test(ROOM);
+        app.on_matrix(only(BETA));
+        assert!(app.modal.is_none());
+        assert_eq!(asked(&mut commands), (vec![], 1), "its walk ends");
+    }
+
     /// The gallery going some other way than through the video (a picture of the
     /// timeline opened over it, say) takes its video with it at the next tick.
     #[test]

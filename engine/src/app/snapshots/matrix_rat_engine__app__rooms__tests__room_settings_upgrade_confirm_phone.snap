@@ -1,0 +1,28 @@
+---
+source: engine/src/app/rooms.rs
+expression: first
+---
+" ☰ Rooms                                " Hidden by multi-width symbols: [(2, " ")]
+"╭╭ Room info ──────────────────────────╮╮"
+"│╭ Upgrade room ───────────────────────╮│"
+"││ This makes a new room and closes    ││"
+"││ this one for good.                  ││"
+"││                                     ││"
+"││ The new room gets the server's      ││"
+"││ current room version (this one is   ││"
+"││ version 10) and this room's name,   ││"
+"││ topic, settings and permissions.    ││"
+"││ The messages stay here.             ││"
+"││                                     ││"
+"││ Members have to follow by           ││"
+"││ themselves: this room shows them    ││"
+"││ the way. Bots and integrations have ││"
+"││ to be added to the new room again.  ││"
+"││                                     ││"
+"││ [Upgrade room]  [Cancel]            ││"
+"││                                     ││"
+"╰│ The new room opens when ready.      │╯"
+"╭╰───────────────────────── Esc cancel ╯╮"
+"││ version.                     ↓ more ││"
+"╰╰────── ↑↓ select · Enter · Esc close ╯╯"
+" ◌ connecting…  ☰ rooms     F3 rat-dark " Hidden by multi-width symbols: [(17, " ")]

@@ -31,6 +31,8 @@ use crate::time::Instant;
 /// than this and opening it by itself would come as a surprise.
 pub(super) const OPEN_WITHIN: Duration = Duration::from_secs(60);
 pub(super) const NO_ACCOUNT: &str = "The demo has no account to do this with.";
+/// How far Page Up and Page Down scroll the text of the upgrade's confirmation.
+const UPGRADE_PAGE: usize = 5;
 
 #[derive(Default)]
 pub struct ManageState {
@@ -2799,6 +2801,7 @@ impl App {
                 info.setting_view = Some(SettingSubview::UpgradeConfirm {
                     focus: 2,
                     error: None,
+                    scroll: 0,
                 });
             }
         }
@@ -2904,8 +2907,7 @@ impl App {
                     _ => {}
                 }
             }
-            Some(SettingSubview::UpgradeConfirm { focus, .. }) =>
-            {
+            Some(SettingSubview::UpgradeConfirm { focus, scroll, .. }) => {
                 #[expect(
                     clippy::wildcard_enum_match_arm,
                     reason = "input events stand in for the terminal's (crate::input)"
@@ -2923,6 +2925,12 @@ impl App {
                     KeyCode::Left if plain => {
                         *focus = step_focus(*focus, &[1, 2], -1);
                     }
+                    // The text, where the window is too low for all of it (kept in
+                    // bounds when drawn).
+                    KeyCode::Up => *scroll = scroll.saturating_sub(1),
+                    KeyCode::Down => *scroll = scroll.saturating_add(1),
+                    KeyCode::PageUp => *scroll = scroll.saturating_sub(UPGRADE_PAGE),
+                    KeyCode::PageDown => *scroll = scroll.saturating_add(UPGRADE_PAGE),
                     KeyCode::Enter if plain => {
                         if *focus == 1 {
                             self.submit_upgrade();
@@ -7022,6 +7030,135 @@ mod tests {
         assert!(!app.rooms.iter().any(|room| room.id == ROOM));
     }
 
+    /// The rows inside the upgrade's popup on `text`, without its border.
+    fn upgrade_rows(text: &str) -> Vec<String> {
+        let lines: Vec<Vec<char>> = text.lines().map(|line| line.chars().collect()).collect();
+        let (top, left) = lines
+            .iter()
+            .enumerate()
+            .find_map(|(y, line)| {
+                let title = line
+                    .windows(14)
+                    .position(|w| w.iter().collect::<String>() == " Upgrade room ")?;
+                let left = line[..title].iter().rposition(|c| *c == '╭')?;
+                Some((y, left))
+            })
+            .unwrap_or_else(|| panic!("no upgrade popup:\n{text}"));
+        let right = (left + 1..lines[top].len())
+            .find(|x| lines[top][*x] == '╮')
+            .expect("its right corner");
+        let bottom = (top + 1..lines.len())
+            .find(|y| lines[*y].get(left) == Some(&'╰'))
+            .expect("its bottom");
+        (top + 1..bottom)
+            .map(|y| lines[y][left + 1..right].iter().collect())
+            .collect()
+    }
+
+    /// All the upgrade's text is there to be read at any size, scrolled to where the
+    /// window is too low for it, and its buttons, status line and hint stay in view.
+    #[test]
+    fn the_upgrade_confirmation_can_be_read_whole_at_any_size() {
+        use crate::matrix::RoomSettingsPower;
+
+        const WHOLE: &str = "This makes a new room and closes this one for good. The new \
+            room gets the server's current room version (this one is version 10) and this \
+            room's name, topic, settings and permissions. The messages stay here. Members \
+            have to follow by themselves: this room shows them the way. Bots and \
+            integrations have to be added to the new room again.";
+        // The marks that say there is more are not of the text.
+        let words = |rows: &[String]| {
+            rows.iter()
+                .map(|row| row.replace(['▲', '▼'], " "))
+                .collect::<Vec<_>>()
+                .join(" ")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        for (width, height, scrolls) in [(80, 24, false), (41, 24, false), (41, 14, true)] {
+            let (mut app, _, mut commands) = connected();
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            app.open_room(0);
+            with_info(&mut app, &mut commands);
+            answer(
+                &mut app,
+                ManageEvent::Info {
+                    room_id: ROOM.into(),
+                    result: Ok(Box::new(RoomDetails {
+                        version: Some("10".into()),
+                        settings_power: RoomSettingsPower {
+                            can_upgrade: true,
+                            ..RoomSettingsPower::default()
+                        },
+                        ..details()
+                    })),
+                },
+            );
+            if let Some(Modal::RoomInfo(i)) = &mut app.modal {
+                i.settings_open = true;
+                i.select(InfoRow::Setting(RoomSetting::Upgrade));
+            }
+            app.on_event(key(KeyCode::Enter));
+            let first = screen(&mut app, &mut terminal);
+            let size = format!("{width}x{height}");
+            match (width, height) {
+                (80, 24) => insta::assert_snapshot!("room_settings_upgrade_confirm_80x24", first),
+                (41, 24) => insta::assert_snapshot!("room_settings_upgrade_confirm_phone", first),
+                _ => {}
+            }
+            // Walked down a row at a time: each step shows one more row of the text.
+            let mut rows = upgrade_rows(&first);
+            let shown = rows.len() - 4;
+            let mut read = rows[..shown].to_vec();
+            let mut steps = 0;
+            loop {
+                assert!(rows[shown + 1].contains("[Upgrade room]"), "{size}");
+                assert!(rows[shown + 1].contains("[Cancel]"), "{size}");
+                assert!(
+                    rows[shown + 3].contains("The new room opens when"),
+                    "{size}"
+                );
+                if !rows[shown - 1].contains('▼') {
+                    break;
+                }
+                app.on_event(key(KeyCode::Down));
+                rows = upgrade_rows(&screen(&mut app, &mut terminal));
+                read.push(rows[shown - 1].clone());
+                steps += 1;
+                assert!(steps < 40, "{size}: the text does not end");
+            }
+            assert_eq!(words(&read), words(&[WHOLE.to_owned()]), "{size}");
+            assert_eq!(steps > 0, scrolls, "{size}");
+            let last = screen(&mut app, &mut terminal);
+            // The hint keeps at least its way out.
+            assert!(last.contains("Esc cancel"), "{size}");
+            if width == 80 {
+                assert!(
+                    last.contains("Tab switch · Enter confirm · Esc cancel"),
+                    "{size}"
+                );
+            }
+            if scrolls {
+                // Past the end it stays at the end; the wheel and Page Up go back.
+                app.on_event(key(KeyCode::Down));
+                assert_eq!(screen(&mut app, &mut terminal), last, "{size}");
+                app.on_event(InputEvent::Mouse(MouseEvent {
+                    kind: MouseEventKind::ScrollUp,
+                    column: width / 2,
+                    row: height / 2,
+                    modifiers: KeyModifiers::NONE,
+                }));
+                app.on_event(key(KeyCode::PageUp));
+                app.on_event(key(KeyCode::PageUp));
+                app.on_event(key(KeyCode::PageUp));
+                let back = upgrade_rows(&screen(&mut app, &mut terminal));
+                assert!(back[0].contains("This makes a new room"), "{size}");
+                assert!(!back[0].contains('▲'), "{size}");
+            }
+        }
+    }
+
     #[test]
     fn a_bridged_room_is_not_upgraded_from_its_info() {
         use crate::matrix::RoomSettingsPower;
@@ -7067,6 +7204,38 @@ mod tests {
         app.close_manage();
         app.on_event(key(KeyCode::F(4)));
         assert!(info(&app).bridged);
+        // Found bridged while the upgrade is being confirmed: withdrawn, and said why.
+        app.on_matrix(MatrixEvent::RoomBridges {
+            room_id: ROOM.into(),
+            networks: Vec::new(),
+        });
+        assert!(!info(&app).bridged);
+        if let Some(Modal::RoomInfo(i)) = &mut app.modal {
+            i.set_details(RoomDetails {
+                version: Some("10".into()),
+                settings_power: RoomSettingsPower {
+                    can_upgrade: true,
+                    ..RoomSettingsPower::default()
+                },
+                ..details()
+            });
+            i.settings_open = true;
+            i.select(InfoRow::Setting(RoomSetting::Upgrade));
+        }
+        app.on_event(key(KeyCode::Enter));
+        assert!(matches!(
+            info(&app).setting_view,
+            Some(SettingSubview::UpgradeConfirm { .. })
+        ));
+        app.on_matrix(MatrixEvent::RoomBridges {
+            room_id: ROOM.into(),
+            networks: vec!["Signal".into()],
+        });
+        assert!(info(&app).setting_view.is_none());
+        assert_eq!(
+            info(&app).error.as_deref(),
+            Some(crate::manage::BRIDGED_NO_UPGRADE)
+        );
     }
 
     #[test]

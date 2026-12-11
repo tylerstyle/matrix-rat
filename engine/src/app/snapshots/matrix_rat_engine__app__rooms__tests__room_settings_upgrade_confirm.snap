@@ -22,7 +22,7 @@ expression: text
 "│            │   │                                                                │   │            │"
 "│            │   │ [Upgrade room]  [Cancel]                                       │   │            │"
 "│            │   │                                                                │   │            │"
-"│            │   │ The new room opens when it is ready.                           │   │            │"
+"│            │   │ The new room opens when ready.                                 │   │            │"
 "│            │   ╰─────────────────────── Tab switch · Enter confirm · Esc cancel ╯   │            │"
 "│            │     Addresses       none (read-only)                                   │            │"
 "│            │     Direct chat     ○ no                                               │            │"

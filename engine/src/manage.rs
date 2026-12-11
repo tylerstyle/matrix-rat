@@ -1209,10 +1209,13 @@ pub enum SettingSubview {
         selected: usize,
         error: Option<String>,
     },
-    /// What an upgrade does, and the two buttons: `focus` 1 upgrades, 2 cancels.
+    /// What an upgrade does, and the two buttons: `focus` 1 upgrades, 2 cancels. The
+    /// text scrolls where the window is too low for it (`scroll`: its first row shown,
+    /// kept in bounds when drawn).
     UpgradeConfirm {
         focus: usize,
         error: Option<String>,
+        scroll: usize,
     },
 }
 
@@ -1773,6 +1776,25 @@ impl InfoPopup {
             .collect()
     }
 
+    /// Whether the room is bridged, as its bridges were found. Found bridged while the
+    /// upgrade is being confirmed: the confirmation is withdrawn and says why, as
+    /// [`Self::set_details`] does when the power to upgrade goes; an upgrade under way
+    /// already is waited for.
+    pub fn set_bridged(&mut self, bridged: bool) {
+        self.bridged = bridged;
+        let upgrading = matches!(self.pending, Some(Pending::Upgrade(_)));
+        if bridged
+            && !upgrading
+            && matches!(
+                self.setting_view,
+                Some(SettingSubview::UpgradeConfirm { .. })
+            )
+        {
+            self.setting_view = None;
+            self.error = Some(BRIDGED_NO_UPGRADE.to_owned());
+        }
+    }
+
     /// Why the room cannot be upgraded from here, if it cannot; `None` while its details
     /// are not in too (nothing can be done then anyway).
     pub fn upgrade_refused(&self) -> Option<&'static str> {
@@ -2210,6 +2232,11 @@ impl InfoPopup {
     }
 
     pub fn scroll_by(&mut self, lines: isize) {
+        // The upgrade's text scrolls on its own (kept in bounds when drawn).
+        if let Some(SettingSubview::UpgradeConfirm { scroll, .. }) = &mut self.setting_view {
+            *scroll = scroll.saturating_add_signed(lines);
+            return;
+        }
         self.scroll = (self.scroll as isize + lines).max(0) as usize;
         self.reveal = false;
     }
@@ -3329,6 +3356,7 @@ mod tests {
         popup.setting_view = Some(SettingSubview::UpgradeConfirm {
             focus: 2,
             error: None,
+            scroll: 0,
         });
         let mut weak = d.clone();
         weak.settings_power.can_upgrade = false;
@@ -3346,6 +3374,7 @@ mod tests {
         popup.setting_view = Some(SettingSubview::UpgradeConfirm {
             focus: 1,
             error: None,
+            scroll: 0,
         });
         popup.wait_for(Pending::Upgrade(7), "Upgrading the room…");
         let mut done = d.clone();
@@ -3357,6 +3386,44 @@ mod tests {
         popup.set_details(done);
         assert!(popup.setting_view.is_none());
         assert_eq!(popup.notice.as_deref(), Some(UPGRADED_ALREADY));
+    }
+
+    #[test]
+    fn bridges_found_while_the_upgrade_is_confirmed_withdraw_it() {
+        use crate::matrix::RoomSettingsPower;
+
+        let mut popup = InfoPopup::new("!r:example.org", "Rats", RoomKind::Room);
+        let mut d = details(&[("admin", false)]);
+        d.settings_power = RoomSettingsPower {
+            can_upgrade: true,
+            ..RoomSettingsPower::default()
+        };
+        popup.set_details(d);
+        let confirm = || {
+            Some(SettingSubview::UpgradeConfirm {
+                focus: 2,
+                error: None,
+                scroll: 0,
+            })
+        };
+        // None found: it stays.
+        popup.setting_view = confirm();
+        popup.set_bridged(false);
+        assert!(popup.setting_view.is_some());
+        assert_eq!(popup.error, None);
+        // Found: withdrawn, with the reason the row gives too.
+        popup.set_bridged(true);
+        assert!(popup.setting_view.is_none());
+        assert_eq!(popup.error.as_deref(), Some(BRIDGED_NO_UPGRADE));
+        assert_eq!(popup.upgrade_refused(), Some(BRIDGED_NO_UPGRADE));
+        // Under way already: its answer is waited for.
+        popup.error = None;
+        popup.set_bridged(false);
+        popup.setting_view = confirm();
+        popup.wait_for(Pending::Upgrade(3), "Upgrading the room…");
+        popup.set_bridged(true);
+        assert!(popup.setting_view.is_some());
+        assert_eq!(popup.error, None);
     }
 
     #[test]
@@ -3455,6 +3522,7 @@ mod tests {
             SettingSubview::UpgradeConfirm {
                 focus: 1,
                 error: Some("SECRET_ERR".into()),
+                scroll: 0,
             },
         ];
         let dbg = format!("{views:?}");

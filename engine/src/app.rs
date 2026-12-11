@@ -3159,6 +3159,8 @@ impl App {
         }
         // Everything moves: the chat makes way.
         self.repaint = true;
+        // A replaced room kept in the list while it was open is left now.
+        self.hide_left_replaced();
     }
 
     fn open_room(&mut self, index: usize) {
@@ -5276,6 +5278,13 @@ impl App {
     // ----- Matrix events -------------------------------------------------------------
 
     pub fn on_matrix(&mut self, event: MatrixEvent) {
+        self.on_matrix_event(event);
+        // A room the answer opened (a join, an upgrade, a link) may have been opened
+        // from a replaced room kept in the list only while it was open.
+        self.hide_left_replaced();
+    }
+
+    fn on_matrix_event(&mut self, event: MatrixEvent) {
         self.dirty = true;
         match event {
             MatrixEvent::NeedLogin { reason } => {
@@ -5371,8 +5380,6 @@ impl App {
                 self.open_pending_room();
                 self.search_check_room();
                 self.maybe_open_startup_target();
-                // One of those may have opened the room that replaced the open one.
-                self.hide_left_replaced();
             }
             MatrixEvent::Recovery(status) => {
                 // Takes precedence over the emoji picker, never over the login form.
@@ -5630,7 +5637,7 @@ impl App {
                 if let Some(Modal::RoomInfo(info)) = &mut self.modal
                     && info.room_id == room_id
                 {
-                    info.bridged = !networks.is_empty();
+                    info.set_bridged(!networks.is_empty());
                 }
                 if let Some(room) = self.rooms.iter_mut().find(|r| r.id == room_id)
                     && room.bridges != networks
@@ -5854,18 +5861,16 @@ impl App {
             })
             .collect();
 
-        // What is left over is gone from the list, and its drafts with it, and its
-        // gallery. An old room left out as replaced is not gone: it keeps them.
+        // What is left over is gone from the list, and its drafts with it. An old room
+        // left out as replaced is not gone: it keeps its drafts. What was under way in
+        // either ends (see `end_work_in`).
         for room_id in old.keys() {
-            if self.is_left_out(room_id) {
-                continue;
+            let replaced = self.is_left_out(room_id);
+            if !replaced {
+                self.forget_room_drafts(room_id);
+                self.unread.forget(room_id);
             }
-            self.forget_room_drafts(room_id);
-            self.unread.forget(room_id);
-            if self.cancel_recording_in(room_id) {
-                self.show_toast("That room is gone: the recording was discarded");
-            }
-            self.close_gallery_of(room_id);
+            self.end_work_in(room_id, replaced);
         }
         if self.ringing_call.as_ref().is_some_and(|ring| {
             ended_calls.contains(&ring.room_id) || old.contains_key(&ring.room_id)
@@ -6113,6 +6118,11 @@ impl App {
         // meanwhile, closed: the gallery shows again.
         self.gallery_back();
         self.prune_pending_pastes();
+        // A replaced room kept in the list while it was open goes once another room is
+        // open, however that came about (the list, the rooms bar, a key, the palette, a
+        // command). Here, after the input is done with, not where a room is opened: what
+        // opened it may still look rooms up by their place in the list.
+        self.hide_left_replaced();
     }
 
     /// Mirrors a non-collapsed DOM text selection (or clears it) in the focused composer
@@ -7403,6 +7413,7 @@ impl App {
         self.audio_tick();
         self.video_tick();
         self.recording_tick();
+        self.hide_left_replaced();
     }
 }
 
