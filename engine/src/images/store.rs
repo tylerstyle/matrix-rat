@@ -125,7 +125,7 @@ fn encode(
             let fitted = Resize::Fit(Some(FilterType::Triangle)).resize(pixels, font, cells, None);
             let compress = compress && fitted.width() * fitted.height() > COMPRESS_ABOVE;
             let bytes = fitted.as_bytes().len() / 3 * 4;
-            let kitty = Kitty::new(fitted, cells, kitty_id, false, compress).ok()?;
+            let kitty = Kitty::new(fitted, cells, kitty_id, false, compress, false).ok()?;
             Some(Encoded {
                 size,
                 protocol: SlicedProtocol::Kitty(kitty),
@@ -179,7 +179,7 @@ fn encode_avatar(
         )
         .resize_exact(width, height, FilterType::Triangle);
     let bytes = fitted.as_bytes().len() / 3 * 4;
-    let kitty = Kitty::new(fitted, Size::new(cols, rows), kitty_id, false, false).ok()?;
+    let kitty = Kitty::new(fitted, Size::new(cols, rows), kitty_id, false, false, false).ok()?;
     Some(Encoded {
         size: cells,
         protocol: SlicedProtocol::Kitty(kitty),
@@ -237,7 +237,7 @@ fn encode_emote(
     );
     let fitted = DynamicImage::ImageRgba8(canvas);
     let bytes = fitted.as_bytes().len();
-    let kitty = Kitty::new(fitted, Size::new(cols, rows), kitty_id, false, false).ok()?;
+    let kitty = Kitty::new(fitted, Size::new(cols, rows), kitty_id, false, false, false).ok()?;
     Some(Encoded {
         size: cells,
         protocol: SlicedProtocol::Kitty(kitty),
