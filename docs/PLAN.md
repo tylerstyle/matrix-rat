@@ -331,8 +331,10 @@ iPad check after the merge.
   from source (the NUR's `matrix-rat-web` packages the release's archive); the headless
   check in CI on every push (today it runs before each merge; the full browser build with
   the publish checks runs in the release workflow); ratzilla's `WebGl2Backend`.
-- **Converting HEVC to H.264 in the browser** (WebCodecs; moved out of 1.6 by the user, 2026-12-11). Safari
-  hands the page H.264 for a video picked from Photos (found for 1.5); only a file from the Files app comes as HEVC.
+- **Converting HEVC to H.264 in the browser** (WebCodecs; moved out of 1.6 by the user, 2026-12-11). The 1.5
+  release check found that Safari hands the page an iPhone's original HEVC video (an earlier reading of WebKit's
+  code had said H.264). Chrome, Edge and Safari on computers and the phones play HEVC; desktop Firefox and computers
+  without HEVC hardware do not.
 - **Media on the user's server** (the user, 2026-12-11): how long Tuwunel keeps media, pruning, disk limits.
 - **From the feature-parity list of 2026-12-09, not in 1.6:** key export and import in the browser (matrix-sdk
   0.20 offers them only outside the browser, with a file path); `Ctrl-G` search in the browser (the index is
@@ -390,8 +392,7 @@ iPad check after the merge.
   member count failed once in 120 runs, during a network interruption, unexplained.
 - `chrono` was declared unmaintained on 2026-11-17 (RUSTSEC-2026-0543; no known flaw).
   matrix-sdk-ui moved to `jiff` with 0.20, but `oauth2` (through matrix-sdk) still uses it, so
-  it stays in the tree; `cargo deny` is told so. Our own use (a message's local time,
-  fourteen places) can move to `jiff`, which the SDK brings now (planned for 1.5, §6.1).
+  it stays in the tree; `cargo deny` is told so. Our own code moved to `jiff` in 1.5.0.
 - **The SQLite built into the release archives** up to 1.0.3 (through matrix-sdk 0.19.1) is
   older than 3.54.0 and has a known flaw (RUSTSEC-2026-0459): opening a database whose `-wal`
   file has another page size can hand out stale memory. It takes someone who can write into
