@@ -858,7 +858,7 @@ mod tests {
     use crate::matrix::verify::tests::{homeserver, new_account, trace, wait_for, worker_paths};
     use crate::matrix::{
         BackupStatus, DevicesCmd, DevicesEvent, Identity, MatrixCmd, MatrixEvent, MatrixHandle,
-        RecoveryStatus, spawn,
+        RecoveryStatus, SecretStoreMode, WorkerOptions, spawn_with,
     };
 
     /// A plain SDK client (like Element would be) logged in as a new device, synced once.
@@ -912,7 +912,12 @@ mod tests {
     ) {
         let (name, password) = new_account(prefix).await;
         let root = std::env::temp_dir().join(format!("matrix-rat-{name}"));
-        let (a, mut events) = spawn(worker_paths(&root, "a"));
+        // `spawn` gives serve's options, which never offer the hint: the app's do.
+        let options = WorkerOptions {
+            recovery_hint: true,
+            ..WorkerOptions::agent(SecretStoreMode::Auto)
+        };
+        let (a, mut events) = spawn_with(worker_paths(&root, "a"), options);
         a.send(MatrixCmd::LoginPassword {
             homeserver: homeserver(),
             username: name.clone(),
