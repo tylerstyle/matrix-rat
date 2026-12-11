@@ -5,9 +5,8 @@
 # Usage:
 #   scripts/dev-homeserver.sh                # continuwuity (default; data in target/dev-homeserver)
 #   scripts/dev-homeserver.sh continuwuity   # continuwuity (data in target/dev-homeserver)
-#   scripts/dev-homeserver.sh tuwunel        # tuwunel (data in target/dev-homeserver-tuwunel)
-#   scripts/dev-homeserver.sh tuwunel-2.1    # tuwunel 2.1 from nixos-26.11, before this host's
-#                                            # channel has it (data in target/dev-homeserver-tuwunel-2.1)
+#   scripts/dev-homeserver.sh tuwunel        # tuwunel from host nixpkgs (data in target/dev-homeserver-tuwunel)
+#   scripts/dev-homeserver.sh tuwunel-2.1    # tuwunel from host nixpkgs (alias; data in target/dev-homeserver-tuwunel-2.1)
 #
 # MATRIX_RAT_HOMESERVER selects the server when no argument is given. Each server keeps
 # its own RocksDB directory so one-way schema migrations never collide (2.1 migrates a
@@ -17,8 +16,6 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 server="${1:-${MATRIX_RAT_HOMESERVER:-continuwuity}}"
 port="${MATRIX_RAT_DEV_PORT:-6167}"
-# The package set: the host's channel, unless a server needs a newer one.
-nixpkgs=()
 
 case "$server" in
   continuwuity)
@@ -32,11 +29,11 @@ case "$server" in
     bin="tuwunel"
     ;;
   tuwunel-2.1)
-    # The user's server follows nixpkgs; nixos-26.11 has 2.1.0 (checked 2026-12-08).
+    # Host nixpkgs now ships Tuwunel 2.1 directly; keep the separate data directory
+    # and argument so existing scripts and 2.1 test databases keep working.
     dir="$PWD/target/dev-homeserver-tuwunel-2.1"
     pkg="matrix-tuwunel"
     bin="tuwunel"
-    nixpkgs=(-I nixpkgs=channel:nixos-26.11)
     ;;
   *)
     echo "usage: $(basename "$0") [continuwuity|tuwunel|tuwunel-2.1]" >&2
@@ -79,4 +76,4 @@ CONF
 fi
 
 cmd=$(printf '%q -c %q' "$bin" "$dir/config.toml")
-exec nix-shell "${nixpkgs[@]}" -p "$pkg" --run "$cmd"
+exec nix-shell -p "$pkg" --run "$cmd"
