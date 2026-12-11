@@ -443,6 +443,17 @@ permissions. Rooms with an active call show `● call` in the list and a `"call 
 banner with `" Open call "` (`V` opens the room's verified `matrix.to` link in the browser);
 incoming calls show a ringing banner/notice with `" Decline "`.
 
+**When someone's encryption identity changes** (they reset it, or someone may be listening
+in), the room says so above its messages: `"⚠ Bob's identity changed"` with
+`" Accept "`, or, for someone you had verified, `"⚠ Bob's verified identity changed"` with
+`" Withdraw verification "`; with several people, `"⚠ 3 people's identities changed"` and
+`" Details "`, which lists them (`Enter` accepts or withdraws for the selected one, `i` or a
+click on the name shows their details). Their details say it too, under **Security**, with
+**Accept new identity** or **Withdraw verification**. Nothing is held back meanwhile:
+messages still reach them. Ask them another way first; then accept the new identity or
+verify them again. The decision is about the person, so it counts in every room at once.
+The palette (`Ctrl-P`) offers the same while a room warns.
+
 **Sessions and keys** live in the settings (`F2`) and the command palette (`Ctrl-P`):
 
 - **Sessions** lists where your account is logged in, with a warning for every session
@@ -579,7 +590,7 @@ Entries placed directly under `[keys]` (outside `[keys.<context>]`) apply to eac
 
 **Action names**
 
-- **Everywhere (`global`)**: `quit`, `suspend`, `focus_next`, `focus_prev`, `focus_sidebar`, `focus_timeline`, `focus_composer`, `focus_left`, `focus_right`, `focus_up`, `focus_down`, `focus_room_filter`, `help`, `cycle_theme`, `toggle_sidebar`, `back`, `page_up`, `page_down`, `emoji`, `attach`, `record_voice`, `search`, `search_all`, `space_next`, `space_prev`, `space_info` (unbound by default), `room_prev`, `room_next`, `room_active`, `last_room`, `jump_to_date` (unbound by default), `settings`, `palette`, `new_room`, `room_info`, `leave_room`, `invite_user`, `accept_invite`, `decline_invite`, `withdraw_knock`, `start_verification`, `close_thread`, `context_menu`, `jump_to_unread`, `toggle_unread`, `mark_all_read`, `close_chat` (unbound by default: close the chat and show the room list, what a click on **Rooms** in the rooms bar does), `doctor`, `gallery`, `archive_room`, `catch_up` (these four unbound by default), `filter_unread`, `filter_people`, `create_poll`, `stickers` (these two unbound by default), `decline_call` (unbound by default).
+- **Everywhere (`global`)**: `quit`, `suspend`, `focus_next`, `focus_prev`, `focus_sidebar`, `focus_timeline`, `focus_composer`, `focus_left`, `focus_right`, `focus_up`, `focus_down`, `focus_room_filter`, `help`, `cycle_theme`, `toggle_sidebar`, `back`, `page_up`, `page_down`, `emoji`, `attach`, `record_voice`, `search`, `search_all`, `space_next`, `space_prev`, `space_info` (unbound by default), `room_prev`, `room_next`, `room_active`, `last_room`, `jump_to_date` (unbound by default), `settings`, `palette`, `new_room`, `room_info`, `leave_room`, `invite_user`, `accept_invite`, `decline_invite`, `withdraw_knock`, `start_verification`, `close_thread`, `context_menu`, `jump_to_unread`, `toggle_unread`, `mark_all_read`, `close_chat` (unbound by default: close the chat and show the room list, what a click on **Rooms** in the rooms bar does), `doctor`, `gallery`, `archive_room`, `catch_up` (these four unbound by default), `filter_unread`, `filter_people`, `create_poll`, `stickers` (these two unbound by default), `decline_call`, `identity_changes`, `accept_identity`, `withdraw_verification` (these four unbound by default).
 - **Room list (`sidebar`)**: `sidebar_up`, `sidebar_down`, `sidebar_top`, `sidebar_bottom`, `sidebar_open`.
 - **Messages (`timeline`)**: `select_older`, `select_newer`, `reply`, `edit`, `react`, `delete`, `delete_with_reason` (unbound by default), `copy`, `copy_code`, `save`, `open`, `open_external`, `open_call`, `open_thread`, `jump_to_reply`, `pin_message`, `forward_message`, `user_info` (unbound by default), `message_details`, `open_pinned`, `threads`, `save_for_later`, `remind_me` (unbound by default), `saved_messages`, `retry_decryption`, `jump_to_newest`, `jump_to_oldest`, `play_audio`, `pause_audio`, `audio_back`, `audio_forward`, `transcribe`, `translate`, `transcribe_again`, `translate_again` (these two unbound by default).
 - **Composer (`composer`)**: `send`, `newline`, `cancel_compose`, `compose_in_editor`, `paste_picture`, `play_voice_note`, `edit_last` (edit your last message; no key by default, so use "Edit your last message" in the command palette (`Ctrl-P`), or give it one, e.g. `edit_last = "f8"` under `[keys.composer]`; `Esc` cancels the edit, with the `vim` preset `Ctrl-C`).
@@ -1038,6 +1049,11 @@ There is no command that lists or removes profiles; a profile is its two folders
   verified itself; until then the list repeats what the server says ("says verified"),
   and nothing is shown as good news. A session's name is whatever that session (or
   anyone logged in to the account) set.
+- **"⚠ Bob's identity changed"** does not stop you from writing to Bob: the Matrix library
+  matrix-rat builds on shares a room's keys with all of a person's devices. Accepting a new
+  identity only stops the warning, in every room; it does not verify the person. The
+  open room is watched when it is encrypted, and it lists at most 50 people by name (the
+  rest are counted).
 - **"⚠ keys missing — fix"** in the status line: this device is verified, but it did not
   get your signing keys, so it cannot verify your other devices or other people, and
   older encrypted messages may stay locked. That can happen, rarely, when the new device
