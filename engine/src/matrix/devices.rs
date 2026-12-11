@@ -38,7 +38,8 @@ use tokio::sync::Notify;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use zeroize::Zeroizing;
 
-use super::MatrixEvent;
+use super::recovery::{self, RecoveryOutcome};
+use super::{MatrixEvent, WorkerOptions};
 use crate::rt::{self, JoinHandle, JoinSet};
 
 // ----- what the UI sees ---------------------------------------------------------------
@@ -172,9 +173,27 @@ pub enum DevicesCmd {
         path: PathBuf,
         passphrase: Zeroizing<String>,
     },
+    /// Set up key backup and recovery, with the account's cross-signing identity if it
+    /// has none. Tried without a password first; servers then say what they want.
+    SetUpRecovery {
+        request: u64,
+        password: Option<Zeroizing<String>>,
+    },
+    /// Make a new recovery key (on a verified device that has every secret).
+    ResetRecoveryKey { request: u64 },
+    /// Write the recovery key file, `text` whole, into `dir` under `name` (or a free
+    /// name next to it): private, never over another file.
+    SaveRecoveryKey {
+        request: u64,
+        dir: PathBuf,
+        name: String,
+        text: Zeroizing<String>,
+    },
+    /// The hint to set up recovery was answered: not offered again on this login.
+    DismissRecoveryHint,
 }
 
-/// Never prints a password, a passphrase, a path or a name.
+/// Never prints a password, a passphrase, a path, a name or a recovery key.
 impl std::fmt::Debug for DevicesCmd {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -185,6 +204,14 @@ impl std::fmt::Debug for DevicesCmd {
             } => write!(f, "SignOut({request}, password: {})", password.is_some()),
             Self::ExportKeys { request, .. } => write!(f, "ExportKeys({request})"),
             Self::ImportKeys { request, .. } => write!(f, "ImportKeys({request})"),
+            Self::SetUpRecovery { request, password } => write!(
+                f,
+                "SetUpRecovery({request}, password: {})",
+                password.is_some()
+            ),
+            Self::ResetRecoveryKey { request } => write!(f, "ResetRecoveryKey({request})"),
+            Self::SaveRecoveryKey { request, .. } => write!(f, "SaveRecoveryKey({request})"),
+            Self::DismissRecoveryHint => f.write_str("DismissRecoveryHint"),
         }
     }
 }
@@ -248,6 +275,19 @@ pub enum DevicesEvent {
         request: u64,
         result: Result<(usize, usize), String>,
     },
+    /// The answer to [`DevicesCmd::SetUpRecovery`] or [`DevicesCmd::ResetRecoveryKey`].
+    Recovery {
+        request: u64,
+        outcome: RecoveryOutcome,
+    },
+    /// Where the recovery key file was written.
+    RecoveryKeySaved {
+        request: u64,
+        result: Result<PathBuf, String>,
+    },
+    /// The account has neither recovery nor a key backup, and the hint to set them up
+    /// was not put away on this login: the app may offer it. At most once a session.
+    RecoveryHint,
 }
 
 /// Never prints a path or a name.
@@ -281,6 +321,11 @@ impl std::fmt::Debug for DevicesEvent {
             Self::Imported { request, result } => {
                 write!(f, "Imported({request}, ok: {})", result.is_ok())
             }
+            Self::Recovery { request, outcome } => write!(f, "Recovery({request}, {outcome:?})"),
+            Self::RecoveryKeySaved { request, result } => {
+                write!(f, "RecoveryKeySaved({request}, ok: {})", result.is_ok())
+            }
+            Self::RecoveryHint => f.write_str("RecoveryHint"),
         }
     }
 }
@@ -418,7 +463,53 @@ impl Devices {
                     refresh.notify_one();
                 });
             }
+            DevicesCmd::SetUpRecovery { request, password } => {
+                self.tasks.spawn(async move {
+                    let outcome = recovery::set_up(&client, password).await;
+                    send(DevicesEvent::Recovery { request, outcome });
+                    refresh.notify_one();
+                });
+            }
+            DevicesCmd::ResetRecoveryKey { request } => {
+                self.tasks.spawn(async move {
+                    let outcome = recovery::reset_key(&client).await;
+                    send(DevicesEvent::Recovery { request, outcome });
+                    refresh.notify_one();
+                });
+            }
+            DevicesCmd::SaveRecoveryKey {
+                request,
+                dir,
+                name,
+                text,
+            } => {
+                self.tasks.spawn(async move {
+                    let result = recovery::save_key(dir, name, text).await;
+                    send(DevicesEvent::RecoveryKeySaved { request, result });
+                });
+            }
+            DevicesCmd::DismissRecoveryHint => {
+                self.tasks.spawn(async move {
+                    recovery::dismiss_hint(&client).await;
+                });
+            }
         }
+    }
+
+    /// Finds out, once, whether the app may offer to set up recovery: tells it with
+    /// [`DevicesEvent::RecoveryHint`] if so. Not for a worker without a screen
+    /// (`serve`'s, [`WorkerOptions::recovery_hint`]): it neither asks nor waits.
+    pub fn offer_recovery_hint(&mut self, options: &WorkerOptions) {
+        if !options.recovery_hint {
+            return;
+        }
+        let client = self.client.clone();
+        let events = self.events.clone();
+        self.tasks.spawn(async move {
+            if recovery::hint_wanted(&client).await {
+                let _ = events.send(MatrixEvent::Devices(DevicesEvent::RecoveryHint));
+            }
+        });
     }
 
     pub fn stop(&mut self) {
@@ -631,7 +722,7 @@ async fn server_backup(client: &Client) -> ServerBackup {
 
 /// Whether the server lets the request through for the account password alone: one of
 /// the ways it offers consists (after what is already done) of that single step.
-fn password_offered(info: &UiaaInfo) -> bool {
+pub(super) fn password_offered(info: &UiaaInfo) -> bool {
     info.flows.iter().any(|flow| {
         let mut left = flow
             .stages
@@ -1068,6 +1159,24 @@ mod tests {
                 .map(|stages| AuthFlow::new(stages.to_vec()))
                 .collect(),
         )
+    }
+
+    /// `serve` has no screen to offer recovery on: its worker neither asks the server
+    /// whether to offer it nor waits for the answer. The app's does.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn serve_never_asks_whether_to_offer_recovery() {
+        use crate::matrix::SecretStoreMode;
+        use crate::matrix::spaces::fake;
+        let server = fake::Server::start(serde_json::json!({})).await;
+        let client = fake::client(&server).await;
+        let (events, _shown) = unbounded_channel();
+        let mut serve = Devices::new(client.clone(), events.clone());
+        serve.offer_recovery_hint(&WorkerOptions::agent(SecretStoreMode::File));
+        // Nothing started: no request, no wait.
+        assert!(serve.tasks.is_empty());
+        let mut app = Devices::new(client, events);
+        app.offer_recovery_hint(&WorkerOptions::app(SecretStoreMode::File, false));
+        assert_eq!(app.tasks.len(), 1);
     }
 
     #[test]

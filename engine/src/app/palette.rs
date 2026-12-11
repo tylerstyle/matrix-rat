@@ -130,6 +130,8 @@ impl App {
             connection: crate::ui::sync_status_label(self.sync.as_ref()).2,
             verify_status: crate::verify::setting_text(self.verify.security),
             backup_status: crate::devices::backup_setting_text(self.verify.security),
+            recovery_set_up_refused: self.recovery_set_up_refusal().map(|why| why.short()),
+            recovery_reset_refused: self.recovery_reset_refusal().map(|why| why.short()),
             ignored_users: self.ignored_users.len(),
             wanted_theme: self.wanted_theme.clone(),
             theme_dark: self.theme_dark.clone(),

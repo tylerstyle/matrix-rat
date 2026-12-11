@@ -490,10 +490,14 @@ fn popup_state(app: &App) -> String {
                 ),
                 Modal::Keys(k) => format!(
                     "stage={}",
-                    match k.stage {
+                    match &k.stage {
                         KeysStage::Status => "Status",
                         KeysStage::Export(_) => "Export",
                         KeysStage::Import(_) => "Import",
+                        KeysStage::SetUp(form) if form.request.is_some() => "SetUp busy",
+                        KeysStage::SetUp(_) => "SetUp",
+                        KeysStage::Key(shown) if shown.save.is_some() => "Key saving",
+                        KeysStage::Key(_) => "Key",
                     }
                 ),
                 Modal::Keywords(k) => format!("confirm={}", k.confirm.is_some()),
@@ -541,6 +545,17 @@ struct Fixture {
     has_esc_footer: bool,
     /// True when a stray tap on the backdrop must leave the state unchanged.
     backdrop_ignored: bool,
+}
+
+/// A recovery key on its page, made up for the tests.
+fn test_shown_key() -> crate::recovery::ShownKey {
+    crate::recovery::ShownKey::new(
+        crate::matrix::RecoveryKey::new(
+            "EsTx Test Key1 2345 6789 abcd efgh ijkm nopq rstu vwxy zABC".to_owned(),
+        ),
+        false,
+        false,
+    )
 }
 
 fn user_info_base() -> UserInfoPopup {
@@ -1095,6 +1110,91 @@ fn fixtures() -> Vec<Fixture> {
             backdrop_ignored: false,
         },
         Fixture {
+            name: "keys set up recovery",
+            setup: |app| {
+                app.modal = Some(Modal::Keys(Box::new(KeysPopup {
+                    stage: KeysStage::SetUp(crate::recovery::SetUpForm::new(false, false)),
+                    focus: None,
+                })));
+            },
+            has_esc_footer: true,
+            backdrop_ignored: false,
+        },
+        // The hint after login: Esc is "Not now", which closes it.
+        Fixture {
+            name: "keys set up recovery hint",
+            setup: |app| {
+                app.modal = Some(Modal::Keys(Box::new(KeysPopup {
+                    stage: KeysStage::SetUp(crate::recovery::SetUpForm::new(false, true)),
+                    focus: None,
+                })));
+            },
+            has_esc_footer: true,
+            backdrop_ignored: false,
+        },
+        // Under way: Esc steps back to the status page, and the request goes on.
+        Fixture {
+            name: "keys set up recovery busy",
+            setup: |app| {
+                let mut form = crate::recovery::SetUpForm::new(true, false);
+                form.request = Some(1);
+                app.modal = Some(Modal::Keys(Box::new(KeysPopup {
+                    stage: KeysStage::SetUp(form),
+                    focus: None,
+                })));
+            },
+            has_esc_footer: true,
+            backdrop_ignored: false,
+        },
+        Fixture {
+            name: "keys set up recovery password",
+            setup: |app| {
+                let mut form = crate::recovery::SetUpForm::new(false, false);
+                form.step = crate::recovery::SetUpStep::Password {
+                    field: crate::lineedit::LineEdit::secret(),
+                    rejected: true,
+                };
+                app.modal = Some(Modal::Keys(Box::new(KeysPopup {
+                    stage: KeysStage::SetUp(form),
+                    focus: None,
+                })));
+            },
+            has_esc_footer: true,
+            backdrop_ignored: false,
+        },
+        // The key: neither Esc nor a stray tap takes it away, and the footer offers no
+        // Esc.
+        Fixture {
+            name: "keys recovery key",
+            setup: |app| {
+                app.modal = Some(Modal::Keys(Box::new(KeysPopup {
+                    stage: KeysStage::Key(test_shown_key()),
+                    focus: None,
+                })));
+            },
+            has_esc_footer: false,
+            backdrop_ignored: true,
+        },
+        // Naming its file: Esc steps back to the key.
+        Fixture {
+            name: "keys recovery key saving",
+            setup: |app| {
+                let mut shown = test_shown_key();
+                shown.save = Some(crate::recovery::SaveForm {
+                    path: crate::lineedit::LineEdit::from("recovery-key.txt"),
+                    focus: 0,
+                    request: None,
+                    error: None,
+                });
+                app.modal = Some(Modal::Keys(Box::new(KeysPopup {
+                    stage: KeysStage::Key(shown),
+                    focus: None,
+                })));
+            },
+            has_esc_footer: true,
+            backdrop_ignored: false,
+        },
+        Fixture {
             name: "poll form",
             setup: |app| {
                 app.modal = Some(Modal::PollForm(PollFormPopup::create(
@@ -1356,7 +1456,11 @@ fn every_popup_escape_footer_tap_and_backdrop_agree_and_fit_narrow() {
             let after_esc = popup_state(&app_esc);
             // Only idle Login and busy OwnProfile intentionally wait on Esc; every other
             // fixture must change state (step back or close) so no fixture proves nothing.
-            if matches!(fixture.name, "login idle" | "own profile busy") {
+            // The recovery key waits for "I've saved it" (`App::recovery_click`).
+            if matches!(
+                fixture.name,
+                "login idle" | "own profile busy" | "keys recovery key"
+            ) {
                 assert_eq!(
                     after_esc, before,
                     "{label}: Esc should leave state unchanged"

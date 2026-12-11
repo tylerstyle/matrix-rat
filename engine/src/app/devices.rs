@@ -62,6 +62,12 @@ impl App {
         self.open_keys_at(Click::Import);
     }
 
+    /// "Set up key backup and recovery…", "Reset recovery key…" from anywhere: the key
+    /// backup popup, at that step where it can be taken (and why not where it cannot).
+    pub(super) fn open_recovery_at(&mut self, click: Click) {
+        self.open_keys_at(click);
+    }
+
     /// One of the two popups opened: has the worker keep the list of sessions and
     /// the state of the backup current, under a new number. Whatever was known from
     /// an earlier opening is dropped, and so is news that still quotes its number
@@ -409,6 +415,9 @@ impl App {
             }
             (KeysStage::Export(_), Click::Confirm) => self.submit_export(),
             (KeysStage::Import(_), Click::Confirm) => self.submit_import(),
+            (KeysStage::Status, Click::SetUpRecovery) => self.recovery_start(false),
+            (KeysStage::Status, Click::ResetRecoveryKey) => self.recovery_start(true),
+            (KeysStage::SetUp(_) | KeysStage::Key(_), _) => self.recovery_click(click),
             _ => {}
         }
     }
@@ -542,7 +551,7 @@ impl App {
                     reason = "input events stand in for the terminal's (crate::input)"
                 )]
                 let click = match code {
-                    KeyCode::Enter => Some(popup.focused()),
+                    KeyCode::Enter => Some(popup.focused(self.verify.security)),
                     KeyCode::Tab | KeyCode::Right | KeyCode::Down => {
                         popup.step_for(1, self.platform);
                         None
@@ -552,6 +561,8 @@ impl App {
                         None
                     }
                     KeyCode::Char('k') if plain => Some(Click::RecoveryKey),
+                    KeyCode::Char('s') if plain => Some(Click::SetUpRecovery),
+                    KeyCode::Char('r') if plain => Some(Click::ResetRecoveryKey),
                     KeyCode::Char('e') if plain => Some(Click::Export),
                     KeyCode::Char('i') if plain => Some(Click::Import),
                     _ => None,
@@ -559,6 +570,10 @@ impl App {
                 if let Some(click) = click {
                     self.devices_click(click);
                 }
+                return;
+            }
+            KeysStage::SetUp(_) | KeysStage::Key(_) => {
+                self.on_recovery_key(code, mods);
                 return;
             }
             KeysStage::Export(form) => (
@@ -620,7 +635,7 @@ impl App {
                             form.error = None;
                         }
                     }
-                    KeysStage::Status => {}
+                    KeysStage::Status | KeysStage::SetUp(_) | KeysStage::Key(_) => {}
                 }
                 None
             }
@@ -666,6 +681,23 @@ impl App {
                         form.focus = slot;
                     }
                 }
+                KeysStage::SetUp(form) => {
+                    if let Some(password) = form.password_mut()
+                        && let Some(col) = rel_col
+                    {
+                        password.place(col, true);
+                    }
+                }
+                KeysStage::Key(shown) => {
+                    if let Some(save) = &mut shown.save
+                        && save.request.is_none()
+                    {
+                        if let Some(col) = rel_col {
+                            save.path.place(col, false);
+                        }
+                        save.focus = 0;
+                    }
+                }
                 KeysStage::Status | KeysStage::Export(_) | KeysStage::Import(_) => {}
             },
             _ => {}
@@ -702,7 +734,11 @@ impl App {
                     form.error = None;
                     Some(&mut form.passphrase)
                 }
-                KeysStage::Status | KeysStage::Export(_) | KeysStage::Import(_) => None,
+                KeysStage::SetUp(form) => form.password_mut(),
+                KeysStage::Status
+                | KeysStage::Export(_)
+                | KeysStage::Import(_)
+                | KeysStage::Key(_) => None,
             },
             _ => None,
         };
@@ -751,7 +787,19 @@ impl App {
                     }
                     form.error = None;
                 }
-                KeysStage::Status | KeysStage::Export(_) | KeysStage::Import(_) => {}
+                KeysStage::Key(shown) => {
+                    if let Some(save) = &mut shown.save
+                        && save.request.is_none()
+                        && save.focus == 0
+                    {
+                        save.path.paste(first_line);
+                        save.error = None;
+                    }
+                }
+                KeysStage::Status
+                | KeysStage::Export(_)
+                | KeysStage::Import(_)
+                | KeysStage::SetUp(_) => {}
             },
             _ => {}
         }
@@ -799,6 +847,11 @@ impl App {
                 }
             }
             DevicesEvent::SignedOut { request, outcome } => self.on_signed_out(request, outcome),
+            DevicesEvent::Recovery { request, outcome } => self.on_recovery(request, outcome),
+            DevicesEvent::RecoveryKeySaved { request, result } => {
+                self.on_recovery_key_saved(request, result);
+            }
+            DevicesEvent::RecoveryHint => self.devices.recovery_hint = true,
             DevicesEvent::Exported { request, result } => {
                 let shown = match &mut self.modal {
                     Some(Modal::Keys(popup)) => match &mut popup.stage {
@@ -813,7 +866,11 @@ impl App {
                             }
                             true
                         }
-                        KeysStage::Status | KeysStage::Export(_) | KeysStage::Import(_) => false,
+                        KeysStage::Status
+                        | KeysStage::Export(_)
+                        | KeysStage::Import(_)
+                        | KeysStage::SetUp(_)
+                        | KeysStage::Key(_) => false,
                     },
                     _ => false,
                 };
@@ -841,7 +898,11 @@ impl App {
                             }
                             true
                         }
-                        KeysStage::Status | KeysStage::Export(_) | KeysStage::Import(_) => false,
+                        KeysStage::Status
+                        | KeysStage::Export(_)
+                        | KeysStage::Import(_)
+                        | KeysStage::SetUp(_)
+                        | KeysStage::Key(_) => false,
                     },
                     _ => false,
                 };
@@ -973,7 +1034,7 @@ mod tests {
     use tokio::sync::mpsc::UnboundedReceiver;
 
     use crate::action::Action;
-    use crate::app::App;
+    use crate::app::{App, OsRequest};
     use crate::config::Config;
     use crate::devices::{Click, KeysStage, SessionStage};
     use crate::input::{
@@ -987,6 +1048,7 @@ mod tests {
     use crate::modal::{Modal, Setting};
     use crate::model::{ItemRef, Message, MsgKind, UtdWhy};
     use crate::ui;
+    use crate::ui::hit::HitId;
     use crate::verify::VerifyPopup;
 
     const ROOM: &str = "!room:example.org";
@@ -1041,6 +1103,7 @@ mod tests {
             device,
             identity: Identity::Present,
             signing_keys: device == DeviceTrust::Verified,
+            master_key: device == DeviceTrust::Verified,
             other_devices: true,
             devices: 3,
             recovery,
@@ -1666,6 +1729,7 @@ mod tests {
         let (mut app, _terminal, mut commands) = with_sessions();
         app.on_matrix(MatrixEvent::Security(Security {
             signing_keys: false,
+            master_key: false,
             ..security(
                 DeviceTrust::Verified,
                 BackupStatus::Inactive,
@@ -1768,10 +1832,896 @@ mod tests {
         app.on_event(key(KeyCode::Enter));
         assert!(app.modal.is_none());
         app.perform(Action::Setting(Setting::KeyBackup));
+        // The first button sets recovery up instead.
         app.on_event(key(KeyCode::Tab));
         app.on_event(key(KeyCode::Enter));
+        assert!(set_up_form(&mut app).is_some());
+        app.on_event(key(KeyCode::Esc));
         assert!(on_status(&app));
+        app.on_event(key(KeyCode::Char('k')));
         assert!(toast(&app).contains("no recovery key"), "{}", toast(&app));
+    }
+
+    // ----- setting up recovery, a new key, the key page, the hint -----------------------
+
+    /// What a made-up recovery key looks like.
+    const RECOVERY_KEY: &str = "EsTx Test Key1 2345 6789 abcd efgh ijkm nopq rstu vwxy zABC";
+
+    fn set_up_form(app: &mut App) -> Option<&mut crate::recovery::SetUpForm> {
+        match &mut app.modal {
+            Some(Modal::Keys(popup)) => match &mut popup.stage {
+                KeysStage::SetUp(form) => Some(form),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn shown_key(app: &mut App) -> Option<&mut crate::recovery::ShownKey> {
+        match &mut app.modal {
+            Some(Modal::Keys(popup)) => match &mut popup.stage {
+                KeysStage::Key(shown) => Some(shown),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// The guard time is over (rather than waited for).
+    fn arm(app: &mut App) {
+        if let Some(form) = set_up_form(app) {
+            form.armed_at = None;
+        }
+        if let Some(shown) = shown_key(app) {
+            shown.shown_at = crate::time::Instant::now()
+                .checked_sub(crate::recovery::KEY_GUARD)
+                .unwrap();
+        }
+    }
+
+    fn recovery(request: u64, outcome: crate::matrix::RecoveryOutcome) -> MatrixEvent {
+        devices(DevicesEvent::Recovery { request, outcome })
+    }
+
+    fn done(reset_left: bool) -> crate::matrix::RecoveryOutcome {
+        crate::matrix::RecoveryOutcome::Done {
+            key: crate::matrix::RecoveryKey::new(RECOVERY_KEY.to_owned()),
+            old_key_left: reset_left,
+        }
+    }
+
+    /// An account without recovery and without a backup, on a verified device that has
+    /// all of its signing keys (it made them).
+    fn without_recovery() -> (App, Terminal<TestBackend>, UnboundedReceiver<MatrixCmd>) {
+        let (mut app, _, mut commands) = connected();
+        app.on_matrix(MatrixEvent::Security(security(
+            DeviceTrust::Verified,
+            BackupStatus::Inactive,
+            RecoveryStatus::NotSetUp,
+        )));
+        drain(&mut commands);
+        // The smallest screen popups are made for.
+        let terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        (app, terminal, commands)
+    }
+
+    /// The request a set-up (or new key) step sent, if it sent one.
+    fn sent_recovery(commands: &mut UnboundedReceiver<MatrixCmd>) -> Option<(u64, Option<String>)> {
+        drain(commands)
+            .into_iter()
+            .find_map(|command| match command {
+                MatrixCmd::Devices(DevicesCmd::SetUpRecovery { request, password }) => Some((
+                    request,
+                    password.map(|password| password.as_str().to_owned()),
+                )),
+                MatrixCmd::Devices(DevicesCmd::ResetRecoveryKey { request }) => {
+                    Some((request, None))
+                }
+                _ => None,
+            })
+    }
+
+    #[test]
+    fn recovery_is_set_up_from_the_key_backup_popup_with_the_password_when_asked() {
+        let (mut app, mut terminal, mut commands) = without_recovery();
+        app.perform(Action::Setting(Setting::KeyBackup));
+        app.on_matrix(backed(&app, ServerBackup::Missing, BackupUpload::Unknown));
+        drain(&mut commands);
+        let text = screen(&mut app, &mut terminal);
+        find(&text, " Set up recovery… ");
+        find(&text, "s set up recovery");
+        app.on_event(key(KeyCode::Char('s')));
+        let text = screen(&mut app, &mut terminal);
+        insta::assert_snapshot!("recovery_set_up_ask", text);
+        find(&text, "and gives you a recovery key");
+        // Enter on "Set up".
+        app.on_event(key(KeyCode::Enter));
+        let (request, password) = sent_recovery(&mut commands).expect("set up asked for");
+        assert_eq!(password, None);
+        find(
+            &screen(&mut app, &mut terminal),
+            "Setting up key backup and recovery…",
+        );
+        // Under way: Enter does nothing more, and nothing else can be set up.
+        app.on_event(key(KeyCode::Enter));
+        assert_eq!(sent_recovery(&mut commands), None);
+        assert_eq!(
+            app.palette_context().recovery_set_up_refused,
+            Some("under way")
+        );
+        // The server wants the password.
+        app.on_matrix(recovery(
+            request,
+            crate::matrix::RecoveryOutcome::NeedsPassword { rejected: false },
+        ));
+        arm(&mut app);
+        let text = screen(&mut app, &mut terminal);
+        find(&text, "asks for your account password");
+        type_text(&mut app, "hunter2");
+        assert!(!screen(&mut app, &mut terminal).contains("hunter2"));
+        app.on_event(key(KeyCode::Enter));
+        let (request, password) = sent_recovery(&mut commands).expect("set up again");
+        assert_eq!(password.as_deref(), Some("hunter2"));
+        // Not that one: asked again, and nothing is left of what was typed.
+        app.on_matrix(recovery(
+            request,
+            crate::matrix::RecoveryOutcome::NeedsPassword { rejected: true },
+        ));
+        arm(&mut app);
+        let text = screen(&mut app, &mut terminal);
+        insta::assert_snapshot!("recovery_set_up_password", text);
+        find(&text, "That password was not accepted.");
+        assert_eq!(
+            set_up_form(&mut app).unwrap().password().unwrap().as_str(),
+            ""
+        );
+        type_text(&mut app, "right one");
+        app.on_event(key(KeyCode::Enter));
+        let (request, _) = sent_recovery(&mut commands).expect("set up once more");
+        // Done: the key, in its groups, on a page of its own.
+        app.on_matrix(recovery(request, done(false)));
+        let text = screen(&mut app, &mut terminal);
+        insta::assert_snapshot!("recovery_key_shown", text);
+        find(&text, "EsTx Test Key1 2345 6789");
+        find(&text, " I've saved it ");
+        assert!(!text.contains("Esc"), "{text}");
+        assert!(app.devices.recovery_request.is_none());
+    }
+
+    #[test]
+    fn the_recovery_key_stays_until_the_user_says_it_is_saved() {
+        let (mut app, mut terminal, mut commands) = without_recovery();
+        app.perform(Action::Devices(Click::SetUpRecovery));
+        app.on_event(key(KeyCode::Enter));
+        let (request, _) = sent_recovery(&mut commands).expect("set up asked for");
+        app.on_matrix(recovery(request, done(false)));
+        screen(&mut app, &mut terminal);
+        // Neither Esc, nor quitting, nor another popup, nor a click beside it.
+        app.on_event(key(KeyCode::Esc));
+        assert!(shown_key(&mut app).is_some());
+        assert_eq!(toast(&app), super::super::recovery::SAVE_FIRST);
+        app.perform(Action::Quit);
+        assert!(!app.should_quit);
+        app.on_event(key(KeyCode::F(2)));
+        app.perform(Action::Setting(Setting::Sessions));
+        assert!(shown_key(&mut app).is_some());
+        app.on_event(click(0, 0));
+        assert!(shown_key(&mut app).is_some());
+        // "I've saved it" right as the key appeared: a key or a tap meant for what was
+        // there before does not throw it away.
+        let text = screen(&mut app, &mut terminal);
+        let (col, row) = find(&text, " I've saved it ");
+        app.on_event(click(col + 1, row));
+        assert!(shown_key(&mut app).is_some());
+        // Copy: the key, as it is, to the clipboard.
+        app.on_event(key(KeyCode::Char('c')));
+        assert_eq!(
+            app.pending_copy.take().as_deref().map(String::as_str),
+            Some(RECOVERY_KEY)
+        );
+        find(&screen(&mut app, &mut terminal), "Copied.");
+        // Nothing of the key in the app's own description of itself.
+        let state = format!("{app:?}");
+        for part in ["EsTx", "Key1", "zABC"] {
+            assert!(!state.contains(part), "{part} in the app's Debug output");
+        }
+        arm(&mut app);
+        // (The note moved the button.)
+        let text = screen(&mut app, &mut terminal);
+        let (col, row) = find(&text, " I've saved it ");
+        app.on_event(click(col + 1, row));
+        assert!(on_status(&app));
+        assert!(
+            toast(&app).starts_with("Recovery is set up."),
+            "{}",
+            toast(&app)
+        );
+        // The key is gone with its page.
+        assert!(app.devices.pending_key.is_none());
+        let text = screen(&mut app, &mut terminal);
+        assert!(!text.contains("EsTx"), "{text}");
+        app.on_event(key(KeyCode::Esc));
+        assert!(app.modal.is_none());
+        app.perform(Action::Quit);
+        assert!(app.should_quit);
+    }
+
+    #[test]
+    fn the_recovery_key_is_saved_to_a_file_the_user_names_or_downloaded_in_the_browser() {
+        let (mut app, mut terminal, mut commands) = without_recovery();
+        app.perform(Action::Devices(Click::SetUpRecovery));
+        app.on_event(key(KeyCode::Enter));
+        let (request, _) = sent_recovery(&mut commands).expect("set up asked for");
+        app.on_matrix(recovery(request, done(false)));
+        app.on_event(key(KeyCode::Char('s')));
+        // The download folder and a name with the date are offered.
+        let field = &mut shown_key(&mut app).unwrap().save.as_mut().unwrap().path;
+        let path = field.as_str().to_owned();
+        assert!(path.contains("matrix-rat-recovery-key-"), "{path}");
+        assert!(path.ends_with(".txt"), "{path}");
+        // (One that is the same on every machine and every day, for the picture.)
+        *field = crate::lineedit::LineEdit::from("~/Downloads/recovery-key.txt");
+        let text = screen(&mut app, &mut terminal);
+        insta::assert_snapshot!("recovery_key_save", text);
+        // Esc steps back to the key; the key stays.
+        app.on_event(key(KeyCode::Esc));
+        assert!(shown_key(&mut app).unwrap().save.is_none());
+        app.on_event(key(KeyCode::Char('s')));
+        let field = &mut shown_key(&mut app).unwrap().save.as_mut().unwrap().path;
+        *field = crate::lineedit::LineEdit::from("/somewhere/safe/my key.txt");
+        app.on_event(key(KeyCode::Enter));
+        let sent = drain(&mut commands);
+        let save = sent.iter().find_map(|command| match command {
+            MatrixCmd::Devices(DevicesCmd::SaveRecoveryKey {
+                request,
+                dir,
+                name,
+                text,
+            }) => Some((
+                *request,
+                dir.clone(),
+                name.clone(),
+                text.as_str().to_owned(),
+            )),
+            _ => None,
+        });
+        let (request, dir, name, file) = save.expect("the key file asked for");
+        assert_eq!(dir, std::path::PathBuf::from("/somewhere/safe"));
+        assert_eq!(name, "my key.txt");
+        assert!(file.contains(RECOVERY_KEY), "{file}");
+        assert!(file.contains("@alice:example.org"), "{file}");
+        find(&screen(&mut app, &mut terminal), "Saving…");
+        // Written (under another name: that one was taken).
+        app.on_matrix(devices(DevicesEvent::RecoveryKeySaved {
+            request,
+            result: Ok("/somewhere/safe/my key (1).txt".into()),
+        }));
+        let text = screen(&mut app, &mut terminal);
+        find(&text, "Saved to /somewhere/safe/my key (1).txt.");
+        // What is left to do has the focus, and still waits for the guard time.
+        assert_eq!(shown_key(&mut app).unwrap().focused(), Click::KeySaved);
+        // A failure says why and keeps the field.
+        app.on_event(key(KeyCode::Char('s')));
+        app.on_event(key(KeyCode::Enter));
+        let request = app.devices.next_request;
+        app.on_matrix(devices(DevicesEvent::RecoveryKeySaved {
+            request,
+            result: Err("Could not save the file: read-only".into()),
+        }));
+        find(&screen(&mut app, &mut terminal), "read-only");
+        assert!(shown_key(&mut app).unwrap().save.is_some());
+
+        // The browser downloads it.
+        let (mut app, mut terminal, mut commands) = without_recovery();
+        app.set_platform(crate::platform::Platform::Browser);
+        app.perform(Action::Devices(Click::SetUpRecovery));
+        app.on_event(key(KeyCode::Enter));
+        let (request, _) = sent_recovery(&mut commands).expect("set up asked for");
+        app.on_matrix(recovery(request, done(false)));
+        app.take_os_requests();
+        let text = screen(&mut app, &mut terminal);
+        let (col, row) = find(&text, " Save as .txt… ");
+        app.on_event(click(col + 1, row));
+        let download = app
+            .take_os_requests()
+            .into_iter()
+            .find_map(|request| match request {
+                // As a secret: its text is wiped once the browser has it.
+                crate::app::OsRequest::DownloadSecret { name, text } => Some((name, text)),
+                _ => None,
+            });
+        let (name, text) = download.expect("a download");
+        assert!(name.starts_with("matrix-rat-recovery-key-"), "{name}");
+        assert!(text.contains(RECOVERY_KEY));
+        assert!(shown_key(&mut app).unwrap().save.is_none());
+        find(&screen(&mut app, &mut terminal), "Downloaded as");
+    }
+
+    #[test]
+    fn setting_up_and_a_new_key_are_greyed_with_the_reason() {
+        let (mut app, mut terminal, mut commands) = without_recovery();
+        // A backup made by another app without recovery: not replaced from here.
+        app.perform(Action::Setting(Setting::KeyBackup));
+        app.on_matrix(backed(&app, present(12), BackupUpload::Unknown));
+        let text = screen(&mut app, &mut terminal);
+        find(&text, "does not replace it");
+        app.on_event(key(KeyCode::Char('s')));
+        assert!(on_status(&app));
+        assert!(
+            toast(&app).contains("does not replace it"),
+            "{}",
+            toast(&app)
+        );
+        assert_eq!(sent_recovery(&mut commands), None);
+        let context = app.palette_context();
+        assert_eq!(
+            context.recovery_set_up_refused,
+            Some("a backup from another app is there")
+        );
+        assert_eq!(
+            context.recovery_reset_refused,
+            Some("recovery is not set up")
+        );
+        // Set up, on a device that is not verified: no new key from here.
+        app.on_matrix(MatrixEvent::Security(security(
+            DeviceTrust::Unverified,
+            BackupStatus::Inactive,
+            RecoveryStatus::Ready,
+        )));
+        assert_eq!(
+            app.palette_context().recovery_reset_refused,
+            Some("this device is not verified")
+        );
+        app.perform(Action::Devices(Click::ResetRecoveryKey));
+        assert!(on_status(&app));
+        assert!(
+            toast(&app).starts_with("This device is not verified"),
+            "{}",
+            toast(&app)
+        );
+        // The entries in the command palette say the same.
+        let palette = crate::palette::Palette::open(app.palette_context());
+        let entry = |click| {
+            palette
+                .entries
+                .iter()
+                .find(|entry| {
+                    entry.target == crate::palette::Target::Action(Action::Devices(click))
+                })
+                .expect("the entry")
+        };
+        let reset = entry(Click::ResetRecoveryKey);
+        assert_eq!(reset.title, "Reset recovery key…");
+        assert!(!reset.enabled);
+        assert_eq!(reset.hint.as_deref(), Some("this device is not verified"));
+        let set_up = entry(Click::SetUpRecovery);
+        assert!(!set_up.enabled);
+        assert_eq!(set_up.hint.as_deref(), Some("set up already"));
+        // Not known yet: nothing is offered.
+        app.verify.security = None;
+        assert_eq!(
+            app.palette_context().recovery_set_up_refused,
+            Some("status not known yet")
+        );
+    }
+
+    #[test]
+    fn a_new_recovery_key_is_made_on_a_verified_device_and_shown_in_the_same_popup() {
+        let (mut app, mut terminal, mut commands) = connected();
+        drain(&mut commands);
+        let mut terminal_small = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        app.perform(Action::Setting(Setting::KeyBackup));
+        let text = screen(&mut app, &mut terminal);
+        find(&text, " Reset recovery key… ");
+        app.on_event(key(KeyCode::Char('r')));
+        let text = screen(&mut app, &mut terminal_small);
+        insta::assert_snapshot!("recovery_reset_ask", text);
+        find(&text, "key stops working, on every device");
+        app.on_event(key(KeyCode::Enter));
+        let (request, password) = sent_recovery(&mut commands).expect("a new key asked for");
+        assert_eq!(password, None);
+        find(
+            &screen(&mut app, &mut terminal),
+            "Making a new recovery key…",
+        );
+        // The old copies could not all be taken off: said on the key page and after.
+        app.on_matrix(recovery(request, done(true)));
+        let text = screen(&mut app, &mut terminal_small);
+        find(&text, "Your new recovery key");
+        find(&text, "the old key may still open them");
+        arm(&mut app);
+        shown_key(&mut app).unwrap().focus = 2;
+        app.on_event(key(KeyCode::Enter));
+        assert!(on_status(&app));
+        assert!(
+            toast(&app).contains("old one may still open"),
+            "{}",
+            toast(&app)
+        );
+    }
+
+    #[test]
+    fn a_failed_set_up_says_why_and_can_be_tried_again() {
+        let (mut app, mut terminal, mut commands) = without_recovery();
+        app.perform(Action::Devices(Click::SetUpRecovery));
+        app.on_event(key(KeyCode::Enter));
+        let (request, _) = sent_recovery(&mut commands).expect("set up asked for");
+        app.on_matrix(recovery(
+            request,
+            crate::matrix::RecoveryOutcome::Failed("Could not set up recovery: timed out".into()),
+        ));
+        let text = screen(&mut app, &mut terminal);
+        find(&text, "timed out");
+        find(&text, " Try again ");
+        // Right as the answer came: Enter does not count yet.
+        app.on_event(key(KeyCode::Enter));
+        assert_eq!(sent_recovery(&mut commands), None);
+        arm(&mut app);
+        app.on_event(key(KeyCode::Enter));
+        let (request, _) = sent_recovery(&mut commands).expect("tried again");
+        // A server with an account service: its page, opened on request.
+        app.on_matrix(recovery(
+            request,
+            crate::matrix::RecoveryOutcome::Web {
+                url: Some(
+                    "https://account.example.org/?action=org.matrix.cross_signing_reset".into(),
+                ),
+            },
+        ));
+        arm(&mut app);
+        let text = screen(&mut app, &mut terminal);
+        find(&text, "approve it on your");
+        app.take_os_requests();
+        app.on_event(key(KeyCode::Enter));
+        assert!(app.take_os_requests().iter().any(|request| matches!(
+            request,
+            crate::app::OsRequest::Open(url) if url.starts_with("https://account.example.org/")
+        )));
+        // A backup turned up meanwhile: nothing was changed, and the way back is all.
+        app.on_event(key(KeyCode::Tab));
+        app.on_event(key(KeyCode::Enter));
+        let (request, _) = sent_recovery(&mut commands).expect("tried again");
+        app.on_matrix(recovery(
+            request,
+            crate::matrix::RecoveryOutcome::BackupExists,
+        ));
+        arm(&mut app);
+        let text = screen(&mut app, &mut terminal);
+        find(&text, "Nothing was changed.");
+        app.on_event(key(KeyCode::Enter));
+        assert!(on_status(&app));
+    }
+
+    #[test]
+    fn the_hint_after_login_shows_once_and_not_now_puts_it_away() {
+        let (mut app, mut terminal, mut commands) = without_recovery();
+        app.on_tick();
+        assert!(app.modal.is_none());
+        // The worker found neither recovery nor a backup, and no earlier answer.
+        app.on_matrix(devices(DevicesEvent::RecoveryHint));
+        // Not over another popup: it waits.
+        app.on_event(key(KeyCode::F(2)));
+        app.on_tick();
+        assert!(matches!(app.modal, Some(Modal::Settings(_))));
+        app.on_event(key(KeyCode::Esc));
+        // Nor while the user is typing.
+        app.on_tick();
+        assert!(app.modal.is_none());
+        app.verify.last_key = None;
+        app.on_tick();
+        let text = screen(&mut app, &mut terminal);
+        insta::assert_snapshot!("recovery_hint", text);
+        find(&text, "Your account has no key backup.");
+        find(&text, " Not now ");
+        // An Enter meant for the chat, right as it came, does not set anything up.
+        app.on_event(key(KeyCode::Enter));
+        assert!(set_up_form(&mut app).is_some());
+        assert_eq!(sent_recovery(&mut commands), None);
+        // Not now: put away for this login, and not shown again.
+        app.on_event(key(KeyCode::Esc));
+        assert!(app.modal.is_none());
+        let sent = drain(&mut commands);
+        assert!(
+            sent.iter().any(|command| matches!(
+                command,
+                MatrixCmd::Devices(DevicesCmd::DismissRecoveryHint)
+            )),
+            "{sent:?}"
+        );
+        app.on_tick();
+        assert!(app.modal.is_none());
+
+        // Taken up: it goes too, and leads to the set-up.
+        let (mut app, _terminal, mut commands) = without_recovery();
+        app.on_matrix(devices(DevicesEvent::RecoveryHint));
+        app.on_tick();
+        arm(&mut app);
+        app.on_event(key(KeyCode::Enter));
+        let sent = drain(&mut commands);
+        assert!(
+            sent.iter().any(|command| matches!(
+                command,
+                MatrixCmd::Devices(DevicesCmd::DismissRecoveryHint)
+            ))
+        );
+        assert!(sent.iter().any(|command| matches!(
+            command,
+            MatrixCmd::Devices(DevicesCmd::SetUpRecovery { password: None, .. })
+        )));
+
+        // Recovery set up elsewhere meanwhile: no hint.
+        let (mut app, _terminal, _commands) = without_recovery();
+        app.on_matrix(devices(DevicesEvent::RecoveryHint));
+        app.on_matrix(MatrixEvent::Security(security(
+            DeviceTrust::Verified,
+            BackupStatus::Enabled,
+            RecoveryStatus::Ready,
+        )));
+        app.on_tick();
+        assert!(app.modal.is_none());
+    }
+
+    #[test]
+    fn a_recovery_key_on_screen_is_shown_again_after_the_login_is_renewed() {
+        let (mut app, mut terminal, mut commands) = without_recovery();
+        app.perform(Action::Devices(Click::SetUpRecovery));
+        app.on_event(key(KeyCode::Enter));
+        let (request, _) = sent_recovery(&mut commands).expect("set up asked for");
+        app.on_matrix(recovery(request, done(false)));
+        // The server ended the login (the device stays): the form takes the key's place.
+        app.on_matrix(MatrixEvent::NeedReauth {
+            target: crate::matrix::ReauthTarget {
+                homeserver: "https://example.org".into(),
+                user_id: "@alice:example.org".into(),
+                device_id: "DEV1".into(),
+                kind: crate::matrix::ReauthKind::Password,
+                client_id: None,
+            },
+            reason: "Your session expired.".into(),
+        });
+        assert!(matches!(app.modal, Some(Modal::Login(_))));
+        app.on_tick();
+        assert!(matches!(app.modal, Some(Modal::Login(_))));
+        // Logged in again: the key comes back, still waiting for "I've saved it".
+        app.modal = None;
+        app.on_matrix(MatrixEvent::LoggedIn {
+            user_id: "@alice:example.org".into(),
+        });
+        app.on_tick();
+        assert!(shown_key(&mut app).is_some());
+        find(&screen(&mut app, &mut terminal), "EsTx Test Key1");
+        // A login that ends for good takes it along.
+        app.on_matrix(MatrixEvent::NeedLogin { reason: None });
+        assert!(app.devices.pending_key.is_none());
+        assert!(shown_key(&mut app).is_none());
+    }
+
+    #[test]
+    fn a_recovery_key_that_comes_behind_another_popup_is_shown_when_it_closes() {
+        let (mut app, mut terminal, mut commands) = without_recovery();
+        app.perform(Action::Devices(Click::SetUpRecovery));
+        app.on_event(key(KeyCode::Enter));
+        let (request, _) = sent_recovery(&mut commands).expect("set up asked for");
+        // Esc while it is under way: back, and the request goes on.
+        app.on_event(key(KeyCode::Esc));
+        assert!(on_status(&app));
+        find(
+            &screen(&mut app, &mut terminal),
+            "Under way: the recovery key is shown",
+        );
+        app.on_event(key(KeyCode::Esc));
+        app.on_event(key(KeyCode::F(2)));
+        app.on_matrix(recovery(request, done(false)));
+        assert!(matches!(app.modal, Some(Modal::Settings(_))));
+        assert!(
+            toast(&app).starts_with("Your recovery key is ready"),
+            "{}",
+            toast(&app)
+        );
+        assert!(format!("{:?}", app.devices).contains("pending_key: true"));
+        app.on_tick();
+        assert!(matches!(app.modal, Some(Modal::Settings(_))));
+        app.on_event(key(KeyCode::Esc));
+        app.on_tick();
+        assert!(shown_key(&mut app).is_some());
+        assert!(app.devices.pending_key.is_none());
+        find(&screen(&mut app, &mut terminal), "EsTx Test Key1");
+    }
+
+    /// The key on screen, from a set-up just done.
+    fn key_on_screen() -> (App, Terminal<TestBackend>, UnboundedReceiver<MatrixCmd>) {
+        let (mut app, terminal, mut commands) = without_recovery();
+        app.perform(Action::Devices(Click::SetUpRecovery));
+        app.on_event(key(KeyCode::Enter));
+        let (request, _) = sent_recovery(&mut commands).expect("set up asked for");
+        app.on_matrix(recovery(request, done(false)));
+        assert!(shown_key(&mut app).is_some());
+        (app, terminal, commands)
+    }
+
+    #[test]
+    fn a_copy_of_the_key_that_failed_no_longer_says_copied() {
+        let (mut app, mut terminal, _commands) = key_on_screen();
+        app.on_event(key(KeyCode::Char('c')));
+        assert!(app.take_pending_copy().is_some());
+        find(&screen(&mut app, &mut terminal), "Copied.");
+        // The browser could not put it on the clipboard after all.
+        app.on_copy_failed();
+        let text = screen(&mut app, &mut terminal);
+        assert!(!text.contains("Copied."), "{text}");
+        find(&text, "could not be copied");
+        find(&text, "Save it as a .txt file");
+        assert_eq!(toast(&app), "Could not copy");
+        assert!(shown_key(&mut app).is_some());
+    }
+
+    #[test]
+    fn a_copy_of_the_key_not_sent_yet_goes_with_the_session() {
+        let (mut app, _terminal, _commands) = key_on_screen();
+        app.on_event(key(KeyCode::Char('c')));
+        assert!(app.pending_copy.is_some());
+        // (Wiped as it is dropped: `Zeroizing`.)
+        app.reset_session();
+        assert!(app.take_pending_copy().is_none());
+    }
+
+    /// A tap on the browser's Reload pill (an update is offered): what the app asked.
+    fn click_reload(app: &mut App, terminal: &mut Terminal<TestBackend>) -> Vec<OsRequest> {
+        // (A toast takes the place of the offer on the status line.)
+        app.toast = None;
+        screen(app, terminal);
+        let pill = app
+            .hits
+            .rect_of(HitId::UpdateReload)
+            .expect("the Reload pill");
+        app.take_os_requests();
+        app.on_event(click(pill.x, pill.y));
+        app.take_os_requests()
+    }
+
+    #[test]
+    fn quitting_while_recovery_is_set_up_asks_once_more() {
+        use crate::recovery::LEAVE_AGAIN;
+        let (mut app, _terminal, mut commands) = without_recovery();
+        app.perform(Action::Devices(Click::SetUpRecovery));
+        app.on_event(key(KeyCode::Enter));
+        sent_recovery(&mut commands).expect("set up asked for");
+        // The first Quit waits, and says what a second one does.
+        app.perform(Action::Quit);
+        assert!(!app.should_quit);
+        assert_eq!(
+            toast(&app),
+            "Recovery is being set up. Quit again to leave anyway: its key would not be \
+             shown."
+        );
+        assert!(app.recovery_at_stake());
+        // A second one too late is a first one again.
+        let (how, at) = app.devices.leave_asked.expect("asked");
+        app.devices.leave_asked = Some((how, at.checked_sub(LEAVE_AGAIN).unwrap()));
+        app.toast = None;
+        app.perform(Action::Quit);
+        assert!(!app.should_quit);
+        assert!(toast(&app).contains("Quit again"), "{}", toast(&app));
+        // Soon after: the app ends, and the browser would not ask on closing either.
+        app.perform(Action::Quit);
+        assert!(app.should_quit);
+        assert!(!app.recovery_at_stake());
+    }
+
+    #[test]
+    fn reloading_while_a_new_key_is_made_asks_once_more() {
+        let (mut app, mut terminal, mut commands) = connected();
+        drain(&mut commands);
+        app.set_platform(crate::platform::Platform::Browser);
+        app.set_update_banner(crate::app::UpdateBanner::Offer);
+        app.perform(Action::Setting(Setting::KeyBackup));
+        app.on_event(key(KeyCode::Char('r')));
+        app.on_event(key(KeyCode::Enter));
+        sent_recovery(&mut commands).expect("a new key asked for");
+        let asked = click_reload(&mut app, &mut terminal);
+        assert!(!asked.contains(&OsRequest::ApplyUpdate), "{asked:?}");
+        assert_eq!(
+            toast(&app),
+            "A new recovery key is being made. Reload again to leave anyway: it would not be \
+             shown."
+        );
+        assert!(app.recovery_at_stake());
+        // The second: the page loads again, and the browser does not ask a third time.
+        assert_eq!(
+            click_reload(&mut app, &mut terminal),
+            vec![OsRequest::ApplyUpdate]
+        );
+        assert!(!app.recovery_at_stake());
+    }
+
+    #[test]
+    fn once_the_answer_came_quitting_and_reloading_go_ahead_at_once() {
+        let (mut app, mut terminal, mut commands) = without_recovery();
+        app.perform(Action::Devices(Click::SetUpRecovery));
+        app.on_event(key(KeyCode::Enter));
+        let (request, _) = sent_recovery(&mut commands).expect("set up asked for");
+        app.perform(Action::Quit);
+        assert!(!app.should_quit);
+        app.on_matrix(recovery(
+            request,
+            crate::matrix::RecoveryOutcome::Failed("Could not set up recovery".into()),
+        ));
+        assert!(!app.recovery_at_stake());
+        app.perform(Action::Quit);
+        assert!(app.should_quit);
+        app.set_platform(crate::platform::Platform::Browser);
+        app.set_update_banner(crate::app::UpdateBanner::Offer);
+        assert_eq!(
+            click_reload(&mut app, &mut terminal),
+            vec![OsRequest::ApplyUpdate]
+        );
+    }
+
+    #[test]
+    fn the_browser_reloads_only_once_the_recovery_key_is_saved() {
+        let (mut app, mut terminal, _commands) = key_on_screen();
+        app.set_platform(crate::platform::Platform::Browser);
+        app.set_update_banner(crate::app::UpdateBanner::Offer);
+        let asked = click_reload(&mut app, &mut terminal);
+        assert!(!asked.contains(&OsRequest::ApplyUpdate), "{asked:?}");
+        assert_eq!(toast(&app), super::super::recovery::SAVE_FIRST);
+        assert!(shown_key(&mut app).is_some());
+        // Nor while it waits behind another popup to be shown.
+        let shown = app.take_shown_recovery_key();
+        app.devices.pending_key = shown;
+        app.modal = None;
+        app.perform(Action::Setting(Setting::Sessions));
+        let asked = click_reload(&mut app, &mut terminal);
+        assert!(!asked.contains(&OsRequest::ApplyUpdate), "{asked:?}");
+        assert_eq!(toast(&app), super::super::recovery::SAVE_FIRST);
+        // Saved: the page loads again.
+        app.devices.pending_key = None;
+        app.modal = None;
+        assert_eq!(
+            click_reload(&mut app, &mut terminal),
+            vec![OsRequest::ApplyUpdate]
+        );
+    }
+
+    #[test]
+    fn a_recovery_answer_to_another_request_changes_nothing() {
+        let (mut app, mut terminal, mut commands) = without_recovery();
+        app.perform(Action::Devices(Click::SetUpRecovery));
+        app.on_event(key(KeyCode::Enter));
+        let (request, _) = sent_recovery(&mut commands).expect("set up asked for");
+        for outcome in [
+            done(false),
+            crate::matrix::RecoveryOutcome::NeedsPassword { rejected: false },
+            crate::matrix::RecoveryOutcome::Failed("Could not set up recovery".into()),
+        ] {
+            app.on_matrix(recovery(request + 1, outcome));
+            assert!(shown_key(&mut app).is_none());
+            assert!(app.devices.pending_key.is_none());
+            assert_eq!(set_up_form(&mut app).unwrap().request, Some(request));
+            assert_eq!(app.devices.recovery_request, Some(request));
+            assert_eq!(toast(&app), "");
+        }
+        find(
+            &screen(&mut app, &mut terminal),
+            "Setting up key backup and recovery…",
+        );
+        app.on_matrix(recovery(request, done(false)));
+        assert!(shown_key(&mut app).is_some());
+    }
+
+    #[test]
+    fn a_recovery_key_that_comes_with_nothing_open_is_shown_at_once() {
+        let (mut app, mut terminal, mut commands) = without_recovery();
+        app.perform(Action::Devices(Click::SetUpRecovery));
+        app.on_event(key(KeyCode::Enter));
+        let (request, _) = sent_recovery(&mut commands).expect("set up asked for");
+        // Back, and the popup closed, while it is under way.
+        app.on_event(key(KeyCode::Esc));
+        app.on_event(key(KeyCode::Esc));
+        assert!(app.modal.is_none());
+        app.on_matrix(recovery(request, done(false)));
+        assert!(shown_key(&mut app).is_some());
+        assert!(app.devices.pending_key.is_none());
+        assert!(!toast(&app).starts_with("Your recovery key is ready"));
+        find(&screen(&mut app, &mut terminal), "EsTx Test Key1");
+    }
+
+    /// On a phone (41×23 with the touch key bar, 36×24 with it and without), every
+    /// button of the steps of recovery shows whole, and a tap on it reaches it: the
+    /// words give way where the screen is short.
+    #[test]
+    fn every_recovery_button_shows_whole_on_a_phone() {
+        use crate::devices::KeysPopup;
+        use crate::recovery::{SetUpForm, SetUpStep, ShownKey};
+
+        #[derive(Clone, Copy, Debug)]
+        enum Stage {
+            /// The hint after login, on an account without an identity yet.
+            Hint,
+            /// Approval on the account's web page.
+            Web,
+            /// The status page, with "Reset recovery key…", its widest button.
+            Status,
+            Key,
+        }
+        for (width, height, key_bar) in [(41, 23, true), (36, 24, false), (36, 24, true)] {
+            for stage in [Stage::Hint, Stage::Web, Stage::Status, Stage::Key] {
+                let (mut app, _, _commands) = without_recovery();
+                app.set_platform(crate::platform::Platform::Browser);
+                app.set_key_bar(key_bar);
+                let mut security = app.verify.security.unwrap();
+                let (keys_stage, buttons): (KeysStage, Vec<(&str, Click)>) = match stage {
+                    Stage::Hint => {
+                        security.identity = Identity::Missing;
+                        let form = SetUpForm::new(false, true);
+                        let buttons = form.buttons();
+                        (KeysStage::SetUp(form), buttons)
+                    }
+                    Stage::Web => {
+                        let mut form = SetUpForm::new(false, false);
+                        form.step = SetUpStep::Web {
+                            url: Some(
+                                "https://account.example.org/account/?action=org.matrix.\
+                                 cross_signing_reset"
+                                    .into(),
+                            ),
+                        };
+                        let buttons = form.buttons();
+                        (KeysStage::SetUp(form), buttons)
+                    }
+                    Stage::Status => {
+                        security.recovery = RecoveryStatus::Ready;
+                        let labels = [
+                            " Reset recovery key… ",
+                            " Export keys… ",
+                            " Import keys… ",
+                            " Close ",
+                        ];
+                        let clicks = crate::devices::status_buttons(Some(security));
+                        assert_eq!(clicks[0], Click::ResetRecoveryKey);
+                        (KeysStage::Status, labels.into_iter().zip(clicks).collect())
+                    }
+                    Stage::Key => {
+                        let key = crate::matrix::RecoveryKey::new(RECOVERY_KEY.to_owned());
+                        (
+                            KeysStage::Key(ShownKey::new(key, false, false)),
+                            vec![
+                                (" Copy ", Click::CopyKey),
+                                (" Save as .txt… ", Click::SaveKey),
+                                (" I've saved it ", Click::KeySaved),
+                            ],
+                        )
+                    }
+                };
+                app.verify.security = Some(security);
+                app.modal = Some(Modal::Keys(Box::new(KeysPopup {
+                    stage: keys_stage,
+                    focus: None,
+                })));
+                let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+                terminal.draw(|f| ui::draw(f, &mut app)).unwrap();
+                let buffer = terminal.backend().buffer().clone();
+                let at = format!("{stage:?} at {width}x{height}, key bar {key_bar}");
+                for (label, click) in buttons {
+                    let id = HitId::Do(Action::Devices(click));
+                    let rect = app
+                        .hits
+                        .rect_of(id)
+                        .unwrap_or_else(|| panic!("no {label:?}: {at}"));
+                    assert_eq!(rect.height, 1, "{label:?}: {at}");
+                    assert_eq!(
+                        rect.width as usize,
+                        crate::text::width(label),
+                        "{label:?} cut: {at}"
+                    );
+                    let drawn: String = (rect.x..rect.right())
+                        .map(|x| buffer[(x, rect.y)].symbol())
+                        .collect();
+                    assert_eq!(drawn, label, "{at}");
+                    assert_eq!(app.hits.at(rect.x, rect.y), Some(id), "{label:?}: {at}");
+                }
+            }
+        }
     }
 
     fn scratch(name: &str) -> std::path::PathBuf {
